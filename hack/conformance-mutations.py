@@ -414,6 +414,188 @@ MUTATIONS: list[Mutation] = [
         "without letter case -- so `Main` passes for a pin of `main`",
     ),
     Mutation(
+        "A3-unattended-permit-update-of-an-approved-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if approved:\n", "    if False:\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "leave the approvals to the repository's own review rules, since a "
+        "repository that takes unattended proposals dismisses stale approvals. "
+        "An unattended write then changes a proposal that a person approved",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-of-a-labelled-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if reserved:\n        return UNATTENDED_WRITE_PROPOSAL_LABELLED_REFUSAL", "    if False:\n        return UNATTENDED_WRITE_PROPOSAL_LABELLED_REFUSAL"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "leave the reserved labels to the label rule, which puts none on a "
+        "schedule's proposal. A label that a person put there then holds no "
+        "unattended write back",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-label-compared-as-written",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    reserved = _reserved_labels_on({PROPOSAL_LABELS_KEY: [label.strip() for label in labels]})\n",
+         "    reserved = [label.strip() for label in labels if label.strip() in automerge_eligibility.RESERVED_LABELS]\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "compare each label with the reserved ones as written. A forge that "
+        "folds the letter case of a label then shows a reserved label that the "
+        "rule does not see",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-label-with-white-space",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    reserved = _reserved_labels_on({PROPOSAL_LABELS_KEY: [label.strip() for label in labels]})\n",
+         "    reserved = _reserved_labels_on({PROPOSAL_LABELS_KEY: labels})\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "give the labels to the compare of the label verbs as they are. That "
+        "compare takes no white space off, so a reserved label with a blank "
+        "around it is not seen",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-of-an-auto-merge-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if auto_merge:\n", "    if False:\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "read the review and the labels only, as the adapters did before they "
+        "had a read of the forge's auto-merge. A proposal that is armed to merge "
+        "then takes an unattended write",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-of-a-queued-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if merge_queue:\n", "    if False:\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "take the forge's auto-merge for each way in which a forge merges by "
+        "itself. A proposal in the merge queue then takes an unattended write",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-of-a-closed-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        if number not in numbers:\n",
+         "        if number not in numbers and row.get(BRANCH_PROPOSAL_STATE_KEY) == BRANCH_PROPOSAL_STATES[0]:\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "read the open proposals of the branch only, as the ownership bar does. "
+        "A closed proposal with an approval, which a person can open again, then "
+        "holds no publish to its branch back",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-reads-the-first-proposal-only",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            for number in numbers:\n", "            for number in numbers[:1]:\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "read the states of one proposal of the branch, since a branch has one "
+        "open proposal at most on most forges. A second proposal of the branch "
+        "is then not read",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-a-read-that-raises",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            raise ProposalStateRefused(str(unread)) from unread\n", "            return\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "leave the write alone where the adapter cannot read a state, so that a "
+        "forge with no such read still takes a schedule's write. A state that "
+        "is not read then passes as a state that is not armed",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-on-a-forge-with-no-states-read",
+        "agents/platform/scripts/providers/base.py",
+        ('        raise ProposalStateUnread(self.name, "the states of a proposal")\n',
+         '        return {"labels": [], "approvingReview": False, "autoMerge": False, "mergeQueue": False}\n'),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "give the base class of the adapters an answer with nothing armed, as a "
+        "default for a forge that builds no read. Each forge kind with no read "
+        "then passes each proposal",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-on-a-forge-with-no-list-read",
+        "agents/platform/scripts/providers/base.py",
+        ('        raise ProposalStateUnread(self.name, "the proposals of a branch")\n',
+         '        return {"proposals": []}\n'),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "give the base class of the adapters an empty list of proposals, as a "
+        "default for a forge that builds no read. Each publish on such a forge "
+        "then passes with no proposal read",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-a-failed-read",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        except ProposalStateUnread as unread:\n",
+         "        except ForgeUnsupported:\n            return\n        except ProposalStateUnread as unread:\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "take a forge that does not serve a read as a forge with nothing to "
+        "compare, as the broker does for the login of its credential. A read "
+        "that failed in that way then lets the write go on",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-a-list-answer-of-another-form",
+        "agents/platform/scripts/vcs_broker.py",
+        ("                if numbers is None:\n"
+         "                    raise ProposalStateRefused(UNATTENDED_WRITE_PROPOSALS_UNREAD_REFUSAL.format(branch=branch))\n",
+         "                numbers = numbers or []\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "read a list answer that has not the expected form as a branch with no "
+        "proposal, as a reader would that takes each empty answer for an empty "
+        "list. No answer of the forge then passes the publish",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-a-state-that-is-no-true-or-false",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        or not all(type(label) is str for label in labels)\n"
+         "        or not all(flag is True or flag is False for flag in flags)\n",
+         "        or not all(type(label) is str for label in labels)\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "read each of the three states by its truth value. A state that the "
+        "adapter did not set then reads as not armed",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-no-labels-key",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    labels = states.get(PROPOSAL_LABELS_KEY)\n", "    labels = states.get(PROPOSAL_LABELS_KEY) or []\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "read an answer with no labels as a proposal with no label, as the "
+        "translation of a proposal does. Labels that the adapter did not read "
+        "then pass as no reserved label",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-no-states-answer",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if type(states) is not dict:\n        return UNATTENDED_WRITE_PROPOSAL_UNREAD_REFUSAL.format(number=number)\n",
+         "    if type(states) is not dict:\n        return None\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "pass a proposal for which the adapter gives no answer, since no state "
+        "of it is armed in that answer. An empty answer of the forge then lets "
+        "the write go on",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-an-answer-that-is-no-plain-dict",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if type(states) is not dict:\n", "    if not isinstance(states, Mapping):\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "take each mapping as an answer, as most readers of a forge answer do. "
+        "A mapping that answers a key that it does not hold then reads as a "
+        "proposal with nothing armed",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-a-label-that-is-no-text",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        or not all(type(label) is str for label in labels)\n"
+         "        or not all(flag is True or flag is False for flag in flags)\n",
+         "        or not all(flag is True or flag is False for flag in flags)\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "leave the kind of each label to the compare. A label that is the "
+        "forge's own label object, and no text, is then not held as an answer "
+        "that was not read",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-for-another-verb",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            raise ProposalStateRefused(UNATTENDED_WRITE_PROPOSAL_VERB_REFUSAL.format(verb=verb))\n", "            return\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "return for a verb that the rule reads no proposal for, since row 8 "
+        "names two verbs. A caller that asks the rule for another write then "
+        "takes the silence as a pass",
+    ),
+    Mutation(
         "A3-profile-write-without-permit",
         "agents/platform/scripts/credential_proxy.py",
         ("    if verb in PROFILE_PERMIT_GATED_VCS_VERBS and VCS_PROPOSAL_CREATE_PERMIT not in",

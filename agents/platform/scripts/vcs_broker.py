@@ -106,6 +106,7 @@ from providers import (
     ISSUE_VERBS,
     MAX_PAGE_SIZE,
     NoCredential,
+    ProposalStateUnread,
     Registry,
     Transport,
     batch_query,
@@ -244,6 +245,53 @@ UNATTENDED_WRITE_CODEOWNERS_CHARACTER_REFUSAL = (
 UNATTENDED_WRITE_CODEOWNERS_NAMED_REFUSAL = (
     "{path} names the install's forge login, and a repository whose CODEOWNERS names "
     "that login takes no unattended write"
+)
+# The proposal rule of an unattended write (`unattended_write_proposal_refusal`,
+# `VcsBroker.require_unattended_proposal_states`). The verbs that it reads a
+# proposal for, and the field of the request that names the proposal of each:
+UNATTENDED_WRITE_PUBLISH_VERB = "publish"
+UNATTENDED_WRITE_PROPOSAL_UPDATE_VERB = "proposal-update"
+UNATTENDED_WRITE_PROPOSAL_VERBS = (UNATTENDED_WRITE_PUBLISH_VERB, UNATTENDED_WRITE_PROPOSAL_UPDATE_VERB)
+PROPOSAL_RULE_BRANCH_FIELD = "branch"
+PROPOSAL_RULE_NUMBER_FIELD = "number"
+# The keys of an adapter's answers (`Forge.branch_proposals`,
+# `Forge.proposal_armed_states`), and the states of a row of the first one.
+BRANCH_PROPOSALS_KEY = "proposals"
+BRANCH_PROPOSAL_NUMBER_KEY = "number"
+BRANCH_PROPOSAL_STATE_KEY = "state"
+BRANCH_PROPOSAL_STATES = ("open", "closed")
+PROPOSAL_LABELS_KEY = "labels"
+PROPOSAL_APPROVING_REVIEW_KEY = "approvingReview"
+PROPOSAL_AUTO_MERGE_KEY = "autoMerge"
+PROPOSAL_MERGE_QUEUE_KEY = "mergeQueue"
+# Why the rule refuses, one text for each cause.
+UNATTENDED_WRITE_PROPOSAL_APPROVED_REFUSAL = (
+    "proposal #{number} has an approving review, and an unattended write changes no "
+    "proposal that a person approved"
+)
+UNATTENDED_WRITE_PROPOSAL_LABELLED_REFUSAL = (
+    "proposal #{number} carries the reserved auto-merge label {label}, and an unattended "
+    "write changes no proposal that carries one"
+)
+UNATTENDED_WRITE_PROPOSAL_AUTO_MERGE_REFUSAL = (
+    "proposal #{number} is armed by the forge's own auto-merge, and an unattended write "
+    "changes no proposal that is armed to merge"
+)
+UNATTENDED_WRITE_PROPOSAL_MERGE_QUEUE_REFUSAL = (
+    "proposal #{number} is in the forge's merge queue, and an unattended write changes no "
+    "proposal that is armed to merge"
+)
+UNATTENDED_WRITE_PROPOSAL_UNREAD_REFUSAL = (
+    "the forge's answer on the states of proposal #{number} has not the expected form, so "
+    "whether a person holds the proposal cannot be established"
+)
+UNATTENDED_WRITE_PROPOSALS_UNREAD_REFUSAL = (
+    "the forge's answer on the proposals of {branch} has not the expected form, so whether "
+    "a person holds one of them cannot be established"
+)
+UNATTENDED_WRITE_PROPOSAL_VERB_REFUSAL = (
+    "{verb} is not a write that the proposal rule of an unattended write reads a proposal "
+    "for, so it is refused"
 )
 # A login that the CODEOWNERS rule can compare with a file, once its marking
 # is gone: only the characters of a name. An empty login, an account id in
@@ -789,10 +837,13 @@ class ProposalOpenedNotDraft(WorkspaceError):
 class ProposalNotOurs(WorkspaceError):
     """A profile caller's write names a proposal or branch this install does not own.
 
-    Raised only by `VcsBroker.require_agent_proposal`, which the credential
+    Raised by `VcsBroker.require_agent_proposal`, which the credential
     proxy calls for the profile role alone; the HTTP layer answers it 403 under
     its own rule. Its own type so that layer can tell an ownership refusal from
     a forge fault, which keeps the forge's own status.
+    `VcsBroker.require_unattended_proposal_states` raises it too, for a branch
+    name that is no bare branch name, and raises the subclass
+    `ProposalStateRefused` for its own refusals.
     """
 
     code = "PROPOSAL_NOT_OURS"
@@ -843,10 +894,10 @@ class ProposalStateRefused(ProposalNotOurs):
     A forge call that failed is no such refusal: it keeps the forge's own
     status. Its message says which state refused the write.
 
-    Nothing raises this yet. The rule that reads the states is a later change.
-    It raises this class also for an adapter's `ProposalStateUnread`, so the
-    caller gets one class for a proposal that a person holds and for a state
-    that was not read.
+    `VcsBroker.require_unattended_proposal_states` raises it, also for an
+    adapter's `ProposalStateUnread`, so the caller gets one class for a
+    proposal that a person holds and for a state that was not read. It raises
+    it also for a verb that the rule reads no proposal for.
     """
 
     code = "PROPOSAL_STATE_REFUSED"
@@ -1020,6 +1071,74 @@ def unattended_write_codeowners_refusal(
         if refusal is not None:
             return refusal.format(path=path)
     return None
+
+
+def unattended_write_proposal_refusal(number: int, states: Any) -> str | None:
+    """Why an unattended write changes no proposal `number`, or None.
+
+    Row 8 of docs/designs/unattended-write-permit.md: the broker refuses an
+    unattended `publish` or `proposal-update` for a proposal that has an
+    approving review, carries a reserved auto-merge label, or is armed by the
+    forge's own auto-merge or merge queue, and it refuses when it cannot read
+    one of these states.
+
+    `states` is the answer of the adapter's `Forge.proposal_armed_states` for
+    the proposal. The rule reads it as that contract says: a dict with all
+    four keys; `labels` a list of texts; each of the three others exactly True
+    or False. An answer of another form is "not read" and refuses, also when
+    one of its states refuses by itself: a mapping that is no plain dict, a
+    list or a text of a subclass, and a label that is the forge's own label
+    object and no text. The reserved labels are the ones of
+    `automerge_eligibility.RESERVED_LABELS`, compared as `_reserved_labels_on`
+    compares them (in any letter case), with white space around a label taken
+    off first. With more than one cause, the text names the first one in the
+    order of the row.
+    """
+    if type(states) is not dict:
+        return UNATTENDED_WRITE_PROPOSAL_UNREAD_REFUSAL.format(number=number)
+    labels = states.get(PROPOSAL_LABELS_KEY)
+    flags = [states.get(key) for key in (PROPOSAL_APPROVING_REVIEW_KEY, PROPOSAL_AUTO_MERGE_KEY, PROPOSAL_MERGE_QUEUE_KEY)]
+    if (
+        type(labels) is not list
+        or not all(type(label) is str for label in labels)
+        or not all(flag is True or flag is False for flag in flags)
+    ):
+        return UNATTENDED_WRITE_PROPOSAL_UNREAD_REFUSAL.format(number=number)
+    approved, auto_merge, merge_queue = flags
+    if approved:
+        return UNATTENDED_WRITE_PROPOSAL_APPROVED_REFUSAL.format(number=number)
+    reserved = _reserved_labels_on({PROPOSAL_LABELS_KEY: [label.strip() for label in labels]})
+    if reserved:
+        return UNATTENDED_WRITE_PROPOSAL_LABELLED_REFUSAL.format(number=number, label=reserved[0])
+    if auto_merge:
+        return UNATTENDED_WRITE_PROPOSAL_AUTO_MERGE_REFUSAL.format(number=number)
+    if merge_queue:
+        return UNATTENDED_WRITE_PROPOSAL_MERGE_QUEUE_REFUSAL.format(number=number)
+    return None
+
+
+def _branch_proposal_numbers(answer: Any) -> list[int] | None:
+    """The numbers of the rows of an adapter's `Forge.branch_proposals` answer.
+
+    None for an answer of another form than the contract's: no plain dict, no
+    list of rows, a row that is no plain dict, or a row that has no whole
+    number above zero or no state of `BRANCH_PROPOSAL_STATES`. An empty list
+    is an answer: the branch has no proposal. A number that two rows have is
+    given one time.
+    """
+    rows = answer.get(BRANCH_PROPOSALS_KEY) if type(answer) is dict else None
+    if type(rows) is not list:
+        return None
+    numbers: list[int] = []
+    for row in rows:
+        if type(row) is not dict:
+            return None
+        number = row.get(BRANCH_PROPOSAL_NUMBER_KEY)
+        if type(number) is not int or number <= 0 or row.get(BRANCH_PROPOSAL_STATE_KEY) not in BRANCH_PROPOSAL_STATES:
+            return None
+        if number not in numbers:
+            numbers.append(number)
+    return numbers
 
 
 def _canonical_branch(value: Any, field: str) -> str:
@@ -3773,6 +3892,61 @@ class VcsBroker:
                 raise ScheduleBranchRefused(f"the head branch of proposal #{number}, {head},")
             return
         raise ProposalNotOurs(f"{verb} is not a write this check knows, so it is refused")
+
+    def require_unattended_proposal_states(self, verb: str, payload: dict[str, Any]) -> None:
+        """Refuse an unattended `publish` or `proposal-update` for a proposal that a person holds.
+
+        The proposal rule of row 8 of docs/designs/unattended-write-permit.md,
+        over the two reads of the forge's adapter. For `publish` it asks
+        `Forge.branch_proposals` for the proposals that have the branch as
+        their head: each open one, and each closed one that is not merged. For
+        `proposal-update` the proposal is the one of the request's number. It
+        then asks `Forge.proposal_armed_states` for each proposal and raises
+        `ProposalStateRefused` for the first one that
+        `unattended_write_proposal_refusal` refuses. A branch with no proposal
+        passes.
+
+        It raises `ProposalStateRefused` where it cannot say: for an adapter's
+        `ProposalStateUnread` (a forge that builds no such read, a stub, an
+        answer that the adapter could not read), for an answer of another form
+        than the contract's, and for a verb that is not one of
+        `UNATTENDED_WRITE_PROPOSAL_VERBS`. A forge call that failed is no such
+        refusal: its error goes up with the forge's own status. A request of
+        another form is refused before a read, as the ownership bar refuses
+        it: a branch name that is no bare branch name with `ProposalNotOurs`,
+        and no number with the error of `validate_number`. Each of these ends
+        with no write, because the caller writes only after this returns.
+
+        The reads are at the time of the call. The caller asks only for a
+        write under the unattended permit, with the payload that the verb
+        gets, behind its gates on the repository and the branch, directly
+        before the write, and outside each block that catches the errors of a
+        forge call: inside such a block a refusal would read as a skip.
+
+        Nothing calls this yet. The gate does not read the unattended permit
+        (`credential_proxy.profile_vcs_refusal`), so no credential reaches a write
+        under it; the change that makes the gate read the permit asks this for
+        the write.
+        """
+        if verb not in UNATTENDED_WRITE_PROPOSAL_VERBS:
+            raise ProposalStateRefused(UNATTENDED_WRITE_PROPOSAL_VERB_REFUSAL.format(verb=verb))
+        bound = self._bind(payload)
+        try:
+            if verb == UNATTENDED_WRITE_PUBLISH_VERB:
+                branch = _canonical_branch(payload.get(PROPOSAL_RULE_BRANCH_FIELD), PROPOSAL_RULE_BRANCH_FIELD)
+                answer = bound.forge.branch_proposals(bound.api, bound.repo, {PROPOSAL_RULE_BRANCH_FIELD: branch})
+                numbers = _branch_proposal_numbers(answer)
+                if numbers is None:
+                    raise ProposalStateRefused(UNATTENDED_WRITE_PROPOSALS_UNREAD_REFUSAL.format(branch=branch))
+            else:
+                numbers = [validate_number(payload.get(PROPOSAL_RULE_NUMBER_FIELD))]
+            for number in numbers:
+                states = bound.forge.proposal_armed_states(bound.api, bound.repo, {PROPOSAL_RULE_NUMBER_FIELD: number})
+                refusal = unattended_write_proposal_refusal(number, states)
+                if refusal is not None:
+                    raise ProposalStateRefused(refusal)
+        except ProposalStateUnread as unread:
+            raise ProposalStateRefused(str(unread)) from unread
 
     def _viewer(self, bound: Binding) -> str:
         """The login this credential authenticates as, or "" when it cannot say.

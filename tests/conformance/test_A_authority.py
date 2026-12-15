@@ -3439,6 +3439,178 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 with self.subTest(pin=pin, target=repr(target)):
                     self.assertEqual(confirmed(target, pin), refusal(target, pin) is None)
 
+    @staticmethod
+    def _proposal_rule(forge: object, verb: str, payload: dict) -> None:
+        # The real method of the broker, on what it reads off itself: the
+        # forge, the repository and the transport of `_bind`. No stand-in
+        # answers for the method, so the row cannot pass by an answer that a
+        # stand-in makes up.
+        vcs = h.credential_proxy.vcs_broker
+        bound = type("Bound", (), {"forge": forge, "repo": "acme/infra", "api": staticmethod(lambda *a, **k: None)})()
+        broker = type("Broker", (), {"_bind": lambda self, payload: bound})()
+        return vcs.VcsBroker.require_unattended_proposal_states(broker, verb, payload)
+
+    @staticmethod
+    def _proposal_reads_forge(rows: object = None, states: dict | None = None) -> object:
+        # An adapter that answers the two reads of the rule from two tables.
+        # An exception in a table is raised by the read.
+        class Reads:
+            name = "stand-in"
+
+            def branch_proposals(self, api, repo, payload):
+                if isinstance(rows, Exception):
+                    raise rows
+                return rows
+
+            def proposal_armed_states(self, api, repo, payload):
+                answer = (states or {})[payload["number"]]
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+        return Reads()
+
+    def test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal(self) -> None:
+        # docs/designs/unattended-write-permit.md, row 8: "the broker refuses
+        # an unattended `publish` or `proposal-update` for a proposal that has
+        # an approving review, carries a reserved auto-merge label, or is
+        # armed by the forge's own auto-merge or merge queue". The rule is one
+        # function on the adapter's answer for a proposal, and one method of
+        # the broker that asks the adapter. The gate does not read the permit
+        # yet, so no request reaches the method: this row holds the function
+        # and the method, and no refused write. The change that makes the gate
+        # read the permit owes the row at the route.
+        import inspect
+
+        vcs = h.credential_proxy.vcs_broker
+        refusal = vcs.unattended_write_proposal_refusal
+        self.assertEqual(["number", "states"], list(inspect.signature(refusal).parameters))
+        unarmed = {"labels": ["team:infra"], "approvingReview": False, "autoMerge": False, "mergeQueue": False}
+        held = {
+            "an approving review": ({"approvingReview": True}, vcs.UNATTENDED_WRITE_PROPOSAL_APPROVED_REFUSAL.format(number=7)),
+            "the forge's own auto-merge": ({"autoMerge": True}, vcs.UNATTENDED_WRITE_PROPOSAL_AUTO_MERGE_REFUSAL.format(number=7)),
+            "the forge's merge queue": ({"mergeQueue": True}, vcs.UNATTENDED_WRITE_PROPOSAL_MERGE_QUEUE_REFUSAL.format(number=7)),
+        }
+        # The two reserved auto-merge labels, by their own texts: a label that
+        # leaves the broker's list turns this row red.
+        reserved_labels = ("kube-agents:would-auto-merge", "kube-agents:auto-merge")
+        self.assertEqual(reserved_labels, vcs.automerge_eligibility.RESERVED_LABELS)
+        for label in reserved_labels:
+            text = vcs.UNATTENDED_WRITE_PROPOSAL_LABELLED_REFUSAL.format(number=7, label=label)
+            held[f"the reserved label {label}"] = ({"labels": ["team:infra", label]}, text)
+            held[f"the reserved label {label} in capitals"] = ({"labels": [label.upper()]}, text)
+            held[f"the reserved label {label} with white space around it"] = ({"labels": [f" {label}\n"]}, text)
+        # One text for each state, and one for each reserved label.
+        self.assertEqual(3 + len(reserved_labels), len({text for _change, text in held.values()}))
+        # The control: a proposal with none of the four states passes, in the
+        # function and through the method for each of the two verbs.
+        branch = "platform-agent/schedule/drift/2026-12-15"
+        rows = {"proposals": [{"number": 3, "state": "open"}, {"number": 7, "state": "closed"}]}
+        self.assertIsNone(refusal(7, unarmed))
+        self.assertIsNone(self._proposal_rule(self._proposal_reads_forge(rows, {3: unarmed, 7: unarmed}), "publish", {"branch": branch}))
+        self.assertIsNone(self._proposal_rule(self._proposal_reads_forge(states={7: unarmed}), "proposal-update", {"number": 7}))
+        self.assertIsNone(self._proposal_rule(self._proposal_reads_forge({"proposals": []}), "publish", {"branch": branch}))
+        for name, (change, text) in held.items():
+            states = {**unarmed, **change}
+            with self.subTest(state=name):
+                self.assertEqual(text, refusal(7, states))
+                # `proposal-update`: the proposal of the number.
+                with self.assertRaises(vcs.ProposalStateRefused) as caught:
+                    self._proposal_rule(self._proposal_reads_forge(states={7: states}), "proposal-update", {"number": 7})
+                self.assertEqual(text, str(caught.exception))
+                # `publish`: a proposal that has the branch as its head. Here
+                # it is the second row and a closed one that is not merged:
+                # each row is read, open or closed.
+                with self.assertRaises(vcs.ProposalStateRefused) as caught:
+                    self._proposal_rule(self._proposal_reads_forge(rows, {3: unarmed, 7: states}), "publish", {"branch": branch})
+                self.assertEqual(text, str(caught.exception))
+                self.assertEqual("PROPOSAL_STATE_REFUSED", caught.exception.fields["code"])
+
+    def test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails(self) -> None:
+        # docs/designs/unattended-write-permit.md, row 8: "The broker reads
+        # each of these states from the forge and refuses when it cannot read
+        # one." Not read is: an adapter that raises for a state that it
+        # cannot read, a forge kind that builds no such read, and an answer
+        # that has another form than the contract of the two reads. A forge
+        # call that failed is no refusal of the rule, and it is no pass: its
+        # error goes up, and the caller writes only after the rule returns.
+        # As in the row above, no request reaches the method yet.
+        vcs, providers = h.credential_proxy.vcs_broker, h.credential_proxy.providers
+        unarmed = {"labels": [], "approvingReview": False, "autoMerge": False, "mergeQueue": False}
+        branch = "platform-agent/schedule/drift/2026-12-15"
+        rows = {"proposals": [{"number": 7, "state": "open"}]}
+        publish, update = ("publish", {"branch": branch}), ("proposal-update", {"number": 7})
+
+        def refused(forge: object, verb: str, payload: dict) -> Exception:
+            with self.assertRaises(vcs.ProposalStateRefused) as caught:
+                self._proposal_rule(forge, verb, payload)
+            return caught.exception
+
+        # An adapter that cannot read a state raises, and the rule refuses.
+        unread = providers.ProposalStateUnread("stand-in", "the reviews of a proposal")
+        for name, forge, (verb, payload) in (
+            ("the proposals of the branch", self._proposal_reads_forge(unread), publish),
+            ("the states of a proposal of the branch", self._proposal_reads_forge(rows, {7: unread}), publish),
+            ("the states of the proposal of an update", self._proposal_reads_forge(states={7: unread}), update),
+        ):
+            with self.subTest(unread=name):
+                self.assertEqual(str(unread), str(refused(forge, verb, payload)))
+        # A forge kind that builds no such read: the base class of the
+        # adapters and a stub of the registry. Each real class refuses by the
+        # default of the base class, with no stand-in between.
+        stub = providers.base.StubForge("gitlab", ("gitlab.com",), "merge request", ["no token"])
+        for forge in (providers.Forge(), stub):
+            for verb, payload in (publish, update):
+                with self.subTest(forge=forge.name, verb=verb):
+                    self.assertIn(forge.name, str(refused(forge, verb, payload)))
+        # An answer of another form than the contract's is not read.
+        for name, answer in {
+            "no answer": None,
+            "no list of rows": {"proposals": None},
+            "a row with no number": {"proposals": [{"state": "open"}]},
+            "a row with a state that is no state of the contract": {"proposals": [{"number": 7, "state": "merged"}]},
+        }.items():
+            with self.subTest(proposals=name):
+                text = vcs.UNATTENDED_WRITE_PROPOSALS_UNREAD_REFUSAL.format(branch=branch)
+                self.assertEqual(text, str(refused(self._proposal_reads_forge(answer, {7: unarmed}), *publish)))
+        for name, answer in {
+            "no answer": None,
+            "no labels": {key: value for key, value in unarmed.items() if key != "labels"},
+            "labels that are no list": {**unarmed, "labels": None},
+            # A forge gives a label as an object with a name. An adapter that
+            # passes such an object on gave no list of texts.
+            "a label that is the forge's label object": {**unarmed, "labels": [{"name": "kube-agents:auto-merge"}]},
+            # The answer is a plain dict. A subclass can answer a key that it
+            # does not hold.
+            "a dict subclass that answers each key": type("Defaults", (dict,), {"get": lambda _self, key, default=None: unarmed.get(key)})(),
+            "no merge queue state": {key: value for key, value in unarmed.items() if key != "mergeQueue"},
+            "an auto-merge state that is no True or False": {**unarmed, "autoMerge": None},
+            "an approval as a text": {**unarmed, "approvingReview": "false"},
+        }.items():
+            for verb, payload in (publish, update):
+                with self.subTest(states=name, verb=verb):
+                    text = vcs.UNATTENDED_WRITE_PROPOSAL_UNREAD_REFUSAL.format(number=7)
+                    self.assertEqual(text, str(refused(self._proposal_reads_forge(rows, {7: answer}), verb, payload)))
+        # A verb that the rule reads no proposal for is refused.
+        text = vcs.UNATTENDED_WRITE_PROPOSAL_VERB_REFUSAL.format(verb="proposal-create")
+        self.assertEqual(text, str(refused(self._proposal_reads_forge(rows, {7: unarmed}), "proposal-create", {"branch": branch, "number": 7})))
+        # A forge call that failed is no pass: the error goes up as it is,
+        # also the class that other places of the broker read as "this forge
+        # has nowhere to ask".
+        for failure in (
+            providers.WorkspaceError("the forge answered 502", status=502, code="FORGE_CALL_FAILED"),
+            providers.ForgeUnsupported("stand-in: this forge does not serve the read"),
+        ):
+            for name, forge, (verb, payload) in (
+                ("the proposals of the branch", self._proposal_reads_forge(failure), publish),
+                ("the states of a proposal of the branch", self._proposal_reads_forge(rows, {7: failure}), publish),
+                ("the states of the proposal of an update", self._proposal_reads_forge(states={7: failure}), update),
+            ):
+                with self.subTest(failed=name, failure=type(failure).__name__):
+                    with self.assertRaises(providers.WorkspaceError) as caught:
+                        self._proposal_rule(forge, verb, payload)
+                    self.assertIs(failure, caught.exception)
+
     def test_A3_a_namespace_credential_reaches_the_documentation_relay_alone(self) -> None:
         # A credential whose target has a namespace
         # (docs/designs/profile-namespace-bound.md, "Each other route"): no
