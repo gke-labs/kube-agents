@@ -66,6 +66,9 @@ on:
       # The dispatch fixture tests read these rendered fixtures the same way.
       - "a2a/lib/testdata/**"
       - "a2a/dispatch/testdata/**"
+      # platformagent_a2a_cap_bucket_setting_test.go holds the operator's cap
+      # bucket settings to the capability verifier's config check here.
+      - "a2a/cmd/verifier/capbucket.go"
       # kube_proxy_profiles_test.go holds the operator's render of kube-proxy's
       # task credential gate to this fixture, which the kube-proxy binary's
       # startup test reads too (kube-proxy-test.yml runs on kube-proxy/**).
@@ -140,6 +143,7 @@ jobs:
               - "charts/kube-agents/**"
               - "a2a/lib/testdata/**"
               - "a2a/dispatch/testdata/**"
+              - "a2a/cmd/verifier/capbucket.go"
               - "kube-proxy/testdata/**"
               - "tests/scale/kwok/profiles/**"
               - "scripts/gen_crd_docs.go"

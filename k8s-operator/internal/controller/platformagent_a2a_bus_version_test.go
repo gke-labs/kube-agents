@@ -456,6 +456,9 @@ func TestAnUnversionedImageMessageSaysHowToFixIt(t *testing.T) {
 	if !strings.Contains(msg, "mirror.example/nats:2.11.17-alpine@sha256:") {
 		t.Errorf("message %q, want the tagged form of the same reference as the fix", msg)
 	}
+	if strings.Contains(msg, "rollingUpdate.partition") {
+		t.Errorf("message %q names the never-pulled fix-up, which is only for an older image", msg)
+	}
 }
 
 // An install upgraded to the guard whose bus already runs the operator's own
