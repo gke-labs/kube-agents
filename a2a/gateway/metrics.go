@@ -821,8 +821,8 @@ func (m *Metrics) notifyMarkDropped() {
 	m.notifyMarksDropped.Inc()
 }
 
-// childResultScrubbed counts one child result the gateway's scrub changed,
-// under its path ("child_result" or "wake").
+// childResultScrubbed counts one scrub that changed a child's text, under its
+// route: one of metricsScrubPaths.
 func (m *Metrics) childResultScrubbed(path string) {
 	if m == nil {
 		return
