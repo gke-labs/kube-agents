@@ -2473,6 +2473,8 @@ class TestPlanRecordsMatchTheSharedRows(unittest.TestCase):
             out = buf.getvalue()
             self.assertEqual(rc, 1, out)
             self.assertIn("whole number from 1 to 365", out)
+            # Rendering it for the index doesn't raise either.
+            self.assertIn("quiet-for 0 days", dm.parse_record(text, "x").render_for_index())
 
     def test_an_intent_yaml_root_moves_the_plan_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

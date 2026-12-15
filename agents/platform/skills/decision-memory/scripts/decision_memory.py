@@ -794,7 +794,11 @@ def _plan_index_lines(meta: Dict[str, Any]) -> List[str]:
             if kind == PLAN_GATE_QUIET_FOR:
                 days = item.get("days")
                 days = days if isinstance(days, (int, float)) and not isinstance(days, bool) else 0
-                shown = str(int(days)) if float(days).is_integer() else repr(float(days))
+                try:
+                    as_float = float(days)
+                except OverflowError:  # an int past float's range; never a valid plan
+                    as_float = 0.0
+                shown = str(int(as_float)) if as_float.is_integer() else repr(as_float)
                 gates.append(f"{kind} {shown} days, cites {_go_trim(item.get('cites'))}")
             else:
                 gates.append(f"{kind} {_go_trim(item.get('ref'))}")
