@@ -934,6 +934,17 @@ class CliTest(unittest.TestCase):
                 self.assertEqual(self.write(f"0.{build}.0", "--commit", commit), 1)
                 self.assertFalse(self.out.exists())
 
+    def test_a_build_commit_that_is_not_a_full_lowercase_sha_writes_nothing_without_a_commit_flag(self):
+        for build, commit in enumerate(["abc", "", None], start=1):
+            with self.subTest(commit=commit):
+                release = f"0.{build}.0"
+                self.lane.build(build, release=release, commit=commit, cases={"a": passes(10)})
+                if commit is None:
+                    release_file = self.lane.root / JOB / str(build) / "artifacts" / "release-under-test.json"
+                    release_file.write_text(json.dumps({"release": release, "registry": "ghcr.io/gke-labs/kube-agents"}))
+                self.assertEqual(self.write(release), 1)
+                self.assertFalse(self.out.exists())
+
     def test_a_good_write_leaves_only_the_file(self):
         self.lane.build(1, cases={"a": passes(10)})
         self.assertEqual(self.write(), 0)
