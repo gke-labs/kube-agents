@@ -608,8 +608,16 @@ Eleven KV buckets ride the same JetStream deployment:
   verbs, and neither returns an entry. Nothing deletes an entry, so the bucket has a max age
   (#8910): the operator's bound on the longest an entry can still be resolved, at least 7
   days, longer when a profile's queue timeout needs it (`a2aCapBucketAge`). The bound is
-  in the provision Job's spec, so a change in it re-runs the Job. The provision Job creates the bucket with it and doesn't edit an existing one, so a bucket created
-  before #8910 keeps no age until #8958 sets it. The Job also checks the bucket's fixed
+  in the provision Job's spec, so a change in it re-runs the Job. The provision Job creates the bucket with it and doesn't edit an existing one. When the
+  bus poll reads an existing bucket's age under the bound, the operator raises it with a
+  one-shot Job (#8958). The Job runs as its own per-run principal, holding only
+  `$JS.API.STREAM.INFO.KV_cap`, `$JS.API.STREAM.UPDATE.KV_cap` and its own inbox, and the
+  identity expires with the run: it holds the update only inside its run's 15-minute window. It
+  sends back the config it read with only the max age changed, never lowers the age it read, and
+  reads it back; a config change that lands between its read and its update is overwritten. The
+  operator removes its ServiceAccount, Job and identity when the run ends. Outside a run, the
+  bucket's stream update is held by the bus migration's step principal in its Pinning,
+  Unpinning, Restoring and RollbackRestoring phases of a shrink or grow. The provision Job also checks the bucket's fixed
   limits on every run (the deny on deletes, discard=new, its subject, one value per key, a
   byte limit not below the render's) and fails if one is gone. The `A2ACapBucketHealthy`
   condition turns False at 80% full; at 100% new mints are refused. That asymmetry is
@@ -1064,7 +1072,9 @@ Layout:
   which need not be the agent's; **amended 10/22 (#3655):** and every pod in the
   AgentProfile namespace `<agent-ns>-profiles`, matched by its name and the chart's
   `app.kubernetes.io/component: profiles` label, admitted only once that namespace's own
-  fence (DNS, the bus and LiteLLM out, nothing in) is in place), and ~~**no pod-network peer for 8222 or 9222**~~ **no
+  fence (DNS, the bus and LiteLLM out, nothing in) is in place; **amended 12/14 (#8958):**
+  and the pods of the bus migration's Jobs and of the cap bucket's age-raise Job, by their
+  `kubeagents.x-k8s.io/a2a-component` labels), and ~~**no pod-network peer for 8222 or 9222**~~ **no
   pod-network peer for 8222, and one for 9222: the console server (amended 9/24,
   below)**; **amended 11/09:** 8222 admits the operator's pod, the same peer as 4222, which
   reads `config_load_time` there to confirm a config reload (below). The demo's
