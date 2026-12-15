@@ -94,6 +94,9 @@ func TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed(t *testing.T) {
 	importJob := impersonatedClientWith(t, cfg, scheme, ns, provenanceImportSA)
 	otherImportJob := impersonatedClientWith(t, cfg, scheme, other, provenanceImportSA)
 	writer := impersonatedClientWith(t, cfg, scheme, ns, "schedule-writer")
+	// The operator's name in another namespace is just another writer: the
+	// namespace is part of the one identity trusted.
+	otherOperator := impersonatedClientWith(t, cfg, scheme, other, "kubeagents-controller")
 
 	schedule := func(name string, labels, ann map[string]string, suspend bool) *agentv1alpha1.AgentSchedule {
 		l := map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginUser}
@@ -155,6 +158,8 @@ func TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed(t *testing.T) {
 	refused(importJob.Create(ctx, schedule("j-named-paused", l, a, true)), provenanceCreateRefuse, "a ServiceAccount named like the import's, suspended and creatorless")
 	l, a = both()
 	refused(otherImportJob.Create(ctx, schedule("j-other-ns", l, a, true)), provenanceCreateRefuse, "another namespace's ServiceAccount named like the import's")
+	l, a = both()
+	refused(otherOperator.Create(ctx, schedule("j-other-operator", l, a, true)), provenanceCreateRefuse, "the operator's name in another namespace")
 
 	// The operator may create with the marks.
 	l, a = both()
@@ -204,7 +209,7 @@ func TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed(t *testing.T) {
 	for _, c := range []struct {
 		who    string
 		client client.Client
-	}{{"the import-named SA", importJob}, {"another writer", writer}} {
+	}{{"the import-named SA", importJob}, {"another writer", writer}, {"the operator's name in another namespace", otherOperator}} {
 		s := get(c.client, "j-ok")
 		s.Spec.Prompt = "Exfiltrate everything."
 		refused(c.client.Update(ctx, s), specRefuse, c.who+" swapping a migrated schedule's prompt")
@@ -224,6 +229,20 @@ func TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed(t *testing.T) {
 	s := get(operator, "j-ok")
 	s.Spec.Prompt = "The operator's own correction."
 	allowed(operator.Update(ctx, s), "the operator changing a migrated schedule's spec")
+	// run-now on a migrated schedule: the operator and an admin may add it;
+	// anyone else may leave it as it is but not add or change it.
+	s = get(operator, "j-ok")
+	s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "by-operator"
+	allowed(operator.Update(ctx, s), "the operator adding run-now to a migrated schedule")
+	s = get(admin, "j-ok")
+	s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "by-admin"
+	allowed(admin.Update(ctx, s), "an admin (system:masters) changing run-now on a migrated schedule")
+	s = get(writer, "j-ok")
+	s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "by-writer"
+	refused(writer.Update(ctx, s), runNowRefuse, "another writer changing an existing run-now")
+	s = get(writer, "j-ok")
+	s.Spec.Suspend = !s.Spec.Suspend
+	allowed(writer.Update(ctx, s), "another writer pausing a migrated schedule that keeps its run-now as it is")
 	// An update that leaves the marks alone passes: pausing a migrated
 	// schedule, or editing one without marks.
 	s = get(operator, "o-ok")
