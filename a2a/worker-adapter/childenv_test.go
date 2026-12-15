@@ -222,6 +222,16 @@ var toolChildWithheldOnPurpose = map[string]string{
 	"GO_LICENSES_BIN":     "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
 	"LICENSE_FILE":        "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
 	"NOTICES_FOR":         "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
+	// sa_role_watch.py ships in the image as the helpers profile's script entry.
+	// Script mode starts it with its own environment (script.go's scriptHandoffEnv
+	// plus KA_PARAM_<NAME>), not a tool child's, and its Hermes path runs on the
+	// Platform Agent, outside this image.
+	"KA_PARAM_MANAGEMENT_PROJECT": "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands sa_role_watch.py itself; the script is not run as a tool child",
+	"KA_PARAM_NAMESPACE":          "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands sa_role_watch.py itself; the script is not run as a tool child",
+	"KA_PARAM_DRY_RUN":            "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands sa_role_watch.py itself; the script is not run as a tool child",
+	"SA_ROLE_WATCH_STATE":         "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
+	"SA_ROLE_WATCH_PROJECT":       "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
+	"GCP_PROJECT_ID":              "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
 }
 
 var (
