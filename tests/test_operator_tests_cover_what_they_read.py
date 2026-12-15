@@ -33,6 +33,7 @@ _COVERED_READS = {
     "tests/scale/kwok/profiles": "tests/scale/kwok/profiles/**",
     "images.json": "images.json",
     "scripts/generate_docs.py": "scripts/generate_docs.py",
+    "tests/data/served_forge_keys.json": "tests/data/served_forge_keys.json",
 }
 
 # Directories operator tests read today that the filter does not cover.

@@ -115,6 +115,11 @@ on:
       # lib/answerscrub's TestScrubAnswerCredentialShapes reads this fixture
       # across the module line, so a fixture-only change has to run it.
       - "tests/conformance/fixtures/credential-shapes.json"
+      # memory's served-forge and broker-key tests read these shared tables
+      # across the module line, as the broker's tests do.
+      - "tests/data/served_forge_keys.json"
+      - "tests/data/managed_repo_keys.json"
+      - "tests/data/github_registration_slugs.json"
       # gateway/teams_shortcut_test.go holds the sample Teams app manifest's
       # message action to the id the Teams adapter serves, read from this
       # file across the module line, so a manifest-only edit has to run it.
@@ -217,6 +222,9 @@ jobs:
               - "tests/conformance/chat/**"
               - "tests/conformance/chat-ux/**"
               - "tests/conformance/fixtures/credential-shapes.json"
+              - "tests/data/served_forge_keys.json"
+              - "tests/data/managed_repo_keys.json"
+              - "tests/data/github_registration_slugs.json"
               - "docs/samples/teams-manifest.json"
               - "bench/tasks/chat-teams-action-alert-is-checked-not-obeyed/**"
 
