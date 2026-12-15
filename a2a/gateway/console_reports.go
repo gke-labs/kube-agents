@@ -1,0 +1,188 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+// The console's report channels (#9345, docs/designs/console-gateway-access.md):
+// the scheduled op lists a schedule's runs from SCHEDULED_REPORTS for
+// #scheduled, and the alerts op lists an event trigger's runs from
+// EVENT_REPORTS for #alerts, each page newest first and only the reports the
+// asker may read:
+//
+//   - an event run, and a built-in schedule's run: everyone the console
+//     admits;
+//   - a user schedule's run: its creator, and people whose tier, from an
+//     explicit membership entry, is the creator's tier. The default tier
+//     every unlisted person gets doesn't count: it would mean everyone;
+//   - a record from before the origin field: no one. Without its origin it
+//     can't be told from a user schedule's, so it is never shown wider than
+//     its creator would see it, and it ages out with the bucket.
+//
+// No answer names a creator or a tier.
+
+const (
+	// consoleReportScanMax bounds the records one ask reads, newest first,
+	// looking for a page of reports the asker may see.
+	consoleReportScanMax = 500
+	// consoleReportTruncatedNote ends a report cut for the page.
+	consoleReportTruncatedNote = "\n\n[cut for the console; the full report is in the channel it was posted to]"
+)
+
+// reportKey is one record's key and when it was last written, the order a
+// page is read in: a run's record is written when it ends, and again only
+// while its post settles.
+type reportKey struct {
+	key     string
+	written time.Time
+}
+
+// consoleReportSource is what the report ops read through, so a test can
+// stand in for the buckets.
+type consoleReportSource interface {
+	// ReportKeys lists a bucket's current keys, with no values read.
+	ReportKeys(ctx context.Context, bucket string) ([]reportKey, error)
+	// Report reads one record, nil when it has gone.
+	Report(ctx context.Context, bucket, key string) (*ScheduledReport, error)
+	// ExplicitTier is the tier a membership entry lists the person at, and
+	// false when no entry lists them.
+	ExplicitTier(person TaskRequester) (string, bool)
+}
+
+type gatewayReportSource struct{ g *Gateway }
+
+func (s gatewayReportSource) ReportKeys(ctx context.Context, bucket string) ([]reportKey, error) {
+	kv, err := s.g.client.KV(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	// Headers only: a page reads the values of the few records it shows.
+	watcher, err := kv.WatchAll(ctx, jetstream.IgnoreDeletes(), jetstream.MetaOnly())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = watcher.Stop() }()
+	var out []reportKey
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case entry, ok := <-watcher.Updates():
+			if !ok || entry == nil {
+				// nil marks the end of the records already there.
+				return out, nil
+			}
+			out = append(out, reportKey{key: entry.Key(), written: entry.Created()})
+		}
+	}
+}
+
+func (s gatewayReportSource) Report(ctx context.Context, bucket, key string) (*ScheduledReport, error) {
+	kv, err := s.g.client.KV(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	r, _, err := getScheduledReport(ctx, kv, key)
+	if errors.Is(err, jetstream.ErrKeyDeleted) {
+		return nil, nil
+	}
+	return r, err
+}
+
+func (s gatewayReportSource) ExplicitTier(person TaskRequester) (string, bool) {
+	t, ok := s.g.tierMembers[person]
+	return string(t), ok
+}
+
+// consoleReports answers the scheduled or alerts op for person.
+func consoleReports(ctx context.Context, src consoleReportSource, person TaskRequester, op string, limit int) lib.ConsoleReadAnswer {
+	unavailable := lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnavailable, Message: "the gateway could not read its reports; try again"}
+	bucket, visible := lib.ScheduledReportsBucket, scheduledReportVisible
+	if op == lib.ConsoleReadAlerts {
+		bucket, visible = lib.EventReportsBucket, eventReportVisible
+	}
+	if limit <= 0 || limit > lib.ConsoleReadReportMax {
+		limit = lib.ConsoleReadReportMax
+	}
+	keys, err := src.ReportKeys(ctx, bucket)
+	if err != nil {
+		return unavailable
+	}
+	slices.SortFunc(keys, func(a, b reportKey) int {
+		if c := b.written.Compare(a.written); c != 0 {
+			return c
+		}
+		return strings.Compare(a.key, b.key)
+	})
+	tier, listed := src.ExplicitTier(person)
+	out := []lib.ConsoleReport{}
+	for i, k := range keys {
+		if i == consoleReportScanMax || len(out) == limit {
+			break
+		}
+		r, err := src.Report(ctx, bucket, k.key)
+		if err != nil {
+			return unavailable
+		}
+		if r == nil || !visible(r, person, tier, listed) {
+			continue
+		}
+		out = append(out, consoleReportOf(r))
+	}
+	slices.SortStableFunc(out, func(a, b lib.ConsoleReport) int { return b.FinishedAt.Compare(a.FinishedAt) })
+	return lib.ConsoleReadAnswer{Reports: out}
+}
+
+// eventReportVisible: every event run's report is the install's, read by
+// everyone the console admits.
+func eventReportVisible(*ScheduledReport, TaskRequester, string, bool) bool { return true }
+
+// scheduledReportVisible decides one SCHEDULED_REPORTS record for #scheduled.
+// Only a schedule's own runs are listed: an event run that took a thread
+// delivery is recorded here too, and #alerts lists it from EVENT_REPORTS.
+func scheduledReportVisible(r *ScheduledReport, person TaskRequester, tier string, listed bool) bool {
+	if !strings.HasPrefix(r.TriggerName, lib.TriggerSourceSchedule+"/") {
+		return false
+	}
+	switch r.Origin {
+	case lib.TriggerOriginBuiltin:
+		return true
+	case lib.TriggerOriginUser:
+		if r.Creator == nil || r.Creator.Subject == "" {
+			return false
+		}
+		if *r.Creator == person {
+			return true
+		}
+		return listed && r.Tier != "" && tier == r.Tier
+	default:
+		return false
+	}
+}
+
+// consoleReportOf is the page's view of a record: never its creator or tier,
+// and its text cut to the page's bound.
+func consoleReportOf(r *ScheduledReport) lib.ConsoleReport {
+	text, cut := r.Text, false
+	if len(text) > lib.ConsoleReadReportTextMax {
+		end := lib.ConsoleReadReportTextMax - len(consoleReportTruncatedNote)
+		for end > 0 && !utf8.RuneStart(text[end]) {
+			end--
+		}
+		text, cut = text[:end]+consoleReportTruncatedNote, true
+	}
+	return lib.ConsoleReport{
+		JobKey: r.JobKey, TriggerName: r.TriggerName, TaskID: r.TaskID, FinishedAt: r.FinishedAt,
+		State: string(r.State), Silent: r.Silent, Origin: r.Origin, Status: r.Status,
+		Text: text, Truncated: cut,
+	}
+}

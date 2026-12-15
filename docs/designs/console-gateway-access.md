@@ -1136,6 +1136,15 @@ What a reviewer should weigh, stated without softening:
    the issuer can mint one. It is stricter in two ways: a fetched key set past its lifetime
    that can't be refetched checks nothing (the console keeps using it), and a token whose
    issuer gave it a longer life than `maxLifetimeSeconds` is refused.
+   **Amended 12/15 (#9345):** the same route answers the console's report channels. `scheduled`
+   lists a schedule's runs from `SCHEDULED_REPORTS`, and `alerts` lists an event trigger's runs
+   from `EVENT_REPORTS`, newest first and only what the asker may read. Event runs and built-in
+   schedules' runs are readable by everyone the console admits. A user schedule's runs are
+   readable by its creator and by people an explicit membership entry lists at the creator's
+   tier; the default tier everyone unlisted gets doesn't count. A record from before the origin
+   field is shown to no one. No answer names a creator or a tier. A creator is the identity that
+   made the schedule, so a person who made one from a chat backend doesn't see its reports in
+   the console until a console login is linked to that identity (#9555).
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod
