@@ -163,6 +163,8 @@ func TestSeparatorFormsAddToWhatTheRulesFind(t *testing.T) {
 		"password: abc123 token`: " + separatorFormsValue + " and more":                           "password: [redacted]",
 		"see token-> [REDACTED] and more":                                                         "see token-> [REDACTED] and more",
 		"see token`: [redacted] and more":                                                         "see token`: [redacted] and more",
+		"see token-> ([REDACTED]) and more":                                                       "see token-> ([REDACTED]) and more",
+		"see token`: ([REDACTED]) and more":                                                       "see token`: ([REDACTED]) and more",
 		"NAME     PASSWORD     NOTE\nweb      hunter2pw    token-> " + separatorFormsValue + "\n": "NAME     PASSWORD     NOTE\nweb      [redacted]    token-> [redacted]\n",
 		"user,password,comment\nroot,Zx81kQpLm9,old token`: " + separatorFormsValue + "\n":        "user,password,comment\nroot,[redacted],old token`: [redacted]\n",
 	} {
