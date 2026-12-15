@@ -11957,7 +11957,7 @@ def _gap_phrases_present(gaps: Any, phrases: list[str]) -> str:
     held = [phrase for phrase in phrases if any(phrase in str(gap) for gap in gaps)]
     # DO NOT MERGE: twin-only for #9757, sizing the record cap: echo each
     # left-out line (script text: per-severity counts and checks).
-    echoed = [str(gap)[:600] for gap in gaps if "left out of this cluster's findings record" in str(gap)]
+    echoed = [str(gap)[:1500] for gap in gaps if "left out of this cluster's findings record" in str(gap)]
     return (f"an entry of its {_COVERAGE_GAPS_KEY} holds {held}" + (f"; left-out lines: {echoed}" if echoed else "")) if held else ""
 
 
