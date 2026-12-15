@@ -1524,9 +1524,10 @@ def registered_github_names(*lists: str) -> dict[str, str]:
     the name the operator writes the minter's policy for, and the broker names
     a repository to the minter with it (`credential_proxy.minter_repository_name`).
     The first entry wins. An entry of another forge, or one the key reader
-    skips, has no value. An owner the minter is bound to (`GITHUB_ORG`) is
-    named as bound, since that names the directory the minter reads its
-    policies from. Any other owner is kept as registered.
+    skips, has no value. An owner the minter is bound to (`GITHUB_ORG`, which
+    the operator renders onto the broker from the organization its policy
+    sync reads) is named as bound, since that names the directory the minter
+    reads its policies from. Any other owner is kept as registered.
     """
     names: dict[str, str] = {}
     install_host = github_host()
