@@ -71,7 +71,7 @@ jobs:
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
       # replay-proxy, pubsub-platform and gke-stockout-investigator get their
-      # `:latest` from the `latest` job below; the other four images get it
+      # `:latest` from the `latest` job below; the other five images get it
       # from their Cloud Build config, as a build cache.
       - name: Build and Push Replay Proxy (GCP Cloud Build)
         id: gcp-replay-proxy
@@ -186,7 +186,7 @@ jobs:
   # have yet is left to the head's own run; if that run fails before the
   # image, `:latest` stays until the next merge. The commit-SHA tags are the
   # contract for the commits that publish (a run skipped in a burst publishes
-  # none); `:latest` is a convenience. The four images whose Cloud Build
+  # none); `:latest` is a convenience. The five images whose Cloud Build
   # config pushes `:latest` are not moved here: that config already moves it,
   # as a build cache.
   latest:

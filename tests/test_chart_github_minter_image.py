@@ -13,7 +13,9 @@ rules of an image the project does not build:
   `global.thirdPartyImageRegistry` does not move it;
 - a repository or a tag the install sets is rendered as written, an integer
   tag included (`--set` gives the template an int64 and a values file a
-  float64).
+  float64), unless `global.imageRegistry` is set: the mirror then replaces
+  the registry and path of a repository the install sets too, as it does for
+  each image this project builds.
 
 Run: python3 -m unittest discover -s tests -p 'test_chart_github_minter_image.py' -v
 """
@@ -121,6 +123,14 @@ class GithubMinterImageTest(unittest.TestCase):
             "--set", f"githubMinter.image.tag={_OWN_TAG}",
         )
         self.assertEqual(image, f"{_OWN_REPOSITORY}:{_OWN_TAG}")
+
+    def test_the_image_registry_also_moves_a_repository_the_install_sets(self):
+        image = _minter_image(
+            "--set", f"githubMinter.image.repository={_OWN_REPOSITORY}",
+            "--set", f"githubMinter.image.tag={_OWN_TAG}",
+            "--set", f"global.imageRegistry={_MIRROR}",
+        )
+        self.assertEqual(image, f"{_MIRROR}/{_OWN_REPOSITORY.rsplit('/', 1)[-1]}:{_OWN_TAG}")
 
     def test_an_integer_tag_from_set_is_rendered_as_written(self):
         """`--set …tag=20261201` reaches the template as an int64."""

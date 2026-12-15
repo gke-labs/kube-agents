@@ -418,7 +418,7 @@ No push to `main` moves it, so GHCR's `latest` stays on the last `main` commit t
 there until the first release that is the newest GA version. The candidate repository has no
 `latest`: a commit's images are there under the commit tag alone.
 
-A push to `main` also builds `platform-agent`, `credential-proxy`, `kube-proxy`, `replay-proxy`,
+A push to `main` also builds `platform-agent`, `credential-proxy`, `kube-proxy`, `github-token-minter`, `replay-proxy`,
 `agent-sandbox`, `pubsub-platform` and `gke-stockout-investigator` with Cloud Build into an Artifact
 Registry repository of its own (`docker-publish-gcp.yml`); `k8s-operator` and the A2A images are
 not built by that workflow. Its runs on `main` go one at a time, the newest waiting run winning, so

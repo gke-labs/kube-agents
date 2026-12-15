@@ -40,8 +40,14 @@ _CLONING_FILES = (
     "terraform/examples/ci-pool-minter/outputs.tf",
     "terraform/examples/ci-pool-minter/README.md",
 )
-# install.sh clones with the variable, not with a tag written out.
-_INSTALLER_CLONE_TAG = "${MINTY_CLI_GIT_TAG}"
+# install.sh clones with two variables, not with an address and a tag written
+# out: `${NAME}` in the commands it prints, `"$NAME"` in the one it runs.
+_INSTALLER_CLONE = re.compile(
+    r"git clone\b[^\n]*?--branch (\S+)(?: \\\n)?[^\n]*?\$\{?MINTY_CLI_REPO_URL\b"
+)
+_INSTALLER_CLONE_TAGS = ("${MINTY_CLI_GIT_TAG}", '"$MINTY_CLI_GIT_TAG"')
+# The clones of install.sh: two it prints for a person, one it runs.
+_INSTALLER_CLONE_COUNT = 3
 
 
 def _dockerfile_tag(text: str) -> str:
@@ -63,8 +69,16 @@ class MintyCliTagTest(unittest.TestCase):
     def test_the_installer_clones_the_tag_of_the_image(self) -> None:
         text = _INSTALLER.read_text()
         self.assertEqual(_INSTALLER_TAG.findall(text), [self.tag])
-        for tag in clone_tags(text):
-            self.assertEqual(tag, _INSTALLER_CLONE_TAG)
+        self.assertEqual(clone_tags(text), [], "install.sh clones upstream at an address written out")
+        tags = _INSTALLER_CLONE.findall(text)
+        self.assertEqual(len(tags), _INSTALLER_CLONE_COUNT, tags)
+        for tag in tags:
+            self.assertIn(tag, _INSTALLER_CLONE_TAGS)
+
+    def test_an_installer_clone_of_a_tag_written_out_is_seen(self) -> None:
+        self.assertEqual(_INSTALLER_CLONE.findall("git clone --branch v2.6.0 ${MINTY_CLI_REPO_URL} dir"), ["v2.6.0"])
+        wrapped = 'git clone --quiet --branch v2.6.0 \\\n      "$MINTY_CLI_REPO_URL" "$minty_dir"'
+        self.assertEqual(_INSTALLER_CLONE.findall(wrapped), ["v2.6.0"])
 
     def test_each_written_clone_names_the_tag_of_the_image(self) -> None:
         for name in _CLONING_FILES:

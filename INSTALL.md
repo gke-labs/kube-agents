@@ -711,10 +711,10 @@ When using the official release installer (`<RELEASE_VERSION>/install.sh`), the 
 
 The two flags are separate because the images fall into two groups. `--registry-prefix`
 (`image_registry` in tfvars) replaces `ghcr.io/gke-labs/kube-agents` for the images this project
-builds — the operator, the agent, the credential proxy, the shell sandbox, and the two AgentPlugin
-images when their plugins are enabled. `--third-party-registry-prefix`
+builds — the operator, the agent, the credential proxy, the shell sandbox, the GitHub token minter,
+and the two AgentPlugin images when their plugins are enabled. `--third-party-registry-prefix`
 (`third_party_image_registry`) covers the ones it does not: the LiteLLM gateway, the fluent-bit
-sidecar, the GitHub token minter, and Hindsight. **Neither implies the other**, so an install
+sidecar, and Hindsight. **Neither implies the other**, so an install
 that mirrors everything passes both, as above; empty leaves third-party images on their
 upstream registries across the installer, Terraform composition, and Helm chart.
 cert-manager is a separate Helm release the chart values never reach — the composition passes

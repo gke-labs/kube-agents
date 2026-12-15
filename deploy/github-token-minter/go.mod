@@ -15,7 +15,8 @@
 // runs. Move them by hand with `go get -u tool && go mod tidy` in this
 // directory, then put the holds below back. Every requirement is indirect,
 // because the module has no source, and a Dependabot version update moves
-// direct requirements only: `make new-pins LATEST=1` shows what is behind.
+// direct requirements only: `go list -m -u all` in this directory shows what
+// is behind.
 module github.com/gke-labs/kube-agents/deploy/github-token-minter
 
 go 1.27.0

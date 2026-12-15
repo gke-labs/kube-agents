@@ -161,7 +161,8 @@ _NOTICES_RUN = (
     "test -f /out/licenses/third_party/github.com/abcxyz/github-token-minter/LICENSE",
 )
 _TOOL_DIRECTIVE = f"tool {_COMMAND}"
-_REPLACE = re.compile(r"^replace\b", re.MULTILINE)
+# go.mod permits spaces and tabs before a directive, and a `replace ( ... )` block.
+_REPLACE = re.compile(r"^[ \t]*replace\b", re.MULTILINE)
 
 
 def _spaces(text: str) -> str:
@@ -209,7 +210,7 @@ def problems(dockerfile: str, go_mod: str, go_sum: str) -> list[str]:
 
     if not re.search(rf"^\s*{re.escape(_MODULE)} {re.escape(version)}(?: // indirect)?$", go_mod, re.MULTILINE):
         found.append(f"go.mod does not require {_MODULE} at {_VERSION_ARG} ({version})")
-    if f"{_MODULE} {version} {module_sum}\n" not in go_sum:
+    if f"{_MODULE} {version} {module_sum}" not in go_sum.splitlines():
         found.append(f"go.sum does not have {_SUM_ARG} ({module_sum}) for {_MODULE} {version}")
     if _TOOL_DIRECTIVE not in go_mod.splitlines():
         found.append(f"go.mod does not have the line {_TOOL_DIRECTIVE!r}")
@@ -314,8 +315,13 @@ class GithubTokenMinterFromSourceTest(unittest.TestCase):
         self.assertTrue(any("go.sum does not have" in problem for problem in found), found)
         found = self._problems(go_mod=self.go_mod.replace(_TOOL_DIRECTIVE, ""))
         self.assertTrue(any("go.mod does not have the line" in problem for problem in found), found)
-        found = self._problems(go_mod=self.go_mod + "\nreplace golang.org/x/net => ../net\n")
-        self.assertTrue(any("replace directive" in problem for problem in found), found)
+        for replace in ("replace golang.org/x/net => ../net", "\treplace golang.org/x/net => ../net", "  replace (\n\tgolang.org/x/net => ../net\n)"):
+            with self.subTest(replace=replace):
+                found = self._problems(go_mod=self.go_mod + "\n" + replace + "\n")
+                self.assertTrue(any("replace directive" in problem for problem in found), found)
+        found = self._problems(go_sum=self.go_sum.replace(f"{_MODULE} {version} h1:", f"fork.example/{_MODULE} {version} h1:"))
+        self.assertTrue(any("go.sum does not have" in problem for problem in found), found)
+        self.assertEqual(self._problems(go_sum=self.go_sum.rstrip("\n")), [])
 
     def test_a_stage_that_can_change_or_skip_go_sum_is_caught(self) -> None:
         for pin in _ENV_PINS:
@@ -355,7 +361,10 @@ class GithubTokenMinterFromSourceTest(unittest.TestCase):
         self._assert_caught("MINTY_MIN_GO_VERSION=1.27.5", "MINTY_MIN_GO_VERSION=1.9.10", "below 1.27.5")
 
     def test_a_builder_tag_that_names_a_go_below_the_floor_is_caught(self) -> None:
-        self._assert_caught("ARG GOLANG_VERSION=1.27.5-alpine", "ARG GOLANG_VERSION=1.27.4-alpine", "a Go below")
+        pinned = re.search(r"ARG GOLANG_VERSION=(\d+\.\d+\.\d+)", self.dockerfile).group(1)
+        major, minor, patch = _GO_FLOOR
+        self.assertGreater(patch, 0)
+        self._assert_caught(f"ARG GOLANG_VERSION={pinned}-", f"ARG GOLANG_VERSION={major}.{minor}.{patch - 1}-", "a Go below")
 
     def test_notices_from_another_command_or_with_a_network_are_caught(self) -> None:
         self._assert_caught("RUN GOPROXY=off GOARCH=", "RUN GOARCH=", "the notices RUN does not have")
