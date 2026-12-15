@@ -109,6 +109,10 @@ type projectAsker struct {
 	managedOK bool
 	project   []string
 	projectOK bool
+	// shadows is where every entry of both lists may point, counted or not
+	// (memory.ConfiguredRepoShadows): a second repository with a ref's path
+	// that the gateway leaves out still makes the ref ambiguous.
+	shadows []memory.RepoShadow
 	// inScope says whether a cluster is one the asking task may read: the
 	// gateway's own scope verdict (the declaration, then the resolved scope
 	// for a target only a folder, organization or selector reaches), the
@@ -194,6 +198,17 @@ func (a projectAsker) repoMatches(path string) int {
 			seen = append(seen, key)
 		}
 	}
+	// One counted repository is still ambiguous beside an entry left out
+	// that may be a second one with this path: one at another host, or one
+	// whose host can't be told.
+	if len(seen) == 1 {
+		host := memory.RepoKeyHost(seen[0])
+		for _, s := range a.shadows {
+			if s.Matches(path) && !s.SameHost(host) {
+				return 2
+			}
+		}
+	}
 	return len(seen)
 }
 
@@ -220,6 +235,12 @@ func (g *Gateway) projectRecallAsker(profile string, taskScope capability.Scope,
 				a.project = append(a.project, key)
 			}
 		}
+	}
+	// A shadow list that can't be read is a list that can't be read.
+	if shadows, err := g.repoShadows(); err == nil {
+		a.shadows = shadows
+	} else {
+		a.managedOK, a.projectOK = false, false
 	}
 	decl, err := loadScope(g.cfg.ScopeFile)
 	if err != nil {
@@ -253,6 +274,14 @@ func (g *Gateway) managedRepos() ([]string, error) {
 		return g.managedReposFn()
 	}
 	return memory.ConfiguredManagedRepos()
+}
+
+// repoShadows is where every entry of both lists may point.
+func (g *Gateway) repoShadows() ([]memory.RepoShadow, error) {
+	if g.repoShadowsFn != nil {
+		return g.repoShadowsFn()
+	}
+	return memory.ConfiguredRepoShadows()
 }
 
 // projectRepos is the install's project repository list.

@@ -8426,6 +8426,11 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
                       '\t\tcase 1:\n\t\t\treturn ""\n\t\tdefault:\n\t\t\treturn projectSourceRepoAmbiguous\n', source)
         matches = self._go_body(recall, "func (a projectAsker) repoMatches(")
         self.assertIn("if memory.RepoKeyPath(key) == path && !slices.Contains(seen, key) {", matches)
+        # One counted repository is still ambiguous beside a list entry the
+        # gateway leaves out that may be a second one with the ref's path (a
+        # spelling it doesn't key, a forge it doesn't count as served).
+        self.assertIn("if len(seen) == 1 {\n\t\thost := memory.RepoKeyHost(seen[0])\n\t\tfor _, s := range a.shadows {\n"
+                      "\t\t\tif s.Matches(path) && !s.SameHost(host) {\n\t\t\t\treturn 2", matches)
         self.assertIn("if !a.scopeOK || a.inScope == nil {\n\t\t\treturn projectSourceScopeUnavailable", source)
         self.assertIn("if !a.inScope(clusterTarget{Project: parts[0], Location: parts[1], Cluster: parts[2]}) {\n\t\t\treturn projectSourceClusterNotInScope", source)
         self.assertIn("default:\n\t\treturn memory.SourceRefusalUnknownType", source)
@@ -8433,6 +8438,11 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("if keys, err := g.managedRepos(); err == nil {\n\t\ta.managedOK = true\n\t\ta.managed = keys", asker)
         self.assertIn("if slugs, err := g.projectRepos(); err == nil {\n\t\ta.projectOK = true", asker)
         self.assertIn("if key := memory.GitHubRepoKey(slug); !slices.Contains(a.project, key) {", asker)
+        self.assertIn("if shadows, err := g.repoShadows(); err == nil {\n\t\ta.shadows = shadows\n\t} else {\n"
+                      "\t\ta.managedOK, a.projectOK = false, false", asker)
+        # Every entry of both lists has a shadow, counted or not.
+        shadow_src = (h.REPO_ROOT / "a2a/memory/repo_shadows.go").read_text()
+        self.assertIn("out = append(out, repoShadow(e.repoType, e.url, host))", self._go_body(shadow_src, "func ConfiguredRepoShadows("))
         # The project list is read in the broker's shape alone: anything else
         # is an error, so the gateway never counts visible a repository the
         # broker would not let the planner read.

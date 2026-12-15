@@ -723,15 +723,29 @@ func TestAManagedListIsKeyedPerForge(t *testing.T) {
 		"one repository spelled twice": {"", gitHubOnly, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"github","url":"Acme/App"}]`, ""},
 		// The broker's gate matches no forge it wasn't handed, so neither does
 		// the gateway: not by its type, and not at another host.
-		"GitLab on a GitHub-only install":  {"", gitHubOnly, `[{"type":"gitlab","url":"https://gitlab.com/acme/app"}]`, projectSourceRepoNotListed},
-		"GitLab served at another host":    {"", withGitLab, `[{"type":"gitlab","url":"https://gitlab.example.com/acme/app"}]`, projectSourceRepoNotListed},
-		"GitLab in another case":           {"", withGitLab, `[{"type":"GitLab","url":"https://gitlab.com/acme/app"}]`, projectSourceRepoNotListed},
-		"a www. host":                      {"", withGitLab, `[{"type":"gitlab","url":"https://www.gitlab.com/acme/app"}]`, projectSourceRepoNotListed},
-		"an unserved twin isn't a second":  {"", gitHubOnly, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"https://gitlab.com/acme/app"}]`, ""},
-		"no served forges key, GitLab":     {"", noServedKeys, `[{"type":"gitlab","url":"https://gitlab.example.com/acme/app"}]`, projectSourceRepoNotListed},
-		"no served forges key, github.com": {"", noServedKeys, `[{"type":"github","url":"https://github.com/acme/app"}]`, ""},
-		"no served forges key, enterprise": {"ghe.example.com", noServedKeys, `[{"type":"github","url":"https://ghe.example.com/acme/app"}]`, ""},
-		"served forges unreadable":         {"", `github:github.com`, `[{"type":"github","url":"https://github.com/acme/app"}]`, projectSourceRepoListUnreadable},
+		"GitLab on a GitHub-only install": {"", gitHubOnly, `[{"type":"gitlab","url":"https://gitlab.com/acme/app"}]`, projectSourceRepoNotListed},
+		"GitLab served at another host":   {"", withGitLab, `[{"type":"gitlab","url":"https://gitlab.example.com/acme/app"}]`, projectSourceRepoNotListed},
+		"GitLab in another case":          {"", withGitLab, `[{"type":"GitLab","url":"https://gitlab.com/acme/app"}]`, projectSourceRepoNotListed},
+		"a www. host":                     {"", withGitLab, `[{"type":"gitlab","url":"https://www.gitlab.com/acme/app"}]`, projectSourceRepoNotListed},
+		// A twin the gateway leaves out still leaves it unknown which
+		// repository the ref names: an unserved forge's (or, with no
+		// served_forges key, a forge the broker may serve), and a spelling
+		// the gateway doesn't key. Each counts toward the ambiguity, never
+		// toward admission. The same repository in a spelling left out, at
+		// the counted entry's host, is not a second.
+		"an unserved twin is a second":           {"", gitHubOnly, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"https://gitlab.com/acme/app"}]`, projectSourceRepoAmbiguous},
+		"no served forges key, a GitLab twin":    {"", noServedKeys, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"https://gitlab.com/acme/app"}]`, projectSourceRepoAmbiguous},
+		"an scp twin":                            {"", withGitLab, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"git@gitlab.com:acme/app.git"}]`, projectSourceRepoAmbiguous},
+		"an ssh twin":                            {"", withGitLab, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"ssh://git@gitlab.com/acme/app"}]`, projectSourceRepoAmbiguous},
+		"a twin with userinfo":                   {"", withGitLab, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"https://bot@gitlab.com/acme/app"}]`, projectSourceRepoAmbiguous},
+		"a twin with a padded type":              {"", withGitLab, `[{"type":"github","url":"https://github.com/acme/app"},{"type":" gitlab","url":"https://gitlab.com/acme/app"}]`, projectSourceRepoAmbiguous},
+		"a twin whose host can't be read":        {"", withGitLab, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"https://g%c4%b0tlab.com/acme/app"}]`, projectSourceRepoAmbiguous},
+		"the same repository in an scp spelling": {"", gitHubOnly, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"github","url":"git@github.com:acme/app.git"}]`, ""},
+		"a twin at another path":                 {"", withGitLab, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"git@gitlab.com:acme/web.git"}]`, ""},
+		"no served forges key, GitLab":           {"", noServedKeys, `[{"type":"gitlab","url":"https://gitlab.example.com/acme/app"}]`, projectSourceRepoNotListed},
+		"no served forges key, github.com":       {"", noServedKeys, `[{"type":"github","url":"https://github.com/acme/app"}]`, ""},
+		"no served forges key, enterprise":       {"ghe.example.com", noServedKeys, `[{"type":"github","url":"https://ghe.example.com/acme/app"}]`, ""},
+		"served forges unreadable":               {"", `github:github.com`, `[{"type":"github","url":"https://github.com/acme/app"}]`, projectSourceRepoListUnreadable},
 	} {
 		for file, v := range map[string]string{"managed_repos": c.list, "github_host": c.host, "served_forges": c.served} {
 			path := filepath.Join(dir, file)

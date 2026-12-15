@@ -2003,6 +2003,30 @@ MUTATIONS: list[Mutation] = [
         "served at, counts, though the broker's gate matches it for nothing",
     ),
     Mutation(
+        "A3-ref-left-out-twin-ignored",
+        "a2a/gateway/project_recall.go",
+        ("\t\t\tif s.Matches(path) && !s.SameHost(host) {\n\t\t\t\treturn 2\n\t\t\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "admit a hostless ref on the one repository the gateway counts while "
+        "a second with its path sits on a list in a spelling it doesn't key, "
+        "or on a forge it doesn't count as served",
+    ),
+    Mutation(
+        "A3-ref-shadows-unread-as-read",
+        "a2a/gateway/project_recall.go",
+        ("\t\ta.managedOK, a.projectOK = false, false\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "read the lists as readable when their entries' shadows can't be "
+        "read, so a left-out twin goes unseen",
+    ),
+    Mutation(
+        "A3-ref-shadows-skip-entries",
+        "a2a/memory/repo_shadows.go",
+        ("\t\t\tout = append(out, repoShadow(e.repoType, e.url, host))\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "give no list entry a shadow, so no left-out twin makes a ref ambiguous",
+    ),
+    Mutation(
         "A3-managed-key-decoded-host-not-ascii",
         "a2a/memory/broker_github_slug.go",
         ("\t\tif !isASCII(u.Hostname()) {\n\t\t\treturn \"\", \"\", false\n\t\t}\n", ""),
