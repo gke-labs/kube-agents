@@ -180,17 +180,17 @@ func credentialProxyControlMounted(agent *agentv1alpha1.PlatformAgent) bool {
 	return credentialProxyActiveStandby(agent) || tierIdentitySetting(agent) != ""
 }
 
-// tierIdentityBrokerEnv, tierIdentityBrokerVolumes and tierIdentityBrokerMounts
-// give the broker's probe the resolved scope's cluster list while the switch
-// is set and the scope publisher runs.
-func tierIdentityBrokerEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+// tierIdentityScopeEnv, tierIdentityScopeVolumes and tierIdentityScopeMounts
+// give the broker's probe and kube-proxy's readiness rounds the resolved
+// scope's cluster list while the switch is set and the scope publisher runs.
+func tierIdentityScopeEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	if tierIdentitySetting(agent) == "" || !scopePublisherRendered(agent) {
 		return nil
 	}
 	return []corev1.EnvVar{{Name: tierIdentityScopeFileEnvVar, Value: resolvedScopeDir + "/" + scopeResolvedDataKey}}
 }
 
-func tierIdentityBrokerVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
+func tierIdentityScopeVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
 	if tierIdentitySetting(agent) == "" || !scopePublisherRendered(agent) {
 		return nil
 	}
@@ -208,7 +208,7 @@ func tierIdentityBrokerVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volu
 	}}
 }
 
-func tierIdentityBrokerMounts(agent *agentv1alpha1.PlatformAgent) []corev1.VolumeMount {
+func tierIdentityScopeMounts(agent *agentv1alpha1.PlatformAgent) []corev1.VolumeMount {
 	if tierIdentitySetting(agent) == "" || !scopePublisherRendered(agent) {
 		return nil
 	}

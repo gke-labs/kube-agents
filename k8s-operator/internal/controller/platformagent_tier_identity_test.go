@@ -516,6 +516,28 @@ func TestTheBrokerMountsWhatItsProbeNeeds(t *testing.T) {
 			t.Errorf("%s: control %v, standby %v, scope %v", setting, control, standby, scope)
 		}
 	}
+	// kube-proxy's own readiness rounds (#9521) read the same scope.
+	kubeProxyScope := func(agent *agentv1alpha1.PlatformAgent) bool {
+		dep := buildKubeProxyDeployment(agent, "", true, "")
+		_, env := envValue(dep.Spec.Template.Spec.Containers[0], tierIdentityScopeFileEnvVar)
+		vol := false
+		for _, v := range dep.Spec.Template.Spec.Volumes {
+			vol = vol || v.Name == resolvedScopeVolumeName
+		}
+		if env != vol {
+			t.Errorf("kube-proxy: scope env %v but volume %v", env, vol)
+		}
+		return env
+	}
+	if kubeProxyScope(tierIdentityAgent("", 0)) {
+		t.Errorf("kube-proxy mounts the scope with the switch unset")
+	}
+	if set := tierIdentityAgent("Disabled", 0); kubeProxyScope(set) != scopePublisherRendered(set) {
+		t.Errorf("kube-proxy: scope mount doesn't follow the switch and the publisher")
+	}
+	if !scopePublisherRendered(tierIdentityAgent("Disabled", 0)) {
+		t.Errorf("the test agent renders no scope publisher, so the scope cases above check nothing")
+	}
 }
 
 // A cluster and tier passes only where every broker pod that answered says it

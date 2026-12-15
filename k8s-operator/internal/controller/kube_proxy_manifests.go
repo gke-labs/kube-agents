@@ -317,6 +317,9 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 	// The per-tier identity switch, only while it is active
 	// (platformagent_tier_identity.go).
 	envVars = append(envVars, tierIdentityEnv(agent)...)
+	// And, while the switch is set, the resolved scope its own readiness
+	// rounds read the clusters from (#9521), as the broker's probe does.
+	envVars = append(envVars, tierIdentityScopeEnv(agent)...)
 	// spec.hold: the same refusal from a file that changes without a roll.
 	envVars = append(envVars, corev1.EnvVar{Name: kubeProxyHoldFileEnvVar, Value: holdFilePath()})
 	if host := kubeProxyHostClusterID(agent); host != "" {
@@ -457,7 +460,7 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 				corev1.ResourceMemory: resource.MustParse(kubeProxyMemoryLimit),
 			},
 		},
-		VolumeMounts: append(volumeMounts, outboundCAMounts(agent)...),
+		VolumeMounts: append(append(volumeMounts, outboundCAMounts(agent)...), tierIdentityScopeMounts(agent)...),
 		Lifecycle: &corev1.Lifecycle{
 			PreStop: &corev1.LifecycleHandler{
 				Sleep: &corev1.SleepAction{Seconds: kubeProxyPreStopSleepSeconds},
@@ -511,7 +514,7 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 						MatchLabelKeys:    []string{kubeProxySpreadMatchLabelKey},
 					}},
 					Containers: []corev1.Container{container},
-					Volumes:    append(volumes, outboundCAVolumes(agent)...),
+					Volumes:    append(append(volumes, outboundCAVolumes(agent)...), tierIdentityScopeVolumes(agent)...),
 				},
 			},
 		},

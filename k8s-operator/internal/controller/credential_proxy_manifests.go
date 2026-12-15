@@ -740,7 +740,7 @@ func buildCredentialProxyContainerForPlugins(agent *agentv1alpha1.PlatformAgent,
 		// the broker's tier-identity results behind it.
 		envVars = append(envVars, corev1.EnvVar{Name: credentialProxyControlFileEnv, Value: credentialProxyControlFilePath()})
 	}
-	envVars = append(envVars, tierIdentityBrokerEnv(agent)...)
+	envVars = append(envVars, tierIdentityScopeEnv(agent)...)
 	volumeMounts := buildCredentialProxyVolumeMounts(agent)
 	securityContext := &corev1.SecurityContext{
 		AllowPrivilegeEscalation: ptr.To(false), ReadOnlyRootFilesystem: ptr.To(true), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
@@ -869,7 +869,7 @@ func buildCredentialProxyVolumeMounts(agent *agentv1alpha1.PlatformAgent) []core
 	if credentialProxyControlMounted(agent) {
 		mounts = append(mounts, credentialProxyControlMountSpec())
 	}
-	mounts = append(mounts, tierIdentityBrokerMounts(agent)...)
+	mounts = append(mounts, tierIdentityScopeMounts(agent)...)
 	_, tiersMount, _ := a2aTiersVolumeAndMount(agent)
 	mounts = append(mounts, tiersMount)
 	mounts = append(mounts, outboundCABrokerMounts(agent)...)
@@ -1106,7 +1106,7 @@ func buildCredentialProxyRuntimeVolumes(agent *agentv1alpha1.PlatformAgent) []co
 	if credentialProxyControlMounted(agent) {
 		volumes = append(volumes, credentialProxyControlVolumeSpec(agent))
 	}
-	volumes = append(volumes, tierIdentityBrokerVolumes(agent)...)
+	volumes = append(volumes, tierIdentityScopeVolumes(agent)...)
 	// The install's tier table (#6091): the operator's rendered, non-secret
 	// tiers ConfigMap, mounted read-only.
 	tiersVolume, _, _ := a2aTiersVolumeAndMount(agent)
