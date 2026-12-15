@@ -314,9 +314,11 @@ its job summary the age of each pin, a newer patch release or release line where
 one, and a tag that has a new digest. Above the table, one line names the pins that are due: older
 than the cadence, with something newer upstream. A `build-time` pin whose tag has a new digest is
 due at any age, with no wait for the cadence: no image build gets the new base until the pin moves.
-A `third-party` pin whose tag has a new digest is due only when it is older than the cadence. A NATS hop entry (override `A2A_NATS_HOP_IMAGES`)
-holds its release line, since it pins a version the bus upgrade steps through, so the report reads
-only its patch releases and digest. The report changes no pin and opens no pull
+A `third-party` pin whose tag has a new digest is due only when it is older than the cadence. An entry of `images.json` can state a hold: a
+`lineHeld` field, whose text is the reason, says that the owners keep the pin on its release line on
+purpose. The report then reads only the patch releases and the digest of that pin, so a newer release
+line does not make it due. The NATS hop entries state one, since each pins a version the bus upgrade
+steps through. The report changes no pin and opens no pull
 request. It does not read the release date of a tag, so it also shows a release that is only some
 days old.
 
