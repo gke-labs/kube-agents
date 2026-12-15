@@ -470,6 +470,11 @@ func TestAPI_FailuresAreNamed(t *testing.T) {
 			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":""},"finish_reason":"error"}],`+
 				`"hermes":{"completed":false,"partial":true,"failed":true,"error":"HTTP 500: Internal error encountered.","error_code":"agent_error"}}`)
 		}, "reason: hermes-provider-error - HTTP 200, turn failed; session: a2a-ctx-fail; error: HTTP 500: Internal error encountered."},
+		{"turn failed on a reason of the agent's own", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
+			w.Header().Set("X-Hermes-Failure-Reason", "tool_error")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"The tool failed."},"finish_reason":"error"}],`+
+				`"hermes":{"completed":false,"partial":false,"failed":true,"error":"tool failed","error_code":"agent_error"}}`)
+		}, "reason: hermes-api-failed - HTTP 200, turn failed; session: a2a-ctx-fail; error: tool failed"},
 		{"provider overloaded with no text", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
 			w.Header().Set("X-Hermes-Failure-Reason", "overloaded")
 			w.WriteHeader(http.StatusBadGateway)
