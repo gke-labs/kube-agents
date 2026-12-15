@@ -541,6 +541,18 @@ class KubectlRedactTest(unittest.TestCase):
         self.assertEqual(outcome, "redacted")
         self.assertNotIn(PLANTED, out)
 
+    def test_a_stream_of_another_kind_then_one_of_the_kinds_is_redacted(self):
+        printed = json.dumps(GROUP_CRD, indent=4) + "\n" + json.dumps(CLUSTER, indent=4) + "\n"
+        for argv in (kubectl("wait", "containerclusters", "--all", "--for=condition=Ready", "-o", "json"),
+                     kubectl("get", "ccx", "-w", "-o", "json")):
+            with self.subTest(argv=argv):
+                out, outcome = ccm.kubectl_redact_output(argv, printed, False)
+                self.assertEqual(outcome, "redacted")
+                self.assertNotIn(PLANTED, out)
+                documents = [json.loads(document) for document in ccm._json_documents(out)]  # noqa: SLF001 - the reader under test
+                self.assertEqual(documents[0], GROUP_CRD)
+                self.assertEqual(documents[1]["metadata"]["name"], "c")
+
     def test_a_raw_read_is_read_as_json(self):
         listing = {"apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerClusterList",
                    "metadata": {"continue": ""}, "items": [CLUSTER]}
