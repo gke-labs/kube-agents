@@ -9,6 +9,12 @@ tool's version ARG, no branch name) and is checked against a pinned digest;
 and the docs name the directory. scripts/check_dockerfile_sources.py holds,
 for every Dockerfile, that a download has a `sha256sum -c` in its RUN at all.
 
+A tool that the sandbox image compiles from source (yq, helm, leeway, tofu)
+also ships the license notices of the Go modules its binary links: a stage
+that is not shipped collects them from the binary of the tool's builder stage
+(hack/licenses/binary_notices.sh), one COPY brings them to the tool's
+directory, and a RUN proves them. Held here too.
+
 Each check also runs against a changed copy that breaks it, so a reader that
 matches nothing cannot pass. The limit: these tests read the Dockerfile's
 text. They do not run the build.
@@ -50,6 +56,30 @@ KUBERNETES_TAR_ARG = "KUBERNETES_TAR_SHA256"
 NODE_LICENSE = f"{LICENSES_ROOT}/node/LICENSE"
 #: The license files of the agent image that an earlier step put in place, which its notices RUN proves are there.
 STAY_IN_PLACE = (NODE_LICENSE, "/opt/hermes/LICENSE", "/opt/mcp-remote/LICENSE", "/opt/defaults/plugins/hermes_otel/LICENSE")
+#: The stage of the sandbox Dockerfile that collects the notices of the Go modules its compiled tools link.
+NOTICES_STAGE = "tool-notices"
+NOTICES_STAGE_FROM = f"FROM --platform=$BUILDPLATFORM ${{GOLANG_IMAGE}}:${{GOLANG_VERSION}} AS {NOTICES_STAGE}"
+#: Where that stage writes them, a directory for each tool, and the one instruction that brings them to the image.
+NOTICES_OUT = "/out/licenses"
+NOTICES_COPY = f"COPY --from={NOTICES_STAGE} {NOTICES_OUT}/ {LICENSES_ROOT}/"
+#: The files of hack/licenses the stage runs: the collector, the script it runs, and the two lists that script reads.
+NOTICES_SCRIPTS = ("notices.sh", "binary_notices.sh", "allowed-licenses-tools.txt", "go-notice-exceptions.txt")
+#: The module cache of a builder stage, which the collector gets as its only source of modules.
+BUILDER_MODULE_CACHE = "/go/pkg/mod/cache/download"
+NOTICES_PROXY = "GOPROXY=file:///mnt/modules"
+#: In a tool's directory: the files that prove its notices are there, beside the license of its own module.
+NOTICES_PROOFS = ("README", "third_party/go/LICENSE")
+#: Each tool the sandbox image compiles from source, and the Go module of the tool.
+COMPILED_TOOL_MODULES = {
+    "yq": "github.com/mikefarah/yq/v4",
+    "helm": "helm.sh/helm/v3",
+    "leeway": "github.com/go-steer/leeway",
+    "tofu": "github.com/opentofu/opentofu",
+}
+ALLOWED_LICENSES = REPO_ROOT / "hack" / "licenses" / "allowed-licenses.txt"
+ALLOWED_TOOL_LICENSES = REPO_ROOT / "hack" / "licenses" / "allowed-licenses-tools.txt"
+#: The license of OpenTofu and of the HashiCorp libraries, which only the list for third-party tools has.
+SOURCE_CONDITION_LICENSE = "MPL-2.0"
 
 
 class Download(typing.NamedTuple):
@@ -204,6 +234,61 @@ def faults(text: str, tool: Tool) -> list[str]:
     return wrong
 
 
+def stage_instructions(text: str, stage_from: str) -> list[str]:
+    """The instructions of the stage that starts with `stage_from`, without that line."""
+    found = instructions(text)
+    if stage_from not in found:
+        return []
+    rest = found[found.index(stage_from) + 1 :]
+    end = next((index for index, line in enumerate(rest) if line.startswith("FROM ")), len(rest))
+    return rest[:end]
+
+
+def collect_run(tool: str) -> str:
+    """The RUN of the notices stage for one tool, as the reader folds it."""
+    return (
+        f"RUN --mount=type=bind,from={tool}-builder,source=/out,target=/mnt/out "
+        f"--mount=type=bind,from={tool}-builder,source={BUILDER_MODULE_CACHE},target=/mnt/modules "
+        f"/licenses/binary_notices.sh /mnt/out/{tool} {NOTICES_OUT}/{tool}"
+    )
+
+
+def module_notices_faults(text: str, tool: str, module: str) -> list[str]:
+    """What is wrong with how the sandbox image gets the notices of the Go modules one compiled tool links."""
+    found = instructions(text)
+    stage = stage_instructions(text, NOTICES_STAGE_FROM)
+    if not stage:
+        return [f"there is no stage {NOTICES_STAGE} on the Go builder image"]
+    wrong = []
+    if collect_run(tool) not in stage:
+        wrong.append(f"{NOTICES_STAGE} does not collect the notices of {tool} from the binary and the module cache of {tool}-builder")
+    copied = [line for line in stage if line.startswith("COPY hack/licenses/") and line.endswith(" /licenses/")]
+    for script in NOTICES_SCRIPTS:
+        if not any(f"hack/licenses/{script} " in line for line in copied):
+            wrong.append(f"{NOTICES_STAGE} does not take hack/licenses/{script}")
+    env = " ".join(line for line in stage if line.startswith("ENV ")) + " "
+    if f"{NOTICES_PROXY} " not in env or "GOSUMDB=off " not in env:
+        wrong.append(f"{NOTICES_STAGE} does not read the modules from the module cache of the builder stage alone")
+    if "go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2" not in " ".join(stage):
+        wrong.append(f"{NOTICES_STAGE} does not build the go-licenses that hack/licenses/go.mod pins")
+    image = found[len(found) - found[::-1].index("FROM base") :] if "FROM base" in found else []
+    if image.count(NOTICES_COPY) != 1:
+        wrong.append(f"the image does not take the notices by one: {NOTICES_COPY}")
+        return wrong
+    after = image[image.index(NOTICES_COPY) + 1 :]
+    proofs = [f"test -s {LICENSES_ROOT}/{tool}/{file}" for file in (*NOTICES_PROOFS, f"third_party/{module}/LICENSE")]
+    runs = [line for line in after if line.startswith("RUN ") and proofs[0] in line]
+    if len(runs) != 1 or not all(stops_the_run(runs[0], proof) for proof in proofs):
+        wrong.append(f"no RUN after the COPY proves the notices of {tool}: {', '.join(proofs)}")
+    # A recursive chmod of a tool's directory in a later layer holds each of its files a second time.
+    for line in after:
+        for command in COMMAND_END.split(line):
+            words = command.split()
+            if "chmod" in words and any(RECURSIVE_OPTION.fullmatch(word) for word in words) and any(word.startswith(f"{LICENSES_ROOT}/{tool}") for word in words):
+                wrong.append(f"a later layer changes the modes of the notices of {tool}: {command.strip()}")
+    return wrong
+
+
 def digest(found: list[str], arg: str) -> str | None:
     defaults = [line.split("=", 1)[1] for line in found if line.startswith(f"ARG {arg}=")]
     return defaults[0] if len(defaults) == 1 and SHA256_HEX.fullmatch(defaults[0]) else None
@@ -273,6 +358,46 @@ class ImageToolNoticesTest(unittest.TestCase):
 
     def test_sandbox_tools(self):
         self.check_tools(SANDBOX, SANDBOX_TOOLS)
+
+    def test_each_compiled_sandbox_tool_ships_the_notices_of_the_modules_it_links(self):
+        text = (REPO_ROOT / SANDBOX).read_text()
+        docs = DOCS_PAGE.read_text()
+        self.assertEqual({tool.name for tool in SANDBOX_TOOLS if tool.copy is not None}, set(COMPILED_TOOL_MODULES), "a tool that a builder stage compiles has no row here")
+        for tool, module in COMPILED_TOOL_MODULES.items():
+            with self.subTest(tool=tool):
+                self.assertEqual(module_notices_faults(text, tool, module), [])
+                self.assertIn(f"_MODULE={module} && ", text, "no builder stage compiles this module")
+                self.assertIn(f"`{LICENSES_ROOT}/<tool>/third_party/`", docs)
+                self.assertIn(f"`{tool}`", docs)
+                proof = f"test -s {LICENSES_ROOT}/{tool}/third_party/{module}/LICENSE"
+                broken = {
+                    "no collection": text.replace(f"/licenses/binary_notices.sh /mnt/out/{tool} {NOTICES_OUT}/{tool}", "true"),
+                    "the binary of another stage": text.replace(f"from={tool}-builder,source=/out,target=/mnt/out", "from=base,source=/usr/bin,target=/mnt/out"),
+                    "the modules of another stage": text.replace(f"from={tool}-builder,source={BUILDER_MODULE_CACHE}", f"from=base,source={BUILDER_MODULE_CACHE}"),
+                    "another directory": text.replace(f"/mnt/out/{tool} {NOTICES_OUT}/{tool}", f"/mnt/out/{tool} /out/{tool}"),
+                    "modules from the network": text.replace(f" {NOTICES_PROXY} ", " GOPROXY=https://proxy.golang.org "),
+                    "no copy": text.replace(NOTICES_COPY, "RUN true"),
+                    "a copy from a builder stage": text.replace(NOTICES_COPY, NOTICES_COPY.replace(f"--from={NOTICES_STAGE}", f"--from={tool}-builder")),
+                    "no proof of the module's license": text.replace(proof, "true"),
+                    "a proof whose failure passes": text.replace(proof, f"{{ {proof} || true; }}"),
+                    "no proof of the README": text.replace(f"test -s {LICENSES_ROOT}/{tool}/README", "true"),
+                    "a script that the stage does not take": text.replace("hack/licenses/binary_notices.sh ", ""),
+                    "a later chmod of the directory": text + f"RUN chmod -R go=rX {LICENSES_ROOT}/{tool}\n",
+                    "no stage": text.replace(NOTICES_STAGE_FROM, NOTICES_STAGE_FROM.replace(NOTICES_STAGE, "other")),
+                }
+                for name, changed in broken.items():
+                    with self.subTest(name):
+                        self.assertNotEqual(changed, text)
+                        self.assertNotEqual(module_notices_faults(changed, tool, module), [])
+
+    def test_the_list_of_licenses_for_tools_is_not_the_list_for_this_repository(self):
+        def licenses(path: pathlib.Path) -> set[str]:
+            return {line.strip() for line in path.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")}
+
+        own, tools = licenses(ALLOWED_LICENSES), licenses(ALLOWED_TOOL_LICENSES)
+        self.assertLess(own, tools, "a license this repository's modules may carry is not one a tool's modules may")
+        self.assertIn(SOURCE_CONDITION_LICENSE, tools)
+        self.assertNotIn(SOURCE_CONDITION_LICENSE, own)
 
     def test_credential_proxy_tools(self):
         self.check_tools(AGENT, CREDENTIAL_PROXY_TOOLS)

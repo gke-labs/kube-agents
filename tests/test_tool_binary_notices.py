@@ -1,0 +1,337 @@
+"""The license notices of a third-party Go program that an image compiles come from the binary's own module list.
+
+deploy/sandbox/Dockerfile compiles yq, helm, leeway and tofu, and runs
+hack/licenses/binary_notices.sh on each binary. The script reads the modules
+out of the binary (`go version -m`), writes a Go module that requires each at
+its version with a go.sum of the binary's sums, and runs
+hack/licenses/notices.sh with NOTICES_FOR=tool on it. Held here, with a `go`
+and a `go-licenses` that the test writes:
+
+- the module the script writes requires each module of the binary, replaces a
+  replaced one, and has the binary's sum for each;
+- it stops when the modules Go lists for the package are not the modules of
+  the binary, when the binary names no version, was built with cgo or with
+  another Go, and when a module of the binary gets no license directory;
+- the licenses are checked against hack/licenses/allowed-licenses-tools.txt;
+- of a module whose source go-licenses copies, the license and notice files
+  stay and the source goes;
+- the save writes a README of the program and no LICENSE of this repository;
+- a module on hack/licenses/go-notice-exceptions.txt is one go-licenses does
+  not look at, its license files are saved, and a line that does not hold
+  (another version, another file, a license that is not allowed) stops the
+  save.
+
+tests/test_image_tool_notices.py holds how the Dockerfile runs the script, and
+tests/test_license_notices.py what notices.sh gives an image and an archive.
+
+    python3 -m unittest tests/test_tool_binary_notices.py
+"""
+
+from __future__ import annotations
+
+import hashlib
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from tests.testing.common import create_minimal_tools_bin, get_isolated_test_env
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+TOOL_DIR = REPO_ROOT / "hack" / "licenses"
+SCRIPTS = ("notices.sh", "binary_notices.sh", "allowed-licenses.txt", "allowed-licenses-tools.txt")
+EXCEPTIONS = "go-notice-exceptions.txt"
+#: The tools the two scripts run that the shared minimal bin does not have.
+MORE_TOOLS = ("comm", "rmdir", "diff")
+FAILURE_EXIT = 1
+
+GO_VERSION = "go1.99.0"
+PROGRAM = "example.org/program"
+PROGRAM_VERSION = "v1.2.3"
+PACKAGE = f"{PROGRAM}/cmd/program"
+#: A module with a license that has no source condition.
+PLAIN = "example.org/plain"
+PLAIN_VERSION = "v0.4.0"
+#: A module whose license makes go-licenses copy its source.
+SOURCE_COPIED = "example.org/reciprocal"
+SOURCE_COPIED_VERSION = "v2.0.0"
+#: A module that the build replaces, and the module that replaces it.
+REPLACED = "example.org/replaced"
+REPLACED_VERSION = "v1.0.0"
+REPLACEMENT = "example.org/fork"
+REPLACEMENT_VERSION = "v1.0.1"
+#: A module whose license go-licenses cannot identify: it saves nothing for it.
+UNIDENTIFIED = "example.org/unidentified"
+UNIDENTIFIED_VERSION = "v0.4.0"
+UNIDENTIFIED_LICENSE = "a short license notice\n"
+ALLOWED_SPDX = "Apache-2.0"
+SOURCE_CONDITION_SPDX = "MPL-2.0"
+
+
+def _sum(module: str) -> str:
+    return f"h1:sum-of-{module.rsplit('/', 1)[1]}="
+
+
+def _build_info(go: str = GO_VERSION, version: str = PROGRAM_VERSION, cgo: str = "0", modules: tuple[tuple[str, str], ...] = ()) -> str:
+    lines = [f"/a/binary: {go}", f"\tpath\t{PACKAGE}", f"\tmod\t{PROGRAM}\t{version}\t{_sum(PROGRAM)}"]
+    lines += [f"\tdep\t{module}\t{module_version}\t{_sum(module)}" for module, module_version in ((PLAIN, PLAIN_VERSION), (SOURCE_COPIED, SOURCE_COPIED_VERSION), *modules)]
+    lines += [f"\tdep\t{REPLACED}\t{REPLACED_VERSION}", f"\t=>\t{REPLACEMENT}\t{REPLACEMENT_VERSION}\t{_sum(REPLACEMENT)}"]
+    lines += ["\tbuild\t-trimpath=true", f"\tbuild\tCGO_ENABLED={cgo}", "\tbuild\tGOARCH=arm64", "\tbuild\tGOOS=linux"]
+    return "\n".join(lines) + "\n"
+
+
+FAKE_GO = """#!/bin/sh
+# A `go` for the two scripts: each answer is a file of the fixture directory.
+fixture="{fixture}"
+dir=.
+if [ "$1" = "-C" ]; then dir=$2; in_module=yes; shift 2; fi
+case "$1 $2" in
+  "version -m") cat "$fixture/buildinfo" ;;
+  "env GOVERSION") echo "{go_version}" ;;
+  "env GOROOT") echo "$fixture/goroot" ;;
+  "mod init") echo "module $3" > "$dir/go.mod" ;;
+  "mod edit") echo "$3" >> "$dir/go.mod" ;;
+  "list -deps")
+    echo "GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED GOFLAGS=$GOFLAGS" >> "$fixture/list.log"
+    # The module of each package for binary_notices.sh, which runs go -C; the packages for notices.sh.
+    if [ -n "$in_module" ]; then cat "$fixture/listed"; else cat "$fixture/packages"; fi ;;
+  "list -m")
+    awk -F '\\t' -v module="$5" '$1 == module {{ print $2 "\\t" $3; found = 1 }} END {{ exit !found }}' "$fixture/versions" ;;
+  *) echo "fake go: no answer for $*" >&2; exit 1 ;;
+esac
+"""
+
+FAKE_GO_LICENSES = """#!/bin/sh
+# A go-licenses: `save` copies the fixture's tree, `report` prints its report.
+fixture="{fixture}"
+echo "$*" >> "$fixture/go-licenses.log"
+case "$1" in
+  check) exit 0 ;;
+  report) cat "$fixture/report" ;;
+  save)
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--save_path" ]; then save_path=$2; fi
+      shift
+    done
+    mkdir -p "$(dirname "$save_path")" && cp -R "$fixture/saved" "$save_path" ;;
+esac
+"""
+
+
+class ToolBinaryNoticesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = pathlib.Path(temp.name)
+        self.bin_dir = create_minimal_tools_bin(self.base)
+        for tool in MORE_TOOLS:
+            (self.bin_dir / tool).symlink_to(shutil.which(tool))
+        # A copy of the scripts, so a test can write the list of exceptions.
+        self.tools = self.base / "licenses"
+        self.tools.mkdir()
+        for name in SCRIPTS:
+            shutil.copy(TOOL_DIR / name, self.tools / name)
+        (self.tools / EXCEPTIONS).write_text("# no line\n")
+        self.fixture = self.base / "fixture"
+        (self.fixture / "goroot").mkdir(parents=True)
+        (self.fixture / "goroot" / "LICENSE").write_text("license of Go\n")
+        (self.fixture / "goroot" / "PATENTS").write_text("patents of Go\n")
+        self.sources = self.fixture / "src"
+        self.modules = {PROGRAM: PROGRAM_VERSION, PLAIN: PLAIN_VERSION, SOURCE_COPIED: SOURCE_COPIED_VERSION, REPLACED: REPLACED_VERSION}
+        for module in self.modules:
+            self._add_source(module)
+        (self.sources / PLAIN / "NOTICE").write_text("notice of plain\n")
+        (self.sources / SOURCE_COPIED / "deep" / "er").mkdir(parents=True)
+        (self.sources / SOURCE_COPIED / "deep" / "er" / "code.go").write_text("package er\n")
+        (self.sources / SOURCE_COPIED / "deep" / "LICENSE").write_text("of a directory that is no library\n")
+        # What go-licenses saves: the license file of each library, and the whole source of the one.
+        for module in (PROGRAM, PLAIN, REPLACED):
+            (self.fixture / "saved" / module).mkdir(parents=True)
+            shutil.copy(self.sources / module / "LICENSE", self.fixture / "saved" / module / "LICENSE")
+        shutil.copytree(self.sources / SOURCE_COPIED, self.fixture / "saved" / SOURCE_COPIED)
+        self._write_answers()
+        (self.bin_dir / "go").write_text(FAKE_GO.format(fixture=self.fixture, go_version=GO_VERSION))
+        (self.bin_dir / "go").chmod(0o755)
+        self.go_licenses = self.bin_dir / "fake-go-licenses"
+        self.go_licenses.write_text(FAKE_GO_LICENSES.format(fixture=self.fixture))
+        self.go_licenses.chmod(0o755)
+        (self.fixture / "buildinfo").write_text(_build_info())
+        self.binary = self.base / "program"
+        self.binary.write_text("not run\n")
+        self.out = self.base / "out"
+
+    def _add_source(self, module: str) -> None:
+        (self.sources / module).mkdir(parents=True)
+        (self.sources / module / "LICENSE").write_text(f"license of {module}\n")
+        (self.sources / module / "code.go").write_text("package code\n")
+
+    def _write_answers(self) -> None:
+        """The answers of the fake go and the report of the fake go-licenses, for self.modules."""
+        (self.fixture / "listed").write_text("\n" + "".join(f"{module}\t{version}\n" for module, version in self.modules.items()))
+        (self.fixture / "versions").write_text("".join(f"{module}\t{version}\t{self.sources / module}\n" for module, version in self.modules.items()))
+        (self.fixture / "packages").write_text("\n" + "".join(f"{module}/pkg\t{self.sources / module / 'pkg'}\t{self.sources / module}\n" for module in self.modules))
+        saved = sorted(path.relative_to(self.fixture / "saved").as_posix() for path in (self.fixture / "saved").glob("example.org/*"))
+        (self.fixture / "report").write_text("".join(f"{library}\t{self.sources / library / 'LICENSE'}\n" for library in saved))
+
+    def _add_unidentified(self) -> None:
+        """A module of the build that go-licenses saves nothing for."""
+        self.modules[UNIDENTIFIED] = UNIDENTIFIED_VERSION
+        self._add_source(UNIDENTIFIED)
+        (self.sources / UNIDENTIFIED / "LICENSE").write_text(UNIDENTIFIED_LICENSE)
+        self._write_answers()
+        (self.fixture / "buildinfo").write_text(_build_info(modules=((UNIDENTIFIED, UNIDENTIFIED_VERSION),)))
+
+    def _except(self, version: str = UNIDENTIFIED_VERSION, spdx: str = ALLOWED_SPDX, text: str = UNIDENTIFIED_LICENSE, module: str = UNIDENTIFIED) -> None:
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        (self.tools / EXCEPTIONS).write_text(f"# a comment\n\n{module}@{version} {spdx} {digest} LICENSE\n")
+
+    def _run(self) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["sh", str(self.tools / "binary_notices.sh"), str(self.binary), str(self.out)],
+            capture_output=True,
+            text=True,
+            env=get_isolated_test_env(overrides={"PATH": str(self.bin_dir), "GO_LICENSES_BIN": str(self.go_licenses)}, absent=("GOOS", "GOARCH", "GOFLAGS", "NOTICES_FOR", "LICENSE_FILE")),
+            cwd=self.base,
+        )
+
+    def _calls(self) -> list[str]:
+        return (self.fixture / "go-licenses.log").read_text().splitlines()
+
+    def _files(self, library: str) -> list[str]:
+        directory = self.out / "third_party" / library
+        return sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*") if path.is_file())
+
+    def _assert_stops(self, message: str) -> None:
+        proc = self._run()
+        self.assertEqual(proc.returncode, FAILURE_EXIT, proc.stderr)
+        self.assertIn(message, proc.stderr)
+        self.assertFalse((self.out / "README").exists(), "a tree with a README is a complete set")
+
+    def test_the_notices_are_of_the_modules_the_binary_names(self) -> None:
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # The module that go-licenses read, as the fake go wrote it: found by the name the script gives it.
+        check = next(line for line in self._calls() if line.startswith("check "))
+        self.assertIn(f"check {PACKAGE} ", check)
+        self.assertEqual((self.fixture / "list.log").read_text().splitlines()[0], "GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOFLAGS=-mod=mod")
+        for module in self.modules:
+            with self.subTest(module=module):
+                self.assertIn("LICENSE", self._files(module))
+        self.assertEqual(self._files("go"), ["LICENSE", "PATENTS"])
+        readme = (self.out / "README").read_text()
+        self.assertIn(f"the Go module {PROGRAM} at {PROGRAM_VERSION}", readme)
+        self.assertIn("go version -m", readme)
+        self.assertFalse((self.out / "LICENSE").exists(), "the license of this repository is not the program's")
+
+    def test_the_module_requires_each_version_and_carries_the_sums_of_the_binary(self) -> None:
+        # The module is in a temporary directory that the script removes: the fake go keeps a copy.
+        go = self.bin_dir / "go"
+        go.write_text(go.read_text().replace('if [ -n "$in_module" ]; then cat', 'if [ -n "$in_module" ]; then cp "$dir/go.mod" "$dir/go.sum" "$fixture/"; cat'))
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        go_mod = (self.fixture / "go.mod").read_text().splitlines()
+        for module, version in self.modules.items():
+            self.assertIn(f"-require={module}@{version}", go_mod)
+        self.assertIn(f"-replace={REPLACED}@{REPLACED_VERSION}={REPLACEMENT}@{REPLACEMENT_VERSION}", go_mod)
+        self.assertEqual(
+            sorted((self.fixture / "go.sum").read_text().splitlines()),
+            sorted(
+                [
+                    f"{PROGRAM} {PROGRAM_VERSION} {_sum(PROGRAM)}",
+                    f"{PLAIN} {PLAIN_VERSION} {_sum(PLAIN)}",
+                    f"{SOURCE_COPIED} {SOURCE_COPIED_VERSION} {_sum(SOURCE_COPIED)}",
+                    f"{REPLACEMENT} {REPLACEMENT_VERSION} {_sum(REPLACEMENT)}",
+                ]
+            ),
+        )
+
+    def test_the_licenses_are_checked_against_the_list_for_tools(self) -> None:
+        self.assertEqual(self._run().returncode, 0)
+        check = next(line for line in self._calls() if line.startswith("check "))
+        allowed = next(word for word in check.split() if word.startswith("--allowed_licenses=")).split("=", 1)[1].split(",")
+        listed = [line for line in (TOOL_DIR / "allowed-licenses-tools.txt").read_text().splitlines() if line and not line.startswith("#")]
+        self.assertEqual(allowed, listed)
+        self.assertIn(SOURCE_CONDITION_SPDX, allowed)
+
+    def test_the_source_that_go_licenses_copied_does_not_stay(self) -> None:
+        self.assertIn("deep/er/code.go", [path.relative_to(self.fixture / "saved" / SOURCE_COPIED).as_posix() for path in (self.fixture / "saved" / SOURCE_COPIED).rglob("*.go")])
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._files(SOURCE_COPIED), ["LICENSE"])
+        # A module without a source condition keeps its license and gets the notice file beside it.
+        self.assertEqual(self._files(PLAIN), ["LICENSE", "NOTICE"])
+
+    def test_modules_that_are_not_the_modules_of_the_binary_stop_the_save(self) -> None:
+        for name, change in {
+            "a module at another version": lambda text: text.replace(f"{PLAIN}\t{PLAIN_VERSION}", f"{PLAIN}\tv0.5.0"),
+            "a module the binary does not have": lambda text: text + "example.org/more\tv1.0.0\n",
+            "a module of the binary that the build does not have": lambda text: text.replace(f"{PLAIN}\t{PLAIN_VERSION}\n", ""),
+        }.items():
+            with self.subTest(name):
+                self._write_answers()
+                listed = self.fixture / "listed"
+                listed.write_text(change(listed.read_text()))
+                self._assert_stops("are not the modules of the binary")
+                self.assertFalse((self.fixture / "go-licenses.log").exists(), "go-licenses ran on a module list that is not the binary's")
+
+    def test_a_binary_that_the_notices_cannot_be_collected_for_stops_the_save(self) -> None:
+        for name, info, message in (
+            ("no version", _build_info(version="(devel)"), "has no version"),
+            ("cgo", _build_info(cgo="1"), "built with cgo"),
+            ("another Go", _build_info(go="go1.98.7"), f"built with go1.98.7, and the Go here is {GO_VERSION}"),
+            ("build tags", _build_info().replace("\tbuild\t-trimpath=true", "\tbuild\t-tags=netgo"), "built with the tags 'netgo'"),
+            ("no sum", _build_info().replace(f"\t{_sum(PLAIN)}", ""), f"{PLAIN}@{PLAIN_VERSION} has no sum"),
+            ("a replacement that is a directory", _build_info().replace(f"\t=>\t{REPLACEMENT}\t{REPLACEMENT_VERSION}\t{_sum(REPLACEMENT)}", "\t=>\t../fork\t(devel)"), "is replaced by the directory ../fork"),
+        ):
+            with self.subTest(name):
+                (self.fixture / "buildinfo").write_text(info)
+                self._assert_stops(message)
+
+    def test_a_module_of_the_binary_without_a_license_directory_stops_the_save(self) -> None:
+        self._add_unidentified()
+        self._assert_stops(f"no license was saved for {UNIDENTIFIED}@{UNIDENTIFIED_VERSION}")
+
+    def test_a_module_on_the_list_of_exceptions_gets_its_license_files(self) -> None:
+        self._add_unidentified()
+        self._except()
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((self.out / "third_party" / UNIDENTIFIED / "LICENSE").read_text(), UNIDENTIFIED_LICENSE)
+        for line in self._calls():
+            self.assertTrue(line.endswith(f"--ignore {UNIDENTIFIED}") or f"--ignore {UNIDENTIFIED} " in line, line)
+
+    def test_a_line_for_a_module_that_the_binary_does_not_link_has_no_effect(self) -> None:
+        self._except(module="example.org/elsewhere")
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("example.org/elsewhere", "\n".join(self._calls()))
+
+    def test_a_line_that_does_not_hold_stops_the_save(self) -> None:
+        self._add_unidentified()
+        for name, arguments, message in (
+            ("another version", {"version": "v0.3.0"}, f"has {UNIDENTIFIED} at v0.3.0, and the build has {UNIDENTIFIED_VERSION}"),
+            ("another license file", {"text": "the text of an earlier version\n"}, "is not the file with the SHA-256"),
+            ("a license that is not allowed", {"spdx": "GPL-3.0-only"}, "the license GPL-3.0-only, which is not on allowed-licenses-tools.txt"),
+        ):
+            with self.subTest(name):
+                self._except(**arguments)
+                self._assert_stops(message)
+                self.assertFalse((self.fixture / "go-licenses.log").exists(), "go-licenses ran with a line that does not hold")
+        (self.tools / EXCEPTIONS).write_text(f"{UNIDENTIFIED}@{UNIDENTIFIED_VERSION} {ALLOWED_SPDX}\n")
+        self._assert_stops("is not '<module>@<version> <SPDX ID> <sha256> <file>'")
+
+    def test_the_shipped_list_of_exceptions_has_lines_the_script_reads(self) -> None:
+        lines = [line.split() for line in (TOOL_DIR / EXCEPTIONS).read_text().splitlines() if line.strip() and not line.startswith("#")]
+        allowed = (TOOL_DIR / "allowed-licenses-tools.txt").read_text().splitlines()
+        self.assertTrue(lines)
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertEqual(len(line), 4)
+                self.assertRegex(line[0], r"^\S+@v\d\S*$")
+                self.assertIn(line[1], allowed)
+                self.assertRegex(line[2], r"^[0-9a-f]{64}$")
+
+
+if __name__ == "__main__":
+    unittest.main()

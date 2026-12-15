@@ -487,6 +487,22 @@ Dockerfile. A mirrored `golang` copy from before that patch is such an image: re
 `release-assets.githubusercontent.com`. The build also reads the Debian package archive and PyPI.
 The build needs BuildKit, which is the default builder of current Docker.
 
+The sandbox build also collects the license files of the Go modules that `yq`, `helm`, `leeway` and
+`tofu` link. A build stage reads the modules from each compiled binary. It takes their source from
+the module cache of the stage that compiled the binary, so it downloads no module for them. The
+stage builds `go-licenses` at the version in `hack/licenses/go.mod`, and downloads the modules of
+that tool from `proxy.golang.org`. A new version of one of the four tools can fail the build at
+this stage, and each failure names its cause:
+
+- A module has a license that is not in
+  [`hack/licenses/allowed-licenses-tools.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/allowed-licenses-tools.txt).
+  Add the license in a reviewed change, or keep the version that the image has.
+- `go-licenses` cannot identify the license of a module, and the module has no line in
+  [`hack/licenses/go-notice-exceptions.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/go-notice-exceptions.txt).
+  Read the license of the module, then add a line.
+- A line of that file is for another version of the module. Read the license file of the new
+  version, then move the line to it.
+
 A rebuilt `platform-agent` image needs a `hermes-bridge` image at the same registry path and tag
 for the bridge sidecar. `make docker-build-hermes-bridge` with the same variables builds the bridge
 image, which is the bridge binary on the distroless base; otherwise set `A2A_BRIDGE_IMAGE` on the

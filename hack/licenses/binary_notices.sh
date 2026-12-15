@@ -1,0 +1,145 @@
+#!/bin/sh
+# Third-party license notices for a Go binary of a third-party program that an
+# image compiles from source: the license of each Go module the binary links.
+#
+#   hack/licenses/binary_notices.sh <binary> <out-dir>
+#
+# The module list is the one in the binary. `go version -m` prints it from the
+# binary's Go build information: the package, the module and version of the
+# program, and each module it links with its version and its `h1:` sum. The
+# script writes a Go module that requires each of them at that version, with a
+# go.sum that has the binary's sums, so Go refuses the source of a module that
+# is not the source the binary was compiled from. It stops unless the modules
+# of the package in that module are the modules of the binary, name for name
+# and version for version. Then hack/licenses/notices.sh, with
+# NOTICES_FOR=tool, checks each license against
+# hack/licenses/allowed-licenses-tools.txt and saves the files.
+#
+# It writes <out-dir>/third_party/<module>/ (the license of each module, with
+# the other license and notice files beside it; third_party/go/ is the Go
+# standard library and runtime) and <out-dir>/README, and stops unless each
+# module of the binary has a directory there. The license of the program
+# itself is also under third_party/, at its module path.
+#
+# The binary is read and not run. GO_LICENSES_BIN is as for notices.sh. GOPROXY
+# and GOSUMDB are the caller's: a build stage that has the module cache of the
+# stage that compiled the binary gives that cache as the proxy, and then no
+# source comes from the network.
+set -eu
+
+# The lines of `go version -m` by their first field: the package of the
+# binary, its module, a module it links, the module that replaces the one on
+# the line before, and a setting of the build.
+INFO_PACKAGE=path
+INFO_MODULE=mod
+INFO_DEPENDENCY=dep
+INFO_REPLACEMENT='=>'
+INFO_SETTING=build
+# The version a module has when the binary was built in its source tree, which
+# names no source that can be downloaded.
+NO_VERSION='(devel)'
+# What stands in the list of modules for a field the build information does
+# not have: `read` takes two tabs with nothing between them as one.
+NO_FIELD=-
+# The path of the module the script writes. No package is imported from it.
+NOTICES_MODULE='binary-notices.invalid'
+THIRD_PARTY_DIR=third_party
+# In the temporary directory: the build information, its modules (path,
+# version, sum, and for a replaced module the path, version and sum of its
+# replacement), the modules Go lists for the package, the two lists as they are
+# compared, and the directory of the module.
+INFO_FILE=buildinfo
+MODULES_FILE=modules
+LISTED_FILE=listed
+MODULE_DIR=module
+# One line for each package of the build that is in a module: the path and the
+# version of that module.
+GO_LIST_MODULE_FORMAT='{{with .Module}}{{.Path}}{{"\t"}}{{.Version}}{{end}}'
+
+here=$(cd "$(dirname "$0")" && pwd)
+usage() { sed -n '5p' "$0" >&2; exit 2; }
+[ $# -eq 2 ] || usage
+binary=$1 out=$2
+fail() { echo "binary_notices.sh: $binary: $*" >&2; exit 1; }
+[ -f "$binary" ] || fail "no such file"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+tab=$(printf '\t')
+
+go version -m "$binary" > "$tmp/$INFO_FILE"
+# The first line is `<file>: go<version>`.
+built_go=$(sed -n '1s/^.*: \(go[0-9][^[:space:]]*\)$/\1/p' "$tmp/$INFO_FILE")
+[ -n "$built_go" ] || fail "the build information names no Go version"
+# The license in third_party/go is the one of this toolchain.
+[ "$built_go" = "$(go env GOVERSION)" ] || fail "built with $built_go, and the Go here is $(go env GOVERSION)"
+setting() {
+  awk -F '\t' -v kind="$INFO_SETTING" -v name="$1" '$2 == kind && index($3, name "=") == 1 { print substr($3, length(name) + 2) }' "$tmp/$INFO_FILE"
+}
+package=$(awk -F '\t' -v kind="$INFO_PACKAGE" '$2 == kind { print $3 }' "$tmp/$INFO_FILE")
+[ -n "$package" ] || fail "the build information names no package"
+goos=$(setting GOOS)
+goarch=$(setting GOARCH)
+if [ -z "$goos" ] || [ -z "$goarch" ]; then fail "the build information names no GOOS and GOARCH"; fi
+# notices.sh collects for a build without cgo and without build tags.
+[ "$(setting CGO_ENABLED)" = 0 ] || fail "built with cgo, which the notices are not collected for"
+[ -z "$(setting -tags)" ] || fail "built with the tags '$(setting -tags)', which the notices are not collected for"
+
+# One line for the program's module and for each module it links. A replaced
+# module has no sum of its own: the line after it has its replacement's.
+awk -F '\t' -v module="$INFO_MODULE" -v dependency="$INFO_DEPENDENCY" -v replacement="$INFO_REPLACEMENT" -v none="$NO_FIELD" '
+  function field(text) { return text == "" ? none : text }
+  function flush() { if (path != "") print path "\t" field(version) "\t" field(sum) "\t" field(new_path) "\t" field(new_version) "\t" field(new_sum); path = "" }
+  $2 == module || $2 == dependency { flush(); path = $3; version = $4; sum = $5; new_path = new_version = new_sum = "" }
+  $2 == replacement { new_path = $3; new_version = $4; new_sum = $5 }
+  END { flush() }' "$tmp/$INFO_FILE" > "$tmp/$MODULES_FILE"
+[ -s "$tmp/$MODULES_FILE" ] || fail "the build information names no module"
+
+module_dir=$tmp/$MODULE_DIR
+mkdir "$module_dir"
+go -C "$module_dir" mod init "$NOTICES_MODULE" 2>/dev/null
+while IFS="$tab" read -r path version sum new_path new_version new_sum; do
+  if [ "$version" = "$NO_FIELD" ] || [ "$version" = "$NO_VERSION" ]; then fail "$path has no version: the binary was built in a source tree"; fi
+  go -C "$module_dir" mod edit -require="$path@$version"
+  if [ "$new_path" != "$NO_FIELD" ]; then
+    if [ "$new_version" = "$NO_FIELD" ] || [ "$new_sum" = "$NO_FIELD" ]; then fail "$path is replaced by the directory $new_path, which no version names"; fi
+    go -C "$module_dir" mod edit -replace="$path@$version=$new_path@$new_version"
+    path=$new_path version=$new_version sum=$new_sum
+  fi
+  [ "$sum" != "$NO_FIELD" ] || fail "$path@$version has no sum in the build information"
+  printf '%s %s %s\n' "$path" "$version" "$sum" >> "$module_dir/go.sum"
+done < "$tmp/$MODULES_FILE"
+
+# The build the binary had. -mod=mod lets Go add the sums of the go.mod files,
+# which the binary does not carry, to go.sum; the comparison below is what
+# stops a requirement that Go added or raised.
+export CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch"
+GOFLAGS=-mod=mod go -C "$module_dir" list -deps -f "$GO_LIST_MODULE_FORMAT" "$package" > "$tmp/$LISTED_FILE.all"
+LC_ALL=C sort -u "$tmp/$LISTED_FILE.all" | sed '/^$/d' > "$tmp/$LISTED_FILE"
+cut -f 1,2 "$tmp/$MODULES_FILE" | LC_ALL=C sort -u > "$tmp/$MODULES_FILE.sorted"
+if ! cmp -s "$tmp/$LISTED_FILE" "$tmp/$MODULES_FILE.sorted"; then
+  echo "binary_notices.sh: $binary: the modules of $package here (>) are not the modules of the binary (<):" >&2
+  diff "$tmp/$MODULES_FILE.sorted" "$tmp/$LISTED_FILE" >&2 || true
+  exit 1
+fi
+
+NOTICES_FOR=tool "$here/notices.sh" save "$module_dir" "$out" "$package"
+
+while IFS="$tab" read -r path version _; do
+  [ -d "$out/$THIRD_PARTY_DIR/$path" ] || fail "no license was saved for $path@$version"
+done < "$tmp/$MODULES_FILE"
+
+IFS="$tab" read -r module module_version _ < "$tmp/$MODULES_FILE"
+{
+  echo "Licenses for $(basename "$binary"), which this image compiles from the source of"
+  echo "the Go module $module at $module_version ($package, $built_go,"
+  echo "$goos/$goarch)."
+  echo
+  echo "LICENSE: the license of $module."
+  echo "$THIRD_PARTY_DIR/: the license of each Go module compiled into the binary (by module"
+  echo "path), with the other license and notice files beside it (NOTICE, a second"
+  echo "license file, PATENTS, AUTHORS); $THIRD_PARTY_DIR/go/ is the Go standard library and"
+  echo "runtime. The modules and their versions are the ones the binary names:"
+  echo "    go version -m <path of the binary>"
+  echo "The source of each module is the Go module of that name at that version."
+} > "$out/README"

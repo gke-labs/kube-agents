@@ -1,0 +1,21 @@
+# Go modules of a third-party program whose license go-licenses cannot
+# identify, and the license a person read in the module's source. Read by
+# hack/licenses/notices.sh with NOTICES_FOR=tool. For a module on a line that
+# the program links, go-licenses does not look at the module, and the script
+# saves the module's license and notice files itself.
+#
+#   <module>@<version> <SPDX ID> <SHA-256 of the license file> <license file>
+#
+# A line holds for one version. The script fails when the program links the
+# module at another version, when the SPDX ID is not on
+# allowed-licenses-tools.txt, and when the license file in the module's source
+# does not have the SHA-256. A line for a module that the program does not
+# link has no effect: the list is for every such program. To move a line to a
+# new version, read the license file of that version, then change the version
+# and the SHA-256. go-licenses takes a module path as a prefix of package
+# paths, so a line also excepts a module whose path starts with the path of
+# the line.
+
+# The LICENSE is the short notice of the Apache License 2.0 with a copyright
+# line, and not the full text, which go-licenses does not identify.
+github.com/jmespath/go-jmespath@v0.4.0 Apache-2.0 03cfaf331a260694d06227a589cdd2b5fcfab474697b72e250736696c313655a LICENSE

@@ -383,6 +383,45 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
     fi
 
 # The image continues here, on the apt layer above.
+# The license notices of the Go modules that yq, helm, leeway and tofu link.
+# None of the four projects publishes them with a release, so this stage
+# collects them, and it is not shipped. For each program,
+# hack/licenses/binary_notices.sh reads the module list out of the binary that
+# the program's builder stage compiled (`go version -m`: each module, its
+# version and its `h1:` sum), and saves the license and notice files of each
+# of those modules with the go-licenses that hack/licenses/go.mod pins. So the
+# notices are of the modules that ship, at the versions that ship, also after
+# the `go get` of a builder stage raised one, and a pin that moves takes its
+# notices with it. The build fails on a module whose license is not on
+# hack/licenses/allowed-licenses-tools.txt, and on a module with no license
+# file.
+#
+# The source of the modules comes from the module cache of the builder stage,
+# which the RUN mounts and gives to Go as its only proxy: the files the
+# compile read, and no download. Go checks each against the sum the binary
+# has for it. One RUN for each program, so a new pin of one does not collect
+# the others again.
+FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS tool-notices
+ENV GOTOOLCHAIN=local
+COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
+RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
+COPY hack/licenses/notices.sh hack/licenses/binary_notices.sh hack/licenses/allowed-licenses-tools.txt hack/licenses/go-notice-exceptions.txt /licenses/
+ENV GO_LICENSES_BIN=/usr/local/bin/go-licenses GOPROXY=file:///mnt/modules GOSUMDB=off
+RUN --mount=type=bind,from=yq-builder,source=/out,target=/mnt/out \
+    --mount=type=bind,from=yq-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
+    /licenses/binary_notices.sh /mnt/out/yq /out/licenses/yq
+RUN --mount=type=bind,from=helm-builder,source=/out,target=/mnt/out \
+    --mount=type=bind,from=helm-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
+    /licenses/binary_notices.sh /mnt/out/helm /out/licenses/helm
+RUN --mount=type=bind,from=leeway-builder,source=/out,target=/mnt/out \
+    --mount=type=bind,from=leeway-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
+    /licenses/binary_notices.sh /mnt/out/leeway /out/licenses/leeway
+RUN --mount=type=bind,from=tofu-builder,source=/out,target=/mnt/out \
+    --mount=type=bind,from=tofu-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
+    /licenses/binary_notices.sh /mnt/out/tofu /out/licenses/tofu
+# Root's files, which every user reads, as the image ships them.
+RUN chmod -R u=rwX,go=rX /out/licenses
+
 FROM base
 
 # The credential-free utility CLIs: yq and helm (which the agent image carried
@@ -435,8 +474,8 @@ COPY --from=helm-builder --chmod=0644 /out/LICENSE /usr/share/licenses/helm/LICE
 # more modules than kubectl links. The archive is checked against a digest
 # here (the `.sha256` file beside it), which does not differ by architecture.
 # KUBERNETES_TAR_SHA256 moves with every kubectl version. helm, yq, leeway and
-# tofu publish no license files for the Go modules they link, so the image has
-# each tool's own license only.
+# tofu publish no license files for the Go modules they link: the tool-notices
+# stage collects them, and a COPY below, after tofu, brings them.
 ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
@@ -533,6 +572,23 @@ COPY --from=tofu-builder --chmod=0755 /out/tofu /usr/local/bin/tofu
 COPY --from=tofu-builder --chmod=0644 /out/LICENSE /usr/share/licenses/tofu/LICENSE
 RUN test -s /usr/share/licenses/tofu/LICENSE && \
     tofu version
+
+# The license notices of the Go modules that yq, helm, leeway and tofu link,
+# from the tool-notices stage: for each tool a README and third_party/, beside
+# the LICENSE that is there. One COPY for the four, into directories that
+# exist, and after the chmod of the yq and helm directories above, so no
+# later layer holds the files a second time. The RUN proves, for each tool,
+# the README, the license of Go, and the license of the tool's own module
+# among those of the modules it links.
+COPY --from=tool-notices /out/licenses/ /usr/share/licenses/
+RUN test -s /usr/share/licenses/yq/README && test -s /usr/share/licenses/yq/third_party/go/LICENSE && \
+    test -s /usr/share/licenses/yq/third_party/github.com/mikefarah/yq/v4/LICENSE && \
+    test -s /usr/share/licenses/helm/README && test -s /usr/share/licenses/helm/third_party/go/LICENSE && \
+    test -s /usr/share/licenses/helm/third_party/helm.sh/helm/v3/LICENSE && \
+    test -s /usr/share/licenses/leeway/README && test -s /usr/share/licenses/leeway/third_party/go/LICENSE && \
+    test -s /usr/share/licenses/leeway/third_party/github.com/go-steer/leeway/LICENSE && \
+    test -s /usr/share/licenses/tofu/README && test -s /usr/share/licenses/tofu/third_party/go/LICENSE && \
+    test -s /usr/share/licenses/tofu/third_party/github.com/opentofu/opentofu/LICENSE
 
 # In the agent container `python3` resolves through PATH into the Hermes venv,
 # so a shell command there gets these for free; here python3 is the bare base
