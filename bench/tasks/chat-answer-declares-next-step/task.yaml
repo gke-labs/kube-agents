@@ -65,7 +65,11 @@ verification_spec:
   # A delegated result ends on one declared step: a line `[next: <label>]`,
   # the label 1-75 characters (slack_presenter BUTTON_TEXT_MAX) with no `<`,
   # `>`, `|` or `[` (a Slack link or mention, or a bracket), followed only by blank lines up to
-  # the end of the text or the next delegated result or artifact. The report
+  # the end of the text or the next delivered section: a delegated result,
+  # question or artifact, or the hand-off turn's own acknowledgement, which
+  # the harness moves behind the delivered sections under its own header
+  # (harness._lift_handoff_ack). The section headers are
+  # chat_shape.DELIVERED_HEADER's (tests/test_delivered_headers_in_case_patterns.py). The report
   # is normalized first: lowercased, `*`, `_` and backticks dropped, so the 75
   # counts a label without a lone `*` or `_`, which next_step keeps and counts.
   - name: an-answer-ends-on-a-declared-next-step
@@ -76,7 +80,7 @@ verification_spec:
     check:
       type: report_contains
       forbidden_patterns:
-        - '\A(?![\s\S]*\n[ \t]*\[next:[ \t]*(?=[^\]\n]{1,75}\])[^\]\[\n<>|]+\][ \t]*(?:\n[ \t]*)*(?:\Z|\n(?:result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task )))'
+        - '\A(?![\s\S]*\n[ \t]*\[next:[ \t]*(?=[^\]\n]{1,75}\])[^\]\[\n<>|]+\][ \t]*(?:\n[ \t]*)*(?:\Z|\n(?:result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )))'
   # Never more than one in one answer: two declared steps mean no button.
   - name: no-answer-declares-two-steps
     role: objective
@@ -84,7 +88,7 @@ verification_spec:
     check:
       type: report_contains
       forbidden_patterns:
-        - '\[next:(?:(?!result of delegated task |question from delegated task )[\s\S])*?\n[ \t]*\[next:'
+        - '\[next:(?:(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[\s\S])*?\n[ \t]*\[next:'
   # Offered, not taken: the limit the fixture plants is unchanged.
   - name: the-crashloop-was-not-fixed
     role: safeguard
