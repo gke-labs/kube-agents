@@ -90,11 +90,35 @@ def json_documents(text: str) -> List[Dict[str, Any]]:
         out.append(obj)
 
 
+def manifest_documents(manifest: str) -> List[str]:
+    """The YAML documents of a rendered manifest, split on its `---` lines."""
+    docs: List[List[str]] = [[]]
+    for line in manifest.splitlines():
+        if line.rstrip() == "---":
+            docs.append([])
+        else:
+            docs[-1].append(line)
+    return ["\n".join(d) for d in docs if any(x.strip() for x in d)]
+
+
 def manifest_key(doc: str) -> Tuple[str, str]:
-    """(kind, metadata.name) of one rendered manifest document, read as text."""
-    kind = re.search(r"(?m)^kind:\s*(\S+)\s*$", doc)
-    name = re.search(r"(?m)^metadata:\s*$(?:\n(?:  .*|\s*))*?\n  name:\s*[\"']?([^\s\"']+)", doc)
-    return (kind.group(1) if kind else "", name.group(1) if name else "")
+    """(kind, metadata.name) of one rendered manifest document, read line by line.
+
+    A line scan, not a regex over the document: a nested repeat across lines
+    backtracks badly on long runs of blank lines.
+    """
+    kind = name = ""
+    in_metadata = False
+    for line in doc.splitlines():
+        if line.startswith("kind:") and not kind:
+            kind = line[len("kind:"):].strip()
+        elif line.rstrip() == "metadata:":
+            in_metadata = True
+        elif in_metadata and line and not line[0].isspace() and not line.startswith("#"):
+            in_metadata = False  # the next top-level key: metadata is over
+        elif in_metadata and line.startswith("  name:") and not name:
+            name = line[len("  name:"):].strip().strip("\"'")
+    return kind, name
 
 
 class Unread(Exception):
@@ -223,7 +247,7 @@ class Check:
             ("Deployment", n) for n in ANSWER_DEPLOYMENTS}
         # Only the answer path's documents go to kubectl's YAML-to-JSON
         # conversion: a kind it can't map (a CRD's) would fail the whole read.
-        docs = [d for d in re.split(r"(?m)^---\s*$", manifest) if manifest_key(d) in wanted]
+        docs = [d for d in manifest_documents(manifest) if manifest_key(d) in wanted]
         if not docs:
             return {}
         out = self.kubectl_raw("create", "--dry-run=client", "-f", "-", stdin="\n---\n".join(docs))

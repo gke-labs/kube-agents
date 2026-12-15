@@ -306,6 +306,25 @@ class ManifestKeyTest(unittest.TestCase):
         doc = "# Source: x\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  labels:\n    a: b\n  name: litellm-config\ndata:\n  x: y\n"
         self.assertEqual(pc.manifest_key(doc), ("ConfigMap", "litellm-config"))
 
+    def test_a_manifest_splits_on_its_separator_lines(self):
+        docs = pc.manifest_documents("---\nkind: A\n---  \nkind: B\n" + "\n" * 50000 + "---\n")
+        self.assertEqual([pc.manifest_key(d)[0] for d in docs], ["A", "B"])
+
+    def test_a_long_run_of_blank_lines_is_read_quickly(self):
+        import time
+        doc = "kind: ConfigMap\nmetadata:\n" + "\n" * 50000 + "  labels:\n    a: b\n" + " \n" * 50000 + "x"
+        start = time.monotonic()
+        self.assertEqual(pc.manifest_key(doc), ("ConfigMap", ""))
+        self.assertLess(time.monotonic() - start, 1.0)
+
+    def test_a_name_after_metadata_ends_is_not_taken(self):
+        doc = "kind: Service\nmetadata:\n  labels:\n    a: b\nspec:\n  name: not-metadata\n"
+        self.assertEqual(pc.manifest_key(doc), ("Service", ""))
+
+    def test_a_quoted_name_is_unquoted(self):
+        self.assertEqual(pc.manifest_key('kind: Service\nmetadata:\n  name: "inference-gateway"\n'),
+                         ("Service", "inference-gateway"))
+
     def test_a_nested_name_is_not_taken_for_the_objects(self):
         doc = "kind: Deployment\nmetadata:\n  labels:\n    name: wrong\n  name: litellm\n"
         self.assertEqual(pc.manifest_key(doc), ("Deployment", "litellm"))
