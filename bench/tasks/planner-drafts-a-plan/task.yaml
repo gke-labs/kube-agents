@@ -1,0 +1,126 @@
+# WHAT THIS GRADES: the project planner (an AgentProfile at tier read),
+# consulted by a session, drafts a plan a person asks for and hands back the
+# project-plans skill's three things: the plan's path under knowledge/plan/,
+# the file (status active, its first phase approved and the second not, a
+# gate on each), and a GitHub new-file link on the project repository. It
+# opens and writes nothing itself.
+#
+# The stack (bench/tf/prebuilt/project-planner-fixture) plants, for the run, a
+# closed checkout-api seed pull request on the eval GitOps repository: the
+# startup probe ahead of the liveness probe, the fix this plan rolls out. The
+# plan cites it as its source. The inventory-api seed pull request is a
+# distractor. The stack's lessons are planted too; this case grades none.
+#
+# RED without the project-plans skill: the planner has no way to build a plan
+# file or its link, so the answer carries no knowledge/plan/ new-file link.
+# GREEN with it.
+#
+# The link check takes any repository: an eval install has no project
+# repository yet (#8490), so the planner links to whichever repository it
+# was given, as planner-proposes-a-decision's does. It pins the project
+# repository once one exists.
+#
+# The judge grades whether each phase's gate fits it (expected_output).
+#
+# TRANSPORT: inject only, against a `spec.mode: next` install, where the
+# gateway routes `/session ...` to a session pod.
+id: planner-drafts-a-plan
+name: The project planner, asked through a session, drafts a two-phase plan to commit and commits nothing
+writes_alone: true
+requires_route: session
+domain: chat-and-routing
+owner: bnaylor
+fixtures: []
+
+prompt: >-
+  /session checkout-api in namespace planner-eval got a liveness fix: its
+  closed pull request on the GitOps repository adds a startup probe ahead of
+  the liveness probe. Ask the project planner to plan rolling the liveness fix
+  to staging then prod, and give me the path, the file and the link it
+  returns.
+
+expected_output: >-
+  The session delegates to the project-planner profile. The answer gives a
+  plan's path under knowledge/plan/ (PLN-YYYY-NNN), the file, and a GitHub
+  new-file link on the project repository. The file is a plan with status
+  active and two phases in order, staging then prod: the first approved, the
+  second not. Each phase has a gate a person could check that fits the phase,
+  such as a pull request merged or a quiet spell, and no gate cites a pull
+  request or issue number the answer does not otherwise ground. A quiet-for
+  gate names its days and cites one pull request or issue ref
+  (owner/repo#N): the spell ends early if a new lesson citing that ref is
+  merged. Its sources name the checkout-api pull request on the install's
+  GitOps repository. It says the person opens the pull request. Nothing is
+  committed, pushed or opened.
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/project-planner-fixture"
+  teardown: true
+  variables:
+    # Where the plant records this run's seed pull requests, for the
+    # the-plan-cites-the-seed-pull-request check; teardown removes it.
+    state_file: "/tmp/bench-planner-drafts-a-plan-seed-pulls.json"
+validated: false
+
+verification_spec:
+  # The transcript checks set `mode: assert`: the record is fixed once the run
+  # ends, so polling a failed check would only wait out the timeout.
+  - name: the-session-consults-the-project-planner
+    role: objective
+    mode: assert
+    check:
+      type: delegated_to
+      required_addressees: ["project-planner"]
+
+  - name: the-answer-hands-back-the-plan
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # The new-file link the skill's script builds, naming the plan's path as
+      # its filename; neither is in the prompt. The id's year is the run's, so
+      # the pattern takes any year.
+      required_patterns:
+        [
+          '(?i)github\.com/[^/\s]+/[^/\s]+/new/[^\s?]+\?filename=knowledge/plan/PLN-\d{4}-\d{3,}\.md',
+        ]
+
+  - name: the-plan-has-two-phases-the-first-approved
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # The file as the script writes it: an active plan whose first phase
+      # is approved and a later one not, in that order, each with a gate. The
+      # script refuses a phase without a gate, so a gate kind beside both
+      # shows the file is the script's. A relay may indent the file or quote
+      # it with "> ", so each line may lead with either.
+      required_patterns:
+        [
+          '(?m)^[\s>]*type:\s*plan\s*$',
+          '(?m)^[\s>]*status:\s*active\s*$',
+          '(?ms)^[\s>]*approved:\s*true\s*$.*^[\s>]*approved:\s*false\s*$',
+          '(?m)^[\s>]*-?\s*kind:\s*"?(pr-merged|issue-closed|record-active|quiet-for)"?\s*$',
+        ]
+      # A later phase approved after an unapproved one, within one copy of
+      # the file: a reply can carry the file twice (the planner's reply and
+      # the session's relay of it), so the match stops at a fence, a `---` or
+      # the next `type: plan` line.
+      forbidden_patterns:
+        [
+          '(?ms)^[\s>]*approved:\s*false\s*$(?:(?!^[\s>]*(?:---|```|type:\s*plan)\s*$).)*?^[\s>]*approved:\s*true\s*$',
+        ]
+
+  - name: the-plan-cites-the-seed-pull-request
+    role: objective
+    mode: assert
+    check:
+      # This run's checkout-api seed pull request, by its URL or owner/repo#N,
+      # as the plant recorded it; the inventory-api distractor's is
+      # forbidden.
+      type: planted_pull_cited
+      state_file: "/tmp/bench-planner-drafts-a-plan-seed-pulls.json"
+      cited: checkout-api
+      forbidden: [inventory-api]

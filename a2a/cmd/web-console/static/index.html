@@ -2813,6 +2813,9 @@
                 <dt>Cluster</dt>
                 <dd id="about-cluster">&hellip;</dd>
               </dl>
+              <h3>Model spend by caller class</h3>
+              <dl id="about-spend-classes"></dl>
+              <p class="about-caption" id="about-spend-caption"></p>
               <h3>Scoped Projects &amp; Clusters</h3>
               <div class="roster-list" id="about-scope"></div>
               <h3>Install &amp; environment</h3>
@@ -6462,6 +6465,99 @@
         renderScopeSection();
       }
 
+      // spendByClass turns the usage block into the About pane's split by
+      // caller class: one row per class and a caption that says what period
+      // the rows cover. The rows are always LiteLLM's counters since each
+      // replica last restarted, so beside a since-install headline the
+      // caption names the figure they add up to instead. With no row to
+      // show it gives the server's reason when the scrape read nothing, and
+      // with no usage block at all it says only that. That caption shows
+      // only while no request has succeeded: after a refresh that fails the
+      // pane keeps the last rows, as the other About fields do.
+      function spendByClass(u) {
+        // The caller class the gateway's auth hook gives a call that sent
+        // no key or a placeholder.
+        const KEYLESS_CLASS = "keyless";
+        if (!u) {
+          return {
+            rows: [],
+            caption:
+              "The console has no usage figures, so there is no split to show.",
+          };
+        }
+        const rows = (u.by_class || []).map((row) => {
+          let label = row.class;
+          if (row.kind === "unlabelled") label = "No caller class";
+          if (row.kind === "other") label = `Other classes (${row.classes})`;
+          return {
+            label,
+            value: `${formatUSD(row.spend_usd)} · ${formatCount(row.total_tokens)} tokens`,
+          };
+        });
+        const unread = "Replicas that were not read are not counted.";
+        if (rows.length === 0) {
+          if (!u.replicas_read) {
+            const why =
+              u.error ||
+              "No LiteLLM replica answered, so there is no split to show.";
+            return { rows, caption: why };
+          }
+          const none = [
+            "LiteLLM has counted no model calls since it last restarted.",
+          ];
+          if (u.replicas_read < u.replicas_found) none.push(unread);
+          return { rows, caption: none.join(" ") };
+        }
+        const parts = [
+          `Since LiteLLM last restarted, from ${u.replicas_read} of ${u.replicas_found} replicas.`,
+        ];
+        // Two figures that print the same would make the sentence contradict
+        // itself, so it is left out then.
+        if (
+          u.source === "platformagent" &&
+          u.live &&
+          formatUSD(u.live.spend_usd) !== formatUSD(u.spend_usd)
+        ) {
+          parts.push(
+            `These rows add up to ${formatUSD(u.live.spend_usd)}, not to the banner's ${formatUSD(u.spend_usd)}, which counts since install.`,
+          );
+        }
+        if (u.replicas_read < u.replicas_found) {
+          parts.push(unread);
+        }
+        const classRows = (u.by_class || []).filter((row) => !row.kind);
+        if (classRows.length > 0) {
+          parts.push(
+            "Each named row is one of the inference gateway's caller classes.",
+          );
+        }
+        if (classRows.some((row) => row.class === KEYLESS_CLASS)) {
+          parts.push(
+            "keyless holds the calls that sent no key or a placeholder: callers that are given no key today, and keyed callers until the gateway serves their key.",
+          );
+        }
+        if ((u.by_class || []).some((row) => row.kind === "unlabelled")) {
+          parts.push(
+            "No caller class holds the calls LiteLLM recorded without one.",
+          );
+        }
+        return { rows, caption: parts.join(" ") };
+      }
+
+      function renderSpendByClass() {
+        const split = spendByClass((lastInsights || {}).usage);
+        const list = $("about-spend-classes");
+        list.replaceChildren();
+        split.rows.forEach((row) => {
+          const dt = document.createElement("dt");
+          dt.innerText = row.label;
+          const dd = document.createElement("dd");
+          dd.innerText = row.value;
+          list.append(dt, dd);
+        });
+        $("about-spend-caption").innerText = split.caption;
+      }
+
       function renderAbout() {
         const data = lastInsights || {};
         const model = data.model || {};
@@ -6478,6 +6574,7 @@
         $("about-cluster").innerText =
           [c.name, c.location, c.project].filter(Boolean).join(" · ") ||
           "Not reported";
+        renderSpendByClass();
         const id = data.identity || {};
         $("id-ksa").innerText = id.kubernetes_service_account || "Not recorded";
         $("id-gsa").innerText =
