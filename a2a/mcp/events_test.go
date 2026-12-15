@@ -269,8 +269,6 @@ func waitCursor(t *testing.T, e *Events, n uint64) {
 	}
 }
 
-// cursorReaches reports whether the cursor reached n within the wait. It
-// fails nothing itself, so it can run off the test goroutine.
 // frameKept waits until e keeps the frame with messageID for token.
 func frameKept(e *Events, token, messageID string, within time.Duration) bool {
 	deadline := time.Now().Add(within)
@@ -286,6 +284,8 @@ func frameKept(e *Events, token, messageID string, within time.Duration) bool {
 	}
 }
 
+// cursorReaches reports whether the cursor reached n within the wait. It
+// fails nothing itself, so it can run off the test goroutine.
 func cursorReaches(e *Events, n uint64, within time.Duration) bool {
 	deadline := time.Now().Add(within)
 	for e.Cursor() < n {
@@ -598,9 +598,9 @@ func TestTheListenerDrainsABurst(t *testing.T) {
 		// report itself. A count of frames heard isn't that: the gateway's
 		// earlier result frame is kept and counted too (#9895), so a count
 		// of burst+1 was reached one frame before the report. The turn
-		// notes the result on its own subscription, which isn't behind the
-		// burst, so a result sent on the count could end the gathering
-		// before the listener kept the report.
+		// notes the result on its own subscription, which drains the same
+		// burst faster than the listener, so a result sent on the count could
+		// end the gathering before the listener kept the report.
 		e := <-heard
 		kept := frameKept(e, token, "n-real", burstDrainWait)
 		drained <- drain{kept, e.Cursor(), time.Since(start)}
@@ -617,7 +617,7 @@ func TestTheListenerDrainsABurst(t *testing.T) {
 		if !d.kept {
 			t.Errorf("during a turn the listener hadn't kept the report after %s (cursor %d)", d.took, d.cursor)
 		} else {
-			t.Logf("during a turn, published and drained %d frames in %s", burst+1, d.took)
+			t.Logf("during a turn, published %d frames and the listener kept the report in %s", burst+1, d.took)
 		}
 	case <-time.After(MaxTurnWait):
 		t.Fatal("the fake gateway never posted the burst")
