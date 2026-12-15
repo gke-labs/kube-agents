@@ -71,8 +71,8 @@ A field under `optional` can be set in the release that adds it.
   top-level field, so such a field stays at the top level, where an older
   worker refuses the persona instead of ignoring the field.
 - The block doesn't nest. Validating refuses an `optional` key inside
-  it. A worker ignores and logs one, as it does any key it doesn't know,
-  and reads nothing inside it.
+  it, in any case. A worker ignores and logs one, as it does any key it
+  doesn't know, and reads nothing inside it.
 - Only a field whose absence costs reliability or quality belongs under
   `optional`, never one whose absence weakens safety.
 - The block tolerates keys a worker doesn't know, not values it rejects.
