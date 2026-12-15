@@ -780,3 +780,59 @@ func TestEverySecretSourcedWorkerVariableIsNamedForTheWorker(t *testing.T) {
 		t.Errorf("a container with no Secret-sourced variable gained %d entries", len(got)-1)
 	}
 }
+
+// Every worker pod, the warm pool's and the Job template's alike, says
+// whether its profile is scriptsOnly: A2A_PROFILE_SCRIPTS_ONLY, "true" for a
+// scriptsOnly profile and present but empty for any other, so an image's ENV
+// can't turn it on. It is the only entry of that name, and it comes after
+// every entry built from the profile's own fields (its tools' PATH, its
+// model, its harness), so the operator's value is the one that holds. The
+// container takes no envFrom that could carry it either.
+func TestEveryWorkerPodSaysWhetherItsProfileIsScriptsOnlyAfterTheProfilesOwnEntries(t *testing.T) {
+	// The worker adapter's lib.EnvProfileScriptsOnly, by its literal name:
+	// the two modules share no constant, so each side's test names it.
+	const scriptsOnlyEnv = "A2A_PROFILE_SCRIPTS_ONLY"
+	agent := a2aTestAgent()
+	for _, scriptsOnly := range []bool{false, true} {
+		profile := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
+			p.Spec.ScriptsOnly = scriptsOnly
+			p.Spec.Harness.Model = "model-x"
+			p.Spec.Harness.Type = coreAgentHarnessType
+			p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "jq", Image: "registry.example/jq:1"}}
+		})
+		want := ""
+		if scriptsOnly {
+			want = "true"
+		}
+		pool := buildProfilePool(agent, &profile, "read", agentProfileServiceAccountName(&profile, "read"), true)
+		for path, c := range map[string]corev1.Container{
+			"pool": pool.Spec.Template.Spec.Containers[0],
+			"job":  buildProfileJobTemplateAt(agent, &profile, "read", true, "task-signing-key").Spec.Containers[0],
+		} {
+			if len(c.EnvFrom) != 0 {
+				t.Errorf("scriptsOnly %v, %s: the worker takes envFrom %+v", scriptsOnly, path, c.EnvFrom)
+			}
+			at, n := -1, 0
+			for i, e := range c.Env {
+				if e.Name == scriptsOnlyEnv {
+					at, n = i, n+1
+				}
+			}
+			if n != 1 {
+				t.Fatalf("scriptsOnly %v, %s: %d entries named %s, want 1", scriptsOnly, path, n, scriptsOnlyEnv)
+			}
+			if got := c.Env[at]; got.Value != want || got.ValueFrom != nil {
+				t.Errorf("scriptsOnly %v, %s: %s=%q (from %v), want %q", scriptsOnly, path, scriptsOnlyEnv, got.Value, got.ValueFrom, want)
+			}
+			for _, name := range []string{"PATH", "A2A_MODEL", "A2A_HARNESS", "A2A_HARNESS_UNISOLATED"} {
+				i := slices.IndexFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == name })
+				if i < 0 {
+					t.Fatalf("scriptsOnly %v, %s: no %s entry, so this compared nothing", scriptsOnly, path, name)
+				}
+				if i > at {
+					t.Errorf("scriptsOnly %v, %s: %s (entry %d) comes after %s (entry %d); the operator's entry must come after the profile's own", scriptsOnly, path, name, i, scriptsOnlyEnv, at)
+				}
+			}
+		}
+	}
+}

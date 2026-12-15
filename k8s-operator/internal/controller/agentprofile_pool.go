@@ -51,6 +51,15 @@ const (
 	profileWorkerDelegateToolEnv = "A2A_DELEGATE_TOOL"
 	profileWorkerDelegateToolOff = "off"
 	profileWorkerDelegatesEnv    = "A2A_PROFILE_DELEGATES"
+	// profileWorkerScriptsOnlyEnv and profileWorkerScriptsOnlyOn are
+	// lib.EnvProfileScriptsOnly and its one "on" value in a2a (the modules
+	// share no constant; a2a/worker-adapter's
+	// TestTheOperatorRendersTheWorkersScriptsOnlyEntry holds the two
+	// spellings together). Rendered on every worker pod, "true" for a
+	// scriptsOnly profile and empty for every other, as the worker's gate on a
+	// script run's delegate socket.
+	profileWorkerScriptsOnlyEnv = "A2A_PROFILE_SCRIPTS_ONLY"
+	profileWorkerScriptsOnlyOn  = "true"
 	// profileWorkerRestartAfterTaskEnv and profileWorkerRestartAfterTaskOn
 	// are the worker adapter's EnvProfileRestartAfterTask turned on: a
 	// worker that reads the entry ends after each task that reached its
@@ -693,6 +702,19 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 	// task's files never reach the next on a warm pod. The list is derived
 	// from the mounts, so a writable mount added later is on it too.
 	env = append(env, corev1.EnvVar{Name: profileWorkerResetPathsEnv, Value: strings.Join(profileWorkerResetPaths(mounts, volumes), ":")})
+	// Whether the profile is scriptsOnly, which the worker reads as one of
+	// the gates on a script run's delegate socket (the env check is the
+	// gate; a script running only in a one-shot Job is the backstop under
+	// it). On every pod, empty for any other profile, so an image's ENV can't
+	// set it, as with A2A_HARNESS_UNISOLATED above; and after every entry
+	// built from the profile's own fields (PATH, A2A_MODEL, A2A_HARNESS), so
+	// the operator's value is the one that holds. The container takes no
+	// envFrom.
+	scriptsOnly := ""
+	if profile.Spec.ScriptsOnly {
+		scriptsOnly = profileWorkerScriptsOnlyOn
+	}
+	env = append(env, corev1.EnvVar{Name: profileWorkerScriptsOnlyEnv, Value: scriptsOnly})
 
 	res := profile.Spec.Resources
 	ephemeral := profileWorkerEphemeralStorage(volumes)
