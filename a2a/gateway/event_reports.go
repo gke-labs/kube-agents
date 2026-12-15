@@ -57,16 +57,17 @@ func recordsEventRun(rec *SessionRecord, ref TaskRef, muted bool) bool {
 
 // eventRecordedElsewhere is an event record's Status when the run's
 // delivery is the scheduled delivery's (deliversRunReport: a thread
-// delivery): the post, and its outcome, are on the run's record in
-// SCHEDULED_REPORTS under the same key.
+// delivery, or an alert route's chat delivery): the post, and its outcome,
+// are on the run's record in SCHEDULED_REPORTS under the same key.
 const eventRecordedElsewhere = "scheduled_delivery"
 
 // recordEventReport writes an event trigger's finished run to EVENT_REPORTS,
 // keyed <jobKey>.<taskID> as a schedule's run is (scheduledRunJobKey). The
 // record has the run's report as the conversation would have read it
 // (scheduledReportFrom), no delivery fields, and the status local (kept,
-// never posted from here), or eventRecordedElsewhere for a thread delivery,
-// whose post is recorded in SCHEDULED_REPORTS.
+// never posted from here), or eventRecordedElsewhere for a thread delivery
+// and for an alert route's chat delivery, whose post is recorded in
+// SCHEDULED_REPORTS.
 func (g *Gateway) recordEventReport(ctx context.Context, rec *SessionRecord, ref TaskRef, taskID string, s lib.StatusUpdate, result string) {
 	reason := ""
 	if s.Status.Message != nil {

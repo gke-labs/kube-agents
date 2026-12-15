@@ -168,7 +168,8 @@ func eventReportVisible(*ScheduledReport, TaskRequester, string) bool { return t
 
 // scheduledReportVisible decides one SCHEDULED_REPORTS record for #scheduled.
 // Only a schedule's own runs are listed: an event run that took a thread
-// delivery is recorded here too, and #alerts lists it from EVENT_REPORTS.
+// delivery, and an alert route's run that took a chat delivery, are recorded
+// here too, and #alerts lists them from EVENT_REPORTS.
 func scheduledReportVisible(r *ScheduledReport, person TaskRequester, tier string) bool {
 	if !strings.HasPrefix(r.TriggerName, lib.TriggerSourceSchedule+"/") {
 		return false

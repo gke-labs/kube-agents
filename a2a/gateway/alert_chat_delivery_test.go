@@ -1,0 +1,354 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
+)
+
+// The delivery of an alert route's run that names a chat delivery
+// (docs/designs/scheduling-on-profiles.md, section 4, item 6).
+
+const (
+	alertTrigger      = "alert-webhook/datadog-prod"
+	alertRunKey       = alertTrigger + "/3f9a1c"
+	alertConversation = triggerConversationPrefix + alertRunKey
+	alertJobKey       = "datadog-prod-3f9a1c"
+	alertReportText   = "Checkout pods are out of memory.\n\nOption A: raise the memory limit.\nOption B: roll back the release."
+)
+
+// alertPost is one post an alertReporter took.
+type alertPost struct {
+	thread, text string
+	chat         json.RawMessage
+}
+
+// alertReporter is a Slack home channel that opens a thread for each new
+// message (t1, t2, ...) and replies on the thread it is given.
+type alertReporter struct {
+	mu     sync.Mutex
+	posts  []alertPost
+	opened int
+}
+
+func (f *alertReporter) homeChannel() string { return "C0HOME" }
+
+func (f *alertReporter) Backend() string { return lib.NotifyPlatformSlack }
+
+func (f *alertReporter) postHomeReport(_ context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.posts = append(f.posts, alertPost{thread, text, chat})
+	if thread == "" {
+		f.opened++
+		thread = fmt.Sprintf("t%d", f.opened)
+	}
+	return homePost{Platform: lib.NotifyPlatformSlack, ChatID: home, ThreadID: thread, MessageID: "m" + thread}, nil
+}
+
+func (f *alertReporter) all() []alertPost {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]alertPost(nil), f.posts...)
+}
+
+// alertRun is a finished run of an alert route whose delivery mode is mode.
+func alertRun(taskID, mode string) (*SessionRecord, TaskRef, lib.StatusUpdate) {
+	d := &lib.ScheduleDelivery{Mode: mode, JobKey: alertJobKey}
+	rec := &SessionRecord{Key: alertConversation, Delivery: d}
+	ref := TaskRef{ID: taskID, Addressee: "cluster", Delivery: d, TriggerOrigin: lib.TriggerOriginBuiltin,
+		Requester: &TaskRequester{Backend: triggerRequesterBackend, Subject: alertTrigger}}
+	return rec, ref, lib.StatusUpdate{TaskID: taskID, Status: lib.TaskStatus{State: lib.StateCompleted}, Final: true}
+}
+
+// alertRig is a rig whose gateway posts to an alertReporter on a test clock,
+// keeping incidents in a recorder.
+func alertRig(t *testing.T) (*rig, *alertReporter, *testClock, *incidentRecorder) {
+	t.Helper()
+	r := startRig(t)
+	home := &alertReporter{}
+	clock := &testClock{at: time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC)}
+	incidents := &incidentRecorder{}
+	r.g.setHomeReporters(home)
+	r.g.scheduleClock = clock.now
+	r.g.reportIncidents = incidents
+	return r, home, clock, incidents
+}
+
+// deliverAlert delivers one alert chat run that ended in state with result
+// on r, failing the test if it is handed back, and returns its record.
+func deliverAlert(t *testing.T, r *rig, taskID, result string, state lib.TaskState) *ScheduledReport {
+	t.Helper()
+	rec, ref, s := alertRun(taskID, lib.ScheduleDeliveryChat)
+	s.Status.State = state
+	if r.g.deliverScheduledReport(context.Background(), rec, ref, taskID, s, result, terminalTry{redeliverable: true, delivery: 1}) {
+		t.Fatalf("%s was handed back", taskID)
+	}
+	return readScheduledReport(t, r, alertJobKey, taskID)
+}
+
+// scheduleThreadAt is the thread recorded under key, nil for none.
+func scheduleThreadAt(t *testing.T, g *Gateway, key string) *ScheduleThread {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	thread, _, _, err := getScheduleThread(g.threadStore(ctx), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return thread
+}
+
+// An alert route's run with a chat delivery posts the text of its result to
+// the home channel, records its thread under the job key alone, with no
+// date, and keeps the report of the post. A later post of the same job key,
+// on another UTC day, replies in that thread.
+func TestAnAlertChatRunPostsItsResultInTheOneThreadOfItsJobKey(t *testing.T) {
+	t.Parallel()
+	r, home, clock, incidents := alertRig(t)
+	rep := deliverAlert(t, r, "task-00000000000000a1", alertReportText, lib.StateCompleted)
+	if rep == nil || rep.Status != scheduledPosted || rep.ChatID != "C0HOME" || rep.ThreadID != "t1" || rep.TriggerName != alertTrigger {
+		t.Fatalf("record = %+v, want posted in t1 for %s", rep, alertTrigger)
+	}
+	posts := home.all()
+	if len(posts) != 1 || posts[0].thread != "" || posts[0].text != alertReportText || len(posts[0].chat) != 0 {
+		t.Fatalf("posts = %+v, want the text of the result once, as a new message", posts)
+	}
+	if got := scheduleThreadAt(t, r.g, alertJobKey); got == nil || got.ThreadID != "t1" || got.ChatID != "C0HOME" {
+		t.Fatalf("thread under the job key alone = %+v, want t1", got)
+	}
+	if got := scheduleThreadAt(t, r.g, scheduleThreadKey(alertJobKey, clock.now())); got != nil {
+		t.Fatalf("a thread is recorded under the job key and the UTC day: %+v", got)
+	}
+	want := lib.NotifyPlatformSlack + "|C0HOME|t1|" + alertReportText
+	if kept := incidents.all(); len(kept) != 1 || kept[0] != want {
+		t.Fatalf("incidents = %q, want the report kept for its thread", kept)
+	}
+
+	clock.set(clock.now().Add(26 * time.Hour))
+	deliverAlert(t, r, "task-00000000000000a2", "The memory limit is raised.", lib.StateCompleted)
+	posts = home.all()
+	if len(posts) != 2 || posts[1].thread != "t1" || posts[1].text != "The memory limit is raised." {
+		t.Fatalf("posts = %+v, want the next day's post as a reply in t1", posts)
+	}
+}
+
+// An alert run that did not complete posts the gateway's failure line, as a
+// schedule's run does.
+func TestAnAlertChatRunThatFailedPostsTheFailureLine(t *testing.T) {
+	t.Parallel()
+	r, home, _, _ := alertRig(t)
+	rep := deliverAlert(t, r, "task-00000000000000b1", "", lib.StateFailed)
+	if rep == nil || rep.Status != scheduledPosted || rep.State != lib.StateFailed {
+		t.Fatalf("record = %+v, want a failed run that posted", rep)
+	}
+	want := terminalNotice(lib.StateFailed, "")
+	if posts := home.all(); len(posts) != 1 || posts[0].text != want || len(posts[0].chat) != 0 {
+		t.Fatalf("posts = %+v, want %q once", posts, want)
+	}
+}
+
+// With no home channel the alert run posts nothing, and its report is kept
+// in the store as stored_no_home.
+func TestAnAlertChatRunWithNoHomeChannelIsStored(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	home := &fakeHomeReporter{home: ""}
+	r.g.setHomeReporters(home)
+	rep := deliverAlert(t, r, "task-00000000000000d1", alertReportText, lib.StateCompleted)
+	if rep == nil || rep.Status != scheduledStoredNoHome || rep.Text != alertReportText {
+		t.Fatalf("record = %+v, want stored_no_home with the report", rep)
+	}
+	if posts := home.calls(); len(posts) != 0 {
+		t.Fatalf("posted %q", posts)
+	}
+}
+
+// Which runs go through the delivery: each run of a schedule, an event run
+// with a thread delivery, and an alert route's run with a chat delivery. The
+// run of another event kind with a chat delivery does not, as before.
+func TestOnlyAnAlertRouteDeliversAnEventRunWithAChatDelivery(t *testing.T) {
+	t.Parallel()
+	entry := func(trigger, mode string) TaskRef {
+		return TaskRef{ID: "task-00000000000000e1", Delivery: &lib.ScheduleDelivery{Mode: mode, JobKey: "job"},
+			Requester: &TaskRequester{Backend: triggerRequesterBackend, Subject: trigger}}
+	}
+	for _, c := range []struct {
+		name, conversation, trigger, mode string
+		delivers, alert                   bool
+	}{
+		{"a schedule's run", scheduleConversation, "schedule/compliance-audit", lib.ScheduleDeliveryChat, true, false},
+		{"an alert run, chat", alertConversation, alertTrigger, lib.ScheduleDeliveryChat, true, true},
+		{"an alert run, local", alertConversation, alertTrigger, lib.ScheduleDeliveryLocal, false, false},
+		{"an alert run, thread", alertConversation, alertTrigger, lib.ScheduleDeliveryThread, true, false},
+		{"another event kind, chat", "trigger:event-watcher/k8s-event/evt-1", "event-watcher/k8s-event", lib.ScheduleDeliveryChat, false, false},
+		{"another event kind, thread", "trigger:event-watcher/k8s-event/evt-1", "event-watcher/k8s-event", lib.ScheduleDeliveryThread, true, false},
+		{"a source whose name only starts like the alert source", "trigger:alert-webhooks/k8s/evt-1", "alert-webhooks/k8s", lib.ScheduleDeliveryChat, false, false},
+		{"a schedule named like the alert source", "trigger:schedule/kubeagents-system/alert-webhook", "schedule/alert-webhook", lib.ScheduleDeliveryChat, true, false},
+		{"a chat conversation", "slack:C0HOME:1763100000.000100", alertTrigger, lib.ScheduleDeliveryChat, false, false},
+	} {
+		rec, ref := &SessionRecord{Key: c.conversation}, entry(c.trigger, c.mode)
+		if got := deliversRunReport(rec, ref); got != c.delivers {
+			t.Errorf("%s: deliversRunReport = %v, want %v", c.name, got, c.delivers)
+		}
+		if got := alertChatRun(rec, ref); got != c.alert {
+			t.Errorf("%s: alertChatRun = %v, want %v", c.name, got, c.alert)
+		}
+	}
+	// A run with no delivery on its entry reads the conversation's.
+	rec := &SessionRecord{Key: alertConversation, Delivery: &lib.ScheduleDelivery{Mode: lib.ScheduleDeliveryChat, JobKey: alertJobKey}}
+	ref := TaskRef{Requester: &TaskRequester{Backend: triggerRequesterBackend, Subject: alertTrigger}}
+	if !alertChatRun(rec, ref) || !deliversRunReport(rec, ref) {
+		t.Error("an alert run whose delivery is on the conversation alone is not delivered")
+	}
+	// A run whose entry names no trigger is no alert run.
+	if alertChatRun(rec, TaskRef{}) {
+		t.Error("a run with no recorded trigger reads as an alert run")
+	}
+}
+
+// A schedule's run keeps the thread key of its job key and the UTC day.
+func TestAScheduledRunKeepsTheThreadKeyOfItsDay(t *testing.T) {
+	t.Parallel()
+	r, home, clock, _ := alertRig(t)
+	const taskID = "task-00000000000000f1"
+	rec, ref, s := scheduledChatRun(taskID)
+	if r.g.deliverScheduledReport(context.Background(), rec, ref, taskID, s, "Two findings.", terminalTry{redeliverable: true, delivery: 1}) {
+		t.Fatal("handed back")
+	}
+	if posts := home.all(); len(posts) != 1 || posts[0].text != "Two findings." {
+		t.Fatalf("posts = %+v, want the report once", posts)
+	}
+	if got := scheduleThreadAt(t, r.g, scheduleThreadKey("compliance-audit", clock.now())); got == nil || got.ThreadID != "t1" {
+		t.Fatalf("day thread = %+v, want t1", got)
+	}
+	if got := scheduleThreadAt(t, r.g, "compliance-audit"); got != nil {
+		t.Fatalf("a thread is recorded under the job key alone: %+v", got)
+	}
+}
+
+// An event run with a thread delivery posts into the thread it names, as
+// before, and records no thread under its job key.
+func TestAThreadDeliveryOfAnEventRunRecordsNoThreadUnderItsJobKey(t *testing.T) {
+	t.Parallel()
+	r, home, _, _ := threadRig(t)
+	const taskID = "task-00000000000000f2"
+	rec, ref, s := threadRun(taskID, threadDelivery())
+	rec.Key = "trigger:event-watcher/k8s-event/evt-1"
+	ref.Requester.Subject = "event-watcher/k8s-event"
+	if r.g.deliverScheduledReport(context.Background(), rec, ref, taskID, s, "Triage: the pod is out of memory.", terminalTry{redeliverable: true, delivery: 1}) {
+		t.Fatal("handed back")
+	}
+	got := readScheduledReport(t, r, threadDelivJob, taskID)
+	if got == nil || got.Status != scheduledPosted || got.ThreadID != alertThreadTS {
+		t.Fatalf("record = %+v, want posted in %s", got, alertThreadTS)
+	}
+	if posts := home.all(); len(posts) != 1 || posts[0].thread != alertThreadTS {
+		t.Fatalf("posts = %+v, want one reply in the named thread", posts)
+	}
+	if thread := scheduleThreadAt(t, r.g, threadDelivJob); thread != nil {
+		t.Fatalf("a thread is recorded under the job key alone: %+v", thread)
+	}
+}
+
+// Through the ingress and the relay: the run of an admitted alert route
+// posts the text of its result to the home channel, and it is on record in
+// SCHEDULED_REPORTS, with its event record pointing there. The chat message
+// that a worker's result carries does not post: the post has the text and
+// no card. The run of another event kind with a chat delivery posts nothing.
+func TestAnAlertRunsResultReachesTheHomeChannelThroughTheRelay(t *testing.T) {
+	tr := startTriggerRig(t, func(c *Config) {
+		c.TriggerEventKinds = []string{alertTrigger, "event-watcher/k8s-event"}
+	})
+	home := &alertReporter{}
+	tr.g.setHomeReporters(home)
+	ctx := context.Background()
+
+	s := goodEventSubmit("k8s-event", "evt-1")
+	s.Trigger.Name, s.IdempotencyKey, s.Delivery.JobKey = alertTrigger, alertRunKey, alertJobKey
+	reply := tr.submit(t, "alert-webhook", s)
+	if reply.Refused != nil {
+		t.Fatalf("refused: %+v", reply.Refused)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	var origin lib.Envelope
+	if err := json.Unmarshal(tr.submissions()[0].Data, &origin); err != nil {
+		t.Fatal(err)
+	}
+	exec := tr.execFor(t, &origin, s.Profile)
+	// The result as a worker publishes it: its text, and a chat message with
+	// choices on the last chunk.
+	card, err := chatmsg.Part(chatmsg.Result, chatmsg.Message{
+		Schema:   chatmsg.Schema,
+		Headline: "Checkout pods are out of memory.",
+		Choices:  []chatmsg.Choice{{Text: "Raise the memory limit"}, {Text: "Roll back the release"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(lib.ArtifactUpdate{TaskID: origin.TaskID, ContextID: origin.ContextID,
+		Artifact:  lib.Artifact{ArtifactID: "artifact-" + origin.TaskID, Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: alertReportText}, card}},
+		LastChunk: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := lib.NewArtifactUpdateEnvelope(lib.Party{Session: s.Profile, AgentType: "test-executor"},
+		origin.TaskID, origin.ContextID, origin.CorrelationID, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.bus.Publish(ctx, lib.TaskEventsSubject(s.Profile, origin.TaskID), env); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := waitForScheduledReport(t, tr.rig, alertJobKey, reply.TaskID, "the posted record", func(r *ScheduledReport) bool { return r.Status == scheduledPosted })
+	if rep.TriggerName != alertTrigger || rep.Text != alertReportText || rep.ThreadID != "t1" || len(rep.Chat) != 0 {
+		t.Fatalf("record = %+v, want the text of the result posted in t1 with no card", rep)
+	}
+	posts := home.all()
+	if len(posts) != 1 || posts[0].text != alertReportText || posts[0].thread != "" || len(posts[0].chat) != 0 {
+		t.Fatalf("posts = %+v, want the text once as a new message, with no card", posts)
+	}
+	if got := scheduleThreadAt(t, tr.g, alertJobKey); got == nil || got.ThreadID != "t1" {
+		t.Fatalf("thread under the job key alone = %+v, want t1", got)
+	}
+	var event *ScheduledReport
+	waitFor(t, "the event record", func() bool {
+		event = readEventReport(t, tr.rig, alertJobKey, reply.TaskID)
+		return event != nil
+	})
+	if event.Status != eventRecordedElsewhere {
+		t.Fatalf("event record status = %q, want %q", event.Status, eventRecordedElsewhere)
+	}
+
+	// Another event kind with a chat delivery: recorded, and nothing posts.
+	other := goodEventSubmit("k8s-event", "evt-2")
+	otherReply := tr.submit(t, "event-watcher", other)
+	if otherReply.Refused != nil {
+		t.Fatalf("refused: %+v", otherReply.Refused)
+	}
+	waitFor(t, "the second submission", func() bool { return len(tr.submissions()) == 2 })
+	var otherOrigin lib.Envelope
+	if err := json.Unmarshal(tr.submissions()[1].Data, &otherOrigin); err != nil {
+		t.Fatal(err)
+	}
+	completeTask(t, tr.execFor(t, &otherOrigin, other.Profile), "The pod restarted twice.")
+	waitFor(t, "the other kind's event record", func() bool {
+		return readEventReport(t, tr.rig, "k8s-event", otherReply.TaskID) != nil
+	})
+	if got := readScheduledReport(t, tr.rig, "k8s-event", otherReply.TaskID); got != nil {
+		t.Fatalf("another event kind's chat run reached SCHEDULED_REPORTS: %+v", got)
+	}
+	if posts := home.all(); len(posts) != 1 {
+		t.Fatalf("posts = %+v, want only the alert run's", posts)
+	}
+}

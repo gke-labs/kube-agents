@@ -667,7 +667,8 @@ Eleven KV buckets ride the same JetStream deployment:
 - `SCHEDULE_THREADS` - the thread each schedule posts into for one UTC day, keyed
   `<jobKey>.<YYYY-MM-DD>` in the home channel and, in a schedule's destination, the same
   with a digest of the platform and channel after it, so a gateway failover keeps posting
-  into the day's thread. The first post of a day claims the key with a create before it posts, so two
+  into the day's thread. The thread of an alert route's run is keyed `<jobKey>` alone, with
+  no date. The first post of a key claims it with a create before it posts, so two
   replicas overlapping on it open one thread. The gateway is its only reader and writer
   by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_THREADS` and no consumer verb.
   A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and

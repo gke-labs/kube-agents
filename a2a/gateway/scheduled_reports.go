@@ -58,6 +58,9 @@ const (
 )
 
 const (
+	// alertTriggerPrefix opens the name of an alert route's trigger,
+	// alert-webhook/<sender> (docs/designs/inbound-alert-webhook.md, section 7).
+	alertTriggerPrefix = "alert-webhook/"
 	// scheduledSilentMarker is the whole report of a run that found nothing.
 	scheduledSilentMarker = "[SILENT]"
 	// scheduledPostAttempts bounds the posts one run makes: a failed post
@@ -274,7 +277,8 @@ func isScheduleConversation(key string) bool {
 
 // deliversRunReport reports whether a top-level run's terminal goes through
 // the scheduled delivery (deliverScheduledReport): every run of a schedule
-// trigger, and an event trigger's run that named a thread delivery, whose
+// trigger, an event trigger's run that named a thread delivery, and an alert
+// route's run that named a chat delivery (alertChatRun). An event run's
 // conversation is its own (trigger:<source>/<kind>/<token>) and posts
 // nothing by the ordinary paths (unpostableTrigger).
 func deliversRunReport(rec *SessionRecord, ref TaskRef) bool {
@@ -288,7 +292,25 @@ func deliversRunReport(rec *SessionRecord, ref TaskRef) bool {
 	if d == nil {
 		d = rec.Delivery
 	}
-	return d != nil && d.Mode == lib.ScheduleDeliveryThread
+	return (d != nil && d.Mode == lib.ScheduleDeliveryThread) || alertChatRun(rec, ref)
+}
+
+// alertChatRun reports whether ref is an alert route's run that named a chat
+// delivery (docs/designs/alert-route-chat-cards.md, "The thread of an
+// incident"): a run on an event trigger's own conversation whose trigger, as
+// the ingress recorded it on the run's entry, is alert-webhook/<sender>, and
+// whose delivery mode is chat. The run of another event kind with a chat
+// delivery is recorded and posts nothing, as before. The post is the text
+// of the result, in one thread for the job key (deliverScheduledReport).
+func alertChatRun(rec *SessionRecord, ref TaskRef) bool {
+	if !isEventConversation(rec.Key) || !strings.HasPrefix(scheduledRunTriggerName(ref), alertTriggerPrefix) {
+		return false
+	}
+	d := ref.Delivery
+	if d == nil {
+		d = rec.Delivery
+	}
+	return d != nil && d.Mode == lib.ScheduleDeliveryChat
 }
 
 // scheduledStatusFor is a new record's status for delivery d and whether the
@@ -552,7 +574,13 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		post, postErr = g.postThreadDelivery(postCtx, route.reporter, route.channel, *d, report, ref.CorrelationID)
 	} else {
 		canWait := try.redeliverable && report.Attempts+1 < scheduledPostAttempts && try.delivery < scheduledPostAttempts
-		post, postErr = g.postScheduledReport(postCtx, route, report, ref.CorrelationID, canWait)
+		threadKey := route.threadKey(report.JobKey, report.FinishedAt)
+		if alertChatRun(rec, ref) {
+			// An alert route's chat delivery: one thread for the job key
+			// alone, with no date, so the posts of one incident share it.
+			threadKey = report.JobKey
+		}
+		post, postErr = g.postScheduledReport(postCtx, route, threadKey, report, ref.CorrelationID, canWait)
 	}
 	cancel()
 	report.Attempts++

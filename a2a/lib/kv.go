@@ -37,7 +37,8 @@ const ScheduledReportsBucket = "SCHEDULED_REPORTS"
 // posts into for one UTC day, keyed <jobKey>.<YYYY-MM-DD> in the home channel
 // and, in a schedule's destination, the same with a digest of the platform
 // and channel after it
-// (docs/designs/scheduling-on-profiles.md section 4, item 3). Provisioned by
+// (docs/designs/scheduling-on-profiles.md section 4, item 3), and the thread
+// of an alert route's run, keyed <jobKey> alone (item 6). Provisioned by
 // the deployment with a 48-hour max age, so a day's entry outlives its day
 // and then goes; kept in the bucket rather than in memory so a gateway
 // failover keeps posting into the same thread. The gateway's user is the
