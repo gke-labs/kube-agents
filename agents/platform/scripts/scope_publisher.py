@@ -522,7 +522,9 @@ def listing_json(clusters: dict) -> bytes:
 
 def encode_listing(clusters: dict) -> bytes:
     """The clusters map as the listing object's gzip bytes: listing_json under a zero gzip
-    timestamp, so the same map always gives the same bytes and the same digest."""
+    timestamp, so on one runtime the same map gives the same bytes and digest. Across Python
+    or zlib versions the bytes may differ; readers check the digest of the stored bytes, so
+    only the format (gzip of listing_json) is shared."""
     return gzip.compress(listing_json(clusters), compresslevel=9, mtime=0)
 
 

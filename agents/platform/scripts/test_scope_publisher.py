@@ -9,6 +9,7 @@ contract fails the test, so the publisher cannot ship a call the real broker ref
 """
 
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -1847,8 +1848,13 @@ class ListingObjectTest(unittest.TestCase):
 class ListingFixtureTest(unittest.TestCase):
     def test_the_gateways_listing_fixture_is_what_encode_listing_writes(self):
         # a2a/gateway's TestTheGatewayReadsTheListingThePublisherWrites reads this file, so the
-        # publisher's format and the gateway's reader are held to the same bytes.
+        # publisher's format and the gateway's reader are held to the same format.
         clusters = {"team-a": {"at": "2026-12-15T10:00:00Z", "clusters": [["us-central1", "web"], ["europe-west1", "api"]]},
                     "team-b": {"at": "2026-12-15T09:00:00Z", "clusters": []}}
         fixture = Path(__file__).resolve().parents[3] / "a2a" / "gateway" / "testdata" / "scope-clusters-listing.json.gz"
-        self.assertEqual(fixture.read_bytes(), pub.encode_listing(clusters))
+        # The format is what both sides share: gzip of listing_json. The gzip bytes themselves
+        # vary with the runtime (Python 3.13 writes OS byte 255 where 3.12 writes 3, and zlib
+        # builds may deflate differently), which costs nothing, as every reader checks the
+        # digest of the bytes the publisher stored rather than recomputing them.
+        self.assertEqual(gzip.decompress(fixture.read_bytes()), pub.listing_json(clusters))
+        self.assertEqual(gzip.decompress(pub.encode_listing(clusters)), pub.listing_json(clusters))
