@@ -1,0 +1,127 @@
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+# GENERATED from k8s-operator/config/admission/unattended-writes-policy.yaml — do not edit by hand; run `make chart-sync`.
+# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,
+# where ValidatingAdmissionPolicy is not v1 yet, installable. Where it is skipped, the operator
+# uses no entry of spec.schedules.unattendedWrites.
+# Admission control on who sets an entry of a PlatformAgent's spec.schedules.unattendedWrites: one
+# ValidatingAdmissionPolicy and its binding.
+#
+# This file is the source of truth. charts/kube-agents/templates/unattended-writes-admission-policy.yaml
+# holds a generated copy (`make chart-sync`, verified by `make chart-check`), and the chart is what
+# the install engine applies. Edit it here. Like the other policies beside it, it is not in
+# config/default's kustomization, so the manual install path (INSTALL.md Method 2) applies it by
+# hand.
+#
+# WHY. An entry of spec.schedules.unattendedWrites opts a built-in AgentSchedule into write
+# families for its unattended runs, and its setBy field says who set it
+# (docs/designs/unattended-write-permit.md; the list of its own is the security approver's answer
+# of 2026-12-14 on #6526). A field anyone can write says nothing,
+# so this policy holds setBy to the user name the API server authenticated for the write. The
+# operator uses the list only while this policy and its binding are in the cluster
+# (k8s-operator/internal/controller/platformagent_unattended_writes.go): it reads both by name at
+# each pass, and with one of them gone it uses no entry.
+#
+# WHAT IT CHECKS, for a CREATE or an UPDATE of a PlatformAgent:
+#
+#   1. Each entry of the list that is new, or that differs from the stored entry in its name, its
+#      setBy or its set of families, has setBy equal to the requester's user name. An entry equal
+#      to a stored entry passes for every requester, so a write that sends an unchanged list again
+#      (a pipeline, Terraform, the operator's own update) passes, and so does a change of any
+#      other field. The order of families does not count, and an absent families is an empty one:
+#      a client that writes the object from Go types drops an empty list. A write that brings
+#      a new or changed entry naming another account is refused as a whole; with Helm that fails
+#      the upgrade at the PlatformAgent, and the message names the entry, its setBy and the
+#      requester. So the entry names the account that applies it: with Helm, the account that runs
+#      Helm.
+#   2. The web console's ServiceAccount (`<agent>-web-console` in the CR's own namespace, the
+#      requester match of web-console-cr-policy.yaml) changes nothing in the list: no entry
+#      added, removed, changed or moved, against the stored object as written (the console sends
+#      merge patches, which leave the list as it is stored). A write of the console that
+#      leaves the list as it is passes, also while a list is stored. This is a second hold on the
+#      console beside its own policy, so the list does not rest on that policy being in the
+#      cluster.
+#
+# WHAT IT DOES NOT CHECK. A removal of an entry by any other requester passes: it gives nothing. An
+# entry stored while this policy was not in the cluster keeps the setBy it states, unchecked, and
+# the operator starts to use it once the policy and its binding are there: read the list before
+# turning the admission policies on. A first install can be such a time too: where the
+# PlatformAgent is created before this policy is enforced, an entry in the values of the install
+# is stored unchecked, so read the list after a first install. The API server's audit log has
+# the true writer of every entry. The operator reads that this policy and its binding exist, by name; it does not compare
+# their content with this file.
+#
+# The status subresource is a separate resource and is not matched.
+#
+# unattended_writes_policy_envtest_test.go runs this file in a real API server.
+#
+# Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-unattended-writes
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["platformagents"]
+  variables:
+    - name: newList
+      expression: >-
+        has(object.spec) && has(object.spec.schedules) && has(object.spec.schedules.unattendedWrites) ?
+        object.spec.schedules.unattendedWrites : []
+    - name: oldList
+      expression: >-
+        request.operation == 'UPDATE' && has(oldObject.spec) && has(oldObject.spec.schedules) &&
+        has(oldObject.spec.schedules.unattendedWrites) ? oldObject.spec.schedules.unattendedWrites : []
+    # The entries this write adds or changes whose setBy is not the requester. An entry is
+    # unchanged when a stored entry has its name, its setBy and its families as a set. An absent
+    # families is the empty set: a client that writes the whole object from Go types, as the
+    # operator does for its finalizer, sends no key for an empty list. A new key of an entry
+    # needs a line here (platformagent_unattended_writes_test.go holds the keys to this list).
+    - name: unchecked
+      expression: >-
+        variables.newList.filter(e, !variables.oldList.exists(o,
+            o.name == e.name && has(o.setBy) && has(e.setBy) && o.setBy == e.setBy &&
+            (has(o.families) ? o.families : []).all(f, f in (has(e.families) ? e.families : [])) &&
+            (has(e.families) ? e.families : []).all(f, f in (has(o.families) ? o.families : []))) &&
+          !(has(e.setBy) && e.setBy == request.userInfo.username))
+    # The web console's identity, as web-console-cr-policy.yaml matches it.
+    - name: isWebConsole
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:') &&
+        request.userInfo.username.split(':').size() == 4 &&
+        request.userInfo.username.split(':')[2] == request.namespace &&
+        request.userInfo.username.split(':')[3].endsWith('-web-console')
+  validations:
+    # Check 2, first so its message is the one the console sees.
+    - expression: "!variables.isWebConsole || variables.newList == variables.oldList"
+      message: "the web console may not change spec.schedules.unattendedWrites on a PlatformAgent"
+      reason: Forbidden
+    - expression: "size(variables.unchecked) == 0"
+      message: "a new or changed entry of spec.schedules.unattendedWrites must carry the requester's user name in setBy"
+      messageExpression: >-
+        'spec.schedules.unattendedWrites: the entry ' + string(variables.unchecked[0].name) +
+        ' is new or changed and its setBy is ' +
+        (has(variables.unchecked[0].setBy) ? '"' + string(variables.unchecked[0].setBy) + '"' : 'not set') +
+        ', but the requester is "' + request.userInfo.username +
+        '"; setBy must be the user name of the account that makes the write'
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-unattended-writes
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-unattended-writes
+  validationActions: ["Deny"]
+  # No paramRef / matchResources selector: every namespace.
+{{- end }}

@@ -1700,6 +1700,14 @@ the `Tier` CRD and hold without it. With the preview
 `escalate` on clusterroles to install, roll back or uninstall it, or to upgrade
 it with changed rules.
 
+Another, `kube-agents-unattended-writes`, is generated from
+`k8s-operator/config/admission/unattended-writes-policy.yaml`. It refuses a
+create or update of a `PlatformAgent` that adds or changes an entry of
+`spec.schedules.unattendedWrites` whose `setBy` is not the requester's user
+name, and any change of that list by the web console's ServiceAccount. The
+operator uses the list only while this policy and its binding are in the
+cluster.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's

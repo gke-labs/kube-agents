@@ -35,6 +35,10 @@
 # And templates/tier-permissions-admission-policy.yaml: setting, changing or removing a
 # Tier's spec.permissions, or deleting a Tier that has them, needs the escalate verb on
 # clusterroles.
+# And templates/unattended-writes-admission-policy.yaml: a new or changed entry of the
+# PlatformAgent's spec.schedules.unattendedWrites carries the requester's user name in
+# setBy, and the web console changes no entry. The operator uses that list only while
+# this policy is in the cluster.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
@@ -2341,10 +2345,28 @@ platformAgent:
   #         slack: C0123ABCD
   #         googleChat: spaces/AAAAexample
   #
+  # unattendedWrites opts a built-in AgentSchedule into write families for its
+  # unattended runs. An entry gives no permit in this release: no built-in
+  # takes a write family yet, so the operator reports the entry on the
+  # BuiltinSchedules condition and copies nothing to the schedule. setBy is
+  # the user name of the account that applies the entry (with Helm, the
+  # account that runs Helm): the kube-agents-unattended-writes admission policy
+  # refuses a new or changed entry that names another account, and the
+  # operator uses the list only while that policy is in the cluster
+  # (admissionPolicy.enabled, Kubernetes 1.30 or later). An entry set here at
+  # a first install can be stored before the policy is enforced, with its
+  # setBy unchecked: read the list after the install.
+  #
+  #   schedules:
+  #     unattendedWrites:
+  #       - name: <built-in AgentSchedule>
+  #         families: [proposal]
+  #         setBy: admin@example.com
+  #
   # Reference: docs/site/src/content/docs/concepts/autonomous-watchdogs.md,
   # "Disabling a watchdog", and
   # docs/site/src/content/docs/operator/platformagent-crd.md, "A schedule's
-  # reports in another channel"
+  # reports in another channel" and "Unattended writes of a schedule"
   schedules: {}
   integration:
     # The forges the agent talks to, and the repositories on them. Set these

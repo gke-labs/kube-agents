@@ -7338,6 +7338,67 @@ spec:
                         wins, so suspend: false there turns one schedule back on. A
                         run-now-only built-in is not affected.
                       type: boolean
+                    unattendedWrites:
+                      description: |-
+                        UnattendedWrites opts a built-in AgentSchedule into write families for
+                        its unattended runs, keyed on the schedule's rendered name. It is
+                        independent of overrides and destinations: an entry neither suspends
+                        nor resumes a schedule, and a name may be in each list. An entry gives
+                        no permit in this release: the operator cuts each entry to the
+                        families its built-in takes, and no built-in takes one yet, so it
+                        copies nothing to a schedule's spec.writes. An entry that names no
+                        built-in, a job id in the Platform Agent's cron roster or a canary, or
+                        a family its built-in does not take, is reported on the
+                        PlatformAgent's BuiltinSchedules condition. The operator uses the list
+                        only while the admission policy that holds setBy
+                        (kube-agents-unattended-writes) and its binding are in the cluster.
+                      items:
+                        description: |-
+                          AgentScheduleUnattendedWrite opts one built-in AgentSchedule into write
+                          families for its unattended runs.
+                        properties:
+                          families:
+                            description: |-
+                              Families are the write families the schedule's unattended runs ask
+                              for. Empty opts into nothing.
+                            items:
+                              description: |-
+                                AgentScheduleWriteFamily is a family of writes an unattended run may ask
+                                for.
+                              enum:
+                                - proposal
+                              type: string
+                            maxItems: 4
+                            type: array
+                            x-kubernetes-list-type: set
+                          name:
+                            description:
+                              Name is the built-in AgentSchedule's rendered
+                              name.
+                            maxLength: 63
+                            minLength: 1
+                            type: string
+                          setBy:
+                            description: |-
+                              SetBy is the account that sets this entry: the user name the API
+                              server authenticates for the write. The admission policy
+                              kube-agents-unattended-writes refuses a write that adds or changes an
+                              entry whose setBy is not the requester's user name, so write the
+                              account that applies the change (with Helm, the account that runs
+                              Helm). The account is checked only for a write that comes while that
+                              policy is in the cluster.
+                            maxLength: 512
+                            minLength: 1
+                            type: string
+                        required:
+                          - name
+                          - setBy
+                        type: object
+                      maxItems: 64
+                      type: array
+                      x-kubernetes-list-map-keys:
+                        - name
+                      x-kubernetes-list-type: map
                   type: object
                 scope:
                   description: |-

@@ -1153,6 +1153,9 @@ spec:
   {{- if hasKey . "destinations" }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.destinations" "path" (list "schedules") "field" "destinations") }}
   {{- end }}
+  {{- if hasKey . "unattendedWrites" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.unattendedWrites" "path" (list "schedules") "field" "unattendedWrites") }}
+  {{- end }}
   schedules:
     {{- toYaml . | nindent 4 }}
   {{- end }}
