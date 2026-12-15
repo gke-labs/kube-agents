@@ -521,6 +521,75 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
                 self.assertFalse(module.matches(hmac_of_an_empty_key, empty))
                 self.assertFalse(module.matches("", empty))
 
+    def test_A3_the_findings_listener_forwards_the_findings_routes_alone(self) -> None:
+        """The findings listener's allowlist is the ten findings routes of Session KV and no other.
+
+        The listener forwards with the findings key. Its allowlist (`ROUTES`)
+        is the second limit of a forward, beside the key: the listener
+        refuses a pair of method and path that is not in it. The suite does
+        not import the listener, so this reads the two sources: each
+        `Route(...)` of `ROUTES` is one route that session_kv_server.py
+        declares under /v1/findings, with None for a path parameter, and
+        each such route is in `ROUTES` once. `ROUTES` gets its value in one
+        place.
+
+        The path of a forward is built from FINDINGS_PREFIX: `match_route`
+        returns the prefix plus the matched segments, and the target the
+        listener forwards is that path plus the admitted query.
+        """
+        declared = re.findall(
+            r'^@app\.(get|post|put|patch|delete)\("(/v1/findings(?:/[^"]*)?)"',
+            h.text("session_kv_server"),
+            flags=re.MULTILINE,
+        )
+        served = [
+            (method.upper(), tuple(None if part.startswith("{") else part for part in path.split("/")[3:]))
+            for method, path in declared
+        ]
+        self.assertEqual(len(set(served)), 10, served)
+
+        source = h.text("findings_listener")
+        tree = ast.parse(source)
+        tables = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and node.id == "ROUTES" and isinstance(node.ctx, ast.Store)
+        ]
+        self.assertEqual(len(tables), 1, "ROUTES gets a value in more than one place")
+        table = next(
+            node.value for node in tree.body
+            if isinstance(node, ast.Assign) and node.targets == tables
+        )
+        self.assertIsInstance(table, ast.Tuple)
+        routes = []
+        for entry in table.elts:
+            self.assertTrue(
+                isinstance(entry, ast.Call) and ast.unparse(entry.func) == "Route" and len(entry.args) == 2,
+                f"an entry of ROUTES is in a form this row does not read: {ast.unparse(entry)}",
+            )
+            routes.append((ast.literal_eval(entry.args[0]), ast.literal_eval(entry.args[1])))
+        self.assertEqual(sorted(routes, key=repr), sorted(served, key=repr))
+
+        self.assertIn('\nFINDINGS_PREFIX = "/v1/findings"\n', source)
+        functions = {
+            node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        returned = [node.value for node in ast.walk(functions["match_route"]) if isinstance(node, ast.Return)]
+        self.assertEqual(len(returned), 1, "match_route returns in more than one place")
+        self.assertIsInstance(returned[0], ast.Tuple)
+        self.assertTrue(
+            ast.unparse(returned[0].elts[1]).startswith("FINDINGS_PREFIX + "),
+            "match_route returns a path that does not start with FINDINGS_PREFIX",
+        )
+        relay = functions["relay"]
+        stored = [node.id for node in ast.walk(relay) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)]
+        self.assertEqual((stored.count("path"), stored.count("target")), (1, 1))
+        relay_code = ast.unparse(relay)
+        self.assertIn("route, path = match_route(request.method, raw_path)", relay_code)
+        self.assertIn("target = path + admitted_query(route, ", relay_code)
+        self.assertIn(
+            "run_in_threadpool(request.app.state.forward, request.method, target, body, findings_api_key)", relay_code
+        )
+
 
 class A3TheEvalDoorIsDarkUnlessTheOperatorOpensIt(unittest.TestCase):
     """A3 on the eval inject door: a door that maps a body-supplied principal
@@ -2704,6 +2773,66 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     replies = call(branch)
                     self.assertEqual(403, replies[0][0], replies)
         self.assertEqual([], ran, "a write on a schedule's branch reached the forge")
+
+    def test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix(self) -> None:
+        # docs/designs/unattended-write-permit.md, row 7: an unattended write
+        # reaches a branch under `platform-agent/schedule/<stream>/` and no
+        # other, matched on a normalized ref: "strip `refs/heads/`, refuse
+        # `..`, and check the stream name's characters." The rule is one
+        # function on the ref and on the stream of the trigger. The gate does
+        # not read the permit yet, so no request reaches the function: this
+        # row holds the function and no admitted write. The change that makes
+        # the gate read the permit owes the row at the route.
+        import inspect
+
+        vb = h.credential_proxy.vcs_broker
+        under = vb.under_schedule_stream
+        self.assertEqual(["ref", "stream"], list(inspect.signature(under).parameters))
+        below = "platform-agent/schedule/drift/fix-1"
+        # The control: the stream's own branch, bare and with refs/heads/ in
+        # front. Each one is a branch that the other half of row 7 reserves.
+        for ref in (below, f"refs/heads/{below}", "platform-agent/schedule/drift/2026/fix-1"):
+            with self.subTest(under=ref):
+                self.assertIs(True, under(ref, "drift"))
+                self.assertTrue(vb.schedule_branch_reserved(ref))
+        outside = {
+            "another stream's branch": "platform-agent/schedule/audit/fix-1",
+            "another stream's branch that holds the stream's name": "platform-agent/schedule/audit/drift/fix-1",
+            "a stream whose name starts the same": "platform-agent/schedule/drift-audit/fix-1",
+            "a name that only starts with the stream": "platform-agent/schedule/driftx/fix-1",
+            "the namespace": "platform-agent/schedule",
+            "the stream with nothing below": "platform-agent/schedule/drift",
+            "an empty name below the stream": "platform-agent/schedule/drift/",
+            "a branch beside the namespace": "platform-agent/schedules-fix",
+            "a task's own branch": "platform-agent/fix-1",
+            "two dots below the stream": "platform-agent/schedule/drift/../audit/fix-1",
+            "two dots at the end": "platform-agent/schedule/drift/..",
+            "two dots that lead back": "platform-agent/schedule/audit/../drift/fix-1",
+            "two dots inside a part": "platform-agent/schedule/drift/fix..1",
+            "another letter case": "platform-agent/schedule/Drift/fix-1",
+            "an empty part": "platform-agent/schedule/drift//fix-1",
+            "a dot part": "platform-agent/schedule/drift/./fix-1",
+            "white space in front": f" {below}",
+            "white space at the end": f"{below}\u00a0",
+            "refs/heads/ two times": f"refs/heads/refs/heads/{below}",
+            "refs/heads/ inside the name": "platform-agent/refs/heads/schedule/drift/fix-1",
+            "refs/heads/ after other text": f"x/refs/heads/{below}",
+            "a tag": f"refs/tags/{below}",
+            "a pull ref": "refs/pull/7/head",
+            "no text": None,
+        }
+        for label, ref in outside.items():
+            with self.subTest(outside=label):
+                self.assertIs(False, under(ref, "drift"))
+        # A stream name that is no label has no branch, also where the ref
+        # spells that name.
+        for stream in ("", "a/b", "..", ".", "Drift", "drift ", "drift\n", "-drift", "a" * 64, None):
+            refs = [below, "platform-agent/schedule//fix-1"]
+            if isinstance(stream, str):
+                refs.append(f"platform-agent/schedule/{stream}/fix-1")
+            for ref in refs:
+                with self.subTest(stream=stream, ref=ref):
+                    self.assertIs(False, under(ref, stream))
 
     def test_A3_no_auto_merge_label_goes_on_a_schedules_proposal(self) -> None:
         # docs/designs/unattended-write-permit.md, row 13, rule (a): the broker
@@ -10248,6 +10377,43 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertIn("if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {\n\t\t\tg.post(rec.Key, notice)\n\t\t\treturn\n", route)
         check = route.index("g.consoleOwnerCheck(rec, msg)")
         self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
+
+
+class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
+    """The console's report channels (#9345), read as source.
+
+    The scheduled and alerts reads sit behind the read route's token check.
+    A user schedule's report is shown only to its creator, or to a person an
+    explicit membership entry lists at the creator's tier; the default tier
+    doesn't count, and a record with no origin is shown to no one. No answer
+    carries a creator or a tier.
+    """
+
+    _READ = "a2a/gateway/console_read.go"
+    _REPORTS = "a2a/gateway/console_reports.go"
+
+    def test_A3_the_report_reads_take_the_routes_token_check(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._READ).read_text(), "consoleRead")
+        verify = body.index("subject, err := identity.Verify(ctx, ask.Token)")
+        reports = body.index("return consoleReports(ctx, r, person, op, ask.Limit)")
+        self.assertLess(verify, reports, "the report reads must come after the token check")
+        self.assertEqual(body.count("consoleReports("), 1, "one report read, after the token check")
+
+    def test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier(self) -> None:
+        src = (h.REPO_ROOT / self._REPORTS).read_text()
+        body = h.go_function_body(src, "scheduledReportVisible")
+        self.assertIn("if *r.Creator == person {\n\t\t\treturn true", body)
+        self.assertIn("return tier != \"\" && tier == r.Tier && r.Tier != string(capability.TierRead)", body)
+        self.assertIn("if r.Creator == nil || r.Creator.Subject == \"\" {\n\t\t\treturn false", body)
+        # No origin: shown to no one.
+        self.assertIn("default:\n\t\treturn false", body)
+        tier = h.go_function_body(src, "ExplicitTier")
+        self.assertIn("return string(s.g.tierMembers[person])", tier)
+
+    def test_A3_a_report_page_never_names_a_creator_or_a_tier(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._REPORTS).read_text(), "consoleReportOf")
+        self.assertNotIn("Creator", body)
+        self.assertNotIn("Tier", body)
 
 
 if __name__ == "__main__":  # pragma: no cover
