@@ -56,13 +56,15 @@ func TestTheOperatorsRenderedMapParses(t *testing.T) {
 	// retired), and the capability verifier Deployment. Each has a rendered
 	// workload that mounts an a2a-bus token.
 	//
-	// The Hermes bridge sidecar is deliberately NOT here and cannot be. The
-	// callout keys on the username TokenReview returns, which names a
-	// ServiceAccount; the sidecar shares the agent pod's ServiceAccount, so a
-	// token would resolve it to the `agent` entry below and hand each of them
-	// the union of the two grant sets — `worker` reborn under a new name. The
-	// bridge stays a static principal for that reason, and the static-residue
-	// check below is what holds it there.
+	// The Hermes bridge sidecar is deliberately NOT here. The callout keys on
+	// the ServiceAccount TokenReview returns and the token's audience; the
+	// sidecar shares the agent pod's ServiceAccount, so a token for the bus
+	// audience would resolve it to the `agent` entry below and hand each of
+	// them the union of the two grant sets — `worker` reborn under a new
+	// name. A principal of its own would need an audience projected into the
+	// sidecar alone, which nothing renders for it. The bridge stays a static
+	// principal for that reason, and the static-residue check below is what
+	// holds it there.
 	//
 	// `verifier` is the one entry here whose grants include a read that no
 	// other principal on the bus holds, so its arrival or departure from this

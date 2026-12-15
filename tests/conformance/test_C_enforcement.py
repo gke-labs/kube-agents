@@ -312,8 +312,10 @@ class C1IsolationIsStructural(unittest.TestCase):
     @classmethod
     def _token_reach(cls, rule: dict) -> set:
         """What a rule grants that could mint, read or run beside a token:
-        resources named with the verbs that make them dangerous. The A2A
-        gateway's pod create is the one such grant a rendered role holds."""
+        resources named with the verbs that make them dangerous. In the
+        default renders the A2A gateway's pod create is the one such grant;
+        TestNoRenderedRoleReachesAServiceAccountToken (k8s-operator) runs the
+        same rule over every Role builder, a profile install's included."""
         groups = set(rule.get("apiGroups") or [])
         resources = set(rule.get("resources") or [])
         verbs = set(rule.get("verbs") or [])
@@ -362,8 +364,12 @@ class C1IsolationIsStructural(unittest.TestCase):
         except pod create on a Role bound only to a `*-a2a-gateway`
         ServiceAccount, which the admission policy pins; none aggregates rules
         it does not list; and every binding names a rendered role or a built-in
-        one known to grant none of them. Checked on every golden. RBAC an
-        install adds outside the operator is outside this check.
+        one known to grant none of them. Checked on every golden, which
+        holds no AgentProfile: the Roles only a profile install renders (the
+        dispatcher's Job create in the profile namespace among them) are swept
+        by TestNoRenderedRoleReachesAServiceAccountToken in k8s-operator, with
+        the same rule. RBAC an install adds outside the operator is outside
+        this check.
         """
         policy = (h.REPO_ROOT / self._POD_POLICY).read_text()
         for pin in self._POD_POLICY_PINS:
