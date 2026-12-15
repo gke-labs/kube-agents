@@ -23889,11 +23889,62 @@ def load_record_file(path: str, audit_id: str) -> dict:
     return body
 
 
+def _record_commands(clusters: list) -> dict[str, dict[str, str]]:
+    """Each scope entry's command per check, by cluster name."""
+    return {
+        str(e.get("name")): {str(c.get("check")): str(c.get("command") or "") for c in e.get("checks_run") or [] if isinstance(c, dict)}
+        for e in clusters if isinstance(e, dict)
+    }
+
+
+def _draft_finding_id(finding: dict) -> str:
+    return f"{finding.get('check')}.{finding.get('cluster')}.{finding.get('namespace') or '_'}.{finding.get('object')}"
+
+
+def compact_record_finding(finding: dict, commands: dict[str, dict[str, str]]) -> dict:
+    """`finding` without what `expand_record_finding` restores exactly: the
+    draft's id and title, an evidence command equal to its cluster's scope
+    command for the check, and the empty recommendation and remediation the
+    parent fills. A record carries more findings in its cap this way, and the
+    document `assemble` writes is the same as from the full findings."""
+    out = copy.deepcopy(finding)
+    if out.get("id") == _draft_finding_id(out):
+        out.pop("id")
+    if out.get("title") == f"{out.get('check')} on {out.get('object')}":
+        out.pop("title")
+    evidence = out.get("evidence")
+    if isinstance(evidence, dict) and evidence.get("command") and evidence.get("command") == commands.get(str(out.get("cluster")), {}).get(str(out.get("check"))):
+        evidence.pop("command")
+    if out.get("recommendation") == DRAFT_RECOMMENDATION:
+        out.pop("recommendation")
+    if out.get("remediation") == DRAFT_REMEDIATION:
+        out.pop("remediation")
+    return out
+
+
+def expand_record_finding(finding: dict, commands: dict[str, dict[str, str]]) -> dict:
+    """A compacted finding whole again (`compact_record_finding`); a whole one unchanged."""
+    if not isinstance(finding, dict):
+        return finding
+    out = copy.deepcopy(finding)
+    if "title" not in out:
+        out["title"] = f"{out.get('check')} on {out.get('object')}"
+    evidence = out.get("evidence")
+    if isinstance(evidence, dict) and "command" not in evidence:
+        evidence["command"] = commands.get(str(out.get("cluster")), {}).get(str(out.get("check")), "")
+    if "id" not in out:
+        out["id"] = _draft_finding_id(out)
+    out.setdefault("recommendation", dict(DRAFT_RECOMMENDATION))
+    out.setdefault("remediation", dict(DRAFT_REMEDIATION))
+    return out
+
+
 def _record_as_document(record: dict) -> dict:
+    commands = _record_commands(record["clusters"])
     return {
         "audit": record["audit"],
         "scope": {"clusters": record["clusters"], "skipped": record["skipped"]},
-        "findings": record["findings"],
+        "findings": [expand_record_finding(f, commands) for f in record["findings"]],
         "declared": record["declared"],
         "resolved_because": record["resolved_because"],
         "declared_intent_searched": record["declared_intent_searched"],
@@ -24334,8 +24385,9 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
     left_out_severity: dict[str, int] = {}
     # Room for the limitation that counts what is left out.
     budget = RECORD_MAX_BYTES - RECORD_LEFT_OUT_RESERVE
+    commands = _record_commands(out["clusters"])
     for drafted in findings:
-        finding = _fit_item(drafted)
+        finding = _fit_item(compact_record_finding(drafted, commands))
         if finding is None:
             left_out[drafted["check"]] = left_out.get(drafted["check"], 0) + 1
             severity = str(drafted.get("severity") or "unrated")
