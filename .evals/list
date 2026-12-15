@@ -1,67 +1,26 @@
 #!/bin/sh
 set -eu
 
-# Pure POSIX sh manifest generator for self-contained local kind evals:
-# selects deployer: noop tasks with no GCP fixtures, no external chat/web routes,
-# and no GitHub/forge verifiers so they run on unmodified upstream code.
-
-PREBUILD_NAME="kube-agents-images"
-PREBUILD_IMAGE="ubuntu:24.04"
-PREBUILD_TIMEOUT_SECONDS="3600"
-PREBUILD_SANDBOX_CPU="2"
-PREBUILD_SANDBOX_MEMORY="4Gi"
-PREBUILD_KIND_CPU="4"
-PREBUILD_KIND_MEMORY="12Gi"
-
-EVALSET_IMAGE="ubuntu:24.04"
-EVALSET_SANDBOX_CPU="2"
-EVALSET_SANDBOX_MEMORY="4Gi"
-EVALSET_KIND_CPU="4"
-EVALSET_KIND_MEMORY="10Gi"
-EVALSET_SETUP_TIMEOUT_SECONDS="1800"
-EVALSET_RESET_TIMEOUT_SECONDS="120"
-TASK_TIMEOUT_SECONDS="1200"
+# Pure POSIX sh manifest generator for self-contained local kind evals
+# (deployer: noop, no GCP fixtures, no external chat/web routes, no forge verifiers).
 
 CAP2_TASK_ID="session-front-door-cap-busy-notice"
 API_TASK_ID="chat-question-typed-answer-fresh-session"
-FORGE_VERIFIER_PATTERN='(ledger_issue_contains|pull_request_opened|github_writes|project_review_digest|project_review_silent|planted_pull_cited|post_merge_outcome|forge_issue_state)'
+FORGE_VERIFIERS='(ledger_issue_contains|pull_request_opened|github_writes|project_review_digest|project_review_silent|planted_pull_cited|post_merge_outcome|forge_issue_state)'
 
 is_kind_task() {
   task_yaml="$1"
   case_id="$2"
 
-  # Require deployer: noop and no standing GCP fixtures.
-  if ! grep -qE '^[[:space:]]*deployer:[[:space:]]*"?noop"?([[:space:]]|#|$)' "$task_yaml"; then
-    return 1
-  fi
-  if grep -qE '^[[:space:]]*fixtures:' "$task_yaml"; then
-    return 1
-  fi
+  grep -qE '^[[:space:]]*deployer:[[:space:]]*"?noop"?([[:space:]]|#|$)' "$task_yaml" || return 1
+  grep -qE '^[[:space:]]*(fixtures:|scope_exclude:|requires_route:|expected_fail:[[:space:]]*true([[:space:]]|#|$))' "$task_yaml" && return 1
+  grep -qE "type:[[:space:]]*\"?${FORGE_VERIFIERS}\"?([[:space:]]|#|\$)" "$task_yaml" && return 1
 
-  # Skip expected_fail, scope_exclude, external chat/web/mcp routes, and forge verifiers.
-  if grep -qE '^[[:space:]]*expected_fail:[[:space:]]*true([[:space:]]|#|$)' "$task_yaml"; then
-    return 1
-  fi
-  if grep -qE '^[[:space:]]*scope_exclude:' "$task_yaml"; then
-    return 1
-  fi
-  if grep -qE '^[[:space:]]*requires_route:' "$task_yaml"; then
-    return 1
-  fi
-  if grep -qE "type:[[:space:]]*\"?${FORGE_VERIFIER_PATTERN}\"?([[:space:]]|#|\$)" "$task_yaml"; then
-    return 1
-  fi
-
-  # Skip tasks that assume multi-cluster GKE contexts or dedicated evalSet configs.
   case "$case_id" in
-    profile-delegates-a-read-and-uses-it|session-delegates-to-the-profile-asked-for)
-      return 1
-      ;;
-    "$CAP2_TASK_ID"|"$API_TASK_ID")
+    profile-delegates-a-read-and-uses-it|session-delegates-to-the-profile-asked-for|"$CAP2_TASK_ID"|"$API_TASK_ID")
       return 1
       ;;
   esac
-
   return 0
 }
 
@@ -69,56 +28,48 @@ emit_kind_tasks() {
   first=1
   for task_yaml in bench/tasks/*/task.yaml; do
     [ -f "$task_yaml" ] || continue
-    case_dir="${task_yaml%/task.yaml}"
-    case_id="${case_dir#bench/tasks/}"
+    case_id="${task_yaml#bench/tasks/}"
+    case_id="${case_id%/task.yaml}"
+    is_kind_task "$task_yaml" "$case_id" || continue
 
-    if ! is_kind_task "$task_yaml" "$case_id"; then
-      continue
-    fi
-
-    if [ "$first" = "1" ]; then
-      first=0
-      comma=""
-    else
-      comma=","
-    fi
+    if [ "$first" = "1" ]; then first=0; comma=""; else comma=","; fi
     cat <<EOF
         ${comma}{
           "id": "kube-agents/${case_id}",
           "spec": "bench/tasks/${case_id}/task.yaml",
           "command": ["bash", ".evals/run-kind-case.sh", "${case_id}"],
-          "timeoutSeconds": ${TASK_TIMEOUT_SECONDS}
+          "timeoutSeconds": 1200
         }
 EOF
   done
 }
 
-cat <<EOF
+cat <<'EOF'
 {
   "prebuilds": {
-    "${PREBUILD_NAME}": {
-      "image": "${PREBUILD_IMAGE}",
+    "kube-agents-images": {
+      "image": "ubuntu:24.04",
       "command": ["bash", ".evals/build-images.sh"],
-      "timeoutSeconds": ${PREBUILD_TIMEOUT_SECONDS},
+      "timeoutSeconds": 3600,
       "resources": [
-        {"type": "sandbox", "limits": {"cpu": "${PREBUILD_SANDBOX_CPU}", "memory": "${PREBUILD_SANDBOX_MEMORY}"}},
-        {"type": "kind-cluster", "limits": {"cpu": "${PREBUILD_KIND_CPU}", "memory": "${PREBUILD_KIND_MEMORY}"}}
+        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
+        {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "12Gi"}}
       ]
     }
   },
   "evalSets": [
     {
       "name": "kind-kube-agents",
-      "image": "${EVALSET_IMAGE}",
-      "prebuild": "${PREBUILD_NAME}",
+      "image": "ubuntu:24.04",
+      "prebuild": "kube-agents-images",
       "resources": [
-        {"type": "sandbox", "limits": {"cpu": "${EVALSET_SANDBOX_CPU}", "memory": "${EVALSET_SANDBOX_MEMORY}"}},
-        {"type": "kind-cluster", "limits": {"cpu": "${EVALSET_KIND_CPU}", "memory": "${EVALSET_KIND_MEMORY}"}}
+        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
+        {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "10Gi"}}
       ],
       "setupCommand": ["bash", ".evals/setup-kind.sh"],
-      "setupTimeoutSeconds": ${EVALSET_SETUP_TIMEOUT_SECONDS},
+      "setupTimeoutSeconds": 1800,
       "resetCommand": ["bash", ".evals/reset-kind.sh"],
-      "resetTimeoutSeconds": ${EVALSET_RESET_TIMEOUT_SECONDS},
+      "resetTimeoutSeconds": 120,
       "evals": [
 EOF
 emit_kind_tasks
@@ -131,22 +82,22 @@ if [ -f "bench/tasks/${CAP2_TASK_ID}/task.yaml" ]; then
   cat <<EOF
     ,{
       "name": "kind-kube-agents-cap2",
-      "image": "${EVALSET_IMAGE}",
-      "prebuild": "${PREBUILD_NAME}",
+      "image": "ubuntu:24.04",
+      "prebuild": "kube-agents-images",
       "resources": [
-        {"type": "sandbox", "limits": {"cpu": "${EVALSET_SANDBOX_CPU}", "memory": "${EVALSET_SANDBOX_MEMORY}"}},
-        {"type": "kind-cluster", "limits": {"cpu": "${EVALSET_KIND_CPU}", "memory": "${EVALSET_KIND_MEMORY}"}}
+        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
+        {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "10Gi"}}
       ],
       "setupCommand": ["env", "EVAL_MAX_SESSIONS=2", "bash", ".evals/setup-kind.sh"],
-      "setupTimeoutSeconds": ${EVALSET_SETUP_TIMEOUT_SECONDS},
+      "setupTimeoutSeconds": 1800,
       "resetCommand": ["bash", ".evals/reset-kind.sh"],
-      "resetTimeoutSeconds": ${EVALSET_RESET_TIMEOUT_SECONDS},
+      "resetTimeoutSeconds": 120,
       "evals": [
         {
           "id": "kube-agents/${CAP2_TASK_ID}",
           "spec": "bench/tasks/${CAP2_TASK_ID}/task.yaml",
           "command": ["bash", ".evals/run-kind-case.sh", "${CAP2_TASK_ID}"],
-          "timeoutSeconds": ${TASK_TIMEOUT_SECONDS}
+          "timeoutSeconds": 1200
         }
       ]
     }
@@ -157,22 +108,22 @@ if [ -f "bench/tasks/${API_TASK_ID}/task.yaml" ]; then
   cat <<EOF
     ,{
       "name": "kind-kube-agents-api",
-      "image": "${EVALSET_IMAGE}",
-      "prebuild": "${PREBUILD_NAME}",
+      "image": "ubuntu:24.04",
+      "prebuild": "kube-agents-images",
       "resources": [
-        {"type": "sandbox", "limits": {"cpu": "${EVALSET_SANDBOX_CPU}", "memory": "${EVALSET_SANDBOX_MEMORY}"}},
-        {"type": "kind-cluster", "limits": {"cpu": "${EVALSET_KIND_CPU}", "memory": "${EVALSET_KIND_MEMORY}"}}
+        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
+        {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "10Gi"}}
       ],
       "setupCommand": ["bash", ".evals/setup-kind.sh"],
-      "setupTimeoutSeconds": ${EVALSET_SETUP_TIMEOUT_SECONDS},
+      "setupTimeoutSeconds": 1800,
       "resetCommand": ["bash", ".evals/reset-kind.sh"],
-      "resetTimeoutSeconds": ${EVALSET_RESET_TIMEOUT_SECONDS},
+      "resetTimeoutSeconds": 120,
       "evals": [
         {
           "id": "kube-agents/${API_TASK_ID}",
           "spec": "bench/tasks/${API_TASK_ID}/task.yaml",
           "command": ["env", "AGENT_TRANSPORT=api", "bash", ".evals/run-kind-case.sh", "${API_TASK_ID}"],
-          "timeoutSeconds": ${TASK_TIMEOUT_SECONDS}
+          "timeoutSeconds": 1200
         }
       ]
     }
