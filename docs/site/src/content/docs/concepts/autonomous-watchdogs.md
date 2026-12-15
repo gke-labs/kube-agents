@@ -154,7 +154,7 @@ The entries that share the Platform Agent's roster without being audits. The tab
 
   A run with a finding due writes its report to `latest.json` and the topic, even when it read only part of the fleet. Any other refresh waits for a run that reads every project in full without a failure. On a fleet too big for one run, the report and the topic change only when a finding comes due. Otherwise they keep the previous report.
 
-- `chat-delivery-watch`: keeps a per-job count of scheduled reports that failed to reach chat and, past a threshold, opens a GitHub ledger issue and writes an `ALERT` line that fluent-bit ships to Cloud Logging, the two channels that still work when chat does not. [The relay design](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/cron-report-relay.md) explains why it uses neither chat nor a `PlatformAgent` condition yet.
+- `chat-delivery-watch`: keeps a per-job count of scheduled reports that failed to reach chat and, past a threshold, opens a GitHub ledger issue and writes an `ALERT` line that fluent-bit ships to Cloud Logging, the two channels that still work when chat does not. [The relay design](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/cron-report-relay.md) explains why it uses neither chat nor a `PlatformAgent` condition. It reads the reports Hermes schedules. A report an `AgentSchedule` runs is watched by the PlatformAgent's `ChatDeliveryHealthy` condition instead, which the operator writes from each run's recorded delivery.
 
 ### Pollers file cards; watchdogs deliver reports
 

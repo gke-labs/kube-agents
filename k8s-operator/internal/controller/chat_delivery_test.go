@@ -106,7 +106,7 @@ func TestChatDeliveryCondition(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cond := chatDeliveryCondition(tc.schedules)
+			cond, _ := chatDeliveryCondition(tc.schedules, nil)
 			if tc.status == "" {
 				if cond != nil {
 					t.Fatalf("want no condition, got %+v", cond)
@@ -139,7 +139,7 @@ func TestChatDeliveryConditionNamesABoundedNumberOfSchedules(t *testing.T) {
 	for i := range chatDeliveryMaxNamed + 3 {
 		schedules = append(schedules, chatSchedule("ns", fmt.Sprintf("audit-%02d", i), "", failed, failed))
 	}
-	cond := chatDeliveryCondition(schedules)
+	cond, _ := chatDeliveryCondition(schedules, nil)
 	if cond == nil || cond.Status != metav1.ConditionFalse {
 		t.Fatalf("got %+v", cond)
 	}
@@ -301,5 +301,127 @@ func TestChatDeliveryPollerWarnsOnlyOnTheTurnToFalse(t *testing.T) {
 func TestChatDeliveryPollerRunsOnTheLeaderOnly(t *testing.T) {
 	if !NewChatDeliveryPoller(&PlatformAgentReconciler{}).NeedLeaderElection() {
 		t.Fatal("the chat delivery poller would run on every replica")
+	}
+}
+
+// Only a post is a recovery: a failure streak that ages out of the ten runs
+// a schedule keeps, under silent or unconfirmed runs, leaves it failing.
+func TestChatDeliveryAFailureThatAgesOutIsNotARecovery(t *testing.T) {
+	for _, filler := range []string{silent, unknown, local} {
+		t.Run(filler, func(t *testing.T) {
+			h := newChatDeliveryHarness(t, chatSchedule("ns", "audit", "", failed, failed))
+			ctx := context.Background()
+			h.p.pollOnce(ctx)
+			h.events()
+			runs := []string{}
+			for range 9 {
+				runs = append(runs, filler)
+			}
+			h.setRuns("audit", append(runs, failed)...)
+			h.p.pollOnce(ctx)
+			if c := h.condition(); c == nil || c.Status != metav1.ConditionFalse {
+				t.Fatalf("an aged-out streak read as a recovery: %+v", c)
+			}
+			if ev := h.events(); len(ev) != 0 {
+				t.Fatalf("an aged-out streak was announced: %v", ev)
+			}
+			h.setRuns("audit", posted, filler)
+			h.p.pollOnce(ctx)
+			if c := h.condition(); c == nil || c.Status != metav1.ConditionTrue {
+				t.Fatalf("a post didn't recover it: %+v", c)
+			}
+		})
+	}
+}
+
+// A new poller (an operator restart or a leader change) picks up which
+// schedules were failing from the condition it finds.
+func TestChatDeliveryAFreshPollerKeepsAFailingScheduleFailing(t *testing.T) {
+	h := newChatDeliveryHarness(t, chatSchedule("ns", "audit", "", failed, failed))
+	ctx := context.Background()
+	h.p.pollOnce(ctx)
+	h.events()
+	h.p = NewChatDeliveryPoller(h.p.r)
+	h.setRuns("audit", silent, silent, silent, silent, silent, silent, silent, silent, silent, failed)
+	h.p.pollOnce(ctx)
+	if c := h.condition(); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("a restarted poller forgot the failing schedule: %+v", c)
+	}
+}
+
+// A suspended schedule, or one that isn't accepted, runs no more, so it
+// could never record the post that would clear it: it isn't counted.
+func TestChatDeliveryLeavesOutSchedulesThatDontRun(t *testing.T) {
+	suspended := chatSchedule("ns", "paused", "", failed, failed)
+	suspended.Spec.Suspend = true
+	refused := chatSchedule("ns", "refused", "", failed, failed)
+	refused.Status.Conditions = []metav1.Condition{{Type: agentv1alpha1.AgentScheduleConditionAccepted, Status: metav1.ConditionFalse, Reason: "Refused"}}
+	cond, _ := chatDeliveryCondition([]agentv1alpha1.AgentSchedule{suspended, refused, chatSchedule("ns", "ok", "", posted)}, nil)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("a schedule that doesn't run held the condition: %+v", cond)
+	}
+}
+
+// A run still going, or whose delivery isn't final, between two failures is
+// no evidence either way.
+func TestChatDeliveryARunWithNoFinalDeliveryIsNoEvidence(t *testing.T) {
+	cond, _ := chatDeliveryCondition([]agentv1alpha1.AgentSchedule{chatSchedule("ns", "audit", "", failed, "", failed)}, nil)
+	if cond == nil || cond.Status != metav1.ConditionFalse {
+		t.Fatalf("got %+v", cond)
+	}
+}
+
+// A parked second agent in the namespace is never written.
+func TestChatDeliveryPollerLeavesAParkedAgentAlone(t *testing.T) {
+	h := newChatDeliveryHarness(t, chatSchedule("ns", "audit", "", failed, failed))
+	parked := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "zz-parked", CreationTimestamp: metav1.Now()}}
+	if err := h.cl.Create(context.Background(), parked); err != nil {
+		t.Fatal(err)
+	}
+	h.p.pollOnce(context.Background())
+	var got agentv1alpha1.PlatformAgent
+	if err := h.cl.Get(context.Background(), client.ObjectKeyFromObject(parked), &got); err != nil {
+		t.Fatal(err)
+	}
+	if c := meta.FindStatusCondition(got.Status.Conditions, chatDeliveryConditionType); c != nil {
+		t.Fatalf("the parked agent got %+v", c)
+	}
+	if ev := h.events(); len(ev) != 1 {
+		t.Fatalf("want one Warning, for the active agent alone; got %v", ev)
+	}
+}
+
+// When the operator can't read AgentSchedules, it says nothing about them:
+// a condition it wrote earlier is removed, not left stale.
+func TestChatDeliveryPollerRemovesTheConditionWhenSchedulesAreUnreadable(t *testing.T) {
+	h := newChatDeliveryHarness(t, chatSchedule("ns", "audit", "", failed, failed))
+	ctx := context.Background()
+	h.p.pollOnce(ctx)
+	h.events()
+	h.p.r.schedulesUnreadable = true
+	h.p.pollOnce(ctx)
+	if c := h.condition(); c != nil {
+		t.Fatalf("a condition was left with schedules unreadable: %+v", c)
+	}
+}
+
+// The last failing chat schedule removed while the condition is False: the
+// Warning gets its close.
+func TestChatDeliveryPollerSaysSoWhenTheLastChatScheduleGoesWhileFalse(t *testing.T) {
+	h := newChatDeliveryHarness(t, chatSchedule("ns", "audit", "", failed, failed))
+	ctx := context.Background()
+	h.p.pollOnce(ctx)
+	h.events()
+	var s agentv1alpha1.AgentSchedule
+	if err := h.cl.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "audit"}, &s); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.cl.Delete(ctx, &s); err != nil {
+		t.Fatal(err)
+	}
+	h.p.pollOnce(ctx)
+	ev := h.events()
+	if len(ev) != 1 || !strings.HasPrefix(ev[0], corev1.EventTypeNormal+" "+chatDeliveryReasonNoChatSchedules) {
+		t.Fatalf("want one Normal when the condition goes while False, got %v", ev)
 	}
 }
