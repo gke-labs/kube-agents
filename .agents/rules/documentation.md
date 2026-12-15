@@ -99,6 +99,17 @@ on is touched, and a review pass raises it on that line, not on the backlog arou
   nothing mechanical reads a page's audience: a page can describe the maintainers' Prow setup
   without naming one identifier, and only the reader question catches it.
 
+## Marking a Preview feature
+
+A feature that is off by default and can still change or be removed is a Preview. The site's
+[Preview features](../../docs/site/src/content/docs/reference/preview-features.md) page defines the
+term for readers and lists each one; a new Preview adds its row there in the same change. A page
+about one sets `sidebar.badge` to `{ text: Preview, variant: caution }` in its frontmatter (or `badge`
+on its entry in `astro.config.mjs` when the sidebar lists it by hand). A section about one ends its
+heading with "(preview)" and opens with the `:::caution[Preview]` note that page shows, word for
+word. A passing mention links "preview" to the page. An upgrade-table row that changes a Preview
+ends its title with "(preview)". Graduating one removes all four marks in one change.
+
 ## Write it straight
 
 Lead with the fact — no preamble, no restating the question, no "it's worth noting". Cut hype and
