@@ -61,12 +61,13 @@ reads it yet (report-only).
                             write the file for R, from the lane builds of G
                             (default R), to --out PATH, or print it. DIR is a
                             fetch of G (`fetch --release G`, G's commit time).
-                            C, a full 40-character lowercase commit id, is R's
-                            commit: required when G is not R, whose builds name
-                            only G's commit; when G is R it must match the
-                            builds' commit. It writes nothing, and exits 1, when
-                            no lane build names G, its builds name two commits,
-                            C is missing, malformed or does not match, or any build's
+                            C is R's commit: required when G is not R, whose
+                            builds name only G's commit; when G is R it must
+                            match the builds' commit. It writes nothing, and
+                            exits 1, when no lane build names G, its builds name
+                            two commits, C is missing or does not match, the
+                            commit to write (C, or the builds') is not a full
+                            40-character lowercase commit id, or any build's
                             release or case file is unreadable or malformed.
 """
 
@@ -146,7 +147,8 @@ OUT_COMMIT = "commit"
 OUT_GRADED_RELEASE = "graded_release"
 OUT_CASES = "cases"
 OUTPUT_INDENT = 2
-# --commit is a full git commit id, so a typo or a short form never reaches a published file.
+# The written commit is a full git commit id, whether --commit or the builds supplied it, so a
+# typo, a short form or a missing one never reaches a published file.
 FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 
 # The lane's jobs, one per suite part.
@@ -538,9 +540,6 @@ def main(argv=None, runner=subprocess.run) -> int:
         print(f"copied {copied} build(s) into {args.out_dir}")
         return 0
     graded = args.graded_release or args.release
-    if args.commit is not None and not FULL_COMMIT_RE.fullmatch(args.commit):
-        print(f"error: --commit {args.commit!r} is not a full 40-character lowercase commit id; nothing written", file=sys.stderr)
-        return 1
     try:
         builds = read_lane(args.lane_dir)
         if not builds_of(builds, graded):
@@ -549,6 +548,9 @@ def main(argv=None, runner=subprocess.run) -> int:
         doc = validated_list(builds, args.release, graded, args.commit)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not FULL_COMMIT_RE.fullmatch(doc[OUT_COMMIT]):
+        print(f"error: commit {doc[OUT_COMMIT]!r} of release {args.release} is not a full 40-character lowercase commit id; nothing written", file=sys.stderr)
         return 1
     text = json.dumps(doc, indent=OUTPUT_INDENT) + "\n"
     if args.out is None:
