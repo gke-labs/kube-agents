@@ -1,7 +1,8 @@
 """Inbound chat messages, new sessions and failed turns by platform, the board's
 cards that gave up, the proposals ledger by origin, read from Session KV, and
-the profiles' on-demand skill loads by skill (skill_invocations.py) and cron
-runs by job (cron_runs.py), in the Prometheus text exposition.
+the profiles' on-demand skill loads by skill (skill_invocations.py), cron
+runs by job (cron_runs.py) and the Hermes cron jobs still running there
+(hermes_cron_jobs.py), in the Prometheus text exposition.
 
 Hand-rolled, like the credential broker's registry: prometheus_client is not in
 the agent image, and four small counters do not justify a dependency
@@ -44,6 +45,12 @@ from chat_metrics.cron_runs import (
     OUTCOME_LABEL,
     REASON_LABEL,
     CronRunsCounter,
+)
+from chat_metrics.hermes_cron_jobs import (
+    HERMES_CRON_JOBS_HELP,
+    HERMES_CRON_JOBS_METRIC,
+    STATE_LABEL,
+    HermesCronJobsGauge,
 )
 from chat_metrics.skill_invocations import (
     SKILL_INVOCATIONS_HELP,
@@ -402,8 +409,9 @@ def stuck_lock_wait_seconds() -> float:
 class ChatMetrics:
     """Four counters, by platform: inbound messages, new sessions, errored turns
     and thumbs-downs; the board's gave_up cards, the proposals ledger, the
-    profiles' skill loads and their cron runs, read at scrape time; and the
-    dispatcher's failed-tick streak, by board."""
+    profiles' skill loads, their cron runs and the Hermes cron jobs still
+    running there, read at scrape time; and the dispatcher's failed-tick
+    streak, by board."""
 
     def __init__(
         self,
@@ -412,11 +420,13 @@ class ChatMetrics:
         clock: Callable[[], float] = time.monotonic,
         skills: Optional[SkillInvocationsCounter] = None,
         cron: Optional[CronRunsCounter] = None,
+        hermes_cron: Optional[HermesCronJobsGauge] = None,
     ) -> None:
         self._kanban = kanban or KanbanGaveUpCounter()
         self._proposals = proposals or ProposalsOpenedGauge()
         self._skills = skills or SkillInvocationsCounter()
         self._cron = cron or CronRunsCounter()
+        self._hermes_cron = hermes_cron or HermesCronJobsGauge()
         self._clock = clock
         self._lock_wait_seconds = stuck_lock_wait_seconds()
         self._lock = threading.Lock()
@@ -660,6 +670,12 @@ class ChatMetrics:
         ]
         for (job, reason), count in sorted(cron_skips.items()):
             lines.append(f'{CRON_SKIPS_METRIC}{{{JOB_LABEL}="{_label_value(job)}",{REASON_LABEL}="{_label_value(reason)}"}} {count}')
+        lines += [
+            f"# HELP {HERMES_CRON_JOBS_METRIC} {HERMES_CRON_JOBS_HELP}",
+            f"# TYPE {HERMES_CRON_JOBS_METRIC} gauge",
+        ]
+        for state, count in sorted(self._hermes_cron.counts().items()):
+            lines.append(f'{HERMES_CRON_JOBS_METRIC}{{{STATE_LABEL}="{state}"}} {count}')
         lines += [
             f"# HELP {PROCESS_START_TIME_METRIC} Start time of the process since unix epoch in seconds, captured once at start.",
             f"# TYPE {PROCESS_START_TIME_METRIC} gauge",
