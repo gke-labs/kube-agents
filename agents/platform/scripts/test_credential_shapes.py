@@ -801,6 +801,23 @@ class LinearJwtShapeTest(unittest.TestCase):
                 self.assertTrue(scales_linearly(redact, text), "not linear")
 
 
+class ScalesLinearlyTest(unittest.TestCase):
+    """`scales_linearly` tells a quadratic call from a linear one by the ratio alone,
+    well inside its deadline (#9809)."""
+
+    @staticmethod
+    def linear(text):
+        return sum(1 for _ in text)
+
+    @staticmethod
+    def quadratic(text):
+        return sum(text.count(text[i]) for i in range(len(text)))
+
+    def test_a_linear_call_passes_and_a_quadratic_one_fails(self) -> None:
+        self.assertTrue(scales_linearly(self.linear, "ab" * 400_000))
+        self.assertFalse(scales_linearly(self.quadratic, "ab" * 2_000))
+
+
 class JwtOverlapTest(unittest.TestCase):
     """A JWT that starts inside an earlier match's last part and runs on past it is masked through to its end."""
 
