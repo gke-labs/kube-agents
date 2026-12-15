@@ -130,7 +130,11 @@ func (r *PlatformAgentReconciler) applyA2ATiers(ctx context.Context, agent *agen
 	}
 	cond, err := r.applyTierPermissions(ctx, agent, list.Items)
 	if err != nil {
-		return tierPermissionsOutcome{}, err
+		// Kept inside tier permissions: the rest of the A2A reconcile (the
+		// identity map and on) still runs. The last files rendered stay in
+		// place, and the condition says the render failed and why.
+		ctrl.LoggerFrom(ctx).Error(err, "tier permissions not rendered")
+		return tierPermissionsOutcome{condition: tierPermissionsFailedCondition(agent, err), decided: true}, nil
 	}
 	return tierPermissionsOutcome{condition: cond, decided: true}, nil
 }
