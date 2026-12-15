@@ -176,6 +176,7 @@ litellm_settings:
       "prometheus",
       "litellm_thinking_replay_callback.proxy_handler_instance",
       "litellm_cache_control_strip_callback.proxy_handler_instance",
+      "litellm_call_log_callback.proxy_handler_instance",
     ]
 router_settings:
   fallbacks:
@@ -239,6 +240,10 @@ Any other model gets no breakpoints. On Gemini, LiteLLM turns these markers into
 The chart reads the same provider and model name as the sampling-key drop above, with two differences. A Claude model behind `sap` gets the drop and no breakpoints. A Claude model behind `openrouter` gets the breakpoints and no drop, because OpenRouter accepts the sampling keys. That covers OpenRouter's latest aliases too, such as `~anthropic/claude-opus-latest`. Switching `MODEL_PROVIDER` re-renders both. The kustomize dev copy adds them for `MODEL_PROVIDER=anthropic` only, in its `anthropic` overlay; `vertex_ai` with a `claude-` model and `openrouter` with an `anthropic/claude-` one get them only through the chart.
 
 A caller can also bring its own markers: a client such as Claude Code marks its prompt-cache breakpoints itself, without knowing which model is behind `model-default`. On a Gemini model LiteLLM would turn those markers into the same explicit-caching create, and `gemini-4-argon`, which has no explicit caching, answers every such request 400. The chart loads a pre-call hook that removes a caller's `cache_control` markers from a request bound for a Gemini model and leaves a request to any other model as sent. The gateway log records each request it changed, as `kube_agents.litellm_cache_control_strip INFO cache markers: dropped N cache_control marker(s) bound for a Gemini model`. The kustomize dev copy does not load it.
+
+The chart also loads a call log, which writes one JSON line per model call to the gateway's log: `litellm call started` when the request goes upstream, then `litellm call finished` with `status` `success` or `failure`. Each line carries LiteLLM's call ID (`callId`, which an agent worker's `gateway proxy: model call` line logs as `gatewayCallId`), the model, whether the call streamed, its start, first chunk and end times, and the answer's finish reason. A failure line also has the exception's class name. No line carries a prompt, an answer, a header, a key or an error message.
+
+A streamed call that stalls before its end has a `started` line and no `success` line, so the two logs together show which side lost the end. The kustomize dev copy does not load the call log either.
 
 Implicit caching lives on the Vertex replica that served the request. Without a `session_id`, Vertex picks the replica from the system prompt and the first message. A conversation's later turns read its own earlier ones, but the first turn of a new conversation lands somewhere new. It pays full price for a system prompt and tool list that another conversation sent moments before.
 

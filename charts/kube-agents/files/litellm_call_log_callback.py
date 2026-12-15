@@ -1,0 +1,125 @@
+"""One log line per LiteLLM call, for tracing a model call through the gateway.
+
+The worker's gateway proxy logs every model call with LiteLLM's call ID (the
+`x-litellm-call-id` response header, its `gatewayCallId`). This hook writes the
+gateway's side of the same call to stderr, which the pod's log shipper takes
+to Cloud Logging, so a call the worker saw stall (gke-labs/kube-agents#9504)
+can be found here and its two ends compared:
+
+- `litellm call started` when LiteLLM sends the request upstream;
+- `litellm call finished` when a call ends, with whether it succeeded, when
+  its first chunk and its end came, and the finish reason its answer carried.
+  A streamed call that never ends upstream never logs `finished` as a success.
+
+Each line carries the call ID, the model, whether the call streamed, timings,
+a status, the finish reason (an enum word) and, for a failure, the exception's
+class name. Never a request or response body, a message, a header, a key, an
+exception message or anything else a caller or model wrote: every field is
+built from a fixed set of names and values here, not copied from the call. The
+field set is pinned by tests/test_litellm_call_log.py.
+
+Registered in `litellm_settings.callbacks` on every install, beside the other
+always-on hooks. It never touches the request or the response, and a line it
+can't build is dropped rather than breaking inference.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+import sys
+from typing import Any
+
+try:
+    from litellm.integrations.custom_logger import CustomLogger
+except ImportError:  # pragma: no cover
+    class CustomLogger:  # type: ignore[no-redef]
+        pass
+
+# The only keys a line may hold.
+FIELDS = frozenset({"msg", "callId", "model", "stream", "status", "startMs", "firstChunkMs", "endMs", "totalMs", "finishReason", "error"})
+
+_CALL_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_MODEL = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
+_WORD = re.compile(r"^[A-Za-z_]{1,40}$")
+_EXCEPTION = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,79}$")
+
+
+def _str(value: Any, pattern: re.Pattern[str]) -> str:
+    return value if isinstance(value, str) and pattern.match(value) else ""
+
+
+def _epoch_ms(value: Any) -> int | None:
+    if isinstance(value, dt.datetime):
+        return int(value.timestamp() * 1000)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return int(value * 1000)
+    return None
+
+
+def _finish_reason(response_obj: Any) -> str:
+    try:
+        choices = response_obj.choices if not isinstance(response_obj, dict) else response_obj.get("choices")
+        first = choices[0]
+        reason = first.finish_reason if not isinstance(first, dict) else first.get("finish_reason")
+    except Exception:  # noqa: BLE001 -- no answer, or a shape this doesn't know: no reason
+        return ""
+    return _str(reason, _WORD)
+
+
+def build_line(msg: str, kwargs: Any, response_obj: Any = None, start_time: Any = None, end_time: Any = None,
+               status: str = "") -> dict[str, Any] | None:
+    """The line for one event, or None when the call has no usable ID."""
+    kwargs = kwargs if isinstance(kwargs, dict) else {}
+    call_id = _str(kwargs.get("litellm_call_id"), _CALL_ID)
+    if not call_id:
+        return None
+    line: dict[str, Any] = {"msg": msg, "callId": call_id, "model": _str(kwargs.get("model"), _MODEL),
+                            "stream": kwargs.get("stream") is True}
+    start = _epoch_ms(start_time)
+    if start is not None:
+        line["startMs"] = start
+    if status:
+        line["status"] = status
+        first = _epoch_ms(kwargs.get("completion_start_time"))
+        end = _epoch_ms(end_time)
+        if first is not None:
+            line["firstChunkMs"] = first
+        if end is not None:
+            line["endMs"] = end
+            if start is not None:
+                line["totalMs"] = end - start
+    if status == "success":
+        reason = _finish_reason(response_obj)
+        if reason:
+            line["finishReason"] = reason
+    if status == "failure":
+        exc = kwargs.get("exception")
+        name = type(exc).__name__ if isinstance(exc, BaseException) else ""
+        line["error"] = name if _EXCEPTION.match(name or "") else "unknown"
+    return {k: v for k, v in line.items() if k in FIELDS}
+
+
+def _emit(line: dict[str, Any] | None) -> None:
+    if line is None:
+        return
+    try:
+        sys.stderr.write(json.dumps(line, separators=(",", ":"), sort_keys=True) + "\n")
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001 -- a log line never breaks inference
+        pass
+
+
+class CallLogger(CustomLogger):
+    def log_pre_api_call(self, model, messages, kwargs):  # noqa: ARG002 -- messages are never read
+        _emit(build_line("litellm call started", kwargs, start_time=dt.datetime.now(dt.timezone.utc)))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        _emit(build_line("litellm call finished", kwargs, response_obj, start_time, end_time, "success"))
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):  # noqa: ARG002
+        _emit(build_line("litellm call finished", kwargs, None, start_time, end_time, "failure"))
+
+
+proxy_handler_instance = CallLogger()
