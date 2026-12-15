@@ -6,8 +6,9 @@ For each `third-party` and `build-time` entry, the report shows:
 - the age of the pin: the days since the last commit that changed its line, and
   whether that is more than the refresh cadence (MAX_AGE_DAYS);
 - a newer patch release on the line of the pin (`v1.108.6` -> `v1.108.18`), and
-  a newer line (`v1.112.1`), each read from the tag list of the registry; a
-  NATS hop (LINE_HELD_OVERRIDES) holds its line, so it gets no newer line;
+  a newer line (`v1.112.1`), each read from the tag list of the registry; an
+  entry that states a hold (LINE_HELD_KEY) holds its line, so it gets no newer
+  line;
 - for a pin by digest, whether the tag has another digest now. A release tag
   (`v1.39.6`: a patch number and no suffix) with another digest gets its own
   line in the report, at any age: upstream changed a published release. A pin
@@ -66,10 +67,12 @@ REPORTED_ORIGINS = ("third-party", "build-time")
 DUE_AT_ONCE_ORIGINS = ("build-time",)
 # Those origins as they stand in the text of the report.
 DUE_AT_ONCE_TEXT = " or ".join(f"`{origin}`" for origin in DUE_AT_ONCE_ORIGINS)
-# Entries whose line is held on purpose: a NATS hop pins the version a bus
-# upgrade steps through, so a refresh may take a newer patch or digest but
-# never a newer line. Their newer line is not read, so it never makes them due.
-LINE_HELD_OVERRIDES = ("A2A_NATS_HOP_IMAGES",)
+# The key with which an entry of images.json states a hold: the owners keep its
+# pin on its release line on purpose, and the value is the reason as a text. A
+# refresh may take a newer patch or digest but never a newer line. The newer
+# line of such an entry is not read, so it never makes the pin due. The NATS hop
+# entries state one: each pins a version a bus upgrade steps through.
+LINE_HELD_KEY = "lineHeld"
 SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
 # The name of the step output that holds the data for the tracking issue;
 # image-pin-report.yml gives it to scripts/image_pin_tracking.py.
@@ -153,6 +156,17 @@ def _line_number(lines, wanted, start=0):
     return next((n + 1 for n in range(start, len(lines)) if wanted in lines[n]), None)
 
 
+def line_held(image):
+    """The entry states a hold of its release line: LINE_HELD_KEY with the reason as its text.
+    A hold with no reason is a fault of the inventory, as an entry with no pin is."""
+    if LINE_HELD_KEY not in image:
+        return False
+    reason = image[LINE_HELD_KEY]
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError(f"{INVENTORY}: `{LINE_HELD_KEY}` of `{image['name']}` must be a text with the reason of the hold")
+    return True
+
+
 def load_pins(root):
     """The reported entries, each with its pin and the file and line that hold it."""
     inventory_text = (root / INVENTORY).read_text(encoding="utf-8")
@@ -182,7 +196,7 @@ def load_pins(root):
                 "digest": digest,
                 "source": source,
                 "line": line,
-                "line_held": image.get("override") in LINE_HELD_OVERRIDES,
+                "line_held": line_held(image),
             }
         )
     return pins

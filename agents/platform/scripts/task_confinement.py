@@ -66,6 +66,15 @@ to it before the broker runs anything:
     explicit flag beats both. The caller's own ``--context`` and
     ``--kubeconfig`` (each checked to name the target) are dropped from the
     argv; the one ``--context`` the broker runs is the injected one.
+  * **A project target** (#6667, docs/designs/profile-reads-with-no-cluster.md
+    rows 5 and 6): the credential names a project and no cluster. gcloud is
+    held to the project in every form above, with no location or cluster
+    pinned or injected; a describe, node-pool or server-config read must carry
+    its own location flag (and a node-pool read its own ``--cluster``), since
+    there is no target value to inject and a stored default is not used. No
+    credentialed kubectl runs, ``get-credentials`` and a kubeconfig context
+    are refused, and so are the two member lookups (the Shared VPC and Metrics
+    Scope reads, which name other projects).
   * **No target** (no ``proxyToken``): local-only commands and nothing
     else, run against no kubeconfig at all. A report credential, which has
     no target either, is refused before this module runs (#5619).
@@ -105,6 +114,7 @@ from dataclasses import dataclass
 
 import command_policy
 from credential_proxy_client import (
+    _GKE_CONTEXT_COMPONENT,
     CONTEXT_FLAG,
     END_OF_FLAGS,
     KUBECONFIG_FLAG,
@@ -235,6 +245,24 @@ GCLOUD_CONFIG_READ_VERBS = frozenset({"get", "get-value", "list"})
 # --cluster; injected for the target when absent (see _confine_gcloud).
 GCLOUD_CONTAINER_LOCATED_GROUPS = frozenset({"clusters", "node-pools", "operations"})
 GCLOUD_CONTAINER_CLUSTER_GROUPS = frozenset({"node-pools"})
+# A project target (#6667) pins no location, so the broker has no value to put
+# where a GKE call leaves one to a stored gcloud default: each of these must
+# carry its own location flag, and a node-pool call its own --cluster
+# (docs/designs/profile-reads-with-no-cluster.md row 5). `clusters list` and
+# `operations list` run with none and return every location.
+GCLOUD_PROJECT_TASK_NEEDS_LOCATION = frozenset({
+    ("container", "clusters", "describe"),
+    ("container", "node-pools", "describe"),
+    ("container", "node-pools", "list"),
+    ("container", "get-server-config"),
+})
+# The two member lookups name other projects in their answer, and the scope
+# role makes them outside each task, so a project target doesn't get them
+# (row 6). A cluster target keeps them for its own project.
+GCLOUD_PROJECT_TASK_REFUSED_COMMANDS = frozenset({
+    ("compute", "shared-vpc", "list-associated-resources"),
+    ("beta", "monitoring", "metrics-scopes", "describe"),
+})
 # --help short-circuits to a synopsis before the command acts (measured;
 # command_policy relies on the same). --version is not here: command_policy
 # refuses a bare `gcloud --version`, and beside a command nothing measured
@@ -357,6 +385,21 @@ class ConfinementRefusal(Exception):
 
 
 @dataclass(frozen=True)
+class ProjectTarget:
+    """A project with no cluster (#6667, docs/designs/profile-reads-with-no-cluster.md):
+    the task reads its own project and reaches no cluster's Kubernetes API.
+
+    Its own type, never a ClusterTarget with empty parts, so no check written
+    for a cluster reads it as one.
+    """
+
+    project: str
+
+
+Target = ClusterTarget | ProjectTarget
+
+
+@dataclass(frozen=True)
 class Confined:
     """What the broker runs for a confined call: the one parse of its argv.
 
@@ -378,7 +421,7 @@ class Confined:
     executable: str
     words: tuple[str, ...]
     flags: tuple[tuple[str, str | None], ...]
-    target: ClusterTarget | None
+    target: Target | None
     get_credentials: bool
 
 
@@ -392,6 +435,13 @@ def target_from_claims(project: str, location: str, cluster: str) -> ClusterTarg
     """
     target = ClusterTarget(project=project, location=location, cluster=cluster)
     return target if parse_gke_context(target.context_name) == target else None
+
+
+def project_target_from_claims(project: str) -> ProjectTarget | None:
+    """The claims' project target, or None if the project isn't a name a GKE
+    context could carry (the grammar target_from_claims holds a cluster
+    target's project to)."""
+    return ProjectTarget(project) if _GKE_CONTEXT_COMPONENT.fullmatch(project) else None
 
 
 # ---------------------------------------------------------------------------
@@ -547,7 +597,7 @@ def _kubectl_is_local(flags: list[tuple[str, str | None]], words: list[str]) -> 
     return False
 
 
-def _confine_kubectl(argv: list[str], kubeconfig_context: str | None, target: ClusterTarget | None) -> Confined:
+def _confine_kubectl(argv: list[str], kubeconfig_context: str | None, target: Target | None) -> Confined:
     flags, words, rest = _kubectl_walk(argv)
     value_flags, boolean_flags, _ = _kubectl_tables()
     for name, value in flags:
@@ -605,6 +655,22 @@ def _confine_kubectl(argv: list[str], kubeconfig_context: str | None, target: Cl
             )
         if contexts or kubeconfigs or kubeconfig_context:
             raise ConfinementRefusal("this profile task has no target cluster, so a command may not name one")
+        return isolated()
+    if isinstance(target, ProjectTarget):
+        # A project task reaches no cluster (row 5): no kubeconfig, no
+        # context, and only the local-only commands, before any context is
+        # injected below.
+        if contexts or kubeconfigs or kubeconfig_context:
+            raise ConfinementRefusal(
+                f"this profile task's target is project {target.project}, which names no cluster, so a "
+                "command may not name one"
+            )
+        if not local:
+            raise ConfinementRefusal(
+                f"this profile task's target is project {target.project} and no cluster, so kubectl reaches "
+                "no cluster for it; only local-only commands run: kubectl version --client, kubectl config "
+                "get-contexts and current-context, and --help on a command the read-only policy admits"
+            )
         return isolated()
     for value in contexts:
         if value != target.context_name:
@@ -723,16 +789,21 @@ def _gcloud_confined_command(words: list[str]) -> tuple[tuple[str, ...], str] | 
     return None
 
 
-def _is_target_project(value: str, target: ClusterTarget) -> bool:
+def _is_target_project(value: str, target: Target) -> bool:
     return value in (target.project, f"projects/{target.project}")
 
 
-def _check_embedded(value: str, target: ClusterTarget, where: str) -> None:
+def _check_embedded(value: str, target: Target, where: str) -> None:
     for project in _EMBEDDED_PROJECT.findall(value):
         if project != target.project:
             raise ConfinementRefusal(
                 f"{where} names projects/{project[:64]}; a profile task reaches only projects/{target.project}"
             )
+    if isinstance(target, ProjectTarget):
+        # A project task names any cluster of its project (row 5); the project
+        # was checked above, and an excluded cluster is the exclusions' to
+        # refuse (cluster_metadata_scope).
+        return
     for location, cluster in _EMBEDDED_CLUSTER.findall(value):
         if location != target.location or cluster != target.cluster:
             raise ConfinementRefusal(
@@ -740,7 +811,7 @@ def _check_embedded(value: str, target: ClusterTarget, where: str) -> None:
             )
 
 
-def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: ClusterTarget | None) -> Confined:
+def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Target | None) -> Confined:
     flags, words = _gcloud_walk(argv)
     names = [name for name, _ in flags]
     surface = _gcloud_surface_words(words)
@@ -794,6 +865,12 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Clu
             )
         if kubeconfig_context:
             raise ConfinementRefusal("this profile task has no target cluster, so a command may not name one")
+    elif isinstance(target, ProjectTarget):
+        if kubeconfig_context is not None:
+            raise ConfinementRefusal(
+                f"this profile task's target is project {target.project}, which names no cluster, so a "
+                "request may not carry a kubeconfig context"
+            )
     elif kubeconfig_context is not None and parse_gke_context(kubeconfig_context.strip()) != target:
         raise ConfinementRefusal(
             f"the kubeconfig's context must be this task's cluster, {target.context_name}"
@@ -828,6 +905,18 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Clu
         )
     command, mode = confined_command
     positionals = words[len(command):]
+    project_task = isinstance(target, ProjectTarget)
+    if project_task:
+        if command in GCLOUD_PROJECT_TASK_REFUSED_COMMANDS:
+            raise ConfinementRefusal(
+                f"gcloud {' '.join(command)} names the projects of a Shared VPC or a Metrics Scope, which a "
+                "project task doesn't read; the install's resolved scope holds them"
+            )
+        if get_credentials:
+            raise ConfinementRefusal(
+                f"this profile task's target is project {target.project} and no cluster, so it gets no "
+                "cluster credential: container clusters get-credentials is refused"
+            )
 
     projects = [value for name, value in flags if name == GCLOUD_PROJECT_FLAG]
     for value in projects:
@@ -837,6 +926,17 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Clu
         if value != target.project:
             raise ConfinementRefusal(f"--billing-project must be this task's project, {target.project}")
     for name, value in flags:
+        if project_task:
+            # No location and no cluster are pinned: a project task names each
+            # location and each cluster of its project (row 5). It names a
+            # real one: gcloud reads an empty --location (or --cluster) as
+            # absent and falls back to a stored default, which row 5 rules out.
+            if name in GCLOUD_LOCATION_FLAGS | {GCLOUD_CLUSTER_FLAG} and not value.strip():
+                raise ConfinementRefusal(
+                    f"{name} for a project task names a location or cluster; an empty value lets gcloud "
+                    "fall back to a stored default"
+                )
+            continue
         if name in GCLOUD_LOCATION_FLAGS and value != target.location:
             raise ConfinementRefusal(f"{name} must be this task's location, {target.location}")
         if name == GCLOUD_CLUSTER_FLAG and value != target.cluster:
@@ -870,7 +970,20 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Clu
                     "the image must be a <location>-docker.pkg.dev or gcr.io path in this task's project, "
                     f"{target.project}"
                 )
-    if surface[:2] == ["container", "clusters"] and len(surface) > 2:
+    if project_task and command in GCLOUD_PROJECT_TASK_NEEDS_LOCATION:
+        if not any(name in GCLOUD_LOCATION_FLAGS for name in names):
+            raise ConfinementRefusal(
+                f"gcloud {' '.join(command)} for a project task must carry its own --location (or --region, "
+                "--zone): the task's target names no location to put there, and a stored default is not used"
+            )
+        if command[:2] == ("container", "node-pools") and GCLOUD_CLUSTER_FLAG not in names:
+            raise ConfinementRefusal(
+                f"gcloud {' '.join(command)} for a project task must carry its own --cluster: the task's "
+                "target names no cluster to put there, and a stored default is not used"
+            )
+    if project_task and command == ("container", "clusters", "describe") and len(positionals) != 1:
+        raise ConfinementRefusal("container clusters describe for a project task names one cluster")
+    if surface[:2] == ["container", "clusters"] and len(surface) > 2 and not project_task:
         verb, rest = surface[2], surface[3:]
         if verb == "get-credentials" and len(rest) != 1:
             # The parsed target must be the token's, and there is no "run as
@@ -899,7 +1012,7 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Clu
     # which gcloud otherwise takes from compute/region, compute/zone and
     # container/cluster.
     command_flags: list[str] = []
-    if surface[:1] == ["container"] and surface[1:2] and surface[1] in GCLOUD_CONTAINER_LOCATED_GROUPS:
+    if not project_task and surface[:1] == ["container"] and surface[1:2] and surface[1] in GCLOUD_CONTAINER_LOCATED_GROUPS:
         if not any(name in GCLOUD_LOCATION_FLAGS for name in names):
             command_flags.append(f"--location={target.location}")
         if surface[1] in GCLOUD_CONTAINER_CLUSTER_GROUPS and GCLOUD_CLUSTER_FLAG not in names:
@@ -954,11 +1067,13 @@ def check_log_namespaces(argv: list[str], namespaces: frozenset[str] | None) -> 
             raise ConfinementRefusal(LOG_NAMESPACE_REFUSED, rule=RULE_PROFILE_LOG_READ)
 
 
-def confine(argv: list[str], kubeconfig_context: str | None, target: ClusterTarget | None) -> Confined:
+def confine(argv: list[str], kubeconfig_context: str | None, target: Target | None) -> Confined:
     """Hold a profile caller's argv to ``target``, or raise ConfinementRefusal.
 
     ``target`` is None when the caller presented no valid task credential;
-    then only local-only commands pass. ``argv[0]`` is kubectl or gcloud: the
+    then only local-only commands pass. A ProjectTarget (#6667) holds every
+    gcloud call to its project with no location or cluster pinned, and runs
+    no credentialed kubectl. ``argv[0]`` is kubectl or gcloud: the
     profile role's executables (ROLE_EXECUTABLES) are checked before this.
     """
     if not argv:

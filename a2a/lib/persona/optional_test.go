@@ -58,6 +58,9 @@ func TestAnAuthorityFieldIsNeverOptional(t *testing.T) {
 		"  Tools: [shell]\n",
 		"  TIER: admin\n",
 		"  apiversion: x\n",
+		// Unicode case folding: the long s folds to s, as the decoder
+		// reads it ("toolſ" is tools).
+		"  toolſ: [shell]\n",
 	} {
 		key, _, _ := strings.Cut(strings.TrimSpace(block), ":")
 		for _, strict := range []bool{false, true} {
@@ -105,8 +108,53 @@ func TestTheOptionalKeysArePinned(t *testing.T) {
 	}
 	top := manifestKeys()
 	for _, key := range OptionalKeys {
-		if lower := strings.ToLower(key); top[lower] || lower == "tier" {
+		if reservedOptionalKey(key, top) {
 			t.Errorf("optional key %q is also a top-level manifest key", key)
+		}
+	}
+}
+
+// The optional block doesn't nest (#9721). Validating refuses an inner
+// optional block by name, in any case the decoder reads; a profile worker
+// ignores and lists it, as a worker from before this check does, so a persona
+// that loaded on the release before still loads.
+func TestAnOptionalBlockDoesNotNest(t *testing.T) {
+	for _, key := range []string{"optional", "Optional", "OPTIONAL"} {
+		block := "  " + key + ":\n    maxOutputTokens: 4096\n"
+		_, err := LoadWithOptions(withOptional(t, block), Options{StrictOptional: true})
+		wantRefused(t, err, "optional."+key+": can't hold another optional block")
+		p, err := LoadWithOptions(withOptional(t, block), Options{})
+		if err != nil {
+			t.Fatalf("%s: a profile worker refused a nested optional block it used to ignore: %v", key, err)
+		}
+		if !slices.Equal(p.IgnoredOptional, []string{key}) || p.Manifest.Optional.MaxOutputTokens != nil {
+			t.Fatalf("%s: IgnoredOptional = %q, MaxOutputTokens = %v; want the key ignored and nothing read from inside it", key, p.IgnoredOptional, p.Manifest.Optional.MaxOutputTokens)
+		}
+	}
+}
+
+// maxOutputTokens reads as the README says, through the loader's own YAML
+// library (sigs.k8s.io/yaml), so the README's examples can't drift from the
+// code: a leading zero is octal only when every digit is below 8.
+func TestMaxOutputTokensReadsAsTheReadmeSays(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{
+		{"4096", 4096},
+		{"1e3", 1000},
+		{"0x10", 16},
+		{"017", 15},
+		{"010", 8},
+		{"018", 18},
+		{"08", 8},
+	} {
+		p, err := LoadWithOptions(withOptional(t, "  maxOutputTokens: "+tc.value+"\n"), Options{StrictOptional: true})
+		if err != nil {
+			t.Fatalf("maxOutputTokens: %s: %v", tc.value, err)
+		}
+		if got := p.Manifest.Optional.MaxOutputTokens; got == nil || *got != tc.want {
+			t.Errorf("maxOutputTokens: %s read as %v, want %d", tc.value, got, tc.want)
 		}
 	}
 }

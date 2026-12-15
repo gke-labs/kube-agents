@@ -1261,6 +1261,7 @@ func a2aStreamPolicies(agent *agentv1alpha1.PlatformAgent, replicas int) []busmi
 		kv(a2aScheduleThreadsBucket, 8388608, 2*day),
 		kv(a2aNotifyThreadsBucket, 8388608, 7*day),
 		kv(a2aScheduleProposalsBucket, 8388608, time.Hour),
+		kv(a2aEventReportsBucket, 67108864, 14*day),
 	}
 }
 
@@ -1981,6 +1982,20 @@ type a2aBusStream struct {
 	SubjectTransform bool
 	// Origins names the streams it mirrors or sources from.
 	Origins []string
+	// Settings is the rest of the stream's config A2ACapBucketHealthy
+	// checks on the cap bucket, nil when the server reported no config.
+	Settings *a2aBusStreamSettings
+}
+
+// a2aBusStreamSettings is the part of a stream's /jsz config that
+// capBucketSettingDrift reads.
+type a2aBusStreamSettings struct {
+	DenyDelete        bool
+	Discard           string
+	Subjects          []string
+	MaxMsgsPerSubject int64
+	MaxBytes          int64
+	Sealed            bool
 }
 
 // busMigrationStreamsOverCap says why a one to three migration can't start,
@@ -2084,9 +2099,16 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 			Streams []struct {
 				Name   string `json:"name"`
 				Config struct {
-					MaxConsumers int           `json:"max_consumers"`
-					MaxAge       time.Duration `json:"max_age"`
-					RePublish    *struct {
+					Name              string        `json:"name"`
+					MaxConsumers      int           `json:"max_consumers"`
+					MaxAge            time.Duration `json:"max_age"`
+					DenyDelete        bool          `json:"deny_delete"`
+					Discard           string        `json:"discard"`
+					Subjects          []string      `json:"subjects"`
+					MaxMsgsPerSubject int64         `json:"max_msgs_per_subject"`
+					MaxBytes          int64         `json:"max_bytes"`
+					Sealed            bool          `json:"sealed"`
+					RePublish         *struct {
 						Dest string `json:"dest"`
 					} `json:"republish"`
 					Sources          []json.RawMessage `json:"sources"`
@@ -2109,6 +2131,11 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 		for _, stream := range account.Streams {
 			st := a2aBusStream{Bytes: stream.State.Bytes, Msgs: stream.State.Msgs, FirstTime: stream.State.FirstTime, MaxConsumers: stream.Config.MaxConsumers, MaxAge: stream.Config.MaxAge,
 				Sources: len(stream.Config.Sources), Mirror: jszObjectSet(stream.Config.Mirror), SubjectTransform: jszObjectSet(stream.Config.SubjectTransform)}
+			if stream.Config.Name != "" {
+				st.Settings = &a2aBusStreamSettings{DenyDelete: stream.Config.DenyDelete, Discard: stream.Config.Discard,
+					Subjects: stream.Config.Subjects, MaxMsgsPerSubject: stream.Config.MaxMsgsPerSubject,
+					MaxBytes: stream.Config.MaxBytes, Sealed: stream.Config.Sealed}
+			}
 			if stream.Config.RePublish != nil {
 				st.RePublishDest = stream.Config.RePublish.Dest
 			}

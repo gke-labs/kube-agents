@@ -428,10 +428,22 @@ func (l *loader) optional(raw map[string]json.RawMessage) (Optional, []string) {
 	top := manifestKeys()
 	for _, key := range sortedKeys(raw) {
 		field := "optional." + key
-		// The decoder matches a field's name in any case (Tools is tools),
-		// so the check does too.
-		if lower := strings.ToLower(key); top[lower] || lower == "tier" {
+		// The decoder matches a field's name by Unicode case folding (Tools
+		// is tools), so the check does too.
+		if reservedOptionalKey(key, top) {
 			l.add(ManifestFile, field, "is not an optional field: a persona field that grants or limits authority, and every field a worker checks at the top level, is set at the top level, never under optional")
+			continue
+		}
+		// The block doesn't nest. Validating says so by name; a worker
+		// ignores it as it ignores any key it doesn't know, as workers before
+		// this check did, so a persona that loaded on the release before
+		// still loads (#9721). Nothing reads an inner block either way.
+		if strings.EqualFold(key, "optional") {
+			if l.opts.StrictOptional {
+				l.add(ManifestFile, field, "can't hold another optional block: the optional fields go directly under optional")
+			} else {
+				ignored = append(ignored, key)
+			}
 			continue
 		}
 		if !slices.Contains(OptionalKeys, key) {
@@ -459,16 +471,23 @@ func (l *loader) optional(raw map[string]json.RawMessage) (Optional, []string) {
 	return o, ignored
 }
 
-// manifestKeys are the top-level keys of persona.yaml, lowercased, from
-// Manifest's JSON names, so a field added there is refused under optional
-// with no list to keep in step.
-func manifestKeys() map[string]bool {
-	keys := map[string]bool{}
+// reservedOptionalKey reports whether key names tier or a top-level manifest
+// field, under the decoder's own match: Unicode case folding
+// (strings.EqualFold), as encoding/json matches a key to a field.
+func reservedOptionalKey(key string, top []string) bool {
+	return strings.EqualFold(key, "tier") || slices.ContainsFunc(top, func(name string) bool { return strings.EqualFold(key, name) })
+}
+
+// manifestKeys are the top-level keys of persona.yaml, from Manifest's JSON
+// names, so a field added there is refused under optional with no list to
+// keep in step.
+func manifestKeys() []string {
+	var keys []string
 	t := reflect.TypeOf(Manifest{})
 	for i := range t.NumField() {
 		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
 		if name != "" && name != "-" {
-			keys[strings.ToLower(name)] = true
+			keys = append(keys, name)
 		}
 	}
 	return keys

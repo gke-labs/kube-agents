@@ -24,3 +24,5 @@ What the live answers settled:
 - A comment on a line carries its anchor in `commentAnchor` on the activity.
 - `closedDate` is set on a declined pull request.
 - The token user has no e-mail address, so it cannot merge; the merged pull requests were merged by the admin account.
+
+`batch-list.json` is keyed by shape, each with the `query` the forge is handed and the one response it reads. It is not a new recording: its rows are the open pull requests of `proposal-list.json`, in the order recorded, and the first commit of `proposal-commits.json`.
