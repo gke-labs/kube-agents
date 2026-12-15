@@ -706,6 +706,16 @@ func TestExtractPullRequestRefsSkipsNoPROpened(t *testing.T) {
 	if refs := extractPullRequestRefs(alreadyMergedPR); len(refs) != 0 {
 		t.Fatalf("expected no PR refs when reply says no new GitOps PR was opened because fix is already on main, got %+v", refs)
 	}
+	for _, keep := range []string{
+		"No new PR was opened; the existing fix PR https://gitea.example.com/platform-ops/fleet-gitops/pulls/14 still needs review.",
+		"No additional PR is needed: https://gitea.example.com/platform-ops/fleet-gitops/pulls/14 already fixes this.",
+		"No further pull request is required once https://gitea.example.com/platform-ops/fleet-gitops/pulls/14 merges.",
+	} {
+		refs := extractPullRequestRefs(keep)
+		if len(refs) != 1 || refs[0].Number != "14" {
+			t.Fatalf("expected PR #14 to be preserved for %q, got %+v", keep, refs)
+		}
+	}
 }
 
 func TestSummarizeAwaitingApprovalAndModelErrorAndHeadingSkip(t *testing.T) {

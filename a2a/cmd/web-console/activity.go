@@ -200,12 +200,13 @@ var (
 	}
 
 	// noPullRequestOpenedPattern matches assistant replies that explicitly
-	// state no pull/merge request (or PR/MR) was opened or needed, including
-	// qualified phrasing like "No new GitOps Pull Request was opened" or
-	// "No corrective GitOps pull request is needed". Incidental PR links in
-	// such replies must not classify the alert as pr_ready.
-	noPullRequestOpenedPattern = regexp.MustCompile(`(?i)\bno\s+(?:(?:new|additional|corrective|follow-?up|further|gitops)\s+)*(?:pull\s+request|merge\s+request|pr|mr)\s+(?:(?:was|is|were)\s+)?(?:opened|needed|required|created)\b`)
-	existingOpenPRPattern      = regexp.MustCompile(`(?i)\balready\s+open\b`)
+	// state no pull/merge request (or PR/MR) was opened (without qualifying it
+	// as "no new/additional PR", which often points to an existing open fix PR).
+	noPullRequestOpenedPattern = regexp.MustCompile(`(?i)\bno\s+(?:gitops\s+)?(?:pull\s+request|merge\s+request|pr|mr)\s+(?:was\s+)?opened\b`)
+	// noNewPRAlreadySettledPattern matches replies that say no new PR was opened
+	// specifically because the fix is already on main/master or already merged.
+	noNewPRAlreadySettledPattern = regexp.MustCompile(`(?i)\bno\s+new\s+(?:gitops\s+)?(?:pull\s+request|merge\s+request|pr|mr)\s+(?:was\s+)?opened\b[^\n]*(?:\bon\s+(?:main|master)\s+already\b|\balready\s+(?:on\s+(?:main|master)|merged)\b)`)
+	existingOpenPRPattern        = regexp.MustCompile(`(?i)\balready\s+open\b`)
 
 	// awaitingApprovalPattern matches triage reports that proposed a GitOps
 	// fix and are waiting on the operator to reply "apply" to open the PR/MR.
@@ -213,7 +214,7 @@ var (
 
 	// assistantErrorPattern matches raw gateway/model error replies that
 	// should land in blocked rather than no_fix_needed.
-	assistantErrorPattern = regexp.MustCompile(`(?i)^(?:model generated invalid tool call|error:|failed to )`)
+	assistantErrorPattern = regexp.MustCompile(`(?i)^(?:model generated invalid tool call|error:)`)
 	markdownHeadingLine   = regexp.MustCompile(`^#{1,6}\s+`)
 	markdownRuleLine      = regexp.MustCompile(`^[-*_]{3,}$`)
 )
@@ -297,7 +298,10 @@ type pullRequestRef struct {
 }
 
 func saysNoPROpened(text string) bool {
-	return noPullRequestOpenedPattern.MatchString(text) && !existingOpenPRPattern.MatchString(text)
+	if existingOpenPRPattern.MatchString(text) {
+		return false
+	}
+	return noPullRequestOpenedPattern.MatchString(text) || noNewPRAlreadySettledPattern.MatchString(text)
 }
 
 // extractPullRequestRefs parses HTTP(S) pull and merge request URLs from text
