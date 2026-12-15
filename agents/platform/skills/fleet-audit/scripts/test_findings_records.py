@@ -791,14 +791,20 @@ class RecordsTest(unittest.TestCase):
         self.assertGreater(len(record["findings"]), 0)
         self.assertEqual(len(record["findings"]) + self.left_out_count(record["clusters"][0]), 500)
 
-    def test_a_candidate_over_the_item_cap_is_counted_not_cut(self):
-        big = self.candidates(1, excerpt_len=audit_report.RECORD_ITEM_MAX_BYTES)
+    def test_a_candidate_over_the_item_cap_keeps_its_finding_with_the_excerpt_cut(self):
+        # A long excerpt (cluster content an attacker may shape) can't take a
+        # critical finding out of the record: the excerpt is cut and marked.
+        big = self.candidates(1, check="cluster-admin-binding", severity="critical", excerpt_len=audit_report.RECORD_ITEM_MAX_BYTES * 2)
+        big[0]["excerpt"] = "\u00e9" * audit_report.RECORD_ITEM_MAX_BYTES
         rec = self.dir / "rec.json"
         rc, _, err = self.from_manifest(rec, self.child_manifest(candidates=big + self.candidates(2, "wildcard-rbac")))
         self.assertEqual(rc, 0, err)
         record = audit_report.load_record_file(str(rec), AUDIT)
-        self.assertEqual([f["check"] for f in record["findings"]], ["wildcard-rbac", "wildcard-rbac"])
-        self.assertEqual(self.left_out_count(record["clusters"][0]), 1)
+        self.assertEqual(sorted(f["check"] for f in record["findings"]), ["cluster-admin-binding", "wildcard-rbac", "wildcard-rbac"])
+        kept = next(f for f in record["findings"] if f["check"] == "cluster-admin-binding")
+        self.assertTrue(kept["evidence"]["excerpt"].endswith(audit_report.RECORD_CUT_MARK))
+        self.assertLessEqual(len(json.dumps(kept).encode()), audit_report.RECORD_ITEM_MAX_BYTES)
+        self.assertEqual(self.left_out_count(record["clusters"][0]), 0)
         self.seal(rec)
 
     def test_a_cluster_that_fits_carries_no_left_out_note(self):

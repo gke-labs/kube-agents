@@ -23840,6 +23840,8 @@ RECORD_LEFT_OUT_TEXT = (
     "{count} findings were left out of this cluster's findings record, over its size cap (by check: {checks})"
 )
 RECORD_LEFT_OUT_RESERVE = 2 * 1024
+# Marks an excerpt or impact `record --from-manifest` cut to fit one item.
+RECORD_CUT_MARK = " [cut to fit the findings record]"
 RECORD_SPLIT_HINT = (
     "Split it: give a long scope entry's checks_run over more `record --scope` calls for the same "
     "cluster (each extends the last), and keep each finding's excerpt to what shows the problem."
@@ -24246,6 +24248,37 @@ def _sealed_size(record: dict) -> int:
     return len((RECORD_PREFIX + _record_canonical(body)).encode("utf-8"))
 
 
+def _item_size(item: dict) -> int:
+    return len(json.dumps(item).encode("utf-8"))
+
+
+def _cut_text(text: str, over: int) -> str:
+    """`text` shortened by at least `over` encoded bytes, with RECORD_CUT_MARK."""
+    data = text.encode("utf-8")
+    keep = max(0, len(data) - over - len(RECORD_CUT_MARK.encode("utf-8")) - 8)
+    return data[:keep].decode("utf-8", errors="ignore") + RECORD_CUT_MARK
+
+
+def _fit_item(finding: dict) -> dict | None:
+    """`finding`, or a copy with its evidence excerpt and then its impact cut
+    to fit the one-item cap, marked as cut. Its id, check, object and
+    severity are kept, so a long excerpt can't take a finding out of the
+    record. None only when it can't fit with both cut to nothing."""
+    over = _item_size(finding) - RECORD_ITEM_MAX_BYTES
+    if over <= 0:
+        return finding
+    out = copy.deepcopy(finding)
+    for path in (("evidence", "excerpt"), ("impact",)):
+        holder = out.get(path[0]) if len(path) == 2 else out
+        key = path[-1]
+        if isinstance(holder, dict) and isinstance(holder.get(key), str) and holder[key]:
+            holder[key] = _cut_text(holder[key], over)
+            over = _item_size(out) - RECORD_ITEM_MAX_BYTES
+            if over <= 0:
+                return out
+    return None
+
+
 def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: str) -> dict:
     """A copy of `record` with what the collector found on `cluster`, drafted
     as `draft` drafts it: its scope entry and one finding per candidate, each
@@ -24255,8 +24288,9 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
     since a child's record covers the one cluster it was delegated.
 
     A busy cluster's candidates can outgrow the sealed record's cap. Then the
-    findings go in by severity until the next would pass it, and a candidate
-    over the one-item cap is left out rather than cut; every finding left out
+    findings go in by severity until the next would pass it. A candidate over
+    the one-item cap keeps its id, check, object and severity, with its
+    excerpt, then its impact, cut and marked (`_fit_item`); every finding left out
     is counted, by check, in the scope entry's limitations, which `finish`
     publishes as a coverage gap. So the record always seals, and no candidate
     is lost without a count."""
@@ -24290,9 +24324,10 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
     left_out: dict[str, int] = {}
     # Room for the limitation that counts what is left out.
     budget = RECORD_MAX_BYTES - RECORD_LEFT_OUT_RESERVE
-    for finding in findings:
-        if len(json.dumps(finding).encode("utf-8")) > RECORD_ITEM_MAX_BYTES:
-            left_out[finding["check"]] = left_out.get(finding["check"], 0) + 1
+    for drafted in findings:
+        finding = _fit_item(drafted)
+        if finding is None:
+            left_out[drafted["check"]] = left_out.get(drafted["check"], 0) + 1
             continue
         trial = add_record_item(out, "findings", finding)
         if _sealed_size(trial) > budget:
