@@ -80,7 +80,8 @@ NO_NETWORK = "--network=none"
 OPEN_ROOT = f"chmod 0755 {LICENSES_ROOT}"
 AS_NOBODY = "setpriv --reuid=nobody --regid=nogroup --clear-groups sh -c "
 READ_AS_NOBODY = (
-    AS_NOBODY + f"'for tool in yq helm leeway tofu; do cat {LICENSES_ROOT}/$tool/README {LICENSES_ROOT}/$tool/LICENSE {LICENSES_ROOT}/$tool/third_party/go/LICENSE >/dev/null || exit 1; done'"
+    AS_NOBODY + f"'for tool in yq helm leeway tofu; do cat {LICENSES_ROOT}/$tool/README {LICENSES_ROOT}/$tool/LICENSE {LICENSES_ROOT}/$tool/third_party/go/LICENSE >/dev/null || exit 1; done"
+    + f" && head -c 4 {LICENSES_ROOT}/tofu/source/opentofu-v*.zip >/dev/null'"
 )
 #: In a tool's directory: the files that prove its notices are there, beside the license of its own module.
 NOTICES_PROOFS = ("README", "third_party/go/LICENSE")
@@ -415,7 +416,7 @@ class ImageToolNoticesTest(unittest.TestCase):
                     "a toolchain that Go may download": text.replace(f"AS {NOTICES_STAGE}\n{NOTICES_TOOLCHAIN_PIN}\n", f"AS {NOTICES_STAGE}\n"),
                     "a root that only root enters": text.replace(f"    {OPEN_ROOT} && \\\n", ""),
                     "no read as another user": text.replace(f" && \\\n    {AS_NOBODY}", f" && \\\n    sh -c "),
-                    "a read as another user whose failure passes": text.replace(" >/dev/null || exit 1; done'", " >/dev/null || true; done'"),
+                    "a read as another user whose failure passes": text.replace(" >/dev/null || exit 1; done", " >/dev/null || true; done"),
                     "a read that leaves a tool out": text.replace("for tool in yq helm leeway tofu; do cat", "for tool in " + " ".join(name for name in COMPILED_TOOL_MODULES if name != tool) + "; do cat"),
                     "no stage": text.replace(NOTICES_STAGE_FROM, NOTICES_STAGE_FROM.replace(NOTICES_STAGE, "other")),
                 }
@@ -436,6 +437,7 @@ class ImageToolNoticesTest(unittest.TestCase):
                     "no source": text.replace(f"binary_notices.sh {SOURCE_OPTION} /mnt/out/{tool}", f"binary_notices.sh /mnt/out/{tool}"),
                     "no proof": text.replace(proof, "true"),
                     "a proof whose failure passes": text.replace(proof, f"{{ {proof} || true; }}"),
+                    "no read of the source as another user": text.replace(f" && head -c 4 {LICENSES_ROOT}/{tool}/source/opentofu-v*.zip >/dev/null'", "'"),
                 }
                 for name, changed in broken.items():
                     with self.subTest(name):

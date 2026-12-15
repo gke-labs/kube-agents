@@ -30,7 +30,8 @@
 # stages ships but the compiled binaries and the license text of their sources.
 # The tool-notices stage, on the same pair, is not shipped either: the image
 # takes from it the license and notice files of the Go modules those binaries
-# link.
+# link, and the zip file of the Go module of OpenTofu, which is the source of
+# the tofu binary.
 ARG PYTHON_IMAGE=python
 ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 ARG GOLANG_IMAGE=golang
@@ -415,9 +416,19 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
 # License 2.0, whose section 3.2 has a condition on the Source Code Form for a
 # distribution in Executable Form. `--source` puts the zip file of the module
 # that tofu-builder compiled, checked against the sum the binary has, in
-# source/ of the tool's directory: about 8 MB, one file, not unpacked. A
-# scanner that reads a go.mod in an image would report, for the unpacked
-# source, the versions of OpenTofu's go.mod, which the binary does not have.
+# source/ of the tool's directory: about 8 MB, one file, not unpacked.
+#
+# One file keeps the files of the source from a scanner that reads the
+# filesystem of the image. It does not keep them from a scanner that opens
+# archives. The zip file of OpenTofu 1.13.11 has 5137 files, and among them:
+# go.mod and go.sum, with the versions of OpenTofu's own requirements, which
+# for some modules are below the versions the binary has;
+# website/package-lock.json; 2745 test files (654 `_test.go`, 2091 under a
+# testdata directory), with 3 `.exe` files and 10 zip files of providers that
+# are fixtures; and 6 files with a PEM private key, all of tests (3 `.key`
+# files under internal/backend/remote-state/http/testdata/certs, and 3
+# `_test.go` files). A scanner that opens the archive can report each of
+# these. The counts are of that version and move with OPENTOFU_VERSION.
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS tool-notices
 ENV GOTOOLCHAIN=local
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
@@ -612,6 +623,7 @@ RUN test -s /usr/share/licenses/tofu/LICENSE && \
 # recursive, so it holds no file of an earlier layer a second time. The last
 # command reads the files of each tool as `nobody`, a user that is not root
 # and owns nothing, as the checks before it run as root and pass on any mode.
+# It reads the start of the zip file of tofu's source the same way.
 COPY --from=tool-notices /out/licenses/ /usr/share/licenses/
 RUN test -s /usr/share/licenses/yq/README && test -s /usr/share/licenses/yq/third_party/go/LICENSE && \
     test -s /usr/share/licenses/yq/third_party/github.com/mikefarah/yq/v4/LICENSE && \
@@ -623,7 +635,7 @@ RUN test -s /usr/share/licenses/yq/README && test -s /usr/share/licenses/yq/thir
     test -s /usr/share/licenses/tofu/third_party/github.com/opentofu/opentofu/LICENSE && \
     set -- /usr/share/licenses/tofu/source/opentofu-v*.zip && test "$#" -eq 1 && test -s "$1" && \
     chmod 0755 /usr/share/licenses && \
-    setpriv --reuid=nobody --regid=nogroup --clear-groups sh -c 'for tool in yq helm leeway tofu; do cat /usr/share/licenses/$tool/README /usr/share/licenses/$tool/LICENSE /usr/share/licenses/$tool/third_party/go/LICENSE >/dev/null || exit 1; done'
+    setpriv --reuid=nobody --regid=nogroup --clear-groups sh -c 'for tool in yq helm leeway tofu; do cat /usr/share/licenses/$tool/README /usr/share/licenses/$tool/LICENSE /usr/share/licenses/$tool/third_party/go/LICENSE >/dev/null || exit 1; done && head -c 4 /usr/share/licenses/tofu/source/opentofu-v*.zip >/dev/null'
 
 # In the agent container `python3` resolves through PATH into the Hermes venv,
 # so a shell command there gets these for free; here python3 is the bare base
