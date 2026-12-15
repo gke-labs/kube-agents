@@ -711,6 +711,7 @@ OPERATOR_KEY_SECRET_NAMES = (
     "agent-a2a-nats-ca",
     "agent-a2a-task-signing-key",
     "agent-a2a-session-signing-key",
+    "agent-a2a-cap-signing-key",
 )
 
 

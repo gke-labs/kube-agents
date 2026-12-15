@@ -4101,6 +4101,13 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 						labelPartOf:       a2aPartOf,
 						a2aComponentLabel: busMigrationComponent,
 					}}},
+					// The cap bucket's age raise Job
+					// (platformagent_a2a_cap_raise.go), which authenticates
+					// as its run's identity.
+					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
+						labelPartOf:       a2aPartOf,
+						a2aComponentLabel: capRaiseComponent,
+					}}},
 					// Seed tooling: hand-applied, not a render, but a
 					// legitimate bus client whose re-run must refuse at auth
 					// if anything, not hang at the dial.
@@ -4585,9 +4592,9 @@ if [ "${#` + a2aCapBucketMaxAgeEnv + `}" -gt 9 ] || [ "${` + a2aCapBucketMaxAgeE
   exit 1
 fi
 $NATS kv info cap           >/dev/null 2>&1 || $NATS kv add cap --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --ttl="${` + a2aCapBucketMaxAgeEnv + `}s"
-# An existing cap bucket keeps the age it was created with: this principal
-# cannot edit a stream (no STREAM.UPDATE; see the provision identity). One
-# created before #8910 has none; #8958 sets it.
+# This Job leaves an existing cap bucket's age as it is: this principal cannot
+# edit a stream (no STREAM.UPDATE; see the provision identity). The operator
+# raises an existing bucket's age to the bound with a one-shot Job.
 #
 # The limits that make the bucket what it is are held on every run: the deny
 # on deletes, discard=new, its one subject, one value per key, and a byte
@@ -8294,6 +8301,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	}...)
 	env = append(env, chatEnv...)
 	env = append(env, injectEnv...)
+	// The per-tier identity switch, only while it is active
+	// (platformagent_tier_identity.go).
+	env = append(env, tierIdentityEnv(agent)...)
 	env = append(env, clusterViewEnv...)
 	env = append(env, a2aTargetAllowlistEnv(agent)...)
 	env = append(env, a2aTierMembershipEnv(agent)...)
@@ -8437,6 +8447,10 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	// mounted for the gateway alone, which signs session turn credentials
 	// with it behind A2A_MINT_RUN_CLAIMS (a2a/gateway/session_credential.go).
 	withA2ASessionSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
+	// The capability-signing seed (platformagent_a2a_capsigningkey.go),
+	// mounted for the gateway alone, which signs the capability entries it
+	// mints with it.
+	withA2ACapSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	return dep
 }
 
@@ -8845,6 +8859,12 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	if _, err := r.ensureA2ASessionSigningKeySecret(ctx, agent); err != nil {
 		return state, fmt.Errorf("failed to ensure the A2A session-signing key: %w", err)
 	}
+	// Before the gateway, which mounts its seed, and the verifier, which is
+	// rendered with its public half.
+	capSigningKey, err := r.ensureA2ACapSigningKeySecret(ctx, agent)
+	if err != nil {
+		return state, fmt.Errorf("failed to ensure the A2A capability-signing key: %w", err)
+	}
 
 	// Before the config and every client: the server mounts the serving pair
 	// and each client mounts the bundle, and a pod started against a Secret
@@ -8945,7 +8965,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	if err := r.applyA2AProfileNames(ctx, agent, gateProfiles, gateErr); err != nil {
 		return state, err
 	}
-	authMaps, authMapVersion, err := buildA2AAuthMapConfigMapsHeld(agent, profiles, dispatchable, draining)
+	// The cap bucket's raise principal, while its run is open
+	// (platformagent_a2a_cap_raise.go), from the run record the operator
+	// writes, not from the PlatformAgent.
+	capRaise := r.capRaiseIdentities(ctx, agent, a2aKVCompactClock())
+	authMaps, authMapVersion, err := buildA2AAuthMapConfigMapsHeld(agent, profiles, dispatchable, draining, capRaise)
 	if err != nil {
 		return state, fmt.Errorf("failed to render the A2A identity map: %w", err)
 	}
@@ -9091,7 +9115,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// carries the reasoning. Applied before the Job rather than after it because
 	// ordering inside one reconcile buys nothing here: the Job takes seconds
 	// to schedule and complete either way.
-	if err := r.reconcileA2AVerifier(ctx, agent); err != nil {
+	if err := r.reconcileA2AVerifier(ctx, agent, capSigningKey.Public); err != nil {
 		return state, err
 	}
 
@@ -9485,6 +9509,12 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// once, and the next hour's goes ahead. Best effort: it returns no error.
 	if a2aKVCompactWanted(agent, state.done) {
 		state.kvCompactRequeue = r.reconcileA2ASessionStateCompact(ctx, agent, a2aKVCompactClock())
+	}
+	// The cap bucket's age raise (platformagent_a2a_cap_raise.go): drives a
+	// run the bus poll opened, and removes what a closed one left. Gated as
+	// the compact is. Best effort: it returns no error.
+	if d := r.reconcileA2ACapRaise(ctx, agent, a2aKVCompactClock(), a2aKVCompactWanted(agent, state.done)); d > 0 && (state.kvCompactRequeue <= 0 || d < state.kvCompactRequeue) {
+		state.kvCompactRequeue = d
 	}
 
 	// Identity before workload: the gateway pod must not start before the
