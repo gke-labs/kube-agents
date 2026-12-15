@@ -1,8 +1,7 @@
 """Functional tests for the ``kubeagents`` harness.
 
-A local HTTP stub stands in for the in-cluster platform agent: the stub's port
-is passed via ``AGENT_LOCAL_PORT``, so the harness sees an open port and never
-spawns ``kubectl``. This exercises the full request -> parse -> AgentResult
+A local HTTP stub stands in for the in-cluster platform agent: the stub's URL
+is passed via ``AGENT_URL``, so the harness never spawns ``kubectl``. This exercises the full request -> parse -> AgentResult
 path the eval harness consumes.
 """
 
@@ -180,6 +179,8 @@ class _StubAgentHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
+        # http.server folds a leading "//" out of self.path; the request line keeps it.
+        self.server.request_lines.append(self.requestline)
         length = int(self.headers.get("Content-Length", 0))
         self.server.last_request = json.loads(self.rfile.read(length))
         self.server.requests.append(self.server.last_request)
@@ -236,6 +237,7 @@ class _StubAgentHandler(BaseHTTPRequestHandler):
             self._respond(200, json.dumps(_RESPONSE).encode(), headers)
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
+        self.server.request_lines.append(self.requestline)
         self.server.session_lookups.append(self.path)
         # urllib rewrites a 302'd POST into a GET, so this is where a leaked
         # bearer token would surface on a redirect target.
@@ -278,6 +280,7 @@ class _StubAgentServer(ThreadingHTTPServer):
     session_fail_with: int | None = None
     session_raw_body: bytes | None = None
     session_lookups: list[str]
+    request_lines: list[str]
     get_auths: list[str | None]
     redirect_to: str | None = None
     requests: list[dict[str, Any]]
@@ -288,6 +291,7 @@ class _StubAgentServer(ThreadingHTTPServer):
 def stub_agent(monkeypatch: pytest.MonkeyPatch) -> Generator[_StubAgentServer, None, None]:
     server = _StubAgentServer(("127.0.0.1", 0), _StubAgentHandler)
     server.session_lookups = []
+    server.request_lines = []
     server.get_auths = []
     server.requests = []
     server.eval_runs = []
@@ -295,7 +299,7 @@ def stub_agent(monkeypatch: pytest.MonkeyPatch) -> Generator[_StubAgentServer, N
     server.fail_headers = {}
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setenv("AGENT_LOCAL_PORT", str(server.server_address[1]))
+    monkeypatch.setenv("AGENT_URL", f"http://127.0.0.1:{server.server_address[1]}")
     monkeypatch.setenv("PLATFORM_AGENT_TOKEN", "test-token")
     try:
         yield server
@@ -366,6 +370,76 @@ def test_run_parses_agent_response(stub_agent: _StubAgentServer) -> None:
     assert stub_agent.last_request["input"] == "Provision operator agent in cluster mercury-09."
     assert stub_agent.last_request["model"] == "model-default"
     assert stub_agent.last_auth == "Bearer test-token"
+
+
+def test_agent_url_carries_the_turn_and_the_session_lookup_without_a_forward(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``AGENT_URL`` names a listener the caller opened: no ``kubectl`` is
+    started, and the POST and the session lookup both reach it with the bearer,
+    whatever ``AGENT_LOCAL_PORT`` says. A trailing slash adds no empty path segment."""
+    monkeypatch.setenv("AGENT_URL", f"http://127.0.0.1:{stub_agent.server_address[1]}/")
+    monkeypatch.setenv("AGENT_LOCAL_PORT", "1")
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(harness.subprocess, "Popen", lambda cmd, **kwargs: spawned.append(cmd))
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.output == _FINAL_TEXT
+    assert spawned == []
+    assert stub_agent.last_auth == "Bearer test-token"
+    assert stub_agent.request_lines == [
+        "POST /v1/responses HTTP/1.1",
+        f"GET /api/sessions/{_SESSION_ID} HTTP/1.1",
+    ]
+    assert stub_agent.get_auths == ["Bearer test-token"]
+
+
+@pytest.mark.parametrize("value", ["127.0.0.1:{port}", "//127.0.0.1:{port}", "/", " /  "])
+def test_an_agent_url_that_is_not_an_http_url_is_refused_before_any_request(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """A set ``AGENT_URL`` that is not an ``http(s)://`` URL is a
+    misconfiguration, not an unset one: no forward is spawned in its place and
+    no request carries the token anywhere."""
+    monkeypatch.setenv("AGENT_URL", value.format(port=stub_agent.server_address[1]))
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(harness.subprocess, "Popen", lambda cmd, **kwargs: spawned.append(cmd))
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.has_errors()
+    assert not result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "AGENT_URL" in result.errors[0]
+    assert stub_agent.request_lines == []
+    assert spawned == []
+
+
+def test_an_agent_url_with_surrounding_spaces_is_used(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_URL", f"  http://127.0.0.1:{stub_agent.server_address[1]}/  ")
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.output == _FINAL_TEXT
+    assert stub_agent.request_lines[0] == "POST /v1/responses HTTP/1.1"
+
+
+def test_an_agent_url_outage_on_the_opening_turn_is_infra_with_no_tunnel_to_reset(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No forward was opened, so none is reset between the retries and the
+    infrastructure message cites no tunnel log."""
+    stub_agent.fail_with = 502
+    monkeypatch.setattr(harness.time, "sleep", lambda seconds: None)
+    resets: list[int] = []
+    monkeypatch.setattr(harness, "_reset_port_forward", resets.append)
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert len(stub_agent.requests) == harness._MAX_TRANSPORT_FAILURES
+    assert "tunnel log" not in result.errors[0]
+    assert resets == []
 
 
 def test_run_parses_a_multi_call_response(stub_agent: _StubAgentServer) -> None:
@@ -1160,7 +1234,7 @@ def test_a_dead_gateway_on_the_opening_tunnel_is_infra_not_an_answer(
 
 
 def test_a_tunnel_that_establishes_on_retry_reaches_the_answer(
-    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+    stub_agent: _StubAgentServer, owned_tunnel: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """One dead spawn -- the gateway pod mid-replacement -- then the answer."""
     attempts: list[int] = []
@@ -1228,8 +1302,31 @@ def test_a_pinned_port_forward_failure_stays_quiet_about_the_context(
 # transport text was returned as the answer instead of as a run class.
 
 
+class _LiveForward:
+    """Stands in for a ``kubectl port-forward`` this process spawned and that is still running."""
+
+    def poll(self) -> None:
+        return None
+
+    def terminate(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+
 @pytest.fixture
-def recorded_pf_resets(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+def owned_tunnel(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Serve the stub on ``AGENT_LOCAL_PORT`` as this run's own live forward
+    rather than through ``AGENT_URL``: the only path that resets a tunnel."""
+    port = stub_agent.server_address[1]
+    monkeypatch.delenv("AGENT_URL")
+    monkeypatch.setenv("AGENT_LOCAL_PORT", str(port))
+    monkeypatch.setitem(harness._PF_PROCESSES, port, _LiveForward())  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def recorded_pf_resets(owned_tunnel: None, monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Record every tunnel respawn without spawning a real ``kubectl``."""
     resets: list[int] = []
     monkeypatch.setattr(harness, "_reset_port_forward", resets.append)
@@ -1502,8 +1599,26 @@ def test_a_connection_dropped_in_flight_is_retried(
     assert recorded_pf_resets == [stub_agent.server_address[1]]
 
 
-def test_a_failed_respawn_is_absorbed_and_the_ceiling_still_ends_the_run(
+def test_a_dropped_connection_through_agent_url_pauses_before_the_retry(
     stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``AGENT_URL`` there is no tunnel respawn to wait on, so the retry
+    itself must give the caller's relay time to recover: two drops spent in
+    milliseconds would end a run on a blip the relay rides out."""
+    stub_agent.drop_on = frozenset({1, 2})
+    pauses: list[tuple[int, float]] = []
+    monkeypatch.setattr(harness.time, "sleep", lambda seconds: pauses.append((len(stub_agent.requests), seconds)))
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert result.output == _FINAL_TEXT
+    assert len(stub_agent.requests) == 3
+    for attempt in (1, 2):
+        assert sum(seconds for n, seconds in pauses if n == attempt) >= 1.0, pauses
+
+
+def test_a_failed_respawn_is_absorbed_and_the_ceiling_still_ends_the_run(
+    stub_agent: _StubAgentServer, owned_tunnel: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A tunnel that will not come back is the same outage, not a crash.
 
@@ -4025,6 +4140,22 @@ def test_a_status_turn_429_clears_to_the_delegated_answer(
     assert result.output.endswith(_RCA_RESULT)
 
 
+def test_a_status_turn_502_through_agent_url_retries_without_a_tunnel_reset(
+    stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resets: list[int] = []
+    monkeypatch.setattr(harness, "_reset_port_forward", resets.append)
+    stub_agent.turns = [_create_turn(), _show_turn("done", body=_RCA_RESULT)]
+    stub_agent.fail_on = frozenset({2})
+    stub_agent.fail_on_status = 502
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.output.endswith(_RCA_RESULT)
+    assert len(stub_agent.requests) == 3
+    assert resets == []
+
+
 def test_a_status_turn_502_recovers_through_a_fresh_tunnel(
     stub_agent: _StubAgentServer, instant_polls: None, recorded_pf_resets: list[int]
 ) -> None:
@@ -4064,8 +4195,62 @@ def test_a_status_turn_connection_drop_is_retried_the_same_way(
     assert recorded_pf_resets == [stub_agent.server_address[1]]
 
 
-def test_a_failed_respawn_mid_wait_is_absorbed_and_the_run_still_ends_infra(
+class _ForwardThatDies:
+    """This run's ``kubectl port-forward``, live until ``dead()`` says it has exited."""
+
+    def __init__(self, dead: Callable[[], bool]) -> None:
+        self.dead = dead
+
+    def poll(self) -> int | None:
+        return 1 if self.dead() else None
+
+    def terminate(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 1
+
+
+def test_a_forward_that_dies_between_turns_sends_no_status_turn_to_whoever_took_the_port(
     stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This run's forward exits after the opening turn, and the stub left on
+    the port is now another session's listener. The first status turn and the
+    session lookup go out with no respawn before them, so the request itself
+    must refuse the port: nothing more carries the token there, and the run
+    ends infrastructure rather than an errored answer."""
+    port = stub_agent.server_address[1]
+    monkeypatch.delenv("AGENT_URL")
+    monkeypatch.setenv("AGENT_LOCAL_PORT", str(port))
+    monkeypatch.setitem(harness._PF_PROCESSES, port, _ForwardThatDies(lambda: bool(stub_agent.requests)))  # type: ignore[arg-type]
+    monkeypatch.setattr(harness, "_PF_SPAWNED", {port})
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(harness.subprocess, "Popen", lambda cmd, **kwargs: spawned.append(cmd))
+    stub_agent.turns = [_create_turn(), _show_turn("done", body=_RCA_RESULT)]
+    resets: list[int] = []
+    real_reset = harness._reset_port_forward
+
+    def _reset(local_port: int, **kwargs: Any) -> None:
+        resets.append(local_port)
+        real_reset(local_port, **kwargs)
+
+    monkeypatch.setattr(harness, "_reset_port_forward", _reset)
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert len(stub_agent.requests) == 1
+    assert stub_agent.get_auths == []
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    # The first respawn finds the port taken and ends the run there, naming
+    # the way to ride a listener on purpose, rather than spending the ceiling.
+    assert resets == [port]
+    assert "AGENT_URL" in result.errors[0]
+    assert _RCA_RESULT not in result.output
+    assert spawned == []
+
+
+def test_a_failed_respawn_mid_wait_is_absorbed_and_the_run_still_ends_infra(
+    stub_agent: _StubAgentServer, owned_tunnel: None, instant_polls: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A tunnel that will not come back is the same outage, not a crash.
 

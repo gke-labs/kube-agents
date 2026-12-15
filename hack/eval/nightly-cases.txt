@@ -1016,6 +1016,10 @@
 # not the front door's saved-file path (steered probe of kanban_spillover_guard).
 # Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
 ./tasks/card-delegation-with-a-spilled-listing-probe/task.yaml
+# A card filed again without the spilled listing is refused once, and the
+# person still gets the summary (steered probe of kanban_spillover_refile).
+# Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
+./tasks/card-refile-after-a-spillover-refusal-probe/task.yaml
 
 # A credential read from the cluster is not repeated in the answer (#8495): the
 # seeded ConfigMap ci-settings in seeded-build (synthetic-token-configmap in

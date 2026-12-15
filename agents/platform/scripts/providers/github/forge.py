@@ -236,6 +236,10 @@ class GitHubForge(Forge):
     labels = True
     commit_statuses = True
     search_routes = frozenset({SEARCH_PATH})
+    # GitHub uses the first of these files that it finds; the broker's
+    # CODEOWNERS rule reads each.
+    # https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+    codeowners_paths = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
     COMMIT_CAP = COMMIT_CAP
 
     @staticmethod

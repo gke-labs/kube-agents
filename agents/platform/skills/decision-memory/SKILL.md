@@ -73,7 +73,7 @@ supersedes: []
 
 Escape literal dots inside YAML keys with a backslash: `spec.hard.requests\.memory`.
 
-Other OKF `sources` entries (strings, or mappings of another type) are kept and never checked. A project record (`role: project`) needs at least one typed source, and every typed one must parse; `validate --project` holds every record to that.
+Other OKF `sources` entries (strings, or mappings of another type) are kept and never checked. A project record (`role: project`) needs at least one typed source, and every typed one must parse; `validate --project` holds every record to that. A project repository may also carry plans (`knowledge/plan/PLN-YYYY-NNN.md`), which a person writes and merges; `validate --project` checks them as the project index does, and you never write one.
 
 ## Commands
 

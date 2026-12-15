@@ -241,6 +241,8 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 	if err := g.reg.DropDoorTasks(ctx, rec); err != nil {
 		g.log.Warn("fresh conversation: door task index cleanup failed", "conversation", rec.Key, "err", err)
 	}
+	// A fresh conversation withdraws any change still waiting for a confirm.
+	g.voidProposals(ctx, rec.Key, nil)
 	// A detached task's routing goes with the record, as the reaper drops it:
 	// its stragglers would find no record to land on.
 	if rec.ActiveTask != nil {
@@ -530,6 +532,13 @@ type Gateway struct {
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
 	reportIncidents reportIncidentWriter
+	// proposals is the registered kinds of a change a person confirms
+	// first (confirm.go), proposalKV the proposals bucket when a test
+	// sets it (else bound per call), and proposalClock what a proposal's
+	// expiry is read against: time.Now, unless a test steps it.
+	proposals     proposalKinds
+	proposalKV    jetstream.KeyValue
+	proposalClock func() time.Time
 	// reportStore reads a builtin audit run's report from the report store
 	// through the broker (report_store.go); nil reads nothing, and every
 	// report is the run's result.
@@ -545,6 +554,10 @@ type Gateway struct {
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
+	// clustersOmittedWarned is the resolvedAt of the last resolved scope
+	// warnClustersOmitted warned about, so it warns once per document.
+	clustersOmittedMu     sync.Mutex
+	clustersOmittedWarned string
 	// projectQueryFn, managedReposFn and projectReposFn stand in for the
 	// curator round trip and the two repository lists in tests
 	// (project_recall.go); nil uses the bus, /etc/gitops/managed_repos and
@@ -1934,17 +1947,29 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	if g.spawner != nil && parksAtCap(backend) && !g.unpostableTrigger(msg.Conversation) {
 		ctx = withParkableTurn(ctx, msg)
 	}
+	// A press of a proposal's Confirm or Cancel (confirm.go) is the
+	// gateway's whatever the conversation is doing, and never a turn: the
+	// stored proposal decides who may answer and what is applied, and the
+	// session record is neither read nor written, so a press on a card
+	// after "/new" does not bring back the record "/new" removed. Answered
+	// before the session-cap line, which would otherwise queue it.
+	if id, confirm, ok := parseProposalAnswer(msg.Text); ok && msg.Intent == "" {
+		presser := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
+		g.answerProposal(ctx, msg.Conversation, presser, msg, backend, id, confirm)
+		return
+	}
 	rec, err := g.reg.Get(ctx, msg.Conversation)
 	if err != nil {
 		g.log.Error("session lookup failed", "conversation", msg.Conversation, "err", err)
 		return
 	}
 	// A press on a choice the gateway owns answers the prompt it was drawn
-	// on, and the "/new" prompt is the only such prompt. With none open (it
-	// was answered, lapsed, set aside, or its record went with a fresh
-	// start), the press is dropped: nobody typed it, so it is no turn, and a
-	// double click or a late press must not start a task reading "yes".
-	if msg.GatewayPress && (rec == nil || rec.FreshPrompt == nil) {
+	// on, and past a confirm card's (answered above) the "/new" prompt is
+	// the only such prompt. With none open (it was answered, lapsed, set
+	// aside, or its record went with a fresh start), the press is dropped:
+	// nobody typed it, so it is no turn, and a double click or a late press
+	// must not start a task reading "yes".
+	if msg.GatewayPressOn != "" && (rec == nil || rec.FreshPrompt == nil) {
 		g.log.Info("dropping a press on a gateway prompt that is no longer open", "conversation", msg.Conversation, "backend", backend)
 		return
 	}
@@ -2106,6 +2131,10 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// A conversation with a turn waiting at the session cap: what a later
 	// message does waits behind that turn, but a stop or a status ask is
 	// answered now (routeParked).
+	if stopping {
+		// The stopper's own change still waiting for a confirm is withdrawn.
+		g.voidProposals(ctx, rec.Key, &TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)})
+	}
 	// A click on an incident option (isOptionClick) is never a
 	// follow-up: with a task running here, or a turn of this conversation
 	// waiting at the session cap (which the click would be replayed into as
@@ -2124,7 +2153,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// the prompt when it is replayed, unless a task it meets has set it aside.
 	answersFresh := msg.Intent == "" && rec.FreshPrompt != nil && rec.SessionRouted &&
 		(active == nil || active.Detached) && freshAnswer(msg.Text) != 0
-	dropPress := msg.GatewayPress && !answersFresh
+	dropPress := msg.GatewayPressOn != "" && !answersFresh
 	refusedClick := !dropPress && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
 		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
 	parked := !dropPress && !refusedClick && g.routeParked(rec, msg, backend, stopping)
@@ -2307,6 +2336,13 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 				return
 			}
 		}
+		// A session thread runs at one tier once tiers have their own
+		// identities (sessionTierRefusal). Each branch below that starts a
+		// session turn asks first, for the pod the turn will run on, before
+		// anything about the route moves, as a profile task's tier is
+		// checked above: a refused turn leaves an open "/new" prompt, a
+		// clicked option and the pod as they were.
+		tierRefused := g.sessionTierRefuser(rec, msg, backend)
 		if route != nil {
 			// Steers and a stop reach the task on its own .in, under the
 			// profile it resolved to; the next plain ask re-homes as after a
@@ -2325,8 +2361,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			// leaves the record exactly as it was — on first contact that is
 			// the bare identity record the mint just Created (contextId,
 			// default route, no task): the early return skips the Put below,
-			// so nothing the refused turn did persists.
-			if g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
+			// so nothing the refused turn did persists. The tier check
+			// comes first: a delegate always gets a fresh pod.
+			if tierRefused(true) || g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
 				return
 			}
 			// A lingering previous incarnation is not this task's executor,
@@ -2356,7 +2393,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			// live pod when it can take it, and to a fresh incarnation
 			// otherwise; nextIncarnation says when, and the fresh path
 			// holds the cap.
-			if !g.nextIncarnation(ctx, rec) {
+			if !g.nextIncarnation(ctx, rec, tierRefused) {
 				return
 			}
 		} else {
@@ -2370,8 +2407,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 				// addressee - written literally it publishes the task to a
 				// subject no executor owns (the exact failure New()'s
 				// config guard describes). The upgrade spawns, so it pays
-				// the same cap toll as first contact.
-				if g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
+				// the same cap toll as first contact, after the tier check
+				// a fresh pod's turn meets.
+				if tierRefused(true) || g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
 					return
 				}
 				// A lingering pre-flip incarnation gets the Delegate
@@ -3515,12 +3553,32 @@ func (g *Gateway) sessionCommand(ctx context.Context, rec *SessionRecord, msg In
 		return true
 	}
 	msg = wordsAfter(msg, rest)
-	if !g.nextIncarnation(ctx, rec) {
+	if !g.nextIncarnation(ctx, rec, g.sessionTierRefuser(rec, msg, backend)) {
 		return false
 	}
 	g.setAsideFresh(rec)
 	g.startTask(ctx, rec, msg, backend, principal, authority, nil)
 	return true
+}
+
+// sessionTierRefuser is the tier check a person's own session turn from msg
+// meets before the route moves (sessionTierRefusalAhead), as a function of
+// whether the turn is bound for a fresh pod: true, with the refusal posted
+// and logged, refuses the turn.
+func (g *Gateway) sessionTierRefuser(rec *SessionRecord, msg InboundMessage, backend string) func(fresh bool) bool {
+	return func(fresh bool) bool {
+		if g.spawner == nil {
+			return false
+		}
+		requester := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
+		notice := g.sessionTierRefusalAhead(rec, requester, fresh)
+		if notice == "" {
+			return false
+		}
+		g.log.Info("session turn refused: the thread's authors are at different tiers", "conversation", rec.Key, "freshPod", fresh)
+		g.post(rec.Key, noticeTurnNotStarted+notice)
+		return true
+	}
 }
 
 // topLevelSessionOffNotice answers a /session off typed at the top of a
@@ -4456,6 +4514,15 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		addressee = ts.Addressee
 	}
 	ownSession := rec.BusSession != "" && addressee == rec.BusSession
+	// A session thread runs at one tier once tiers have their own identities
+	// (sessionTierRefusal). routeTurn refuses a plain turn before the route
+	// moves; this holds every other way into a credentialed session turn to
+	// the same rule, before anything is minted or published.
+	if notice := g.sessionTierRefusal(rec, ts, ownSession); notice != "" {
+		g.log.Info("session turn refused: the thread's authors are at different tiers", "conversation", rec.Key)
+		g.post(rec.Key, noticeTurnNotStarted+notice)
+		return "", false
+	}
 	// correlationId is minted here and nowhere else — the originating user
 	// interaction (payload spec field rule). A turn opened on another
 	// turn's behalf carries that turn's instead.
@@ -4694,7 +4761,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// (unpostableTrigger), for a child or a wake started on its record.
 	if !lineless && !g.unpostableTrigger(rec.Key) {
 		var err error
-		statusMsgID, err = g.adapter.PostMessage(rec.Key, OutMessage{Text: withLineNote("⏳ submitted…", ts.LineNote), Stop: taskID, Profile: lineProfile(ts.Route), InReplyTo: topInReplyTo(ts)})
+		statusMsgID, err = g.adapter.PostMessage(rec.Key, OutMessage{Text: withLineNote("⏳ submitted…", ts.LineNote), Stop: taskID, Profile: lineProfile(ts.Route), InReplyTo: topInReplyTo(ts), ParentTaskID: lineParent(ts)})
 		if err != nil {
 			g.log.Error("placeholder post failed", "conversation", rec.Key, "err", err)
 		}
