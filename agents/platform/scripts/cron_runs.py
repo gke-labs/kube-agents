@@ -12,7 +12,8 @@ post" from a script's own log, which records failures only, and said the run pri
 A run's status (completed, failed) is the execution ledger's word (``cronjob(action='runs')``):
 a run that fails before it saves anything leaves no document. This module says what a saved
 document holds (``read_document``): ``printed`` with its text, ``silent`` (the scheduler treated the
-run as silence; ``chat_delivery_watch.is_silent_response`` is that reading for an agent's answer),
+run as silence; ``chat_delivery_watch.is_silent_response`` is that reading for an agent's answer and for a
+no_agent script's output),
 ``failed`` with the scheduler's status, or ``no_response``.
 
 No environment is read here: the caller names the profile home, as for ``first_run_report``.

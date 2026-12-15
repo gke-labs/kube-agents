@@ -989,7 +989,7 @@ class TheTick(unittest.TestCase):
         ):
             code, out, _ = self.run_main_split()
         self.assertEqual(code, 0)
-        self.assertIn("didn't run.", out)
+        self.assertTrue(out.startswith(f"{watch.DRY_RUN_FAILED_PREFIX}**The weekly upgrade readiness review didn't run.**"), out)
         self.assertNotIn(SILENT, out)
 
     def test_a_failure_is_said_once_then_the_recovery(self):

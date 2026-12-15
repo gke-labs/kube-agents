@@ -1280,7 +1280,7 @@ class DryRun(Base):
         with mock.patch.dict(os.environ, {"KA_PARAM_DRY_RUN": "true"}), mock.patch.object(watch, "decide", side_effect=RuntimeError("boom")):
             code, out, _ = run_main_split(FakeSandbox(envelope([member("a", "lagging")])))
         self.assertEqual(code, 0)
-        self.assertIn("didn't run today", out, "the script runner keeps no stderr, so a failure a canary hid would look like a quiet day")
+        self.assertTrue(out.startswith(f"{watch.DRY_RUN_FAILED_PREFIX}**The upgrade readiness check didn't run today.**"), out)
         self.assertNotIn(SILENT, out)
         self.assertFalse(self.marker().exists(), "a dry run writes no failure marker")
 

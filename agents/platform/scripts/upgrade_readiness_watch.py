@@ -120,7 +120,8 @@ technical twin (``*_LOG_LINE``): the pending clusters, the
 reasons and remedies per project, and the report's path on the gateway pod,
 written to ``logs/upgrade_readiness_watch.log`` under the agent home, and to
 stderr for a person running the watch by hand. A quiet tick prints only ``[SILENT]``,
-and nothing reaches chat. A failed tick's line says what happens next and
+and nothing reaches chat on Hermes or under an AgentSchedule with
+``delivery.silentWhenClean``. A failed tick's line says what happens next and
 the detail goes to the same log. Exit code is 0 on every path, a ledger or report that cannot be written included: a
 non-zero exit made the scheduler post its own failure line in place of the
 tick's, and that line promises a retry, where a tick whose ledger did not save
@@ -850,6 +851,8 @@ ERROR_KIND_RESOLVED_SCOPE_UNREAD = "resolved scope unreadable"
 SIGNATURE_PAIR_FIELDS = (MEMBER_ID_KEYS[0], ERROR_KIND_KEY)
 DRY_RUN_WOULD_REPORT = "dry run: would report {version} ({reason}) for {names}"
 DRY_RUN_NOTHING_DUE = "dry run: nothing due; pending versions: {versions}"
+# Leads a failure line a parameter dry run prints, so a canary's failure is never read as the real job's.
+DRY_RUN_FAILED_PREFIX = "dry run: "
 NONE_WORD = "none"
 MAX_NAMES_IN_LINE = 6
 NAMES_OVERFLOW = ", +{more} more"
@@ -2825,7 +2828,8 @@ def emit(lines: list[str], separator: str, quiet_out: bool) -> None:
 
     With ``quiet_out`` (a dry run asked for by parameter, a canary beside the
     Hermes job), the text goes to stderr and stdout carries only the marker,
-    so the run posts nothing. A failure is never quiet: the script runner keeps
+    so the run posts nothing on Hermes or under an AgentSchedule with
+    ``delivery.silentWhenClean``. A failed run is never quiet: the script runner keeps
     no stderr, so callers pass ``quiet_out=False`` for a failure line, or a
     canary could not tell a broken run from a quiet day."""
     text = separator.join(lines)
@@ -2863,7 +2867,8 @@ def main(argv: list[str] | None = None) -> int:
         if not args.dry_run:
             script_log.append(WATCH_LOG_FILE, [failed_line])
         if args.dry_run or announce_failure_once(detail, key):
-            emit([(FAILED_WRITE_LINE if write else FAILED_TICK_LINE).format(reason=reason, next=next_attempt(needs_admin(exc)))], CHAT_ITEM_SEPARATOR, quiet_out=False)
+            line = (FAILED_WRITE_LINE if write else FAILED_TICK_LINE).format(reason=reason, next=next_attempt(needs_admin(exc)))
+            emit([DRY_RUN_FAILED_PREFIX + line if quiet_out else line], CHAT_ITEM_SEPARATOR, quiet_out=False)
             print(failed_line, file=sys.stderr)
         else:
             print(SILENT_MARKER)

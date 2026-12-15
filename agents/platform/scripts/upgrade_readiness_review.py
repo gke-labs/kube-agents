@@ -74,7 +74,8 @@ the marker that holds a failure back sits beside it. ``--dry-run`` runs the
 reports and prints the summary without registering or writing anything.
 The script-run parameter ``dry_run`` (``KA_PARAM_DRY_RUN``) is the same dry
 run with the summary on stderr and only ``[SILENT]`` on stdout; a failed run
-still prints its line on stdout.
+still prints its line on stdout, led by ``dry run:``. A project it could not
+read is in the summary, so on stderr only.
 
 ``UPGRADE_READINESS_PROJECTS``, ``UPGRADE_READINESS_WATCH_HOME``,
 ``SESSION_KV_ENDPOINT`` and ``SESSION_KV_API_KEY`` are read as the watch and the
@@ -1629,7 +1630,8 @@ def main(argv: list[str] | None = None) -> int:
             script_log.append(REVIEW_LOG_FILE, [failed])
         if args.dry_run or announce_failure_once(detail, exc.failures if isinstance(exc, ProjectsFailed) else None):
             admin = exc.needs_admin if isinstance(exc, ProjectsFailed) else watch.needs_admin(exc)
-            watch.emit([FAILED_LINE.format(reason=failure_reason(exc), next=watch.FAILED_NEEDS_ADMIN if admin else watch.FAILED_NEXT_UNKNOWN)], watch.CHAT_ITEM_SEPARATOR, quiet_out=False)
+            line = FAILED_LINE.format(reason=failure_reason(exc), next=watch.FAILED_NEEDS_ADMIN if admin else watch.FAILED_NEXT_UNKNOWN)
+            watch.emit([watch.DRY_RUN_FAILED_PREFIX + line if quiet_out else line], watch.CHAT_ITEM_SEPARATOR, quiet_out=False)
             print(failed, file=sys.stderr)
         else:
             print(watch.SILENT_MARKER)
