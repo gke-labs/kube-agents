@@ -1641,16 +1641,16 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
-	// Stamp the resolved universe domain onto a render copy so every manifest
-	// builder sees metadata-discovered custom universes even when
-	// spec.harness.universeDomain is omitted, while keeping instance.Status
-	// untouched for updateStatusReady / updateStatusDegraded.
 	// The per-tier identity switch, before the render copy: the gateway, broker
 	// and kube-proxy builders read the activation it records
 	// (platformagent_tier_identity.go).
 	if err := r.reconcileTierIdentity(ctx, instance); err != nil {
 		return ctrl.Result{}, err
 	}
+	// Stamp the resolved universe domain onto a render copy so every manifest
+	// builder sees metadata-discovered custom universes even when
+	// spec.harness.universeDomain is omitted, while keeping instance.Status
+	// untouched for updateStatusReady / updateStatusDegraded.
 	renderAgent := instance.DeepCopy()
 	renderAgent.Status.ResolvedUniverseDomain, renderAgent.Status.UniverseDomainSource = r.resolvedUniverseDomainPair(ctx, instance)
 	// The session cap, fitted to the TASKS stream's live width
@@ -4246,7 +4246,7 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 	// broker, and whenever the tier-identity switch is set: the broker then
 	// mounts it (credentialProxyControlMounted), and the operator reads its
 	// tier-identity results behind it.
-	if (credentialProxyActiveStandby(agent) && r.canControlBroker()) || tierIdentitySetting(agent) != "" {
+	if credentialProxyControlSecretWanted(agent, r.canControlBroker()) {
 		if err := r.ensureCredentialProxyControlSecret(ctx, agent); err != nil {
 			return 0, fmt.Errorf("failed to ensure credential proxy control Secret: %w", err)
 		}

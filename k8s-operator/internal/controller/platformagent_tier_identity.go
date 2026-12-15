@@ -189,6 +189,15 @@ func credentialProxyControlMounted(agent *agentv1alpha1.PlatformAgent) bool {
 	return credentialProxyActiveStandby(agent) || tierIdentitySetting(agent) != ""
 }
 
+// credentialProxyControlSecretWanted reports whether the operator ensures the
+// broker's control Secret: for standby's handoff where it can reach the
+// broker, and whenever the tier-identity switch is set, since the broker then
+// mounts it (credentialProxyControlMounted) whether or not the operator can
+// reach it.
+func credentialProxyControlSecretWanted(agent *agentv1alpha1.PlatformAgent, canControl bool) bool {
+	return (credentialProxyActiveStandby(agent) && canControl) || tierIdentitySetting(agent) != ""
+}
+
 // tierIdentityScopeEnv, tierIdentityScopeVolumes and tierIdentityScopeMounts
 // give the broker's probe and kube-proxy's readiness rounds the resolved
 // scope's cluster list while the switch is set and the scope publisher runs.
@@ -556,12 +565,14 @@ type tierIdentityVerdict struct {
 }
 
 // evaluateTierIdentity decides TierIdentityReady from the release's
-// prerequisites, the Tiers, and the broker's last probe run. active says
-// whether the switch has already taken effect, which a failing verdict then
-// says stays on.
-func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tier, results *tierIdentityResults, unavailable string, now time.Time) tierIdentityVerdict {
+// prerequisites, the Tiers, and the broker's last probe run. recorded says
+// whether an activation is on record (Enabled, and activatedGeneration or the
+// annotation set): in a release with every prerequisite the switch is then
+// on, and a failing verdict says it stays on; in one without, the switch is
+// off and the verdict says commands are back on the shared identity.
+func evaluateTierIdentity(setting string, recorded bool, tiers []agentv1alpha1.Tier, results *tierIdentityResults, unavailable string, now time.Time) tierIdentityVerdict {
 	notReady := func(reason, msg string) tierIdentityVerdict {
-		if active {
+		if recorded {
 			msg += "; tier identity stays on: commands on the clusters and tiers named are refused until they pass"
 		}
 		return tierIdentityVerdict{Status: metav1.ConditionFalse, Reason: reason, Message: msg}
@@ -571,7 +582,7 @@ func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tie
 		for i, p := range missing {
 			parts[i] = fmt.Sprintf("%s (%s)", p.What, p.Issue)
 		}
-		if active {
+		if recorded {
 			return tierIdentityVerdict{Status: metav1.ConditionFalse, Reason: reasonTierIdentityPrerequisitesMissing,
 				Message: "tier identity was on, and this release can't run it: it needs " + strings.Join(parts, ", ") + "; commands use the shared identity until a release that carries them runs"}
 		}
@@ -594,7 +605,7 @@ func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tie
 			fmt.Sprintf("tiers %s have no spec.permissions; with tier identity on they are refused", strings.Join(bare, ", ")))
 	}
 	if results == nil {
-		return notReady(reasonTierIdentityProbeUnavailable, "the broker serves no tier-identity results: "+unavailable)
+		return notReady(reasonTierIdentityProbeUnavailable, unavailable)
 	}
 	if results.ProbedAt.After(now.Add(tierIdentityClockSkew)) {
 		return notReady(reasonTierIdentityProbeStale,
@@ -683,7 +694,7 @@ func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tie
 // kube-proxy builders read the activation it records.
 //
 // It never fails the reconcile: a read it can't make is reported in the
-// condition, and a write it can't make leaves agent as it was (so a new
+// condition; a status write it can't make leaves agent as it was (so a new
 // activation isn't rendered unrecorded) and is retried on the next pass.
 func (r *PlatformAgentReconciler) reconcileTierIdentity(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	log := logf.FromContext(ctx)
@@ -706,8 +717,10 @@ func (r *PlatformAgentReconciler) reconcileTierIdentity(ctx context.Context, age
 			switch {
 			case err != nil:
 				unavailable = "the operator can't read the broker: " + err.Error()
+			case res == nil:
+				unavailable = "the broker serves no tier-identity results: " + why
 			default:
-				results, unavailable = res, why
+				results = res
 			}
 		}
 		st := agent.Status.TierIdentity
@@ -718,17 +731,20 @@ func (r *PlatformAgentReconciler) reconcileTierIdentity(ctx context.Context, age
 		if setting == tierIdentityEnabled {
 			st.ActivatedGeneration = wasActivated
 		}
-		v := evaluateTierIdentity(setting, tierIdentityActive(agent), tiers.Items, results, unavailable, now)
+		recorded := setting == tierIdentityEnabled && wasActivated > 0
+		v := evaluateTierIdentity(setting, recorded, tiers.Items, results, unavailable, now)
 		if setting == tierIdentityEnabled && st.ActivatedGeneration == 0 && v.Status == metav1.ConditionTrue {
 			st.ActivatedGeneration = agent.Generation
 		}
 		activated = st.ActivatedGeneration
 		if results != nil {
 			st.BrokerServiceAccountUniqueID = results.ServiceAccountUniqueID
-			probed := metav1.NewTime(results.ProbedAt)
+			// Whole seconds, as the API server stores the time, so a pass
+			// that changes nothing compares equal and writes nothing.
+			probed := metav1.NewTime(results.ProbedAt.Truncate(time.Second))
 			st.LastProbeTime = &probed
 		}
-		if st.ActivatedGeneration > 0 {
+		if st.ActivatedGeneration > 0 && len(missingTierIdentityPrerequisites()) == 0 {
 			v.Message = fmt.Sprintf("active since generation %d; %s", st.ActivatedGeneration, v.Message)
 		}
 		agent.Status.TierIdentity = st
@@ -740,23 +756,20 @@ func (r *PlatformAgentReconciler) reconcileTierIdentity(ctx context.Context, age
 			ObservedGeneration: agent.Generation,
 		})
 	}
-	// The annotation first: a status that says activated with no annotation
-	// behind it would be lost to an older operator's write.
-	// The patch decodes the stored object back into agent, status included, so
-	// the status this pass decided is put back after it.
-	decided := agent.Status.DeepCopy()
+	// The status first: it is the record the builders read, and a write that
+	// fails leaves agent as it was, so no new activation is rendered this pass.
+	if !tierIdentityStatusEqual(before, &agent.Status) {
+		if err := r.Status().Update(ctx, agent); err != nil {
+			log.Error(err, "tier identity: can't write TierIdentityReady; leaving the status as it was")
+			agent.Status = *before
+			return nil
+		}
+	}
+	// Then the annotation, the copy an older operator's status write leaves
+	// alone. A patch that fails keeps the status written above, and is retried
+	// on the next pass.
 	if err := r.syncTierIdentityAnnotation(ctx, agent, activated); err != nil {
-		log.Error(err, "tier identity: can't record the activation on the PlatformAgent; leaving it as it was")
-		agent.Status = *before
-		return nil
-	}
-	agent.Status = *decided
-	if tierIdentityStatusEqual(before, &agent.Status) {
-		return nil
-	}
-	if err := r.Status().Update(ctx, agent); err != nil {
-		log.Error(err, "tier identity: can't write TierIdentityReady; leaving the status as it was")
-		agent.Status = *before
+		log.Error(err, "tier identity: can't record the activation on the PlatformAgent's annotation")
 	}
 	return nil
 }

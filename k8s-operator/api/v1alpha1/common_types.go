@@ -2344,7 +2344,8 @@ type SecuritySpec struct {
 	// identity. Absent reads as Disabled.
 	//
 	// Enabled takes effect only once this release carries every piece it needs
-	// and the TierIdentityReady condition has been True for this generation;
+	// and the TierIdentityReady condition has been True once with it Enabled
+	// (the activation then holds across later generations);
 	// until then the condition says what is missing and nothing changes. Once
 	// active it stays on: a cluster or tier that stops passing has its commands
 	// refused, never sent on the shared identity.
@@ -4478,8 +4479,8 @@ type SessionWorkerSpec struct {
 type TierIdentityStatus struct {
 	// ActivatedGeneration is the generation at which the switch took effect:
 	// set the first time TierIdentityReady is True with tierIdentity Enabled,
-	// and cleared when it is Disabled or removed. While set, the components
-	// run with tier identity on.
+	// and cleared when it is Disabled or removed. While set, in a release that
+	// carries every piece tier identity needs, the components run with it on.
 	// +optional
 	ActivatedGeneration int64 `json:"activatedGeneration,omitempty"`
 

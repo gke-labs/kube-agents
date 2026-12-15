@@ -233,10 +233,16 @@ func TestTierIdentityEnvOnlyWhileActive(t *testing.T) {
 // identity on before TierIdentityReady.
 func TestTierIdentityEnvIsReservedOnTheBroker(t *testing.T) {
 	agent := tierIdentityAgent("", 0)
-	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{{Name: tierIdentityEnvVar, Value: "true"}, {Name: "FOO", Value: "bar"}}}
+	reserved := []string{tierIdentityEnvVar, tierIdentityScopeFileEnvVar, credentialProxyControlFileEnv}
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{{Name: "FOO", Value: "bar"}}}
+	for _, name := range reserved {
+		agent.Spec.Deployment.Env = append(agent.Spec.Deployment.Env, corev1.EnvVar{Name: name, Value: "/tmp/x"})
+	}
 	env := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, credentialProxyProfileConfig{})
-	if _, n := envValueCount(env, tierIdentityEnvVar); n != 0 {
-		t.Errorf("spec.deployment.env set %s on the broker", tierIdentityEnvVar)
+	for _, name := range reserved {
+		if _, n := envValueCount(env, name); n != 0 {
+			t.Errorf("spec.deployment.env set %s on the broker", name)
+		}
 	}
 	if v, n := envValueCount(env, "FOO"); n != 1 || v != "bar" {
 		t.Errorf("an unreserved variable was dropped: FOO=%q (%d)", v, n)
@@ -519,12 +525,15 @@ func TestTheBrokerMountsWhatItsProbeNeeds(t *testing.T) {
 	kubeProxyScope := func(agent *agentv1alpha1.PlatformAgent) bool {
 		dep := buildKubeProxyDeployment(agent, "", true, "")
 		_, env := envValue(dep.Spec.Template.Spec.Containers[0], tierIdentityScopeFileEnvVar)
-		vol := false
+		vol, mount := false, false
 		for _, v := range dep.Spec.Template.Spec.Volumes {
 			vol = vol || v.Name == resolvedScopeVolumeName
 		}
-		if env != vol {
-			t.Errorf("kube-proxy: scope env %v but volume %v", env, vol)
+		for _, m := range dep.Spec.Template.Spec.Containers[0].VolumeMounts {
+			mount = mount || (m.Name == resolvedScopeVolumeName && m.MountPath == resolvedScopeDir)
+		}
+		if env != vol || env != mount {
+			t.Errorf("kube-proxy: scope env %v, volume %v, mount %v", env, vol, mount)
 		}
 		return env
 	}
@@ -615,6 +624,10 @@ func TestBrokerTierIdentityResultsAsksOnlyTheBrokersPods(t *testing.T) {
 		pod("labels-only", "10.0.0.3", func(p *corev1.Pod) { p.OwnerReferences = nil }),
 		pod("old-template", "10.0.0.4", func(p *corev1.Pod) { p.Annotations[credentialProxyTemplateHashAnnotation] = "old" }),
 		pod("not-ready", "10.0.0.5", func(p *corev1.Pod) { p.Status.Conditions = nil }),
+		pod("deleting", "10.0.0.6", func(p *corev1.Pod) {
+			p.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			p.Finalizers = []string{"test/keep"}
+		}),
 	}
 	scheme := setupScheme()
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
@@ -650,5 +663,95 @@ func TestReconcileTierIdentityNeverBlocksTheReconcile(t *testing.T) {
 	}
 	if agent.Status.TierIdentity != nil || apimeta.FindStatusCondition(agent.Status.Conditions, tierIdentityReadyConditionType) != nil {
 		t.Errorf("a failed write left the agent changed: %+v", agent.Status)
+	}
+	live := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(agent), live); err != nil {
+		t.Fatal(err)
+	}
+	if live.Annotations[tierIdentityActivatedAnnotation] != "" || tierIdentityActive(agent) {
+		t.Errorf("a failed status write still recorded or rendered the activation: annotation %q, active %v", live.Annotations[tierIdentityActivatedAnnotation], tierIdentityActive(agent))
+	}
+}
+
+// An annotation patch that fails keeps the status the pass wrote.
+func TestReconcileTierIdentityAnnotationFailureKeepsTheStatus(t *testing.T) {
+	withTierIdentityPrerequisites(t)
+	agent := tierIdentityAgent(tierIdentityEnabled, 0)
+	tiers := []agentv1alpha1.Tier{tierWithPermissions("read", true), tierWithPermissions("unattended", true)}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, &tiers[0], &tiers[1]).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(interceptor.Funcs{Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+			return fmt.Errorf("conflict")
+		}}).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, TierIdentityResults: &fakeTierIdentityResults{results: passingResults(time.Now(), "c1")}}
+	if err := r.reconcileTierIdentity(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	c, st := liveTierIdentity(t, cl, agent)
+	if c == nil || c.Reason != reasonTierIdentityReady || st == nil || st.ActivatedGeneration != agent.Generation {
+		t.Errorf("the status wasn't written: condition %+v, status %+v", c, st)
+	}
+}
+
+// A recorded activation in a release without every prerequisite says the
+// switch is off and commands use the shared identity, through the reconcile.
+func TestReconcileTierIdentityRecordedActivationWithoutPrerequisites(t *testing.T) {
+	agent := tierIdentityAgent(tierIdentityEnabled, 0)
+	agent.Annotations = map[string]string{tierIdentityActivatedAnnotation: "2"}
+	r, cl := tierIdentityReconciler(t, agent, &fakeTierIdentityResults{}, tierWithPermissions("read", true))
+	if err := r.reconcileTierIdentity(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := liveTierIdentity(t, cl, agent)
+	if c == nil || c.Reason != reasonTierIdentityPrerequisitesMissing || !strings.Contains(c.Message, "commands use the shared identity") ||
+		strings.Contains(c.Message, "active since") || strings.Contains(c.Message, "nothing has changed") {
+		t.Errorf("condition = %+v", c)
+	}
+	if tierIdentityActive(agent) {
+		t.Errorf("active without the prerequisites")
+	}
+}
+
+// A pass that changes nothing writes nothing: the probe time is kept to the
+// second, as the API server stores it.
+func TestReconcileTierIdentityWritesOnlyChanges(t *testing.T) {
+	withTierIdentityPrerequisites(t)
+	agent := tierIdentityAgent("Disabled", 0)
+	res := passingResults(time.Now(), "c1")
+	res.ProbedAt = time.Unix(res.ProbedAt.Unix(), 5e8)
+	scheme := setupScheme()
+	tiers := []agentv1alpha1.Tier{tierWithPermissions("read", true), tierWithPermissions("unattended", true)}
+	writes := 0
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, &tiers[0], &tiers[1]).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			writes++
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		}}).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, TierIdentityResults: &fakeTierIdentityResults{results: res}}
+	for range 3 {
+		live := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(agent), live); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.reconcileTierIdentity(context.Background(), live); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if writes != 1 {
+		t.Errorf("status writes over three unchanged passes = %d, want 1", writes)
+	}
+}
+
+// The control Secret is ensured whenever the switch is set, whether or not
+// the operator can reach the broker, since the broker then mounts it.
+func TestTheControlSecretIsEnsuredWithTheSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		setting    string
+		canControl bool
+		want       bool
+	}{{"", true, false}, {"", false, false}, {"Disabled", false, true}, {tierIdentityEnabled, false, true}, {tierIdentityEnabled, true, true}} {
+		if got := credentialProxyControlSecretWanted(tierIdentityAgent(tc.setting, 0), tc.canControl); got != tc.want {
+			t.Errorf("setting %q, canControl %v: wanted = %v, want %v", tc.setting, tc.canControl, got, tc.want)
+		}
 	}
 }
