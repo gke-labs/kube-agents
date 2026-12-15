@@ -1072,8 +1072,10 @@ func (g *Gateway) parentEnded(ctx context.Context, taskID string) bool {
 // childResultScrubMargin is how far past lib.ChildResultTextCap a child's text
 // is scrubbed before the cut (#9807): enough to hold a credential that
 // straddles the cap, a private-key block or a JWT, whole, so the cut never
-// splits one the scrub didn't see. Past it nothing survives the cut, so it
-// isn't scrubbed.
+// splits one the scrub didn't see. When the text runs past the window, the
+// scrubbed window's last childResultScrubMargin bytes are dropped too, so a
+// credential the window's own edge cut short never reaches the parent, even
+// when masks earlier in the text shortened it.
 const childResultScrubMargin = 16 << 10
 
 // publishChildResult writes the childResult message on the parent's .in.
@@ -1125,20 +1127,30 @@ func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, pa
 	return nil
 }
 
-// childResultScrub is the scrub childResultText runs; a variable so a test
-// can see what it is handed.
-var childResultScrub = answerscrub.ScrubInline
-
 // childResultText is what of a child's result or reason the parent's .in
-// carries, and whether the scrub changed it: the text cut to the part that
-// can survive the cut (lib.ChildResultTextCap plus childResultScrubMargin),
-// scrubbed (answerscrub.ScrubInline), then cut to the cap with
-// childResultCutNote when it is still over it.
+// carries, and whether the scrub changed it (childResultTextWith with
+// answerscrub.ScrubInline).
 func childResultText(text string) (string, bool) {
+	return childResultTextWith(text, answerscrub.ScrubInline)
+}
+
+// childResultTextWith is childResultText with the scrub as a parameter, so
+// a test can see what it is handed. The text is cut to the part that can
+// survive the cut (lib.ChildResultTextCap plus childResultScrubMargin) and
+// scrubbed. When that cut took anything, the scrubbed window loses its last
+// childResultScrubMargin bytes and always ends in childResultCutNote, so a
+// scrub that shortened it can't let the window's edge through or hide that
+// the text was cut. A text that fits the window is relayed whole once
+// scrubbed, and cut with the note only if it is still over the cap.
+func childResultTextWith(text string, scrub func(string) string) (string, bool) {
 	window := truncateBytes(text, lib.ChildResultTextCap+childResultScrubMargin)
-	out := childResultScrub(window)
+	out := scrub(window)
 	scrubbed := out != window
-	if len(out) > lib.ChildResultTextCap {
+	cut := len(window) < len(text)
+	if cut {
+		out = truncateBytes(out, max(0, len(out)-childResultScrubMargin))
+	}
+	if cut || len(out) > lib.ChildResultTextCap {
 		out = truncateBytes(out, lib.ChildResultTextCap-len(childResultCutNote)) + childResultCutNote
 	}
 	return out, scrubbed

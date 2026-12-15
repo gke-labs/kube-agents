@@ -18,15 +18,16 @@ const (
 	childTestPEM   = "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKSYNTHETICKEYMATERIALSYNTHETICKEYMATERIAL\n-----END RSA PRIVATE KEY-----"
 )
 
-// Sealed FLEET_AUDIT_RECORD lines from audit_report.py's own seal_record
-// (#9807): one clean, one with a synthetic token planted in a field the
-// script's publishable_text would have masked. The parent's parse_record
-// accepts the first and accepts the second as sealed; after the gateway's
-// scrub it refuses the second on its digest
+// Sealed FLEET_AUDIT_RECORD lines from audit_report.py's own record CLI
+// (`record --audit compliance-audit … --seal`, as test_findings_records.py
+// builds a child's result), each with one finding (#9807). The first's
+// excerpt is a kubectl answer; the second's carries a synthetic token the
+// script on main leaves in place. The parent's parse_record accepts both as
+// sealed; after the gateway's scrub it refuses the second on its digest
 // (test_findings_records.py, test_a_record_changed_on_the_way_fails_its_digest).
 const (
-	sealedCleanRecord   = "FLEET_AUDIT_RECORD {\"audit\":\"fleet-security-audit\",\"clusters\":[{\"name\":\"prod-a\",\"project\":\"p1\"}],\"declared\":[],\"declared_intent_searched\":[],\"digest\":\"82bb91dfd4fb0de67898407e9c136f09987790eb697a0186420789be5ee9122b\",\"findings\":[],\"kind\":\"fleet-audit-findings-record\",\"resolved_because\":[],\"skipped\":[],\"version\":1}"
-	sealedPlantedRecord = "FLEET_AUDIT_RECORD {\"audit\":\"fleet-security-audit\",\"clusters\":[{\"name\":\"prod-a\",\"note\":\"token ghp_SYNTHETICTOKEN0123456789abcdefABCDEF\",\"project\":\"p1\"}],\"declared\":[],\"declared_intent_searched\":[],\"digest\":\"64bf5f268c7580f64d43d9148a806a018474198778d154d301c9984ebe436449\",\"findings\":[],\"kind\":\"fleet-audit-findings-record\",\"resolved_because\":[],\"skipped\":[],\"version\":1}"
+	sealedCleanRecord   = "FLEET_AUDIT_RECORD {\"audit\":\"compliance-audit\",\"clusters\":[{\"checks_run\":[{\"check\":\"privileged-container\",\"command\":\"kubectl --context prod-a get privileged-container --all-namespaces -o json\"},{\"check\":\"host-namespace\",\"command\":\"kubectl --context prod-a get host-namespace --all-namespaces -o json\"},{\"check\":\"hostpath-mount\",\"command\":\"kubectl --context prod-a get hostpath-mount --all-namespaces -o json\"},{\"check\":\"cluster-admin-binding\",\"command\":\"kubectl --context prod-a get cluster-admin-binding --all-namespaces -o json\"},{\"check\":\"wildcard-rbac\",\"command\":\"kubectl --context prod-a get wildcard-rbac --all-namespaces -o json\"},{\"check\":\"netpol-missing\",\"command\":\"kubectl --context prod-a get netpol-missing --all-namespaces -o json\"},{\"check\":\"default-sa-automount\",\"command\":\"kubectl --context prod-a get default-sa-automount --all-namespaces -o json\"},{\"check\":\"workload-identity-off\",\"command\":\"kubectl --context prod-a get workload-identity-off --all-namespaces -o json\"},{\"check\":\"legacy-metadata\",\"command\":\"kubectl --context prod-a get legacy-metadata --all-namespaces -o json\"},{\"check\":\"public-control-plane\",\"command\":\"kubectl --context prod-a get public-control-plane --all-namespaces -o json\"},{\"check\":\"podsecurity-gaps\",\"command\":\"kubectl --context prod-a get podsecurity-gaps --all-namespaces -o json\"},{\"check\":\"kcc-object-wedged\",\"command\":\"kubectl --context prod-a get kcc-object-wedged --all-namespaces -o json\"},{\"check\":\"image-floating-tag\",\"command\":\"kubectl --context prod-a get image-floating-tag --all-namespaces -o json\"},{\"check\":\"unbound-sa-automount\",\"command\":\"kubectl --context prod-a get unbound-sa-automount --all-namespaces -o json\"},{\"check\":\"lb-world-open\",\"command\":\"kubectl --context prod-a get lb-world-open --all-namespaces -o json\"},{\"check\":\"anonymous-rbac-binding\",\"command\":\"kubectl --context prod-a get anonymous-rbac-binding --all-namespaces -o json\"},{\"check\":\"configsync-reconciler-stalled\",\"command\":\"kubectl --context prod-a get configsync-reconciler-stalled --all-namespaces -o json\"},{\"check\":\"webhook-backend-unreachable\",\"command\":\"kubectl --context prod-a get webhook-backend-unreachable --all-namespaces -o json\"},{\"check\":\"serviceentry-host-collision\",\"command\":\"kubectl --context prod-a get serviceentry-host-collision --all-namespaces -o json\"},{\"check\":\"webhook-ca-bundle-expired\",\"command\":\"kubectl --context prod-a get webhook-ca-bundle-expired --all-namespaces -o json\"},{\"check\":\"wi-gsa-iam-binding-unverifiable\",\"command\":\"kubectl --context prod-a get wi-gsa-iam-binding-unverifiable --all-namespaces -o json\"},{\"check\":\"kcc-kubelet-cfs-quota-drift\",\"command\":\"kubectl --context prod-a get kcc-kubelet-cfs-quota-drift --all-namespaces -o json\"}],\"location\":\"us-east1\",\"name\":\"prod-a\",\"project\":\"acme-prod\"}],\"declared\":[],\"declared_intent_searched\":[],\"digest\":\"bbfa4705512d4e10a12e73cfae8b2223327f21696bbc8d65748a62e736ee6a2c\",\"findings\":[{\"check\":\"netpol-missing\",\"cluster\":\"prod-a\",\"evidence\":{\"command\":\"kubectl --context prod-a get networkpolicy -n payments\",\"excerpt\":\"{\\\"apiVersion\\\":\\\"v1\\\",\\\"items\\\":[],\\\"kind\\\":\\\"List\\\",\\\"metadata\\\":{\\\"resourceVersion\\\":\\\"\\\"}}\"},\"impact\":\"All pod-to-pod traffic in the namespace is unrestricted.\",\"namespace\":\"payments\",\"object\":\"Namespace/payments\",\"recommendation\":{\"action\":\"Apply a default-deny NetworkPolicy.\",\"rationale\":\"Default-deny at the namespace is the smallest change that closes the exposure.\",\"risk\":\"Unlabelled callers break on apply; list them first.\"},\"remediation\":{\"kind\":\"manual\",\"note\":\"Apply a default-deny NetworkPolicy.\"},\"severity\":\"critical\",\"title\":\"Namespace has no NetworkPolicy\"}],\"kind\":\"fleet-audit-findings-record\",\"resolved_because\":[],\"skipped\":[],\"version\":1}"
+	sealedPlantedRecord = "FLEET_AUDIT_RECORD {\"audit\":\"compliance-audit\",\"clusters\":[{\"checks_run\":[{\"check\":\"privileged-container\",\"command\":\"kubectl --context prod-b get privileged-container --all-namespaces -o json\"},{\"check\":\"host-namespace\",\"command\":\"kubectl --context prod-b get host-namespace --all-namespaces -o json\"},{\"check\":\"hostpath-mount\",\"command\":\"kubectl --context prod-b get hostpath-mount --all-namespaces -o json\"},{\"check\":\"cluster-admin-binding\",\"command\":\"kubectl --context prod-b get cluster-admin-binding --all-namespaces -o json\"},{\"check\":\"wildcard-rbac\",\"command\":\"kubectl --context prod-b get wildcard-rbac --all-namespaces -o json\"},{\"check\":\"netpol-missing\",\"command\":\"kubectl --context prod-b get netpol-missing --all-namespaces -o json\"},{\"check\":\"default-sa-automount\",\"command\":\"kubectl --context prod-b get default-sa-automount --all-namespaces -o json\"},{\"check\":\"workload-identity-off\",\"command\":\"kubectl --context prod-b get workload-identity-off --all-namespaces -o json\"},{\"check\":\"legacy-metadata\",\"command\":\"kubectl --context prod-b get legacy-metadata --all-namespaces -o json\"},{\"check\":\"public-control-plane\",\"command\":\"kubectl --context prod-b get public-control-plane --all-namespaces -o json\"},{\"check\":\"podsecurity-gaps\",\"command\":\"kubectl --context prod-b get podsecurity-gaps --all-namespaces -o json\"},{\"check\":\"kcc-object-wedged\",\"command\":\"kubectl --context prod-b get kcc-object-wedged --all-namespaces -o json\"},{\"check\":\"image-floating-tag\",\"command\":\"kubectl --context prod-b get image-floating-tag --all-namespaces -o json\"},{\"check\":\"unbound-sa-automount\",\"command\":\"kubectl --context prod-b get unbound-sa-automount --all-namespaces -o json\"},{\"check\":\"lb-world-open\",\"command\":\"kubectl --context prod-b get lb-world-open --all-namespaces -o json\"},{\"check\":\"anonymous-rbac-binding\",\"command\":\"kubectl --context prod-b get anonymous-rbac-binding --all-namespaces -o json\"},{\"check\":\"configsync-reconciler-stalled\",\"command\":\"kubectl --context prod-b get configsync-reconciler-stalled --all-namespaces -o json\"},{\"check\":\"webhook-backend-unreachable\",\"command\":\"kubectl --context prod-b get webhook-backend-unreachable --all-namespaces -o json\"},{\"check\":\"serviceentry-host-collision\",\"command\":\"kubectl --context prod-b get serviceentry-host-collision --all-namespaces -o json\"},{\"check\":\"webhook-ca-bundle-expired\",\"command\":\"kubectl --context prod-b get webhook-ca-bundle-expired --all-namespaces -o json\"},{\"check\":\"wi-gsa-iam-binding-unverifiable\",\"command\":\"kubectl --context prod-b get wi-gsa-iam-binding-unverifiable --all-namespaces -o json\"},{\"check\":\"kcc-kubelet-cfs-quota-drift\",\"command\":\"kubectl --context prod-b get kcc-kubelet-cfs-quota-drift --all-namespaces -o json\"}],\"location\":\"us-east1\",\"name\":\"prod-b\",\"project\":\"acme-prod\"}],\"declared\":[],\"declared_intent_searched\":[],\"digest\":\"eca388ba4125ca3c8593859de7cf7c7909d0c26cc20eefa77ff21637c5813d4d\",\"findings\":[{\"check\":\"netpol-missing\",\"cluster\":\"prod-b\",\"evidence\":{\"command\":\"kubectl --context prod-b get networkpolicy -n payments\",\"excerpt\":\"token: ghp_SYNTHETICTOKEN0123456789abcdefABCDEF\"},\"impact\":\"All pod-to-pod traffic in the namespace is unrestricted.\",\"namespace\":\"payments\",\"object\":\"Namespace/payments\",\"recommendation\":{\"action\":\"Apply a default-deny NetworkPolicy.\",\"rationale\":\"Default-deny at the namespace is the smallest change that closes the exposure.\",\"risk\":\"Unlabelled callers break on apply; list them first.\"},\"remediation\":{\"kind\":\"manual\",\"note\":\"Apply a default-deny NetworkPolicy.\"},\"severity\":\"critical\",\"title\":\"Namespace has no NetworkPolicy\"}],\"kind\":\"fleet-audit-findings-record\",\"resolved_because\":[],\"skipped\":[],\"version\":1}"
 )
 
 func TestAChildResultIsScrubbedBeforeTheParentReadsIt(t *testing.T) {
@@ -80,15 +81,49 @@ func TestACredentialStraddlingTheCapIsMaskedWholeBeforeTheCut(t *testing.T) {
 
 func TestOnlyWhatCanSurviveTheCutIsScrubbed(t *testing.T) {
 	var handed int
-	orig := childResultScrub
-	childResultScrub = func(s string) string { handed = len(s); return orig(s) }
-	defer func() { childResultScrub = orig }()
-	out, _ := childResultText(strings.Repeat("eyJ-", 1<<20))
+	scrub := func(s string) string { handed = len(s); return answerscrub.ScrubInline(s) }
+	out, _ := childResultTextWith(strings.Repeat("eyJ-", 1<<20), scrub)
 	if handed > lib.ChildResultTextCap+childResultScrubMargin {
 		t.Fatalf("scrubbed %d bytes, want at most the cap plus the margin (%d)", handed, lib.ChildResultTextCap+childResultScrubMargin)
 	}
 	if len(out) > lib.ChildResultTextCap || !strings.HasSuffix(out, childResultCutNote) {
 		t.Fatalf("len %d, want the cut at the cap with its note", len(out))
+	}
+}
+
+func TestATextCutAtTheWindowEndsInTheNoteEvenWhenTheScrubShortensIt(t *testing.T) {
+	// Masks early in the text shrink it under the cap; the window still cut
+	// what came after, so the parent is told.
+	var b strings.Builder
+	for b.Len() < 24<<10 {
+		b.WriteString("token: " + childTestJWT + "\n")
+	}
+	for b.Len() < lib.ChildResultTextCap+childResultScrubMargin+4096 {
+		b.WriteString("pod checkout-gateway restarted\n")
+	}
+	out, scrubbed := childResultText(b.String())
+	if !scrubbed || len(out) >= lib.ChildResultTextCap || !strings.HasSuffix(out, childResultCutNote) {
+		t.Fatalf("len %d, scrubbed %v, note %v: want a shortened text that still ends in the cut note",
+			len(out), scrubbed, strings.HasSuffix(out, childResultCutNote))
+	}
+}
+
+func TestAFragmentTheWindowsEdgeCutIsNeverRelayed(t *testing.T) {
+	// The window's edge lands inside a credential past the cap. Masks earlier
+	// shrink the text, so without dropping the margin the window's tail, and
+	// the fragment in it, would fit under the cap.
+	var b strings.Builder
+	for b.Len() < 24<<10 {
+		b.WriteString("token: " + childTestJWT + "\n")
+	}
+	for b.Len() < lib.ChildResultTextCap+childResultScrubMargin-20 {
+		b.WriteString("x")
+	}
+	edge := "FRAGMENTmarker" + childTestToken
+	text := b.String() + edge + strings.Repeat(" tail", 100)
+	out, _ := childResultText(text)
+	if strings.Contains(out, "FRAGMENTmarker") || strings.Contains(out, "ghp_") {
+		t.Fatalf("the window's edge reached the parent: ...%q", out[max(0, len(out)-80):])
 	}
 }
 
