@@ -1256,6 +1256,31 @@ func (rec *SessionRecord) TaskRefFor(taskID string) (TaskRef, bool) {
 	return TaskRef{}, false
 }
 
+// correlationFor is the correlation id the record holds for taskID, for a
+// log line: the card-stop control's, the active task's or the history
+// entry's. It is "" for a task the record does not hold, and for an entry
+// written before the id was recorded. The value is the gateway's own, never
+// one an inbound envelope carried.
+func (rec *SessionRecord) correlationFor(taskID string) string {
+	if run := rec.CardStop; run != nil && run.TaskID == taskID {
+		return run.CorrelationID
+	}
+	if active := rec.ActiveTask; active != nil && active.TaskID == taskID {
+		return active.CorrelationID
+	}
+	return correlationIn(rec.Tasks, taskID)
+}
+
+// correlationIn is the correlation id entries holds for taskID, or "".
+func correlationIn(entries []TaskRef, taskID string) string {
+	for _, ref := range entries {
+		if ref.ID == taskID {
+			return ref.CorrelationID
+		}
+	}
+	return ""
+}
+
 // observedAs is the task id the adapter's observers know taskID by, and
 // whether taskID's own end is the end they are told. A delegation chain is
 // one task to them, its root (TaskRef.RootTaskID): a child is never named,

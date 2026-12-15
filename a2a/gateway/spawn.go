@@ -1430,7 +1430,7 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 		rec.PodName = pod
 		rec.PodReuse = true
 		rec.PodClaimedAt = time.Now()
-		g.log.Info("handed the conversation a warm session pod", "session", rec.Key, "pod", pod, "task", taskID)
+		g.log.Info("handed the conversation a warm session pod", "session", rec.Key, "pod", pod, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)))
 		return
 	}
 	podName, err := g.spawner.Spawn(ctx, rec, taskID, primer, originSeq)
@@ -1450,7 +1450,7 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 			// here means the bus dropped between the two publishes. The
 			// task stays non-terminal until the user's stop detaches it
 			// and retirement completes the cancel.
-			g.log.Error("spawn-failure supervisor terminal failed; task left non-terminal", "task", taskID, "err", perr)
+			g.log.Error("spawn-failure supervisor terminal failed; task left non-terminal", lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "err", perr)
 			g.post(rec.Key, "⚠️ the session worker could not be started and the task could not be closed — `stop` it, then try again")
 		}
 		return
@@ -1458,7 +1458,7 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 	rec.PodName = podName
 	rec.PodReuse = g.cfg.reusePod(rec)
 	rec.PodClaimedAt = time.Time{}
-	g.log.Info("spawned session pod", "session", rec.Key, "pod", podName, "task", taskID, "reuse", rec.PodReuse)
+	g.log.Info("spawned session pod", "session", rec.Key, "pod", podName, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "reuse", rec.PodReuse)
 }
 
 // sweepLoop is the gateway's half of the orphaned-task answer: it is the
@@ -1659,7 +1659,7 @@ func (g *Gateway) sweepTask(ctx context.Context, o orphanPod, rec *SessionRecord
 		// Anything else is the stream not answering — and a terminal we
 		// cannot rule out is a reason to wait a cycle, not to author what
 		// could be the second final (assertion 10).
-		g.log.Error("sweep: replay failed; retrying next cycle", "task", t.ID, "err", err)
+		g.log.Error("sweep: replay failed; retrying next cycle", lib.LogKeyTask, t.ID, correlationAttr(t.CorrelationID), "err", err)
 		return false
 	}
 	state := lib.StateFailed
@@ -1669,10 +1669,10 @@ func (g *Gateway) sweepTask(ctx context.Context, o orphanPod, rec *SessionRecord
 		note = "the requester's stop, completed by the supervisor: the worker exited without publishing its terminal"
 	}
 	if err := g.publishSupervisorTerminal(ctx, o.Addressee, t.ID, t.ContextID, t.CorrelationID, state, note); err != nil {
-		g.log.Error("sweep: supervisor terminal publish failed", "task", t.ID, "err", err)
+		g.log.Error("sweep: supervisor terminal publish failed", lib.LogKeyTask, t.ID, correlationAttr(t.CorrelationID), "err", err)
 		return false
 	}
-	g.log.Warn("sweep: closed orphaned task", "task", t.ID, "state", state, "pod", o.PodName)
+	g.log.Warn("sweep: closed orphaned task", lib.LogKeyTask, t.ID, correlationAttr(t.CorrelationID), "state", state, "pod", o.PodName)
 	return true
 }
 
@@ -1716,13 +1716,13 @@ func (g *Gateway) closeDetachedBeforeDelete(ctx context.Context, rec *SessionRec
 		// Same rule as Sweep: a replay failure means an existing final
 		// could not be ruled out, and guessing would author the duplicate
 		// the guard above exists to prevent. Keep the pod.
-		g.log.Error("pre-delete replay failed; keeping the pod", "task", active.TaskID, "err", err)
+		g.log.Error("pre-delete replay failed; keeping the pod", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return false
 	}
 	err = g.publishSupervisorTerminal(ctx, addressee, active.TaskID, rec.ContextID, active.CorrelationID,
 		lib.StateCanceled, "the requester's stop, completed by the supervisor at pod retirement")
 	if err != nil {
-		g.log.Error("supervisor terminal before delete failed", "task", active.TaskID, "err", err)
+		g.log.Error("supervisor terminal before delete failed", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return false
 	}
 	return true

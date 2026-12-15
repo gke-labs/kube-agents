@@ -1130,7 +1130,7 @@ func (g *Gateway) publishDispatchStop(ctx context.Context, ref TaskRef) {
 	ctx, cancel := context.WithTimeout(ctx, dispatchStopWait)
 	defer cancel()
 	if err := g.client.PublishDispatchStop(ctx, ref.Addressee, ref.ID); err != nil {
-		g.log.Error("dispatch stop record failed", "taskId", ref.ID, "profile", ref.Addressee, "err", err)
+		g.log.Error("dispatch stop record failed", lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), lib.LogKeyProfile, ref.Addressee, "err", err)
 	}
 }
 
@@ -1160,7 +1160,7 @@ func (g *Gateway) cancelWaitingProfileParents(ctx context.Context, rec *SessionR
 				err = g.client.Publish(ctx, lib.TaskInSubject(parent.Addressee, parent.ID), env)
 			}
 			if err != nil {
-				g.log.Error("cancel of a waiting profile parent failed", "taskId", parent.ID, "child", ref.ID, "err", err)
+				g.log.Error("cancel of a waiting profile parent failed", lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "child", ref.ID, "err", err)
 				return
 			}
 			rec.MarkCanceled(parent.ID)

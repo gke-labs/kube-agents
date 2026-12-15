@@ -383,7 +383,7 @@ func TestTheGraceClosesADirectTurnsHoldNoticeLineInPlace(t *testing.T) {
 	// support finds the task from the gateway's log at the grace instead.
 	found := false
 	for _, rec := range logRecords(t, r.logs, "no first event inside the grace; told the conversation") {
-		if rec["taskId"] == cutoffProfileTask && rec["conversation"] == conv {
+		if rec["task"] == cutoffProfileTask && rec["conversation"] == conv {
 			found = true
 		}
 	}

@@ -399,7 +399,7 @@ turn as on a child: the line is closed in place to "⚠️ **didn't start** — 
 didn't start on this in 10 minutes; ask again to start a new request" instead of the grace's
 separate post, so no ⏳ is left on a line nothing will move. The relay marks the record
 (`waitingNoticeAt`) when it puts a hold notice on the line, so the close finds it. The closed
-line doesn't name the task, as the post did; the gateway's log line at the grace does (`taskId`).
+line doesn't name the task, as the post did; the gateway's log line at the grace does (`task`).
 No notice promises a start the grace may cut off: the hold notice says, by the agent's name,
 that it is busy with other requests or isn't starting new work right now. A child first seen past the grace, after an outage, gets
 no notice and the grace's post as before. The grace itself, its marker and its release are
