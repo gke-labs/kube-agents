@@ -912,3 +912,76 @@ class RelayNamespaceFilterTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnfilteredComputeReadsAreNamedTest(unittest.TestCase):
+    """Every Compute read on the command list is filtered, refused, named on the
+    security page as unfiltered, or names nothing of a cluster.
+
+    The page tells an operator which reads still name an excluded cluster or
+    its nodes; a read added to the command list fails here until it is placed.
+    """
+
+    PAGE = Path(__file__).resolve().parents[3] / "docs/site/src/content/docs/reference/security-and-iam.md"
+    # Unfiltered, and named on the page: the words the page names each by.
+    ON_THE_PAGE = {
+        ("compute", "addresses", "describe"): "`compute addresses list` and `describe`",
+        ("compute", "addresses", "list"): "`compute addresses list`",
+        ("compute", "backend-services", "list"): "`compute backend-services list`",
+        ("compute", "disks", "describe"): "boot disk",
+        ("compute", "firewall-rules", "describe"): "`compute firewall-rules list` and `describe`",
+        ("compute", "firewall-rules", "list"): "`compute firewall-rules list`",
+        ("compute", "forwarding-rules", "describe"): "`compute forwarding-rules list` and `describe`",
+        ("compute", "forwarding-rules", "list"): "`compute forwarding-rules list`",
+        ("compute", "instance-groups", "managed", "describe"): "instance group by numeric id",
+        ("compute", "instance-groups", "managed", "list-instances"): "`compute instance-groups managed list-instances`",
+        ("compute", "instance-templates", "list"): "`compute instance-templates list`",
+        ("compute", "instances", "describe"): "a describe of one of its nodes",
+        ("compute", "networks", "subnets", "describe"): "`compute networks subnets list`, `describe`",
+        ("compute", "networks", "subnets", "list"): "`compute networks subnets list`",
+        ("compute", "networks", "subnets", "list-usable"): "and `list-usable`",
+        ("compute", "routers", "get-nat-mapping-info"): "`compute routers get-nat-mapping-info`",
+        ("compute", "routers", "get-status"): "and `get-status`",
+        ("compute", "snapshots", "describe"): "`compute snapshots describe`",
+        ("compute", "sole-tenancy", "node-groups", "list"): "`compute sole-tenancy node-groups list`",
+        ("compute", "target-pools", "list"): "`compute target-pools list`",
+    }
+    # Reads whose answer carries no cluster or node name.
+    NAMES_NOTHING = {
+        ("compute", "machine-types", "list"),
+        ("compute", "networks", "describe"),
+        ("compute", "networks", "list"),
+        ("compute", "project-info", "describe"),
+        ("compute", "regions", "describe"),
+        ("compute", "regions", "list"),
+        ("compute", "reservations", "describe"),
+        ("compute", "reservations", "list"),
+        ("compute", "routers", "describe"),
+        ("compute", "routers", "list"),
+        ("compute", "security-policies", "list"),
+        ("compute", "shared-vpc", "list-associated-resources"),
+    }
+
+    def test_each_compute_read_is_placed(self):
+        import command_policy
+
+        scope = cluster_metadata_scope
+        handled = set(scope.NODE_LISTINGS) | {
+            scope.SERIAL_PORT_READ,
+            scope.DISKS_LIST,
+            scope.SNAPSHOTS_LIST,
+            scope.SOLE_TENANT_NODES_LIST,
+        }
+        reads = {c for c in command_policy.GCLOUD_READ_COMMANDS if c[:1] == ("compute",)}
+        unplaced = sorted(reads - handled - set(self.ON_THE_PAGE) - self.NAMES_NOTHING)
+        self.assertEqual([], unplaced, "place each new Compute read: filter it, or name it on the security page")
+        self.assertEqual(set(), (set(self.ON_THE_PAGE) | self.NAMES_NOTHING) - reads, "a placed read left the command list")
+
+    def test_the_page_names_each_unfiltered_read(self):
+        bullet = next(
+            line for line in self.PAGE.read_text(encoding="utf-8").splitlines()
+            if "These reads on the command list stay unfiltered" in line
+        )
+        for read, words in self.ON_THE_PAGE.items():
+            with self.subTest(read=" ".join(read)):
+                self.assertIn(words, bullet)
