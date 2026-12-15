@@ -5,8 +5,8 @@ its verified Go module archive with dependency-pin overrides in a temporary
 wrapper module. Because OpenTofu is licensed under MPL-2.0, the runtime image
 ships both the checked module zip and the wrapper `go.mod`/`go.sum` under
 `/usr/share/src/opentofu/` alongside `/usr/share/licenses/tofu/LICENSE`, with
-`0755` parent directories so non-root users can traverse and read them under
-BuildKit/buildx.
+`0755` parent directories (including `/usr/share/licenses`) so non-root users
+can traverse and read them under BuildKit/buildx.
 
 These static tests read `deploy/sandbox/Dockerfile` and the third-party
 software reference page, and run each assertion against broken copies so a
@@ -31,7 +31,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SANDBOX_DOCKERFILE = REPO_ROOT / "deploy" / "sandbox" / "Dockerfile"
 BUILDER_STAGE = "tofu-builder"
 SRC_DIR = "/usr/share/src/opentofu"
-TOFU_LICENSE = "/usr/share/licenses/tofu/LICENSE"
+LICENSES_ROOT = "/usr/share/licenses"
+TOFU_LICENSE = f"{LICENSES_ROOT}/tofu/LICENSE"
 BUNDLED_FILES = ("opentofu-source.zip", "build-wrapper.tar.gz", "README")
 
 GO_BUILD_CMD = 'go build -trimpath -ldflags="-s -w -X github.com/opentofu/opentofu/version.dev=no" -o /out/tofu "${OPENTOFU_MODULE}/cmd/tofu"'
@@ -39,7 +40,10 @@ ZIP_COPY_CMD = 'cp "${MODULE_CACHE}/cache/download/${OPENTOFU_MODULE}/@v/v${OPEN
 WRAPPER_TAR_CMD = "tar -czf /out/src/build-wrapper.tar.gz -C /tmp/tofu-build go.mod go.sum"
 WRAPPER_RM_CMD = "rm -rf /tmp/tofu-build"
 README_MARKER = "> /out/src/README"
-DIR_PREP_INSTRUCTION = "RUN install -d -m 0755 /usr/share/licenses/tofu /usr/share/src /usr/share/src/opentofu"
+DIR_PREP_INSTRUCTION = (
+    "RUN install -d -m 0755 /usr/share/licenses/tofu /usr/share/src /usr/share/src/opentofu "
+    f"&& chmod 0755 {LICENSES_ROOT}"
+)
 LICENSE_COPY_INSTRUCTION = f"COPY --from=tofu-builder --chmod=0644 /out/LICENSE {TOFU_LICENSE}"
 IMAGE_COPY_INSTRUCTION = (
     "COPY --from=tofu-builder --chmod=0644 "
@@ -69,6 +73,10 @@ def problems(text: str) -> list[str]:
 
     if not stops_the_run(builder_run, ZIP_COPY_CMD):
         found.append(f"{BUILDER_STAGE} does not copy the verified OpenTofu module zip into /out/src/opentofu-source.zip")
+    if GO_BUILD_CMD not in builder_run:
+        found.append(f"{BUILDER_STAGE} does not contain expected OpenTofu go build command")
+    if WRAPPER_RM_CMD not in builder_run:
+        found.append(f"{BUILDER_STAGE} does not contain expected {WRAPPER_RM_CMD} cleanup")
     if not stops_the_run(builder_run, WRAPPER_TAR_CMD):
         found.append(f"{BUILDER_STAGE} does not archive /tmp/tofu-build go.mod and go.sum into /out/src/build-wrapper.tar.gz")
     else:
@@ -82,7 +90,9 @@ def problems(text: str) -> list[str]:
 
     image_instructions = [_spaces(i) for i in image]
     if DIR_PREP_INSTRUCTION not in image_instructions:
-        found.append(f"final stage does not pre-create 0755 directories with: {DIR_PREP_INSTRUCTION}")
+        found.append(f"final stage does not pre-create 0755 directories and restore {LICENSES_ROOT} mode with: {DIR_PREP_INSTRUCTION}")
+    if LICENSE_COPY_INSTRUCTION not in image_instructions:
+        found.append(f"final stage does not copy OpenTofu LICENSE with: {LICENSE_COPY_INSTRUCTION}")
     if IMAGE_COPY_INSTRUCTION not in image_instructions:
         found.append(f"final stage does not copy OpenTofu source bundle with: {IMAGE_COPY_INSTRUCTION}")
     if DIR_PREP_INSTRUCTION in image_instructions:
@@ -105,15 +115,19 @@ def problems(text: str) -> list[str]:
     if len(agent_runs) != 1:
         found.append("final stage does not have one su agent readability verification RUN")
     else:
-        agent_cmd = agent_runs[0].removeprefix(AGENT_READ_RUN_PREFIX).rstrip("'")
-        required_agent_checks = (
-            f"test -r {TOFU_LICENSE}",
-            *(f"test -r {SRC_DIR}/{filename}" for filename in BUNDLED_FILES),
-            f"test ! -w {SRC_DIR}",
-        )
-        for check in required_agent_checks:
-            if not stops_the_run(agent_cmd, check):
-                found.append(f"su agent readability RUN does not assert '{check}'")
+        rest = agent_runs[0].removeprefix(AGENT_READ_RUN_PREFIX)
+        if not rest.endswith("'") or "'" in rest[:-1]:
+            found.append("su agent readability RUN is not a single-quoted command whose failure stops the build")
+        else:
+            agent_cmd = rest[:-1]
+            required_agent_checks = (
+                f"test -r {TOFU_LICENSE}",
+                *(f"test -r {SRC_DIR}/{filename}" for filename in BUNDLED_FILES),
+                f"test ! -w {SRC_DIR}",
+            )
+            for check in required_agent_checks:
+                if not stops_the_run(agent_cmd, check):
+                    found.append(f"su agent readability RUN does not assert '{check}'")
 
     return found
 
@@ -143,6 +157,10 @@ class SandboxOpenTofuSourceTest(unittest.TestCase):
         self.assertEqual([], problems(self.text))
 
     def test_missing_or_unchecked_source_artifacts_are_caught(self) -> None:
+        dir_prep_block = (
+            "RUN install -d -m 0755 /usr/share/licenses/tofu /usr/share/src /usr/share/src/opentofu && \\\n"
+            f"    chmod 0755 {LICENSES_ROOT}\n"
+        )
         tar_before_build = self._changed_in(
             self._changed(f"    {WRAPPER_TAR_CMD} && \\\n", ""),
             '        go get "${OPENTOFU_MODULE}/cmd/tofu@v${OPENTOFU_VERSION}" && \\\n',
@@ -154,17 +172,23 @@ class SandboxOpenTofuSourceTest(unittest.TestCase):
             f"    {WRAPPER_RM_CMD} && \\\n    {WRAPPER_TAR_CMD} && \\\n",
         )
         prep_after_copy = self._changed_in(
-            self._changed(f"{DIR_PREP_INSTRUCTION}\n", ""),
+            self._changed(dir_prep_block, ""),
             f"{IMAGE_COPY_INSTRUCTION}\n",
-            f"{IMAGE_COPY_INSTRUCTION}\n{DIR_PREP_INSTRUCTION}\n",
+            f"{IMAGE_COPY_INSTRUCTION}\n{dir_prep_block}",
         )
+        agent_line_tail = "/usr/local/bin/kubectl describe --help >/dev/null'"
         cases = (
             ("missing module zip copy", self._changed(ZIP_COPY_CMD, "true"), "verified OpenTofu module zip"),
             ("missing wrapper tar", self._changed(WRAPPER_TAR_CMD, "true"), "archive /tmp/tofu-build"),
             ("wrapper archived before go build", tar_before_build, "before go build completes"),
             ("wrapper removed before tar", tar_after_rm, "removes /tmp/tofu-build before archiving"),
             ("missing README", self._changed(README_MARKER, "> /tmp/unused"), "write /out/src/README"),
-            ("missing 0755 dir prep", self._changed(DIR_PREP_INSTRUCTION, "RUN true"), "pre-create 0755 directories"),
+            ("missing 0755 dir prep", self._changed(dir_prep_block, "RUN true\n"), "pre-create 0755 directories"),
+            (
+                "missing chmod 0755 /usr/share/licenses",
+                self._changed(f" && \\\n    chmod 0755 {LICENSES_ROOT}", ""),
+                f"restore {LICENSES_ROOT} mode",
+            ),
             ("0755 dir prep after COPY", prep_after_copy, "0755 directory creation appears after"),
             ("missing final COPY", self._changed(IMAGE_COPY_INSTRUCTION, "RUN true"), "copy OpenTofu source bundle"),
             (
@@ -193,6 +217,16 @@ class SandboxOpenTofuSourceTest(unittest.TestCase):
                 "missing su agent non-writable dir check",
                 self._changed(f"test ! -w {SRC_DIR}", "true"),
                 f"test ! -w {SRC_DIR}",
+            ),
+            (
+                "su agent fallback || true after quote",
+                self._changed(agent_line_tail, agent_line_tail + " || true"),
+                "single-quoted command whose failure stops the build",
+            ),
+            (
+                "su agent fallback || echo 'ok' after quote",
+                self._changed(agent_line_tail, agent_line_tail + " || echo 'ok'"),
+                "single-quoted command whose failure stops the build",
             ),
         )
         for name, changed, expected in cases:

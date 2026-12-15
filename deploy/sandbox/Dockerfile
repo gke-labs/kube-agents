@@ -542,10 +542,11 @@ RUN test -s /usr/share/licenses/leeway/LICENSE && \
 # and tests/test_install_opentofu.py fails if they drift apart. The module's
 # LICENSE goes to /usr/share/licenses/tofu, and its MPL-2.0 source archive and
 # build wrapper go.mod/go.sum go to /usr/share/src/opentofu.
-# Create destination directories at 0755 before COPY --chmod=0644 so buildx's
-# fsutil MkdirAll does not leave /usr/share/src, /usr/share/src/opentofu, or
-# /usr/share/licenses/tofu at 0644 (untraversable for non-root users).
-RUN install -d -m 0755 /usr/share/licenses/tofu /usr/share/src /usr/share/src/opentofu
+# Create destination directories at 0755 before COPY --chmod=0644 (and restore
+# 0755 on /usr/share/licenses, which an earlier COPY --chmod=0644 creates at
+# 0644 under buildx) so non-root users can traverse and read them.
+RUN install -d -m 0755 /usr/share/licenses/tofu /usr/share/src /usr/share/src/opentofu && \
+    chmod 0755 /usr/share/licenses
 COPY --from=tofu-builder --chmod=0755 /out/tofu /usr/local/bin/tofu
 COPY --from=tofu-builder --chmod=0644 /out/LICENSE /usr/share/licenses/tofu/LICENSE
 COPY --from=tofu-builder --chmod=0644 /out/src/opentofu-source.zip /out/src/build-wrapper.tar.gz /out/src/README /usr/share/src/opentofu/
