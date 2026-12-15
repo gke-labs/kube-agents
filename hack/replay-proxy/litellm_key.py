@@ -7,9 +7,12 @@ it holds what this module derives instead, from the litellm-config ConfigMap
 the chart mounts into the proxy pod (REPLAY_LITELLM_CONFIG_DIR):
 
 - the answer config: a hash of config.yaml with the neutral settings removed
-  (NEUTRAL_CONFIG_PATHS, NEUTRAL_CALLBACKS) and of every ConfigMap file that is
-  not a pinned neutral file (NEUTRAL_FILE_SHA256) and not a redaction file;
-- the image without its digest, so the LiteLLM version tag stays keyed;
+  (NEUTRAL_CONFIG_PATHS, NEUTRAL_CALLBACKS) and of every other ConfigMap file
+  but the pinned neutral ones (NEUTRAL_FILE_SHA256); the redaction files are
+  left out of it only while the hook is on, when the redaction component
+  holds them;
+- the image without its digest when its tag names a release, so the LiteLLM
+  version stays keyed; the whole reference otherwise (image_without_digest);
 - the redaction component: `none` when the redaction hook is off, and
   otherwise a hash of the hook, redactor.py, redaction.yaml and the hook's
   place among the callbacks, for every request alike.
@@ -63,6 +66,11 @@ IMAGE_DIGEST_SEPARATOR = "@"
 IMAGE_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 IMAGE_PATH_SEPARATOR = "/"
 IMAGE_TAG_SEPARATOR = ":"
+# A tag the digest may be dropped for: a release version (`1.2`, `v1.108.18`,
+# `v1.108.18-stable`), assumed never to move. A tag that moves by design keeps
+# the digest in the key, and so does any tag that does not look like a release.
+RELEASE_TAG_RE = re.compile(r"v?\d+\.\d+")
+MOVING_TAG_RE = re.compile(r"latest$|main$|main-|nightly")
 
 CONFIG_FILE = "config.yaml"
 REDACTION_HOOK_FILE = "litellm_redaction_callback.py"
@@ -160,10 +168,11 @@ FLOW_CLOSE = "]}"
 FLOW_SEQUENCE_OPEN = "["
 FLOW_SEQUENCE_CLOSE = "]"
 FLOW_SEPARATOR = ","
-# Outside quotes: an anchor, an alias or a tag, and a merge key. Any of them
-# lets one setting's value stand in another, so the reader refuses them all.
-NODE_PROPERTY_CHARS = "&*!"
-MERGE_KEY = "<<"
+# An anchor, an alias or a tag, and a merge key: any of them lets one
+# setting's value stand in another. The characters are refused anywhere in the
+# file, inside quotes and comments too: a reader that decides where a quoted
+# scalar starts can be fooled into skipping a real one.
+NODE_PROPERTY_RE = re.compile(r"[&*!]|<<")
 # What starts a line this reader refuses: a document marker, a directive, a
 # complex key.
 REFUSED_LINE_PREFIXES = ("---", "...", "%", "? ")
@@ -189,6 +198,7 @@ FALLBACK_CHECKSUM_MISMATCH = "config_checksum_mismatch"
 FALLBACK_NO_CONFIG = "config_yaml_missing"
 FALLBACK_CONFIG_UNPARSED = "config_yaml_unparsed"
 FALLBACK_REDACTION_FILES_MISSING = "redaction_files_missing"
+FALLBACK_NO_IMAGE = "litellm_image_unset"
 
 # The redaction component when the hook is off: the model sees each request as sent.
 REDACTION_NONE = "none"
@@ -207,7 +217,9 @@ def image_without_digest(image: str) -> str:
 
     A reference with no digest is returned as it is, and so is one that names
     a digest and no tag (`repo@sha256:...`): stripping that would key on the
-    repository alone, so any LiteLLM version would match any other.
+    repository alone, so any LiteLLM version would match any other. A tag that
+    is not a release (`latest`, `main`, `main-*`, `nightly*`, anything not
+    starting `v?<major>.<minor>`) can move to other code, so its digest stays.
     """
     name, separator, digest = image.partition(IMAGE_DIGEST_SEPARATOR)
     if not separator or not IMAGE_DIGEST_RE.fullmatch(digest):
@@ -215,6 +227,8 @@ def image_without_digest(image: str) -> str:
     last = name.rsplit(IMAGE_PATH_SEPARATOR, 1)[-1]
     repository, colon, tag = last.partition(IMAGE_TAG_SEPARATOR)
     if not colon or not tag or not repository:
+        return image
+    if not RELEASE_TAG_RE.match(tag) or MOVING_TAG_RE.match(tag):
         return image
     return name
 
@@ -258,8 +272,6 @@ def _code(text: str) -> str:
                 quote = None
         elif char in (SINGLE_QUOTE, DOUBLE_QUOTE):
             quote = char
-        elif char in NODE_PROPERTY_CHARS or text.startswith(MERGE_KEY, index):
-            raise Unparsed("anchor, alias, tag or merge key")
         elif char == COMMENT_CHAR and (index == 0 or text[index - 1] == " "):
             end = index
             break
@@ -322,11 +334,14 @@ def answer_config_yaml(text: str) -> AnswerConfigYaml:
     Every other line is kept as written, so any edit outside the neutral
     settings changes the result. Raises Unparsed for anything the reader does
     not follow with certainty: a line break other than `\n` or any other
-    control character (a tab included), an anchor, alias, tag or merge key
-    anywhere, a duplicate key, a document marker, a quote or bracket left open at the end
+    control character (a tab included), any `&`, `*`, `!` or `<<` (an
+    anchor, alias, tag or merge key, refused inside quotes too), a
+    duplicate key, a document marker, a quote or bracket left open at the end
     of a line, callbacks not written as one flow sequence of names, or a line
     continuing a neutral setting's value.
     """
+    if NODE_PROPERTY_RE.search(text):
+        raise Unparsed("anchor, alias, tag or merge key")
     if REFUSED_CHARS_RE.search(text):
         # PyYAML also breaks lines at these, so a line split here would hide
         # a setting behind a neutral one.
@@ -466,6 +481,9 @@ def classify(files: Dict[str, bytes], image: str, checksum: str) -> LitellmKey:
     files that do not rebuild it are not the config they read (an edit made
     since they rolled), and the key falls back to the full one.
     """
+    if not image.strip():
+        # No LiteLLM version to key on.
+        return _full(FALLBACK_NO_IMAGE)
     if not checksum:
         return _full(FALLBACK_NO_CHECKSUM)
     if chart_checksum(files) != checksum:

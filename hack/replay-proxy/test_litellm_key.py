@@ -292,7 +292,16 @@ class ImageTest(unittest.TestCase):
         digest = "@sha256:" + "a" * 64
         for ref, want in (
             ("ghcr.io/berriai/litellm:v1.108.18" + digest, "ghcr.io/berriai/litellm:v1.108.18"),
-            ("registry:5000/litellm:v1" + digest, "registry:5000/litellm:v1"),
+            ("registry:5000/litellm:v1.2" + digest, "registry:5000/litellm:v1.2"),
+            ("ghcr.io/berriai/litellm:1.108.18-stable" + digest, "ghcr.io/berriai/litellm:1.108.18-stable"),
+            # Tags that move, or that don't look like a release, keep the digest.
+            ("ghcr.io/berriai/litellm:latest" + digest, "ghcr.io/berriai/litellm:latest" + digest),
+            ("ghcr.io/berriai/litellm:main" + digest, "ghcr.io/berriai/litellm:main" + digest),
+            ("ghcr.io/berriai/litellm:main-v1.2.3" + digest, "ghcr.io/berriai/litellm:main-v1.2.3" + digest),
+            ("ghcr.io/berriai/litellm:nightly-2026-12-15" + digest,
+             "ghcr.io/berriai/litellm:nightly-2026-12-15" + digest),
+            ("registry:5000/litellm:v1" + digest, "registry:5000/litellm:v1" + digest),
+            ("ghcr.io/berriai/litellm:stable" + digest, "ghcr.io/berriai/litellm:stable" + digest),
             ("ghcr.io/berriai/litellm" + digest, "ghcr.io/berriai/litellm" + digest),
             ("registry:5000/litellm" + digest, "registry:5000/litellm" + digest),
             ("ghcr.io/berriai/litellm:v1@sha256:short", "ghcr.io/berriai/litellm:v1@sha256:short"),
@@ -304,9 +313,16 @@ class ImageTest(unittest.TestCase):
             with self.subTest(ref=ref):
                 self.assertEqual(K.image_without_digest(ref), want)
 
-    def test_a_digest_only_change_misses_without_a_tag(self):
-        bare = "ghcr.io/berriai/litellm@sha256:"
-        self.assertNotEqual(key(image=bare + "1" * 64), key(image=bare + "2" * 64))
+    def test_a_digest_only_change_misses_without_a_release_tag(self):
+        for bare in ("ghcr.io/berriai/litellm@sha256:", "ghcr.io/berriai/litellm:main-stable@sha256:",
+                     "ghcr.io/berriai/litellm:latest@sha256:"):
+            with self.subTest(bare=bare):
+                self.assertNotEqual(key(image=bare + "1" * 64), key(image=bare + "2" * 64))
+
+    def test_no_image_falls_back(self):
+        for image in ("", "  "):
+            with self.subTest(image=image):
+                self.assertEqual(classify(image=image).fallback, K.FALLBACK_NO_IMAGE)
 
 
 class ChecksumTest(unittest.TestCase):
@@ -371,6 +387,14 @@ class ReaderTest(unittest.TestCase):
             ("alias", edited("timeout: 600", "timeout: *t")),
             ("tag", edited("timeout: 600", "timeout: !!str 600")),
             ("merge key", edited("  timeout: 600\n", "  timeout: 600\n  <<: {num_retries: 9}\n")),
+            # A quote mid-scalar opens nothing in YAML: the anchor is real, and
+            # the keyed line's alias uses it. Refused wherever the character sits.
+            ("anchor behind a mid-scalar quote",
+             edited("  master_key: os.environ/LITELLM_MASTER_KEY\n", '  master_key: [a", &m temperature, b"]\n',
+                    edited("  - model_name: hermes-agent\n",
+                           '      additional_drop_params: [c", *m, d"]\n  - model_name: hermes-agent\n'))),
+            ("anchor in a quoted value", edited('time_period: "1d"', 'time_period: "&1d"')),
+            ("alias in a comment", edited("  timeout: 600\n", "  timeout: 600  # *t\n")),
             ("root indent", "  " + CONFIG),
             ("block scalar under a neutral key", edited("  master_key: os.environ/LITELLM_MASTER_KEY\n",
                                                         "  master_key: |\n    os.environ/LITELLM_MASTER_KEY\n")),

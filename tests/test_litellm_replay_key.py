@@ -252,11 +252,10 @@ class RenderedConfigMapTest(unittest.TestCase):
                 self.assertEqual(litellm_key.chart_checksum(files), self.checksums[name])
 
     def test_no_anchor_alias_tag_or_merge_key(self):
-        """The module's reader refuses them (litellm_key._code); the chart renders none."""
+        """The module's reader refuses `&`, `*`, `!` and `<<` anywhere; the chart renders none."""
         for name, data in self.rendered.items():
-            for line in data["config.yaml"].splitlines():
-                with self.subTest(variant=name, line=line):
-                    litellm_key._code(line.lstrip(" "))
+            with self.subTest(variant=name):
+                self.assertIsNone(litellm_key.NODE_PROPERTY_RE.search(data["config.yaml"]))
 
     def test_no_keyed_hook_reads_the_redaction_files(self):
         hooks = [n for n in litellm_key.KEYED_FILES if n.endswith(".py")]
