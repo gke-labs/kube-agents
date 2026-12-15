@@ -75,6 +75,12 @@ type resolvedScope struct {
 	// so a malformed mark costs only the warning (clustersOmittedCount),
 	// never the read of the rows the admissions decide.
 	ClustersOmitted json.RawMessage `json:"clustersOmitted,omitempty"`
+	// Carried is the publisher's carry-forward of members it counts against
+	// the cap but gives no row (a Metrics Scope member no run could name, a
+	// member also declared explicitly or the management project), kept raw:
+	// admissions never read it, and only scopeHoldsNoCluster does, failing
+	// closed on any entry it can't account for.
+	Carried json.RawMessage `json:"carried,omitempty"`
 }
 
 // resolvedClusters is one member project's entry in the document's

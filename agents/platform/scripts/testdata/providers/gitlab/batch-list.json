@@ -1,0 +1,133 @@
+{
+  "issues-updated": {
+    "query": {
+      "shape": "issues-updated",
+      "rows": 5,
+      "since": "2026-01-01T00:00:00Z"
+    },
+    "responses": [
+      {
+        "r0": {
+          "issues": {
+            "nodes": [
+              {
+                "iid": "2",
+                "title": "Scheduled report delivery is failing",
+                "state": "opened",
+                "updatedAt": "2026-10-01T14:57:35.497Z",
+                "labels": {
+                  "nodes": [
+                    {
+                      "title": "agent:delivery-watch"
+                    }
+                  ]
+                }
+              },
+              {
+                "iid": "1",
+                "title": "[audit] proto ledger",
+                "state": "opened",
+                "updatedAt": "2026-10-01T14:57:35.497Z",
+                "labels": {
+                  "nodes": [
+                    {
+                      "title": "agent:audit"
+                    },
+                    {
+                      "title": "audit:proto"
+                    },
+                    {
+                      "title": "status:held"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "issues-labelled": {
+    "query": {
+      "shape": "issues-labelled",
+      "rows": 5,
+      "label": "agent:delivery-watch"
+    },
+    "responses": [
+      {
+        "r0": {
+          "issues": {
+            "nodes": [
+              {
+                "iid": "2",
+                "title": "Scheduled report delivery is failing",
+                "state": "opened",
+                "updatedAt": "2026-10-01T14:57:35.497Z",
+                "labels": {
+                  "nodes": [
+                    {
+                      "title": "agent:delivery-watch"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "proposals-open": {
+    "query": {
+      "shape": "proposals-open",
+      "rows": 5,
+      "author": "example-maintainer"
+    },
+    "responses": [
+      {
+        "r0": {
+          "mergeRequests": {
+            "nodes": [
+              {
+                "iid": "1",
+                "updatedAt": "2026-10-01T14:57:05.286Z",
+                "sourceBranch": "platform-agent/proto-1",
+                "sourceProjectId": 1001,
+                "targetProjectId": 1001,
+                "labels": {
+                  "nodes": [
+                    {
+                      "title": "agent:proto"
+                    },
+                    {
+                      "title": "kind/test"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "head-revision": {
+    "query": {
+      "shape": "head-revision"
+    },
+    "responses": [
+      {
+        "r0": {
+          "repository": {
+            "tree": {
+              "lastCommit": {
+                "sha": "7d462311fd849dfae2341381a114157772bffd24"
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}
