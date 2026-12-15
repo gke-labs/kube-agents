@@ -216,3 +216,57 @@ func TestOnlyAnAdmittedConsoleTurnSetsTheReplySubject(t *testing.T) {
 		t.Fatalf("after bob's refused turn the sink got %v; want alice's alone", g)
 	}
 }
+
+// The answer itself, a task's terminal frame and a card's notify frame,
+// which go out bounded, reaches the reply subject too.
+func TestATurnsAnswerReachesItsReplySubject(t *testing.T) {
+	r := startConsoleRig(t)
+	reply, err := r.browser.SubscribeSync(lib.ConsoleTurnReplySubject(crReplyToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.browser.Flush()
+	r.adapter.AcceptReply("console:tab-a", lib.ConsoleTurnReplySubject(crReplyToken))
+	if err := r.adapter.PostTerminal("console:tab-a", ConsoleTerminal{TaskID: "task-1", State: lib.StateCompleted, Text: "the answer"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.adapter.PostNotifyFrame("console:tab-a", "", "a card's report", "task-1", true, false); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"the answer", "a card's report"} {
+		m, err := reply.NextMsg(5 * time.Second)
+		if err != nil {
+			t.Fatalf("frame %d: %v", i, err)
+		}
+		if !strings.Contains(string(m.Data), want) {
+			t.Fatalf("frame %d = %s, want %q", i, m.Data, want)
+		}
+	}
+}
+
+// An admitted turn on an owned conversation that names no reply subject
+// clears the last one; on an unowned conversation the gateway takes none.
+func TestTheGatewayClearsOrWithholdsTheReplySubject(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	sink := &recordingReplySink{}
+	r.g.SetConsoleReplySink(sink)
+	owned := "console:" + crTokenA
+	const sub = "a2a.console.reply.0123456789abcdef0123456789abcdef"
+	verified := func(conv, id, reply string) InboundMessage {
+		return InboundMessage{Conversation: conv, Backend: consoleBackend, Kind: "dm",
+			AuthorID: consolePersonPrefix + "alice", ConsolePerson: "alice", MessageID: id, Text: "hi " + id, ConsoleReplySubject: reply}
+	}
+	r.adapter.inbox <- verified(owned, "m1", sub)
+	waitFor(t, "the subject taken", func() bool { g := sink.got(); return len(g) == 1 && g[0] == owned+" "+sub })
+	r.adapter.inbox <- verified(owned, "m2", "")
+	waitFor(t, "the subject cleared", func() bool { g := sink.got(); return len(g) == 2 && g[1] == owned+" " })
+
+	unowned := "console:" + crTokenB
+	r.adapter.inbox <- InboundMessage{Conversation: unowned, Backend: consoleBackend, Kind: "dm",
+		AuthorID: consoleAuthor, MessageID: "u1", Text: "hi", ConsoleReplySubject: sub}
+	waitFor(t, "the unowned turn handled", func() bool { g := sink.got(); return len(g) == 3 })
+	if g := sink.got(); g[2] != unowned+" " {
+		t.Fatalf("an unowned conversation's turn set %q; want its output on .out alone", g[2])
+	}
+}

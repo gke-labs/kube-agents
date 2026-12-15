@@ -7312,6 +7312,15 @@ Mutation(
         "redirects its owner's output to a subject they read",
     ),
     Mutation(
+        "A3-console-reply-subject-on-unowned",
+        "a2a/gateway/gateway.go",
+        ("\t\t\tif rec.Owner == nil {\n\t\t\t\tsubject = \"\"\n\t\t\t}\n", ""),
+        "test_A3_a_reply_subject_is_taken_only_after_the_owner_check",
+        "take a reply subject on an unowned conversation too, since its .out is "
+        "open anyway -- the web console, which can't read .out, then gets any "
+        "conversation's output by naming its token",
+    ),
+    Mutation(
         "A3-console-alerts-before-the-token-check",
         "a2a/gateway/console_read.go",
         ("\tsubject, err := identity.Verify(ctx, ask.Token)\n",

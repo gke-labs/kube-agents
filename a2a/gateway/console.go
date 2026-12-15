@@ -190,17 +190,23 @@ type ConsoleInFrame struct {
 	// ignored. Never logged.
 	Token string `json:"token,omitempty"`
 	// ReplySubject, when set, names where this turn's output also goes
-	// (#9346): every frame the gateway publishes on the conversation's .out
-	// is published there too, until the next turn names another or
-	// consoleReplyTTL passes. Only a2a.console.reply.<32 hex> is taken
+	// (#9346): once the gateway admits the turn on a conversation it has an
+	// owner for, every frame it publishes on the conversation's .out is
+	// published there too, until the next admitted turn names another or
+	// none (a stop or a status ask included), or consoleReplyTTL passes.
+	// Only a2a.console.reply.<32 hex> is taken
 	// (lib.ValidConsoleTurnReplySubject); anything else is ignored, logged,
-	// and the output goes to .out alone. The web console, which can't read
-	// .out, names a random one per turn.
+	// and the output goes to .out alone. The mapping is the leader's, in
+	// memory: a restart or a lease handover drops it, and output then goes
+	// to .out alone. The web console, which can't read .out, names a random
+	// one on every frame, and reads what it missed through the read route.
 	ReplySubject string `json:"replySubject,omitempty"`
 }
 
 // consoleReplyTTL bounds how long a turn's reply subject keeps receiving the
-// conversation's output: past the longest turn the gateway runs.
+// conversation's output. A turn configured to run longer, or a card's report
+// that arrives later, lands on .out alone past it; the read route still has
+// it.
 const consoleReplyTTL = 2 * time.Hour
 
 // consoleReply is the reply subject a conversation's latest turn named.

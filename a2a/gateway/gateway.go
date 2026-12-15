@@ -1994,11 +1994,18 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			return
 		}
 		// Admitted: the turn's output also goes where it asked (#9346),
-		// and a turn that names no reply subject stops the last one's. On
-		// an owned conversation only the owner gets here, so no one else
-		// can redirect the owner's output.
-		if g.consoleReplies != nil {
-			g.consoleReplies.AcceptReply(rec.Key, msg.ConsoleReplySubject)
+		// and a turn that names no reply subject stops the last one's. Only
+		// on an owned conversation, where only the owner gets here, so no
+		// one else can redirect the owner's output; an unowned one keeps
+		// its output on .out alone. A turn retried from the session cap's
+		// line named its subject when it first arrived, and a turn admitted
+		// since may have named a newer one, so a retry leaves it be.
+		if g.consoleReplies != nil && msg.capRetry == 0 {
+			subject := msg.ConsoleReplySubject
+			if rec.Owner == nil {
+				subject = ""
+			}
+			g.consoleReplies.AcceptReply(rec.Key, subject)
 		}
 	}
 	rec.LastActivity = time.Now().UTC()

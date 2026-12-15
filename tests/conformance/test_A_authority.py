@@ -10324,9 +10324,11 @@ class A3AConsoleTurnsReplySubjectIsOnlyTheConsoleReplyNamespace(unittest.TestCas
     def test_A3_a_reply_subject_is_taken_only_after_the_owner_check(self) -> None:
         route = h.go_function_body((h.REPO_ROOT / "a2a/gateway/gateway.go").read_text(), "routeTurn")
         check = route.index("if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {")
-        take = route.index("g.consoleReplies.AcceptReply(rec.Key, msg.ConsoleReplySubject)")
+        take = route.index("g.consoleReplies.AcceptReply(rec.Key, subject)")
         self.assertLess(check, take, "the reply subject must be taken only once the owner check admits the turn")
         self.assertEqual(route.count("AcceptReply("), 1)
+        # Only on an owned conversation: an unowned one keeps output on .out.
+        self.assertIn("if rec.Owner == nil {\n\t\t\t\tsubject = \"\"", route)
 
 
 class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
