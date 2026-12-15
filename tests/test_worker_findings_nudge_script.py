@@ -51,14 +51,21 @@ def closure(start: str) -> set[str]:
     return seen
 
 
-def copy_sources(dockerfile: str) -> list[str]:
-    """The sources of the COPY whose destination is DEST."""
+def copies(dockerfile: str) -> dict[str, str]:
+    """Each source the COPYs into DEST name, with its --chmod."""
     joined = re.sub(r"\\\n\s*", " ", dockerfile)
+    found = {}
     for line in joined.splitlines():
         words = line.split()
         if words[:1] == ["COPY"] and words[-1] == DEST:
-            return [w for w in words[1:-1] if not w.startswith("--")]
-    return []
+            mode = next((w.split("=", 1)[1] for w in words[1:-1] if w.startswith("--chmod=")), "")
+            found.update({w: mode for w in words[1:-1] if not w.startswith("--")})
+    return found
+
+
+def copy_sources(dockerfile: str) -> list[str]:
+    """The sources the COPYs into DEST name."""
+    return list(copies(dockerfile))
 
 
 def go_string_const(path: Path, name: str) -> str:
@@ -106,6 +113,15 @@ class WorkerFindingsNudgeScriptTest(unittest.TestCase):
         want = sorted(f"agents/platform/scripts/{m}.py" for m in closure(SCRIPT))
         self.assertEqual(sorted(copy_sources(WORKER_DOCKERFILE.read_text())), want)
 
+    def test_only_the_entry_is_executable(self):
+        # Script mode runs the entry by its path (a2a/worker-adapter/script.go),
+        # which refuses a group- or world-writable file.
+        modes = copies(WORKER_DOCKERFILE.read_text())
+        entry = f"agents/platform/scripts/{SCRIPT}.py"
+        self.assertEqual(modes.pop(entry), "0755")
+        self.assertEqual(set(modes.values()), {"0644"})
+        self.assertTrue((REPO_ROOT / entry).read_text().startswith("#!/usr/bin/env python3\n"))
+
     def test_the_directory_is_under_the_helper_script_root(self):
         for path, name in (
             (REPO_ROOT / "a2a" / "lib" / "dispatch.go", "ScriptRoot"),
@@ -116,7 +132,7 @@ class WorkerFindingsNudgeScriptTest(unittest.TestCase):
 
     def test_the_directory_exists_before_the_moded_copy(self):
         lines = [line.strip() for line in re.sub(r"\\\n\s*", " ", WORKER_DOCKERFILE.read_text()).splitlines()]
-        copy_at = next(i for i, line in enumerate(lines) if line.split()[:1] == ["COPY"] and line.split()[-1] == DEST)
+        copy_at = min(i for i, line in enumerate(lines) if line.split()[:1] == ["COPY"] and line.split()[-1] == DEST)
         self.assertIn("RUN mkdir -p " + DEST.rstrip("/"), lines[:copy_at])
 
     def run_copy(self, env_extra: dict, rows: str, hour: int) -> subprocess.CompletedProcess:

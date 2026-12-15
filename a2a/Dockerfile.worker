@@ -305,15 +305,16 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
 # The findings nudge (agents/platform/scripts/findings_nudge.py, #5622) and
 # the modules it imports, flat in its own directory under the script root, for
-# a helpers profile's script entry to name. Nothing names it yet: no profile's
-# spec.scripts lists it and no schedule row runs it. Run as a script task it
-# prints [SILENT] when it has nothing to say, and KA_PARAM_DRY_RUN makes a run
-# change nothing. tests/test_worker_findings_nudge_script.py holds this list to
+# a helpers profile's script entry to name. Script mode runs the entry by its
+# path, so it alone is executable; the modules it imports are not. Nothing
+# names it yet: no profile's spec.scripts lists it and no schedule row runs it.
+# Run as a script task it prints [SILENT] when it has nothing to say, and
+# KA_PARAM_DRY_RUN makes a run change nothing. tests/test_worker_findings_nudge_script.py holds this list to
 # the script's import closure; the RUN fails the build if one no longer
 # imports from here alone.
 RUN mkdir -p /opt/kube-agents/scripts/findings-nudge
-COPY --chmod=0644 agents/platform/scripts/findings_nudge.py \
-     agents/platform/scripts/findings_nudge_card.py \
+COPY --chmod=0755 agents/platform/scripts/findings_nudge.py /opt/kube-agents/scripts/findings-nudge/
+COPY --chmod=0644 agents/platform/scripts/findings_nudge_card.py \
      agents/platform/scripts/findings_queue.py \
      agents/platform/scripts/chat_message.py \
      agents/platform/scripts/chat_notify.py \
@@ -323,7 +324,9 @@ COPY --chmod=0644 agents/platform/scripts/findings_nudge.py \
      agents/platform/scripts/slack_status.py \
      /opt/kube-agents/scripts/findings-nudge/
 RUN cd /opt/kube-agents/scripts/findings-nudge \
-    && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path[:0] = ['.']; import findings_nudge"
+    && test -x findings_nudge.py \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path[:0] = ['.']; import findings_nudge" \
+    && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/findings-nudge && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path[:0] = [\".\"]; import findings_nudge"'
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile
 # namespace's NetworkPolicy bounds the pod's egress. deploy/shared/worker-gitconfig,
