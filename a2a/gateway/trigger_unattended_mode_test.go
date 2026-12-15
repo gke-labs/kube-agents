@@ -316,9 +316,55 @@ func TestBelowScheduleReadsTheTiersMode(t *testing.T) {
 		{TaskRef{Tier: "oncall"}, false},
 		{TaskRef{}, false},
 		{TaskRef{Tier: "read", Scheduled: true}, true},
+		// A built-in trigger's run stays a scheduled run whatever becomes of
+		// its tier's Tier resource: one deleted and made again interactive
+		// under the same name doesn't let its children past the rules.
+		{TaskRef{Tier: "oncall", TriggerOrigin: lib.TriggerOriginBuiltin}, true},
+		{TaskRef{Tier: "oncall", TriggerOrigin: lib.TriggerOriginUser}, false},
 	} {
 		if got := tc.ref.belowSchedule(); got != tc.want {
-			t.Errorf("belowSchedule(tier %q, scheduled %v) = %v, want %v", tc.ref.Tier, tc.ref.Scheduled, got, tc.want)
+			t.Errorf("belowSchedule(tier %q, scheduled %v, origin %q) = %v, want %v", tc.ref.Tier, tc.ref.Scheduled, tc.ref.TriggerOrigin, got, tc.want)
 		}
+	}
+}
+
+// A built-in run whose publish failed is published again only at the
+// unattended-mode tier its grant was minted at (#9769), an empty record being
+// the built-in tier. The retry's checks run at the card's tier now, so when
+// the profile's tier changed in between, the run is refused rather than sent
+// at a tier those checks never saw.
+func TestAPendingBuiltinRunIsHeldToTheTierItWasMintedAt(t *testing.T) {
+	for _, tc := range []struct {
+		name, before, after string
+		ok                  bool
+	}{
+		{name: "unchanged, at a Tier resource", before: "nightly", after: "nightly", ok: true},
+		{name: "a Tier resource, then the built-in tier", before: "nightly", after: "unattended"},
+		{name: "the built-in tier, then a Tier resource", before: "unattended", after: "nightly"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loadModeTiers(t)
+			tr, s := clusterProfileRig(t)
+			card := func(tier string) *lib.AgentCard {
+				return &lib.AgentCard{Name: "fleet-cluster", Tiers: []string{"read", tier}, Delegates: true,
+					Parameters: []lib.ProfileParameter{{Name: "project"}, {Name: "location"}, {Name: "cluster"}}}
+			}
+			tr.g.profiles.put("fleet-cluster", card(tc.before))
+			first := submitThenPending(t, tr, s, nil)
+			tr.g.profiles.put("fleet-cluster", card(tc.after))
+			again := tr.submit(t, "schedule", s)
+			if tc.ok {
+				if again.Refused != nil || again.TaskID != first.TaskID {
+					t.Fatalf("the retry = %+v, want task %s published again", again, first.TaskID)
+				}
+				return
+			}
+			if again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedTierNotAllowed || !strings.Contains(again.Refused.Detail, "unattended-mode tier changed") {
+				t.Fatalf("the retry = %+v, want it refused %s", again, lib.TriggerRefusedTierNotAllowed)
+			}
+			if n := len(tr.submissions()); n != 1 {
+				t.Fatalf("%d submissions, want the first alone", n)
+			}
+		})
 	}
 }

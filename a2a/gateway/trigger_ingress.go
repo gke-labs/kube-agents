@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -465,6 +466,13 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		}
 		if user && (run.Tier != string(tier) || *run.Creator != *creator) {
 			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "the schedule's creator or their tier changed since this run was minted")
+		}
+		// A built-in run is held the same way to the unattended-mode tier
+		// its grant was minted at (#9769), an empty record being the
+		// built-in tier: the checks above ran at the card's tier now, and
+		// the run is published at the recorded one.
+		if recorded := cmp.Or(run.Tier, string(capability.TierUnattended)); !user && recorded != string(tier) {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "the profile's unattended-mode tier changed since this run was minted")
 		}
 		// The route, resolved again from the pinned request, is the one the
 		// grant was minted for, or the run isn't sent: the task's record

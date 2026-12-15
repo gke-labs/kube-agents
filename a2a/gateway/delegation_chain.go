@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
+	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
 // clusterScopeSegments is how many segments a cluster scope has:
@@ -141,11 +142,16 @@ func scopeCluster(s capability.Scope) (clusterTarget, bool) {
 }
 
 // belowSchedule reports whether a task is a scheduled run or a profile task
-// below one (#6744). A scheduled run is a profile task at a tier that isn't
+// below one (#6744). A scheduled run is a run a built-in trigger started,
+// recorded at submit (TriggerOrigin), which holds whatever becomes of its
+// tier's Tier resource later; or a profile task at a tier that isn't
 // interactive: the built-in unattended, a Tier resource of the unattended
 // mode (#9769), or a tier the table doesn't hold (a table that lags), which
 // is held to the schedule rules rather than let past them. A task with no
 // tier was addressed to platform or a session.
 func (t TaskRef) belowSchedule() bool {
-	return t.Scheduled || (t.Tier != "" && !capability.IsInteractiveProfileTier(capability.Tier(t.Tier)))
+	if t.Scheduled || t.TriggerOrigin == lib.TriggerOriginBuiltin {
+		return true
+	}
+	return t.Tier != "" && !capability.IsInteractiveProfileTier(capability.Tier(t.Tier))
 }

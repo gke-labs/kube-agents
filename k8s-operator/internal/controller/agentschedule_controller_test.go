@@ -804,16 +804,25 @@ func TestAgentScheduleNotAcceptedFiresNothing(t *testing.T) {
 // as the built-in unattended does. One rendered interactive, or listed but
 // not yet rendered with a mode, doesn't.
 func TestAgentScheduleTakesAProfilesUnattendedModeTierResource(t *testing.T) {
+	cluster := func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Parameters = map[string]string{"project": "p1", "location": "us-east1", "cluster": "prod"}
+	}
 	for _, tc := range []struct {
 		name, modes string
+		mutate      func(*agentv1alpha1.AgentSchedule)
+		pinned      bool
 		fires       bool
 	}{
-		{name: "rendered at the unattended mode", modes: "nightly=" + tierModeUnattended, fires: true},
-		{name: "rendered at the interactive mode", modes: "nightly=" + tierModeInteractive},
-		{name: "not rendered", modes: ""},
+		{name: "rendered at the unattended mode, naming a cluster", modes: "nightly=" + tierModeUnattended, mutate: cluster, fires: true},
+		{name: "rendered at the unattended mode, on a pinned profile", modes: "nightly=" + tierModeUnattended, pinned: true, fires: true},
+		// The gateway refuses a run at a Tier resource that names no
+		// cluster, so the schedule isn't accepted to fire into that.
+		{name: "rendered at the unattended mode, naming no cluster", modes: "nightly=" + tierModeUnattended},
+		{name: "rendered at the interactive mode", modes: "nightly=" + tierModeInteractive, mutate: cluster},
+		{name: "not rendered", modes: "", mutate: cluster},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newScheduleFixture(t, nil, agentv1alpha1.AgentProfileTierRead, "nightly")
+			f := newScheduleFixture(t, tc.mutate, agentv1alpha1.AgentProfileTierRead, "nightly")
 			var p agentv1alpha1.AgentProfile
 			if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: "kubeagents-system", Name: "fleet-audit"}, &p); err != nil {
 				t.Fatal(err)
@@ -822,6 +831,9 @@ func TestAgentScheduleTakesAProfilesUnattendedModeTierResource(t *testing.T) {
 				p.Annotations = map[string]string{}
 			}
 			p.Annotations[renderedTierModesAnnotation] = tc.modes
+			if tc.pinned {
+				p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+			}
 			if err := f.c.Update(context.Background(), &p); err != nil {
 				t.Fatal(err)
 			}
