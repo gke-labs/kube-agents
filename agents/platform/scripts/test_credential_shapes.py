@@ -742,7 +742,7 @@ class LinearJwtShapeTest(unittest.TestCase):
 
     def shapes(self):
         log = dict(cs.CREDENTIAL_SHAPES)["a signed JWT"]
-        tool = next(shape for shape in cs.TOOL_OUTPUT_SHAPES if getattr(shape, "regex", None) is not None)
+        tool = next(shape for shape in cs.TOOL_OUTPUT_SHAPES if isinstance(shape, cs._JwtShape))
         return {"log": log, "tool output": tool}
 
     def test_a_negative_pos_reads_as_zero(self) -> None:
@@ -794,6 +794,36 @@ class UrlPasswordBeforeJwtTest(unittest.TestCase):
         text = "token eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8 + " end"
         self.assertEqual("a signed JWT", cs.find_credential_shape(text))
         self.assertEqual(f"token {cs.REDACTED} end", cs.redact(text))
+
+    def test_a_url_never_opens_inside_a_jwt_run_glued_onto_its_scheme(self) -> None:
+        # A short last part runs straight on into the scheme; the URL's match
+        # would open inside it and leave the JWT's first two parts. The run
+        # goes with the URL instead.
+        run = "eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8
+        cases = {
+            "joined by +": ("x " + run + "+https://user:pw@host end", f"x {cs.REDACTED}host end"),
+            "joined by .": ("x " + run + ".https://user:pw@host end", f"x {cs.REDACTED}host end"),
+            "joined by -": ("x " + run + "-https://user:pw@host end", f"x {cs.REDACTED}host end"),
+            "into the scheme": ("x " + run + "redis://u:pw@host end", f"x {cs.REDACTED}host end"),
+            "at the start": (run + "+https://user:pw@host", f"{cs.REDACTED}host"),
+        }
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            for name, (text, want) in cases.items():
+                with self.subTest(redact=redact, case=name):
+                    self.assertEqual(want, redact(text))
+
+    def test_a_url_after_a_whole_jwt_and_a_space_keeps_both_masks_apart(self) -> None:
+        run = "eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8
+        text = "x " + run + " https://user:pw@host end"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"x {cs.REDACTED} {cs.REDACTED}host end", redact(text))
+
+    def test_the_url_shape_still_finds_a_url_inside_a_jwt_run(self) -> None:
+        # Where a match opens doesn't change whether a text holds one: a
+        # filing with it is still refused, and named as the URL.
+        run = "eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8
+        self.assertEqual("a password in a URL", cs.find_credential_shape(run + "+https://user:pw@host"))
 
 
 class JwtOverlapTest(unittest.TestCase):
