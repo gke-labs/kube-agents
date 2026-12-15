@@ -50,7 +50,7 @@ NOW = datetime(2026, 12, 14, 7, 0, 0, tzinfo=timezone.utc)
 STAMP = "2026-12-14T07:00:00Z"
 FP = "a" * 64
 PLAN_PATH = "knowledge/plan/PLN-2026-014.md"
-MANAGED = ["acme/gitops"]
+MANAGED = ["github.com/acme/gitops"]
 
 
 def plan_text(phases=None, status="active", plan_id="PLN-2026-014", intent="Stop checkout-api's warm-up crash loop in prod."):
@@ -106,7 +106,7 @@ class Repo:
 class FakeForge:
     """Pull request and issue states by (kind, repo, number); a missing one can't be read."""
 
-    def __init__(self, states=None, managed=("acme/gitops",)):
+    def __init__(self, states=None, managed=("github.com/acme/gitops",)):
         self.states = states or {}
         self.calls = []
         self.managed_list = managed
@@ -179,7 +179,7 @@ class NoProjectRepository(unittest.TestCase):
 PR_ONLY = [("staging", True, ["  - kind: pr-merged\n    ref: acme/gitops#310\n",
                               "  - kind: issue-closed\n    ref: acme/gitops#320\n"]),
            ("prod", False, ["  - kind: pr-merged\n    ref: acme/gitops#311\n"])]
-BOTH_DONE = {(ps.GATE_PR_MERGED, "acme/gitops", 310): "merged", (ps.GATE_ISSUE_CLOSED, "acme/gitops", 320): "closed"}
+BOTH_DONE = {(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310): "merged", (ps.GATE_ISSUE_CLOSED, "github.com/acme/gitops", 320): "closed"}
 
 
 class TheOpenPhaseAndItsGate(PlanCase):
@@ -188,15 +188,15 @@ class TheOpenPhaseAndItsGate(PlanCase):
         forge = FakeForge(BOTH_DONE)
         result = self.one(forge=forge)
         self.assertEqual((result["phase"], result["gate"], result["met"], result["of"]), (1, "met", 2, 2))
-        self.assertEqual(forge.calls, [(ps.GATE_PR_MERGED, "acme/gitops", 310), (ps.GATE_ISSUE_CLOSED, "acme/gitops", 320)])
+        self.assertEqual(forge.calls, [(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310), (ps.GATE_ISSUE_CLOSED, "github.com/acme/gitops", 320)])
         self.assertEqual(ps.plan_line("PLN-2026-014", result),
                          "- plan: PLN-2026-014 phase 1: gate met (2/2). Phase 2 awaits approval: ask me to approve it.")
 
     def test_an_open_pr_or_issue_is_not_met(self):
         self.repo.commit({PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
-        for states in ({**BOTH_DONE, (ps.GATE_PR_MERGED, "acme/gitops", 310): "open"},
-                       {**BOTH_DONE, (ps.GATE_PR_MERGED, "acme/gitops", 310): "closed"},
-                       {**BOTH_DONE, (ps.GATE_ISSUE_CLOSED, "acme/gitops", 320): "open"}):
+        for states in ({**BOTH_DONE, (ps.GATE_PR_MERGED, "github.com/acme/gitops", 310): "open"},
+                       {**BOTH_DONE, (ps.GATE_PR_MERGED, "github.com/acme/gitops", 310): "closed"},
+                       {**BOTH_DONE, (ps.GATE_ISSUE_CLOSED, "github.com/acme/gitops", 320): "open"}):
             with self.subTest(states=states):
                 result = self.one(forge=FakeForge(states))
                 self.assertEqual((result["gate"], result["met"], result["of"]), ("not-met", 1, 2))
@@ -204,7 +204,7 @@ class TheOpenPhaseAndItsGate(PlanCase):
 
     def test_a_state_that_cant_be_read_is_unknown_never_met(self):
         self.repo.commit({PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
-        result = self.one(forge=FakeForge({(ps.GATE_ISSUE_CLOSED, "acme/gitops", 320): "closed"}))
+        result = self.one(forge=FakeForge({(ps.GATE_ISSUE_CLOSED, "github.com/acme/gitops", 320): "closed"}))
         self.assertEqual((result["gate"], result["unknown"]), ("unknown", ["acme/gitops#310"]))
         self.assertEqual(ps.plan_line("PLN-2026-014", result),
                          "- plan: PLN-2026-014 phase 1: gate unknown: acme/gitops#310 can't be read here.")
@@ -212,16 +212,38 @@ class TheOpenPhaseAndItsGate(PlanCase):
     def test_a_repository_this_install_doesnt_manage_is_unknown_and_never_asked(self):
         self.repo.commit({PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
         forge = FakeForge(BOTH_DONE)
-        result = self.one(forge=forge, managed=["acme/other"])
+        result = self.one(forge=forge, managed=["github.com/acme/other"])
         self.assertEqual((result["gate"], result["unknown"]), ("unknown", ["acme/gitops#310", "acme/gitops#320"]))
         self.assertEqual(forge.calls, [])
 
+    def test_a_ref_is_read_by_the_name_the_broker_lists_with_its_host(self):
+        # The broker refuses a name with no host when the install serves more than one forge.
+        self.repo.commit({PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
+        forge = FakeForge(BOTH_DONE)
+        self.assertEqual(self.one(forge=forge)["gate"], "met")
+        self.assertEqual(forge.calls, [(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310),
+                                       (ps.GATE_ISSUE_CLOSED, "github.com/acme/gitops", 320)])
+
+    def test_a_name_two_hosts_share_is_unknown_and_never_asked(self):
+        self.repo.commit({PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
+        forge = FakeForge(BOTH_DONE)
+        result = self.one(forge=forge, managed=["github.com/acme/gitops", "gitea.example.com/acme/gitops"])
+        self.assertEqual((result["gate"], result["unknown"]), ("unknown", ["acme/gitops#310", "acme/gitops#320"]))
+        self.assertEqual(forge.calls, [])
+
+    def test_managed_names_match_by_owner_and_name(self):
+        self.assertEqual(ps.managed_names(["github.com/Acme/GitOps", "GitHub.com/acme/gitops", "github.com/acme/app",
+                                           "gitea.example.com/acme/app", "gitlab.example.com/g/sub/p", "acme/x", "/acme/other"]),
+                         {"acme/gitops": "github.com/Acme/GitOps"})
+
     def test_the_managed_list_is_case_blind(self):
         self.repo.commit({PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
-        self.assertEqual(self.one(managed=["ACME/GitOps"], forge=FakeForge(BOTH_DONE))["gate"], "met")
+        listed = "github.com/ACME/GitOps"
+        both = {(ps.GATE_PR_MERGED, listed, 310): "merged", (ps.GATE_ISSUE_CLOSED, listed, 320): "closed"}
+        self.assertEqual(self.one(managed=[listed], forge=FakeForge(both))["gate"], "met")
         phases = [("staging", True, ["  - kind: pr-merged\n    ref: Acme/GitOps#310\n"])]
         self.repo.commit({PLAN_PATH: plan_text(phases)}, NOW - timedelta(days=7))
-        self.assertEqual(self.one(forge=FakeForge({(ps.GATE_PR_MERGED, "Acme/GitOps", 310): "merged"}))["gate"], "met")
+        self.assertEqual(self.one(forge=FakeForge({(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310): "merged"}))["gate"], "met")
 
     def test_record_active_and_quiet_for_are_unknown_and_read_nothing(self):
         phases = [("staging", True, ["  - kind: pr-merged\n    ref: acme/gitops#310\n",
@@ -238,14 +260,14 @@ class TheOpenPhaseAndItsGate(PlanCase):
         forge = FakeForge(MERGED_310)
         result = ps.plan_results(self.repo.root, MANAGED, forge, git_for=Spy)["PLN-2026-014"]
         self.assertEqual((result["gate"], result["met"], result["unknown"]), ("unknown", 1, ["LES-2026-020", "acme/gitops#301"]))
-        self.assertEqual(forge.calls, [(ps.GATE_PR_MERGED, "acme/gitops", 310)])
+        self.assertEqual(forge.calls, [(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310)])
         self.assertFalse([a for a in reads if a[0] == "log" or any("lesson" in str(x) for x in a)], reads)
 
     def test_not_met_outranks_unknown(self):
         phases = [("staging", True, ["  - kind: pr-merged\n    ref: acme/gitops#310\n",
                                       "  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n"])]
         self.repo.commit({PLAN_PATH: plan_text(phases)}, NOW - timedelta(days=8))
-        self.assertEqual(self.one(forge=FakeForge({(ps.GATE_PR_MERGED, "acme/gitops", 310): "open"}))["gate"], "not-met")
+        self.assertEqual(self.one(forge=FakeForge({(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310): "open"}))["gate"], "not-met")
 
     def test_the_last_phase_says_so(self):
         phases = [("only", True, ["  - kind: issue-closed\n    ref: acme/gitops#320\n"])]
@@ -258,9 +280,9 @@ class TheOpenPhaseAndItsGate(PlanCase):
                   ("prod", True, ["  - kind: pr-merged\n    ref: acme/gitops#311\n"]),
                   ("cleanup", False, ["  - kind: pr-merged\n    ref: acme/gitops#312\n"])]
         self.repo.commit({PLAN_PATH: plan_text(phases)}, NOW - timedelta(days=8))
-        forge = FakeForge({(ps.GATE_PR_MERGED, "acme/gitops", 311): "merged"})
+        forge = FakeForge({(ps.GATE_PR_MERGED, "github.com/acme/gitops", 311): "merged"})
         result = self.one(forge=forge)
-        self.assertEqual(forge.calls, [(ps.GATE_PR_MERGED, "acme/gitops", 311)])
+        self.assertEqual(forge.calls, [(ps.GATE_PR_MERGED, "github.com/acme/gitops", 311)])
         self.assertEqual(ps.plan_line("PLN-2026-014", result),
                          "- plan: PLN-2026-014 phase 2: gate met (1/1). Phase 3 awaits approval: ask me to approve it.")
 
@@ -275,7 +297,7 @@ class TheOpenPhaseAndItsGate(PlanCase):
         long_repo = "acme/" + "g" * 120
         phases = [("staging", True, [f"  - kind: pr-merged\n    ref: {long_repo}#{n}\n" for n in (1, 2)])]
         self.repo.commit({PLAN_PATH: plan_text(phases)}, NOW - timedelta(days=8))
-        line = ps.plan_line("PLN-2026-014", self.one(managed=[long_repo], forge=FakeForge()))
+        line = ps.plan_line("PLN-2026-014", self.one(managed=["github.com/" + long_repo], forge=FakeForge()))
         self.assertEqual(line, "- plan: PLN-2026-014 phase 1: gate unknown: 2 items can't be read here.")
 
     def test_only_active_valid_plans_with_one_file_are_checked(self):
@@ -501,7 +523,7 @@ class TheRunIsBounded(PlanCase):
         with mock.patch.object(ps, "RUN_SECONDS_MAX", 0), redirect_stderr(err):
             self.assertEqual(self.results(forge=FakeForge(BOTH_DONE)), {})
         self.assertIn("bound of 0 seconds", err.getvalue())
-        evidence = ps.Evidence(frozenset(MANAGED), FakeForge(BOTH_DONE), deadline=0)
+        evidence = ps.Evidence(ps.managed_names(MANAGED), FakeForge(BOTH_DONE), deadline=0)
         with redirect_stderr(err):
             self.assertEqual(evidence.item({"kind": "pr-merged", "ref": "acme/gitops#310"}), ("unknown", "acme/gitops#310"))
 
@@ -564,8 +586,8 @@ class TheForgeRead(unittest.TestCase):
     def test_a_pr_and_an_issue_are_read_with_their_own_verbs(self):
         with tempfile.TemporaryDirectory() as tmp:
             forge = ps.Forge(self.fake_vcs(tmp, {"proposal": {"state": "MERGED"}, "issue": {"state": "closed"}}))
-            self.assertEqual(forge.state(ps.GATE_PR_MERGED, "acme/gitops", 310), "merged")
-            self.assertEqual(forge.state(ps.GATE_ISSUE_CLOSED, "acme/gitops", 320), "closed")
+            self.assertEqual(forge.state(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310), "merged")
+            self.assertEqual(forge.state(ps.GATE_ISSUE_CLOSED, "github.com/acme/gitops", 320), "closed")
 
     def test_the_view_names_the_repository_and_number(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -573,11 +595,11 @@ class TheForgeRead(unittest.TestCase):
             script = Path(tmp) / "vcs.py"
             script.write_text(f"import json, sys\nopen({str(log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
                               "print(json.dumps({'issue': {'state': 'open'}}))\n")
-            self.assertEqual(ps.Forge(str(script)).state(ps.GATE_ISSUE_CLOSED, "acme/gitops", 320), "open")
-            self.assertEqual(json.loads(log.read_text()), ["issue", "view", "320", "--repo", "acme/gitops"])
+            self.assertEqual(ps.Forge(str(script)).state(ps.GATE_ISSUE_CLOSED, "github.com/acme/gitops", 320), "open")
+            self.assertEqual(json.loads(log.read_text()), ["issue", "view", "320", "--repo", "github.com/acme/gitops"])
             # A read verb only: the gate check never writes.
-            ps.Forge(str(script)).state(ps.GATE_PR_MERGED, "acme/gitops", 310)
-            self.assertEqual(json.loads(log.read_text()), ["proposal", "view", "310", "--repo", "acme/gitops"])
+            ps.Forge(str(script)).state(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310)
+            self.assertEqual(json.loads(log.read_text()), ["proposal", "view", "310", "--repo", "github.com/acme/gitops"])
 
     def test_a_refused_or_shapeless_answer_is_unread(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -643,7 +665,7 @@ class TheManagedListWithAClonePresent(unittest.TestCase):
     def test_the_review_reads_the_managed_list_after_cloning(self):
         with tempfile.TemporaryDirectory() as tmp:
             forge = ps.Forge(self.wrapper(Path(tmp)))
-            self.assertEqual(forge.managed(), ["acme/gitops", "acme/app"])
+            self.assertEqual(forge.managed(), ["github.com/acme/gitops", "github.com/acme/app"])
             sent = [json.loads(line) for line in (Path(tmp) / "calls.jsonl").read_text().splitlines()]
             self.assertEqual(sent, [["identity", {}]])
 
@@ -841,7 +863,7 @@ class TheManagedList(PlanCase):
 
     def test_a_repository_identity_doesnt_list_is_not_read(self):
         self.repo.commit({PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
-        forge = FakeForge(BOTH_DONE, managed=("acme/other",))
+        forge = FakeForge(BOTH_DONE, managed=("github.com/acme/other",))
         code, out = self.run_cmd("plans", "--repo", str(self.repo.root), forge=forge)
         self.assertEqual(code, 0, out)
         self.assertEqual(out["plans"]["PLN-2026-014"]["gate"], "unknown")
@@ -868,7 +890,7 @@ class TheManagedList(PlanCase):
 
 
 class TheIdentityRead(unittest.TestCase):
-    """Forge.managed against a stand-in vcs.py: the host dropped, anything unreadable refused."""
+    """Forge.managed against a stand-in vcs.py: names kept as listed, anything unreadable refused."""
 
     def managed(self, script):
         with tempfile.TemporaryDirectory() as tmp:
@@ -876,10 +898,10 @@ class TheIdentityRead(unittest.TestCase):
             vcs.write_text(script, encoding="utf-8")
             return ps.Forge(str(vcs)).managed()
 
-    def test_the_host_is_dropped_and_other_shapes_are_left_out(self):
+    def test_names_are_kept_with_their_host_and_other_shapes_are_left_out(self):
         script = ("import json, sys\nassert sys.argv[1:] == ['identity', '--managed'], sys.argv\n"
-                  "print(json.dumps({'managedRepositories': ['github.com/acme/gitops', 'gitlab.example.com/g/sub/p', 'github.com/acme/other']}))\n")
-        self.assertEqual(self.managed(script), ["acme/gitops", "acme/other"])
+                  "print(json.dumps({'managedRepositories': ['github.com/acme/gitops', 'gitlab.example.com/g/sub/p', 'acme', '/acme/x', 'github.com/acme/other']}))\n")
+        self.assertEqual(self.managed(script), ["github.com/acme/gitops", "github.com/acme/other"])
 
     def test_anything_unreadable_is_refused_not_empty(self):
         for script in ("import sys\nsys.exit(3)\n", "print('not json')\n",

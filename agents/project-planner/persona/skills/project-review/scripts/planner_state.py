@@ -898,13 +898,14 @@ class Forge:
         self.vcs = vcs
 
     def managed(self, timeout: float = 60) -> list[str]:
-        """The managed repositories as `owner/name`, from `vcs.py identity --managed`'s `managedRepositories`.
+        """The managed repositories as `host/owner/name`, from `vcs.py identity --managed`'s `managedRepositories`.
 
         `--managed`, because the review has cloned by now: a plain `identity` with a clone present
         names that clone's repository, and the broker answers its identity, not the managed list.
 
-        The broker answers each as `host/owner/name`; gate refs name `owner/name`, so the host is
-        dropped, and a name of any other shape can't be a gate ref's repository. The model never
+        The broker answers each as `host/owner/name`, the name a forge read takes, kept as listed
+        (managed_names matches gate refs to them); a name of any other shape can't be a gate
+        ref's repository. The model never
         passes this list: it is the scope check for which refs are read. Anything unreadable raises
         ManagedUnreadable, never an empty list, so the review fails closed rather than reading
         every gate as unknown.
@@ -924,7 +925,7 @@ class Forge:
             raise ManagedUnreadable("vcs.py identity didn't answer a JSON object") from None
         if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
             raise ManagedUnreadable(f"vcs.py identity's answer has no {MANAGED_KEY} list")
-        return [path for path in (name.partition("/")[2] for name in names) if MANAGED_NAME_RE.fullmatch(path)]
+        return [name for name in names if name.partition("/")[0] and MANAGED_NAME_RE.fullmatch(name.partition("/")[2])]
 
     def state(self, kind: str, repo: str, number: int, timeout: float = 120) -> str | None:
         import subprocess  # noqa: PLC0415 -- only the plan reads call the forge
@@ -946,22 +947,37 @@ class Forge:
 
 
 # The key the broker's `identity` answers the install's managed repositories under
-# (credential_proxy.PROFILE_IDENTITY_MANAGED_KEY), and the `owner/name` left once
-# each `host/owner/name` drops its host.
+# (credential_proxy.PROFILE_IDENTITY_MANAGED_KEY), and the `owner/name` after each
+# `host/` that a gate ref is matched by.
 MANAGED_KEY = "managedRepositories"
 MANAGED_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # The version-control skill beside this one, whose vcs.py reads the forge through the broker.
 VCS_SCRIPT = str(Path(__file__).resolve().parents[2] / "version-control" / "scripts" / "vcs.py")
 
 
+def managed_names(names: list[str]) -> dict[str, str]:
+    """Each managed `owner/name`, case folded, to the `host/owner/name` the broker listed.
+
+    A gate ref names no host, so it's matched by `owner/name`, and read by the full name:
+    the broker refuses a name with no host when the install serves more than one forge.
+    A name two hosts share is left out, as a ref can't say which host it means.
+    """
+    found: dict[str, dict[str, str]] = {}
+    for name in names:
+        host, _, path = name.partition("/")
+        if host and MANAGED_NAME_RE.fullmatch(path):
+            found.setdefault(path.lower(), {}).setdefault(name.lower(), name)
+    return {slug: next(iter(full.values())) for slug, full in found.items() if len(full) == 1}
+
+
 class Evidence:
     """What one run reads, each once: each pull request's or issue's state, up to FORGE_READS_MAX of them."""
 
-    def __init__(self, managed: frozenset[str], forge: Forge, deadline: float):
+    def __init__(self, managed: dict[str, str], forge: Forge, deadline: float):
         self.managed, self.forge, self.deadline = managed, forge, deadline
         self._states: dict[tuple[str, str], str | None] = {}
 
-    def state(self, kind: str, ref: str) -> str | None:
+    def state(self, kind: str, ref: str, repo: str) -> str | None:
         if (kind, ref) not in self._states:
             if len(self._states) >= FORGE_READS_MAX:
                 _log(f"the plan check reached its bound of {FORGE_READS_MAX} pull request and issue reads; {ref} is unknown")
@@ -970,8 +986,8 @@ class Evidence:
             if left <= 0:
                 _log(f"the plan check reached its bound of {RUN_SECONDS_MAX} seconds; {ref} is unknown")
                 return None
-            where, _, number = ref.partition("#")
-            self._states[(kind, ref)] = self.forge.state(kind, where, int(number), timeout=min(120, left))
+            number = ref.partition("#")[2]
+            self._states[(kind, ref)] = self.forge.state(kind, repo, int(number), timeout=min(120, left))
         return self._states[(kind, ref)]
 
     def item(self, item: dict) -> tuple[str, str]:
@@ -979,9 +995,10 @@ class Evidence:
         kind = _plain(item.get("kind"))
         ref = _plain(item.get("cites") if kind == GATE_QUIET_FOR else item.get("ref"))
         # Not read here yet: the records and history they need come in their own change.
-        if kind not in (GATE_PR_MERGED, GATE_ISSUE_CLOSED) or ref.partition("#")[0].lower() not in self.managed:
+        repo = self.managed.get(ref.partition("#")[0].lower())
+        if kind not in (GATE_PR_MERGED, GATE_ISSUE_CLOSED) or repo is None:
             return GATE_UNKNOWN, ref
-        state = self.state(kind, ref)
+        state = self.state(kind, ref, repo)
         if state is None:
             return GATE_UNKNOWN, ref
         return (GATE_MET if state == ("merged" if kind == GATE_PR_MERGED else "closed") else GATE_NOT_MET), ref
@@ -1006,7 +1023,7 @@ def plan_results(repo: Path | None, managed: list[str], forge: Forge, rev: str =
     if repo is None or not repo.is_dir():
         return {}
     deadline = time.monotonic() + RUN_SECONDS_MAX
-    evidence = Evidence(frozenset(name.lower() for name in managed), forge, deadline)
+    evidence = Evidence(managed_names(managed), forge, deadline)
     try:
         git = git_for(repo, rev, deadline)
         paths, left_out = plan_files(git)
