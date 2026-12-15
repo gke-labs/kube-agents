@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -1766,6 +1767,17 @@ class ListingObjectTest(unittest.TestCase):
         source = (Path(__file__).resolve().parents[3] / "a2a" / "gateway" / "resolved_scope.go").read_text()
         self.assertIn("scopeClustersMaxBytes = 16 << 20", source)
         self.assertEqual(pub.LISTING_MAX_JSON_BYTES, 16 << 20)
+
+    def test_the_listings_data_key_is_one_name_on_every_side(self):
+        # The publisher writes this key, the operator mounts it as the agent's one item, and the
+        # gateway reads it: three literals in three languages and modules (#9775 review). A
+        # rename on one side would leave the optional volume empty and every reader on the
+        # document's map, silently, so each Go side's literal is read from its source here.
+        root = Path(__file__).resolve().parents[3]
+        for path in ("a2a/gateway/resolved_scope.go", "k8s-operator/internal/controller/platformagent_scope_publisher.go"):
+            with self.subTest(path):
+                found = re.findall(r'\bscopeClustersDataKey\s*=\s*"([^"]+)"', (root / path).read_text())
+                self.assertEqual(found, [pub.CLUSTERS_DATA_KEY], f"{path}: scopeClustersDataKey is not the publisher's key")
 
     def test_no_listing_object_without_its_name_or_its_map(self):
         for document, name in ((self._document(), None), ({**self._document(), "clusters": {}}, "pa-scope-clusters"),

@@ -191,6 +191,36 @@ func TestAListingThatCantBeTrustedFallsBackToTheDocumentsMap(t *testing.T) {
 	}
 }
 
+// TestAListingThatInflatesPastItsBoundIsRefused (#9775 review): bytes whose
+// digest matches but that inflate past scopeClustersMaxBytes are refused and
+// logged, and the document's own map serves. 16 MiB of one byte gzips to
+// some 16 KiB, so the case is cheap to build.
+func TestAListingThatInflatesPastItsBoundIsRefused(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(bytes.Repeat([]byte(" "), scopeClustersMaxBytes+1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	client := k8sfake.NewSimpleClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: listingTestNS, Name: listingTestClusters},
+		BinaryData: map[string][]byte{scopeClustersDataKey: buf.Bytes()},
+	})
+	logs := &lockedBuffer{}
+	s := listingSource(client, logs)
+	listing, known := s.clustersOf(listingDoc(t, listingTestClusters, listingTestResolveAt, hex.EncodeToString(sum[:])))
+	if !known || strings.Join(clusterNames(listing, "team-a"), ",") != "doc-cluster" {
+		t.Fatalf("listing = %+v (known %v), want the document's own map", listing, known)
+	}
+	if !strings.Contains(logs.String(), "inflates past its bound") {
+		t.Fatalf("the refusal is not logged: %s", logs.String())
+	}
+}
+
 // TestTheOmittedWarningFollowsWhetherTheListingServed (#9775 review): a
 // document that dropped its own map but points to its listing ConfigMap
 // warns that pages list none only when the listing didn't serve: no listing
