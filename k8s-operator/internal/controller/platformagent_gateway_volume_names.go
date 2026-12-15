@@ -8,6 +8,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/profilepod"
 )
 
 // The gateway pod's operator volume names that agentv1alpha1.ReservedVolumeNames
@@ -69,6 +70,12 @@ var (
 		eventWatcherAlertExcludeVolume,
 	}
 	gatewaySingleContainerVolumeNames = []string{
+		// The stager's copier (#9327). It holds no credential, but it is
+		// rendered only while plugins are staged and the operator knows its
+		// own image digest, so a CR mount naming it would name a missing
+		// volume whenever it isn't, and the API server would refuse the pod.
+		// Refused and stripped like these, it never reaches a CR container.
+		profilepod.StagerName,
 		kubeAPITokenVolumeName,
 		eventWatcherKubeconfigVolumeName,
 		shellSandboxClientKeySecretVolume,

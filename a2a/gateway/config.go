@@ -815,6 +815,15 @@ type Config struct {
 	// earlier and in one place.
 	SessionServiceAccount string
 
+	// TierIdentity is the tier-identity switch (A2A_TIER_IDENTITY, #9489):
+	// on, each tier gets its own ServiceAccount, selected from the tier a
+	// credential carries, and a session thread runs at one tier, as a
+	// profile task's does (sessionTierRefusal). "true" is on; anything else,
+	// unset included, is off: the parsing the broker and kube-proxy will use
+	// for the same name, which the operator will render from the
+	// PlatformAgent's tier-identity setting. No operator renders it yet.
+	TierIdentity bool
+
 	// SessionClusterView gives spawned session pods the temporary read-only
 	// cluster view: a projected token for the credential broker's session
 	// audience, the broker's URL, and Bash in the worker. Rendered by the
@@ -921,6 +930,12 @@ type Config struct {
 	// mint, never kept, because the kubelet rewrites the mounted file in
 	// place when the Secret rotates. Empty mints none.
 	SessionSigningSeedFile string
+	// CapSigningSeedFile (A2A_CAP_SIGNING_SEED_FILE) is the path of the
+	// capability signing seed (#9150) the operator mounts on the gateway
+	// alone. Each capability entry the gateway mints is signed with it, read
+	// afresh on every mint (capability.SeedFileSigner). Empty mints unsigned
+	// entries, which the verifier still accepts.
+	CapSigningSeedFile string
 	// TaskCredentialMaxLifetime (A2A_TASK_CREDENTIAL_MAX_LIFETIME) caps a
 	// session turn credential's expiry from the time it is minted: the
 	// lifetime ceiling the credential broker holds it to, so the gateway
@@ -1160,6 +1175,10 @@ const EnvMintRunClaims = "A2A_MINT_RUN_CLAIMS"
 // (Config.SessionSigningSeedFile), as the operator renders it.
 const EnvSessionSigningSeedFile = "A2A_SESSION_SIGNING_SEED_FILE"
 
+// EnvCapSigningSeedFile names the capability signing seed's path
+// (Config.CapSigningSeedFile), as the operator renders it.
+const EnvCapSigningSeedFile = "A2A_CAP_SIGNING_SEED_FILE"
+
 // maxTaskCredentialMaxLifetime is the most A2A_TASK_CREDENTIAL_MAX_LIFETIME
 // may be, the callout's ceiling on it.
 const maxTaskCredentialMaxLifetime = 7 * 24 * time.Hour
@@ -1221,6 +1240,7 @@ func FromEnv() (*Config, error) {
 		SessionServiceAccount:  os.Getenv("A2A_SESSION_SERVICE_ACCOUNT"),
 		StrictEventsWriter:     os.Getenv("A2A_STRICT_EVENTS_WRITER") == "true",
 		SessionClusterView:     os.Getenv("A2A_SESSION_CLUSTER_VIEW") == "true",
+		TierIdentity:           os.Getenv("A2A_TIER_IDENTITY") == "true",
 		CredentialProxyURL:     os.Getenv("A2A_CREDENTIAL_PROXY_URL"),
 		CredentialProxyExecURL: os.Getenv("A2A_CREDENTIAL_PROXY_EXEC_URL"),
 		ReportStoreURL:         os.Getenv("A2A_REPORT_STORE_URL"),
@@ -1335,6 +1355,7 @@ func FromEnv() (*Config, error) {
 	cfg.InjectConfirm = os.Getenv("A2A_INJECT_CONFIRM") == "true"
 	cfg.MintRunClaims = os.Getenv(EnvMintRunClaims) == envTrue
 	cfg.SessionSigningSeedFile = strings.TrimSpace(os.Getenv(EnvSessionSigningSeedFile))
+	cfg.CapSigningSeedFile = strings.TrimSpace(os.Getenv(EnvCapSigningSeedFile))
 	cfg.TaskCredentialMaxLifetime, cfg.TaskCredentialMaxLifetimeInvalid = parseTaskCredentialMaxLifetime(os.Getenv(EnvTaskCredentialMaxLifetime))
 	if cfg.InjectConfirm && cfg.InjectListen == "" {
 		return nil, fmt.Errorf("A2A_INJECT_CONFIRM is set but the inject door is not armed (A2A_INJECT_LISTEN)")
@@ -1897,7 +1918,7 @@ func (c *Config) sessionResources() corev1.ResourceRequirements {
 const envSessionHarness = "A2A_SESSION_HARNESS"
 
 // sessionHarnesses are the harnesses the gateway spawns session pods for.
-// Antigravity joins when its worker isolation lands.
+// Antigravity is experimental and internal only, and is not a session harness.
 var sessionHarnesses = map[string]bool{string(persona.CoreAgent): true}
 
 // clampDelegationRounds is the DelegationRoundsMax New keeps: unset is one, a

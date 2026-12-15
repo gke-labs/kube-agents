@@ -121,6 +121,14 @@ func TestTheScheduleProposalsBucketIsTheGatewaysAlone(t *testing.T) {
 	assertGatewayOnlyBucket(t, lib.ScheduleProposalsBucket, "schedule.0123456789abcdef0123456789abcdef")
 }
 
+// TestTheEventReportsBucketIsTheGatewaysAlone is the same measurement for
+// EVENT_REPORTS: a principal that could write a record could plant or
+// overwrite an event run's report that a reader shows as the gateway's, and
+// one that could read it would see every event run's report.
+func TestTheEventReportsBucketIsTheGatewaysAlone(t *testing.T) {
+	assertGatewayOnlyBucket(t, lib.EventReportsBucket, "k8s-event.task-0123456789abcdef")
+}
+
 // assertGatewayOnlyBucket holds bucket, at key, to the gateway alone: see
 // TestTheScheduledReportsBucketIsTheGatewaysAlone.
 func assertGatewayOnlyBucket(t *testing.T, bucket, key string) {

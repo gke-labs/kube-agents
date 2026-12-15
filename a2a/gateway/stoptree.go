@@ -98,7 +98,7 @@ func (g *Gateway) liveNode(ctx context.Context, rec *SessionRecord, ref TaskRef)
 	}
 	key, err := g.lookupTaskSession(ctx, ref.ID)
 	if err != nil {
-		g.log.Error("task index lookup failed; stopping the task anyway", "taskId", ref.ID, "conversation", rec.Key, "err", err)
+		g.log.Error("task index lookup failed; stopping the task anyway", lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "conversation", rec.Key, "err", err)
 		return true
 	}
 	return key == rec.Key
@@ -115,9 +115,9 @@ func (g *Gateway) cancelTreeNode(ctx context.Context, rec *SessionRecord, ref Ta
 	}
 	if err != nil {
 		g.log.Error("cancel publish failed for a task in the stopped tree; it stays marked canceled, its cancel unsent",
-			"taskId", ref.ID, "conversation", rec.Key, "addressee", addressee, "err", err)
+			lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "conversation", rec.Key, "addressee", addressee, "err", err)
 	} else {
-		g.log.Info("stop: canceled a task in the tree", "taskId", ref.ID, "conversation", rec.Key, "addressee", addressee)
+		g.log.Info("stop: canceled a task in the tree", lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "conversation", rec.Key, "addressee", addressee)
 	}
 	rec.MarkCanceled(ref.ID)
 	rec.setCancelUnsent(ref.ID, err != nil)
@@ -198,7 +198,7 @@ func (g *Gateway) cancelOrphanedChildren(ctx context.Context, rec *SessionRecord
 			if active := rec.ActiveTask; active != nil && active.TaskID == ref.ID && !active.Detached {
 				active.Detached = true
 				g.log.Info("an ended profile task's single child held the conversation; detached it as a stop does",
-					"parent", parentID, "taskId", ref.ID, "conversation", rec.Key)
+					"parent", parentID, lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "conversation", rec.Key)
 			}
 		}
 	}
@@ -242,7 +242,7 @@ func (g *Gateway) resendUnsentCancels(ctx context.Context, rec *SessionRecord) b
 		}
 		key, err := g.lookupTaskSession(ctx, ref.ID)
 		if err != nil {
-			g.log.Error("task index lookup failed; re-sending the cancel anyway", "taskId", ref.ID, "conversation", rec.Key, "err", err)
+			g.log.Error("task index lookup failed; re-sending the cancel anyway", lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "conversation", rec.Key, "err", err)
 		} else if key != rec.Key {
 			rec.setCancelUnsent(ref.ID, false)
 			changed = true
@@ -254,13 +254,13 @@ func (g *Gateway) resendUnsentCancels(ctx context.Context, rec *SessionRecord) b
 			// No executor checks a cancel's grants, so the cancel still
 			// goes, with the via that names the delegation.
 			g.log.Warn("the delegation's attribution is not readable; re-sending the cancel with an empty requester",
-				"taskId", ref.ID, "parent", parent.ID, "conversation", rec.Key)
+				lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "parent", parent.ID, "conversation", rec.Key)
 			authority.Via = &AuthorityVia{TaskID: parent.ID, Session: parent.Addressee}
 		}
 		if !g.publishBatchCancel(ctx, rec, ref, authority, cancelResent) {
 			continue
 		}
-		g.log.Info("re-sent the cancel of a task whose first cancel never went out", "taskId", ref.ID, "conversation", rec.Key)
+		g.log.Info("re-sent the cancel of a task whose first cancel never went out", lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "conversation", rec.Key)
 		g.publishDispatchStop(ctx, ref)
 		rec.setCancelUnsent(ref.ID, false)
 		rec.setStopPending(ref.ID, true)
@@ -303,17 +303,17 @@ func (g *Gateway) healStoppedTasks(ctx context.Context, rec *SessionRecord) bool
 		switch {
 		case err == nil && task.Final:
 			source = terminalSourceOf(terminalSubject)
-			g.log.Info("healing a stopped task whose terminal the relay never delivered", "conversation", rec.Key, "taskId", ref.ID, "state", task.State)
+			g.log.Info("healing a stopped task whose terminal the relay never delivered", "conversation", rec.Key, lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "state", task.State)
 			g.logTaskTerminal(rec, addressee, ref.ID, task.State, source, finalMessageText(task))
 		case noFirstEventPastGrace(&ActiveTask{SubmittedAt: ref.StartedAt}, isTaskNotFound(err), g.cfg.FirstEventGrace, time.Now()):
 			source = TerminalNeverStarted
-			g.log.Info("a stopped task never started; ending it", "conversation", rec.Key, "taskId", ref.ID,
+			g.log.Info("a stopped task never started; ending it", "conversation", rec.Key, lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID),
 				"addressee", addressee, "grace", g.cfg.FirstEventGrace)
 			g.logTaskTerminal(rec, addressee, ref.ID, lib.StateCanceled, source, "")
 		default:
 			continue
 		}
-		g.retireTaskRoute(ctx, ref.ID)
+		g.retireTaskRoute(ctx, ref.ID, ref.CorrelationID)
 		rec.setStopPending(ref.ID, false)
 		changed = true
 		// A fan-out child not yet counted ended (a withdrawn batch's kept
