@@ -7448,10 +7448,10 @@ func (r *PlatformAgentReconciler) getDeploymentStatusDetails(ctx context.Context
 					if cs.LastTerminationState.Terminated != nil {
 						term := cs.LastTerminationState.Terminated
 						if stagesWithShell(pod.Spec, cs.Name) && isMissingShellFailure(term.ExitCode, term.Message) {
-							message = fmt.Sprintf("Container '%s' in pod %s is waiting: %s - staging failed (exit code %d): plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Waiting.Reason, term.ExitCode)
+							message = fmt.Sprintf("Container '%s' in pod %s is waiting: %s - staging failed (exit code %d): plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Waiting.Reason, term.ExitCode) + stagerFallbackNote()
 						}
 					} else if stagesWithShell(pod.Spec, cs.Name) && isMissingShellFailure(0, cs.State.Waiting.Message) {
-						message = fmt.Sprintf("Container '%s' in pod %s is waiting: %s - staging failed: plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Waiting.Reason)
+						message = fmt.Sprintf("Container '%s' in pod %s is waiting: %s - staging failed: plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Waiting.Reason) + stagerFallbackNote()
 					}
 				}
 				return phase, reason, message
@@ -7464,7 +7464,7 @@ func (r *PlatformAgentReconciler) getDeploymentStatusDetails(ctx context.Context
 				}
 				message = fmt.Sprintf("Container '%s' in pod %s terminated with exit code %d: %s", cs.Name, pod.Name, cs.State.Terminated.ExitCode, cs.State.Terminated.Message)
 				if stagesWithShell(pod.Spec, cs.Name) && isMissingShellFailure(cs.State.Terminated.ExitCode, cs.State.Terminated.Message) {
-					message = fmt.Sprintf("Container '%s' in pod %s failed to stage plugin (exit code %d): plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Terminated.ExitCode)
+					message = fmt.Sprintf("Container '%s' in pod %s failed to stage plugin (exit code %d): plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Terminated.ExitCode) + stagerFallbackNote()
 				}
 				return phase, reason, message
 			}
@@ -8631,7 +8631,7 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 							term := cs.LastTerminationState.Terminated
 							msg = formatStagingFailureMessage(term.ExitCode, term.Message, plugin.Spec.Image, stagesWithShell(pod.Spec, cs.Name))
 						} else if stagesWithShell(pod.Spec, cs.Name) && isMissingShellFailure(0, w.Message) {
-							msg = fmt.Sprintf("staging init container failed (%s): plugin image '%s' may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", w.Reason, plugin.Spec.Image)
+							msg = fmt.Sprintf("staging init container failed (%s): plugin image '%s' may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", w.Reason, plugin.Spec.Image) + stagerFallbackNote()
 						} else if msg == "" {
 							msg = fmt.Sprintf("staging init container failed: %s", w.Reason)
 						}
@@ -8747,7 +8747,7 @@ func formatStagingFailureMessage(exitCode int32, termMsg string, pluginImage str
 		baseMsg = fmt.Sprintf("%s (%s)", baseMsg, termMsg)
 	}
 	if ranShell && isMissingShellFailure(exitCode, termMsg) {
-		return fmt.Sprintf("%s: plugin image '%s' may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", baseMsg, pluginImage)
+		return fmt.Sprintf("%s: plugin image '%s' may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", baseMsg, pluginImage) + stagerFallbackNote()
 	}
 	return baseMsg
 }

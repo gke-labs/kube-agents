@@ -61,3 +61,15 @@ func imageRepository(ref string) string {
 	}
 	return ref
 }
+
+// stagerFallbackNote is what a "missing /bin/sh" staging failure adds when
+// this operator renders the shell staging scripts because it has no stager:
+// it couldn't read its own pod, or the pod reported no image digest, at
+// startup. Without it, an image that has dropped its shell fails to stage
+// with nothing pointing at the operator. "" while the stager is in use.
+func stagerFallbackNote() string {
+	if stagerImageRef() != "" {
+		return ""
+	}
+	return "; this operator stages with a shell script because it has no image digest for its own copier: it couldn't read its own pod at startup (check that its ServiceAccount may get its own pod), or the pod reported no digest, so see its startup log and restart it once that is fixed"
+}

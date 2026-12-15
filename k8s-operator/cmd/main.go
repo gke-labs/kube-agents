@@ -614,7 +614,7 @@ func waitForOwnDigest(read func() (string, string, error), wait, interval time.D
 		img, id, err := read()
 		switch {
 		case apierrors.IsForbidden(err) || apierrors.IsNotFound(err):
-			setupLog.Info("Could not read the operator's own pod; the run claims switch stays refused and staging keeps the shell scripts", "error", err.Error())
+			setupLog.Error(err, "Could not read the operator's own pod, and a restart won't change that: staging keeps the shell scripts, so an image without /bin/sh fails to stage, and the run claims switch stays refused. Give the operator's ServiceAccount get on its own pod (and check HOSTNAME is the pod's name), then restart it")
 			return "", "", nil
 		case err != nil && !time.Now().Before(deadline):
 			return "", "", err

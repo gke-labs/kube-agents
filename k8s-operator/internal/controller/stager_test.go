@@ -352,3 +352,24 @@ func TestACopierStagingContainerIsRecognisedOnlyOnItsPluginsMount(t *testing.T) 
 		t.Errorf("a copier writing to %q, not the plugin's mount, was recognised", c.Command[2])
 	}
 }
+
+// A "missing /bin/sh" staging failure on an operator with no stager says why
+// it ran the shell script: it couldn't read its own pod or digest at startup.
+// After the shell-less images, that is the failure a trimmed-RBAC install
+// sees, and the message points at the operator rather than the image. With
+// the stager in use the shell path isn't rendered, so the note is absent.
+func TestAMissingShellFailureNamesTheOperatorsFallbackWhenItHasNoStager(t *testing.T) {
+	SetStagerImage("")
+	t.Cleanup(func() { SetStagerImage("") })
+	shell := formatStagingFailureMessage(127, "exec /bin/sh: no such file or directory", "img", true)
+	if !strings.Contains(shell, "missing /bin/sh") || !strings.Contains(shell, "may get its own pod") {
+		t.Errorf("without the stager: %q, want the shell diagnosis and the operator's fallback", shell)
+	}
+	SetStagerImage(testStagerImage)
+	if got := formatStagingFailureMessage(127, "exec /bin/sh: no such file or directory", "img", true); strings.Contains(got, "may get its own pod") {
+		t.Errorf("with the stager: %q, want no fallback note", got)
+	}
+	if got := formatStagingFailureMessage(1, "copy failed", "img", false); strings.Contains(got, "may get its own pod") {
+		t.Errorf("a copier failure: %q, want no fallback note", got)
+	}
+}
