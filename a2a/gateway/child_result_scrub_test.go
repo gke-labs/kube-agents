@@ -547,14 +547,16 @@ func TestALongJWTTheCapSplitsIsMaskedOnEveryRoute(t *testing.T) {
 // past a fan-out entry's share by more than the margin is read whole by the
 // window a single child's wake reads, so no head of it reaches the wake.
 func TestAFanOutEntryReadsTheWakesWindowForALongJWT(t *testing.T) {
-	for _, kb := range []int{17, 25} {
-		token := "eyJhbGciOiJSUzI1NiJ9." + strings.Repeat("Qk9EWWJvZHk", kb*1024/11) + ".SIGNATUREsignature0123"
-		for _, n := range []int{2, lib.DelegateBatchMax} {
-			out, _, cut := scrubWindow("failed: "+token, lib.DelegateTextCap)
-			if got := cutBatchText(out, n, false, cut); strings.Contains(got, "eyJhbGci") || strings.Contains(got, "Qk9EWWJv") {
-				t.Errorf("%d KiB payload, batch of %d: a JWT head reached the entry: %q", kb, n, got[:min(len(got), 60)])
-			}
-		}
+	t.Parallel()
+	r, spawn := startBatchRig(t, 2)
+	f := fanOut(t, r, spawn, "discord:g1/t-fanout-long-jwt", platformTask("one"), platformTask("two"))
+	token := "eyJhbGciOiJSUzI1NiJ9." + strings.Repeat("Qk9EWWJvZHk", 30*1024/11) + ".SIGNATUREsignature0123"
+	completeTask(t, r.execFor(t, f.envs[0], targetPlatform), "failed: "+token)
+	completeTask(t, r.execFor(t, f.envs[1], targetPlatform), "all green")
+	waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) == 2 })
+	got := envText(t, r.awaitTask(t, spawn.calls()[1].Session))
+	if strings.Contains(got, "eyJhbGci") || strings.Contains(got, "Qk9EWWJv") {
+		t.Fatalf("a JWT head reached the fan-out wake: %q", got[:min(len(got), 400)])
 	}
 }
 
