@@ -34,6 +34,14 @@ PRETTIER := $(shell command -v prettier 2>/dev/null || echo npx prettier)
 # root fails when a page is stale.
 CRD_DOC_BLOCK_PREFIX := crd-
 
+# The kinds whose CRDs `manifests` trims after controller-gen: cmd/crd-trim drops
+# the descriptions copied in from Kubernetes' own types (corev1.Volume and the
+# like) and keeps every description on kube-agents' fields, to hold the CRDs and
+# the Helm release record under their size limits. The list is the kinds the
+# docs site's field pages cover (CRD_KINDS in scripts/generate_docs.py), whose
+# shared intro tells the reader `kubectl explain` shows no text inside those types.
+CRD_TRIM_KINDS := PlatformAgent,AgentProfile,AgentPlugin,Tier,AgentSchedule,TeamBinding,ScheduleRunners
+
 # Setting SHELL to bash allows bash commands to be executed by recipes.
 # Options are set to exit when a recipe line exits non-zero or a piped command fails.
 SHELL = /usr/bin/env bash -o pipefail
@@ -53,6 +61,7 @@ help: ## Display this help.
 .PHONY: manifests
 manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects, and the CRD field pages and conditions table on the docs site.
 	$(CONTROLLER_GEN) rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
+	(cd .. && GOTOOLCHAIN=local go run scripts/gen_crd_docs.go -dir k8s-operator/api/v1alpha1 -kinds $(CRD_TRIM_KINDS)) | go run ./cmd/crd-trim -dir config/crd/bases
 	python3 ../scripts/generate_docs.py --block-prefix $(CRD_DOC_BLOCK_PREFIX)
 	@$(PRETTIER) --write "config/crd/bases/*.yaml" "config/rbac/*.yaml" "config/webhook/*.yaml" \
 		|| echo "WARNING: prettier did not run (not installed, or npm registry unreachable?). The regenerated YAML is left unformatted, which CI's prettier check will reject. Re-run prettier --write over config/ once prettier is available." >&2
@@ -69,12 +78,13 @@ fmt: ## Run go fmt against code.
 vet: ## Run go vet against code.
 	go vet ./...
 
-# GO_TEST_TIMEOUT is go test's per-package -timeout. internal/controller
-# alone runs about 575s under CI, against go test's 600s default, so the
-# default fails the run at random as tests are added. 20m keeps the package
-# clear of it and the whole job inside k8s-operator-test.yml's 25-minute
-# timeout-minutes (the Run Tests step takes ~10-12 minutes today).
-GO_TEST_TIMEOUT ?= 20m
+# GO_TEST_TIMEOUT is go test's per-package -timeout. internal/controller is
+# the long one: about 575s under CI when this was set to 20m, about 1030s on
+# main by 12-14, so 20m failed runs with no test failing as envtests were
+# added. 30m keeps the package clear of it and the whole job inside
+# k8s-operator-test.yml's 35-minute timeout-minutes (build and setup take a
+# few minutes before the tests).
+GO_TEST_TIMEOUT ?= 30m
 
 .PHONY: test
 test: manifests generate fmt vet test-python ## Run tests.

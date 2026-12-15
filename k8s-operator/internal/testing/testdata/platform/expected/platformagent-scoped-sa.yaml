@@ -3350,7 +3350,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "151624f0f662d484",
+      "version": "a257773e58f8e54b",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3383,6 +3383,7 @@ data:
               "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
               "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
+              "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -3399,6 +3400,7 @@ data:
               "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
               "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+              "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3534,6 +3536,7 @@ data:
               "$KV.SCHEDULE_THREADS.>",
               "$KV.NOTIFY_THREADS.>",
               "$KV.SCHEDULE_PROPOSALS.>",
+              "$KV.EVENT_REPORTS.>",
               "chat.console.*.out",
               "chat.notify.reply.agent.>",
               "$KV.cap.root.*",
@@ -3568,6 +3571,8 @@ data:
               "$JS.API.DIRECT.GET.KV_NOTIFY_THREADS.>",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
               "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
+              "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+              "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
@@ -3651,7 +3656,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 151624f0f662d484
+    kubeagents.x-k8s.io/a2a-authmap-version: a257773e58f8e54b
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4234,9 +4239,10 @@ stringData:
           # KV_session-state, its own registry, on KV_feedback, the kept
           # answer ratings, and on KV_people, one hashed key per chat person;
           # INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,
-          # on KV_SCHEDULE_THREADS, a schedule's thread for the day, and on
-          # KV_NOTIFY_THREADS, the threads its keyed notify posts opened.
-          # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.
+          # on KV_SCHEDULE_THREADS, a schedule's thread for the day, on
+          # KV_NOTIFY_THREADS, the threads its keyed notify posts opened,
+          # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm,
+          # and KV_EVENT_REPORTS, an event trigger's runs.
           # So no STREAM.DELETE, PURGE,
           # UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here
           # used to destroy every task's history and the five consumers on it -
@@ -4260,6 +4266,7 @@ stringData:
                   "$KV.SCHEDULE_THREADS.>",
                   "$KV.NOTIFY_THREADS.>",
                   "$KV.SCHEDULE_PROPOSALS.>",
+                  "$KV.EVENT_REPORTS.>",
                   "chat.console.*.out",
                   "chat.notify.reply.agent.>",
                   "$KV.cap.root.*",
@@ -4294,6 +4301,8 @@ stringData:
                   "$JS.API.DIRECT.GET.KV_NOTIFY_THREADS.>",
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
                   "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
+                  "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+                  "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
                   "$JS.API.STREAM.INFO.DIRECTORY",
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
@@ -4407,6 +4416,8 @@ stringData:
                   "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
                   "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+                  "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
+                  "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
                   "_INBOX.seed.>"
                 ]
               }
@@ -5961,6 +5972,10 @@ spec:
               value: /etc/a2a-tiers/tiers.json
             - name: A2A_DISPATCHER_METRICS_PORT
               value: "9098"
+            - name: OTEL_SERVICE_NAME
+              value: platformagent-a2a-dispatcher
+            - name: OTEL_SDK_DISABLED
+              value: "true"
           image: ghcr.io/gke-labs/kube-agents/a2a-dispatcher:latest
           livenessProbe:
             failureThreshold: 6

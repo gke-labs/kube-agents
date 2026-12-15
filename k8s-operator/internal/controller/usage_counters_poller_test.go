@@ -52,13 +52,16 @@ import (
 
 const (
 	usageTestNamespace = "usage-test"
-	usageTestAgentName = "agent"
-	usageTestAgentUID  = "agent-uid-1"
-	usageTestGatewayIP = "10.0.0.10"
-	usageTestBrokerIP  = "10.0.0.20"
-	usageTestGatewayB  = "10.0.0.11"
-	usageTestA2AIP     = "10.0.0.12"
-	usageTestLiteLLMIP = "10.0.0.30"
+	// usageTestNamespaceB holds a second CR: one PlatformAgent per namespace
+	// is polled (#9261), and "usage-testz/" sorts after "usage-test/".
+	usageTestNamespaceB = "usage-testz"
+	usageTestAgentName  = "agent"
+	usageTestAgentUID   = "agent-uid-1"
+	usageTestGatewayIP  = "10.0.0.10"
+	usageTestBrokerIP   = "10.0.0.20"
+	usageTestGatewayB   = "10.0.0.11"
+	usageTestA2AIP      = "10.0.0.12"
+	usageTestLiteLLMIP  = "10.0.0.30"
 )
 
 func usageClock(minute int) time.Time {
@@ -1387,8 +1390,12 @@ func TestUsagePoller_APollIsBoundedByItsBudget(t *testing.T) {
 	created := usageClock(0).Add(-time.Hour)
 	a := usageTestAgent(created) // usage-test/agent sorts first; its gateway hangs
 	b := usageTestAgent(created)
-	b.Name, b.UID = "agent-zzz", "agent-uid-2" // usage-test/agent-zzz sorts last, unreached this poll
+	b.Name, b.UID = "agent-zzz", "agent-uid-2" // usage-testz/agent-zzz sorts last, unreached this poll
+	// In a namespace of its own: the operator polls one PlatformAgent per
+	// namespace, the active one (#9261).
+	b.Namespace = usageTestNamespaceB
 	bGateway := usageGatewayPod("agent-zzz-gateway-aaa", "gw-b", usageTestGatewayB, created)
+	bGateway.Namespace = usageTestNamespaceB
 	bGateway.Labels = map[string]string{"app": "agent-zzz-gateway"}
 	h := newUsageHarness(t, a, append(usageDefaultObjects(created), b, bGateway)...)
 	const budget = 50 * time.Millisecond
@@ -4108,8 +4115,12 @@ func TestUsagePoller_ABudgetCutResumesAtTheCutCRNextPoll(t *testing.T) {
 	created := usageClock(0).Add(-time.Hour)
 	a := usageTestAgent(created) // usage-test/agent
 	b := usageTestAgent(created)
-	b.Name, b.UID = "agent-zzz", "agent-uid-2" // usage-test/agent-zzz sorts after A
+	b.Name, b.UID = "agent-zzz", "agent-uid-2" // usage-testz/agent-zzz sorts after A
+	// In a namespace of its own: the operator polls one PlatformAgent per
+	// namespace, the active one (#9261).
+	b.Namespace = usageTestNamespaceB
 	bGateway := usageGatewayPod("agent-zzz-gateway-aaa", "gw-b", "10.0.2.10", created)
+	bGateway.Namespace = usageTestNamespaceB
 	bGateway.Labels = map[string]string{"app": "agent-zzz-gateway"}
 	h := newUsageHarness(t, a, append(usageDefaultObjects(created), b, bGateway)...)
 	const budget = 50 * time.Millisecond
@@ -4129,7 +4140,7 @@ func TestUsagePoller_ABudgetCutResumesAtTheCutCRNextPoll(t *testing.T) {
 		t.Fatalf("poll 1 did not return within %s; its budget does not bound it", guard)
 	}
 
-	const keyA, keyB = usageTestNamespace + "/agent", usageTestNamespace + "/agent-zzz"
+	const keyA, keyB = usageTestNamespace + "/agent", usageTestNamespaceB + "/agent-zzz"
 	if h.p.cursor != keyA {
 		t.Fatalf("after a cut on B, the cursor is %q, want %q (the last finished CR)", h.p.cursor, keyA)
 	}
@@ -4183,8 +4194,12 @@ func TestUsagePoller_AStreakSurvivesASweepThatCompletesWithoutRevisitingTheCR(t 
 	created := usageClock(0).Add(-time.Hour)
 	a := usageTestAgent(created) // usage-test/agent sorts first
 	z := usageTestAgent(created)
-	z.Name, z.UID = "agent-zzz", "agent-uid-2" // usage-test/agent-zzz sorts last
+	z.Name, z.UID = "agent-zzz", "agent-uid-2" // usage-testz/agent-zzz sorts last
+	// In a namespace of its own: the operator polls one PlatformAgent per
+	// namespace, the active one (#9261).
+	z.Namespace = usageTestNamespaceB
 	zGateway := usageGatewayPod("agent-zzz-gateway-aaa", "gw-z", usageTestGatewayB, created)
+	zGateway.Namespace = usageTestNamespaceB
 	zGateway.Labels = map[string]string{"app": "agent-zzz-gateway"}
 	h := newUsageHarness(t, a, append(usageDefaultObjects(created), z, zGateway)...)
 	const budget = 50 * time.Millisecond

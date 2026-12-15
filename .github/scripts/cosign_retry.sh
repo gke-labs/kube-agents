@@ -2,7 +2,8 @@
 # Runs a cosign command, and runs it again when it failed on a transient
 # Sigstore error: at most 3 attempts in all, waiting 15 s and then 30 s.
 # docker-publish-ghcr.yml and docker-publish-gcp.yml sign every image through
-# it.
+# it, and the release scripts in scripts/release/ sign through it too, by way
+# of cosign_with_retry in scripts/release/common.sh.
 #
 # cosign retries a failed transparency log upload once on its own, then gives
 # up. Main's publish failed that way on 2026-12-11 (Rekor answered 500) and
