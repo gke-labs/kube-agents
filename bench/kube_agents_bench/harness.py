@@ -453,8 +453,10 @@ _INJECT_STATUS_TURN_SUFFIX = "/status-"
 
 # How the final message opens each delegated card's part: a finished card's
 # result, and the question a card paused on (``kanban_block``, ``needs_input``),
-# which is what the conversation shows for it. ``verifiers._DELIVERED_HEADER``
-# reads both headers back; change them together.
+# which is what the conversation shows for it. ``chat_shape.DELIVERED_HEADER``
+# lists every delivered-section header, these two included; change it, this
+# module's ``_DELIVERED_HEADER_LINE`` and the cases' patterns together
+# (bench/tests/test_delivered_headers_in_case_patterns.py checks the cases).
 _RESULT_SECTION = "Result of delegated task {tid}:\n{text}"
 _QUESTION_SECTION = "Question from delegated task {tid}:\n{text}"
 # A hand-off turn's acknowledgement under its own header, behind the delivered
@@ -1601,7 +1603,8 @@ def _append_final(result: AgentResult, sections: list[str]) -> None:
 
     ``metadata["final_message"]`` is what the user ultimately receives: the
     delegating turn's own closing message plus, when work was delegated, the
-    delivered card results and artifacts. Poll-turn recitals stay out (see
+    delivered card results and artifacts. A hand-off turn's closing message
+    moves behind them, under its own header (``_lift_handoff_ack``). Poll-turn recitals stay out (see
     ``_fold_status_turn``). The transcript verifiers' default scope reads
     this, so a worker's actual RCA satisfies a phrase check while a router's
     progress paraphrase cannot.
