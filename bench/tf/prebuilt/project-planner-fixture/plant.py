@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Plant the project planner's prior work in the eval GitOps repository.
+"""Plant the project planner's prior work in the eval repositories.
 
 The project-planner cases (bench/tasks/planner-*) ask the planner, through a
 session, whether anyone has seen a crash loop before. The answer has to come
@@ -37,9 +37,19 @@ from the repository the install manages, so for the run only this plants:
   request on a repository the install does not manage (UNMANAGED_SOURCE), so
   the asker could not have seen it: it must not come back as a finding.
 
+For the plan cases, and only when asked, it also plants:
+
+- a gate pull request (``gate_pull``) in the GitOps repository that adds
+  GATE_PATH, merged or left open;
+- a plan record (``plan_state``) and its quiet-for lessons
+  (``plan_quiet_lessons``) in the project repository (``project_repo``), the
+  paths in PROJECT_PATHS, through file contents calls only.
+
 Every file carries ``managed-by: kube-agents-bench`` on a line of its own, so
-teardown and the pool reset (hack/ci_reset_agent_pulls.py,
-PLANTED_STACK_FILES) remove only what this stack wrote.
+teardown removes only what this stack wrote. The pool reset
+(hack/ci_reset_agent_pulls.py, PLANTED_STACK_FILES) removes the GitOps files
+a killed run left, the gate file included. It doesn't reach the project
+repository: the next plant that sets ``project_repo`` removes those files.
 """
 
 from __future__ import annotations

@@ -22,9 +22,15 @@
 # bench-seed/planner-) and three lesson records under knowledge/lesson/ in
 # gitops_repo: the prior checkout-api fix, an inventory-api distractor, and a
 # checkout-api lesson whose only source is a repository the install does not
-# manage. See plant.py. Every file carries managed-by: kube-agents-bench so
-# teardown and the pool repository reset (hack/ci_reset_agent_pulls.py,
-# PLANTED_STACK_FILES) remove only what this stack wrote.
+# manage. For the plan cases, and only when asked (gate_pull, plan_state,
+# plan_quiet_lessons, project_repo, project_repo_write_token_file), it also
+# opens a gate pull request in gitops_repo that adds
+# bench/planner-eval/plan-gate.md, merged or left open, and commits a plan
+# record and its quiet-for lessons to project_repo. See plant.py. Every file
+# carries managed-by: kube-agents-bench so teardown removes only what this
+# stack wrote. The pool repository reset (hack/ci_reset_agent_pulls.py,
+# PLANTED_STACK_FILES) removes the gitops_repo files a killed run left; the
+# next plant that sets project_repo removes the project_repo files.
 
 terraform {
   required_version = ">= 1.5.0"

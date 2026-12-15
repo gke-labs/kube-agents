@@ -145,8 +145,9 @@ CALL_FAULTS = (urllib.error.HTTPError, OSError, http.client.HTTPException)
 # bench/tf/prebuilt/knowledge-runbook-fixture/plant.py the five runbook-eval
 # and knowledge/runbook/ files,
 # bench/tf/prebuilt/project-planner-fixture/plant.py the three
-# knowledge/lesson/ records (its seed branches go with every other branch
-# but the default), and
+# knowledge/lesson/ records and the gate file bench/planner-eval/plan-gate.md
+# (its seed and gate branches go with every other branch but the default),
+# and
 # bench/tf/prebuilt/kcc-stalled-declaration/plant.py the Config Connector
 # declaration (KCC_DECLARATION_PATH), each with the label;
 # scripts/test_ci_eval_agent_pulls_reset.py holds them equal.
