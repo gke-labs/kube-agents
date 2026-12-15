@@ -27,6 +27,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tests.testing import termination_handlers
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _MODULE_PATH = _REPO_ROOT / "hack" / "ci_sweep_compute_plants.py"
 
@@ -36,6 +38,15 @@ if _spec is None or _spec.loader is None:
 sweep = importlib.util.module_from_spec(_spec)
 sys.modules["ci_sweep_compute_plants"] = sweep
 _spec.loader.exec_module(sweep)
+
+
+def setUpModule():
+    global _TERMINATION_HANDLERS
+    _TERMINATION_HANDLERS = termination_handlers.install()
+
+
+def tearDownModule():
+    _TERMINATION_HANDLERS.uninstall()
 
 
 class MatchesPlantDescriptionTest(unittest.TestCase):
