@@ -7748,6 +7748,55 @@ Mutation(
         "addressee it reads is always empty",
     ),
     Mutation(
+        "C1-script-delegate-wait-kind-renamed-in-lib",
+        "a2a/lib/scriptdelegate.go",
+        ('ScriptDelegateKindWait = "wait"', 'ScriptDelegateKindWait = "await"'),
+        "test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python",
+        "rename the script socket's wait kind in lib alone: the worker follows "
+        "the constant, the Python client still sends `wait`, and every script's "
+        "wait is refused as an unknown kind",
+    ),
+    Mutation(
+        "C1-script-delegate-wait-kind-hand-spelled-in-worker",
+        "a2a/worker-adapter/scriptdelegate.go",
+        ("\tcase lib.ScriptDelegateKindWait:\n", '\tcase "wait":\n'),
+        "test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python",
+        "hand-type the wait kind in the worker's switch instead of reading lib's "
+        "constant -- agrees today and silently stops the day lib's changes",
+    ),
+    Mutation(
+        "C1-script-delegate-wait-kind-drifts-in-the-client",
+        "agents/platform/scripts/delegate_client.py",
+        ('WAIT_KIND = "wait"', 'WAIT_KIND = "await"'),
+        "test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python",
+        "rename the Python client's wait kind alone: the worker refuses every "
+        "wait as an unknown kind",
+    ),
+    Mutation(
+        "C1-script-delegate-result-target-tag-renamed",
+        "a2a/lib/scriptdelegate.go",
+        ('Target string `json:"target"`', 'Target string `json:"addressee"`'),
+        "test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python",
+        "rename a wait result's target field on the Go side alone: the client "
+        "reads `target` and every result names no agent",
+    ),
+    Mutation(
+        "C1-script-delegate-targets-env-drifts-in-the-client",
+        "agents/platform/scripts/delegate_client.py",
+        ('TARGETS_FILE_ENV = "KA_DELEGATE_TARGETS_FILE"', 'TARGETS_FILE_ENV = "KA_TARGETS_FILE"'),
+        "test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python",
+        "shorten the targets file's variable in the client alone: every "
+        "delegate() fails as naming no targets file",
+    ),
+    Mutation(
+        "C1-script-delegate-socket-env-hand-spelled-in-worker",
+        "a2a/worker-adapter/scriptdelegate.go",
+        ('EnvDelegateSocket+"="+d.socket', '"A2A_DELEGATE_SOCKET="+d.socket'),
+        "test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python",
+        "hand-type the socket's variable where the worker sets it, so a rename "
+        "of EnvDelegateSocket leaves scripts dialing a name nothing sets",
+    ),
+    Mutation(
         "C1-cluster-view-env-renamed-on-the-gateway-side",
         "a2a/gateway/config.go",
         ('os.Getenv("A2A_SESSION_CLUSTER_VIEW")', 'os.Getenv("A2A_SESSION_VIEW")'),

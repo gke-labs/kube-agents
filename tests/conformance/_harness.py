@@ -1053,6 +1053,23 @@ SOURCES: dict[str, Source] = {
         "a2a/worker-adapter/delegate.go",
         ("func validateDelegate(", "text is too long for a delegation"),
     ),
+    # A script run's delegate socket (SW-1): the wire spelled once in a2a/lib,
+    # the worker's side, and the helper scripts' Python client. Go and Python
+    # share no constant, so only a conformance test can hold the request kind,
+    # the reply's fields and the environment names equal across the two.
+    "a2a_lib_scriptdelegate": Source(
+        "a2a/lib/scriptdelegate.go",
+        ('ScriptDelegateKindWait = "wait"', "type ScriptDelegateReply struct {", "type ScriptChildResult struct {",
+         'EnvScriptDelegateTargetsFile = "KA_DELEGATE_TARGETS_FILE"'),
+    ),
+    "a2a_worker_adapter_scriptdelegate": Source(
+        "a2a/worker-adapter/scriptdelegate.go",
+        ("func (s *scriptDelegator) take(", "func serveScriptDelegateConn(", "func (a *adapter) startScriptDelegate("),
+    ),
+    "delegate_client_py": Source(
+        "agents/platform/scripts/delegate_client.py",
+        ("WAIT_KIND = ", "SOCKET_ENV = ", "TARGETS_FILE_ENV = ", "def wait("),
+    ),
     # The MCP tool schema the session's harness is actually handed. It cannot
     # reference lib.DelegateRequest's json tags -- it is a map[string]any
     # literal, by necessity, since that is what go over stdio as the tool

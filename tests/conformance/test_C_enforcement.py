@@ -3221,6 +3221,65 @@ class C1IsolationIsStructural(unittest.TestCase):
         )
         self.assertNotRegex(text_check, magic_number, "lib's validateDelegateText hand-spells the delegate text cap")
 
+    def test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python(self) -> None:
+        """A script run's delegate socket speaks one wire from both ends.
+
+        The worker serves the socket (a2a/worker-adapter/scriptdelegate.go)
+        and a helper script talks to it through the Python client
+        (agents/platform/scripts/delegate_client.py); the shape is spelled once
+        in a2a/lib/scriptdelegate.go. Go and Python share no constant, so a
+        rename on one side ships with both suites green: the client's wait goes
+        out under a kind the worker refuses as unknown, its results read empty
+        fields, or it looks for a socket under a name the worker never sets and
+        every run fails closed with "no delegate socket". The worker reads the
+        kind and sets both names through the shared constants, so the
+        comparison here is about the strings that actually flow.
+        """
+        lib = h.text("a2a_lib_scriptdelegate")
+        worker = h.text("a2a_worker_adapter_scriptdelegate")
+        client = h.text("delegate_client_py")
+        mcp = h.text("a2a_worker_adapter_mcp")
+        go_kind = self._one_match(r'ScriptDelegateKindWait\s*=\s*"([^"]+)"', lib, "lib's wait kind")
+        py_kind = self._one_match(r'(?m)^WAIT_KIND\s*=\s*"([^"]+)"', client, "the client's WAIT_KIND")
+        self.assertEqual(go_kind, py_kind, "the client waits with kind %r and the worker takes %r" % (py_kind, go_kind))
+        take = _go_code(worker, "take")
+        self.assertIn("case lib.ScriptDelegateKindWait:", take, "the worker no longer reads the wait kind through lib's constant")
+        self.assertNotIn('"%s"' % go_kind, take, "the worker hand-spells the wait kind")
+        self.assertIn(
+            "req.Kind == lib.ScriptDelegateKindWait",
+            _go_code(worker, "serveScriptDelegateConn"),
+            "the listener no longer lifts a wait's deadline by lib's constant",
+        )
+        wait = client.split("def wait(")[1].split("\ndef ")[0]
+        self.assertRegex(wait, r'\{"kind":\s*WAIT_KIND\}', "the client's wait no longer sends WAIT_KIND under the kind key")
+
+        def tags(struct: str) -> list[str]:
+            body = lib.split("type %s struct {" % struct)[1].split("\n}")[0]
+            return sorted(re.findall(r'`json:"(\w+)[,"]', body))
+
+        self.assertEqual(["kind"], tags("ScriptDelegateRequest"), "lib.ScriptDelegateRequest's kind tag moved")
+        for struct, want, reads in (
+            ("ScriptDelegateReply", ["message", "ok", "results"], 'reply.get("%s"'),
+            ("ScriptChildResult", ["state", "target", "text"], 'r.get("%s"'),
+        ):
+            self.assertEqual(want, tags(struct), "lib.%s's wire shape changed; this test compared nothing" % struct)
+            for tag in want:
+                with self.subTest(struct=struct, tag=tag):
+                    self.assertIn(reads % tag, client, "the client no longer reads %s's %s" % (struct, tag))
+
+        for py_name, go_value, go_name in (
+            ("SOCKET_ENV", self._one_match(r'EnvDelegateSocket\s*=\s*"([^"]+)"', mcp, "the worker's EnvDelegateSocket"), "EnvDelegateSocket"),
+            (
+                "TARGETS_FILE_ENV",
+                self._one_match(r'EnvScriptDelegateTargetsFile\s*=\s*"([^"]+)"', lib, "lib's EnvScriptDelegateTargetsFile"),
+                "lib.EnvScriptDelegateTargetsFile",
+            ),
+        ):
+            with self.subTest(env=py_name):
+                py_value = self._one_match(r'(?m)^%s\s*=\s*"([^"]+)"' % py_name, client, "the client's " + py_name)
+                self.assertEqual(go_value, py_value, "the client reads %s=%r and the worker sets %r" % (py_name, py_value, go_value))
+                self.assertIn(go_name + '+"="+', _go_code(worker, "startScriptDelegate"), "the worker no longer sets %s by its constant" % go_name)
+
     def test_C1_the_delegate_tool_schema_names_agree_with_the_wire_shape(self) -> None:
         """The MCP tool schema and `lib.DelegateRequest` spell the same fields.
 
