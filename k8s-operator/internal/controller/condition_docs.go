@@ -37,6 +37,7 @@ var degradedConditionReasons = []string{
 	conditionReasonInvalidGitRepoURL,
 	conditionReasonCorruptManagedRepos,
 	conditionReasonMinterPruningHeld,
+	conditionReasonMinterPolicyOverLimit,
 	conditionReasonA2ABusStreamsMissing,
 	conditionReasonA2AGatewayWaitingForTasks,
 	conditionReasonSlackConnectionFailed,
@@ -86,7 +87,7 @@ var platformAgentConditionDocs = []conditionDoc{
 	{
 		Type:    runClaimsCondition,
 		Written: "While spec.harness.tuning.runClaims is true",
-		Meaning: "Whether the operator renders `A2A_MINT_RUN_CLAIMS` on the A2A gateway, which then mints run claims and session turn credentials. The gateway and the credential-proxy broker must both be at a release that ends a session turn credential with its turn, or later, and tags can't be compared as versions. `True`, `Enabled`: both images are the ones the operator derives from its own image (`OPERATOR_IMAGE`, which must match the image the operator runs; a mirror prefix included), or the annotation `kubeagents.x-k8s.io/run-claims-images-verified` lists both rendered refs, comma-separated. `False`, `ImagesOverridden`, with a Warning event: `A2A_GATEWAY_IMAGE`, `CREDENTIAL_PROXY_IMAGE`, `PLATFORM_AGENT_IMAGE` or `spec.deployment.image` renders an image other than the derived one; the message names it and its ref. `False`, `VersionUnknown`, with a Warning event: `OPERATOR_IMAGE` is unset, pinned by digest alone, or differs from the image the operator runs, or the operator couldn't read its own pod. A refusal renders no env; the message gives the fixes: remove the override (or make `OPERATOR_IMAGE` match), or set the annotation to the refs it quotes. Removed when the field is off.",
+		Meaning: "Whether the operator renders `A2A_MINT_RUN_CLAIMS` on the A2A gateway, which then mints run claims and session turn credentials. The gateway and the credential-proxy broker must both be at a release that ends a session turn credential with its turn, or later, and tags can't be compared as versions. `True`, `Enabled`: both images are the ones the operator derives from its own image (`OPERATOR_IMAGE`, which must match the image the operator runs; a mirror prefix included), or the annotation `kubeagents.x-k8s.io/run-claims-images-verified` lists both rendered refs, comma-separated. Unless the default route is session and the session cluster view is on, the `Enabled` message adds that chat turns carry the interactive claim only when both hold, so a schedule write from chat is refused until then. `False`, `ImagesOverridden`, with a Warning event: `A2A_GATEWAY_IMAGE`, `CREDENTIAL_PROXY_IMAGE`, `PLATFORM_AGENT_IMAGE` or `spec.deployment.image` renders an image other than the derived one; the message names it and its ref. `False`, `VersionUnknown`, with a Warning event: `OPERATOR_IMAGE` is unset, pinned by digest alone, or differs from the image the operator runs, or the operator couldn't read its own pod. A refusal renders no env; the message gives the fixes: remove the override (or make `OPERATOR_IMAGE` match), or set the annotation to the refs it quotes. Removed when the field is off.",
 	},
 	{
 		Type:    dispatcherCeilingCondition,
@@ -268,6 +269,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Type:    replicasLimitedConditionType,
 		Written: "Only while `spec.deployment.availability.replicas` is above 1, after a pass that rendered the gateway",
 		Meaning: "`status: True`, `Reason: HighAvailabilityNotSupported`. The operator runs the gateway as a single replica, whatever the field asks for; the message names the requested count and why a second replica does not start. Not `Degraded`: the single replica runs. Written on whichever status the pass ends on, on the same terms as `VolumesDropped`: a refusal that returns before the render neither writes nor clears it. Set the field to 1, or remove it, to clear it.",
+	},
+	{
+		Type:    minterPolicyNearLimitConditionType,
+		Written: "Only while ConfigMap `github-token-minter-config`, with a token minter policy for every active same-organisation repository, is past 75% of an API server limit (1 MiB of data, 256 KiB of annotations), after a pass that reaches the ready status",
+		Meaning: "`status: True`, `Reason: ConfigMapSize`. The message gives both sizes, both limits and the repository count. Not `Degraded` while every repository still has its policy. It stays present past a limit, where `Degraded` reads `MinterPolicyOverLimit`. A refusal that returns before the status pass neither writes nor clears it. A pass that cannot plan the sync (the git integration or a repository list can't be read) measures the ConfigMap as it stands, and one that cannot read the ConfigMap leaves the condition as it was. Removing repositories from the lists clears it.",
 	},
 	{
 		Type:    credentialProxyExecReadyConditionType,
