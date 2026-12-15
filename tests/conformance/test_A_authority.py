@@ -5041,15 +5041,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
 
 class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
-    """A3: a gke MCP read of a Config Connector GKE cluster or node pool
-    returns no node metadata value, for every caller.
+    """A3: a gke MCP read of a Config Connector kind that carries VM metadata
+    returns no metadata value, for every caller.
 
     docs/designs/config-connector-node-metadata.md holds the rule, which
     kube-proxy applies to kubectl. The broker applies it to the gke server's
     get_k8s_resource and describe_k8s_resource (config_connector_metadata).
-    These rows hold the spellings that reach the two kinds, the refused
-    forms, each reply shape, a reply it can't read, and the two hooks in the
-    MCP relay.
+    These rows hold the spellings that reach the kinds, the refused forms,
+    each reply shape, a reply it can't read, and the two hooks in the MCP
+    relay.
     """
 
     PLANTED = "planted-node-metadata-value"
@@ -5136,6 +5136,22 @@ class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
         assert out is not None
         self.assertNotIn(self.PLANTED.encode(), out[0])
 
+    def test_A3_only_an_error_about_a_reviewed_other_kind_passes(self) -> None:
+        # An error answering a call that names only reviewed other kinds of the
+        # groups is the API server's not found or forbidden message: it passes.
+        # Any other error in a reply that names a group stays withheld.
+        ccm = h.config_connector_metadata
+        text = 'computenetworks.compute.cnrm.cloud.google.com "' + self.PLANTED + '" not found'
+        for word, passes in (("computenetworks", True), ("gcpcomputenetwork/x", True),
+                             ("computenetworkz", False), ("computenetworks,unknown-alias", False),
+                             ("computenetwork.v1beta1.compute.cnrm.cloud.google.com", False)):
+            with self.subTest(word=word):
+                out = ccm.redact_reply("gke", self._call(resourceType=word, outputFormat="json"),
+                                       self._reply({"output": "", "errors": [{"code": 5, "message": text}]}))
+                self.assertIsNotNone(out)
+                assert out is not None
+                self.assertEqual(passes, self.PLANTED.encode() in out[0])
+
     def test_A3_a_reply_the_rule_cant_vouch_for_is_refused(self) -> None:
         ccm = h.config_connector_metadata
         for message, response in (
@@ -5151,6 +5167,10 @@ class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
                  "spec": {"nodeConfig": {"metadata": {"k": self.PLANTED}}}})[:-1] + ', "apiVersion": "v1"}'}),
             (self._call("describe_k8s_resource", resourceType="unknown-alias"), {"description":
                 "API Version:  container.cnrm.cloud.google.com/v1beta1\nKind:         ContainerCluster\n" + self.PLANTED}),
+            # YAML cut inside a list's items, which sort before its kind: a document that names no kind.
+            (self._call(resourceType="containercluster", outputFormat="yaml"), {"output": "apiVersion: v1\nitems:\n" + "\n".join(
+                "  " + line if i else "- " + line for i, line in enumerate(
+                    json.dumps(self._object("ContainerCluster"), indent=1).splitlines())) + "\n"}),
         ):
             with self.subTest(message=message):
                 self.assertIsNone(ccm.redact_reply("gke", message, self._reply(response)))
@@ -5181,12 +5201,12 @@ class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
         # Neither step is held to a role.
         self.assertIn(
             "        if decision.allowed:\n"
-            "            # A Config Connector cluster or node pool read in a form the broker\n",
+            "            # A read of the Config Connector kinds that carry VM metadata in a form\n",
             handler,
         )
         self.assertIn(
             "        if refused is None:\n"
-            "            # A gke Kubernetes read that reaches Config Connector clusters or\n",
+            "            # A gke Kubernetes read that reaches the Config Connector kinds that\n",
             handler,
         )
 
@@ -5258,14 +5278,14 @@ class A3TheScheduleRunnersListIsTheOperatorsAlone(unittest.TestCase):
 
 
 class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase):
-    """A3: a kubectl read the broker runs of a Config Connector GKE cluster
-    or node pool returns no node metadata value, for every caller.
+    """A3: a kubectl read the broker runs of a Config Connector kind that
+    carries VM metadata returns no metadata value, for every caller.
 
     The broker's kubectl is a profile worker's when the operator has not
     routed it through kube-proxy (the rollback switch, or a keep pass whose
     live object is unrouted). config_connector_metadata applies the rule of
     docs/designs/config-connector-node-metadata.md to its get, describe and
-    wait. These rows hold the spellings that reach the two kinds, the refused
+    wait. These rows hold the spellings that reach the kinds, the refused
     forms, each output shape, output it can't read, and the three hooks in the
     exec route.
     """
@@ -5364,6 +5384,9 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
             (["kubectl", "get", "containerclusters", "-o", "yaml"], "spec: [" + self.PLANTED, False),
             (["kubectl", "get", "containerclusters", "-o", "yaml"], yaml.safe_dump(self._object("ContainerCluster")), True),
             (["kubectl", "get", "--raw", self.RAW], json.dumps({"items": [self._object("ContainerCluster")]}), False),
+            # A row of a kind of the groups the record doesn't list is judged as the kinds' rows are.
+            (["kubectl", "get", "computefuture.compute.cnrm.cloud.google.com", "--show-kind"],
+             "NAME   STARTUP\ncomputefuture.compute.cnrm.cloud.google.com/x   " + self.PLANTED + "\n", False),
             # YAML cut inside a list's items, which kubectl prints before its kind.
             (["kubectl", "get", "containerclusters,pods", "-o", "yaml"],
              "apiVersion: v1\nitems:\n" + "\n".join("  " + line if i else "- " + line for i, line in enumerate(
@@ -5371,6 +5394,85 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
         ):
             with self.subTest(argv=argv, cut=cut):
                 self.assertEqual(withheld, ccm.kubectl_redact_output(argv, out, cut))
+
+    def test_A3_every_kind_of_the_table_reaches_the_rule_and_the_other_kinds_of_their_groups_pass(self) -> None:
+        ccm = h.config_connector_metadata
+        jsonpath = "jsonpath={.items[*].metadata.name}"
+        for (group, kind), (plural, _paths) in ccm.METADATA_KINDS.items():
+            for word in (plural, "gcp" + kind.lower(), f"{plural}.{group}"):
+                with self.subTest(word=word):
+                    self.assertEqual(ccm.REFUSED_KUBECTL_FORMAT, ccm.kubectl_refusal(["kubectl", "get", word, "-o", jsonpath]))
+        for group, kinds in ccm.UNCOVERED_KINDS.items():
+            for _kind, plural, _short in kinds:
+                with self.subTest(word=f"{plural}.{group}"):
+                    self.assertIsNone(ccm.kubectl_refusal(["kubectl", "get", f"{plural}.{group}", "-A", "-o", jsonpath]))
+        # A word in one of the groups that names no kind the review saw counts
+        # as one of the kinds, and so does a raw path kubectl would clean, and
+        # a read from a file.
+        for argv in (["kubectl", "get", "computenewthings.compute.cnrm.cloud.google.com", "-o", jsonpath],
+                     ["kubectl", "get", "--raw", "/apis/compute.cnrm.cloud.google.com/v1beta1/computedisks/../computeinstances"],
+                     ["kubectl", "get", "-f", "objects.yaml", "-o", jsonpath]):
+            with self.subTest(argv=argv):
+                self.assertTrue(ccm.kubectl_reaches(argv))
+        # A flag's value is not a resource word.
+        for argv in (["kubectl", "get", "pods", "-n", "gcp", "-o", jsonpath],
+                     ["kubectl", "get", "namespace", "gcp", "-o", "name"]):
+            with self.subTest(argv=argv):
+                self.assertIsNone(ccm.kubectl_refusal(argv))
+        self.assertFalse(ccm.kubectl_reaches(["kubectl", "get", "pods", "-n", "gcp", "-o", jsonpath]))
+
+    def test_A3_every_path_of_every_kind_comes_back_redacted(self) -> None:
+        ccm = h.config_connector_metadata
+        for (group, kind), (plural, paths) in ccm.METADATA_KINDS.items():
+            obj: dict = {"apiVersion": f"{group}/v1beta1", "kind": kind, "metadata": {"name": "o"}}
+            for path, shape in paths:
+                node = obj
+                steps = path.split(".")
+                for step in steps[:-1]:
+                    if step.endswith(ccm.EACH_ITEM):
+                        item: dict = {}
+                        node.setdefault(step[: -len(ccm.EACH_ITEM)], []).append(item)
+                        node = item
+                    else:
+                        node = node.setdefault(step, {})
+                node[steps[-1]] = {
+                    ccm.SHAPE_MAP: {"k": self.PLANTED}, ccm.SHAPE_PAIRS: [{"key": "k", "value": self.PLANTED}],
+                    ccm.SHAPE_STRING: self.PLANTED, ccm.SHAPE_STRINGS: [self.PLANTED, self.PLANTED],
+                }[shape]
+            with self.subTest(kind=kind):
+                got, outcome = ccm.kubectl_redact_output(["kubectl", "get", plural, "-o", "json"], json.dumps(obj), False)
+                self.assertEqual("redacted", outcome)
+                self.assertNotIn(self.PLANTED, got)
+
+    def test_A3_json_or_yaml_that_names_a_group_of_the_kinds_is_redacted_whatever_the_word(self) -> None:
+        ccm = h.config_connector_metadata
+        instance = {"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstance",
+                    "metadata": {"name": "vm"}, "spec": {"metadata": [{"key": "k", "value": self.PLANTED}],
+                                                         "metadataStartupScript": self.PLANTED}}
+        argv = ["kubectl", "get", "gcpci", "-o", "json"]
+        self.assertFalse(ccm.kubectl_reaches(argv))
+        got, outcome = ccm.kubectl_redact_output(argv, json.dumps(instance), False)
+        self.assertEqual("redacted", outcome)
+        self.assertNotIn(self.PLANTED, got)
+        unknown = dict(instance, kind="ComputeNewThing")
+        self.assertEqual((ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"),
+                         ccm.kubectl_redact_output(argv, json.dumps(unknown), False))
+        # A label column is judged after the printer columns, in the order asked:
+        # it can't stand in for a printer column the CRD adds later.
+        labels = ["kubectl", "get", "containerclusters", "-L", "startup", "--show-kind"]
+
+        def printed(header: list[str], row: list[str]) -> str:
+            # As kubectl's printer pads it: each column as wide as its widest cell, three spaces apart.
+            widths = [max(len(a), len(b)) for a, b in zip(header, row)]
+            return "".join("   ".join(cell.ljust(w) for cell, w in zip(line, widths)).rstrip() + "\n" for line in (header, row))
+
+        name = "containercluster.container.cnrm.cloud.google.com/x"
+        in_place = printed(["NAME", "AGE", "READY", "STATUS", "STATUS AGE", "STARTUP"],
+                           [name, "5m", "True", "UpToDate", "5m", "v"])
+        self.assertEqual((in_place, "kept"), ccm.kubectl_redact_output(labels, in_place, False))
+        moved = printed(["NAME", "STARTUP", "AGE", "READY", "STATUS", "STATUS AGE", "STARTUP"],
+                        [name, self.PLANTED, "5m", "True", "UpToDate", "5m", "v"])
+        self.assertEqual((ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"), ccm.kubectl_redact_output(labels, moved, False))
 
     def test_A3_the_exec_route_applies_the_rule_for_every_caller(self) -> None:
         source = h.text("credential_proxy")
@@ -5394,8 +5496,18 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
         step = route.index("                node_stdout, node_outcome = config_connector_metadata.kubectl_redact_output(\n")
         self.assertGreater(step, route.index("                result = self.executor.execute(\n"))
         self.assertIn(
-            "                if node_outcome is not None and node_stdout is not result.stdout:\n"
-            "                    result = replace(result, stdout=node_stdout, stdout_cut_at=None)\n",
+            "                if node_outcome is not None and node_stdout is not result.stdout:\n",
+            route,
+        )
+        # bytesWritten is the length of what goes back, not of the output before the redaction.
+        self.assertIn(
+            "                        result, stdout=node_stdout, stdout_cut_at=None, stdout_bytes=len(node_stdout.encode(\"utf-8\")),\n",
+            route,
+        )
+        # So is the gcloud metadata path's, ahead of it.
+        self.assertIn(
+            "                        result, stdout=metadata_stdout, stdout_cut_at=None,\n"
+            "                        stdout_bytes=len(metadata_stdout.encode(\"utf-8\")),\n",
             route,
         )
         # Output the drain or a signal cut short counts as cut.
@@ -8896,6 +9008,16 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
         self.assertIn(
             '_, ok := kccMetadataByResource[info.APIGroup+"/"+info.Resource]\n\treturn info.IsResourceRequest && ok\n',
             h.go_function_body(source, "isKCCNodeMetadataResource"),
+        )
+        # A list of scripts: each item replaced, any item that isn't a string refused.
+        self.assertIn(
+            "\t\tfor i, it := range items {\n"
+            "\t\t\tif _, ok := it.(string); !ok {\n"
+            '\t\t\t\treturn false, fmt.Errorf("%s holds an item that is not a string", at)\n'
+            "\t\t\t}\n"
+            "\t\t\titems[i] = redactedNodeMetadataValue\n"
+            "\t\t}\n",
+            h.go_function_body(source, "redactKCCValue"),
         )
         # The annotation values a read keeps: Config Connector's settings, by exact key.
         kept = re.search(r"var kccSettingAnnotations = sets\.New\(\n(.*?)\n\)\n", source, re.S)
