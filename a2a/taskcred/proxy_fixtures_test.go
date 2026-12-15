@@ -503,6 +503,8 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(refused("a target with a location and no cluster", projectTarget(`{"project":"proj-a","location":"us-central1"}`)))
 	add(refused("a target with a cluster and no location", projectTarget(`{"project":"proj-a","cluster":"cluster-a"}`)))
 	add(refused("a target with a location, an empty cluster key", projectTarget(`{"project":"proj-a","location":"us-central1","cluster":""}`)))
+	add(refused("a target with an empty location key, a cluster", projectTarget(`{"project":"proj-a","location":"","cluster":"cluster-a"}`)))
+	add(refused("a project target with repo_read", projectTarget(`{"project":"proj-a"},"repo_read":true`)))
 	add(refused("a target with no project", projectTarget(`{"location":"us-central1","cluster":"cluster-a"}`)))
 	add(refused("a project target with an empty project", projectTarget(`{"project":""}`)))
 	add(refused("an empty target object", projectTarget(`{}`)))

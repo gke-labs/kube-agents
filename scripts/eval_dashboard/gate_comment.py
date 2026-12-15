@@ -66,6 +66,11 @@ run.html and the incident brief use -- decides per case whether it is
 during grading), `not-independent` (an earlier repetition's leftovers, set
 aside) or unexplained; this module only phrases it.
 
+A red or not-evaluated run that replayed recorded answers for some cases
+(EVAL_REPLAY_PRESUBMIT; classify.py's per-case `replay`) gets one more
+neutral line saying so, with the run link: no case, count or reason (the
+run page carries the counts). It changes nothing else the comment says.
+
 One comment per pull request, found by a hidden marker and edited in place
 on later runs; a build already commented on is never commented on twice.
 Posting is `gh api` with the workflow's GITHUB_TOKEN (ghcli.py); a failure
@@ -193,6 +198,9 @@ BOX_LOST = (
 BOX_LOST_EVENT = " — part of a build-cluster event: {runs} runs on {prs} PRs"
 BOX_LOST_SOME = " — one of {runs} runs on {prs} PRs that lost their build node"
 LINK_DETAILS = "[Details →]({url})"
+# The replay line's own link text: on a not-evaluated run the box above
+# already ends with LINK_DETAILS to the same page.
+LINK_REPLAY = "[Replay counts →]({url})"
 FOOTER_LOST = "Ran {minutes} min before the node went away · [build log]({url})"
 # The deadline-kill comment (#1894): Prow ended the run at the job timeout with
 # no verdict. While health.json's condition is deadline_kill, the gate is down
@@ -261,6 +269,14 @@ BOX_NOT_EVALUATED_COLLAPSED = " Other cases also went red on this run; the run p
 FOOTER_NOT_EVALUATED = "Ran {minutes} min · [build log]({url})"
 CONDITION_STORM = health.STORM
 FOOTER = "Run {minutes} min · [build log]({url})"
+# Replay in presubmits (EVAL_REPLAY_PRESUBMIT, hack/replay-proxy/README.md):
+# one line for the build when a case's repetitions carry classify.py's
+# `replay` marker. Outcome words and the run link only: no case, count or
+# reason, as for the rest of this public comment (.agents/rules/
+# public_surfaces.md); the run page names the cases and their counts.
+REPLAY_MARK = "↺"
+REPLAY_SERVED = "Some requests on this run were served from replay."
+REPLAY_UNAVAILABLE = "Replay counts are unavailable for part of this run."
 
 UTC = timezone.utc
 
@@ -441,8 +457,27 @@ def health_box(red: Red, health_doc: dict) -> str:
     return "> " + " ".join(sentences + [" · ".join(links)])
 
 
+def replay_lines(cases: list[dict], build_id: str) -> list[str]:
+    """The replay line and its blank line, or nothing when no case carries
+    a replay marker (replay off, or every request live). Display only:
+    nothing the heading or the box says depends on it."""
+    markers = [c.get("replay") for c in cases if isinstance(c.get("replay"), dict)]
+    served = any(m.get("served") for m in markers)
+    unavailable = any(m.get("unavailable") for m in markers)
+    if not served and not unavailable:
+        return []
+    sentences = [REPLAY_MARK]
+    if served:
+        sentences.append(REPLAY_SERVED)
+    if unavailable:
+        sentences.append(REPLAY_UNAVAILABLE)
+    sentences.append(LINK_REPLAY.format(url=post_health.run_link(build_id)))
+    return [f"> {' '.join(sentences)}", ""]
+
+
 def render_comment(red: Red, health_doc: dict) -> str:
     lines = [MARKER, HEADING_HARD if red.hard else HEADING, "", health_box(red, health_doc), ""]
+    lines += replay_lines(red.cases, red.run.build_id)
     # No grading text: the check's reason (`reps[].reason`) and the agent's
     # words (`reps[].excerpt`) are the detail the smoke keeps off the public
     # record (docs/ci-health.md, "The smoke lanes log to"). The run link in
@@ -557,6 +592,7 @@ def render_not_evaluated_comment(run: health.Run, verdict: dict, health_doc: dic
         "",
         f"> {box} {' · '.join(links)}",
         "",
+        *replay_lines(list(verdict.get("cases") or []), run.build_id),
         FOOTER_NOT_EVALUATED.format(minutes=minutes, url=build_url(run)),
     ]
     return "\n".join(lines) + "\n"

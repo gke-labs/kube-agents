@@ -17,7 +17,8 @@ checked in the code and what was not. Nothing here is a proposal.
   merged. [The proxy and its gate](#the-proxy-and-its-gate) has the facts of the proxy.
 - The task credential names the target as project, location and cluster, or as a project alone
   (#6667). Both verifiers refuse another key and any other key set, and nothing mints a project
-  target yet; every consumer of the target refuses one.
+  target yet. `kube-proxy` and the worker's loopback refuse one; the broker confines one to its
+  project (rows 5 to 8 of [`profile-reads-with-no-cluster.md`](profile-reads-with-no-cluster.md)).
 - The profile role reaches five routes: `/v1/exec`, the documentation relay, the audit-report
   store, the version-control verbs, and the Cloud API relay for six reads on the project of the
   task. The relay is later than the check that this document records.
