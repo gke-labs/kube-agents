@@ -332,6 +332,7 @@ func TestTheVerifierListsTheSecondKeyTheSecretHolds(t *testing.T) {
 		{"a previous slot that is not a public cluster key", map[string]string{a2aCapSigningPreviousPubKey: "not-a-key"}, active.Public},
 		{"a slot holding a user key, which the verifier refuses", map[string]string{a2aCapSigningPreviousPubKey: userPub, a2aCapSigningNextPubKey: userPub}, active.Public},
 		{"a slot repeating the active key", map[string]string{a2aCapSigningPreviousPubKey: active.Public}, active.Public},
+		{"a next slot repeating the active key", map[string]string{a2aCapSigningNextPubKey: active.Public}, active.Public},
 		{"no second key", nil, active.Public},
 	} {
 		write(tc.data)
