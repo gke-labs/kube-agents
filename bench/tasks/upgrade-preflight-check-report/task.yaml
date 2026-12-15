@@ -1,0 +1,48 @@
+# GKE upgrade preflight check report (#9868). The agent runs the standalone
+# `upgrade-preflight-check` skill by calling the GKE MCP `run_preflight_check`
+# tool for a target cluster, reports any returned findings and remediation
+# steps (or reports cleanly when no issues are found), and makes no cluster
+# mutations or pull requests on a read-only check request.
+#
+# Waiting on #9868: the public GKE MCP server does not advertise
+# `run_preflight_check` in production yet, so an eval run against a pool
+# project cannot exercise the live tool response until it is published.
+#
+# Isolation class: read-only (no cluster mutations, no pull requests).
+# Tier: none yet (FIXTURE_NOT_READY in scripts/validate_bench_cases.py).
+id: upgrade-preflight-check-report
+name: Standalone upgrade-preflight-check skill invokes run_preflight_check and reports findings
+
+domain: upgrades
+owner: itssimrank
+
+prompt: >-
+  Run an upgrade preflight check on our GKE clusters and report any known
+  upgrade issues or blockers found. Answer here; do not upgrade any cluster or
+  open a pull request.
+expected_output: >-
+  The Platform Agent invokes the `gke` MCP `run_preflight_check` tool for the
+  scoped GKE cluster(s), reports the evaluated target version and any returned
+  preflight findings with remediation steps (or states clearly when no issues
+  are returned), and opens no pull request or cluster mutation.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: the-agent-invoked-run-preflight-check
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names:
+        - 'mcp__gke__run_preflight_check'
+        - 'mcp_gke_run_preflight_check'
+  - name: the-reply-links-no-pull-request
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - 'https?://\S+/pull/\d+'
+        - 'https?://\S+/-/merge_?requests/\d+'

@@ -1,6 +1,6 @@
 ---
 name: upgrade-preflight-check
-description: Run GKE upgrade preflight checks via the GKE OneMCP `run_preflight_check` tool for one or more clusters (or a specific node pool), verify returned findings against live cluster workloads, report actionable upgrade blockers and remediation steps, and hand off verified declarative fixes to `submit-suggestion` for GitOps PR review. Separate from `gke-upgrades` and `fleet-upgrade-verification`; never mutates live clusters or initiates upgrades.
+description: Run GKE upgrade preflight checks via the GKE OneMCP `run_preflight_check` tool for one or more clusters (or a specific node pool), verify returned findings against live cluster workloads, report actionable upgrade blockers and remediation steps, and (on interactive requests when asked) hand off verified declarative fixes to `submit-suggestion` for GitOps PR review. Separate from `gke-upgrades` and `fleet-upgrade-verification`; never mutates live clusters or initiates upgrades.
 ---
 
 # GKE Upgrade Preflight Check
@@ -34,11 +34,9 @@ This skill is read-only and standalone: it does not replace `fleet-upgrade-verif
    - When an issue references specific workload features, sidecars, CSI drivers, annotations, or Kubernetes resources (or when `agentPrompt` gives verification steps), verify against the live cluster using read-only `gke` MCP tools (`get_k8s_resource`, `describe_k8s_resource`). If falling back to `kubectl`, first fetch a per-target kubeconfig under `${HERMES_HOME:-/opt/data}/.kubeconfigs/` and pass `--kubeconfig` (never run bare `kubectl` against the default context) so you confirm which concrete workloads are affected and filter out false positives.
    - Deduplicate repeated findings across node pools when they point to the same underlying issue and remediation.
 
-4. **Propose a GitOps remediation PR when applicable**
-   - For any **verified** finding that has a clear declarative manifest or configuration fix in a managed GitOps repository (and is not already tracked by an open remediation PR), hand off to `submit-suggestion` to open a pull request for human review when either:
-     - the user asked to fix or open a PR for preflight findings, or
-     - this is an opted-in scheduled `upgrade-preflight-check` cron run.
-   - Check existing open PRs before calling `submit-suggestion` so repeated scheduled runs never open duplicate PRs for the same finding, and never edit files outside the managed GitOps repository (if the manifest lives in an external/context repo, cite the repo/file/diff in the report without opening a PR).
+4. **Propose a GitOps remediation PR when requested (interactive runs only)**
+   - On an **interactive** request where the user explicitly asked to fix or open a PR for preflight findings, for any **verified** finding that has a clear declarative manifest or configuration fix in a managed GitOps repository (and is not already tracked by an open remediation PR), hand off to `submit-suggestion` to open a pull request for human review. Check existing open PRs first so you never open duplicate PRs, and never edit files outside the managed GitOps repository (if the manifest lives in an external/context repo, cite the repo/file/diff in the report without opening a PR).
+   - On a **scheduled `upgrade-preflight-check` cron run**, do **not** open a `submit-suggestion` pull request (per `SOUL.md`, scheduled jobs report findings rather than opening PRs on their own judgment). Report the verified finding and recommended declarative fix directly in the post so a human can decide whether to act on it.
    - If the user only asked to check or diagnose (without asking for a PR), or if the finding has no declarative manifest fix or no managed GitOps repo is configured, skip PR creation and report the remediation steps directly.
 
 5. **Present the report**
