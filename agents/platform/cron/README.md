@@ -292,9 +292,11 @@ marker included. A run given the script parameter `dry_run` (`KA_PARAM_DRY_RUN`
 set to anything but `0`, `false`, `no`, `off` or empty) is the same dry run for a
 canary beside the Hermes job: it prints only `[SILENT]`, and its preview goes to
 stderr, which the gateway's script mode does not keep. A failed tick still prints
-its line, led by `dry run:`, so the canary cannot mistake a failed tick for a
-quiet one, and with no failure marker it does so on every failed run. A project
-the dry run could not read is only in the preview, so on stderr.
+its line on stdout, so a failed tick is not read as a quiet one; the line is led
+by `dry run:` so it is not taken for the real job's, and with no failure marker it
+is printed on every failed run. A dry run does not name a project it could not
+read (that only holds back retirement), so a partly read canary run looks quiet;
+a run that read no project fails, and says so.
 
 Daily at 10:10 UTC, after the morning audits and before the US day; the
 version table is a handful of `gcloud` list calls and the readiness report
@@ -388,7 +390,7 @@ and on a Saturday `gcloud projects describe` fails, the number's run is booked a
 read; name the project by its id alone to avoid both. The script writes the technical report under `upgrade-readiness/weekly/` beside the
 watch's ledger, keeps the newest eight runs, and places a copy of `latest.md` and `latest.json` in
 the sandbox at `/opt/data/upgrade-readiness/weekly/` so the agent can read it when asked. It prints
-only `[SILENT]` on success (silence on Hermes, and under an AgentSchedule with `delivery.silentWhenClean: true`): the brief speaks for the week and the queue for each finding. `--dry-run`, or the script parameter `dry_run` read as the watch reads it, runs the reports and registers and writes nothing. A project it could
+only `[SILENT]` on success (silence on Hermes, and under an AgentSchedule with `delivery.silentWhenClean: true`): the brief speaks for the week and the queue for each finding. `--dry-run` runs the reports and prints the summary without registering or writing anything; the script parameter `dry_run`, read as the watch reads it, does the same with the summary on stderr, only `[SILENT]` on stdout, and a failure line led by `dry run:`. A project it could
 not read is one line naming it; a batch the findings queue refused, or a sandbox copy that failed,
 is one line each, since both leave the week's findings where the brief cannot act on them; a
 failure of the run is one line, once per distinct failure (numbers aside), with the recovery line

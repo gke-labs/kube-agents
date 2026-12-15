@@ -1284,6 +1284,12 @@ class DryRun(Base):
         self.assertNotIn(SILENT, out)
         self.assertFalse(self.marker().exists(), "a dry run writes no failure marker")
 
+    def test_a_hand_dry_run_that_fails_prints_the_plain_line_without_the_canary_prefix(self) -> None:
+        with mock.patch.object(watch, "decide", side_effect=RuntimeError("boom")):
+            code, out, _ = run_main_split(FakeSandbox(envelope([member("a", "lagging")])), ["--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("**The upgrade readiness check didn't run today.**"), out)
+
     def test_the_parameter_unset_is_a_real_run(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("KA_PARAM_DRY_RUN", None)

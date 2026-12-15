@@ -992,6 +992,12 @@ class TheTick(unittest.TestCase):
         self.assertTrue(out.startswith(f"{watch.DRY_RUN_FAILED_PREFIX}**The weekly upgrade readiness review didn't run.**"), out)
         self.assertNotIn(SILENT, out)
 
+    def test_a_hand_dry_run_that_fails_prints_the_plain_line_without_the_canary_prefix(self):
+        with mock.patch.object(watch, "run_report", side_effect=RuntimeError("sandbox exited 255 without a report")):
+            code, out, _ = self.run_main_split("--dry-run")
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("**The weekly upgrade readiness review didn't run.**"), out)
+
     def test_a_failure_is_said_once_then_the_recovery(self):
         with mock.patch.object(watch, "run_report", side_effect=RuntimeError("sandbox exited 255 without a report")):
             code, chat, log = self.run_main_split()

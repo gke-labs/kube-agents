@@ -75,7 +75,7 @@ reports and prints the summary without registering or writing anything.
 The script-run parameter ``dry_run`` (``KA_PARAM_DRY_RUN``) is the same dry
 run with the summary on stderr and only ``[SILENT]`` on stdout; a failed run
 still prints its line on stdout, led by ``dry run:``. A project it could not
-read is in the summary, so on stderr only.
+read, when it read others, is in the summary, so on stderr only.
 
 ``UPGRADE_READINESS_PROJECTS``, ``UPGRADE_READINESS_WATCH_HOME``,
 ``SESSION_KV_ENDPOINT`` and ``SESSION_KV_API_KEY`` are read as the watch and the
