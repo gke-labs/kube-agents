@@ -433,10 +433,11 @@ class RosterPageTest(unittest.TestCase):
         dates = render.demotion_dates(REPO_ROSTER_DOC)
         self.assertEqual(dates.get("compliance-rbac-overgrant"), "2026-09-02")
         self.assertEqual(dates.get("rca-remediation-pr"), "2026-09-02")
-        # Its hold-out bullet (demoted 10-17, #3120) left the page with its
-        # return to the roster on 2026-10-26, and its "Admitted on the record
-        # since the split" bullets carry no "demoted <date>" phrase.
-        self.assertIsNone(dates.get("pdb-remediation-pr"))
+        # Its first hold-out bullet (demoted 10-17, #3120) left the page with
+        # its return to the roster on 2026-10-26; a new one dates its second
+        # demotion (#9784), and its "Admitted on the record since the split"
+        # bullets carry no "demoted <date>" phrase to override it.
+        self.assertEqual(dates.get("pdb-remediation-pr"), "2026-12-15")
         self.assertEqual(dates.get("consistency-authorized-networks-probe"), "2026-10-21")  # #3598
 
     def test_case_status_rules(self):
