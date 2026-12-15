@@ -51,7 +51,9 @@ func TestTheScheduledChannelShowsEachReportOnlyToWhoMayReadIt(t *testing.T) {
 			"morning-check.t-user-nocreat": noCreator,
 		}},
 		// bob is listed at alice's tier, carol at another; dave is unlisted,
-		// at the default read tier like the second user run.
+		// at the default read tier like the second user run. No membership
+		// entry can list a console login before #9346; the rule is held here
+		// for when one can.
 		tiers: map[TaskRequester]string{bob: "ops", carol: "admin"},
 	}
 	for _, c := range []struct {
@@ -126,8 +128,13 @@ func TestAReportPageIsBoundedAndNewestFirst(t *testing.T) {
 		t.Fatalf("page = %v", got)
 	}
 	ans = consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadScheduled, crAsk(t, lib.ConsoleReadAsk{Token: tok, Limit: 3}))
-	if got := strings.Join(reportTasks(ans), ","); got != "t00,t01,t02" {
-		t.Fatalf("limited page = %v", got)
+	if got := strings.Join(reportTasks(ans), ","); got != "t00,t01,t02" || !ans.More {
+		t.Fatalf("limited page = %v, more %v", got, ans.More)
+	}
+	// A page that read every record says there is no more.
+	small := fakeConsoleReader{reports: map[string]map[string]*ScheduledReport{lib.ScheduledReportsBucket: {"audit.t00": recs["audit.t00"]}}}
+	if ans := consoleRead(context.Background(), keys.v, crPS, small, lib.ConsoleReadScheduled, crAsk(t, lib.ConsoleReadAsk{Token: tok})); ans.More || len(ans.Reports) != 1 {
+		t.Fatalf("whole page = %+v", ans)
 	}
 }
 
@@ -172,6 +179,14 @@ func TestTheGatewayReadsTheReportBucketsOnTheBus(t *testing.T) {
 	put(lib.ScheduledReportsBucket, "audit.t1", crReport("audit", "t1", "schedule/audit", lib.TriggerOriginBuiltin, now.Add(-time.Minute)))
 	put(lib.ScheduledReportsBucket, "audit.t2", crReport("audit", "t2", "schedule/audit", lib.TriggerOriginBuiltin, now))
 	put(lib.EventReportsBucket, "k8s-event.t3", crReport("k8s-event", "t3", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, now))
+	// A record that doesn't decode is skipped, not the whole channel.
+	kv, err := r.client.KV(ctx, lib.ScheduledReportsBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.Put(ctx, "audit.t-bad", []byte("not json")); err != nil {
+		t.Fatal(err)
+	}
 	src := gatewayReportSource{r.g}
 	if got := strings.Join(reportTasks(consoleReports(ctx, src, *crPerson("dave"), lib.ConsoleReadScheduled, 0)), ","); got != "t2,t1" {
 		t.Fatalf("scheduled = %v", got)

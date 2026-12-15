@@ -116,6 +116,9 @@ type ConsoleReadAnswer struct {
 	Conversation  *ConsoleConversation     `json:"conversation,omitempty"`
 	Transcript    []ConsoleTranscriptEntry `json:"transcript,omitempty"`
 	Reports       []ConsoleReport          `json:"reports,omitempty"`
+	// More says a report page stopped with records left unread: at its
+	// limit, or at the gateway's scan bound, so older reports may exist.
+	More bool `json:"more,omitempty"`
 }
 
 // ConsoleReport is one unattended run's report, newest first in a page. It

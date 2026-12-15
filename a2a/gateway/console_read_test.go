@@ -100,9 +100,8 @@ func (f fakeConsoleReader) ReportKeys(_ context.Context, bucket string) ([]repor
 func (f fakeConsoleReader) Report(_ context.Context, bucket, key string) (*ScheduledReport, error) {
 	return f.reports[bucket][key], nil
 }
-func (f fakeConsoleReader) ExplicitTier(p TaskRequester) (string, bool) {
-	t, ok := f.tiers[p]
-	return t, ok
+func (f fakeConsoleReader) ExplicitTier(p TaskRequester) string {
+	return f.tiers[p]
 }
 
 func (f fakeConsoleReader) Sessions(context.Context) ([]*SessionRecord, error) {

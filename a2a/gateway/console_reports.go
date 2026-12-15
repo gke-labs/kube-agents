@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -23,7 +24,10 @@ import (
 //     admits;
 //   - a user schedule's run: its creator, and people whose tier, from an
 //     explicit membership entry, is the creator's tier. The default tier
-//     every unlisted person gets doesn't count: it would mean everyone;
+//     every unlisted person gets doesn't count: it would mean everyone. No
+//     membership entry lists a console login yet, so until one can (#9346)
+//     only the creator, signed in as the identity that made the schedule,
+//     sees it;
 //   - a record from before the origin field: no one. Without its origin it
 //     can't be told from a user schedule's, so it is never shown wider than
 //     its creator would see it, and it ages out with the bucket.
@@ -39,8 +43,9 @@ const (
 )
 
 // reportKey is one record's key and when it was last written, the order a
-// page is read in: a run's record is written when it ends, and again only
-// while its post settles.
+// page is read in. A run's record is written when it ends and again while
+// its post settles, which is soon after; a terminal redelivered much later
+// can rewrite it then, and that record is read as newer than it is.
 type reportKey struct {
 	key     string
 	written time.Time
@@ -53,9 +58,9 @@ type consoleReportSource interface {
 	ReportKeys(ctx context.Context, bucket string) ([]reportKey, error)
 	// Report reads one record, nil when it has gone.
 	Report(ctx context.Context, bucket, key string) (*ScheduledReport, error)
-	// ExplicitTier is the tier a membership entry lists the person at, and
-	// false when no entry lists them.
-	ExplicitTier(person TaskRequester) (string, bool)
+	// ExplicitTier is the tier a membership entry lists the person at, ""
+	// when no entry lists them (not the default tier they'd run at).
+	ExplicitTier(person TaskRequester) string
 }
 
 type gatewayReportSource struct{ g *Gateway }
@@ -91,16 +96,26 @@ func (s gatewayReportSource) Report(ctx context.Context, bucket, key string) (*S
 	if err != nil {
 		return nil, err
 	}
-	r, _, err := getScheduledReport(ctx, kv, key)
-	if errors.Is(err, jetstream.ErrKeyDeleted) {
+	e, err := kv.Get(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		// Aged out or deleted between the list and the read.
 		return nil, nil
 	}
-	return r, err
+	if err != nil {
+		return nil, err
+	}
+	var r ScheduledReport
+	if err := json.Unmarshal(e.Value(), &r); err != nil {
+		// One record that doesn't decode is skipped, not the whole
+		// channel for everyone until it ages out.
+		s.g.log.Warn("console report skipped: the record does not decode", "bucket", bucket, "key", key, "err", err)
+		return nil, nil
+	}
+	return &r, nil
 }
 
-func (s gatewayReportSource) ExplicitTier(person TaskRequester) (string, bool) {
-	t, ok := s.g.tierMembers[person]
-	return string(t), ok
+func (s gatewayReportSource) ExplicitTier(person TaskRequester) string {
+	return string(s.g.tierMembers[person])
 }
 
 // consoleReports answers the scheduled or alerts op for person.
@@ -123,33 +138,36 @@ func consoleReports(ctx context.Context, src consoleReportSource, person TaskReq
 		}
 		return strings.Compare(a.key, b.key)
 	})
-	tier, listed := src.ExplicitTier(person)
+	tier := src.ExplicitTier(person)
 	out := []lib.ConsoleReport{}
+	more := false
 	for i, k := range keys {
 		if i == consoleReportScanMax || len(out) == limit {
+			// Records are left unread: there may be more to show.
+			more = true
 			break
 		}
 		r, err := src.Report(ctx, bucket, k.key)
 		if err != nil {
 			return unavailable
 		}
-		if r == nil || !visible(r, person, tier, listed) {
+		if r == nil || !visible(r, person, tier) {
 			continue
 		}
 		out = append(out, consoleReportOf(r))
 	}
 	slices.SortStableFunc(out, func(a, b lib.ConsoleReport) int { return b.FinishedAt.Compare(a.FinishedAt) })
-	return lib.ConsoleReadAnswer{Reports: out}
+	return lib.ConsoleReadAnswer{Reports: out, More: more}
 }
 
 // eventReportVisible: every event run's report is the install's, read by
 // everyone the console admits.
-func eventReportVisible(*ScheduledReport, TaskRequester, string, bool) bool { return true }
+func eventReportVisible(*ScheduledReport, TaskRequester, string) bool { return true }
 
 // scheduledReportVisible decides one SCHEDULED_REPORTS record for #scheduled.
 // Only a schedule's own runs are listed: an event run that took a thread
 // delivery is recorded here too, and #alerts lists it from EVENT_REPORTS.
-func scheduledReportVisible(r *ScheduledReport, person TaskRequester, tier string, listed bool) bool {
+func scheduledReportVisible(r *ScheduledReport, person TaskRequester, tier string) bool {
 	if !strings.HasPrefix(r.TriggerName, lib.TriggerSourceSchedule+"/") {
 		return false
 	}
@@ -163,7 +181,7 @@ func scheduledReportVisible(r *ScheduledReport, person TaskRequester, tier strin
 		if *r.Creator == person {
 			return true
 		}
-		return listed && r.Tier != "" && tier == r.Tier
+		return tier != "" && tier == r.Tier
 	default:
 		return false
 	}

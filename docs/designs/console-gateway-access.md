@@ -1141,10 +1141,13 @@ What a reviewer should weigh, stated without softening:
    from `EVENT_REPORTS`, newest first and only what the asker may read. Event runs and built-in
    schedules' runs are readable by everyone the console admits. A user schedule's runs are
    readable by its creator and by people an explicit membership entry lists at the creator's
-   tier; the default tier everyone unlisted gets doesn't count. A record from before the origin
-   field is shown to no one. No answer names a creator or a tier. A creator is the identity that
-   made the schedule, so a person who made one from a chat backend doesn't see its reports in
-   the console until a console login is linked to that identity (#9555).
+   tier; the default tier everyone unlisted gets doesn't count. No membership entry can list a
+   console login until #9346, so until then only the creator sees them, and only signed in as the
+   identity that made the schedule: a person who made one from a chat backend doesn't see its
+   reports in the console until a console login is linked to that identity (#9555). A record
+   from before the origin field is shown to no one. No answer names a creator or a tier. A page
+   holds at most 20 reports, each cut to 6KiB, read newest first by when the record was last
+   written, from at most 500 records; `more` says records were left unread.
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod
