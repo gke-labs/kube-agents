@@ -73,7 +73,9 @@ def _carried_list(repo: str, tag: str, runner):
 
 def _cases(listed, tag: str) -> tuple[str, list[str]]:
     """The graded release and case ids of a carried list; ValueError when it is not one."""
-    if not isinstance(listed, dict) or listed.get(KEY_SCHEMA) != SCHEMA_VERSION or listed.get(KEY_RELEASE) != tag:
+    # bool is an int, and JSON true would equal schema 1.
+    schema = listed.get(KEY_SCHEMA) if isinstance(listed, dict) else None
+    if isinstance(schema, bool) or schema != SCHEMA_VERSION or listed.get(KEY_RELEASE) != tag:
         raise ValueError(f"the list release {tag} carries is not a schema {SCHEMA_VERSION} list for {tag}")
     graded = listed.get(KEY_GRADED_RELEASE)
     cases = listed.get(KEY_CASES)
@@ -81,6 +83,8 @@ def _cases(listed, tag: str) -> tuple[str, list[str]]:
         raise ValueError(f"the list release {tag} carries names no graded release")
     if not isinstance(cases, list) or not all(isinstance(case, str) and CASE_ID_RE.fullmatch(case) for case in cases):
         raise ValueError(f"the list release {tag} carries has no list of case ids")
+    if len(set(cases)) != len(cases):
+        raise ValueError(f"the list release {tag} carries names a case twice")
     return graded, cases
 
 
