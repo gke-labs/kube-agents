@@ -725,3 +725,26 @@ func TestAManagedListIsKeyedPerForge(t *testing.T) {
 		}
 	}
 }
+
+// A project list entry is matched as the broker keys it, never
+// canonicalised again: acme/plans.git.git is keyed acme/plans.git, which no
+// read asks for, so a citation of acme/plans is refused, not counted.
+func TestAProjectListEntryIsNotCanonicalisedAgain(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GITOPS_STATE_PATH", dir)
+	r := startPlannerRig(t, &fakeProjectQuery{resp: plannerReply()})
+	r.g.projectReposFn = nil
+	plans := srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "acme/plans#7"})
+	for name, c := range map[string]struct{ list, want string }{
+		"the broker's spelling": {`[{"type":"github","url":"https://github.com/acme/plans.git"}]`, ""},
+		"a doubled .git":        {`[{"type":"github","url":"https://github.com/acme/plans.git.git"}]`, projectSourceRepoNotListed},
+		"a bare doubled .git":   {`[{"type":"github","url":"acme/plans.git.git"}]`, projectSourceRepoNotListed},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "project_repos"), []byte(c.list), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := projectRecordRefusal(plans, r.g.projectRecallAsker("planner", "", capability.TierRead)); got != c.want {
+			t.Errorf("%s: refusal = %q, want %q", name, got, c.want)
+		}
+	}
+}

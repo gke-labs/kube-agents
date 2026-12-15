@@ -285,6 +285,34 @@
       "github_host": "ghe.example.com",
       "broker": "github:ghe.example.com/acme/app",
       "gateway": "github:ghe.example.com/acme/app"
+    },
+    {
+      "type": "github",
+      "url": "acme/app.git.git",
+      "github_host": "github.com",
+      "broker": "github:github.com/acme/app.git",
+      "gateway": null
+    },
+    {
+      "type": "github",
+      "url": "www.github.com/acme",
+      "github_host": "github.com",
+      "broker": "github:github.com/www.github.com/acme",
+      "gateway": null
+    },
+    {
+      "type": "github",
+      "url": "https://ghe.example.com/acme/app.git.git",
+      "github_host": "ghe.example.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.example.com/acme/app.git.git",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.example.com/acme/app.git",
+      "gateway": null
     }
   ]
 }

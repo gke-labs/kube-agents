@@ -212,6 +212,9 @@ func (g *Gateway) projectRecallAsker(profile string, taskScope capability.Scope,
 	}
 	if slugs, err := g.projectRepos(); err == nil {
 		a.projectOK = true
+		// Each entry is already the broker's lower-cased owner/name: keyed
+		// as it is, never canonicalised again, which could strip a second
+		// .git and count a repository the broker keys under another name.
 		for _, slug := range slugs {
 			if key := memory.GitHubRepoKey(slug); !slices.Contains(a.project, key) {
 				a.project = append(a.project, key)

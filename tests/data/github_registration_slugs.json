@@ -205,6 +205,36 @@
       "url": "https://github.com/acme/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
       "broker": null,
       "gateway": null
+    },
+    {
+      "url": "acme/plans.git.git",
+      "broker": "acme/plans.git",
+      "gateway": null
+    },
+    {
+      "url": "https://github.com/acme/plans.git.git",
+      "broker": "acme/plans.git",
+      "gateway": null
+    },
+    {
+      "url": "acme/plans.GIT.git",
+      "broker": "acme/plans.GIT",
+      "gateway": null
+    },
+    {
+      "url": "www.github.com/acme",
+      "broker": "www.github.com/acme",
+      "gateway": null
+    },
+    {
+      "url": "https://github.com/www.github.com/acme",
+      "broker": "www.github.com/acme",
+      "gateway": null
+    },
+    {
+      "url": "ssh.github.com/acme",
+      "broker": "ssh.github.com/acme",
+      "gateway": null
     }
   ]
 }

@@ -46,7 +46,13 @@ var (
 // a bare owner/name, each with an optional trailing .git or slash.
 func brokerGitHubSlug(raw string) string {
 	host, path, ok := brokerRepoRef(raw)
-	if !ok || (host != "" && host != githubCanonicalHost) || len(strings.Split(path, "/")) != githubRepoPathSegment {
+	segments := strings.Split(path, "/")
+	if !ok || (host != "" && host != githubCanonicalHost) || len(segments) != githubRepoPathSegment {
+		return ""
+	}
+	// The broker keys an owner that is a spelling of github.com, but no
+	// GitHub read ever asks for the key. Left out, it fails closed.
+	if githubHostSpellings[strings.ToLower(segments[0])] {
 		return ""
 	}
 	return strings.ToLower(path)
@@ -90,6 +96,12 @@ func brokerRepoRef(raw string) (host, path string, ok bool) {
 		}
 	}
 	if path == "" {
+		return "", "", false
+	}
+	// A name still ending in .git after the trim is keyed by the broker, but
+	// a request for it reads back without the suffix, so no read ever asks
+	// for that key. Left out, it fails closed.
+	if strings.HasSuffix(strings.ToLower(path), ".git") {
 		return "", "", false
 	}
 	for _, s := range strings.Split(path, "/") {
@@ -170,8 +182,11 @@ func configuredGitHubHost() string {
 	if err != nil {
 		return githubCanonicalHost
 	}
-	host := strings.ToLower(pythonStrip(string(raw)))
-	if !brokerHostnameRE.MatchString(host) || githubHostSpellings[host] {
+	// Non-ASCII is github.com, as Python's lower-casing leaves it a host
+	// the broker's hostname check refuses (Go's folds U+0130 to i).
+	text := pythonStrip(string(raw))
+	host := strings.ToLower(text)
+	if !isASCII(text) || !brokerHostnameRE.MatchString(host) || githubHostSpellings[host] {
 		return githubCanonicalHost
 	}
 	return host
