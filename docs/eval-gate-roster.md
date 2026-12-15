@@ -1051,7 +1051,7 @@ cluster hold (the file's header; `tests/test_replay_lane_roster.py` checks it).
 
 The model rotation runs the GitHub nightly's cases, its main and writers parts, on another agent
 model setup each night. A setup is a provider, a model and a reasoning effort (`low` or `high`). The
-rotation has no list under `hack/eval/`: eight Prow periodics,
+rotation has no list under `hack/eval/`: one Prow periodic per part,
 `ci-kube-agents-eval-model-rotation-lane1-main-a` to `-main-e` and `-writers-a` to `-writers-c`,
 start every night at 09:00 UTC, one for each part of the nightly matrix (`EVAL_NIGHTLY_PART`). Every
 night of a cycle runs one GA release of kube-agents. A cycle is the calendar's two weeks, an A week
@@ -1059,14 +1059,14 @@ and the B week after it, and its release is the newest one tagged before the cyc
 00:00 UTC, so a release published during a cycle waits for the next one. Each job installs that
 release's published images and runs that release's scripts and its part of the nightly tier once per
 case, so a case can be compared across the setups of one cycle, the default model's among them.
-Before the lease each job checks that the release can run there (its scripts, the eight parts' case
+Before the lease each job checks that the release can run there (its scripts, every part's case
 lists, its published images), and a release that fails stops each night red with nothing leased
 until the next cycle or until `rotation.release` names one that passes. The seeded fleet is main's,
 not the release's: `artifacts/release-under-test.json` names the release and lists the fleet files
 and fixture roles that differ from main, and a case on such a role still runs but grades the
 release's expectation against main's fleet, so the read counts it as not measured that night.
 
-All eight parts run the same setup on a night, and a two-week calendar names it. The calendar is the
+Every part run the same setup on a night, and a two-week calendar names it. The calendar is the
 key `rotation.roster` of the Secret `kube-agents-eval-rotation` on the Prow build cluster. No other
 job reads the Secret. It carries one line per night and lane, `<night> <lane> <provider> <model>
 <effort>` or `<night> <lane> skip`. The night is `a-mon` to `a-sun` in an odd ISO week and `b-mon`
@@ -1074,17 +1074,17 @@ to `b-sun` in an even one, so the calendar repeats every two weeks with no edits
 ISO weeks two A weeks fall together, and week 53 is a cycle of one week. A `skip` night ends before
 any download or lease. Before the lease every night checks every line's night and lane and all of
 lane 1's lines, so a malformed line on any night stops every night until it is fixed. These jobs are
-lane 1; another lane would be another eight jobs with its own lines. A second key of the same
+lane 1; another lane would be another set of jobs with its own lines. A second key of the same
 Secret, `rotation.endpoints`, lists for each model on the inference servers its served name, its
-path and its count of cases at once for each part (the servers get up to eight times that), and is
+path and its count of cases at once for each part (the servers get up to that count times the number of parts), and is
 read only when a lane 1 line names the provider `openai_compatible`. A line may also name, with
 `address_key=`, a key `rotation.address.<label>` that holds the address of a server outside the pool
-projects, and, with `max_tokens=`, the output budget the install asks the model for on each request.
+projects, and, with `max_tokens=`, the output budget the install asks the model for on each request that names none.
 The key `rotation.release` holds one line `X.Y.Z` and names the cycle's release in place of the rule
 for as long as it is there.
 
 The build's colour is not the verdict: it follows the gate's rungs, which were built for the main
-model. The verdict is a person's read of the eight parts, each case against the other setups of the
+model. The verdict is a person's read of the parts, each case against the other setups of the
 same cycle on the same release. The rotation appends nothing to the evidence store and
 publishes no dashboard; its record is each build's result files in the log bucket. The job
 definitions, with the calendar's format, are in
