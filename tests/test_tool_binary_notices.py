@@ -73,6 +73,8 @@ REPLACEMENT_VERSION = "v1.0.1"
 UNIDENTIFIED = "example.org/unidentified"
 UNIDENTIFIED_VERSION = "v0.4.0"
 UNIDENTIFIED_LICENSE = "a short license notice\n"
+# A file with a license in it whose name is not a license name.
+UNNAMED_LICENSE_FILE = "README.md"
 #: The zip file of the program's module, as the fake go names it.
 ZIP_BYTES = b"the zip file of the program's module\n"
 SOURCE_FILE = f"source/program-{PROGRAM_VERSION}.zip"
@@ -221,9 +223,9 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         self._write_answers()
         (self.fixture / "buildinfo").write_text(_build_info(modules=((UNIDENTIFIED, UNIDENTIFIED_VERSION),)))
 
-    def _except(self, version: str = UNIDENTIFIED_VERSION, spdx: str = ALLOWED_SPDX, text: str = UNIDENTIFIED_LICENSE, module: str = UNIDENTIFIED) -> None:
+    def _except(self, version: str = UNIDENTIFIED_VERSION, spdx: str = ALLOWED_SPDX, text: str = UNIDENTIFIED_LICENSE, module: str = UNIDENTIFIED, file: str = "LICENSE") -> None:
         digest = hashlib.sha256(text.encode()).hexdigest()
-        (self.tools / EXCEPTIONS).write_text(f"# a comment\n\n{module}@{version} {spdx} {digest} LICENSE\n")
+        (self.tools / EXCEPTIONS).write_text(f"# a comment\n\n{module}@{version} {spdx} {digest} {file}\n")
 
     def _run(self, *options: str) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -409,6 +411,29 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         self.assertEqual((self.out / "third_party" / UNIDENTIFIED / "LICENSE").read_text(), UNIDENTIFIED_LICENSE)
         for line in self._calls():
             self.assertTrue(line.endswith(f"--ignore {UNIDENTIFIED}") or f"--ignore {UNIDENTIFIED} " in line, line)
+
+    def test_the_file_of_an_exception_is_saved_whatever_its_name(self) -> None:
+        """A license in a file that has no license name, such as a README: the file that the line names is the one saved."""
+        self._add_unidentified()
+        (self.sources / UNIDENTIFIED / "LICENSE").rename(self.sources / UNIDENTIFIED / UNNAMED_LICENSE_FILE)
+        self._except(file=UNNAMED_LICENSE_FILE)
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._files(UNIDENTIFIED), [UNNAMED_LICENSE_FILE])
+        self.assertEqual((self.out / "third_party" / UNIDENTIFIED / UNNAMED_LICENSE_FILE).read_text(), UNIDENTIFIED_LICENSE)
+
+    def test_a_file_of_an_exception_below_the_top_directory_stops_the_save(self) -> None:
+        self._add_unidentified()
+        (self.sources / UNIDENTIFIED / "LICENSES").mkdir()
+        (self.sources / UNIDENTIFIED / "LICENSES" / "Apache-2.0.txt").write_text(UNIDENTIFIED_LICENSE)
+        self._except(file="LICENSES/Apache-2.0.txt")
+        self._assert_stops("is not in the top directory of the module")
+
+    def test_a_module_of_the_binary_with_an_empty_license_directory_stops_the_save(self) -> None:
+        """go-licenses saved a directory for the module and no file in it."""
+        (self.fixture / "saved" / PLAIN / "LICENSE").unlink()
+        self._write_answers()
+        self._assert_stops(f"no license was saved for {PLAIN}@{PLAIN_VERSION}")
 
     def test_a_line_for_a_module_that_the_binary_does_not_link_has_no_effect(self) -> None:
         self._except(module="example.org/elsewhere")

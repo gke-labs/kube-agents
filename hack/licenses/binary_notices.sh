@@ -201,7 +201,12 @@ fi
 NOTICES_FOR="$NOTICES_FOR_TOOL" "$here/notices.sh" save "$module_dir" "$out" "$package"
 
 while IFS="$tab" read -r path version _; do
-  [ -d "$out/$THIRD_PARTY_DIR/$path" ] || fail "no license was saved for $path@$version"
+  # A file at or below the directory: go-licenses names the directory of a
+  # license for the packages that share it, which can be below the module
+  # path. A directory with no file has no license.
+  saved=""
+  if [ -d "$out/$THIRD_PARTY_DIR/$path" ]; then saved=$(find "$out/$THIRD_PARTY_DIR/$path" -type f); fi
+  [ -n "$saved" ] || fail "no license was saved for $path@$version"
 done < "$tmp/$MODULES_FILE"
 
 source_file=""

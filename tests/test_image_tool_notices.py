@@ -47,8 +47,8 @@ ROOT_AND_PARENTS = frozenset({LICENSES_ROOT, *(str(parent) for parent in pathlib
 COMMAND_END = re.compile(r"&&|\|\||[;|&]")
 #: What follows a command whose failure fails the RUN: `&&`, or the end of the RUN. After `||` or `;` the RUN goes on.
 THEN_OR_END = re.compile(r"\s*(?:&&|$)")
-#: An end of a command that is not `&&`: `||`, `;`, `|`, or `&`.
-NOT_THEN = re.compile(r"\|\||;|\||(?<!&)&(?!&)")
+#: An end of a command that is not `&&`: `||`, `;`, `|`, or `&`. The `&` of a redirection (`2>&1`) ends no command.
+NOT_THEN = re.compile(r"\|\||;|\||(?<![&<>])&(?!&)")
 #: A chmod option that makes it recursive: `--recursive`, or an `R` in a cluster of short options (`-R`, `-Rf`, `-fR`). No mode has an `R`.
 RECURSIVE_OPTION = re.compile(r"--recursive|-[A-Za-z]*R[A-Za-z]*")
 #: The actions of `find` that run a command for each file found.
@@ -425,6 +425,14 @@ class ImageToolNoticesTest(unittest.TestCase):
                         with self.subTest(name, download=download.file):
                             self.assertNotEqual(changed, text)
                             self.assertNotEqual(faults(changed, tool), [])
+
+    def test_the_ends_of_a_command_that_are_not_and(self):
+        for kept in ("a && b", "a >/dev/null 2>&1 && b", "a >&2", "a <&0 && b"):
+            with self.subTest(kept):
+                self.assertIsNone(NOT_THEN.search(kept))
+        for refused in ("a || true", "a ; true", "a | cat", "a & b", "a &>/dev/null"):
+            with self.subTest(refused):
+                self.assertIsNotNone(NOT_THEN.search(refused))
 
     def test_no_step_changes_the_mode_of_the_whole_notices_directory(self):
         # A recursive chmod of the root rewrites the notices of every earlier layer into its own layer.

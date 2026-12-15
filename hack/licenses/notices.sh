@@ -151,6 +151,13 @@ if [ "$notices_for" = "$NOTICES_FOR_TOOL" ]; then
       echo "notices.sh: $EXCEPTIONS_FILE: '$excepted $spdx $digest $file $rest' is not '<module>@<version> <SPDX ID> <sha256> <file>'" >&2
       exit 1
     fi
+    # The file is in the top directory of the module: its copy has that name beside the module's other notices.
+    case $file in
+      */*)
+        echo "notices.sh: $EXCEPTIONS_FILE: the file '$file' of $excepted is not in the top directory of the module" >&2
+        exit 1
+        ;;
+    esac
     # A module that is not in this build has no version here: the line is for another program.
     found=$(go list -m -f "$GO_LIST_VERSION_FORMAT" "$module" 2>/dev/null) || continue
     module_dir=${found#*"$tab"}
@@ -170,7 +177,7 @@ if [ "$notices_for" = "$NOTICES_FOR_TOOL" ]; then
       echo "notices.sh: $module_dir/$file is not the file with the SHA-256 that $EXCEPTIONS_FILE has for $excepted" >&2
       exit 1
     fi
-    printf '%s\t%s\n' "$module" "$module_dir" >> "$tmp/$EXCEPTED_FILE"
+    printf '%s\t%s\t%s\n' "$module" "$module_dir" "$file" >> "$tmp/$EXCEPTED_FILE"
     set -- "$@" --ignore "$module"
   done < "$tmp/$EXCEPTED_FILE.lines"
 fi
@@ -229,10 +236,13 @@ if [ "$notices_for" = "$NOTICES_FOR_TOOL" ]; then
   done < "$tmp/$SAVED_FILE.removed"
   # Each directory that is now empty, the deepest first; rmdir leaves the others.
   find "$out/$THIRD_PARTY_DIR" -depth -type d -exec rmdir {} \; 2>/dev/null || true
-  # The license and notice files of each module with a line in the list of
-  # exceptions, which go-licenses did not save.
-  while IFS="$tab" read -r module module_dir; do
+  # The file that the line names, and the other license and notice files, of
+  # each module with a line in the list of exceptions, which go-licenses did
+  # not save.
+  while IFS="$tab" read -r module module_dir excepted_file; do
     mkdir -p "$out/$THIRD_PARTY_DIR/$module"
+    # The file the line names, whatever its name: it is the license that a person read.
+    cp "$module_dir/$excepted_file" "$out/$THIRD_PARTY_DIR/$module/$excepted_file"
     LC_ALL=C ls "$module_dir" > "$tmp/$NAMES_FILE"
     LC_ALL=C grep -i -E "$LICENSE_FILE_NAME" "$tmp/$NAMES_FILE" > "$tmp/$LICENSE_NAMES_FILE.named" || [ $? -eq "$GREP_NO_MATCH" ]
     LC_ALL=C grep -v -i -E "$NOT_TEXT_SUFFIX" "$tmp/$LICENSE_NAMES_FILE.named" > "$tmp/$LICENSE_NAMES_FILE" || [ $? -eq "$GREP_NO_MATCH" ]
