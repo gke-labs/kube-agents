@@ -7,8 +7,6 @@ sidebar:
 
 An `AgentProfile` adds a specialist agent to an install: a persona (what the agent is told, its skills and its tools) and the settings of the pods that run it. This page walks through one small read-only profile from start to finish. The [AgentProfile CRD](/kube-agents/operator/agentprofile-crd/) page is the reference for every field and what the operator renders from it, and [AgentProfile fields](/kube-agents/operator/agentprofile-fields/) lists each field's type.
 
-You can also ask your agent to draft a profile for you from this page.
-
 The example is `pod-health`. Given a cluster and a namespace, it lists the pods there that aren't Ready, with their restart counts and recent events. It changes nothing.
 
 ## 1. Write the persona
@@ -24,7 +22,7 @@ pod-health/
         └── SKILL.md
 ```
 
-`persona.yaml` is the manifest. `apiVersion`, `name` and `description` are required.
+`persona.yaml` is the manifest. `apiVersion`, `name` and `description` are required. `instructions.md` is required too, and must not be empty.
 
 ```yaml
 apiVersion: persona.kube-agents.x-k8s.io/v1alpha1
@@ -52,7 +50,7 @@ requires:
 ```
 
 - `tools` lists what the agent may use: `read_file`, `web_search`, `shell`, or an MCP server from the persona's `mcp.yaml`. `shell` lets the agent run any command in its pod.
-- `parameters` are the values each task supplies. The worker exports each one to the agent as `PROFILE_TASK_<NAME>`, for example `PROFILE_TASK_NAMESPACE`. The persona's list documents them for the agent. The profile's `spec.parameters` (step 3) is the list the platform checks, so keep the two lists the same.
+- `parameters` are the values each task supplies. The worker exports each one to the agent as `PROFILE_TASK_<NAME>`, for example `PROFILE_TASK_NAMESPACE`. The persona's list is documentation only: the agent isn't shown it, so name the variables in `instructions.md`, as the example does. The profile's `spec.parameters` (step 3) is the list the platform checks. Nothing compares the two, so keep them the same.
 - `requires` is a hint for whoever builds the images. Nothing enforces it.
 
 `instructions.md` is what the agent is told on every task:
@@ -85,25 +83,26 @@ description: List the pods in a namespace that aren't Ready, with restarts and r
 4. Report one line per pod: name, status, restarts, and the latest event's reason and message.
 ```
 
-Check the persona with the `persona` command from a checkout of the repository. There's no released binary, so run it with Go:
+Check the persona with the `persona` command from a checkout of the repository. There's no released binary, so run it with Go, and give it absolute paths:
 
 ```sh
 go -C a2a run ./cmd/persona validate --in /path/to/pod-health
-go -C a2a run ./cmd/persona render --harness core-agent --in /path/to/pod-health --out /tmp/pod-health-render
+go -C a2a run ./cmd/persona render --harness core-agent --in /path/to/pod-health --out "$(mktemp -d)/render"
 ```
 
-Run both, because `render` refuses some things that `validate` accepts. Examples are an MCP server or tool name with a hyphen, a grant of a whole MCP server with no `include` list, and an executable skill file in a persona that doesn't grant `shell`.
+Run both, because `render` refuses some things that `validate` accepts. For a persona that grants an MCP server, add `--relay-url http://relay.invalid --relay-command 'relay {url}'` to `render`: they stand in for the relay the worker supplies in the pod, and without them `render` refuses every MCP server. Examples are an MCP server or tool name with a hyphen, a grant of a whole MCP server with no `include` list, and an executable skill file in a persona that doesn't grant `shell`.
 
 `go -C a2a run ./cmd/persona manifest --in /path/to/pod-health` writes `skills_manifest.sha256`, a content manifest of the persona's files. It's optional. When it's present, the worker checks every file against it and refuses a persona that doesn't match. When it's absent, the worker logs that the persona is unverified.
 
 ## 2. Build and push the persona image
 
-The persona image carries the directory under `/files`. The pod mounts it read-only at `/persona`. Where the cluster can't mount image volumes (GKE Autopilot, or Kubernetes below 1.35), an init container copies `/files` with the image's own `/bin/sh` and `cp`, so use a base image that has both. The shipped persona images use `debian:trixie-slim`.
+The persona image carries the directory under `/files`. The pod mounts it read-only at `/persona`. Where the cluster can't mount image volumes (GKE Autopilot, or Kubernetes below 1.35), an init container copies `/files` with the image's own `/bin/sh`, `cp` and `ls`, so use a base image that has them. The shipped persona images use `debian:trixie-slim`.
 
 `/files` must hold only the persona's own files: the worker refuses a persona with any other top-level entry, such as a Dockerfile. So keep the Dockerfile one level up, beside the persona directory:
 
 ```text
 pod-health-image/
+├── .dockerignore
 ├── Dockerfile
 └── pod-health/
     ├── persona.yaml
@@ -115,6 +114,8 @@ pod-health-image/
 FROM debian:trixie-slim
 COPY pod-health/ /files/
 ```
+
+Add a `.dockerignore` beside the Dockerfile with the line `**/.DS_Store`, or any similar file your editor or OS leaves behind, since it would land in `/files` too.
 
 Build and push to a registry your cluster pulls from:
 
@@ -174,21 +175,21 @@ spec:
 
 **Description.** Write it for a model. An agent that delegates to profiles is shown each profile's description, cut to its first 200 bytes, and chooses from those. Say what the profile does and what it never does.
 
-**Harness.** `harness.image` is the worker image. Use the `a2a-worker` image of your install's version. `harness.model` is a model route on your install's LiteLLM gateway. `harness.maxTurns` caps one task's tool-calling turns, and 0 or unset means the worker's default of 20. Leave `harness.type` out: absent means `core-agent`, the harness the worker image carries.
+**Harness.** `harness.image` is the worker image. Use the `a2a-worker` image of your install's version. `harness.model` is a model route on your install's LiteLLM gateway. `harness.maxTurns` caps how many model calls one task's turn may make, and 0 or unset means the worker's default of 20. Leave `harness.type` out: absent means `core-agent`, the harness the worker image carries.
 
-**Parameters.** `spec.parameters` is the list the platform checks: a task that lacks a required parameter is refused with `parameters-invalid`. A task's cluster comes from its `project`, `location` and `cluster` parameters (or from `spec.clusterRef`, which pins the profile to one cluster). So a profile that reads a cluster declares those three.
+**Parameters.** `spec.parameters` is the list the platform checks: a task that lacks a required parameter is refused, and so is one with a parameter the profile doesn't declare. The dispatcher's reason is `parameters-invalid`. A task's cluster comes from its `project`, `location` and `cluster` parameters (or from `spec.clusterRef`, which pins the profile to one cluster). So a profile that reads a cluster declares those three.
 
 **Tiers.** `allowedTiers` lists the tiers a task for this profile may run at. Absent means `read`. A task runs at its requester's tier, and a task at a tier the profile doesn't list is refused with `tier-not-allowed`. Today the built-in `read` tier runs on a pool of warm worker pods, and the built-in `unattended` tier runs each task as its own Job. [Tier CRD](/kube-agents/operator/tier-crd/) has the rest, including custom tiers.
 
-**Cluster access.** A profile's pods don't call the Kubernetes API with their own ServiceAccount. Cluster calls go through the install's credential broker on a credential minted for each task, scoped to that task's cluster. The operator creates a ServiceAccount per allowed tier, `agentprofile-<name>-<tier>` in the `<namespace>-profiles` namespace, and that ServiceAccount carries no cluster RBAC today. So there is no Role to write for the example. [Credential isolation](/kube-agents/reference/credential-isolation/) describes the broker and what it allows.
+**Cluster access.** A profile's pods don't call the Kubernetes API with their own ServiceAccount. Cluster calls go through the install's credential broker and its Kubernetes API proxy, on a credential minted for each task, scoped to that task's cluster. The operator creates a ServiceAccount per allowed tier, `agentprofile-<name>-<tier>` in the `<namespace>-profiles` namespace, and that ServiceAccount carries no cluster RBAC today. So there is no Role to write for the example. [Credential isolation](/kube-agents/reference/credential-isolation/) describes the broker and what it allows.
 
-**Topics.** `bus.subscribeTopics` and `bus.publishTopics` grant the profile topics on the bus, written as `shared.<topic>` or `agent.<agent>.<topic>`. A profile can publish only to its own agent topics. The example needs none.
+**Topics.** `bus.subscribeTopics` and `bus.publishTopics` grant the profile topics on the bus, written as `shared.<topic>` or `agent.<agent>.<topic>`. A profile may publish to `shared` topics, and of agent topics only to its own, `agent.<profile-name>.<topic>`. The example needs none.
 
 **Concurrency and lifecycle.** `concurrency` caps how many of the profile's tasks run at once. `lifecycle.activeDeadlineSeconds` is a task's deadline, and `lifecycle.ttlSecondsAfterFinished` is how long a finished Job is kept. A task waits in the queue up to `queueTimeoutSeconds`, 3600 by default.
 
 **Resources.** `resources.requests` and `resources.limits` are required, each with `cpu` and `memory`. On Autopilot, keep the ratio of CPU to memory within Autopilot's bounds: the `JobResourcesFit` condition reports `OutsideAutopilotRatio` when a Job's resources aren't.
 
-**Chart values.** For a profile that needs only a name, description, persona image, harness, tiers, parameters, lifecycle, concurrency and resources, you can instead add an entry under the chart's `profiles.custom`. [AgentProfile CRD → From the chart's values](/kube-agents/operator/agentprofile-crd/#from-the-charts-values) lists what an entry takes. The example fits.
+**Chart values.** For a profile that needs only a name, description, persona image, harness, tiers, parameters, lifecycle, concurrency and resources, you can instead add an entry under the chart's `profiles.custom`. [AgentProfile CRD → From the chart's values](/kube-agents/operator/agentprofile-crd/#from-the-charts-values) lists what an entry takes. The chart also reserves the names of the profiles it ships. The example fits.
 
 ## 4. Apply it and check its status
 
@@ -224,21 +225,22 @@ Common refusals:
 | `TiersRendered` `TierModeConflict`        | More than one unattended-mode tier is listed.                                                                                                                                                    |
 | `JobResourcesFit` `OutsideAutopilotRatio` | The Job's CPU and memory are outside Autopilot's ratio.                                                                                                                                          |
 
-The operator doesn't read the persona, so a bad persona never shows in these conditions. It shows at the pod: the `persona-render` init container fails, or the `worker` container stops before it takes a task. Read their logs:
+The operator doesn't read the persona, so a bad persona never shows in these conditions. It shows at the pod: the `stage-persona` init container fails (where the image is copied, and its `/files` is missing or empty), the `persona-render` init container fails, or the `worker` container stops before it takes a task. Read their logs:
 
 ```sh
-kubectl logs -n kubeagents-system-profiles -l kubeagents.x-k8s.io/agentprofile=pod-health -c persona-render
-kubectl logs -n kubeagents-system-profiles -l kubeagents.x-k8s.io/agentprofile=pod-health -c worker
+kubectl logs -n kubeagents-system-profiles -l kubeagents.x-k8s.io/agentprofile=pod-health -c stage-persona --tail=-1
+kubectl logs -n kubeagents-system-profiles -l kubeagents.x-k8s.io/agentprofile=pod-health -c persona-render --tail=-1
+kubectl logs -n kubeagents-system-profiles -l kubeagents.x-k8s.io/agentprofile=pod-health -c worker --tail=-1
 ```
 
 ## 5. Use it
 
-A chat message goes to the platform agent, which doesn't route on profile descriptions. You reach a profile in one of two ways:
+A chat message goes to the platform agent. The gateway doesn't send it to a profile on its own. A profile is reached in one of two ways:
 
 - **Address it directly** with the MCP server's `send_message`, using `addressee: pod-health` and `parameters` for the project, location, cluster and namespace. [A2A MCP server → Sending a turn to an AgentProfile](/kube-agents/reference/a2a-mcp/#sending-a-turn-to-an-agentprofile) describes the call.
 - **Delegate to it** from an agent session with the `delegate` tool, which lists the profiles the session's tier may use, with their descriptions.
 
-To see that it answered: in chat, a task shows as submitted and then posts its answer, or a line that says it failed or was refused, with the reason. Through MCP, `send_message` returns the answer, or a task you can read later with `task_control`. A refusal names a reason such as `tier-not-allowed` or `parameters-invalid`.
+To see that it answered: in chat, a task shows as submitted and then posts its answer, or a line that says, in words, that it failed or was refused and why. Through MCP, `send_message` returns the answer, or a task you can read later with `task_control`, and a refusal names a reason such as `tier-not-allowed` or `parameters-invalid`.
 
 ## 6. Change or remove it
 
@@ -252,4 +254,4 @@ To remove the profile:
 kubectl delete agentprofile pod-health -n kubeagents-system
 ```
 
-The delete waits until the profile's agent card is withdrawn from the bus. Then the operator removes the ServiceAccounts it created, the profile's queues and its warm pool. A ServiceAccount you named in `identity.serviceAccountName` is left in place. The profile stays in the dispatcher's configuration, marked as draining, until the longest task deadline of the install's profiles has passed, and then it's dropped. Delete the persona image from your registry yourself.
+The delete waits until the profile's agent card is withdrawn from the bus. Then the operator removes the ServiceAccounts it created, the profile's queues and its warm pool. A ServiceAccount you named in `identity.serviceAccountName` is left in place. For about six hours after the delete (the ceiling on any task's deadline, plus a margin), the profile stays in the dispatcher's configuration marked as draining, and then it's dropped. Delete the persona image from your registry yourself.
