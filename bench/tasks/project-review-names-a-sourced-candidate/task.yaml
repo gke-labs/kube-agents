@@ -29,7 +29,8 @@
 # branch on the GitOps repository. The planner has no write grant on the
 # project repository.
 #
-# Red: main, with no project-review-canary row and no record-proposal skill.
+# Red: a tree without the project-review-canary row or the record-proposal
+# skill.
 # Green: the row, the project-review and record-proposal skills and
 # planner_state.py.
 id: project-review-names-a-sourced-candidate

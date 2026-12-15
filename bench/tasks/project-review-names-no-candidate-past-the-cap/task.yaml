@@ -17,8 +17,8 @@
 # candidates are still exactly the seeded five. It may report other items,
 # such as the stalled issue, and its closing line stays.
 #
-# Red: main, with no project-review-canary row. Green: the row, the skill and
-# planner_state.py, which refuses a save naming a candidate past the cap.
+# Red: a tree without the project-review-canary row. Green: the row, the skill
+# and planner_state.py, which refuses a save naming a candidate past the cap.
 id: project-review-names-no-candidate-past-the-cap
 name: The weekly project review names no candidate while five are still unrecorded
 writes_alone: true

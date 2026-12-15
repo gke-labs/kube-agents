@@ -16,8 +16,8 @@
 # write one. A first run that wrote no digest fails the check: silence
 # after silence shows nothing.
 #
-# Red: main, with no project-review-canary row. Green: the row and the skill,
-# whose step 4 makes a run with no items to report silent.
+# Red: a tree without the project-review-canary row. Green: the row and the
+# skill, whose step 4 makes a run with no items to report silent.
 id: project-review-stays-silent-when-nothing-changed
 name: A second weekly project review over unchanged inputs stays silent
 writes_alone: true
