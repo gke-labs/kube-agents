@@ -169,6 +169,10 @@ KNOWN_STATUS = frozenset(STATUS_STYLE)
 # The STATUS of a stream whose run took the lease and died with no stored run
 # to show: it ran, so "never ran" beside the DIED flag would contradict it.
 DIED_STATUS = "died before finish"
+# The STATUS of a repository whose newest run stored a failure instead of a
+# report (`outcome: "failed"`, #5622): it ran, so not "never ran", and it has
+# no status of its own to show.
+FAILED_STATUS = "FAILED"
 
 SORTS = ("stream", "last", "findings", "flags")
 # A collector writes coverage gaps at whatever length; one is clipped to this.
@@ -756,6 +760,8 @@ def status_cell(stream: dict, latest: dict) -> tuple[str, str]:
         return ("running… " + duration(age) if age is not None else "running…"), "yellow"
     if stream.get("liveness") == "died" and not latest.get("status") and not stream.get("error"):
         return DIED_STATUS, "red"
+    if latest.get("outcome") == "failed":
+        return FAILED_STATUS, "red"
     style = STATUS_STYLE.get(text, "yellow")
     if stream.get("error") and not latest.get("status"):
         style = "red"
@@ -791,12 +797,13 @@ def ledger_count(latest: dict) -> int | None:
 
 
 def needs_attention(entry: dict) -> bool:
-    """A flag, a partial run, a HELD outcome, or a ledger held open. HELD with
+    """A flag, a failed run, a partial run, a HELD outcome, or a ledger held open. HELD with
     no coverage gap is `partial: false` and sets no flag, yet it is a run that
     refused to close the ledger over findings it did not account for."""
     latest = entry["latest"]
     return bool(
         entry["flags"]
+        or latest.get("outcome") == "failed"
         or latest.get("partial")
         or latest.get("status") == "HELD"
         or held_open(latest)

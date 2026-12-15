@@ -204,6 +204,18 @@ type SessionRecord struct {
 	SessionAuthorsFor     string          `json:"sessionAuthorsFor,omitempty"`
 	SessionAuthorsUnknown bool            `json:"sessionAuthorsUnknown,omitempty"`
 	SessionAuthorsSince   time.Time       `json:"sessionAuthorsSince,omitzero"`
+	// SessionTier is what the incarnation named by SessionTierFor holds
+	// working state from, stamped while the tier-identity switch is on
+	// (Config.TierIdentity, #9693): a person's turn stamps its tier, or
+	// sessionTierUncredentialed for a turn without a session turn
+	// credential, and a wake keeps its parent's (startWake carries it to a
+	// fresh incarnation). A pod keeps its working state from one turn to
+	// the next, so a turn that would stamp anything else, or one on an
+	// unstamped incarnation, starts a fresh pod rather than reuse it
+	// (sessionPodTierFits). A turn while the switch is off clears it.
+	// Older gateways ignore both fields.
+	SessionTier    string `json:"sessionTier,omitempty"`
+	SessionTierFor string `json:"sessionTierFor,omitempty"`
 	// CardStop is the card-stop control in flight on this conversation, nil
 	// when there is none (cardstop.go). Not ActiveTask and not in Tasks: the
 	// control is the gateway's own errand for a stop, not a turn, so it
