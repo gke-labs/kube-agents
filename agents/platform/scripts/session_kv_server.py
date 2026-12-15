@@ -33,7 +33,7 @@ from pathlib import Path
 
 import logging
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
 from agent_common_server import _run_env, CONFIG_PATH, DOTENV_PATH
 import board_health_card
 import board_snapshot
@@ -12183,11 +12183,40 @@ def _findings_write(operation, *args, **kwargs) -> Any:
     except findings_queue.FindingError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except findings_queue.FindingNotFound as exc:
+        if isinstance(exc, findings_queue.FindingOfOtherSource):
+            # The caller gets the answer of a row that is not there. The two
+            # values of this line are the row's own, read from the queue.
+            logger.warning(
+                "findings: a verb on %s was refused: the row is of source %s, and the caller named another source",
+                *exc.args,
+            )
         raise HTTPException(status_code=404, detail=f"no finding {exc.args[0]!r}") from None
     except sqlite3.OperationalError as exc:
         # `database is locked`, once the 5s budget is spent. Retryable, and 503
         # says so; a 500 would tell the caller its payload was the problem.
         raise HTTPException(status_code=503, detail=f"the findings queue is busy: {exc}") from None
+
+
+def _findings_held_source(source: list[str] = Query(default=[])) -> str | None:
+    """The one source a caller holds a verb with a finding id to, or None when it names none.
+
+    The state homes design (docs/designs/platform-as-profile-state-homes.md,
+    question 5) holds such a verb to the one source of its caller, with the
+    check in Session KV (`findings_queue._held_finding`). The caller names the
+    source as the query parameter `source`. The check holds a verb only when
+    its caller names a source. The write route of the broker is not built: it
+    has to name the source of the stream's row on each call, and the design's
+    findings listener, in front of these routes, has to pass the parameter.
+
+    Only the exact name `source` is read. A parameter of another name
+    (`Source`, `sources`) names no source, and the verb is then not held. A
+    `source` that is there two times is refused, so it does not matter which
+    of the two values a layer in front reads. An empty value goes to the
+    queue, which refuses it: an empty `source` does not turn the hold off.
+    """
+    if len(source) > 1:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="source is named more than one time")
+    return source[0] if source else None
 
 
 @app.post("/v1/findings", dependencies=[Depends(verify_findings_key)])
@@ -12274,11 +12303,14 @@ def get_findings(
 
 
 @app.post("/v1/findings/{finding_id}/surfaced", dependencies=[Depends(verify_findings_key)])
-def mark_finding_surfaced(finding_id: str, body: Dict[str, Any] | None = None) -> Dict[str, Any]:
+def mark_finding_surfaced(
+    finding_id: str, body: Dict[str, Any] | None = None, source: str | None = Depends(_findings_held_source)
+) -> Dict[str, Any]:
     """After the send. `publisher`, `added_class` and `run` are sent by a paced publisher alone (§7.2).
 
     The MCP tool sends none of them, so a finding a model names in answer to a pull
-    is counted as named but never as shown.
+    is counted as named but never as shown. `?source=<source>` holds the verb to a row of
+    that source (`_findings_held_source`).
     """
     body = body or {}
     return _findings_write(
@@ -12289,6 +12321,7 @@ def mark_finding_surfaced(finding_id: str, body: Dict[str, Any] | None = None) -
         str(body.get("publisher") or ""),
         str(body.get("added_class") or ""),
         str(body.get("run") or ""),
+        source=source,
     )
 
 
@@ -12304,9 +12337,14 @@ def get_finding_additions(day: str = "") -> Dict[str, Any]:
 
 
 @app.patch("/v1/findings/{finding_id}", dependencies=[Depends(verify_findings_key)])
-def patch_finding(finding_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    """The three human transitions (§3.2), the early end of a snooze, and PR reconciliation."""
-    return _findings_write(findings_queue.patch_finding, finding_id, body)
+def patch_finding(
+    finding_id: str, body: Dict[str, Any], source: str | None = Depends(_findings_held_source)
+) -> Dict[str, Any]:
+    """The three human transitions (§3.2), the early end of a snooze, and PR reconciliation.
+
+    `?source=<source>` holds the verb to a row of that source (`_findings_held_source`).
+    """
+    return _findings_write(findings_queue.patch_finding, finding_id, body, source=source)
 
 
 @app.post("/v1/findings/expire-snoozes", dependencies=[Depends(verify_findings_key)])
@@ -12316,8 +12354,13 @@ def expire_finding_snoozes() -> Dict[str, Any]:
 
 
 @app.post("/v1/findings/{finding_id}/verified", dependencies=[Depends(verify_findings_key)])
-def record_finding_verification(finding_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    """§7.4's three outcomes: still_failing, resolved, unverifiable."""
+def record_finding_verification(
+    finding_id: str, body: Dict[str, Any], source: str | None = Depends(_findings_held_source)
+) -> Dict[str, Any]:
+    """§7.4's three outcomes: still_failing, resolved, unverifiable.
+
+    `?source=<source>` holds the verb to a row of that source (`_findings_held_source`).
+    """
     return _findings_write(
         findings_queue.record_verification,
         finding_id,
@@ -12325,6 +12368,7 @@ def record_finding_verification(finding_id: str, body: Dict[str, Any]) -> Dict[s
         str(body.get("observed") or ""),
         body.get("rubric"),
         bool(body.get("object_missing")),
+        source=source,
     )
 
 
