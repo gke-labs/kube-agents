@@ -39,12 +39,59 @@ kustomize alone leaves them unsubstituted for the API server to reject. The
 target resolves them from `images.json` and runs `envsubst` first.
 
 There is nothing else to configure and no prerequisite Secret. Both images are
-pinned by digest; `pgvector/pgvector` rebuilds a version tag like `0.8.7-pg15` in
+pinned by digest; `pgvector/pgvector` rebuilds a version tag like `1.0.0-pg15` in
 place when the Postgres base image is patched, so the digest is what stands between
 a pod reschedule and a Postgres minor nobody chose. Both pins live in [`images.json`](../../../../images.json) at
 the repository root, not here — that is what lets `make mirror-images` copy them
 and a mirrored install ask for the copy. Re-pin there, deliberately, rather than
 dropping the digest.
+
+## After the Postgres image moves
+
+A new Postgres pin replaces the pod and keeps the PVC, so two things in an
+existing database stay as the earlier image left them. Check both after the
+StatefulSet rolls:
+
+```sh
+kubectl -n kubeagents-system exec hindsight-postgresql-0 -- sh -c '
+  psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At \
+    -c "select extname, extversion from pg_extension" \
+    -c "select datname, datcollversion, pg_database_collation_actual_version(oid) from pg_database"'
+```
+
+The extension version is the one the database was created or last updated with,
+not the one the image carries. When the image carries a newer one, update it:
+
+```sh
+kubectl -n kubeagents-system exec hindsight-postgresql-0 -- sh -c '
+  psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER EXTENSION vector UPDATE"'
+```
+
+The two collation columns differ when the image's base moved to another glibc, as
+`1.0.0-pg15` (Debian 13, glibc 2.41) did from `0.8.7-pg15` (Debian 12, glibc 2.36).
+Postgres then logs `collation version mismatch` on every connection. Hindsight
+recalls and retains meanwhile, but an index over text may hold an order the new
+library no longer agrees with, so rebuild the indexes and record the new version
+in each database that shows a difference:
+
+```sh
+kubectl -n kubeagents-system exec hindsight-postgresql-0 -- sh -c '
+  for db in "$POSTGRES_DB" postgres template1; do
+    psql -U "$POSTGRES_USER" -d "$db" \
+      -c "REINDEX DATABASE \"$db\"" \
+      -c "ALTER DATABASE \"$db\" REFRESH COLLATION VERSION"
+  done'
+```
+
+`REINDEX` locks each table against writes while it rebuilds that table's indexes;
+a retain that arrives then waits.
+
+Going back to the earlier image after these steps brings the mismatch back in the
+other direction, and leaves the catalog at an extension version (`1.0.0`) that the
+earlier library (`0.8.7`) does not carry. The earlier image starts on such a
+volume, and a nearest-neighbour query and an insert pass there; nothing else about
+that state is tested. Back up the volume before the extension update when a
+rollback has to be exact.
 
 ## No credentials
 
