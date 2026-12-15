@@ -1,6 +1,6 @@
 package lib
 
-// A script run's delegate socket (SW-1): a running helper script asks for
+// A script run's delegate socket: a running helper script asks for
 // script children, and waits for their ends, over a unix socket its worker
 // serves for that one task. The worker is Go and the script's client
 // (agents/platform/scripts/delegate_client.py) is Python, so the wire is

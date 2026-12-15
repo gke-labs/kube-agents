@@ -1,6 +1,6 @@
 package workeradapter
 
-// A script run may ask for script children (SW-1). The worker serves the
+// A script run may ask for script children. The worker serves the
 // running script a unix socket of its own, for that one task, and takes two
 // kinds of request on it (lib.ScriptDelegateRequest): a delegation, which it
 // publishes as the task's delegate artifact as a model task's delegate tool

@@ -303,8 +303,8 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 fleet_drift.py --help | grep -q -- --vote-records \
     && PYTHONDONTWRITEBYTECODE=1 python3 upgrade_retrospective.py --help | grep -q -- --merge-reviews \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
-# A helper script's client for its delegate socket (SW-1,
-# a2a/worker-adapter/scriptdelegate.go): a script run on a scriptsOnly profile
+# A helper script's client for its delegate socket
+# (a2a/worker-adapter/scriptdelegate.go): a script run on a scriptsOnly profile
 # that delegates imports delegate_client from here to ask for script children
 # and wait for them. Under the script root, root-owned and read-only to the
 # worker's user like the scripts that import it; standard library only, which
