@@ -441,7 +441,7 @@ class ResponseObserver:
         chunk = json.loads(payload)  # ValueError (or RecursionError) on a payload that is not JSON
         if not isinstance(chunk, dict):
             raise TypeError("event is not an object")
-        if STREAM_ERROR_KEY in chunk:
+        if chunk.get(STREAM_ERROR_KEY):
             self.stream_error = True
         if chunk.get("usage"):
             self.usage = chunk["usage"]

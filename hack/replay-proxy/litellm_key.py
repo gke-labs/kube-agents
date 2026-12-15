@@ -33,7 +33,9 @@ variables credentials come from.
 
 LITELLM_KEY_VERSION is a hash of this file, part of every answer config, so a
 change to a rule here changes every key it produces, as NORMALIZER_VERSION does
-for the normalizer.
+for the normalizer. The pins in NEUTRAL_FILE_SHA256 are in this file too, so
+updating one moves every key and empties the cache, as editing the pinned file
+would have before this module.
 """
 
 from __future__ import annotations
@@ -84,7 +86,8 @@ TRACE_REDACTION_CONFIG_FILE = "trace-redaction.yaml"
 # ConfigMap files that cannot change what the model is asked or answers, each
 # neutral only while its sha256 is the one it was classified at; any other
 # bytes are keyed. tests/test_litellm_replay_key.py fails when the chart's copy
-# drifts: re-classify the file before updating its pin.
+# drifts: re-classify the file before updating its pin. An updated pin moves
+# LITELLM_KEY_VERSION, and with it every key: the whole cache misses once.
 NEUTRAL_FILE_SHA256 = {
     # general_settings.custom_auth: decides who may call, and never edits a request.
     CALLER_AUTH_FILE: "cd2e1fc88b8d003221de0bedc519b9fc02b2ffc4447d51983ea1f07492fec4f8",

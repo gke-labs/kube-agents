@@ -483,6 +483,11 @@ class StreamStorableTest(ProxyTestCase):
                 + sse(json.dumps({"error": {"message": "late"}})) + b"data: [DONE]\n\n")
         self.assertIn("stream_error", self.unstorable(body, stream=True))
 
+    def test_a_null_error_field_is_not_an_error_event(self):
+        body = sse(json.dumps({"error": None, "choices": [{"index": 0, "finish_reason": "stop",
+                                                          "delta": {"role": "assistant", "content": "Done."}}]}))
+        self.assertEqual(self.unstorable(body + b"data: [DONE]\n\n", stream=True), [])
+
     def test_a_stream_without_a_finish_reason_is_unstorable(self):
         body = sse(json.dumps({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Done."}}]}))
         self.assertIn("stream_without_finish_reason", self.unstorable(body + b"data: [DONE]\n\n", stream=True))
