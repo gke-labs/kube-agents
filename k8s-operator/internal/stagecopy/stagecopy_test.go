@@ -205,3 +205,204 @@ func TestASymlinkIsCopiedAsALink(t *testing.T) {
 		}
 	}
 }
+
+// An unreadable file or directory fails the copy, and the error names it. The
+// script failed there too; a copy that passed over the entry would stage a
+// plugin with a file missing.
+func TestAnUnreadableEntryFailsTheCopyAndIsNamed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	src := t.TempDir()
+	stagecopytest.Build(t, src, []entry{{Path: "a-first", Body: "ok"}, {Path: "sub/locked", Body: "no"}})
+	locked := filepath.Join(src, "sub", "locked")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	err := stagecopy.Payload(src, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), locked) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("got %v, want a permission error that names %s", err, locked)
+	}
+
+	closedSrc := t.TempDir()
+	stagecopytest.Build(t, closedSrc, []entry{{Path: "closed/f", Body: "no"}})
+	closed := filepath.Join(closedSrc, "closed")
+	if err := os.Chmod(closed, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(closed, 0o700) }) // #nosec G302 -- so t.TempDir can remove the fixture
+	err = stagecopy.Payload(closedSrc, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), closed) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("got %v, want a permission error that names %s", err, closed)
+	}
+}
+
+// What the destination already holds under a staged name is replaced by the
+// image's entry, whatever kind either is. A link there is removed and never
+// written through, so nothing outside the destination changes.
+func TestAnExistingDestinationEntryIsReplacedNotWrittenThrough(t *testing.T) {
+	src := t.TempDir()
+	stagecopytest.Build(t, src, []entry{
+		{Path: "was-link-to-dir/inner/f", Body: "from the image"},
+		{Path: "was-link-to-file", Body: "from the image"},
+		{Path: "was-file/f", Body: "from the image"},
+		{Path: "was-dir", Body: "from the image"},
+		{Path: "was-read-only-file", Link: "was-dir"},
+		{Path: "nested/was-link-to-dir/f", Body: "from the image"},
+		{Path: "linked-a", Body: "one inode"},
+	})
+	if err := os.Link(filepath.Join(src, "linked-a"), filepath.Join(src, "linked-b")); err != nil {
+		t.Fatal(err)
+	}
+
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim")
+	outsideDir := filepath.Join(outside, "dir")
+	stagecopytest.Build(t, outside, []entry{{Path: "victim", Body: "untouched"}, {Path: "dir", Dir: true}})
+
+	dst := t.TempDir()
+	stagecopytest.Build(t, dst, []entry{
+		{Path: "was-link-to-dir", Link: outsideDir},
+		{Path: "was-link-to-file", Link: victim},
+		{Path: "was-file", Body: "stale"},
+		{Path: "was-dir/stale/f", Body: "stale"},
+		{Path: "was-read-only-file", Body: "stale"},
+		{Path: "nested/was-link-to-dir", Link: outsideDir},
+		{Path: "linked-b", Link: victim},
+		{Path: "kept-extra", Body: "not in the image"},
+	})
+	if err := os.Chmod(filepath.Join(dst, "was-read-only-file"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := stagecopy.Payload(src, dst); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "untouched" {
+		t.Errorf("the file outside the destination is now %q (%v)", got, err)
+	}
+	if left, err := os.ReadDir(outsideDir); err != nil || len(left) != 0 {
+		t.Errorf("the directory outside the destination now holds %v (%v)", left, err)
+	}
+	for name, want := range map[string]os.FileMode{
+		"was-link-to-dir":         os.ModeDir,
+		"was-link-to-dir/inner/f": 0,
+		"was-link-to-file":        0,
+		"was-file":                os.ModeDir,
+		"was-file/f":              0,
+		"was-dir":                 0,
+		"was-read-only-file":      os.ModeSymlink,
+		"nested/was-link-to-dir":  os.ModeDir,
+		"linked-b":                0,
+		"kept-extra":              0,
+	} {
+		fi, err := os.Lstat(filepath.Join(dst, name))
+		if err != nil || fi.Mode().Type() != want {
+			t.Errorf("%s: staged as %v (%v), want type %s", name, fi, err, want)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(dst, "was-dir", "stale")); err == nil {
+		t.Error("the directory that a file replaced is still there")
+	}
+}
+
+// foreignTreeCandidates are directories that another user owns and that every
+// user reads on a usual Linux host. The copy by a user who does not own the
+// source needs one.
+var foreignTreeCandidates = []string{"/etc/default", "/etc/apt/apt.conf.d", "/usr/share/misc"}
+
+// foreignTreeMaxBytes bounds the candidate, so the test copies a small tree.
+const foreignTreeMaxBytes = 1 << 20
+
+// foreignTree is the first candidate that holds only directories and regular
+// files, each owned by another user and readable by this one.
+func foreignTree(t *testing.T) string {
+	t.Helper()
+	me := uint32(os.Geteuid()) // #nosec G115 -- a uid
+	for _, dir := range foreignTreeCandidates {
+		var size int64
+		files := 0
+		err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok || st.Uid == me || !(fi.IsDir() || fi.Mode().IsRegular()) || st.Nlink > 1 && !fi.IsDir() {
+				return errors.New("not a tree for this test")
+			}
+			if fi.IsDir() {
+				if fi.Mode().Perm()&0o005 != 0o005 {
+					return errors.New("not a tree for this test")
+				}
+				return nil
+			}
+			if fi.Mode().Perm()&0o004 == 0 {
+				return errors.New("not a tree for this test")
+			}
+			files++
+			size += fi.Size()
+			return nil
+		})
+		if err == nil && files > 0 && size <= foreignTreeMaxBytes {
+			return dir
+		}
+	}
+	return ""
+}
+
+// A staging container runs as the agent's user, which does not own the files
+// of the image. The copy then cannot keep the owner: it passes, the copies
+// belong to the user that ran it, and each keeps its content, permission bits
+// and time.
+func TestACopyByAUserWhoDoesNotOwnTheSourcePasses(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root owns the copy and keeps each owner")
+	}
+	src := foreignTree(t)
+	if src == "" {
+		t.Skipf("none of %v is a small tree that another user owns", foreignTreeCandidates)
+	}
+	dst := t.TempDir()
+	if err := stagecopy.Payload(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	me := uint32(os.Geteuid()) // #nosec G115 -- a uid
+	checked := 0
+	err := filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil || p == src {
+			return err
+		}
+		rel, _ := filepath.Rel(src, p)
+		want, err := d.Info()
+		if err != nil {
+			return err
+		}
+		got, err := os.Lstat(filepath.Join(dst, rel))
+		if err != nil {
+			return err
+		}
+		if st := got.Sys().(*syscall.Stat_t); st.Uid != me {
+			t.Errorf("%s: owner %d, want the user that ran the copy (%d)", rel, st.Uid, me)
+		}
+		if got.Mode().Perm() != want.Mode().Perm() || !got.ModTime().Equal(want.ModTime()) {
+			t.Errorf("%s: mode %v time %v, want %v %v", rel, got.Mode().Perm(), got.ModTime(), want.Mode().Perm(), want.ModTime())
+		}
+		if !want.IsDir() {
+			a, errA := os.ReadFile(p)                       // #nosec G304 -- a path under a fixed candidate directory
+			b, errB := os.ReadFile(filepath.Join(dst, rel)) // #nosec G304 -- a path under t.TempDir
+			if errA != nil || errB != nil || string(a) != string(b) {
+				t.Errorf("%s: the copy differs from the source (%v, %v)", rel, errA, errB)
+			}
+		}
+		checked++
+		return nil
+	})
+	if err != nil || checked == 0 {
+		t.Fatalf("compared %d entries: %v", checked, err)
+	}
+}
