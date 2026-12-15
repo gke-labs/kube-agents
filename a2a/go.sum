@@ -96,8 +96,8 @@ github.com/go-quicktest/qt v1.102.0 h1:HSQxCeh5YZH3EL3W39ixjtyaEhcWSXQHtHnMBzSs4
 github.com/go-quicktest/qt v1.102.0/go.mod h1:p4lGIVX+8Wa6ZPNDvqcxq36XpUDLh42FLetFU7odllI=
 github.com/go-steer/core-agent/v3 v3.3.0-dev.1 h1:WP9D+LmgaA6H/r/z3JtRrt7PqYBzHM8fNewPQooBlLI=
 github.com/go-steer/core-agent/v3 v3.3.0-dev.1/go.mod h1:q0wwtRkupdHjeBmGahgvwYwK3EVYv1T7Z9+E5UpzKOg=
-github.com/go-steer/core-models v0.16.1 h1:vV/aTS0c8a5eW9OfErSUoR9edWnlWaWJDjXIKCYskcA=
-github.com/go-steer/core-models v0.16.1/go.mod h1:COllDm+O59kJSgO8ZOc7wQHVwWyQXvXdhksDxZusK6I=
+github.com/go-steer/core-models v0.17.1 h1:mCugHkzAzVlc+g3ynytgGz2A28lmZyJFIS7s/ZrNhHA=
+github.com/go-steer/core-models v0.17.1/go.mod h1:X2gWKaJIXaiiqq+zAvip/L3adTXoZCdNrrfpn1rvs3w=
 github.com/go-steer/core-models/adkv2 v0.16.1 h1:CL/dxhxJ7Qj3vRa+1C+Ap5TV4rT0Faj6CHa0RV/cjbw=
 github.com/go-steer/core-models/adkv2 v0.16.1/go.mod h1:0pkdT8fkU4eXjUDsRn1gbAB089TU7pIsj8l9AhfvJas=
 github.com/go-task/slim-sprig/v3 v3.0.0 h1:sUs3vkvUymDpBKi3qH1YSqBQk9+9D/8M2mN1vB6EwHI=

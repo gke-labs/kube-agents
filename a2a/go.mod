@@ -7,7 +7,7 @@ toolchain go1.27.5
 require (
 	github.com/bwmarrin/discordgo v0.29.0
 	github.com/go-steer/core-agent/v3 v3.3.0-dev.1
-	github.com/go-steer/core-models v0.16.1
+	github.com/go-steer/core-models v0.17.1
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/modelcontextprotocol/go-sdk v1.9.1
@@ -30,9 +30,10 @@ require (
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.45.0
-	// Held below v2.9: v2.9.0 adds the method Capabilities to model.LLM, and
-	// go-steer/core-models/adkv2 v0.16.1 does not have it, so the build fails. The hold ends
-	// with the move to core-models v0.17.1, which requires adk v2.9.0.
+	// Held below v2.9: v2.9.0 adds the method Capabilities to model.LLM. The adkv2 adapter
+	// v0.16.1 and go-steer/core-agent/v3 v3.3.0-dev.1 do not have it, so the build fails.
+	// The hold ends with a core-agent release that builds with adk v2.9; adkv2 v0.17 moves
+	// in the same change.
 	google.golang.org/adk/v2 v2.8.0
 	google.golang.org/genai v1.82.0
 	k8s.io/api v0.37.4
