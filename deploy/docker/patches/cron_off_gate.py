@@ -1,7 +1,7 @@
 """Skip the Hermes cron jobs the operator says yield to a built-in AgentSchedule.
 
 Installed into the image at ``/opt/hermes/tools/cron_off_gate.py`` and wired
-into ``cron/scheduler.py`` by ``deploy/docker/Dockerfile``
+into ``cron/jobs.py`` by ``deploy/docker/Dockerfile``
 (``apply_cron_off_gate.py``). Retiring Hermes cron (#5625) moves an agent's
 jobs onto built-in AgentSchedules one at a time; this is the image's half of
 the per-agent switch, ``PlatformAgent`` ``spec.schedules.hermesCron``.
@@ -15,24 +15,42 @@ read-only from the ``<agent>-hermes-cron-yield`` ConfigMap::
 
 ``yield`` names the jobs whose replacement runs; ``mark`` is the subset the
 entrypoint also turns off persistently (``hermes_cron_yield_mark.py``), so a
-rollback to a release without this gate keeps them off. Everything else keeps
-running on Hermes cron: no job runs nowhere.
+rollback to a release without this gate keeps them off. ``version`` is
+optional (1). Everything else keeps running on Hermes cron: no job runs
+nowhere.
 
-**What the tick does.** ``tick`` advances every due job's ``next_run_at``
-first, as it always has, and then drops the yielded ones before submitting
-any: a yielded job does not run, its ``last_run_at`` is left as it was, and
-the occurrence is recorded in the execution ledger as ``skipped`` with the
-content-free reason ``yielded`` (``tools/cron_skip_ledger.py``), so it reads
-as a choice, not as a watchdog that stopped firing. Each yielded job is logged
-once per change of the list.
+**What the due scan does** (``scan_job``, called by ``cron/jobs.py``'s
+``_get_due_jobs_locked`` for each job before it is evaluated). A yielded job is
+not evaluated, so it is never dispatched and nothing is stamped on it: a job
+dropped after the scan would carry a ``pending_slot`` only a fire claim
+clears, and the next scan would read that as a refused dispatch and restore
+the slot, so the job would come back due every tick. A recurring yielded job
+that is due is moved to its next slot after now, marked off or not, and the
+occurrence is recorded once in the execution ledger as ``skipped`` with the
+content-free reason ``yielded`` (``tools/cron_skip_ledger.py``): a choice, not
+a watchdog that stopped firing. Its ``last_run_at`` stays as it was. Each
+yielded job is logged once per change of the list in a process; the profile
+ticks are a process each.
+
+**A replacement lost.** When the operator drops a job from the list, it runs
+on Hermes cron again. One it had also marked is turned off on the volume, and
+only the entrypoint clears marks, at start; so the scan turns a job carrying
+our mark that a readable list no longer marks back on (``_reenable_unmarked``),
+moving it to its next slot. An unreadable list never turns anything on.
+
+**Run now** (``claim_refused``, called first in ``claim_job_for_fire``). Every
+run-now path ends in that claim (``hermes cron run``, the ``cronjob`` tool's
+run actions, the dashboard's trigger, ``fire_due``), and none goes through the
+scan, so a yielded job is refused there: its built-in AgentSchedule's run-now
+is the way to run it.
 
 **Trust.** The list comes only from the operator's mounted file. The jobs'
-own records live on the agent-writable volume, and a ``disabled_by`` mark
-there is never read here: a planted mark can at most turn a job off, which the
-agent can already do with ``enabled``, and never make this gate skip a job the
-operator didn't list.
+own records live on the agent-writable volume. The gate never skips a job
+because of a mark there; the one thing a mark does here is let a readable
+list that no longer names the job turn it back on, which clears a planted
+mark rather than honouring it.
 
-**Failure posture.** Nothing here raises into the tick. The switch not
+**Failure posture.** Nothing here raises into the scan or the claim. The switch not
 ``off`` or no file named: nothing yields, silently, which is the normal case.
 A file that is named but missing reads the same way: the mount is optional
 and the pod may start before the ConfigMap exists. A file that is present but
@@ -50,7 +68,8 @@ import logging
 import os
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, List, Mapping, Optional
+from datetime import datetime
+from typing import Any, Callable, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +104,11 @@ MAX_IDS = 1000
 MAX_ID_LEN = 253
 #: The largest file read at all.
 MAX_FILE_BYTES = 256 * 1024
+#: The document's keys and the one version this module applies.
+KNOWN_KEYS = frozenset({"version", "yield", "mark"})
+SUPPORTED_VERSION = 1
+#: Recurring schedule kinds, whose next slot the scan moves a yielded job to.
+RECURRING_KINDS = frozenset({"cron", "interval"})
 
 
 @dataclass(frozen=True)
@@ -127,11 +151,23 @@ def _ids(value: Any, key: str) -> frozenset:
 
 
 def parse_yield_document(raw: bytes) -> YieldList:
-    """Parse the file's bytes. ``mark`` is optional and kept within ``yield``."""
+    """Parse the file's bytes. ``mark`` is optional and kept within ``yield``.
+
+    ``version`` is optional and reads as 1 when absent (the operator's first
+    rendering carries none). A later version, or any key this module doesn't
+    know, is a list it can't apply correctly (piece 3's adopted jobs are scoped
+    by profile, for one): it reads as unreadable, so the gauge flags it, rather
+    than as a list that silently skips the wrong jobs or none.
+    """
     try:
         doc = json.loads(raw.decode("utf-8"))
         if not isinstance(doc, dict):
             raise ValueError("the document is not an object")
+        unknown = sorted(set(doc) - KNOWN_KEYS)
+        if unknown:
+            raise ValueError(f"unknown key(s) {', '.join(unknown)[:200]}")
+        if doc.get("version", SUPPORTED_VERSION) != SUPPORTED_VERSION:
+            raise ValueError(f"version {str(doc.get('version'))[:20]} is not {SUPPORTED_VERSION}")
         yield_ids = _ids(doc.get("yield"), "yield")
         mark_ids = _ids(doc.get("mark", []), "mark")
     except (ValueError, UnicodeDecodeError) as exc:
@@ -152,8 +188,8 @@ def read_yield_list(environ: Optional[Mapping[str, str]] = None) -> YieldList:
         st = os.stat(path)
     except FileNotFoundError:
         return YieldList(STATE_MISSING)
-    except OSError as exc:
-        result = YieldList(STATE_UNREADABLE, error=f"can't stat the file: {exc.strerror}")
+    except (OSError, ValueError) as exc:  # ValueError: a path os.stat can't take (a NUL byte)
+        result = YieldList(STATE_UNREADABLE, error=f"can't stat the file: {getattr(exc, 'strerror', None) or exc}")
     else:
         key = (path, st.st_mtime_ns, st.st_size)
         with _lock:
@@ -187,44 +223,133 @@ def read_yield_list(environ: Optional[Mapping[str, str]] = None) -> YieldList:
     return result
 
 
-def filter_due(
-    due_jobs: Iterable[Any],
-    record: Callable[[Any], Any],
-    environ: Optional[Mapping[str, str]] = None,
-) -> List[Any]:
-    """The due jobs that still run. ``record(job_id)`` is called for each yielded one.
+def _log_yielding_once(job_id: str, listed: YieldList) -> None:
+    with _lock:
+        first = _logged.get(job_id) is not listed
+        _logged[job_id] = listed
+    if first:
+        logger.info(
+            "Hermes cron off-switch: job %s yields to its built-in AgentSchedule; "
+            "skipped until the operator's list changes",
+            job_id,
+        )
 
-    Never raises: a failure here returns ``due_jobs`` unchanged, so the tick
-    runs every job, as it does without this gate.
-    """
-    jobs = list(due_jobs)
+
+def yielded(job: Any, environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether the operator's list names this job. Never raises."""
     try:
         listed = read_yield_list(environ)
-        if not listed.active or not listed.yield_ids:
-            return jobs
-        kept = []
-        for job in jobs:
-            job_id = job.get("id") if isinstance(job, dict) else None
-            if not isinstance(job_id, str) or job_id not in listed.yield_ids:
-                kept.append(job)
-                continue
-            with _lock:
-                first = _logged.get(job_id) is not listed
-                _logged[job_id] = listed
-            if first:
-                logger.info(
-                    "Hermes cron off-switch: job %s yields to its built-in AgentSchedule; "
-                    "skipped until the operator's list changes",
-                    job_id,
-                )
-            try:
-                record(job_id)
-            except Exception:  # the ledger write is best-effort, as every skip's is
-                logger.debug("Hermes cron off-switch: recording a yielded occurrence failed", exc_info=True)
-        return kept
+        job_id = job.get("id") if isinstance(job, dict) else None
+        return listed.active and isinstance(job_id, str) and job_id in listed.yield_ids
     except Exception:
-        logger.warning("Hermes cron off-switch: the gate failed; every due job runs", exc_info=True)
-        return jobs
+        return False
+
+
+def scan_job(
+    job: Any,
+    scan: Any,
+    next_run: Callable[[dict], Optional[str]],
+    ensure_aware: Callable[[datetime], datetime],
+    record: Callable[[str], Any],
+    environ: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Called by ``cron/jobs.py``'s due scan for each job before it is evaluated.
+
+    A job carrying our mark that the readable list no longer marks is turned
+    back on first (``_reenable_unmarked``) and then evaluated as usual.
+
+    True means the job yields: the scan neither evaluates nor stamps it, so it
+    is never dispatched, and no ``pending_slot`` or one-shot ``run_claim`` is
+    left for Hermes to read as a refused dispatch and restore. A recurring job
+    that is due has its ``next_run_at`` moved to its next slot after now (marked
+    off or not, so it is current whenever it runs again) and the occurrence is
+    recorded once, as ``yielded``. ``scan`` is the scan's ``_DueScan``: the raw
+    record is found and written through it, and saved with the scan.
+
+    Never raises: a failure here returns False, and the job is evaluated as it
+    would be without this gate.
+    """
+    try:
+        listed = read_yield_list(environ)
+        job_id = job.get("id") if isinstance(job, dict) else None
+        if not listed.active or not isinstance(job_id, str):
+            return False
+        if job_id not in listed.yield_ids:
+            if job.get(MARK_FIELD) == MARK_VALUE and job_id not in listed.mark_ids:
+                _reenable_unmarked(job, scan, next_run)
+            return False
+        _log_yielding_once(job_id, listed)
+        raw = scan.find(job_id)
+        if raw is None:
+            return True
+        if raw.get("pending_slot") is not None:
+            raw["pending_slot"] = None
+            scan.needs_save = True
+        if (job.get("schedule") or {}).get("kind") not in RECURRING_KINDS:
+            return True
+        stored = job.get("next_run_at")
+        due = True
+        if isinstance(stored, str) and stored:
+            try:
+                due = ensure_aware(datetime.fromisoformat(stored)) <= scan.now
+            except ValueError:
+                due = True
+        if due:
+            following = next_run(job)
+            if following:
+                raw["next_run_at"] = following
+                job["next_run_at"] = following
+                scan.needs_save = True
+            if isinstance(stored, str) and stored:
+                try:
+                    record(job_id)
+                except Exception:  # the ledger write is best-effort, as every skip's is
+                    logger.debug("Hermes cron off-switch: recording a yielded occurrence failed", exc_info=True)
+        return True
+    except Exception:
+        logger.warning("Hermes cron off-switch: the scan gate failed; the job is evaluated as usual", exc_info=True)
+        return False
+
+
+def _reenable_unmarked(job: dict, scan: Any, next_run: Callable[[dict], Optional[str]]) -> None:
+    """Turn back on a job our mark turned off that the operator's readable list
+    no longer marks (its replacement was lost), without waiting for a restart:
+    the mark step only runs at start, and until then the job would run nowhere.
+
+    Only a job carrying our mark is touched, and only on a list that could be
+    read, so a planted mark can at most be cleared here and an unreadable list
+    never turns anything on. ``next_run_at`` is moved to the next slot after
+    now: a disabled job's stays where it was, and weeks of catch-up are not what
+    a lost replacement calls for.
+    """
+    raw = scan.find(job["id"])
+    if raw is None:
+        return
+    following = next_run(job)
+    for record in (raw, job):
+        record["enabled"] = True
+        record.pop(MARK_FIELD, None)
+        if following:
+            record["next_run_at"] = following
+    scan.needs_save = True
+    logger.warning(
+        "Hermes cron off-switch: job %s is no longer marked to yield; turned back on so it runs on Hermes cron",
+        job["id"],
+    )
+
+
+def claim_refused(job: Any, environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether ``claim_job_for_fire`` refuses this job: a run now, manual or by
+    callback, of a job the operator's list yields would run beside its built-in
+    AgentSchedule. Never raises."""
+    if not yielded(job, environ):
+        return False
+    logger.info(
+        "Hermes cron off-switch: refused to run job %s now; its built-in AgentSchedule runs it "
+        "(run that schedule now instead)",
+        job.get("id"),
+    )
+    return True
 
 
 def _reset_for_tests() -> None:

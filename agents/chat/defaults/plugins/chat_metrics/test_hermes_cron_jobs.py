@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from chat_metrics import metrics  # noqa: E402
 from chat_metrics.hermes_cron_jobs import (  # noqa: E402
     HERMES_CRON_JOBS_METRIC,
+    STATE_PAUSED,
     STATE_RUNNING,
     STATE_YIELD_UNREADABLE,
     STATE_YIELDED,
@@ -28,6 +29,7 @@ class Listed:
 
     state: str
     yield_ids: frozenset = field(default_factory=frozenset)
+    mark_ids: frozenset = field(default_factory=frozenset)
 
     @property
     def active(self) -> bool:
@@ -46,13 +48,15 @@ class HermesCronJobsGaugeTest(unittest.TestCase):
         (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
 
     def gauge(self) -> HermesCronJobsGauge:
-        return HermesCronJobsGauge(root=lambda: self.root, yield_list=lambda: self.listed)
+        roster = self.root / "image-roster.json"
+        roster.write_text(json.dumps({"jobs": [{"id": "retired", "enabled": False}, {"id": "compliance-audit"}]}), encoding="utf-8")
+        return HermesCronJobsGauge(root=lambda: self.root, yield_list=lambda: self.listed, image_rosters=(roster,))
 
     def test_counts_every_roster_and_profile_and_leaves_out_the_tick(self):
         self.store(self.root, [{"id": TICK_JOB_ID}, {"id": "oobe"}, {"id": "retired", "enabled": False}])
         self.store(self.root / "profiles" / "platform", [{"id": "compliance-audit"}, {"id": "stall-watch"}])
         self.store(self.root / "profiles" / "alice", [{"id": "my-nightly-report"}])
-        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 4, STATE_YIELDED: 0, STATE_YIELD_UNREADABLE: 0})
+        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 4, STATE_YIELDED: 0, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
 
     def test_a_listed_job_is_yielded_whether_or_not_the_mark_turned_it_off(self):
         self.store(self.root / "profiles" / "platform", [
@@ -61,12 +65,12 @@ class HermesCronJobsGaugeTest(unittest.TestCase):
             {"id": "leeway-watch"},
         ])
         self.listed = Listed("ok", frozenset({"compliance-audit", "stall-watch"}))
-        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 1, STATE_YIELDED: 2, STATE_YIELD_UNREADABLE: 0})
+        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 1, STATE_YIELDED: 2, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
 
     def test_an_unreadable_yield_list_is_flagged_and_yields_nothing(self):
         self.store(self.root, [{"id": "oobe"}])
         self.listed = Listed("unreadable", frozenset({"oobe"}))
-        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 1, STATE_YIELDED: 0, STATE_YIELD_UNREADABLE: 1})
+        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 1, STATE_YIELDED: 0, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 1})
 
     def test_a_store_that_cannot_be_read_leaves_the_counts_out(self):
         self.store(self.root, [{"id": "oobe"}])
@@ -88,7 +92,7 @@ class HermesCronJobsGaugeTest(unittest.TestCase):
         self.assertEqual(self.gauge().counts(), {STATE_YIELD_UNREADABLE: 0})
 
     def test_no_stores_count_zero(self):
-        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 0, STATE_YIELDED: 0, STATE_YIELD_UNREADABLE: 0})
+        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 0, STATE_YIELDED: 0, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
 
     def test_a_bare_list_store_and_junk_entries(self):
         (self.root / "cron").mkdir()
@@ -102,7 +106,36 @@ class HermesCronJobsGaugeTest(unittest.TestCase):
             raise RuntimeError("no")
 
         gauge = HermesCronJobsGauge(root=lambda: self.root, yield_list=boom)
-        self.assertEqual(gauge.counts(), {STATE_RUNNING: 1, STATE_YIELDED: 0, STATE_YIELD_UNREADABLE: 0})
+        self.assertEqual(gauge.counts(), {STATE_RUNNING: 1, STATE_YIELDED: 0, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
+
+    def test_a_persons_paused_jobs_count_as_paused_and_the_images_and_finished_ones_dont(self):
+        self.store(self.root / "profiles" / "alice", [
+            {"id": "paused-report", "enabled": False},
+            {"id": "done-once", "enabled": False, "state": "completed"},
+            {"id": "retired", "enabled": False},
+        ])
+        self.assertEqual(self.gauge().counts()[STATE_PAUSED], 1)
+
+    def test_a_job_our_mark_turned_off_that_the_list_doesnt_mark_counts_as_running(self):
+        marked = {"enabled": False, "disabled_by": "kube-agents-hermes-cron"}
+        self.store(self.root / "profiles" / "platform", [{"id": "compliance-audit", **marked}, {"id": "stall-watch", **marked}])
+        self.listed = Listed("ok", frozenset({"compliance-audit"}), frozenset({"compliance-audit"}))
+        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 1, STATE_YIELDED: 1, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
+        self.listed = Listed("unreadable")
+        self.assertEqual(self.gauge().counts()[STATE_RUNNING], 2)
+
+    def test_the_mark_is_the_gates(self):
+        import importlib.util
+
+        from chat_metrics import hermes_cron_jobs
+
+        path = Path(__file__).resolve().parents[5] / "deploy" / "docker" / "patches" / "cron_off_gate.py"
+        spec = importlib.util.spec_from_file_location("cron_off_gate_mark_check", path)
+        gate = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = gate
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(gate)
+        self.assertEqual((hermes_cron_jobs.YIELD_MARK_FIELD, hermes_cron_jobs.YIELD_MARK_VALUE), (gate.MARK_FIELD, gate.MARK_VALUE))
 
     def test_the_real_gate_reader_is_read_the_way_this_gauge_reads_it(self):
         """The image's tools/cron_off_gate.py: the state name and attributes this gauge relies on."""
@@ -118,7 +151,7 @@ class HermesCronJobsGaugeTest(unittest.TestCase):
         listed = gate.parse_yield_document(json.dumps({"yield": ["oobe"]}).encode())
         self.store(self.root, [{"id": "oobe"}, {"id": "stall-watch"}])
         self.listed = listed
-        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 1, STATE_YIELDED: 1, STATE_YIELD_UNREADABLE: 0})
+        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 1, STATE_YIELDED: 1, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
         self.listed = gate.parse_yield_document(b"{not json")
         self.assertEqual(self.gauge().counts()[STATE_YIELD_UNREADABLE], 1)
 
@@ -128,6 +161,7 @@ class HermesCronJobsGaugeTest(unittest.TestCase):
         exposition = metrics.ChatMetrics(hermes_cron=self.gauge()).render()
         lines = [line for line in exposition.splitlines() if line.startswith(HERMES_CRON_JOBS_METRIC)]
         self.assertEqual(lines, [
+            f'{HERMES_CRON_JOBS_METRIC}{{state="paused"}} 0',
             f'{HERMES_CRON_JOBS_METRIC}{{state="running"}} 1',
             f'{HERMES_CRON_JOBS_METRIC}{{state="yield_unreadable"}} 0',
             f'{HERMES_CRON_JOBS_METRIC}{{state="yielded"}} 1',

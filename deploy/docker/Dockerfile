@@ -1085,21 +1085,22 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/cron-skip-ledger/apply_cron_skip_ledger.p
 
 # Cron: the Hermes cron off-switch (#5625). While PlatformAgent
 # spec.schedules.hermesCron is Disabled and in effect, the operator mounts a
-# yield list and the tick skips each job on it (its built-in AgentSchedule runs
-# it), recording the occurrence as skipped with reason `yielded`. Unused, it
-# changes nothing. See the module docstring in
-# deploy/docker/patches/cron_off_gate.py.
+# yield list; the job store's due scan skips each job on it (its built-in
+# AgentSchedule runs it), recording the occurrence as skipped with reason
+# `yielded`, and the fire claim refuses a run-now of one. Unused, it changes
+# nothing. See the module docstring in deploy/docker/patches/cron_off_gate.py.
 #
-# Must stay AFTER the cron_skip_ledger block: the import anchor is text that
-# patch inserts, and the gate records through its record_skip.
+# Must stay AFTER the cron_skip_ledger block: the gate records through its
+# record_skip and the `yielded` reason it adds to the ledger's vocabulary.
 COPY --chmod=0644 deploy/docker/patches/cron_off_gate.py /opt/hermes/tools/cron_off_gate.py
 COPY deploy/docker/patches/apply_cron_off_gate.py \
      deploy/docker/patches/verify_cron_off_gate.py \
      deploy/docker/patches/patchlib.py \
      /tmp/cron-off-gate/
 RUN /opt/hermes/.venv/bin/python3 /tmp/cron-off-gate/apply_cron_off_gate.py /opt/hermes && \
-    grep -q "from tools.cron_off_gate import filter_due as _cron_off_gate_filter" /opt/hermes/cron/scheduler.py && \
-    grep -q "reason=SKIP_YIELDED" /opt/hermes/cron/scheduler.py && \
+    grep -q "from tools import cron_off_gate as _cron_off_gate" /opt/hermes/cron/jobs.py && \
+    grep -q "if _cron_off_gate.scan_job(" /opt/hermes/cron/jobs.py && \
+    grep -q "if _cron_off_gate.claim_refused(job):" /opt/hermes/cron/jobs.py && \
     cd /opt/hermes && /opt/hermes/.venv/bin/python3 /tmp/cron-off-gate/verify_cron_off_gate.py && \
     rm -rf /tmp/cron-off-gate
 

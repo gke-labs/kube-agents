@@ -1,9 +1,9 @@
 """Tests for the Hermes cron off-switch gate (cron_off_gate.py) and its applier.
 
-The gate module is tested directly. The applier is tested against the text of
-``cron/scheduler.py`` it was derived from, as the skip ledger left it, and the
-patched excerpt of ``tick`` is then run with stubs. ``verify_cron_off_gate.py``
-drives the real ``tick`` in the image build.
+The gate module is tested directly, with a stand-in for ``cron/jobs.py``'s
+``_DueScan``. The applier is tested against the text of ``cron/jobs.py`` it
+was derived from. ``verify_cron_off_gate.py`` drives the real scan and tick
+against a real store in the image build.
 """
 
 from __future__ import annotations
@@ -12,24 +12,54 @@ import json
 import logging
 import os
 import tempfile
-import textwrap
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import cron_off_gate as gate
 from apply_cron_off_gate import (
-    ADVANCE,
-    ADVANCE_PATCHED,
     BUILD_MARKER,
+    CLAIM,
+    CLAIM_PATCHED,
     IMPORT,
     IMPORT_PATCHED,
     RELATIVE,
+    SCAN,
+    SCAN_PATCHED,
     apply,
 )
 from cron_skip_ledger import SKIP_REASONS, SKIP_YIELDED
 
+NOW = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+MARK = {"enabled": False, gate.MARK_FIELD: gate.MARK_VALUE}
 
-class GateTest(unittest.TestCase):
+
+class Scan:
+    """Stands in for cron/jobs.py's _DueScan: raw records, now, needs_save."""
+
+    def __init__(self, raw):
+        self.raw_jobs = raw
+        self.now = NOW
+        self.needs_save = False
+
+    def find(self, job_id):
+        return next((j for j in self.raw_jobs if j.get("id") == job_id), None)
+
+
+def recurring(job_id, minutes_late=1, **fields):
+    return {"id": job_id, "schedule": {"kind": "interval", "minutes": 5},
+            "next_run_at": (NOW - timedelta(minutes=minutes_late)).isoformat(), **fields}
+
+
+def next_slot(job):
+    return (NOW + timedelta(minutes=5)).isoformat()
+
+
+def aware(dt):
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+class GateFixture(unittest.TestCase):
     def setUp(self):
         gate._reset_for_tests()
         self.tmp = tempfile.TemporaryDirectory()
@@ -44,128 +74,221 @@ class GateTest(unittest.TestCase):
         st = self.path.stat()
         os.utime(self.path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
 
-    def filter(self, ids, env=None):
+    def scan(self, raw, env=None):
+        """One due scan over ``raw``: (jobs the scan goes on to evaluate, recorded, scan)."""
+        scan = Scan(raw)
         recorded = []
-        kept = gate.filter_due([{"id": i} for i in ids], recorded.append, env if env is not None else self.env)
-        return [j["id"] for j in kept], recorded
+        evaluated = []
+        for job in [dict(j) for j in raw]:
+            if not gate.scan_job(job, scan, next_slot, aware, recorded.append, env if env is not None else self.env):
+                evaluated.append(job)
+        return evaluated, recorded, scan
 
-    def test_a_listed_job_is_skipped_and_recorded_and_the_rest_run(self):
-        self.write({"yield": ["a"]})
-        self.assertEqual(self.filter(["a", "b"]), (["b"], ["a"]))
 
+class ListTest(GateFixture):
     def test_without_the_switch_or_a_file_nothing_yields(self):
         self.write({"yield": ["a"]})
         for env in ({}, {gate.SWITCH_ENV: "on", gate.YIELD_FILE_ENV: str(self.path)}, {gate.SWITCH_ENV: gate.SWITCH_OFF}):
             with self.subTest(env=env):
-                self.assertEqual(self.filter(["a", "b"], env), (["a", "b"], []))
                 self.assertEqual(gate.read_yield_list(env).state, gate.STATE_INACTIVE)
+                evaluated, recorded, _ = self.scan([recurring("a")], env)
+                self.assertEqual(([j["id"] for j in evaluated], recorded), (["a"], []))
 
-    def test_a_missing_file_runs_everything_silently(self):
+    def test_a_missing_file_is_silent(self):
         with self.assertNoLogs(gate.logger, logging.WARNING):
-            self.assertEqual(self.filter(["a"]), (["a"], []))
-        self.assertEqual(gate.read_yield_list(self.env).state, gate.STATE_MISSING)
+            self.assertEqual(gate.read_yield_list(self.env).state, gate.STATE_MISSING)
 
-    def test_an_unreadable_file_runs_everything_and_warns_once(self):
+    def test_an_unreadable_file_yields_nothing_and_warns_once(self):
         for bad in ("{not json", json.dumps(["a"]), json.dumps({"yield": "a"}), json.dumps({"yield": [1]}),
                     json.dumps({"yield": ["a"], "mark": "a"}), json.dumps({"yield": [""]}),
                     json.dumps({"yield": ["x" * (gate.MAX_ID_LEN + 1)]}),
-                    json.dumps({"yield": [f"j{i}" for i in range(gate.MAX_IDS + 1)]})):
-            with self.subTest(bad=bad[:40]):
+                    json.dumps({"yield": [f"j{i}" for i in range(gate.MAX_IDS + 1)]}),
+                    json.dumps({"version": 2, "yield": ["a"]}),
+                    json.dumps({"yield": ["a"], "yield_by_profile": {"alice": ["x"]}})):
+            with self.subTest(bad=bad[:50]):
                 gate._reset_for_tests()
                 self.write(bad)
                 with self.assertLogs(gate.logger, logging.WARNING) as logs:
-                    self.assertEqual(self.filter(["a"]), (["a"], []))
+                    self.assertEqual(gate.read_yield_list(self.env).state, gate.STATE_UNREADABLE)
                     self.write(bad + " ")  # a second change: still one warning per process
-                    self.assertEqual(self.filter(["a"]), (["a"], []))
+                    self.assertEqual(self.scan([recurring("a")])[0][0]["id"], "a")
                 self.assertEqual(len([r for r in logs.records if r.levelno == logging.WARNING]), 1)
-                self.assertEqual(gate.read_yield_list(self.env).state, gate.STATE_UNREADABLE)
+
+    def test_version_one_reads_as_the_unversioned_list(self):
+        self.write({"version": 1, "yield": ["a"], "mark": ["a"]})
+        listed = gate.read_yield_list(self.env)
+        self.assertEqual((listed.state, listed.yield_ids, listed.mark_ids), (gate.STATE_OK, frozenset({"a"}), frozenset({"a"})))
 
     def test_an_oversized_file_is_unreadable(self):
-        self.write(json.dumps({"yield": ["a"], "pad": "x" * gate.MAX_FILE_BYTES}))
+        self.write(json.dumps({"yield": ["a"], "mark": ["x" * 10] * (gate.MAX_FILE_BYTES // 10)}))
         with self.assertLogs(gate.logger, logging.WARNING):
             self.assertEqual(gate.read_yield_list(self.env).state, gate.STATE_UNREADABLE)
-
-    def test_a_change_to_the_file_is_picked_up(self):
-        self.write({"yield": ["a"]})
-        self.assertEqual(self.filter(["a", "b"]), (["b"], ["a"]))
-        self.write({"yield": ["b"]})
-        self.assertEqual(self.filter(["a", "b"]), (["a"], ["b"]))
-        self.write({"yield": []})
-        self.assertEqual(self.filter(["a", "b"]), (["a", "b"], []))
-
-    def test_each_yielded_job_is_logged_once_per_change(self):
-        self.write({"yield": ["a"]})
-        with self.assertLogs(gate.logger, logging.INFO) as logs:
-            self.filter(["a"])
-            self.filter(["a"])
-            self.write({"yield": ["a", "b"]})
-            self.filter(["a"])
-        self.assertEqual(len([r for r in logs.records if "job a yields" in r.getMessage()]), 2)
 
     def test_mark_is_kept_within_yield(self):
         self.write({"yield": ["a", "b"], "mark": ["a", "c"]})
         listed = gate.read_yield_list(self.env)
         self.assertEqual((listed.yield_ids, listed.mark_ids), (frozenset({"a", "b"}), frozenset({"a"})))
-        self.write({"yield": ["a"]})
-        self.assertEqual(gate.read_yield_list(self.env).mark_ids, frozenset())
 
-    def test_the_gate_reads_only_the_operators_list_never_a_jobs_mark(self):
-        # A job record carrying the persistent mark, as one planted on the
-        # agent-writable volume would: it is not on the list, so it runs.
+    def test_a_change_to_the_file_is_picked_up(self):
         self.write({"yield": ["a"]})
-        jobs = [{"id": "a"}, {"id": "planted", gate.MARK_FIELD: gate.MARK_VALUE, "enabled": False}]
-        recorded = []
-        kept = gate.filter_due(jobs, recorded.append, self.env)
-        self.assertEqual(([j["id"] for j in kept], recorded), (["planted"], ["a"]))
+        self.assertTrue(gate.yielded({"id": "a"}, self.env))
+        self.write({"yield": ["b"]})
+        self.assertFalse(gate.yielded({"id": "a"}, self.env))
+
+
+class ScanTest(GateFixture):
+    def test_a_due_yielded_job_is_skipped_moved_on_and_recorded_once(self):
+        self.write({"yield": ["a"]})
+        raw = [recurring("a", pending_slot={"scheduled_at": "x"}), recurring("b")]
+        evaluated, recorded, scan = self.scan(raw)
+        self.assertEqual(([j["id"] for j in evaluated], recorded), (["b"], ["a"]))
+        self.assertEqual(raw[0]["next_run_at"], next_slot(raw[0]))
+        self.assertIsNone(raw[0]["pending_slot"])
+        self.assertTrue(scan.needs_save)
+        # The next scan: not due any more, so nothing is recorded again.
+        self.assertEqual(self.scan(raw)[1], [])
+
+    def test_a_yielded_job_not_yet_due_is_skipped_untouched(self):
+        self.write({"yield": ["a"]})
+        raw = [recurring("a", minutes_late=-3)]
+        before = dict(raw[0])
+        evaluated, recorded, scan = self.scan(raw)
+        self.assertEqual((evaluated, recorded, raw[0], scan.needs_save), ([], [], before, False))
+
+    def test_a_marked_yielded_job_is_moved_on_too(self):
+        self.write({"yield": ["a"], "mark": ["a"]})
+        raw = [recurring("a", minutes_late=60 * 24 * 14, **MARK)]
+        self.assertEqual(self.scan(raw)[:2], ([], ["a"]))
+        self.assertEqual(raw[0]["next_run_at"], next_slot(raw[0]))
+        self.assertIs(raw[0]["enabled"], False)
+
+    def test_a_yielded_one_shot_is_skipped_without_a_claim(self):
+        self.write({"yield": ["once"]})
+        raw = [{"id": "once", "schedule": {"kind": "once"}, "next_run_at": (NOW - timedelta(minutes=1)).isoformat()}]
+        evaluated, recorded, _ = self.scan(raw)
+        self.assertEqual((evaluated, recorded), ([], []))
+        self.assertNotIn("run_claim", raw[0])
 
     def test_a_failing_record_still_skips_the_job(self):
         self.write({"yield": ["a"]})
+        scan = Scan([recurring("a")])
 
         def boom(_):
             raise RuntimeError("ledger full")
 
-        kept = gate.filter_due([{"id": "a"}, {"id": "b"}], boom, self.env)
-        self.assertEqual([j["id"] for j in kept], ["b"])
+        self.assertTrue(gate.scan_job(dict(scan.raw_jobs[0]), scan, next_slot, aware, boom, self.env))
 
-    def test_jobs_without_a_string_id_run(self):
+    def test_a_failing_gate_evaluates_the_job_as_usual(self):
         self.write({"yield": ["a"]})
-        kept = gate.filter_due([{"id": None}, "not a job", {"id": "a"}], lambda _: None, self.env)
-        self.assertEqual(kept, [{"id": None}, "not a job"])
+
+        class Broken(Scan):
+            def find(self, job_id):
+                raise RuntimeError("no")
+
+        self.assertFalse(gate.scan_job(recurring("a"), Broken([]), next_slot, aware, lambda _: None, self.env))
+
+    def test_jobs_without_a_string_id_are_evaluated(self):
+        self.write({"yield": ["a"]})
+        scan = Scan([])
+        for job in ({"id": None}, "not a job"):
+            self.assertFalse(gate.scan_job(job, scan, next_slot, aware, lambda _: None, self.env))
+
+    def test_each_yielded_job_is_logged_once_per_change(self):
+        self.write({"yield": ["a"]})
+        with self.assertLogs(gate.logger, logging.INFO) as logs:
+            self.scan([recurring("a")])
+            self.scan([recurring("a")])
+            self.write({"yield": ["a", "b"]})
+            self.scan([recurring("a")])
+        self.assertEqual(len([r for r in logs.records if "job a yields" in r.getMessage()]), 2)
+
+
+class ReplacementLostTest(GateFixture):
+    def test_a_job_our_mark_turned_off_that_the_list_no_longer_marks_is_turned_back_on(self):
+        self.write({"yield": ["other"]})
+        raw = [recurring("a", minutes_late=60 * 24 * 14, **MARK, last_run_at="t")]
+        with self.assertLogs(gate.logger, logging.WARNING):
+            evaluated, recorded, scan = self.scan(raw)
+        self.assertEqual(([j["id"] for j in evaluated], recorded), (["a"], []))
+        self.assertIs(raw[0]["enabled"], True)
+        self.assertNotIn(gate.MARK_FIELD, raw[0])
+        self.assertEqual((raw[0]["next_run_at"], raw[0]["last_run_at"]), (next_slot(raw[0]), "t"))
+        self.assertIs(evaluated[0]["enabled"], True)  # the scan's copy too, so it is evaluated now
+        self.assertTrue(scan.needs_save)
+
+    def test_an_unreadable_list_never_turns_a_job_back_on(self):
+        self.write("{not json")
+        raw = [recurring("a", **MARK)]
+        with self.assertLogs(gate.logger, logging.WARNING):
+            self.scan(raw)
+        self.assertEqual({k: raw[0][k] for k in MARK}, MARK)
+
+    def test_no_list_never_turns_a_job_back_on(self):
+        raw = [recurring("a", **MARK)]
+        self.scan(raw)  # named, missing
+        self.scan(raw, env={})  # not in effect: the entrypoint clears marks, at start
+        self.assertEqual({k: raw[0][k] for k in MARK}, MARK)
+
+    def test_a_job_still_yielded_but_not_marked_keeps_its_mark_until_start(self):
+        self.write({"yield": ["a"]})
+        raw = [recurring("a", **MARK)]
+        self.assertEqual(self.scan(raw)[0], [])
+        self.assertEqual({k: raw[0][k] for k in MARK}, MARK)
+
+    def test_a_job_turned_off_another_way_is_left_alone(self):
+        self.write({"yield": ["other"]})
+        raw = [recurring("a", enabled=False), recurring("b", enabled=False, disabled_by="someone")]
+        self.scan(raw)
+        self.assertEqual([j["enabled"] for j in raw], [False, False])
+
+    def test_the_gate_skips_only_listed_jobs_never_marked_ones(self):
+        # A job carrying the mark, as one planted on the agent-writable volume
+        # would: not on the list, so it is not skipped.
+        self.write({"yield": ["a"]})
+        evaluated = self.scan([recurring("a"), recurring("planted", **MARK)])[0]
+        self.assertEqual([j["id"] for j in evaluated], ["planted"])
+
+
+class ClaimTest(GateFixture):
+    def test_a_yielded_job_is_refused_and_others_are_not(self):
+        self.write({"yield": ["a"]})
+        with self.assertLogs(gate.logger, logging.INFO):
+            self.assertTrue(gate.claim_refused({"id": "a"}, self.env))
+        self.assertFalse(gate.claim_refused({"id": "b"}, self.env))
+        self.assertFalse(gate.claim_refused({"id": "a"}, {}))
 
     def test_the_ledger_knows_the_reason(self):
         self.assertEqual(gate.SKIP_YIELDED, SKIP_YIELDED)
         self.assertIn(SKIP_YIELDED, SKIP_REASONS)
 
 
-# The excerpt of cron/scheduler.py (v2026.9.14 after apply_cron_skip_ledger.py)
-# that the two anchors sit in.
-SCHEDULER = textwrap.dedent(
-    '''\
-    from tools.cron_skip_ledger import (
-        SKIP_ALREADY_RUNNING,
-        SKIP_INTERPRETER_SHUTDOWN,
-        record_skip,
-    )
-    # Response marker that suppresses delivery (output is still saved locally for audit).
-    SILENT_MARKER = "[SILENT]"
-
-
-    def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None):
-        try:
-            due_jobs = get_due_jobs()
-            if not due_jobs:
-                _sweep_mcp_orphans()
-                return 0
-
-            advance_next_runs([job["id"] for job in due_jobs])
-
-            submitted = []
-            for job in due_jobs:
-                submitted.append(job["id"])
-            return submitted
-        finally:
-            pass
-    '''
+# The excerpt of cron/jobs.py (v2026.9.14) the three anchors sit in.
+JOBS = (
+    "from utils import atomic_replace, atomic_write_text\n"
+    "\n"
+    "\n"
+    "def claim_job_for_fire(job_id, *, manual=False, force=False):\n"
+    "    def apply(jobs, _i, job):\n"
+    "        if is_terminal_job(job) and not _is_recoverable_error_job(job):\n"
+    "            return False\n"
+    "        # Both enabled and pause markers must clear — a half-paused record must not claim. ``force``\n"
+    "        return True\n"
+    "    return apply(None, 0, STORE[job_id])\n"
+    "\n"
+    "\n"
+    "def _get_due_jobs_locked():\n"
+    "    scan = SCAN_FACTORY()\n"
+    "    due = []\n"
+    "    for job in [dict(j) for j in scan.raw_jobs]:\n"
+    "        try:\n"
+    "            if not job.get(\"enabled\", True):\n"
+    "                continue\n"
+    "            if _has_pause_marker(job):\n"
+    "                continue\n"
+    "            due.append(job[\"id\"])\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "    return due\n"
 )
 
 
@@ -176,54 +299,67 @@ class ApplierTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         (self.root / "cron").mkdir()
-        (self.root / RELATIVE).write_text(SCHEDULER, encoding="utf-8")
+        (self.root / RELATIVE).write_text(JOBS, encoding="utf-8")
+        self.listing = self.root / "yield.json"
 
     def read(self):
         return (self.root / RELATIVE).read_text(encoding="utf-8")
 
-    def run_tick(self, source, env):
-        calls = {"advanced": [], "skipped": [], "orphans": 0}
+    def load(self, source, env, raw):
+        recorded = []
+
+        class _Gate:
+            @staticmethod
+            def scan_job(job, scan, next_run, ensure_aware, record):
+                return gate.scan_job(job, scan, next_run, ensure_aware, record, env)
+
+            @staticmethod
+            def claim_refused(job):
+                return gate.claim_refused(job, env)
+
         namespace = {
-            "get_due_jobs": lambda: [{"id": "yields"}, {"id": "keeps"}],
-            "advance_next_runs": lambda ids: calls["advanced"].append(list(ids)),
-            "record_skip": lambda job_id, **kw: calls["skipped"].append((job_id, kw)),
-            "_cron_off_gate_filter": lambda jobs, record: gate.filter_due(jobs, record, env),
-            "SKIP_YIELDED": SKIP_YIELDED,
-            "_sweep_mcp_orphans": lambda: calls.__setitem__("orphans", calls["orphans"] + 1),
+            "STORE": {j["id"]: j for j in raw},
+            "SCAN_FACTORY": lambda: Scan(raw),
+            "is_terminal_job": lambda job: False,
+            "_is_recoverable_error_job": lambda job: False,
+            "_has_pause_marker": lambda job: False,
+            "compute_next_run": lambda schedule, last: (NOW + timedelta(minutes=5)).isoformat(),
+            "_ensure_aware": aware,
+            "_cron_off_gate": _Gate,
+            "_CRON_OFF_GATE_REASON": SKIP_YIELDED,
+            "_cron_off_gate_record_skip": lambda job_id, **kw: recorded.append((job_id, kw)),
         }
-        # The excerpt's imports are replaced by the namespace above.
-        body = source.split('SILENT_MARKER = "[SILENT]"', 1)[1]
+        body = source.split("from tools.cron_skip_ledger import record_skip as _cron_off_gate_record_skip\n", 1)[-1]
+        if body == source:
+            body = source.split("from utils import atomic_replace, atomic_write_text\n", 1)[1]
         exec(compile(body, RELATIVE, "exec"), namespace)
-        return namespace["tick"](), calls
+        return namespace, recorded
 
     def test_the_anchors_are_each_in_the_excerpt_once(self):
-        for anchor in (IMPORT, ADVANCE):
-            self.assertEqual(SCHEDULER.count(anchor), 1, anchor)
+        for anchor in (IMPORT, SCAN, CLAIM):
+            self.assertEqual(JOBS.count(anchor), 1, anchor)
 
-    def test_the_patched_tick_skips_after_the_advance_and_records_the_reason(self):
+    def test_the_patched_scan_and_claim(self):
         apply(self.root)
         source = self.read()
-        self.assertIn(IMPORT_PATCHED, source)
-        self.assertIn(ADVANCE_PATCHED, source)
-        listing = self.root / "yield.json"
-        listing.write_text(json.dumps({"yield": ["yields"]}), encoding="utf-8")
-        env = {gate.SWITCH_ENV: gate.SWITCH_OFF, gate.YIELD_FILE_ENV: str(listing)}
-        submitted, calls = self.run_tick(source, env)
-        self.assertEqual(submitted, ["keeps"])
-        self.assertEqual(calls["advanced"], [["yields", "keeps"]])
-        self.assertEqual(calls["skipped"], [("yields", {"source": "builtin", "reason": SKIP_YIELDED})])
+        for patched in (IMPORT_PATCHED, SCAN_PATCHED, CLAIM_PATCHED):
+            self.assertIn(patched, source)
+        self.listing.write_text(json.dumps({"yield": ["yields"]}), encoding="utf-8")
+        env = {gate.SWITCH_ENV: gate.SWITCH_OFF, gate.YIELD_FILE_ENV: str(self.listing)}
+        raw = [recurring("yields"), recurring("keeps"), recurring("unmarked", **MARK)]
+        namespace, recorded = self.load(source, env, raw)
+        self.assertEqual(namespace["_get_due_jobs_locked"](), ["keeps", "unmarked"])
+        self.assertEqual(recorded, [("yields", {"source": "builtin", "reason": SKIP_YIELDED})])
+        self.assertIs(raw[2]["enabled"], True)
+        self.assertFalse(namespace["claim_job_for_fire"]("yields"))
+        self.assertTrue(namespace["claim_job_for_fire"]("keeps"))
 
-    def test_a_tick_left_with_nothing_returns_as_an_idle_tick(self):
+    def test_unused_the_patched_scan_is_upstreams(self):
         apply(self.root)
-        listing = self.root / "yield.json"
-        listing.write_text(json.dumps({"yield": ["yields", "keeps"]}), encoding="utf-8")
-        env = {gate.SWITCH_ENV: gate.SWITCH_OFF, gate.YIELD_FILE_ENV: str(listing)}
-        submitted, calls = self.run_tick(self.read(), env)
-        self.assertEqual((submitted, calls["orphans"]), (0, 1))
-
-    def test_unused_the_patched_tick_runs_what_upstream_runs(self):
-        apply(self.root)
-        self.assertEqual(self.run_tick(self.read(), {})[0], ["yields", "keeps"])
+        raw = [recurring("yields"), recurring("off", enabled=False)]
+        namespace, recorded = self.load(self.read(), {}, raw)
+        self.assertEqual((namespace["_get_due_jobs_locked"](), recorded), (["yields"], []))
+        self.assertTrue(namespace["claim_job_for_fire"]("yields"))
 
     def test_a_second_run_is_refused(self):
         apply(self.root)
@@ -231,19 +367,14 @@ class ApplierTest(unittest.TestCase):
             apply(self.root)
         self.assertIn(BUILD_MARKER, str(caught.exception))
 
-    def test_a_missing_skip_ledger_import_fails_naming_the_order(self):
-        (self.root / RELATIVE).write_text(SCHEDULER.replace("    record_skip,\n", ""), encoding="utf-8")
-        with self.assertRaises(SystemExit) as caught:
-            apply(self.root)
-        self.assertIn("apply_cron_skip_ledger.py", str(caught.exception))
-        self.assertEqual(self.read(), SCHEDULER.replace("    record_skip,\n", ""))
-
-    def test_a_moved_advance_fails_the_build_and_writes_nothing(self):
-        moved = SCHEDULER.replace(ADVANCE, '        advance_next_runs(ids)\n')
-        (self.root / RELATIVE).write_text(moved, encoding="utf-8")
-        with self.assertRaises(SystemExit):
-            apply(self.root)
-        self.assertEqual(self.read(), moved)
+    def test_a_moved_anchor_fails_the_build_and_writes_nothing(self):
+        for anchor in (SCAN, CLAIM):
+            with self.subTest(anchor=anchor[:40]):
+                moved = JOBS.replace(anchor, anchor.replace("job", "record", 1))
+                (self.root / RELATIVE).write_text(moved, encoding="utf-8")
+                with self.assertRaises(SystemExit):
+                    apply(self.root)
+                self.assertEqual(self.read(), moved)
 
 
 if __name__ == "__main__":

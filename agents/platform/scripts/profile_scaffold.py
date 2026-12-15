@@ -430,15 +430,66 @@ def read_json(path: Path) -> object | None:
 # hermes_cron_yield_mark.py writes it on a job whose built-in AgentSchedule
 # runs it (MARK_FIELD/MARK_VALUE in deploy/docker/patches/cron_off_gate.py;
 # tests hold the copies equal). merge_cron_store and suspend_cron_jobs keep a
-# job that carries it off, whatever the image ships, so a rollback to an image
-# without the off-switch's gate doesn't run it beside its schedule. It only
-# ever holds a job off; clearing it returns the job to the image's value.
+# job that carries it off, whatever the image ships, while the operator's list
+# still marks it (yield_mark_holds), so a rollback to an image without the
+# off-switch's gate doesn't run it beside its schedule. It only ever holds a
+# job off; clearing it returns the job to the image's value.
 YIELD_MARK_FIELD = "disabled_by"
 YIELD_MARK_VALUE = "kube-agents-hermes-cron"
 
+# Where deploy/docker/Dockerfile installs the off-switch's gate, whose reader is
+# the one way the operator's yield list is read; the variable is for tests.
+YIELD_GATE_ENV = "KUBE_AGENTS_HERMES_CRON_GATE"
+DEFAULT_YIELD_GATE = "/opt/hermes/tools/cron_off_gate.py"
+_yield_gates: dict = {}
+
+
+def load_yield_gate(path: str | None = None):
+    """The installed tools/cron_off_gate.py as a module, or None when there is none."""
+    path = path or os.environ.get(YIELD_GATE_ENV) or DEFAULT_YIELD_GATE
+    if path not in _yield_gates:
+        module = None
+        try:
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("cron_off_gate", path)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = module  # its dataclass looks the module up while it is defined
+                spec.loader.exec_module(module)
+        except Exception:  # noqa: BLE001 - no gate: nothing yields, so no mark holds
+            module = None
+        _yield_gates[path] = module
+    return _yield_gates[path]
+
+
+def yield_mark_holds(job_id: str) -> bool:
+    """Whether a mark on ``job_id`` still holds a job off.
+
+    Only while the operator's mounted list marks that id, or can't be read (an
+    unreadable list fails towards no double run, and is loud: the gate warns
+    and the gauge reports it). With no list, or one that doesn't mark the id,
+    a mark is not honoured: a ``disabled_by`` planted on the agent-writable
+    volume then turns nothing off, and the image's ``enabled`` stands.
+    """
+    gate = load_yield_gate()
+    if gate is None:
+        return False
+    try:
+        listed = gate.read_yield_list()
+    except Exception:  # noqa: BLE001 - the reader never raises; a sync must not either
+        return False
+    if listed.state == gate.STATE_UNREADABLE:
+        return True
+    return listed.active and job_id in listed.mark_ids
+
 
 def _yield_marked(job: object) -> bool:
-    return isinstance(job, dict) and job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE
+    return (
+        isinstance(job, dict)
+        and job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE
+        and yield_mark_holds(str(job.get("id", "")))
+    )
 
 
 def merge_cron_store(
@@ -664,7 +715,8 @@ def suspend_cron_jobs(store: object, image: object, setting: dict | None) -> obj
     job off, never start one the image ships disabled, and lifting it returns
     the job to the image's value on the next start. Jobs the image doesn't ship
     (an operator's own) are left alone, as is every key but `enabled`. A job
-    carrying the Hermes cron off-switch's mark (YIELD_MARK_FIELD) stays off.
+    carrying the Hermes cron off-switch's mark (YIELD_MARK_FIELD) that the
+    operator's list still marks stays off.
     """
     if setting is None or not isinstance(store, dict) or not isinstance(image, dict):
         return store

@@ -117,7 +117,7 @@ from pathlib import Path
 
 # Beside this script in /opt/defaults/scripts (deploy/docker/Dockerfile copies
 # both directories there); the lock and its timeout have one owner.
-from profile_scaffold import cron_jobs_lock
+from profile_scaffold import cron_jobs_lock, yield_mark_holds
 
 # The one key the image ships whose value the *deployment* nevertheless owns.
 #
@@ -134,7 +134,8 @@ RUNTIME_WINS = ("deliver",)
 # The Hermes cron off-switch's persistent mark (#5625), as the entrypoint's
 # hermes_cron_yield_mark.py writes it on a job whose built-in AgentSchedule
 # runs it (MARK_FIELD/MARK_VALUE in deploy/docker/patches/cron_off_gate.py;
-# tests hold the copies equal). While a job carries it, `enabled` stays false
+# tests hold the copies equal). While a job carries it and the operator's list
+# still marks it (profile_scaffold.yield_mark_holds), `enabled` stays false
 # whatever the image ships, so a rollback to an image without the off-switch's
 # gate doesn't run the job beside its schedule. The mark only ever holds a job
 # off: an image that ships `enabled: false` still wins, and clearing the mark
@@ -216,7 +217,7 @@ def merge_job(image_job: dict, runtime_job: dict) -> dict:
     for field in RUNTIME_WINS:
         if field in runtime_job:
             merged[field] = runtime_job[field]
-    if runtime_job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE:
+    if runtime_job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE and yield_mark_holds(str(runtime_job.get("id", ""))):
         merged["enabled"] = False
     return merged
 

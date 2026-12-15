@@ -20,16 +20,19 @@ here, and the sync that runs next returns it to the image's ``enabled``.
 **What it reads.** The list comes only from the operator's mounted file, read
 by the gate's own reader, so the two never disagree on what the file says.
 
-- The switch not in effect (no ``KUBE_AGENTS_HERMES_CRON=off``, or no file
-  named): every mark is cleared. The operator renders the switch only while
-  ``Disabled`` has taken effect, so its absence means nothing yields.
-- A file named but missing (the ConfigMap mount is optional and can trail the
-  pod) or unreadable: nothing changes. Clearing would turn on jobs whose
-  replacement may be running; setting would act on a list nobody can read.
+- No list (the switch not in effect, no file named, or a file named but not
+  there): every mark is cleared. No list means no legitimate mark, and a
+  ``disabled_by`` planted on the agent-writable volume must not turn a shipped
+  job off across restarts.
+- A list that is there but can't be read: the marks stay. Clearing would turn
+  on jobs whose replacement may be running; the state is loud already (the
+  gate warns, the gauge reports ``yield_unreadable``). This is the one window
+  in which a planted mark outlasts a restart.
 - A readable list: the jobs it marks are marked, and a mark on any other job,
-  in any profile's store, is removed. A mark planted on the agent-writable
-  volume therefore lasts until the next start at most, and the tick gate never
-  reads marks at all.
+  in any profile's store, is removed.
+
+The cron syncs honour a mark only while the list still marks the job (or
+can't be read): ``profile_scaffold.yield_mark_holds``.
 
 **Failure posture.** Exit 0 when there was nothing to do or it was done; 1
 when a store could not be read or written, which the entrypoint turns into a
@@ -40,31 +43,20 @@ cron sync writes them.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import sys
 from pathlib import Path
 
 from cron_jobs_sync import YIELD_MARK_FIELD, YIELD_MARK_VALUE, load_jobs, write_json
-from profile_scaffold import cron_jobs_lock
+from profile_scaffold import DEFAULT_YIELD_GATE, cron_jobs_lock, load_yield_gate
 
 #: Where deploy/docker/Dockerfile installs the gate.
-DEFAULT_GATE = Path("/opt/hermes/tools/cron_off_gate.py")
+DEFAULT_GATE = Path(DEFAULT_YIELD_GATE)
 PROFILES_DIR = "profiles"
 JOBS_RELATIVE = Path("cron") / "jobs.json"
 
 
 def log(msg: str) -> None:
     print(f"[HERMES-CRON-YIELD-MARK] {msg}", file=sys.stderr)
-
-
-def load_gate(path: Path):
-    spec = importlib.util.spec_from_file_location("cron_off_gate", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"no module at {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # its dataclass looks the module up while it is defined
-    spec.loader.exec_module(module)
-    return module
 
 
 def stores(home: Path) -> list[Path]:
@@ -125,15 +117,14 @@ def apply_to_store(path: Path, mark_ids: frozenset | None) -> bool:
 
 
 def run(home: Path, gate_path: Path) -> int:
-    try:
-        gate = load_gate(gate_path)
-    except Exception as exc:  # noqa: BLE001 - no gate in this image: nothing can yield, so nothing stays marked
-        log(f"no off-switch gate at {gate_path} ({exc}); clearing any mark")
+    gate = load_yield_gate(str(gate_path))
+    if gate is None:
+        log(f"no off-switch gate at {gate_path}; clearing any mark")
         mark_ids = None
     else:
         listed = gate.read_yield_list()
-        if listed.state in (gate.STATE_MISSING, gate.STATE_UNREADABLE):
-            log(f"the yield list is {listed.state}; leaving every mark as it is")
+        if listed.state == gate.STATE_UNREADABLE:
+            log("the yield list can't be read; leaving every mark as it is")
             return 0
         mark_ids = listed.mark_ids if listed.active else None
     ok = True

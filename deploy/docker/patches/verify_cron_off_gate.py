@@ -1,16 +1,19 @@
-"""Check the Hermes cron off-switch gate in the built tree, through ``tick`` itself.
+"""Check the Hermes cron off-switch gate in the built tree, against a real job store.
 
 Run by ``deploy/docker/Dockerfile`` from ``/opt/hermes`` after
-``apply_cron_off_gate.py``. It drives the real ``cron.scheduler.tick`` with
-its I/O replaced (the due jobs, the advance, the pool and the ledger write),
-so what it checks is the patched control flow:
+``apply_cron_off_gate.py``. It drives the real ``cron.scheduler.tick`` and
+``cron.jobs`` due scan over a store in a temporary Hermes home, replacing only
+the worker pool (nothing is run) and the ledger write (recorded), across two
+ticks, so it sees what a second scan does with what the first left behind:
 
-- with the switch off and a list naming one of two due jobs, that job is
-  recorded as skipped with reason ``yielded`` and not submitted, the other is
-  submitted, and both were advanced first;
-- with every due job yielded, nothing is submitted and the tick returns 0;
-- without the switch, both run (the gate costs nothing when unused);
-- with an unreadable list, both run.
+- a due job the list yields is never submitted, is recorded as ``yielded``
+  once (not once per tick), keeps no ``pending_slot`` and is moved to a future
+  slot; a job the list doesn't name is submitted;
+- ``claim_job_for_fire`` refuses the yielded job, manual run or not;
+- a job our mark turned off that a readable list no longer marks is turned
+  back on, its mark dropped and its next run in the future; with an
+  unreadable list it stays off;
+- without the switch the yielded job runs.
 """
 
 from __future__ import annotations
@@ -19,79 +22,105 @@ import json
 import os
 import sys
 import tempfile
+from datetime import timedelta
 from pathlib import Path
+
+MARK = {"enabled": False, "disabled_by": "kube-agents-hermes-cron"}
 
 
 def main(root: Path) -> None:
     sys.path.insert(0, str(root))
     os.chdir(root)
+    problems: list[str] = []
 
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["HERMES_HOME"] = tmp
+        import cron.jobs as jobs
         import cron.scheduler as scheduler
         from tools import cron_off_gate
 
-        calls = {"advanced": [], "submitted": [], "skipped": []}
-
-        def due():
-            return [{"id": "yields"}, {"id": "keeps"}]
-
-        scheduler.get_due_jobs = due
-        scheduler._sweep_stale_inflight_for_tick = lambda jobs: None
+        submitted: list[str] = []
+        skipped: list[tuple[str, str]] = []
         scheduler._should_yield_tick_to_fresh_gateway = lambda: None
         scheduler._maybe_reap_dead_owners = lambda: None
         scheduler._maybe_run_worktree_maintenance = lambda: None
         scheduler._sweep_mcp_orphans = lambda: None
         scheduler._resolve_max_parallel_workers = lambda: 1
         scheduler._get_parallel_pool = lambda workers: None
-        scheduler.advance_next_runs = lambda ids: calls["advanced"].append(list(ids))
+        scheduler._submit_with_guard = lambda job, pool, fn: submitted.append(job["id"])
+        jobs._cron_off_gate_record_skip = lambda job_id, **kw: skipped.append((job_id, kw.get("reason")))
 
-        def submit(job, pool, fn):
-            calls["submitted"].append(job["id"])
-            return None
+        def make(name: str, **fields) -> str:
+            job_id = jobs.create_job(prompt="verify", schedule="every 5m", name=name)["id"]
+            store = jobs.load_jobs()
+            for record in store:
+                if record["id"] == job_id:
+                    record["next_run_at"] = (jobs._hermes_now() - timedelta(minutes=1)).isoformat()
+                    record.update(fields)
+            jobs.save_jobs(store)
+            return job_id
 
-        scheduler._submit_with_guard = submit
-        scheduler.record_skip = lambda job_id, **kw: calls["skipped"].append((job_id, kw.get("reason")))
+        def record(job_id: str) -> dict:
+            return next(j for j in jobs.load_jobs() if j["id"] == job_id)
 
         listing = Path(tmp) / "yield.json"
-        problems = []
 
-        def run(env, document=None):
-            for key in ("advanced", "submitted", "skipped"):
-                calls[key].clear()
+        def switch(document) -> None:
             cron_off_gate._reset_for_tests()
-            for key in (cron_off_gate.SWITCH_ENV, cron_off_gate.YIELD_FILE_ENV):
-                os.environ.pop(key, None)
-            os.environ.update(env)
-            if document is not None:
-                listing.write_text(document, encoding="utf-8")
-            return scheduler.tick(verbose=False, sync=True)
+            os.environ[cron_off_gate.SWITCH_ENV] = "off"
+            os.environ[cron_off_gate.YIELD_FILE_ENV] = str(listing)
+            listing.write_text(document if isinstance(document, str) else json.dumps(document), encoding="utf-8")
 
-        switch = {cron_off_gate.SWITCH_ENV: "off", cron_off_gate.YIELD_FILE_ENV: str(listing)}
+        yields, keeps = make("yields"), make("keeps")
+        switch({"yield": [yields]})
+        scheduler.tick(verbose=False, sync=True)
+        scheduler.tick(verbose=False, sync=True)
+        if yields in submitted:
+            problems.append("the yielded job was submitted")
+        if keeps not in submitted:
+            problems.append("the job the list doesn't name was not submitted")
+        if skipped != [(yields, "yielded")]:
+            problems.append(f"recorded {skipped!r} over two ticks, want one ('{yields}', 'yielded')")
+        after = record(yields)
+        if after.get("pending_slot") is not None:
+            problems.append(f"the yielded job kept a pending_slot: {after.get('pending_slot')!r}")
+        if jobs._ensure_aware(jobs.datetime.fromisoformat(after["next_run_at"])) <= jobs._hermes_now():
+            problems.append(f"the yielded job's next run {after['next_run_at']} is not in the future")
+        if jobs.claim_job_for_fire(yields, manual=True) or jobs.claim_job_for_fire(yields, force=True):
+            problems.append("claim_job_for_fire did not refuse the yielded job")
 
-        run(switch, json.dumps({"yield": ["yields"]}))
-        if calls["advanced"] != [["yields", "keeps"]]:
-            problems.append(f"both due jobs were not advanced first: {calls['advanced']!r}")
-        if calls["submitted"] != ["keeps"]:
-            problems.append(f"submitted {calls['submitted']!r}, want only 'keeps'")
-        if calls["skipped"] != [("yields", "yielded")]:
-            problems.append(f"recorded {calls['skipped']!r}, want ('yields', 'yielded')")
+        unmarked = make("unmarked", **MARK)
+        switch({"yield": [yields]})
+        scheduler.tick(verbose=False, sync=True)
+        back = record(unmarked)
+        if back.get("enabled") is not True or "disabled_by" in back:
+            problems.append(f"a job no longer marked was not turned back on: {back!r}")
+        elif jobs._ensure_aware(jobs.datetime.fromisoformat(back["next_run_at"])) <= jobs._hermes_now():
+            problems.append("a job turned back on kept a past next run")
 
-        if run(switch, json.dumps({"yield": ["yields", "keeps"]})) != 0 or calls["submitted"]:
-            problems.append(f"with every job yielded, submitted {calls['submitted']!r}")
+        held = make("held", **MARK)
+        switch("{not json")
+        scheduler.tick(verbose=False, sync=True)
+        if record(held).get("enabled") is not False:
+            problems.append("an unreadable list turned a marked job back on")
 
-        run({}, None)
-        if calls["submitted"] != ["yields", "keeps"] or calls["skipped"]:
-            problems.append(f"without the switch, submitted {calls['submitted']!r}, recorded {calls['skipped']!r}")
-
-        run(switch, "{not json")
-        if calls["submitted"] != ["yields", "keeps"] or calls["skipped"]:
-            problems.append(f"with an unreadable list, submitted {calls['submitted']!r}, recorded {calls['skipped']!r}")
+        submitted.clear()
+        for key in (cron_off_gate.SWITCH_ENV, cron_off_gate.YIELD_FILE_ENV):
+            os.environ.pop(key, None)
+        cron_off_gate._reset_for_tests()
+        store = jobs.load_jobs()
+        for job in store:
+            if job["id"] == yields:
+                job["next_run_at"] = (jobs._hermes_now() - timedelta(minutes=1)).isoformat()
+        jobs.save_jobs(store)
+        scheduler.tick(verbose=False, sync=True)
+        if yields not in submitted:
+            problems.append("without the switch the yielded job did not run")
 
     if problems:
         raise SystemExit("verify_cron_off_gate:\n" + "\n".join(problems))
-    print("verify_cron_off_gate: ok (yielded job skipped and recorded after the advance, "
-          "the rest submitted; unused or unreadable list runs everything)")
+    print("verify_cron_off_gate: ok (yielded job never submitted, recorded once, no pending slot, "
+          "refused at the claim; an unmarked job turned back on, not on an unreadable list)")
 
 
 if __name__ == "__main__":
