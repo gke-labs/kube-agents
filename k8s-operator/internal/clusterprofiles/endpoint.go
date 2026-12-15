@@ -24,6 +24,8 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	container "google.golang.org/api/container/v1"
+	"google.golang.org/api/googleapi"
+	"google.golang.org/api/option"
 	"k8s.io/client-go/rest"
 )
 
@@ -44,15 +46,34 @@ const (
 	httpsScheme = "https://"
 )
 
+// describeClusterFields is the Google API partial-response mask sent on direct
+// Workload Identity cluster describes. It matches watcher_policy.py's
+// CLUSTER_FIELDS + CLUSTER_MASTER_AUTH_FIELDS so direct describes carry every
+// field clusterprofiles and its callers read while omitting nodePools.
+var describeClusterFields = []googleapi.Field{
+	"autopilot",
+	"controlPlaneEndpointsConfig",
+	"currentNodeCount",
+	"endpoint",
+	"location",
+	"name",
+	"status",
+	"masterAuth/clusterCaCertificate",
+}
+
 // describeClusterViaAPI reads one cluster's control-plane addressing from the
 // GKE API.
 func describeClusterViaAPI(ctx context.Context, id Identity) (*container.Cluster, error) {
-	svc, err := container.NewService(ctx)
+	return describeClusterViaAPIWithOptions(ctx, id)
+}
+
+func describeClusterViaAPIWithOptions(ctx context.Context, id Identity, opts ...option.ClientOption) (*container.Cluster, error) {
+	svc, err := container.NewService(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("GKE API client: %w", err)
 	}
 	name := fmt.Sprintf(clusterResourceFormat, id.Project, id.Location, id.Cluster)
-	cluster, err := svc.Projects.Locations.Clusters.Get(name).Context(ctx).Do()
+	cluster, err := svc.Projects.Locations.Clusters.Get(name).Fields(describeClusterFields...).Context(ctx).Do()
 	if err != nil {
 		return nil, fmt.Errorf("get %s: %w", name, err)
 	}

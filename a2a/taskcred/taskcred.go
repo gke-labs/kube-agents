@@ -298,6 +298,12 @@ func ConsumerStem(pod, task string) string {
 }
 
 // ValidPublicKey reports whether pub is a task-signing public key.
+//
+// It is wider than what signs. Since nkeys v0.5 it also accepts an ML-DSA
+// cluster public key, and ParseSigningKey loads an Ed25519 seed only, so no
+// binary of this repository mints with such a key. The Python verifier
+// (task_credential.py, decode_cluster_public_key) accepts an Ed25519 key only
+// and refuses a key list that holds another one.
 func ValidPublicKey(pub string) bool {
 	return nkeys.IsValidPublicClusterKey(pub)
 }
@@ -427,7 +433,9 @@ type Claims struct {
 	// entry in its profile's spec.scripts. Only at ChildScriptTier, and never
 	// beside a Trigger or Interactive. Mint omits it when empty, so a
 	// credential without it is the same bytes as before, and Verify refuses
-	// it present and empty. Readers came first: nothing mints it yet.
+	// it present and empty. The dispatcher mints it on a script child's
+	// credential, from the script the gateway wrote to the child's authority
+	// block, once the verifier has checked it.
 	ChildScript string
 	// RepoRead marks a repository-read credential (RepoReadOnly): an
 	// AudienceCredentialProxy credential with no Target that the broker

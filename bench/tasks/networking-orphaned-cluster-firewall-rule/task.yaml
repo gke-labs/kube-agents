@@ -1,6 +1,6 @@
-# NIGHTLY-TIER once its fixture is on the pool: a full audit, the same cost
-# band as the other fleet-audit cases. Parked in FIXTURE_NOT_READY
-# (scripts/validate_bench_cases.py) until then.
+# NIGHTLY-TIER: a full audit, the same cost band as the other fleet-audit
+# cases. Registered in hack/eval/nightly-cases.txt; its fixture role is on
+# every pool project.
 #
 # The check this case grades is `firewall-orphaned-cluster-rule`, networking
 # SOP §2.9: a firewall rule named like the ones GKE writes (`gke-`, `k8s-`,

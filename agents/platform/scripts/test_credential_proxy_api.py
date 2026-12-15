@@ -46,6 +46,7 @@ from credential_proxy import (
 from credential_proxy_test_support import (
     _BODY_LARGER_THAN_SOCKET_BUFFERS,
     _CLOSE_WAIT_SECONDS,
+    _DRIP_INTERVAL_SECONDS,
     _DRIPPED_HEAD_BYTES,
     _RESET_SETTLE_SECONDS,
     _SHORT_IDLE_SECONDS,
@@ -204,26 +205,45 @@ class AgentAPIProxyTest(unittest.TestCase):
             threading.Thread(target=door.serve_forever, daemon=True).start()
             self.addCleanup(door.server_close)
             self.addCleanup(door.shutdown)
-            dripping = socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS)
+            # The close is waited for, not timed: the bound only has to tell the
+            # window from its absence. With no whole-head window the per-read
+            # timeout never trips on a byte every _DRIP_INTERVAL_SECONDS, and
+            # the connection is held until the drip ends, so half the drip's
+            # length is a bound a loaded runner can't reach by stalling and a
+            # missing window can't meet (#9467).
+            head = b"GET /" + b"a" * _DRIPPED_HEAD_BYTES
+            close_bound = len(head) * _DRIP_INTERVAL_SECONDS / 2
+            self.assertGreater(close_bound, 5 * _DOOR_IDLE_SECONDS, "the drip must far outlast the window")
+            dripping = socket.create_connection(("127.0.0.1", door.server_port), timeout=close_bound)
             self.addCleanup(dripping.close)
             stop = threading.Event()
             self.addCleanup(stop.set)
-            _drip(dripping, b"GET /" + b"a" * _DRIPPED_HEAD_BYTES, stop)
-            time.sleep(_RESET_SETTLE_SECONDS)
-            # Inside the window the one slot is held: the next connection is refused.
-            with socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS) as refused:
-                response = http.client.HTTPResponse(refused)
-                response.begin()
-                self.assertEqual(503, response.status)
-            # At the window the dripping connection is closed, still dripping
-            # (EOF, or a reset for the bytes the close left unread), and the
-            # slot is back.
-            started = time.monotonic()
-            try:
-                self.assertEqual(b"", dripping.recv(1), "the dripping connection was not closed")
-            except ConnectionResetError:
-                pass
-            self.assertLess(time.monotonic() - started, _CLOSE_WAIT_SECONDS)
+            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                _drip(dripping, head, stop)
+                time.sleep(_RESET_SETTLE_SECONDS)
+                # Inside the window the one slot is held: the next connection is refused.
+                with socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS) as refused:
+                    response = http.client.HTTPResponse(refused)
+                    response.begin()
+                    self.assertEqual(503, response.status)
+                # At the window the dripping connection is closed, still dripping
+                # (EOF, or a reset for the bytes the close left unread), and the
+                # slot is back.
+                started = time.monotonic()
+                try:
+                    self.assertEqual(b"", dripping.recv(1), "the dripping connection was not closed")
+                except ConnectionResetError:
+                    pass
+                except TimeoutError:
+                    self.fail(f"the dripping connection was still open after {close_bound}s: no window ended it")
+                self.assertLess(time.monotonic() - started, close_bound)
+            # The server says why it closed: the request stalled part-way, with
+            # only some of the head read, so the window cut it, not the drip's end.
+            stalled = [re.search(r"received_bytes=(\d+)", line) for line in logs.output
+                       if "request stalled before its response" in line]
+            self.assertEqual(1, len(stalled), logs.output)
+            self.assertIsNotNone(stalled[0], logs.output)
+            self.assertTrue(0 < int(stalled[0].group(1)) < len(head), logs.output)
             time.sleep(_RESET_SETTLE_SECONDS)
             connection = http.client.HTTPConnection("127.0.0.1", door.server_port, timeout=_CLOSE_WAIT_SECONDS)
             self.addCleanup(connection.close)
@@ -1812,6 +1832,15 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(1, len(self.upstream_requests))
         path, _ = self.upstream_requests[0]
         self.assertEqual("/v3/projects/kagents-dev/timeSeries?pageSize=5&filter=a;view=FULL", path)
+        # Behind leading byte order marks (api_relay_query_key), and in the `$` spelling.
+        status, _, _ = self._request(
+            f"{self.ALLOWED}?pageSize=5&%EF%BB%BFkey=AIzaFAKE&$access_token=x;%EF%BB%BF%EF%BB%BFOAUTH_TOKEN=y"
+            "&%EF%BB%BF%24bearer_token=z&%EF%BB%BFfilter=a"
+        )
+        self.assertEqual(200, status)
+        self.assertEqual(2, len(self.upstream_requests))
+        path, _ = self.upstream_requests[1]
+        self.assertEqual("/v3/projects/kagents-dev/timeSeries?pageSize=5&%EF%BB%BFfilter=a", path)
 
     def test_the_upstream_status_and_body_come_back_unchanged(self):
         for status, content_type, body in (
@@ -1924,7 +1953,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
 
     # -- who may call ----------------------------------------------------
 
-    def test_the_route_demands_the_shell_role(self):
+    def test_the_route_demands_the_shell_or_the_profile_role(self):
         # Through the constant as well as the literal path: required_roles()
         # answers () on a miss and the role check then admits everyone, so
         # the table entry has to be spelled from the same constant the
@@ -1932,7 +1961,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         for path in (self.ALLOWED, credential_proxy.API_RELAY_PREFIX + "x"):
             with self.subTest(path=path):
                 self.assertEqual(
-                    (credential_proxy.CALLER_ROLE_SHELL,),
+                    (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_PROFILE),
                     credential_proxy.required_roles(path),
                 )
         self.assertEqual("/v1/gcp/", credential_proxy.API_RELAY_PREFIX)
@@ -1967,17 +1996,25 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
                          json.loads(body))
         for secret in (b"REDACTED-TEST-VALUE", b"masterAuth"):
             self.assertNotIn(secret, body)
+        self.assertEqual(
+            [f"/v1/projects/kagents-dev/locations/us-central1-a/clusters/seeded-a?fields={api_policy.GKE_CLUSTER_GET_UPSTREAM_FIELDS}"],
+            [req[0] for req in self.upstream_requests],
+        )
 
     def test_a_cluster_list_comes_back_projected_per_item_and_keeps_missing_zones(self):
         self.reply.update(body=json.dumps({"clusters": [self._cluster("a"), self._cluster("b")],
                                            "missingZones": ["us-east1-b"]}).encode())
-        status, _, body = self._request(self.CLUSTER_LIST)
+        status, _, body = self._request(self.CLUSTER_LIST + "?$fields=*&fields=clusters(nodePools)")
         self.assertEqual(200, status)
         got = json.loads(body)
         self.assertEqual(["a", "b"], [c["name"] for c in got["clusters"]])
         self.assertEqual(["us-east1-b"], got["missingZones"])
         for secret in (b"REDACTED-TEST-VALUE", b"masterAuth", b"34.1.2.3"):
             self.assertNotIn(secret, body)
+        self.assertEqual(
+            [f"/v1/projects/kagents-dev/locations/-/clusters?fields={api_policy.GKE_CLUSTER_LIST_UPSTREAM_FIELDS}"],
+            [req[0] for req in self.upstream_requests],
+        )
 
     def test_a_cluster_answer_the_projection_cannot_read_is_502_not_relayed(self):
         self.reply.update(body=b"[" + json.dumps(self.CREDENTIAL_MASTER_AUTH).encode() + b"]")
@@ -3226,6 +3263,41 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
                 self.assertEqual("filter=x", strip(f"{key}=a&filter=x"))
                 self.assertEqual("filter=x", strip(f"filter=x&{key}"))
 
+    def test_a_key_is_removed_in_its_dollar_spelling(self):
+        strip = credential_proxy.strip_credential_query_keys
+        for key in (
+            "$key", "$access_token", "$oauth_token", "$bearer_token", "%24key", "$KEY", "$Access_Token",
+            "%24oauth_token", "$bearer_tok%65n",
+        ):
+            with self.subTest(key=key):
+                self.assertEqual("filter=x", strip(f"filter=x&{key}=a"))
+                self.assertEqual("filter=x", strip(f"{key}=a&filter=x"))
+                self.assertEqual("filter=x", strip(f"filter=x&{key}"))
+                self.assertEqual("filter=x", strip(f"filter=x;{key}=a"))
+        # A `$` in front of another key stays with its key.
+        query = "$keyed=1&$pageSize=5&$my_access_token=2"
+        self.assertEqual(query, strip(query))
+
+    def test_a_key_is_removed_behind_leading_byte_order_marks(self):
+        strip = credential_proxy.strip_credential_query_keys
+        for key in ("key", "access_token", "oauth_token", "bearer_token", "KEY", "k%65y", "$key", "%24access_token"):
+            for marks in ("%EF%BB%BF", "%ef%bb%bf", "%EF%BB%BF%EF%BB%BF"):
+                with self.subTest(key=key, marks=marks):
+                    self.assertEqual("filter=x", strip(f"filter=x&{marks}{key}=a"))
+                    self.assertEqual("filter=x", strip(f"{marks}{key}=a&filter=x"))
+                    self.assertEqual("filter=x", strip(f"filter=x&{marks}{key}"))
+                    self.assertEqual("filter=x", strip(f"filter=x;{marks}{key}=a"))
+
+    def test_a_piece_that_stays_keeps_its_byte_order_marks(self):
+        # The reader removes the marks for the compare only: a piece that
+        # stays is forwarded as written.
+        for query in (
+            "%EF%BB%BFpageSize=5", "filter=x&%EF%BB%BFkeyed=1", "pageSize=5;%EF%BB%BF%EF%BB%BFview=FULL",
+            "filter=%EF%BB%BFkey", "%EF%BB%BF=x",
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(query, credential_proxy.strip_credential_query_keys(query))
+
     def test_a_key_after_a_semicolon_is_removed(self):
         # A front end that takes `;` as a separator must not see a key that the
         # strip did not see. The pieces that stay keep their own separator.
@@ -3253,16 +3325,21 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
         # with a stripped key; each piece of it is a piece of the query, in
         # the same order; and a second strip changes nothing.
         strip = credential_proxy.strip_credential_query_keys
-        stripped_keys = credential_proxy.API_RELAY_STRIPPED_QUERY_KEYS
+        stripped_keys = {
+            "key", "access_token", "oauth_token", "bearer_token",
+            "$key", "$access_token", "$oauth_token", "$bearer_token",
+        }
 
         def pieces(query):
             return re.split("[&;]", query) if query else []
 
         def has_stripped_key(piece):
-            return urllib.parse.unquote_plus(piece.partition("=")[0]).lower() in stripped_keys
+            return urllib.parse.unquote_plus(piece.partition("=")[0]).lstrip("\ufeff").lower() in stripped_keys
 
         for length in range(6):
-            for tokens in itertools.product(("key", "KEY", "k%65y", "a", "=", "&", ";", "%3B"), repeat=length):
+            for tokens in itertools.product(
+                ("key", "KEY", "k%65y", "a", "=", "&", ";", "%3B", "$", "%EF%BB%BF"), repeat=length,
+            ):
                 query = "".join(tokens)
                 result = strip(query)
                 wrong = None
@@ -3296,6 +3373,27 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
         ):
             with self.subTest(query=query):
                 self.assertEqual(query, credential_proxy.strip_credential_query_keys(query))
+
+    def test_enforced_fields_replaces_caller_fields_across_separators(self):
+        enforce = credential_proxy.with_enforced_fields_query
+        mask = "clusters(name,location,status,id),missingZones"
+        self.assertEqual(f"fields={mask}", enforce("", mask))
+        self.assertEqual(f"alt=json&fields={mask}", enforce("alt=json", mask))
+        self.assertEqual(f"alt=json&fields={mask}", enforce("fields=clusters(nodePools)&alt=json", mask))
+        self.assertEqual(f"alt=json&fields={mask}", enforce("FIELDS=masterAuth;alt=json", mask))
+        self.assertEqual(f"alt=json&fields={mask}", enforce("alt=json;f%69elds=nodePools", mask))
+        for smuggled in (
+            "$fields=*",
+            "%24fields=clusters(nodePools)",
+            "$FIELDS=*",
+            "%EF%BB%BFfields=*",
+            "%EF%BB%BF$fields=*",
+            "%EF%BB%BF%EF%BB%BFFIELDS=*",
+            "fields",
+            "fields=a&fields=b",
+        ):
+            with self.subTest(smuggled=smuggled):
+                self.assertEqual(f"alt=json&fields={mask}", enforce(f"{smuggled}&alt=json", mask))
 
 
 if __name__ == "__main__":

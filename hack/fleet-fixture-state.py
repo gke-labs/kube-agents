@@ -69,7 +69,9 @@ list`, `gcloud compute networks list`, `gcloud compute snapshots list` or
 `gcloud compute forwarding-rules list` in the project; a
 `bigquery-table/<dataset>.<table>` subject (the billing export fixture) is read
 from the BigQuery API's tables.get, with gcloud's access token. A cluster role can carry one such subject too, `reservation/<prefix>*`,
-read with `gcloud compute reservations list`. `serial_contains` reads an instance subject's serial port 1 output as
+read with `gcloud compute reservations list`, and one more project subject of its own, `region-quota/<METRIC>`: the
+row of that regional Compute Engine quota (`metric`, `limit`, `usage`) in the region of the role's cluster, read with
+`gcloud compute regions describe`. `serial_contains` reads an instance subject's serial port 1 output as
 well, with `gcloud compute instances get-serial-port-output`: the startup-fail
 VM's failure line is printed at boot only, and the buffer that holds it rotates
 within weeks; the serial-flood VM's flood filler is the opposite designed
@@ -238,6 +240,16 @@ HTTP_NOT_FOUND = 404
 # the reservation that the pool names. It is a state subject only: no probe takes
 # it, because a probe passes when an object is there.
 RESERVATION_KIND = "reservation"
+# A regional Compute Engine quota row, `region-quota/<METRIC>` (T2D_CPUS), read
+# in the region of the role's cluster: the surge-quota-pool role holds the
+# quota the fleet stack lowers for it (bench/tf/fleet/defects-b.tf). A state
+# subject on a cluster role only, since the region is its cluster's; no probe
+# takes it.
+REGION_QUOTA_KIND = "region-quota"
+REGION_QUOTA_SUBJECT_RE = re.compile(r"region-quota/(?P<metric>[A-Z][A-Z0-9_]*)")
+# A zone's region is the zone without its last `-<letter>`; a regional
+# cluster's location is already the region.
+ZONE_SUFFIX_RE = re.compile(r"-[a-z]$")
 # The collection `source_disk_gone` reads beside a snapshot subject.
 DISKS_COLLECTION = "disks"
 # What gcloud prints, with exit 0, when a part of a list did not answer (a zone
@@ -527,6 +539,12 @@ def names_reservations(subject) -> bool:
     return isinstance(subject, str) and subject.startswith((f"{RESERVATION_KIND}/", f"{RESERVATION_KIND}?"))
 
 
+def names_region_quota(subject) -> bool:
+    """Does `subject` name a regional quota row? Like a reservation it is the
+    project's, and never a kubectl kind."""
+    return isinstance(subject, str) and subject.startswith(f"{REGION_QUOTA_KIND}/")
+
+
 def repository_path(subject: str) -> str | None:
     """The path a `repository/<path>` subject names; None for any other subject."""
     match = REPOSITORY_SUBJECT_RE.fullmatch(str(subject))
@@ -623,6 +641,13 @@ def load_assertions(catalog_path: Path) -> dict[str, dict]:
                         f"{where} names {in_repository!r}, which provisioning does not seed "
                         f"(the verifier's GITOPS_SEEDED_FILES: {sorted(_verifier().GITOPS_SEEDED_FILES)})"
                     )
+            elif names_region_quota(subject):
+                # The quota is read in the region of the role's cluster, so a
+                # project-scoped role, which has none, cannot carry it.
+                if project_scoped:
+                    raise CatalogError(f"{where}: a `{REGION_QUOTA_KIND}/<METRIC>` subject needs a cluster role")
+                if not REGION_QUOTA_SUBJECT_RE.fullmatch(subject):
+                    raise CatalogError(f"{where} declares a malformed quota subject {subject!r}")
             elif project_scoped or names_reservations(subject):
                 # Only the Compute Engine shape: a project-scoped role has no
                 # cluster to describe and no kubeconfig to read objects with,
@@ -916,6 +941,41 @@ def read_cluster(project: str, name: str, location: str) -> dict:
         raise Unreadable(f"clusters describe {name} printed an unexpected document")
     return doc
 
+
+def _read_cluster_objects(project: str, name: str, location: str) -> list[dict]:
+    """The cluster as the one-object list a `cluster` subject's assertions walk."""
+    return [read_cluster(project, name, location)]
+
+
+def region_of(location: str) -> str:
+    """The region a cluster's location is in: a zone loses its last
+    `-<letter>`, and a region is returned as it is."""
+    return ZONE_SUFFIX_RE.sub("", location)
+
+
+def read_region_quota(project: str, region: str, subject: str) -> list[dict]:
+    """The row a `region-quota/<METRIC>` subject names in `region`: a list of
+    one `{metric, limit, usage}` mapping, or an empty list where the region
+    carries no such metric (which `absent` can assert)."""
+    match = REGION_QUOTA_SUBJECT_RE.fullmatch(subject)
+    if not match:
+        raise Unreadable(f"{subject!r} is not a quota subject")
+    cmd = [
+        "gcloud", "compute", "regions", "describe", region,
+        "--project", project, "--format", "json(quotas)",
+    ]
+    rc, out, err = _run(cmd, GCLOUD_TIMEOUT_SECONDS)
+    if rc != 0:
+        raise Unreadable(f"regions describe {region} failed ({rc}): {err.strip().splitlines()[-1] if err.strip() else 'no output'}")
+    try:
+        doc = json.loads(out)
+    except ValueError as exc:
+        raise Unreadable(f"regions describe {region} printed something other than JSON: {exc}") from exc
+    quotas = doc.get("quotas") if isinstance(doc, dict) else None
+    if not isinstance(quotas, list):
+        raise Unreadable(f"regions describe {region} printed no quotas list")
+    metric = match.group("metric")
+    return [row for row in quotas if isinstance(row, dict) and row.get("metric") == metric]
 
 def read_channel(project: str, location: str, channel: str) -> dict | None:
     """`channel`'s entry in get-server-config at `location` (its
@@ -1254,11 +1314,18 @@ def evaluate(entry: dict, objects: list, *, channel_default=None, channel_valid=
 
 
 class Reader:
-    """Reads for one pass, with the server-config lookups memoised.
+    """Reads for one pass, with the answers several roles ask for kept.
 
-    A pass over every catalog role must not pay one get-server-config per assertion;
-    a location's channel versions do not change between two reads seconds
-    apart.
+    A pass over every catalog role must not pay one get-server-config per
+    assertion, nor one `clusters describe` per role on a cluster, nor one
+    list per role that names the same objects: a subject does not change
+    between two reads seconds apart, and each read is a process. Of a
+    cluster, Compute Engine list, region quota, BigQuery table or kubectl
+    subject's read only an answer is kept: one that failed is made again for
+    the next role. A get-server-config, repository file, serial port or
+    disk read is kept whichever way it went. The pod read stays one per
+    role. A new pass (the `--wait` loop's) has a new Reader, so it reads
+    everything again.
     """
 
     def __init__(self, directory: Path, project: str, context: dict[str, str]):
@@ -1274,6 +1341,24 @@ class Reader:
         # the declared-* roles share the note.
         self._repository: dict[str, list | Unreadable | Unasserted] = {}
         self._disks: dict[str, list | Unreadable] = {}
+        # One answer per subject per pass across the roles that name it,
+        # keyed on the read function and what it was asked for. A read that
+        # failed leaves nothing here.
+        self._subjects: dict[tuple, list] = {}
+
+    def _once(self, read, *asked) -> list:
+        """`read(*asked)`, answered once per pass. A read that fails is not
+        kept: the next role that names the subject reads again, so one
+        transient failure leaves one role unread, not every role that shares
+        the subject."""
+        return self._once_as((read, *asked), read, *asked)
+
+    def _once_as(self, key: tuple, read, *asked) -> list:
+        """As `_once`, under a key the caller gives: for a read whose arguments
+        differ between two roles that ask for the same thing."""
+        if key not in self._subjects:
+            self._subjects[key] = read(*asked)
+        return self._subjects[key]
 
     def objects_for(self, role: str, spec: dict, subject: str) -> list:
         kubeconfig = self.directory / f"{role}{KUBECONFIG_SUFFIX}"
@@ -1288,10 +1373,18 @@ class Reader:
             if isinstance(cached, (Unreadable, Unasserted)):
                 raise cached
             return cached
+        if names_region_quota(subject):
+            location = self.context.get(f"{CONTEXT_LOCATION_PREFIX}{spec['cluster_slot']}")
+            if not location:
+                raise Unreadable(
+                    f"{CONTEXT_FILE} records no location for slot {spec['cluster_slot']!r}, so the "
+                    "region of its quota is not known"
+                )
+            return self._once(read_region_quota, self.project, region_of(location), subject)
         if BIGQUERY_SUBJECT_RE.fullmatch(subject):
-            return read_bigquery_table(self.project, subject)
+            return self._once(read_bigquery_table, self.project, subject)
         if spec["cluster_slot"] is None or names_reservations(subject):
-            return read_compute(self.project, subject)
+            return self._once(read_compute, self.project, subject)
         if subject == CLUSTER_SUBJECT:
             slot = spec["cluster_slot"]
             name = self.context.get(f"{CONTEXT_CLUSTER_PREFIX}{slot}")
@@ -1301,8 +1394,11 @@ class Reader:
                     f"{CONTEXT_FILE} records no cluster for slot {slot!r}; the runner "
                     "that wrote this directory predates the cluster lines"
                 )
-            return [read_cluster(self.project, name, location)]
-        return read_kubectl(kubeconfig, spec["namespace"], subject)
+            return self._once(_read_cluster_objects, self.project, name, location)
+        # A role's kubeconfig is a copy of its slot's (hack/fleet-kubeconfigs.sh
+        # writes one per slot and copies it per role), so two roles on a slot
+        # that name one subject in one namespace ask one question.
+        return self._once_as((read_kubectl, spec["cluster_slot"], spec["namespace"], subject), read_kubectl, kubeconfig, spec["namespace"], subject)
 
     def _channel(self, spec: dict, channel: str) -> dict | None:
         slot = spec["cluster_slot"]

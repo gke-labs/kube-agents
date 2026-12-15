@@ -30,6 +30,7 @@ import pathlib
 import re
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 import pool_pressure  # the holder map's keys, pinned against health's
@@ -3509,6 +3510,20 @@ class PoolDrift(unittest.TestCase):
         # The repair still travels with the incident: the pool is drifted.
         self.assertEqual(result["incident"]["repairs"][project(1)], {SILENT_FINDING: FINDING_REPAIR.format(project=project(1))})
 
+    def test_a_drift_ingress_finding_that_reds_the_nightly_says_so(self):
+        """A missing drift topic passes a lease but reds a nightly drift case
+        (lapis2002's review of #8859); a missing sink reds neither."""
+        topic, sink = "drift-ingress/topic/missing", "drift-ingress/sink/missing"
+        with mock.patch.dict(FINDING_CHECK, {topic: "drift_audit_ingress", sink: "drift_audit_ingress"}):
+            result = self.judge(pool_scan(drifted={project(i): [topic] for i in (1, 2, 3)}))
+            self.assertTrue(result["advice"].startswith(f"No run reds from {topic}"), result["advice"])
+            self.assertTrue(
+                result["advice"].endswith(f" A nightly drift case on a project with {topic} does red: it publishes to the drift topic and reads its subscription itself."),
+                result["advice"],
+            )
+            result = self.judge(pool_scan(drifted={project(i): [sink] for i in (1, 2, 3)}))
+            self.assertNotIn("nightly drift case", result["advice"])
+
     def test_a_finding_that_reds_runs_beside_one_that_does_not_keeps_the_403_advice_on_its_own_projects(self):
         drifted = {project(1): [FINDING, SILENT_FINDING], project(2): [FINDING], project(3): [FINDING]}
         drifted.update({project(i): [SILENT_FINDING] for i in (4, 5, 6)})
@@ -3858,6 +3873,35 @@ class OpenConditions(unittest.TestCase):
         selected = pool_scan()
         selected[health.POOL_SCAN.module.KEY_SCOPE] = health.POOL_SCAN.module.SCOPE_SELECTED
         self.assertEqual(self.judge(green, scan(), selected)["open_conditions"], ["pool_drift"], "a hand run over a few projects clears nothing")
+
+
+# A stored-report miss's reason ends with the finding ids its document held
+# (bench/kube_agents_bench/verifiers.py stored_ids_note). An id can hold
+# `rate-limit`, which STORM_REASON_RE reads as a rate-limited run.
+STORED_IDS_MISS = (
+    "VerificationCorrectness=0.0 (floor 1.0) -- the-report: no_forge/local: no finding in its document has an "
+    "id containing ['blocking-pdb.'] (its finding ids: no-pdb.seeded-a.shop.deployment-rate-limiter, "
+    "probes-liveness.seeded-a.shop.deployment-rate-limiter)"
+)
+
+
+class StoredIdsNoteTest(unittest.TestCase):
+    def test_an_id_in_the_note_is_not_read_as_the_harness_wording(self):
+        for reason in (STORED_IDS_MISS, STORED_IDS_MISS[: STORED_IDS_MISS.index("rate-limiter") + len("rate-limiter")], STORED_IDS_MISS.replace("(its finding ids: no-pdb", "(its finding ids: rate-limit-pool")):
+            self.assertEqual(health.rep_kind({"result": "fail", "reason": reason}), "fail", reason)
+
+    def test_an_empty_document_note_is_taken_out_too(self):
+        reason = "VerificationCorrectness=0.0 (floor 1.0) -- x: no finding in its document has an id containing ['a'] (its document holds no finding)"
+        self.assertEqual(health.STORED_IDS_NOTE_RE.sub("", reason), reason[: reason.index(" (its document")])
+
+    def test_the_harness_wording_outside_the_note_still_reads_as_a_storm(self):
+        storm = "the agent's model call hit a rate limit (HTTP 429) before it answered" + STORED_IDS_MISS[STORED_IDS_MISS.index(" (its finding ids"):]
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": storm}), "storm")
+
+    def test_the_note_is_the_one_the_bench_writes(self):
+        source = (pathlib.Path(__file__).resolve().parents[1] / "bench" / "kube_agents_bench" / "verifiers.py").read_text(encoding="utf-8")
+        self.assertIn('" (its finding ids: ', source)
+        self.assertIn('" (its document holds no finding)"', source)
 
 
 if __name__ == "__main__":

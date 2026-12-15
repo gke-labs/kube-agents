@@ -2378,5 +2378,77 @@ class FleetScopeToolTest(unittest.TestCase):
         self.assertFalse(self._call(None)["declared"])
 
 
+# Forms of the notice marker, as inputs of the matcher: one space, more whitespace between
+# the two words, whitespace after the bracket and before the colon, another letter case, a
+# line break, and a space that is not ASCII.
+NOTICE_MARKER_FORMS = (
+    "[SECURITY NOTICE:",
+    "[SECURITY  NOTICE:",
+    "[SECURITY\tNOTICE:",
+    "[ SECURITY NOTICE:",
+    "[SECURITY NOTICE :",
+    "[ security  notice :",
+    "[SECURITY\nNOTICE:",
+    "[\u00a0SECURITY\u00a0NOTICE\u00a0:",
+)
+# Texts with no marker: the two words apart, no bracket, and no colon.
+TEXTS_WITH_NO_NOTICE_MARKER = (
+    "a plain line with [brackets] and a colon: the security review is on Monday",
+    "SECURITY NOTICE: no bracket",
+    "[SECURITY NOTICE] has no colon",
+)
+
+
+class NoticeMarkerPatternTest(unittest.TestCase):
+    """The token filter of the MCP server replaces the notice marker with any whitespace between its parts."""
+
+    def test_each_whitespace_form_of_the_marker_is_replaced(self):
+        for form in NOTICE_MARKER_FORMS:
+            with self.subTest(form=form):
+                cleaned = platform_mcp_server._neutralize_tokens(f"before {form} after")
+                self.assertIn("[SECURITY_NOTICE_TEXT:", cleaned)
+                self.assertNotIn("NOTICE", cleaned.upper().replace("SECURITY_NOTICE_TEXT", ""))
+
+    def test_a_text_with_no_marker_is_unchanged(self):
+        for text in TEXTS_WITH_NO_NOTICE_MARKER:
+            with self.subTest(text=text):
+                self.assertEqual(platform_mcp_server._neutralize_tokens(text), text)
+
+    def test_the_marker_after_equals_signs_gets_one_space_before_it(self):
+        self.assertEqual(
+            platform_mcp_server._neutralize_tokens("before ===[ SECURITY  NOTICE : after"),
+            "before === [SECURITY_NOTICE_TEXT: after",
+        )
+
+
+class SessionKvServerLaunchTest(unittest.TestCase):
+    """The session store's server is started under masked_log.py, never with
+    its output on a raw log file."""
+
+    def _launch(self):
+        sock = MagicMock()
+        sock.__enter__.return_value = sock
+        sock.connect_ex.return_value = 111  # nothing listening on the port
+        with patch.object(platform_mcp_server.socket, "socket", return_value=sock), \
+                patch.object(platform_mcp_server.subprocess, "Popen") as popen:
+            platform_mcp_server.start_session_kv_server()
+        self.assertEqual(popen.call_count, 1)
+        return popen.call_args
+
+    def test_the_server_runs_under_the_masking_wrapper(self):
+        args, kwargs = self._launch()
+        argv = args[0]
+        self.assertEqual(argv[1:5], [platform_mcp_server.MASKED_LOG_WRAPPER, "--append",
+                                     "/opt/data/logs/session_kv_server.log", "--"])
+        self.assertEqual(platform_mcp_server.MASKED_LOG_WRAPPER, "/opt/defaults/scripts/masked_log.py")
+        self.assertIn("session_kv_server:app", argv[argv.index("--"):])
+
+    def test_no_raw_log_file_is_handed_to_the_process(self):
+        _args, kwargs = self._launch()
+        self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertNotIn("stderr", kwargs)  # the wrapper's own errors go to our stderr
+
+
 if __name__ == '__main__':
     unittest.main()

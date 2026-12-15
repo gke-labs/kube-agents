@@ -207,6 +207,19 @@ const (
 	// has not finished rolling out the template that confers the scope role,
 	// so no publisher Job starts (scopeBrokerServesPublisher).
 	scopeResolvedReasonBrokerNotReady = "ScopeBrokerNotReady"
+	// ScopeClustersListed says whether an ok resolved scope still carries its
+	// clusters map (#9649). scope_publisher.py drops the map when the document
+	// with it would exceed its budget (encode_document) and publishes the rows
+	// alone: admission is unchanged (ScopeResolved stays true), but the
+	// gateway's scopeClusters page then lists no cluster, so a delegating
+	// profile (the fleet-audit canaries) is offered none. The publisher marks
+	// the drop with clustersOmitted, the number of projects whose listings
+	// went. An ok document without the clusters key and without that mark is
+	// not a drop: the publisher leaves the key out when it has no listing at
+	// all, so the condition is absent then, as it is without an ok document.
+	scopeClustersListedConditionType  = "ScopeClustersListed"
+	scopeClustersListedReasonListed   = "Listed"
+	scopeClustersListedReasonTooLarge = "TooLarge"
 	// scopeDocumentQuoteLimit bounds a document value the condition message
 	// quotes: the publisher's ConfigMap is not trusted to keep the message
 	// under the CRD's limit, and a status write over it fails whole.
@@ -756,6 +769,77 @@ func scopeResolvedCondition(agent *agentv1alpha1.PlatformAgent, data map[string]
 	return condition, 0
 }
 
+// scopeClustersListedCondition is the ScopeClustersListed condition for the
+// document in data: True when an ok document carries its clusters map,
+// False/TooLarge when the publisher marked it as dropped for size
+// (clustersOmitted) and kept the rows (#9649), and nil otherwise: no ok
+// document this operator reads, or one with no listing at all.
+func scopeClustersListedCondition(agent *agentv1alpha1.PlatformAgent, data map[string]string) *metav1.Condition {
+	raw, ok := data[scopeResolvedDataKey]
+	if !ok {
+		return nil
+	}
+	// The mark is decoded on its own, so a malformed count costs only the
+	// mark, never the reading of the map beside it.
+	var doc struct {
+		resolvedScopeDocument
+		Clusters        json.RawMessage `json:"clusters"`
+		ClustersOmitted json.RawMessage `json:"clustersOmitted"`
+	}
+	if json.Unmarshal([]byte(raw), &doc) != nil || doc.V != scopeDocumentVersion || doc.State != scopeStateOK {
+		return nil
+	}
+	var omitted *int
+	if n := 0; len(doc.ClustersOmitted) > 0 && string(doc.ClustersOmitted) != "null" && json.Unmarshal(doc.ClustersOmitted, &n) == nil && n >= 0 {
+		omitted = &n
+	}
+	// A map is what the gateway reads as one (resolvedClustersOf): a JSON
+	// object. null, or any other value, is no map.
+	var entries map[string]json.RawMessage
+	hasMap := len(doc.Clusters) > 0 && json.Unmarshal(doc.Clusters, &entries) == nil && entries != nil
+	condition := &metav1.Condition{
+		Type:               scopeClustersListedConditionType,
+		Status:             metav1.ConditionTrue,
+		Reason:             scopeClustersListedReasonListed,
+		Message:            "the resolved scope carries its clusters map",
+		ObservedGeneration: agent.Generation,
+	}
+	switch {
+	case omitted != nil:
+	case hasMap:
+		return condition
+	default:
+		return nil
+	}
+	condition.Status = metav1.ConditionFalse
+	condition.Reason = scopeClustersListedReasonTooLarge
+	dropped := fmt.Sprintf("%d projects' cluster listings were dropped", *omitted)
+	condition.Message = "the resolved scope fit the ConfigMap only without its clusters map, so " + dropped +
+		": projects are still admitted, but a delegating profile (the fleet-audit canaries) is offered no cluster to delegate to"
+	return condition
+}
+
+// scopeClustersListedConditionCurrent and setScopeClustersListedCondition
+// carry ScopeClustersListed through both status writers, as ScopeResolved is.
+func scopeClustersListedConditionCurrent(agent *agentv1alpha1.PlatformAgent, want *metav1.Condition) bool {
+	existing := meta.FindStatusCondition(agent.Status.Conditions, scopeClustersListedConditionType)
+	if want == nil {
+		return existing == nil
+	}
+	return existing != nil && existing.Status == want.Status && existing.Reason == want.Reason &&
+		existing.Message == want.Message && existing.ObservedGeneration == want.ObservedGeneration
+}
+
+func setScopeClustersListedCondition(agent *agentv1alpha1.PlatformAgent, want *metav1.Condition, now metav1.Time) {
+	if want == nil {
+		meta.RemoveStatusCondition(&agent.Status.Conditions, scopeClustersListedConditionType)
+		return
+	}
+	condition := *want
+	condition.LastTransitionTime = now
+	meta.SetStatusCondition(&agent.Status.Conditions, condition)
+}
+
 // scopeNotRunCondition is the ScopeResolved condition when no publisher Job
 // may run: False, with the reason and message that say why.
 func scopeNotRunCondition(agent *agentv1alpha1.PlatformAgent, reason, message string) *metav1.Condition {
@@ -830,7 +914,10 @@ func scopeBrokerPeers(agent *agentv1alpha1.PlatformAgent) []networkingv1.Network
 // until the next look (zero when nothing is scheduled).
 type scopePublisherOutcome struct {
 	condition *metav1.Condition
-	requeue   time.Duration
+	// clustersCondition is the ScopeClustersListed condition, nil when there
+	// is no ok document to read it off (scopeClustersListedCondition).
+	clustersCondition *metav1.Condition
+	requeue           time.Duration
 }
 
 // reconcileScopePublisher applies the ConfigMap, applies the publisher's
@@ -948,6 +1035,7 @@ func (r *PlatformAgentReconciler) reconcileScopePublisher(ctx context.Context, a
 	}
 	condition = scopeBrokerWaitCondition(agent, condition, brokerReady || jobActive, hasDocument, brokerWait)
 	outcome.condition = &condition
+	outcome.clustersCondition = scopeClustersListedCondition(agent, data)
 	if fresh > 0 && fresh < outcome.requeue {
 		outcome.requeue = fresh
 	}

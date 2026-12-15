@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -507,5 +508,62 @@ func TestReadSettingsPreparesTheBucketConnectionsOnlyWhenBucketed(t *testing.T) 
 		"NATS_USER": "dispatcher", "NATS_PASSWORD": "pw", envBucketedGrants: "true"}
 	if _, err := readSettings(env(static)); err == nil {
 		t.Error("bucketed grants were accepted on a static NATS_USER")
+	}
+}
+
+// The metrics port is optional: unset is no listener, and a set value must
+// be an unprivileged port, so a typo fails the start instead of going dark.
+func TestTheMetricsPortIsOptionalAndBounded(t *testing.T) {
+	if envMetricsPort != "A2A_DISPATCHER_METRICS_PORT" {
+		t.Errorf("metrics port env %q", envMetricsPort)
+	}
+	for value, want := range map[string]int{"": 0, " ": 0, "9098": 9098, " 9098 ": 9098} {
+		if got, err := metricsPort(value); err != nil || got != want {
+			t.Errorf("metricsPort(%q) = %d, %v; want %d", value, got, err, want)
+		}
+	}
+	for _, value := range []string{"80", "0", "65536", "metrics", "9098x"} {
+		if _, err := metricsPort(value); err == nil {
+			t.Errorf("metricsPort(%q) took a bad port", value)
+		}
+	}
+}
+
+// The listener serves the handler on GET /metrics and nothing else.
+func TestTheMetricsListenerServesOnlyMetrics(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "series") })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	srv, err := serveMetrics(slog.New(slog.NewTextHandler(io.Discard, nil)), port, handler)
+	if err != nil {
+		t.Fatalf("serveMetrics: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	get := func(method, path string) (int, string) {
+		req, _ := http.NewRequest(method, base+path, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+	if code, body := get(http.MethodGet, metricsPath); code != http.StatusOK || body != "series" {
+		t.Errorf("GET %s = %d %q", metricsPath, code, body)
+	}
+	if code, _ := get(http.MethodGet, "/readyz"); code != http.StatusNotFound {
+		t.Errorf("GET /readyz = %d, want 404", code)
+	}
+	if code, _ := get(http.MethodPost, metricsPath); code != http.StatusMethodNotAllowed {
+		t.Errorf("POST %s = %d, want 405", metricsPath, code)
+	}
+	if _, err := serveMetrics(slog.New(slog.NewTextHandler(io.Discard, nil)), port, handler); err == nil {
+		t.Errorf("a second listener on a bound port started")
 	}
 }

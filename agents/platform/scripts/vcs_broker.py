@@ -83,21 +83,32 @@ import automerge_edit
 import automerge_eligibility
 import autonomy_target
 import clean_merges
+import forge_budget
 import okf_guard
 import risk_classifier
 import scope_exclude
 from fix_recipes import registry as fix_recipes_registry
 from providers import (
+    AVAILABLE,
+    BATCH_HEAD_REVISION,
+    BATCH_ISSUE_SHAPES,
+    BATCH_ISSUES_LABELLED,
+    BATCH_PROPOSALS_OPEN,
+    BATCH_ROW_FIELDS,
+    BATCH_ROWS_KEY,
+    BATCH_VERB,
     CliTransport,
     HttpTransport,
     BrokeredCredential,
     Forge,
     ForgeUnsupported,
     IdentityUnknown,
+    ISSUE_VERBS,
     MAX_PAGE_SIZE,
     NoCredential,
     Registry,
     Transport,
+    batch_query,
     pinned_base,
     short_branch,
     tls_refusal as tls_refusal_default,
@@ -120,6 +131,9 @@ FORGE_READ_TOKEN_KEY = "read-token"
 # under everything else.
 DEFAULT_MAX_CLONE_BYTES = 256 << 20  # 256 MiB
 DEFAULT_MAX_BUNDLE_BYTES = 64 << 20  # 64 MiB
+# The variable that overrides the bundle ceiling. `BUNDLE_TOO_LARGE` on `clone`
+# names it, so the refusal and the read cannot name two settings.
+MAX_BUNDLE_BYTES_ENV = "CREDENTIAL_PROXY_MAX_BUNDLE_BYTES"
 # The `snapshot` tar's ceiling, and the variable that overrides it. Below the
 # bundle's: the answer is base64 inside one JSON body, and each of the copies
 # a reply holds (the file, the base64 text, the JSON text, its encoding) is
@@ -193,6 +207,88 @@ PROFILE_PROPOSAL_UPDATE_FIELDS = frozenset({"repository", "number", "title", "bo
 # `platform-agent/<change>-<target>`; a branch outside it is a person's, or
 # another tool's, whatever its history says.
 AGENT_BRANCH_PREFIX = "platform-agent/"
+# The branches of a built-in schedule's unattended writes
+# (docs/designs/unattended-write-permit.md, rows 7 and 13):
+# `platform-agent/schedule/<stream>/...`. This name and every name below it are
+# kept for them: a profile task with no unattended permit for the stream is
+# refused there (`ScheduleBranchRefused`), and the broker puts no reserved
+# auto-merge label on a proposal whose head branch is there
+# (`schedule_label_refusal`). No gate accepts the unattended permit yet, so
+# today every profile task is refused.
+SCHEDULE_BRANCH_NAMESPACE = AGENT_BRANCH_PREFIX + "schedule"
+# A schedule's report stream, the `<stream>` of that name: the schedule's own
+# name, a label as the credential's verifiers hold it (`task_credential._is_label`):
+# lower-case letters, digits and hyphens, a letter or a digit at each end, 63
+# characters at most. Row 7 asks for a check of the stream name's characters
+# and names no set; this is the set that the mint and the verifiers hold a
+# stream to.
+SCHEDULE_STREAM_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+# Why `schedule_label_refusal` holds a label back, as the label verbs answer it.
+SCHEDULE_HEAD_LABEL_REASON = (
+    f"the proposal's head branch is under {SCHEDULE_BRANCH_NAMESPACE}, a schedule's "
+    "branches, which get no auto-merge label"
+)
+SCHEDULE_HEAD_UNREAD_REASON = (
+    "the forge named no head branch for the proposal, so whether it is a schedule's "
+    "cannot be established"
+)
+# Why `unattended_write_codeowners_refusal` refuses, one text for each cause.
+UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL = (
+    "the broker has no CODEOWNERS path for this kind of forge, so whether a CODEOWNERS "
+    "file of the repository names the install's forge login cannot be established"
+)
+UNATTENDED_WRITE_CODEOWNERS_LOGIN_REFUSAL = (
+    "the install's forge login is empty or is not a name that this rule can compare with a "
+    "CODEOWNERS file, so whether a CODEOWNERS file of the repository names it cannot be established"
+)
+UNATTENDED_WRITE_CODEOWNERS_UNREAD_REFUSAL = (
+    "{path} could not be read, so whether it names the install's forge login cannot be established"
+)
+UNATTENDED_WRITE_CODEOWNERS_CHARACTER_REFUSAL = (
+    "{path} has a character outside ASCII in a line that is no comment, so whether it names "
+    "the install's forge login cannot be established"
+)
+UNATTENDED_WRITE_CODEOWNERS_NAMED_REFUSAL = (
+    "{path} names the install's forge login, and a repository whose CODEOWNERS names "
+    "that login takes no unattended write"
+)
+# A login that the CODEOWNERS rule can compare with a file, once its marking
+# is gone: only the characters of a name. An empty login, an account id in
+# braces (the login on one kind of forge), an email and a name with a space
+# are none.
+_CODEOWNERS_LOGIN = re.compile(r"[A-Za-z0-9._/-]+")
+# The characters of a name in a CODEOWNERS file, as the rule reads it: the
+# login stands in a line as a whole name where none of these is directly in
+# front of it or behind it.
+CODEOWNERS_NAME_CHARACTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/")
+# What starts a mention of a user in a CODEOWNERS file.
+CODEOWNERS_MENTION_MARK = "@"
+# The name characters that a forge can leave out of a mention when they end
+# it: a forge that finds a mention by a pattern ends the name in front of
+# one of these where no other character of a name follows it.
+CODEOWNERS_NAME_END_CHARACTERS = frozenset("./")
+CODEOWNERS_NAME_INNER_CHARACTERS = CODEOWNERS_NAME_CHARACTERS - CODEOWNERS_NAME_END_CHARACTERS
+# What a line of a CODEOWNERS file can hold for the rule to compare it:
+# printable ASCII, a tab and a carriage return.
+CODEOWNERS_LINE_CHARACTERS = frozenset(map(chr, range(0x20, 0x7F))) | {"\t", "\r"}
+# The one character that ends a line of a CODEOWNERS file for the rule, and
+# the carriage return that can stand in front of it.
+CODEOWNERS_LINE_END = "\n"
+CODEOWNERS_CARRIAGE_RETURN = "\r"
+# What starts a comment line of a CODEOWNERS file, as its first character.
+CODEOWNERS_COMMENT_MARK = "#"
+# What can end a line for a reader other than the rule: a carriage return and
+# each other line break character. A line that starts with the comment mark
+# and holds one of them, but for a carriage return at its end, is read as
+# each other line: the part behind it can be a line of its own for a forge.
+CODEOWNERS_OTHER_LINE_ENDS = frozenset("\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+# A byte order mark, which the rule takes off the start of the text.
+CODEOWNERS_BYTE_ORDER_MARK = "\ufeff"
+# What escapes the next character of a line; the rule takes each one out.
+CODEOWNERS_ESCAPE = "\\"
+# What a head still starts with, once `refs/heads/` is gone, when the forge
+# named a ref that is no branch (a pull ref, a tag).
+FULL_REF_PREFIX = "refs/"
 # The neutral proposal state a forge reports once a proposal has merged
 # (`providers/*/translate.py` maps every forge's spelling to it).
 MERGED_PROPOSAL_STATE = "merged"
@@ -386,7 +482,7 @@ def max_bundle_bytes() -> int:
     refuses -- at a size no error code names and no document advertises. It
     reads the ceiling here rather than restating it.
     """
-    return _positive_int("CREDENTIAL_PROXY_MAX_BUNDLE_BYTES", DEFAULT_MAX_BUNDLE_BYTES)
+    return _positive_int(MAX_BUNDLE_BYTES_ENV, DEFAULT_MAX_BUNDLE_BYTES)
 
 
 # How `VcsBroker._scratch` names a directory, and the one grammar that reads
@@ -686,6 +782,17 @@ def _login_key(login: str) -> str:
     return _AUTOMATION_MARKING.sub("", (login or "").strip()).casefold()
 
 
+class ProposalOpenedNotDraft(WorkspaceError):
+    """Draft mode is on and the forge opened the proposal ready for review.
+
+    A refusal for a write that landed: `created` is the forge's answer to the
+    create. Its own type so the HTTP layer can record the proposal for the
+    task that opened it and write its audit line before answering the 409.
+    """
+
+    created: Any = None
+
+
 class ProposalNotOurs(WorkspaceError):
     """A profile caller's write names a proposal or branch this install does not own.
 
@@ -711,6 +818,236 @@ class ProfileLabelsRefused(ProposalNotOurs):
     """
 
     code = "PROFILE_LABELS_FORBIDDEN"
+
+
+class ScheduleBranchRefused(ProposalNotOurs):
+    """A profile caller's write names a branch kept for a schedule's unattended writes.
+
+    `SCHEDULE_BRANCH_NAMESPACE` and every name below it
+    (docs/designs/unattended-write-permit.md, row 7). Its own code, so the log
+    and the caller can tell it from the ownership refusal. `what` names what
+    the write touches there: the branch, a proposal's head branch, or a
+    proposal's target.
+    """
+
+    code = "SCHEDULE_BRANCH_RESERVED"
+
+    def __init__(self, what: str) -> None:
+        super().__init__(
+            f"{what} is under {SCHEDULE_BRANCH_NAMESPACE}, the branches of a schedule's "
+            "unattended writes; this task's credential carries no unattended permit for them."
+        )
+
+
+def schedule_branch_reserved(ref: str) -> bool:
+    """Whether a ref names `SCHEDULE_BRANCH_NAMESPACE` or a branch below it.
+
+    Judged on the ref's normal form (docs/designs/unattended-write-permit.md,
+    row 7): a leading `refs/heads/` is removed, letter case is folded, and an
+    empty part (`//`) or a `.` part is dropped, so no other spelling of a
+    schedule's branch falls outside. A name with `..` counts as reserved,
+    because nothing says which branch it names.
+    """
+    name = short_branch(ref.strip()).casefold()
+    if ".." in name:
+        return True
+    name = "/".join(part for part in name.split("/") if part and part != ".")
+    return name == SCHEDULE_BRANCH_NAMESPACE or name.startswith(SCHEDULE_BRANCH_NAMESPACE + "/")
+
+
+def under_schedule_stream(ref: Any, stream: Any) -> bool:
+    """Whether a ref names a branch under `SCHEDULE_BRANCH_NAMESPACE/<stream>/`.
+
+    The half of row 7 that admits (docs/designs/unattended-write-permit.md):
+    an unattended write of the schedule whose report stream is `stream`
+    reaches these branches and no other. The row's normal form: one leading
+    `refs/heads/` is removed, a ref with `..` is under no prefix, and `stream`
+    is held to `SCHEDULE_STREAM_NAME_RE`.
+
+    Every doubt answers False. The name is compared as written, letter case
+    included. A ref with white space around it, with an empty part (`//`) or
+    a `.` part, or with nothing below the stream is under no prefix, and so
+    is one that still has a ref prefix in front after the one `refs/heads/`
+    (`refs/heads/` again, `heads/`, `refs/tags/`). Every ref this admits is
+    one that `schedule_branch_reserved` reserves.
+
+    Two things are the caller's. True for `refs/heads/<name>` answers for the
+    branch `<name>`: `publish` pushes `refs/heads/<text>` with the text as
+    given, so a verb that writes the text asks with the bare name, as
+    `_canonical_branch` returns it. And the characters of the name below the
+    stream are not checked here: `validate_branch` holds a request's branch
+    name to them, and a proposal's head branch is the name the forge gives.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (`credential_proxy.profile_vcs_refusal`); the change that makes the gate
+    read the permit asks this for the branch of a `publish` and for the head
+    branch of a proposal, with the stream of the task's trigger.
+    """
+    if not isinstance(ref, str) or not isinstance(stream, str):
+        return False
+    if SCHEDULE_STREAM_NAME_RE.fullmatch(stream) is None:
+        return False
+    if ref != ref.strip() or ".." in ref:
+        return False
+    stream_prefix = f"{SCHEDULE_BRANCH_NAMESPACE}/{stream}/"
+    branch = short_branch(ref)
+    if not branch.startswith(stream_prefix):
+        return False
+    return all(part not in ("", ".") for part in branch[len(stream_prefix):].split("/"))
+
+
+def schedule_label_refusal(proposal: Mapping[str, Any]) -> str | None:
+    """Why a proposal gets no reserved auto-merge label for its head branch, or None.
+
+    Rule (a) of row 13 of docs/designs/unattended-write-permit.md: none on a
+    proposal whose head branch is a schedule's, and none where the forge's own
+    read of the proposal names no head branch: no name, or a ref that is no
+    branch (`refs/pull/7/head`). `proposal` is that read.
+    """
+    head = proposal.get("source")
+    name = short_branch(head.strip()) if isinstance(head, str) else ""
+    if not name or name.startswith(FULL_REF_PREFIX):
+        return SCHEDULE_HEAD_UNREAD_REASON
+    if schedule_branch_reserved(head):
+        return SCHEDULE_HEAD_LABEL_REASON
+    return None
+
+
+def _codeowners_line_names(line: str, key: str) -> bool:
+    """Whether `key` stands in `line` as a whole name: no name character is
+    directly in front of it or behind it. Behind an `@`, a `.` or a `/` that
+    no letter, digit, `_` or `-` follows ends the name too. A plain search,
+    with no pattern."""
+    start = line.find(key)
+    while start != -1:
+        end = start + len(key)
+        front, behind = line[start - 1 : start], line[end : end + 1]
+        if front not in CODEOWNERS_NAME_CHARACTERS:
+            if behind not in CODEOWNERS_NAME_CHARACTERS:
+                return True
+            if (
+                front == CODEOWNERS_MENTION_MARK
+                and behind in CODEOWNERS_NAME_END_CHARACTERS
+                and line[end + 1 : end + 2] not in CODEOWNERS_NAME_INNER_CHARACTERS
+            ):
+                return True
+        start = line.find(key, start + 1)
+    return False
+
+
+def _codeowners_text_refusal(text: str, key: str) -> str | None:
+    """The refusal text for what the lines of one CODEOWNERS file hold, or None.
+
+    `key` is the login as `_login_key` spells it. The lines are read as
+    `unattended_write_codeowners_refusal` says.
+    """
+    if text.startswith(CODEOWNERS_BYTE_ORDER_MARK):
+        text = text[len(CODEOWNERS_BYTE_ORDER_MARK) :]
+    for line in text.split(CODEOWNERS_LINE_END):
+        if line.startswith(CODEOWNERS_COMMENT_MARK) and CODEOWNERS_OTHER_LINE_ENDS.isdisjoint(line.removesuffix(CODEOWNERS_CARRIAGE_RETURN)):
+            continue
+        if not CODEOWNERS_LINE_CHARACTERS.issuperset(line):
+            return UNATTENDED_WRITE_CODEOWNERS_CHARACTER_REFUSAL
+        folded = line.lower()
+        if any(_codeowners_line_names(form, key) for form in (folded.replace(CODEOWNERS_ESCAPE, ""), folded)):
+            return UNATTENDED_WRITE_CODEOWNERS_NAMED_REFUSAL
+    return None
+
+
+def unattended_write_codeowners_refusal(
+    forge: Any, login: Any, read_file: Callable[[str], str | None]
+) -> str | None:
+    """Why a repository takes no unattended write for what its CODEOWNERS files name, or None.
+
+    Row 13 of docs/designs/unattended-write-permit.md: the forge login of the
+    install is no code owner of a repository that takes unattended writes.
+    This is the rule that refuses unattended writes to a repository whose
+    CODEOWNERS names that login.
+
+    `forge` is the forge of the repository. Its class must be exactly one of
+    the adapters of this image (`providers.AVAILABLE`), as
+    `credential_proxy.unattended_write_forge_refusal` asks: a stub of the
+    registry, a subclass and a stand-in are refused. Its `codeowners_paths`
+    are the paths that this reads: a tuple of texts that is not empty. `login`
+    is the login that the install's credential acts as.
+
+    `read_file` reads one path of the repository. It returns the text of the
+    file, decoded as strict UTF-8. It returns None only where it has shown
+    that no file is at the path. It raises for each other answer: no access,
+    a failed clone, a file over its size limit, text that is no UTF-8. It
+    reads the ref from which the forge takes the file for a proposal onto the
+    base of the write; the caller knows that ref.
+
+    How a file is read. One byte order mark at the start of the text is taken
+    off. The text is split into lines at a line feed only. A comment line is
+    a line whose first character is `#`; each other line is read, and so is
+    a `#` line that holds another line break character (a carriage return
+    that is not at its end, a form feed and the like), because the part
+    behind it can be a line of its own for a forge.
+
+    A line names the login where the login stands in it as a whole name,
+    with an `@` in front or with none. For that, the line is put in ASCII
+    lower case, and the login is spelled as `_login_key` spells it (lower
+    case, with a marking such as `[bot]` taken off). A whole name has no name
+    character (a letter, a digit, `.`, `_`, `-`, `/`) directly in front of it
+    or behind it. So `@x`, `x`, `@X`, `@x[bot]` and `@x:random(1)` name the
+    login `x`, and `@x-admin`, `@org/x`, `@x/team` and `@x.dev` do not.
+    Behind an `@`, a `.` or a `/` that no letter, digit, `_` or `-` follows
+    ends the name too: `@x.`, `@x/` and `@x./y` name `x`, because a forge
+    that finds a mention by a pattern ends the name in front of such a
+    character. The line is compared two times: with each backslash taken
+    out, and as it stands, where a backslash is no name character. So
+    `@x\\y` names `x`, and so does a name with a backslash inside it. No
+    pattern runs on the text of a file. Each path of the forge is read, not
+    only the first file that the forge would use. No file at each path
+    passes.
+
+    It refuses where it cannot say: a forge with no paths here, a login
+    outside `[A-Za-z0-9._/-]` (an empty login, an account id in braces), a
+    read that raises, an answer that is no text, and a line that is no
+    comment line and has a character outside printable ASCII, a tab and a
+    carriage return. A forge can fold a letter outside ASCII onto an ASCII
+    letter, and the rule does not know each such fold.
+
+    What it does not read: a team or a group is not compared (`@org/team`,
+    and a group with no `/` where a forge has one), because the file does not
+    name the members; a role (`@@maintainer` on one kind of forge) is not
+    compared; an email is not compared, because the broker has no email of
+    its account. It refuses more, and never less, in three forms: a name
+    behind a `#` later in a line counts; a name in a line with a blank in
+    front of its `#` counts; the local part and the domain of an email count
+    where they are the login.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (`credential_proxy.profile_vcs_refusal`), so no credential reaches a write
+    under it; the change that makes the gate read the permit asks this for
+    the repository that the write names, with a reader for that ref.
+    """
+    paths = getattr(forge, "codeowners_paths", None)
+    if (
+        type(forge) not in AVAILABLE
+        or not isinstance(paths, tuple)
+        or not paths
+        or not all(isinstance(path, str) and path for path in paths)
+    ):
+        return UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL
+    spelled = _AUTOMATION_MARKING.sub("", login.strip()) if isinstance(login, str) else ""
+    if not _CODEOWNERS_LOGIN.fullmatch(spelled):
+        return UNATTENDED_WRITE_CODEOWNERS_LOGIN_REFUSAL
+    key = _login_key(login)
+    for path in paths:
+        try:
+            text = read_file(path)
+        except Exception:
+            return UNATTENDED_WRITE_CODEOWNERS_UNREAD_REFUSAL.format(path=path)
+        if text is None:
+            continue
+        if not isinstance(text, str):
+            return UNATTENDED_WRITE_CODEOWNERS_UNREAD_REFUSAL.format(path=path)
+        refusal = _codeowners_text_refusal(text, key)
+        if refusal is not None:
+            return refusal.format(path=path)
+    return None
 
 
 def _canonical_branch(value: Any, field: str) -> str:
@@ -988,6 +1325,11 @@ class Binding:
         self.ensure()
         return self.refused_drops(lambda: self.transport().api(method, path, **kwargs))
 
+    def graphql(self, query: str, variables: Mapping[str, Any] | None = None) -> Any:
+        """One request to the forge's GraphQL endpoint, on the credential made current first."""
+        self.ensure()
+        return self.refused_drops(lambda: self.transport().graphql(query, variables))
+
     def whoami(self) -> str:
         """The credential's login, on the credential made current first.
 
@@ -1056,12 +1398,21 @@ class VcsBroker:
         on_decision_memory_check: Callable[[str], None] | None = None,
         allowed_commit_emails: Callable[[str, str], frozenset[str]] | None = None,
         track_record_reader: Callable[[str, str], tuple[int, int] | tuple[int, int, int] | None] | None = None,
+        budget: forge_budget.ForgeBudget | None = None,
     ) -> None:
         self.scratch_root = Path(scratch_root)
+        # The one count of forge API calls (`forge_budget`). Every transport
+        # this broker builds is counted by it; None counts nothing.
+        self.forge_budget = budget
         self.on_decision_memory_check = on_decision_memory_check
         self._allowed_commit_emails = allowed_commit_emails
         self._auto_label_risk = bool(auto_label_risk)
         self._track_record_reader = track_record_reader
+        # Draft mode, per configured forge (`_draft_support_key`): the monotonic
+        # time to ask again, whether it makes drafts, and whether "it does not"
+        # was learned from a proposal it opened ready for review.
+        self._draft_support: dict[tuple[str, tuple[str, ...]], tuple[float, bool, bool]] = {}
+        self._draft_support_lock = threading.Lock()
         self._cluster_exclusions = (
             cluster_exclusions if cluster_exclusions is not None else scope_exclude.Exclusions()
         )
@@ -1158,9 +1509,21 @@ class VcsBroker:
         forge gets the runner; an HTTP forge gets an in-process client bounded
         by the same numbers, presenting its credential's headers for `repo`.
         """
+        # A broker built without a budget (a test that makes one piece by hand)
+        # gets the transport uncounted, as `forge_budget.metered` gives it.
+        return forge_budget.metered(getattr(self, "forge_budget", None), self._bare_transport(forge, repo), forge, repo)
+
+    def _bare_transport(self, forge: Forge, repo: str) -> Transport:
         if forge.transport == "cli" and forge.cli:
             return CliTransport(
-                self._cli_runner, forge.cli, forge.error_overrides, forge.cli_raw_read_args
+                self._cli_runner,
+                forge.cli,
+                forge.error_overrides,
+                forge.cli_raw_read_args,
+                headers_args=getattr(forge, "cli_headers_args", ()),
+                quota_from_headers=getattr(forge, "quota_from_headers", None),
+                resource_quota_from_headers=getattr(forge, "resource_quota_from_headers", None),
+                whoami_route=getattr(forge, "cli_whoami_route", ""),
             )
         if forge.transport == "http" and forge.api_url:
             return HttpTransport(
@@ -1171,12 +1534,14 @@ class VcsBroker:
                 max_bytes=self._http_max_bytes,
                 whoami_route=forge.whoami_route,
                 whoami_graphql=getattr(forge, "whoami_graphql", ""),
+                graphql_url=getattr(forge, "graphql_url", ""),
                 opener=self._http_opener,
                 outer_deadline=self._request_deadline,
                 ca_file=forge.ca_file,
                 ca_source=forge.ca_source,
                 allow_http=(forge.scheme == "http"),
                 quota_from_headers=getattr(forge, "quota_from_headers", None),
+                resource_quota_from_headers=getattr(forge, "resource_quota_from_headers", None),
             )
         raise ForgeUnsupported(
             f"{forge.name} declares the {forge.transport!r} transport, which "
@@ -1442,8 +1807,12 @@ class VcsBroker:
         an omission. `git bundle create` in a shallow repository succeeds and
         writes a bundle whose boundary revisions name parents the bundle does
         not carry; cloning it fails with "remote did not send all necessary
-        objects". Naming a `branch` is the size control that does work, because
-        it makes the clone single-branch.
+        objects". Naming a `branch` makes the broker's own clone single-branch,
+        which is what the clone ceiling measures. It does not make the bundle
+        smaller: the bundle holds `HEAD` and one branch either way, the named
+        one, else the pinned base, else the remote's default. Nothing in a
+        request brings that history under the bundle ceiling, so
+        `BUNDLE_TOO_LARGE` names the setting that raises it.
 
         With no `branch` named, a repository with a pinned base is checked out
         on that base rather than on the remote's default: the copy is what a
@@ -1512,9 +1881,12 @@ class VcsBroker:
             size = bundle.stat().st_size
             if size > self.max_bundle_bytes:
                 raise WorkspaceError(
-                    f"{bound.repo}'s history is {size} bytes, over the "
-                    f"{self.max_bundle_bytes}-byte ceiling. Name a `branch` to "
-                    "fetch one line of development.",
+                    f"{bound.repo}'s history on {branch} is {size} bytes, over "
+                    f"the {self.max_bundle_bytes}-byte ceiling for a working "
+                    "copy. An admin can raise the ceiling: set "
+                    f"{MAX_BUNDLE_BYTES_ENV} in spec.deployment.env of the "
+                    "PlatformAgent (the chart value "
+                    "platformAgent.deployment.env).",
                     status=413,
                     code="BUNDLE_TOO_LARGE",
                 )
@@ -3312,6 +3684,11 @@ class VcsBroker:
             (PROFILE_PROPOSAL_CREATE_FIELDS), so a field naming another
             repository is refused rather than left for a later adapter to
             honour.
+          * None of the three reaches `SCHEDULE_BRANCH_NAMESPACE` or a branch
+            below it (`ScheduleBranchRefused`), whatever the bullets above
+            admit: the `branch` of a `publish`, the `source` and the `target`
+            of a `proposal-create`, and the head branch that the forge names
+            for a `proposal-update`.
 
         A credential that cannot name itself refuses: `is_agent_pull_request`
         answers no for an empty viewer. A lookup that failed is the forge's
@@ -3331,6 +3708,8 @@ class VcsBroker:
                     "install publishes in; a profile task publishes only a branch of "
                     "its own there."
                 )
+            if schedule_branch_reserved(branch):
+                raise ScheduleBranchRefused(branch)
             if "proposal-list" not in getattr(bound.forge, "verbs", ()):
                 raise ProposalNotOurs(
                     f"{bound.forge.name} cannot list proposals here, so whether {branch} "
@@ -3382,6 +3761,13 @@ class VcsBroker:
                     f"{source} is not under {AGENT_BRANCH_PREFIX}, so a profile task does "
                     "not open a proposal from it."
                 )
+            if schedule_branch_reserved(source):
+                raise ScheduleBranchRefused(source)
+            # A proposal into a schedule's branch would write it at the merge.
+            # A target that is no text is refused where the verb validates it.
+            target = payload.get("target")
+            if isinstance(target, str) and schedule_branch_reserved(target):
+                raise ScheduleBranchRefused(f"the target {target}")
             return
         if verb == "proposal-update":
             # Before the proposal is read: no label edit, and no field beyond
@@ -3408,6 +3794,11 @@ class VcsBroker:
                     f"from a branch under {AGENT_BRANCH_PREFIX}, in this repository), so a "
                     "profile task does not update it."
                 )
+            # The head branch as the forge reads it; the ownership bar above
+            # held it to a name under AGENT_BRANCH_PREFIX.
+            head = str(proposal.get("source") or "")
+            if schedule_branch_reserved(head):
+                raise ScheduleBranchRefused(f"the head branch of proposal #{number}, {head},")
             return
         raise ProposalNotOurs(f"{verb} is not a write this check knows, so it is refused")
 
@@ -3438,10 +3829,15 @@ class VcsBroker:
         verb: str,
         payload: dict[str, Any],
         pinned_target: bool = False,
+        draft_only: bool = False,
     ) -> dict[str, Any]:
         if verb in WRITE_VERBS:
             refuse_dial_gated_labels(payload)
         bound = self._bind(payload)
+        if verb in DRAFT_TEXT_VERBS and proposal_draft_mode():
+            # Before any forge call: what the forge then answers about a draft
+            # is not something this text could have caused.
+            refuse_draft_quick_actions(bound.forge, payload)
         # The broker's own label is no caller's to write, on any forge, and the
         # refusal makes no call (`proposal_practice_label` writes it directly).
         reserved = automerge_eligibility.reserved_label_refusal(verb, payload)
@@ -3461,6 +3857,10 @@ class VcsBroker:
             base = self._refuse_off_base(bound.forge, bound.repo, payload.get("target"))
             if base is not None:
                 payload = {**payload, "target": base}
+        if draft_only:
+            # After every refusal the request alone decides, so a request that
+            # was going to be refused does not spend the call this can make.
+            self._refuse_where_no_draft(bound)
         method = getattr(bound.forge, verb.replace("-", "_"))
         return bound.stamp(method(bound.api, bound.repo, payload))
 
@@ -3485,7 +3885,23 @@ class VcsBroker:
     def proposal_create(self, payload):
         self._refuse_decision_override_labels(payload)
         send_payload = self._strip_spoofed_track_record(payload)
-        created = self._forge_verb("proposal-create", send_payload, pinned_target=True)
+        draft_mode = proposal_draft_mode()
+        if draft_mode:
+            # The install's rule, not the caller's choice: every proposal, a
+            # revert included, opens as a draft. A forge known not to make
+            # one is refused inside `_forge_verb`, before anything is opened.
+            send_payload = {**send_payload, "draft": True}
+            try:
+                created = self._forge_verb("proposal-create", send_payload, pinned_target=True, draft_only=True)
+            except WorkspaceError as exc:
+                if exc.status != DRAFT_REFUSED_STATUS:
+                    raise
+                # The forge's own line stays in `detail`; this says why a draft was asked for.
+                raise WorkspaceError(f"{exc} {DRAFT_MODE_REFUSED_NOTE}", status=exc.status, **exc.fields) from exc
+            not_a_draft = self._not_a_draft(send_payload, created)
+        else:
+            created = self._forge_verb("proposal-create", send_payload, pinned_target=True)
+            not_a_draft = None
         if isinstance(created, dict):
             prop = created.get("proposal")
             num = prop.get("number") if isinstance(prop, dict) else None
@@ -3504,10 +3920,107 @@ class VcsBroker:
                                 prop["labels"] = list(risk_res["applied_labels"])
                 if self._track_record_reader is not None:
                     self._best_effort_track_record(self._bind(send_payload), send_payload, prop)
+        if not_a_draft is not None:
+            # Raised only now: the proposal is open on the forge, so it has
+            # had its risk verdict and track record like any other.
+            raise not_a_draft
         return created
 
+    @staticmethod
+    def _draft_support_key(forge: Any) -> tuple[str, tuple[str, ...]]:
+        """One configured forge: its provider and the hosts it serves.
+
+        Not the provider's name alone: two hosts of one provider are two
+        instances, on releases of their own.
+        """
+        return (forge.name, tuple(sorted(forge.hosts)))
+
+    def _makes_drafts(self, bound: Binding) -> bool | None:
+        """Whether the bound forge can open a draft: remembered per forge, asked when the memory is old.
+
+        `None` is "could not tell" and is never remembered, so the next
+        proposal asks again. A "cannot" learned from a proposal the forge
+        opened ready for review does not grow old: only that forge reading
+        its own release and answering that it can lifts it.
+        """
+        forge = bound.forge
+        key = self._draft_support_key(forge)
+        with self._draft_support_lock:
+            known = self._draft_support.get(key)
+        seen_opened = known is not None and known[2]
+        if known is not None and time.monotonic() < known[0]:
+            return known[1]
+        if seen_opened and not forge.reads_draft_support:
+            # Its answer is a constant that the opened proposal already disproved.
+            return False
+        try:
+            verdict = forge.makes_drafts(bound.api, bound.repo)
+        except Exception as exc:  # noqa: BLE001 -- not knowing is an answer; the create still asks for a draft
+            LOGGER.info("draft mode: could not ask forge=%s whether it makes drafts type=%s: %s",
+                        forge.name, type(exc).__name__, str(exc)[:DRAFT_SUPPORT_LOG_CHARS])
+            verdict = None
+        if verdict is None:
+            if not seen_opened:
+                return None
+            # Still unable, and not asked again on every refusal.
+            self._remember_draft_support(forge, False, opened_ready=True)
+            return False
+        self._remember_draft_support(forge, bool(verdict), opened_ready=seen_opened and not verdict)
+        return bool(verdict)
+
+    def _remember_draft_support(self, forge: Any, verdict: bool, opened_ready: bool = False) -> None:
+        """Keep one forge's answer for `DRAFT_SUPPORT_MEMORY_SECONDS`, and log only when it changes."""
+        key = self._draft_support_key(forge)
+        with self._draft_support_lock:
+            known = self._draft_support.get(key)
+            self._draft_support[key] = (time.monotonic() + DRAFT_SUPPORT_MEMORY_SECONDS, verdict, opened_ready)
+        before = known[1] if known is not None else True
+        hosts = ",".join(key[1])
+        if before and not verdict:
+            LOGGER.warning("draft mode: forge=%s hosts=%s cannot open a draft, so every proposal there is refused "
+                           "while %s is on", forge.name, hosts, PROPOSAL_DRAFT_ENV)
+        elif verdict and not before:
+            LOGGER.warning("draft mode: forge=%s hosts=%s can open a draft again; proposals there are no longer "
+                           "refused", forge.name, hosts)
+
+    def _refuse_where_no_draft(self, bound: Binding) -> None:
+        """Refuse a proposal, before it is opened, on a forge known not to make drafts."""
+        if self._makes_drafts(bound) is False:
+            raise WorkspaceError(DRAFT_UNSUPPORTED_REFUSAL, status=409, code=DRAFT_UNSUPPORTED_CODE)
+
+    def _not_a_draft(self, payload: dict[str, Any], created: Any) -> ProposalOpenedNotDraft | None:
+        """The refusal to raise when the forge opened the proposal ready for review while draft mode is on.
+
+        None when it is a draft. Returned, not raised, so the caller finishes
+        what follows every create first; it carries the forge's answer in
+        `created` for the HTTP layer, which records the write it was.
+
+        Reached only where the check before the create could not tell. The
+        proposal is left as the forge made it, for a person to close or
+        review; the forge is remembered as unable, and that memory does not
+        grow old (`_makes_drafts`), so the next one is refused unopened.
+        """
+        prop = created.get("proposal") if isinstance(created, dict) else None
+        if isinstance(prop, dict) and prop.get("draft") is True:
+            return None
+        self._remember_draft_support(self._bind(payload).forge, False, opened_ready=True)
+        number = prop.get("number") if isinstance(prop, dict) else None
+        url = prop.get("url") if isinstance(prop, dict) else None
+        fields: dict[str, Any] = {"code": DRAFT_NOT_MADE_CODE}
+        if type(number) is int and number > 0:
+            where = DRAFT_NOT_MADE_OPEN.format(number=number)
+            fields["number"] = number
+        else:
+            where = DRAFT_NOT_MADE_OPEN_UNNUMBERED
+        if isinstance(url, str) and url:
+            where = f"{where} {DRAFT_NOT_MADE_URL.format(url=url)}"
+            fields["url"] = url
+        refusal = ProposalOpenedNotDraft(f"{DRAFT_NOT_MADE_LEAD} {where} {DRAFT_NOT_MADE_NEXT}", status=409, **fields)
+        refusal.created = created
+        return refusal
+
     def proposal_claim(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """`{url, number, title, state}` when the forge says this install just opened the proposal.
+        """`{url, number, title, state, draft}` when the forge says this install just opened the proposal.
 
         Reached through the HTTP layer only with a claim token it minted for
         a `proposal-create` answer, and with that answer's url, number and
@@ -3562,6 +4075,7 @@ class VcsBroker:
             "number": number,
             "title": str(view.get("title") or "")[:CLAIM_TITLE_MAX],
             "state": state,
+            "draft": view.get("draft") is True,
         }
 
     def proposal_list(self, payload):
@@ -3672,6 +4186,103 @@ class VcsBroker:
         self._refuse_decision_override_labels(payload)
         return self._forge_verb("label-ensure", payload)
 
+    def batch_list(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """One question asked of several repositories: the batch listing.
+
+        `repositories` names them, and `shape` is the one question
+        (`providers.batch_query`): issues updated since a time, open issues
+        carrying a label, the open proposals this install authored, or the
+        head revision. The HTTP layer has held every name to the managed list
+        before this is entered (`batch_repositories`); nothing here widens
+        what it checked, and the answer has one entry for each name asked, in
+        the order asked, and nothing else.
+
+        A forge that declares a size for the shape (`Forge.batch_sizes`)
+        answers with combined requests of at most that many repositories.
+        Any other forge is asked once for each repository. Either way a
+        listing shape answers at most `rows` rows a repository, most recently
+        updated first, and `complete: false` when the forge sent exactly
+        `rows`: it may hold more, and the caller lists that repository with
+        the ordinary paged verb.
+
+        A library verb: no `vcs.py` command runs it. A refusal by a forge
+        fails the whole request, with the calls before it spent.
+        """
+        named = batch_repositories(payload)
+        query = batch_query(payload)
+        shape = query["shape"]
+        # Resolved and checked against what each forge serves before any call.
+        bound = [self._bind({"repository": name}) for name in named]
+        groups: dict[int, list[int]] = {}
+        for index, binding in enumerate(bound):
+            forge = binding.forge
+            if shape in BATCH_ISSUE_SHAPES and not set(ISSUE_VERBS) & set(forge.verbs):
+                raise ForgeUnsupported(
+                    f"{forge.name} has no issue tracker in this install, so `{BATCH_VERB}` cannot "
+                    f"ask it the {shape} shape."
+                )
+            if shape == BATCH_ISSUES_LABELLED:
+                forge.refuse_labels("issue-list", {"labels": [query["label"]]})
+            groups.setdefault(id(forge), []).append(index)
+        answers: list[dict[str, Any]] = [{} for _ in named]
+        for members in groups.values():
+            first = bound[members[0]]
+            asked = dict(query)
+            viewer = ""
+            if shape == BATCH_PROPOSALS_OPEN:
+                # One lookup a forge, on the first repository's credential.
+                viewer = self._viewer(first)
+                if not viewer:
+                    raise IdentityUnknown(first.forge.name)
+                asked["author"] = viewer
+            sizes = getattr(first.forge, "batch_sizes", None) or {}
+            size = sizes.get(shape) if isinstance(sizes, Mapping) else None
+            if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+                for start in range(0, len(members), size):
+                    chunk = members[start : start + size]
+                    lead = bound[chunk[0]]
+                    found = lead.forge.batch_list(lead.graphql, [bound[index].repo for index in chunk], asked)
+                    for index in chunk:
+                        answers[index] = self._batch_entry(shape, (found or {}).get(bound[index].repo), viewer)
+            else:
+                for index in members:
+                    binding = bound[index]
+                    answers[index] = self._batch_entry(
+                        shape, binding.forge.batch_rows(binding.api, binding.repo, asked), viewer
+                    )
+        return {
+            "shape": shape,
+            "repositories": [
+                {"repository": name, "forge": binding.forge.name, "repo": binding.repo, **answer}
+                for name, binding, answer in zip(named, bound, answers)
+            ],
+        }
+
+    @staticmethod
+    def _batch_entry(shape: str, answer: Any, viewer: str) -> dict[str, Any]:
+        """One repository's part of a batch answer, cut to the fields the verb promises.
+
+        A forge's answer that is not the promised shape is a fault, not an
+        empty repository. A `proposals-open` row is kept only when its author
+        is `viewer`.
+        """
+        if not isinstance(answer, dict):
+            raise WorkspaceError(
+                "the forge's answer left out a repository the request named",
+                status=502,
+                code="FORGE_CALL_FAILED",
+            )
+        if shape == BATCH_HEAD_REVISION:
+            return {"revision": str(answer.get("revision") or "")}
+        key = BATCH_ROWS_KEY[shape]
+        rows = [row for row in (answer.get(key) or []) if isinstance(row, dict)]
+        if shape == BATCH_PROPOSALS_OPEN:
+            rows = [row for row in rows if _login_key(str(row.get("author") or "")) == _login_key(viewer)]
+        return {
+            key: [{field: row.get(field) for field in BATCH_ROW_FIELDS[key]} for row in rows],
+            "complete": answer.get("complete") is True,
+        }
+
     def identity(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Who this credential is on this forge, and whether a login may write.
 
@@ -3720,6 +4331,8 @@ class VcsBroker:
         comes off when they do not, or when it is the other switch value's:
 
         - `KUBEAGENTS_AUTOMERGE` is `practice` or `on` in this process;
+        - the forge names the proposal's head branch, and it is no schedule's
+          (`schedule_label_refusal`);
         - the proposal is open and this credential's own;
         - its diff adds one file and changes nothing else, and that file is,
           byte for byte, what the `no-pdb` recipe's generator writes for the
@@ -3745,7 +4358,12 @@ class VcsBroker:
         proposal = view.get("proposal") or {}
         checks: list[dict] = []
         risk_verdict: risk_classifier.ClassificationResult | None = None
-        if on:
+        # A schedule's proposal is judged no further: no reserved label, and no
+        # `success` auto-merge status from `_practice_risk_qualifies` either.
+        held = schedule_label_refusal(proposal) if on else None
+        if held is not None:
+            reason = held
+        elif on:
             viewer = ""
             try:
                 viewer = self._viewer(bound)
@@ -3783,10 +4401,12 @@ class VcsBroker:
             # earlier `practice` or `on` left.
             reason = "KUBEAGENTS_AUTOMERGE is off"
         want = automerge_eligibility.LABEL_FOR_SWITCH.get(switch) if reason is None else None
-        if want == automerge_eligibility.AUTOMERGE_LABEL and not dial_allows_automerge():
-            # The dial below Auto-merge holds back the label a pipeline merges
-            # on, and takes a carried one off; `practice`'s label is unaffected.
-            reason, want = "the autonomy dial is below Auto-merge", None
+        hold = automerge_label_hold() if want == automerge_eligibility.AUTOMERGE_LABEL else None
+        if hold is not None:
+            # The dial below Auto-merge, or draft mode, holds back the label a
+            # pipeline merges on, and takes a carried one off; `practice`'s
+            # label is unaffected.
+            reason, want = hold, None
         carried = _reserved_labels_on(proposal)
         after: dict[str, Any] | None = None
         added = False
@@ -5080,8 +5700,9 @@ class VcsBroker:
         """Evaluate switch, autonomy dial, stale-base guard, cluster env, rules, reconciler safety guard, and OKF."""
         if switch not in automerge_eligibility.LABELLING_SWITCH_VALUES:
             return None, "KUBEAGENTS_AUTOMERGE is off"
-        if switch == "on" and not dial_allows_automerge():
-            return None, "the autonomy dial is below Auto-merge"
+        hold = automerge_label_hold() if switch == "on" else None
+        if hold is not None:
+            return None, hold
         if stale_base:
             return None, "base branch modified the same file since this PR branched; rebase required"
         if not verdict.supported:
@@ -5203,7 +5824,13 @@ class VcsBroker:
             elif (
                 want is None
                 and switch == "on"
-                and reason in (DECISION_MEMORY_HOLDBACK_ERROR_REASON, _decision_memory_automerge_holdback(dm_out))
+                and reason
+                in (
+                    DECISION_MEMORY_HOLDBACK_ERROR_REASON,
+                    _decision_memory_automerge_holdback(dm_out),
+                    # Draft mode: the green status goes with the label this step removes.
+                    DRAFT_MODE_AUTOMERGE_REASON,
+                )
                 and getattr(bound.forge, "commit_statuses", False)
                 and _OBJECT_ID.fullmatch(head_rev)
             ):
@@ -5326,10 +5953,14 @@ class VcsBroker:
             )
             labels_ok, label_reason = self._risk_label_gate(bound)
             has_statuses = bool(getattr(bound.forge, "commit_statuses", False))
+            held = schedule_label_refusal(proposal)
             if not prov_ok:
                 am_reason = prov_reason
             elif not labels_ok and not has_statuses:
                 am_reason = label_reason
+            elif held is not None:
+                # What `proposal_risk_label` holds back, this read does not offer.
+                am_reason = held
             else:
                 want_eval, am_reason = self._evaluate_risk_automerge(
                     payload,
@@ -5410,7 +6041,14 @@ class VcsBroker:
         eval_reason = ""
         dm_out = git_ctx.get("decision_memory")
         dm_err = str(git_ctx.get("decision_memory_error") or "")
-        if prov_ok:
+        # A schedule's proposal gets its risk label, no auto-merge label and no
+        # `success` auto-merge status: its eligibility is not evaluated, and a
+        # reserved label it carries is not kept (the on label comes off under a
+        # `pending` status, below). Off, nothing is labelled and nothing is asked.
+        held = schedule_label_refusal(proposal) if wants_rules else None
+        if prov_ok and held is not None:
+            eval_reason = held
+        elif prov_ok:
             want_auto_eval, eval_reason = self._evaluate_risk_automerge(
                 payload,
                 base,
@@ -5437,6 +6075,7 @@ class VcsBroker:
         keep_auto: set[str] = set()
         if (
             want_auto_eval is None
+            and held is None
             and carried_auto
             and gate_ok
             and not transient_mismatch
@@ -5448,7 +6087,7 @@ class VcsBroker:
                 checks: list[dict] = []
                 if self._practice_refusal(bound, payload, viewer, proposal, view_diff.get("diff"), checks) is None:
                     recipe_want = automerge_eligibility.LABEL_FOR_SWITCH.get(switch)
-                    if recipe_want and (recipe_want != automerge_eligibility.AUTOMERGE_LABEL or dial_allows_automerge()):
+                    if recipe_want and (recipe_want != automerge_eligibility.AUTOMERGE_LABEL or automerge_label_hold() is None):
                         keep_auto.add(recipe_want)
             except Exception:  # noqa: BLE001
                 pass
@@ -5513,6 +6152,10 @@ class VcsBroker:
                         and bool(eval_reason)
                         and eval_reason in (DECISION_MEMORY_HOLDBACK_ERROR_REASON, _decision_memory_automerge_holdback(dm_out))
                     )
+                    # Draft mode takes back a green status an earlier judgement
+                    # left on this head, label or no label: a status-only forge
+                    # carries none, and the practice step may have removed it.
+                    or eval_reason == DRAFT_MODE_AUTOMERGE_REASON
                     or any(
                         lbl.casefold() == automerge_eligibility.AUTOMERGE_LABEL.casefold()
                         for lbl in carried_auto
@@ -5851,6 +6494,69 @@ _dial_reported = False
 # a test holds the two equal). Below Auto-merge no write verb may add it.
 DIAL_GATED_LABELS = frozenset({"kube-agents:auto-merge"})
 DIAL_ADDING_LABEL_FIELDS = ("labels", "labelsAdd")
+DIAL_BELOW_AUTOMERGE_REASON = "the autonomy dial is below Auto-merge"
+
+# The install's draft mode for proposals. On, the broker opens every proposal
+# as a draft whatever the caller sent, and holds back the auto-merge label: a
+# person marks the proposal ready on the forge. Unset, empty or `off` is off.
+# Any other value is on: a setting someone wrote to hold proposals back must
+# not lift the hold because it was misspelt. Read from the broker's env on
+# every request (the broker gets spec.deployment.env).
+PROPOSAL_DRAFT_ENV = "KUBEAGENTS_PROPOSAL_DRAFT"
+PROPOSAL_DRAFT_OFF = "off"
+DRAFT_MODE_AUTOMERGE_REASON = f"{PROPOSAL_DRAFT_ENV} is on, so a proposal opens as a draft and none is labelled to merge on its own"
+DRAFT_MODE_AUTOMERGE_CODE = "DRAFT_MODE_AUTOMERGE_OFF"
+DRAFT_MODE_LABEL_REFUSAL = (
+    f"{PROPOSAL_DRAFT_ENV} is on, so every proposal opens as a draft for a person to mark ready, and no pull "
+    "request or issue may carry the auto-merge label. Leave the label off."
+)
+# The verbs whose `body` reaches a proposal's description or a comment on it,
+# where a forge with `draft_quick_actions` runs a line of it as a command.
+# Draft mode refuses such a line, so only a person marks a proposal ready.
+DRAFT_TEXT_VERBS = frozenset({"proposal-create", "proposal-update", "proposal-comment"})
+DRAFT_TEXT_FIELD = "body"
+DRAFT_QUICK_ACTION_CODE = "DRAFT_MODE_QUICK_ACTION"
+DRAFT_QUICK_ACTION_REFUSAL = (
+    f"{PROPOSAL_DRAFT_ENV} is on, so only a person marks a proposal ready or draft, on the forge. The text has a "
+    "line that starts with `{command}`, which this forge runs as a command that can change that, so the "
+    "broker sent nothing. Send the text again without that line; to change a title, send the new title as "
+    "the proposal's title."
+)
+# What would let a proposal be opened on a forge that makes no draft: the last
+# sentence of each refusal below.
+DRAFT_MODE_WAY_FORWARD = (
+    "An install admin turns draft mode off, or the forge is upgraded to a release that has drafts."
+)
+# The status a forge answers when it rejects a field of the create.
+DRAFT_REFUSED_STATUS = 422
+DRAFT_MODE_REFUSED_NOTE = (
+    f"{PROPOSAL_DRAFT_ENV} is on, so the broker asked the forge for a draft. If the forge's answer says this "
+    "repository cannot have drafts, no proposal can be opened here while draft mode is on: report that and "
+    f"stop. {DRAFT_MODE_WAY_FORWARD}"
+)
+DRAFT_NOT_MADE_CODE = "DRAFT_NOT_MADE"
+DRAFT_NOT_MADE_LEAD = f"{PROPOSAL_DRAFT_ENV} is on and the forge opened the proposal ready for review, not as a draft."
+DRAFT_NOT_MADE_OPEN = "Proposal {number} is open and is not a draft."
+# The forge's answer carried no number to name it by.
+DRAFT_NOT_MADE_OPEN_UNNUMBERED = "The proposal is open and is not a draft."
+DRAFT_NOT_MADE_URL = "It is at {url}."
+DRAFT_NOT_MADE_NEXT = (
+    "Report that, so a person closes it or reviews it, and stop: open no other proposal on this forge. "
+    f"{DRAFT_MODE_WAY_FORWARD}"
+)
+# A forge that says, before anything is opened, that it cannot make a draft.
+DRAFT_UNSUPPORTED_CODE = "DRAFT_UNSUPPORTED"
+DRAFT_UNSUPPORTED_REFUSAL = (
+    f"{PROPOSAL_DRAFT_ENV} is on and this forge cannot open a draft, so the broker opened nothing. No proposal "
+    "can be opened on this forge while draft mode is on. Do not retry and do not try another repository of "
+    f"this forge: report this once and stop. {DRAFT_MODE_WAY_FORWARD}"
+)
+# How long one forge's answer to "can you make a draft" is kept. A refusal
+# costs no forge call inside it, and an upgraded forge is noticed after it.
+# A "cannot" learned from a proposal the forge opened ready for review is the
+# exception: it is kept until that forge reads its release and says it can.
+DRAFT_SUPPORT_MEMORY_SECONDS = 600
+DRAFT_SUPPORT_LOG_CHARS = 400
 
 
 def dial_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -6016,8 +6722,59 @@ def dial_allows_automerge(environ: Mapping[str, str] | None = None) -> bool:
     return level is None or level == DIAL_AUTOMERGE
 
 
+def proposal_draft_mode(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether the install opens every proposal as a draft: any value of the env but unset, empty or `off`."""
+    value = (os.environ if environ is None else environ).get(PROPOSAL_DRAFT_ENV, "").strip().lower()
+    return bool(value) and value != PROPOSAL_DRAFT_OFF
+
+
+def draft_quick_action(forge: Any, text: Any) -> str | None:
+    """The first line of `text` that `forge` would run as a command that can mark a proposal ready or draft, or None.
+
+    Wider than what such a forge runs, never narrower. The forge drops every
+    carriage return, then takes a line that starts with `/`, the command's
+    name in any case, and then a space and an argument or only whitespace to
+    the end of the line; it skips lines inside a code block, a quote or an
+    HTML block. This drops carriage returns the same way and also takes a line
+    with spaces or tabs before the `/`, any whitespace after the name, and a
+    line inside such a block: telling those blocks apart is the forge's
+    Markdown parser's work, and reading one differently from the forge would
+    let a command through. A name followed by anything else (`/ready-check`,
+    `/draft/x`) or met mid-line is not a command to either.
+    """
+    names = getattr(forge, "draft_quick_actions", ())
+    if not names or not isinstance(text, str):
+        return None
+    command = re.compile(rf"[ \t]*(/(?:{'|'.join(map(re.escape, names))}))(?=\s|$)", re.IGNORECASE)
+    for line in text.replace("\r", "").split("\n"):
+        found = command.match(line)
+        if found:
+            return found.group(1)
+    return None
+
+
+def refuse_draft_quick_actions(forge: Any, payload: Mapping[str, Any]) -> None:
+    """Refuse text `forge` would run as a command that can mark a proposal ready or draft; draft mode calls this."""
+    command = draft_quick_action(forge, payload.get(DRAFT_TEXT_FIELD))
+    if command is not None:
+        raise WorkspaceError(
+            DRAFT_QUICK_ACTION_REFUSAL.format(command=command),
+            status=403,
+            code=DRAFT_QUICK_ACTION_CODE,
+        )
+
+
+def automerge_label_hold(environ: Mapping[str, str] | None = None) -> str | None:
+    """Why no proposal may be given the auto-merge label now, or None when one may."""
+    if proposal_draft_mode(environ):
+        return DRAFT_MODE_AUTOMERGE_REASON
+    if not dial_allows_automerge(environ):
+        return DIAL_BELOW_AUTOMERGE_REASON
+    return None
+
+
 def refuse_dial_gated_labels(payload: Mapping[str, Any], environ: Mapping[str, str] | None = None) -> None:
-    """Refuse a write that adds the auto-merge label while the dial is below Auto-merge.
+    """Refuse a write that adds the auto-merge label while the dial is below Auto-merge or draft mode is on.
 
     Compared folded and stripped: a forge matches label names that way, so a
     spelling that differs only in case is the same label to the pipeline. Each
@@ -6025,13 +6782,16 @@ def refuse_dial_gated_labels(payload: Mapping[str, Any], environ: Mapping[str, s
     commas and its forge reads that as several labels. Removing it is always
     allowed, and a read (a list filter) never comes here.
     """
-    if dial_allows_automerge(environ):
+    draft_mode = proposal_draft_mode(environ)
+    if not draft_mode and dial_allows_automerge(environ):
         return
     for field in DIAL_ADDING_LABEL_FIELDS:
         values = payload.get(field)
         values = [values] if isinstance(values, str) else values if isinstance(values, (list, tuple)) else []
         names = [part for v in values if isinstance(v, str) for part in v.split(",")]
         if any(name.strip().casefold() in DIAL_GATED_LABELS for name in names):
+            if draft_mode:
+                raise WorkspaceError(DRAFT_MODE_LABEL_REFUSAL, status=403, code=DRAFT_MODE_AUTOMERGE_CODE)
             raise WorkspaceError(
                 "the autonomy dial is not at Auto-merge proven fixes, so no pull request or issue may carry "
                 "the auto-merge label. Leave the label off; an install admin raises the dial on the Slack "
@@ -6068,6 +6828,19 @@ def write_mode_detail(raw: str) -> str:
 # a visibility control as well as a write one, by design rather than by
 # accident of one forge.
 UNGATED_VERBS = frozenset({"capabilities"})
+
+# The batch listing names several repositories, in this field in place of
+# `repository`. The HTTP layer holds every one of them to the check a
+# single-repository read passes, before the verb is entered.
+BATCH_REPOSITORIES_FIELD = "repositories"
+
+
+def batch_repositories(payload: Mapping[str, Any]) -> list[str]:
+    """The repositories a batch listing names, or a refusal when it names none."""
+    named = payload.get(BATCH_REPOSITORIES_FIELD)
+    if not isinstance(named, list) or not named or not all(isinstance(name, str) and name.strip() for name in named):
+        raise WorkspaceError(f"{BATCH_REPOSITORIES_FIELD} must be a non-empty list of repository names")
+    return list(named)
 
 # The verbs that serve a repository of any role and choose the credential by
 # that role themselves. The HTTP layer still resolves the repository, so the
@@ -6113,6 +6886,7 @@ VCS_VERBS = frozenset(
         "proposal-practice-label",
         "proposal-classify-risk",
         "proposal-risk-label",
+        BATCH_VERB,
     }
 )
 
@@ -6155,6 +6929,7 @@ def route_table(broker: VcsBroker) -> dict[str, Callable[[dict], dict]]:
         "proposal-practice-label": broker.proposal_practice_label,
         "proposal-classify-risk": broker.proposal_classify_risk,
         "proposal-risk-label": broker.proposal_risk_label,
+        BATCH_VERB: broker.batch_list,
     }
 
 
@@ -6164,13 +6939,18 @@ __all__ = [
     "VCS_VERBS",
     "AGENT_BRANCH_PREFIX",
     "ProposalNotOurs",
+    "ProposalOpenedNotDraft",
     "ProfileLabelsRefused",
+    "ScheduleBranchRefused",
     "ROLE_CONTEXT",
     "ROLE_MANAGED",
     "ROLE_SELECTED_VERBS",
     "ROLE_UNREGISTERED",
     "UNGATED_VERBS",
+    "BATCH_REPOSITORIES_FIELD",
+    "batch_repositories",
     "PROPOSE_VERBS",
+    "PROPOSAL_DRAFT_ENV",
     "WRITE_MODE_ENV",
     "WRITE_MODE_NONE",
     "WRITE_MODE_PROPOSE",
@@ -6189,8 +6969,11 @@ __all__ = [
     "TRACK_RECORD_STATE_FILE",
     "set_track_record",
     "read_track_record",
+    "automerge_label_hold",
     "dial_allows_automerge",
+    "proposal_draft_mode",
     "refuse_dial_gated_labels",
+    "refuse_draft_quick_actions",
     "write_mode",
     "write_mode_detail",
     "max_bundle_bytes",

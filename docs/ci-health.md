@@ -86,7 +86,7 @@ pool-project drift owes its owner (`gate_issue.py`), files a bug for a case
 the nightly fails on every run three nights in a row, and an infra bug when
 the nightly or a case is kept from running, dry run until armed
 ([Nightly bugs](#nightly-bugs)), keeps an issue open for the owner of each
-domain with no blocking presubmit seat ([Coverage gaps](#coverage-gaps)), renders the weekly health email beside
+domain with no blocking presubmit seat ([Coverage gaps](#coverage-gaps)), reads the validated-capabilities lane for the Validated page ([The Validated page](#the-validated-page)), renders the weekly health email beside
 `data.json` ([The weekly health email](#the-weekly-health-email)), renders the weekly presubmit full-run report
 beside `data.json` ([The weekly presubmit full-run report](#the-weekly-presubmit-full-run-report)), once a week
 cross-checks the Slack lane's overhead against `autopush` and `staging`
@@ -679,7 +679,12 @@ a not-evaluated run, a lost pod and a deadline kill.
   the gate is healthy and what failed passes on other pull requests' recent
   runs, that it looks specific to this pull request; a mix says both;
 - the run's wall clock and links: the build log, `run.html#build=<build id>`
-  on the dashboard, and the incident brief when there is an incident.
+  on the dashboard, and the incident brief when there is an incident;
+- when the run replayed recorded answers for some cases, one line saying some
+  requests were served from replay (or that replay counts are unavailable for
+  part of the run), with no count and a link to the run page, which has the
+  counts or the reason they are unavailable
+  ([Replay in presubmits](../hack/replay-proxy/README.md#replay-in-presubmits)).
 
 The pull request is public, so the comment names no case and prints no case
 count, repetition count, reason or agent text: which cases failed, how many
@@ -1423,6 +1428,38 @@ line: the coverage-gap line already covers an uncovered domain. Locally,
 `python3 scripts/eval_dashboard/understudies.py --data data.json [--store store.json] --out scorecard.json`
 (`--no-github` skips the issue read).
 
+## The Validated page
+
+The dashboard's Validated page (`validated.html`) shows the newest GA release
+the validated-capabilities lane has graded, not the newest release tag:
+releases ship daily and the lane runs weekly, so the newest tag usually has no
+build yet. The collect reads it with `--validated-capabilities`
+(`scripts/eval_dashboard/validated_capabilities.py`) into data.json's
+`validated_capabilities` ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md)),
+and the render and publish ship it with the other pages. The release and its
+commit come from the highest GA release that each lane job's newest
+`release-under-test.json` names, and its builds
+are copied with `validated_capabilities_list`'s fetch, bounded below by the
+commit's time in the checkout. Per suite case, the page shows whether it is
+validated, whether it is a declared gap, and its scored runs, passes, fails,
+safety violations, partial passes and unscored runs on the release, and it
+states the bar from `validated_capabilities_list`'s constants. That bar is the list module's interim one; the rating rule in
+[`validated-capabilities.md`](designs/validated-capabilities.md) is for the
+customer page that design describes, which this page is not. The counts stay
+in the private dashboard bucket; nothing public carries them, and the record
+holds no model, latency, token or cost field.
+
+A full lane read copies every build of the release, so a tick lists each lane
+job's newest build and reads the lane in full only when one changed, the bar
+did, or the last listing failed. When the two lane jobs last graded different releases, the page names
+the job whose cases on the newest release are missing. The fetch refuses a release whose builds have
+not all run to their end (`validated_capabilities_list` reads a cut or running
+build as one that may hide a safety violation). A refused or failed read keeps
+the last good release on the page with the error above it, and is retried an
+hour later or when a lane job's newest build changes, so while a lane build
+of the newest release runs, or after one is cut, the page shows the release
+read before it.
+
 ## The weekly health email
 
 `scripts/eval_dashboard/weekly_email.py` renders a one-page summary of the
@@ -1616,7 +1653,7 @@ temporary directory of its own, runs `hack/fleet-kubeconfigs.sh` and then
 publishes `gs://kube-agents-dashboards/evals/fixture-state.json`. It is its
 own job rather than a step on the top-of-hour tick because it needs `kubectl`
 and `gke-gcloud-auth-plugin`, runs every mapped project for a few minutes (a
-healthy project takes about 20 s), and must never hold the 15-minute verdict:
+healthy project takes four to five minutes, ten at a time), and must never hold the 15-minute verdict:
 the tick reads whatever scan is published. The project list is
 `gitops_repo_for_project()` in `hack/ci-deploy.sh`, the one list of pool
 projects this repository holds; the leasable roster is Boskos's, and every
@@ -1625,7 +1662,8 @@ provisioned or not visible scans as "not checked".
 
 **The document.** `fixture-state.json` is `{schema_version, scanned_at,
 duration_s, projects{}, summary, previous}`. `projects` has one entry per
-pool project, `{roles{}, summary, duration_s, reader, error?}`, and `roles`
+pool project, `{roles{}, summary, duration_s, steps_s{}, reader, error?}`
+(`steps_s` is the seconds each step that ran took: `mint`, `kubeconfigs`, `state`), and `roles`
 one entry per catalog role: `{"state": "healthy" | "drifted" | "absent" | "not_ready" | "not_checked",
 "detail": [...]}` — for a drifted role, the assertion and what the scan
 observed, as `hack/fleet-fixture-state.py` writes it (`deployment/checkout-gateway
@@ -1777,7 +1815,7 @@ or a project leased for the whole run; the run's report says which.
 
 **What never fails the bot.** A missing `kubectl` or `gcloud`, a project the
 publisher cannot read, a missing grant, a runner or a state check that hangs
-past its ceiling (300 s per project, 1920 s for the scan): each is "not
+past its ceiling (420 s per project, 2520 s for the scan): each is "not
 checked" with its reason, the scan exits 0 and publishes, and the tick reads
 it as such. Only a repository bug — no mapping in `hack/ci-deploy.sh`, no
 catalog — reds the scan job. `fixture_state.py --projects <id> --no-impersonate`
@@ -1791,11 +1829,11 @@ first shows up as a 403 in an agent transcript on whichever pull request leased
 the project (#1927: a role missing on all 30 projects for two weeks). The
 `fixture-state-scan` job runs the verifier on a clock instead. After the fleet
 scan, every hour, `scripts/eval_dashboard/pool_state.py` runs
-`verify_ci_pool_project.py --checks project_and_apis,iam,artifact_registry,gke_and_state,forge_pieces,gitops_default_branch,gemini_api_key,token_minter_kms --report`
+`verify_ci_pool_project.py --checks project_and_apis,iam,artifact_registry,gke_and_state,forge_pieces,gitops_default_branch,gemini_api_key,token_minter_kms,drift_audit_ingress --report`
 against every pool project, ten at a time, and publishes
 `gs://kube-agents-dashboards/evals/pool-state.json` beside `fixture-state.json`.
 The verifier is the one implementation; the scan runs it and reads its report.
-`forge_pieces` reads the once-per-project pieces a self-managed forge VM needs (the private zone, the two reserved addresses and their records, the 443 allow rule and the deny rule on the tag, each held to its shape, the VM identity; `docs/ci-pool-projects.md` 5.8); its findings pass every leased run on the public lanes, so the bot's pool-drift advice does not blame them. `gemini_api_key` reads the eval nightlies' Gemini Developer API key, its secret and the runners' grants on it (`docs/ci-pool-projects.md` section 3); its findings red the runs that lease the project with provider `gemini` in their eval-model pair (`docs/ci-pool-projects.md` 5.10); a lane whose pair names `vertex_ai` does not read the key. `gitops_default_branch` is the one GitHub read: the project's private `*-infra` repository must default to `main` (a default left on an agent branch makes every rca write a no-op; the finding is `gitops/default-branch`, the repair the `gh api -X PATCH` that moves it back, run by an owner of gke-agentic because the field needs repository admin), read with the credential the job's `GITOPS_METADATA_READ_TOKEN` secret puts in `GH_TOKEN` and "not checked" with that reason while the secret is unset.
+`drift_audit_ingress` reads the drift detector's input (the topic, the subscription, the Log Router sink, and the runners', the detector's and the sink writer's grants on them; `docs/ci-pool-projects.md` section 3). Its findings pass every leased run, so the advice does not blame them, but like any finding they still count toward rule 3e: the same finding on three or more projects in one scan, or on one project in two scans in a row, sets DEGRADED / POOL_DRIFT and files the tracking issue. A missing topic, subscription, runner publish grant or detector grant still reds a nightly drift case on that project, and the advice says so; the sink's findings red no case. `forge_pieces` reads the once-per-project pieces a self-managed forge VM needs (the private zone, the two reserved addresses and their records, the 443 allow rule and the deny rule on the tag, each held to its shape, the VM identity; `docs/ci-pool-projects.md` 5.8); its findings pass every leased run on the public lanes, so the bot's pool-drift advice does not blame them. `gemini_api_key` reads the eval nightlies' Gemini Developer API key, its secret and the runners' grants on it (`docs/ci-pool-projects.md` section 3); its findings red the runs that lease the project with provider `gemini` in their eval-model pair (`docs/ci-pool-projects.md` 5.10); a lane whose pair names `vertex_ai` does not read the key. `gitops_default_branch` is the one GitHub read: the project's private `*-infra` repository must default to `main` (a default left on an agent branch makes every rca write a no-op; the finding is `gitops/default-branch`, the repair the `gh api -X PATCH` that moves it back, run by an owner of gke-agentic because the field needs repository admin), read with the credential the job's `GITOPS_METADATA_READ_TOKEN` secret puts in `GH_TOKEN` and "not checked" with that reason while the secret is unset.
 
 The secret is a fine-grained personal access token: resource owner `gke-agentic`, repository access the pool's `*-infra` repositories picked one by one (a fine-grained token has no wildcard, so a new pool project's repository is added to the token's list before the project is registered, as `docs/ci-pool-projects.md` 5.4 does for the ledger App's installation), permission Repository -> Metadata: read-only and nothing else, expiry one year at most. Whoever creates it records their name and the expiry date here: held by _(unset)_, expires _(unset)_. Its expiry is silent by design: the check goes "not checked" on every project and the hourly digest reads "35 checks not read in full", with no alert and no issue, so the owner puts the renewal on a calendar. The durable form is the one 5.4 chose for the ledger read, a third App holding Metadata: read-only on the selected repositories, its PEM as the repository secret and `actions/create-github-app-token` in the step exporting `GH_TOKEN`; the verifier reads only `GH_TOKEN`, so that swap is a workflow-step and docs change.
 Left out: the fleet fixtures (the fleet scan reads those), the warm-cache and candidate-image reader grants in the Prow project (`warm_cache`), the other GitHub-reading checks
@@ -1899,8 +1937,9 @@ check on such a cluster, while a presubmit run still passes the lease;
 `iam/platform-gsa/missing/calendar-mode-advice-role`, a project whose agent
 lacks the one permission only a nightly-only case exercises; and
 `iam/fleet-reconciler/missing/roles/iam.roleAdmin` and
-`…/roles/serviceusage.serviceUsageAdmin`, which only the reconcile's requirements
-backfill uses),
+`…/roles/serviceusage.serviceUsageAdmin`, which only the reconcile uses; and
+`apis/cloudquotas.googleapis.com`, which only the surge-quota fixture's apply
+uses),
 `health.py` splits the firing findings once,
 into the incident's `passes_leases` and `reds_runs` with the projects one of
 the latter is on under `reds_runs_projects` (the `pool_state` block carries the

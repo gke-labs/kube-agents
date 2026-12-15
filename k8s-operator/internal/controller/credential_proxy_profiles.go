@@ -102,6 +102,12 @@ type credentialProxyProfileConfig struct {
 	// kube-proxy's gate never renders it: read here so one pass's reading
 	// feeds the broker both keys.
 	SessionSigningPublic string
+	// Rollout is the proxies that roll on a new map (proxyNameKubeProxy,
+	// proxyNameCredentialProxy for the broker and its exec tier): those the
+	// operator can't confirm from their replicas' reports, recorded on the
+	// identities Secret (profileIdentitiesRolloutAnnotation). Only their
+	// templates carry the map's hash.
+	Rollout map[string]bool
 }
 
 // credentialProxyProfileRead is one pass's reading of the profile
@@ -153,16 +159,25 @@ func (c credentialProxyProfileConfig) identitiesJSON() string {
 // it is the public half, and a reference to its Secret would be a reference to
 // the dispatcher's seed.
 func credentialProxyProfileEnv(c credentialProxyProfileConfig) []corev1.EnvVar {
+	return profileRoleEnv(c, c.Rollout[proxyNameCredentialProxy])
+}
+
+// profileRoleEnv is the profile-role environment both proxies render. The map
+// itself is in the Secret both proxies mount (ensureProfileIdentitiesSecret),
+// and each replica re-reads it, so a binding changes no template. pinned
+// renders the map's hash too, for a proxy in rollout fallback (Rollout): the
+// hash changes the template when the map does, so a binding rolls that proxy,
+// and a replica with the hash set loads no broader map than it names.
+func profileRoleEnv(c credentialProxyProfileConfig, pinned bool) []corev1.EnvVar {
 	if !c.enabled() {
 		return nil
 	}
-	// The map itself is in the Secret both proxies mount
-	// (ensureProfileIdentitiesSecret); its hash changes the pod template
-	// when the map changes, so a binding still rolls each proxy.
 	env := []corev1.EnvVar{
 		{Name: credentialProxyProfileAudienceEnvVar, Value: credentialProxyProfileAudience},
 		{Name: credentialProxyProfileIdentitiesFileEnvVar, Value: profileIdentitiesFilePath()},
-		{Name: credentialProxyProfileIdentitiesSHA256EnvVar, Value: profileIdentitiesSHA256(c)},
+	}
+	if pinned {
+		env = append(env, corev1.EnvVar{Name: credentialProxyProfileIdentitiesSHA256EnvVar, Value: profileIdentitiesSHA256(c)})
 	}
 	// Defensive: credentialProxyProfileConfigFor ensures the key or errors,
 	// so an enabled config carries it. Were it empty, the broker would refuse

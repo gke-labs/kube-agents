@@ -144,6 +144,9 @@ type ConsoleOutFrame struct {
 	// InReplyTo, on a profile task's status line, is the messageId of the
 	// console frame whose turn started the task.
 	InReplyTo string `json:"inReplyTo,omitempty"`
+	// ParentTaskID, on a delegated profile child's status line, is the task
+	// that delegated it (#9395): how a turn finds its children's lines.
+	ParentTaskID string `json:"parentTaskId,omitempty"`
 }
 
 // submissionAuthority is the part of a submission's authority block that says
@@ -618,13 +621,25 @@ func (c *Conversations) runningTask(token string) (TaskRef, bool) {
 }
 
 type taskStepState struct {
-	mu                   sync.Mutex
-	active               atomic.Bool
-	ref                  TaskRef
-	token                string
-	alias                string
-	byToken              bool
-	notices              []string
+	mu      sync.Mutex
+	active  atomic.Bool
+	ref     TaskRef
+	token   string
+	alias   string
+	byToken bool
+	notices []string
+	// statusSeen is, per task, the newest status write (Events.statusSeq)
+	// already shown on a step, so a status line or late notice is shown
+	// once (statusNotices).
+	statusSeen map[string]uint64
+	// windowLeft counts, per trimmed text, the send window's notices
+	// (notices) not yet matched on a step: each hides one copy of itself
+	// written after windowSince, so a later notice that repeats it word for
+	// word still shows. A copy written before the send (windowSince), such
+	// as an earlier steer's identical acknowledgement, is hidden too but
+	// takes no count.
+	windowLeft           map[string]int
+	windowSince          uint64
 	startedAt            time.Time
 	prevReportedSteps    int
 	lastReportedSteps    int
@@ -875,6 +890,7 @@ func (c *Conversations) initTaskStepState(ref TaskRef, token, alias string, byTo
 		failedTasks: map[TaskRef]error{},
 	}
 	if w != nil {
+		st.windowSince = w.statusSince
 		st.active.Store(true)
 		st.watchTimer = time.AfterFunc(MaxTurnWait, st.closeAll)
 	}
@@ -1258,7 +1274,11 @@ type turnWatch struct {
 	texts     []string
 	// since is the event cursor before the turn was sent: a card's report
 	// on this turn comes after it.
-	since       uint64
+	since uint64
+	// statusSince is the status cursor (Events.StatusCursor) before the
+	// turn was sent: a copy of a send-window notice written after it is
+	// the copy the window returned.
+	statusSince uint64
 	subs        chan *nats.Msg
 	notices     chan *nats.Msg
 	unsubscribe func()
@@ -1492,6 +1512,7 @@ func (b *NATSBus) SendTurn(ctx context.Context, convs *Conversations, token, tex
 	}
 	w.unpin = unpin
 	w.since = b.events.Cursor()
+	w.statusSince = b.events.StatusCursor()
 	w.addressed = to.Addressee != ""
 	// From here the watch holds the lock, and closing it releases it.
 	var once sync.Once
@@ -2037,6 +2058,101 @@ func (b *NATSBus) WaitForTurn(ctx context.Context, w *turnWatch, root TaskRef, w
 	return out, nil
 }
 
+// statusNoticesLocked is what the gateway has written about the turn's
+// tasks (its root and the tasks it follows) since the last step showed it
+// (#9081): a task's status line, as an edit last rewrote it, when it opens
+// as the gateway's waiting and warning lines do (waitingLine), in the
+// gateway's own words, and each plain notice that names the task. The turn
+// doesn't follow a profile child (its submission is on a2a.submit, out of
+// this server's sight), so a child's line comes from the walk below the root
+// instead: each line names its parent (#9395), and a child's is prefixed with
+// the agent it runs on. Each is shown once; the caller holds st.mu.
+func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string {
+	if b.events == nil {
+		return nil
+	}
+	tasks := append([]TaskRef{root}, st.syncFollowedTasksLocked()...)
+	if st.statusSeen == nil {
+		st.statusSeen = map[string]uint64{}
+	}
+	if st.windowLeft == nil {
+		st.windowLeft = map[string]int{}
+		for _, n := range st.notices {
+			st.windowLeft[strings.TrimSpace(n)]++
+		}
+	}
+	// A step state made for a task by id alone (a streamed get with no turn
+	// behind it) knows no conversation: it reads each task's own, and walks
+	// the root's for children.
+	token := st.token
+	if token == "" {
+		token = b.events.treeToken(root.TaskID)
+	}
+	// The turn's own tasks, then the profile children delegated below its
+	// root, whose submissions the turn can't follow: their lines name their
+	// parent (#9395). A child's line is prefixed with the agent it runs on.
+	type stepTask struct{ taskID, prefix string }
+	var walk []stepTask
+	var roots []string
+	for _, ref := range tasks {
+		walk = append(walk, stepTask{taskID: ref.TaskID})
+		roots = append(roots, ref.TaskID)
+	}
+	// From every task the turn holds, not the root alone: a followed task (a
+	// session's wake, a platform child) can delegate to a profile too.
+	for _, c := range b.events.descendants(token, roots...) {
+		walk = append(walk, stepTask{taskID: c.taskID, prefix: c.addressee + ": "})
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, t := range walk {
+		if t.taskID == "" || seen[t.taskID] {
+			continue
+		}
+		seen[t.taskID] = true
+		line, lineSeq, notices := b.events.taskStatus(token, t.taskID)
+		if st.token == "" {
+			line, lineSeq, notices = b.events.taskStatusAnywhere(t.taskID)
+		}
+		shown := st.statusSeen[t.taskID]
+		newest := shown
+		if line != "" && lineSeq > shown && waitingLine(line) {
+			out = append(out, t.prefix+line)
+		}
+		newest = max(newest, lineSeq)
+		for _, n := range notices {
+			if n.seq <= shown {
+				continue
+			}
+			newest = max(newest, n.seq)
+			// The copy the send window already returned (st.notices) isn't
+			// shown again; a later repeat of it is. One written before the
+			// send repeats it from an earlier window and isn't shown either.
+			text := strings.TrimSpace(n.text)
+			if n.seq <= st.windowSince && slices.Contains(st.notices, text) {
+				continue
+			}
+			if st.windowLeft[text] > 0 {
+				st.windowLeft[text]--
+				continue
+			}
+			out = append(out, n.text)
+		}
+		st.statusSeen[t.taskID] = newest
+	}
+	return out
+}
+
+// waitingLine reports whether a status line is one the steps don't already
+// say: the gateway's queue notices open with "⏳" (queued, the dispatcher's
+// hold, waiting) and the grace closes such a line with "⚠️", as the
+// gateway's other warnings on a line open (spec-chatops-gateway.md, the
+// at-limit notice and the grace rule). Working and done lines open with
+// other marks.
+func waitingLine(text string) bool {
+	return strings.HasPrefix(text, "⏳") || strings.HasPrefix(text, "⚠️")
+}
+
 // WaitForTurnStep advances a streaming turn by one or more live steps (or waits
 // up to a short step window for the next step or task completion) and returns a
 // TurnStepOutcome suitable for FormatTurnCustomToolEnvelope.
@@ -2210,6 +2326,9 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 	if prevSteps == 0 && len(st.notices) > 0 {
 		notices = slices.Clone(st.notices)
 	}
+	// What the gateway wrote about the turn's tasks since: a status line
+	// that says the task is waiting, and notices that name it (#9081).
+	notices = append(notices, b.statusNoticesLocked(st, root)...)
 
 	st.prevReportedSteps = prevSteps
 	st.lastReportedSteps = nextSteps

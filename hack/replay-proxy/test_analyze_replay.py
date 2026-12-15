@@ -125,6 +125,25 @@ class SummaryTest(unittest.TestCase):
         c = next(c for c in report["per_conversation"] if c["first_request_id"] == "c1")
         self.assertNotIn("first_miss_index", c)
 
+    def test_lines_left_out_by_serve_cases_are_counted_apart_from_the_rates(self):
+        not_served = {"role": "case_not_served"}
+        unlisted = [
+            line("x1", 10, ["sx", "ux"], False, tokens=400, miss=not_served),
+            line("x2", 11, ["sx", "ux", "ax", "tx"], False, tokens=600, miss=not_served),
+        ]
+        report = analyze_replay.summarize(analyze_replay.load([write(entries() + unlisted)]))
+        self.assertEqual((report["case_not_served_requests"], report["case_not_served_prompt_tokens"]), (2, 1000))
+        self.assertEqual(report["conversations"], 3)
+        self.assertEqual(report["prompt_tokens"], 1000)
+        self.assertEqual(report["served_token_percent"], 30.0)
+        self.assertNotIn("case_not_served", report["first_miss_tokens_lost_by_role"])
+
+    def test_the_text_report_names_what_serve_cases_left_out(self):
+        unlisted = [line("x1", 10, ["sx", "ux"], False, tokens=400, miss={"role": "case_not_served"})]
+        text = analyze_replay.render(analyze_replay.summarize(analyze_replay.load([write(entries() + unlisted)])))
+        self.assertIn("left out by REPLAY_SERVE_CASES", text)
+        self.assertIn("1 requests, 400 prompt tokens", text)
+
     def test_a_hit_after_the_first_miss_counts_as_served_but_not_before_it(self):
         report = analyze_replay.summarize(analyze_replay.load([write([
             line("a1", 1, ["s", "u"], False, miss=MISS_USER),

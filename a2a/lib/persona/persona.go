@@ -1,7 +1,7 @@
 // Package persona is the harness-neutral persona format of an AgentProfile
 // (#3656): what an agent is told, which skills it has and which tools and MCP
 // servers it may reach, written once and rendered for each harness by an
-// adapter (coreagent; Antigravity to follow). A persona is a directory:
+// adapter (coreagent). A persona is a directory:
 //
 //	persona.yaml     the manifest (Manifest)
 //	instructions.md  the agent's instructions, AGENTS.md-compatible
@@ -72,6 +72,11 @@ type Persona struct {
 	// IntegrityManifestFile, and IntegrityFiles how many were checked.
 	Integrity      Integrity
 	IntegrityFiles int
+	// IgnoredOptional are the keys of the manifest's optional block this
+	// worker doesn't act on, sorted: a key it doesn't know (a persona ahead
+	// of its worker) and an allowed key it doesn't honour yet. The worker
+	// logs them, so a rollback that drops one is visible.
+	IgnoredOptional []string
 }
 
 // Manifest is persona.yaml.
@@ -94,7 +99,32 @@ type Manifest struct {
 	// Answer is the shape the persona's final answer takes, which the profile
 	// worker enforces whatever the harness (#8767). Nil means no contract.
 	Answer *Answer `json:"answer,omitempty"`
+	// Optional is the optional block (#9071): fields an older worker may
+	// ignore. Load decodes it apart from the rest of the manifest, so it
+	// isn't a JSON field here.
+	Optional Optional `json:"-"`
 }
+
+// Optional is persona.yaml's optional block: fields a worker that predates
+// them ignores and logs instead of refusing the persona, so a persona can set
+// one in the release that adds it. Only a field whose absence costs
+// reliability or quality, never safety, belongs here: a field that grants or
+// limits authority stays at the top level, where an older worker refuses the
+// persona.
+type Optional struct {
+	// MaxOutputTokens caps one model response (#9572). Not honoured yet.
+	MaxOutputTokens *int `json:"maxOutputTokens,omitempty"`
+}
+
+// OptionalKeys are the keys the optional block may hold. Validating a
+// persona (persona validate, and CI over the shipped personas) refuses any
+// other; a profile worker ignores and logs one it doesn't know, which is a
+// persona ahead of it. Adding a key is a deliberate change, pinned by a test.
+var OptionalKeys = []string{"maxOutputTokens"}
+
+// HonouredOptionalKeys are the OptionalKeys this worker acts on. A persona's
+// optional key outside it is reported in Persona.IgnoredOptional.
+var HonouredOptionalKeys = []string{}
 
 // Answer is a persona's answer contract: how its final answer opens.
 type Answer struct {

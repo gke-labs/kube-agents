@@ -1406,14 +1406,21 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// observeEnded below and by the read route).
 	g.settleHandOff(rec, taskID, evidence)
 
-	// A schedule trigger's run, recorded before anything else of its end:
-	// nothing else is posted to the trigger's conversation (unpostableTrigger).
-	// A run the gateway canceled (a stop) delivers no report, as a canceled
-	// task posts nothing anywhere; its stop is its record.
-	if isScheduleConversation(rec.Key) && ref.Role != taskRoleChild && !muted {
+	// A schedule trigger's run, or an event trigger's thread delivery,
+	// recorded before anything else of its end: nothing else is posted to
+	// the trigger's conversation (unpostableTrigger). A run the gateway
+	// canceled (a stop) delivers no report, as a canceled task posts nothing
+	// anywhere; its stop is its record.
+	if deliversRunReport(rec, ref) && ref.Role != taskRoleChild && !muted {
 		if g.deliverScheduledReport(ctx, rec, ref, taskID, s, result, try) {
 			return true
 		}
+	}
+	// An event trigger's run is also kept in EVENT_REPORTS, best effort: the
+	// record is for readers, nothing waits on it, and a failed write is
+	// logged and never redelivered (recordEventReport).
+	if recordsEventRun(rec, ref, muted) {
+		g.recordEventReport(ctx, rec, ref, taskID, s, result)
 	}
 
 	// The terminal's chat message is its mark alone, with no fallback; a
@@ -1428,8 +1435,23 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// A task that handed the ask to cards, a delegated child's included,
 	// leaves the answer to a card's report for the whole chain.
 	toCards := cardsPending(s.Status.State, terminal) || handedOff(s.Status.State, rs.handoff)
+	if s.Status.State == lib.StateCompleted {
+		// Which sign of cards, if any, a completed turn carried: the
+		// executor's hand-off artifact, a terminal mark that leaves them
+		// running, both or neither. A turn that filed a card but reads as
+		// neither is answered as if it had answered itself (#8908).
+		g.log.Info("completed turn's hand-off read", "taskId", taskID, "conversation", rec.Key,
+			"handoffArtifact", rs.handoff, "cardsMark", cardsPending(s.Status.State, terminal), "toCards", toCards)
+	}
 	if toCards {
 		rec.markCardsAnswer(taskID)
+		// A HandOffObserver (the inject door) is told at the chain's end
+		// (observeTaskTerminal) for either sign of cards; a console chain
+		// is marked below, for the hand-off artifact alone, as before.
+		if !isConsoleConversation(rec.Key) && g.observesHandOffs(rec.Key) {
+			root, _ := rec.observedAs(taskID)
+			rec.markCardsPending(root)
+		}
 	}
 
 	// doneLine is the task's live message on a backend that answers on the
@@ -1494,6 +1516,14 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		} else if !isConsoleConversation(rec.Key) {
 			if ref.TerminalObserved && result == completedNonTextResult {
 				// The heal already posted the status card; skip completedNonTextResult.
+			} else if rec.handOffOnly(taskID, result) {
+				// A turn that minted a child ended on its hand-off line
+				// ("delegated to platform"). The child's status line already
+				// says where the ask went, and the answer follows from the
+				// child or the wake; posted, the line led the room's reply
+				// ahead of an answer whose opening the person had fixed
+				// (#8908).
+				g.log.Info("hand-off line not posted: the turn delegated", "taskId", taskID)
 			} else if doneLine != "" && (toCards || (rs.turnsStarted == 0 && rs.steersSent == 0 && g.answersWholeOnLine(rec.Key, answer))) && result != completedNonTextResult {
 				// The task's live message becomes the acknowledgement, or
 				// the whole answer where the backend takes one that fits
@@ -1854,6 +1884,18 @@ func (g *Gateway) replayForTerminal(ctx context.Context, addressee, taskID strin
 		}
 	}
 	return g.client.TasksGet(ctx, addressee, taskID)
+}
+
+// replayForTerminalAt is replayForTerminal plus the subject the terminal
+// came on and when the stream stored it (lib.Client.TasksGetTerminal), zero
+// when the task is not final.
+func (g *Gateway) replayForTerminalAt(ctx context.Context, addressee, taskID string) (*lib.Task, string, time.Time, error) {
+	if g.terminalReplayHook != nil {
+		if err := g.terminalReplayHook(taskID); err != nil {
+			return nil, "", time.Time{}, err
+		}
+	}
+	return g.client.TasksGetTerminal(ctx, addressee, taskID)
 }
 
 // runReasonToken is the token a scheduled run's record carries for a

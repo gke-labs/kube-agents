@@ -44,7 +44,8 @@ permissions:
 jobs:
   test:
     name: Run Chart Release Size Encoder Tests
-    runs-on: ubuntu-latest
+    # The self-hosted runner pool: .agents/rules/github_actions.md says what may run here.
+    runs-on: kube-agents-ubuntu-latest
     timeout-minutes: 15
     defaults:
       run:

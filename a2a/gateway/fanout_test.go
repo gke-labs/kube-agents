@@ -201,7 +201,7 @@ func TestAFanOutWakesOnceWithEveryResult(t *testing.T) {
 			t.Fatalf("wake text lacks %q:\n%s", want, got)
 		}
 	}
-	if !strings.HasSuffix(got, "\n"+wakeReplyGuideFor(false, true)) {
+	if !strings.HasSuffix(got, "\n"+wakeReplyGuideFor(wakeInChat, true)) {
 		t.Fatalf("wake text does not close with the reply guide:\n%s", got)
 	}
 	var auth Authority
@@ -734,7 +734,7 @@ func TestAHealFinishesAFanOut(t *testing.T) {
 	got := envText(t, r2.awaitTask(t, spawn2.calls()[0].Session))
 	if !strings.Contains(got, "1. platform, which completed:\n```\none done\n```") ||
 		!strings.Contains(got, "2. platform, which failed:\n```\nreason: quota - exceeded\n```") ||
-		!strings.HasSuffix(got, wakeReplyGuideFor(true, true)) {
+		!strings.HasSuffix(got, wakeReplyGuideFor(wakeUnseen, true)) {
 		t.Fatalf("wake text = %s", got)
 	}
 	if wakeEntries(t, r2, conv) != 1 {
@@ -802,7 +802,7 @@ func TestAFanOutWakeFencesEachResult(t *testing.T) {
 		{ID: "k1", Addressee: targetPlatform, BatchIndex: 1, BatchEnd: &BatchEnd{State: lib.StateCompleted, Text: body}},
 		{ID: "k2", Addressee: targetPlatform, BatchIndex: 2, BatchEnd: &BatchEnd{State: lib.StateCompleted, Text: "fine"}},
 	}
-	got := batchWakeText("", kids, false, false, false)
+	got := batchWakeText("", kids, wakeInChat, false, false)
 	want := "1. platform, which completed:\n`````\n" + body + "\n`````\n2. platform"
 	if !strings.Contains(got, want) {
 		t.Fatalf("wake text = %s", got)
@@ -1167,17 +1167,9 @@ func TestASessionCommandSteerDuringAFanOutIsRefused(t *testing.T) {
 func TestABareSessionCommandDuringAFanOutIsTruthful(t *testing.T) {
 	t.Parallel()
 	r, spawn := startBatchRig(t, 2)
-	ctx := context.Background()
 	conv := "discord:g1/t-fanout-bare-session"
 	fanOut(t, r, spawn, conv, platformTask("one"), platformTask("two"))
-	rec, err := r.g.reg.Get(ctx, conv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec.SessionRouted = false
-	if err := r.g.reg.Put(ctx, rec); err != nil {
-		t.Fatal(err)
-	}
+	putRecord(t, r, conv, func(rec *SessionRecord) { rec.SessionRouted = false })
 	sessionRigTurn(r, conv, "bare-1", "/session")
 	want := fmt.Sprintf(noticeSessionOnDuringFanOut, 2, "platform")
 	waitFor(t, "the fan-out reply", postedContaining(r, want))

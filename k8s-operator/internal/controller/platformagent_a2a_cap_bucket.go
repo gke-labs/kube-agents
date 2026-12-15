@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,8 +46,10 @@ import (
 //     profile task's deadline is clamped to (resolveProfileMaxTaskDeadline).
 //
 // The bound is the longest of those plus an hour, and never below the floor.
-// The provision Job creates the bucket with it. It doesn't edit an existing
-// bucket, so one created before #8910 keeps no age until #8958 sets it.
+// The provision Job creates the bucket with it, and edits no existing bucket.
+// When the bus poll reads an existing bucket's age under it, the operator
+// raises the age with a one-shot Job (platformagent_a2a_cap_raise.go), and
+// nothing lowers it.
 
 // a2aCapBucketAgeMargin is what the bound adds to the longest use.
 const a2aCapBucketAgeMargin = time.Hour
@@ -103,6 +107,27 @@ const (
 	capBucketReasonHealthy = "Healthy"
 	// capBucketReasonNearFull: it holds a2aCapBucketNearFullPercent or more.
 	capBucketReasonNearFull = "NearFull"
+	// capBucketReasonUnprovisionedRoute: the bucket sources, mirrors,
+	// republishes or rewrites the subjects it stores, or another stream
+	// republishes into its subjects or mirrors or sources from it. The
+	// provision Job gives no stream any of these, and the capability
+	// verifier refuses every entry they put in the bucket (and every read
+	// while the bucket itself has one), so the condition says which.
+	capBucketReasonUnprovisionedRoute = "UnprovisionedRoute"
+	// capBucketReasonSettingDrift: the bucket has lost one of the fixed
+	// settings the provision Job gives it and the capability verifier checks
+	// (capBucketSettingDrift). The verifier refuses every capability
+	// meanwhile and reports not ready; this names the setting on the CR.
+	capBucketReasonSettingDrift = "SettingDrift"
+
+	// capBucketDiscardNew is the discard policy the provision Job gives the
+	// cap bucket, as the stream report writes it.
+	capBucketDiscardNew = "new"
+
+	// capBucketSubjects is the cap bucket's one subject filter.
+	capBucketSubjects = "$KV." + a2aCapBucket + ".>"
+	// capBucketRouteTextMax caps each route's text in the message.
+	capBucketRouteTextMax = 120
 	// a2aCapBucketNearFullPercent is the fill the condition turns False at.
 	a2aCapBucketNearFullPercent = 80
 )
@@ -112,16 +137,17 @@ const (
 // and its max_bytes, or no max_age read off the bus, it writes nothing, and a
 // condition from an earlier poll stands.
 //
-// The max_age comes from the bus's stream report (/jsz), not from the bound:
-// the provision Job creates the bucket with the bound but leaves an existing
-// bucket's age as it is, so a bucket created before the bound existed has
-// none, and one created under another bound keeps that bound.
-func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1alpha1.PlatformAgent, readings []busServerReading) error {
+// The max_age comes from the bus's stream report (/jsz), not from the bound.
+// The two differ for a while and can stay apart: a bucket created before the
+// bound existed has none until the raise Job sets it, a bound that rises or a
+// raise that failed leaves it under the bound until a later run, and a bound that falls leaves
+// the bucket at the longer age, since nothing lowers it.
+func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1alpha1.PlatformAgent, readings []busServerReading, view *capBucketView) error {
 	held, limit, ok := capBucketFill(readings)
 	if !ok {
 		return nil
 	}
-	streams, err := p.r.a2aBusStreamState(ctx, agent)
+	streams, err := view.streamState(ctx, p.r, agent)
 	if err != nil {
 		logf.FromContext(ctx).V(1).Info("could not read the cap bucket's max_age from the bus's stream report; A2ACapBucketHealthy stands until a later poll", "agent", agent.Name, "error", err.Error())
 		return nil
@@ -130,11 +156,208 @@ func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1a
 	if !listed {
 		return nil
 	}
-	bound, driver, err := p.r.a2aCapBucketAgeFor(ctx, agent)
+	bound, driver, err := view.ageBound(ctx, p.r, agent)
 	if err != nil {
 		return err
 	}
+	if routes := capBucketRoutes(streams); len(routes) != 0 {
+		return p.setCondition(ctx, agent, capBucketRouteCondition(routes, capBucketAges(bucket.MaxAge, bound, driver)))
+	}
+	if drift := capBucketSettingDrift(bucket, capBucketRenderedMaxBytes(agent)); len(drift) != 0 {
+		return p.setCondition(ctx, agent, capBucketSettingDriftCondition(drift, capBucketAges(bucket.MaxAge, bound, driver)))
+	}
 	return p.setCondition(ctx, agent, capBucketCondition(held, limit, bucket.MaxAge, bound, driver))
+}
+
+// pollCapBucketAge opens a raise run (platformagent_a2a_cap_raise.go) when
+// the bus's stream report gives the bucket no max age or a shorter one than
+// the bound. It reads the monitor port, not the metrics exporter, so an
+// install without the exporter gets the raise too. Best effort: a read or
+// write that fails waits for the next poll.
+func (p *BusStreamPoller) pollCapBucketAge(ctx context.Context, agent *agentv1alpha1.PlatformAgent, view *capBucketView) {
+	log := logf.FromContext(ctx)
+	streams, err := view.streamState(ctx, p.r, agent)
+	if err != nil {
+		log.V(1).Info("could not read the cap bucket's max_age from the bus's stream report; no raise this poll", "agent", agent.Name, "error", err.Error())
+		return
+	}
+	bucket, listed := streams["KV_"+a2aCapBucket]
+	if !listed {
+		return
+	}
+	bound, _, err := view.ageBound(ctx, p.r, agent)
+	if err != nil || bucket.MaxAge >= bound {
+		return
+	}
+	if err := p.r.openCapRaise(ctx, agent, bound, p.now()); err != nil {
+		log.Error(err, "could not open the cap bucket's age raise; the next poll tries again", "agent", agent.Name)
+	}
+}
+
+// capBucketView is one poll's reading of the bus's stream report and of the
+// bucket's age bound, read on first use and shared by the age raise and the
+// fill check, so a poll makes one /jsz request and one AgentProfile list.
+type capBucketView struct {
+	streamsRead, boundRead bool
+	streams                map[string]a2aBusStream
+	streamsErr             error
+	bound                  time.Duration
+	driver                 string
+	boundErr               error
+}
+
+func (v *capBucketView) streamState(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
+	if !v.streamsRead {
+		v.streams, v.streamsErr = r.a2aBusStreamState(ctx, agent)
+		v.streamsRead = true
+	}
+	return v.streams, v.streamsErr
+}
+
+func (v *capBucketView) ageBound(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent) (time.Duration, string, error) {
+	if !v.boundRead {
+		v.bound, v.driver, v.boundErr = r.a2aCapBucketAgeFor(ctx, agent)
+		v.boundRead = true
+	}
+	return v.bound, v.driver, v.boundErr
+}
+
+// capBucketRoutes describes each route into or out of the cap bucket the
+// bus's stream report shows, in a stable order: the bucket's own sources,
+// mirror, subject transform and republish, then each other stream whose
+// republish destination overlaps the bucket's subjects or that mirrors or
+// sources from the bucket.
+func capBucketRoutes(streams map[string]a2aBusStream) []string {
+	capStream := "KV_" + a2aCapBucket
+	var routes []string
+	if b, ok := streams[capStream]; ok {
+		if b.Sources != 0 {
+			routes = append(routes, fmt.Sprintf("%s sources from %d other stream(s)", capStream, b.Sources))
+		}
+		if b.Mirror {
+			routes = append(routes, capStream+" mirrors another stream")
+		}
+		if b.SubjectTransform {
+			routes = append(routes, capStream+" rewrites the subjects it stores")
+		}
+		if b.RePublishDest != "" {
+			routes = append(routes, fmt.Sprintf("%s republishes onto %q", capStream, capBucketRouteText(b.RePublishDest)))
+		}
+	}
+	names := make([]string, 0, len(streams))
+	for name := range streams {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if name == capStream {
+			continue
+		}
+		dest := streams[name].RePublishDest
+		if dest != "" && subjectsOverlap(dest, capBucketSubjects) {
+			routes = append(routes, fmt.Sprintf("stream %q republishes onto %q", capBucketRouteText(name), capBucketRouteText(dest)))
+		}
+		if slices.Contains(streams[name].Origins, capStream) {
+			routes = append(routes, fmt.Sprintf("stream %q copies %s", capBucketRouteText(name), capStream))
+		}
+	}
+	return routes
+}
+
+// capBucketRouteText is s cut to capBucketRouteTextMax bytes, so a long
+// stream name or subject can't grow the condition without bound.
+func capBucketRouteText(s string) string {
+	if len(s) <= capBucketRouteTextMax {
+		return s
+	}
+	return s[:capBucketRouteTextMax] + "..."
+}
+
+// subjectsOverlap reports whether some subject matches both NATS subject
+// patterns a and b ("*" one token, ">" one or more trailing tokens).
+func subjectsOverlap(a, b string) bool {
+	at, bt := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; ; i++ {
+		if i == len(at) || i == len(bt) {
+			return len(at) == len(bt)
+		}
+		x, y := at[i], bt[i]
+		if x == ">" || y == ">" {
+			return true
+		}
+		if x != "*" && y != "*" && x != y {
+			return false
+		}
+	}
+}
+
+// capBucketRouteCondition is A2ACapBucketHealthy while the bucket has a route
+// the provision Job does not give it. It takes precedence over the fill: the
+// verifier refuses capabilities meanwhile, which matters more than room.
+func capBucketRouteCondition(routes []string, ages string) metav1.Condition {
+	return metav1.Condition{Type: capBucketConditionType, Status: metav1.ConditionFalse, Reason: capBucketReasonUnprovisionedRoute,
+		Message: fmt.Sprintf("The cap bucket has a route the provision Job does not give it: %s. "+
+			"The capability verifier refuses every entry such a route puts in the bucket, and refuses every capability while the bucket's own config has such a route. "+
+			"A stream that copies the bucket answers some of its reads, and the verifier refuses each of those. "+
+			"Remove the route from the named stream's config. %s", strings.Join(routes, "; "), ages)}
+}
+
+// capBucketSettingDrift names each fixed setting the cap bucket's config no
+// longer holds, by the capability verifier's names and in its order
+// (capBucketDrift in a2a/cmd/verifier/capbucket.go, which
+// TestTheCapBucketSettingsAreTheVerifiers holds this to): deletes denied,
+// new entries refused rather than old ones dropped when full, the bucket's
+// one subject, one value per key, a byte limit not below the render's, and
+// not sealed. The verifier's other settings (a subject transform, republish,
+// sources, a mirror) are routes, which capBucketRoutes names. Nil when the
+// server reported no config: nothing to judge.
+func capBucketSettingDrift(b a2aBusStream, minBytes int64) []string {
+	c := b.Settings
+	if c == nil {
+		return nil
+	}
+	var drift []string
+	if !c.DenyDelete {
+		drift = append(drift, "deny_delete")
+	}
+	if c.Discard != capBucketDiscardNew {
+		drift = append(drift, "discard")
+	}
+	if len(c.Subjects) != 1 || c.Subjects[0] != capBucketSubjects {
+		drift = append(drift, "subjects")
+	}
+	if c.MaxMsgsPerSubject != 1 {
+		drift = append(drift, "max_msgs_per_subject")
+	}
+	if c.MaxBytes != -1 && c.MaxBytes < minBytes {
+		drift = append(drift, "max_bytes")
+	}
+	if c.Sealed {
+		drift = append(drift, "sealed")
+	}
+	return drift
+}
+
+// capBucketRenderedMaxBytes is the byte limit the provision Job creates the
+// cap bucket with, from the policy table held to the script.
+func capBucketRenderedMaxBytes(agent *agentv1alpha1.PlatformAgent) int64 {
+	for _, p := range a2aStreamPolicies(agent, 1) {
+		if p.Name == "KV_"+a2aCapBucket {
+			return p.MaxBytes
+		}
+	}
+	return 0
+}
+
+// capBucketSettingDriftCondition is A2ACapBucketHealthy while the bucket has
+// lost a fixed setting. It comes after a route (which the verifier also
+// refuses over, and which can put entries in the bucket) and before the
+// fill.
+func capBucketSettingDriftCondition(drift []string, ages string) metav1.Condition {
+	return metav1.Condition{Type: capBucketConditionType, Status: metav1.ConditionFalse, Reason: capBucketReasonSettingDrift,
+		Message: fmt.Sprintf("The cap bucket's config has lost settings the provision Job gives it: %s. "+
+			"The capability verifier refuses every capability while it has, and reports not ready. "+
+			"Set them back on the KV_%s stream. %s", strings.Join(drift, ", "), a2aCapBucket, ages)}
 }
 
 // capBucketFill is the fullest reading of the cap bucket among servers that
@@ -185,13 +408,13 @@ func capBucketAges(age, bound time.Duration, driver string) string {
 	}
 	switch {
 	case age <= 0:
-		return fmt.Sprintf("Its entries never age out: the bucket has no max age, as one created before the operator gave it one has. The operator's bound for its age is %s.", boundText)
+		return fmt.Sprintf("Its entries never age out: the bucket has no max age yet. The operator raises it to its bound, %s, with a one-shot Job.", boundText)
 	case age == bound && driver == "":
 		return fmt.Sprintf("New entries age out after %s.", boundText)
 	case age == bound:
 		return fmt.Sprintf("New entries age out after %s; a longer age keeps more entries, which costs only the bucket's bytes.", boundText)
 	default:
-		return fmt.Sprintf("New entries age out after %s, the age the bucket was created with. The operator's bound for its age is %s.", capAgeText(age), boundText)
+		return fmt.Sprintf("New entries age out after %s, the bucket's max age. The operator's bound for its age is %s: the operator raises a shorter age to it with a one-shot Job, and nothing lowers a longer one.", capAgeText(age), boundText)
 	}
 }
 

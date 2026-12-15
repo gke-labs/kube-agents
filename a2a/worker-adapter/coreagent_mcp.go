@@ -57,11 +57,11 @@ func withTurnMCP(d Driver, servers []coreagentwire.MCPServer) Driver {
 }
 
 // turnDelegateServer is one turn's delegate server: tmpl with the turn's
-// socket, and the submission's delegateTargets part (with any scopeClusters
+// socket, its task directory (turnDelegateTaskDir), and the submission's delegateTargets part (with any scopeClusters
 // part beside it) as JSON when it has one that parses, in its env. Nil when there is no template or the turn may not
 // delegate (a task with a via, a wake, a pod with the tool off). tmpl is not
 // modified.
-func turnDelegateServer(tmpl *persona.MCPServer, delegate bool, socket string, origin *lib.Envelope) *persona.MCPServer {
+func turnDelegateServer(tmpl *persona.MCPServer, delegate bool, socket, taskDir string, origin *lib.Envelope) *persona.MCPServer {
 	if tmpl == nil || !delegate || socket == "" {
 		return nil
 	}
@@ -70,6 +70,10 @@ func turnDelegateServer(tmpl *persona.MCPServer, delegate bool, socket string, o
 		s.Env = map[string]string{}
 	}
 	s.Env[EnvDelegateSocket] = socket
+	// The directory the tool reads a text_file from: the one a delegating
+	// turn's tool children are told (withDelegateTaskDirEnv), from the same
+	// call, so the collector's writer and this reader never disagree.
+	s.Env[EnvDelegateTaskDir] = taskDir
 	delete(s.Env, EnvDelegateTargets)
 	delete(s.Env, EnvScopeClusters)
 	if raw, ok := delegateTargetsJSON(origin); ok {

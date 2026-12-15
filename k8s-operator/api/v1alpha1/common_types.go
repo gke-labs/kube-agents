@@ -62,6 +62,7 @@ const (
 
 	a2aTaskSigningKeySuffix    = "-a2a-task-signing-key"
 	a2aSessionSigningKeySuffix = "-a2a-session-signing-key"
+	a2aCapSigningKeySuffix     = "-a2a-cap-signing-key"
 
 	// DefaultUniverseDomain is Google Cloud's commercial API universe domain.
 	DefaultUniverseDomain = "googleapis.com"
@@ -157,6 +158,14 @@ func A2ASessionSigningKeySecretName(agentName string) string {
 	return agentName + a2aSessionSigningKeySuffix
 }
 
+// A2ACapSigningKeySecretName is the Secret holding the capability-signing
+// key (#9150): the A2A gateway signs the capability entries it mints with
+// its seed, and the verifier checks those signatures against its public
+// half. The gateway alone mounts it.
+func A2ACapSigningKeySecretName(agentName string) string {
+	return agentName + a2aCapSigningKeySuffix
+}
+
 // A2ANATSTLSSecretName is the Secret holding the bus's serving certificate
 // and key, which the NATS pod mounts for its client listener.
 func A2ANATSTLSSecretName(agentName string) string {
@@ -190,6 +199,9 @@ func A2ACredentialSecretNames(agentName string) []string {
 		// The session-signing seed: with a session pod's own token, it signs
 		// a claims-only credential for that pod's turn.
 		A2ASessionSigningKeySecretName(agentName),
+		// The capability-signing seed: it signs a capability entry the
+		// verifier accepts.
+		A2ACapSigningKeySecretName(agentName),
 	}
 }
 
@@ -293,6 +305,10 @@ var SensitiveEnvVars = map[string]struct{}{
 	"NATS_USER":         {},
 	"NATS_PASSWORD":     {},
 	"VCS_FORGES_CONFIG": {},
+	// EXTERNAL_MCP_SERVERS_CONFIG names the file with the external MCP
+	// servers that are on (spec.integration.mcpServers). An override would
+	// point the broker at a list the operator did not render.
+	"EXTERNAL_MCP_SERVERS_CONFIG": {},
 	// Universe-domain variables decide which Google API host receives the
 	// credential proxy's cloud-platform access token and which universe the
 	// watchers and relays address. Only spec.harness.universeDomain (or the
@@ -330,8 +346,10 @@ func IsSensitiveEnvVar(name string) bool {
 // to platform-agent-dashboard, which put the projected bus token into a second
 // container with the CR never mentioning one. spec.deployment.storages is NOT
 // in the list and does not need to be: it renders a PersistentVolumeClaim
-// volume under the name plus a "-vol" suffix, so it cannot collide with a
-// reserved name or carry a token projection.
+// volume under the name plus a "-vol" suffix, so it cannot collide with a name
+// in this map or carry a token projection. It can collide with the agent Pod's
+// other operator volumes, several of which end in "-vol"; the controller's
+// StorageDropped covers that (#9045).
 //
 // This map is the NAME half. It shipped alone first, and a check on names
 // alone left the volume SOURCE unexamined: a differently-named projected
@@ -423,10 +441,12 @@ func A2ANATSCAMountPathOverlaps(p string) bool {
 }
 
 // ReservedVolumePrefixes lists volume name prefixes reserved for operator-managed
-// forge credential and CA projections (`vcs-forge-credentials-*`, `vcs-forge-ca-*`).
+// forge credential and CA projections (`vcs-forge-credentials-*`, `vcs-forge-ca-*`)
+// and external MCP server credential projections (`external-mcp-credentials-*`).
 var ReservedVolumePrefixes = []string{
 	ForgeCredentialVolumePrefix,
 	ForgeCAVolumePrefix,
+	ExternalMCPCredentialVolumePrefix,
 }
 
 // BusCredentialRouteKind says which of the two sources a user-authored volume
@@ -476,15 +496,15 @@ const BusCredentialRouteVolumeSource = -1
 // ServiceAccount, so the name on the volume changes nothing about what the
 // callout sees. The Secrets in A2ACredentialSecretNames need no token minting
 // at all and are the cheaper route; a check on the audience alone would narrow
-// the expensive route and advertise the cheap one. There are seven of them:
+// the expensive route and advertise the cheap one. There are eight of them:
 // the creds Secret holds the static passwords (`bridge-password` among them),
 // the nats-config Secret holds nats.conf with every one of those passwords
 // inline, the callout-keys Secret holds the issuer seed that signs every
 // identity the bus accepts, which is worth more than any password in the
 // others, and the two TLS Secrets hold the keys that let a pod pass as the
 // bus: the serving key, and the CA key that can mint another. The sixth holds
-// the dispatcher's task-signing seed, and the seventh the gateway's
-// session-signing seed.
+// the dispatcher's task-signing seed, the seventh the gateway's
+// session-signing seed, and the eighth the gateway's capability-signing seed.
 //
 // Volume shapes only. A `secret` volume and a projected `secret` source are
 // the two volume shapes that put a Secret's data in the container; the other
@@ -1179,8 +1199,10 @@ type TuningSpec struct {
 	// the bridge runs more workers than its default of 2, where fewer is
 	// offered too (the operator's A2A_BRIDGE_CONCURRENCY for the bridge it
 	// renders, BRIDGE_CONCURRENCY for a bridge sidecar the CR declares) -
-	// and none is a stream edit, because max_consumers is the one limit
-	// nats-server will not change on a stream that already exists: lower
+	// and none is a stream edit: a nats-server before 2.12 will not change
+	// max_consumers on a stream that already exists, and on a bus whose
+	// servers all run 2.12 or later, where it would, provisioning does not
+	// make that change yet: lower
 	// this number (or that worker count) until it fits the stream, or
 	// delete TASKS and let provisioning recreate it at the width this
 	// number asks for, paying the task history the stream was holding.
@@ -1390,13 +1412,15 @@ type TuningSpec struct {
 // +kubebuilder:validation:XValidation:rule="(has(self.restartGraceSeconds) ? self.restartGraceSeconds : 60) >= 2 * (has(self.renewSeconds) ? self.renewSeconds : 20)",message="restartGraceSeconds must be at least two renewSeconds (defaults 60 and 20), so a live worker renews at least twice inside a restarted dispatcher's grace"
 type ProfileTuning struct {
 	// Ceiling is the most profile tasks running at once across every profile
-	// on the install, of every kind. The dispatcher keeps two disjoint
+	// on the install, of every kind but the script share's runs
+	// (ScriptReserve), which sit outside it. The dispatcher keeps two disjoint
 	// reserves in it, ChildReserve for child tasks (so waiting parents can't
-	// hold every slot) and max(1, ceil(Ceiling/3)) for interactive tiers (so
-	// unattended work can't starve people), trimmed child first to leave at
-	// least one slot for top-level unattended work. With the default
-	// reserves, ceilings of 1, 2 and 4 can't honour both in full, and the
-	// PlatformAgent warns. The profile namespace's pod quota is derived
+	// hold every slot) and max(1, Ceiling/3 rounded to the nearest) for
+	// interactive tiers (so unattended work can't starve people), trimmed
+	// child first to leave at least one slot for top-level unattended work.
+	// With the default reserves, raising the ceiling never lowers the slots
+	// left for that work, and ceilings of 1 and 2 can't honour both reserves
+	// in full, so the PlatformAgent warns. The profile namespace's pod quota is derived
 	// from it. Absent means maxInProgress's resolved value, so an install's
 	// footprint doesn't jump while both exist (spec-profiles-dispatch.md).
 	// +kubebuilder:validation:Minimum=1
@@ -1413,6 +1437,20 @@ type ProfileTuning struct {
 	// +kubebuilder:validation:Maximum=999
 	// +optional
 	ChildReserve *int `json:"childReserve,omitempty"`
+
+	// ScriptReserve is the script share: slots outside Ceiling that only
+	// helper script runs take (a schedule's or trigger's run of a profile
+	// script, which runs no model). While it is above 0 a script run waits
+	// for the share and never takes a ceiling slot, so helper scripts can't
+	// crowd out scheduled model runs; a script child still counts as a child
+	// on Ceiling. The profile namespace's Job pod quota grows by twice it
+	// under Job mode, where script runs run. Absent means 2 when any bound profile
+	// declares spec.scripts, 0 otherwise. 0 puts script runs back on the
+	// ceiling's shared slots.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	ScriptReserve *int `json:"scriptReserve,omitempty"`
 
 	// LeaseSeconds is how long a task's liveness lease lasts without a
 	// renewal before the dispatcher fails the task (it is never re-run).
@@ -1496,6 +1534,14 @@ const MaxProfileWarmReplicas = 100
 // MaxProfileCeiling is ProfileTuning.Ceiling's maximum, which the ceiling
 // also holds to when it defaults to maxInProgress.
 const MaxProfileCeiling = 1000
+
+// MaxProfileScriptReserve is ProfileTuning.ScriptReserve's maximum, the
+// dispatcher's own bound on its script share.
+const MaxProfileScriptReserve = 100
+
+// DefaultProfileScriptReserve is ProfileTuning.ScriptReserve's value when
+// it is absent and some bound profile declares spec.scripts.
+const DefaultProfileScriptReserve = 2
 
 // The ProfileTuning defaults. The ceiling's is maxInProgress's resolved
 // value, which the controller owns, and ChildReserve's is derived from the
@@ -1755,7 +1801,7 @@ type DeploymentSpec struct {
 	// to one of the Secrets the operator renders bus credentials into
 	// (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
 	// <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
-	// <agent>-a2a-session-signing-key), as either a secret volume or a projected secret source. The refusal is on
+	// <agent>-a2a-session-signing-key, <agent>-a2a-cap-signing-key), as either a secret volume or a projected secret source. The refusal is on
 	// the name and the shape of the source, not on what a given Secret happens to
 	// hold at the time. Reading those Secrets through env is not refused here. On
 	// an install running the A2A surface the same entries are dropped from the
@@ -1773,7 +1819,8 @@ type DeploymentSpec struct {
 	// at admission -- a ServiceAccount token projection for the "a2a-bus"
 	// audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
 	// <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
-	// <agent>-a2a-task-signing-key or <agent>-a2a-session-signing-key -- and
+	// <agent>-a2a-task-signing-key, <agent>-a2a-session-signing-key or
+	// <agent>-a2a-cap-signing-key -- and
 	// dropped from the render on an install
 	// running the A2A surface.
 	// +listType=map
@@ -2305,6 +2352,21 @@ type SecuritySpec struct {
 	// renamed reads as new.
 	// +optional
 	DisallowSecretsRead *bool `json:"disallowSecretsRead,omitempty"`
+
+	// TierIdentity is the per-tier identity switch (#9489): with it Enabled,
+	// cluster commands run as each tier's own Kubernetes ServiceAccount on the
+	// target cluster, minted per command, instead of the broker's shared
+	// identity. Absent reads as Disabled.
+	//
+	// Enabled takes effect only once this release carries every piece it needs
+	// and the TierIdentityReady condition has been True once with it Enabled
+	// (the activation then holds across later generations);
+	// until then the condition says what is missing and nothing changes. Once
+	// active it stays on: a cluster or tier that stops passing has its commands
+	// refused, never sent on the shared identity.
+	// +kubebuilder:validation:Enum=Disabled;Enabled
+	// +optional
+	TierIdentity string `json:"tierIdentity,omitempty"`
 }
 
 // WorkloadIdentityFederationSpec names the pool the proxy federates through and
@@ -2901,6 +2963,28 @@ type NetworkPolicySpec struct {
 	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	AdditionalEgress []EgressRule `json:"additionalEgress,omitempty"`
+
+	// AgentAPIClients names the pods in the agent's namespace, beside the
+	// web console, that may reach the agent API on the pod network (the
+	// agent-api-auth listener behind the agent's Service, port 8643). The
+	// operator admits the web console's pods (app.kubernetes.io/name:
+	// web-console) and the pods each entry's podLabels match, and no other
+	// pod. A client still has to present the agent API key; an entry only
+	// lets its connections through. Loopback, kubectl port-forward and
+	// kubectl exec never cross the policy. Where the cluster does not enforce
+	// NetworkPolicy, this admits and refuses nothing.
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	AgentAPIClients []AgentAPIClient `json:"agentAPIClients,omitempty"`
+}
+
+// AgentAPIClient is one in-namespace client of the agent API, by the labels
+// its pods carry. Every label must match.
+type AgentAPIClient struct {
+	// PodLabels are the labels the client's pods carry.
+	// +kubebuilder:validation:MinProperties=1
+	// +kubebuilder:validation:MaxProperties=8
+	PodLabels map[string]string `json:"podLabels"`
 }
 
 // MetadataDaemonSpec pins the post-NAT metadata-daemon egress target in the LiteLLM policy (litellm-policy), the one generated policy that still opens the metadata path; the gateway policy opens none.
@@ -3247,6 +3331,12 @@ type AgentStatus struct {
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// TierIdentity is what the operator last observed of the per-tier
+	// identity switch (spec.security.tierIdentity). Absent while the switch is
+	// unset.
+	// +optional
+	TierIdentity *TierIdentityStatus `json:"tierIdentity,omitempty"`
 
 	// EffectiveSizingTier is the sizing tier the operator last rendered the
 	// credential proxy, the agent-api-auth sidecar and the shell container at:
@@ -4398,4 +4488,25 @@ type SessionWorkerSpec struct {
 	// +kubebuilder:validation:Enum=core-agent;claude-code
 	// +optional
 	Type string `json:"type,omitempty"`
+}
+
+// TierIdentityStatus is the per-tier identity switch's observed state.
+type TierIdentityStatus struct {
+	// ActivatedGeneration is the generation at which the switch took effect:
+	// set the first time TierIdentityReady is True with tierIdentity Enabled,
+	// and cleared when it is Disabled or removed. While set, in a release that
+	// carries every piece tier identity needs, the components run with it on.
+	// +optional
+	ActivatedGeneration int64 `json:"activatedGeneration,omitempty"`
+
+	// BrokerServiceAccountUniqueID is the numeric unique ID of the broker's
+	// Google service account, as the broker reports it. Target-cluster
+	// bindings name the account by this ID.
+	// +optional
+	BrokerServiceAccountUniqueID string `json:"brokerServiceAccountUniqueID,omitempty"`
+
+	// LastProbeTime is when the broker last ran its tier-identity probe, as
+	// it reports it.
+	// +optional
+	LastProbeTime *metav1.Time `json:"lastProbeTime,omitempty"`
 }

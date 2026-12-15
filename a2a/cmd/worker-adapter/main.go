@@ -286,6 +286,10 @@ func run() int {
 			OneShot:    oneShot == "1" || oneShot == "true",
 			ReadyAddr:  fmt.Sprintf(":%d", lib.ProfileWorkerStatusPort),
 			PersonaDir: lib.ProfilePersonaDir,
+			// The rendered persona the harness reads, which the persona's
+			// text names to the model: a failed read's path is logged
+			// under it (toollog.go).
+			HarnessPersonaDir: harnessPersonaDir(harness),
 			// Whether the persona must carry a build-time content manifest.
 			RequirePersonaIntegrity: requireIntegrity,
 			Harness:                 harness,
@@ -944,19 +948,19 @@ func selectHarness(getenv func(string) string) (persona.Harness, workeradapter.D
 		return "", nil, nil, err
 	}
 	// Antigravity runs without the per-task HOME locking and workspace scrub
-	// it needs (#6710), so only a pod that says it accepts that may select
+	// it needs, so only a pod that says it accepts that may select
 	// it: a test, or a deliberate dev run. Nothing in the operator or chart
 	// sets it to allow. Where the operator renders A2A_HARNESS, it renders
 	// this one empty beside it, so the worker image's own ENV can't set it
 	// there: on a profile worker whose profile names spec.harness.type
-	// (#6832), and later on session pods (#6716). Elsewhere only the pod
+	// (#6832), and on session pods. Elsewhere only the pod
 	// spec or the image's ENV can set it; a profile with no type gets
 	// neither variable, by design, since its image is already trusted code.
 	// core-agent needs no waiver: it runs one turn per process, behind the
 	// turn-boundary check, with the adapter non-dumpable and its tool
-	// children's environment allowlisted (#6710).
+	// children's environment allowlisted.
 	if driver.Harness() == persona.Antigravity && getenv(lib.EnvHarnessUnisolated) != lib.HarnessUnisolatedAllow {
-		return "", nil, nil, fmt.Errorf("harness %q runs without its isolation until #6710 lands; set %s=%s to run it anyway",
+		return "", nil, nil, fmt.Errorf("harness %q is experimental and runs without its isolation; set %s=%s to run it anyway",
 			driver.Harness(), lib.EnvHarnessUnisolated, lib.HarnessUnisolatedAllow)
 	}
 	builder, err := builderFor(driver.Harness())

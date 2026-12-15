@@ -353,6 +353,19 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			}
 		}
 	}
+	// A thread delivery posts into a thread the gateway opened, and only
+	// from a source the install trusts for it (notify_threads.go). Checked
+	// after the key's own run is answered: a retry of a run already started
+	// gets its task, whatever the home channel, the source list or the
+	// thread's record say now. A pending run publishes the delivery pinned
+	// at its first submission, which took this check, so its retry's own
+	// delivery needs none; a pending run recorded before the delivery was
+	// pinned publishes the retry's, so that retry takes it.
+	if pending := rec.triggerRun(s.IdempotencyKey); s.Delivery.Mode == lib.ScheduleDeliveryThread && (pending == nil || pending.Delivery == nil) {
+		if reason, detail := g.threadDeliveryRefusal(ctx, source, s.Delivery); reason != "" {
+			return g.triggerRefused(s.Trigger.Name, reason, detail)
+		}
+	}
 	// The tier the run goes at: unattended for a built-in schedule or an
 	// event, and for a user schedule (#5624) its creator's, resolved now by
 	// the lookup that person's own turn takes (tierFor), never unattended.
@@ -514,7 +527,8 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			ScheduledRun: claims.ScheduledRun,
 		})
 		if err == nil {
-			run = TriggerRun{Key: s.IdempotencyKey, Task: taskID, Capability: &minted, CorrelationID: "corr-" + randHex(contextIDHexWidth), Trigger: trigger, Request: triggerRunRequest(s, route)}
+			delivery := s.Delivery
+			run = TriggerRun{Key: s.IdempotencyKey, Task: taskID, Capability: &minted, CorrelationID: "corr-" + randHex(contextIDHexWidth), Trigger: trigger, Delivery: &delivery, Request: triggerRunRequest(s, route)}
 			if user {
 				run.Tier, run.Creator, run.ScheduledRun, run.RunClaims = string(tier), creator, scheduledRun, authorityRunClaims(claims)
 			}
@@ -583,9 +597,13 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 		requester = *run.Creator
 	}
 	now := time.Now()
-	// The trigger's delivery, one copy that the conversation and the run's
-	// entry both point at.
+	// The run's delivery, one copy that the conversation and the run's
+	// entry both point at: the one pinned when the run was minted, or, on a
+	// run recorded before Delivery was kept, the submission's.
 	delivery := s.Delivery
+	if run.Delivery != nil {
+		delivery = *run.Delivery
+	}
 	// The run's entry on the record, written below. A run of a profile whose
 	// card says it delegates carries the profiles the delegation would
 	// accept from this entry and the width (profileTargetsParts, #6789), as
@@ -615,7 +633,12 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// worker to apply below its own (#8121).
 	taskRoute := *route
 	taskRoute.MaxTurns = s.MaxTurns
-	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, &taskRoute, false, g.profileTargetsParts(rec, entry, taskID)...)
+	extra := g.profileTargetsParts(rec, entry, taskID)
+	// A run of the project planner (its tick) carries the project records
+	// its prompt recalls, as a turn's task does (project_recall.go). The run
+	// is its chain's root; a planner child delegated below it gets none.
+	extra = append(extra, g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false)...)
+	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, &taskRoute, false, extra...)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the task's message could not be built")
 	}
@@ -631,7 +654,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 
 	// Registered where the relay looks before the publish, as startTask
 	// does, so the executor's first event finds its conversation.
-	prevActive, prevTasks := rec.ActiveTask, rec.Tasks
+	prevActive, prevTasks, prevDelivery := rec.ActiveTask, rec.Tasks, rec.Delivery
 	rec.Delivery = &delivery
 	rec.ActiveTask = &ActiveTask{TaskID: taskID, CorrelationID: run.CorrelationID, Ask: truncateRunes(s.Prompt, askCap),
 		SubmittedAt: now, Capability: run.Capability}
@@ -656,14 +679,17 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	if err := g.reg.IndexTask(ctx, taskID, rec.Key); err != nil {
 		g.log.Error("trigger task index write failed", "taskId", taskID, "err", err)
 	}
-	if _, err := g.client.PublishSeq(ctx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env, lib.WithResend()); err != nil {
+	pubCtx, submitSpan := startSubmitSpan(ctx, env, route.Profile, string(tier), lib.SubmitKindTop)
+	_, err = g.client.PublishSeq(pubCtx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env, lib.WithResend())
+	endSubmitSpan(submitSpan, err)
+	if err != nil {
 		g.log.Error("trigger task publish failed", "trigger", s.Trigger.Name, "taskId", taskID, "err", err)
 		g.mu.Lock()
 		delete(g.taskSessions, taskID)
 		delete(g.relays, taskID)
 		g.mu.Unlock()
 		// The run stays recorded, pending, for the retry to publish.
-		rec.ActiveTask, rec.Tasks = prevActive, prevTasks
+		rec.ActiveTask, rec.Tasks, rec.Delivery = prevActive, prevTasks, prevDelivery
 		if err := g.reg.Put(ctx, rec); err != nil {
 			g.log.Error("trigger record restore failed", "conversation", rec.Key, "taskId", taskID, "err", err)
 		}
@@ -725,36 +751,85 @@ func (g *Gateway) handleTriggerStatus(ctx context.Context, subject string, data 
 	if run == nil {
 		return lib.TriggerStatusReply{Found: false}
 	}
-	addressee := ""
-	for _, t := range rec.Tasks {
-		if t.ID == q.TaskID {
-			addressee = t.Addressee
+	var ref *TaskRef
+	for i := range rec.Tasks {
+		if rec.Tasks[i].ID == q.TaskID {
+			ref = &rec.Tasks[i]
 		}
 	}
-	if addressee == "" || !run.Published {
+	if ref == nil || ref.Addressee == "" || !run.Published {
 		return lib.TriggerStatusReply{Found: true, State: lib.StateSubmitted}
 	}
-	task, err := g.replayForTerminal(ctx, addressee, q.TaskID)
+	task, _, endedAt, err := g.replayForTerminalAt(ctx, ref.Addressee, q.TaskID)
 	if err != nil || task == nil || task.State == "" {
 		return lib.TriggerStatusReply{Found: true, State: lib.StateSubmitted}
 	}
 	reply := lib.TriggerStatusReply{Found: true, State: task.State, Terminal: task.Final}
-	// A completed run has no reason to record: only a run that ended
-	// otherwise (failed, rejected, canceled) carries one.
+	if task.Final && !endedAt.IsZero() {
+		// When the stream stored the terminal, so the run's completion time
+		// is its end and not when the operator asked.
+		reply.EndedAt = endedAt.UTC().Format(time.RFC3339Nano)
+	}
+	// A completed run's task has no reason to record: only a run that ended
+	// otherwise (failed, rejected, canceled) carries one. The run's record
+	// can still fail a completed run below (scheduledCauseNoStoredReport).
 	if task.Final && task.State != lib.StateCompleted && task.FinalMessage != nil {
 		reply.Reason = runReasonToken(joinTextParts(task.FinalMessage.Parts))
 	}
-	if task.Final {
-		// How the run's report was delivered, from its SCHEDULED_REPORTS
-		// record (scheduled_reports.go): omitted while there is none or it
-		// can't be read, so the reconciler asks again.
-		if delivery, why, err := g.scheduledRunStatus(ctx, rec, q.TaskID); err != nil {
-			g.log.Warn("scheduled report status unreadable; the status reply omits it", "taskId", q.TaskID, "err", err)
-		} else {
-			reply.Delivery, reply.DeliveryReason = delivery, why
+	if !task.Final {
+		return reply
+	}
+	// How the run's report was delivered, from its SCHEDULED_REPORTS
+	// record (scheduled_reports.go): omitted while there is none or it
+	// can't be read, so the reconciler asks again.
+	view, err := g.scheduledRunStatus(ctx, rec, q.TaskID)
+	if err != nil {
+		g.log.Warn("scheduled report status unreadable; the status reply omits it", "taskId", q.TaskID, "err", err)
+	}
+	// A run the gateway stopped (ref.Canceled) writes no record (relayTerminal:
+	// its stop is its record), so there is nothing to wait for: it answers at
+	// once, as any run did before the hold (#9145).
+	expects := task.State == lib.StateCompleted && !ref.Canceled && g.expectsStoredReport(rec, *ref)
+	if expects && (view == nil || view.Undecided) && g.triggerStatusHolds(endedAt) {
+		// The operator settles a run's outcome on the first terminal
+		// answer, and the relay's handling of the same terminal, which can
+		// come later, decides whether the record fails it: a record not
+		// yet written, or one a try that went back for want of time left
+		// (it read the store, but the next try reads it again), has not
+		// decided. So a run whose schedule stores its report answers not
+		// yet terminal until its record has decided, for
+		// triggerStatusHoldMax from the terminal at most; past that it
+		// answers as any run does, so a record that never decides still
+		// settles the run.
+		return lib.TriggerStatusReply{Found: true, State: lib.StateWorking}
+	}
+	if view != nil {
+		reply.Delivery, reply.DeliveryReason = view.Status, view.Reason
+		if task.State == lib.StateCompleted && view.Cause != "" {
+			// A completed run the record fails (scheduledCauseNoStoredReport):
+			// the schedule records it failed, with the cause as its reason.
+			reply.State, reply.Reason = lib.StateFailed, view.Cause
 		}
+		return reply
 	}
 	return reply
+}
+
+// triggerStatusHoldMax bounds how long after a run's terminal its status
+// reply holds back the terminal for want of a decided record
+// (handleTriggerStatus). It covers the relay's record retries
+// (scheduledRecordAttempts, scheduledPostRetryDelay apart) and a try that
+// went back for want of time, and stays inside the operator's grace past a
+// run's deadline before it calls the run lost (agentScheduleLostGrace, five
+// minutes) with two minutes to spare: a run's terminal comes by its
+// deadline, so the hold never turns one lost. A record that decides later
+// than this still records its cause, but the run has settled completed.
+const triggerStatusHoldMax = 3 * time.Minute
+
+// triggerStatusHolds reports whether a terminal the stream stored at endedAt
+// is recent enough to hold back. A zero endedAt (none read) never holds.
+func (g *Gateway) triggerStatusHolds(endedAt time.Time) bool {
+	return !endedAt.IsZero() && g.scheduleClock().Sub(endedAt) < triggerStatusHoldMax
 }
 
 // triggerAuthority is the authority a trigger's task rides: the trigger as
@@ -899,8 +974,10 @@ func triggerConversationKey(source string, s lib.ScheduleRef) string {
 // unpostableTrigger reports whether conversation is a trigger's own, which
 // no chat backend owns: the relay posts nothing there (a backend handed the
 // key would refuse it, or worse, read it as one of its own). A schedule's
-// result goes to the home channel, or nowhere, by the record's Delivery
-// (deliverScheduledReport, from relayTerminal).
+// result goes to the home channel, to its schedule's destination, into a
+// thread the gateway opened in the home channel, or nowhere, by the record's
+// Delivery and the operator's destinations table (deliverScheduledReport,
+// from relayTerminal).
 func (g *Gateway) unpostableTrigger(conversation string) bool {
 	if !strings.HasPrefix(conversation, triggerConversationPrefix) {
 		return false
@@ -961,7 +1038,7 @@ func (g *Gateway) mintTriggerGrant(ctx context.Context, taskID string, e capabil
 	if g.triggerMint != nil {
 		return g.triggerMint(ctx, taskID, e)
 	}
-	return capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, e)
+	return g.capMinter().Mint(ctx, taskID, e)
 }
 
 // setTriggerPending records key's mint attempt.

@@ -26,8 +26,10 @@ from pathlib import Path
 from unittest import mock
 
 import credential_proxy
+import config_connector_metadata
 import credential_proxy_client
 import feedback_broker
+import container_metadata
 import instance_metadata
 import no_live_kubectl
 from credential_proxy import (
@@ -789,6 +791,19 @@ class ExecInstanceMetadataTest(unittest.TestCase):
                 self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
                 self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
 
+    def test_bytes_written_counts_what_comes_back_not_the_value_it_replaced(self):
+        written = set()
+        for value in ("short", "a-much-longer-script-value-of-forty-chars"):
+            instance = {"name": "n", "metadata": {"items": [{"key": "startup-script", "value": value}]}}
+            self.gcloud_that(f"printf '%s' '{json.dumps(instance)}'")
+            status, body = self.exec_as(credential_proxy.CALLER_ROLE_SESSION,
+                                        ["gcloud", "compute", "instances", "describe", "n", "--zone=z", "--format=json"])
+            self.assertEqual(200, status, body)
+            self.assertNotIn(value, body["stdout"])
+            self.assertEqual(len(body["stdout"].encode("utf-8")), body["bytesWritten"])
+            written.add(body["bytesWritten"])
+        self.assertEqual(1, len(written))
+
     def test_a_callers_format_never_reaches_gcloud(self):
         # Whatever format the caller asks for, gcloud runs with --format=json
         # and the answer is the redacted JSON.
@@ -906,6 +921,281 @@ class ExecInstanceMetadataTest(unittest.TestCase):
         self.assertFalse(ran.exists())
 
 
+class ExecNodeMetadataTest(unittest.TestCase):
+    """A GKE cluster or node-pool read's node metadata values never come back,
+    for any caller (container_metadata). A stub gcloud prints a cluster with a
+    value in a node config's metadata."""
+
+    setUp = ExecOutputRedactionTest.setUp
+    gcloud_that = ExecInstanceMetadataTest.gcloud_that
+    exec_as = ExecInstanceMetadataTest.exec_as
+
+    VALUE = "bm9kZS1tZXRhZGF0YQ"
+    CLUSTER = {"name": "c", "nodePools": [{"name": "p", "config": {"metadata": {"k": VALUE}}}]}
+    ROLES = (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION)
+
+    def test_every_callers_describe_comes_back_without_node_metadata_values(self):
+        args_file = Path(self.temp_dir.name) / "gcloud-args"
+        self.gcloud_that(f"printf '%s\\n' \"$@\" > '{args_file}'; printf '%s' '{json.dumps(self.CLUSTER)}'")
+        for role in self.ROLES:
+            for extra in ([], ["--format=json"], ["--format=yaml(name,nodePools)"]):
+                with self.subTest(role=role, extra=extra):
+                    with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                        status, body = self.exec_as(
+                            role, ["gcloud", "container", "clusters", "describe", "c", "--location=l", *extra]
+                        )
+                    self.assertEqual(200, status, body)
+                    self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertEqual(["k"], list(json.loads(body["stdout"])["nodePools"][0]["config"]["metadata"]))
+                    self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
+                    ran = args_file.read_text(encoding="utf-8")
+                    self.assertIn("--format=json", ran)
+                    self.assertNotIn("yaml", ran)
+
+    def test_a_format_reaching_node_metadata_is_refused_for_every_caller(self):
+        self.gcloud_that(f"printf '%s' '{json.dumps(self.CLUSTER)}'")
+        for role in self.ROLES:
+            with self.subTest(role=role):
+                status, body = self.exec_as(
+                    role, ["gcloud", "container", "clusters", "describe", "c", "--location=l", "--format=value(nodePools)"]
+                )
+                self.assertEqual(403, status, body)
+                self.assertEqual(container_metadata.RULE_NODE_METADATA_FORMAT, body["rule"])
+        # A filter with a quote or backslash, as the caller wrote it.
+        for role in self.ROLES:
+            with self.subTest(role=role, filter="quoted"):
+                status, body = self.exec_as(
+                    role, ["gcloud", "container", "clusters", "list", "--format=json",
+                           "--filter=name:(a\\') OR nodeConfig.metadata.k:v OR name:(\"'b\\\"\")"]
+                )
+                self.assertEqual(403, status, body)
+                self.assertEqual(container_metadata.RULE_NODE_METADATA_FORMAT, body["rule"])
+
+    def test_stderr_carrying_the_answer_is_withheld(self):
+        self.gcloud_that(f"printf '%s' 'ERROR: gcloud crashed: {self.VALUE}' >&2; exit 1")
+        status, body = self.exec_as(
+            credential_proxy.CALLER_ROLE_SESSION, ["gcloud", "container", "node-pools", "list", "--cluster=c", "--location=l"]
+        )
+        self.assertEqual(200, status, body)
+        self.assertNotIn(self.VALUE, body["stderr"])
+
+class ExecConfigConnectorTest(unittest.TestCase):
+    """A kubectl read of the Config Connector kinds that carry VM metadata never
+    brings back a metadata value, for any caller that runs kubectl on the broker
+    (config_connector_metadata). A stub kubectl records its argv and prints
+    what the real one would."""
+
+    setUp = ExecOutputRedactionTest.setUp
+    kubectl_that = ExecOutputRedactionTest.kubectl_that
+    exec_as = ExecInstanceMetadataTest.exec_as
+
+    VALUE = "cGxhbnRlZC1ub2RlLXZhbHVl"
+    CLUSTER = (
+        "apiVersion: container.cnrm.cloud.google.com/v1beta1\nkind: ContainerCluster\n"
+        "metadata:\n  name: c\n  annotations:\n    cnrm.cloud.google.com/project-id: p\n"
+        f"spec:\n  nodeConfig:\n    metadata:\n      startup-script: {VALUE}\n"
+    )
+    TABLE = (
+        "NAME                                                 AGE   READY   STATUS     STATUS AGE\n"
+        "containercluster.container.cnrm.cloud.google.com/c   5d    True    UpToDate   5d\n"
+    )
+    ROLES = (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION)
+
+    def recorded(self, printed):
+        args = Path(self.temp_dir.name) / "kubectl-args"
+        out = Path(self.temp_dir.name) / "kubectl-out"
+        out.write_text(printed, encoding="utf-8")
+        self.kubectl_that(f"printf '%s\\n' \"$@\" > '{args}'; cat '{out}'")
+        return args
+
+    def test_every_callers_yaml_read_comes_back_without_values(self):
+        self.recorded(self.CLUSTER)
+        for role in self.ROLES:
+            with self.subTest(role=role):
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    status, body = self.exec_as(role, ["kubectl", "get", "containercluster", "c", "-o", "yaml"])
+                self.assertEqual(200, status, body)
+                self.assertNotIn(self.VALUE, body["stdout"])
+                self.assertIn("startup-script", body["stdout"])
+                self.assertIn("cnrm.cloud.google.com/project-id: p", body["stdout"])
+                self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
+
+    def test_an_admitted_raw_page_comes_back_without_values(self):
+        # The raw path rule admits a paged collection read in a Config Connector
+        # group; the page comes back with the rule applied.
+        page = json.dumps({
+            "apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerClusterList",
+            "metadata": {"continue": ""},
+            "items": [{"metadata": {"name": "c", "namespace": "infra"},
+                       "spec": {"nodeConfig": {"metadata": {"startup-script": self.VALUE}}}}],
+        })
+        self.recorded(page)
+        for path in ("/apis/container.cnrm.cloud.google.com/v1beta1/containerclusters?limit=500",
+                     "/apis/container.cnrm.cloud.google.com/v1beta1/namespaces/infra/containernodepools?limit=500"):
+            for role in self.ROLES:
+                with self.subTest(path=path, role=role):
+                    status, body = self.exec_as(role, ["kubectl", "get", "--raw", path])
+                    self.assertEqual(200, status, body)
+                    self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertIn("startup-script", body["stdout"])
+
+    def test_a_table_read_runs_with_its_kinds_and_header_and_drops_the_header_after(self):
+        args = self.recorded(self.TABLE)
+        status, body = self.exec_as(self.ROLES[1], ["kubectl", "get", "containerclusters", "--no-headers"])
+        self.assertEqual(200, status, body)
+        ran = args.read_text(encoding="utf-8").split("\n")
+        self.assertIn("--show-kind", ran)
+        self.assertNotIn("--no-headers", ran)
+        self.assertEqual(self.TABLE.split("\n", 1)[1], body["stdout"])
+
+    def test_a_table_column_it_doesnt_know_is_withheld(self):
+        self.recorded(self.TABLE.replace("STATUS AGE", "STARTUP", 1).replace("   5d\n", f"   {self.VALUE}\n"))
+        status, body = self.exec_as(self.ROLES[1], ["kubectl", "get", "containerclusters"])
+        self.assertEqual(200, status, body)
+        self.assertEqual(config_connector_metadata.WITHHELD_KUBECTL_OUTPUT, body["stdout"])
+
+    def test_forms_that_cant_be_redacted_are_refused_before_they_run(self):
+        ran = Path(self.temp_dir.name) / "kubectl-ran"
+        self.kubectl_that(f"touch '{ran}'")
+        for argv in (["kubectl", "describe", "containercluster", "c"],
+                     ["kubectl", "get", "containerclusters", "-o", "jsonpath={.spec}"],
+                     ["kubectl", "get", "containerclusters", "-w"],
+                     ["kubectl", "get", "containerclusters", "--sort-by=.spec.location"]):
+            for role in self.ROLES:
+                with self.subTest(argv=argv, role=role):
+                    status, body = self.exec_as(role, argv)
+                    # A session's own flag gate refuses a watch first, with its rule.
+                    rule = ("caller.kubectl-flag" if (role, argv[-1]) == (credential_proxy.CALLER_ROLE_SESSION, "-w")
+                            else config_connector_metadata.RULE)
+                    self.assertEqual((403, rule), (status, body.get("rule")), body)
+                    self.assertFalse(ran.exists())
+
+    def test_a_verbose_read_and_a_format_behind_a_detached_value_are_refused_before_they_run(self):
+        ran = Path(self.temp_dir.name) / "kubectl-ran"
+        self.kubectl_that(f"touch '{ran}'")
+        for argv in (["kubectl", "get", "containercluster", "c", "-o", "yaml", "-v=8"],
+                     ["kubectl", "get", "containerclusters", "-o", "jsonpath={.spec}", "-n", "-oname", "-A"]):
+            with self.subTest(argv=argv):
+                status, body = self.exec_as(credential_proxy.CALLER_ROLE_SHELL, argv)
+                self.assertEqual((403, config_connector_metadata.RULE), (status, body.get("rule")), body)
+                self.assertFalse(ran.exists())
+
+    def test_other_reads_run_and_come_back_as_they_came(self):
+        args = self.recorded("pods\n")
+        status, body = self.exec_as(self.ROLES[1], ["kubectl", "get", "pods", "--no-headers"])
+        self.assertEqual((200, "pods\n"), (status, body["stdout"]))
+        self.assertIn("--no-headers", args.read_text(encoding="utf-8").split("\n"))
+        self.assertNotIn("--show-kind", args.read_text(encoding="utf-8").split("\n"))
+
+    def test_a_profile_tasks_read_runs_confined_and_comes_back_without_values(self):
+        # The rewrite is applied before confinement, so the confined argv,
+        # --show-kind included, is the one that runs; the table and the YAML
+        # come back judged and redacted.
+        principal = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent-profile", uid="u", groups=(),
+            role=credential_proxy.CALLER_ROLE_PROFILE,
+            task_target=credential_proxy.ClusterTarget(project="proj-a", location="us-central1", cluster="c1"),
+        )
+        kubeconfig = Path(self.temp_dir.name) / "kubeconfig"
+        kubeconfig.write_text("", encoding="utf-8")
+        with mock.patch.object(CommandExecutor, "_resolve_kubeconfig", return_value=kubeconfig):
+            args = self.recorded(self.TABLE)
+            status, body = self.exec_as(credential_proxy.CALLER_ROLE_PROFILE,
+                                        ["kubectl", "get", "containerclusters", "--no-headers"], principal=principal)
+            self.assertEqual(200, status, body)
+            ran = args.read_text(encoding="utf-8").split("\n")
+            self.assertIn("--show-kind", ran)
+            self.assertIn("--context=gke_proj-a_us-central1_c1", ran)
+            self.assertNotIn("--no-headers", ran)
+            self.assertEqual(self.TABLE.split("\n", 1)[1], body["stdout"])
+            self.recorded(self.CLUSTER)
+            status, body = self.exec_as(credential_proxy.CALLER_ROLE_PROFILE,
+                                        ["kubectl", "get", "containercluster", "c", "-o", "yaml"], principal=principal)
+            self.assertEqual(200, status, body)
+            self.assertNotIn(self.VALUE, body["stdout"])
+            self.assertIn("startup-script", body["stdout"])
+            status, body = self.exec_as(credential_proxy.CALLER_ROLE_PROFILE,
+                                        ["kubectl", "describe", "containercluster", "c"], principal=principal)
+            self.assertEqual((403, config_connector_metadata.RULE), (status, body.get("rule")), body)
+
+
+    def as_profile(self, argv):
+        """The route's answer to a profile task's argv: the role that runs kubectl on /v1/exec."""
+        principal = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent-profile", uid="u", groups=(),
+            role=credential_proxy.CALLER_ROLE_PROFILE,
+            task_target=credential_proxy.ClusterTarget(project="proj-a", location="us-central1", cluster="c1"),
+        )
+        kubeconfig = Path(self.temp_dir.name) / "kubeconfig"
+        kubeconfig.write_text("", encoding="utf-8")
+        with mock.patch.object(CommandExecutor, "_resolve_kubeconfig", return_value=kubeconfig):
+            return self.exec_as(credential_proxy.CALLER_ROLE_PROFILE, argv, principal=principal)
+
+    def test_bytes_written_counts_what_comes_back_not_the_value_it_replaced(self):
+        written = set()
+        for value in ("short", "a-much-longer-planted-value-of-forty-chars"):
+            self.recorded(self.CLUSTER.replace(self.VALUE, value))
+            status, body = self.as_profile(["kubectl", "get", "containercluster", "c", "-o", "yaml"])
+            self.assertEqual(200, status, body)
+            self.assertNotIn(value, body["stdout"])
+            self.assertEqual(len(body["stdout"].encode("utf-8")), body["bytesWritten"])
+            written.add(body["bytesWritten"])
+        self.assertEqual(1, len(written))
+
+    def test_a_profile_tasks_refused_format_in_the_confined_spelling_is_refused_before_it_runs(self):
+        ran = Path(self.temp_dir.name) / "kubectl-ran"
+        self.kubectl_that(f"touch '{ran}'")
+        for argv in (["kubectl", "get", "containerclusters", "--output=jsonpath={.spec}"],
+                     ["kubectl", "get", "computeinstances", "-A", "--output=custom-columns=M:.spec.metadata"]):
+            with self.subTest(argv=argv):
+                status, body = self.as_profile(argv)
+                self.assertEqual((403, config_connector_metadata.RULE), (status, body.get("rule")), body)
+                self.assertFalse(ran.exists())
+
+    def test_the_kcc_audits_reads_run_for_a_profile_task(self):
+        import kcc_fleet_audit
+
+        page = json.dumps({
+            "apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstanceList", "metadata": {},
+            "items": [{"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstance",
+                       "metadata": {"name": "vm", "namespace": "infra"},
+                       "spec": {"metadata": [{"key": "startup-script", "value": self.VALUE}]}}],
+        })
+        self.recorded(page)
+        raw = kcc_fleet_audit._build_raw_page_cmd(
+            "computeinstances.compute.cnrm.cloud.google.com", kcc_fleet_audit.CRD_SCOPE_NAMESPACED, "v1beta1",
+            None, kcc_fleet_audit.RAW_PAGE_LIMIT, "eyJ0b2tlbiI6MX0=",
+        )
+        status, body = self.as_profile(raw)
+        self.assertEqual(200, status, body)
+        self.assertNotIn(self.VALUE, body["stdout"])
+        code, items, _err = kcc_fleet_audit.parse_json_kcc_page(body["stdout"])[:3]
+        self.assertEqual((0, ["vm"]), (code, [item["metadata"]["name"] for item in items]))
+        args = self.recorded("")
+        batch = kcc_fleet_audit._build_get_cmd(
+            ["computedisks.compute.cnrm.cloud.google.com", "computenetworks.compute.cnrm.cloud.google.com",
+             "edgecontainerclusters.edgecontainer.cnrm.cloud.google.com"],
+            kcc_fleet_audit.CRD_SCOPE_NAMESPACED, None,
+        )
+        status, body = self.as_profile(batch)
+        self.assertEqual(200, status, body)
+        self.assertIn(kcc_fleet_audit.KCC_OBJECT_JSONPATH, args.read_text(encoding="utf-8"))
+        for word in ("infra", "gcp"):
+            with self.subTest(namespace=word):
+                self.recorded(f"namespace/{word}\n")
+                status, body = self.as_profile(
+                    ["kubectl", "get", "namespace", word, "-o", kcc_fleet_audit.NAMESPACE_CHECK_OUTPUT])
+                self.assertEqual((200, f"namespace/{word}\n"), (status, body["stdout"]), body)
+
+    def test_a_namespace_named_like_a_kind_word_is_not_a_kind(self):
+        rows = "web-1   1/1   Running   0   1d\n"
+        args = self.recorded(rows)
+        status, body = self.as_profile(["kubectl", "get", "pods", "-n", "gcp", "--no-headers"])
+        self.assertEqual((200, rows), (status, body["stdout"]), body)
+        ran = args.read_text(encoding="utf-8").split("\n")
+        self.assertIn("--no-headers", ran)
+        self.assertNotIn("--show-kind", ran)
+
 class ExecResponseRedactionTest(unittest.TestCase):
     """`exec_response` and `redact_tool_output`, without a command behind them."""
 
@@ -955,6 +1245,256 @@ class ExecResponseRedactionTest(unittest.TestCase):
         text = "flag: sk-short"
         response, redacted = credential_proxy.exec_response(self.result(stdout=text), credential_proxy.CALLER_ROLE_SESSION)
         self.assertEqual((text, 0), (response["stdout"], redacted))
+
+    # The encodings of the test text with NUL characters.
+    NUL_ENCODINGS = ("utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be")
+    STREAMS = ("stdout", "stderr")
+    REDACTED_ROLES = (credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_SESSION)
+
+    @staticmethod
+    def as_captured(text, encoding):
+        """`text` in `encoding`, as the executor hands a command's bytes on (`_bounded_text`)."""
+        raw = text.encode(encoding)
+        captured, cut = credential_proxy._bounded_text(raw, len(raw) * 4)
+        assert not cut
+        return captured
+
+    @staticmethod
+    def note(stream):
+        return credential_proxy.EXEC_OUTPUT_WITHHELD.format(stream=stream)
+
+    def test_a_stream_with_nul_characters_and_a_shape_under_them_is_the_note(self):
+        text = f"data:\n  token: {_REDACT_GITHUB_TOKEN}\n  region: us-central1\n"
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                other = next(name for name in self.STREAMS if name != stream)
+                for encoding in self.NUL_ENCODINGS:
+                    with self.subTest(role=role, stream=stream, encoding=encoding):
+                        captured = self.as_captured(text, encoding)
+                        self.assertIn(credential_proxy.EXEC_OUTPUT_NUL, captured)
+                        result = self.result(**{stream: captured, other: "ok\n"})
+                        response, redacted = credential_proxy.exec_response(result, role)
+                        self.assertEqual((self.note(stream), "ok\n", 1), (response[stream], response[other], redacted))
+
+    def test_the_same_text_in_utf8_is_redacted_in_place(self):
+        text = f"data:\n  token: {_REDACT_GITHUB_TOKEN}\n  region: us-central1\n"
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                with self.subTest(role=role, stream=stream):
+                    result = self.result(**{stream: self.as_captured(text, "utf-8")})
+                    response, redacted = credential_proxy.exec_response(result, role)
+                    self.assertEqual(("data:\n  token: [REDACTED]\n  region: us-central1\n", 1), (response[stream], redacted))
+
+    def test_a_stream_with_nul_characters_and_no_shape_under_them_is_as_it_came(self):
+        binary = credential_proxy._bounded_text(b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00>\x00", 64)[0]
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                for name, captured in (
+                    ("binary output", binary),
+                    ("UTF-16 text", self.as_captured("pod web-0 started\nready 1/1\n", "utf-16")),
+                    ("UTF-32 text", self.as_captured("pod web-0 started\n", "utf-32-be")),
+                ):
+                    with self.subTest(role=role, stream=stream, output=name):
+                        self.assertIn(credential_proxy.EXEC_OUTPUT_NUL, captured)
+                        response, redacted = credential_proxy.exec_response(self.result(**{stream: captured}), role)
+                        self.assertEqual((captured, 0), (response[stream], redacted))
+
+    def test_a_stream_with_a_nul_character_and_a_shape_in_the_text_as_it_is_is_the_note(self):
+        # For this text the copy without the NUL characters holds the shape
+        # too, so the stream is the note and not the text with the shape replaced.
+        text = "\x00\x00\x00\x01header\ntoken: " + _REDACT_GITHUB_TOKEN + "\n"
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                with self.subTest(role=role, stream=stream):
+                    response, redacted = credential_proxy.exec_response(self.result(**{stream: text}), role)
+                    self.assertEqual((self.note(stream), 1), (response[stream], redacted))
+
+    def test_a_shape_that_shows_with_the_nul_characters_alone_is_redacted_in_place(self):
+        # NUL characters as separators around a shape that starts and ends on
+        # a word boundary: the text as it is holds the shape, and the copy,
+        # where the words run on to it, holds none. The stream keeps the read
+        # of the text as it is.
+        text = "id\x00" + "AKIA" + "ABCDEFGHIJKLMNOP" + "\x00next\n"
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                with self.subTest(role=role, stream=stream):
+                    response, redacted = credential_proxy.exec_response(self.result(**{stream: text}), role)
+                    self.assertEqual(("id\x00[REDACTED]\x00next\n", 1), (response[stream], redacted))
+
+    # The two escapes of a NUL character that the reply reads, by the form of the test text.
+    NUL_ESCAPES = {"json": "\\u0000", "yaml": "\\0"}
+    ESCAPED_ENCODINGS = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+
+    @classmethod
+    def as_printed(cls, value, printer):
+        """`value` in a JSON object or in a YAML double-quoted scalar, with each NUL character as its escape."""
+        if printer == "json":
+            return json.dumps({"data": {"app": value}}, indent=4) + "\n"
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        return 'data:\n  app: "' + escaped.replace(credential_proxy.EXEC_OUTPUT_NUL, cls.NUL_ESCAPES["yaml"]) + '"\n'
+
+    def test_a_stream_with_escaped_nul_characters_and_a_shape_under_them_is_the_note(self):
+        text = f"token: {_REDACT_GITHUB_TOKEN}\n"
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                for printer in self.NUL_ESCAPES:
+                    for encoding in self.ESCAPED_ENCODINGS:
+                        with self.subTest(role=role, stream=stream, printer=printer, encoding=encoding):
+                            printed = self.as_printed(self.as_captured(text, encoding), printer)
+                            self.assertNotIn(credential_proxy.EXEC_OUTPUT_NUL, printed)
+                            self.assertIn(self.NUL_ESCAPES[printer], printed)
+                            response, redacted = credential_proxy.exec_response(self.result(**{stream: printed}), role)
+                            self.assertEqual((self.note(stream), 1), (response[stream], redacted))
+
+    def test_a_stream_with_escaped_nul_characters_and_no_shape_under_them_is_as_it_came(self):
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                for printer in self.NUL_ESCAPES:
+                    with self.subTest(role=role, stream=stream, printer=printer):
+                        printed = self.as_printed(self.as_captured("pod web-0 started\nready 1/1\n", "utf-16-le"), printer)
+                        response, redacted = credential_proxy.exec_response(self.result(**{stream: printed}), role)
+                        self.assertEqual((printed, 0), (response[stream], redacted))
+
+    def test_a_printed_value_in_utf8_is_redacted_in_place(self):
+        for printer in self.NUL_ESCAPES:
+            with self.subTest(printer=printer):
+                printed = self.as_printed(f"token: {_REDACT_GITHUB_TOKEN}\n", printer)
+                response, redacted = credential_proxy.exec_response(
+                    self.result(stdout=printed), credential_proxy.CALLER_ROLE_PROFILE
+                )
+                self.assertEqual((printed.replace(_REDACT_GITHUB_TOKEN, "[REDACTED]"), 1), (response["stdout"], redacted))
+
+    # The column after which the folded test text takes a line break at a space.
+    FOLD_COLUMN = 80
+    FOLD_INDENT = "    "
+
+    @classmethod
+    def as_folded_yaml(cls, value):
+        """`value` in a YAML double-quoted scalar with the escape `\\0`, and a line break with an indent in the place of a space of a long line."""
+        escape = cls.NUL_ESCAPES["yaml"]
+        lines, line = [], 'app: "'
+        for char in value:
+            if char == " " and len(line) > cls.FOLD_COLUMN:
+                lines.append(line)
+                line = cls.FOLD_INDENT
+            elif char == credential_proxy.EXEC_OUTPUT_NUL:
+                line += escape
+            else:
+                line += {"\n": "\\n", '"': '\\"', "\\": "\\\\"}.get(char, char)
+        return "data:\n  " + "\n".join([*lines, line]) + '"\n'
+
+    def test_a_line_break_in_the_place_of_a_space_before_the_escape_counts_as_the_space(self):
+        key_block = (
+            "tls.key: -----BEGIN PRIVATE KEY-----\n" + "MIIEsyntheticKeyBody0123\n" * 3 + "-----END PRIVATE KEY-----\n"
+        )
+        words = "the first words of a long line of plain text with spaces in it, then the value token: "
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                for encoding in self.ESCAPED_ENCODINGS:
+                    for name, text in (("a key block", key_block), ("a token", words + _REDACT_GITHUB_TOKEN + "\n")):
+                        with self.subTest(role=role, stream=stream, encoding=encoding, shape=name):
+                            folded = self.as_folded_yaml(self.as_captured(text, encoding))
+                            self.assertIn("\n" + self.FOLD_INDENT + self.NUL_ESCAPES["yaml"], folded)
+                            response, redacted = credential_proxy.exec_response(self.result(**{stream: folded}), role)
+                            self.assertEqual((self.note(stream), 1), (response[stream], redacted))
+                    with self.subTest(role=role, stream=stream, encoding=encoding, shape="none"):
+                        folded = self.as_folded_yaml(self.as_captured(words + "and more words after them\n", encoding))
+                        response, redacted = credential_proxy.exec_response(self.result(**{stream: folded}), role)
+                        self.assertEqual((folded, 0), (response[stream], redacted))
+
+    def test_a_plain_stream_with_a_shape_and_a_nul_escape_in_its_text_is_the_note(self):
+        # One of the two escapes as plain characters of the text is a form of
+        # a NUL character, so the stream with a shape is the note, whole.
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                for printer, escape in self.NUL_ESCAPES.items():
+                    with self.subTest(role=role, stream=stream, escape=printer):
+                        text = f'separator: "{escape}"\ntoken: {_REDACT_GITHUB_TOKEN}\n'
+                        response, redacted = credential_proxy.exec_response(self.result(**{stream: text}), role)
+                        self.assertEqual((self.note(stream), 1), (response[stream], redacted))
+                        plain = f'separator: "{escape}"\nregion: us-central1\n'
+                        response, redacted = credential_proxy.exec_response(self.result(**{stream: plain}), role)
+                        self.assertEqual((plain, 0), (response[stream], redacted))
+
+    def test_a_cut_at_or_inside_an_escaped_nul_character_is_read_across_the_cut(self):
+        # The cut can fall after an escape, inside one, or before it; the copy
+        # ends where the command's text does, so a shape cut short shows there.
+        value = self.as_captured("value: " + _REDACT_GITHUB_TOKEN[:12], "utf-16-le")
+        for role in self.REDACTED_ROLES:
+            for printer, escape in self.NUL_ESCAPES.items():
+                whole = 'app: "' + value.replace(credential_proxy.EXEC_OUTPUT_NUL, escape)
+                self.assertTrue(whole.endswith(escape))
+                for dropped in range(len(escape) + 1):
+                    cut = whole[: len(whole) - dropped]
+                    with self.subTest(role=role, printer=printer, ends=cut[-len(escape) - 1:]):
+                        result = self.result(stdout=cut, truncated=True, stdout_truncated=True)
+                        response, redacted = credential_proxy.exec_response(result, role)
+                        self.assertEqual((self.note("stdout"), 1), (response["stdout"], redacted))
+                        # The same text with no cut is no shape: it passes as it came.
+                        response, redacted = credential_proxy.exec_response(self.result(stdout=cut), role)
+                        self.assertEqual((cut, 0), (response["stdout"], redacted))
+
+    def test_a_cut_stdout_with_nul_characters_is_read_across_the_cut(self):
+        # The cut is carried to its place in the copy: a shape the cap or a
+        # timeout cut short, and a private key with no END line, show there.
+        short = self.as_captured("value: " + _REDACT_GITHUB_TOKEN[:12], "utf-16-le")
+        key = self.as_captured("tls.key: -----BEGIN PRIVATE KEY-----\n" + "MIIEsyntheticCutKeyBody0123\n" * 40, "utf-32-le")
+        for role in self.REDACTED_ROLES:
+            for name, result in (
+                ("the cap", self.result(stdout=short, truncated=True, stdout_truncated=True)),
+                ("the cap, at an odd byte", self.result(stdout=short[:-1], truncated=True, stdout_truncated=True)),
+                ("a timeout", self.result(exit_code=124, stdout=short, timed_out=True)),
+                ("an explicit offset", self.result(exit_code=124, stdout=short, timed_out=True, stdout_cut_at=len(short))),
+                ("a private key", self.result(stdout=key, truncated=True, stdout_truncated=True)),
+            ):
+                with self.subTest(role=role, cut=name):
+                    response, redacted = credential_proxy.exec_response(result, role)
+                    self.assertEqual((self.note("stdout"), 1), (response["stdout"], redacted))
+        # The same text with no cut is no shape: it passes as it came.
+        response, redacted = credential_proxy.exec_response(self.result(stdout=short), credential_proxy.CALLER_ROLE_PROFILE)
+        self.assertEqual((short, 0), (response["stdout"], redacted))
+
+    def test_a_cut_stderr_with_nul_characters_is_the_note_with_the_brokers_note(self):
+        # The note stands for the command's output; the broker's own note
+        # after the cut stays behind it.
+        cut = self.as_captured("error from server: " + _REDACT_GITHUB_TOKEN[:15], "utf-16-be")
+        broker_note = "\n[credential-proxy] kubectl command timed out after 5s (ambient cluster target)\n"
+        result = self.result(exit_code=124, stderr=cut + broker_note, truncated=True, stderr_cut_at=len(cut), timed_out=True)
+        for role in self.REDACTED_ROLES:
+            with self.subTest(role=role):
+                response, redacted = credential_proxy.exec_response(result, role)
+                self.assertEqual(self.note("stderr") + broker_note, response["stderr"])
+                self.assertEqual((1, 124, True), (redacted, response["exitCode"], response["timedOut"]))
+
+    def test_both_streams_can_be_the_note_and_the_count_is_their_sum(self):
+        stdout = self.as_captured(f"a: {_REDACT_GITHUB_TOKEN}\nb: {_REDACT_GITHUB_TOKEN}\n", "utf-16-le")
+        stderr = self.as_captured(f"error: token {_REDACT_GITHUB_TOKEN} rejected\n", "utf-32-le")
+        response, redacted = credential_proxy.exec_response(
+            self.result(stdout=stdout, stderr=stderr), credential_proxy.CALLER_ROLE_PROFILE
+        )
+        self.assertEqual((self.note("stdout"), self.note("stderr"), 3), (response["stdout"], response["stderr"], redacted))
+
+    def test_the_other_fields_of_the_reply_stand_beside_the_note(self):
+        captured = self.as_captured("token: " + _REDACT_GITHUB_TOKEN + "\n", "utf-16-le")
+        fields = dict(
+            exit_code=3, duration_ms=7, truncated=True, stdout_truncated=True,
+            stdout_bytes=len(captured), output_limit=len(captured),
+        )
+        response, _ = credential_proxy.exec_response(self.result(stdout=captured, **fields), credential_proxy.CALLER_ROLE_SESSION)
+        plain, _ = credential_proxy.exec_response(self.result(stdout="ok", **fields), credential_proxy.CALLER_ROLE_SESSION)
+        self.assertEqual(self.note("stdout"), response["stdout"])
+        self.assertEqual({**plain, "stdout": response["stdout"]}, response)
+        self.assertEqual((3, len(captured), True, True), (
+            response["exitCode"], response["bytesWritten"], response["truncated"], response["stdoutTruncated"],
+        ))
+
+    def test_a_role_outside_the_set_gets_a_stream_with_nul_characters_as_it_came(self):
+        captured = self.as_captured("token: " + _REDACT_GITHUB_TOKEN + "\n", "utf-16")
+        for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SCOPE):
+            for stream in self.STREAMS:
+                with self.subTest(role=role, stream=stream):
+                    response, redacted = credential_proxy.exec_response(self.result(**{stream: captured}), role)
+                    self.assertEqual((captured, 0), (response[stream], redacted))
 
     def test_the_reply_keys_are_the_same_for_every_role(self):
         result = self.result(stdout="ok", kubeconfig="apiVersion: v1\n")

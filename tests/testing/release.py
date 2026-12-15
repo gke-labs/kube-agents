@@ -612,31 +612,176 @@ exit 0
     return git_path, log_path
 
 
-def create_mock_go_binary(bin_dir, log_file=None, fail_build=False, fail_build_matching=None):
+# What the mock go and the mock go-licenses it builds write, for the tests of
+# the license notices (create_mock_go_binary).
+GO_LICENSES_PACKAGE = "github.com/google/go-licenses/v2"
+MOCK_GO_LICENSES_LOG = "go-licenses.log"
+MOCK_GO_LICENSE_TEXT = "mock Go LICENSE\n"
+MOCK_GO_PATENTS_TEXT = "mock Go PATENTS\n"
+MOCK_DEPENDENCY_MODULE = "example.com/dependency"
+# The source of that module, in the directory of the mock go: `go list` names
+# it. Beside the LICENSE that the mock go-licenses saves, it holds a second
+# license file, notice files, and files that are not license files.
+MOCK_DEPENDENCY_SOURCE = "mock-module"
+MOCK_DEPENDENCY_LICENSE_FILES = {
+    "LICENSE.libyaml": "mock license of the code from another project\n",
+    "NOTICE": "mock NOTICE\n",
+    "PATENTS": "mock PATENTS\n",
+    "AUTHORS": "mock AUTHORS\n",
+    "COPYING.LESSER": "mock COPYING.LESSER\n",
+    "UNLICENSE": "mock UNLICENSE\n",
+    "LICENCE": "mock LICENCE\n",
+    "COPYRIGHT": "mock COPYRIGHT\n",
+    # A name with an extension that only starts like one of code or data.
+    "LICENSE.special": "mock LICENSE.special\n",
+}
+# The extensions of code or data, as hack/licenses/notices.sh lists them.
+MOCK_NOT_TEXT_EXTENSIONS = ("go", "s", "c", "h", "js", "cjs", "mjs", "ts", "json", "html", "htm", "css", "xml", "yml", "yaml")
+MOCK_DEPENDENCY_OTHER_FILES = (
+    "README.md",
+    "CONTRIBUTORS",
+    "MIT-LICENSE",
+    "copyright_test.go",
+    "license.YML",
+    "NOTICE.html",
+    *(f"license.{extension}" for extension in MOCK_NOT_TEXT_EXTENSIONS),
+)
+# A module nested in MOCK_DEPENDENCY_MODULE, with its own source directory,
+# LICENSE text and PATENTS. The mock module still has a package below the
+# nested module's path, as a module does that had the directory before it
+# became a module.
+MOCK_NESTED_MODULE = f"{MOCK_DEPENDENCY_MODULE}/nested"
+MOCK_NESTED_SOURCE = "mock-nested-module"
+MOCK_NESTED_LICENSE_TEXT = "license of the nested module\n"
+MOCK_NESTED_PATENTS_TEXT = "PATENTS of the nested module\n"
+# The packages `go list` names: of the mock module (the last has the name of
+# one of its license files in its path), then of the nested module.
+MOCK_DEPENDENCY_PACKAGES = ("internal/pkg", "nested/old", "AUTHORS/pkg")
+MOCK_NESTED_PACKAGES = ("pkg",)
+# Read by the mock go-licenses: the directories under --save_path, separated
+# by spaces, that `save` writes the LICENSE to (default: MOCK_DEPENDENCY_MODULE),
+# as go-licenses names a library for the packages it has, not for its module.
+MOCK_LIBRARY_ENV = "MOCK_GO_LICENSES_LIBRARY"
+# Read by the mock go: the text of the LICENSE in the module's source
+# (default: the text the mock go-licenses saves).
+MOCK_SOURCE_LICENSE_ENV = "MOCK_GO_MODULE_LICENSE"
+# Read by the mock go: the lines `go list` prints in place of its own.
+MOCK_GO_LIST_ENV = "MOCK_GO_LIST"
+
+
+def create_mock_go_binary(bin_dir, log_file=None, fail_build=False, fail_build_matching=None, fail_license_matching=None):
     """Creates a mock go CLI whose `build -o <path>` writes a placeholder binary.
 
     Each call logs its GOOS/GOARCH/CGO_ENABLED and arguments, so a test can read
     which platforms were built and with which flags. fail_build fails every
     build; fail_build_matching, a shell case pattern matched against
     "<GOOS>/<GOARCH> <arguments>", fails only the builds it matches.
+
+    A build of go-licenses writes a mock of it instead, which
+    hack/licenses/notices.sh can run: it logs each call to go-licenses.log
+    beside the go log, `save` writes one dependency's LICENSE naming the
+    platform under --save_path (and, like the real one, refuses a path that
+    exists), and fail_license_matching, a pattern matched like
+    fail_build_matching, makes the calls it matches report a license that is
+    not allowed. `go env GOROOT` prints a directory holding a LICENSE and a
+    PATENTS file. `go list` prints, as notices.sh asks for them, the import
+    path, the directory and the module directory of MOCK_DEPENDENCY_PACKAGES
+    and MOCK_NESTED_PACKAGES, and a blank line as a package of the standard
+    library gives; the mock module's source holds the LICENSE that `save`
+    writes for the platform, MOCK_DEPENDENCY_LICENSE_FILES and
+    MOCK_DEPENDENCY_OTHER_FILES, and `save` writes the nested module's LICENSE
+    for the library MOCK_NESTED_MODULE.
     """
     bin_path = pathlib.Path(bin_dir)
     bin_path.mkdir(parents=True, exist_ok=True)
     go_path = bin_path / "go"
     log_path = log_file if log_file else (bin_path / "go.log")
+    licenses_log_path = pathlib.Path(log_path).with_name(MOCK_GO_LICENSES_LOG)
+    goroot = bin_path / "mock-goroot"
+    goroot.mkdir(exist_ok=True)
+    (goroot / "LICENSE").write_text(MOCK_GO_LICENSE_TEXT)
+    (goroot / "PATENTS").write_text(MOCK_GO_PATENTS_TEXT)
+    module_source = bin_path / MOCK_DEPENDENCY_SOURCE
+    module_source.mkdir(exist_ok=True)
+    for name, text in MOCK_DEPENDENCY_LICENSE_FILES.items():
+        (module_source / name).write_text(text)
+    for name in MOCK_DEPENDENCY_OTHER_FILES:
+        (module_source / name).write_text("not a license file\n")
+    nested_source = bin_path / MOCK_NESTED_SOURCE
+    nested_source.mkdir(exist_ok=True)
+    (nested_source / "LICENSE").write_text(MOCK_NESTED_LICENSE_TEXT)
+    (nested_source / "PATENTS").write_text(MOCK_NESTED_PATENTS_TEXT)
+    listed = [(f"{MOCK_DEPENDENCY_MODULE}/{package}", module_source / package, module_source) for package in MOCK_DEPENDENCY_PACKAGES]
+    listed += [(f"{MOCK_NESTED_MODULE}/{package}", nested_source / package, nested_source) for package in MOCK_NESTED_PACKAGES]
+    list_lines = "\n".join(f"  printf '%s\\t%s\\t%s\\n' \"{path}\" \"{directory}\" \"{module}\"" for path, directory, module in listed)
     build_exit = "exit 1" if fail_build else ""
     matching_exit = f'case "$GOOS/$GOARCH $*" in {fail_build_matching}) exit 1 ;; esac' if fail_build_matching else ""
+    license_exit = (
+        f'case "$GOOS/$GOARCH $*" in {fail_license_matching}) echo "Not allowed license MOCK found for library {MOCK_DEPENDENCY_MODULE}." >&2; exit 1 ;; esac'
+        if fail_license_matching
+        else ""
+    )
+    go_licenses_path = bin_path / "mock-go-licenses"
+    go_licenses_path.write_text(
+        f"""#!/bin/sh
+echo "GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED GOFLAGS=$GOFLAGS GOTOOLCHAIN=$GOTOOLCHAIN go-licenses $@ cwd=$PWD" >> "{licenses_log_path}"
+{license_exit}
+[ "$1" = "save" ] || exit 0
+save_path=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--save_path" ]; then save_path="$2"; fi
+  shift
+done
+[ -n "$save_path" ] || exit 1
+if [ -e "$save_path" ]; then echo "mock go-licenses: $save_path already exists" >&2; exit 1; fi
+for library in ${{{MOCK_LIBRARY_ENV}:-{MOCK_DEPENDENCY_MODULE}}}; do
+  mkdir -p "$save_path/$library"
+  if [ "$library" = "{MOCK_NESTED_MODULE}" ]; then
+    cp "{nested_source}/LICENSE" "$save_path/$library/LICENSE"
+  else
+    printf 'license of a %s/%s dependency\\n' "$GOOS" "$GOARCH" > "$save_path/$library/LICENSE"
+  fi
+done
+"""
+    )
+    go_licenses_path.chmod(0o755)
     content = f"""#!/bin/sh
 echo "GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED GOFLAGS=$GOFLAGS GOTOOLCHAIN=$GOTOOLCHAIN go $@" >> "{log_path}"
+if [ "$1" = "env" ] && [ "$2" = "GOROOT" ]; then
+  echo "{goroot}"
+  exit 0
+fi
+if [ "$1" = "list" ]; then
+  if [ -n "${{{MOCK_SOURCE_LICENSE_ENV}:-}}" ]; then
+    printf '%s\\n' "${MOCK_SOURCE_LICENSE_ENV}" > "{module_source}/LICENSE"
+  else
+    printf 'license of a %s/%s dependency\\n' "$GOOS" "$GOARCH" > "{module_source}/LICENSE"
+  fi
+  echo
+  if [ -n "${{{MOCK_GO_LIST_ENV}:-}}" ]; then
+    printf '%s\\n' "${MOCK_GO_LIST_ENV}"
+    exit 0
+  fi
+{list_lines}
+  exit 0
+fi
+# `go -C <dir> build`, as go-licenses is built from its own module.
+if [ "$1" = "-C" ]; then shift 2; fi
 if [ "$1" = "build" ]; then
   {build_exit}
   {matching_exit}
   out=""
+  package=""
   while [ $# -gt 0 ]; do
     if [ "$1" = "-o" ]; then out="$2"; fi
+    package="$1"
     shift
   done
-  [ -n "$out" ] && printf 'binary %s/%s\\n' "$GOOS" "$GOARCH" > "$out"
+  if [ -n "$out" ] && [ "$package" = "{GO_LICENSES_PACKAGE}" ]; then
+    cp "{go_licenses_path}" "$out"
+  elif [ -n "$out" ]; then
+    printf 'binary %s/%s\\n' "$GOOS" "$GOARCH" > "$out"
+  fi
 fi
 exit 0
 """

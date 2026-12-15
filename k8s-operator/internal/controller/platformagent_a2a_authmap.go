@@ -260,14 +260,16 @@ func renderA2AAuthMap(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alph
 // draining (drainingDispatchProfiles): the dispatcher keeps their names, so
 // their .supervisor and stop-record grants, and none of their durables.
 func renderA2AAuthMapDraining(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile) (a2aAuthMapDocument, error) {
-	return renderA2AAuthMapHeld(agent, profiles, profiles, draining)
+	return renderA2AAuthMapHeld(agent, profiles, profiles, draining, nil)
 }
 
 // renderA2AAuthMapHeld is renderA2AAuthMapDraining with the dispatcher's
-// grant built from dispatchable alone.
-func renderA2AAuthMapHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatchable []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile) (a2aAuthMapDocument, error) {
+// grant built from dispatchable alone, and with extra, the entries read from
+// state outside the PlatformAgent (the cap bucket's raise run,
+// capRaiseIdentities), after the agent's own.
+func renderA2AAuthMapHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatchable []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile, extra []a2aIdentity) (a2aAuthMapDocument, error) {
 	identities := make([]a2aAuthMapIdentity, 0)
-	ids := mappedIdentities(agent)
+	ids := append(mappedIdentities(agent), extra...)
 	if busMigrationFreezeActive(agent) {
 		// The write freeze: the migration's principals and the run's
 		// sentinel, and nothing else, so no other workload authenticates
@@ -434,15 +436,15 @@ func a2aAuthMapEntryBytes(id a2aAuthMapIdentity) (int, error) {
 }
 
 func buildA2AAuthMapConfigMaps(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile) ([]*corev1.ConfigMap, string, error) {
-	return buildA2AAuthMapConfigMapsHeld(agent, profiles, profiles, draining)
+	return buildA2AAuthMapConfigMapsHeld(agent, profiles, profiles, draining, nil)
 }
 
 // buildA2AAuthMapConfigMapsHeld is buildA2AAuthMapConfigMaps with the
 // dispatcher's grant built from dispatchable, the profiles every bus server
 // has loaded (a2aDispatchableProfiles), while every bound profile keeps its
-// own identities.
-func buildA2AAuthMapConfigMapsHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatchable []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile) ([]*corev1.ConfigMap, string, error) {
-	doc, err := renderA2AAuthMapHeld(agent, profiles, dispatchable, draining)
+// own identities, and with extra as renderA2AAuthMapHeld takes it.
+func buildA2AAuthMapConfigMapsHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatchable []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile, extra []a2aIdentity) ([]*corev1.ConfigMap, string, error) {
+	doc, err := renderA2AAuthMapHeld(agent, profiles, dispatchable, draining, extra)
 	if err != nil {
 		return nil, "", err
 	}
@@ -537,8 +539,8 @@ func encodeA2AJSONPrefixed(v any, prefix, indent string) ([]byte, error) {
 //     in this system to read from the outside, because the connection behaves
 //     normally in every other respect.
 //   - The account becomes the audience of the user JWT the callout signs, so
-//     it decides which account a connection lands in. Only APP and TRUSTED
-//     are mintable, a narrowed entry only into APP (a `dispatcher` entry
+//     it decides which account a connection lands in. Only APP, TRUSTED and
+//     CONSOLE are mintable, a narrowed entry only into APP (a `dispatcher` entry
 //     only into TRUSTED); SYS above all is not.
 //   - Duplicate ServiceAccounts make the grant set a function of map order,
 //     and duplicate users re-create the shared-credential problem and collide
@@ -565,8 +567,8 @@ func validateA2AAuthMapIdentities(identities []a2aAuthMapIdentity, principals ..
 		if !isDNS1123LabelToken(id.User) {
 			return fmt.Errorf("identity %d: user %q must be a single lowercase DNS-1123 label, because it becomes the _INBOX.<user>.> prefix", i, id.User)
 		}
-		if id.Account != a2aAccountApp && id.Account != a2aAccountControl {
-			return fmt.Errorf("identity %d: user %q names account %q, which the callout will not mint into (allowed: [%s %s])", i, id.User, id.Account, a2aAccountControl, a2aAccountApp)
+		if id.Account != a2aAccountApp && id.Account != a2aAccountControl && id.Account != a2aAccountConsole {
+			return fmt.Errorf("identity %d: user %q names account %q, which the callout will not mint into (allowed: [%s %s %s])", i, id.User, id.Account, a2aAccountControl, a2aAccountApp, a2aAccountConsole)
 		}
 		if id.Narrowing == a2aNarrowingDispatcher {
 			if id.Account != a2aAccountControl {

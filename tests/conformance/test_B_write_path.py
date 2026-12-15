@@ -837,7 +837,9 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         `SMOKE_TRIGGER_MODE` is enabled, `auto-enqueue.yml` also mints a
         separate `smoke-trigger-token` step pinned below to
         `permission-pull-requests: write` only, for posting `/test
-        pull-kube-agents-smoke-test`. Its key is read nowhere else, so no
+        pull-kube-agents-smoke-test`; its `smoke-trigger-test` job mints the
+        same grant under the same step id on a manual run, for one test
+        comment that is not a command. Its key is read nowhere else, so no
         other workflow can mint the same token. `ci-health.yml` mints Issues
         write for the bots' issue repository (`KUBE_AGENTS_ISSUES_REPO`, a
         different App and key, `ISSUES_APP_PRIVATE_KEY`), scoped to that one
@@ -845,7 +847,7 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         nothing else. `release-publish.yml`'s `relabel-upgrade-table` job also
         mints Pull requests write, with Contents write and without Workflows:
         after a release it pushes a docs-only branch and opens the pull request
-        that relabels the upgrade table's `pending` rows (#5673). It cannot land
+        that moves the upgrade fragments a release shipped into the table (#5673, #8356). It cannot land
         that change itself: main takes a pull request only through review and
         the merge queue, and `lgtm` comes only from the OWNERS file's people,
         which lists no machine account. A new grant is a red test and

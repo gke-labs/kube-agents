@@ -525,6 +525,7 @@ gcloud services enable \
   gkehub.googleapis.com \
   recommender.googleapis.com \
   anthosconfigmanagement.googleapis.com \
+  cloudquotas.googleapis.com \
   iam.googleapis.com \
   cloudkms.googleapis.com \
   bigquery.googleapis.com \
@@ -604,7 +605,9 @@ done
 # The set kube-agents-evals holds, kept as measured rather than trimmed. No
 # Artifact Registry role: AR_REPO and CACHE_IMAGE reach hack/ci-deploy.sh's
 # `gcloud builds submit` as substitutions, so Cloud Build does the push and the
-# GKE nodes do the pull. This account touches the registry at no point.
+# GKE nodes do the pull. This account never writes to the registry; the nightly
+# runner reads one tag's digest through roles/viewer before it records
+# (hack/replay-proxy/prerecord_check.py).
 # monitoring.alertPolicyEditor: the monitoring-alert-policy-read case's fixture
 # stack plants one alert policy per lease and deletes it on teardown; no other
 # role here carries alertPolicies.create.
@@ -659,7 +662,10 @@ done
 # requirements backfill (hack/fleet_reconcile.py creates the platform GSA's
 # calendar-mode advice role and enables a required API on a project registered
 # before either was required); roleAdmin also for the stack, which creates the
-# billing export fixture's two custom roles.
+# billing export fixture's two custom roles, and serviceUsageAdmin also for
+# the stack's own Cloud Quotas enable and the surge-quota-pool fixture's
+# T2D_CPUS preference (bench/tf/fleet/defects-b.tf), whose create and update
+# need cloudquotas.quotas.get and .update, both in this role.
 # bigquery.dataOwner and bigquery.jobUser: the stack plants the billing export
 # fixture (bench/tf/fleet/billing-export.tf): two datasets, a table and a view
 # (bigquery.datasets.* and bigquery.tables.*, dataOwner's) and the query job
@@ -1012,13 +1018,12 @@ if [ "${SKIP_HOST_CLUSTER}" != "true" ]; then
     # lease's helm upgrade to decide, and pinning it true here would be
     # overwritten by the next one anyway. This line turns the ingress on for a
     # project this script onboards; it repairs no project already registered,
-    # because verify_ci_pool_project.py does not check the ingress and section
-    # 8 of docs/ci-pool-projects.md forbids re-running this script on one. The registered
-    # projects were repaired out of band rather than by this line, and section
-    # 3 of that page carries the reading, the two mechanisms that did it, and
-    # the projects still without it. A project this line never reached fails a
-    # drift case as broken rather than reporting the gap, and with no verifier
-    # check there is nothing between leases that would say so.
+    # because section 8 of docs/ci-pool-projects.md forbids re-running this
+    # script on one. The registered projects were repaired out of band rather
+    # than by this line, and section 3 of that page carries the reading and the
+    # two mechanisms that did it. verify_ci_pool_project.py's drift_audit_ingress
+    # check, in the hourly pool-state scan, is what reports a project this line
+    # never reached, or one that lost a piece since.
     #
     # drift_pubsub_topic_publishers is the pool's one departure from what an
     # install provisions, and it is confined to the pool for the reason the

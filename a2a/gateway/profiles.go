@@ -79,11 +79,15 @@ const (
 	// tool (wakeMayDelegate), so one arriving anyway is refused here too.
 	noticeBelowScheduleSession = "a turn in a chain a schedule started doesn't delegate"
 	// noticeScriptChildParent refuses a script child (#8282) asked for by a
-	// task that isn't a script run.
-	noticeScriptChildParent = "only a scheduled script run can hand a script to another agent"
+	// task that isn't a script run, and says what works instead (chat_ux.md,
+	// "A failure is one plain line").
+	noticeScriptChildParent = "only a scheduled script run can hand a script to another agent; ask for the work in words instead"
 	// noticeUnknownScript refuses a script child whose script the child
 	// profile's card doesn't name.
 	noticeUnknownScript = "%s has no script %s"
+	// noticeScriptNeedsCluster refuses a script child whose target names no
+	// cluster: the dispatcher runs a child script only for one.
+	noticeScriptNeedsCluster = "%s runs a script only on a cluster; name one, or hand the script to an agent whose card lists it and takes a cluster"
 	// noticeWakeNotGranted refuses a delegation from a wake the gateway
 	// didn't let delegate again (wakeMayDelegate): it has no delegate tool,
 	// so one arriving anyway is refused.
@@ -112,6 +116,20 @@ const (
 	// noticeConfirmWhileRunning refuses a confirm (IntentConfirm) while
 	// the conversation has a task running, which a steer can't grant.
 	noticeConfirmWhileRunning = "a task is still running here; stop it or wait for it before confirming a change"
+	// noticeOptionClickWhileRunning refuses a click on an incident option
+	// (a fixed option reply, chattext.IsOptionReply) while the conversation
+	// has a task running, or a turn waiting at the session cap: the click
+	// starts nothing then. The clicked message keeps its buttons.
+	noticeOptionClickWhileRunning = "a task is still running here; click the option again once it has finished"
+	// noticeOptionClickNoReport refuses a click on an incident option whose
+	// turn would run on a session pod while the gateway holds no report for
+	// the clicked message (unreportedOptionClick): the click starts nothing.
+	// The clicked message keeps its buttons. By the design page the notify
+	// route keeps no triage of an alert, so a click on an alert's option is
+	// expected to get it on that route; one whose report is kept goes on.
+	// The one source of these words: the queued notice of a retry from the
+	// session cap's line carries them too (session_cap_queue.go).
+	noticeOptionClickNoReport = "this button does not work in this thread; say what to apply in your own words"
 	// noticeProfileNoCapability refuses a profile task whose grant couldn't
 	// be minted: its grant carries the tier and target the dispatcher checks.
 	noticeProfileNoCapability = "⚠️ not started: could not mint this task's capability"
@@ -173,7 +191,7 @@ func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee stri
 	if route == nil {
 		return g.mintCapability(ctx, taskID, addressee)
 	}
-	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
+	ref, err := g.capMinter().Mint(ctx, taskID, capability.Entry{
 		Tier:         route.Tier,
 		Scope:        route.Scope,
 		Profile:      route.Profile,
@@ -198,6 +216,16 @@ func routeChildScript(route *profileRoute) string {
 	return route.ChildScript
 }
 
+// submissionDepth is the depth a submission's authority block carries
+// (#9355): a profile child's recorded depth, at least 1, and 0 (no key) for
+// anything else, which the dispatcher never reads a depth from.
+func submissionDepth(ts taskStart) int {
+	if ts.Route == nil || ts.Route.Kind != lib.SubmitKindChild {
+		return 0
+	}
+	return max(1, ts.Depth)
+}
+
 // submissionPayload is the submission's message: the text, for a profile
 // route with parameters, a change requested or a turn cap the
 // taskParameters part beside it, and any extra parts after (a session
@@ -217,10 +245,13 @@ func submissionPayload(text, taskID, contextID string, route *profileRoute, chan
 	return messagePayloadParts(append(parts, extra...), taskID, contextID)
 }
 
-// topProfile is the profile a top-level profile task was routed to, for its
-// status line (OutMessage.Profile), and "" for any other task.
-func topProfile(route *profileRoute) string {
-	if route == nil || route.Kind != lib.SubmitKindTop {
+// lineProfile is the profile a profile task was routed to, top-level or a
+// delegated child, for its status line (OutMessage.Profile), and "" for a
+// task not routed to a profile (#9238). A console client keys the line to the
+// task by it; only a top-level task's line also names its turn
+// (topInReplyTo), so a child's line is never taken for the turn's task.
+func lineProfile(route *profileRoute) string {
+	if route == nil {
 		return ""
 	}
 	return route.Profile
@@ -230,10 +261,21 @@ func topProfile(route *profileRoute) string {
 // profile task, for its status line (OutMessage.InReplyTo), and "" for any
 // other task.
 func topInReplyTo(ts taskStart) string {
-	if topProfile(ts.Route) == "" {
+	if ts.Route == nil || ts.Route.Kind != lib.SubmitKindTop {
 		return ""
 	}
 	return ts.MessageID
+}
+
+// lineParent is the task that delegated a profile child, for its status
+// line (OutMessage.ParentTaskID, #9395), and "" for any other task: a
+// top-level task, a wake, or a child routed to the platform agent or a
+// session, whose line names no profile.
+func lineParent(ts taskStart) string {
+	if ts.Route == nil || ts.Role != taskRoleChild {
+		return ""
+	}
+	return ts.ParentTaskID
 }
 
 // submissionSubject is where a new task is published: a profile's submission

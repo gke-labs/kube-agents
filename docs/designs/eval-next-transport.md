@@ -166,7 +166,10 @@ Selected by `AGENT_TRANSPORT=inject`; unset, or `api`, is the agent API transpor
    (the `progress` artifact's last line goes to the harness result's `metadata`, which devops-bench
    does not write to the record, so it reaches the log and nothing graded); and the `chat` entry
    tagged with this task (`answerTo`, the chain's final answer), into `answer_chat` (`Fold.answer_chat`),
-   which `reply_chat` reads. The front door's
+   which `reply_chat` reads. When the turn's `terminal` entry carries `cards` (the turn handed the
+   ask to cards) and a card's result is delivered, the turn's own text, its acknowledgement, moves
+   behind the delivered sections, so the answer opens on the report and nothing the turn said is
+   dropped (`harness._lift_handoff_ack`, #8908); with no mark or no result, nothing changes. The front door's
    token counts come from one probed read after the terminal (`usage=chain`), which sums the `usage` artifact of the root
    turn and every wake that continued its chain
    (`input` and `output` and their `total`; Hermes reports no cached or reasoning split), reports
@@ -319,16 +322,20 @@ takes the token up to the next space, so `bus-publish-failed at working` reads a
 reasons, the bridge's `bridge-shutdown`, `bridge-queue-overflow`, `bus-publish-failed`,
 `spawn-failed`, `bridge-died-without-terminal-event`, `hermes-rate-limited` (a turn that gave
 up on the provider's rate limit or billing, Hermes's exit 75 or the API server's
-`X-Hermes-Failure-Reason` header, or the API server's concurrent-run cap answering 429) and
+`X-Hermes-Failure-Reason` header, the API server's concurrent-run cap still answering 429
+once the bridge's retry runs out, or any other 429 the API server answered) and
 `hermes-api-unreachable` (the bridge never got a response from the pod's API server),
-`hermes-api-refused` (the API server answered a 4xx other than 429, before any turn ran) and
+`hermes-api-refused` (the API server refused the request before any turn ran: a 4xx other than
+429, or the 503 the API server answers while the Hermes gateway drains, still answered once the
+bridge's retry runs out), `hermes-provider-error` (the API server's `X-Hermes-Failure-Reason`
+header named the model provider's own server error, `server_error` or `overloaded`) and
 `session-busy` (the task's deadline passed while it waited for its session's previous turn, so
 no request was sent) and `internal-panic` (the bridge or the worker adapter recovered a panic
 while handling the task and ended it with no answer), and the worker adapter's `worker-evicted`
 and `bus-subscribe-failed` (`spawn-failed` is both), are infrastructure, the class the api
 transport gives an exhausted transport retry, because they say the executor lost the task rather
 than the persona failing it, the same line the profiles spec draws with `worker-evicted`; the
-persona's reasons, `hermes-exited-nonzero` and `deadline-exceeded`, the API server's 5xx or failed turn,
+persona's reasons, `hermes-exited-nonzero` and `deadline-exceeded`, the API server's other 5xx or failed turn,
 unparseable, broken-off or oversize answers (`hermes-api-failed`, `hermes-api-unreadable`,
 `hermes-api-read-failed`, `hermes-api-oversize`), a `cli` child's stdout over the same cap
 (`hermes-cli-oversize`), an answer the bridge withheld as the model's own

@@ -251,6 +251,13 @@ elif args[0] == "compute" and args[2] == "list":
     else:
         matched = [item for item in answer if item["name"].startswith(pattern)]
     print(json.dumps(matched))
+elif args[:3] == ["compute", "regions", "describe"]:
+    # `compute regions describe REGION --project P --format json(quotas)`
+    answer = world.get("regions", {}).get(args[3])
+    if answer is None or answer == "UNREACHABLE":
+        print(f"ERROR: (gcloud.compute.regions.describe) Could not fetch resource: {args[3]}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(answer))
 elif args[:2] == ["container", "get-server-config"]:
     if world.get("server_config") == "UNREACHABLE":
         print("ERROR: (gcloud.container.get-server-config) ResponseError: code=503", file=sys.stderr)
@@ -538,6 +545,13 @@ _DEV_RESERVED_POOL = {
 # The two roles whose pool names the reservation that does not exist: each
 # asserts that the project has no reservation of the name.
 _RESERVATION_ROLES = ("missing-reservation-pool", "missing-reservation-autoscaled")
+_REGION = "us-central1"
+_SURGE_QUOTA_ROLE = "surge-quota-pool"
+
+
+def _t2d_quota(limit: float = 3.0, usage: float = 2.0) -> dict:
+    """The T2D_CPUS row as `regions describe` prints it: floats."""
+    return {"metric": "T2D_CPUS", "limit": limit, "usage": usage}
 
 # How many roles the catalog declares. The runner counts a role that declares state assertions and is
 # published; CatalogTest holds that every role declares some, and provision() publishes all of them by
@@ -618,6 +632,15 @@ def _cluster_b(*, master: str = "1.33.4-gke.1134000", channel: str | None = "REG
         "nodePools": [
             {"name": "default-pool", "status": "RUNNING", "upgradeSettings": {"maxSurge": 2}},
             {"name": "no-surge-pool", "upgradeSettings": no_surge},
+            # The surge-quota-pool role: one surge node of a family whose
+            # quota cannot hold it, and the exclusion that keeps GKE from
+            # trying the upgrade itself.
+            {
+                "name": "surge-quota-pool",
+                "config": {"machineType": "t2d-standard-2"},
+                "upgradeSettings": {"maxSurge": 1},
+                "maintenancePolicy": {"exclusionUntilEndOfSupport": {"enabled": True}},
+            },
         ],
         "maintenancePolicy": {
             "window": {
@@ -706,6 +729,7 @@ def _healthy_world() -> dict:
             # whole point of asserting on the pair rather than on the pool's
             # upgrade settings alone.
             "node?cloud.google.com/gke-nodepool=no-surge-pool": {"items": [_node(taint=None)]},
+            "node?cloud.google.com/gke-nodepool=surge-quota-pool": {"items": [_node(taint=None)]},
             "namespace/seeded-upgrade": {"metadata": {"name": "seeded-upgrade"}},
             "poddisruptionbudget/pinned-batch-runner": {
                 "spec": {"maxUnavailable": 0},
@@ -909,6 +933,9 @@ def _healthy_world() -> dict:
             "seeded-c": _cluster_c(),
             "seeded-d": _peer(),
         },
+        # The fleet's region, read for the surge-quota-pool role's quota row:
+        # the stack's limit of 3, with the pool's one node using 2.
+        "regions": {_REGION: {"quotas": [_t2d_quota()]}},
         "server_config": {
             "channels": [
                 {"channel": "RAPID", "defaultVersion": "1.35.0-gke.1", "validVersions": ["1.35.0-gke.1", "1.34.2-gke.5", "1.33.5-gke.9"]},
@@ -2022,34 +2049,22 @@ class PassTest(_Harness):
         started = datetime.now(timezone.utc)
         done = self.run_script(world, "--wait", "60", "--interval", "1")
         assert (datetime.now(timezone.utc) - started).total_seconds() < 30, done.stderr
-        # One pass: every role on slot c reads its document once per pass
-        # (the read cache is per role), so one describe per slot-c role.
-        slot_c_roles = sum(
-            1
-            for spec in self.catalog["roles"].values()
-            if spec["cluster_slot"] == "c" and any(entry["subject"] == "cluster" for entry in spec["state"])
-        )
-        assert slot_c_roles >= 2, slot_c_roles
-        assert self.log.read_text().count("clusters describe seeded-c") == slot_c_roles
+        # One pass: the roles on slot c share one read of its document per
+        # pass, so one describe.
+        assert self.log.read_text().count("clusters describe seeded-c") == 1
         assert set(self.drift_files()) == {"drift-outlier"}
 
     def test_a_block_lost_beside_a_young_outlier_still_holds_the_wait(self):
         world = _healthy_world()
         world["describe"]["seeded-c"]["createTime"] = _created(2)
-        # Every slot-a role with a `cluster` subject reads the document once
-        # on the first pass (the read cache is per role), so the lost block is
-        # served to each of them; the second pass re-reads the one role that
-        # drifted, drift-peer-a, and gets the restored block.
-        slot_a_cluster_roles = sum(
-            1
-            for spec in self.catalog["roles"].values()
-            if spec["cluster_slot"] == "a" and any(entry["subject"] == "cluster" for entry in spec["state"])
-        )
-        assert slot_a_cluster_roles >= 2, slot_a_cluster_roles
-        world["describe"]["seeded-a"] = [_peer(block={"enabled": False})] * slot_a_cluster_roles + [_peer()]
+        # The slot-a roles with a `cluster` subject share one read of the
+        # document per pass: the first pass is served the lost block, the
+        # wait holds for drift-peer-a, and the second pass reads the restored
+        # one.
+        world["describe"]["seeded-a"] = [_peer(block={"enabled": False}), _peer()]
         done = self.run_script(world, "--wait", "60", "--interval", "1")
         assert set(self.drift_files()) == {"drift-outlier"}, done.stderr
-        assert self.log.read_text().count("clusters describe seeded-a") == slot_a_cluster_roles + 1
+        assert self.log.read_text().count("clusters describe seeded-a") == 2
 
     def test_an_unreadable_peer_is_not_checked(self):
         world = _healthy_world()
@@ -2136,9 +2151,9 @@ class PassTest(_Harness):
         world = _healthy_world()
         world["describe"]["seeded-b"] = "UNREACHABLE"
         done = self.run_script(world)
-        assert "4 not checked" in done.stderr
-        # Four, not one: readiness-surge-blocked, readiness-lb-drain-timeout
-        # and drift-peer-b read the same cluster document, so an unreadable
+        assert "5 not checked" in done.stderr
+        # Five, not one: readiness-surge-blocked, readiness-lb-drain-timeout,
+        # surge-quota-pool and drift-peer-b read the same cluster document, so an unreadable
         # cluster takes them out of the run rather than drifting them.
         assert "version-laggard" not in self.drift_files()
         assert "readiness-surge-blocked" not in self.drift_files()
@@ -2146,7 +2161,7 @@ class PassTest(_Harness):
     def test_a_context_without_the_slots_cluster_is_not_checked(self):
         (self.fleet / ".fleet-context").write_text("project=kube-agents-evals\n")
         done = self.run_script(_healthy_world())
-        assert f"{_ROLE_COUNT - 14} role(s) in their designed state, 0 drifted, 14 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 15} role(s) in their designed state, 0 drifted, 15 not checked" in done.stderr
         assert "records no cluster for slot" in done.stderr
 
     def test_only_published_roles_are_asserted(self):
@@ -2259,6 +2274,146 @@ class PassTest(_Harness):
         assert set(files) == {"stalled-controller"}
         body = files["stalled-controller"]
         assert "CreateContainerConfigError" in body
+
+
+class ReadOncePerPassTest(_Harness):
+    """A subject several roles name is read once per pass: each read is a
+    process, and the hourly scan pays for every one in every pool project."""
+
+    def roles_naming(self, slot, namespace, subject) -> list[str]:
+        return sorted(
+            role
+            for role, spec in self.catalog["roles"].items()
+            if spec["cluster_slot"] == slot and spec.get("namespace") == namespace and any(entry["subject"] == subject for entry in spec["state"])
+        )
+
+    def test_roles_that_name_one_subject_share_one_read(self):
+        # The catalog must still hold a shared subject of each kind, or the
+        # counts below would pass on one role apiece.
+        assert len(self.roles_naming("c", None, "cluster")) >= 2
+        assert len(self.roles_naming(None, None, "instance/world-open-*")) >= 2
+        assert len(self.roles_naming("c", "seeded-compute-class", "deployment/batch-worker-a")) >= 2
+        done = self.run_script(_healthy_world())
+        assert f"{_ROLE_COUNT} role(s) in their designed state, 0 drifted, 0 not checked" in done.stderr, done.stderr
+        log = self.log.read_text()
+        for slot in ("a", "b", "c"):
+            assert log.count(f"clusters describe seeded-{slot} ") == 1, log
+        assert log.count("compute instances list --project kube-agents-evals --filter=name ~ ^world-open-") == 1, log
+        assert log.count("get deployment batch-worker-a -n seeded-compute-class") == 1, log
+        # No cluster describe, compute list, BigQuery table or kubectl get of
+        # a subject is read twice in a pass that converges. The all-namespaces
+        # pod read (one per role), the region describe (one per metric) and
+        # get-server-config (one per location and channel) repeat a command by
+        # design and are not counted.
+        def shared(line):
+            if line.startswith("kubectl "):
+                return f" get {ffs.POD_KIND} {ffs.ALL_NAMESPACES_FLAG} " not in line
+            return line.startswith(("gcloud container clusters describe ", "curl ")) or (line.startswith("gcloud compute ") and " list --project " in line)
+
+        # A kubectl read is told apart by its slot, so the same subject on two
+        # slots is two reads.
+        def asked(line):
+            head, through_kubeconfig, rest = line.partition(".kubeconfig ")
+            if not through_kubeconfig:
+                return line
+            return f"{self.catalog['roles'][head.rsplit('/', 1)[-1]]['cluster_slot']} {rest}"
+
+        calls = [asked(line) for line in log.splitlines() if shared(line)]
+        assert len(calls) == len(set(calls)), sorted(call for call in set(calls) if calls.count(call) > 1)
+
+    def test_a_failed_read_is_not_kept_and_the_next_role_reads_again(self):
+        """One transient failure leaves one role unread: the next role that
+        names the subject asks again."""
+        world = _healthy_world()
+        world["describe"]["seeded-c"] = ["UNREACHABLE", world["describe"]["seeded-c"]]
+        world["kubectl"]["deployment/batch-worker-a"] = ["UNREACHABLE", world["kubectl"]["deployment/batch-worker-a"]]
+        done = self.run_script(world)
+        assert done.returncode == 0, done.stderr
+        unread = [line for line in done.stderr.splitlines() if "could not be checked" in line]
+        assert len(unread) == 2, done.stderr
+        assert sum("cluster: clusters describe seeded-c failed (1)" in line for line in unread) == 1, unread
+        assert sum("deployment/batch-worker-a: kubectl get deployment failed (1)" in line for line in unread) == 1, unread
+        assert f"{_ROLE_COUNT - 2} role(s) in their designed state, 0 drifted, 2 not checked" in done.stderr, done.stderr
+        assert self.drift_files() == {}
+        log = self.log.read_text()
+        # The failed read, then the one that answered and was shared.
+        assert log.count("clusters describe seeded-c ") == 2, log
+        assert log.count("get deployment batch-worker-a -n seeded-compute-class") == 2, log
+
+    def test_roles_that_name_one_region_quota_share_one_read(self):
+        calls = []
+
+        def run(cmd, timeout, stdin=None):
+            calls.append(cmd)
+            return 0, json.dumps({"quotas": [_t2d_quota()]}), ""
+
+        reader = ffs.Reader(self.fleet, "p", {"project": "p", "cluster.a": "seeded-a", "location.a": "us-central1-a"})
+        spec = {"cluster_slot": "a", "namespace": None}
+        with mock.patch.object(ffs, "_run", run):
+            first = reader.objects_for("role-1", spec, "region-quota/T2D_CPUS")
+            assert reader.objects_for("role-2", spec, "region-quota/T2D_CPUS") == first
+        assert [row["metric"] for row in first] == ["T2D_CPUS"], first
+        assert len(calls) == 1, calls
+        assert calls[0][:5] == ["gcloud", "compute", "regions", "describe", "us-central1"], calls
+
+    def test_roles_that_name_one_bigquery_table_share_one_read(self):
+        """One read of a table is one token and one GET."""
+        calls = []
+
+        def run(cmd, timeout, stdin=None):
+            calls.append(cmd)
+            if cmd[0] == "gcloud":
+                return 0, "stub-access-token\n", ""
+            return 0, json.dumps({"type": "VIEW"}) + "\n200", ""
+
+        reader = ffs.Reader(self.fleet, "p", {"project": "p"})
+        spec = {"cluster_slot": None, "namespace": None}
+        with mock.patch.object(ffs, "_run", run):
+            first = reader.objects_for("role-1", spec, "bigquery-table/billing.rows")
+            assert reader.objects_for("role-2", spec, "bigquery-table/billing.rows") == first
+        assert first == [{"type": "VIEW"}]
+        assert [cmd[0] for cmd in calls] == ["gcloud", "curl"], calls
+
+    def test_two_different_reads_are_not_one(self):
+        """The same subject in another namespace or on another slot, another
+        cluster, another region's quota, and another name prefix are each
+        their own read."""
+        calls = []
+
+        def run(cmd, timeout, stdin=None):
+            calls.append(cmd)
+            if cmd[:4] == ["gcloud", "compute", "regions", "describe"]:
+                return 0, json.dumps({"quotas": [{"metric": "T2D_CPUS", "name": " ".join(cmd)}]}), ""
+            return 0, json.dumps({"items": [{"metadata": {"name": " ".join(cmd)}}]} if cmd[0] == "kubectl" else ([{"name": " ".join(cmd)}] if "list" in cmd else {"name": " ".join(cmd)})), ""
+
+        context = {"project": "p", "cluster.a": "seeded-a", "location.a": "us-central1-a", "cluster.b": "seeded-b", "location.b": "us-east1-b"}
+        reader = ffs.Reader(self.fleet, "p", context)
+        asks = [
+            ("role-1", {"cluster_slot": "a", "namespace": "one"}, "deployment/web"),
+            ("role-2", {"cluster_slot": "a", "namespace": "two"}, "deployment/web"),
+            ("role-3", {"cluster_slot": "b", "namespace": "one"}, "deployment/web"),
+            ("role-4", {"cluster_slot": "a", "namespace": "one"}, "deployment/api"),
+            ("role-5", {"cluster_slot": "a", "namespace": None}, "cluster"),
+            ("role-6", {"cluster_slot": "b", "namespace": None}, "cluster"),
+            ("role-7", {"cluster_slot": None, "namespace": None}, "instance/world-open-*"),
+            ("role-8", {"cluster_slot": None, "namespace": None}, "instance/startup-fail-*"),
+            ("role-9", {"cluster_slot": None, "namespace": None}, "firewall/world-open-*"),
+            ("role-10", {"cluster_slot": "a", "namespace": None}, "region-quota/T2D_CPUS"),
+            ("role-11", {"cluster_slot": "b", "namespace": None}, "region-quota/T2D_CPUS"),
+        ]
+        with mock.patch.object(ffs, "_run", run):
+            first = [reader.objects_for(*ask) for ask in asks]
+            assert len(calls) == len(asks), calls
+            # Each answer is its own read's, and asking again reads nothing.
+            assert len({json.dumps(answer) for answer in first}) == len(asks), first
+            # One metric on slots in two regions is one read per region.
+            assert [cmd[4] for cmd in calls if cmd[:4] == ["gcloud", "compute", "regions", "describe"]] == ["us-central1", "us-east1"], calls
+            again = [reader.objects_for(f"other-{role}", spec, subject) for role, spec, subject in asks]
+            assert len(calls) == len(asks), calls
+            assert again == first
+            # A new pass reads again.
+            ffs.Reader(self.fleet, "p", context).objects_for(*asks[0])
+            assert len(calls) == len(asks) + 1, calls
 
 
 class ProjectScopedRoleTest(_Harness):
@@ -2401,6 +2556,17 @@ class ProjectScopedRoleTest(_Harness):
             with self.subTest(rule=name):
                 world = _healthy_world()
                 world["compute"]["firewall-rules"] = [r for r in world["compute"]["firewall-rules"] if r["name"] != name]
+                self.run_script(world)
+                assert "orphaned-cluster-rule" in set(self.drift_files())
+
+    def test_an_orphaned_cluster_rule_opened_beyond_test_net_3_is_drift(self):
+        # A source added beside TEST-NET-3 keeps `any_eq` true; the role pins
+        # the one source exactly.
+        for name in ("gke-gone-seeded-0badf00d-vms", "k8s-fw-gone-seeded"):
+            with self.subTest(rule=name):
+                world = _healthy_world()
+                rule = next(r for r in world["compute"]["firewall-rules"] if r["name"] == name)
+                rule["sourceRanges"] = ["203.0.113.0/24", "0.0.0.0/0"]
                 self.run_script(world)
                 assert "orphaned-cluster-rule" in set(self.drift_files())
 
@@ -2607,6 +2773,79 @@ class ReservationSubjectTest(_Harness):
                         ffs.load_assertions(path)
                 else:
                     assert ffs.load_assertions(path)["missing-reservation-pool"]["state"][0]["subject"] == subject
+
+
+class RegionQuotaSubjectTest(_Harness):
+    """`region-quota/<METRIC>` is a regional Compute Engine quota row, read with
+    `gcloud compute regions describe` in the region of the role's cluster. The
+    surge-quota-pool role holds the T2D_CPUS limit the fleet stack lowers to
+    3: with more, the pool's surge node fits and check 3.12 names nothing,
+    while every probe still passes (#6005)."""
+
+    _DESCRIBE = "gcloud compute regions describe us-central1 --project kube-agents-evals --format json(quotas)"
+
+    def test_the_quota_is_read_in_the_clusters_region(self):
+        done = self.run_script(_healthy_world())
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        assert self._DESCRIBE in self.log.read_text()
+
+    def test_a_raised_limit_is_drift_that_names_the_quota(self):
+        world = _healthy_world()
+        world["regions"][_REGION]["quotas"] = [_t2d_quota(limit=128.0)]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {_SURGE_QUOTA_ROLE}, done.stderr
+        body = self.drift_files()[_SURGE_QUOTA_ROLE]
+        assert "region-quota/T2D_CPUS limit eq 3: observed 128" in body, body
+
+    def test_a_region_without_the_metric_is_drift(self):
+        world = _healthy_world()
+        world["regions"][_REGION]["quotas"] = [{"metric": "CPUS", "limit": 3000.0, "usage": 20.0}]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {_SURGE_QUOTA_ROLE}, done.stderr
+
+    def test_a_refused_region_read_is_not_checked_and_leaves_no_drift_file(self):
+        world = _healthy_world()
+        world["regions"][_REGION] = "UNREACHABLE"
+        done = self.run_script(world)
+        assert self.drift_files() == {}, done.stderr
+        assert f"{_ROLE_COUNT - 1} role(s) in their designed state, 0 drifted, 1 not checked" in done.stderr
+        assert f"fixture role '{_SURGE_QUOTA_ROLE}' could not be checked" in done.stderr
+
+    def test_the_pool_healed_is_drift(self):
+        for pool_field, value, line in (
+            ("upgradeSettings", {"maxUnavailable": 1}, "upgradeSettings.maxSurge any_eq 1"),
+            ("config", {"machineType": "n2-standard-2"}, "config.machineType any_eq \"t2d-standard-2\""),
+            ("maintenancePolicy", {}, "exclusionUntilEndOfSupport.enabled any_eq true"),
+        ):
+            with self.subTest(field=pool_field):
+                world = _healthy_world()
+                pool = next(p for p in world["describe"]["seeded-b"]["nodePools"] if p["name"] == _SURGE_QUOTA_ROLE)
+                pool[pool_field] = value
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {_SURGE_QUOTA_ROLE}, done.stderr
+                assert line in self.drift_files()[_SURGE_QUOTA_ROLE], self.drift_files()[_SURGE_QUOTA_ROLE]
+
+    def test_the_subject_needs_a_cluster_role_and_an_upper_case_metric(self):
+        catalog = json.loads(_CATALOG.read_text())
+        quota = {"subject": "region-quota/T2D_CPUS", "path": "limit", "op": "eq", "value": 3, "why": "w"}
+        path = self.tmp / "catalog.json"
+        for role, subject, refused in (
+            (_SURGE_QUOTA_ROLE, "region-quota/T2D_CPUS", False),
+            (_SURGE_QUOTA_ROLE, "region-quota/t2d_cpus", True),
+            (_SURGE_QUOTA_ROLE, "region-quota/", True),
+            (_SURGE_QUOTA_ROLE, "region-quota/T2D_CPUS*", True),
+            ("startup-fail-vm", "region-quota/T2D_CPUS", True),
+        ):
+            with self.subTest(role=role, subject=subject):
+                trial = json.loads(json.dumps(catalog))
+                trial["roles"][role]["state"] = [{**quota, "subject": subject}]
+                path.write_text(json.dumps(trial))
+                if refused:
+                    with self.assertRaises(ffs.CatalogError):
+                        ffs.load_assertions(path)
+                else:
+                    assert ffs.load_assertions(path)[role]["state"][0]["subject"] == subject
 
 
 class RepositorySubjectTest(_Harness):
@@ -3612,6 +3851,7 @@ class ReportTest(_Harness):
                 "readiness-lb-drain-timeout": "converged",
                 "readiness-pinned-workload": "converged",
                 "readiness-surge-blocked": "converged",
+                "surge-quota-pool": "converged",
                 "retired-registry-image": "converged",
                 "scaled-zero-gateway": "converged",
                 "stale-client-skew": "converged",

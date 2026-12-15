@@ -60,6 +60,8 @@ make dev-rebuild-agent ARGS="platform"
     [`scripts/dev/teardown_dev_01_gcp_artifact_registry.sh`](../scripts/dev/teardown_dev_01_gcp_artifact_registry.sh).
   - Builds and pushes the updated container image via Google Cloud Build (or locally with `--local`).
   - Automatically updates any running Custom Resources and rolling-restarts Kubernetes Deployments in GKE with the new image.
+  - The images it builds, the shell sandbox pin and how to clear it are in
+    [`scripts/dev/README.md`](../scripts/dev/README.md).
 
 ### Building on a private worker pool
 
@@ -96,7 +98,7 @@ The operator is a standard Kubebuilder project; `make help` lists every target. 
 writes to `config/crd/bases/`, `config/rbac/` and `config/webhook/`, then regenerates the CRD
 field reference pages under `docs/site/src/content/docs/operator/` from the API types (it needs
 `python3` and exits with an error without it), and `make test` downloads the envtest binaries to
-`bin/` on first run. `make test` also runs the event watcher's fleet soak, ten fake clusters watched
+`bin/` on first run. In `internal/controller` the tests keep up to four envtest API servers warm, so a run that is interrupted can leave `etcd` and `kube-apiserver` processes behind; `ENVTEST_POOL_OFF=1` makes each test start and stop its own. `make test` also runs the event watcher's fleet soak, ten fake clusters watched
 from one process ([its README](cmd/k8s-event-watcher/README.md) has the numbers); `go test -short ./...`
 skips it.
 

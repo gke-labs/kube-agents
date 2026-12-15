@@ -23,6 +23,7 @@ const (
 
 	a2aBusVersionReasonCurrent    = "Current"             // True: the bus is on the operator's version
 	a2aBusVersionReasonStepping   = "Stepping"            // False: the walk is under way
+	a2aBusVersionReasonRollPaused = "RollPaused"          // False: the operator paused the bus roll and can't yet release it (#8688)
 	a2aBusVersionReasonHopStuck   = "HopStuck"            // False: a hop hasn't passed its gate in a2aBusWalkStuckAfter
 	a2aBusVersionReasonPinned     = "Pinned"              // True: A2A_NATS_IMAGE sets another version; not walked
 	a2aBusVersionReasonBelowFloor = "BelowSupportedFloor" // False: pinned below a2aBusSupportedFloor
@@ -86,6 +87,7 @@ func (r *PlatformAgentReconciler) busWalkProgressOf(agent *agentv1alpha1.Platfor
 // forgetA2ABusWalk drops a deleted PlatformAgent's walk memory.
 func (r *PlatformAgentReconciler) forgetA2ABusWalk(agent *agentv1alpha1.PlatformAgent) {
 	r.busWalkProgress.Delete(agent.UID)
+	r.busHopsIgnoredWarned.Delete(agent.UID)
 	r.busServersSeen.Delete(agent.UID)
 	r.busServersSettled.Delete(agent.UID)
 	prefix := string(agent.UID) + "/"
@@ -141,6 +143,48 @@ func a2aBusHopImage(hop a2aBusServerVersion, live, target string, hops []a2aBusH
 	return own
 }
 
+// a2aBusHopEntry is the hop table's image for hop, below target; "" for the
+// operator's own version or one the table doesn't list.
+func a2aBusHopEntry(hop, target a2aBusServerVersion, hops []a2aBusHop) string {
+	if hop == target {
+		return ""
+	}
+	for _, h := range hops {
+		if h.Version == hop {
+			return h.Image
+		}
+	}
+	return ""
+}
+
+// a2aBusImageNeverStarted reports whether at least one bus pod names image
+// for its server container and none of them has started it
+// (a2aBusContainerStarted). Pods that can't be listed count as started.
+func (r *PlatformAgentReconciler) a2aBusImageNeverStarted(ctx context.Context, agent *agentv1alpha1.PlatformAgent, image string) bool {
+	pods := &corev1.PodList{}
+	if err := r.podReader().List(ctx, pods, client.InNamespace(agent.Namespace), client.MatchingLabels{"app": a2aNATSName(agent)}); err != nil {
+		return false
+	}
+	n := 0
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		named := false
+		for _, c := range p.Spec.Containers {
+			if c.Name == a2aNATSServerContainer && c.Image == image {
+				named = true
+			}
+		}
+		if !named {
+			continue
+		}
+		if a2aBusContainerStarted(p) {
+			return false
+		}
+		n++
+	}
+	return n > 0
+}
+
 // a2aBusWalkStep is what the walk renders this reconcile.
 type a2aBusWalkStep struct {
 	decision a2aBusImageDecision
@@ -160,8 +204,20 @@ const a2aBusRecordAhead = "RecordNotRunning"
 // and never while a bus migration holds provisioning. The next step's
 // version is recorded before it is rendered, as the guard does. At target
 // the gate is read until it holds, and the walk is done.
+// While A2A_NATS_HOP_IMAGES is ignored, the condition says so and why.
 func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool, srv a2aBusServers) a2aBusWalkStep {
-	hops := a2aBusHops()
+	hops, ignored := a2aBusHopsRead()
+	step := r.walkA2ABusOn(ctx, agent, sts, start, seeded, target, want, live, configRolls, srv, hops, ignored == nil)
+	// Hop images apply below the operator's own version only.
+	if ignored != nil && start != target && (step.version.reason == a2aBusVersionReasonStepping || step.version.reason == a2aBusVersionReasonHopStuck) {
+		step.version.message += " " + a2aBusHopsIgnoredNote(ignored)
+	}
+	return step
+}
+
+// hopsSet is whether hops is the list A2A_NATS_HOP_IMAGES gave, not the
+// operator's own hops in its place.
+func (r *PlatformAgentReconciler) walkA2ABusOn(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool, srv a2aBusServers, hops []a2aBusHop, hopsSet bool) a2aBusWalkStep {
 	hop := start
 	keep := a2aBusHopImage(hop, live, want, hops)
 	next, more := nextA2ABusStep(hop, target, want, hops)
@@ -212,6 +268,18 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 		stay.version = a2aBusSteppingState(hop, target, next.Version, "rolls its new config at that version before the next step")
 		return stay
 	}
+	// A step's image that no server has started is replaced by the step's
+	// entry when that differs (a corrected tag or digest, or a mirror):
+	// nothing runs it, so there's no running server to respell. It is judged
+	// per pod, so a pod that ran the image and was replaced by one that can't
+	// pull it counts as never started; the entry is the same version, so the
+	// stores are safe either way. Only a list someone set counts as entries
+	// (an ignored one leaves the operator's own hops, which a mirrored install
+	// may not reach), and the operator's own image, the last step, is left to
+	// the guard. It waits, like a step, for a migration or a config roll.
+	if own := a2aBusHopEntry(hop, target, hops); hopsSet && live != "" && keep == live && own != "" && own != live && r.a2aBusImageNeverStarted(ctx, agent, live) {
+		stay.decision.Image = own
+	}
 	if progress.StepAt.IsZero() {
 		progress.StepAt = now
 	}
@@ -256,8 +324,8 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 		stay.version = a2aBusVersionState{
 			status: metav1.ConditionFalse,
 			reason: a2aBusVersionReasonHopStuck,
-			message: fmt.Sprintf("The A2A bus is stepping its NATS server to %s, one version at a time, and its step to %s hasn't had every server current for %s or more after its roll: %s. Check that the %s image pulled on every bus pod (a mirrored install needs every hop image), and that the bus has a quorum of running, current servers. The operator keeps the bus on that step, a version upstream supports, and takes the next by itself once they are; a pod that never pulled its image retries on its own once the image is there, and has to be deleted only if the image is changed instead.",
-				target, hop, a2aBusWalkStuckAfter, gate.Failed, hop),
+			message: fmt.Sprintf("The A2A bus is stepping its NATS server to %s, one version at a time, and its step to %s hasn't had every server current for %s or more after its roll: %s. Check that the %s image pulled on every bus pod (a mirrored install needs every hop image), and that the bus has a quorum of running, current servers. The operator keeps the bus on that step, a version upstream supports, and takes the next by itself once they are; a pod that never pulled its image retries on its own once the image is there. To use another reference instead, change the step's entry in a2aBus.hopImages (%s) to an image of the same version: the operator renders it while no server has started the image the step renders. Once the StatefulSet names it, delete the pod stuck on the old image, which an OrderedReady StatefulSet doesn't replace while it was never Ready: it comes back on the new reference unless a partition above its ordinal is set. If a server has started on the old image, the operator keeps it; a tag or digest corrected in the same repository then goes on the StatefulSet's nats container by hand. That isn't the %s fix-up for a pinned image that never pulled: the step's version stays the same, so it needs no partition step and no image set back.",
+				target, hop, a2aBusWalkStuckAfter, gate.Failed, hop, a2aNATSHopImagesEnvVar, a2aBusImageHeldConditionType),
 		}
 		return stay
 	}
@@ -345,8 +413,10 @@ func (r *PlatformAgentReconciler) warnA2ABusVersion(agent *agentv1alpha1.Platfor
 }
 
 // a2aBusWalking reports whether the bus is stepping toward the operator's
-// version: the record readable and below it, or at it and not yet gated,
-// and the operator's image not one someone pinned.
+// version: the record readable and below it, or at it and not yet gated or
+// not yet settled (the last read of the servers found one behind the record,
+// or there has been no read since the operator started: #8986), and the
+// operator's image not one someone pinned.
 func (r *PlatformAgentReconciler) a2aBusWalking(agent *agentv1alpha1.PlatformAgent) bool {
 	pinned, wantV, _ := a2aBusPinned(a2aNATSImage())
 	if pinned {
@@ -356,7 +426,7 @@ func (r *PlatformAgentReconciler) a2aBusWalking(agent *agentv1alpha1.PlatformAge
 	if err != nil || rec == nil {
 		return false
 	}
-	return rec.Version.Less(wantV) || (rec.Version == wantV && !r.a2aBusWalkDone(agent, wantV))
+	return rec.Version.Less(wantV) || (rec.Version == wantV && (!r.a2aBusWalkDone(agent, wantV) || !r.a2aBusServersSettled(agent)))
 }
 
 // a2aBusRollInFlight says why a bus migration or reshape waits for the bus
@@ -365,10 +435,12 @@ func (r *PlatformAgentReconciler) a2aBusWalking(agent *agentv1alpha1.PlatformAge
 // raises before the roll to it finishes, and an operator that restarted
 // during the walk's last roll has no walk progress to go on (#8986). Only a
 // walked bus is held (a record, not a pin). A roll counts while the
-// controller hasn't observed the spec or some server isn't on its new
-// revision, Ready or not, so a stuck roll holds too; a server that isn't
-// Ready on a settled revision doesn't, since a shrink is how a person brings
-// such a bus down. key names the roll, for an Event once per roll.
+// controller hasn't observed the spec, its current revision isn't the
+// update revision (which it becomes only once every server is updated and
+// Ready, so a stuck roll holds too), or a pod that isn't terminating is on
+// another revision (a roll reverted to the current one). A server that isn't
+// Ready, or is terminating or missing, on a settled revision doesn't, since a
+// shrink is how a person brings such a bus down. key names the roll, for an Event once per roll.
 func (r *PlatformAgentReconciler) a2aBusRollInFlight(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (msg, key string) {
 	if pinned, _, _ := a2aBusPinned(a2aNATSImage()); pinned {
 		return "", ""
@@ -389,7 +461,32 @@ func (r *PlatformAgentReconciler) a2aBusRollInFlight(ctx context.Context, agent 
 		want = *sts.Spec.Replicas
 	}
 	st := sts.Status
-	if st.ObservedGeneration >= sts.Generation && st.UpdatedReplicas >= want && (st.UpdateRevision == "" || st.CurrentRevision == st.UpdateRevision) {
+	// The revisions say whether a roll is under way. Only a StatefulSet that
+	// reports none is judged by its updated count: on a settled revision, a
+	// pod left Terminating or missing isn't counted as updated, and that is
+	// no roll.
+	settled := st.CurrentRevision == st.UpdateRevision
+	switch {
+	case st.UpdateRevision == "":
+		settled = st.UpdatedReplicas >= want
+	case settled && st.UpdatedReplicas < want:
+		// current == update with servers not updated: pods missing or
+		// terminating, which is no roll, or a roll reverted to the current
+		// revision (kubectl rollout undo, or the guard's repair back to the
+		// recorded image), whose revision is reused while pods on the
+		// abandoned one still roll back. Each pod says which.
+		pods := &corev1.PodList{}
+		if err := r.podReader().List(ctx, pods, client.InNamespace(agent.Namespace), client.MatchingLabels{"app": name}); err != nil {
+			return fmt.Sprintf("waiting for the bus pods of %s to be read (%v)", name, err), "unread"
+		}
+		for _, p := range pods.Items {
+			if p.DeletionTimestamp == nil && p.Labels[appsv1.ControllerRevisionHashLabelKey] != st.UpdateRevision {
+				settled = false
+				break
+			}
+		}
+	}
+	if st.ObservedGeneration >= sts.Generation && settled {
 		return "", ""
 	}
 	msg = fmt.Sprintf("waiting for the bus StatefulSet %s to finish rolling out: %d of %d updated, %d ready", name, st.UpdatedReplicas, want, st.ReadyReplicas)
@@ -398,7 +495,25 @@ func (r *PlatformAgentReconciler) a2aBusRollInFlight(ctx context.Context, agent 
 		// completes the roll only once each is Ready.
 		msg += " (it completes once every server on the new revision is Ready)"
 	}
+	if a2aBusRollFrozen(sts) {
+		// The operator paused this roll itself while the version guard holds
+		// (#8688); A2ABusImageHeld says why.
+		msg += "; the operator has paused that roll over an image that would move a server unsafely (A2ABusImageHeld, or A2ABusServerVersion RollPaused, says why)"
+	}
 	return msg, fmt.Sprintf("%d/%s", sts.Generation, st.UpdateRevision)
+}
+
+// a2aBusWalkHoldsARequest reports whether a person has asked for something
+// a2aBusWalking holds: a busReplicas count other than the one the bus runs,
+// or a bus reshape whose nonce hasn't been consumed.
+func (r *PlatformAgentReconciler) a2aBusWalkHoldsARequest(ctx context.Context, agent *agentv1alpha1.PlatformAgent) bool {
+	if limits := agentTuning(agent); limits != nil && limits.BusReplicas != nil {
+		if running := int(agent.Status.BusReplicas); running != 0 && *limits.BusReplicas != running {
+			return true
+		}
+	}
+	nonce := agent.Annotations[a2aBusReshapeAnnotation]
+	return nonce != "" && !r.busReshapeConsumed(ctx, agent, nonce)
 }
 
 // a2aBusRollInFlightForStart is a2aBusRollInFlight for a busReplicas change
@@ -425,14 +540,25 @@ func (r *PlatformAgentReconciler) noteBusMigrationWaitsForRoll(agent *agentv1alp
 // noteBusMigrationWaitsForWalk says, once per recorded hop, that a
 // busReplicas change waits for the version walk.
 func (r *PlatformAgentReconciler) noteBusMigrationWaitsForWalk(agent *agentv1alpha1.PlatformAgent, want, running int) {
+	if !busMigrationWouldStart(agent, want) {
+		// A run under way, or a Failed one waiting for a person: no run
+		// would start, so none waits.
+		return
+	}
 	rec, _ := a2aBusVersionRecordOf(agent)
 	target, _ := a2aBusImageVersion(a2aNATSImage())
 	key := fmt.Sprintf("%s/%s", agent.UID, rec.Version)
+	msg := fmt.Sprintf("spec.harness.tuning.busReplicas asks for %d NATS servers and the bus runs %d; the migration starts once the bus has stepped its NATS server from %s to %s", want, running, rec.Version, target)
+	if rec.Version == target {
+		// At the operator's version, the walk waits for a read of the
+		// servers to find every one that answers on it (#8986).
+		key = fmt.Sprintf("%s/settle/%s", agent.UID, rec.Version)
+		msg = fmt.Sprintf("spec.harness.tuning.busReplicas asks for %d NATS servers and the bus runs %d; the migration starts once a read of the bus servers finds every one that answers on NATS server %s", want, running, target)
+	}
 	if _, seen := r.busWalkMigrationNoted.LoadOrStore(key, true); seen {
 		return
 	}
-	r.recordEvent(agent, corev1.EventTypeNormal, reasonA2ABusMigrationWaitsForWalk,
-		fmt.Sprintf("spec.harness.tuning.busReplicas asks for %d NATS servers and the bus runs %d; the migration starts once the bus has stepped its NATS server from %s to %s", want, running, rec.Version, target))
+	r.recordEvent(agent, corev1.EventTypeNormal, reasonA2ABusMigrationWaitsForWalk, msg)
 }
 
 // reasonA2ABusMigrationWaitsForWalk is the Event a busReplicas change gets

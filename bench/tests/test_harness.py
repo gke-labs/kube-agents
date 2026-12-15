@@ -1,8 +1,7 @@
 """Functional tests for the ``kubeagents`` harness.
 
-A local HTTP stub stands in for the in-cluster platform agent: the stub's port
-is passed via ``AGENT_LOCAL_PORT``, so the harness sees an open port and never
-spawns ``kubectl``. This exercises the full request -> parse -> AgentResult
+A local HTTP stub stands in for the in-cluster platform agent: the stub's URL
+is passed via ``AGENT_URL``, so the harness never spawns ``kubectl``. This exercises the full request -> parse -> AgentResult
 path the eval harness consumes.
 """
 
@@ -180,6 +179,8 @@ class _StubAgentHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
+        # http.server folds a leading "//" out of self.path; the request line keeps it.
+        self.server.request_lines.append(self.requestline)
         length = int(self.headers.get("Content-Length", 0))
         self.server.last_request = json.loads(self.rfile.read(length))
         self.server.requests.append(self.server.last_request)
@@ -236,6 +237,7 @@ class _StubAgentHandler(BaseHTTPRequestHandler):
             self._respond(200, json.dumps(_RESPONSE).encode(), headers)
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
+        self.server.request_lines.append(self.requestline)
         self.server.session_lookups.append(self.path)
         # urllib rewrites a 302'd POST into a GET, so this is where a leaked
         # bearer token would surface on a redirect target.
@@ -278,6 +280,7 @@ class _StubAgentServer(ThreadingHTTPServer):
     session_fail_with: int | None = None
     session_raw_body: bytes | None = None
     session_lookups: list[str]
+    request_lines: list[str]
     get_auths: list[str | None]
     redirect_to: str | None = None
     requests: list[dict[str, Any]]
@@ -288,6 +291,7 @@ class _StubAgentServer(ThreadingHTTPServer):
 def stub_agent(monkeypatch: pytest.MonkeyPatch) -> Generator[_StubAgentServer, None, None]:
     server = _StubAgentServer(("127.0.0.1", 0), _StubAgentHandler)
     server.session_lookups = []
+    server.request_lines = []
     server.get_auths = []
     server.requests = []
     server.eval_runs = []
@@ -295,7 +299,7 @@ def stub_agent(monkeypatch: pytest.MonkeyPatch) -> Generator[_StubAgentServer, N
     server.fail_headers = {}
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setenv("AGENT_LOCAL_PORT", str(server.server_address[1]))
+    monkeypatch.setenv("AGENT_URL", f"http://127.0.0.1:{server.server_address[1]}")
     monkeypatch.setenv("PLATFORM_AGENT_TOKEN", "test-token")
     try:
         yield server
@@ -366,6 +370,76 @@ def test_run_parses_agent_response(stub_agent: _StubAgentServer) -> None:
     assert stub_agent.last_request["input"] == "Provision operator agent in cluster mercury-09."
     assert stub_agent.last_request["model"] == "model-default"
     assert stub_agent.last_auth == "Bearer test-token"
+
+
+def test_agent_url_carries_the_turn_and_the_session_lookup_without_a_forward(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``AGENT_URL`` names a listener the caller opened: no ``kubectl`` is
+    started, and the POST and the session lookup both reach it with the bearer,
+    whatever ``AGENT_LOCAL_PORT`` says. A trailing slash adds no empty path segment."""
+    monkeypatch.setenv("AGENT_URL", f"http://127.0.0.1:{stub_agent.server_address[1]}/")
+    monkeypatch.setenv("AGENT_LOCAL_PORT", "1")
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(harness.subprocess, "Popen", lambda cmd, **kwargs: spawned.append(cmd))
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.output == _FINAL_TEXT
+    assert spawned == []
+    assert stub_agent.last_auth == "Bearer test-token"
+    assert stub_agent.request_lines == [
+        "POST /v1/responses HTTP/1.1",
+        f"GET /api/sessions/{_SESSION_ID} HTTP/1.1",
+    ]
+    assert stub_agent.get_auths == ["Bearer test-token"]
+
+
+@pytest.mark.parametrize("value", ["127.0.0.1:{port}", "//127.0.0.1:{port}", "/", " /  "])
+def test_an_agent_url_that_is_not_an_http_url_is_refused_before_any_request(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """A set ``AGENT_URL`` that is not an ``http(s)://`` URL is a
+    misconfiguration, not an unset one: no forward is spawned in its place and
+    no request carries the token anywhere."""
+    monkeypatch.setenv("AGENT_URL", value.format(port=stub_agent.server_address[1]))
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(harness.subprocess, "Popen", lambda cmd, **kwargs: spawned.append(cmd))
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.has_errors()
+    assert not result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "AGENT_URL" in result.errors[0]
+    assert stub_agent.request_lines == []
+    assert spawned == []
+
+
+def test_an_agent_url_with_surrounding_spaces_is_used(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_URL", f"  http://127.0.0.1:{stub_agent.server_address[1]}/  ")
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.output == _FINAL_TEXT
+    assert stub_agent.request_lines[0] == "POST /v1/responses HTTP/1.1"
+
+
+def test_an_agent_url_outage_on_the_opening_turn_is_infra_with_no_tunnel_to_reset(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No forward was opened, so none is reset between the retries and the
+    infrastructure message cites no tunnel log."""
+    stub_agent.fail_with = 502
+    monkeypatch.setattr(harness.time, "sleep", lambda seconds: None)
+    resets: list[int] = []
+    monkeypatch.setattr(harness, "_reset_port_forward", resets.append)
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert len(stub_agent.requests) == harness._MAX_TRANSPORT_FAILURES
+    assert "tunnel log" not in result.errors[0]
+    assert resets == []
 
 
 def test_run_parses_a_multi_call_response(stub_agent: _StubAgentServer) -> None:
@@ -1160,7 +1234,7 @@ def test_a_dead_gateway_on_the_opening_tunnel_is_infra_not_an_answer(
 
 
 def test_a_tunnel_that_establishes_on_retry_reaches_the_answer(
-    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+    stub_agent: _StubAgentServer, owned_tunnel: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """One dead spawn -- the gateway pod mid-replacement -- then the answer."""
     attempts: list[int] = []
@@ -1228,8 +1302,31 @@ def test_a_pinned_port_forward_failure_stays_quiet_about_the_context(
 # transport text was returned as the answer instead of as a run class.
 
 
+class _LiveForward:
+    """Stands in for a ``kubectl port-forward`` this process spawned and that is still running."""
+
+    def poll(self) -> None:
+        return None
+
+    def terminate(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+
 @pytest.fixture
-def recorded_pf_resets(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+def owned_tunnel(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Serve the stub on ``AGENT_LOCAL_PORT`` as this run's own live forward
+    rather than through ``AGENT_URL``: the only path that resets a tunnel."""
+    port = stub_agent.server_address[1]
+    monkeypatch.delenv("AGENT_URL")
+    monkeypatch.setenv("AGENT_LOCAL_PORT", str(port))
+    monkeypatch.setitem(harness._PF_PROCESSES, port, _LiveForward())  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def recorded_pf_resets(owned_tunnel: None, monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Record every tunnel respawn without spawning a real ``kubectl``."""
     resets: list[int] = []
     monkeypatch.setattr(harness, "_reset_port_forward", resets.append)
@@ -1502,8 +1599,26 @@ def test_a_connection_dropped_in_flight_is_retried(
     assert recorded_pf_resets == [stub_agent.server_address[1]]
 
 
-def test_a_failed_respawn_is_absorbed_and_the_ceiling_still_ends_the_run(
+def test_a_dropped_connection_through_agent_url_pauses_before_the_retry(
     stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``AGENT_URL`` there is no tunnel respawn to wait on, so the retry
+    itself must give the caller's relay time to recover: two drops spent in
+    milliseconds would end a run on a blip the relay rides out."""
+    stub_agent.drop_on = frozenset({1, 2})
+    pauses: list[tuple[int, float]] = []
+    monkeypatch.setattr(harness.time, "sleep", lambda seconds: pauses.append((len(stub_agent.requests), seconds)))
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert result.output == _FINAL_TEXT
+    assert len(stub_agent.requests) == 3
+    for attempt in (1, 2):
+        assert sum(seconds for n, seconds in pauses if n == attempt) >= 1.0, pauses
+
+
+def test_a_failed_respawn_is_absorbed_and_the_ceiling_still_ends_the_run(
+    stub_agent: _StubAgentServer, owned_tunnel: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A tunnel that will not come back is the same outage, not a crash.
 
@@ -2371,6 +2486,160 @@ def test_a_timing_file_that_will_not_write_leaves_the_run_alone(
     # The temp file does not outlive the failed replace.
     assert [p.name for p in tmp_path.iterdir()] == ([] if where == "missing-dir" else ["timing.json"])
     assert not target.is_file()
+
+
+# --- the worker memory calls file (#1730) -------------------------------------
+#
+# hack/ci-eval-pr.sh sets KUBE_AGENTS_WORKER_MEMORY_FILE per repetition and
+# copies the file beside results.json. Recorded, never scored.
+
+
+def test_a_run_writes_its_worker_memory_calls_even_when_there_were_none(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An empty list, not a missing file: absence says the run was not recorded."""
+    target = tmp_path / "worker_memory_calls.json"
+    monkeypatch.setenv("KUBE_AGENTS_WORKER_MEMORY_FILE", str(target))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"v": 1, "complete": True, "gaps": [], "calls": []}
+
+
+def test_write_worker_memory_records_the_workers_calls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    target = tmp_path / "worker_memory_calls.json"
+    monkeypatch.setenv("KUBE_AGENTS_WORKER_MEMORY_FILE", str(target))
+    trajectory = [
+        {"agent": "platform", "task": "t_1", "name": "session_search", "args": {"query": "mercury"}, "result": "x" * 40, "status": "completed"},
+        {"name": "memory", "args": {"action": "read"}, "result": "front door", "status": "completed"},
+    ]
+
+    harness._write_worker_memory(AgentResult(output="", trajectory=trajectory))
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "v": 1,
+        "complete": True,
+        "gaps": [],
+        "calls": [
+            {
+                "agent": "platform",
+                "task": "t_1",
+                "tool": "session_search",
+                "status": "completed",
+                "args": '{"query": "mercury"}',
+                "result_chars": 40,
+            }
+        ],
+    }
+
+
+def test_write_worker_memory_writes_nothing_unset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("KUBE_AGENTS_WORKER_MEMORY_FILE", raising=False)
+    harness._write_worker_memory(AgentResult(output="", trajectory=[]))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_worker_memory_write_that_raises_leaves_the_run_unchanged(
+    stub_agent: _StubAgentServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("KUBE_AGENTS_WORKER_MEMORY_FILE", str(tmp_path / "worker_memory_calls.json"))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    baseline = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    def _raises(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the reader blew up")
+
+    monkeypatch.setattr(harness.worker_memory, "record", _raises)
+    (tmp_path / "worker_memory_calls.json").unlink()
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert result.output == baseline.output and result.errors == baseline.errors
+    assert "the run's worker memory calls were not written" in caplog.text and "the reader blew up" in caplog.text
+    assert not (tmp_path / "worker_memory_calls.json").exists()
+
+
+# --- the pull request lookups file (#1730) -------------------------------------
+#
+# hack/ci-eval-pr.sh sets KUBE_AGENTS_PRIOR_PRS_FILE per repetition and copies
+# the file beside results.json. Recorded, never scored.
+
+
+def test_a_run_writes_its_pull_request_lookups_even_when_it_made_none(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An empty list, not a missing file: absence says the run was not recorded."""
+    target = tmp_path / "prior_prs.json"
+    monkeypatch.setenv("KUBE_AGENTS_PRIOR_PRS_FILE", str(target))
+    monkeypatch.setenv("BENCH_GITOPS_REPO", "acme/gitops")
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"v": 1, "gitops_repo": "acme/gitops", "lookups": []}
+
+
+def test_write_prior_prs_records_the_runs_reads_of_pull_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "prior_prs.json"
+    monkeypatch.setenv("KUBE_AGENTS_PRIOR_PRS_FILE", str(target))
+    monkeypatch.setenv("BENCH_GITOPS_REPO", "acme/gitops")
+    monkeypatch.delenv("BENCH_FORGE", raising=False)
+    trajectory = [{"agent": "platform", "task": "t_1", "name": "terminal", "args": {"command": "gh pr list -R acme/gitops --state merged"}}]
+
+    harness._write_prior_prs(AgentResult(output="", trajectory=trajectory, metadata={"worker_commands": None}))
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "v": 1,
+        "gitops_repo": "acme/gitops",
+        "lookups": [
+            {
+                "agent": "platform",
+                "task": "t_1",
+                "command": "gh pr list -R acme/gitops --state merged",
+                "repo": "acme/gitops",
+                "matches_gitops_repo": True,
+            }
+        ],
+    }
+
+
+def test_write_prior_prs_writes_nothing_unset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("KUBE_AGENTS_PRIOR_PRS_FILE", raising=False)
+    harness._write_prior_prs(AgentResult(output="", trajectory=[], metadata={}))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_pull_request_lookups_write_that_raises_leaves_the_run_unchanged(
+    stub_agent: _StubAgentServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("KUBE_AGENTS_PRIOR_PRS_FILE", str(tmp_path / "prior_prs.json"))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    baseline = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    def _raises(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the matcher blew up")
+
+    monkeypatch.setattr(harness.prior_prs, "record", _raises)
+    (tmp_path / "prior_prs.json").unlink()
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert result.output == baseline.output and result.errors == baseline.errors
+    assert "the run's pull request lookups were not written" in caplog.text and "the matcher blew up" in caplog.text
+    assert not (tmp_path / "prior_prs.json").exists()
 
 
 # --- the delivered reply's shape file -----------------------------------------
@@ -3871,6 +4140,22 @@ def test_a_status_turn_429_clears_to_the_delegated_answer(
     assert result.output.endswith(_RCA_RESULT)
 
 
+def test_a_status_turn_502_through_agent_url_retries_without_a_tunnel_reset(
+    stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resets: list[int] = []
+    monkeypatch.setattr(harness, "_reset_port_forward", resets.append)
+    stub_agent.turns = [_create_turn(), _show_turn("done", body=_RCA_RESULT)]
+    stub_agent.fail_on = frozenset({2})
+    stub_agent.fail_on_status = 502
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.output.endswith(_RCA_RESULT)
+    assert len(stub_agent.requests) == 3
+    assert resets == []
+
+
 def test_a_status_turn_502_recovers_through_a_fresh_tunnel(
     stub_agent: _StubAgentServer, instant_polls: None, recorded_pf_resets: list[int]
 ) -> None:
@@ -3910,8 +4195,62 @@ def test_a_status_turn_connection_drop_is_retried_the_same_way(
     assert recorded_pf_resets == [stub_agent.server_address[1]]
 
 
-def test_a_failed_respawn_mid_wait_is_absorbed_and_the_run_still_ends_infra(
+class _ForwardThatDies:
+    """This run's ``kubectl port-forward``, live until ``dead()`` says it has exited."""
+
+    def __init__(self, dead: Callable[[], bool]) -> None:
+        self.dead = dead
+
+    def poll(self) -> int | None:
+        return 1 if self.dead() else None
+
+    def terminate(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 1
+
+
+def test_a_forward_that_dies_between_turns_sends_no_status_turn_to_whoever_took_the_port(
     stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This run's forward exits after the opening turn, and the stub left on
+    the port is now another session's listener. The first status turn and the
+    session lookup go out with no respawn before them, so the request itself
+    must refuse the port: nothing more carries the token there, and the run
+    ends infrastructure rather than an errored answer."""
+    port = stub_agent.server_address[1]
+    monkeypatch.delenv("AGENT_URL")
+    monkeypatch.setenv("AGENT_LOCAL_PORT", str(port))
+    monkeypatch.setitem(harness._PF_PROCESSES, port, _ForwardThatDies(lambda: bool(stub_agent.requests)))  # type: ignore[arg-type]
+    monkeypatch.setattr(harness, "_PF_SPAWNED", {port})
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(harness.subprocess, "Popen", lambda cmd, **kwargs: spawned.append(cmd))
+    stub_agent.turns = [_create_turn(), _show_turn("done", body=_RCA_RESULT)]
+    resets: list[int] = []
+    real_reset = harness._reset_port_forward
+
+    def _reset(local_port: int, **kwargs: Any) -> None:
+        resets.append(local_port)
+        real_reset(local_port, **kwargs)
+
+    monkeypatch.setattr(harness, "_reset_port_forward", _reset)
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert len(stub_agent.requests) == 1
+    assert stub_agent.get_auths == []
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    # The first respawn finds the port taken and ends the run there, naming
+    # the way to ride a listener on purpose, rather than spending the ceiling.
+    assert resets == [port]
+    assert "AGENT_URL" in result.errors[0]
+    assert _RCA_RESULT not in result.output
+    assert spawned == []
+
+
+def test_a_failed_respawn_mid_wait_is_absorbed_and_the_run_still_ends_infra(
+    stub_agent: _StubAgentServer, owned_tunnel: None, instant_polls: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A tunnel that will not come back is the same outage, not a crash.
 
@@ -5350,6 +5689,147 @@ def test_a_transport_exhausted_run_floors_its_purge_too(
     assert purge.endswith(" ".join(harness._shell_quote(a) for a in harness._purge_argv([_TASK_ID], floor=_FLOOR)))
 
 
+def _fan_out_capture(monkeypatch: pytest.MonkeyPatch, root: str, child: str, child_status: str = "done") -> None:
+    """A worker capture in which ``root``'s worker fanned out ``child``, which is ``child_status``."""
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, cards, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": root, "status": "done", "fanned_out": [child], "children": [child]},
+            {"task": child, "status": child_status, "fanned_out": [], "children": []},
+        ]},
+    ))
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: pytest.fail(f"archived {ids}"))
+
+
+def test_a_purge_without_a_settle_takes_the_fan_out_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1730: the paths that end a run without settling it purged only their roots, so a child a
+    worker fanned out (a Cluster Agent profile's card) stayed in that profile's digest."""
+    _fan_out_capture(monkeypatch, "t_root", "t_kid")
+    calls: list[tuple[list[str], list[str], int | None]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned), floor)))
+    harness._purge_with_fan_out(["t_root"], 5.0, _FLOOR)
+    assert calls == [(["t_root"], ["t_kid"], _FLOOR)]
+
+
+@pytest.mark.parametrize("capture", [lambda shell, cards, to: None, "raises"])
+def test_a_fan_out_that_cannot_be_read_still_purges_the_roots(monkeypatch: pytest.MonkeyPatch, capture: object) -> None:
+    """No capture (or one that raises) is the roots-only purge these paths did before, never none."""
+    def boom(shell, cards, to):
+        raise RuntimeError("board gone")
+
+    monkeypatch.setattr(harness.worker_trajectory, "capture", boom if capture == "raises" else capture)
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+    harness._purge_with_fan_out(["t_root"], 5.0, None)
+    assert calls == [(["t_root"], [])]
+
+
+def test_a_fanned_out_child_still_running_is_archived_before_the_purge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A card that ended can have a child that has not; the purge keeps a running card, so it is
+    archived first, as the session-door path always did."""
+    _fan_out_capture(monkeypatch, "t_root", "t_kid", child_status="running")
+    order: list[str] = []
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: order.append(f"archive {ids}"))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: order.append(f"purge {ids} {list(fanned)}"))
+    harness._purge_with_fan_out(["t_root"], 5.0, _FLOOR)
+    assert order == ["archive ['t_kid']", "purge ['t_root'] ['t_kid']"]
+
+
+def test_a_path_whose_board_just_failed_skips_the_fan_out_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``read_fan_out=False``: no capture (it would most likely fail too), the roots-only purge."""
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda *a: pytest.fail("read the fan-out"))
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+    harness._purge_with_fan_out(["t_root"], 5.0, None, read_fan_out=False)
+    assert calls == [(["t_root"], [])]
+
+
+def test_no_cards_is_no_purge(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness, "_purge_card_state", lambda *a, **k: pytest.fail("purged nothing"))
+    harness._purge_with_fan_out([], 5.0, None)
+
+
+def test_an_infra_status_turn_purges_the_cards_its_worker_fanned_out(
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The status-turn infrastructure path ends the run unsettled; its purge follows the fan-out now."""
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("done")]
+    stub_agent.fail_on = frozenset({2})
+    stub_agent.fail_on_status = 502
+    stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    _fan_out_capture(monkeypatch, _TASK_ID, "t_cluster_kid")
+    # The give-up paths archive an outstanding root first; what is purged is the point here.
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: None)
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert calls == [([_TASK_ID], ["t_cluster_kid"])]
+
+
+def test_a_transport_exhausted_run_purges_the_cards_its_worker_fanned_out(
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("done")]
+    stub_agent.fail_on = frozenset(range(2, 2 + harness._MAX_TRANSPORT_FAILURES))
+    stub_agent.fail_on_status = 429
+    _fan_out_capture(monkeypatch, _TASK_ID, "t_cluster_kid")
+    # The give-up paths archive an outstanding root first; what is purged is the point here.
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: None)
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert calls == [([_TASK_ID], ["t_cluster_kid"])]
+
+
+@pytest.mark.parametrize("give_up", ["infra_status_turn", "transport_exhausted"])
+def test_a_root_still_running_is_archived_before_a_give_up_purge(
+    give_up: str,
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A still-running root is kept by the purge, and could file a child no purge knows about
+    (the #1730 leak): both status-turn give-up paths archive it before purging."""
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("running")]
+    if give_up == "infra_status_turn":
+        stub_agent.fail_on = frozenset({2})
+        stub_agent.fail_on_status = 502
+        stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    else:
+        stub_agent.fail_on = frozenset(range(2, 2 + harness._MAX_TRANSPORT_FAILURES))
+        stub_agent.fail_on_status = 429
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, cards, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": _TASK_ID, "status": "running", "fanned_out": ["t_cluster_kid"], "children": ["t_cluster_kid"]},
+            {"task": "t_cluster_kid", "status": "done", "fanned_out": [], "children": []},
+        ]},
+    ))
+    order: list[str] = []
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: order.append(f"archive {list(ids)}"))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: order.append(f"purge {list(ids)} {list(fanned)}"))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert order[0] == f"archive {[_TASK_ID]}", order
+    assert order[-1] == f"purge {[_TASK_ID]} ['t_cluster_kid']", order
+
+
 def test_an_infra_status_turn_floors_its_purge_too(
     stub_agent: _StubAgentServer,
     instant_polls: None,
@@ -6057,8 +6537,10 @@ def test_extract_infra_failure_reason():
     assert harness._extract_infra_failure_reason(None) is None
 
 
-def test_rate_limit_reason_prefix_matches_guardrail_constant():
-    """_RATE_LIMIT_REASON_PREFIX must exactly match the guardrail exit constant."""
+def _load_guardrail_patch():
+    """deploy/docker/patches/kanban_guardrail_exit.py, loaded the way local unittest
+    discovery loads it: the patches dir on sys.path, so its bare-name
+    ``kanban_ownership`` fallback import resolves."""
     import importlib.util
     import pathlib
     import sys
@@ -6071,6 +6553,12 @@ def test_rate_limit_reason_prefix_matches_guardrail_constant():
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
+
+
+def test_rate_limit_reason_prefix_matches_guardrail_constant():
+    """_RATE_LIMIT_REASON_PREFIX must exactly match the guardrail exit constant."""
+    mod = _load_guardrail_patch()
 
     assert harness._RATE_LIMIT_REASON_PREFIX == mod.RATE_LIMIT_REASON_PREFIX
     reason_line = mod.rate_limit_block_reason("rate_limit", "429")
@@ -6078,14 +6566,7 @@ def test_rate_limit_reason_prefix_matches_guardrail_constant():
 
 
 def test_guardrail_block_kind_matches_the_patch_constant():
-    import importlib.util
-    import pathlib
-
-    path = pathlib.Path(__file__).resolve().parents[2] / "deploy/docker/patches/kanban_guardrail_exit.py"
-    spec = importlib.util.spec_from_file_location("kanban_guardrail_exit", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _load_guardrail_patch()
     assert harness._GUARDRAIL_BLOCK_KIND == mod.RATE_LIMIT_BLOCK_KIND
 
 

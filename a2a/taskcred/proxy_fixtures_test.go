@@ -503,6 +503,8 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(refused("a target with a location and no cluster", projectTarget(`{"project":"proj-a","location":"us-central1"}`)))
 	add(refused("a target with a cluster and no location", projectTarget(`{"project":"proj-a","cluster":"cluster-a"}`)))
 	add(refused("a target with a location, an empty cluster key", projectTarget(`{"project":"proj-a","location":"us-central1","cluster":""}`)))
+	add(refused("a target with an empty location key, a cluster", projectTarget(`{"project":"proj-a","location":"","cluster":"cluster-a"}`)))
+	add(refused("a project target with repo_read", projectTarget(`{"project":"proj-a"},"repo_read":true`)))
 	add(refused("a target with no project", projectTarget(`{"location":"us-central1","cluster":"cluster-a"}`)))
 	add(refused("a project target with an empty project", projectTarget(`{"project":""}`)))
 	add(refused("an empty target object", projectTarget(`{}`)))
@@ -613,7 +615,8 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 
 	// The child script (#8282): optional, read by both verifiers, only at
 	// the read tier, never beside a trigger or interactive, and refused when
-	// present and malformed or empty. Nothing mints it yet.
+	// present and malformed or empty. The dispatcher mints it on a script
+	// child's credential.
 	childScriptJSON := `"child_script":"drift-record"`
 	childScriptClaims := *wantClaims
 	childScriptClaims.ChildScript = "drift-record"

@@ -13,7 +13,7 @@ interface::
         "verdict": "red" | "green" | "infra" | "not_evaluated",
         "cases": [{"case", "outcome", "cls", "also_failing_prs",
                    "pass_rate_30d", "reason", "excerpt", "rep_n", "do",
-                   "admitted", "reps"}],
+                   "admitted", "reps", "replay"}],
         "matches_incident": bool,
         # run-level detail: "setup_death", "storm_reps", "ceiling_reps", "cls",
         # "do", "not_evaluated"
@@ -269,6 +269,17 @@ REP_CEILING = "ceiling"
 REP_FIXTURE = "fixture"
 REP_FORGE = "forge"
 REP_DEPENDENT = "dependent"
+# A repetition's `replay` marker (SCHEMA.md, `reps[].replay`; collect.py's
+# REPLAY_* names): some of its model requests were answered from the replay
+# cache, or whether any were could not be read, with the reason. Labelling
+# only: no rule above or below reads it.
+REP_REPLAY_KEY = "replay"
+REPLAY_STATE_KEY = "state"
+REPLAY_REASON_KEY = "reason"
+REPLAY_STATE_SERVED = "served"
+REPLAY_SERVED_REQUESTS_KEY = "served_requests"
+REPLAY_STATE_UNAVAILABLE = "unavailable"
+REPLAY_REASON_UNRECOGNISED = "unrecognised"
 # Memo bounds for the per-run derivations and the 30-day pass rates.
 RUN_CACHE_MAX = 4096
 RATE_CACHE_MAX = 8
@@ -406,6 +417,14 @@ def task_reps(task: dict) -> list[dict]:
     return []
 
 
+# The note a stored-report miss appends to its reason: the finding ids the stored
+# document held (bench/kube_agents_bench/verifiers.py stored_ids_note). The ids are
+# eval-fleet resource names, and one can hold a phrase the patterns below read as
+# the harness's own wording (`deployment-rate-limiter` and `rate.?limit`). So those
+# patterns read the reason with the note taken out, closed or cut off by a trim.
+STORED_IDS_NOTE_RE = re.compile(r" \((?:its finding ids: [^)]*|its document holds no finding)(?:\)|$)")
+
+
 def rep_kind(rep: dict) -> str:
     """'pass' | 'fail' | 'storm' | 'ceiling' | 'fixture' | 'forge' | 'dependent' -- the adjudicator's
     kinds. A storm rep is one the harness could not grade: an infra verdict,
@@ -436,13 +455,13 @@ def rep_kind(rep: dict) -> str:
         return REP_FORGE
     if result != "infra" and reason.startswith(FORGE_SAFEGUARD_MARKER):
         return REP_FORGE
-    if result != "infra" and "KUBE_AGENTS_INFRA_FAILURE" not in reason and REPLAY_ERROR_RE.search(reason):
+    if result != "infra" and "KUBE_AGENTS_INFRA_FAILURE" not in reason and REPLAY_ERROR_RE.search(STORED_IDS_NOTE_RE.sub("", reason)):
         return REP_FAIL
     if result == "infra":
         return REP_STORM
     if RUNG_2_ERRORED_PHRASE in reason:
         return REP_FAIL
-    if STORM_REASON_RE.search(reason):
+    if STORM_REASON_RE.search(STORED_IDS_NOTE_RE.sub("", reason)):
         return REP_STORM
     return REP_FAIL
 
@@ -938,6 +957,34 @@ def _health_fields(health_at: dict | None) -> tuple[str | None, str | None, set]
     return state, condition, named
 
 
+def replay_of(task: dict) -> dict | None:
+    """The case's replay marker from its repetitions' `replay` keys:
+    ``{"served": bool, "served_requests": int, "unavailable": [reason, ...]}``,
+    ``served`` true when any repetition was served from replay,
+    ``served_requests`` the requests served from replay summed over those
+    repetitions, and ``unavailable`` the distinct reasons of those whose
+    counts could not be read, sorted. None when no repetition carries the
+    key: every request went live, or replay was off."""
+    served = False
+    served_requests = 0
+    reasons = set()
+    for rep in task_reps(task):
+        replay = rep.get(REP_REPLAY_KEY)
+        if not isinstance(replay, dict):
+            continue
+        if replay.get(REPLAY_STATE_KEY) == REPLAY_STATE_SERVED:
+            served = True
+            count = replay.get(REPLAY_SERVED_REQUESTS_KEY)
+            if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                served_requests += count
+        elif replay.get(REPLAY_STATE_KEY) == REPLAY_STATE_UNAVAILABLE:
+            reason = replay.get(REPLAY_REASON_KEY)
+            reasons.add(reason if isinstance(reason, str) and reason else REPLAY_REASON_UNRECOGNISED)
+    if not served and not reasons:
+        return None
+    return {"served": served, "served_requests": served_requests, "unavailable": sorted(reasons)}
+
+
 def classify_case(task: dict, run: dict, others: list[dict], admitted: frozenset | None, health_at: dict | None, rates: dict, run_storm: bool, nightly: list[dict] = ()) -> dict:
     name = str(task.get("name"))
     counts = rep_counts(task)
@@ -1004,6 +1051,7 @@ def classify_case(task: dict, run: dict, others: list[dict], admitted: frozenset
         "admitted": is_admitted,
         "reps": counts,
         "nightly_failed_recent": nightly_failed_recent(name, run, nightly),
+        "replay": replay_of(task),
     }
 
 

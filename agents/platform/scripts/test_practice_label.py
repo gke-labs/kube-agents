@@ -142,11 +142,11 @@ class PracticeLabelTest(unittest.TestCase):
 
     def run_verb(self, *, switch="practice", state="open", author="kube-agents[bot]", diff=None, labels=(),
                  rules=ALLOW_DEV, env="dev", items=None, read_code=0, target="main", moved=False,
-                 later=None, read_raises=None, dm_refusal=None):
+                 later=None, read_raises=None, dm_refusal=None, source="platform-agent/raise-pdb"):
         view = {
             "proposal": {
                 "state": state, "author": author, "labels": list(labels), "target": target, "sourceRevision": "a" * 40,
-                "source": "platform-agent/raise-pdb",
+                "source": source,
             },
             "diff": diff_adding(PATH, TEXT) if diff is None else diff,
         }
@@ -413,6 +413,289 @@ class PracticeLabelTest(unittest.TestCase):
     def test_the_verb_is_a_routed_write(self):
         self.assertIn("proposal-practice-label", vcs_broker.VCS_VERBS)
         self.assertIn("proposal-practice-label", vcs_broker.WRITE_VERBS)
+
+    def test_a_schedules_proposal_is_never_labelled(self):
+        # docs/designs/unattended-write-permit.md, row 13, rule (a).
+        held = vcs_broker.SCHEDULE_HEAD_LABEL_REASON
+        unread = vcs_broker.SCHEDULE_HEAD_UNREAD_REASON
+        cases = (
+            ("platform-agent/schedule", held),
+            ("platform-agent/schedule/drift", held),
+            ("platform-agent/schedule/drift/fix-1", held),
+            ("refs/heads/platform-agent/schedule/drift/fix-1", held),
+            ("platform-agent/schedule/drift/../x", held),
+            ("platform-agent/Schedule/drift/fix-1", held),
+            ("", unread),
+            ("  ", unread),
+            (None, unread),
+            ("refs/pull/7/head", unread),
+            ("refs/heads/", unread),
+        )
+        for switch in ("practice", "on"):
+            for source, reason in cases:
+                with self.subTest(switch=switch, source=source):
+                    self.reads = []
+                    answer, calls = self.run_verb(switch=switch, source=source)
+                    self.assertFalse(answer["labelled"], answer)
+                    self.assertIsNone(answer["label"])
+                    self.assertEqual(answer["reason"], reason)
+                    self.assertEqual((self.writes(calls), self.reads), ([], []))
+
+    def test_a_schedules_proposal_loses_a_label_it_carries(self):
+        answer, calls = self.run_verb(source="platform-agent/schedule/drift/fix-1", labels=[ae.PRACTICE_LABEL])
+        self.assertFalse(answer["labelled"], answer)
+        self.assertEqual(self.writes(calls), [("proposal-update", {"number": 7, "labelsRemove": [ae.PRACTICE_LABEL]})])
+
+    def test_switch_off_answers_off_for_a_schedules_proposal_too(self):
+        answer, calls = self.run_verb(switch="off", source="platform-agent/schedule/drift/fix-1")
+        self.assertEqual(answer["reason"], "KUBEAGENTS_AUTOMERGE is off")
+        self.assertEqual((self.writes(calls), self.reads), ([], []))
+
+    def test_a_branch_beside_the_schedule_namespace_is_labelled(self):
+        for source in ("platform-agent/schedules-raise-pdb", "platform-agent/schedule-x", "platform-agent/x/schedule/y"):
+            with self.subTest(source=source):
+                answer, _ = self.run_verb(source=source)
+                self.assertTrue(answer["labelled"], answer)
+
+
+class ScheduleBranchTest(unittest.TestCase):
+    """`schedule_branch_reserved`: row 7's normal form of a ref."""
+
+    def test_the_namespace_and_each_name_below_it_are_reserved(self):
+        for ref in (
+            "platform-agent/schedule",
+            "platform-agent/schedule/drift",
+            "platform-agent/schedule/drift/fix-1",
+            "refs/heads/platform-agent/schedule",
+            "refs/heads/platform-agent/schedule/drift/fix-1",
+            " platform-agent/schedule/drift ",
+            "platform-agent/schedule/",
+        ):
+            with self.subTest(ref=ref):
+                self.assertTrue(vcs_broker.schedule_branch_reserved(ref))
+
+    def test_another_spelling_of_a_schedules_branch_is_reserved(self):
+        for ref in (
+            "platform-agent/Schedule/x",
+            "Platform-Agent/SCHEDULE",
+            "platform-agent//schedule/x",
+            "platform-agent/schedule//x",
+            "platform-agent/./schedule/x",
+            "/platform-agent/schedule/x",
+        ):
+            with self.subTest(ref=ref):
+                self.assertTrue(vcs_broker.schedule_branch_reserved(ref))
+
+    def test_a_ref_with_two_dots_counts_as_reserved(self):
+        for ref in ("platform-agent/schedule/drift/../x", "platform-agent/x/../schedule/y", "main..x"):
+            with self.subTest(ref=ref):
+                self.assertTrue(vcs_broker.schedule_branch_reserved(ref))
+
+    def test_every_other_branch_passes(self):
+        for ref in (
+            "main",
+            "platform-agent/fix",
+            "platform-agent/schedules",
+            "platform-agent/schedule-x",
+            "platform-agent/x/schedule/y",
+            "platform-agent/.schedule/x",
+            "schedule/x",
+            "refs/heads/platform-agent/fix",
+            "refs/heads/refs/heads/platform-agent/schedule/x",
+            "heads/platform-agent/schedule/x",
+            "refs/pull/7/head",
+            "",
+        ):
+            with self.subTest(ref=ref):
+                self.assertFalse(vcs_broker.schedule_branch_reserved(ref))
+
+
+class ScheduleStreamBranchTest(unittest.TestCase):
+    """`under_schedule_stream`: the half of row 7 that admits, for one stream."""
+
+    UNDER_DRIFT = (
+        "platform-agent/schedule/drift/fix-1",
+        "refs/heads/platform-agent/schedule/drift/fix-1",
+        "platform-agent/schedule/drift/2026/fix-1",
+        "platform-agent/schedule/drift/Fix_1.patch",
+    )
+    NOT_UNDER_DRIFT = {
+        "another stream": (
+            "platform-agent/schedule/audit/fix-1",
+            "refs/heads/platform-agent/schedule/audit/fix-1",
+            "platform-agent/schedule/audit/drift/fix-1",
+        ),
+        "a stream whose name starts the same": (
+            "platform-agent/schedule/drift-audit/fix-1",
+            "platform-agent/schedule/driftx/fix-1",
+            "platform-agent/schedule/drift-canary/fix-1",
+        ),
+        "nothing below the stream": (
+            "platform-agent/schedule",
+            "platform-agent/schedule/",
+            "platform-agent/schedule/drift",
+            "platform-agent/schedule/drift/",
+            "refs/heads/platform-agent/schedule/drift",
+        ),
+        "a branch beside the namespace": (
+            "main",
+            "platform-agent/fix",
+            "platform-agent/schedules-fix",
+            "platform-agent/schedule-drift/fix-1",
+            "platform-agent/x/schedule/drift/fix-1",
+            "schedule/drift/fix-1",
+            "drift/fix-1",
+            "",
+        ),
+        "two dots": (
+            "platform-agent/schedule/drift/../audit/fix-1",
+            "platform-agent/schedule/drift/..",
+            "platform-agent/schedule/drift/fix..1",
+            "platform-agent/schedule/audit/../drift/fix-1",
+            "platform-agent/../platform-agent/schedule/drift/fix-1",
+        ),
+        "another letter case": (
+            "platform-agent/schedule/Drift/fix-1",
+            "platform-agent/Schedule/drift/fix-1",
+            "Platform-Agent/schedule/drift/fix-1",
+            "REFS/HEADS/platform-agent/schedule/drift/fix-1",
+        ),
+        "an empty part or a dot part": (
+            "platform-agent/schedule/drift//fix-1",
+            "platform-agent/schedule//drift/fix-1",
+            "platform-agent//schedule/drift/fix-1",
+            "platform-agent/schedule/drift/./fix-1",
+            "platform-agent/schedule/drift/a//fix-1",
+            "platform-agent/schedule/drift/a/./fix-1",
+            "platform-agent/schedule/./drift/fix-1",
+            "platform-agent/schedule/drift/fix-1/",
+            "platform-agent/schedule/drift/fix-1/.",
+            "/platform-agent/schedule/drift/fix-1",
+        ),
+        "white space around the name": (
+            " platform-agent/schedule/drift/fix-1",
+            "platform-agent/schedule/drift/fix-1 ",
+            "platform-agent/schedule/drift/fix-1\n",
+            "\tplatform-agent/schedule/drift/fix-1",
+            "platform-agent/schedule/drift/fix-1\r",
+            "\x0cplatform-agent/schedule/drift/fix-1",
+            "platform-agent/schedule/drift/fix-1\u00a0",
+            "refs/heads/ platform-agent/schedule/drift/fix-1",
+        ),
+        "a ref that is no bare branch after one strip": (
+            "refs/heads/refs/heads/platform-agent/schedule/drift/fix-1",
+            "platform-agent/refs/heads/schedule/drift/fix-1",
+            "platform-agent/schedule/refs/heads/drift/fix-1",
+            "x/refs/heads/platform-agent/schedule/drift/fix-1",
+            "heads/platform-agent/schedule/drift/fix-1",
+            "refs/tags/platform-agent/schedule/drift/fix-1",
+            "refs/remotes/origin/platform-agent/schedule/drift/fix-1",
+            "refs/pull/7/head",
+            "origin/platform-agent/schedule/drift/fix-1",
+        ),
+    }
+    NO_STREAM_NAME = {
+        "no text": (None, 7, b"drift", ["drift"]),
+        "empty": ("",),
+        "a capital": ("Drift", "DRIFT"),
+        "white space": ("drift ", " drift", "drift\n", "dri ft"),
+        "a hyphen at an end": ("-drift", "drift-", "-"),
+        "a slash": ("a/b", "drift/", "/drift", "drift/fix-1"),
+        "a dot": (".", "..", "a.b", "drift."),
+        "another character": ("drift_1", "drift*", "dr%69ft", "drift\\x", "drıft", "drift\x00"),
+        "a digit that is not ASCII": ("\u0663a", "a\u0663a", "a\u0663"),
+        "longer than a label": ("a" * 64, "a" * 200),
+    }
+
+    def under(self, ref, stream="drift"):
+        return vcs_broker.under_schedule_stream(ref, stream)
+
+    def test_a_branch_below_the_streams_prefix_is_under_it(self):
+        for ref in self.UNDER_DRIFT:
+            with self.subTest(ref=ref):
+                self.assertIs(True, self.under(ref))
+        for stream in ("a", "7", "compliance-audit", "obtainability-audit-2", "a" * 63):
+            with self.subTest(stream=stream):
+                self.assertIs(True, self.under(f"platform-agent/schedule/{stream}/x", stream))
+                self.assertIs(True, self.under(f"refs/heads/platform-agent/schedule/{stream}/x", stream))
+
+    def test_each_other_ref_is_under_no_prefix_of_the_stream(self):
+        for reason, refs in self.NOT_UNDER_DRIFT.items():
+            for ref in refs:
+                with self.subTest(reason=reason, ref=ref):
+                    self.assertIs(False, self.under(ref))
+
+    def test_the_answer_is_for_that_stream_alone(self):
+        streams = ("drift", "drift-audit", "drift-canary", "driftx", "audit", "d")
+        for owner in streams:
+            ref = f"platform-agent/schedule/{owner}/fix-1"
+            for stream in streams:
+                with self.subTest(ref=ref, stream=stream):
+                    self.assertIs(owner == stream, self.under(ref, stream))
+
+    def test_a_stream_that_is_no_stream_name_has_no_branch(self):
+        for reason, streams in self.NO_STREAM_NAME.items():
+            for stream in streams:
+                refs = ["platform-agent/schedule/drift/fix-1", "platform-agent/schedule//fix-1", "platform-agent/schedule/fix-1"]
+                # The ref that spells the stream, also for one that is no text.
+                refs += [f"platform-agent/schedule/{stream}/fix-1", f"platform-agent/schedule/{stream}fix-1"]
+                for ref in refs:
+                    with self.subTest(reason=reason, stream=stream, ref=ref):
+                        self.assertIs(False, self.under(ref, stream))
+
+    def test_a_ref_that_is_no_text_is_under_no_prefix(self):
+        for ref in (None, 7, b"platform-agent/schedule/drift/fix-1", ["platform-agent/schedule/drift/fix-1"]):
+            with self.subTest(ref=ref):
+                self.assertIs(False, self.under(ref))
+
+    def test_each_ref_under_a_stream_is_reserved_for_schedules(self):
+        # The two halves of row 7 agree: a branch that a schedule's permit can
+        # reach is one that a task without that permit is refused.
+        refs = list(self.UNDER_DRIFT) + [ref for refs in self.NOT_UNDER_DRIFT.values() for ref in refs]
+        admitted = [ref for ref in refs if self.under(ref)]
+        self.assertEqual(sorted(self.UNDER_DRIFT), sorted(admitted))
+        for ref in admitted:
+            with self.subTest(ref=ref):
+                self.assertTrue(vcs_broker.schedule_branch_reserved(ref))
+
+    def test_the_stream_name_form_is_the_verifiers_and_the_brokers(self):
+        import itertools
+        import re
+
+        import credential_proxy
+        import task_credential
+
+        def brokers(name):
+            return (
+                re.fullmatch(credential_proxy._REPORT_AUDIT_ID, name) is not None
+                and len(name) <= credential_proxy.UNATTENDED_WRITE_SCHEDULE_NAME_MAX
+            )
+
+        names = ["".join(letters) for size in range(4) for letters in itertools.product("a7-A./ \n", repeat=size)]
+        names += ["a" * size for size in (62, 63, 64, 65)]
+        names += ["a" + "-" * 61 + "a", "a" + "-" * 62 + "a", "a" * 62 + "-", "-" + "a" * 62]
+        names += [name for streams in self.NO_STREAM_NAME.values() for name in streams if isinstance(name, str)]
+        # Each printable ASCII character alone and inside a name.
+        names += [form.format(chr(code)) for code in range(32, 127) for form in ("{}", "a{}a")]
+        for name in names:
+            with self.subTest(name=name):
+                ours = vcs_broker.SCHEDULE_STREAM_NAME_RE.fullmatch(name) is not None
+                self.assertEqual(task_credential._is_label(name), ours)
+                self.assertEqual(brokers(name), ours)
+
+    def test_nothing_calls_the_rule_yet(self):
+        # A count of the call text in these two modules: a comment with that
+        # text counts too. The change that makes the gate read the permit adds
+        # the first call. It removes this test, and it changes the words "no
+        # request reaches the function" of the conformance row and "no route
+        # calls the rule yet" of its README cell.
+        import inspect
+
+        import credential_proxy
+
+        call = "under_schedule_stream("
+        self.assertEqual(1, inspect.getsource(vcs_broker).count(call))
+        self.assertEqual(0, inspect.getsource(credential_proxy).count(call))
 
 
 class PracticeRulesTest(unittest.TestCase):
@@ -815,6 +1098,113 @@ class PracticeDecisionMemoryHoldbackTest(unittest.TestCase):
                 self.assertIsNone(answer["label"])
                 self.assertEqual(answer["reason"], vcs_broker.DECISION_MEMORY_HOLDBACK_ERROR_REASON)
                 self.assertFalse(any(c[0] == "label-ensure" for c in calls))
+
+
+class ScheduleProposalRiskLabelTest(unittest.TestCase):
+    """`proposal_risk_label`, the label write a `publish` and a `proposal-create`
+    reach: rule (a) of row 13 of docs/designs/unattended-write-permit.md."""
+
+    class StatusForge(FakeForge):
+        commit_statuses = True
+
+        def commit_status_set(self, api, repo, payload):
+            self.calls.append(("commit-status", (payload["context"], payload["state"])))
+            return {}
+
+    GREEN = ("commit-status", (vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT, "success"))
+
+    def run_verb(self, source, *, switch="practice", labels=(), granted=True, verb="proposal_risk_label"):
+        rc = vcs_broker.risk_classifier
+        proposal = {
+            "state": "open", "author": "kube-agents[bot]", "labels": list(labels), "target": "main",
+            "sourceRevision": "a" * 40, "source": source,
+        }
+        verdict = rc.ClassificationResult(
+            risk_level=rc.RISK_LOW, blast_radius=rc.BLAST_LOW, revertability=rc.REVERT_EASY,
+            disruptiveness=rc.DISRUPT_NONE, supported=True, effective_changes=True,
+        )
+        forge = self.StatusForge({"proposal": proposal})
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        broker = vcs_broker.VcsBroker(Path(tmp.name) / "scratch", git_runner=mock.Mock(), automerge_switch=lambda: switch)
+        bound = types.SimpleNamespace(forge=forge, repo="acme/infra", api=None, stamp=lambda r: r, whoami=lambda: "kube-agents[bot]")
+        # The rules grant the switch's label, or (not `granted`) grant nothing
+        # while the recipe check passes, which keeps a carried label.
+        evaluated = mock.Mock(return_value=(ae.LABEL_FOR_SWITCH[switch], "") if granted else (None, "no rule grants it"))
+        with (
+            mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+            mock.patch.object(broker, "_bind", return_value=bound),
+            mock.patch.object(broker, "_classify_proposal_from_git", return_value=(proposal, verdict, [], False)),
+            mock.patch.object(broker, "_risk_proposal_provenance", return_value=(True, "", "main")),
+            mock.patch.object(broker, "_evaluate_risk_automerge", evaluated),
+            mock.patch.object(broker, "_is_recognized_recipe_proposal", return_value=False),
+            mock.patch.object(broker, "_practice_refusal", return_value=None),
+        ):
+            answer = getattr(broker, verb)({"repository": "acme/infra", "number": 7, "expected_head_sha": "a" * 40})
+        return answer, [c for c in forge.calls if c[0] != "proposal-view"], evaluated
+
+    def added(self, calls):
+        return [label for c in calls if c[0] == "proposal-update" for label in c[1].get("labelsAdd", ())]
+
+    def removed(self, calls):
+        return [label for c in calls if c[0] == "proposal-update" for label in c[1].get("labelsRemove", ())]
+
+    def test_a_branch_beside_the_schedule_namespace_gets_its_auto_merge_label(self):
+        for switch in ("practice", "on"):
+            with self.subTest(switch=switch):
+                answer, calls, evaluated = self.run_verb("platform-agent/schedules-raise-pdb", switch=switch)
+                self.assertEqual(answer["label"], ae.LABEL_FOR_SWITCH[switch], answer)
+                self.assertIn(ae.LABEL_FOR_SWITCH[switch], self.added(calls))
+                self.assertEqual(self.GREEN in calls, switch == "on", calls)
+                evaluated.assert_called_once()
+
+    def test_a_schedules_proposal_gets_its_risk_label_and_no_auto_merge_label(self):
+        cases = (
+            ("platform-agent/schedule/drift/fix-1", vcs_broker.SCHEDULE_HEAD_LABEL_REASON),
+            ("refs/heads/platform-agent/schedule/drift/fix-1", vcs_broker.SCHEDULE_HEAD_LABEL_REASON),
+            ("", vcs_broker.SCHEDULE_HEAD_UNREAD_REASON),
+            (None, vcs_broker.SCHEDULE_HEAD_UNREAD_REASON),
+            ("refs/pull/7/head", vcs_broker.SCHEDULE_HEAD_UNREAD_REASON),
+        )
+        for switch in ("practice", "on"):
+            for source, reason in cases:
+                with self.subTest(switch=switch, source=source):
+                    answer, calls, evaluated = self.run_verb(source, switch=switch)
+                    self.assertFalse(answer["labelled"], answer)
+                    self.assertIsNone(answer["label"])
+                    self.assertEqual(answer["reason"], reason)
+                    self.assertEqual(self.added(calls), [answer["risk_label"]])
+                    self.assertNotIn(self.GREEN, calls)
+                    evaluated.assert_not_called()
+
+    def test_a_schedules_proposal_loses_a_reserved_label_it_carries(self):
+        # The rules grant nothing and the recipe check passes: a proposal
+        # beside the namespace keeps the label it carries, a schedule's loses it.
+        answer, calls, _ = self.run_verb("platform-agent/raise-pdb", labels=[ae.PRACTICE_LABEL], granted=False)
+        self.assertEqual(self.removed(calls), [], calls)
+        answer, calls, _ = self.run_verb("platform-agent/schedule/drift/fix-1", labels=[ae.PRACTICE_LABEL], granted=False)
+        self.assertEqual(self.removed(calls), [ae.PRACTICE_LABEL], calls)
+
+    def test_the_on_label_comes_off_a_schedules_proposal_under_a_pending_status(self):
+        answer, calls, _ = self.run_verb("platform-agent/schedule/drift/fix-1", switch="on", labels=[ae.AUTOMERGE_LABEL])
+        self.assertEqual(self.removed(calls), [ae.AUTOMERGE_LABEL], calls)
+        self.assertIn(("commit-status", (vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT, "pending")), calls)
+        self.assertNotIn(self.GREEN, calls)
+
+    def test_the_read_verb_offers_no_label_for_a_schedules_proposal(self):
+        for switch in ("practice", "on"):
+            with self.subTest(switch=switch):
+                answer, _, _ = self.run_verb("platform-agent/schedules-raise-pdb", switch=switch, verb="proposal_classify_risk")
+                self.assertEqual(answer["automerge"]["would_label"], ae.LABEL_FOR_SWITCH[switch], answer["automerge"])
+                answer, calls, evaluated = self.run_verb(
+                    "platform-agent/schedule/drift/fix-1", switch=switch, verb="proposal_classify_risk"
+                )
+                self.assertFalse(answer["automerge"]["eligible_for_automerge"], answer["automerge"])
+                self.assertIsNone(answer["automerge"]["would_label"])
+                self.assertEqual(answer["automerge"]["reason"], vcs_broker.SCHEDULE_HEAD_LABEL_REASON)
+                self.assertEqual(calls, [])
+                evaluated.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

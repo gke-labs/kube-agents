@@ -28,9 +28,10 @@ import (
 // so every test is also a test that the dispatcher is its only writer.
 
 const (
-	adminUser = "admin"
-	adminPass = "admin-pw"
-	workerPW  = "worker-pw"
+	adminUser           = "admin"
+	adminPass           = "admin-pw"
+	workerPW            = "worker-pw"
+	taskSubjectWildcard = "a2a.tasks.*.*.*"
 )
 
 // testConfig is the dispatcher's process settings at test speed.
@@ -65,11 +66,11 @@ func testProfile(name string, concurrency int, tiers ...string) lib.DispatchProf
 // the offer as whole seconds, so they can go no lower.
 func testDispatchConfig(ceiling int, profiles ...lib.DispatchProfile) lib.DispatchConfig {
 	// The operator's shape: disjoint reserves of about a third each, child
-	// first, leaving at least one shared slot (ceiling 1: none, 2: child 1,
-	// 3: 1 and 1, 6: 2 and 2).
-	third := max(1, (ceiling+2)/3)
-	child := min(third, ceiling-1)
-	interactive := min(third, ceiling-1-child)
+	// first and rounded up, interactive rounded to the nearest, leaving at
+	// least one shared slot (ceiling 1: none, 2: child 1, 3: 1 and 1, 6: 2
+	// and 2, 7: 3 and 2).
+	child := min(max(1, (ceiling+2)/3), ceiling-1)
+	interactive := min(max(1, (ceiling+1)/3), ceiling-1-child)
 	return lib.DispatchConfig{Version: "test", Namespace: "kube-agents", ProfileNamespace: "kube-agents-profiles", Ceiling: ceiling, InteractiveReserve: interactive, ChildReserve: child,
 		LeaseSeconds: 3, RenewSeconds: 1, RestartGraceSeconds: 2, AcceptTimeoutSeconds: 1, Profiles: profiles}
 }
@@ -193,10 +194,8 @@ func newBusWith(t *testing.T, extra []*natsserver.User, pods ...string) *bus {
 		t.Fatal(err)
 	}
 	b.gateway = b.connect("gateway")
-	for _, class := range []string{lib.TaskClassEvents, lib.TaskClassSupervisor} {
-		if _, err := b.admin.Subscribe("a2a.tasks.*.*."+class, b.onEvent); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := b.admin.Subscribe(taskSubjectWildcard, b.onEvent); err != nil {
+		t.Fatal(err)
 	}
 	return b
 }
@@ -225,7 +224,7 @@ func (b *bus) onEvent(msg *nats.Msg) {
 		return
 	}
 	_, _, class, ok := lib.ParseTaskSubject(msg.Subject)
-	if !ok {
+	if !ok || (class != lib.TaskClassEvents && class != lib.TaskClassSupervisor) {
 		return
 	}
 	var su lib.StatusUpdate
@@ -776,7 +775,7 @@ func (w *fakeWorker) work(ctx context.Context, cancel context.CancelFunc, m lib.
 func (w *fakeWorker) finish(taskID string, state lib.TaskState) {
 	w.terminal(taskID, state)
 	if !w.skipFinal {
-		w.publish(lib.DispatchLeaseSubject(w.profile, w.tier, w.pod), lib.LeaseRenewal{TaskID: taskID, Final: true})
+		w.publish(lib.DispatchLeaseSubject(w.profile, w.tier, w.pod), lib.LeaseRenewal{TaskID: taskID, Final: true, State: state})
 	}
 }
 

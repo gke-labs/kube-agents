@@ -420,6 +420,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with $tuning.profiles }}
+      {{- if hasKey . "scriptReserve" }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.harness.tuning.profiles.scriptReserve" "path" (list "harness" "tuning" "profiles") "field" "scriptReserve") }}
+      {{- end }}
       profiles:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -528,11 +531,18 @@ spec:
     sizingProfile: {{ . | quote }}
     {{- end }}
     {{- $availability := .Values.platformAgent.deployment.availability | default dict }}
-    {{- with include "kube-agents.compactFields" (dict
+    {{- $availabilityFields := include "kube-agents.compactFields" (dict
           "replicas" $availability.replicas
           "runtimeClassName" $availability.runtimeClassName) }}
+    {{- $availabilityScheduling := include "kube-agents.podScheduling" $availability }}
+    {{- if or $availabilityFields $availabilityScheduling }}
     availability:
+      {{- with $availabilityFields }}
       {{- . | nindent 6 }}
+      {{- end }}
+      {{- with $availabilityScheduling }}
+      {{- . | nindent 6 }}
+      {{- end }}
     {{- end }}
     {{- /*
       The operator applies spec.deployment.env AFTER its own container env, so
@@ -759,14 +769,15 @@ spec:
       variable through spec.deployment.env into the agent container. The image
       then applies the same rules to what it writes to its volume: agent.log,
       the terminal-output cache, the worker transcript, state.db and the kanban
-      board. Nothing is rendered while the switch is off or the chart does not
-      render the gateway, so a default render is unchanged. Each process reads
+      board. On by default (#8467); nothing is rendered while the switch is set
+      off or the chart does not render the gateway. Each process reads
       the file once at start: a long-lived process keeps the rules it started
       with while a new worker process reads the current file, so roll the pod
       to move them all.
     */}}
     {{- $redaction := (.Values.litellm | default dict).redaction | default dict }}
-    {{- $diskRedaction := and .Values.litellm .Values.litellm.enabled ($redaction.enabled | default false) }}
+    {{- /* On unless set false (#8467); hasKey, as in litellm.yaml. */}}
+    {{- $diskRedaction := and .Values.litellm .Values.litellm.enabled (ternary $redaction.enabled true (hasKey $redaction "enabled")) }}
     {{- with concat $env $userEnv }}
     env:
       {{- /*
@@ -1042,6 +1053,12 @@ spec:
     {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.security.disallowSecretsRead" "path" (list "security") "field" "disallowSecretsRead") }}
     disallowSecretsRead: {{ .Values.platformAgent.security.disallowSecretsRead }}
     {{- end }}
+    {{- /* The per-tier identity switch (#9522): rendered only when Enabled, so a
+    default render carries no field. */}}
+    {{- if eq (.Values.platformAgent.security.tierIdentity | default "Disabled" | toString) "Enabled" }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.security.tierIdentity" "path" (list "security") "field" "tierIdentity") }}
+    tierIdentity: Enabled
+    {{- end }}
   {{- /*
     Rendered whenever the install carries the value, empty lists included, and never
     through compactFields or `with`, which would drop an emptied block: the reconcile
@@ -1103,6 +1120,9 @@ spec:
     {{- end }}
   {{- end }}
   {{- with .Values.platformAgent.networkPolicy }}
+  {{- if .agentAPIClients }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.networkPolicy.agentAPIClients" "path" (list "networkPolicy") "field" "agentAPIClients") }}
+  {{- end }}
   networkPolicy:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -1136,6 +1156,9 @@ spec:
   {{- if hasKey . "suspendAll" }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.suspendAll" "path" (list "schedules") "field" "suspendAll") }}
   {{- end }}
+  {{- if hasKey . "destinations" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.destinations" "path" (list "schedules") "field" "destinations") }}
+  {{- end }}
   schedules:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -1150,10 +1173,18 @@ spec:
     profile: project-planner
   {{- end }}
   {{- $integ := .Values.platformAgent.integration }}
+  {{- /* The web console's login token setting, given to the gateway as
+         spec.integration.console.identityToken (#9208), on the same terms
+         the console renders it: the console on, behind listed hosts. */}}
+  {{- $consoleToken := dict }}
+  {{- if and .Values.webConsole.enabled (dig "gateway" "hosts" list .Values.webConsole) }}
+  {{- $consoleToken = dig "gateway" "identityToken" dict .Values.webConsole }}
+  {{- end }}
   {{- /* Runs the forge checks, and fails, before anything is written. */}}
   {{- $providers := include "kube-agents.forgeProviders" . }}
   {{- $forges := $integ.forges | default list }}
   {{- $repos := $integ.repositories | default list }}
+  {{- $mcpServers := $integ.mcpServers | default list }}
   {{- /* `gitRepo: None` alone still renders, as it does without forges. */}}
   {{- $githubSet := and $integ.github (or $integ.github.org $integ.github.gitRepo) }}
   {{- /*
@@ -1293,7 +1324,7 @@ spec:
   {{- end }}
   {{- end }}
   {{- end }}
-  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport }}
+  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $mcpServers $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport $consoleToken }}
   integration:
     {{- if and $asAlias (or $aliasOrg $aliasRepo) }}
     github:
@@ -1360,6 +1391,17 @@ spec:
       {{- end }}
       {{- if $integ.github.gitRepo }}
       gitRepo: {{ $integ.github.gitRepo | quote }}
+      {{- end }}
+    {{- end }}
+    {{- with $mcpServers }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.mcpServers" "path" (list "integration") "field" "mcpServers") }}
+    mcpServers:
+      {{- range . }}
+      - name: {{ .name | quote }}
+        site: {{ .site | quote }}
+        credentialsRef:
+          name: {{ .credentialsRef.name | quote }}
+          key: {{ .credentialsRef.key | quote }}
       {{- end }}
     {{- end }}
     {{- if $integ.googleChat.enabled }}
@@ -1491,6 +1533,29 @@ spec:
     {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.billingExport" "path" (list "integration") "field" "billingExport") }}
     billingExport:
       {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with $consoleToken }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "webConsole.gateway.identityToken" "path" (list "integration") "field" "console") }}
+    console:
+      identityToken:
+        issuer: {{ .issuer | quote }}
+        audiences: {{ toJson (.gatewayAudiences | default .audiences) }}
+        {{- with .jwksUri }}
+        jwksUri: {{ . | quote }}
+        {{- end }}
+        {{- with .jwks }}
+        jwks: {{ . | quote }}
+        {{- end }}
+        {{- with .requiredClaims }}
+        requiredClaims:
+          {{- range $claim := keys . | sortAlpha }}
+          - name: {{ $claim | quote }}
+            values: {{ toJson (get $.Values.webConsole.gateway.identityToken.requiredClaims $claim) }}
+          {{- end }}
+        {{- end }}
+        {{- with .maxLifetimeSeconds }}
+        maxLifetimeSeconds: {{ . | int }}
+        {{- end }}
     {{- end }}
   {{- end }}
 {{- end }}

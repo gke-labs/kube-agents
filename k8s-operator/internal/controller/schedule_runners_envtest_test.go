@@ -1,0 +1,405 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow runs the
+// next release's creator policy (ScheduleRunners as its param, #9233) in a
+// real API server, with the operator writing each namespace's list first.
+//
+//   - The namespace's gateway may set a creator's schedule's run-now, by a
+//     change to run-now alone; another writer, a name-alike ServiceAccount
+//     and another namespace's gateway may not.
+//   - The creator rules still hold for the gateway: it can't set or change a
+//     creator, or change a creator's schedule's spec.
+//   - Deny without a param: a namespace with no PlatformAgent (no list) has
+//     every AgentSchedule write refused, the operator's own included: the API
+//     server looks the param up before it evaluates the match condition that
+//     exempts the operator. The list itself, not an AgentSchedule, is always
+//     writable, so the operator writes it first; once it reconciles an agent
+//     there, schedules are admitted.
+//   - Allow without a param (the shape rejected): the binding is a no-op for
+//     that request, and a writer forges a creator. This is why the shipped
+//     binding denies.
+func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T) {
+	cfg, scheme := startEnvtestConfig(t)
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	const (
+		ns, other, fresh, open = agentScheduleBuiltinPolicyNamespace, "team-b", "team-fresh", "team-open"
+		agentName              = "platform-agent"
+		operatorSA, writerSA   = "kubeagents-controller", "schedule-writer"
+	)
+	gatewaySA := a2aGatewayName(&agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: agentName}})
+	nameAlikeSA := gatewaySA + "2"
+	for _, n := range []string{ns, other, fresh, open} {
+		mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: n}})
+		// The gateway's own account is created with its agent, below.
+		for _, sa := range []string{writerSA, nameAlikeSA} {
+			mustCreate(ctx, t, admin, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: sa, Namespace: n}})
+		}
+		// Every identity may write schedules here, the other namespace's
+		// gateway included, so only the policy tells them apart.
+		mustCreate(ctx, t, admin, &rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{Name: "schedules", Namespace: n},
+			Rules: []rbacv1.PolicyRule{{
+				APIGroups: []string{agentv1alpha1.GroupVersion.Group}, Resources: []string{"agentschedules"},
+				Verbs: []string{"get", "create", "update", "patch"},
+			}},
+		})
+		mustCreate(ctx, t, admin, &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "schedules", Namespace: n},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "schedules"},
+			Subjects: []rbacv1.Subject{
+				{Kind: "ServiceAccount", Name: operatorSA, Namespace: ns},
+				{Kind: "ServiceAccount", Name: gatewaySA, Namespace: n},
+				{Kind: "ServiceAccount", Name: writerSA, Namespace: n},
+				{Kind: "ServiceAccount", Name: nameAlikeSA, Namespace: n},
+				{Kind: "ServiceAccount", Name: gatewaySA, Namespace: other},
+			},
+		})
+	}
+	mustCreate(ctx, t, admin, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: operatorSA, Namespace: ns}})
+
+	agent := func(namespace string) *agentv1alpha1.PlatformAgent {
+		return &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: agentName, Namespace: namespace},
+			Spec: agentv1alpha1.PlatformAgentSpec{Harness: &agentv1alpha1.HarnessSpec{
+				ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster,
+			}},
+		}
+	}
+	reconciler := &PlatformAgentReconciler{Client: admin, APIReader: admin, Scheme: scheme}
+	// An agent and its A2A gateway as the operator renders it: the
+	// Deployment and its pod's ServiceAccount, both controlled by the agent.
+	withGateway := func(n string) {
+		a := agent(n)
+		mustCreate(ctx, t, admin, a)
+		for _, obj := range renderedGateway(a) {
+			obj.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(a, agentv1alpha1.GroupVersion.WithKind("PlatformAgent"))})
+			mustCreate(ctx, t, admin, obj)
+		}
+		if err := reconciler.reconcileScheduleRunners(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []string{ns, other} {
+		withGateway(n)
+	}
+
+	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyRunnersFile)
+	// As the API server stores them, the operator reads the runners shape as
+	// in place in a namespace whose list it wrote.
+	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
+	if uid, why, err := creatorPolicyInPlace(ctx, true, admin, self, ns); err != nil || uid == "" {
+		t.Fatalf("the stored runners policy reads as not in place: %s %v", why, err)
+	}
+	if uid, _, err := creatorPolicyInPlace(ctx, true, admin, self, fresh); err != nil || uid != "" {
+		t.Fatalf("in a namespace with no list the runners policy reads as in place (%v)", err)
+	}
+
+	as := func(namespace, sa string) client.Client { return impersonatedClientWith(t, cfg, scheme, namespace, sa) }
+	operator := as(ns, operatorSA)
+	gateway, writer, nameAlike, otherGateway := as(ns, gatewaySA), as(ns, writerSA), as(ns, nameAlikeSA), as(other, gatewaySA)
+
+	schedule := func(namespace, name string, ann map[string]string) *agentv1alpha1.AgentSchedule {
+		return &agentv1alpha1.AgentSchedule{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Annotations: ann,
+				Labels: map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginUser}},
+			Spec: agentv1alpha1.AgentScheduleSpec{
+				Schedule: "0 * * * *", ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Prompt: "Run the audit.",
+			},
+		}
+	}
+	stamped := func() map[string]string {
+		ann := creator("slack", testCreatorSubject)
+		ann[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "the-live-policy-uid"
+		return ann
+	}
+	const setRefusal, specRefusal, runNowRefusal = "only the operator may set or change",
+		"must remove its kubeagents.x-k8s.io/created-by-backend",
+		"may add or change kubeagents.x-k8s.io/run-now"
+	refusedWith := func(err error, want, what string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want the policy's refusal (%q)", what, err, want)
+		}
+	}
+	allowed := func(err error, what string) {
+		t.Helper()
+		if err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	waitEnforced := func(namespace string) {
+		t.Helper()
+		deadline := time.Now().Add(agentScheduleBuiltinPolicyActivation)
+		probe := as(namespace, writerSA)
+		for {
+			err := probe.Create(ctx, schedule(namespace, "probe", stamped()))
+			if err != nil {
+				return
+			}
+			_ = admin.Delete(ctx, schedule(namespace, "probe", nil))
+			if time.Now().After(deadline) {
+				t.Fatalf("the policy was not enforced in %s within %s", namespace, agentScheduleBuiltinPolicyActivation)
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+	waitEnforced(ns)
+	update := func(c client.Client, namespace, name string, mutate func(*agentv1alpha1.AgentSchedule)) error {
+		var s agentv1alpha1.AgentSchedule
+		if err := admin.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &s); err != nil {
+			t.Fatal(err)
+		}
+		if s.Annotations == nil {
+			s.Annotations = map[string]string{}
+		}
+		mutate(&s)
+		return c.Update(ctx, &s)
+	}
+	runNow := func(token string) func(*agentv1alpha1.AgentSchedule) {
+		return func(s *agentv1alpha1.AgentSchedule) {
+			s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = token
+		}
+	}
+
+	allowed(operator.Create(ctx, schedule(ns, "stamped", stamped())), "the operator's schedule with a creator")
+
+	// Who may run it now.
+	refusedWith(update(writer, ns, "stamped", runNow("w1")), runNowRefusal, "a writer asking a stamped schedule to run now")
+	refusedWith(update(nameAlike, ns, "stamped", runNow("n1")), runNowRefusal, "a name-alike ServiceAccount asking it to run now")
+	refusedWith(update(otherGateway, ns, "stamped", runNow("o1")), runNowRefusal, "another namespace's gateway asking it to run now")
+	allowed(update(gateway, ns, "stamped", runNow("g1")), "this namespace's gateway asking a stamped schedule to run now")
+	allowed(update(gateway, ns, "stamped", runNow("g2")), "this namespace's gateway changing the run-now token")
+
+	// The gateway, by a change beyond run-now.
+	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "g3"
+		s.Annotations["example.com/note"] = "x"
+	}), runNowRefusal, "the gateway's run-now with another annotation")
+	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "g4"
+		s.Labels["example.com/team"] = "x"
+	}), runNowRefusal, "the gateway's run-now with a label change")
+	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "g6"
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedByBackendAnnotation)
+	}), runNowRefusal, "the gateway's run-now that also drops a creator annotation")
+	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "hmac:ffffffffffffffffffffffffffffffff"
+	}), setRefusal, "the gateway changing the creator")
+	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "g5"
+		s.Spec.Prompt = "Do something else as them."
+	}), specRefusal, "the gateway changing the spec with a run-now")
+	refusedWith(gateway.Create(ctx, schedule(ns, "gw-forged", stamped())), setRefusal, "the gateway creating a schedule with a creator")
+
+	// Deny without a param: a namespace with no PlatformAgent.
+	waitEnforced(fresh)
+	freshWriter := as(fresh, writerSA)
+	noParam := freshWriter.Create(ctx, schedule(fresh, "no-creator", nil))
+	if noParam == nil {
+		t.Error("with no list in its namespace, a writer's schedule with no creator was admitted; Deny should refuse it")
+	} else {
+		t.Logf("Deny with no param refuses a writer's creatorless schedule: %v", noParam)
+	}
+	// The param is looked up before the match condition is evaluated, so the
+	// operator's own schedule write is refused too in a namespace with no
+	// list: the operator must write the list before any schedule there.
+	if err := operator.Create(ctx, schedule(fresh, "op-stamped", stamped())); err == nil {
+		t.Error("with no list in its namespace, the operator's schedule was admitted; the API server was expected to look the param up first")
+	} else {
+		t.Logf("Deny with no param refuses the operator's own schedule too (param lookup before the match condition): %v", err)
+	}
+
+	// The operator reconciles an agent there, list first: then admitted.
+	withGateway(fresh)
+	if uid, why, err := creatorPolicyInPlace(ctx, true, admin, self, fresh); err != nil || uid == "" {
+		t.Fatalf("after the list was written the runners policy reads as not in place: %s %v", why, err)
+	}
+	deadline := time.Now().Add(agentScheduleBuiltinPolicyActivation)
+	for {
+		err := freshWriter.Create(ctx, schedule(fresh, "no-creator", nil))
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after the list was written, a writer's creatorless schedule is still refused: %v", err)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	allowed(operator.Create(ctx, schedule(fresh, "op-stamped", stamped())), "the operator's stamped schedule once the list is there")
+	allowed(update(as(fresh, gatewaySA), fresh, "op-stamped", runNow("f1")), "the fresh namespace's gateway running a stamped schedule now")
+	refusedWith(freshWriter.Create(ctx, schedule(fresh, "forged", stamped())), setRefusal, "a writer forging a creator once the list is there")
+
+	// Allow without a param, the shape the binding must not take.
+	var binding admissionregistrationv1.ValidatingAdmissionPolicyBinding
+	if err := admin.Get(ctx, client.ObjectKey{Name: agentScheduleCreatorPolicyName}, &binding); err != nil {
+		t.Fatal(err)
+	}
+	allow := admissionregistrationv1.AllowAction
+	binding.Spec.ParamRef.ParameterNotFoundAction = &allow
+	if err := admin.Update(ctx, &binding); err != nil {
+		t.Fatal(err)
+	}
+	openWriter := as(open, writerSA)
+	deadline = time.Now().Add(agentScheduleBuiltinPolicyActivation)
+	var forged error
+	for {
+		forged = openWriter.Create(ctx, schedule(open, "forged", stamped()))
+		if forged == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if forged != nil {
+		t.Errorf("with Allow and no list, a writer's forged creator was refused (%v); the binding was expected to be a no-op", forged)
+	} else {
+		t.Log("Allow with no param: the binding is a no-op for the request, and a writer forged a creator (rule 1 off); the shipped binding must deny")
+	}
+	if uid, _, err := creatorPolicyInPlace(ctx, true, admin, self, ns); err != nil || uid != "" {
+		t.Errorf("a binding that allows a missing param reads as in place (%v)", err)
+	}
+}
+
+// TestASkippedReleaseAdmitsSchedulesOnceTheListIsWritten is the upgrade that
+// skips the release writing the list (N straight to N+2): the next release's
+// policy and binding are in place, and the namespace has a PlatformAgent but
+// no ScheduleRunners yet, as an N operator leaves it. Every schedule write is
+// refused, the operator's own included, until the operator writes the list;
+// then they're admitted. This is the window the step's fragment describes.
+func TestASkippedReleaseAdmitsSchedulesOnceTheListIsWritten(t *testing.T) {
+	cfg, scheme := startEnvtestConfig(t)
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	const ns, operatorSA, writerSA = agentScheduleBuiltinPolicyNamespace, "kubeagents-controller", "schedule-writer"
+	mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	for _, sa := range []string{operatorSA, writerSA} {
+		mustCreate(ctx, t, admin, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: sa, Namespace: ns}})
+	}
+	mustCreate(ctx, t, admin, &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{Name: "schedules", Namespace: ns},
+		Rules: []rbacv1.PolicyRule{{
+			APIGroups: []string{agentv1alpha1.GroupVersion.Group}, Resources: []string{"agentschedules"},
+			Verbs: []string{"get", "create", "update", "patch"},
+		}},
+	})
+	mustCreate(ctx, t, admin, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "schedules", Namespace: ns},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "schedules"},
+		Subjects: []rbacv1.Subject{
+			{Kind: "ServiceAccount", Name: operatorSA, Namespace: ns},
+			{Kind: "ServiceAccount", Name: writerSA, Namespace: ns},
+		},
+	})
+	mustCreate(ctx, t, admin, &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: ns},
+		Spec: agentv1alpha1.PlatformAgentSpec{Harness: &agentv1alpha1.HarnessSpec{
+			ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster,
+		}},
+	})
+	// The N+2 chart's policy, with no list in the namespace.
+	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyRunnersFile)
+
+	operator := impersonatedClientWith(t, cfg, scheme, ns, operatorSA)
+	writer := impersonatedClientWith(t, cfg, scheme, ns, writerSA)
+	schedule := func(name string, ann map[string]string) *agentv1alpha1.AgentSchedule {
+		return &agentv1alpha1.AgentSchedule{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Annotations: ann,
+				Labels: map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginUser}},
+			Spec: agentv1alpha1.AgentScheduleSpec{
+				Schedule: "0 * * * *", ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Prompt: "Run the audit.",
+			},
+		}
+	}
+	stamped := func() map[string]string {
+		ann := creator("slack", testCreatorSubject)
+		ann[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "the-live-policy-uid"
+		return ann
+	}
+	const noParams = "no params found"
+
+	// Wait for the policy, then: the operator's stamped schedule and a
+	// writer's creatorless one are both refused for want of the list.
+	deadline := time.Now().Add(agentScheduleBuiltinPolicyActivation)
+	var opErr error
+	for {
+		opErr = operator.Create(ctx, schedule("op-stamped", stamped()))
+		if opErr != nil && strings.Contains(opErr.Error(), noParams) {
+			break
+		}
+		if opErr == nil {
+			_ = admin.Delete(ctx, schedule("op-stamped", nil))
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("with no list, the operator's schedule was not refused within %s (last: %v)", agentScheduleBuiltinPolicyActivation, opErr)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if err := writer.Create(ctx, schedule("w-none", nil)); err == nil || !strings.Contains(err.Error(), noParams) {
+		t.Fatalf("with no list, a writer's creatorless schedule: %v, want the missing-param refusal", err)
+	}
+	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
+	if uid, _, err := creatorPolicyInPlace(ctx, true, admin, self, ns); err != nil || uid != "" {
+		t.Fatalf("with no list, the policy reads as in place (%v)", err)
+	}
+
+	// The N+2 operator rolls and writes the list first: admitted.
+	r := &PlatformAgentReconciler{Client: admin, APIReader: admin, Scheme: scheme}
+	if err := r.reconcileScheduleRunners(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(agentScheduleBuiltinPolicyActivation)
+	for {
+		opErr = operator.Create(ctx, schedule("op-stamped", stamped()))
+		if opErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after the list was written, the operator's schedule is still refused: %v", opErr)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if err := writer.Create(ctx, schedule("w-none", nil)); err != nil {
+		t.Errorf("after the list was written, a writer's creatorless schedule: %v", err)
+	}
+	if uid, why, err := creatorPolicyInPlace(ctx, true, admin, self, ns); err != nil || uid == "" {
+		t.Errorf("after the list was written, the policy reads as not in place: %s %v", why, err)
+	}
+}

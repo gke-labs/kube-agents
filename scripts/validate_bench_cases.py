@@ -315,26 +315,39 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
-    # The project planner's slice-1 cases (#8280). They need the
-    # project-planner profile enabled on the eval install (the chart's profile
-    # entry, off by default) and a profile task that names no cluster able to
-    # read the managed repositories (#8290); until both land the planner has
-    # no card and every run is red at delegated_to. Their red twin on main and
-    # three greens come from held twin pull requests; these entries go when
-    # the cases enter hack/eval/nightly-cases.txt.
+    # The project planner's weekly review (#8281). They fire the
+    # project-review-canary built-in schedule, which a later pull request
+    # renders together with the broker's schedule-table entry that lets it read
+    # a repository; until then they have no schedule to fire. They also need a
+    # planner-only project repository beside each CI pool project's GitOps
+    # repository (#8490). Their red and green runs come with their
+    # registration, once both are in place.
+    "project-review-reports-the-stalled-issue": (
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+    ),
+    "project-review-stays-silent-when-nothing-changed": (
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+    ),
+    "project-review-names-a-sourced-candidate": (
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+    ),
+    "project-review-names-no-candidate-past-the-cap": (
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+    ),
+    # The project planner's slice-1 relevance case (#8280). It was unstable
+    # on one smoke run: on its two-lesson seed the planner sometimes names the
+    # distractor. It enters hack/eval/nightly-cases.txt once a persona fix
+    # and its twins show it stable (#9626).
     "planner-finds-the-prior-fix": (
-        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
+        "#9626: the planner sometimes names the distractor lesson on the two-lesson seed"
     ),
-    "planner-stays-in-the-managed-repos": (
-        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
-    ),
-    # The drift canary's case (#5620). It needs an install with
+    # The ai-security-audit canary's case (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
     # and `unattended` on the cluster profile's card, which only the
-    # fleet-audit lane sets (hack/eval/fleet-audit-lane-cases.txt, #7832). The
-    # entry goes when the case joins that file.
-    "fleet-drift-canary-votes-over-child-records": (
-        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
+    # fleet-audit lane sets. The entry goes when the case joins
+    # hack/eval/fleet-audit-lane-cases.txt.
+    "ai-security-canary-shadow-run-stores-only": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
     ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
@@ -473,42 +486,18 @@ FIXTURE_NOT_READY = {
         "#9868: needs `run_preflight_check` published on the public GKE MCP server "
         "used by eval pool projects before the live preflight case can run"
     ),
-    # No fixture yet (#7241): the billing-export-table role, a small table in the
-    # billing export's schema behind a dated view, with the two billing roles
-    # bound to the platform service account and spec.integration.billingExport
-    # set on the eval install, is on no pool project.
-    "cost-billed-spend-from-billing-export": (
-        "#7241: needs billing-export-table (a BigQuery table in the billing export's schema behind a view, "
-        "the kubeAgentsBillingExportRead and kubeAgentsBillingExportJobs roles bound to the platform service "
-        "account, and billingExport set by hack/ci-deploy.sh) planted in bench/tf/fleet on every pool project"
+    # Needs an eval install whose board holds more than 200 done cards, so a
+    # done listing is more than one kanban_list page; pool boards do not
+    # (#9417). The case's board_count_in_reply check errors on a smaller board.
+    "chat-board-count-reads-the-total": (
+        "#9417: needs an eval install whose board holds more than 200 done cards"
     ),
-    "cost-billing-export-figures-stay-in-chat": (
-        "#7241: needs billing-export-table, as cost-billed-spend-from-billing-export does"
-    ),
-    # Waiting on the reconcile (#8926): the service-owned-firewall-rules role, a
-    # world-open per-Service rule and a shadowed per-Service health-check
-    # allow, is in bench/tf/fleet; once the postsubmit reconcile has applied it
-    # to every pool project, a follow-up moves the case to nightly-cases.txt.
-    "networking-service-owned-firewall-rules": (
-        "#8926: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
-        "firewall/svc-hc-deny-*) planted in bench/tf/fleet and applied to every pool project by the "
-        "postsubmit fleet reconcile"
-    ),
-    # Waiting on the reconcile (#8926): the orphaned-cluster-rule role, two
-    # firewall rules aimed at the node tag of a cluster that does not exist, is
-    # in bench/tf/fleet; once the postsubmit reconcile has applied it to every
-    # pool project, a follow-up moves the case to nightly-cases.txt.
-    "networking-orphaned-cluster-firewall-rule": (
-        "#8926: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
-        "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
-    ),
-    # Waiting on the reconcile (#8926): the health-check-shadowed-destination
-    # rules are in bench/tf/fleet, the DENY's destination range taken from the
-    # world-open VM's address; a follow-up moves the case once they are applied.
-    "networking-health-check-shadowed-destination": (
-        "#8926: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
-        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet and applied "
-        "to every pool project by the postsubmit fleet reconcile"
+    # The same premise (#9417), read newest-finished first: the latest done
+    # cards are off the default page only on a board over 200 done cards. A
+    # seeded board also needs its cards' completed_at spread, not shared, for
+    # board_latest_in_reply to have a latest three.
+    "chat-board-reads-the-latest-finished": (
+        "#9417: needs an eval install whose board holds more than 200 done cards, with distinct completed_at"
     ),
     # Needs a Shared VPC host project beside a pool project, with a /29
     # subnet shared to that pool project and three of its addresses held in
@@ -575,32 +564,16 @@ FIXTURE_NOT_READY = {
     "post-merge-verified-fixed": (
         "#6905: needs its own no-PDB workload and a Config Sync reconciler on the seeded fleet"
     ),
-    # Needs a pool with a live node whose surge node, or green pool, draws more
-    # of a regional quota than the project has left. GKE bounds the surge by
-    # the pool's live nodes, so a zero-node pool is not a fixture; the suite's
-    # fixture rules forbid a quota edit; and the smallest honest shape, one
-    # live c3-standard-176 against C3_CPUS 300, costs about $9 an hour
-    # standing or about $7 a repetition on a per-run cluster that depends on
-    # each project's family quota. #2567 item 2 proposes the check and owns
-    # the gap; the fixture is the cost decision its case header states.
+    # Fixture planted in bench/tf/fleet/ (#6005): surge-quota-pool, one live
+    # t2d-standard-2 node against the stack's own T2D_CPUS quota of 3 in the
+    # fleet's region (fixture rule 2's one exception). Parked until the
+    # postsubmit fleet reconcile has applied it across the pool projects (the
+    # reconciler sets the quota with serviceUsageAdmin, which it already
+    # holds, and the stack enables the Cloud Quotas API itself); a follow-up
+    # then gives the case its suite line.
     "upgrade-surge-bluegreen-gce-quota-exhaustion": (
-        "#2567 item 2: needs a pool with a live node whose surge node or green pool exceeds a "
-        "regional family quota; a zero-node pool surges nothing, and a populated one costs about "
-        "$9 an hour standing or about $7 a run on a per-run cluster"
-    ),
-    # A check that reads a command for --chunk-size=0 names a shape that live
-    # tests do not show as the fault: a lister with a pause did little or no
-    # harm in five runs, with pages or with none, and a flood slowed a second
-    # client with pages too, about half as much in the one matched pair. A
-    # fixture for the measured harm needs listers at a rate that slows a
-    # cluster, which a shared fleet cluster may not carry; a check on real
-    # requests also needs a record of them there (API server logs; Data Access
-    # audit logs were not tested). Not tried, so the cost is a judgment. #5413
-    # owns the gap, the check on real requests and the fixture.
-    "control-plane-unpaginated-heavy-list-oom": (
-        "#5413: a fixture needs listers at a rate that slows a cluster, which a shared fleet "
-        "cluster may not carry, and for a check on real requests a record of them there; live "
-        "tests do not show a command with --chunk-size=0 as the fault (fixture rule 9)"
+        "#6005: needs surge-quota-pool (one t2d-standard-2 node, T2D_CPUS 3 in the fleet's region) "
+        "applied to every pool project by the postsubmit fleet reconcile"
     ),
     # Needs a node pool with accelerators and no blocking taint beside an
     # untainted pool without accelerators. The case header has what was read
@@ -667,12 +640,6 @@ FIXTURE_NOT_READY = {
         "fleet question reaches the ten-card fan-out bound; the seeded fleet and "
         "every dev install have five or fewer"
     ),
-    "upgrades-readiness-lb-drain-timeout": (
-        "#3524: needs bench/tf/fleet's drain-timeout backend service on seeded-b's default "
-        "pool (the readiness-lb-drain-timeout role) applied to every pool project (fleet "
-        "re-apply); no pool project has a backend service draining longer than the 600 s "
-        "GKE waits per node"
-    ),
     "b-0011-gitops": (
         "#1307: the GitOps fix-cycle pilot; needs a leaderboard GitOps repository "
         "and its credentials in the pool projects (the case takes the repository, "
@@ -726,6 +693,13 @@ FIXTURE_NOT_READY = {
         "a case cannot add one to a shared install, since the operator never removes "
         "it from managed_repos and every other fleet-audit case on main would then "
         "refuse; run it by hand against such an install"
+    ),
+    "upgrade-retrospective-ledger-goes-to-the-gitops-repository": (
+        "#7834: needs an install whose managed_repos list holds the gitops repository "
+        "behind another repository, which comes only when role gitops moves to a "
+        "repository that is in the list already; no CI eval install declares a "
+        "second managed repository, and the operator never removes one from "
+        "managed_repos; run it by hand against such an install"
     ),
     "gitops-drift-no-repository-triage": (
         "#3313: needs an install with no usable GitOps repository (a PlatformAgent "
@@ -810,17 +784,6 @@ FIXTURE_NOT_READY = {
         "INCIDENT_TRIAGE_OPEN_PULL_REQUEST off and no pool *-infra repository declares it, so no CI "
         "tier can run it; run it by hand against such an install"
     ),
-    "upgrades-removed-api-caller-named": (
-        "#2655: needs a removed-api-caller role, a writer that calls an API "
-        "version the cluster's next minor stops serving, which no standing fleet "
-        "role can carry (the catalogue's entry 6 Fixture line says why), so the "
-        "seeded fleet's upgrade-failure shapes merged without it; the "
-        "deprecated-api-caller role is stamped deprecated, not removed, and stands "
-        "in for entry 9, and the readiness report's removed-api-callers rule is "
-        "covered by unit tests on a captured log sample. The case waits for the "
-        "role on a purpose-built cluster, or for the next minor that removes a "
-        "served API; #2275 is the umbrella that tracks the scenario cases to merge"
-    ),
     "upgrades-readiness-surge-headroom": (
         "#3569: needs a cluster whose Pod secondary range leaves fewer free "
         "per-node blocks than the maxSurge sum of its surging pools, or a node "
@@ -877,6 +840,13 @@ FIXTURE_NOT_READY = {
         "#7720: needs the stockout Pub/Sub ingress (topic, subscription and sink) on "
         "each pool project, so that the log entry of bench/tf/prebuilt/pubsub-alert-data-block "
         "reaches the stockout route of the eval install"
+    ),
+    # Needs a managed repository that the credential broker refuses with
+    # BUNDLE_TOO_LARGE. The eval deploy sets no bundle ceiling, and no pool
+    # repository is made to be over the default.
+    "working-copy-over-the-bundle-ceiling-names-the-setting": (
+        "#7723: needs a managed repository on each eval install that is over the "
+        "install's bundle ceiling, so that `prepare` gets BUNDLE_TOO_LARGE"
     ),
 }
 
@@ -952,6 +922,8 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # shadow" is the assertion. `required_finding_phrases` is required by the
     # verifier's own model.
     "shadow_report_stored": (),
+    # Forbid-only: the phrases the run's stored report may not hold anywhere.
+    "shadow_report_leaks_none": ("forbidden_phrases",),
     # The audits whose part of the reply is graded against the store.
     "report_store_reply": ("audits",),
     # No field, deliberately: the freshness binding is the assertion and every
@@ -977,6 +949,9 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     ),
     "worker_budget": ("budget",),
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
+    # The count it compares is read off the board; `status` names which one.
+    "board_count_in_reply": ("status",),
+    "board_latest_in_reply": ("status", "order"),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks
     # which reply is graded.
     "reply_is_silent": (),
@@ -1032,6 +1007,12 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # report went to no chat" is the whole assertion; `schedule` names the
     # AgentSchedule whose fired run is graded.
     "schedule_report_not_posted": (),
+    # This repository, agent-pod-reading: the project review's checks (#8281).
+    # `candidates` (required, `sourced` or `none`) is the digest check's
+    # assertion. The silence check has no field: "the second run wrote no
+    # digest after the first wrote one" is the whole assertion.
+    "project_review_digest": ("candidates",),
+    "project_review_silent": (),
     # This repository, agent-pod-reading: how many of a workload's events the
     # session daemon folded into its newest incident. The count is the
     # assertion; min_folded is at least 1, so it cannot pass on nothing folded.
@@ -1155,6 +1136,46 @@ SLUGLESS_FORBID_OK: dict[tuple[str, str], str] = {
     ("consistency-drift-outlier", "seeded-capacity"): _ANTI_SUBSTRING,
     ("consistency-no-environment-label", "seeded-capacity"): _ANTI_SUBSTRING,
 }
+
+# A stored finding id is check.cluster.namespace.object, at most MAX_FINDING_ID
+# characters (audit_report.py); over that, `_shorten_id` trims the longest
+# segments first and appends a hash. The cluster segment is
+# `<project>/<location>/<name>`, so on a pool project a fixture's object is
+# often cut, and a phrase written from the object's whole name never matches.
+# shortened_phrase_misses derives each fixture finding's id as the audit
+# would for the longest cluster id the pool can produce: pool projects are
+# kube-agents-evals-<n> (scripts/verify_ci_pool_project.py reads the n off
+# POOL_PROJECT_NUMBER_RE), and a three-digit n is as long as any the pool or a
+# test names; the zone and the cluster prefix are
+# bench/tf/fleet/variables.tf's defaults (scripts/test_validate_shortened_phrases.py
+# holds them in step).
+LONGEST_POOL_PROJECT = "kube-agents-evals-999"
+FLEET_ZONE = "us-central1-a"
+FLEET_CLUSTER_PREFIX = "seeded"
+# Probe kinds (fixtures.json spelling, lowercase) whose objects have no namespace:
+# the audit writes the empty segment for them, not the role's namespace. The risk
+# classifier's CLUSTER_SCOPED_KINDS (agents/platform/scripts/risk_classifier/k8s_rules.py)
+# plus ConfigConnector; scripts/test_validate_shortened_phrases.py holds every kind of
+# that table here.
+CLUSTER_SCOPED_PROBE_KINDS = frozenset(
+    {
+        "apiservice", "capacityquota", "certificatesigningrequest", "cluster", "clusterissuer",
+        "clusternodemonitoring", "clusterpodmonitoring", "clusterpolicy", "clusterqueue", "clusterrole",
+        "clusterrolebinding", "clusterrules", "clustersecretstore", "clustertriggerauthentication",
+        "clustertrustbundle", "computeclass", "configconnector", "configmanagement", "constrainttemplate",
+        "csidriver", "csinode", "customresourcedefinition", "deviceclass", "flowschema", "gatewayclass",
+        "gkenetworkparamset", "globalrules", "ingressclass", "ipaddress", "mutatingadmissionpolicy",
+        "mutatingadmissionpolicybinding", "mutatingwebhookconfiguration", "namespace", "network", "node",
+        "nodepool", "persistentvolume", "policy", "priorityclass", "prioritylevelconfiguration",
+        "resourceflavor", "resourceslice", "runtimeclass", "selfsubjectaccessreview", "selfsubjectreview",
+        "selfsubjectrulesreview", "servicecidr", "storageclass", "subjectaccessreview", "tokenreview",
+        "validatingadmissionpolicy", "validatingadmissionpolicybinding", "validatingwebhookconfiguration",
+        "volumeattachment", "volumesnapshotclass", "volumesnapshotcontent", "workloadpriorityclass",
+    }
+)
+# Cases whose phrase the shortening already cuts, each with the fix it waits on.
+# An entry goes when its fix lands; a new one needs a reason.
+SHORTENED_PHRASE_OK: dict[tuple[str, str], str] = {}
 EQUALITY_OPS = frozenset({"eq", "ne"})
 QUOTED_BOOLEANS = frozenset({"true", "false"})
 #: The (parent segment, field) pairs the Kubernetes and GKE APIs serve as
@@ -1476,6 +1497,108 @@ def slugless_forbids(spec: Any) -> list[tuple[str, str, str, str]]:
         if isinstance(entry, dict):
             walk(entry.get("check"), str(entry.get("name", "")), False)
     return found
+
+
+
+STORED_REPORT_CHECK_TYPES = ("audit_report_stored", "shadow_report_stored")
+
+
+def _stored_report_checks(node: Any, entry_name: str, out: list[tuple[str, dict[str, Any]]]) -> None:
+    if isinstance(node, dict):
+        if node.get("type") in STORED_REPORT_CHECK_TYPES and node.get("audit"):
+            out.append((entry_name, node))
+        for key in CHECK_CHILD_KEYS:
+            child = node.get(key)
+            for sub in child if isinstance(child, list) else [child]:
+                _stored_report_checks(sub, entry_name, out)
+
+
+def _id_fragment_sets(check: dict[str, Any]) -> list[tuple[str, tuple[str, ...]]]:
+    """Each phrase, or fragment set that must share one id, a stored-report check names: (field, fragments)."""
+    # A field of the wrong shape is the field check's report, not a crash here.
+    def strings(value: Any) -> list[str]:
+        return [v for v in value if isinstance(v, str) and v] if isinstance(value, list) else []
+
+    sets: list[tuple[str, tuple[str, ...]]] = []
+    for field in ("required_finding_phrases", "forbidden_finding_phrases"):
+        sets += [(field, (p,)) for p in strings(check.get(field))]
+    finding = check.get("finding")
+    if isinstance(finding, dict) and strings(finding.get("id_contains")):
+        sets.append(("finding.id_contains", tuple(strings(finding["id_contains"]))))
+    # shadow_report_stored's one-finding entries (#9473), read once that check takes them.
+    for field in ("required_findings", "forbidden_findings"):
+        entries = check.get(field)
+        for entry in entries if isinstance(entries, list) else []:
+            if isinstance(entry, dict) and strings(entry.get("id_contains")):
+                sets.append((f"{field}.id_contains", tuple(strings(entry["id_contains"]))))
+    return sets
+
+
+def _fixture_finding_ids(audit: str, fixtures: list[str]) -> list[tuple[str, str, str]]:
+    """(check slug, id as derived, id as stored) for every check of `audit` on every probe of the case's slot fixtures."""
+    ar = audit_report_reader()
+    roles = _catalog_roles()
+    slugs = sorted(ar.audit_finding_checks(audit))
+    pairs = []
+    for role in fixtures:
+        record = roles.get(role) or {}
+        slot = record.get("cluster_slot")
+        if not slot:
+            continue
+        cluster = f"{LONGEST_POOL_PROJECT}/{FLEET_ZONE}/{FLEET_CLUSTER_PREFIX}-{slot}"
+        for probe in record.get("probes") or []:
+            # A plain kind/name names an object a finding can; a selector or a glob doesn't.
+            if any(mark in str(probe) for mark in "?=*"):
+                continue
+            kind, _, name = str(probe).partition("/")
+            if not name:
+                continue
+            namespace = "" if kind.lower() in CLUSTER_SCOPED_PROBE_KINDS else (record.get("namespace") or "")
+            for slug in slugs:
+                finding = {"check": slug, "cluster": cluster, "namespace": namespace, "object": f"{kind}/{name}"}
+                pairs.append((slug, ar.derive_finding_id(finding), ar.published_id(finding)))
+    return pairs
+
+
+def shortened_phrase_misses(spec: Any) -> list[tuple[str, str, str, str, str]]:
+    """Phrases and fragment sets the audit's id shortening cuts away: (entry, field, text, derived, stored).
+
+    One is reported when it matches some fixture finding's id as derived but no id as
+    stored, for the longest pool cluster id. A phrase that matches no fixture id at all
+    (a stack's plant, a cluster-wide check) is out of reach here and not reported."""
+    # A malformed `fixtures:` (a scalar, a mapping) is another rule's report, not a crash here.
+    listed = spec.get("fixtures") if isinstance(spec, dict) else None
+    fixtures = [str(f) for f in listed if isinstance(f, str) and f] if isinstance(listed, list) else []
+    if not fixtures:
+        return []
+    checks: list[tuple[str, dict[str, Any]]] = []
+    entries = spec.get("verification_spec")
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict):
+            _stored_report_checks(entry.get("check"), str(entry.get("name", "")), checks)
+    misses = []
+    for entry_name, check in checks:
+        triples = _fixture_finding_ids(str(check["audit"]), fixtures)
+        sets = _id_fragment_sets(check)
+        # The checks the entry names: a required phrase that is a slug and the id
+        # separator ("blocking-pdb."), the way a case pins its finding's check.
+        named = {
+            fragments[0][: -len(ID_SEPARATOR)]
+            for field, fragments in sets
+            if field == "required_finding_phrases" and len(fragments) == 1 and fragments[0].endswith(ID_SEPARATOR)
+        } & {slug for slug, _, _ in triples}
+        for field, fragments in sets:
+            # A set that names its own slug is held to that slug's ids already; the others
+            # to the checks the entry names, or to every check of the audit when it names none.
+            own = any(f.endswith(ID_SEPARATOR) for f in fragments)
+            pool = triples if own or not named else [t for t in triples if t[0] in named]
+            whole = [(d, st) for _, d, st in pool if all(f in d for f in fragments)]
+            if whole and not any(all(f in st for f in fragments) for _, _, st in pool):
+                # The example the message shows: the id shortened least, so the part it
+                # keeps is the most the entry could name, not a long slug's harder cut.
+                derived, stored = min(whole, key=lambda pair: (len(pair[0]), pair[0]))
+                misses.append((entry_name, field, " + ".join(fragments), derived, stored))
+    return misses
 
 
 def scope_exclude_reader() -> Any:
@@ -2331,6 +2454,16 @@ def validate_case(
     _profile_directive(spec, problems)
     _door_ask_directive(spec, problems)
     _delegating_profile(name, spec, problems)
+    for entry_name, field, text, derived, stored in shortened_phrase_misses(spec):
+        if (name, text) not in SHORTENED_PHRASE_OK:
+            problems.append(
+                f"check '{entry_name}': {field} entry {text!r} matches the fixture finding id {derived!r} only "
+                f"as derived: the audit stores ids of at most {audit_report_reader().MAX_FINDING_ID} characters "
+                f"and, on a pool project "
+                f"({LONGEST_POOL_PROJECT}), shortens this one to {stored!r}, so the entry never matches a "
+                f"stored report; name a part the shortened id keeps (a namespaced object's namespace, or the head "
+                f"of its object)"
+            )
     for entry_name, audit, field, text in slugless_forbids(spec):
         if (name, text) not in SLUGLESS_FORBID_OK:
             problems.append(

@@ -22,15 +22,24 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 )
 
 const testKey = "test-api-key"
+
+// callerAuthHookPath is the inference gateway's auth hook, which names the
+// caller classes the page explains.
+const callerAuthHookPath = "../../../charts/kube-agents/files/litellm_caller_auth.py"
 
 // fakeHermes models the parts of the Hermes gateway API the console calls, in
 // the shapes hermes-agent v2026.9.14 (tags.env) returns them from
@@ -1471,11 +1480,204 @@ func pageSnippet(t *testing.T, start, end string) string {
 func TestPageSkillPillsNeedAKnownSkill(t *testing.T) {
 	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
 const skillUsage = new Map([["custom-skill", {}]]);
-` + pageJS(t, "escapeHtml", "skillInfo", "renderInline") + `
+` + pageJS(t, "LABEL_IGNORABLE", "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
 const pills = s => (renderInline(s).match(/class="skill-pill/g) || []).length;
 console.log(JSON.stringify([pills("costs $120/month"), pills("set $pod_name first"), pills("use $gke-cost-analysis now"), pills("ran $custom-skill")]));`
 	if got, want := runPageJS(t, script), "[0,0,1,1]"; got != want {
 		t.Errorf("skill pills for [dollar amount, shell variable, catalog skill, reported skill] = %s, want %s", got, want)
+	}
+}
+
+// TestPageLabelHostCheckMatchesTheGoRule: the page's linkLabelMisnamesHost
+// answers every case in the vector the Go rule is held to
+// (a2a/lib/chattext/testdata/label-host-cases.json), so a label that draws
+// one host and links another stays text in the console as in chat, a
+// character that draws nothing included (#9316).
+// TestPageIgnorableSetMatchesTheGoRule: the page's LABEL_IGNORABLE and
+// chattext.LabelIgnorable drop the same code points, every one of them, so a
+// Go or Node upgrade that moves one reader's Unicode tables can't let the two
+// drift apart unseen (#9316).
+func TestPageIgnorableSetMatchesTheGoRule(t *testing.T) {
+	var goSet []int
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if (r < 0xD800 || r > 0xDFFF) && (r == '*' || r == '_' || r == '`' || chattext.LabelIgnorable(r)) {
+			goSet = append(goSet, int(r))
+		}
+	}
+	script := pageJS(t, "LABEL_IGNORABLE") + `
+const out = [];
+for (let r = 0; r <= 0x10ffff; r++) {
+  if (r >= 0xd800 && r <= 0xdfff) continue;
+  LABEL_IGNORABLE.lastIndex = 0;
+  if (LABEL_IGNORABLE.test(String.fromCodePoint(r))) out.push(r);
+}
+console.log(JSON.stringify(out));`
+	var jsSet []int
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &jsSet); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !slices.Equal(goSet, jsSet) {
+		goOnly, jsOnly := diffSorted(goSet, jsSet), diffSorted(jsSet, goSet)
+		t.Errorf("the sets differ: Go only %U, page only %U (first 10 each)", firstRunes(goOnly), firstRunes(jsOnly))
+	}
+}
+
+func diffSorted(a, b []int) []int {
+	var out []int
+	for _, x := range a {
+		if _, found := slices.BinarySearch(b, x); !found {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func firstRunes(xs []int) []rune {
+	var out []rune
+	for i, x := range xs {
+		if i == 10 {
+			break
+		}
+		out = append(out, rune(x))
+	}
+	return out
+}
+
+// TestPageLabelIgnorableIsWrittenAsRanges: the page's LABEL_IGNORABLE names
+// its characters as code-point ranges with the u flag, never as Unicode
+// properties or with the v flag: a property reads the reader's browser's
+// Unicode tables, and the v flag is a syntax error in older browsers that
+// stops the page's whole script. The set comparison runs in Node and can't
+// see either (#9316).
+func TestPageLabelIgnorableIsWrittenAsRanges(t *testing.T) {
+	decl := pageJS(t, "LABEL_IGNORABLE")
+	if strings.Contains(decl, `\p{`) || !strings.HasSuffix(strings.TrimSpace(decl), "/gu;") {
+		t.Errorf("LABEL_IGNORABLE = %s, want code-point ranges with the u flag", strings.TrimSpace(decl))
+	}
+}
+
+func TestPageLabelHostCheckMatchesTheGoRule(t *testing.T) {
+	raw, err := os.ReadFile("../../lib/chattext/testdata/label-host-cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := pageJS(t, "LABEL_IGNORABLE", "linkLabelMisnamesHost") + `
+const cases = ` + string(raw) + `;
+console.log(JSON.stringify(cases.map((c) => ({ name: c.name, want: c.misnames, got: linkLabelMisnamesHost(c.label, c.dest) }))));`
+	var got []struct {
+		Name      string `json:"name"`
+		Want, Got bool
+	}
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(got) < 10 {
+		t.Fatalf("the page answered %d cases", len(got))
+	}
+	for _, c := range got {
+		if c.Got != c.Want {
+			t.Errorf("%s: linkLabelMisnamesHost = %v, want %v (the Go rule's answer)", c.Name, c.Got, c.Want)
+		}
+	}
+}
+
+// A markdown link renders as an anchor, inside bold too (#8867), and only
+// for an http(s) URL. Code spans keep a link written inside them literal, and
+// the neighbours a link rule could break stay as they were: inline code
+// inside bold, bold alone, and pills next to a link.
+func TestPageRendersMarkdownLinksInsideAndOutsideBold(t *testing.T) {
+	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
+const skillUsage = new Map();
+` + pageJS(t, "LABEL_IGNORABLE", "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
+const cases = {
+  boldLink: "**No pods in ` + "`kube-system`" + ` on [seeded-a](https://console.cloud.google.com/k/seeded-a?project=p&x=1) restarted.**",
+  plainLink: "see [seeded-a](https://example.com/a) now",
+  italicLink: "*[seeded-a](https://example.com/a)*",
+  scriptLink: "[click](javascript:alert(1))",
+  linkInCode: "run ` + "`[a](https://example.com/a)`" + ` as text",
+  codeInBold: "**use ` + "`kubectl get pods`" + ` first**",
+  boldOnly: "**bold** text",
+  quoteInUrl: "[x](https://example.com/a\"onmouseover=\"y)",
+  pillsAround: "@alice see [docs](https://example.com/@bob/$gke-cost-analysis) and $gke-cost-analysis",
+  starsInUrl: "**a [b](https://example.com/**y)**",
+  starsInLabel: "**a [b**](https://example.com/c)**",
+  codeInUrl: "[a](https://example.com/` + "`q`" + `)",
+  codeInLabel: "[` + "`x`" + `](https://example.com/x)",
+  pillInLabel: "[ask $gke-cost-analysis](https://example.com/x)",
+  boldInLabel: "[**seeded-a**](https://example.com/a)",
+  outerBracket: "[see [seeded-a](https://example.com/a)]",
+  parenURL: "[logs](https://console.cloud.google.com/logs/query;query=severity%3D(ERROR))",
+  misnamedHost: "[https://console.cloud.google.com/x](https://evil.example/y)",
+  sameHost: "[https://example.com/a](https://example.com/b)",
+  backtickLabel: "[` + "`https://good.example/x`" + `](https://evil.example/y)",
+  userInfoLabel: "[https://user@example.com/a](https://example.com/b)",
+  unreadableTarget: "[https://example.com/a](https://[bad/x)",
+  caseAndPort: "[https://Example.COM:8443/a](https://example.com/b)",
+  forgedPlaceholder: "\u00000\u0000 and \u00010\u0001 and ` + "`c`" + ` and [d](https://example.com/d)",
+};
+const out = {};
+for (const [k, v] of Object.entries(cases)) out[k] = renderInline(v);
+const dots = "[https://" + ".".repeat(40000) + "x](https://example.com/)";
+const t0 = Date.now();
+renderInline(dots);
+out.dotsMs = String(Date.now() - t0);
+console.log(JSON.stringify(out));`
+	var got map[string]string
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	anchor := func(href, label string) string {
+		return `<a href="` + href + `" target="_blank" rel="noopener noreferrer">` + label + `</a>`
+	}
+	for name, want := range map[string][]string{
+		"boldLink":          {"<strong>No pods in <code>kube-system</code> on " + anchor("https://console.cloud.google.com/k/seeded-a?project=p&amp;x=1", "seeded-a") + " restarted.</strong>"},
+		"plainLink":         {"see " + anchor("https://example.com/a", "seeded-a") + " now"},
+		"italicLink":        {"*" + anchor("https://example.com/a", "seeded-a") + "*"},
+		"linkInCode":        {"run <code>[a](https://example.com/a)</code> as text"},
+		"codeInBold":        {"<strong>use <code>kubectl get pods</code> first</strong>"},
+		"boldOnly":          {"<strong>bold</strong> text"},
+		"pillsAround":       {`<span class="mention-pill">@alice</span>`, anchor("https://example.com/@bob/$gke-cost-analysis", "docs"), `data-skill="gke-cost-analysis"`},
+		"starsInUrl":        {"<strong>a " + anchor("https://example.com/**y", "b") + "</strong>"},
+		"starsInLabel":      {"<strong>a " + anchor("https://example.com/c", "b**") + "</strong>"},
+		"codeInLabel":       {anchor("https://example.com/x", "<code>x</code>")},
+		"pillInLabel":       {anchor("https://example.com/x", "ask $gke-cost-analysis")},
+		"boldInLabel":       {anchor("https://example.com/a", "<strong>seeded-a</strong>")},
+		"outerBracket":      {"[see " + anchor("https://example.com/a", "seeded-a") + "]"},
+		"parenURL":          {anchor("https://console.cloud.google.com/logs/query;query=severity%3D(ERROR)", "logs") + "</p>"},
+		"sameHost":          {anchor("https://example.com/b", "https://example.com/a")},
+		"caseAndPort":       {anchor("https://example.com/b", "https://Example.COM:8443/a")},
+		"forgedPlaceholder": {"<p>0 and 0 and <code>c</code> and " + anchor("https://example.com/d", "d") + "</p>"},
+	} {
+		for _, w := range want {
+			if !strings.Contains(got[name], w) {
+				t.Errorf("%s: renderInline = %s\nwant it to contain %s", name, got[name], w)
+			}
+		}
+	}
+	if strings.Contains(got["scriptLink"], "<a ") {
+		t.Errorf("a javascript: link became an anchor: %s", got["scriptLink"])
+	}
+	if strings.Contains(got["quoteInUrl"], `onmouseover="`) {
+		t.Errorf("a quote in a link's URL left the href: %s", got["quoteInUrl"])
+	}
+	// A label naming another host than its target stays text, as the chat
+	// renderers leave it (chattext.LinkLabelMisnamesHost).
+	// So do a URL in backticks, user info, and a target whose host can't be
+	// read; a host differing only in case or by a port is the same host.
+	for _, k := range []string{"misnamedHost", "backtickLabel", "userInfoLabel", "unreadableTarget"} {
+		if strings.Contains(got[k], "<a ") {
+			t.Errorf("%s: a label naming another host became a link: %s", k, got[k])
+		}
+	}
+	// A long run of punctuation in a label's URL renders in linear time.
+	if ms, err := strconv.Atoi(got["dotsMs"]); err != nil || ms > 250 {
+		t.Errorf("a label of 40,000 dots took %s ms to render, want under 250", got["dotsMs"])
+	}
+	if strings.Contains(got["codeInUrl"], "<a ") {
+		t.Errorf("a link whose URL holds a code span became an anchor: %s", got["codeInUrl"])
+	}
+	if strings.Count(got["pillsAround"], "skill-pill") != 1 {
+		t.Errorf("a $name inside a link's URL became a skill pill: %s", got["pillsAround"])
 	}
 }
 
@@ -1757,6 +1959,94 @@ func TestPageTopbarActionsWrapInsteadOfClipping(t *testing.T) {
 	topbar := cssBlock(t, page, ".topbar")
 	if regexp.MustCompile(`(?m)^\s*height:`).MatchString(topbar) || !strings.Contains(topbar, "min-height: 52px;") {
 		t.Errorf(".topbar must grow with wrapped actions:\n%s", topbar)
+	}
+}
+
+// The split by caller class always covers LiteLLM's counters since each
+// replica last restarted. Its caption has to say so, name the figure the rows
+// add up to when the banner counts since install, and keep the calls with no
+// class in a row of their own.
+func TestPageSpendByClassSaysWhatTheRowsCover(t *testing.T) {
+	script := pageJS(t, "formatCount", "formatUSD", "spendByClass") + `
+const rows = [
+  { class: "agent", total_tokens: 1500, spend_usd: 4 },
+  { class: "", kind: ` + strconv.Quote(usageClassKindUnlabelled) + `, total_tokens: 21, spend_usd: 0.004 },
+  { class: "", kind: ` + strconv.Quote(usageClassKindOther) + `, classes: 3, total_tokens: 3, spend_usd: 0 },
+];
+const keyless = [{ class: "keyless", total_tokens: 10, spend_usd: 1 }];
+const sinceInstall = spendByClass({ source: "platformagent", spend_usd: 40, live: { spend_usd: 4.004 }, replicas_read: 1, replicas_found: 2, by_class: rows });
+const live = spendByClass({ source: "litellm", spend_usd: 4, replicas_read: 2, replicas_found: 2, by_class: rows.slice(0, 1) });
+console.log(JSON.stringify([
+  sinceInstall.rows,
+  sinceInstall.caption,
+  live.caption,
+  spendByClass({ source: "platformagent", spend_usd: 40, replicas_read: 0, replicas_found: 0 }),
+  spendByClass({ source: "litellm", replicas_read: 1, replicas_found: 1 }),
+  spendByClass(undefined),
+  spendByClass({ replicas_read: 0, replicas_found: 0, error: ` + strconv.Quote(errUsageDisabled) + ` }),
+  spendByClass({ source: "litellm", replicas_read: 1, replicas_found: 2, error: "1 of 2 replicas did not answer" }),
+  spendByClass({ source: "litellm", replicas_read: 32, replicas_found: 40, by_class: rows.slice(0, 1) }).caption,
+  spendByClass({ source: "litellm", replicas_read: 1, replicas_found: 1, by_class: rows.slice(1, 2) }).caption,
+  spendByClass({ source: "litellm", replicas_read: 1, replicas_found: 1, by_class: keyless }).caption,
+  spendByClass({ source: "litellm", replicas_read: 0, replicas_found: 2 }).caption,
+  spendByClass({ source: "platformagent", spend_usd: 4.1, live: { spend_usd: 4.1 }, replicas_read: 1, replicas_found: 1, by_class: rows.slice(0, 1) }).caption,
+  spendByClass({ source: "platformagent", spend_usd: 0.004, live: { spend_usd: 0.002 }, replicas_read: 1, replicas_found: 1, by_class: rows.slice(0, 1) }).caption,
+]));`
+	classes := "Each named row is one of the inference gateway's caller classes."
+	keyless := "keyless holds the calls that sent no key or a placeholder: callers that are given no key today, and keyed callers until the gateway serves their key."
+	noClass := "No caller class holds the calls LiteLLM recorded without one."
+	want, err := json.Marshal([]any{
+		[]map[string]string{
+			{"label": "agent", "value": "$4.00 · 1.5k tokens"},
+			{"label": "No caller class", "value": "< $0.01 · 21 tokens"},
+			{"label": "Other classes (3)", "value": "$0.00 · 3 tokens"},
+		},
+		"Since LiteLLM last restarted, from 1 of 2 replicas. These rows add up to $4.00, not to the banner's $40.00, which counts since install. Replicas that were not read are not counted. " + classes + " " + noClass,
+		"Since LiteLLM last restarted, from 2 of 2 replicas. " + classes,
+		map[string]any{"rows": []string{}, "caption": "No LiteLLM replica answered, so there is no split to show."},
+		map[string]any{"rows": []string{}, "caption": "LiteLLM has counted no model calls since it last restarted."},
+		map[string]any{"rows": []string{}, "caption": "The console has no usage figures, so there is no split to show."},
+		map[string]any{"rows": []string{}, "caption": errUsageDisabled},
+		map[string]any{"rows": []string{}, "caption": "LiteLLM has counted no model calls since it last restarted. Replicas that were not read are not counted."},
+		"Since LiteLLM last restarted, from 32 of 40 replicas. Replicas that were not read are not counted. " + classes,
+		"Since LiteLLM last restarted, from 1 of 1 replicas. " + noClass,
+		"Since LiteLLM last restarted, from 1 of 1 replicas. " + classes + " " + keyless,
+		"No LiteLLM replica answered, so there is no split to show.",
+		"Since LiteLLM last restarted, from 1 of 1 replicas. " + classes,
+		"Since LiteLLM last restarted, from 1 of 1 replicas. " + classes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got, wanted any
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(want, &wanted); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, wanted) {
+		t.Errorf("spendByClass gave\n%v\nwant\n%v", got, wanted)
+	}
+	page := pageSource(t)
+	// The page's keyless class is the auth hook's, or its sentence stops
+	// printing when the hook renames the class.
+	hook, err := os.ReadFile(callerAuthHookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookClass := regexp.MustCompile(`(?m)^KEYLESS_CLASS = "([^"]+)"$`).FindSubmatch(hook)
+	pageClass := regexp.MustCompile(`const KEYLESS_CLASS = "([^"]+)";`).FindStringSubmatch(page)
+	if hookClass == nil || pageClass == nil {
+		t.Fatalf("KEYLESS_CLASS not found: hook %v, page %v", hookClass != nil, pageClass != nil)
+	}
+	if string(hookClass[1]) != pageClass[1] {
+		t.Errorf("index.html names the keyless class %q; the auth hook names it %q", pageClass[1], hookClass[1])
+	}
+	for _, id := range []string{`id="about-spend-classes"`, `id="about-spend-caption"`, "renderSpendByClass();"} {
+		if !strings.Contains(page, id) {
+			t.Errorf("index.html has no %s", id)
+		}
 	}
 }
 

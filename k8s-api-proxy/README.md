@@ -3,7 +3,8 @@
 The Kubernetes API proxy for the agent sandbox and A2A session pods (`<agent>-kube-proxy` deployment). Each caller's
 `kubectl` talks to it over cluster-routed URLs (`/clusters/<cluster-id>/...` by default, without `--upstream-url`), and the proxy
 authenticates the caller (a `CallerAuthenticator`; the binary defaults to `pkg/tokenreview`), applies a per-request policy
-(`pkg/k8sapiproxy/policy.go`), redacts Secret values (`pkg/k8sapiproxy/secrets.go`), removes the
+(`pkg/k8sapiproxy/policy.go`), redacts Secret values (`pkg/k8sapiproxy/secrets.go`) and Config Connector node metadata values
+(`pkg/k8sapiproxy/nodemetadata.go`), removes the
 caller's credentials (including a bearer token in `Sec-WebSocket-Protocol`), impersonation,
 `Audit-ID` and `Connection`-named headers (`pkg/k8sapiproxy/headers.go`), forwards the request to
 the cluster's API server through `pkg/upstream` with credentials the sandbox never holds, and emits
@@ -28,10 +29,17 @@ no other authenticator admits a ServiceAccount token.
 `jwtauth.NewAuthenticator` (`pkg/jwtauth`, `--auth-mode=jwt` in the binary) is for a platform that
 mints a signed token per sandbox, such as an agent runtime that injects one at its egress gateway. It accepts a bearer
 JWT that names its key (`kid`), verifies against the issuer's JSON Web Key Set fetched over HTTPS
-(RS\*, PS\* or ES\*; never a symmetric algorithm), and carries the configured issuer, one of the
+(an asymmetric algorithm, `RS256` or `ES256` by default; never a symmetric one), and carries the configured issuer, one of the
 configured audiences, and an expiry it has not passed by more than a minute of clock skew. A
 bearer token over 16 KiB is refused before it is parsed, and one whose unverified `iss` is not the
-configured issuer is refused before any key set lookup, so another issuer's tokens cause no fetch. The
+configured issuer is refused before any key set lookup, so another issuer's tokens cause no fetch.
+`RS256` and `ES256` are accepted by default; `Config.SignatureAlgorithms`
+(`--jwt-signature-algorithms` in the binary) names the accepted set instead, from RS\*, PS\* and
+ES\*, so it can narrow the default to one algorithm or name others. A symmetric algorithm (HS\*)
+and `none` cannot be enabled: naming one stops the binary at startup, as do a name not spelled
+exactly (`rs256`), a duplicate and an empty entry (`RS256,`). An empty value is the default set,
+and on the command line it replaces a set environment variable, as for the other `--jwt-*`
+flags. The
 username, UID, groups and partition come from configurable claims (`UsernameClaim`, `UIDClaim`,
 `GroupsClaim`, `PartitionClaim`; the username and UID are `sub` by default). Each is a claim path:
 dots separate the keys of nested JSON objects, and `\.` is a dot inside a key, so
@@ -203,7 +211,8 @@ paths. `read-only-dry-run`, the default and the mode kube-agents runs, also perm
 stream upgrades (`exec`, `attach`, `portforward`, `proxy`; `read-write` can opt in),
 credential minting, assigning pods to nodes, and the token and access review APIs. With Secret
 redaction on, Secret subresources and Secret `update` and `patch` are refused in every mode,
-since even a dry-run patch can reveal a value. Redaction covers what the Secrets API returns, not
+since even a dry-run patch can reveal a value. For the same reason, `update` and `patch` on
+the Config Connector kinds that hold VM metadata are refused too. Redaction covers what the Secrets API returns, not
 what a workload prints: in `read-write`, a pod that echoes a Secret exposes it through its log.
 To redact, the handler asks the API server for a Secret's metadata only (or the `Table` kubectl
 requests), then rebuilds the Secret the caller asked for with each value replaced by base64 of
@@ -228,7 +237,7 @@ in-flight resource `GET` and `LIST` requests without post-flight storage across 
 (`sessionAffinity`); invalidation is per replica, so a shared `CacheStore` alone keeps stale entries.
 Health and metrics discovery paths (`/healthz`, `/livez`, `/readyz`, `/metrics`), watches,
 subresources, and dry-run writes are never cached. Concurrent cache misses coalesce into one
-upstream request, `Secret` payloads are redacted before cache storage, non-dry-run mutations and
+upstream request, `Secret` payloads and Config Connector node metadata are redacted before cache storage, non-dry-run mutations and
 `401`/`403` responses invalidate the affected resource scope, and responses carry RFC 9211
 `Cache-Status` and `Age` headers while honoring RFC 9111 `Cache-Control` directives. Cache lookups,
 evictions, byte size, and entry count are exported on the metrics listener as
@@ -526,7 +535,9 @@ starts nothing.
 
 Each kube-agents GitHub Release attaches the binary for Linux and macOS on amd64 and arm64
 (`k8s-api-proxy_<X.Y.Z>_<os>_<arch>.tar.gz`), for running the proxy outside a cluster; verify an
-archive against the release's signed `checksums.txt`. `k8s-api-proxy --version` prints the release an
+archive against the release's signed `checksums.txt`. Its `licenses/` directory holds the licenses of the
+third-party Go modules compiled into the binary; archives from releases before the directory was
+added have none. `k8s-api-proxy --version` prints the release an
 archive was built for; an image prints the commit it was built from, and a local build
 prints `dev`. Archives from releases before the flag existed have no `--version`. Releases published before the pipeline built
 it carry none.
@@ -609,19 +620,20 @@ A flag of an authenticator that is not listed (`--jwt-*` without `jwt`; `--allow
 session variables without `token-review`) stops the proxy at startup instead of being ignored.
 Values are trimmed, and a whitespace-only value is unset.
 
-| Flag                        | Environment variable                 | Meaning                                                                                                            |
-| --------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `--jwt-issuer`              | `KUBE_PROXY_JWT_ISSUER`              | The `iss` a token must carry. Required.                                                                            |
-| `--jwt-jwks-url`            | `KUBE_PROXY_JWT_JWKS_URL`            | The key set's `https://` URL. Optional when the issuer is an `https://` URL (discovery).                           |
-| `--jwt-audiences`           | `KUBE_PROXY_JWT_AUDIENCES`           | Comma-separated `aud` values accepted. At least one is required.                                                   |
-| `--jwt-username-claim`      | `KUBE_PROXY_JWT_USERNAME_CLAIM`      | Claim path of the username; `sub` when empty.                                                                      |
-| `--jwt-uid-claim`           | `KUBE_PROXY_JWT_UID_CLAIM`           | Claim path of the UID; `sub` when empty.                                                                           |
-| `--jwt-groups-claim`        | `KUBE_PROXY_JWT_GROUPS_CLAIM`        | Claim path of the groups, a string or a list of strings.                                                           |
-| `--jwt-partition-claim`     | `KUBE_PROXY_JWT_PARTITION_CLAIM`     | Claim path of the caller's partition; a token without it is refused.                                               |
-| `--jwt-required-sub-prefix` | `KUBE_PROXY_JWT_REQUIRED_SUB_PREFIX` | Prefix the token's `sub` must start with.                                                                          |
-| `--jwt-allowed-partitions`  | `KUBE_PROXY_JWT_ALLOWED_PARTITIONS`  | Comma-separated partitions admitted; needs `--jwt-partition-claim`. Only separators is an error.                   |
-| `--jwt-ca-file`             | `KUBE_PROXY_JWT_CA_FILE`             | PEM bundle of the roots the issuer's server is verified against (`Config.CAFile`).                                 |
-| `--partition-by-caller`     | `KUBE_PROXY_PARTITION_BY_CALLER`     | `none` (default), `partition` or `username`: what `Config.CallerPartition` separates by. Passed empty is an error. |
+| Flag                         | Environment variable                  | Meaning                                                                                                                                                      |
+| ---------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--jwt-issuer`               | `KUBE_PROXY_JWT_ISSUER`               | The `iss` a token must carry. Required.                                                                                                                      |
+| `--jwt-jwks-url`             | `KUBE_PROXY_JWT_JWKS_URL`             | The key set's `https://` URL. Optional when the issuer is an `https://` URL (discovery).                                                                     |
+| `--jwt-audiences`            | `KUBE_PROXY_JWT_AUDIENCES`            | Comma-separated `aud` values accepted. At least one is required.                                                                                             |
+| `--jwt-username-claim`       | `KUBE_PROXY_JWT_USERNAME_CLAIM`       | Claim path of the username; `sub` when empty.                                                                                                                |
+| `--jwt-uid-claim`            | `KUBE_PROXY_JWT_UID_CLAIM`            | Claim path of the UID; `sub` when empty.                                                                                                                     |
+| `--jwt-groups-claim`         | `KUBE_PROXY_JWT_GROUPS_CLAIM`         | Claim path of the groups, a string or a list of strings.                                                                                                     |
+| `--jwt-partition-claim`      | `KUBE_PROXY_JWT_PARTITION_CLAIM`      | Claim path of the caller's partition; a token without it is refused.                                                                                         |
+| `--jwt-required-sub-prefix`  | `KUBE_PROXY_JWT_REQUIRED_SUB_PREFIX`  | Prefix the token's `sub` must start with.                                                                                                                    |
+| `--jwt-allowed-partitions`   | `KUBE_PROXY_JWT_ALLOWED_PARTITIONS`   | Comma-separated partitions admitted; needs `--jwt-partition-claim`. Only separators is an error.                                                             |
+| `--jwt-ca-file`              | `KUBE_PROXY_JWT_CA_FILE`              | PEM bundle of the roots the issuer's server is verified against (`Config.CAFile`).                                                                           |
+| `--jwt-signature-algorithms` | `KUBE_PROXY_JWT_SIGNATURE_ALGORITHMS` | Comma-separated RS\*, PS\* or ES\* names, exact case; `RS256`, `ES256` when empty. HS\*, `none`, an unknown name, a duplicate or an empty entry is an error. |
+| `--partition-by-caller`      | `KUBE_PROXY_PARTITION_BY_CALLER`      | `none` (default), `partition` or `username`: what `Config.CallerPartition` separates by. Passed empty is an error.                                           |
 
 A list of `token-review` and `jwt` tries them in order and admits the caller the first one accepts;
 with `mtls` or `requestheader` also listed, that holds for a request whose connection presented no
@@ -833,6 +845,6 @@ go get github.com/gke-labs/kube-agents/k8s-api-proxy@latest  # or @vX.Y.Z
 
 The module is v0: `Config`, `Policy` and its modes, `CallerAuthenticator`, `CallerIdentity`,
 `AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `UpstreamConnectError`, `RoundTripUpstream`, `WithConnectFailures`, `AuditSink`, `CacheStore`,
-`AuditEvent`, `ValidateCallerHeaderNames`, `ValidateUserAgentSuffix`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList`, `k8sapiproxy.Streams`, `Metrics.Register` and `pkg/mtlsauth` may change in any release. The version moves with every
+`AuditEvent`, `ValidateCallerHeaderNames`, `ValidateUserAgentSuffix`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `jwtauth.ParseSignatureAlgorithm`, `tokenreview.CallerSet`, `tokenreview.CallerList`, `k8sapiproxy.Streams`, `Metrics.Register` and `pkg/mtlsauth` may change in any release. The version moves with every
 kube-agents release, whether or not this module changed; a release at `1.0.0` or later tags no
 module until the module's own versioning is decided.
