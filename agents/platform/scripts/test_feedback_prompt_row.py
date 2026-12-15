@@ -5,8 +5,8 @@ Run: python3 -m unittest agents/platform/scripts/test_feedback_prompt_row.py
 What matters: at most one request per install, counting the Hermes job it
 replaces. A run publishes its claim before it prints, and the row stays silent
 for an install Hermes already asked. The store is a fake with the broker's
-semantics (write-once run records, writer stamps), read through the real
-report_status.current_run_record.
+semantics (write-once run records, writer stamps). It doesn't prune to the
+store's 14 records; the script's docstring names what pruning can cost.
 """
 
 import contextlib

@@ -50,8 +50,15 @@ stays silent. A run whose writes stop short of `latest` printed nothing, and
 the next run reads the run before it, so it asks. With no `latest` at all, the
 next run takes `first_seen` from this schedule's earliest ring entry, since a
 run that failed after its ring entry did run then. A run that fails at its ring
-entry writes no state, so failed runs never crowd out the state `latest`
-names. The operator runs one run of a schedule at a time.
+entry writes no state, so failures there never crowd the state `latest` names
+out of the store's history (it keeps 14 state records and 14 ring entries). A
+run that fails at `latest` does write its state. Fourteen of those in a row,
+before the request settles, push out the state `latest` names, and every later
+run then fails, printing nothing. With no `latest`, fourteen failures after
+their ring entries push out the earliest entry, and the row reads as having
+first run after the due tick. Both need fourteen consecutive store failures
+on a once-per-install path, and both fail toward silence, never twice.
+The operator runs one run of a schedule at a time.
 
 Exit 0 on a decided run, 1 when an input or the store fails; the reason goes
 to stderr, and nothing is printed.
@@ -256,7 +263,7 @@ class Store:
         done = "none"
         try:
             # The ring entry first: a run that fails there writes no state, so
-            # failed runs never push out (STATE_HISTORY) the state latest names.
+            # those failures never push out (STATE_HISTORY) the state latest names.
             self.client.write_run(self.stream, self.repo, f"{now.strftime(RING_STAMP_FORMAT)}.json", text)
             done = "the ring entry"
             # The store takes a run record only when its run_id is the record's run.
