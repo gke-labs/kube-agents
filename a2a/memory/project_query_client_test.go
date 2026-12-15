@@ -253,6 +253,12 @@ func TestConfiguredProjectReposCountsWhatTheBrokerKeysForGitHub(t *testing.T) {
 	// so nothing on the list counts.
 	// Trimmed as Python's str.strip() trims, separators U+001C-U+001F
 	// included, so the broker's enterprise host is the gateway's too.
+	// A host with a non-ASCII letter is github.com, as the broker reads it:
+	// Go would fold gİe to gie, Python keeps it a host its check refuses.
+	write(githubHostStateKey, "gİe.example.com")
+	if got, err := ConfiguredProjectRepos(); err != nil || !slices.Equal(got, []string{"acme/plans"}) {
+		t.Errorf("github_host gİe.example.com: read as %v %v, want acme/plans", got, err)
+	}
 	for _, host := range []string{"ghe.example.com\n", "ghe.example.com\x1c", "\x1fghe.example.com"} {
 		write(githubHostStateKey, host)
 		if got, err := ConfiguredProjectRepos(); err != nil || len(got) != 0 {

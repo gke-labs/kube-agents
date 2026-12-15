@@ -191,9 +191,12 @@ func (g *Gateway) projectRecallAsker(profile string, taskScope capability.Scope,
 	}
 	if entries, err := g.projectRepos(); err == nil {
 		a.projectOK = true
+		// Each entry is already the broker's lower-cased owner/name: kept
+		// as it is, never canonicalised again, which could strip a second
+		// .git and count a repository the broker keys under another name.
 		for _, entry := range entries {
-			if key := memory.CanonicalRepoID(entry); key != "" && !slices.Contains(a.project, key) {
-				a.project = append(a.project, key)
+			if !slices.Contains(a.project, entry) {
+				a.project = append(a.project, entry)
 			}
 		}
 	}
