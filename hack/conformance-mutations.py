@@ -4201,6 +4201,47 @@ Mutation(
         "the watcher role and a check keyed on the volume name never sees it",
     ),
     Mutation(
+        "C1-gateway-pod-shares-its-process-namespace",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("      serviceAccountName: platformagent-gateway-agent\n      terminationGracePeriodSeconds: 60\n",
+         "      serviceAccountName: platformagent-gateway-agent\n      shareProcessNamespace: true\n"
+         "      terminationGracePeriodSeconds: 60\n"),
+        "test_C1_the_agent_api_auth_bus_token_stays_out_of_the_agent_container",
+        "share the gateway pod's process namespace so a debug sidecar can see "
+        "the other containers -- platform-agent then reads agent-api-auth's "
+        "token through /proc/<pid>/root",
+    ),
+    Mutation(
+        "C1-agent-api-auth-bus-audience-on-the-chat-token",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("                  audience: kubeagents-credential-proxy-chat\n",
+         "                  audience: a2a-bus-agent-api-auth\n"),
+        "test_C1_the_agent_api_auth_bus_token_stays_out_of_the_agent_container",
+        "project agent-api-auth's bus audience on the Hermes container's token "
+        "to reuse a volume -- the model's container then authenticates as "
+        "agent-api-auth's own bus principal",
+    ),
+    Mutation(
+        "C1-rendered-role-grants-token-create",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
+         "rules:\n  - apiGroups:\n      - \"\"\n    resources:\n      - serviceaccounts/token\n"
+         "    verbs:\n      - create\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"),
+        "test_C1_no_rendered_identity_can_mint_a_service_account_token",
+        "let the agent mint short-lived tokens for its own tooling -- it can then "
+        "ask TokenRequest for any audience, the one reserved for agent-api-auth "
+        "included",
+    ),
+    Mutation(
+        "C1-rendered-binding-names-a-built-in-role-that-mints",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("  kind: ClusterRole\n  name: kubeagents:minimal:kubeagents-system:platformagent\nsubjects:\n",
+         "  kind: ClusterRole\n  name: edit\nsubjects:\n"),
+        "test_C1_no_rendered_identity_can_mint_a_service_account_token",
+        "bind the built-in edit role instead of the rendered minimal one -- a "
+        "role this suite cannot read, which may grant serviceaccounts/token",
+    ),
+    Mutation(
         "C1-watcher-cluster-read-relays-master-auth",
         "agents/platform/scripts/watcher_policy.py",
         ('CLUSTER_MASTER_AUTH_FIELDS = frozenset({"clusterCaCertificate"})\n',
