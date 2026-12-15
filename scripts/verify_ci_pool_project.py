@@ -493,6 +493,10 @@ FINDING_HOST_OTEL_SCOPE = "gke/host-otel-scope"
 # A missing Compute plant sweeper grant fails the hourly sweep, not a leased
 # run: the sweeper holds nothing an eval run uses.
 FINDING_COMPUTE_SWEEPER_MISSING = "iam/compute-sweeper/missing"
+# A runner without the network planter role passes its lease: only a stack case
+# that plants a network, a subnetwork or a Cloud Router fails, at its apply. The
+# id carries the runner's slug (RUNNER_SLUGS).
+FINDING_RUNNER_NETWORK_ROLE_TEMPLATE = "iam/{slug}/missing/network-planter-role"
 # The platform GSA's calendar-mode advice role missing (the constants it is
 # built from are beside PLATFORM_GSA_ROLES in scripts/pool_requirements.py). One id for every project,
 # unlike the other platform-gsa/missing ids, which carry the role name: this
@@ -540,6 +544,8 @@ REPAIR_CALENDAR_MODE_ROLE_ENABLE = (
 # red of that case on a project with only this finding is the case's record
 # and not a reason to reclassify.
 # A missing Compute plant sweeper grant is here too: it fails only the sweep.
+# So is a runner's missing network planter role: no case on the blocking roster
+# plants a network, so a presubmit passes without it.
 # So is a project without the calendar-mode advice role, which serves the
 # presubmit in full: no case on the blocking roster runs `gcloud beta compute
 # advice calendar-mode`, and the one case that does
@@ -552,6 +558,8 @@ LEASE_SILENT_FINDINGS = frozenset({
     FINDING_HOST_OTEL_SCOPE,
     FINDING_COMPUTE_SWEEPER_MISSING,
     FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+    FINDING_RUNNER_NETWORK_ROLE_TEMPLATE.format(slug="prow-runner"),
+    FINDING_RUNNER_NETWORK_ROLE_TEMPLATE.format(slug="nightly-runner"),
 })
 
 # ─── The self-managed forges' once-per-project pieces (docs 5.8) ─────────────
@@ -1183,6 +1191,47 @@ RUNNERS = (
 # The runners by the short name a finding id carries (`iam/prow-runner/missing/<role>`).
 RUNNER_SLUGS = {PROW_RUNNER_MEMBER: "prow-runner", NIGHTLY_RUNNER_MEMBER: "nightly-runner"}
 
+# What a stack case needs to plant its own VPC network, subnetwork and Cloud
+# Router (and an internal address) in the leased project:
+# bench/tf/prebuilt/subnet-range-exhaustion and the Cloud NAT case. Both runners
+# hold it as one project-level custom role. It is custom because
+# roles/compute.networkAdmin holds almost a thousand permissions. What it
+# creates the plant sweep deletes (COMPUTE_SWEEP_PERMISSIONS, below), by the
+# plant description prefix. The runners already hold roles/viewer, so the gets
+# are redundant; they are listed so the role is the whole of what a plant needs
+# read. A project without the grant fails only a case that plants a network, so
+# the check names the commands that add it; the provisioning script must not be
+# re-run on a registered project (docs/ci-pool-projects.md section 8). Kept
+# equal to scripts/provision_ci_pool_project.sh and the repair block in
+# docs/ci-pool-projects.md section 3 by scripts/test_verify_ci_pool_project.py.
+RUNNER_NETWORK_ROLE_ID = "kubeAgentsRunnerNetworkPlanter"
+RUNNER_NETWORK_ROLE_TITLE = "kube-agents runner network planter"
+RUNNER_NETWORK_ROLE_STAGE = "GA"
+RUNNER_NETWORK_ROLE_TEMPLATE = "projects/{project_id}/roles/" + RUNNER_NETWORK_ROLE_ID
+RUNNER_NETWORK_PERMISSIONS = frozenset({
+    # create, delete, get and use: a subnetwork is created in a network and a
+    # router is attached to one, which GCP checks as `use` on the network.
+    "compute.networks.create",
+    "compute.networks.delete",
+    "compute.networks.get",
+    "compute.networks.use",
+    "compute.subnetworks.create",
+    "compute.subnetworks.delete",
+    "compute.subnetworks.get",
+    "compute.subnetworks.use",
+    "compute.routers.create",
+    "compute.routers.delete",
+    "compute.routers.get",
+    "compute.routers.use",
+    # The plant's addresses are INTERNAL, and GCP checks createInternal to
+    # create one. No addresses.get: roles/viewer carries it.
+    "compute.addresses.createInternal",
+    "compute.addresses.delete",
+    # gcloud and the provider wait on each create and delete operation.
+    "compute.globalOperations.get",
+    "compute.regionOperations.get",
+})
+
 # The one borrower of seeded-fleet-reader that leases no project: the CI health
 # bot's hourly seeded-fleet scan (.github/workflows/ci-health.yml,
 # docs/ci-health.md "The seeded-fleet scan") runs as
@@ -1453,6 +1502,17 @@ def _compute_sweep_repair(project_id: str) -> str:
     )
     role = COMPUTE_SWEEP_ROLE_TEMPLATE.format(project_id=project_id)
     return f"{create}\n{_project_binding(project_id, COMPUTE_SWEEP_MEMBER, role)}"
+
+
+def _runner_network_repair(project_id: str, member: str) -> str:
+    """The two commands that give one runner the network planter role on one project."""
+    create = (
+        f"gcloud iam roles create {RUNNER_NETWORK_ROLE_ID} --project={project_id} "
+        f'--title="{RUNNER_NETWORK_ROLE_TITLE}" --permissions={",".join(sorted(RUNNER_NETWORK_PERMISSIONS))} '
+        f"--stage={RUNNER_NETWORK_ROLE_STAGE}"
+    )
+    role = RUNNER_NETWORK_ROLE_TEMPLATE.format(project_id=project_id)
+    return f"{create}\n{_project_binding(project_id, member, role)}"
 
 
 def run_cmd(
@@ -2185,6 +2245,23 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                             f"{label} is missing {role} on {project_id}",
                             _project_binding(project_id, member, role),
                         ))
+
+            network_role = RUNNER_NETWORK_ROLE_TEMPLATE.format(project_id=project_id)
+            for label, _, member in RUNNERS:
+                # The binding only, as for the sweeper: a role that lacks a
+                # permission shows as a refused call in the case's own run.
+                if network_role not in runner_held[member]:
+                    passed = False
+                    _drift(
+                        details, findings,
+                        FINDING_RUNNER_NETWORK_ROLE_TEMPLATE.format(slug=RUNNER_SLUGS[member]),
+                        f"{label} ({member.split(':', 1)[1]}) lacks {network_role} on {project_id}. "
+                        "A presubmit passes without it; a case whose stack plants a network, a subnetwork "
+                        "or a Cloud Router fails at its apply. Grant it without re-running the provisioning "
+                        "script (docs/ci-pool-projects.md section 3); if the role exists, run "
+                        "`gcloud iam roles update` with the same flags in place of `create`",
+                        _runner_network_repair(project_id, member),
+                    )
 
             reconciler_missing = FLEET_RECONCILER_ROLES - reconciler_held
             if reconciler_missing:

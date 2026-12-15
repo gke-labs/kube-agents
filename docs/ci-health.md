@@ -1934,6 +1934,9 @@ the lease and exports no traces; the one case that reads those traces,
 `observability-trace-latency-brokered`, runs in the nightly and fails its report
 check on such a cluster, while a presubmit run still passes the lease;
 `iam/compute-sweeper/missing`, which fails only the Compute plant sweep;
+`iam/prow-runner/missing/network-planter-role` and
+`iam/nightly-runner/missing/network-planter-role`, which fail only a case whose
+stack plants a network, a subnetwork or a Cloud Router;
 `iam/platform-gsa/missing/calendar-mode-advice-role`, a project whose agent
 lacks the one permission only a nightly-only case exercises; and
 `iam/fleet-reconciler/missing/roles/iam.roleAdmin` and

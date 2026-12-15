@@ -552,6 +552,8 @@ class GkeAndCmekTest(unittest.TestCase):
                 checker.FINDING_COMPUTE_SWEEPER_MISSING,
                 checker.FINDING_DNS_API,
                 checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+                "iam/prow-runner/missing/network-planter-role",
+                "iam/nightly-runner/missing/network-planter-role",
             })
             | checker.FORGE_FINDINGS
             | {checker.FINDING_CONFIG_MANAGEMENT_API, checker.FINDING_FLEET_RECONCILER_GKEHUB}
@@ -4520,6 +4522,7 @@ class IamGrantsTest(unittest.TestCase):
         bot_roles=None,
         reconciler_roles=None,
         compute_sweep_role=True,
+        network_role_holders=None,
         conditional_roles=(),
         extra_bindings=(),
     ):
@@ -4549,6 +4552,10 @@ class IamGrantsTest(unittest.TestCase):
         if compute_sweep_role:
             role = checker.COMPUTE_SWEEP_ROLE_TEMPLATE.format(project_id=project_id)
             bindings.append({"role": role, "members": [checker.COMPUTE_SWEEP_MEMBER]})
+        holders = [checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER] if network_role_holders is None else network_role_holders
+        if holders:
+            role = checker.RUNNER_NETWORK_ROLE_TEMPLATE.format(project_id=project_id)
+            bindings.append({"role": role, "members": list(holders)})
         bindings += [
             {
                 "role": r,
@@ -4671,6 +4678,54 @@ class IamGrantsTest(unittest.TestCase):
         self.assertTrue(create.startswith(f"gcloud iam roles create {checker.COMPUTE_SWEEP_ROLE_ID} --project={project} "), create)
         self.assertIn(f"--permissions={','.join(sorted(checker.COMPUTE_SWEEP_PERMISSIONS))} ", create)
         self.assertEqual(bind, checker._project_binding(project, checker.COMPUTE_SWEEP_MEMBER, role))
+
+    def _run_iam(self, project_policy, project="kube-agents-evals-3"):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy(project)),
+                _ok(self._litellm_wi_policy(project)),
+                project_policy,
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role(project)),
+            ]
+            result = checker.check_iam_and_service_accounts(project, "123456")
+        result.status = "PASS" if result.passed else "FAIL"
+        return result
+
+    def test_a_runner_without_the_network_planter_role_fails_and_names_the_one_off_grant(self):
+        project = "kube-agents-evals-3"
+        role = f"projects/{project}/roles/{checker.RUNNER_NETWORK_ROLE_ID}"
+        for holders, slugs, members in (
+            ([checker.NIGHTLY_RUNNER_MEMBER], ["prow-runner"], [checker.PROW_RUNNER_MEMBER]),
+            ([checker.PROW_RUNNER_MEMBER], ["nightly-runner"], [checker.NIGHTLY_RUNNER_MEMBER]),
+            ([], ["prow-runner", "nightly-runner"], [checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER]),
+        ):
+            with self.subTest(slugs=slugs):
+                result = self._run_iam(_ok(self._project_policy(network_role_holders=holders)))
+                self.assertEqual(result.status, "FAIL")
+                ids = [f.id for f in result.findings]
+                self.assertEqual(ids, [f"iam/{slug}/missing/network-planter-role" for slug in slugs])
+                for finding_id in ids:
+                    self.assertIn(finding_id, checker.LEASE_SILENT_FINDINGS)
+                for finding, member in zip(result.findings, members):
+                    create, bind = finding.repair.split("\n")
+                    self.assertTrue(create.startswith(f"gcloud iam roles create {checker.RUNNER_NETWORK_ROLE_ID} --project={project} "), create)
+                    self.assertIn(f"--permissions={','.join(sorted(checker.RUNNER_NETWORK_PERMISSIONS))} ", create)
+                    self.assertEqual(bind, checker._project_binding(project, member, role))
+
+    def test_the_network_planter_role_must_be_this_projects_own_and_not_conditional(self):
+        project = "kube-agents-evals-3"
+        both = [checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER]
+        foreign = {"role": f"projects/kube-agents-evals-4/roles/{checker.RUNNER_NETWORK_ROLE_ID}", "members": both}
+        wide = {"role": "roles/compute.networkAdmin", "members": both}
+        result = self._run_iam(
+            _ok(self._project_policy(network_role_holders=[], extra_bindings=(foreign, wide)))
+        )
+        self.assertEqual(result.status, "FAIL")
+        self.assertEqual(
+            [f.id for f in result.findings],
+            ["iam/prow-runner/missing/network-planter-role", "iam/nightly-runner/missing/network-planter-role"],
+        )
 
     def test_the_compute_sweeper_role_must_be_this_projects_own(self):
         # The custom role is project-level: the same id bound from another
@@ -5949,6 +6004,42 @@ class ComputeSweeperGrantMatchesGrantersTest(unittest.TestCase):
         self.assertIn(f"--stage={checker.COMPUTE_SWEEP_ROLE_STAGE}", block)
         self.assertIn(f"--member={checker.COMPUTE_SWEEP_MEMBER}", block)
         self.assertIn(f'--role="projects/${{PROJECT_ID}}/roles/{checker.COMPUTE_SWEEP_ROLE_ID}"', block)
+
+
+class RunnerNetworkRoleMatchesGrantersTest(unittest.TestCase):
+    """The runners' network planter role must be the same in the verifier, the provisioning script and the runbook."""
+
+    def _assigned(self, script, name):
+        found = re.search(rf'^readonly {name}="([^"]+)"$', script, re.MULTILINE)
+        self.assertIsNotNone(found, f"{name} in provision_ci_pool_project.sh")
+        return found.group(1)
+
+    def test_matches_the_provisioning_script(self):
+        script = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text()
+        self.assertEqual(self._assigned(script, "RUNNER_NETWORK_ROLE_ID"), checker.RUNNER_NETWORK_ROLE_ID)
+        self.assertEqual(self._assigned(script, "RUNNER_NETWORK_ROLE_TITLE"), checker.RUNNER_NETWORK_ROLE_TITLE)
+        self.assertEqual(self._assigned(script, "RUNNER_NETWORK_ROLE_STAGE"), checker.RUNNER_NETWORK_ROLE_STAGE)
+        self.assertEqual(set(self._assigned(script, "RUNNER_NETWORK_PERMISSIONS").split(",")), checker.RUNNER_NETWORK_PERMISSIONS)
+        self.assertIn('--permissions="${RUNNER_NETWORK_PERMISSIONS}"', script)
+        self.assertIn('for member in "${PROW_RUNNER_SA}" "${NIGHTLY_RUNNER_SA}"; do\n  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \\\n    --member="${member}" \\\n    --role="projects/${PROJECT_ID}/roles/${RUNNER_NETWORK_ROLE_ID}"', script)
+
+    def test_matches_the_repair_block_on_the_prerequisites_page(self):
+        page = (checker._ROOT / "docs" / "ci-pool-projects.md").read_text()
+        create = re.search(rf"gcloud iam roles create {checker.RUNNER_NETWORK_ROLE_ID} (.*?)\n\s*```", page, re.S)
+        self.assertIsNotNone(create, "the hand repair in docs/ci-pool-projects.md section 3")
+        block = create.group(1)
+        self.assertEqual(set(re.search(r"--permissions=([\w.,]+)", block).group(1).split(",")), checker.RUNNER_NETWORK_PERMISSIONS)
+        self.assertIn(f'--title="{checker.RUNNER_NETWORK_ROLE_TITLE}"', block)
+        self.assertIn(f"--stage={checker.RUNNER_NETWORK_ROLE_STAGE}", block)
+        self.assertIn(f'--role="projects/${{PROJECT_ID}}/roles/{checker.RUNNER_NETWORK_ROLE_ID}"', block)
+
+    def test_is_exactly_the_approved_set_and_no_wider(self):
+        self.assertEqual(
+            checker.RUNNER_NETWORK_PERMISSIONS,
+            {f"compute.{kind}.{verb}" for kind in ("networks", "subnetworks", "routers") for verb in ("create", "delete", "get", "use")}
+            | {"compute.addresses.createInternal", "compute.addresses.delete"}
+            | {"compute.regionOperations.get", "compute.globalOperations.get"},
+        )
 
 
 class RequiredApisMatchEnableSitesTest(unittest.TestCase):

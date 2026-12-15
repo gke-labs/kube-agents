@@ -124,6 +124,18 @@ readonly COMPUTE_SWEEP_ROLE_ID="kubeAgentsComputePlantSweeper"
 readonly COMPUTE_SWEEP_ROLE_TITLE="kube-agents Compute plant sweeper"
 readonly COMPUTE_SWEEP_ROLE_STAGE="GA"
 readonly COMPUTE_SWEEP_PERMISSIONS="compute.addresses.delete,compute.addresses.deleteInternal,compute.addresses.list,compute.backendServices.delete,compute.backendServices.list,compute.forwardingRules.delete,compute.forwardingRules.list,compute.forwardingRules.pscDelete,compute.globalAddresses.delete,compute.globalAddresses.deleteInternal,compute.globalAddresses.list,compute.globalForwardingRules.delete,compute.globalForwardingRules.list,compute.globalForwardingRules.pscDelete,compute.globalOperations.get,compute.healthChecks.delete,compute.healthChecks.list,compute.networks.delete,compute.networks.list,compute.regionBackendServices.delete,compute.regionBackendServices.list,compute.regionHealthChecks.delete,compute.regionHealthChecks.list,compute.regionOperations.get,compute.serviceAttachments.delete,compute.serviceAttachments.list,compute.subnetworks.delete,compute.subnetworks.list,container.clusters.delete,container.clusters.list,monitoring.alertPolicies.delete,monitoring.alertPolicies.list"
+# The role both runners hold beside the fourteen below: what a stack case needs
+# to plant its own VPC network, subnetwork and Cloud Router (and an internal
+# address) in the leased project, bench/tf/prebuilt/subnet-range-exhaustion and
+# the Cloud NAT case. A custom role, not roles/compute.networkAdmin: that role
+# holds about a thousand permissions. The plant carries the description the
+# plant sweep matches (hack/ci_sweep_compute_plants.py), and COMPUTE_SWEEP_PERMISSIONS
+# deletes it. Kept equal to RUNNER_NETWORK_PERMISSIONS in
+# scripts/verify_ci_pool_project.py by its tests.
+readonly RUNNER_NETWORK_ROLE_ID="kubeAgentsRunnerNetworkPlanter"
+readonly RUNNER_NETWORK_ROLE_TITLE="kube-agents runner network planter"
+readonly RUNNER_NETWORK_ROLE_STAGE="GA"
+readonly RUNNER_NETWORK_PERMISSIONS="compute.addresses.createInternal,compute.addresses.delete,compute.globalOperations.get,compute.networks.create,compute.networks.delete,compute.networks.get,compute.networks.use,compute.regionOperations.get,compute.routers.create,compute.routers.delete,compute.routers.get,compute.routers.use,compute.subnetworks.create,compute.subnetworks.delete,compute.subnetworks.get,compute.subnetworks.use"
 # The once-per-project pieces of a self-managed forge (hack/ci-forge.sh reads
 # them per run; docs/ci-pool-projects.md 5.8): the private zone, one reserved
 # address and one A record per row, the 443 firewall rule and the VM identity,
@@ -714,6 +726,28 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
   --member="${COMPUTE_SWEEP_SA}" \
   --role="projects/${PROJECT_ID}/roles/${COMPUTE_SWEEP_ROLE_ID}" \
   --quiet >/dev/null
+
+# The runners' network role, a custom role for the reason given beside
+# RUNNER_NETWORK_PERMISSIONS. `update` on a re-run keeps its permissions equal to
+# that list. On a project already registered, run the commands in
+# docs/ci-pool-projects.md section 3 by hand rather than the script (section 8).
+echo "Granting both runners the network planter custom role on ${PROJECT_ID}..."
+RUNNER_NETWORK_ROLE_VERB="create"
+if gcloud iam roles describe "${RUNNER_NETWORK_ROLE_ID}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  RUNNER_NETWORK_ROLE_VERB="update"
+fi
+gcloud iam roles "${RUNNER_NETWORK_ROLE_VERB}" "${RUNNER_NETWORK_ROLE_ID}" \
+  --project="${PROJECT_ID}" \
+  --title="${RUNNER_NETWORK_ROLE_TITLE}" \
+  --permissions="${RUNNER_NETWORK_PERMISSIONS}" \
+  --stage="${RUNNER_NETWORK_ROLE_STAGE}" \
+  --quiet >/dev/null
+for member in "${PROW_RUNNER_SA}" "${NIGHTLY_RUNNER_SA}"; do
+  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+    --member="${member}" \
+    --role="projects/${PROJECT_ID}/roles/${RUNNER_NETWORK_ROLE_ID}" \
+    --quiet >/dev/null
+done
 
 # ─── Artifact Registry Creation & Cleanup Policy ──────────────────────────────
 echo -e "\n==> [Step 1.3] Creating Regional Docker Artifact Registry & Cleanup Policy..."
