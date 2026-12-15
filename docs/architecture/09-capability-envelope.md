@@ -482,7 +482,8 @@ So the verifier accepts only a minter's write, and reports any such route:
   it from revision 1.
 - **Reported.** `A2ACapBucketHealthy` turns `False` with `UnprovisionedRoute` when the bus's stream
   report shows the bucket sourcing, mirroring, rewriting subjects or republishing, or another stream republishing onto
-  its subjects or mirroring or sourcing from the bucket.
+  its subjects or mirroring or sourcing from the bucket, and with `SettingDrift`, naming each setting, when the
+  report shows the bucket has lost one of the fixed settings the provisioning Job gives it.
 
 An entry such a route writes over a minted one at the same key (the bucket keeps one value per key)
 is refused, and so are references to the minted one: that fails closed.

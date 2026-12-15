@@ -316,3 +316,177 @@ func TestAReportWithoutConfigLeavesTheSettingsUnread(t *testing.T) {
 		t.Fatalf("drift %q from a report without config", d)
 	}
 }
+
+// A sealed stream can't be unsealed, so a message naming sealed says to
+// recreate the bucket instead of setting the settings back; one without
+// sealed says to set them back. Each ends with the bucket's ages.
+func TestASealedCapBucketsMessageNamesANewBucket(t *testing.T) {
+	ages := capBucketAges(a2aCapBucketMinAge, a2aCapBucketMinAge, "")
+	const setBack, recreate = "Set them back on the KV_cap stream.", "delete the KV_cap stream and let provisioning recreate the bucket"
+	for _, c := range []struct {
+		drift      []string
+		says, not_ string
+	}{
+		{[]string{"discard"}, setBack, recreate},
+		{[]string{"deny_delete", "subjects"}, setBack, recreate},
+		{[]string{"sealed"}, recreate, setBack},
+		{[]string{"discard", "sealed"}, recreate, setBack},
+	} {
+		m := capBucketSettingDriftCondition(c.drift, ages).Message
+		if !strings.Contains(m, c.says) || strings.Contains(m, c.not_) {
+			t.Errorf("drift %q: %q, want it to say %q and not %q", c.drift, m, c.says, c.not_)
+		}
+		if !strings.Contains(m, "lost settings the provision Job gives it: "+strings.Join(c.drift, ", ")+".") {
+			t.Errorf("drift %q: %q does not name the settings", c.drift, m)
+		}
+		if !strings.HasSuffix(m, " "+ages) {
+			t.Errorf("drift %q: %q, want it to end with the ages %q", c.drift, m, ages)
+		}
+	}
+}
+
+// capBucketJszServer starts a JetStream server and returns its JetStream
+// context and a read of the cap bucket from its /jsz report.
+func capBucketJszServer(t *testing.T) (nats.JetStreamContext, func() a2aBusStream) {
+	t.Helper()
+	s, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, HTTPHost: "127.0.0.1", HTTPPort: -1,
+		JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go s.Start()
+	if !s.ReadyForConnections(10 * time.Second) {
+		t.Fatal("nats server not ready")
+	}
+	t.Cleanup(s.Shutdown)
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	js, err := nc.JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return js, func() a2aBusStream {
+		t.Helper()
+		resp, err := http.Get(fmt.Sprintf("http://%s:%d%s", "127.0.0.1", s.MonitorAddr().Port, a2aBusJszStreamsPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		got, err := decodeA2AJsz("jsz", resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got["KV_"+a2aCapBucket]
+	}
+}
+
+// capBucketProvisionedConfig is the stream config the provision Job's
+// `kv add cap` gives the bucket, in the parts capBucketSettingDrift reads.
+func capBucketProvisionedConfig() *nats.StreamConfig {
+	return &nats.StreamConfig{Name: "KV_" + a2aCapBucket, Subjects: []string{"$KV.cap.>"}, MaxBytes: 256 << 20, Discard: nats.DiscardNew,
+		MaxMsgsPerSubject: 1, DenyDelete: true, AllowRollup: true}
+}
+
+// A bucket created without deletes denied, and one whose subject was
+// widened, read from a real server's report: each names that one setting.
+// And a sealed bucket can't be unsealed, while another change still goes
+// through and leaves it sealed, which is why its message names a new bucket.
+func TestTheJszReportShowsALostDenyDeleteAWiderSubjectAndASealedBucket(t *testing.T) {
+	t.Run("deletes allowed", func(t *testing.T) {
+		js, read := capBucketJszServer(t)
+		cfg := capBucketProvisionedConfig()
+		cfg.DenyDelete = false
+		if _, err := js.AddStream(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if d, want := capBucketSettingDrift(read(), 256<<20), []string{"deny_delete"}; !slices.Equal(d, want) {
+			t.Fatalf("drift %q, want %q", d, want)
+		}
+	})
+	t.Run("a wider subject", func(t *testing.T) {
+		js, read := capBucketJszServer(t)
+		cfg := capBucketProvisionedConfig()
+		if _, err := js.AddStream(cfg); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Subjects = []string{"$KV.>"}
+		if _, err := js.UpdateStream(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if d, want := capBucketSettingDrift(read(), 256<<20), []string{"subjects"}; !slices.Equal(d, want) {
+			t.Fatalf("drift %q, want %q", d, want)
+		}
+	})
+	t.Run("sealed", func(t *testing.T) {
+		js, read := capBucketJszServer(t)
+		cfg := capBucketProvisionedConfig()
+		if _, err := js.AddStream(cfg); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Sealed = true
+		if _, err := js.UpdateStream(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if d, want := capBucketSettingDrift(read(), 256<<20), []string{"sealed"}; !slices.Equal(d, want) {
+			t.Fatalf("drift %q, want %q", d, want)
+		}
+		cfg.Sealed = false
+		if _, err := js.UpdateStream(cfg); err == nil {
+			t.Fatal("a sealed stream was unsealed; its message must not name a new bucket as the only way back")
+		}
+		// Another change, made from the sealed stream's own config, goes
+		// through, and the bucket is still sealed.
+		info, err := js.StreamInfo("KV_" + a2aCapBucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := info.Config
+		next.MaxBytes = 512 << 20
+		if _, err := js.UpdateStream(&next); err != nil {
+			t.Fatalf("a change other than unsealing, from the sealed stream's own config: %v", err)
+		}
+		b := read()
+		if b.Settings.MaxBytes != 512<<20 {
+			t.Fatalf("max_bytes %d after the change, want %d", b.Settings.MaxBytes, 512<<20)
+		}
+		if d, want := capBucketSettingDrift(b, 256<<20), []string{"sealed"}; !slices.Equal(d, want) {
+			t.Fatalf("after the change: drift %q, want %q", d, want)
+		}
+	})
+}
+
+// A setting the operator can't decode, a field one stream's config reports
+// with another type, leaves that stream's settings unread and nothing else:
+// the report still decodes, the other readers (the session cap's
+// max_consumers, the bucket's max_age, its bytes) read it, and another
+// stream's settings are still read.
+func TestAWrongTypedSettingLeavesTheOtherReadersWorking(t *testing.T) {
+	const body = `{"account_details":[{"stream_detail":[
+		{"name":"TASKS","config":{"name":"TASKS","max_consumers":7},"state":{"bytes":3,"messages":1}},
+		{"name":"KV_cap","config":{"name":"KV_cap","max_age":604800000000000,"deny_delete":"yes","discard":"new","subjects":["$KV.cap.>"],"max_msgs_per_subject":1,"max_bytes":268435456},"state":{"bytes":5,"messages":2}},
+		{"name":"KV_feedback","config":{"name":"KV_feedback","deny_delete":true,"discard":"new","subjects":["$KV.feedback.>"],"max_msgs_per_subject":1,"max_bytes":67108864},"state":{"bytes":1,"messages":1}}
+	]}]}`
+	got, err := decodeA2AJsz("jsz", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("a wrong-typed setting failed the whole report: %v", err)
+	}
+	if got["TASKS"].MaxConsumers != 7 {
+		t.Errorf("TASKS max_consumers %d, want 7", got["TASKS"].MaxConsumers)
+	}
+	capB := got["KV_"+a2aCapBucket]
+	if capB.MaxAge != 7*24*time.Hour || capB.Bytes != 5 {
+		t.Errorf("KV_cap max_age %s bytes %d, want 168h and 5", capB.MaxAge, capB.Bytes)
+	}
+	if capB.Settings != nil {
+		t.Errorf("KV_cap settings read from a wrong-typed field: %+v", *capB.Settings)
+	}
+	if d := capBucketSettingDrift(capB, 256<<20); d != nil {
+		t.Errorf("drift %q from settings it couldn't read", d)
+	}
+	if f := got["KV_feedback"].Settings; f == nil || !f.DenyDelete || f.MaxBytes != 67108864 {
+		t.Errorf("KV_feedback settings %+v, want them read", f)
+	}
+}

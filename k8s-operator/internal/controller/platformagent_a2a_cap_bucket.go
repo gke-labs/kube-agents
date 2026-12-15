@@ -297,11 +297,19 @@ func capBucketRenderedMaxBytes(agent *agentv1alpha1.PlatformAgent) int64 {
 // lost a fixed setting. It comes after a route (which the verifier also
 // refuses over, and which can put entries in the bucket) and before the
 // fill.
+//
+// A sealed stream can't be unsealed, so setting the others back leaves the
+// bucket refused: the message then names a new bucket as the way out.
 func capBucketSettingDriftCondition(drift []string, ages string) metav1.Condition {
+	fix := fmt.Sprintf("Set them back on the KV_%s stream.", a2aCapBucket)
+	if slices.Contains(drift, "sealed") {
+		fix = fmt.Sprintf("A sealed stream can't be unsealed, so setting the others back won't clear this: delete the KV_%s stream and let provisioning recreate the bucket. "+
+			"That drops every live capability, so in-flight tasks fail their next check.", a2aCapBucket)
+	}
 	return metav1.Condition{Type: capBucketConditionType, Status: metav1.ConditionFalse, Reason: capBucketReasonSettingDrift,
 		Message: fmt.Sprintf("The cap bucket's config has lost settings the provision Job gives it: %s. "+
 			"The capability verifier refuses every capability while it has, and reports not ready. "+
-			"Set them back on the KV_%s stream. %s", strings.Join(drift, ", "), a2aCapBucket, ages)}
+			"%s %s", strings.Join(drift, ", "), fix, ages)}
 }
 
 // capBucketFill is the fullest reading of the cap bucket among servers that
