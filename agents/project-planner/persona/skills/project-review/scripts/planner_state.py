@@ -709,12 +709,24 @@ def as_curator_keys(meta: dict) -> dict:
     which matches a struct field by case-folded name, and its keys arrive sorted, so of `status`,
     `Status` and `STATUS` the last in byte order wins. Nested keys (a phase's, a gate's) are matched
     exactly there, and here."""
-    view = {key: value for key, value in meta.items() if not (isinstance(key, str) and key.casefold() in RECORD_META_KEYS)}
-    named = sorted((key for key in meta if isinstance(key, str) and key.casefold() in RECORD_META_KEYS),
-                   key=lambda key: key.encode("utf-8", "surrogatepass"))
+    view = {key: value for key, value in meta.items() if go_fold(key) not in RECORD_META_KEYS}
+    named = sorted((key for key in meta if go_fold(key) in RECORD_META_KEYS), key=lambda key: key.encode("utf-8", "surrogatepass"))
     for key in named:
-        view[key.casefold()] = meta[key]
+        view[go_fold(key)] = meta[key]
     return view
+
+
+# The only code points outside ASCII that Go's simple case folding takes to an ASCII letter.
+_GO_FOLDS_TO_ASCII = str.maketrans({"\u212a": "k", "\u017f": "s"})
+
+
+def go_fold(key: Any) -> str | None:
+    """A key folded as encoding/json matches a field name (bytes.EqualFold, one code point at a time),
+    for comparing with the ASCII field names: str.casefold would also fold a ligature such as U+FB06
+    to "st", which Go never matches."""
+    if not isinstance(key, str):
+        return None
+    return "".join(ch.lower() if ch.isascii() else ch for ch in key.translate(_GO_FOLDS_TO_ASCII))
 
 
 def record_id(meta: dict) -> str:
