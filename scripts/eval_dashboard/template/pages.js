@@ -2757,7 +2757,7 @@ function validatedCadenceHtml() {
   const dayList = days.length > 1 ? `${days.slice(0, -1).join(", ")} and ${days[days.length - 1]}` : days[0];
   const hour = `${String(schedule.hour_utc).padStart(2, "0")}:00 UTC`;
   const next = validatedNextRunMs(schedule, nowMs());
-  return `<div class="lede">The lane grades on ${esc(dayList)} at ${esc(hour)}. The first grades the newest GA release then; the next is a backup that grades the same release only when the first build reached no verdict.${next != null ? ` Next scheduled run: ${esc(et(next))}.` : ""}</div>`;
+  return `<div class="lede">The lane grades on ${esc(dayList)} at ${esc(hour)}. The first grades the newest GA release then; the next is a backup, which runs only when the first build graded nothing.${next != null ? ` Next scheduled run: ${esc(et(next))}.` : ""}</div>`;
 }
 
 function validatedPartsHtml(v) {

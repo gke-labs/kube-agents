@@ -183,9 +183,10 @@ item with its cost.
   last repetition has finished (one result per repetition inside it; a cut build has none for
   the scenario it was inside), and `artifacts/release-under-test.json`
   (`{release, commit, registry}`) written before the first lease. `artifacts/grading-started.json`
-  (`{started_at, cases, repetitions}`) is written by `hack/ci-eval-pr.sh` when its fan-out
-  launches the first unit, so a build that wrote the release file and died before grading (a
-  lease, a deploy) reads apart from one cut mid-grading. A Sunday build that skips writes
+  (`{started_at, cases, repetitions}`) is written by `hack/ci-eval-pr.sh` just before its
+  fan-out launches the first unit, so a build that wrote the release file and died before grading (a
+  lease, a deploy) reads apart from one cut mid-grading. The write is best effort (a failure is a
+  warning in the log), so a build without the marker that has case files or a verdict did grade. A Sunday build that skips writes
   `artifacts/lane-skip.json` (`{saturday_build}`) and grades nothing. Nothing goes to the
   evidence store or the nightly dashboard.
 - **What the reader consumes.** The release artifact keys every repetition of the build to a

@@ -7408,7 +7408,8 @@ SCOPE_TOTAL=$(( (${#SCOPE_EXCLUDE_LINES[@]} + ${#SCOPE_HOLD_LINES[@]}) * EVAL_RE
 # write_grading_started: EVAL_GRADING_STARTED_FILE, just before the fan-out launches
 # its first unit: the time, the cases in the matrix and the repetitions each. The
 # marker only informs a reader of the build, so it is best effort: with no artifact
-# directory it writes nothing, and a failed write is a warning, never a stopped eval.
+# directory it writes nothing (only a harness that lifts this block runs without one),
+# and a failed write is a warning, never a stopped eval.
 # awk prints the repetitions as JSON's plain integer for every spelling the
 # EVAL_REPETITIONS check accepts (02, +3).
 write_grading_started() {

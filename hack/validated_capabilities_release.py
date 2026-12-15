@@ -53,7 +53,8 @@ GSUTIL_TIMEOUT_SECONDS = 60
 def _gsutil_ls(prefix: str) -> list[str]:
     try:
         result = subprocess.run(["gsutil", "ls", prefix], capture_output=True, check=False, timeout=GSUTIL_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as err:
+        print(f"WARNING: gsutil ls {prefix} failed ({err}); counted as absent", file=sys.stderr)
         return []
     return result.stdout.decode(errors="replace").splitlines() if result.returncode == 0 else []
 
@@ -61,7 +62,8 @@ def _gsutil_ls(prefix: str) -> list[str]:
 def _gsutil_cat(url: str) -> str | None:
     try:
         result = subprocess.run(["gsutil", "cat", url], capture_output=True, check=False, timeout=GSUTIL_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as err:
+        print(f"WARNING: gsutil cat {url} failed ({err}); counted as absent", file=sys.stderr)
         return None
     return result.stdout.decode(errors="replace") if result.returncode == 0 else None
 
