@@ -78,6 +78,14 @@ class Cluster:
         self.daemonsets = [dict(labelled("anetd", {pc.GKE_ADDON_LABEL: "Reconcile"}), metadata={
             "name": "anetd", "namespace": "kube-system", "labels": {pc.GKE_ADDON_LABEL: "Reconcile"}})]
         self.zones = ["eval-internal", "gke-platform-agent-host-2d9f4197-dns"]
+        # Every pod on the cluster: GKE's host-network add-ons, the chart's
+        # shell (added capabilities, in the agent namespace), an ordinary pod.
+        self.all_pods = [
+            {"metadata": {"name": "anetd-x", "namespace": "kube-system"}, "spec": {"hostNetwork": True}},
+            {"metadata": {"name": "platform-agent-shell-0", "namespace": NS, "labels": CHART},
+             "spec": {"containers": [{"securityContext": {"capabilities": {"add": ["CHOWN"]}}}]}},
+            {"metadata": {"name": "relay", "namespace": "default"}, "spec": {"containers": [{}]}},
+        ]
         self.iam_exit = 0
         self.helm_exit = 0
         self.registry_digest = PROXY_DIGEST
@@ -129,6 +137,8 @@ class Cluster:
             out = {"items": self.slices.get(svc, [])}
         elif verb[1] == "daemonsets" and "-A" in argv:
             out = {"items": self.daemonsets}
+        elif verb[1] == "pods" and "-A" in argv:
+            out = {"items": self.all_pods}
         elif verb[1] == "pods" and ns == NS:
             # The namespace sweep and the answer-path read ask for the same list.
             out = {"items": self.pods + self.namespaced["pods"]}
@@ -284,6 +294,27 @@ class MoreLeftoverTest(_MismatchBase):
         cl = Cluster()
         cl.daemonsets.append({"metadata": {"name": "copied", "namespace": "default", "labels": {pc.GKE_ADDON_LABEL: "Reconcile"}}})
         self.assert_mismatch(cl, "default/copied")
+
+
+class HostPodTest(_MismatchBase):
+    def test_a_host_network_deployment_pod_elsewhere_is_a_mismatch(self):
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "sniff-abc", "namespace": "default",
+                                         "ownerReferences": [{"kind": "ReplicaSet", "name": "sniff"}]},
+                            "spec": {"hostNetwork": True}})
+        self.assert_mismatch(cl, "default/sniff-abc runs with the host's network")
+
+    def test_a_privileged_or_net_admin_pod_elsewhere_is_a_mismatch(self):
+        for sc, how in (({"privileged": True}, "privileged"), ({"capabilities": {"add": ["net_admin"]}}, "NET_ADMIN")):
+            with self.subTest(how=how):
+                cl = Cluster()
+                cl.all_pods.append({"metadata": {"name": "job-1", "namespace": "tools"},
+                                    "spec": {"containers": [{"securityContext": sc}]}})
+                self.assert_mismatch(cl, how)
+
+    def test_gkes_host_network_pods_and_the_charts_own_are_not_mismatches(self):
+        code, c = check(Cluster())
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
 
 
 class UnreadTest(unittest.TestCase):

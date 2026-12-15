@@ -18,6 +18,9 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
 - the agent namespace holds no Service, EndpointSlice, NetworkPolicy, workload
   or bare Pod the chart doesn't label or something else doesn't own;
 - every DaemonSet outside it is GKE's or owned;
+- no pod outside it and GKE's namespaces, whatever controls it, runs with
+  the host's network or PID namespace, privileged, or with a capability that
+  reaches other pods' traffic, unless the chart labels it;
 - the project's Cloud DNS zones are the expected ones plus GKE's per-cluster zones;
 - the project's IAM passes scripts/verify_ci_pool_project.py's IAM check;
 - LiteLLM, the replay proxy, their ConfigMap and the two inference Services
@@ -66,6 +69,8 @@ ANSWER_DEPLOYMENTS = ("litellm", "inference-replay-shadow")
 ANSWER_CONFIGMAPS = ("litellm-config",)
 ANSWER_SERVICES = ("inference-gateway", "inference-gateway-upstream")
 DIGEST_RE = re.compile(r"@(sha256:[0-9a-f]{64})$")
+# Capabilities that let a pod reach other pods' traffic or processes.
+HOST_REACHING_CAPABILITIES = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE", "ALL"})
 
 Runner = Callable[[Sequence[str], Optional[str]], Tuple[int, str, str]]
 
@@ -213,6 +218,32 @@ class Check:
                 continue
             self.findings.append(f"daemonset {meta['namespace']}/{meta['name']} is neither GKE's, the chart's nor owned")
 
+    @staticmethod
+    def reaches_host(pod: Dict[str, Any]) -> Optional[str]:
+        spec = pod.get("spec") or {}
+        if spec.get("hostNetwork"):
+            return "the host's network"
+        if spec.get("hostPID"):
+            return "the host's PID namespace"
+        for c in (spec.get("initContainers") or []) + (spec.get("containers") or []):
+            sc = c.get("securityContext") or {}
+            if sc.get("privileged"):
+                return "privileged"
+            added = {str(x).upper() for x in (sc.get("capabilities") or {}).get("add") or []}
+            if added & HOST_REACHING_CAPABILITIES:
+                return "capability " + ",".join(sorted(added & HOST_REACHING_CAPABILITIES))
+        return None
+
+    def check_host_pods(self) -> None:
+        """Pods outside the agent and GKE namespaces that could reach the answer path from the node."""
+        for pod in self.items("pods", all_namespaces=True):
+            meta = pod["metadata"]
+            if meta["namespace"] == self.args.namespace or GKE_NAMESPACE_RE.match(meta["namespace"]):
+                continue
+            how = self.reaches_host(pod)
+            if how and not self.chart_owned(pod):
+                self.findings.append(f"pod {meta['namespace']}/{meta['name']} runs with {how}")
+
     def check_dns_zones(self) -> None:
         cmd = [self.args.gcloud, "dns", "managed-zones", "list", "--project", self.args.project, "--format=value(name)"]
         code, out, err = self.runner(cmd, None)
@@ -340,7 +371,7 @@ class Check:
 
     def run_all(self) -> int:
         for check in (self.check_webhooks, self.check_kube_dns, self.check_namespace, self.check_daemonsets,
-                      self.check_dns_zones, self.check_iam, self.check_answer_path):
+                      self.check_host_pods, self.check_dns_zones, self.check_iam, self.check_answer_path):
             try:
                 check()
             except (Unread, ValueError, KeyError) as exc:
