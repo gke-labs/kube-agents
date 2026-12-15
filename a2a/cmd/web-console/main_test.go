@@ -1488,6 +1488,25 @@ console.log(JSON.stringify([pills("costs $120/month"), pills("set $pod_name firs
 	}
 }
 
+func TestPageRenderInlineMarkdownTablesHeadingsAndNextChips(t *testing.T) {
+	script := `const SKILL_BY_NAME = {};
+const skillUsage = new Map();
+` + pageJS(t, "LABEL_IGNORABLE", "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
+const headingSingleNL = renderInline("### Status\nAll pods Ready.");
+const bt = String.fromCharCode(96);
+const tableWithCodePipe = renderInline("Summary:\n| Cmd | State |\n| --- | --- |\n| " + bt + "kubectl get po | wc -l" + bt + " | OK |");
+const chip = renderInline("[next: check pod logs]");
+console.log(JSON.stringify({
+  headingOK: headingSingleNL.includes('<h4 class="md-heading">Status</h4><p>All pods Ready.</p>'),
+  tableHasTwoCells: (tableWithCodePipe.match(/<td>/g) || []).length === 2 && tableWithCodePipe.includes('<code>kubectl get po | wc -l</code>'),
+  tableHasIntro: tableWithCodePipe.includes('<p>Summary:</p><div class="md-table-wrap">'),
+  chipOK: chip.includes('class="next-step-chip"') && chip.includes('data-next-prompt="check pod logs"'),
+}));`
+	if got, want := runPageJS(t, script), `{"headingOK":true,"tableHasTwoCells":true,"tableHasIntro":true,"chipOK":true}`; got != want {
+		t.Errorf("renderInline markdown/table/chip check = %s, want %s", got, want)
+	}
+}
+
 // TestPageLabelHostCheckMatchesTheGoRule: the page's linkLabelMisnamesHost
 // answers every case in the vector the Go rule is held to
 // (a2a/lib/chattext/testdata/label-host-cases.json), so a label that draws

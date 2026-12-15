@@ -5142,45 +5142,58 @@
               ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
               : m0,
         );
-        html = html.replace(/\u0001(\d+)\u0001/g, (m0, i) => anchors[Number(i)]);
-        html = html.replace(
+        const isPipeRow = (l) => /^\s*\|.+\|\s*$/.test(l);
+        const isSepRow = (l) => /^\s*\|[\s:|-]+\|\s*$/.test(l);
+        const splitCells = (l) =>
+          l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+        const renderBlock = (block) => {
+          const rawLines = block.split("\n");
+          const parts = [];
+          let para = [];
+          const flushPara = () => {
+            if (para.length === 0) return;
+            if (para.length === 1 && /^\u0002\d+\u0002$/.test(para[0].trim())) {
+              parts.push(para[0].trim());
+            } else {
+              parts.push(`<p>${para.join("<br>")}</p>`);
+            }
+            para = [];
+          };
+          for (let idx = 0; idx < rawLines.length; ) {
+            const line = rawLines[idx];
+            const hm = line.match(/^#{1,4}\s+(.+)$/);
+            if (hm) {
+              flushPara();
+              parts.push(`<h4 class="md-heading">${hm[1]}</h4>`);
+              idx++;
+              continue;
+            }
+            if (idx + 1 < rawLines.length && isPipeRow(line) && isSepRow(rawLines[idx + 1])) {
+              flushPara();
+              const headers = splitCells(line);
+              let endIdx = idx + 2;
+              while (endIdx < rawLines.length && isPipeRow(rawLines[endIdx])) endIdx++;
+              const bodyRows = rawLines.slice(idx + 2, endIdx).map(splitCells);
+              const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead>`;
+              const tbody = `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody>`;
+              parts.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+              idx = endIdx;
+              continue;
+            }
+            para.push(line);
+            idx++;
+          }
+          flushPara();
+          return parts.join("");
+        };
+        let rendered = html.split(/\n{2,}/).map(renderBlock).join("");
+        rendered = rendered.replace(/\u0001(\d+)\u0001/g, (m0, i) => anchors[Number(i)]);
+        rendered = rendered.replace(
           /\u0000(\d+)\u0000/g,
           (m0, i) => `<code>${codeSpans[Number(i)]}</code>`,
         );
-        html = html.replace(/\u0002(\d+)\u0002/g, (m0, i) => nextChips[Number(i)]);
-        const renderTextLines = (rawLines) => {
-          const lines = rawLines.map((line) => {
-            const hm = line.match(/^#{1,4}\s+(.+)$/);
-            if (hm) return `<h4 class="md-heading">${hm[1]}</h4>`;
-            return line;
-          });
-          if (lines.length === 1 && (lines[0].startsWith("<h4 ") || lines[0].startsWith("<button "))) {
-            return lines[0];
-          }
-          return `<p>${lines.join("<br>")}</p>`;
-        };
-        return html
-          .split(/\n{2,}/)
-          .map((block) => {
-            const rawLines = block.split("\n");
-            const isPipeRow = (l) => /^\s*\|.+\|\s*$/.test(l);
-            const isSepRow = (l) => /^\s*\|[\s:|-]+\|\s*$/.test(l);
-            if (rawLines.length >= 2 && isPipeRow(rawLines[0]) && isSepRow(rawLines[1])) {
-              const splitCells = (l) =>
-                l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
-              const headers = splitCells(rawLines[0]);
-              let endIdx = 2;
-              while (endIdx < rawLines.length && isPipeRow(rawLines[endIdx])) endIdx++;
-              const bodyRows = rawLines.slice(2, endIdx).map(splitCells);
-              const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead>`;
-              const tbody = `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody>`;
-              const tableHtml = `<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`;
-              const trailing = rawLines.slice(endIdx).filter((l) => l.trim());
-              return trailing.length > 0 ? tableHtml + renderTextLines(trailing) : tableHtml;
-            }
-            return renderTextLines(rawLines);
-          })
-          .join("");
+        rendered = rendered.replace(/\u0002(\d+)\u0002/g, (m0, i) => nextChips[Number(i)]);
+        return rendered;
       }
 
       // Registry of rendered code blocks and reports for the artifact viewer modal.
