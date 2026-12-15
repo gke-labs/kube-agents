@@ -38,7 +38,7 @@ import (
 // credentialProxyHandoffHeldConditionType is the PlatformAgent condition a
 // held handoff writes.
 const (
-	credentialProxyHandoffHeldConditionType = "CredentialProxyHandoffHeld"
+	credentialProxyHandoffHeldConditionType = "CredentialProxyHandoffHeld" // #nosec G101 -- Condition type name, not a credential.
 	reasonForeignTemplateFieldsOnRollout    = "ForeignTemplateFieldsOnRollout"
 	credentialProxyHandoffHeldMessageMax    = 1024
 )
