@@ -106,7 +106,9 @@ var cutRetryBackoff = 2 * time.Second
 // proxy cut it for silence before it yielded anything (#9058). The proxy
 // cuts an answer that sends nothing for its idle bound, and the harness reads
 // the cut as an unexpected EOF; core-agent's own retry takes only a
-// provider's rate-limit or overload status, so the turn failed.
+// provider's rate-limit or overload status (and, since core-models v0.17.0, a
+// stream cut after content, which it cannot send again once content was
+// yielded), so the turn failed.
 //
 // The proxy breaks the connection the same way for an answer that carries an
 // error or ends short (gatewayproxy_answercheck.go), and those must not be

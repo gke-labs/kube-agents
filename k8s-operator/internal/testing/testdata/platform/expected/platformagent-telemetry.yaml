@@ -5901,6 +5901,12 @@ spec:
               value: /etc/a2a-tiers/tiers.json
             - name: A2A_DISPATCHER_METRICS_PORT
               value: "9098"
+            - name: OTEL_SERVICE_NAME
+              value: platformagent-a2a-dispatcher
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.otel-collector.svc.cluster.local:4318
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: http/protobuf
           image: ghcr.io/gke-labs/kube-agents/a2a-dispatcher:latest
           livenessProbe:
             failureThreshold: 6

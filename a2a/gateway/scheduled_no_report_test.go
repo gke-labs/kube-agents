@@ -361,8 +361,10 @@ func TestTheNoStoredReportCauseFitsTheOperatorsReasonPattern(t *testing.T) {
 	if m == nil {
 		t.Fatal("AgentScheduleRun.Reason's kubebuilder pattern was not found in agentschedule_types.go")
 	}
-	if !regexp.MustCompile(string(m[1])).MatchString(scheduledCauseNoStoredReport) {
-		t.Fatalf("%q does not match the operator's reason pattern %s", scheduledCauseNoStoredReport, m[1])
+	for _, cause := range []string{scheduledCauseNoStoredReport, scheduledCauseNoClusterInScope} {
+		if !regexp.MustCompile(string(m[1])).MatchString(cause) {
+			t.Fatalf("%q does not match the operator's reason pattern %s", cause, m[1])
+		}
 	}
 	op, err := os.ReadFile(filepath.Join("..", "..", "k8s-operator", "internal", "controller", "platformagent_builtin_schedules.go"))
 	if err != nil {
