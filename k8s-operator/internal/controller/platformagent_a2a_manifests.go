@@ -323,6 +323,7 @@ const (
 	// without it would mean an install that flips next pulls an image no
 	// operator input can redirect.
 	a2aWorkerImageEnvVar = "A2A_WORKER_IMAGE"
+	a2aRoomPVCSizeEnvVar = "A2A_ROOM_PVC_SIZE"
 	// a2aSessionHarnessEnvVar carries spec.harness.sessionWorker.type to
 	// the gateway (a2a/gateway/config.go reads it).
 	a2aSessionHarnessEnvVar = "A2A_SESSION_HARNESS"
@@ -7412,6 +7413,13 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			Verbs:         []string{"get"},
 		})
 	}
+	if strings.TrimSpace(os.Getenv(a2aRoomPVCSizeEnvVar)) != "" {
+		role.Rules = append(role.Rules, rbacv1.PolicyRule{
+			APIGroups: []string{""},
+			Resources: []string{"persistentvolumeclaims"},
+			Verbs:     []string{"create", "get", "list"},
+		})
+	}
 	return role
 }
 
@@ -8319,6 +8327,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	env = append(env, tierIdentityEnv(agent)...)
 	env = append(env, clusterViewEnv...)
 	env = append(env, a2aTargetAllowlistEnv(agent)...)
+	if roomPVCSize := strings.TrimSpace(os.Getenv(a2aRoomPVCSizeEnvVar)); roomPVCSize != "" {
+		env = append(env, corev1.EnvVar{Name: a2aRoomPVCSizeEnvVar, Value: roomPVCSize})
+	}
 	env = append(env, a2aTierMembershipEnv(agent)...)
 	if scopePublisherRendered(agent) {
 		env = append(env, corev1.EnvVar{Name: a2aResolvedScopeConfigMapEnvVar, Value: scopeResolvedConfigMapName(agent)},
