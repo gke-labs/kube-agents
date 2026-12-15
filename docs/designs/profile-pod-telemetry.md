@@ -263,8 +263,9 @@ submit span and the dispatcher's task span for a task whose grant binds a trigge
 run binds none and carries neither, and a delivery span never does, since admission reads the
 trigger after it starts. The task span also carries `jti`, the id of the credential-proxy credential
 its worker was confirmed with, when the worker got one. A task adopted after a dispatcher restart
-has a task span with neither `jti` nor trigger. No span carries the `correlationId`: the task
-credential has none.
+has a task span with neither `jti` nor trigger. No span carries the `correlationId`, though the
+gateway and the dispatcher hold it: the task id is the join, the one key the broker's record, built
+from the task credential, carries too.
 
 The egress rule is a rule of the gateway's egress policy, `<name>-a2a-gateway-egress`: TCP 4318 to
 the pods of the collector's namespace, the namespace the operator reads from the endpoint's host
