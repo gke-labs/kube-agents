@@ -1178,6 +1178,66 @@ func isAllowedVerifiedArchivePath(rawName string) (string, bool) {
 	return "", false
 }
 
+// snapshotPlanDirs gives the plan directories of a snapshot, from its own
+// .kube-agents/intent.yaml (the last such entry, as unpacking writes the
+// last), so the unpacked tree holds the plans LoadPlanRecords reads there.
+func snapshotPlanDirs(tarBytes []byte) map[string]bool {
+	var intent []byte
+	tr := tar.NewReader(bytes.NewReader(tarBytes))
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			break
+		}
+		if (hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA) || hdr.Linkname != "" || hdr.Size < 0 || hdr.Size > maxRecordFileBytes {
+			continue
+		}
+		if rel, ok := isAllowedVerifiedArchivePath(hdr.Name); !ok || rel != ".kube-agents/intent.yaml" {
+			continue
+		}
+		data, rErr := io.ReadAll(io.LimitReader(tr, maxRecordFileBytes+1))
+		if rErr != nil || int64(len(data)) > maxRecordFileBytes {
+			continue
+		}
+		intent = data
+	}
+	roots := []string{"knowledge"}
+	if intent != nil {
+		roots = intentRootsFromYAML(intent)
+	}
+	dirs := map[string]bool{}
+	for _, d := range planRecordDirs(roots) {
+		dirs[d] = true
+	}
+	return dirs
+}
+
+// isAllowedVerifiedPlanPath admits a .md file directly in one of the
+// snapshot's plan directories, which may sit outside knowledge/.
+func isAllowedVerifiedPlanPath(rawName string, planDirs map[string]bool) (string, bool) {
+	rawSlash := filepath.ToSlash(strings.TrimLeft(rawName, "/"))
+	for _, seg := range strings.Split(rawSlash, "/") {
+		if seg == ".." || seg == ".git" {
+			return "", false
+		}
+	}
+	rel := filepath.ToSlash(filepath.Clean(rawSlash))
+	if hasDotSegment(rel) || strings.ToLower(filepath.Ext(rel)) != ".md" || !planDirs[filepath.ToSlash(filepath.Dir(rel))] {
+		return "", false
+	}
+	return rel, true
+}
+
+// hasDotSegment reports a slash path with a segment starting with a dot.
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
 func unpackVerifiedSnapshotArchive(stagingRoot, vDir, repoID string, tarBytes []byte, writeRepoID bool) error {
 	if vDir == "" {
 		return nil
@@ -1224,6 +1284,7 @@ func unpackVerifiedSnapshotArchive(stagingRoot, vDir, repoID string, tarBytes []
 	}
 	var totalBytes int64
 	if len(tarBytes) > 0 {
+		planDirs := snapshotPlanDirs(tarBytes)
 		tr := tar.NewReader(bytes.NewReader(tarBytes))
 		for {
 			hdr, tErr := tr.Next()
@@ -1241,6 +1302,9 @@ func unpackVerifiedSnapshotArchive(stagingRoot, vDir, repoID string, tarBytes []
 				continue
 			}
 			rel, ok := isAllowedVerifiedArchivePath(hdr.Name)
+			if !ok {
+				rel, ok = isAllowedVerifiedPlanPath(hdr.Name, planDirs)
+			}
 			if !ok {
 				continue
 			}
