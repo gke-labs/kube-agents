@@ -119,6 +119,45 @@ class ListTest(GateFixture):
         listed = gate.read_yield_list(self.env)
         self.assertEqual((listed.state, listed.yield_ids, listed.mark_ids), (gate.STATE_OK, frozenset({"a"}), frozenset({"a"})))
 
+    def test_sweeps_are_read_and_validated(self):
+        self.write({"yield": ["a"], "sweeps": {"github-repo-watcher": ["memory_dream", "repo_memory"]}})
+        listed = gate.read_yield_list(self.env)
+        self.assertEqual(dict(listed.sweeps), {"github-repo-watcher": frozenset({"memory_dream", "repo_memory"})})
+        self.assertEqual(gate.sweeps_standing_down("github-repo-watcher", self.env), frozenset({"memory_dream", "repo_memory"}))
+        self.assertEqual(gate.sweeps_standing_down("other", self.env), frozenset())
+        with self.assertRaises(TypeError):
+            listed.sweeps["x"] = frozenset()  # read-only
+        for bad in ({"yield": [], "sweeps": ["memory_dream"]}, {"yield": [], "sweeps": {"j": "memory_dream"}},
+                    {"yield": [], "sweeps": {"j": [3]}}, {"yield": [], "sweeps": {"": ["s"]}},
+                    {"yield": [], "sweeps": {"j": ["Memory-Dream"]}}, {"yield": [], "sweeps": {"j": ["x" * 64]}},
+                    {"yield": [], "sweeps": {"j": ["2nd"]}}):
+            with self.subTest(bad=bad):
+                gate._reset_for_tests()
+                self.write(bad)
+                with self.assertLogs(gate.logger, logging.WARNING):
+                    self.assertEqual(gate.read_yield_list(self.env).state, gate.STATE_UNREADABLE)
+                self.assertEqual(gate.sweeps_standing_down("j", self.env), frozenset())
+
+    def test_no_or_unreadable_list_stands_no_sweep_down(self):
+        self.assertEqual(gate.sweeps_standing_down("github-repo-watcher", {}), frozenset())
+        self.assertEqual(gate.sweeps_standing_down("github-repo-watcher", self.env), frozenset())  # missing
+
+    def test_an_unknown_but_well_formed_sweep_name_reads_and_matches_what_it_names(self):
+        self.write({"yield": [], "sweeps": {"github-repo-watcher": ["a_sweep_from_a_newer_release"]}})
+        self.assertEqual(gate.read_yield_list(self.env).state, gate.STATE_OK)
+        self.assertEqual(gate.sweeps_standing_down("github-repo-watcher", self.env), frozenset({"a_sweep_from_a_newer_release"}))
+
+    def test_jobs_still_yield_normally_with_sweeps_present(self):
+        self.write({"yield": ["a"], "mark": ["a"], "sweeps": {"github-repo-watcher": ["memory_dream"]}})
+        evaluated, recorded, _ = self.scan([recurring("a"), recurring("github-repo-watcher"), recurring("b")])
+        self.assertEqual(([j["id"] for j in evaluated], recorded), (["github-repo-watcher", "b"], ["a"]))
+        self.assertTrue(gate.claim_refused({"id": "a"}, self.env))
+        self.assertFalse(gate.claim_refused({"id": "github-repo-watcher"}, self.env))
+
+    def test_the_scan_ignores_sweeps(self):
+        self.write({"yield": [], "sweeps": {"a": ["s"]}})
+        self.assertEqual([j["id"] for j in self.scan([recurring("a")])[0]], ["a"])
+
     def test_an_oversized_file_is_unreadable(self):
         self.write(json.dumps({"yield": ["a"], "mark": ["x" * 10] * (gate.MAX_FILE_BYTES // 10)}))
         with self.assertLogs(gate.logger, logging.WARNING):

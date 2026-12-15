@@ -16,8 +16,10 @@ read-only from the ``<agent>-hermes-cron-yield`` ConfigMap::
 ``yield`` names the jobs whose replacement runs; ``mark`` is the subset the
 entrypoint also turns off persistently (``hermes_cron_yield_mark.py``), so a
 rollback to a release without this gate keeps them off. ``version`` is
-optional (1). Everything else keeps running on Hermes cron: no job runs
-nowhere.
+optional (1). ``sweeps`` is optional: a job id to the names of its sweeps
+that stand down, for a job whose work moves piece by piece (read by that
+job's own script through ``sweeps_standing_down``; the scan ignores it).
+Everything else keeps running on Hermes cron: no job runs nowhere.
 
 **What the due scan does** (``scan_job``, called by ``cron/jobs.py``'s
 ``_get_due_jobs_locked`` for each job before it is evaluated). A yielded job is
@@ -68,9 +70,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime
+from types import MappingProxyType
 from typing import Any, Callable, Mapping, Optional
 
 logger = logging.getLogger(__name__)
@@ -112,8 +116,12 @@ MAX_IDS = 1000
 MAX_ID_LEN = 253
 #: The largest file read at all.
 MAX_FILE_BYTES = 256 * 1024
+#: A sweep name, as github_scan_gate.py's SWEEPS spells them. A well-formed
+#: name the job's script doesn't know matches nothing there, so a newer
+#: operator naming a sweep an older image lacks leaves the list readable.
+SWEEP_NAME = re.compile(r"[a-z][a-z0-9_]{0,62}")
 #: The document's keys and the one version this module applies.
-KNOWN_KEYS = frozenset({"version", "yield", "mark"})
+KNOWN_KEYS = frozenset({"version", "yield", "mark", "sweeps"})
 SUPPORTED_VERSION = 1
 #: Recurring schedule kinds, whose next slot the scan moves a yielded job to.
 RECURRING_KINDS = frozenset({"cron", "interval"})
@@ -127,6 +135,10 @@ class YieldList:
     yield_ids: frozenset = field(default_factory=frozenset)
     mark_ids: frozenset = field(default_factory=frozenset)
     error: str = ""
+    #: Job id to the names of its sweeps that stand down (a job whose work is
+    #: split, such as github-repo-watcher's, yields sweep by sweep). Read by the
+    #: job's own script through this reader; the scan never skips a job for it.
+    sweeps: Mapping[str, frozenset] = field(default_factory=lambda: MappingProxyType({}))
 
     @property
     def active(self) -> bool:
@@ -160,6 +172,38 @@ def _ids(value: Any, key: str) -> frozenset:
     return frozenset(out)
 
 
+def _sweeps(value: Any) -> Mapping[str, frozenset]:
+    if value is None:
+        return MappingProxyType({})
+    if not isinstance(value, dict):
+        raise ValueError("sweeps is not an object")
+    if len(value) > MAX_IDS:
+        raise ValueError(f"sweeps names more than {MAX_IDS} jobs")
+    out = {}
+    for job_id, names in value.items():
+        if not isinstance(job_id, str) or not job_id or len(job_id) > MAX_ID_LEN:
+            raise ValueError("sweeps has a key that is not a job id")
+        named = _ids(names, f"sweeps[{job_id[:40]}]")
+        bad = sorted(n for n in named if not SWEEP_NAME.fullmatch(n))
+        if bad:
+            raise ValueError(f"sweeps[{job_id[:40]}] holds a name not shaped like a sweep: {bad[0][:40]!r}")
+        out[job_id] = named
+    return MappingProxyType(out)
+
+
+def sweeps_standing_down(job_id: str, environ: Optional[Mapping[str, str]] = None) -> frozenset:
+    """The sweeps of ``job_id`` the operator's readable list stands down; empty
+    otherwise (no list, unreadable, or none named), so the job runs them all.
+    Never raises."""
+    try:
+        listed = read_yield_list(environ)
+        if not listed.active:
+            return frozenset()
+        return listed.sweeps.get(job_id, frozenset())
+    except Exception:
+        return frozenset()
+
+
 def parse_yield_document(raw: bytes) -> YieldList:
     """Parse the file's bytes. ``mark`` is optional and kept within ``yield``.
 
@@ -180,11 +224,12 @@ def parse_yield_document(raw: bytes) -> YieldList:
             raise ValueError(f"version {str(doc.get('version'))[:20]} is not {SUPPORTED_VERSION}")
         yield_ids = _ids(doc.get("yield"), "yield")
         mark_ids = _ids(doc.get("mark", []), "mark")
+        sweeps = _sweeps(doc.get("sweeps"))
     except (ValueError, UnicodeDecodeError) as exc:
         return YieldList(STATE_UNREADABLE, error=str(exc))
     # A mark outside the yield list would turn off a job that is not yielding:
     # the operator never renders one, and one in the file is not honoured.
-    return YieldList(STATE_OK, yield_ids, mark_ids & yield_ids)
+    return YieldList(STATE_OK, yield_ids, mark_ids & yield_ids, sweeps=sweeps)
 
 
 def read_yield_list(environ: Optional[Mapping[str, str]] = None) -> YieldList:
