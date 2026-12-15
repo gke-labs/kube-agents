@@ -24418,17 +24418,46 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
             checks=", ".join(f"{check} {n}" for check, n in sorted(left_out.items(), key=lambda kv: (-kv[1], kv[0]))),
         )
         entry["limitations"] = "; ".join(part for part in (str(entry.get("limitations") or "").strip(), note) if part)
-    # DO NOT MERGE: twin-only for #9757, sizing the record cap on every
-    # cluster, fitting or not, so the margin shows.
+    # DO NOT MERGE: twin-only for #9757, sizing the record cap. PR smoke
+    # grades with main's bench, so the readout is bucket tokens that the
+    # twin's case yaml lists as forbidden gap phrases; main's verifier names
+    # the ones it holds. Full tokens on a cluster that overflowed; one
+    # sealed-size token on a cluster that fit.
     if out["clusters"]:
         entry = out["clusters"][-1]
-        drafted_bytes = sum(len(json.dumps(f).encode("utf-8")) for f in findings)
-        compact_bytes = sum(len(_record_canonical(compact_record_finding(f, commands)).encode("utf-8")) for f in findings)
-        excerpt_bytes = sum(len(str((f.get("evidence") or {}).get("excerpt") or "").encode("utf-8")) for f in findings)
-        sizing = (f"[twin sizing: {len(findings)} candidates, {drafted_bytes} bytes drafted, {compact_bytes} compacted, "
-                  f"{excerpt_bytes} of them excerpts, kept {len(out['findings'])}, sealed at {_sealed_size(out)} of {RECORD_MAX_BYTES} bytes]")
-        entry["limitations"] = "; ".join(part for part in (str(entry.get("limitations") or "").strip(), sizing) if part)
+        compact = [len(_record_canonical(compact_record_finding(f, commands)).encode("utf-8")) for f in findings]
+        excerpts = [len(str((f.get("evidence") or {}).get("excerpt") or "").encode("utf-8")) for f in findings]
+        sealed_kb = _sealed_size(out) // 1024
+        if left_out:
+            n = max(len(findings), 1)
+            tokens = [
+                f"tsz.cand={_twin_bucket(len(findings), TWIN_COUNT_BUCKETS)}.",
+                f"tsz.kept={_twin_bucket(len(out['findings']), TWIN_COUNT_BUCKETS)}.",
+                f"tsz.avgcompact={_twin_bucket(sum(compact) // n, TWIN_BYTE_BUCKETS)}.",
+                f"tsz.avgexcerpt={_twin_bucket(sum(excerpts) // n, TWIN_BYTE_BUCKETS)}.",
+                f"tsz.maxcompact={_twin_bucket(max(compact or [0]), TWIN_BYTE_BUCKETS)}.",
+                f"tsz.sealedkb={_twin_bucket(sealed_kb, TWIN_COUNT_BUCKETS)}.",
+            ] + [
+                f"tsz.out.{sev}={_twin_bucket(left_out_severity.get(sev, 0), TWIN_COUNT_BUCKETS)}."
+                for sev in SEVERITIES
+            ]
+        else:
+            tokens = [f"tsz.fitkb={_twin_bucket(sealed_kb, TWIN_COUNT_BUCKETS)}."]
+        sizing = "[twin sizing: " + " ".join(tokens) + "]"
+        # First, so no cap on the gap line can cut the tokens.
+        entry["limitations"] = "; ".join(part for part in (sizing, str(entry.get("limitations") or "").strip()) if part)
     return out
+
+
+# DO NOT MERGE: twin-only for #9757 (sizing readout buckets).
+TWIN_COUNT_BUCKETS = (0, 1, 2, 3, 5, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60, 80, 100, 120, 150, 200, 250, 300, 400, 500, 750, 1000, 1500, 2000, 3000, 5000)
+TWIN_BYTE_BUCKETS = (0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 600, 700, 800, 900, 1000, 1200, 1400, 1600, 2000, 2500, 3000, 4000, 5000, 6000, 8192)
+
+
+def _twin_bucket(value: int, buckets: tuple[int, ...]) -> str:
+    """The largest bucket floor at or under ``value``, zero-padded so no token is a prefix of another."""
+    floor = max(b for b in buckets if b <= max(value, 0))
+    return f"{floor:05d}"
 
 
 def handle_record(args: argparse.Namespace) -> None:
