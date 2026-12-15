@@ -91,10 +91,47 @@ const (
 	// fleetAuditProfileName is the chart's fleet-audit AgentProfile, rendered only under
 	// profiles.fleetAudit.enabled (charts/kube-agents/templates/profiles.yaml).
 	fleetAuditProfileName = "fleet-audit"
-	// complianceAuditCanaryPrompt is the task's request; the fleet-audit persona delegates one
-	// cluster task per cluster the delegate tool lists in scope (scopeClusters, #6789).
-	complianceAuditCanaryPrompt = "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster the delegate tool lists as in scope."
 )
+
+// complianceAuditCanaryPrompt is the task's request; the fleet-audit persona delegates one
+// cluster task per cluster the delegate tool lists in scope (scopeClusters, #6789).
+var complianceAuditCanaryPrompt = "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster the delegate tool lists as in scope.\n\n" +
+	collectorChildRecordSteps("compliance-audit")
+
+// fleetAuditScripts is where the worker image carries the fleet-audit scripts (a2a/Dockerfile.worker).
+const fleetAuditScripts = "/opt/kube-agents/scripts/fleet-audit/"
+
+// fleetAuditFinishSteps is the parent's route from a document source to `finish` (#9572): one
+// `assemble`, a `fill` per finding it lists, and `finish --assembled`, all on one findings path.
+// source is assemble's flag for what it builds from; finishFlag is the collector manifest
+// flag finish takes.
+func fleetAuditFinishSteps(audit, source, finishFlag string) string {
+	return "Then build the findings document with the skill's `audit_report.py`, on one findings path, `/tmp/findings-" + audit + ".json`: " +
+		"run `assemble --audit " + audit + " --out <that path> " + source + "` once; " +
+		"run `fill --audit " + audit + " --findings-file <that path> --finding <id> --action ... --rationale ... --risk ...` once for each finding it lists; " +
+		"and finish with `finish --audit " + audit + " --findings-file <that path> --assembled " + finishFlag + "`. " +
+		"Never write the document by hand or copy a child's text into it."
+}
+
+// collectorChildRecordSteps is the record route for an audit whose collector, collect.py, reads
+// one cluster (#9572). Each child collects its own cluster and returns its collection as a
+// sealed record (`record --from-manifest`, then `--seal`), which carries the audit's check
+// roster, so neither prompt has to. The parent merges the records by the saved paths, each
+// bound to the cluster it delegated. It has no collector manifest of its own, so it finishes
+// with the waiver, as a parent without one always has.
+func collectorChildRecordSteps(audit string) string {
+	return "Each cluster task's text: run `d=$(mktemp -d /tmp/audit.XXXXXX); python3 " + fleetAuditScripts + "collect.py " + audit +
+		" --project <project> --cluster <location>/<cluster> --scope-projects <project> --out \"$d/manifest.json\"; " +
+		"python3 " + fleetAuditScripts + "audit_report.py record --audit " + audit + " --file \"$d/record.json\" --from-manifest \"$d/manifest.json\" --cluster <project>/<location>/<cluster> && " +
+		"python3 " + fleetAuditScripts + "audit_report.py record --audit " + audit + " --file \"$d/record.json\" --seal`, " +
+		"and return the line it prints, starting FLEET_AUDIT_RECORD, exactly as printed: unchanged, whole, on one line.\n\n" +
+		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
+		"Give `assemble` one `--record-file` pair for each cluster you delegated; a cluster whose report has no `Saved verbatim to` line, or no report, gets its pair with nothing after the `=`. " +
+		fleetAuditFinishSteps(audit,
+			"--record-file <project>/<location>/<cluster>=<that child's saved path> ...",
+			"--no-collector-manifest \"the cluster tasks ran the collector; each collection reached this run as its child's sealed record\"") +
+		" If `assemble` refuses a record, that cluster is not inspected: never edit a saved file or run `assemble` again."
+}
 
 // The fleet-consistency-drift canary (#5620): the drift audit in shadow on the fleet-audit
 // profile, beside the Hermes job, as the compliance canary is. Drift compares clusters with each
@@ -107,14 +144,18 @@ const (
 	fleetDriftCanaryName     = "fleet-consistency-drift" + builtinCanarySuffix
 	fleetDriftCanarySchedule = "20 8 * * 1"
 	fleetDriftCollector      = "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py"
-	fleetDriftCanaryPrompt   = "Run the fleet-consistency-drift fleet audit (audit id fleet-consistency-drift) on every cluster the delegate tool lists as in scope.\n\n" +
-		"Each cluster task's text: run `python3 " + fleetDriftCollector + " --cluster-record --project <project> --location <location> --cluster <cluster> --scope-projects <project> --config-connector` " +
-		"and return the line it prints, starting FLEET_DRIFT_RECORD, exactly as printed: unchanged, whole, on one line.\n\n" +
-		"When every result is in, write each child's result text to its own file, then run " +
-		"`python3 " + fleetDriftCollector + " --vote-records <project>/<location>/<cluster>=<that child's file> ...`, one pair for each cluster you delegated, a child with no result naming an empty file, " +
-		"and save its output as the collector manifest. Compose the findings document from that manifest, reporting each candidate it names and each gate-failed row as a cluster not compared, " +
-		"and finish with `--manifest-file` naming it."
 )
+
+var fleetDriftCanaryPrompt = "Run the fleet-consistency-drift fleet audit (audit id fleet-consistency-drift) on every cluster the delegate tool lists as in scope.\n\n" +
+	"Each cluster task's text: run `python3 " + fleetDriftCollector + " --cluster-record --project <project> --location <location> --cluster <cluster> --scope-projects <project> --config-connector` " +
+	"and return the line it prints, starting FLEET_DRIFT_RECORD, exactly as printed: unchanged, whole, on one line.\n\n" +
+	"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
+	"Run `python3 " + fleetDriftCollector + " --vote-records <project>/<location>/<cluster>=<that child's saved path> ...`, one pair for each cluster you delegated. " +
+	"A cluster whose report has no `Saved verbatim to` line, or no report, is not compared: name an empty file for it. " +
+	"Run that vote once. If it refuses a record, that cluster is not compared: never edit a record file or run the vote again. " +
+	"Save the vote's output as the collector manifest, `/tmp/manifest-fleet-consistency-drift.json`. " +
+	fleetAuditFinishSteps("fleet-consistency-drift", "--manifest-file <that manifest>", "--manifest-file <that manifest>") +
+	" `assemble` lists each candidate the vote named as a finding and each gate-failed row as a cluster not compared."
 
 // The ai-security-audit canary (#5620): the AI workload security audit in shadow on the
 // fleet-audit profile, on the compliance canary's terms above. Each child runs the stream's
@@ -124,8 +165,11 @@ const (
 const (
 	aiSecurityAuditCanaryName     = "ai-security-audit" + builtinCanarySuffix
 	aiSecurityAuditCanarySchedule = "50 8 * * *"
-	aiSecurityAuditCanaryPrompt   = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope."
 )
+
+// aiSecurityAuditCanaryPrompt: the compliance canary's record route, on its own collector stream.
+var aiSecurityAuditCanaryPrompt = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope.\n\n" +
+	collectorChildRecordSteps("ai-security-audit")
 
 // The upgrade-retrospective canary (#5620): the weekly upgrade retrospective in shadow on the
 // fleet-audit profile, beside the Hermes job. The collector keeps state (a ledger and guards) in the
@@ -143,22 +187,23 @@ const (
 	upgradeRetroCanaryName     = "upgrade-retrospective" + builtinCanarySuffix
 	upgradeRetroCanarySchedule = "0 18 * * 0"
 	upgradeRetroCollector      = "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py"
-	upgradeRetroCanaryPrompt   = "Run the upgrade-retrospective fleet audit (audit id upgrade-retrospective) on every cluster the delegate tool lists as in scope.\n\n" +
-		"Run the skill's `start` and then the slices command below before you open a skill reference or read any file, since neither needs anything they hold, and delegate as soon as the slices print: the findings-document reference is for after the merge. " +
-		"First run `python3 " + upgradeRetroCollector + " --full --scope-projects <every in-scope cluster's project, comma-separated> --slices <project>/<location>/<cluster> ...`, naming every in-scope cluster. " +
-		"It prints one line per cluster: the cluster, a space, and either the path of a file holding that cluster's whole task or that cluster's slice line, starting UPGRADE_RETROSPECTIVE_SLICE; " +
-		"then a last line starting NEXT STEP:, which is your next step: it says how to send each task.\n\n" +
-		"For a file path, send that cluster's task with the delegate tool's text_file set to the path exactly as printed, and no text. " +
-		"For a slice line, the cluster task's text: run `python3 " + upgradeRetroCollector + " --scope-projects <project> --cluster-review <project>/<location>/<cluster> --slice-file - <<'SLICE'`, " +
-		"then that cluster's slice line exactly as printed, then a line `SLICE`; and return the line it prints, starting UPGRADE_RETROSPECTIVE_REVIEW, exactly as printed: unchanged, whole, on one line.\n\n" +
-		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
-		"Run `python3 " + upgradeRetroCollector + " --full --scope-projects <the same projects> --merge-reviews <project>/<location>/<cluster>=<that child's saved path> ... --manifest-file <path>`, one pair for each cluster you delegated. " +
-		"A cluster whose report has no `Saved verbatim to` line, or no report, is not reviewed: name an empty file for it. " +
-		"Run that merge once. If it refuses a review, that cluster is not reviewed: never edit a review file or run the merge again. " +
-		"Compose the findings document from that manifest, reporting each cluster it holds or names under reads that failed as a cluster not reviewed, " +
-		"and finish with `--manifest-file` naming it. " +
-		"Finish once, after the merge: run no other collector pass and no finish before it, since the run's state is saved once."
 )
+
+var upgradeRetroCanaryPrompt = "Run the upgrade-retrospective fleet audit (audit id upgrade-retrospective) on every cluster the delegate tool lists as in scope.\n\n" +
+	"Run the skill's `start` and then the slices command below before you open a skill reference or read any file, since neither needs anything they hold, and delegate as soon as the slices print: the findings-document reference is for after the merge. " +
+	"First run `python3 " + upgradeRetroCollector + " --full --scope-projects <every in-scope cluster's project, comma-separated> --slices <project>/<location>/<cluster> ...`, naming every in-scope cluster. " +
+	"It prints one line per cluster: the cluster, a space, and either the path of a file holding that cluster's whole task or that cluster's slice line, starting UPGRADE_RETROSPECTIVE_SLICE; " +
+	"then a last line starting NEXT STEP:, which is your next step: it says how to send each task.\n\n" +
+	"For a file path, send that cluster's task with the delegate tool's text_file set to the path exactly as printed, and no text. " +
+	"For a slice line, the cluster task's text: run `python3 " + upgradeRetroCollector + " --scope-projects <project> --cluster-review <project>/<location>/<cluster> --slice-file - <<'SLICE'`, " +
+	"then that cluster's slice line exactly as printed, then a line `SLICE`; and return the line it prints, starting UPGRADE_RETROSPECTIVE_REVIEW, exactly as printed: unchanged, whole, on one line.\n\n" +
+	"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
+	"Run `python3 " + upgradeRetroCollector + " --full --scope-projects <the same projects> --merge-reviews <project>/<location>/<cluster>=<that child's saved path> ... --manifest-file <path>`, one pair for each cluster you delegated. " +
+	"A cluster whose report has no `Saved verbatim to` line, or no report, is not reviewed: name an empty file for it. " +
+	"Run that merge once. If it refuses a review, that cluster is not reviewed: never edit a review file or run the merge again. " +
+	fleetAuditFinishSteps("upgrade-retrospective", "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>") +
+	" `assemble` lists each cluster the manifest holds, or names under reads that failed, as a cluster not reviewed. " +
+	"Finish once, after the merge: run no other collector pass and no finish before it, since the run's state is saved once."
 
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
 func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {

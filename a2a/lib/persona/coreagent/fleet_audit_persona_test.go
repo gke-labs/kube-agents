@@ -184,7 +184,51 @@ func TestTheFleetAuditPersonaDelegatesBeforeItReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(skill), "once every child's result is in: delegating needs nothing in it, so don't open it before you delegate.") {
+	if !strings.Contains(string(skill), "You don't need it before you delegate, so don't open it before then.") {
 		t.Errorf("the skill doesn't say its findings reference is for after the children's results")
+	}
+}
+
+// The parent builds its document on the record route (#9572): `assemble` from the children's
+// saved results, each bound to the cluster it delegated (or from a collector manifest), `fill`
+// once per finding, and `finish --assembled`, on one absolute findings path. A parent that
+// typed the document, or a block of its findings, into one tool call was cut short by the
+// model's output limit and stored nothing (#9466); a relative `findings.json` could name a
+// different file from one call to the next.
+func TestTheFleetAuditPersonaBuildsItsDocumentByAssembleAndFill(t *testing.T) {
+	skill, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "skills", "fleet-audit", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	instructions, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "instructions.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{
+		"/tmp/findings-<audit id>.json",
+		"pass that same path to all three steps",
+		"--record-file <project>/<location>/<cluster>=<saved path>",
+		"`Saved verbatim to <path>`",
+		"with nothing after the `=`",
+		"assemble --audit <audit id> --out <path> --manifest-file <manifest path>",
+		"never run `assemble` again to get round a refusal",
+		"fill --audit <audit id> --findings-file <path> --finding <id>",
+		"one call per finding",
+		"finish --audit <audit id> --findings-file <path> --assembled --store-only",
+		"never pass a child's text, or a block of findings, through a tool call yourself",
+	} {
+		if !strings.Contains(string(skill), part) {
+			t.Errorf("the skill doesn't say %q", part)
+		}
+	}
+	for _, stale := range []string{"findings.json", "12,000 characters", "Write `findings.json`"} {
+		if strings.Contains(string(skill), stale) || strings.Contains(string(instructions), stale) {
+			t.Errorf("the persona still says %q", stale)
+		}
+	}
+	for _, part := range []string{"`assemble` once, `fill` once per finding it lists, then `finish --assembled`", "give its cluster to `assemble` all the same"} {
+		if !strings.Contains(string(instructions), part) {
+			t.Errorf("the instructions don't say %q", part)
+		}
 	}
 }
