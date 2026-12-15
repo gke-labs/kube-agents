@@ -597,7 +597,7 @@ func Scrub(text string, seen *Seen) string {
 	out := scrubLastStepOf(scrubInlineJoinedJWTs(redacted), lastStepTexts{parts: jwtJoinedParts(text)})
 	given, glued := gluedAuthorizationCredentials(text)
 	after, gluedAfter := gluedAuthorizationCredentials(redacted)
-	return scrubGluedAuthorizationLast(out, lastStepTexts{creds: append(given, after...), gluedAuth: glued || gluedAfter})
+	return scrubMarkerBracketTails(scrubGluedAuthorizationLast(out, lastStepTexts{creds: append(given, after...), gluedAuth: glued || gluedAfter}))
 }
 
 var (

@@ -850,6 +850,79 @@ func scrubMarkerTails(s string) string {
 	return b.String()
 }
 
+// scrubMarkerBracketTails reads out, a scrub's whole output, for this
+// package's marker with a "]" straight after it (markerWithBracket). Where
+// a token-shaped run of letters and digits is glued onto that "]" and plain
+// text follows the run (plainTextFollows) and the run is not the end of a
+// pair's key (keySeparatorFollows), the marker takes the "]" and the run.
+// The step changes nothing else, so a caller that scrubs a text again
+// after it folded the whitespace reads the same text around the marker.
+// Each byte is read a bounded number of times.
+func scrubMarkerBracketTails(out string) string {
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(out); {
+		j := strings.Index(out[i:], markerWithBracket)
+		if j < 0 {
+			break
+		}
+		bracket := i + j + len(Redacted)
+		end := bracket + 1
+		for end < len(out) && isWordByte(out[end]) {
+			end++
+		}
+		i = end
+		if !valueTokenShaped(out[bracket+1:end]) || !plainTextFollows(out, end) || keySeparatorFollows(out, end) {
+			continue
+		}
+		b.WriteString(out[last:bracket])
+		last = end
+	}
+	if last == 0 {
+		return out
+	}
+	b.WriteString(out[last:])
+	return b.String()
+}
+
+// plainTextFollows says whether s ends at i, or holds at i a printable
+// ASCII byte that is no space, or one space and then such a byte: text that
+// a fold of whitespace and a drop of non-printing characters leave as it is.
+func plainTextFollows(s string, i int) bool {
+	if i == len(s) {
+		return true
+	}
+	if s[i] == ' ' {
+		i++
+	}
+	return i < len(s) && s[i] > ' ' && s[i] < asciiDelete
+}
+
+// keySeparatorFollows says whether the run that ends at i in s reads as
+// part of a pair's key: a ":" or an "=" comes after it with no whitespace
+// and no byte of pairBoundaryBytes between, or straight after the whitespace
+// there. It reads at most keySeparatorWindow bytes and says true when they
+// do not tell. A caller that folds the whitespace and scrubs the text again
+// reads such a key for the value behind it.
+func keySeparatorFollows(s string, i int) bool {
+	stop := min(len(s), i+keySeparatorWindow)
+	for ; i < stop && s[i] > ' '; i++ {
+		if s[i] == ':' || s[i] == '=' {
+			return true
+		}
+		if strings.IndexByte(pairBoundaryBytes, s[i]) >= 0 {
+			return false
+		}
+	}
+	for i < stop && s[i] <= ' ' {
+		i++
+	}
+	if i == len(s) {
+		return false
+	}
+	return i == stop || s[i] == ':' || s[i] == '='
+}
+
 // scrubMarkerTailWords reads the words after a marker that ends at at, as
 // scrubMarkerTails says, calls redact for each one taken, and returns where
 // it stopped. A word for which kept, when not nil, says true is read past
@@ -1488,7 +1561,7 @@ func ScrubInline(s string) string {
 	if s == "" || s == Redacted {
 		return s
 	}
-	return scrubGluedAuthorizationLast(scrubInlineJoinedJWTs(s), lastStepParts(s))
+	return scrubMarkerBracketTails(scrubGluedAuthorizationLast(scrubInlineJoinedJWTs(s), lastStepParts(s)))
 }
 
 // scrubInlineJoinedJWTs is ScrubInline as it stands without the glued
@@ -3844,6 +3917,18 @@ const (
 	// glueAuthorizationRounds bounds how many times the glued Authorization
 	// step reads the rules and the credentials again.
 	glueAuthorizationRounds = 3
+	// markerWithBracket is this package's marker with a "]" straight after
+	// it, which scrubMarkerBracketTails reads for.
+	markerWithBracket = Redacted + "]"
+	// asciiDelete is the first byte after the printable ASCII bytes
+	// (plainTextFollows).
+	asciiDelete = 0x7f
+	// keySeparatorWindow bounds the bytes that keySeparatorFollows reads
+	// after a run.
+	keySeparatorWindow = 64
+	// pairBoundaryBytes are the bytes that end a pair, so that a key does
+	// not reach across one (keySeparatorFollows).
+	pairBoundaryBytes = ",;&|"
 	// lastStepPieceCreds and lastStepPieceWindow bound the credentials, and
 	// the bytes from a marker, that redactPartPiecesAtMarkers reads for a
 	// credential's piece.
