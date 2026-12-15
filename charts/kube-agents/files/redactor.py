@@ -1098,17 +1098,22 @@ class AuditRedactor:
 
         Matches are taken left to right without overlap, as `sub` takes them,
         so a token whole before `split` is passed over and the search goes on
-        after it. Linear in `joined`: each search starts where the last match
-        ended, and JWT_PATTERN is searched as `_mask_jwts` searches it.
+        after it. A JWT match ends where its mask does
+        (`_jwt_end_through_overlap`), so one whose run of overlapping JWTs
+        crosses `split` starts the wrapped token. Linear in `joined`: each
+        search starts where the last match ended, and JWT_PATTERN is searched
+        as `_mask_jwts` searches it.
         """
         position = 0
         while position < split:
-            match = cls._search_jwt(joined, position) if shape is cls.JWT_PATTERN else shape.search(joined, position)
+            is_jwt = shape is cls.JWT_PATTERN
+            match = cls._search_jwt(joined, position) if is_jwt else shape.search(joined, position)
             if match is None or match.start() >= split:
                 return None
-            if match.end() > split:
+            end = cls._jwt_end_through_overlap(joined, match) if is_jwt else match.end()
+            if end > split:
                 return match.start()
-            position = max(match.end(), match.start() + 1)
+            position = max(end, match.start() + 1)
         return None
 
     @classmethod
@@ -1152,19 +1157,21 @@ class AuditRedactor:
 
     @classmethod
     def _jwt_end_through_overlap(cls, text: str, match: "re.Match[str]") -> int:
-        """Where a JWT match's mask ends: past any JWT that starts inside its last part and runs on past it.
+        """Where a JWT match's mask ends: past any JWT that starts inside its middle or last part and runs on past it.
 
-        The last part's alphabet takes in an `eyJ` and what follows it up to
-        the next `.`, so a JWT that starts there would otherwise end at the
-        match and keep its later parts. Every `eyJ` from the last part's start
-        up to the end so far is tried, the end moving out as each one reaches
-        past it, so a JWT that starts in a joined one's middle part goes too.
+        A part's alphabet takes in an `eyJ` and what follows it up to the next
+        `.`, so a JWT that starts in the match's middle or last part would
+        otherwise end at the match and keep its later parts. Every `eyJ` from
+        the end of the match's first part up to the end so far is tried, the
+        end moving out as each one reaches past it, so a JWT that starts in a
+        joined one's parts goes too. One that starts in the first part reads
+        the match's own later parts, so it ends where the match does.
         A start that doesn't reach past the end skips the rest of its first
         segment, as `_search_jwt` does: every `eyJ` in that segment reaches the
         same `.` with a shorter first part. Linear in what it reads.
         """
         end = match.end()
-        at = text.find("eyJ", match.start() + match.group(0).rfind(".") + 1, end)
+        at = text.find("eyJ", match.start() + match.group(0).find(".") + 1, end)
         while at != -1:
             joined = cls.JWT_PATTERN.match(text, at)
             if joined is not None and joined.end() > end:
@@ -1258,9 +1265,9 @@ class AuditRedactor:
             found = cls._search_jwt(text, position)
             if found is None:
                 return
-            # A JWT that starts in this one's last part and runs on past it is
-            # masked with it (`_jwt_end_through_overlap`), so a key glued to
-            # the end of that run is the one this pass must find.
+            # A JWT that starts in this one's middle or last part and runs on
+            # past it is masked with it (`_jwt_end_through_overlap`), so a key
+            # glued to the end of that run is the one this pass must find.
             end = cls._jwt_end_through_overlap(text, found)
             yield _TokenSpan(found.start(), end)
             position = end

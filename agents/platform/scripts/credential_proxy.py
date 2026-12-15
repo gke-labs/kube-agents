@@ -12490,8 +12490,9 @@ def exec_response(result: ExecutionResult, role: str | None) -> tuple[dict[str, 
     a cut (`_withheld_exec_stream`, its shapes in the count); every other role
     gets the command's text as it was
     captured. Nothing else in the reply changes: the exit code, the flags, and
-    `bytesWritten`, which counts the command's own stdout bytes the cap kept,
-    not the length of the redacted text or of the note.
+    `bytesWritten`, which counts the command's own stdout bytes the cap kept
+    (after the Config Connector or gcloud metadata redaction, when one ran),
+    not the length of the tool-output redactor's text or of the note.
     """
     stdout, stderr, redacted = result.stdout, result.stderr, 0
     if role in REDACTED_OUTPUT_ROLES:
@@ -21962,8 +21963,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # same keys in JSON, so its node metadata can be read and redacted
         # (container_metadata.forced_json).
         argv = container_metadata.forced_json(argv)
-        # A table read of Config Connector clusters or node pools runs with
-        # each row's kind and its header, so their rows can be told and their
+        # A table read of the Config Connector kinds that carry VM metadata runs
+        # with each row's kind and its header, so their rows can be told and their
         # columns judged, for every caller (config_connector_metadata.kubectl_argv);
         # also before confinement. The header goes after, when the caller
         # asked for none.
@@ -22242,8 +22243,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             except instance_metadata.MetadataRefusal as exc:
                 self._refuse_instance_metadata(exc, request_id, audit, count)
                 return
-            # A kubectl read of Config Connector clusters or node pools in a
-            # form whose node metadata values can't be taken out (describe, a
+            # A kubectl read of the Config Connector kinds that carry VM metadata
+            # in a form whose metadata values can't be taken out (describe, a
             # template, a watch, a sort on a value), for every caller
             # (config_connector_metadata); kube-proxy applies the same rule to
             # a profile worker's kubectl when it is routed there.
@@ -22343,10 +22344,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     exec_argv, result.stdout, result.stdout_truncated or result.timed_out,
                 )
                 if metadata_count:
-                    result = replace(result, stdout=metadata_stdout, stdout_cut_at=None)
+                    # bytesWritten counts what goes back, as below.
+                    result = replace(
+                        result, stdout=metadata_stdout, stdout_cut_at=None,
+                        stdout_bytes=len(metadata_stdout.encode("utf-8")),
+                    )
                     LOGGER.info("command metadata values redacted request_id=%s values=%d", request_id, metadata_count)
-                # A Config Connector cluster or node pool read's node metadata
-                # values go here, for every caller (config_connector_metadata).
+                # The VM metadata values of a Config Connector read go here, for
+                # every caller (config_connector_metadata).
                 node_stdout, node_outcome = config_connector_metadata.kubectl_redact_output(
                     exec_argv, result.stdout,
                     # Cut by the cap, a timeout, the drain stopping it, or a
@@ -22355,7 +22360,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     node_drop_headers,
                 )
                 if node_outcome is not None and node_stdout is not result.stdout:
-                    result = replace(result, stdout=node_stdout, stdout_cut_at=None)
+                    # bytesWritten counts what goes back, so it can't tell the
+                    # length of a value it replaced.
+                    result = replace(
+                        result, stdout=node_stdout, stdout_cut_at=None, stdout_bytes=len(node_stdout.encode("utf-8")),
+                    )
                 if node_outcome in ("redacted", "withheld"):
                     LOGGER.info("command config connector output %s request_id=%s", node_outcome, request_id)
                 # Its stderr too: gcloud prints an answer it could not decode
@@ -23407,8 +23416,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if decision.allowed:
             decision = self._mcp_exclusion_decision(server_name, message) or decision
         if decision.allowed:
-            # A Config Connector cluster or node pool read in a form the broker
-            # can't redact, for every caller (config_connector_metadata).
+            # A read of the Config Connector kinds that carry VM metadata in a form
+            # the broker can't redact, for every caller (config_connector_metadata).
             node_refusal = config_connector_metadata.check_call(server_name, message)
             if node_refusal is not None:
                 decision = command_policy.Decision(allowed=False, rule_id=node_refusal[0], message=node_refusal[1])
@@ -23531,8 +23540,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 if node_count:
                     LOGGER.info("mcp node metadata values redacted request_id=%s values=%d", request_id, node_count)
         if refused is None:
-            # A gke Kubernetes read that reaches Config Connector clusters or
-            # node pools loses their node metadata values, for every caller; a
+            # A gke Kubernetes read that reaches the Config Connector kinds that
+            # carry VM metadata loses those values, for every caller; a
             # reply the broker can't redact is refused (config_connector_metadata,
             # docs/designs/config-connector-node-metadata.md).
             node_reply = config_connector_metadata.redact_reply(server_name, message, reply_body)
@@ -25670,8 +25679,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def _refuse_config_connector(
         self, refusal: tuple[str, str], request_id: str, audit: Callable, count: Callable,
     ) -> None:
-        """Answer a kubectl read of Config Connector clusters or node pools in a
-        form whose node metadata values the broker can't take out
+        """Answer a kubectl read of the Config Connector kinds that carry VM
+        metadata in a form whose metadata values the broker can't take out
         (config_connector_metadata.kubectl_refusal). The message is the
         module's own text; it never echoes the caller's argv."""
         rule, message = refusal

@@ -2456,6 +2456,15 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
 # and the card blocked asking the person for a task ID (#9314).
 # See the module docstring in deploy/docker/patches/kanban_spillover_guard.py.
 #
+# kanban_spillover_refile: after that refusal, the next kanban_create in the
+# same turn is refused once more unless it carries a task ID from the refused
+# listing; a second re-file goes through. A front door that re-filed with only
+# the request restated left its worker, which can't list the board, blocked
+# (#9579). State is per turn: the API server's executor call runs the turn
+# under turn_scoped, so this applier comes after the wake guard's and the
+# session-stop patch's edits of that line, and after the spillover guard's.
+# See the module docstring in deploy/docker/patches/kanban_spillover_refile.py.
+#
 # kanban_unknown_assignee: kanban_create refuses a card whose assignee is not
 # a profile the dispatcher can run. No worker claims a card for a name that is
 # no profile, so it waits in `ready` and the card that created it waits for
@@ -2553,6 +2562,9 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
      deploy/docker/patches/kanban_spillover_guard.py \
      deploy/docker/patches/apply_kanban_spillover_guard.py \
      deploy/docker/patches/verify_kanban_spillover_guard.py \
+     deploy/docker/patches/kanban_spillover_refile.py \
+     deploy/docker/patches/apply_kanban_spillover_refile.py \
+     deploy/docker/patches/verify_kanban_spillover_refile.py \
      deploy/docker/patches/kanban_unknown_assignee.py \
      deploy/docker/patches/apply_kanban_unknown_assignee.py \
      deploy/docker/patches/verify_kanban_unknown_assignee.py \
@@ -2681,6 +2693,10 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     cp /tmp/latency-patches/kanban_spillover_guard.py /opt/hermes/tools/kanban_spillover_guard.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_spillover_guard.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_spillover_reference(title, args.get("body"))' /opt/hermes/tools/kanban_tools.py)" = "1" && \
+    cp /tmp/latency-patches/kanban_spillover_refile.py /opt/hermes/tools/kanban_spillover_refile.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_spillover_refile.py /opt/hermes && \
+    test "$(grep -c '_kanban_spill_refuse_refile(title, args.get("body"), assignee)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
+    test "$(grep -c '_run = _kanban_spill_turn(_run)' /opt/hermes/gateway/platforms/api_server.py)" = "1" && \
     cp /tmp/latency-patches/kanban_unknown_assignee.py /opt/hermes/tools/kanban_unknown_assignee.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_unknown_assignee.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_unknown_assignee(assignee)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
@@ -2720,6 +2736,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_ended_run.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_self_copy.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_spillover_guard.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_spillover_refile.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_unknown_assignee.py && \
     KUBE_AGENTS_REDACTOR_MODULE=/tmp/latency-patches/redactor.py \
       /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_credential_redaction.py && \

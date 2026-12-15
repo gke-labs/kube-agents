@@ -790,6 +790,53 @@ class RepositoryVerbTest(unittest.TestCase):
         # And still nothing left behind on the refusal path.
         self.assertEqual(list(self.scratch.iterdir()), [])
 
+    def test_a_history_over_the_default_ceiling_gets_a_copy_once_the_setting_is_raised(self):
+        """An admin raises the bundle ceiling with the documented variable (#7646).
+
+        The broker reads `CREDENTIAL_PROXY_MAX_BUNDLE_BYTES` when it starts, so
+        each half builds a broker under the environment it describes. The
+        default is lowered to under this repository's bundle, in place of a
+        repository over 64 MiB: that one costs every run of this file seconds
+        and hundreds of MB of scratch, and which of the two numbers decides
+        does not depend on their size.
+        """
+        setting = "CREDENTIAL_PROXY_MAX_BUNDLE_BYTES"
+        repository = {"repository": "local.test/acme/infra"}
+        size = self.broker.clone(repository)["size"]
+        ceiling = size // 2
+
+        def started_with(name: str, environ: dict[str, str]) -> VcsBroker:
+            with mock.patch.dict(os.environ, environ):
+                if not environ:
+                    os.environ.pop(setting, None)
+                broker = VcsBroker(self.scratch / name, git_runner=git_runner)
+            broker.registry.hosts["local.test"] = self.forge
+            return broker
+
+        with mock.patch.object(vcs_broker, "DEFAULT_MAX_BUNDLE_BYTES", ceiling):
+            at_the_default = started_with("default", {})
+            raised = started_with("raised", {setting: str(2 * size)})
+
+        with self.assertRaises(WorkspaceError) as caught:
+            at_the_default.clone(repository)
+        self.assertEqual(caught.exception.status, 413)
+        self.assertEqual(caught.exception.fields.get("code"), "BUNDLE_TOO_LARGE")
+        self.assertEqual(
+            str(caught.exception),
+            f"acme/infra's history on main is {size} bytes, over the {ceiling}-byte "
+            "ceiling for a working copy. An admin can raise the ceiling: set "
+            "CREDENTIAL_PROXY_MAX_BUNDLE_BYTES in spec.deployment.env of the "
+            "PlatformAgent (the chart value platformAgent.deployment.env).",
+        )
+
+        answer = raised.clone(repository)
+        work = Path(self.tmp.name) / "raised"
+        bundle = Path(self.tmp.name) / "raised.bundle"
+        bundle.write_bytes(base64.b64decode(answer["bundleBase64"]))
+        git(self.tmp.name, "clone", "--quiet", "--branch", answer["branch"], str(bundle), str(work))
+        self.assertEqual(git(work, "rev-parse", "HEAD").stdout.strip(), self.origin_head)
+        self.assertTrue((work / "README.md").is_file())
+
     def test_clone_refuses_a_working_tree_over_the_ceiling(self):
         self.broker.max_clone_bytes = 1
         with self.assertRaises(WorkspaceError) as caught:

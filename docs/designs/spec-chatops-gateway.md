@@ -3763,7 +3763,10 @@ own notices back as `{"messageId","text","edit"}` on
 `a2a.submit`. A top-level profile task's line also names the inbound frame whose turn started it
 (`inReplyTo`), and a client takes only the line that answers its own frame as its turn's task. A
 delegated child's line has `taskId` and `addressee` but no `inReplyTo` (#9238), so a client can tie
-the child's line and its edits to the child and never takes it for the turn's own task. (The
+the child's line and its edits to the child and never takes it for the turn's own task. It names
+the task that delegated it instead (`parentTaskId`, #9395), so a client walks from its turn's task
+down to each child and grandchild. An older client ignores the field, and a gateway that predates
+it sends a child's line without one. (The
 browser page that read `.out` was removed in #8861; the MCP server is the console client today.)
 Outside `a2a.>` on purpose: this is chat transport, not bus protocol, and the payload spec's agreement rules do not apply to it. Each task's end goes out
 on `.out` too (added 10/22), as every observer is told it (`observeTaskTerminal`): once per
