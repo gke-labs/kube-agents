@@ -3734,6 +3734,62 @@ def unattended_write_canary_refusal(trigger: Any) -> str | None:
     return None
 
 
+UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL = (
+    "a proposal under the unattended write permit targets only the base branch that this "
+    "install pins for the repository, and it pins none for this repository"
+)
+UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL = (
+    "a proposal under the unattended write permit targets only the base branch that this "
+    "install pins for the repository, and the target of this request is not that branch"
+)
+
+
+def unattended_write_pinned_base_refusal(target: Any, pinned_base: Any) -> str | None:
+    """Why an unattended ``proposal-create`` onto ``target`` is refused under the pinned base rule, or None.
+
+    Row 16 of docs/designs/unattended-write-permit.md: "an unattended
+    `proposal-create` targets only the pinned base branch, and is refused
+    where none is pinned." So this reads the target of the request and the
+    base that the install pins for the repository of the request, and nothing
+    else: no table, no trigger, no forge. ``pinned_base`` is the pin as the
+    broker stores it (``providers.pinned_base``), or None; where the pin is
+    kept and who reads it for the request is the caller's. The pin is
+    compared as it is given: ``parse_pinned_bases`` holds a stored pin to its
+    one spelling at boot, and this rule does not.
+
+    Where none is pinned the write is refused, whatever the target is: a pin
+    that is None, that is no text, or that is empty. A confirmed write is
+    different there: with no pin it is held to no branch, and the target of
+    the request stands (``VcsBroker._refuse_off_base`` answers None).
+
+    The row does not say how the two names are compared, and it does not name
+    a request with no target. Two picks:
+
+    * The compare is the one of the confirmed path
+      (``VcsBroker._refuse_off_base``): the target is held to a branch name,
+      with the white space around it removed, one leading ``refs/heads/`` is
+      removed, and what is left is compared with the pin exactly. ``Main`` is
+      another branch than ``main``, and so is ``heads/main``.
+    * A target that is absent, or that is no acceptable branch name, is not
+      the pinned base, so it is refused. This rule puts no target in for the
+      request.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (``profile_vcs_refusal``), so no credential reaches a write under it; the
+    change that makes the gate read the permit asks this for the target of a
+    ``proposal-create`` and the pin of its repository.
+    """
+    if not isinstance(pinned_base, str) or not pinned_base:
+        return UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL
+    try:
+        named = providers.short_branch(providers.validate_branch(target))
+    except providers.WorkspaceError:
+        return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+    if named != pinned_base:
+        return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+    return None
+
+
 def mints_claim_token(role: str, verb: str) -> bool:
     """Whether a ``POST /v1/vcs/<verb>`` answer to ``role`` gets a claim token.
 

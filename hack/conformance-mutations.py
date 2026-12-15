@@ -366,6 +366,44 @@ MUTATIONS: list[Mutation] = [
         "characters are held already",
     ),
     Mutation(
+        "A3-unattended-permit-with-no-pinned-base",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL\n",
+         "        return None\n"),
+        "test_A3_the_pinned_base_rule_refuses_an_unattended_proposal_create_off_the_pinned_base",
+        "where the install pins no base, hold the target to no branch, as a "
+        "confirmed write is held to none there",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-a-target-off-the-pinned-base",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if named != pinned_base:\n",
+         "    if False:\n"),
+        "test_A3_the_pinned_base_rule_refuses_an_unattended_proposal_create_off_the_pinned_base",
+        "hold an unattended proposal to a repository that has a pin, and leave "
+        "which branch it targets to the forge's own branch rules",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-a-target-that-is-no-branch-name",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    except providers.WorkspaceError:\n"
+         "        return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL\n",
+         "    except providers.WorkspaceError:\n"
+         "        return None\n"),
+        "test_A3_the_pinned_base_rule_refuses_an_unattended_proposal_create_off_the_pinned_base",
+        "pass a request with no target on to the verb, which validates a "
+        "target where it uses one",
+    ),
+    Mutation(
+        "A3-unattended-permit-target-compared-without-letter-case",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if named != pinned_base:\n",
+         "    if named.casefold() != pinned_base.casefold():\n"),
+        "test_A3_the_pinned_base_rule_refuses_an_unattended_proposal_create_off_the_pinned_base",
+        "compare the target with the pin as the pin's repository is compared, "
+        "without letter case -- so `Main` passes for a pin of `main`",
+    ),
+    Mutation(
         "A3-profile-write-without-permit",
         "agents/platform/scripts/credential_proxy.py",
         ("    if verb in PROFILE_PERMIT_GATED_VCS_VERBS and VCS_PROPOSAL_CREATE_PERMIT not in",

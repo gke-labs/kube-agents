@@ -4093,6 +4093,126 @@ def schedule_trigger(name, stream=None):
     )
 
 
+class UnattendedWritePinnedBaseRefusalTest(unittest.TestCase):
+    """The pinned base rule of the unattended write permit (unattended-write-permit.md, row 16).
+
+    One function on the target of a ``proposal-create`` and the base that the
+    install pins for its repository. No gate calls it yet.
+    """
+
+    refusal = staticmethod(credential_proxy.unattended_write_pinned_base_refusal)
+    no_pin = credential_proxy.UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL
+    not_base = credential_proxy.UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+
+    # Each target that names the pin `main`, and each that does not.
+    THE_BASE = ("main", "refs/heads/main", " main ", "refs/heads/main\n")
+    NOT_THE_BASE = (
+        "Main",
+        "MAIN",
+        "heads/main",
+        "refs/heads/refs/heads/main",
+        "refs/heads/Main",
+        "origin/main",
+        "refs/remotes/origin/main",
+        "refs/remotes/upstream/main",
+        "main2",
+        "mai",
+        "main/x",
+        "main/",
+        "main.git",
+        "release-1.2",
+        "platform-agent/schedule/fleet-audit/x",
+    )
+    NO_BRANCH_NAME = (None, "", " ", 0, 1, True, b"main", ["main"], {"name": "main"}, "-main", "main..x", "main@{1}", "main.lock", "HEAD", "ma in", "a" * 201)
+
+    @staticmethod
+    def confirmed(target, pin):
+        """What the confirmed path answers for the same target and pin (VcsBroker._refuse_off_base)."""
+        broker = mock.Mock(spec=vcs_broker.VcsBroker)
+        broker._pinned_base.return_value = pin
+        return vcs_broker.VcsBroker._refuse_off_base(broker, mock.Mock(), "acme/infra", target)
+
+    def test_the_two_reasons_are_two_texts(self):
+        self.assertNotEqual(self.no_pin, self.not_base)
+
+    def test_the_pinned_base_passes(self):
+        for target in self.THE_BASE:
+            with self.subTest(target=target):
+                self.assertIsNone(self.refusal(target, "main"))
+        # A pin with a slash, as it is stored.
+        self.assertIsNone(self.refusal("release/1.2", "release/1.2"))
+        self.assertIsNone(self.refusal("refs/heads/release/1.2", "release/1.2"))
+
+    def test_a_target_that_is_another_branch_is_refused(self):
+        for target in self.NOT_THE_BASE:
+            with self.subTest(target=target):
+                self.assertEqual(self.not_base, self.refusal(target, "main"))
+
+    def test_a_request_with_no_target_or_no_branch_name_is_refused(self):
+        # The row does not name this case. A target that is absent or that is
+        # no branch name is not the pinned base.
+        for target in self.NO_BRANCH_NAME:
+            with self.subTest(target=repr(target)):
+                self.assertEqual(self.not_base, self.refusal(target, "main"))
+
+    def test_where_none_is_pinned_each_target_is_refused(self):
+        for pin in (None, "", 0, False, True, b"main", ["main"], ("main",), {"main": "main"}, object()):
+            for target in (*self.THE_BASE, *self.NOT_THE_BASE, *self.NO_BRANCH_NAME):
+                with self.subTest(pin=repr(pin), target=repr(target)):
+                    self.assertEqual(self.no_pin, self.refusal(target, pin))
+
+    def test_the_pin_is_compared_as_it_is_given(self):
+        # The rule does not hold the pin to a form: parse_pinned_bases does,
+        # at boot. A pin with white space or with refs/heads/ in front is
+        # compared as it is, so the branch that it would mean does not pass.
+        for pin in (" ", " main", "main ", "refs/heads/main"):
+            for target in (pin, pin.strip(), "main", "refs/heads/main"):
+                with self.subTest(pin=pin, target=target):
+                    self.assertEqual(self.not_base, self.refusal(target, pin))
+        # So the form of the pin is the caller's to hold. A pin in a spelling
+        # that the broker never stores has a target that passes, here and on
+        # the confirmed path.
+        self.assertIsNone(self.refusal("refs/heads/refs/heads/main", "refs/heads/main"))
+        self.assertEqual("refs/heads/main", self.confirmed("refs/heads/refs/heads/main", "refs/heads/main"))
+        for unstored in ("refs/heads/main", "refs/heads/refs/heads/main", "heads/main", "HEAD", "-main", " ", ""):
+            with self.subTest(unstored=unstored):
+                raw = json.dumps([{"repository": "https://github.com/acme/infra", "branch": unstored}])
+                try:
+                    stored = credential_proxy.parse_pinned_bases(raw)
+                except RuntimeError:
+                    continue
+                self.assertNotIn(unstored, stored.values())
+
+    def test_the_compare_is_the_one_of_the_confirmed_path(self):
+        # Two copies of one compare can drift. With a pin, this rule admits a
+        # target exactly where the confirmed path admits it.
+        for pin in ("main", "release/1.2", "Main"):
+            for target in (*self.THE_BASE, *self.NOT_THE_BASE, *self.NO_BRANCH_NAME, pin, f"refs/heads/{pin}"):
+                with self.subTest(pin=pin, target=repr(target)):
+                    try:
+                        admitted = self.confirmed(target, pin) == pin
+                    except credential_proxy.providers.WorkspaceError:
+                        admitted = False
+                    self.assertEqual(admitted, self.refusal(target, pin) is None)
+        # With no pin the two differ, by the row: the confirmed path holds the
+        # target to no branch, and this rule refuses.
+        self.assertIsNone(self.confirmed("anything", None))
+        self.assertEqual(self.no_pin, self.refusal("anything", None))
+
+    def test_the_rule_reads_the_target_and_the_pin_alone(self):
+        self.assertEqual(["target", "pinned_base"], list(inspect.signature(self.refusal).parameters))
+
+    def test_nothing_calls_the_rule_yet(self):
+        # A count of the call text in these two modules: a comment with that
+        # text counts too. The change that makes the gate read the permit adds
+        # the first call. It removes this test, and it changes the sentence "no
+        # request reaches the function" of the conformance row and the words
+        # "no route calls the rule yet" of its README cell.
+        call = "unattended_write_pinned_base_refusal("
+        self.assertEqual(1, inspect.getsource(credential_proxy).count(call))
+        self.assertEqual(0, inspect.getsource(vcs_broker).count(call))
+
+
 class UnattendedWriteCanaryRefusalTest(unittest.TestCase):
     """The canary rule of the unattended write permit (unattended-write-permit.md, row 10).
 

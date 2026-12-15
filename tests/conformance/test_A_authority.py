@@ -3322,6 +3322,81 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             with self.subTest(trigger=label):
                 self.assertEqual(cp.UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL, refusal(value))
 
+    def test_A3_the_pinned_base_rule_refuses_an_unattended_proposal_create_off_the_pinned_base(self) -> None:
+        # docs/designs/unattended-write-permit.md, row 16: "an unattended
+        # `proposal-create` targets only the pinned base branch, and is
+        # refused where none is pinned." The rule is one function on the
+        # target of the request and the base that the install pins for its
+        # repository. The gate does not read the permit yet, so no request
+        # reaches the function: this row holds the function and no refused
+        # write, as the row of the canary rule does. The change that makes the
+        # gate read the permit owes the row at the route.
+        import inspect
+
+        cp = h.credential_proxy
+        refusal = cp.unattended_write_pinned_base_refusal
+        # The target and the pin are all the rule is given.
+        parameters = inspect.signature(refusal).parameters
+        self.assertEqual(["target", "pinned_base"], list(parameters))
+        no_pin, not_base = cp.UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL, cp.UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+        self.assertNotEqual(no_pin, not_base)
+
+        the_base = ("main", "refs/heads/main", " main ")
+        other_branches = (
+            "develop",
+            "main2",
+            "main/x",
+            "main/",
+            "main.git",
+            "origin/main",
+            "refs/remotes/upstream/main",
+            "release/1.2",
+            "platform-agent/schedule/compliance-audit/x",
+        )
+        # The control: the pinned base passes, with one refs/heads/ in front
+        # too, and with white space around it.
+        for target in the_base:
+            with self.subTest(target=target):
+                self.assertIsNone(refusal(target, "main"))
+        # "Targets only the pinned base branch."
+        for target in other_branches:
+            with self.subTest(target=target):
+                self.assertEqual(not_base, refusal(target, "main"))
+        # "And is refused where none is pinned": for the base of another
+        # install too, and for each form of no pin.
+        for pin in (None, "", 0, False, b"main", ["main"]):
+            for target in (*the_base, *other_branches, None):
+                with self.subTest(pin=repr(pin), target=target):
+                    self.assertEqual(no_pin, refusal(target, pin))
+        # The row does not name a request with no target. A target that is
+        # absent, or that is no branch name, is not the pinned base.
+        for target in (None, "", " ", 0, True, b"main", ["main"], "-main", "main..x", "HEAD", "ma in"):
+            with self.subTest(target=repr(target)):
+                self.assertEqual(not_base, refusal(target, "main"))
+        # The row does not say how the two names are compared. The compare is
+        # the one of the confirmed path: a name in another letter case, or
+        # with `heads/` in front, is another branch.
+        for target in ("Main", "MAIN", "heads/main", "refs/heads/Main", "refs/heads/refs/heads/main"):
+            with self.subTest(target=target):
+                self.assertEqual(not_base, refusal(target, "main"))
+
+        def confirmed(target: object, pin: str) -> bool:
+            broker = mock.Mock(spec=cp.vcs_broker.VcsBroker)
+            broker._pinned_base.return_value = pin
+            try:
+                return cp.vcs_broker.VcsBroker._refuse_off_base(broker, mock.Mock(), "acme/infra", target) == pin
+            except cp.providers.WorkspaceError:
+                return False
+
+        # With a pin, this rule admits each of these targets exactly where the
+        # confirmed path admits it. The two compares are two copies; this
+        # holds them equal on the targets of the list, and on no other.
+        targets = (*the_base, *other_branches, "Main", "heads/main", "refs/heads/Main", "refs/heads/refs/heads/main", None, "", "HEAD", 0)
+        for pin in ("main", "Main", "release/1.2"):
+            for target in (*targets, pin, f"refs/heads/{pin}"):
+                with self.subTest(pin=pin, target=repr(target)):
+                    self.assertEqual(confirmed(target, pin), refusal(target, pin) is None)
+
     def test_A3_a_namespace_credential_reaches_the_documentation_relay_alone(self) -> None:
         # A credential whose target has a namespace
         # (docs/designs/profile-namespace-bound.md, "Each other route"): no
