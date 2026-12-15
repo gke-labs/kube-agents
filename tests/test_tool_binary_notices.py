@@ -12,7 +12,11 @@ and a `go-licenses` that the test writes:
 - it stops when the modules Go lists for the package are not the modules of
   the binary, when the binary names no version, was built with cgo or with
   another Go, and when a module of the binary gets no license directory;
-- the licenses are checked against hack/licenses/allowed-licenses-tools.txt;
+- the licenses are checked against hack/licenses/allowed-licenses-tools.txt,
+  and for an image or an archive of this repository notices.sh still reads
+  hack/licenses/allowed-licenses.txt: a module with a license that only the
+  list for tools has is refused there;
+- the README names each replaced module with its replacement;
 - of a module whose source go-licenses copies, the license and notice files
   stay and the source goes;
 - the save writes a README of the program and no LICENSE of this repository;
@@ -115,7 +119,14 @@ FAKE_GO_LICENSES = """#!/bin/sh
 fixture="{fixture}"
 echo "$*" >> "$fixture/go-licenses.log"
 case "$1" in
-  check) exit 0 ;;
+  check)
+    # As go-licenses: a license of the build that is not on the list it was given is refused.
+    license=$(cat "$fixture/license")
+    case ",$(printf '%s\n' "$@" | sed -n 's/^--allowed_licenses=//p')," in
+      *",$license,"*) exit 0 ;;
+    esac
+    echo "Not allowed license '$license' found for library '{source_copied}'." >&2
+    exit 1 ;;
   report) cat "$fixture/report" ;;
   save)
     while [ $# -gt 0 ]; do
@@ -162,7 +173,9 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         (self.bin_dir / "go").write_text(FAKE_GO.format(fixture=self.fixture, go_version=GO_VERSION))
         (self.bin_dir / "go").chmod(0o755)
         self.go_licenses = self.bin_dir / "fake-go-licenses"
-        self.go_licenses.write_text(FAKE_GO_LICENSES.format(fixture=self.fixture))
+        self.go_licenses.write_text(FAKE_GO_LICENSES.format(fixture=self.fixture, source_copied=SOURCE_COPIED))
+        # The license go-licenses finds in the build: the one that only the list for tools has.
+        (self.fixture / "license").write_text(SOURCE_CONDITION_SPDX + "\n")
         self.go_licenses.chmod(0o755)
         (self.fixture / "buildinfo").write_text(_build_info())
         (self.fixture / "module.zip").write_bytes(ZIP_BYTES)
@@ -267,6 +280,52 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         listed = [line for line in (TOOL_DIR / "allowed-licenses-tools.txt").read_text().splitlines() if line and not line.startswith("#")]
         self.assertEqual(allowed, listed)
         self.assertIn(SOURCE_CONDITION_SPDX, allowed)
+
+    def _save_for(self, notices_for: str | None) -> subprocess.CompletedProcess:
+        """notices.sh save, as an image build or the release archive build of this repository runs it."""
+        overrides = {"PATH": str(self.bin_dir), "GO_LICENSES_BIN": str(self.go_licenses), "LICENSE_FILE": str(REPO_ROOT / "LICENSE")}
+        if notices_for is not None:
+            overrides["NOTICES_FOR"] = notices_for
+        return subprocess.run(
+            ["sh", str(self.tools / "notices.sh"), "save", str(self.base), str(self.base / f"out-{notices_for}"), PACKAGE],
+            capture_output=True,
+            text=True,
+            env=get_isolated_test_env(overrides=overrides, absent=("GOOS", "GOARCH", "GOFLAGS", "NOTICES_FOR")),
+            cwd=self.base,
+        )
+
+    def test_an_image_or_an_archive_of_this_repository_is_checked_against_its_own_list(self) -> None:
+        own = [line for line in (TOOL_DIR / "allowed-licenses.txt").read_text().splitlines() if line and not line.startswith("#")]
+        self.assertNotIn(SOURCE_CONDITION_SPDX, own)
+        for notices_for in (None, "image", "archive"):
+            with self.subTest(notices_for=notices_for):
+                (self.fixture / "go-licenses.log").unlink(missing_ok=True)
+                proc = self._save_for(notices_for)
+                self.assertEqual(proc.returncode, FAILURE_EXIT, proc.stderr)
+                self.assertIn(f"Not allowed license '{SOURCE_CONDITION_SPDX}'", proc.stderr)
+                check = next(line for line in self._calls() if line.startswith("check "))
+                allowed = next(word for word in check.split() if word.startswith("--allowed_licenses=")).split("=", 1)[1].split(",")
+                self.assertEqual(allowed, own)
+                self.assertFalse((self.base / f"out-{notices_for}" / "third_party").exists(), "a refused build saved notices")
+        # The same build is accepted for a tool, and a license on neither list is refused there too.
+        proc = self._save_for("tool")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        (self.fixture / "license").write_text("GPL-3.0-only\n")
+        self._assert_stops("Not allowed license 'GPL-3.0-only'")
+
+    def test_the_readme_names_each_replaced_module_with_its_replacement(self) -> None:
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        readme = (self.out / "README").read_text()
+        self.assertIn("The source of each is its replacement:\n", readme)
+        self.assertIn(f"    {REPLACED} {REPLACED_VERSION} => {REPLACEMENT} {REPLACEMENT_VERSION}\n", readme)
+        self.assertEqual(readme.count(" => "), 1)
+        # A binary without a replacement has no such list.
+        (self.fixture / "buildinfo").write_text(_build_info().replace(f"\tdep\t{REPLACED}\t{REPLACED_VERSION}\n\t=>\t{REPLACEMENT}\t{REPLACEMENT_VERSION}\t{_sum(REPLACEMENT)}\n", f"\tdep\t{REPLACED}\t{REPLACED_VERSION}\t{_sum(REPLACED)}\n"))
+        self.out = self.base / "out-no-replacement"
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("replace", (self.out / "README").read_text())
 
     def test_the_source_that_go_licenses_copied_does_not_stay(self) -> None:
         self.assertIn("deep/er/code.go", [path.relative_to(self.fixture / "saved" / SOURCE_COPIED).as_posix() for path in (self.fixture / "saved" / SOURCE_COPIED).rglob("*.go")])

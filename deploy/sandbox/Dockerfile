@@ -28,6 +28,9 @@
 # The golang pair is the builder of the Go CLI builder stages below, the same
 # pin the other Go builder stages of the repository take. Nothing of those
 # stages ships but the compiled binaries and the license text of their sources.
+# The tool-notices stage, on the same pair, is not shipped either: the image
+# takes from it the license and notice files of the Go modules those binaries
+# link.
 ARG PYTHON_IMAGE=python
 ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 ARG GOLANG_IMAGE=golang
@@ -382,7 +385,6 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
         exit 1; \
     fi
 
-# The image continues here, on the apt layer above.
 # The license notices of the Go modules that yq, helm, leeway and tofu link.
 # None of the four projects publishes them with a release, so this stage
 # collects them, and it is not shipped. For each program,
@@ -398,9 +400,16 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
 #
 # The source of the modules comes from the module cache of the builder stage,
 # which the RUN mounts and gives to Go as its only proxy: the files the
-# compile read, and no download. Go checks each against the sum the binary
-# has for it. One RUN for each program, so a new pin of one does not collect
-# the others again.
+# compile read. Go checks each against the sum the binary has for it. Each of
+# those RUNs has no network (`--network=none`). Without that, go-licenses
+# sends a request for each library to the host that the module path names,
+# to find the address of its license file, which the script does not use;
+# with no network it logs `Error discovering license URL` for each and goes
+# on. The one step of the stage with a network is the build of go-licenses,
+# which downloads that tool's modules. GOTOOLCHAIN=local as in the builder
+# stages: the Go here is the Go of the binaries, whose license the notices
+# carry, and the stage downloads no other. One RUN for each program, so a new
+# pin of one does not collect the others again.
 #
 # For tofu the stage also saves the source: OpenTofu has the Mozilla Public
 # License 2.0, whose section 3.2 has a condition on the Source Code Form for a
@@ -415,21 +424,27 @@ COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
 RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 COPY hack/licenses/notices.sh hack/licenses/binary_notices.sh hack/licenses/allowed-licenses-tools.txt hack/licenses/go-notice-exceptions.txt /licenses/
 ENV GO_LICENSES_BIN=/usr/local/bin/go-licenses GOPROXY=file:///mnt/modules GOSUMDB=off
-RUN --mount=type=bind,from=yq-builder,source=/out,target=/mnt/out \
+RUN --network=none \
+    --mount=type=bind,from=yq-builder,source=/out,target=/mnt/out \
     --mount=type=bind,from=yq-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
     /licenses/binary_notices.sh /mnt/out/yq /out/licenses/yq
-RUN --mount=type=bind,from=helm-builder,source=/out,target=/mnt/out \
+RUN --network=none \
+    --mount=type=bind,from=helm-builder,source=/out,target=/mnt/out \
     --mount=type=bind,from=helm-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
     /licenses/binary_notices.sh /mnt/out/helm /out/licenses/helm
-RUN --mount=type=bind,from=leeway-builder,source=/out,target=/mnt/out \
+RUN --network=none \
+    --mount=type=bind,from=leeway-builder,source=/out,target=/mnt/out \
     --mount=type=bind,from=leeway-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
     /licenses/binary_notices.sh /mnt/out/leeway /out/licenses/leeway
-RUN --mount=type=bind,from=tofu-builder,source=/out,target=/mnt/out \
+RUN --network=none \
+    --mount=type=bind,from=tofu-builder,source=/out,target=/mnt/out \
     --mount=type=bind,from=tofu-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
     /licenses/binary_notices.sh --source /mnt/out/tofu /out/licenses/tofu
-# Root's files, which every user reads, as the image ships them.
+# Each file readable by every user and each directory open to every user, as
+# the image ships them under /usr/share/licenses, which the image stage opens.
 RUN chmod -R u=rwX,go=rX /out/licenses
 
+# The image continues here, on the apt layer above.
 FROM base
 
 # The credential-free utility CLIs: yq and helm (which the agent image carried
@@ -589,6 +604,14 @@ RUN test -s /usr/share/licenses/tofu/LICENSE && \
 # the README, the license of Go, and the license of the tool's own module
 # among those of the modules it links; and for tofu the one zip file of its
 # source, which the README names with its version.
+#
+# The RUN also opens /usr/share/licenses itself. The first COPY above with
+# `--chmod=0644` made that directory, and BuildKit gave it the mode of the
+# option, in which only root enters it: the agent, uid 1000, could read no
+# license file of the image. The chmod is of the one directory and not
+# recursive, so it holds no file of an earlier layer a second time. The last
+# command reads the files of each tool as `nobody`, a user that is not root
+# and owns nothing, as the checks before it run as root and pass on any mode.
 COPY --from=tool-notices /out/licenses/ /usr/share/licenses/
 RUN test -s /usr/share/licenses/yq/README && test -s /usr/share/licenses/yq/third_party/go/LICENSE && \
     test -s /usr/share/licenses/yq/third_party/github.com/mikefarah/yq/v4/LICENSE && \
@@ -598,7 +621,9 @@ RUN test -s /usr/share/licenses/yq/README && test -s /usr/share/licenses/yq/thir
     test -s /usr/share/licenses/leeway/third_party/github.com/go-steer/leeway/LICENSE && \
     test -s /usr/share/licenses/tofu/README && test -s /usr/share/licenses/tofu/third_party/go/LICENSE && \
     test -s /usr/share/licenses/tofu/third_party/github.com/opentofu/opentofu/LICENSE && \
-    set -- /usr/share/licenses/tofu/source/opentofu-v*.zip && test "$#" -eq 1 && test -s "$1"
+    set -- /usr/share/licenses/tofu/source/opentofu-v*.zip && test "$#" -eq 1 && test -s "$1" && \
+    chmod 0755 /usr/share/licenses && \
+    setpriv --reuid=nobody --regid=nogroup --clear-groups sh -c 'for tool in yq helm leeway tofu; do cat /usr/share/licenses/$tool/README /usr/share/licenses/$tool/LICENSE /usr/share/licenses/$tool/third_party/go/LICENSE >/dev/null || exit 1; done'
 
 # In the agent container `python3` resolves through PATH into the Hermes venv,
 # so a shell command there gets these for free; here python3 is the bare base

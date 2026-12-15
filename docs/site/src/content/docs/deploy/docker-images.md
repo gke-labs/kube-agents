@@ -469,30 +469,35 @@ the mirror does not hold the new tag until then. A build with an older `GOLANG_V
 have the fixes of that patch.
 
 `make docker-build-sandbox` takes `PYTHON_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
-The sandbox build compiles `yq` from source in a builder stage, so that the binary has the Go of
-the builder image and not the Go of an upstream release. The binary records the `yq` module and
-its version in its Go build information, so a scanner can compare an advisory for `yq` with that
-version.
+The sandbox build compiles `yq`, `helm`, `leeway` and `tofu` from source, each in a builder stage
+of its own, so that each binary has the Go of the builder image and not the Go of an upstream
+release. Each binary records its module and its version in its Go build information, so a scanner
+can compare an advisory for the tool with that version.
 
-That stage downloads the Go module of the pinned `yq` version from `proxy.golang.org`, and checks
-its zip file against a module sum in the Dockerfile. It compares the `go.mod` file that the host
-gives beside the zip file with the `go.mod` file of that module. It downloads the Go modules that
-`yq` links from the same host and checks each against the `go.sum` file of that module. It does
-not read the Go checksum database.
+Each of those stages downloads the Go module of the pinned version of its tool from
+`proxy.golang.org`, and checks its zip file against a module sum in the Dockerfile. It compares
+the `go.mod` file that the host gives beside the zip file with the `go.mod` file of that module.
+The `yq` stage downloads the Go modules that `yq` links from the same host and checks each against
+the `go.sum` file of that module. It does not read the Go checksum database. The stages of `helm`,
+`leeway` and `tofu` raise some of the modules that the tool links to a version without a known
+vulnerability. They download the linked modules from the same host and check them against the Go
+checksum database (`sum.golang.org`).
 
-The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION` in the
-Dockerfile. A mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
-`GOLANG_VERSION` at or above it. The other tools of the image are release downloads: `kubectl` from
-`dl.k8s.io`, `helm` from `get.helm.sh`, and `leeway` and `tofu` from `github.com` release assets, which redirect to
-`release-assets.githubusercontent.com`. The build also reads the Debian package archive and PyPI.
-The build needs BuildKit, which is the default builder of current Docker.
+The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION`,
+`HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION` or `OPENTOFU_MIN_GO_VERSION` in the Dockerfile. A
+mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
+`GOLANG_VERSION` at or above it. One tool of the image is a release download: `kubectl` from
+`dl.k8s.io`. The build also reads the Debian package archive and PyPI. The build needs BuildKit,
+which is the default builder of current Docker.
 
 The sandbox build also collects the license files of the Go modules that `yq`, `helm`, `leeway` and
 `tofu` link. A build stage reads the modules from each compiled binary. It takes their source from
-the module cache of the stage that compiled the binary, so it downloads no module for them. The
-stage builds `go-licenses` at the version in `hack/licenses/go.mod`, and downloads the modules of
-that tool from `proxy.golang.org`. A new version of one of the four tools can fail the build at
-this stage, and each failure names its cause:
+the module cache of the stage that compiled the binary, and the steps that collect the files run
+without a network. Before those steps, the stage builds `go-licenses` at the version in
+`hack/licenses/go.mod`, and downloads the modules of that tool from `proxy.golang.org`.
+
+A new version of one of the four tools can fail the build at this stage. Each failure names its
+cause. Three causes are about a license:
 
 - A module has a license that is not in
   [`hack/licenses/allowed-licenses-tools.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/allowed-licenses-tools.txt).
@@ -502,6 +507,11 @@ this stage, and each failure names its cause:
   Read the license of the module, then add a line.
 - A line of that file is for another version of the module. Read the license file of the new
   version, then move the line to it.
+
+The other causes are about the binary. The stage stops when the binary was built with another Go
+than the Go of the stage, with cgo, or with build tags. It also stops when the binary replaces a
+module with a directory, and when the modules that Go finds for the binary are not the modules
+that the binary names.
 
 A rebuilt `platform-agent` image needs a `hermes-bridge` image at the same registry path and tag
 for the bridge sidecar. `make docker-build-hermes-bridge` with the same variables builds the bridge

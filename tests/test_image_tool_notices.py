@@ -13,7 +13,10 @@ A tool that the sandbox image compiles from source (yq, helm, leeway, tofu)
 also ships the license notices of the Go modules its binary links: a stage
 that is not shipped collects them from the binary of the tool's builder stage
 (hack/licenses/binary_notices.sh), one COPY brings them to the tool's
-directory, and a RUN proves them. Held here too, and that the stage saves the
+directory, and a RUN proves them. The steps that collect them have no network.
+The same RUN opens /usr/share/licenses to every user (a `COPY --chmod=0644`
+made it with that mode) and reads each tool's files as a user that is not
+root. Held here too, and that the stage saves the
 source of tofu (OpenTofu has the Mozilla Public License 2.0) and the image
 proves its one zip file.
 
@@ -69,6 +72,16 @@ NOTICES_SCRIPTS = ("notices.sh", "binary_notices.sh", "allowed-licenses-tools.tx
 #: The module cache of a builder stage, which the collector gets as its only source of modules.
 BUILDER_MODULE_CACHE = "/go/pkg/mod/cache/download"
 NOTICES_PROXY = "GOPROXY=file:///mnt/modules"
+#: The Go of the stage is the Go of the image and no other: the license under third_party/go is of that Go.
+NOTICES_TOOLCHAIN_PIN = "ENV GOTOOLCHAIN=local"
+#: The option of a RUN that takes its network away: go-licenses asks the host of each module path for an address otherwise.
+NO_NETWORK = "--network=none"
+#: The command that opens the notices root to every user, and the one that reads each tool's files as a user that is not root.
+OPEN_ROOT = f"chmod 0755 {LICENSES_ROOT}"
+AS_NOBODY = "setpriv --reuid=nobody --regid=nogroup --clear-groups sh -c "
+READ_AS_NOBODY = (
+    AS_NOBODY + f"'for tool in yq helm leeway tofu; do cat {LICENSES_ROOT}/$tool/README {LICENSES_ROOT}/$tool/LICENSE {LICENSES_ROOT}/$tool/third_party/go/LICENSE >/dev/null || exit 1; done'"
+)
 #: In a tool's directory: the files that prove its notices are there, beside the license of its own module.
 NOTICES_PROOFS = ("README", "third_party/go/LICENSE")
 #: Each tool the sandbox image compiles from source, and the Go module of the tool.
@@ -252,7 +265,7 @@ def stage_instructions(text: str, stage_from: str) -> list[str]:
 def collect_run(tool: str) -> str:
     """The RUN of the notices stage for one tool, as the reader folds it."""
     return (
-        f"RUN --mount=type=bind,from={tool}-builder,source=/out,target=/mnt/out "
+        f"RUN {NO_NETWORK} --mount=type=bind,from={tool}-builder,source=/out,target=/mnt/out "
         f"--mount=type=bind,from={tool}-builder,source={BUILDER_MODULE_CACHE},target=/mnt/modules "
         f"/licenses/binary_notices.sh {SOURCE_OPTION + ' ' if tool in TOOLS_WITH_SOURCE else ''}/mnt/out/{tool} {NOTICES_OUT}/{tool}"
     )
@@ -276,6 +289,12 @@ def module_notices_faults(text: str, tool: str, module: str) -> list[str]:
         wrong.append(f"{NOTICES_STAGE} does not read the modules from the module cache of the builder stage alone")
     if "go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2" not in " ".join(stage):
         wrong.append(f"{NOTICES_STAGE} does not build the go-licenses that hack/licenses/go.mod pins")
+    first_run = next((index for index, line in enumerate(stage) if line.startswith("RUN ")), len(stage))
+    if NOTICES_TOOLCHAIN_PIN not in stage[:first_run]:
+        wrong.append(f"{NOTICES_STAGE} has no {NOTICES_TOOLCHAIN_PIN!r} before its first RUN")
+    with_network = [line[:60] for line in stage if line.startswith("RUN ") and "binary_notices.sh" in line and not line.startswith(f"RUN {NO_NETWORK} ")]
+    if with_network:
+        wrong.append(f"{NOTICES_STAGE} collects notices in a RUN with a network: {with_network}")
     image = found[len(found) - found[::-1].index("FROM base") :] if "FROM base" in found else []
     if image.count(NOTICES_COPY) != 1:
         wrong.append(f"the image does not take the notices by one: {NOTICES_COPY}")
@@ -287,6 +306,8 @@ def module_notices_faults(text: str, tool: str, module: str) -> list[str]:
         wrong.append(f"no RUN after the COPY proves the notices of {tool}: {', '.join(proofs)}")
     elif tool in TOOLS_WITH_SOURCE and not stops_the_run(runs[0], TOOLS_WITH_SOURCE[tool]):
         wrong.append(f"the RUN does not prove the one zip file of the source of {tool}")
+    if len(runs) == 1 and not (stops_the_run(runs[0], OPEN_ROOT) and stops_the_run(runs[0], READ_AS_NOBODY) and runs[0].index(OPEN_ROOT) < runs[0].index(AS_NOBODY)):
+        wrong.append(f"the RUN does not open {LICENSES_ROOT} to every user and then read the notices as a user that is not root")
     # A recursive chmod of a tool's directory in a later layer holds each of its files a second time.
     for line in after:
         for command in COMMAND_END.split(line):
@@ -390,6 +411,12 @@ class ImageToolNoticesTest(unittest.TestCase):
                     "no proof of the README": text.replace(f"test -s {LICENSES_ROOT}/{tool}/README", "true"),
                     "a script that the stage does not take": text.replace("hack/licenses/binary_notices.sh ", ""),
                     "a later chmod of the directory": text + f"RUN chmod -R go=rX {LICENSES_ROOT}/{tool}\n",
+                    "a network in the collection": text.replace(f"RUN {NO_NETWORK} \\\n    --mount=type=bind,from={tool}-builder", f"RUN --mount=type=bind,from={tool}-builder"),
+                    "a toolchain that Go may download": text.replace(f"AS {NOTICES_STAGE}\n{NOTICES_TOOLCHAIN_PIN}\n", f"AS {NOTICES_STAGE}\n"),
+                    "a root that only root enters": text.replace(f"    {OPEN_ROOT} && \\\n", ""),
+                    "no read as another user": text.replace(f" && \\\n    {AS_NOBODY}", f" && \\\n    sh -c "),
+                    "a read as another user whose failure passes": text.replace(" >/dev/null || exit 1; done'", " >/dev/null || true; done'"),
+                    "a read that leaves a tool out": text.replace("for tool in yq helm leeway tofu; do cat", "for tool in " + " ".join(name for name in COMPILED_TOOL_MODULES if name != tool) + "; do cat"),
                     "no stage": text.replace(NOTICES_STAGE_FROM, NOTICES_STAGE_FROM.replace(NOTICES_STAGE, "other")),
                 }
                 for name, changed in broken.items():

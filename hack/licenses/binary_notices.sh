@@ -50,6 +50,15 @@ NO_FIELD=-
 # The path of the module the script writes. No package is imported from it.
 NOTICES_MODULE='binary-notices.invalid'
 THIRD_PARTY_DIR=third_party
+# In the module the script writes: the file of the sums.
+GO_SUM_FILE=go.sum
+# The setting with which Go may write that file: it adds the sums of the
+# go.mod files, which the binary does not carry.
+MOD_MAY_WRITE='-mod=mod'
+# What notices.sh collects for: a third-party program that an image compiles.
+NOTICES_FOR_TOOL=tool
+# Under <out-dir>: the file that says what the directory holds.
+README_FILE=README
 # The option that saves the source of the program, and its directory under <out-dir>.
 SOURCE_OPTION=--source
 SOURCE_DIR=source
@@ -125,14 +134,13 @@ while IFS="$tab" read -r path version sum new_path new_version new_sum; do
     path=$new_path version=$new_version sum=$new_sum
   fi
   [ "$sum" != "$NO_FIELD" ] || fail "$path@$version has no sum in the build information"
-  printf '%s %s %s\n' "$path" "$version" "$sum" >> "$module_dir/go.sum"
+  printf '%s %s %s\n' "$path" "$version" "$sum" >> "$module_dir/$GO_SUM_FILE"
 done < "$tmp/$MODULES_FILE"
 
-# The build the binary had. -mod=mod lets Go add the sums of the go.mod files,
-# which the binary does not carry, to go.sum; the comparison below is what
-# stops a requirement that Go added or raised.
+# The build the binary had. Go may add the sums of the go.mod files to go.sum;
+# the comparison below is what stops a requirement that Go added or raised.
 export CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch"
-GOFLAGS=-mod=mod go -C "$module_dir" list -deps -f "$GO_LIST_MODULE_FORMAT" "$package" > "$tmp/$LISTED_FILE.all"
+GOFLAGS="$MOD_MAY_WRITE" go -C "$module_dir" list -deps -f "$GO_LIST_MODULE_FORMAT" "$package" > "$tmp/$LISTED_FILE.all"
 LC_ALL=C sort -u "$tmp/$LISTED_FILE.all" | sed '/^$/d' > "$tmp/$LISTED_FILE"
 cut -f 1,2 "$tmp/$MODULES_FILE" | LC_ALL=C sort -u > "$tmp/$MODULES_FILE.sorted"
 if ! cmp -s "$tmp/$LISTED_FILE" "$tmp/$MODULES_FILE.sorted"; then
@@ -141,7 +149,7 @@ if ! cmp -s "$tmp/$LISTED_FILE" "$tmp/$MODULES_FILE.sorted"; then
   exit 1
 fi
 
-NOTICES_FOR=tool "$here/notices.sh" save "$module_dir" "$out" "$package"
+NOTICES_FOR="$NOTICES_FOR_TOOL" "$here/notices.sh" save "$module_dir" "$out" "$package"
 
 while IFS="$tab" read -r path version _; do
   [ -d "$out/$THIRD_PARTY_DIR/$path" ] || fail "no license was saved for $path@$version"
@@ -173,6 +181,13 @@ fi
   echo "runtime. The modules and their versions are the ones the binary names:"
   echo "    go version -m <path of the binary>"
   echo "The source of each module is the Go module of that name at that version."
+  # A replaced module: the binary has the code of its replacement.
+  awk -F '\t' -v none="$NO_FIELD" '
+    $4 != none {
+      if (!found) print "\nThe build replaces these modules. The source of each is its replacement:"
+      found = 1
+      print "    " $1 " " $2 " => " $4 " " $5
+    }' "$tmp/$MODULES_FILE"
   if [ -n "$source_file" ]; then
     echo
     echo "$source_file: the source code of $module at"
@@ -182,4 +197,4 @@ fi
     echo "requires are at the versions that the binary names, which for some are later"
     echo "than the versions in its go.mod."
   fi
-} > "$out/README"
+} > "$out/$README_FILE"
