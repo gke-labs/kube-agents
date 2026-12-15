@@ -45,27 +45,39 @@ var (
 // It takes https:// and http:// urls on github.com, github.com/owner/name, and
 // a bare owner/name, each with an optional trailing .git or slash.
 func brokerGitHubSlug(raw string) string {
+	host, path, ok := brokerRepoRef(raw)
+	if !ok || (host != "" && host != githubCanonicalHost) || len(strings.Split(path, "/")) != githubRepoPathSegment {
+		return ""
+	}
+	return strings.ToLower(path)
+}
+
+// brokerRepoRef is the host and path repo_ref.parse reads from a
+// registration url, narrowed as brokerGitHubSlug's comment says: an https://
+// or http:// url with no userinfo, port, query or fragment, a schemeless path
+// whose first segment is a known host, or a bare path (host ""). Every
+// segment is one repo_ref._safe_segment takes. ok is false for anything else.
+func brokerRepoRef(raw string) (host, path string, ok bool) {
 	text := pythonStrip(raw)
 	// Non-ASCII anywhere is left out: Go's lower-casing folds some letters to
 	// ASCII ones (U+0130 to i) that Python's doesn't, which would turn a host
 	// the broker refuses into github.com.
 	if text == "" || len(text) > brokerMaxRepoLength || !isASCII(text) {
-		return ""
+		return "", "", false
 	}
-	var host, path string
 	if strings.Contains(text, "://") {
 		u, err := url.Parse(text)
 		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Port() != "" ||
 			u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || u.RawPath != "" {
-			return ""
+			return "", "", false
 		}
 		host, path = strings.ToLower(u.Hostname()), u.Path
 		if host == "" {
-			return ""
+			return "", "", false
 		}
 	} else {
 		if strings.ContainsAny(text, "@:?#") {
-			return ""
+			return "", "", false
 		}
 		path = text
 	}
@@ -77,19 +89,64 @@ func brokerGitHubSlug(raw string) string {
 			host, path = strings.ToLower(first), rest
 		}
 	}
-	if host != "" && host != githubCanonicalHost {
-		return ""
+	if path == "" {
+		return "", "", false
 	}
-	segments := strings.Split(path, "/")
-	if len(segments) != githubRepoPathSegment {
-		return ""
-	}
-	for _, s := range segments {
+	for _, s := range strings.Split(path, "/") {
 		if !brokerSegmentRE.MatchString(s) || s == "." || s == ".." || s == ".git" || strings.HasPrefix(s, "-") {
-			return ""
+			return "", "", false
 		}
 	}
-	return strings.ToLower(path)
+	return host, path, true
+}
+
+// brokerRepoKey is the key the broker's managed-repository gate gives one
+// list entry (gitops_workspace._repository_keys), lower-cased:
+// "<type>:<host>/<path>", or "" when the gateway doesn't count the entry.
+//
+//   - A github entry on github.com is keyed "github:github.com/owner/name", only
+//     on an install whose GitHub host is github.com.
+//   - A github entry on the install's GitHub Enterprise host is keyed under that
+//     host, with an owner/name path whose owner isn't a spelling of github.com.
+//   - Any other type is keyed under the host its url states, with at least two
+//     path segments (a group alone is skipped).
+//
+// Two entries the broker keys are left out, since no forge ever asks for
+// their key, so the planner can't read them: a type that is github in
+// another case, and another forge's type on a spelling of github.com.
+//
+// The type must be written exactly, with no padding the broker would strip,
+// and is kept as written, as the broker keeps it. A spelling brokerRepoRef
+// doesn't take is left out, so the gateway can count fewer repositories than
+// the broker keys, never more. tests/data/managed_repo_keys.json holds both
+// to the same rows.
+func brokerRepoKey(repoType, rawURL, installHost string) string {
+	if repoType == "" || pythonStrip(repoType) != repoType || !isASCII(repoType) ||
+		(repoType != githubRepoType && strings.EqualFold(repoType, githubRepoType)) {
+		return ""
+	}
+	if repoType == githubRepoType {
+		if slug := brokerGitHubSlug(rawURL); slug != "" {
+			if installHost != githubCanonicalHost {
+				return ""
+			}
+			return githubRepoType + ":" + githubCanonicalHost + "/" + slug
+		}
+		if installHost == githubCanonicalHost {
+			return ""
+		}
+		host, path, ok := brokerRepoRef(rawURL)
+		segments := strings.Split(path, "/")
+		if !ok || host != installHost || len(segments) != githubRepoPathSegment || githubHostSpellings[strings.ToLower(segments[0])] {
+			return ""
+		}
+		return githubRepoType + ":" + host + "/" + strings.ToLower(path)
+	}
+	host, path, ok := brokerRepoRef(rawURL)
+	if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {
+		return ""
+	}
+	return repoType + ":" + host + "/" + strings.ToLower(path)
 }
 
 // trimBrokerRepoPath is repo_ref._trim: surrounding slashes off, then one

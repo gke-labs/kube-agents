@@ -137,20 +137,54 @@ func TestRequestProjectQueryEndsAtItsDeadline(t *testing.T) {
 	}
 }
 
-// The managed list reads from GITOPS_STATE_PATH's directory; a missing list
-// is empty.
+// The managed list reads as the credential broker's gate reads it: missing or
+// empty is an empty list, any value outside the broker's shape is an error,
+// and an entry in that shape gives the key the gate gives it, per forge, each
+// once.
 func TestConfiguredManagedRepos(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv(gitopsStateEnv, dir)
 	if got, err := ConfiguredManagedRepos(); err != nil || len(got) != 0 {
 		t.Fatalf("missing list: %v %v", got, err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, defaultManagedReposFile), []byte(`["acme/app","https://github.com/Acme/Web"]`), 0o600); err != nil {
-		t.Fatal(err)
+	write := func(name, v string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
+	for name, v := range map[string]string{"empty": "", "blank": " \n", "an empty array": "[]"} {
+		write(defaultManagedReposFile, v)
+		if got, err := ConfiguredManagedRepos(); err != nil || len(got) != 0 {
+			t.Fatalf("%s: %v %v, want an empty list", name, got, err)
+		}
+	}
+	write(defaultManagedReposFile, `[{"type":"github","url":"https://github.com/Acme/App"},{"type":"github","url":"acme/app"},`+
+		`{"type":"gitlab","url":"https://gitlab.example.com/Acme/Infra"},{"type":"github","url":"https://ghe.example.com/acme/web"},`+
+		`{"type":"gitlab","url":"https://gitlab.com/acme"},{"type":"gitlab","url":"https://github.com/acme/mistyped"}]`)
 	got, err := ConfiguredManagedRepos()
-	if err != nil || len(got) != 2 {
-		t.Fatalf("list: %v %v", got, err)
+	if want := []string{"github:github.com/acme/app", "gitlab:gitlab.example.com/acme/infra"}; err != nil || !slices.Equal(got, want) {
+		t.Fatalf("a github.com install: %v %v, want %v", got, err, want)
+	}
+	// On a GitHub Enterprise install, the broker keys the enterprise host's
+	// entries and skips every github.com one.
+	write(githubHostStateKey, "ghe.example.com\n")
+	got, err = ConfiguredManagedRepos()
+	if want := []string{"gitlab:gitlab.example.com/acme/infra", "github:ghe.example.com/acme/web"}; err != nil || !slices.Equal(got, want) {
+		t.Fatalf("an enterprise install: %v %v, want %v", got, err, want)
+	}
+	for name, v := range map[string]string{
+		"bare strings":          `["acme/app","https://github.com/acme/web"]`,
+		"a bare string beside":  `[{"type":"github","url":"https://github.com/acme/app"},"acme/web"]`,
+		"no type":               `[{"url":"https://github.com/acme/app"}]`,
+		"no url":                `[{"type":"github"}]`,
+		"one repository a line": "acme/app\nacme/web",
+		"an object, not a list": `{"type":"github","url":"https://github.com/acme/app"}`,
+	} {
+		write(defaultManagedReposFile, v)
+		if got, err := ConfiguredManagedRepos(); err == nil {
+			t.Errorf("%s: read as %v, want an error", name, got)
+		}
 	}
 }
 

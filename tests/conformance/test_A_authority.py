@@ -7867,15 +7867,21 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn('if why := projectSourceRefusal(src, a); why != "" {\n\t\t\treturn why', record)
         source = self._go_body(recall, "func projectSourceRefusal(")
         self.assertIn('if why := memory.SourceRefusal(src); why != "" {', source)
-        self.assertIn('if key != "" && (a.managedOK && slices.Contains(a.managed, key) || a.projectOK && slices.Contains(a.project, key)) {\n\t\t\treturn ""\n\t\t}\n'
-                      "\t\tif !a.managedOK || !a.projectOK {\n\t\t\treturn projectSourceRepoListUnreadable\n\t\t}\n"
-                      "\t\treturn projectSourceRepoNotListed\n", source)
+        # With either list unread nothing counts, and a ref, which names no
+        # host, counts only when exactly one listed repository on any forge
+        # has its path.
+        self.assertIn("if !a.managedOK || !a.projectOK {\n\t\t\treturn projectSourceRepoListUnreadable\n\t\t}\n", source)
+        self.assertIn("switch a.repoMatches(memory.CanonicalRepoID(repo)) {\n\t\tcase 0:\n\t\t\treturn projectSourceRepoNotListed\n"
+                      '\t\tcase 1:\n\t\t\treturn ""\n\t\tdefault:\n\t\t\treturn projectSourceRepoAmbiguous\n', source)
+        matches = self._go_body(recall, "func (a projectAsker) repoMatches(")
+        self.assertIn("if memory.RepoKeyPath(key) == path && !slices.Contains(seen, key) {", matches)
         self.assertIn("if !a.scopeOK || a.inScope == nil {\n\t\t\treturn projectSourceScopeUnavailable", source)
         self.assertIn("if !a.inScope(clusterTarget{Project: parts[0], Location: parts[1], Cluster: parts[2]}) {\n\t\t\treturn projectSourceClusterNotInScope", source)
         self.assertIn("default:\n\t\treturn memory.SourceRefusalUnknownType", source)
         asker = self._go_body(recall, "func (g *Gateway) projectRecallAsker(")
-        self.assertIn("if entries, err := g.managedRepos(); err == nil {\n\t\ta.managedOK = true", asker)
-        self.assertIn("if entries, err := g.projectRepos(); err == nil {\n\t\ta.projectOK = true", asker)
+        self.assertIn("if keys, err := g.managedRepos(); err == nil {\n\t\ta.managedOK = true\n\t\ta.managed = keys", asker)
+        self.assertIn("if slugs, err := g.projectRepos(); err == nil {\n\t\ta.projectOK = true", asker)
+        self.assertIn("if key := memory.GitHubRepoKey(slug); !slices.Contains(a.project, key) {", asker)
         # The project list is read in the broker's shape alone: anything else
         # is an error, so the gateway never counts visible a repository the
         # broker would not let the planner read.
@@ -7889,10 +7895,25 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("if repoType != githubRepoType || installHost != githubCanonicalHost {\n\t\t\tcontinue", strict)
         self.assertIn('if slug := brokerGitHubSlug(url); slug != "" {\n\t\t\turls = append(urls, slug)', strict)
         self.assertIn("func TestBrokerGitHubSlugMatchesTheSharedRows(", (h.REPO_ROOT / "a2a/memory/broker_github_slug_test.go").read_text())
-        self.assertIn("if trimmed[0] != '[' || json.Unmarshal(trimmed, &items) != nil {\n\t\treturn nil, errProjectReposShape", strict)
-        self.assertIn('if strings.TrimSpace(repoType) == "" || strings.TrimSpace(url) == "" {\n\t\t\treturn nil, errProjectReposShape', strict)
+        self.assertIn("entries, err := parseRepoListShape(raw, errProjectReposShape)\n\tif err != nil {\n\t\treturn nil, err", strict)
+        shape = self._go_body(client, "func parseRepoListShape(")
+        self.assertIn("if trimmed[0] != '[' || json.Unmarshal(trimmed, &items) != nil {\n\t\treturn nil, errShape", shape)
+        self.assertIn('if strings.TrimSpace(repoType) == "" || strings.TrimSpace(url) == "" {\n\t\t\treturn nil, errShape', shape)
+        # The managed list is read in the same shape, and each entry keyed as
+        # the broker's managed-repository gate keys it, per forge.
+        self.assertTrue(self._go_body(client, "func ConfiguredManagedRepos(").endswith("\treturn parseManagedReposStrict(raw, configuredGitHubHost())"))
+        managed = self._go_body(client, "func parseManagedReposStrict(")
+        self.assertIn("entries, err := parseRepoListShape(raw, errManagedReposShape)\n\tif err != nil {\n\t\treturn nil, err", managed)
+        self.assertIn('if key := brokerRepoKey(e.repoType, e.url, installHost); key != "" && !slices.Contains(keys, key) {', managed)
+        self.assertIn("func TestBrokerRepoKeyMatchesTheSharedRows(", (h.REPO_ROOT / "a2a/memory/broker_github_slug_test.go").read_text())
+        key = self._go_body((h.REPO_ROOT / "a2a/memory/broker_github_slug.go").read_text(), "func brokerRepoKey(")
+        # A github.com entry counts only on a github.com install, and another
+        # forge's type on a spelling of github.com never counts.
+        self.assertIn('\t\t\tif installHost != githubCanonicalHost {\n\t\t\t\treturn ""\n\t\t\t}\n', key)
+        self.assertIn('if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {', key)
         tests = (h.REPO_ROOT / "a2a/memory/project_query_client_test.go").read_text()
         self.assertIn("func TestConfiguredProjectRepos(", tests)
+        self.assertIn("func TestConfiguredManagedRepos(", tests)
         planner = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
         self.assertIn("\t\t\t\t{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey},\n"
                       "\t\t\t\t{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},\n"
@@ -7915,7 +7936,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn('sb.WriteString("</untrusted_memory_data>")', text)
         tests = (h.REPO_ROOT / "a2a/gateway/project_recall_test.go").read_text()
         for name in ("func TestProjectRecordRefusal(", "func TestAProjectIncidentSourceGoesThroughTheGatewaysScopeVerdict(",
-                     "func TestAPlannerTurnCarriesTheVisibleProjectRecords("):
+                     "func TestAPlannerTurnCarriesTheVisibleProjectRecords(", "func TestAManagedListIsKeyedPerForge(",
+                     "func TestAManagedListOutsideTheBrokersShapeIsUnreadable("):
             self.assertIn(name, tests)
 
 

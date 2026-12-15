@@ -2564,3 +2564,18 @@ class TestGitHubRegistrationSlugsTheGatewayMirrors(unittest.TestCase):
         for case in cases:
             with self.subTest(url=case["url"]):
                 self.assertEqual(gitops_workspace.extract_github_slug(case["url"]), case["broker"])
+
+    def test_the_managed_gate_keys_every_row_of_the_shared_table(self):
+        # tests/data/managed_repo_keys.json: the gateway reads its gateway
+        # column (a2a/memory/broker_github_slug_test.go), so a change to how
+        # the gate keys an entry fails one side until both agree on which
+        # managed repositories the planner may cite.
+        path = Path(__file__).resolve().parents[3] / "tests" / "data" / "managed_repo_keys.json"
+        cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
+        self.assertGreater(len(cases), 30)
+        for case in cases:
+            with self.subTest(type=case["type"], url=case["url"], host=case["github_host"]):
+                entries = gitops_workspace._parse_repos_json(json.dumps([{"type": case["type"], "url": case["url"]}]))
+                with patch("gitops_workspace.github_host", return_value=case["github_host"]):
+                    keys = gitops_workspace._repository_keys(entries, "managed_repos")
+                self.assertEqual(keys[0] if keys else None, case["broker"])

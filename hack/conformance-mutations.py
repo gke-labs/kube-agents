@@ -1756,11 +1756,28 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-source-managed-list-ignored",
         "a2a/gateway/project_recall.go",
-        ("(a.managedOK && slices.Contains(a.managed, key) || a.projectOK", "(a.projectOK"),
+        ("\t\ta.managed = keys\n", ""),
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "check a cited repository against the project list alone, since the "
         "records come from there -- a record citing a managed repository's "
         "pull request is then dropped",
+    ),
+    Mutation(
+        "A3-project-source-ambiguous-ref-passes",
+        "a2a/gateway/project_recall.go",
+        ("\t\tdefault:\n\t\t\treturn projectSourceRepoAmbiguous\n", '\t\tdefault:\n\t\t\treturn ""\n'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count a ref that two listed repositories share, a GitHub and a GitLab "
+        "acme/app say, since either could be the one cited -- the record may "
+        "come from the one the planner can't read",
+    ),
+    Mutation(
+        "A3-project-source-one-key-per-path-ignored",
+        "a2a/gateway/project_recall.go",
+        ("if memory.RepoKeyPath(key) == path && !slices.Contains(seen, key) {", "if memory.RepoKeyPath(key) == path && len(seen) == 0 {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "stop at the first listed repository with the path -- a second one on "
+        "another forge then goes unseen, and an ambiguous ref counts",
     ),
     Mutation(
         "A3-project-source-unreadable-list-passes",
@@ -1781,6 +1798,33 @@ MUTATIONS: list[Mutation] = [
         "read project_repos with the curator's parser, as the managed list is "
         "read -- bare names and untyped entries then count as visible, though "
         "the broker lets the planner read none of them",
+    ),
+    Mutation(
+        "A3-managed-list-read-leniently",
+        "a2a/memory/project_query_client.go",
+        ("\treturn parseManagedReposStrict(raw, configuredGitHubHost())\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "keep the managed list on the curator's parser, since the operator "
+        "writes it -- a hand-edited value of bare names then counts as "
+        "managed, though the broker reads it as naming nothing",
+    ),
+    Mutation(
+        "A3-managed-key-another-forge-on-github",
+        "a2a/memory/broker_github_slug.go",
+        ('if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {',
+         'if !ok || host == "" || len(strings.Split(path, "/")) < githubRepoPathSegment {'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "key a github.com url typed gitlab under gitlab, as the broker does -- "
+        "no forge asks for that key, so the planner can't read the repository "
+        "the gateway counts",
+    ),
+    Mutation(
+        "A3-managed-key-github-on-enterprise",
+        "a2a/memory/broker_github_slug.go",
+        ("\t\t\tif installHost != githubCanonicalHost {\n\t\t\t\treturn \"\"\n\t\t\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "key a github.com managed entry on a GitHub Enterprise install, where "
+        "the broker skips every one",
     ),
     Mutation(
         "A3-project-list-ignores-type",

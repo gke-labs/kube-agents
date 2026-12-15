@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 	"strings"
 
 	"github.com/nats-io/nats.go"
@@ -83,34 +84,60 @@ func ConfiguredProjectRepos() ([]string, error) {
 	return parseProjectReposStrict(raw, configuredGitHubHost())
 }
 
-// errProjectReposShape is a project_repos value that isn't a JSON array of
-// {"type", "url"} objects. It names no part of the value.
-var errProjectReposShape = errors.New("project_repos is not a JSON array of {type, url} objects")
+// errProjectReposShape and errManagedReposShape are a list value that isn't
+// a JSON array of {"type", "url"} objects. They name no part of the value.
+var (
+	errProjectReposShape = errors.New("project_repos is not a JSON array of {type, url} objects")
+	errManagedReposShape = errors.New("managed_repos is not a JSON array of {type, url} objects")
+)
 
-// parseProjectReposStrict is the owner/name of each entry the broker keys for
-// github.com reads on an install whose GitHub host is installHost, or
-// errProjectReposShape when any entry, or the value as a whole, is outside the
-// broker's shape.
-func parseProjectReposStrict(raw []byte, installHost string) ([]string, error) {
+// repoListEntry is one entry of a repository list in the broker's shape.
+type repoListEntry struct{ repoType, url string }
+
+// parseRepoListShape is each entry of a list in the broker's shape
+// (gitops_workspace.py _parse_repos_json): a JSON array of objects with a
+// non-empty string type and url, other keys ignored. A missing or empty value
+// is no entries. errShape is returned when any entry, or the value as a
+// whole, is outside that shape: the broker would skip a malformed entry, and
+// refusing the whole list instead keeps any part of a hand-edited value from
+// counting.
+func parseRepoListShape(raw []byte, errShape error) ([]repoListEntry, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, nil
 	}
 	var items []json.RawMessage
 	if trimmed[0] != '[' || json.Unmarshal(trimmed, &items) != nil {
-		return nil, errProjectReposShape
+		return nil, errShape
 	}
-	urls := make([]string, 0, len(items))
+	entries := make([]repoListEntry, 0, len(items))
 	for _, item := range items {
 		var entry map[string]any
 		if json.Unmarshal(item, &entry) != nil || entry == nil {
-			return nil, errProjectReposShape
+			return nil, errShape
 		}
 		repoType, _ := entry["type"].(string)
 		url, _ := entry["url"].(string)
 		if strings.TrimSpace(repoType) == "" || strings.TrimSpace(url) == "" {
-			return nil, errProjectReposShape
+			return nil, errShape
 		}
+		entries = append(entries, repoListEntry{repoType: repoType, url: url})
+	}
+	return entries, nil
+}
+
+// parseProjectReposStrict is the owner/name of each entry the broker keys for
+// github.com reads on an install whose GitHub host is installHost, or
+// errProjectReposShape when any entry, or the value as a whole, is outside the
+// broker's shape.
+func parseProjectReposStrict(raw []byte, installHost string) ([]string, error) {
+	entries, err := parseRepoListShape(raw, errProjectReposShape)
+	if err != nil {
+		return nil, err
+	}
+	urls := make([]string, 0, len(entries))
+	for _, e := range entries {
+		repoType, url := e.repoType, e.url
 		// The broker keys every other type under that type, and the GitHub
 		// forge never asks for it; it skips a github.com slug on an install
 		// with another GitHub host, and a github entry whose url isn't a
@@ -126,8 +153,13 @@ func parseProjectReposStrict(raw []byte, installHost string) ([]string, error) {
 }
 
 // ConfiguredManagedRepos reads /etc/gitops/managed_repos (GITOPS_STATE_PATH
-// moves it), the install's managed repository list. A missing list is empty,
-// and one that exists but can't be read is an error.
+// moves it), the install's managed repository list, in the broker's shape
+// alone, as ConfiguredProjectRepos reads its list: a missing or empty list is
+// empty, and one that can't be read or holds any other shape is an error. Of
+// a list in that shape, it returns each entry's key as the broker's
+// managed-repository gate keys it, "<type>:<host>/<path>" (brokerRepoKey),
+// each once, for the forge of each entry and the install's GitHub host. An
+// entry the broker skips is left out.
 func ConfiguredManagedRepos() ([]string, error) {
 	managedPath, _, _ := gitopsStateFilePaths()
 	raw, err := readFileViaRoot(managedPath)
@@ -137,6 +169,39 @@ func ConfiguredManagedRepos() ([]string, error) {
 		}
 		return nil, err
 	}
-	entries, _ := parseRepoStateEntries(raw)
-	return entries, nil
+	return parseManagedReposStrict(raw, configuredGitHubHost())
+}
+
+// parseManagedReposStrict is the broker key of each entry, each once, or
+// errManagedReposShape when any entry, or the value as a whole, is outside
+// the broker's shape.
+func parseManagedReposStrict(raw []byte, installHost string) ([]string, error) {
+	entries, err := parseRepoListShape(raw, errManagedReposShape)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for _, e := range entries {
+		if key := brokerRepoKey(e.repoType, e.url, installHost); key != "" && !slices.Contains(keys, key) {
+			keys = append(keys, key)
+		}
+	}
+	return keys, nil
+}
+
+// GitHubRepoKey is the broker key of a github.com owner/name, as
+// ConfiguredManagedRepos returns one: the key ConfiguredProjectRepos's
+// entries carry.
+func GitHubRepoKey(slug string) string {
+	return githubRepoType + ":" + githubCanonicalHost + "/" + strings.ToLower(slug)
+}
+
+// RepoKeyPath is the path of a broker key ("<type>:<host>/<path>"), or "".
+func RepoKeyPath(key string) string {
+	_, hostPath, ok := strings.Cut(key, ":")
+	if !ok {
+		return ""
+	}
+	_, path, _ := strings.Cut(hostPath, "/")
+	return path
 }

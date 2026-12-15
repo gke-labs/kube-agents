@@ -61,6 +61,7 @@ const (
 const (
 	projectSourceRepoNotListed      = "repo-not-listed"
 	projectSourceRepoListUnreadable = "repo-list-unreadable"
+	projectSourceRepoAmbiguous      = "repo-ambiguous"
 	projectSourceClusterNotInScope  = "cluster-not-in-scope"
 	projectSourceScopeUnavailable   = "scope-unavailable"
 	projectRecallUntrustedBlockName = "project-memory"
@@ -96,12 +97,14 @@ func projectRecallRefusal(planner, profile string, credential, scheduledChild bo
 // inputs and never the curator's reply: the install's managed and project
 // repositories and the resolved scope's clusters.
 type projectAsker struct {
-	// managed is the managed list's canonical keys and project the project
-	// list's: the named planner, the only asker, reads both (a project
-	// repository on the broker's read-only credential). managedOK and
-	// projectOK are false when that list couldn't be read; a repository on
-	// neither readable list is then refused as repo-list-unreadable, since
-	// the unread list might have named it.
+	// managed and project are the two lists' entries keyed as the broker
+	// keys them, "<type>:<host>/<path>" (memory.ConfiguredManagedRepos; a
+	// project entry is a github.com one): the named planner, the only asker,
+	// reads both (a project repository on the broker's read-only
+	// credential). managedOK and projectOK are false when that list couldn't
+	// be read; every pr or issue source is then refused as
+	// repo-list-unreadable, since the unread list might name its repository,
+	// or a second repository with its path on another forge.
 	managed   []string
 	managedOK bool
 	project   []string
@@ -146,14 +149,21 @@ func projectSourceRefusal(src memory.RecordSource, a projectAsker) string {
 	switch strings.TrimSpace(src.Type) {
 	case memory.SourceTypePR, memory.SourceTypeIssue:
 		repo, _, _ := strings.Cut(ref, "#")
-		key := memory.CanonicalRepoID(repo)
-		if key != "" && (a.managedOK && slices.Contains(a.managed, key) || a.projectOK && slices.Contains(a.project, key)) {
-			return ""
-		}
 		if !a.managedOK || !a.projectOK {
 			return projectSourceRepoListUnreadable
 		}
-		return projectSourceRepoNotListed
+		// A ref names no host, so it counts only when exactly one listed
+		// repository, on any forge, has its path: two (a GitHub and a GitLab
+		// repository both acme/app, say) leave it unknown which the record
+		// cites.
+		switch a.repoMatches(memory.CanonicalRepoID(repo)) {
+		case 0:
+			return projectSourceRepoNotListed
+		case 1:
+			return ""
+		default:
+			return projectSourceRepoAmbiguous
+		}
 	case memory.SourceTypeIncident:
 		if !a.scopeOK || a.inScope == nil {
 			return projectSourceScopeUnavailable
@@ -172,6 +182,21 @@ func projectSourceRefusal(src memory.RecordSource, a projectAsker) string {
 	}
 }
 
+// repoMatches is how many distinct listed repositories, across both lists,
+// have path as their path. A repository on both lists counts once.
+func (a projectAsker) repoMatches(path string) int {
+	if path == "" {
+		return 0
+	}
+	var seen []string
+	for _, key := range append(slices.Clone(a.managed), a.project...) {
+		if memory.RepoKeyPath(key) == path && !slices.Contains(seen, key) {
+			seen = append(seen, key)
+		}
+	}
+	return len(seen)
+}
+
 // projectRecallAsker reads what a task at taskScope could already see: the
 // managed and project lists (a repository on neither readable list is
 // refused while either can't be read) and the clusters
@@ -181,18 +206,14 @@ func projectSourceRefusal(src memory.RecordSource, a projectAsker) string {
 // published yet counts as no document).
 func (g *Gateway) projectRecallAsker(profile string, taskScope capability.Scope, tier capability.Tier) projectAsker {
 	var a projectAsker
-	if entries, err := g.managedRepos(); err == nil {
+	if keys, err := g.managedRepos(); err == nil {
 		a.managedOK = true
-		for _, entry := range entries {
-			if key := memory.CanonicalRepoID(entry); key != "" && !slices.Contains(a.managed, key) {
-				a.managed = append(a.managed, key)
-			}
-		}
+		a.managed = keys
 	}
-	if entries, err := g.projectRepos(); err == nil {
+	if slugs, err := g.projectRepos(); err == nil {
 		a.projectOK = true
-		for _, entry := range entries {
-			if key := memory.CanonicalRepoID(entry); key != "" && !slices.Contains(a.project, key) {
+		for _, slug := range slugs {
+			if key := memory.GitHubRepoKey(slug); !slices.Contains(a.project, key) {
 				a.project = append(a.project, key)
 			}
 		}
@@ -222,7 +243,8 @@ func (g *Gateway) projectRecallAsker(profile string, taskScope capability.Scope,
 	return a
 }
 
-// managedRepos is the install's managed repository list.
+// managedRepos is the install's managed repository list, keyed as the
+// broker keys it.
 func (g *Gateway) managedRepos() ([]string, error) {
 	if g.managedReposFn != nil {
 		return g.managedReposFn()

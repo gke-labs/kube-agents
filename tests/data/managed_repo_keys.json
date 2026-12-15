@@ -1,0 +1,290 @@
+{
+  "_comment": [
+    "How the credential broker's managed-repository gate (gitops_workspace._parse_repos_json, then _repository_keys) and the gateway (a2a/memory brokerRepoKey) key one managed_repos entry, on an install whose GitHub host is github_host.",
+    "broker is the key the broker gives the entry, or null when it skips it. gateway is the key the gateway counts, or null.",
+    "The gateway never counts an entry the broker skips, and never keys one differently. It is narrower on purpose: a null gateway beside a broker key is an entry it leaves out (another scheme, an scp remote, userinfo, a port, a query, padding, non-ASCII, or a key no forge ever asks for), which fails closed.",
+    "agents/platform/scripts/test_gitops_workspace.py checks the broker column and a2a/memory/broker_github_slug_test.go the gateway column."
+  ],
+  "cases": [
+    {
+      "type": "github",
+      "url": "https://github.com/Acme/App",
+      "github_host": "github.com",
+      "broker": "github:github.com/acme/app",
+      "gateway": "github:github.com/acme/app"
+    },
+    {
+      "type": "github",
+      "url": "acme/app",
+      "github_host": "github.com",
+      "broker": "github:github.com/acme/app",
+      "gateway": "github:github.com/acme/app"
+    },
+    {
+      "type": "github",
+      "url": "github.com/acme/app.git",
+      "github_host": "github.com",
+      "broker": "github:github.com/acme/app",
+      "gateway": "github:github.com/acme/app"
+    },
+    {
+      "type": "github",
+      "url": "git@github.com:acme/app.git",
+      "github_host": "github.com",
+      "broker": "github:github.com/acme/app",
+      "gateway": null
+    },
+    {
+      "type": "github",
+      "url": "https://github.com/acme/app",
+      "github_host": "ghe.example.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "github",
+      "url": "https://ghe.example.com/Acme/App",
+      "github_host": "ghe.example.com",
+      "broker": "github:ghe.example.com/acme/app",
+      "gateway": "github:ghe.example.com/acme/app"
+    },
+    {
+      "type": "github",
+      "url": "https://ghe.example.com/acme/app.git/",
+      "github_host": "ghe.example.com",
+      "broker": "github:ghe.example.com/acme/app",
+      "gateway": "github:ghe.example.com/acme/app"
+    },
+    {
+      "type": "github",
+      "url": "https://ghe.example.com/acme/app",
+      "github_host": "github.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "github",
+      "url": "https://ghe.example.com:8443/acme/app",
+      "github_host": "ghe.example.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "github",
+      "url": "https://other.example.com/acme/app",
+      "github_host": "ghe.example.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "github",
+      "url": "https://ghe.example.com/acme",
+      "github_host": "ghe.example.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "github",
+      "url": "https://ghe.example.com/acme/app/tree",
+      "github_host": "ghe.example.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "github",
+      "url": "https://ghe.example.com/github.com/app",
+      "github_host": "ghe.example.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "github",
+      "url": "acme/app",
+      "github_host": "ghe.example.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "github",
+      "url": "https://gitlab.com/acme/app",
+      "github_host": "github.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "GitHub",
+      "url": "https://github.com/acme/app",
+      "github_host": "github.com",
+      "broker": "GitHub:github.com/acme/app",
+      "gateway": null
+    },
+    {
+      "type": " github",
+      "url": "https://github.com/acme/app",
+      "github_host": "github.com",
+      "broker": "github:github.com/acme/app",
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.com/Acme/App",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.com/acme/app",
+      "gateway": "gitlab:gitlab.com/acme/app"
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.com/acme/sub/app.git",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.com/acme/sub/app",
+      "gateway": "gitlab:gitlab.com/acme/sub/app"
+    },
+    {
+      "type": "gitlab",
+      "url": "gitlab.com/acme/app",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.com/acme/app",
+      "gateway": "gitlab:gitlab.com/acme/app"
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.example.com/acme/app",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.example.com/acme/app",
+      "gateway": "gitlab:gitlab.example.com/acme/app"
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.example.com/acme/app",
+      "github_host": "ghe.example.com",
+      "broker": "gitlab:gitlab.example.com/acme/app",
+      "gateway": "gitlab:gitlab.example.com/acme/app"
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.example.com:8443/acme/app",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.example.com/acme/app",
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "git@gitlab.example.com:acme/app.git",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.example.com/acme/app",
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "ssh://git@gitlab.example.com/acme/app.git",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.example.com/acme/app",
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.com/acme",
+      "github_host": "github.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "acme/app",
+      "github_host": "github.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "https://github.com/acme/app",
+      "github_host": "github.com",
+      "broker": "gitlab:github.com/acme/app",
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "https://user@gitlab.example.com/acme/app",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.example.com/acme/app",
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.example.com/acme/app?x=1",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.example.com/acme/app",
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.example.com/acme/../app",
+      "github_host": "github.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.example.com/acme/-app",
+      "github_host": "github.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gİtlab.example.com/acme/app",
+      "github_host": "github.com",
+      "broker": "gitlab:gi̇tlab.example.com/acme/app",
+      "gateway": null
+    },
+    {
+      "type": "bitbucket",
+      "url": "https://bitbucket.org/acme/app",
+      "github_host": "github.com",
+      "broker": "bitbucket:bitbucket.org/acme/app",
+      "gateway": "bitbucket:bitbucket.org/acme/app"
+    },
+    {
+      "type": "gitea",
+      "url": "https://git.example.com/acme/app",
+      "github_host": "github.com",
+      "broker": "gitea:git.example.com/acme/app",
+      "gateway": "gitea:git.example.com/acme/app"
+    },
+    {
+      "type": "gitlab",
+      "url": " https://gitlab.example.com/acme/app ",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.example.com/acme/app",
+      "gateway": "gitlab:gitlab.example.com/acme/app"
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/app",
+      "github_host": "github.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "https://www.github.com/acme/app",
+      "github_host": "github.com",
+      "broker": "gitlab:www.github.com/acme/app",
+      "gateway": null
+    },
+    {
+      "type": "GitHub",
+      "url": "https://ghe.example.com/acme/app",
+      "github_host": "ghe.example.com",
+      "broker": "GitHub:ghe.example.com/acme/app",
+      "gateway": null
+    },
+    {
+      "type": "github",
+      "url": "https://GHE.example.com/acme/app",
+      "github_host": "ghe.example.com",
+      "broker": "github:ghe.example.com/acme/app",
+      "gateway": "github:ghe.example.com/acme/app"
+    }
+  ]
+}

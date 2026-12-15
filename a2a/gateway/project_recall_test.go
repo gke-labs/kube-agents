@@ -52,8 +52,8 @@ func srcs(s ...memory.RecordSource) *[]memory.RecordSource { return &s }
 
 func TestProjectRecordRefusal(t *testing.T) {
 	asker := projectAsker{
-		managed: []string{"acme/app"}, managedOK: true,
-		project: []string{"acme/plans"}, projectOK: true,
+		managed: []string{"github:github.com/acme/app"}, managedOK: true,
+		project: []string{"github:github.com/acme/plans"}, projectOK: true,
 		inScope: func(t clusterTarget) bool {
 			return t == clusterTarget{Project: "acme-prod", Location: "us-east1", Cluster: "prod"}
 		},
@@ -83,14 +83,25 @@ func TestProjectRecordRefusal(t *testing.T) {
 		{"a project and a managed source together", srcs(own, pr), asker, ""},
 		{"a pr on a repository on neither list", srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "other/app#1"}), asker, projectSourceRepoNotListed},
 		{"one visible source does not carry an unlisted one", srcs(own, memory.RecordSource{Type: memory.SourceTypeIssue, Ref: "other/app#1"}), asker, projectSourceRepoNotListed},
-		{"the managed list unreadable", srcs(pr), projectAsker{managed: []string{"acme/app"}, project: []string{"acme/plans"}, projectOK: true, scopeOK: true}, projectSourceRepoListUnreadable},
-		{"the managed list unreadable, a project source", srcs(own), projectAsker{managed: []string{"acme/app"}, project: []string{"acme/plans"}, projectOK: true, scopeOK: true}, ""},
-		{"the project list unreadable", srcs(own), projectAsker{managed: []string{"acme/app"}, managedOK: true, project: []string{"acme/plans"}, scopeOK: true}, projectSourceRepoListUnreadable},
-		{"the project list unreadable, a managed source", srcs(pr), projectAsker{managed: []string{"acme/app"}, managedOK: true, project: []string{"acme/plans"}, scopeOK: true}, ""},
-		{"the project list unreadable, an unlisted source", srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "other/app#1"}), projectAsker{managed: []string{"acme/app"}, managedOK: true, scopeOK: true}, projectSourceRepoListUnreadable},
+		{"the managed list unreadable", srcs(pr), projectAsker{managed: []string{"github:github.com/acme/app"}, project: []string{"github:github.com/acme/plans"}, projectOK: true, scopeOK: true}, projectSourceRepoListUnreadable},
+		// With either list unread, nothing counts: the unread list might name a
+		// second repository with the same path on another forge.
+		{"the managed list unreadable, a project source", srcs(own), projectAsker{managed: []string{"github:github.com/acme/app"}, project: []string{"github:github.com/acme/plans"}, projectOK: true, scopeOK: true}, projectSourceRepoListUnreadable},
+		{"the project list unreadable", srcs(own), projectAsker{managed: []string{"github:github.com/acme/app"}, managedOK: true, project: []string{"github:github.com/acme/plans"}, scopeOK: true}, projectSourceRepoListUnreadable},
+		{"the project list unreadable, a managed source", srcs(pr), projectAsker{managed: []string{"github:github.com/acme/app"}, managedOK: true, project: []string{"github:github.com/acme/plans"}, scopeOK: true}, projectSourceRepoListUnreadable},
+		// A ref names no host: it counts only when one listed repository, on
+		// any forge, has its path.
+		{"a managed GitLab repository alone", srcs(pr), projectAsker{managed: []string{"gitlab:gitlab.example.com/acme/app"}, managedOK: true, projectOK: true}, ""},
+		{"a managed GitHub Enterprise repository alone", srcs(pr), projectAsker{managed: []string{"github:ghe.example.com/acme/app"}, managedOK: true, projectOK: true}, ""},
+		{"one path on two forges", srcs(pr), projectAsker{managed: []string{"github:github.com/acme/app", "gitlab:gitlab.com/acme/app"}, managedOK: true, projectOK: true}, projectSourceRepoAmbiguous},
+		{"one path on two GitLab hosts", srcs(pr), projectAsker{managed: []string{"gitlab:gitlab.com/acme/app", "gitlab:gitlab.example.com/acme/app"}, managedOK: true, projectOK: true}, projectSourceRepoAmbiguous},
+		{"a project repository whose path a managed GitLab one shares", srcs(own), projectAsker{managed: []string{"gitlab:gitlab.com/acme/plans"}, managedOK: true, project: []string{"github:github.com/acme/plans"}, projectOK: true}, projectSourceRepoAmbiguous},
+		{"one repository on both lists", srcs(own), projectAsker{managed: []string{"github:github.com/acme/plans"}, managedOK: true, project: []string{"github:github.com/acme/plans"}, projectOK: true}, ""},
+		{"a GitLab subgroup project is not acme/app", srcs(pr), projectAsker{managed: []string{"gitlab:gitlab.com/acme/sub/app"}, managedOK: true, projectOK: true}, projectSourceRepoNotListed},
+		{"the project list unreadable, an unlisted source", srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "other/app#1"}), projectAsker{managed: []string{"github:github.com/acme/app"}, managedOK: true, scopeOK: true}, projectSourceRepoListUnreadable},
 		{"a cluster outside the scope", srcs(memory.RecordSource{Type: memory.SourceTypeIncident, Ref: "acme-prod/us-east1/dev/default@inc-1"}), asker, projectSourceClusterNotInScope},
 		{"a project outside the scope", srcs(memory.RecordSource{Type: memory.SourceTypeIncident, Ref: "acme-dev1/us-east1/prod/default@inc-1"}), asker, projectSourceClusterNotInScope},
-		{"the scope unreadable", srcs(incident), projectAsker{managed: []string{"acme/app"}, managedOK: true}, projectSourceScopeUnavailable},
+		{"the scope unreadable", srcs(incident), projectAsker{managed: []string{"github:github.com/acme/app"}, managedOK: true}, projectSourceScopeUnavailable},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -160,8 +171,8 @@ func startPlannerRig(t *testing.T, fake *fakeProjectQuery) *rig {
 	r.g.projectQueryFn = fake.query
 	// One role per repository, as an install lists them: the records come
 	// from the project repository acme/plans, and acme/app is managed.
-	r.g.managedReposFn = func() ([]string, error) { return []string{"https://github.com/acme/app"}, nil }
-	r.g.projectReposFn = func() ([]string, error) { return []string{"https://github.com/acme/plans"}, nil }
+	r.g.managedReposFn = func() ([]string, error) { return []string{"github:github.com/acme/app"}, nil }
+	r.g.projectReposFn = func() ([]string, error) { return []string{"acme/plans"}, nil }
 	return r
 }
 
@@ -283,7 +294,7 @@ func TestAPlannerScheduledRunCarriesTheVisibleProjectRecords(t *testing.T) {
 	tr := startTriggerRig(t, func(c *Config) { c.ProjectPlannerProfile = "planner" })
 	tr.g.profiles.put("planner", &lib.AgentCard{Name: "planner", Tiers: []string{"read", "unattended"}})
 	tr.g.projectQueryFn = fake.query
-	tr.g.managedReposFn = func() ([]string, error) { return []string{"acme/app"}, nil }
+	tr.g.managedReposFn = func() ([]string, error) { return []string{"github:github.com/acme/app"}, nil }
 	tr.g.projectReposFn = func() ([]string, error) { return []string{"acme/plans"}, nil }
 
 	other := goodScheduleSubmit()
@@ -578,7 +589,7 @@ func TestAScheduledRunsPlannerChildCarriesNoProjectRecords(t *testing.T) {
 	tr := startTriggerRig(t, func(c *Config) { c.ProjectPlannerProfile = "planner" })
 	tr.g.profiles.put("planner", &lib.AgentCard{Name: "planner", Tiers: []string{"read", "unattended"}})
 	tr.g.projectQueryFn = fake.query
-	tr.g.managedReposFn = func() ([]string, error) { return []string{"acme/app"}, nil }
+	tr.g.managedReposFn = func() ([]string, error) { return []string{"github:github.com/acme/app"}, nil }
 	tr.g.projectReposFn = func() ([]string, error) { return []string{"acme/plans"}, nil }
 	ctx := context.Background()
 
@@ -680,6 +691,36 @@ func TestAManagedListOutsideTheBrokersShapeIsUnreadable(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got := projectRecordRefusal(managed, r.g.projectRecallAsker("planner", "", capability.TierRead)); got != c.want {
+			t.Errorf("%s: refusal = %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+// The managed list on disk is keyed per forge as the broker's gate keys it,
+// and a ref, which names no host, counts only when one listed repository has
+// its path: on a GitLab or GitHub Enterprise install as on github.com.
+func TestAManagedListIsKeyedPerForge(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GITOPS_STATE_PATH", dir)
+	r := startPlannerRig(t, &fakeProjectQuery{resp: plannerReply()})
+	r.g.managedReposFn = nil
+	r.g.projectReposFn = nil
+	app := srcs(memory.RecordSource{Type: memory.SourceTypeIssue, Ref: "acme/app#3"})
+	for name, c := range map[string]struct{ host, list, want string }{
+		"github.com":                   {"", `[{"type":"github","url":"https://github.com/acme/app"}]`, ""},
+		"a GitLab repository":          {"", `[{"type":"gitlab","url":"https://gitlab.example.com/acme/app"}]`, ""},
+		"an enterprise repository":     {"ghe.example.com", `[{"type":"github","url":"https://ghe.example.com/acme/app"}]`, ""},
+		"github.com on an enterprise":  {"ghe.example.com", `[{"type":"github","url":"https://github.com/acme/app"}]`, projectSourceRepoNotListed},
+		"GitLab typed on github.com":   {"", `[{"type":"gitlab","url":"https://github.com/acme/app"}]`, projectSourceRepoNotListed},
+		"GitHub and GitLab, one path":  {"", `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"https://gitlab.com/acme/app"}]`, projectSourceRepoAmbiguous},
+		"one repository spelled twice": {"", `[{"type":"github","url":"https://github.com/acme/app"},{"type":"github","url":"Acme/App"}]`, ""},
+	} {
+		for file, v := range map[string]string{"managed_repos": c.list, "github_host": c.host} {
+			if err := os.WriteFile(filepath.Join(dir, file), []byte(v), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := projectRecordRefusal(app, r.g.projectRecallAsker("planner", "", capability.TierRead)); got != c.want {
 			t.Errorf("%s: refusal = %q, want %q", name, got, c.want)
 		}
 	}
