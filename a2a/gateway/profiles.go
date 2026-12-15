@@ -182,7 +182,7 @@ func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee stri
 	if route == nil {
 		return g.mintCapability(ctx, taskID, addressee)
 	}
-	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
+	ref, err := g.capMinter().Mint(ctx, taskID, capability.Entry{
 		Tier:         route.Tier,
 		Scope:        route.Scope,
 		Profile:      route.Profile,
