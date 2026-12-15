@@ -1628,10 +1628,11 @@ class PresubmitReplayResolveTest(unittest.TestCase):
         self.assertEqual(values["cache"], "")
 
 
-def _presubmit_repo(tmp, base_list, head_list=None, presubmit=("case-a", "case-b", "case.c")):
+def _presubmit_repo(tmp, base_list, head_list=None, presubmit=("case-a", "case-b", "case.c"), head_roster=None):
     """A checkout whose base commit lists `base_list`, and whose pull request commit lists `head_list`.
 
-    `base_list` None leaves the file out of the base. Returns (repo, base sha)."""
+    `base_list` None leaves the file out of the base. `head_roster`, a tuple of case ids, is the pull
+    request's own copy of the presubmit roster. Returns (repo, base sha)."""
     repo = pathlib.Path(tmp, "repo")
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
@@ -1645,8 +1646,12 @@ def _presubmit_repo(tmp, base_list, head_list=None, presubmit=("case-a", "case-b
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "base")
     base = _git(repo, "rev-parse", "HEAD")
-    if head_list is not None:
-        (repo / "hack/eval/replay-presubmit-cases.txt").write_text("# header\n" + head_list)
+    if head_list is not None or head_roster is not None:
+        if head_list is not None:
+            (repo / "hack/eval/replay-presubmit-cases.txt").write_text("# header\n" + head_list)
+        if head_roster is not None:
+            (repo / "hack/eval/presubmit-cases.txt").write_text(
+                "# roster\n" + "".join(f"./tasks/{case}/task.yaml\n" for case in head_roster))
         _git(repo, "add", "-A")
         _git(repo, "commit", "-q", "-m", "pull request")
     return repo, base
@@ -1699,6 +1704,20 @@ class PresubmitCasesTest(unittest.TestCase):
         repo, base = _presubmit_repo(self.tmp, "case-a\n", head_list="")
         values, _, _ = self._cases(repo, base)
         self.assertEqual((values["mode"], values["cases"]), ("replay", "case-a"))
+
+    def test_the_roster_is_read_from_the_base_not_the_pull_requests_checkout(self):
+        # The base lists case-z for replay; only the pull request's roster copy runs it.
+        roster = ("case-a", "case-b", "case.c", "case-z")
+        repo, base = _presubmit_repo(self.tmp, "case-z\n", head_list="case-z\n", head_roster=roster)
+        values, args, out = self._cases(repo, base)
+        self.assertEqual((values["rc"], values["mode"], values["cases"]), ("1", "shadow", ""))
+        self.assertIn("'case-z' is not in hack/eval/presubmit-cases.txt", out)
+        self.assertFalse(any("serveCases" in a for a in args))
+        # The base's roster runs it: the same list is taken.
+        shutil.rmtree(repo)
+        repo, base = _presubmit_repo(self.tmp, "case-z\n", presubmit=roster)
+        values, _, _ = self._cases(repo, base)
+        self.assertEqual((values["rc"], values["mode"], values["cases"]), ("0", "replay", "case-z"))
 
     def test_a_listed_case_replays_with_both_switches_and_one_serve_case_each(self):
         repo, base = _presubmit_repo(self.tmp, "case-a  # first\n\ncase.c\n")
@@ -1764,6 +1783,11 @@ class PreparePresubmitCacheTest(_LifecycleBase):
         fetch = textwrap.dedent(f"""\
             import os, sys
             open({str(self.calls)!r}, "a").write("fetch WHOSE " + " ".join(sys.argv[1:]) + "\\n")
+            if os.environ.get("FAKE_FETCH_PARTIAL"):
+                # A download cut off part way: one answer under --dest, then the exit code.
+                dest = os.path.join(sys.argv[sys.argv.index("--dest") + 1], "alts", "fp")
+                os.makedirs(dest, exist_ok=True)
+                open(os.path.join(dest, "answer.json"), "w").write("{{}}")
             sys.exit(int(os.environ.get("FAKE_FETCH_RC", "0")))
         """)
         seed = textwrap.dedent(f"""\
@@ -1847,6 +1871,14 @@ class PreparePresubmitCacheTest(_LifecycleBase):
         self.assertIn("every request goes live", proc.stderr)
         self.assertIn("list_failed_permission_denied", proc.stderr, "the missing read grant is named")
 
+    def test_a_fetch_that_fails_part_way_leaves_nothing_to_seed(self):
+        proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_RC="1", FAKE_FETCH_PARTIAL="1")
+        fetch = calls[0].split()[2:]
+        self.assertEqual(values["seed-dir"], dict(zip(fetch, fetch[1:]))["--dest"])
+        self.assertEqual(os.listdir(values["seed-dir"]), [], "the partial download is not left for the collector")
+        self.assertEqual([c.split()[0] for c in calls], ["fetch"], "nothing is seeded now")
+        self.assertIn("every request goes live", proc.stderr)
+
     def test_a_seed_that_fails_warns_and_the_collector_seeds_later(self):
         proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", FAKE_SEED_RC="1")
         self.assertEqual([c.split()[0] for c in calls], ["fetch", "seed"])
@@ -1882,6 +1914,11 @@ class PreparePresubmitEmptyListTest(PreparePresubmitCacheTest):
     def test_a_fetch_that_fails_runs_live_with_a_warning(self):
         proc, calls, _ = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_RC="1")
         self.assertEqual(calls, [], "nothing is fetched, so nothing can fail")
+        self.assertNotIn("WARNING", proc.stderr)
+
+    def test_a_fetch_that_fails_part_way_leaves_nothing_to_seed(self):
+        proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_RC="1", FAKE_FETCH_PARTIAL="1")
+        self.assertEqual((calls, values["seed-dir"]), ([], ""), "nothing is fetched, so no directory is left")
         self.assertNotIn("WARNING", proc.stderr)
 
     def test_a_seed_that_fails_warns_and_the_collector_seeds_later(self):

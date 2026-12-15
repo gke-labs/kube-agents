@@ -729,6 +729,9 @@ kubectl exec hindsight-postgresql-0 -n kubeagents-system -- sh -c '
     -c "select datname, datcollversion, pg_database_collation_actual_version(oid) from pg_database"'
 ```
 
+Back up the volume before the steps below when a rollback has to be exact: the extension update
+has no undo, and the end of this section says what a return to the earlier image meets.
+
 The `vector` line shows the extension version that the database was created or last updated with,
 which can be older than the one in the image. When the upgrade row names a newer version, update
 the extension:
@@ -758,11 +761,10 @@ retain that arrives then waits. The command stops at the first error and records
 for a database whose reindex failed. Run the check again: the `vector` line shows the new version, and
 the two collation columns are equal.
 
-Back up the volume before the extension update when a rollback has to be exact. A return to the
-earlier image after these steps brings the mismatch back in the other direction, and leaves the
-catalog at an extension version that the earlier library does not have. The earlier image starts
-on such a volume, and a nearest-neighbour query and an insert pass there. No other operation is
-tested in that state.
+A return to the earlier image after these steps brings the mismatch back in the other direction,
+and leaves the catalog at an extension version that the earlier library does not have. The earlier
+image starts on such a volume, and a nearest-neighbour query and an insert pass there. No other
+operation is tested in that state.
 
 ### Slack
 
