@@ -43,7 +43,10 @@ import (
 //
 // The script gets a cleared environment: the worker's own PATH and HOME and
 // the broker hand-off (all rendered by the operator), plus the task's
-// parameters as KA_PARAM_<NAME> and nothing else from the task. Its stdout,
+// parameters as KA_PARAM_<NAME> and nothing else from the task; a script
+// that may ask for script children also gets its delegate socket and targets
+// file (A2A_DELEGATE_SOCKET and KA_DELEGATE_TARGETS_FILE, scriptdelegate.go),
+// only when every gate there holds. Its stdout,
 // capped, is the task's text result; its stderr is read, capped, and only its
 // size is logged.
 // Exit 0 completes the task, and anything else fails it.
@@ -555,6 +558,12 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 	done := func(res Result, err error) turnOutcome { return turnOutcome{res: res, err: err} }
 	steerCh := make(chan string, steerQueueDepth)
 	cancelCh := make(chan struct{}, 1)
+	// A script that may delegate takes its children's ends from its .in, so
+	// the queue is there before the reader opens (scriptdelegate.go).
+	delegates := a.scriptDelegateOn(origin)
+	if delegates {
+		a.childCh = make(chan childEnd, childQueueDepth)
+	}
 	stopIn, err := a.consumeIn(ctx, originSeq+1, origin.EnvelopeID, steerCh, cancelCh)
 	if err != nil {
 		state := lib.StateFailed
@@ -580,11 +589,25 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 		return done(Result{State: lib.StateFailed}, fmt.Errorf("publish working: %w", err))
 	}
 	start := time.Now()
+	// The delegate socket and its directory are up before the script starts
+	// and gone before its terminal, however it ends; the deferred end covers
+	// a panic too.
+	endDelegate := func() {}
+	if delegates {
+		var derr error
+		sr, endDelegate, derr = a.startScriptDelegate(ctx, origin, sr, start)
+		if derr != nil {
+			state := lib.StateFailed
+			return done(Result{State: state}, a.finalize(state, "reason: delegate-socket-failed - "+derr.Error(), ""))
+		}
+		defer endDelegate()
+	}
 	res := execScript(ctx, sr, scriptSignals{abandon: a.abandon, cancel: cancelCh, onAbandon: func(reason string) {
 		a.mu.Lock()
 		a.abandonSeen, a.abandonReason = true, reason
 		a.mu.Unlock()
 	}})
+	endDelegate()
 	// The stderr's size only, never its text: a script, or a tool it calls, can print a credential, and a
 	// log line is not where a redactor's misses should land (#5954 review). Whoever debugs a failure reruns
 	// the script by hand.

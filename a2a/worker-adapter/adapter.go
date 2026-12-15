@@ -308,6 +308,17 @@ type Config struct {
 	// disables the listener, and the harness has no way to delegate.
 	DelegateSocket string
 
+	// ProfileScriptsOnly is a profile worker whose AgentProfile sets
+	// spec.scriptsOnly (lib.EnvProfileScriptsOnly, ProfileScriptsOnly). It is
+	// one of the gates on a script run's delegate socket (scriptdelegate.go):
+	// a profile whose pods may run model turns never opens one.
+	ProfileScriptsOnly bool
+	// ScriptDelegateRoot is the directory a script run's per-task delegate
+	// directory is made in: the worker's workdir (A2A_WORKDIR, /scratch in
+	// the pod, mounted by the worker container alone). Empty is the
+	// directory of DelegateSocket.
+	ScriptDelegateRoot string
+
 	// DelegationResultDir is where a dispatched task's delegated results
 	// are also written as files when its wait settles (#8359): one per
 	// child, named in the delivery turn. Empty writes none.

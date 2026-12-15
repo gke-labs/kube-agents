@@ -63,6 +63,15 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   on the worker of a profile that does not delegate. For a profile with `spec.delegates` it
   sets `A2A_PROFILE_DELEGATES=true`, and a turn of that worker gets the delegate server when
   its task lets it delegate.
+- A script's delegate socket. The operator renders `A2A_PROFILE_SCRIPTS_ONLY` on every worker,
+  `true` for a profile with `spec.scriptsOnly` and empty for any other. A script-run task gets a
+  unix socket of its own (`A2A_DELEGATE_SOCKET`) and a targets file (`KA_DELEGATE_TARGETS_FILE`)
+  only when the worker has delegates on, reads `A2A_PROFILE_SCRIPTS_ONLY=true`, and the task is
+  not a delegated child. Through the socket the script asks for script children and waits for
+  their ends (`a2a/worker-adapter/scriptdelegate.go`, with the client
+  `agents/platform/scripts/delegate_client.py`). The env check is the gate. A script runs only
+  in a one-shot Job, so no model turn shares its pod; that rule is the backstop under the gate,
+  not the gate. The socket's directory is removed when the script ends.
 - The worker's configuration. The worker makes no configuration directory for a task, and it
   writes no `settings.json`. This holds for each harness: the Antigravity driver has a method
   for a per-task `HOME`, and no code outside the tests calls it. The worker starts the

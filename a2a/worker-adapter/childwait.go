@@ -242,12 +242,10 @@ func (w *childWait) childDelivery(scrub func(string) string, roundsLeft int) str
 	if w.refusal != nil {
 		b.WriteString(childRefusalHeader)
 		b.WriteString("\n")
-		b.WriteString(quote(scrub(truncate(w.refusal.Text, lib.ChildResultTextCap))))
+		b.WriteString(quote(childText(scrub, w.refusal.Text)))
 		b.WriteString("\n\n")
 	}
-	got := slices.Clone(w.got)
-	// A batch's ends in entry order; ends with no entry keep arrival order.
-	slices.SortStableFunc(got, func(x, y lib.ChildResult) int { return x.Entry - y.Entry })
+	got := w.sortedEnds()
 	for i, c := range got {
 		fmt.Fprintf(&b, childReportHeader, i+1, len(got), w.provenance(c))
 		b.WriteString("\n")
@@ -258,7 +256,7 @@ func (w *childWait) childDelivery(scrub func(string) string, roundsLeft int) str
 			fmt.Fprintf(&b, childReportNotSaved, why)
 			b.WriteString("\n")
 		}
-		b.WriteString(quote(scrub(truncate(c.Text, lib.ChildResultTextCap))))
+		b.WriteString(quote(childText(scrub, c.Text)))
 		b.WriteString("\n\n")
 	}
 	if w.refusal == nil {
@@ -279,6 +277,30 @@ func (w *childWait) childDelivery(scrub func(string) string, roundsLeft int) str
 	return b.String()
 }
 
+// childText is one end's text as a parent gets it, a model's delivery or a
+// script's wait alike: cut at lib.ChildResultTextCap, then scrubbed of the
+// values this task has seen.
+func childText(scrub func(string) string, text string) string {
+	return scrub(truncate(text, lib.ChildResultTextCap))
+}
+
+// sortedEnds is the counted ends in the order a parent gets them: a batch's
+// in entry order, ends with no entry in arrival order.
+func (w *childWait) sortedEnds() []lib.ChildResult {
+	got := slices.Clone(w.got)
+	slices.SortStableFunc(got, func(x, y lib.ChildResult) int { return x.Entry - y.Entry })
+	return got
+}
+
+// addresseeOf is the agent end c came from: its own addressee when that is
+// a plain name, else the one its entry asked.
+func (w *childWait) addresseeOf(c lib.ChildResult) string {
+	if !lib.ValidSubjectToken(c.Addressee) && c.Entry >= 1 && c.Entry <= len(w.asked) {
+		return w.asked[c.Entry-1].Addressee
+	}
+	return c.Addressee
+}
+
 // provenance is the line saying where one end came from: its entry, its
 // child task, the agent it went to, and its state. Every field is a subject
 // token or a number the gateway set, so none can carry a line of its own.
@@ -292,11 +314,7 @@ func (w *childWait) provenance(c lib.ChildResult) string {
 	} else {
 		fields = append(fields, "not started")
 	}
-	addressee := c.Addressee
-	if !lib.ValidSubjectToken(addressee) && c.Entry >= 1 {
-		addressee = w.asked[c.Entry-1].Addressee
-	}
-	fields = append(fields, "from "+plainName(addressee), "state "+plainState(c.State))
+	fields = append(fields, "from "+plainName(w.addresseeOf(c)), "state "+plainState(c.State))
 	return strings.Join(fields, ", ")
 }
 

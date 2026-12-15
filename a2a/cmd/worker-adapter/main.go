@@ -266,6 +266,9 @@ func run() int {
 		// collectors read (#8359), on the scratch mount the worker empties
 		// after every task.
 		cfg.DelegationResultDir = envOrDefault(workeradapter.EnvDelegationResultDir, workeradapter.DefaultDelegationResultDir)
+		// A script run's delegate directory goes on the workdir, the scratch
+		// mount only the worker container has.
+		cfg.ScriptDelegateRoot = workdir
 		// The collector commands whose record a child returns verbatim: the
 		// image's allowlist, beside the collector scripts. One that is there
 		// but fails its check stops the worker, like a persona that fails
@@ -396,6 +399,10 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	if !profileDelegates() {
 		cfg.DelegateSocket = ""
 	}
+	// A scriptsOnly profile's worker: with delegates on, its script runs may
+	// ask for script children over a socket of their own (scriptdelegate.go
+	// in workeradapter). Only the operator's literal "true" is on.
+	cfg.ProfileScriptsOnly = workeradapter.ProfileScriptsOnly(os.Getenv)
 	// A core-agent harness takes its MCP servers in each turn's envelope, so
 	// a delegating profile's delegate tool comes from the same per-turn
 	// server a session's does (sessionDelegateMCP): the adapter adds it, with
