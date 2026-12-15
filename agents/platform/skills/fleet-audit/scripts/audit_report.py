@@ -1992,12 +1992,13 @@ MAX_EXCERPT_CHARS = 2000
 MAX_COMMAND_CHARS = 2000
 MAX_TEXT_CHARS = 1500
 MAX_NOTE_CHARS = 2000
-# A target's `notes`: what the collector read but could not show, written for
-# the reader and never counted as a coverage gap (`scope_notes`): the GCE
+# A target's `notes`: what the collector read but could not show, or set aside
+# for a lasting reason, written for the reader and never counted as a coverage
+# gap (`scope_notes`): the GCE
 # collector's rotated serial consoles and what its conntrack check could not
 # see, and the networking collector's unmeasured host ranges and undecided
-# `firewall-orphaned-service-rule` rules
-# (docs/designs/fleet-audit-collector-manifest.md).
+# `firewall-orphaned-service-rule` rules, and the compliance collector's
+# §2.14 set aside by a group grant (docs/designs/fleet-audit-collector-manifest.md).
 SCOPE_NOTES_KEY = "notes"
 # The key on `finish`'s JSON line that holds the targets' notes as
 # `{target, note}` objects (`notes_payload`). It is on the line only when a
@@ -2888,10 +2889,21 @@ CLONE_LEASE_SUFFIX = "-declared-intent"
 CLONE_MODE_CONTENT = "content"
 CLONE_MODE_DIRECTORY = "directory"
 
-# The most remediation pull requests one stream may have. Past it the listing
-# stops reading, and a branch that reads as "no pull request exists" is one the
-# harness will force-push over. Detect it and stop.
+# The most open remediation pull requests one stream may have before the run
+# aborts, and the newest-first historical page bound for `state="all"` scans.
+# An open backlog at this ceiling risks missing open branches and force-pushing
+# over them, so it aborts. Once closed historical pull requests reach it while
+# open pull requests stay below it, the run keeps every open pull request, the
+# newest `MAX_PR_PAGE` historical entries, and fetches any live finding group's
+# missing branch by exact `source` lookup so older human-closed and merged pull
+# requests stay visible to the promotion guard.
 MAX_PR_PAGE = 1000
+PR_LIST_STATE_ALL = "all"
+PR_LIST_STATE_OPEN = "open"
+PR_RECORD_STATE_OPEN = "OPEN"
+PROPOSAL_LIST_VERB = "proposal-list"
+REMEDIATION_LABEL = "audit:remediation"
+LOOKUP_ERROR_DETAIL_LIMIT = 200
 # On a forge with no labels the listing cannot be narrowed to one stream, so it
 # reads every proposal on the repository and keeps this stream's. The most it
 # reads before it refuses, for the reason `MAX_PR_PAGE` gives.
@@ -17609,8 +17621,90 @@ def post_pr_comment(repo: str, number: int, text: str, *, what: str) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def list_remediation_prs(repo: str, audit_id: str) -> list[dict]:
-    """Every remediation pull request this audit has ever opened.
+def _list_labelled_remediation_prs_by_state(
+    repo: str, audit_id: str, state: str, *, source: str | None = None
+) -> list[dict]:
+    prs: list[dict] = []
+    page = 1
+    while True:
+        payload: dict[str, Any] = {
+            "labels": [f"audit:{audit_id}", REMEDIATION_LABEL],
+            "state": state,
+            "limit": MAX_PAGE,
+            "page": page,
+        }
+        if source is not None:
+            payload["source"] = source
+        try:
+            answer = forge(PROPOSAL_LIST_VERB, repo, payload)
+        except ForgeError as exc:
+            raise GitHubLookupError(
+                f"could not list remediation pull requests for audit:{audit_id} "
+                f"in {repo}: {str(exc)[:LOOKUP_ERROR_DETAIL_LIMIT]}"
+            ) from exc
+        prs += [pr_record(p) for p in answer.get("proposals") or [] if isinstance(p, dict)]
+        if not answer.get("truncated") or len(prs) >= MAX_PR_PAGE:
+            break
+        page += 1
+    return prs
+
+
+class _RemediationPRList(list):
+    """`list[dict]` carrying whether the labelled `state="all"` scan hit `MAX_PR_PAGE`."""
+
+    def __init__(self, items: Iterable[dict] = (), *, truncated: bool = False) -> None:
+        super().__init__(items)
+        self.truncated = truncated
+
+
+def _missing_remediation_branches(
+    audit_id: str, findings: list[dict], loaded_prs: list[dict]
+) -> set[str]:
+    """Branch names of live finding groups absent from `loaded_prs`."""
+    missing: set[str] = set()
+    for group in remediation_groups(findings):
+        primary = group_branch_for(audit_id, group)
+        alternate = scoped_group_branch_for(audit_id, group)
+        if _select_pr_by_head(loaded_prs, primary, alternate) is None:
+            if primary:
+                missing.add(primary)
+            if alternate:
+                missing.add(alternate)
+    return missing
+
+
+def _fill_missing_remediation_prs(
+    repo: str,
+    audit_id: str,
+    findings: list[dict],
+    remediation_prs: list[dict],
+) -> list[dict]:
+    """Fetch per-branch historical pull requests for live finding groups absent from a truncated listing."""
+    if not getattr(remediation_prs, "truncated", False) or not findings:
+        return remediation_prs
+    missing_branches = _missing_remediation_branches(audit_id, findings, remediation_prs)
+    if not missing_branches:
+        return remediation_prs
+    merged_by_num: dict[int, dict] = {
+        p["number"]: p for p in remediation_prs if p.get("number") is not None
+    }
+    scope = ledger_scope()
+    for branch in sorted(missing_branches):
+        for branch_pr in _list_labelled_remediation_prs_by_state(
+            repo, audit_id, PR_LIST_STATE_ALL, source=branch
+        ):
+            if not belongs_to_scope(branch_pr.get("labels"), scope):
+                continue
+            num = branch_pr.get("number")
+            if num is not None:
+                merged_by_num[num] = branch_pr
+    return _RemediationPRList(merged_by_num.values(), truncated=True)
+
+
+def list_remediation_prs(
+    repo: str, audit_id: str, findings: list[dict] | None = None
+) -> list[dict]:
+    """Open remediation pull requests plus historical closed/merged ones.
 
     `--state all` on purpose: a merged pull request whose finding still
     reproduces is a state the report has to be able to show, and a closed one
@@ -17626,54 +17720,54 @@ def list_remediation_prs(repo: str, audit_id: str) -> list[dict]:
     closed pull request claims (`_pr_covers`). All of them come back as
     `pr_record` names them.
 
-    Read to the last page. A page that is missing reads as "no pull request"
-    for every finding it would have covered, so a lookup that fails partway
-    raises rather than returning what it had.
+    Read to the last page up to `MAX_PR_PAGE`. A lookup that fails partway
+    raises rather than returning partial data. When total historical
+    closed/merged pull requests reach `MAX_PR_PAGE`, fetch `state="open"`
+    separately so an accumulated closed history never bricks future audits:
+    every open pull request is retained alongside the newest `MAX_PR_PAGE`
+    historical entries, and when `findings` is supplied, every live finding
+    group not found in that window is queried directly by branch (`source`,
+    `state="all"`) so older human-closed and merged pull requests stay visible
+    to the promotion guard. Only an open backlog at `MAX_PR_PAGE` aborts.
 
     A forge with no labels is read by `_list_unlabelled_remediation_prs`.
     """
     if not forge_has_labels(repo):
         return _list_unlabelled_remediation_prs(repo, audit_id)
-    prs: list[dict] = []
-    page = 1
-    while True:
-        try:
-            answer = forge(
-                "proposal-list",
-                repo,
-                {
-                    "labels": [f"audit:{audit_id}", "audit:remediation"],
-                    "state": "all",
-                    "limit": MAX_PAGE,
-                    "page": page,
-                },
-            )
-        except ForgeError as exc:
+    prs = _list_labelled_remediation_prs_by_state(repo, audit_id, PR_LIST_STATE_ALL)
+    truncated = len(prs) >= MAX_PR_PAGE
+    if truncated:
+        # Check whether the open backlog itself reached the ceiling. Closing or
+        # merging pull requests never reduces a `state="all"` listing, so only
+        # an open backlog at MAX_PR_PAGE should abort the run.
+        open_prs = _list_labelled_remediation_prs_by_state(repo, audit_id, PR_LIST_STATE_OPEN)
+        if len(open_prs) >= MAX_PR_PAGE:
             raise GitHubLookupError(
-                f"could not list remediation pull requests for audit:{audit_id} "
-                f"in {repo}: {str(exc)[:200]}"
-            ) from exc
-        prs += [pr_record(p) for p in answer.get("proposals") or [] if isinstance(p, dict)]
-        if not answer.get("truncated") or len(prs) >= MAX_PR_PAGE:
-            break
-        page += 1
-    if len(prs) >= MAX_PR_PAGE:
-        # A silently truncated page is the worst possible answer here: the
-        # missing pull requests read as "no pull request", so the harness
-        # re-opens fixes that already exist and re-closes ones already closed.
-        # Refuse instead — a stream with a thousand remediation pull requests
-        # needs a human, not another cron run.
-        raise GitHubLookupError(
-            f"audit:{audit_id} has at least {MAX_PR_PAGE} remediation pull "
-            "requests, so this listing is truncated and the finding-to-PR "
-            "mapping cannot be trusted. Merge or close the backlog before the "
-            "audit runs again."
+                f"audit:{audit_id} has at least {MAX_PR_PAGE} open remediation pull "
+                "requests, so this listing is truncated and the finding-to-PR "
+                "mapping cannot be trusted. Merge or close the backlog before the "
+                "audit runs again."
+            )
+        merged_by_num: dict[int, dict] = {p["number"]: p for p in prs if p.get("number") is not None}
+        for open_pr in open_prs:
+            num = open_pr.get("number")
+            if num is not None:
+                merged_by_num[num] = open_pr
+        log(
+            f"WARNING: audit:{audit_id} in {repo} reached {MAX_PR_PAGE} total historical "
+            f"remediation pull requests ({len(open_prs)} open); carrying all open pull "
+            f"requests plus the newest {len(prs)} historical entries."
         )
+        prs = list(merged_by_num.values())
     # Another install's fixes are not this one's to refresh or retire: a
     # clean run here would otherwise close them as stale over a fleet it never
     # read. One with no scope label is from before scopes, and stays.
     scope = ledger_scope()
-    return [pr for pr in prs if belongs_to_scope(pr.get("labels"), scope)]
+    scoped = _RemediationPRList(
+        (pr for pr in prs if belongs_to_scope(pr.get("labels"), scope)),
+        truncated=truncated,
+    )
+    return _fill_missing_remediation_prs(repo, audit_id, findings or [], scoped)
 
 
 def _list_unlabelled_remediation_prs(repo: str, audit_id: str) -> list[dict]:
@@ -17744,10 +17838,19 @@ def _list_unlabelled_remediation_prs(repo: str, audit_id: str) -> list[dict]:
             )
         page += 1
     if len(prs) >= MAX_PR_PAGE:
-        raise GitHubLookupError(
-            f"audit:{audit_id} has at least {MAX_PR_PAGE} remediation pull "
-            "requests, so the finding-to-PR mapping cannot be trusted. Merge or "
-            "close the backlog before the audit runs again."
+        open_count = sum(
+            1 for p in prs if str(p.get("state") or "").upper() == PR_RECORD_STATE_OPEN
+        )
+        if open_count >= MAX_PR_PAGE:
+            raise GitHubLookupError(
+                f"audit:{audit_id} has at least {MAX_PR_PAGE} open remediation pull "
+                "requests, so the finding-to-PR mapping cannot be trusted. Merge or "
+                "close the backlog before the audit runs again."
+            )
+        log(
+            f"WARNING: audit:{audit_id} in {repo} reached {MAX_PR_PAGE} total historical "
+            f"remediation pull requests ({open_count} open) on an unlabelled forge; "
+            f"carrying all {len(prs)} historical entries."
         )
     return prs
 
@@ -24969,6 +25072,8 @@ def handle_remediate(args: argparse.Namespace) -> None:
     ensure_labels(repo, audit_id, noun=noun)
     # Read here only when a budget is to be planned, which needs it; otherwise
     # after the refusals, as before, so a refused request makes no listing.
+    # Per-branch fallback runs below after `write_generated_fixes` turns
+    # planned budgets into `manifest` findings.
     remediation_prs = list_remediation_prs(repo, audit_id) if generated else None
 
     # A declared budget the worker left `manual`: written by the planner
@@ -25087,7 +25192,11 @@ def handle_remediate(args: argparse.Namespace) -> None:
     if issue_number is None and on_forge:
         issue_number, _, _, _ = find_existing_issue(repo, audit_id)
 
-    listed = remediation_prs if remediation_prs is not None else list_remediation_prs(repo, audit_id)
+    listed = (
+        _fill_missing_remediation_prs(repo, audit_id, findings, remediation_prs)
+        if remediation_prs is not None
+        else list_remediation_prs(repo, audit_id, findings=findings)
+    )
     pr_by_finding, _ = reconcile_remediation_prs(audit_id, findings, listed)
     # Routed through the same gate as every other promotion, so an explicit
     # request cannot force-push over a pull request someone is reviewing.
@@ -26088,6 +26197,20 @@ def _plan_remediation_files(
         )
     finally:
         probe.close()
+    # Run the per-branch historical fallback after `write_generated_fixes` so
+    # generated PodDisruptionBudget findings (which start `manual` and turn
+    # `manifest` above) have their branches checked against older human-closed
+    # and merged pull requests too.
+    if listing_refusal is None:
+        try:
+            remediation_prs = _fill_missing_remediation_prs(repo, audit_id, findings, remediation_prs)
+        except GitHubLookupError as exc:
+            if not listing_may_refuse:
+                raise
+            listing_refusal = str(exc)
+            log(f"WARNING: {listing_refusal}; this run opens, syncs and closes no proposal.")
+            remediation_prs = []
+            sweep_on = False
     # After every pass that changes a remediation, so the notes describe the
     # remediation that is published, on both ledgers. A fix that `finish`
     # wrote, that the worker declined, or that an open pull request carries
@@ -26535,7 +26658,7 @@ def _finish_store_ledger(
     )
     if prs_opened:
         pr_by_finding, _ = reconcile_remediation_prs(
-            audit_id, findings, list_remediation_prs(repo, audit_id)
+            audit_id, findings, list_remediation_prs(repo, audit_id, findings=findings)
         )
     claimed, pr_urls = claimed_prs(pr_by_finding)
     prs_still_open = [
@@ -29205,7 +29328,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     if prs_opened:
         # The ledger was written before those pull requests existed, so it does
         # not yet link them, and neither would the acknowledgement below.
-        refreshed = list_remediation_prs(repo, audit_id)
+        refreshed = list_remediation_prs(repo, audit_id, findings=findings)
         pr_by_finding, _ = reconcile_remediation_prs(
             audit_id, findings, refreshed
         )
