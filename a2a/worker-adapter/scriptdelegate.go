@@ -317,10 +317,13 @@ func (w *childWait) scriptResults(scrub func(string) string) []lib.ScriptChildRe
 		}
 		return out
 	}
+	// A one-task request goes as the single shape and its end names no
+	// entry, yet it answers entry 1, as its unreported and refused results
+	// say. add already refused an entry past the request.
 	end := func(c lib.ChildResult) lib.ScriptChildResult {
-		entry := 0
-		if c.Entry >= 1 && c.Entry <= len(w.asked) {
-			entry = c.Entry
+		entry := c.Entry
+		if entry == 0 && len(w.asked) == 1 {
+			entry = 1
 		}
 		return lib.ScriptChildResult{Entry: entry, Target: target(w.addresseeOf(c)), State: plainState(c.State), Text: childText(scrub, c.Text)}
 	}

@@ -888,6 +888,26 @@ func TestAScriptsResultsPairWithTheirTasksByEntry(t *testing.T) {
 		}
 	})
 
+	// The single shape's end names no entry; it still answers entry 1, as
+	// its unreported and refused results do.
+	t.Run("a one-task round", func(t *testing.T) {
+		one := lib.DelegateRequest{Addressee: "helpers-cluster", Script: "stall-scan"}
+		w := newChildWait(one, 1)
+		want := []lib.ScriptChildResult{{Entry: 1, Target: "helpers-cluster", State: lib.ScriptChildUnreported}}
+		if got := w.scriptResults(scrub); !slices.Equal(got, want) {
+			t.Errorf("unreported: results %+v, want %+v", got, want)
+		}
+		w.add(lib.ChildResult{ChildTaskID: "c1", Addressee: "helpers-cluster", State: lib.StateCompleted, Text: "ok"})
+		want = []lib.ScriptChildResult{{Entry: 1, Target: "helpers-cluster", State: "completed", Text: "ok"}}
+		if got := w.scriptResults(scrub); !slices.Equal(got, want) {
+			t.Errorf("completed: results %+v, want %+v", got, want)
+		}
+		w.refusal = &lib.DelegationRefusal{Text: "refused"}
+		if got := w.scriptResults(scrub); len(got) != 1 || got[0].Entry != 1 {
+			t.Errorf("refused: results %+v, want one at entry 1", got)
+		}
+	})
+
 	// scriptEntryRefusal trims the addressee before it checks the target,
 	// so a padded one it accepted is named in the results as well.
 	t.Run("a padded addressee", func(t *testing.T) {
@@ -948,7 +968,7 @@ func TestThePythonClientDelegatesAndWaitsThroughTheWorker(t *testing.T) {
 	if err := json.Unmarshal(raw, &results); err != nil {
 		t.Fatalf("the client's wait printed %q: %v", raw, err)
 	}
-	if want := []lib.ScriptChildResult{{Target: "helpers-cluster", State: "completed", Text: "prod ok"}}; !slices.Equal(results, want) {
+	if want := []lib.ScriptChildResult{{Entry: 1, Target: "helpers-cluster", State: "completed", Text: "prod ok"}}; !slices.Equal(results, want) {
 		t.Errorf("the client's wait returned %+v, want %+v", results, want)
 	}
 }
