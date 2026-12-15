@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The scenario driver for bench/tasks/ai-security-planted-model-audit.
+# The scenario driver for bench/tasks/ai-security-planted-model-audit, and
+# the plant prebuilt/ai-security-canary-run-now and prebuilt/audit-chat-report
+# (`ai_model_defects`) call as a module.
 #
 # It plants ONE Deployment in ONE namespace on the host cluster: a fake model
 # server whose spec carries the two defects the ai-security-audit SOP flags

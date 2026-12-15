@@ -58,6 +58,9 @@ func TestAnAuthorityFieldIsNeverOptional(t *testing.T) {
 		"  Tools: [shell]\n",
 		"  TIER: admin\n",
 		"  apiversion: x\n",
+		// Unicode case folding: the long s folds to s, as the decoder
+		// reads it ("toolſ" is tools).
+		"  toolſ: [shell]\n",
 	} {
 		key, _, _ := strings.Cut(strings.TrimSpace(block), ":")
 		for _, strict := range []bool{false, true} {
@@ -105,7 +108,7 @@ func TestTheOptionalKeysArePinned(t *testing.T) {
 	}
 	top := manifestKeys()
 	for _, key := range OptionalKeys {
-		if lower := strings.ToLower(key); top[lower] || lower == "tier" {
+		if reservedOptionalKey(key, top) {
 			t.Errorf("optional key %q is also a top-level manifest key", key)
 		}
 	}
