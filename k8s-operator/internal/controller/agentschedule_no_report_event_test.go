@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"strings"
@@ -44,10 +45,11 @@ func TestABuiltInRunFailedForNoReportIsWarnedAbout(t *testing.T) {
 	for name, tc := range map[string]struct {
 		outcome, reason, wantEvent string
 	}{
-		"no stored report":       {agentv1alpha1.AgentScheduleOutcomeFailed, agentScheduleCauseNoStoredReport, agentScheduleEventRunStoredNoReport},
-		"no cluster in scope":    {agentv1alpha1.AgentScheduleOutcomeFailed, agentScheduleCauseNoClusterInScope, agentScheduleEventRunHadNoClusterInScope},
-		"failed for another one": {agentv1alpha1.AgentScheduleOutcomeFailed, "idle-cut", ""},
-		"succeeded":              {agentv1alpha1.AgentScheduleOutcomeSucceeded, "", ""},
+		"no stored report":         {agentv1alpha1.AgentScheduleOutcomeFailed, agentScheduleCauseNoStoredReport, agentScheduleEventRunStoredNoReport},
+		"no cluster in scope":      {agentv1alpha1.AgentScheduleOutcomeFailed, agentScheduleCauseNoClusterInScope, agentScheduleEventRunHadNoClusterInScope},
+		"failed for another one":   {agentv1alpha1.AgentScheduleOutcomeFailed, "idle-cut", ""},
+		"succeeded":                {agentv1alpha1.AgentScheduleOutcomeSucceeded, "", ""},
+		"succeeded with the cause": {agentv1alpha1.AgentScheduleOutcomeSucceeded, agentScheduleCauseNoStoredReport, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newScheduleFixture(t, nil)
@@ -97,8 +99,40 @@ func TestAUserSchedulesRunGetsNoNoReportWarning(t *testing.T) {
 	sched.Status.ActiveTaskID = "task-1"
 	rec := record.NewFakeRecorder(2)
 	r := &AgentScheduleReconciler{Recorder: rec}
-	r.warnNoReport(&schedulePass{origin: agentv1alpha1.AgentScheduleOriginUser}, sched, agentv1alpha1.AgentScheduleOutcomeFailed, agentScheduleCauseNoStoredReport)
+	pass := &schedulePass{origin: agentv1alpha1.AgentScheduleOriginUser}
+	r.warnNoReport(pass, sched, agentv1alpha1.AgentScheduleOutcomeFailed, agentScheduleCauseNoStoredReport)
+	if len(pass.events) != 0 || len(rec.Events) != 0 {
+		t.Fatalf("a user schedule's run queued %d Warnings", len(pass.events))
+	}
+}
+
+// The Warning waits for the settled status to be stored, as the run counter
+// does: a status write that fails leaves the run to be settled again on the
+// next pass, and that pass's Warning is the only one sent.
+func TestTheNoReportWarningIsSentOnlyOnceTheStatusIsStored(t *testing.T) {
+	f := newScheduleFixture(t, nil)
+	rec := record.NewFakeRecorder(8)
+	f.r.Recorder = rec
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(1, 0))
+	sched := f.get(t)
+	pass := &schedulePass{origin: agentv1alpha1.AgentScheduleOriginBuiltin}
+	f.r.settle(pass, sched, agentv1alpha1.AgentScheduleOutcomeFailed, agentScheduleCauseNoStoredReport, hourAt(1, 10))
+	if len(rec.Events) != 0 || len(pass.events) != 1 {
+		t.Fatalf("settle sent %d Warnings and queued %d; want none sent and one queued", len(rec.Events), len(pass.events))
+	}
+	stale := sched.DeepCopy()
+	stale.ResourceVersion = "1"
+	if err := f.r.writeStatus(context.Background(), stale, pass); err == nil {
+		t.Fatal("a write on a stale object went through")
+	}
 	if len(rec.Events) != 0 {
-		t.Fatalf("a user schedule's run got %q", <-rec.Events)
+		t.Fatalf("a failed status write sent %q", <-rec.Events)
+	}
+	if err := f.r.writeStatus(context.Background(), sched, pass); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Events) != 1 || len(pass.events) != 0 {
+		t.Fatalf("after the stored write: %d Warnings sent, %d still queued; want one sent", len(rec.Events), len(pass.events))
 	}
 }

@@ -295,6 +295,10 @@ func init() {
 // retry would count them again), and the run deadline its profile sets.
 type schedulePass struct {
 	metrics []prometheus.Counter
+	// events are the Warnings the pass decided on, sent like metrics once
+	// the status they describe is stored, so a write that fails and a pass
+	// that settles the run again don't send them twice.
+	events []func()
 	// activeDeadline is how long after submission a run may still be
 	// legitimately running: the profile's queue timeout, the Job's start
 	// and the profile's capped deadline.
@@ -320,7 +324,8 @@ func (p *schedulePass) count(c prometheus.Counter) { p.metrics = append(p.metric
 type AgentScheduleReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
-	// Recorder emits the schedule's Warnings (a run-now it ignores); nil
+	// Recorder emits the schedule's Warnings (a run-now it ignores, a run
+	// failed for storing no report); nil
 	// emits none.
 	Recorder  record.EventRecorder
 	Submitter ScheduleSubmitter
@@ -1004,7 +1009,7 @@ func (r *AgentScheduleReconciler) settle(pass *schedulePass, sched *agentv1alpha
 	st.StoppedTaskID = ""
 }
 
-// warnNoReport emits a Warning on a built-in schedule whose run the gateway
+// warnNoReport queues a Warning on a built-in schedule whose run the gateway
 // failed for storing no report, naming the run. The status already says so
 // (lastReason); the Warning is what alerting and kubectl describe see.
 func (r *AgentScheduleReconciler) warnNoReport(pass *schedulePass, sched *agentv1alpha1.AgentSchedule, outcome, reason string) {
@@ -1012,14 +1017,17 @@ func (r *AgentScheduleReconciler) warnNoReport(pass *schedulePass, sched *agentv
 		return
 	}
 	task := sched.Status.ActiveTaskID
+	var event, message string
 	switch reason {
 	case agentScheduleCauseNoStoredReport:
-		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunStoredNoReport,
-			"run %s completed without storing its report, so it is recorded as Failed", task)
+		event, message = agentScheduleEventRunStoredNoReport, "run %s completed without storing its report, so it is recorded as Failed"
 	case agentScheduleCauseNoClusterInScope:
-		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunHadNoClusterInScope,
-			"run %s stored no report because the install's scope holds no cluster; it is recorded as Failed", task)
+		event, message = agentScheduleEventRunHadNoClusterInScope, "run %s stored no report because the install's scope holds no cluster; it is recorded as Failed"
+	default:
+		return
 	}
+	// Sent once the settled status is stored (writeStatus).
+	pass.events = append(pass.events, func() { r.Recorder.Eventf(sched, corev1.EventTypeWarning, event, message, task) })
 }
 
 // handleStop acts on a stop token the status hasn't handled yet. It reports
@@ -1238,7 +1246,7 @@ func (r *AgentScheduleReconciler) requeueAfter(sched *agentv1alpha1.AgentSchedul
 }
 
 // writeStatus stores the status and, once it is stored, the metrics the pass
-// counted for it.
+// counted for it and the Warnings it decided on.
 func (r *AgentScheduleReconciler) writeStatus(ctx context.Context, sched *agentv1alpha1.AgentSchedule, pass *schedulePass) error {
 	if equality.Semantic.DeepEqual(pass.stored, sched.Status) {
 		return nil
@@ -1251,6 +1259,10 @@ func (r *AgentScheduleReconciler) writeStatus(ctx context.Context, sched *agentv
 		c.Inc()
 	}
 	pass.metrics = nil
+	for _, e := range pass.events {
+		e()
+	}
+	pass.events = nil
 	return nil
 }
 
