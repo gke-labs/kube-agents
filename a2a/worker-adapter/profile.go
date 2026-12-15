@@ -308,6 +308,7 @@ func renderPersona(pw ProfileWorkerConfig, log *slog.Logger) (*persona.Output, [
 	// harness doesn't follow a success line.
 	if log != nil {
 		logPersonaIntegrity(log, pw.PersonaDir, p)
+		logPersonaIgnoredOptional(log, pw.PersonaDir, p)
 	}
 	out, err := adapter.Render(p, persona.Target{Relay: pw.Relay})
 	if err != nil {
@@ -335,6 +336,17 @@ func logPersonaIntegrity(log *slog.Logger, dir string, p *persona.Persona) {
 		return
 	}
 	log.Warn("persona integrity unverified: it carries no build-time manifest", "dir", dir, "manifest", persona.IntegrityManifestFile)
+}
+
+// logPersonaIgnoredOptional logs the persona's optional fields this worker
+// doesn't act on (#9071), naming each, so a persona ahead of its worker, or a
+// rollback that drops a field's effect, shows in the worker's log. Nothing is
+// logged when there are none.
+func logPersonaIgnoredOptional(log *slog.Logger, dir string, p *persona.Persona) {
+	if len(p.IgnoredOptional) == 0 {
+		return
+	}
+	log.Warn("persona optional fields ignored: this worker doesn't act on them", "dir", dir, "fields", strings.Join(p.IgnoredOptional, ", "))
 }
 
 // ParsePersonaIntegrity reads lib.EnvPersonaIntegrity: empty is false,
@@ -373,6 +385,10 @@ type held struct {
 	// stopRenew ends the renewal loop; renewDone closes when it has.
 	stopRenew context.CancelFunc
 	renewDone chan struct{}
+	// releaseRedial ends the task's hold on the pod connection's redial. The
+	// loop calls it when it releases the task, after the final renewal and
+	// any flush of it, not when the renewal loop stops.
+	releaseRedial func()
 	// abandon reaches the running task's supervise loop.
 	abandon chan string
 	// taskCredential and proxyToken are the confirm's task credentials, when
@@ -402,6 +418,7 @@ func (w *profileWorker) loop(ctx context.Context) error {
 		if cur != nil {
 			cur.stopRenew()
 			<-cur.renewDone
+			cur.endRedialHold()
 		}
 		cur, acceptTimer, taskDone, resetDone = nil, nil, nil, nil
 		return w.pw.OneShot
@@ -601,10 +618,17 @@ func (w *profileWorker) answer(task string, accepted bool, reason string) {
 }
 
 // hold takes the offered task and starts renewing its lease, which the
-// contract runs from acceptance.
+// contract runs from acceptance. Until the loop releases the task, after its
+// final renewal and any flush of it, the raw connection the renewals go out
+// on redials on today's delay rather than backing off to the longer cap a
+// lasting refusal earns: the lease lapses after a gap in renewals as long as
+// the lease, and the dispatcher doesn't run a task whose lease lapsed again.
 func (w *profileWorker) hold(ctx context.Context, m lib.DispatchMessage, origin *lib.Envelope) *held {
 	renewCtx, stop := context.WithCancel(ctx)
 	h := &held{offer: m, origin: origin, stopRenew: stop, renewDone: make(chan struct{}), abandon: make(chan string, 1)}
+	if w.b != nil {
+		h.releaseRedial = w.b.redial.Hold()
+	}
 	go func() {
 		defer close(h.renewDone)
 		t := time.NewTicker(time.Duration(m.RenewSeconds) * time.Second)
@@ -619,6 +643,14 @@ func (w *profileWorker) hold(ctx context.Context, m lib.DispatchMessage, origin 
 		}
 	}()
 	return h
+}
+
+// endRedialHold ends the task's hold on the pod connection's redial; a
+// second call does nothing.
+func (h *held) endRedialHold() {
+	if h.releaseRedial != nil {
+		h.releaseRedial()
+	}
 }
 
 // renew sends a renewal; a final one carries the terminal state the worker
@@ -676,6 +708,16 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		w.cfg.Logger.Error("the task connection was refused; not running the task", "task", cfg.TaskID, "err", err)
 		h.done <- turnOutcome{err: err}
 		return h.done
+	}
+	// The task connection carries the task's events and terminal, so while
+	// its task runs it redials on today's delay too, as the pod connection
+	// does while the task is held (NR-6). The hold ends with the connection.
+	if bus.redial != nil {
+		releaseTaskRedial, closeConns := bus.redial.Hold(), closeTaskBus
+		closeTaskBus = func() {
+			closeConns()
+			releaseTaskRedial()
+		}
 	}
 	var plan turnPlan
 	// The persona's MCP servers go in each turn's envelope (core-agent

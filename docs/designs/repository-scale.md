@@ -263,7 +263,8 @@ forge's rate-limit headers (`quota_reading`). What changes:
 - where a forge reports no quota at all, the broker counts against a configured calls-per-hour
   figure with a conservative default, as the readings sweep's hourly cap is today:
   `KUBEAGENTS_FORGE_CALLS_PER_HOUR` in `spec.deployment.env`, read when the broker starts, 1,000
-  when unset.
+  when unset. A quota whose window is shorter than an hour gets that part of the figure in each
+  window: 17 calls a minute of 1,000 an hour.
 
 ### Which job is asking
 
@@ -424,6 +425,12 @@ Three rules keep it within what the broker already enforces:
   holds exactly that number there may be more, and that repository gets one ordinary paged
   listing in the same run. Section 12's scale run measures how often that happens.
 
+The verb is `batch-list`
+([Version control support](version-control-support.md#the-batch-listing) has its request and
+answer). It is a library verb, served to the shell role alone, and every repository it names must
+be a managed one: no single-repository read but `snapshot` and `clone` serves a context or a
+project repository, so the verb does not either.
+
 ### 6.2 Using the "not modified" answer (GitHub)
 
 A forge returns a tag with a listing. Sent back on the next request, it gets a short "not modified"
@@ -542,14 +549,19 @@ it takes the same load off the search quota.
 | Today                            | 33 to 39 (on GitHub 18 to 24 REST calls and 15 search calls)                                                                                                                                             |
 | Per repository, with 6.3 and 6.4 | about 18: open issue listing 6, open proposal listing 6, runbook revision check 6. 6 more for a repository with 100 open issues or more, and one readings listing when the repository's proposals change |
 | GitHub, with 6.2 as well         | close to 0 for a quiet repository, if section 6.2 holds with minted tokens                                                                                                                               |
-| Combined requests, GitLab        | about 1: for 800 repositories one run is at least 20 requests for updated issues, 20 for in-progress issues, 37 for open proposals and 58 for head revisions                                             |
+| Combined requests, GitLab        | about 1.9 as built: 255 requests a run for 800 repositories. About 1 at the largest sizes that were answered: 135 requests a run. Both are broken down below                                             |
 
-These request counts take the largest sizes that were answered: 40 projects for open issues alone,
+At the largest sizes that were answered one run for 800 repositories is at least 20 requests for
+updated issues, 20 for in-progress issues, 37 for open proposals and 58 for head revisions. Those
+sizes are 40 projects for open issues alone,
 22 for open issues with open merge requests (used here for open proposals alone, which was not
 measured), 14 for head revisions, which is calculated from the refused request of 20. The build sets
 its sizes under the cut-off and with the filters it really uses (section 15), so the counts are
-somewhat higher. Each shape is its own request: the issue shapes are sent by the poll in the agent,
-the proposal shape by the broker's refresh.
+higher: with the sizes as built, 62 requests for either issue shape, about three times as many, 73
+for open proposals, about twice as many, and 58 for head revisions, the same. One run is then 255
+requests against 135, and at six runs an hour that is about 1.9 calls an hour for one repository.
+Each shape is its own request: the issue shapes are sent by the poll in the agent, the proposal
+shape by the broker's refresh.
 
 ## 7. Each job after the change
 
@@ -749,7 +761,8 @@ How the fifth row is reached: 5,000 less the reserve of 500 leaves 4,500 an hour
 2 has 3,600. One pass of the issue listing and the open proposal listing is two calls a repository:
 1,600 calls at 800, so a pass every 27 minutes. The second row takes the 12,500 an installation of
 that size has (section 3): priority 2 has 9,000 against 9,600 wanted. On the third row one run is
-about 135 requests in 10 minutes. The batch shapes can send several requests close together, and
+255 requests in 10 minutes with the sizes as built (section 6.5), 124 of them the issue poll's.
+The batch shapes can send several requests close together, and
 the budget's count for the minute (section 5) is what keeps them under 100 a minute.
 
 The runbook revision check is priority 3. On the fifth row it has 450 calls an hour and comes round
@@ -907,8 +920,12 @@ and the build pull request that depends on one settles it and reports the result
 
 ### Numbers to set from a measurement
 
-- The batch sizes per provider, measured with the shapes as the build uses them on GitLab: issues
-  updated since a time, open issues carrying a label, and open proposals alone.
+- The batch sizes per provider. Set for GitLab, from the requests the build sends, measured on
+  gitlab.com at 20 rows a project, the most a request may ask: a request scores 3, and for each
+  project 16 for either issue shape, 19 for open proposals and 15 for the head revision. The sizes
+  are 13 projects for either issue shape, 11 for open proposals and 14 for head revisions, which
+  keeps a request near 210 of the 250 allowed. They are constants in the GitLab provider
+  (`BATCH_SIZES`). Not measured: a self-managed GitLab, and very large projects.
 - How many calls at a time a walking job makes, and how many snapshots a run the runbook job
   takes.
 - The shares of priorities 3 and 4, how much allowance can be saved, and the default figure for a
@@ -939,14 +956,18 @@ parts of section 5 come with the work that moves a job onto it:
   nothing is held and the held series stays at 0. Each job names itself in the change that moves it.
 - The budget keeps one count and one window for each quota. A second limit on the same calls, as
   gitlab.com's minute beside its hour, is not kept. Every window is an hour except GitHub's search
-  quota, which is a minute. GitLab's window is set before the first job is named there.
+  quota and GitLab's quota, which are a minute: the limit GitLab's answers report is the limit of
+  the current minute. A reading is dropped at the end of the window the forge reported, which can
+  be seconds after the last call, so the two quota gauges of section 9 are absent from then until
+  the next answer.
 - A call is placed on a quota by its route before it is sent: search and GraphQL on GitHub, the
   main quota everywhere else. A route GitHub counts in a quota of its own that the provider does not
   name (code search, for one) is admitted against the main quota; its answer is not kept, because
   a reading is kept only under a quota name the provider declares.
 - `KUBEAGENTS_FORGE_CALLS_PER_HOUR` is read once, when the broker starts, and is one figure for
-  every forge that reports no quota. A value that is not a whole number from 1 to 1,000,000 is
-  logged once and the default of 1,000 is used.
+  every forge that reports no quota. It stays calls an hour on a quota with a shorter window,
+  which gets its part of the figure in each window until the forge reports a limit. A value that
+  is not a whole number from 1 to 1,000,000 is logged once and the default of 1,000 is used.
 - A refusal by the forge holds until the reset only when the forge reported nothing left. With
   calls left, which is how GitHub's secondary limits refuse, it holds for the growing wait.
 - Nothing reads the marker of a broker hold. The scan gate and the readings sweep would treat a

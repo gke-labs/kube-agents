@@ -930,6 +930,9 @@ func (b *Bridge) sendTurn(ctx context.Context, req *http.Request, body []byte, t
 			b.cfg.Logger.Warn("the API server refused the turn before it started, at its concurrent-run cap or while its gateway drains; retrying it",
 				"task", taskID, "turn", turn, "status", resp.StatusCode, "retry_for", giveUp.Sub(now).Round(time.Second))
 		}
+		if b.onRunCapWait != nil {
+			b.onRunCapWait()
+		}
 		select {
 		case <-ctx.Done():
 		case <-stopping.Done():

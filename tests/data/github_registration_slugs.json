@@ -1,0 +1,210 @@
+{
+  "_comment": [
+    "How the credential broker (gitops_workspace.extract_github_slug) and the gateway (a2a/memory brokerGitHubSlug) read a github-typed registration url.",
+    "broker is the slug the broker keys the entry by, or null when it skips the entry. gateway is the lower-cased owner/name the gateway counts, or null.",
+    "The gateway never counts a url the broker skips, and is narrower on purpose: a spelling with null here but a broker slug is one it leaves out, which fails closed.",
+    "agents/platform/scripts/test_gitops_workspace.py checks the broker column and a2a/memory/broker_github_slug_test.go the gateway column."
+  ],
+  "cases": [
+    {
+      "url": "https://github.com/acme/plans",
+      "broker": "acme/plans",
+      "gateway": "acme/plans"
+    },
+    {
+      "url": "https://github.com/Acme/Plans",
+      "broker": "Acme/Plans",
+      "gateway": "acme/plans"
+    },
+    {
+      "url": "https://github.com/acme/plans.git",
+      "broker": "acme/plans",
+      "gateway": "acme/plans"
+    },
+    {
+      "url": "https://github.com/acme/plans/",
+      "broker": "acme/plans",
+      "gateway": "acme/plans"
+    },
+    {
+      "url": "http://github.com/acme/plans",
+      "broker": "acme/plans",
+      "gateway": "acme/plans"
+    },
+    {
+      "url": "HTTPS://GitHub.com/acme/plans",
+      "broker": "acme/plans",
+      "gateway": "acme/plans"
+    },
+    {
+      "url": "github.com/acme/plans",
+      "broker": "acme/plans",
+      "gateway": "acme/plans"
+    },
+    {
+      "url": "GitHub.com/acme/plans",
+      "broker": "acme/plans",
+      "gateway": "acme/plans"
+    },
+    {
+      "url": "acme/plans",
+      "broker": "acme/plans",
+      "gateway": "acme/plans"
+    },
+    {
+      "url": " acme/plans ",
+      "broker": "acme/plans",
+      "gateway": "acme/plans"
+    },
+    {
+      "url": "acme/plans.git",
+      "broker": "acme/plans",
+      "gateway": "acme/plans"
+    },
+    {
+      "url": "https://www.github.com/acme/plans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://ssh.github.com/acme/plans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://ghe.example.com/acme/plans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://gitlab.com/acme/plans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "gitlab.com/acme/plans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://github.com/acme",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://github.com/acme/plans/tree",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://github.com//acme/plans",
+      "broker": "acme/plans",
+      "gateway": "acme/plans"
+    },
+    {
+      "url": "https://evil.example/github.com/acme/plans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://github.com.evil.example/acme/plans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "file:///github.com/acme/plans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://github.com/acme/..",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://github.com/acme/.git",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://github.com/-acme/plans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://github.com/acme/pl%61ns",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://github.com/acme/pl ans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "acme",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "acme/plans/extra",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "git@github.com:acme/plans.git",
+      "broker": "acme/plans",
+      "gateway": null
+    },
+    {
+      "url": "ssh://git@github.com/acme/plans",
+      "broker": "acme/plans",
+      "gateway": null
+    },
+    {
+      "url": "git://github.com/acme/plans",
+      "broker": "acme/plans",
+      "gateway": null
+    },
+    {
+      "url": "https://user@github.com/acme/plans",
+      "broker": "acme/plans",
+      "gateway": null
+    },
+    {
+      "url": "https://github.com:443/acme/plans",
+      "broker": "acme/plans",
+      "gateway": null
+    },
+    {
+      "url": "https://github.com/acme/plans?tab=x",
+      "broker": "acme/plans",
+      "gateway": null
+    },
+    {
+      "url": "https://github.com/acme/plans#readme",
+      "broker": "acme/plans",
+      "gateway": null
+    },
+    {
+      "url": "https://gİthub.com/acme/plans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "gİthub.com/acme/plans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://github.com/acme/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+      "broker": null,
+      "gateway": null
+    }
+  ]
+}

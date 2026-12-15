@@ -65,8 +65,12 @@ func RequestProjectQuery(ctx context.Context, nc *nats.Conn, req ProjectQueryReq
 // _parse_repos_json): a JSON array of {"type", "url"} objects. A missing or
 // empty list is empty. One that exists but can't be read, or holds anything
 // else (bare strings, an entry with no type or url, one repository per line,
-// JSON that isn't an array), is an error, so the gateway never counts a
-// repository visible that the broker would not let the planner read.
+// JSON that isn't an array), is an error. Of a list in that shape, it returns
+// the owner/name of each entry the broker keys for the planner's github.com
+// reads: typed exactly github, a url brokerGitHubSlug reads, on an install
+// whose GitHub host is github.com. Any other entry is left out, as the broker
+// leaves it out, so the gateway never counts a repository visible that the
+// broker would not let the planner read.
 func ConfiguredProjectRepos() ([]string, error) {
 	_, _, projectPath := gitopsStateFilePaths()
 	raw, err := readFileViaRoot(projectPath)
@@ -76,51 +80,54 @@ func ConfiguredProjectRepos() ([]string, error) {
 		}
 		return nil, err
 	}
-	return parseRepoListStrict(raw, errProjectReposShape)
+	return parseProjectReposStrict(raw, configuredGitHubHost())
 }
 
-// errProjectReposShape and errManagedReposShape are a list value that isn't
-// a JSON array of {"type", "url"} objects. They name no part of the value.
-var (
-	errProjectReposShape = errors.New("project_repos is not a JSON array of {type, url} objects")
-	errManagedReposShape = errors.New("managed_repos is not a JSON array of {type, url} objects")
-)
+// errProjectReposShape is a project_repos value that isn't a JSON array of
+// {"type", "url"} objects. It names no part of the value.
+var errProjectReposShape = errors.New("project_repos is not a JSON array of {type, url} objects")
 
-// parseRepoListStrict is each entry's url, or errShape when any entry, or the
-// value as a whole, is outside the broker's shape (gitops_workspace.py
-// _parse_repos_json): a JSON array of objects with a non-empty string type
-// and url.
-func parseRepoListStrict(raw []byte, errShape error) ([]string, error) {
+// parseProjectReposStrict is the owner/name of each entry the broker keys for
+// github.com reads on an install whose GitHub host is installHost, or
+// errProjectReposShape when any entry, or the value as a whole, is outside the
+// broker's shape.
+func parseProjectReposStrict(raw []byte, installHost string) ([]string, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, nil
 	}
 	var items []json.RawMessage
 	if trimmed[0] != '[' || json.Unmarshal(trimmed, &items) != nil {
-		return nil, errShape
+		return nil, errProjectReposShape
 	}
 	urls := make([]string, 0, len(items))
 	for _, item := range items {
 		var entry map[string]any
 		if json.Unmarshal(item, &entry) != nil || entry == nil {
-			return nil, errShape
+			return nil, errProjectReposShape
 		}
 		repoType, _ := entry["type"].(string)
 		url, _ := entry["url"].(string)
 		if strings.TrimSpace(repoType) == "" || strings.TrimSpace(url) == "" {
-			return nil, errShape
+			return nil, errProjectReposShape
 		}
-		urls = append(urls, strings.TrimSpace(url))
+		// The broker keys every other type under that type, and the GitHub
+		// forge never asks for it; it skips a github.com slug on an install
+		// with another GitHub host, and a github entry whose url isn't a
+		// github.com owner/name.
+		if repoType != githubRepoType || installHost != githubCanonicalHost {
+			continue
+		}
+		if slug := brokerGitHubSlug(url); slug != "" {
+			urls = append(urls, slug)
+		}
 	}
 	return urls, nil
 }
 
 // ConfiguredManagedRepos reads /etc/gitops/managed_repos (GITOPS_STATE_PATH
-// moves it), the install's managed repository list, in the broker's shape
-// alone, as ConfiguredProjectRepos reads its list: a missing or empty list is
-// empty, and one that can't be read or holds any other shape is an error. The
-// operator writes the list as {type, url} objects, so its value reads as
-// before. The curator's own role resolution reads the file its own way.
+// moves it), the install's managed repository list. A missing list is empty,
+// and one that exists but can't be read is an error.
 func ConfiguredManagedRepos() ([]string, error) {
 	managedPath, _, _ := gitopsStateFilePaths()
 	raw, err := readFileViaRoot(managedPath)
@@ -130,5 +137,6 @@ func ConfiguredManagedRepos() ([]string, error) {
 		}
 		return nil, err
 	}
-	return parseRepoListStrict(raw, errManagedReposShape)
+	entries, _ := parseRepoStateEntries(raw)
+	return entries, nil
 }

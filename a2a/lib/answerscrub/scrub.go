@@ -595,8 +595,9 @@ func Scrub(text string, seen *Seen) string {
 	// read from the text as given and as the seen pass leaves it (#9536).
 	redacted := seen.Redact(text)
 	out := scrubLastStepOf(scrubInlineJoinedJWTs(redacted), lastStepTexts{parts: jwtJoinedParts(text)})
-	given, after := lastStepParts(text), lastStepParts(redacted)
-	return scrubGluedAuthorizationLast(out, lastStepTexts{creds: append(given.creds, after.creds...), gluedAuth: given.gluedAuth || after.gluedAuth})
+	given, glued := gluedAuthorizationCredentials(text)
+	after, gluedAfter := gluedAuthorizationCredentials(redacted)
+	return scrubGluedAuthorizationLast(out, lastStepTexts{creds: append(given, after...), gluedAuth: glued || gluedAfter})
 }
 
 var (

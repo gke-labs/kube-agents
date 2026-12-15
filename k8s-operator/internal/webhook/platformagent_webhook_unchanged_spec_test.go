@@ -25,7 +25,7 @@ import (
 // gke-labs/kube-agents#9279). The operator's own writes are such updates: its
 // finalizer add and its bus annotations. Refusing them kept the finalizer off,
 // and the reconcile stopped before it wrote the condition that names the
-// entry. An entry held at admission alone, such as a privileged sidecar,
+// entry. Any other refusal, such as a volume under the bus token's name,
 // still refuses the update. A change to the spec is checked in full.
 func TestAnUpdateThatLeavesTheSpecAsStoredIsAdmittedWithWarnings(t *testing.T) {
 	ctx := context.Background()
@@ -60,14 +60,24 @@ func TestAnUpdateThatLeavesTheSpecAsStoredIsAdmittedWithWarnings(t *testing.T) {
 		}, "spec.deployment.extraVolumes[0].name", false},
 		{"a privileged sidecar", &agentv1alpha1.DeploymentSpec{
 			Sidecars: []corev1.Container{privileged},
-		}, "spec.deployment.sidecars[0].securityContext.privileged", false},
+		}, "spec.deployment.sidecars[0].securityContext.privileged", true},
+		{"an init container that adds a capability", &agentv1alpha1.DeploymentSpec{
+			InitContainers: []corev1.Container{{Name: "setup", Image: "example.com/setup:1",
+				SecurityContext: &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"NET_ADMIN"}}}}},
+		}, "spec.deployment.initContainers[0].securityContext.capabilities.add", true},
+		{"a projected volume sourcing an inference key Secret", &agentv1alpha1.DeploymentSpec{
+			SidecarVolumes: []corev1.Volume{{Name: "keys", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+				{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}}},
+				{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "litellm-caller-keys"}}},
+			}}}}},
+		}, "spec.deployment.sidecarVolumes[0].projected.sources[1].secret.name", true},
 		{"a sensitive environment variable", &agentv1alpha1.DeploymentSpec{
 			Env: []corev1.EnvVar{{Name: "API_SERVER_KEY", Value: "x"}},
 		}, "spec.deployment.env[0].name", true},
-		{"a hostPath volume beside a privileged sidecar", &agentv1alpha1.DeploymentSpec{
-			ExtraVolumes: []corev1.Volume{{Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var"}}}},
+		{"a privileged sidecar beside a volume under the bus token's volume name", &agentv1alpha1.DeploymentSpec{
+			ExtraVolumes: []corev1.Volume{{Name: "a2a-bus-token", VolumeSource: emptyDir}},
 			Sidecars:     []corev1.Container{privileged},
-		}, "spec.deployment.sidecars[0].securityContext.privileged", false},
+		}, "spec.deployment.extraVolumes[0].name", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stored := gatewayVolumesTestAgent(tc.dep)

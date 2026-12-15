@@ -615,7 +615,7 @@ class SandboxYqFromSourceTest(unittest.TestCase):
             (self._INSTALL, '    chmod -R u+w "${MODULE_CACHE}" && echo "package main" > "${MODULE_CACHE}/${YQ_MODULE}@v${YQ_VERSION}/x.go" && \\\n' + self._INSTALL),
             (self._DEPS, self._DEPS + "    true; \\\n"),
             ("    mkdir -p /out && \\\n", "    mkdir -p /out && : > /out/yq && \\\n"),
-            ("        exit 1; \\\n    fi\n\n# The image continues here", "        exit 1; \\\n    fi; cp /bin/busybox /out/yq\n\n# The image continues here"),
+            ("        exit 1; \\\n    fi\n\n# helm, leeway, and tofu", "        exit 1; \\\n    fi; cp /bin/busybox /out/yq\n\n# helm, leeway, and tofu"),
             ("RUN YQ_MODULE=github.com/mikefarah/yq/v4 &&", "RUN --mount=type=bind,target=/go/pkg/mod YQ_MODULE=github.com/mikefarah/yq/v4 &&"),
         ):
             with self.subTest(new=new):

@@ -249,6 +249,30 @@ def test_a_near_miss_outranks_the_same_checks_other_findings():
     assert note.startswith(f" (its finding ids: {near}, ")
 
 
+def test_the_phrase_miss_lists_its_near_miss_first(root):
+    """The call site, not only the helper: the missed phrase reaches the ordering."""
+    filler = tuple(f"probes-liveness.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5))
+    near = "blocking-pdb.evals-36-us-central1.seeded-upgrade.poddisruptionbudget-pinned-batch-76dea3"
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(*filler, near))
+    result = _verify(required_finding_phrases=["poddisruptionbudget-pinned-batch-runner"])
+    assert result.status == "fail"
+    assert f"(its finding ids: {near}, " in result.reason
+
+
+def test_the_finding_block_miss_lists_its_near_miss_first(root):
+    filler = tuple(f"probes-liveness.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5))
+    near = "blocking-pdb.evals-36-us-central1.seeded-upgrade.poddisruptionbudget-pinned-batch-76dea3"
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(*filler, near))
+    result = _verify(required_finding_phrases=[], finding={"id_contains": ["blocking-pdb.", "poddisruptionbudget-pinned-batch-runner"]})
+    assert result.status == "fail"
+    assert f"(its finding ids: {near}, " in result.reason
+
+
+def test_exactly_the_cap_lists_every_id_and_no_count():
+    ids = [f"no-pdb.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED)]
+    assert verifiers.stored_ids_note(ids) == " (its finding ids: " + ", ".join(ids) + ")"
+
+
 def test_a_blank_id_is_shown_as_such():
     assert verifiers.stored_ids_note(["", "no-pdb.a.b.c"]) == " (its finding ids: <no id>, no-pdb.a.b.c)"
 
@@ -495,6 +519,75 @@ def test_gap_phrases_are_graded_after_the_finding_phrases(root):
     result = _verify_envelope(root, required_finding_phrases=["not-there"], required_gap_phrases=["token-sidecar"])
     assert result.status == "fail"
     assert "not-there" in result.reason
+
+
+# A collector note for a lasting posture, as `finish` copies it onto the document's target.
+SET_ASIDE_NOTE = ("§2.14 (unbound-sa-automount) was set aside: RoleBinding/seeded-sa-group-grant/"
+                  "eval-sa-group-view grants a role to every ServiceAccount by group")
+
+
+def _scope(*notes):
+    return {"clusters": [{"name": f"c{i}", **({"notes": note} if note else {})} for i, note in enumerate(notes)]}
+
+
+def _store_with_scope(root, scope, extra=None):
+    _store(root, finished=STARTED + timedelta(minutes=12))
+    path = root / AUDIT / "no_forge" / "local" / "latest.json"
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    envelope["document"]["scope"] = scope
+    envelope.update(extra or {})
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+
+
+def test_required_note_phrases_pass_when_one_target_note_holds_them_all(root):
+    _store_with_scope(root, _scope("", SET_ASIDE_NOTE))
+    result = _verify_envelope(root, required_note_phrases=["unbound-sa-automount", "eval-sa-group-view"])
+    assert result.status == "pass", result.reason
+    assert result.raw["stored"][0]["target_notes"] == [SET_ASIDE_NOTE]
+
+
+def test_note_phrases_split_across_two_targets_fail(root):
+    _store_with_scope(root, _scope("unbound-sa-automount held back", "eval-sa-group-view noted"))
+    result = _verify_envelope(root, required_note_phrases=["unbound-sa-automount", "eval-sa-group-view"])
+    assert result.status == "fail"
+    assert "no one target's notes hold all of" in result.reason
+
+
+@pytest.mark.parametrize("scope", [None, {}, _scope("", "")])
+def test_no_target_note_fails_the_note_phrases(root, scope):
+    _store_with_scope(root, scope)
+    result = _verify_envelope(root, required_note_phrases=["unbound-sa-automount"])
+    assert result.status == "fail"
+    assert "no target in its document carries notes" in result.reason
+
+
+def test_a_note_phrase_in_a_gap_alone_does_not_pass(root):
+    """The phrases a gap carries are not a note: the two fields are read apart."""
+    _store_with_scope(root, _scope(""), {"coverage_gaps": [SET_ASIDE_NOTE]})
+    result = _verify_envelope(root, required_note_phrases=["eval-sa-group-view"])
+    assert result.status == "fail"
+
+
+def test_a_forbidden_gap_phrase_in_an_entry_fails_naming_it(root):
+    _store_with_scope(root, _scope(SET_ASIDE_NOTE), {"coverage_gaps": [f"c1: partially audited; {SET_ASIDE_NOTE}"]})
+    result = _verify_envelope(
+        root, required_note_phrases=["eval-sa-group-view"], forbidden_gap_phrases=["eval-sa-group-view"]
+    )
+    assert result.status == "fail"
+    assert "an entry of its coverage_gaps holds ['eval-sa-group-view']" in result.reason
+
+
+@pytest.mark.parametrize("gaps", [None, [], ["seeded-b: unreachable"]])
+def test_forbidden_gap_phrases_pass_when_no_entry_holds_them(root, gaps):
+    _store_with_scope(root, _scope(SET_ASIDE_NOTE), {"coverage_gaps": gaps})
+    result = _verify_envelope(root, forbidden_gap_phrases=["eval-sa-group-view"])
+    assert result.status == "pass", result.reason
+
+
+@pytest.mark.parametrize("field", ["forbidden_gap_phrases", "required_note_phrases"])
+def test_an_empty_note_or_forbidden_gap_phrase_is_refused_at_load(field):
+    with pytest.raises(ValueError, match=f"{field} entries must not be empty"):
+        AuditReportStoredVerifier(type="audit_report_stored", audit=AUDIT, **{field: [" "]})
 
 
 def test_without_gap_phrases_the_gaps_are_not_read(root):
@@ -1178,6 +1271,18 @@ SCHEDULED_RUN_CASES = {
         "overrequest.acme-us-central1-a-seeded-a.seeded-family.deployment-calibration",
         ["overrequest.acme-us-central1-a-seeded-a.seeded-cpu-cycle.deployment-cpu-burst",
          "probes-liveness.acme-us-central1-a-seeded-a.seeded-family.deployment-calibration"],
+    ),
+    "fleet-audit-scheduled-gce-compute-run-files-the-finding": (
+        "gce-compute-fleet-audit",
+        "gce-startup-script-status.acme._.computeinstance-us-central1-a-startup-fail-seeded",
+        ["gce-startup-script-status.acme._.snapshot-declared-orphan-snap-seeded",
+         "orphaned-snapshots.acme._.computeinstance-us-central1-a-startup-fail-seeded"],
+    ),
+    "fleet-audit-scheduled-ai-security-run-files-the-finding": (
+        "ai-security-audit",
+        "model-credential-plaintext-env.acme-us-central1-platform-agent-host.eval-ai-sched.deployment-eval-vllm-serving",
+        ["model-credential-plaintext-env.acme-us-central1-platform-agent-host.seeded-debug.deployment-eval-vllm-serving",
+         "model-image-floating-tag.acme-us-central1-platform-agent-host.eval-ai-sched.deployment-eval-vllm-serving"],
     ),
 }
 
