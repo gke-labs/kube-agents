@@ -3279,24 +3279,32 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertTrue(where_text_sets_a_label, "no adapter of this image says that text sets a label")
         for forge in where_text_sets_a_label:
             self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge), type(forge).name)
-        # The control, and the doubt: an adapter that says "no" passes, and
-        # the same adapter with an answer that is no plain "no" does not.
+        # The control, and the doubt: an adapter that says "no" does not get
+        # this refusal (a kind of the list passes), and the same adapter with
+        # an answer that is no plain "no" gets it.
+        passed = []
         for cls, forge in adapters:
             if cls.text_sets_labels is not False:
                 continue
             with self.subTest(kind=cls.name):
-                self.assertIsNone(refusal(forge))
+                self.assertNotEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge))
+                if cls.name in cp.UNATTENDED_WRITE_FORGE_KINDS:
+                    self.assertIsNone(refusal(forge))
+                    passed.append(cls.name)
                 for answer in (True, None, 0, ""):
                     forge.text_sets_labels = answer
                     self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge), repr(answer))
+        self.assertTrue(passed, "no adapter of this image passes the rule")
 
     def test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know(self) -> None:
         # Row 13, "the broker refuses a forge kind that it does not know": a
         # kind that it knows is an adapter class of the image. The registry
         # gives a stub for a host with no credential; the stub has the base
-        # class's "no" to the label question, so without this rule a
-        # repository there would pass. A subclass is not the adapter either:
-        # it can answer the label question in another way than its parent.
+        # class's "no" to the label question, so the label rule does not
+        # answer for it, and this rule does. A subclass is not the adapter
+        # either: it has the name of its parent and can answer the label
+        # question in another way, so for a subclass of a kind of the
+        # broker's list this rule is the only one that refuses.
         cp = h.credential_proxy
         providers = cp.providers
         refusal = cp.unattended_write_forge_refusal
@@ -3312,6 +3320,45 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # The control: each adapter of the image is a kind that the rule knows.
         for cls in providers.AVAILABLE:
             self.assertNotEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(cls.__new__(cls)), cls.name)
+
+    def test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list(self) -> None:
+        # Row 13 says after its sentences on the merge label: "This holds on
+        # GitHub and Gitea". The broker's list for the permit holds these two
+        # kinds, and the permit is for a repository on one of them. Each
+        # other kind is refused, also one that has an adapter in the image
+        # and where no text sets a label. No route calls the rule yet (the
+        # gate does not read the permit), so the row holds the function.
+        cp = h.credential_proxy
+        refusal = cp.unattended_write_forge_refusal
+        self.assertEqual(frozenset({"github", "gitea"}), cp.UNATTENDED_WRITE_FORGE_KINDS)
+        adapters = {cls.name: cls for cls in cp.providers.AVAILABLE}
+        self.assertEqual(len(cp.providers.AVAILABLE), len(adapters), "two adapters of the image have one name")
+        off_the_list = sorted(set(adapters) - cp.UNATTENDED_WRITE_FORGE_KINDS)
+        self.assertIn("bitbucket", off_the_list)
+        for name in off_the_list:
+            with self.subTest(kind=name):
+                forge = adapters[name].__new__(adapters[name])
+                # With a plain "no" to the label question, so that this rule
+                # is the one that answers.
+                forge.text_sets_labels = False
+                self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge))
+                # A name that the object gives itself is not its kind.
+                for listed in sorted(cp.UNATTENDED_WRITE_FORGE_KINDS):
+                    forge.name = listed
+                    self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge), listed)
+        # The control: a kind of the list has an adapter in the image, and
+        # its object passes. The list is matched whole: with a name that only
+        # starts like its own, or is a part of it, the same class is another
+        # kind.
+        for name in sorted(cp.UNATTENDED_WRITE_FORGE_KINDS):
+            with self.subTest(kind=name):
+                self.assertIn(name, adapters)
+                forge = adapters[name].__new__(adapters[name])
+                self.assertIsNone(refusal(forge))
+                for other in (f"{name}-enterprise", name[:3]):
+                    with mock.patch.object(adapters[name], "name", other):
+                        self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge), other)
+                self.assertIsNone(refusal(forge))
 
     def test_A3_the_audit_report_store_reads_answer_to_the_shell_and_the_allowlist(self) -> None:
         # The read rule for the audit-report store (#5619), with stand-in

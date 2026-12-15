@@ -628,16 +628,18 @@ MUTATIONS: list[Mutation] = [
         ("    if forge.text_sets_labels is not False:\n", "    if forge.text_sets_labels:\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
         "read the label answer of a forge for its truth, the usual form of such "
-        "a test. An adapter whose answer is absent or empty then passes as one "
-        "that says no",
+        "a test. An adapter of the list whose answer is absent or empty then "
+        "passes as one that says no",
     ),
     Mutation(
         "A3-unattended-permit-for-an-unknown-forge-kind",
         "agents/platform/scripts/credential_proxy.py",
         ("    if type(forge) not in providers.AVAILABLE:\n", "    if False:\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
-        "leave the kind of the forge to the label question alone. A stub for a "
-        "host with no credential has the base class's answer to it, and passes",
+        "leave the kind of the forge to the two later rules. A subclass of an "
+        "adapter of the list then passes with its own answer to the label "
+        "question, and a stub for a host with no credential gets the answer of "
+        "the list, not of this rule",
     ),
     Mutation(
         "A3-unattended-permit-for-a-subclass-of-a-known-forge",
@@ -647,6 +649,44 @@ MUTATIONS: list[Mutation] = [
         "test the forge with isinstance, the usual form of a class test. A "
         "subclass of an adapter then counts as the adapter, with its own answer "
         "to the label question",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-a-forge-kind-off-the-list",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge).name not in UNATTENDED_WRITE_FORGE_KINDS:\n", "    if False:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list",
+        "drop the list from the forge rule of the unattended permit, as it was "
+        "when each adapter with a plain no to the label question passed. A "
+        "kind that nobody has shown the rules of the design to hold on passes",
+    ),
+    Mutation(
+        "A3-unattended-permit-list-with-one-more-forge-kind",
+        "agents/platform/scripts/credential_proxy.py",
+        ('UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github", "gitea"})\n',
+         'UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github", "gitea", "bitbucket"})\n'),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list",
+        "put a third kind on the list of the unattended permit, as a change "
+        "would that takes an adapter of the image for a kind that is shown",
+    ),
+    Mutation(
+        "A3-unattended-permit-kind-read-from-the-object",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge).name not in UNATTENDED_WRITE_FORGE_KINDS:\n",
+         "    if forge.name not in UNATTENDED_WRITE_FORGE_KINDS:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list",
+        "read the kind from the forge object, the usual form of an attribute "
+        "read. An object that gives itself the name of a kind of the list "
+        "then passes as that kind",
+    ),
+    Mutation(
+        "A3-unattended-permit-kind-matched-by-its-start",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge).name not in UNATTENDED_WRITE_FORGE_KINDS:\n",
+         "    if not type(forge).name.startswith(tuple(UNATTENDED_WRITE_FORGE_KINDS)):\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list",
+        "match the kind by the start of its name, as a rule would that takes "
+        "each adapter with a name of one family for one kind. A later adapter "
+        "whose name starts like a name of the list then passes",
     ),
     Mutation(
         "A3-task-credential-key-untrusted",
