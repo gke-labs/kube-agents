@@ -183,6 +183,7 @@ func reservedProfileServiceAccounts(agent *agentv1alpha1.PlatformAgent) map[stri
 		scopePublisherName(agent):             "the scope publisher's ServiceAccount, the broker's scope caller",
 		a2aDispatcherName(agent):              "the profile dispatcher's ServiceAccount, which carries its bus principal and Jobs RBAC",
 		teamsInboundName(agent):               "the Teams inbound receiver's ServiceAccount, the broker's teams-inbound caller",
+		webConsoleServiceAccountName(agent):   "the web console's ServiceAccount, which carries its bus principal",
 	}
 }
 
@@ -491,6 +492,38 @@ func ReservedServiceAccountOverride(agent *agentv1alpha1.PlatformAgent) string {
 		}
 	}
 	return ""
+}
+
+// restrictedServiceAccountNames are ServiceAccount names the broker may not
+// run as: the names of the cluster's own highest-privilege identities.
+var restrictedServiceAccountNames = map[string]bool{
+	"cluster-admin": true,
+	"system:admin":  true,
+}
+
+// RestrictedServiceAccountName reports whether spec.security.serviceAccountName
+// may not be name. One rule for both: the webhook refuses such a name at
+// admission, and RestrictedServiceAccountOverride parks the reconcile before
+// any ServiceAccount is written, as ReservedServiceAccountOverride does. It is
+// a name check, not RBAC enforcement.
+func RestrictedServiceAccountName(name string) bool {
+	return restrictedServiceAccountNames[name]
+}
+
+// RestrictedServiceAccountMessage is the refusal for a restricted name, the
+// same text from the webhook and the controller.
+func RestrictedServiceAccountMessage(name string) string {
+	return fmt.Sprintf("binding to privileged service account %q is forbidden", name)
+}
+
+// RestrictedServiceAccountOverride returns why spec.security.serviceAccountName
+// names a ServiceAccount the broker may not run as (RestrictedServiceAccountName),
+// or "" when it does not.
+func RestrictedServiceAccountOverride(agent *agentv1alpha1.PlatformAgent) string {
+	if agent.Spec.Security == nil || !RestrictedServiceAccountName(agent.Spec.Security.ServiceAccountName) {
+		return ""
+	}
+	return RestrictedServiceAccountMessage(agent.Spec.Security.ServiceAccountName)
 }
 
 // operatorServiceAccountNames are the ServiceAccounts the operator mints for its

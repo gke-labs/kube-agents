@@ -68,6 +68,11 @@ LARGE_ENTRY_COUNT = 1200
 TOO_LARGE_ENTRY_COUNT = 1500
 # The most bytes of one artifact file the assignee's host hands on (kube-agents-robot, `MAX_FILE_BYTES`).
 MAX_ARTIFACT_FILE_BYTES = 65536
+# Linux default pipe buffer capacity (64 KiB) plus grep's line-number prefixes and open-issue
+# listings long enough to exceed a pipe buffer when extracting the first line.
+PIPE_CAPACITY_BYTES = 65536
+MANY_OPEN_ISSUES_COUNT = 20000
+MANY_BAD_ENTRY_LINES = 5500
 # Shard lines enough to carry the issue body past what the assignee reads.
 MANY_SHARDS = 400
 OPEN_ISSUE_STEPS = (
@@ -310,6 +315,27 @@ class OpenPythonTestDurationsIssueTest(unittest.TestCase):
             with self.subTest(line=line):
                 self.re_record(RE_RECORDED + line)
                 self.assert_refused_before_anything_ran(self.run_script(), "a path outside the repository")
+
+    def test_many_bad_or_outside_lines_report_the_first_and_do_not_die_on_sigpipe(self):
+        bad_entries = "12 x.py\n" * MANY_BAD_ENTRY_LINES
+        outside_entries = "12\t/x.py\n" * MANY_BAD_ENTRY_LINES
+        for entries, message, first_match in (
+            (bad_entries, "a line the recorder does not write", "1:12 x.py"),
+            (outside_entries, "a path outside the repository", "1:12\t/x.py"),
+        ):
+            with self.subTest(message=message):
+                recorded = shards.DURATIONS_HEADER + entries
+                self.assertLess(len(recorded), MAX_ARTIFACT_FILE_BYTES)
+                # grep -n prefixes `<line>:` to every matching line, carrying the multi-line match
+                # past the 64 KiB kernel pipe buffer while the file stays within MAX_ARTIFACT_FILE_BYTES.
+                grep_output_bytes = sum(
+                    len(f"{idx}:{line}\n") for idx, line in enumerate(entries.splitlines(), start=1)
+                )
+                self.assertGreater(grep_output_bytes, PIPE_CAPACITY_BYTES)
+                self.re_record(recorded)
+                result = self.run_script()
+                self.assert_refused_before_anything_ran(result, message)
+                self.assertIn(first_match, result.stderr.splitlines())
 
     def test_a_path_with_a_part_that_starts_with_a_dot_is_taken(self):
         self.re_record(shards.DURATIONS_HEADER + "100\t.agents/skills/x/test_a.py\n90\ttests/a..b/test_b.py\n")
@@ -713,6 +739,16 @@ class OpenPythonTestDurationsIssueTest(unittest.TestCase):
     def test_with_two_open_issues_it_rewrites_the_first_and_opens_no_other(self):
         self.re_record()
         result = self.run_script(STUB_OPEN_ISSUES="4242\n17\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (edit,) = self.gh_calls("gh issue edit")
+        self.assertIn("gh issue edit 4242 ", edit)
+        self.assertFalse(self.gh_calls("gh issue create"))
+
+    def test_with_many_open_issues_past_the_pipe_buffer_it_rewrites_the_first_without_sigpipe(self):
+        self.re_record()
+        listed = "4242\n" + "".join(f"{10000 + i}\n" for i in range(MANY_OPEN_ISSUES_COUNT))
+        self.assertGreater(len(listed), PIPE_CAPACITY_BYTES)
+        result = self.run_script(STUB_OPEN_ISSUES=listed)
         self.assertEqual(result.returncode, 0, result.stderr)
         (edit,) = self.gh_calls("gh issue edit")
         self.assertIn("gh issue edit 4242 ", edit)

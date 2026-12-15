@@ -1,0 +1,382 @@
+{
+  "_comment": [
+    "Plan records (a2a/memory/plan.go), each as the Markdown file a project repository would hold at knowledge/plan/.",
+    "valid is whether the curator indexes it and decision_memory.py validate passes it; project is whether the file is read from a project repository.",
+    "a2a/memory/plan_test.go and agents/platform/skills/decision-memory/scripts/test_decision_memory.py both run every row.",
+    "Spellings the two YAML readers take differently (1e2 as a number, for one) are left out."
+  ],
+  "cases": [
+    {
+      "name": "the design's example",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "proposed, its first phase approved",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: proposed\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "done, every phase approved",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: done\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "abandoned before any approval",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: abandoned\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a quiet-for days written as 7.0",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7.0\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "record-active and issue-closed gates",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: record-active\n    ref: LES-2026-031\n  - kind: issue-closed\n    ref: acme/gitops#312\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "six phases, one with eight gate items",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: p0\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#1\n  - kind: pr-merged\n    ref: acme/gitops#2\n  - kind: pr-merged\n    ref: acme/gitops#3\n  - kind: pr-merged\n    ref: acme/gitops#4\n  - kind: pr-merged\n    ref: acme/gitops#5\n  - kind: pr-merged\n    ref: acme/gitops#6\n  - kind: pr-merged\n    ref: acme/gitops#7\n  - kind: pr-merged\n    ref: acme/gitops#8\n- name: p1\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#11\n- name: p2\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#21\n- name: p3\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#31\n- name: p4\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#41\n- name: p5\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#51\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "no status, so active",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a project role the file declares",
+      "valid": true,
+      "project": false,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\nrole: project\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "refs with spaces around them",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: ' acme/gitops#310 '\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "outside a project repository",
+      "valid": false,
+      "project": false,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a decision id",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: DEC-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a status a plan doesn't take",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: retired\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a status that isn't text",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: false\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "an id with six digits after the year",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-123456\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "an id with seven digits after the year",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-1234567\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "an id quoted with spaces around it",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: ' PLN-2026-014 '\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "an id with digits that aren't ASCII",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-٠١٤\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a record-active ref with digits that aren't ASCII",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n  - kind: record-active\n    ref: DEC-2026-٠١٢\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "no intent",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a blank intent",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: '  '\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "an intent that is a number",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: 7\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a blank title",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: ' '\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "no sources",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a free-form source",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- the incident channel\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "no phases",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "an empty phase list",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases: []\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "phases as a mapping",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n  staging:\n    approved: true\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "seven phases",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: p0\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#1\n- name: p1\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#1\n- name: p2\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#1\n- name: p3\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#1\n- name: p4\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#1\n- name: p5\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#1\n- name: p6\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#1\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a phase that is text",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n- canary\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a phase with no name",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "two phases with one name",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: staging\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "approved written as text",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: 'true'\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "approved left out",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "an approver key",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n  approver: alice\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "an empty gate",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate: []\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "nine gate items",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#1\n  - kind: pr-merged\n    ref: acme/gitops#2\n  - kind: pr-merged\n    ref: acme/gitops#3\n  - kind: pr-merged\n    ref: acme/gitops#4\n  - kind: pr-merged\n    ref: acme/gitops#5\n  - kind: pr-merged\n    ref: acme/gitops#6\n  - kind: pr-merged\n    ref: acme/gitops#7\n  - kind: pr-merged\n    ref: acme/gitops#8\n  - kind: pr-merged\n    ref: acme/gitops#9\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a gate kind outside the closed set",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: ci-green\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a gate item that is text",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n  - wait a week\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a pr-merged ref with no number",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a pr-merged ref that is a url",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: https://github.com/acme/gitops/pull/311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a pr-merged item with days",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n    days: 3\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a gate item with a url key",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n    url: x\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a record-active ref to a plan",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: record-active\n    ref: PLN-2026-001\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "quiet-for for zero days",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 0\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "quiet-for for 366 days",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 366\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "quiet-for for 7.5 days",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7.5\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "quiet-for days as text",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: '7'\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "quiet-for days as a bool",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: true\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "quiet-for with no days",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "quiet-for with no cites",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "quiet-for citing PR 0",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#0\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "quiet-for citing a lesson id",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: LES-2026-031\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "quiet-for with a ref",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n    ref: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a phase approved after an unapproved one",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: proposed\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "active with its first phase unapproved",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "done with its first phase unapproved",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: done\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "a decision in the plan directory",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: decision\nid: DEC-2026-014\ntitle: A decision\nstatus: active\nscope:\n  paths:\n  - apps/\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "frontmatter that doesn't parse",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\nphases: [\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "unquoted dates as the title, intent and a phase name",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: 2026-12-12\nstatus: active\ndate: '2026-12-12'\nintent: 2026-12-12T10:00:00Z\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: 2026-1-5\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "two phase names that are one date spelled two ways",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: 2026-1-5\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: 2026-01-05\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "quiet-for days past float's range",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    }
+  ]
+}

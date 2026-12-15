@@ -33,8 +33,10 @@ const PeopleBucket = "people"
 // is the only writer.
 const ScheduledReportsBucket = "SCHEDULED_REPORTS"
 
-// ScheduleThreadsBucket is the KV bucket holding the home-channel thread each
-// schedule posts into for one UTC day, keyed <jobKey>.<YYYY-MM-DD>
+// ScheduleThreadsBucket is the KV bucket holding the thread each schedule
+// posts into for one UTC day, keyed <jobKey>.<YYYY-MM-DD> in the home channel
+// and, in a schedule's destination, the same with a digest of the platform
+// and channel after it
 // (docs/designs/scheduling-on-profiles.md section 4, item 3). Provisioned by
 // the deployment with a 48-hour max age, so a day's entry outlives its day
 // and then goes; kept in the bucket rather than in memory so a gateway
@@ -55,6 +57,15 @@ const NotifyThreadsBucket = "NOTIFY_THREADS"
 // writes, for a schedule change awaiting the confirm of the person who asked
 // for it. History 1 and a 1h max age, so nothing it holds outlives an hour.
 const ScheduleProposalsBucket = "SCHEDULE_PROPOSALS"
+
+// EventReportsBucket is the KV bucket holding one record per finished run of
+// an event trigger (every trigger source but schedule), keyed
+// <jobKey>.<taskID> like ScheduledReportsBucket and holding the same record
+// (a2a/gateway/event_reports.go). It is its own bucket so a burst of event
+// runs can fill it without refusing a schedule's record: both are
+// discard=new. Provisioned by the deployment with a 14-day max age; the
+// gateway's user is the only reader and writer.
+const EventReportsBucket = "EVENT_REPORTS"
 
 // KV returns a handle to the named KV bucket on the client's current
 // connection. Handles bind to that connection and do not survive a terminal

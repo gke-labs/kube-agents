@@ -246,6 +246,24 @@ It does not reach cert-manager, which this chart never renders and which
 `operator.webhooks.enabled` requires you to have installed already. Pull that
 one from the mirror through its own chart's values.
 
+### Shipped profile images by digest
+
+A release of the chart records the digest of each shipped profile's persona
+and worker image (`release-digests.yaml`, written by the release stamp in
+`scripts/release/common.sh`). It then renders those images as
+`repository:tag@sha256:<digest>` when the profile keeps the chart's own
+repository and sets no tag, and the image tag in effect
+(`platformAgent.deployment.image.tag`, else the chart's `appVersion`) is the
+chart's `appVersion` exactly. Anything else renders `repository:tag`, as before.
+A chart from a checkout of `main` records no digests. The digests come from that
+file, not from values, so no `--set` can supply one.
+
+Under `global.imageRegistry` the repository is rewritten to the mirror and the
+digest kept. Set `global.imageRegistryKeepsDigest: false` when the mirror's
+copies have other digests. Each `AgentProfile` carries a
+`kubeagents.x-k8s.io/image-pin` annotation saying which images are pinned and
+why the others are not, and the install notes say the same.
+
 ### A2A NATS bus images (`a2aBus.images`)
 
 The operator renders the A2A NATS bus for every install: the nats-server
@@ -735,8 +753,9 @@ selects the LiteLLM pods so the console can read each replica's token and spend
 counters. `webConsole.agentIdentity.gcpServiceAccount` and `.roles` record the
 agent's Google Cloud identity for the console's About panel; the Terraform
 composition fills them from the IAM module, and the console never reads IAM
-itself. With `webConsole.environment.enabled` (the default) the chart also
-renders the console's ServiceAccount, a ClusterRole that lists nodes,
+itself. The console runs as its own ServiceAccount, `<platformAgent.name>-web-console`,
+which also carries its bus identity. With `webConsole.environment.enabled` (the default) the chart also
+binds it to a ClusterRole that lists nodes,
 namespaces, pods and workloads, and a namespaced Role that lists ReplicaSets and
 gets/patches the `PlatformAgent` resource (for repository topology, preferred
 model annotations, applied PR annotations, and the `status.usage` block behind
@@ -1005,6 +1024,14 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   repository registered only in the ConfigMap is not pinned. The
   [PlatformAgent CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/)
   describes what the broker does with it.
+- **External MCP servers** — `platformAgent.integration.mcpServers` lists the
+  external MCP servers that are on (`name`, `site`, and `credentialsRef` with
+  `name` and `key`). The operator mounts the one Secret key into the credential
+  broker only. In this tree, no code outside the operator, the chart, the tests
+  and the docs names the variable `EXTERNAL_MCP_SERVERS_CONFIG`, the list key
+  `external-mcp-servers.json` or the mount folder
+  `/var/run/kube-agents/external-mcp-credentials`, so an item has no effect for an agent. On a live install the render fails unless the installed
+  CRD has the field.
 
 Chat, Slack, and Teams each need a one-time manual registration that no install
 automation can perform (the Chat app on the Chat API console page pointed at
@@ -1661,6 +1688,18 @@ same entry. A `helm upgrade` applies no CRDs: on an install from before the
 kind, apply `crds/` first, or an upgrade with an entry fails on the unknown
 kind.
 
+Another, `kube-agents-tier-permissions`, is generated from
+`k8s-operator/config/admission/tier-permissions-policy.yaml`. It refuses a
+create or update that sets, changes or removes a `Tier`'s `spec.permissions`,
+or a delete of a tier that has them, unless the requester may `escalate`
+clusterroles. A delete in a namespace that is being deleted isn't checked, so
+the namespace controller can empty it. The limits on the rules themselves are in
+the `Tier` CRD and hold without it. With the preview
+`platformAgent.security.tierIdentity: Enabled`, the chart's own `read` and
+`unattended` tiers carry read rules, so whatever applies the chart needs
+`escalate` on clusterroles to install, roll back or uninstall it, or to upgrade
+it with changed rules.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's
@@ -1669,7 +1708,9 @@ ServiceAccount to its own annotations and `spec.integration.forges`,
 makes. Inside `forges`, the console may not move an existing forge's credential to
 another host or change the account it acts as, add a forge with a credential, add a GitHub forge at a new host, or
 change the install's GitHub host. While the `PlatformAgent` has a forge the operator
-refuses, the console may not add, remove or reorder forges until an administrator fixes it.
+refuses, the console may not add, remove or reorder forges until an administrator fixes it. The same
+holds while two forges of providers other than GitHub declare one host, and there the console
+may not change the repositories on those two either.
 
 The templates check `.Capabilities.KubeVersion` as well as this value, so on a
 cluster below Kubernetes 1.30 — where the policy API is not yet `v1` — it
@@ -1956,9 +1997,10 @@ control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
 `read` tier would make it a delegate target of every chat session. With it
 enabled and the operator's schedules on, the operator runs the
-`compliance-audit-canary` built-in on it daily and the
-`fleet-consistency-drift-canary` built-in weekly, shadow runs that keep their
-reports in the report store and post nothing. Its children go to the `cluster` profile,
+`compliance-audit-canary` and `ai-security-audit-canary` built-ins on it daily and the
+`fleet-consistency-drift-canary` and `upgrade-retrospective-canary` built-ins
+weekly, shadow runs that keep their reports in the report store (and the
+retrospective its ledger and guards) and post nothing. Its children go to the `cluster` profile,
 which must list `unattended` for a scheduled run's children.
 
 `profiles.helpers.enabled` (default `false`) renders `AgentProfile/helpers`, which

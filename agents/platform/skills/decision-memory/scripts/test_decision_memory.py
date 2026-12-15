@@ -4,9 +4,11 @@ temporary repository and Hindsight is a local fake HTTP server.
 A live run against a real Hindsight is opt-in: set DECISION_MEMORY_LIVE_URL.
 """
 
+import ast
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -2301,5 +2303,237 @@ class LiveHindsightTests(unittest.TestCase):
             r.close()
 
 
+# Forms of the notice marker, as inputs of the matcher: one space, more whitespace between
+# the two words, whitespace after the bracket and before the colon, another letter case, a
+# line break, and a space that is not ASCII.
+NOTICE_MARKER_FORMS = (
+    "[SECURITY NOTICE:",
+    "[SECURITY  NOTICE:",
+    "[SECURITY\tNOTICE:",
+    "[ SECURITY NOTICE:",
+    "[SECURITY NOTICE :",
+    "[ security  notice :",
+    "[SECURITY\nNOTICE:",
+    "[\u00a0SECURITY\u00a0NOTICE\u00a0:",
+)
+# Texts with no marker: the two words apart, no bracket, and no colon.
+TEXTS_WITH_NO_NOTICE_MARKER = (
+    "a plain line with [brackets] and a colon: the security review is on Monday",
+    "SECURITY NOTICE: no bracket",
+    "[SECURITY NOTICE] has no colon",
+)
+
+
+class NoticeMarkerPatternTest(unittest.TestCase):
+    """The recall filter replaces the notice marker with any whitespace between its parts."""
+
+    def test_each_whitespace_form_of_the_marker_is_replaced(self):
+        for form in NOTICE_MARKER_FORMS:
+            with self.subTest(form=form):
+                cleaned = dm._neutralize_untrusted_memory(f"before {form} after")
+                self.assertIn("[SECURITY_NOTICE_TEXT:", cleaned)
+                self.assertNotIn("NOTICE", cleaned.upper().replace("SECURITY_NOTICE_TEXT", ""))
+
+    def test_a_text_with_no_marker_is_unchanged(self):
+        for text in TEXTS_WITH_NO_NOTICE_MARKER:
+            with self.subTest(text=text):
+                self.assertEqual(dm._neutralize_untrusted_memory(text), text)
+
+    def test_the_list_for_a_tree_with_no_shared_module_is_the_shared_list(self):
+        # The script holds a copy of the shared list for a tree where the shared module cannot be
+        # imported. Both are read as source, so the test does not depend on which one is in use.
+        script = Path(dm.__file__).resolve()
+        shared = script.parents[3] / "scripts" / "untrusted_text.py"
+
+        def assigned(tree, name):
+            return [
+                ast.literal_eval(node.value)
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == name
+                and isinstance(node.value, ast.Tuple)
+            ]
+
+        copies = assigned(ast.parse(script.read_text(encoding="utf-8")), "_SHARED_PROMPT_DELIMITER_TOKENS")
+        sources = assigned(ast.parse(shared.read_text(encoding="utf-8")), "LLM_PROMPT_DELIMITER_TOKENS")
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies, sources)
+
+
+class CuratorOffRecallTests(unittest.TestCase):
+    """#9199: recall calls the curator over the bus only when the operator rendered it.
+
+    The bus grants the agent `curator recall` only with A2A_CURATOR=true, which is when the
+    operator sets A2A_CURATOR_ENABLED=true on the agent container. Without it the call is
+    refused, logged as a violation, and waited out (CURATOR_RECALL_SUBPROC_TIMEOUT_SECONDS)
+    before the HTTP recall that answers anyway.
+    """
+
+    PAYLOAD = json.dumps({"results": [{"text": "from the curator", "document_id": "okf:DEC-2026-001", "tags": []}]})
+
+    def _recall(self, env):
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(dm.shutil, "which", return_value="/usr/local/bin/curator"), \
+             mock.patch.object(dm.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=self.PAYLOAD)) as run, \
+             mock.patch.object(dm.Hindsight, "_req", return_value={"results": []}) as req:
+            hits = dm.Hindsight("http://hindsight:8888").recall("quota on payments")
+        return hits, run, req
+
+    def test_with_the_curator_off_recall_goes_straight_to_http(self):
+        for env in ({"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": ""}, {"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": "false"}):
+            with self.subTest(env=env):
+                hits, run, req = self._recall(env)
+                run.assert_not_called()
+                req.assert_called_once()
+                self.assertEqual(req.call_args.args[:2], ("POST", "/memories/recall"))
+                self.assertEqual(hits, [])
+
+    def test_with_the_curator_on_recall_asks_the_curator_first(self):
+        hits, run, req = self._recall({"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": "true"})
+        self.assertEqual(run.call_args.args[0][:2], ["/usr/local/bin/curator", "recall"])
+        req.assert_not_called()
+        self.assertEqual(len(hits), 1)
+
+    def test_without_the_bus_recall_is_http_whatever_the_curator(self):
+        with mock.patch.dict(os.environ, {"A2A_CURATOR_ENABLED": "true"}, clear=False):
+            os.environ.pop("NATS_URL", None)
+            hits, run, req = self._recall({})
+        run.assert_not_called()
+        req.assert_called_once()
+
+    def test_the_signal_is_the_one_the_operator_sets(self):
+        # The operator writes the name and value (k8s-operator, a2aCuratorAgentEnv); a rename on
+        # either side would turn every curator-on install's recall to HTTP-only without a failure.
+        # This script can't import the scan gate's copy, so it pins its own.
+        go = (Path(__file__).resolve().parents[5] / "k8s-operator" / "internal" / "controller"
+              / "platformagent_a2a_curator.go").read_text(encoding="utf-8")
+        name = re.search(r'a2aCuratorAgentEnvVar\s*=\s*"([^"]+)"', go)
+        value = re.search(r'a2aCuratorAgentEnvValue\s*=\s*"([^"]+)"', go)
+        self.assertIsNotNone(name, "a2aCuratorAgentEnvVar moved or changed shape")
+        self.assertIsNotNone(value, "a2aCuratorAgentEnvValue moved or changed shape")
+        self.assertEqual((dm.CURATOR_DEPLOYED_ENV, dm.CURATOR_DEPLOYED_VALUE), (name.group(1), value.group(1)))
+
+    def test_check_semantic_makes_no_bus_call_with_the_curator_off(self):
+        """`check --semantic` reaches recall through semantic_related; with the curator off it
+        asks Hindsight over HTTP and nothing else."""
+        with mock.patch.dict(os.environ, {"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": ""}, clear=False), \
+             mock.patch.object(dm.shutil, "which", return_value="/usr/local/bin/curator"), \
+             mock.patch.object(dm.subprocess, "run") as run, \
+             mock.patch.object(dm.Hindsight, "_req", return_value={"results": []}) as req:
+            dm.semantic_related(dm.Hindsight("http://hindsight:8888"), "Changes to: clusters/a.yaml", exclude=[])
+        run.assert_not_called()
+        self.assertEqual(req.call_args.args[:2], ("POST", "/memories/recall"))
+
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class TestPlanRecordsMatchTheSharedRows(unittest.TestCase):
+    """tests/data/plan_records.json, which the curator runs too
+    (a2a/memory/plan_test.go): validate passes a file in a plan directory
+    exactly when the curator would index it."""
+
+    @staticmethod
+    def _rows():
+        path = Path(__file__).resolve().parents[5] / "tests" / "data" / "plan_records.json"
+        return json.loads(path.read_text(encoding="utf-8"))["cases"]
+
+    def _validate(self, text, project):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_dir = Path(tmp) / "knowledge" / "plan"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "PLN-2026-014.md").write_text(text, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dm.main(["--repo", tmp, "validate", *(["--project"] if project else [])])
+            return rc, json.loads(buf.getvalue())
+
+    def test_every_row(self):
+        rows = self._rows()
+        self.assertGreater(len(rows), 40)
+        for row in rows:
+            with self.subTest(row=row["name"]):
+                rc, out = self._validate(row["text"], row["project"])
+                self.assertEqual(out["records"], 1, out)
+                self.assertEqual(rc == 0, row["valid"], out)
+
+    def test_a_plan_outside_a_plan_directory_is_not_read_as_one(self):
+        # The shared loaders skip a plan, as the curator's do; only the plan
+        # directories are read for one.
+        with tempfile.TemporaryDirectory() as tmp:
+            decision_dir = Path(tmp) / "knowledge" / "decision"
+            decision_dir.mkdir(parents=True)
+            (decision_dir / "PLN-2026-014.md").write_text(self._rows()[0]["text"], encoding="utf-8")
+            self.assertEqual(dm.load_records(Path(tmp)), [])
+            self.assertEqual(dm.load_plan_records(Path(tmp)), [])
+
+    def test_one_root_spelled_two_ways_reads_each_plan_once(self):
+        # ./knowledge, knowledge and knowledge// are one directory to the
+        # curator (filepath.Join cleans them), so validate reads each plan
+        # once and reports no duplicate id.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".kube-agents").mkdir()
+            (Path(tmp) / ".kube-agents" / "intent.yaml").write_text(
+                "paths: [./knowledge, knowledge, knowledge//]\n", encoding="utf-8")
+            plan_dir = Path(tmp) / "knowledge" / "plan"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "PLN-2026-014.md").write_text(self._rows()[0]["text"], encoding="utf-8")
+            self.assertEqual(dm._plan_record_dirs(Path(tmp)), ["knowledge/plan", "knowledge/plans"])
+            self.assertEqual([r.path for r in dm.load_plan_records(Path(tmp))], ["knowledge/plan/PLN-2026-014.md"])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dm.main(["--repo", tmp, "validate", "--project"])
+            out = json.loads(buf.getvalue())
+            self.assertEqual((rc, out["records"]), (0, 1), out)
+
+    def test_a_plan_renders_its_intent_and_phases_for_the_index(self):
+        # The same text plan_test.go pins for RenderForIndex.
+        want = (
+            "PLN-2026-014 (plan, active, 2026-12-12): Roll the checkout-api liveness fix to prod\n"
+            "Intent: Stop checkout-api's warm-up crash loop in prod without a second outage.\n"
+            "Phase 1, staging (approved): pr-merged acme/gitops#310; quiet-for 7 days, cites acme/gitops#301\n"
+            "Phase 2, prod (not approved): pr-merged acme/gitops#311\n"
+            "\n"
+            "Why the phases are ordered this way, the rollback, and what done means."
+        )
+        rec = dm.parse_record(self._rows()[0]["text"], "knowledge/plan/PLN-2026-014.md")
+        self.assertEqual(rec.render_for_index(), want)
+
+    def test_plan_record_dirs_match_the_shared_rows(self):
+        # tests/data/plan_record_dirs.json, which the curator's planRecordDirs
+        # runs too (plan_test.go), so validate checks the directories the
+        # curator indexes for every intent.yaml spelling.
+        table = Path(__file__).resolve().parents[5] / "tests" / "data" / "plan_record_dirs.json"
+        rows = json.loads(table.read_text(encoding="utf-8"))["cases"]
+        self.assertGreaterEqual(len(rows), 10)
+        for row in rows:
+            with self.subTest(row["name"]), tempfile.TemporaryDirectory() as tmp:
+                if row["intent"] is not None:
+                    (Path(tmp) / ".kube-agents").mkdir()
+                    (Path(tmp) / ".kube-agents" / "intent.yaml").write_text(row["intent"], encoding="utf-8")
+                self.assertEqual(dm._plan_record_dirs(Path(tmp)), row["dirs"])
+
+    def test_a_huge_quiet_for_days_is_refused_not_a_crash(self):
+        # An unquoted integer past float's range reads as a Python int;
+        # validate reports it as out of range instead of raising.
+        text = self._rows()[0]["text"].replace("days: 7", "days: " + "9" * 400, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_dir = Path(tmp) / "knowledge" / "plan"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "PLN-2026-014.md").write_text(text, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dm.main(["--repo", tmp, "validate", "--project"])
+            out = buf.getvalue()
+            self.assertEqual(rc, 1, out)
+            self.assertIn("whole number from 1 to 365", out)
+            # Rendering it for the index doesn't raise either.
+            self.assertIn("quiet-for 0 days", dm.parse_record(text, "x").render_for_index())
+
+    def test_an_intent_yaml_root_moves_the_plan_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".kube-agents").mkdir()
+            (Path(tmp) / ".kube-agents" / "intent.yaml").write_text("paths: [docs/memory/decisions]\n", encoding="utf-8")
+            self.assertEqual(dm._plan_record_dirs(Path(tmp)), ["docs/memory/plan", "docs/memory/plans"])

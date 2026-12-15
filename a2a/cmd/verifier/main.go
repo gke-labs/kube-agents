@@ -115,7 +115,8 @@ func run() int {
 	// is a liveness failure at 10s x 6 regardless of why. serving keeps
 	// readiness honest across the gap -- see readyMux.
 	var serving atomic.Bool
-	srv := serveReady(log, nc, &serving)
+	guard := &driftGuard{}
+	srv := serveReady(log, nc, &serving, guard)
 
 	store, err := bindStore(ctx, log, js, busClosed)
 	if err != nil {
@@ -133,8 +134,26 @@ func run() int {
 		return 0
 	}
 
+	// The bucket's config is checked before the first answer, retried until
+	// a check has read it, and then every capBucketCheckInterval; while it
+	// has drifted every read is refused and readiness is false, and
+	// afterwards so is every entry written meanwhile (capbucket.go).
+	if err := guard.checkFirst(ctx, log, js, busClosed, capBucketCheckInterval); err != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), readyTimeout)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+		if errors.Is(err, errBusClosed) {
+			log.Error("the bus connection ended while reading the capability bucket's config; " +
+				"exiting so the pod restarts")
+			return 1
+		}
+		log.Info("stopped before the capability bucket's config could be read")
+		return 0
+	}
+	go guard.watch(ctx, log, js, capBucketCheckInterval)
+
 	svc := &capability.Service{
-		Resolver: &capability.Resolver{Store: store},
+		Resolver: &capability.Resolver{Store: guardedStore{Store: store, guard: guard}},
 		Log:      log,
 	}
 	// Handlers run under a context of their own, deliberately not the signal
@@ -245,16 +264,26 @@ func bindStore(ctx context.Context, log *slog.Logger, js jetstream.JetStream, bu
 // whole fresh-install case -- and a pod that is up, connected, and has not
 // subscribed yet would otherwise report Ready and be handed requests it cannot
 // answer. Taking an unready verifier out of the queue group's endpoints is
-// better than having it silently not receive.
+// better than having it silently not receive. A bucket whose config has lost
+// a provisioned setting also makes it unready (capbucket.go): it refuses every
+// read meanwhile, and an unready verifier is what A2AVerifier reports.
 //
 // /healthz is deliberately unconditional and consults neither: a transient
 // disconnect must not kill a verifier that is about to reconnect, and the
 // bucket wait must not kill one that is about to bind.
-func readyMux(nc *nats.Conn, serving *atomic.Bool) *http.ServeMux {
+func readyMux(nc *nats.Conn, serving *atomic.Bool, guard *driftGuard) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
 		if !serving.Load() {
 			http.Error(w, "the capability bucket is not bound yet", http.StatusServiceUnavailable)
+			return
+		}
+		if !guard.isChecked() {
+			http.Error(w, "the capability bucket's config is not checked yet", http.StatusServiceUnavailable)
+			return
+		}
+		if guard.isDrifted() {
+			http.Error(w, "the capability bucket lost a provisioned setting", http.StatusServiceUnavailable)
 			return
 		}
 		if !nc.IsConnected() {
@@ -271,8 +300,8 @@ func readyMux(nc *nats.Conn, serving *atomic.Bool) *http.ServeMux {
 
 // serveReady starts the status listener. It is started before the bucket bind,
 // so it must not depend on anything the bind produces.
-func serveReady(log *slog.Logger, nc *nats.Conn, serving *atomic.Bool) *http.Server {
-	srv := &http.Server{Addr: readyPort, Handler: readyMux(nc, serving), ReadHeaderTimeout: readyTimeout}
+func serveReady(log *slog.Logger, nc *nats.Conn, serving *atomic.Bool, guard *driftGuard) *http.Server {
+	srv := &http.Server{Addr: readyPort, Handler: readyMux(nc, serving, guard), ReadHeaderTimeout: readyTimeout}
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("readiness listener", "err", err)

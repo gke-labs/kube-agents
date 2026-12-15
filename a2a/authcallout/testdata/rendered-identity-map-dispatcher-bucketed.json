@@ -1,5 +1,5 @@
 {
-  "version": "d0f390c5b133f04f",
+  "version": "f090a10128188563",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -32,6 +32,7 @@
           "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
           "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
           "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
+          "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -48,6 +49,7 @@
           "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
           "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
           "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+          "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -174,6 +176,22 @@
       }
     },
     {
+      "serviceAccount": "system:serviceaccount:kubeagents-system:agent-web-console",
+      "user": "web-console",
+      "account": "CONSOLE",
+      "grants": {
+        "publish": [
+          "chat.console.*.in",
+          "a2a.console.read.>",
+          "_INBOX.web-console.>"
+        ],
+        "subscribe": [
+          "a2a.console.reply.>",
+          "_INBOX.web-console.>"
+        ]
+      }
+    },
+    {
       "serviceAccount": "system:serviceaccount:kubeagents-system:agent-a2a-gateway",
       "user": "gateway",
       "account": "TRUSTED",
@@ -190,6 +208,7 @@
           "$KV.SCHEDULE_THREADS.>",
           "$KV.NOTIFY_THREADS.>",
           "$KV.SCHEDULE_PROPOSALS.>",
+          "$KV.EVENT_REPORTS.>",
           "chat.console.*.out",
           "chat.notify.reply.agent.>",
           "$KV.cap.root.*",
@@ -224,11 +243,14 @@
           "$JS.API.DIRECT.GET.KV_NOTIFY_THREADS.>",
           "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
           "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
+          "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+          "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
           "$JS.ACK.TASKS.>",
           "$JS.FC.>",
-          "_INBOX.gateway.>"
+          "_INBOX.gateway.>",
+          "a2a.console.reply.>"
         ],
         "subscribe": [
           "a2a.tasks.*.*.events",
@@ -241,6 +263,7 @@
           "$KV.people.>",
           "chat.console.*.in",
           "chat.console.*.confirm",
+          "a2a.console.read.>",
           "chat.notify.gchat",
           "chat.notify.slack",
           "chat.notify.teams",

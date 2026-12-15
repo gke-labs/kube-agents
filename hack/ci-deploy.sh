@@ -908,21 +908,36 @@ readonly BUILD_FAILED_STATUSES="FAILURE INTERNAL_ERROR TIMEOUT CANCELLED EXPIRED
 readonly BUILD_ID_RE='^[0-9a-fA-F-]+$'
 # A build that ended failed on BuildKit's "flightcontrol: exceeded retry
 # timeout" is a Cloud Build builder flake, not the source: the same commit
-# builds on a second submit (#3911). That fixed string earns one resubmit;
+# builds on a later submit (#3911). One immediate resubmit was not enough: on
+# 12-14 four builds died on it and so did each one's resubmit. A line carrying
+# both `ERROR:` and the phrase (BUILD_FLIGHTCONTROL_PATTERN, the 429's shape,
+# so BuildKit's wrapped `ERROR: failed to solve: ...: flightcontrol: ...`
+# counts too) earns up to three resubmits, the Nth after N times
+# BUILD_FLIGHTCONTROL_BACKOFF_SECONDS, so the builder has time to recover. A
+# flake dies partway into the build, so three of them add about two builds'
+# time and six minutes of waiting to the smoke.
 # .github/scripts/cloud_build_submit.sh does the flightcontrol half for main's
-# publish and says why.
+# publish, with its own bare-phrase match and one resubmit, and says why.
 readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
-readonly BUILD_FLIGHTCONTROL_MAX_RESUBMITS=1
+readonly BUILD_FLIGHTCONTROL_PATTERN="ERROR:.*${BUILD_FLIGHTCONTROL_ERROR}"
+readonly BUILD_FLIGHTCONTROL_MAX_RESUBMITS=3
+readonly BUILD_FLIGHTCONTROL_BACKOFF_SECONDS="${CI_BUILD_FLIGHTCONTROL_BACKOFF_SECONDS:-60}"
 # A base-image pull that mirror.gcr.io answered with "429 Too Many Requests"
 # is a registry rate limit, not the source (#7033). It earns up to two
 # resubmits, each after a pause long enough to outlast the limit's window: a
 # 120 s pause with one resubmit lost three smokes on 12-02/03, two to a second
 # 429 and one to a flightcontrol flake on the resubmit. The two budgets are
 # counted apart, so a rate-limited build whose resubmit meets flightcontrol
-# still gets that flake's own resubmit. Nothing else is resubmitted. The worst
-# case is four submits, each under its own BUILD_WAIT_CAP_SECONDS, plus two
+# still gets that flake's own resubmits. Nothing else is resubmitted. The worst
+# case is six submits, each under its own BUILD_WAIT_CAP_SECONDS, plus five
 # backoffs; the Prow job's timeout ends a run that long before section 4 does.
 readonly BUILD_RATE_LIMIT_ERROR="429 Too Many Requests"
+# Matched only on an error line: the platform image's verify step prints the
+# phrase in an ok line whenever it runs (verify_scheduler_failure_line.py), so
+# a bare match read every such failed build as rate limited (#9211). The same
+# pattern as .github/scripts/cloud_build_submit.sh's (#7666);
+# tests/test_ci_deploy_image_build.py holds the two equal.
+readonly BUILD_RATE_LIMIT_PATTERN="ERROR:.*${BUILD_RATE_LIMIT_ERROR}"
 readonly BUILD_RATE_LIMIT_BACKOFF_SECONDS="${CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS:-300}"
 readonly BUILD_RATE_LIMIT_MAX_RESUBMITS=2
 
@@ -1066,18 +1081,25 @@ A2A_OPERATOR_ENV_ARGS=()
 # refuses it on the release-candidate path, which builds nothing. Its mode is
 # record on a trusted nightly and replay on the replay lane (EVAL_REPLAY_LANE),
 # both of which build from main's checkout: the lane refuses any pull-request
-# ref, and a presubmit stays in shadow mode.
+# ref. A presubmit stays in shadow mode unless EVAL_REPLAY_PRESUBMIT replays
+# the cases its base lists, with the proxy built from that base.
 REPLAY_SHADOW_PROXY_URI=""
 REPLAY_SHADOW_HELM_ARGS=()
 if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
   REPLAY_SHADOW_PROXY_URI="${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}:${TAG}"
-  replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}"
-  echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
 fi
 # EVAL_REPLAY_PROXY_FROM_BASE=true builds that image from PULL_BASE_SHA's
 # files, extracted under the directory step 4 uploads (the build's `.`);
 # stage_replay_proxy_base in ci-env.sh. Off, it sets nothing.
 stage_replay_proxy_base . || exit 1
+# EVAL_REPLAY_PRESUBMIT=true: the cases PULL_BASE_SHA lists decide replay or
+# shadow (resolve_replay_presubmit_cases in ci-env.sh), after the stage above
+# has the base in the checkout. Off, it sets nothing.
+resolve_replay_presubmit_cases . || exit 1
+if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
+  replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}" || exit 1
+  echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
+fi
 # Per-request eval run tags ride the proxy: on with it, off without it
 # (eval_run_tags_helm_args), and EVAL_RUN_TAGS=false turns them off alone.
 eval_run_tags_helm_args
@@ -2303,8 +2325,10 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[10].value=${A2A_DISPATCHER_URI}"
   # The profiles' images. Unset, the chart takes each from ghcr at the agent
   # image's tag, which on this lane is a CI tag ghcr never has, and the
-  # profile's worker never pulls. The cluster and tse profiles run this
-  # build's personas and worker.
+  # profile's worker never pulls. The cluster, tse and project-planner
+  # profiles run this build's personas and worker. The project planner is on
+  # in every eval install (the helm install below) for its record-proposal
+  # case (#8281); it renders no schedule of its own.
   --set-string "profiles.cluster.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_CLUSTER_IMAGE_NAME}"
   --set-string "profiles.cluster.persona.image.tag=${TAG}"
   --set-string "profiles.cluster.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
@@ -2348,8 +2372,9 @@ A2A_OPERATOR_ENV_ARGS=(
 # (A2A_AGENT_SCHEDULES; the chart turns it on, and this sets it outright) and
 # `unattended` on the cluster profile's card, since a scheduled run's
 # children are offered only profiles that list it and run at read. The
-# canaries' built-in schedules (compliance-audit-canary daily, and
-# fleet-consistency-drift-canary weekly, both rendered with the fleet-audit
+# canaries' built-in schedules (compliance-audit-canary and
+# ai-security-audit-canary daily, and fleet-consistency-drift-canary and
+# upgrade-retrospective-canary weekly, all rendered with the fleet-audit
 # profile) are suspended: their crons would otherwise fire real runs in the
 # middle of the shard, and a case fires one by run-now, which runs a
 # suspended schedule. This is a CI opt-in for this install, not a
@@ -2378,8 +2403,12 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "platformAgent.schedules.overrides[0].suspend=true"
       --set-string "platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary"
       --set "platformAgent.schedules.overrides[1].suspend=true"
+      --set-string "platformAgent.schedules.overrides[2].name=ai-security-audit-canary"
+      --set "platformAgent.schedules.overrides[2].suspend=true"
+      --set-string "platformAgent.schedules.overrides[3].name=upgrade-retrospective-canary"
+      --set "platformAgent.schedules.overrides[3].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit and drift canaries' crons (a case fires one by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, drift, ai-security-audit and upgrade-retrospective canaries' crons (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
@@ -2526,23 +2555,25 @@ else
           # The 429 is asked first: a log carrying both lines (a rate-limited pull
           # that BuildKit then reports as flightcontrol) gets the backoff, and a
           # spent budget on one line still leaves the other's to try.
-          if [ "${CLOUD_BUILD_RATE_LIMIT_RESUBMITS}" -lt "${BUILD_RATE_LIMIT_MAX_RESUBMITS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+          if [ "${CLOUD_BUILD_RATE_LIMIT_RESUBMITS}" -lt "${BUILD_RATE_LIMIT_MAX_RESUBMITS}" ] && grep -qE "${BUILD_RATE_LIMIT_PATTERN}" "${CLOUD_BUILD_LOG}"; then
             CLOUD_BUILD_RATE_LIMIT_RESUBMITS=$((CLOUD_BUILD_RATE_LIMIT_RESUBMITS + 1))
             echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' (#7033) (resubmit ${CLOUD_BUILD_RATE_LIMIT_RESUBMITS} of ${BUILD_RATE_LIMIT_MAX_RESUBMITS}); submitting it again in ${BUILD_RATE_LIMIT_BACKOFF_SECONDS}s" >&2
             rm -f "${CLOUD_BUILD_LOG}"
             sleep "${BUILD_RATE_LIMIT_BACKOFF_SECONDS}"
             continue
           fi
-          if [ "${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS}" -lt "${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+          if [ "${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS}" -lt "${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}" ] && grep -qE "${BUILD_FLIGHTCONTROL_PATTERN}" "${CLOUD_BUILD_LOG}"; then
             CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS=$((CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS + 1))
-            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}', a builder flake (#3911) (resubmit ${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS} of ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}); submitting it again" >&2
+            flightcontrol_wait=$((BUILD_FLIGHTCONTROL_BACKOFF_SECONDS * CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS))
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}', a builder flake (#3911) (resubmit ${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS} of ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}); submitting it again in ${flightcontrol_wait}s" >&2
             rm -f "${CLOUD_BUILD_LOG}"
+            sleep "${flightcontrol_wait}"
             continue
           fi
-          if grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+          if grep -qE "${BUILD_RATE_LIMIT_PATTERN}" "${CLOUD_BUILD_LOG}"; then
             echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' again, after its ${BUILD_RATE_LIMIT_MAX_RESUBMITS} resubmits (#7033)" >&2
           fi
-          if grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+          if grep -qE "${BUILD_FLIGHTCONTROL_PATTERN}" "${CLOUD_BUILD_LOG}"; then
             echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}' again, after its ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS} resubmit(s) (#3911)" >&2
           fi ;;
       esac
@@ -2882,6 +2913,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "platformAgent.deployment.env[6].name=POST_MERGE_READS_PER_TICK" \
     --set-string "platformAgent.deployment.env[6].value=5" \
     --set "profiles.cluster.enabled=true" \
+    --set "profiles.projectPlanner.enabled=true" \
     --set "profiles.tse.enabled=true" \
     ${FLEET_AUDIT_LANE_HELM_SETS[@]+"${FLEET_AUDIT_LANE_HELM_SETS[@]}"} \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[0].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_NAMESPACE}" \

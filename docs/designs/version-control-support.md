@@ -15,9 +15,9 @@
 > is retired (#4243); every read it served goes through `snapshot`. The CRD declares forges and repositories in `spec.integration.forges`
 > and `spec.integration.repositories`; each provider states its own hosts, grammar and credential.
 > This is the design for driving any forge, and the order the rest has to
-> happen in. Not in yet: the size refusals that name their setting, and the
-> single-branch clone for a request that names no `branch`
-> ([The size of a working copy](#the-size-of-a-working-copy)).
+> happen in. Not in yet: the single-branch clone for a request that names no
+> `branch`, and the `CLONE_TOO_LARGE` and `depth` refusals that stop naming a
+> `branch` ([The size of a working copy](#the-size-of-a-working-copy)).
 
 **Scope:** what it takes for a kube-agents install to read and change a
 repository, open and answer change proposals, and file and resolve issues on a
@@ -737,13 +737,9 @@ history, and no caller can name a smaller one. `submit-suggestion prepare
 after the copy comes down, and it refuses the base itself as that name. A
 branch with an open proposal holds the base's history and its own revisions.
 
-Today, on `main`, a base whose history is over the bundle ceiling is refused
-with `BUNDLE_TOO_LARGE`, and the refusal reads "`<repository>`'s history is
-`<size>` bytes, over the `<ceiling>`-byte ceiling. Name a `branch` to fetch one
-line of development.", a step the submit path cannot take for a new change.
-
-The design, not on `main` yet: the refusal names the step a person can take,
-since nothing in the request makes the bundle smaller. Its new text:
+A base whose history is over the bundle ceiling is refused with
+`BUNDLE_TOO_LARGE`. The refusal names the step a person can take, since nothing
+in the request makes the bundle smaller:
 
 ```text
 <repository>'s history on <branch> is <size> bytes, over the <ceiling>-byte ceiling for a working copy. An admin can raise the ceiling: set CREDENTIAL_PROXY_MAX_BUNDLE_BYTES in spec.deployment.env of the PlatformAgent (the chart value platformAgent.deployment.env).
@@ -751,8 +747,8 @@ since nothing in the request makes the bundle smaller. Its new text:
 
 The site's
 [Declarative workflow](../site/src/content/docs/concepts/declarative-workflow.md#size-ceilings-on-the-working-copy)
-page tells an operator how to set the variable. The tests that go with this
-text: a repository over the default bundle ceiling gets a working copy once the
+page tells an operator how to set the variable. Two tests go with this text: a
+repository over the default bundle ceiling gets a working copy once the
 variable is raised, and the remedy the refusal names is followed from the
 refusal to a prepared working copy.
 
@@ -773,9 +769,9 @@ remote, the single-branch clone fails on the missing branch, and that failure
 is read as the missing base. The test that goes with it: a clone with no
 `branch` fetches one branch.
 
-`main` has none of this section's changes yet. Its refusal reads as quoted
-above, its clone fetches every branch when no `branch` is named, and the tests
-above are not written.
+The clone part is not on `main` yet: its clone fetches every branch when no
+`branch` is named, `CLONE_TOO_LARGE` and the refusal of a `depth` still name a
+`branch`, and the test of the single-branch clone is not written.
 
 ### One git in the sandbox
 
@@ -974,7 +970,7 @@ state is that small on purpose: the claim proves that this install opened the
 proposal, which no caller-supplied field can prove.
 
 The broker checks what the create kept with the token, never a repository or
-number the caller sends. The claim answers 200 with `{url, number, title, state}` when
+number the caller sends. The claim answers 200 with `{url, number, title, state, draft}` when
 the forge confirms the proposal: open or already merged, at that url, authored by this
 credential, and created inside the window. It answers 404 `CLAIM_UNKNOWN` for a
 token that is unknown, already burned or expired, or whose `url` does not
@@ -993,7 +989,7 @@ it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 | `snapshot`                           | `{repository, ref?, paths?, maxBytes?}`                              | `{forge, repo, role, ref, revision, size, archiveBase64, history: "none"}`               |
 | `publish`                            | `{repository, branch, target, baseRevision, bundleBase64, advance?}` | `{forge, repo, branch, revision, decisionMemoryMarkdown?}`                               |
 | `proposal-create`                    | `{repository, source, target, title, body?, draft?}`                 | `{proposal, forge, repo, claim?}`                                                        |
-| `proposal-claim`                     | `{claim, url}`                                                       | `{url, number, title, state}`                                                            |
+| `proposal-claim`                     | `{claim, url}`                                                       | `{url, number, title, state, draft}`                                                     |
 | `proposal-practice-label`            | `{repository, number}`                                               | `{labelled, label, switch, reason, checks}`                                              |
 | `proposal-list`                      | `{repository, state?, limit?, page?, labels?, source?, target?}`     | `{proposals, count, truncated}`                                                          |
 | `issue-list`                         | `{repository, state?, limit?, labels?, excludeLabels?, query?}`      | `{issues, count, truncated}`                                                             |
@@ -1011,6 +1007,7 @@ it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 | `branch-view`                        | `{repository, branch}`                                               | `{branch: {name, exists, revision}}`                                                     |
 | `branch-delete`                      | `{repository, branch, revision}`                                     | `{branch: {name, deleted, revision}}`                                                    |
 | `revision-contains`                  | `{repository, ancestor, revision}`                                   | `{contains}` (library callers only, like `snapshot`)                                     |
+| `batch-list`                         | `{repositories, shape, rows?, since?, label?}`                       | `{shape, repositories}` (library callers only; [the batch listing](#the-batch-listing))  |
 
 `baseBranch` is the repository's configured base, or null when it has none.
 Where it is set, `proposal-create`'s `target`, and a first-round `publish`'s,
@@ -1040,7 +1037,7 @@ thing, and the contract test holds them together. The issue verbs come as one
 group in the same way, all or none.
 
 The rows down to `issue-create` except `snapshot`, `proposal-claim` and `proposal-practice-label`, and the two branch rows, are the
-version-control skill's. `snapshot`, `proposal-claim`, `revision-contains`, `proposal-reviews`, `proposal-closer`, and `proposal-practice-label` are the library verbs (`LIBRARY_VERBS` in
+version-control skill's. `snapshot`, `branch-protection`, `proposal-claim`, `revision-contains`, `proposal-practice-label`, `proposal-classify-risk`, `proposal-risk-label`, `proposal-reviews`, `proposal-closer` and `batch-list` are the library verbs (`LIBRARY_VERBS` in
 `providers/base.py`), which `capabilities` leaves out of `verbs`. `snapshot` is served to library callers
 (`vcs_client.snapshot`), which `inspect-repository` is. `proposal-claim` is served to the `pr_opened` plugin,
 which presents the token from a proposal record line. `revision-contains` is for the
@@ -1221,6 +1218,156 @@ A forge may not run a subprocess, and it does not have to: **the forge chooses
 the strategy, the strategy names the privileged operation, the executor performs
 it.** So no shared file names a forge, and nothing inside a forge package can
 execute anything.
+
+### Draft mode
+
+An install can hold every proposal back as a draft. With `KUBEAGENTS_PROPOSAL_DRAFT` set in
+`spec.deployment.env`, the broker sets `draft` on every `proposal-create`, whatever the caller
+sent. The rule sits in the broker because the callers differ: the model chooses `draft` on a
+version-control proposal, the post-merge offer always sets it, and the fleet audit's fixes, the
+step-down's reverts and the auto-merge switch never do. One rule in the broker covers them all,
+reverts included, and no caller can leave it out.
+
+Unset, empty or `off` is off, and the caller's `draft` passes through as before. Any other value is
+on, so a misspelt setting holds proposals back instead of releasing them. The broker reads its own
+environment on every request, as it does for `KUBEAGENTS_WRITE_MODE`, so the setting applies once
+the operator has rolled the broker.
+
+Only a person marks a draft ready, on the forge. No verb does it, and an update of a proposal's
+text keeps the draft marker on every forge: GitHub leaves `draft` alone, GitLab and Gitea keep the
+title prefix, and the two Bitbucket providers send `draft` back as they read it.
+
+Text is the other way a caller could reach the marker. GitLab runs a `/ready`, `/draft` or `/title`
+line of a description or a comment as a quick action, under the credential that posted it. The
+first two set the draft state, and `/title` replaces the title, whose prefix is the draft marker.
+While draft mode is on, the broker refuses a `proposal-create`, `proposal-update` or
+`proposal-comment` whose `body` has such a line, with `DRAFT_MODE_QUICK_ACTION`, before it asks the
+forge anything. The refusal names the command, says to send the text without that line, and says
+that a new title goes in the proposal's title, where an update keeps the prefix. A provider
+declares the commands (`draft_quick_actions`), and only GitLab has any. The broker's match is wider
+than GitLab's, never narrower: GitLab takes a line that starts with the slash and skips code
+blocks, quotes and HTML blocks, and the broker also refuses a line with spaces or tabs before the
+slash and a line inside such a block, because telling those blocks apart is GitLab's Markdown
+parser's work. A mention inside a sentence passes, and so does a title, which GitLab does not run.
+With this, a proposal the forge opens ready for review under draft mode is the forge's doing, never
+the text's.
+
+On a forge that cannot make drafts, draft mode ends with the broker refusing to open proposals
+there. Where the broker can tell beforehand, nothing opens. Where it cannot, one proposal can still
+open ready for review: the broker leaves it open, reports it with its number and link, and from
+then on refuses to open proposals on that forge. That refusal lifts on Bitbucket Data Center once
+the broker reads a release that makes drafts, and on every other forge only when the broker
+restarts. An operator lets proposals through again by turning the setting off or upgrading the
+forge. The paragraphs below give the mechanics.
+
+The broker never closes a proposal it opened. Before the create, the broker asks the provider whether the forge makes drafts. Most providers
+answer yes without a call; Bitbucket Data Center reads the instance's release, because a release
+before 8.18 ignores the field and opens the pull request ready for review. On a no, the broker
+refuses with `DRAFT_UNSUPPORTED` and opens nothing; the refusal tells the caller to report once and
+stop, and what would let a proposal through: draft mode turned off, or the forge upgraded. The
+check runs after the refusals the request alone decides (a reserved label, a target that is not the
+pinned base), so a request that was going to be refused spends no call on it. The broker keeps the
+answer for ten minutes for each configured forge, one host apart from another of the same provider,
+so the refusals that follow cost no forge call and an upgraded forge is noticed within that time.
+It logs one warning when a forge is first found unable and one when it can again. Where the forge
+rejects the create, the broker answers the forge's refusal and adds that a draft was asked for. A
+GitHub repository that cannot have draft pull requests rejects each create this way, and the broker
+does not remember it: the next proposal there asks GitHub again.
+
+Where the provider cannot tell, the create goes ahead. If the forge then opens the proposal ready
+for review, the broker leaves it as it is and answers `DRAFT_NOT_MADE` with its number and URL, so
+a person closes or reviews it. The refusal is raised after the steps that follow every create (the
+risk verdict, the track record), and the HTTP layer records the proposal for the task that opened
+it and writes its write log line before it answers. The post-merge step-down reports this refusal
+and `DRAFT_UNSUPPORTED` in its comment instead of retrying. Its answer lists the proposals refused
+this way under `draftRefused`, and the driver tells the next attempt (`--draft-refused`), so an
+attempt that finds such a proposal still open and not a draft on its branch reports the refusal
+again and does not name it as the one it opened. The post-merge offer answers either refusal as no
+offer, and never comments on an offer that is open and not a draft. `submit-suggestion` and the
+fleet audit pass the refusal on and do not take the opened proposal for one a racing run left. The broker
+remembers that forge as unable, and this memory does not lapse after ten minutes: every later proposal there is refused unopened until the provider reads the
+forge's release and answers that it makes drafts, or the broker restarts. A provider that answers
+yes without a call cannot lift it, because the opened proposal has already shown that answer wrong.
+
+Draft mode wins over auto-merge. While it is on, the broker withholds the `kube-agents:auto-merge`
+label and its commit status, takes a carried label off when it next judges the proposal, and
+refuses a write that adds the label with `DRAFT_MODE_AUTOMERGE_OFF`. A green
+`kube-agents/auto-merge` status an earlier judgement left on the proposal's head is set to pending
+at that next judgement, with or without a label beside it, so a pipeline that reads the status
+alone stops as well. The practice label is
+unaffected.
+
+The chat announcement says "draft". The broker's `proposal-claim` answer carries the forge's
+`draft`, the `pr_opened` event carries it on, and the headline reads "I opened draft PR #N".
+
+Counts do not change. A draft is an open proposal: it counts toward the limit on open triage
+proposals, and one nobody acts on is counted in `kubeagents_vcs_proposals_ignored`, as a ready
+proposal is.
+
+### The batch listing
+
+`batch-list` asks several repositories one question in one request
+([Repository scale, section 6.1](repository-scale.md#61-one-request-for-many-repositories-gitlab)
+says why). It is the one verb that names more than one repository, in
+`repositories` in place of `repository`.
+
+The broker's HTTP layer resolves every name and holds each to the project list
+and the managed list, the checks a single-repository read passes, before the
+verb is entered. One name that fails refuses the whole request with the answer
+a single-repository read of that name gets, and no forge is called. The verb is
+served to the shell role alone.
+
+A request asks one `shape`:
+
+| `shape`           | Field                               | What each repository answers                                            |
+| ----------------- | ----------------------------------- | ----------------------------------------------------------------------- |
+| `issues-updated`  | `since`, a time with its UTC offset | `issues`: issues of any state updated since then                        |
+| `issues-labelled` | `label`, one label name             | `issues`: open issues carrying the label                                |
+| `proposals-open`  | none                                | `proposals`: open proposals whose author is the install's own login     |
+| `head-revision`   | none                                | `revision`: the commit at the head of the default branch, `""` for none |
+
+A listing shape answers at most `rows` rows a repository (5 when absent, 20 at
+most), most recently updated first, and `complete`. `complete` is false when
+the forge sent exactly `rows` rows: it may hold more, and the caller lists that
+repository with `issue-list` or `proposal-list`. An issue row is `number`,
+`title`, `state`, `labels` and `updated`. A proposal row is `number`, `source`,
+`sourceRepo`, `labels` and `updated`. The names mean what they mean on
+`issue-list` and `proposal-list`. `updated` has the precision the forge's
+endpoint gives: GitLab's combined request answers to the second, where its
+`issue-list` and `proposal-list` answer milliseconds. Compare it as a time, not
+as text.
+
+The answer is `{shape, repositories}`, with one entry for each name in the
+order asked: `{repository, forge, repo}` and the shape's fields. The broker
+reads each repository's part of a forge's answer by the name it asked under,
+so an answer never holds a repository the request did not name.
+
+How a provider answers depends on what it declares, and the caller sees no difference:
+
+- A provider that declares a size for the shape (`Forge.batch_sizes`) gets
+  combined requests of at most that many repositories (`Forge.batch_list`).
+  GitLab does, through its GraphQL endpoint, with each project's path sent as a
+  variable. One stored token must be able to read every repository of a request.
+- Any other provider is asked once for each repository (`Forge.batch_rows`).
+  GitHub, Gitea and both Bitbucket providers are. The two Bitbucket providers
+  have no issue tracker and refuse the issue shapes with 501 before any call.
+  For `head-revision` GitHub and Gitea refuse the commit listing of an empty
+  repository with 409, which is answered as `""`, and Bitbucket Cloud is asked
+  for the commit at `HEAD`, because its commit listing is of every branch. An
+  empty repository on either Bitbucket provider was not checked.
+
+For `proposals-open` the broker looks up the install's login once for each
+forge in the request. GitLab filters on it; for the other providers the broker
+drops the rows of other authors, and `complete` is still judged on what the
+forge sent. Gitea's issue listing is asked with no order parameter, and
+Bitbucket Data Center's pull request listing with `order=NEWEST`. Neither was
+checked against an instance to answer in update order, so each provider puts
+the rows the forge sent in update order itself: the order within the page
+holds, and which rows make the page is the forge's choice.
+
+A refusal by a forge fails the whole request, with the calls before it spent.
+On GitLab a project the token cannot read, or that does not exist, is a 404
+`REPOSITORY_NOT_FOUND` that names it.
 
 ### Replacing `gh`
 
@@ -3648,7 +3795,9 @@ credential answers `NoCredential` and the clone proceeds as before.
 The write gate does not consult the context role, so a context repository stays refused
 by every `/v1/vcs` verb but `capabilities` and `snapshot`, and by the refresh
 route. A repository under `project_repos` is never managed, whatever else lists
-it, so the write gate refuses it too. Only the install's named planner profile
+it, so the write gate refuses it too. Being never managed is about verbs alone: the
+gateway's project recall counts a project repository as visible when a
+project record cites it, because the planner, its only asker, reads it. Only the install's named planner profile
 (`clone`; the profile role reaches no `snapshot`) and the curator (`snapshot`)
 read it, on the read-only credential. The proposal-readings sweep leaves it
 out too. The read-only credential is minted under the request's own memory

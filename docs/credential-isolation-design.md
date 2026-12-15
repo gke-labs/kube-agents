@@ -575,7 +575,12 @@ settings cannot be edited by anything holding the volume:
   to that submodule's own remote, and the check on the pushed branch reads only
   the repository the command names. The setting is pinned to `no`, which is
   git's default, and the flag that asks for the same on the command line is
-  refused; and
+  refused;
+- a push sends no push option. A repository's own configuration can name push
+  options that a plain `git push` sends to the remote, and the check on the
+  push does not read them. The setting is pinned to an empty value, which
+  clears the list, and the flag that sends one on the command line is refused;
+  and
 - both editors git launches — the message editor and the rebase sequence editor
   — are set to a command that does nothing and fails. They are set through the
   environment for the same reason as the transport allowlist: those two
@@ -1278,7 +1283,11 @@ runtime's own identity. The code table in `agents/platform/scripts/mcp_policy.py
 server and the exact tools it may call; each server in the table today is a Google API host. A
 proposal to add servers that are not Google's, with a credential that only this runtime mounts, is
 in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md). Of it, `mcp_policy.py` has the
-form of such an entry; the table holds none, and the relay serves none.
+form of such an entry, and the operator part is built: `spec.integration.mcpServers` mounts one key
+of a Secret into this runtime and gives it the list of the servers that are on. The table holds no
+such entry. In this tree, no code outside the operator, the chart, the tests and the docs names the
+variable `EXTERNAL_MCP_SERVERS_CONFIG`, the list key `external-mcp-servers.json` or the mount folder
+`/var/run/kube-agents/external-mcp-credentials`.
 
 ### Chat
 

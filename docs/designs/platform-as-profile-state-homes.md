@@ -78,8 +78,9 @@ relay, `/v1/vcs/`, and `/v1/audit-reports`. The last one is the only state route
   write-permit design adds a named set of version-control verbs for a run that holds the permit.
 
 Session KV (`agents/platform/scripts/session_kv_server.py`) listens on loopback of the agent's pod.
-One bearer key admits each of its routes but `/healthz`. No profile reaches it, and this design does
-not change that.
+One bearer key admits each of its routes but `/healthz`. The ten routes under `/v1/findings` also
+admit a second key, which is derived from that key (`findings_key.py`) and admitted by no other
+route. No profile reaches the server, and this design does not change that.
 
 ## The direction that is already written
 
@@ -350,8 +351,8 @@ For the security approver:
    a row, with the queue columns and no write family. Such a row must not count as "the table
    lists the schedule" for the mint of a permit (row 5 of the write-permit design). An install without the
    built-in admission policy gets no queue write. The answer on row 4 of the write-permit design
-   is its option (a). That answer needs images by digest, so a queue row needs them too, and no
-   install pins an image by digest today. The answer does not say if the other condition of
+   is its option (a). That answer needs images by digest, so a queue row needs them too. A
+   release install pins its shipped profiles' persona and worker images by digest only under [the chart README's conditions](../../charts/kube-agents/README.md#shipped-profile-images-by-digest); tools images and installs of a `main` commit are never pinned. The answer does not say if the other condition of
    option (a), that the AgentProfile is as the release rendered it, holds for a queue row too.
 
    The queue holds today what no stored report holds: each person's decision, and the findings of
@@ -557,7 +558,7 @@ For #6669:
 - A person's accept, snooze and dismiss of a finding, given in chat, reach the queue after the
   findings tools move, with a test. This holds for each answer to question 6.
 
-What these lines need from other work: the built-in table ships only the compliance-audit and fleet drift canaries (#5620), shadow rows, so the third and
+What these lines need from other work: the built-in table ships only the compliance-audit, ai-security-audit and fleet drift canaries (#5620), shadow rows, so the third and
 fourth lines need a row of our own there, agreed with the owner of that table, and the script run of
 the schedule track ([#4685](https://github.com/gke-labs/kube-agents/issues/4685)). The fourth line
 also needs the store-only finish ([#6956](https://github.com/gke-labs/kube-agents/pull/6956)). By

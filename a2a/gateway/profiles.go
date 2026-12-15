@@ -207,6 +207,16 @@ func routeChildScript(route *profileRoute) string {
 	return route.ChildScript
 }
 
+// submissionDepth is the depth a submission's authority block carries
+// (#9355): a profile child's recorded depth, at least 1, and 0 (no key) for
+// anything else, which the dispatcher never reads a depth from.
+func submissionDepth(ts taskStart) int {
+	if ts.Route == nil || ts.Route.Kind != lib.SubmitKindChild {
+		return 0
+	}
+	return max(1, ts.Depth)
+}
+
 // submissionPayload is the submission's message: the text, for a profile
 // route with parameters, a change requested or a turn cap the
 // taskParameters part beside it, and any extra parts after (a session
@@ -226,10 +236,13 @@ func submissionPayload(text, taskID, contextID string, route *profileRoute, chan
 	return messagePayloadParts(append(parts, extra...), taskID, contextID)
 }
 
-// topProfile is the profile a top-level profile task was routed to, for its
-// status line (OutMessage.Profile), and "" for any other task.
-func topProfile(route *profileRoute) string {
-	if route == nil || route.Kind != lib.SubmitKindTop {
+// lineProfile is the profile a profile task was routed to, top-level or a
+// delegated child, for its status line (OutMessage.Profile), and "" for a
+// task not routed to a profile (#9238). A console client keys the line to the
+// task by it; only a top-level task's line also names its turn
+// (topInReplyTo), so a child's line is never taken for the turn's task.
+func lineProfile(route *profileRoute) string {
+	if route == nil {
 		return ""
 	}
 	return route.Profile
@@ -239,10 +252,21 @@ func topProfile(route *profileRoute) string {
 // profile task, for its status line (OutMessage.InReplyTo), and "" for any
 // other task.
 func topInReplyTo(ts taskStart) string {
-	if topProfile(ts.Route) == "" {
+	if ts.Route == nil || ts.Route.Kind != lib.SubmitKindTop {
 		return ""
 	}
 	return ts.MessageID
+}
+
+// lineParent is the task that delegated a profile child, for its status
+// line (OutMessage.ParentTaskID, #9395), and "" for any other task: a
+// top-level task, a wake, or a child routed to the platform agent or a
+// session, whose line names no profile.
+func lineParent(ts taskStart) string {
+	if ts.Route == nil || ts.Role != taskRoleChild {
+		return ""
+	}
+	return ts.ParentTaskID
 }
 
 // submissionSubject is where a new task is published: a profile's submission

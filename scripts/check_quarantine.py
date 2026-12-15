@@ -56,7 +56,7 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-from github_api import GitHubAPI, log  # noqa: E402
+from github_api import TRANSPORT_ERRORS, GitHubAPI, log  # noqa: E402
 
 REPO = "gke-labs/kube-agents"
 REPO_ROOT = _HERE.parent
@@ -103,7 +103,7 @@ TIMELINE_LABELED = "labeled"
 SECONDS_PER_DAY = 86400
 #: What a GitHub call raises once `GitHubAPI`'s retries are spent; one issue's failure is reported,
 #: and the rest are still checked and the report still written.
-API_ERRORS = (urllib.error.HTTPError, urllib.error.URLError)
+API_ERRORS = TRANSPORT_ERRORS
 #: An issue number that was never filed, or was deleted.
 MISSING_STATUSES = (404, 410)
 

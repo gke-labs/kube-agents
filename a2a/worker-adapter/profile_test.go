@@ -49,6 +49,17 @@ type fakeDispatcher struct {
 	nc      *nats.Conn
 	accepts chan lib.DispatchAccept
 	leases  chan lib.LeaseRenewal
+	// finals records the state each task's final renewal named.
+	finalsMu sync.Mutex
+	finals   map[string]lib.TaskState
+}
+
+// finalState is the state task's final renewal named, and whether one came.
+func (d *fakeDispatcher) finalState(task string) (lib.TaskState, bool) {
+	d.finalsMu.Lock()
+	defer d.finalsMu.Unlock()
+	s, ok := d.finals[task]
+	return s, ok
 }
 
 func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
@@ -58,7 +69,7 @@ func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	d := &fakeDispatcher{t: t, nc: nc, accepts: make(chan lib.DispatchAccept, 16), leases: make(chan lib.LeaseRenewal, 256)}
+	d := &fakeDispatcher{t: t, nc: nc, accepts: make(chan lib.DispatchAccept, 16), leases: make(chan lib.LeaseRenewal, 256), finals: map[string]lib.TaskState{}}
 	if _, err := nc.Subscribe(lib.DispatchAcceptSubject(pwProfile, pwTier, pwPod), func(m *nats.Msg) {
 		var a lib.DispatchAccept
 		if json.Unmarshal(m.Data, &a) == nil {
@@ -70,6 +81,13 @@ func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
 	if _, err := nc.Subscribe(lib.DispatchLeaseSubject(pwProfile, pwTier, pwPod), func(m *nats.Msg) {
 		var r lib.LeaseRenewal
 		if json.Unmarshal(m.Data, &r) == nil {
+			if r.Final {
+				d.finalsMu.Lock()
+				d.finals[r.TaskID] = r.State
+				d.finalsMu.Unlock()
+			} else if r.State != "" {
+				d.t.Errorf("a renewal that is not final named state %q", r.State)
+			}
 			d.leases <- r
 		}
 	}); err != nil {
@@ -296,6 +314,10 @@ printf '{"type":"result","text":"cluster=%s"}\n' "$PROFILE_TASK_CLUSTER"
 	task1 := foldTask(t, testClient(t, url), pwProfile, task)
 	if task1.State != lib.StateCompleted {
 		t.Fatalf("state %q, want completed", task1.State)
+	}
+	// The final renewal names the terminal the worker published.
+	if s, ok := d.finalState(task); !ok || s != lib.StateCompleted {
+		t.Errorf("final renewal named %q (%v), want completed", s, ok)
 	}
 	if got := artifactText(task1, lib.ArtifactResult); got != "cluster=prod-east" {
 		t.Errorf("result %q, want the parameter passed through", got)
@@ -1511,5 +1533,103 @@ sleep 30
 	d.offerAccepted("task-next", profileSubmission(t, "task-next", "next", nil), 2)
 	if got := artifactText(foldTask(t, c, pwProfile, task), lib.ArtifactProgress); strings.Contains(got, "[ne") {
 		t.Errorf("progress %q carries an abandoned task's held tail", got)
+	}
+}
+
+// While the worker holds a task, the raw connection's redial is held to
+// today's delay, and the hold ends with the renewals.
+func TestHoldingATaskHoldsTheRawRedialToTodaysDelay(t *testing.T) {
+	url := startServer(t)
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	redial := lib.NewRawRedial()
+	w := &profileWorker{cfg: Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Profile: "p", PodName: "pod"},
+		pw: ProfileWorkerConfig{Tier: pwTier}, b: &busConns{nc: nc, redial: redial}}
+	h := w.hold(context.Background(), lib.DispatchMessage{TaskID: "t", RenewSeconds: 1}, nil)
+	if redial.Held() != 1 {
+		t.Fatalf("holding a task: %d holds on the redial, want 1", redial.Held())
+	}
+	// finish stops the renewals and sends the final one: the hold stays
+	// through it, and through any flush after it, until the loop releases
+	// the task.
+	if err := w.finish(h, turnOutcome{res: Result{State: lib.StateCompleted}}); err != nil {
+		t.Fatal(err)
+	}
+	if redial.Held() != 1 {
+		t.Fatalf("after the final renewal: %d holds, want 1 until the task is released", redial.Held())
+	}
+	h.endRedialHold()
+	h.endRedialHold()
+	if redial.Held() != 0 {
+		t.Fatalf("after the task was released: %d holds, want 0", redial.Held())
+	}
+}
+
+// While a task runs, its task connection, which carries the task's events
+// and terminal, redials on today's delay too (NR-6); the hold ends with the
+// connection. The pod connection's hold lasts until the loop releases the
+// task.
+func TestARunningTaskHoldsItsTaskConnectionsRedial(t *testing.T) {
+	var mu sync.Mutex
+	var made []*lib.RawRedial
+	old := newRawRedial
+	newRawRedial = func() *lib.RawRedial {
+		r := old()
+		mu.Lock()
+		made = append(made, r)
+		mu.Unlock()
+		return r
+	}
+	t.Cleanup(func() { newRawRedial = old })
+	redials := func() []*lib.RawRedial {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(made)
+	}
+
+	url := startServer(t)
+	d := newFakeDispatcher(t, url)
+	harness := stub(t, `
+read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
+sleep 1.5
+echo '{"type":"result","text":"done"}'
+`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := profileWorkerConfig(t, url, harness)
+	ln, addr := readyListener(t)
+	go func() {
+		_ = RunProfileWorker(ctx, cfg, ProfileWorkerConfig{Tier: pwTier, ReadyAddr: addr, readyListener: ln, deadlineMargin: time.Second})
+	}()
+	waitReady(t, addr)
+
+	const task = "task-held-conn"
+	d.offer(task, profileSubmission(t, task, "hold on", nil), 5)
+	d.nextAccept(5 * time.Second)
+	d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task})
+	waitState(t, testClient(t, url), pwProfile, task, lib.StateWorking)
+
+	r := redials()
+	if len(r) != 2 {
+		t.Fatalf("%d raw redials made, want the pod connection's and the task connection's", len(r))
+	}
+	pod, taskConn := r[0], r[1]
+	if pod.Held() != 1 || taskConn.Held() != 1 {
+		t.Fatalf("while the task runs: pod connection %d holds, task connection %d, want 1 each", pod.Held(), taskConn.Held())
+	}
+	if _, final := drainLeases(d, task, 20*time.Second); !final {
+		t.Fatal("no final renewal")
+	}
+	waitState(t, testClient(t, url), pwProfile, task, lib.StateCompleted)
+	deadline := time.Now().Add(10 * time.Second)
+	for (taskConn.Held() != 0 || pod.Held() != 0) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if taskConn.Held() != 0 || pod.Held() != 0 {
+		t.Fatalf("after the task: pod connection %d holds, task connection %d, want 0 each", pod.Held(), taskConn.Held())
 	}
 }

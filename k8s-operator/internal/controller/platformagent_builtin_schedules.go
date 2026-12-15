@@ -116,6 +116,50 @@ const (
 		"and finish with `--manifest-file` naming it."
 )
 
+// The ai-security-audit canary (#5620): the AI workload security audit in shadow on the
+// fleet-audit profile, on the compliance canary's terms above. Each child runs the stream's
+// collector (`collect.py ai-security-audit`, already in the worker image) for its one cluster.
+// It runs at the Hermes job's time (agents/platform/cron/jobs.json: ai-security-audit,
+// "50 8 * * *") so the two runs see the same fleet.
+const (
+	aiSecurityAuditCanaryName     = "ai-security-audit" + builtinCanarySuffix
+	aiSecurityAuditCanarySchedule = "50 8 * * *"
+	aiSecurityAuditCanaryPrompt   = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope."
+)
+
+// The upgrade-retrospective canary (#5620): the weekly upgrade retrospective in shadow on the
+// fleet-audit profile, beside the Hermes job. The collector keeps state (a ledger and guards) in the
+// report store, which only the parent reaches, and its review reads more of a cluster than a
+// child's result may carry, so the review runs in the child over the parent's slice of the state:
+// the parent prints each cluster's slice (`--slices`), or, on a worker whose delegate tool takes
+// text_file, writes each cluster's task carrying it to a file the tool sends (#8843, #9058), and
+// the collector's NEXT STEP line names the form; each child reviews its cluster over its
+// slice and prints a sealed record (`--cluster-review`), and the parent runs again over the whole
+// state with every read answered from the records (`--merge-reviews`), reading no cluster. A
+// record that is missing, changed, misnamed or made over another slice leaves its cluster held,
+// its state kept. At the Hermes job's time (agents/platform/cron/jobs.json: upgrade-retrospective,
+// "0 18 * * 0").
+const (
+	upgradeRetroCanaryName     = "upgrade-retrospective" + builtinCanarySuffix
+	upgradeRetroCanarySchedule = "0 18 * * 0"
+	upgradeRetroCollector      = "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py"
+	upgradeRetroCanaryPrompt   = "Run the upgrade-retrospective fleet audit (audit id upgrade-retrospective) on every cluster the delegate tool lists as in scope.\n\n" +
+		"Run the skill's `start` and then the slices command below before you open a skill reference or read any file, since neither needs anything they hold, and delegate as soon as the slices print: the findings-document reference is for after the merge. " +
+		"First run `python3 " + upgradeRetroCollector + " --full --scope-projects <every in-scope cluster's project, comma-separated> --slices <project>/<location>/<cluster> ...`, naming every in-scope cluster. " +
+		"It prints one line per cluster: the cluster, a space, and either the path of a file holding that cluster's whole task or that cluster's slice line, starting UPGRADE_RETROSPECTIVE_SLICE; " +
+		"then a last line starting NEXT STEP:, which is your next step: it says how to send each task.\n\n" +
+		"For a file path, send that cluster's task with the delegate tool's text_file set to the path exactly as printed, and no text. " +
+		"For a slice line, the cluster task's text: run `python3 " + upgradeRetroCollector + " --scope-projects <project> --cluster-review <project>/<location>/<cluster> --slice-file - <<'SLICE'`, " +
+		"then that cluster's slice line exactly as printed, then a line `SLICE`; and return the line it prints, starting UPGRADE_RETROSPECTIVE_REVIEW, exactly as printed: unchanged, whole, on one line.\n\n" +
+		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
+		"Run `python3 " + upgradeRetroCollector + " --full --scope-projects <the same projects> --merge-reviews <project>/<location>/<cluster>=<that child's saved path> ... --manifest-file <path>`, one pair for each cluster you delegated. " +
+		"A cluster whose report has no `Saved verbatim to` line, or no report, is not reviewed: name an empty file for it. " +
+		"Run that merge once. If it refuses a review, that cluster is not reviewed: never edit a review file or run the merge again. " +
+		"Compose the findings document from that manifest, reporting each cluster it holds or names under reads that failed as a cluster not reviewed, " +
+		"and finish with `--manifest-file` naming it. " +
+		"Finish once, after the merge: run no other collector pass and no finish before it, since the run's state is saved once."
+)
+
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
 func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 	return []builtinSchedule{{
@@ -138,6 +182,26 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Prompt:                fleetDriftCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
+	}, {
+		Name:         aiSecurityAuditCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              aiSecurityAuditCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                aiSecurityAuditCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:         upgradeRetroCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              upgradeRetroCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                upgradeRetroCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
 	}}
 }
 
@@ -158,10 +222,15 @@ const (
 	// as an operator image ahead of its RBAC (the namespaced Role holds the writes) would see. The
 	// rest of the reconcile goes on.
 	builtinSchedulesReasonForbidden = "WritesForbidden"
+	// builtinSchedulesReasonDestinationNotHonoured: an entry of spec.schedules.destinations, or
+	// one of its platforms, is left out of the destinations table
+	// (platformagent_schedule_destinations.go).
+	builtinSchedulesReasonDestinationNotHonoured = "DestinationNotHonoured"
 )
 
 // builtinSchedulesConditionReasons are the condition's reasons, for its docs row.
 var builtinSchedulesConditionReasons = []string{
+	builtinSchedulesReasonDestinationNotHonoured,
 	builtinSchedulesReasonOverrideUnknown,
 	builtinSchedulesReasonOverrideRefused,
 	builtinSchedulesReasonReplaced,
@@ -181,14 +250,14 @@ func (r *PlatformAgentReconciler) builtinScheduleRows(agent *agentv1alpha1.Platf
 	return builtinSchedules(agent)
 }
 
-// shippedBuiltinNames is every name the table holds, whether or not the schedule reconciler is
-// on: BuiltinSchedules' when a test sets it, the shipped table's otherwise. An override naming
-// one names something, even while nothing renders it.
-func (r *PlatformAgentReconciler) shippedBuiltinNames(agent *agentv1alpha1.PlatformAgent) []string {
+// shippedBuiltinRows is every row the table holds, whether or not the schedule reconciler is
+// on: BuiltinSchedules' when a test sets it, the shipped table's otherwise. An override or a
+// destination naming one names something, even while nothing renders it.
+func (r *PlatformAgentReconciler) shippedBuiltinRows(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 	if r.BuiltinSchedules != nil {
-		return builtinScheduleNames(r.BuiltinSchedules(agent))
+		return r.BuiltinSchedules(agent)
 	}
-	return builtinScheduleNames(builtinSchedules(agent))
+	return builtinSchedules(agent)
 }
 
 // builtinScheduleNames is the table's names.
@@ -380,12 +449,16 @@ const builtinSchedulesTerminatingRequeue = time.Minute
 // operator rendered whose row is gone (or every row, with schedules off) is deleted. Nothing
 // else is touched. It reads and writes no schedule when the CRD is missing or the role can't read
 // schedules (schedulesUnreadable): the condition then carries only what the PlatformAgent's own
-// spec shows, an override naming nothing. It returns the BuiltinSchedules condition to write (nil: none), and how
+// spec shows, an override naming nothing and a destination not honoured. It returns the BuiltinSchedules condition to write (nil: none), and how
 // soon to look again (zero: no need).
 func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (condition *metav1.Condition, requeue time.Duration, err error) {
-	shipped := r.shippedBuiltinNames(agent)
+	shippedRows := r.shippedBuiltinRows(agent)
+	shipped := builtinScheduleNames(shippedRows)
+	// What the destinations table leaves out, by the PlatformAgent's own spec: reported in
+	// every state, as an override naming nothing is.
+	_, destinations := scheduleDestinations(agent, shippedRows)
 	if r.schedulesUnreadable {
-		return builtinSchedulesCondition(agent, nil, nil, nil, shipped), 0, nil
+		return builtinSchedulesCondition(agent, nil, nil, nil, shipped, destinations), 0, nil
 	}
 	log := logf.FromContext(ctx)
 	rows, err := r.installedProfileRows(ctx, agent, r.builtinScheduleRows(agent))
@@ -481,7 +554,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 			}
 		}
 	}
-	return builtinSchedulesCondition(agent, rows, replaced, forbidden, shipped), requeue, nil
+	return builtinSchedulesCondition(agent, rows, replaced, forbidden, shipped, destinations), requeue, nil
 }
 
 func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule) error {
@@ -519,9 +592,10 @@ func (r *PlatformAgentReconciler) updateBuiltinSchedule(ctx context.Context, age
 
 // builtinSchedulesCondition is the BuiltinSchedules condition while something needs saying, and
 // nil otherwise. The reason is the most serious that holds: a refused write, a squatter
-// replaced, an override refused, an override naming nothing. The message lists all of them.
-// shipped is builtinOverrideProblems's.
-func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, replaced, forbidden, shipped []string) *metav1.Condition {
+// replaced, an override refused, an override naming nothing, a destination not honoured. The
+// message lists all of them. shipped is builtinOverrideProblems's, and destinations is
+// scheduleDestinations'.
+func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, replaced, forbidden, shipped []string, destinations scheduleDestinationProblems) *metav1.Condition {
 	unknown, refused := builtinOverrideProblems(agent, rows, shipped)
 	var reason string
 	var parts []string
@@ -542,6 +616,9 @@ func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builti
 	}
 	if len(unknown) > 0 {
 		note(builtinSchedulesReasonOverrideUnknown, "override(s) naming no built-in schedule and no job in the Platform Agent's cron roster: "+strings.Join(unknown, ", "))
+	}
+	if destinations.any() {
+		note(builtinSchedulesReasonDestinationNotHonoured, destinations.message())
 	}
 	if reason == "" {
 		return nil

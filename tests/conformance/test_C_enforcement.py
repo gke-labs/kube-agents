@@ -307,6 +307,66 @@ class C1IsolationIsStructural(unittest.TestCase):
             with self.subTest(fixture=fixture):
                 self.assertNotIn(self._GATEWAY_MASTER_KEY_SECRET, json.dumps(documents))
 
+    _EXTERNAL_MCP_SECRET = "datadog-mcp"
+    _EXTERNAL_MCP_READER = ("platformagent-credential-proxy", "envoy-credential-proxy")
+    _EXTERNAL_MCP_LIST_ENV = "EXTERNAL_MCP_SERVERS_CONFIG"
+    _EXEC_TIER = "platformagent-credential-proxy-exec-tier"
+
+    def test_C1_an_external_mcp_credential_reaches_only_the_stateful_broker(self) -> None:
+        """The credential of an external MCP server is sent to a host outside
+        the cluster by the broker's relay, so its Secret is read by the
+        stateful broker's container alone, as one key. The fixture renders the
+        exec tier too: that tier is a copy of the broker and serves no relay,
+        so it gets no credential and no list of the servers that are on."""
+        documents = h.yaml_documents("golden_external_mcp")
+        deployments = {d["metadata"]["name"]: d for d in h.objects_of_kind(documents, "Deployment")}
+        self.assertIn(self._EXEC_TIER, deployments, "the fixture renders no exec tier to compare")
+        self.assertEqual(
+            self._secret_readers(documents, self._EXTERNAL_MCP_SECRET),
+            {self._EXTERNAL_MCP_READER},
+        )
+        broker = deployments[self._EXTERNAL_MCP_READER[0]]
+        volumes = [
+            v for v in broker["spec"]["template"]["spec"]["volumes"]
+            if (v.get("secret") or {}).get("secretName") == self._EXTERNAL_MCP_SECRET
+        ]
+        self.assertEqual(len(volumes), 1)
+        self.assertEqual(
+            volumes[0]["secret"].get("items"),
+            [{"key": "service-access-token", "path": "credential"}],
+            "the broker mounts more of the Secret than the named key",
+        )
+        holders = set()
+        for kind in self._POD_WORKLOAD_KINDS:
+            for workload in h.objects_of_kind(documents, kind):
+                for container in h.containers_of(workload):
+                    if any(e["name"] == self._EXTERNAL_MCP_LIST_ENV for e in container.get("env") or []):
+                        holders.add((workload["metadata"]["name"], container["name"]))
+        self.assertEqual(holders, {self._EXTERNAL_MCP_READER})
+
+    def test_C1_the_operator_refuses_a_cr_reference_to_an_external_mcp_credential(self) -> None:
+        """A volume or an env reference that the CR writes for the Secret would
+        put the credential in the agent's pod. The operator refuses it at
+        admission and at reconcile with the checks it has for a forge
+        credential: both ask one list, which holds the Secrets of the forges
+        and of the external MCP servers, and the volume name prefix is
+        reserved with the forge prefixes."""
+        api = h.text("external_mcp_api_go")
+        self.assertIn("in.ExternalMCPCredentialSecretNames()", _go_code(api, "BrokerCredentialSecretNames"))
+        self.assertIn("in.ForgeCredentialSecretNames()", _go_code(api, "BrokerCredentialSecretNames"))
+        self.assertIn("in.BrokerCredentialSecretNames()", _go_code(api, "BrokerCredentialRoutes"))
+        webhook = h.text("operator_webhook_go")
+        self.assertIn(".BrokerCredentialRoutes(vol)", _go_code(webhook, "validateForgeCredentialSource"))
+        for function in ("validateForgeCredentialEnvVars", "validateForgeCredentialContainerEnv"):
+            self.assertIn(".BrokerCredentialSecretNames()", _go_code(webhook, function), function)
+        render = _go_code(h.text("broker_manifests_go"), "validateExtraVolumeMounts")
+        self.assertIn(".BrokerCredentialSecretNames()", render)
+        self.assertIn(".BrokerCredentialRoutes(vol)", render)
+        self.assertRegex(
+            h.text("operator_bus_api"),
+            r"var ReservedVolumePrefixes = \[\]string\{[^}]*\bExternalMCPCredentialVolumePrefix,",
+        )
+
     def test_C1_the_watcher_cluster_read_never_relays_a_client_credential(self) -> None:
         """A GKE clusters.get answer carries masterAuth's client certificate and key
         on a cluster with issuance on: a credential for that API server, wider
@@ -1186,6 +1246,41 @@ class C1IsolationIsStructural(unittest.TestCase):
             }],
             "the dispatcher's fence admits more than the collector, to more than the metrics port",
         )
+
+    def test_C1_the_a2a_gateway_reaches_the_span_collector_on_one_port_in_one_namespace(self) -> None:
+        """The gateway's span rule reaches one namespace, on the OTLP/HTTP port, and
+        nothing else; with export off the policy has no such rule.
+
+        The gateway's egress policy is default-deny. Task spans (#6674) add one
+        rule to it, to the collector the operator resolved. A rule with an
+        ipBlock, a pod selector across namespaces, an empty peer or a second port
+        would widen what the gateway can reach far beyond the collector.
+
+        The rule's shape is read from its builder, since no golden renders the
+        gateway beside a collector; the settled golden, whose install exports
+        nothing, shows the policy without it.
+        """
+        spans_src = h.text("a2a_spans_go")
+        port = re.search(r"a2aSpanCollectorPort = (\d+)", spans_src)
+        self.assertIsNotNone(port, "the span collector port constant is gone")
+        self.assertEqual(port.group(1), "4318", "the span rule's port is not OTLP/HTTP's")
+        rule = _go_code(spans_src, "otlpSpanEgressRule")
+        self.assertRegex(rule, r'if collectorNamespace == "" \{\s*return nil', "the rule is rendered with no namespace to name")
+        self.assertEqual(rule.count("tcpPort("), 1, "the span rule names more than one port")
+        self.assertIn("tcpPort(a2aSpanCollectorPort)", rule)
+        self.assertEqual(rule.count("NetworkPolicyPeer{{"), 1, "the span rule names more than one peer")
+        for widening in ("IPBlock", "PodSelector", "MatchExpressions"):
+            self.assertNotIn(widening, rule, "the span rule's peer carries %s" % widening)
+        self.assertRegex(rule, r"MatchLabels: map\[string\]string\{\w+: collectorNamespace\}",
+                         "the span rule's peer is not the collector's namespace alone")
+        builder = _go_code(h.text("a2a_gateway_egress_go"), "buildA2AGatewayEgressPolicyWithCollector")
+        self.assertEqual(builder.count("otlpSpanEgressRule("), 1)
+
+        documents = h.yaml_documents("golden_settled")
+        policies = [p for p in h.objects_of_kind(documents, "NetworkPolicy") if p["metadata"]["name"].endswith("-a2a-gateway-egress")]
+        self.assertEqual(len(policies), 1, "the settled golden no longer renders the gateway's egress policy")
+        ports = {p.get("port") for r in policies[0]["spec"].get("egress") or [] for p in r.get("ports") or []}
+        self.assertNotIn(4318, ports, "the gateway reaches a collector on an install that exports nothing")
 
     def test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else(self) -> None:
         """kube-proxy's metrics port admits the collector and the operator's pods,
@@ -2967,7 +3062,8 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         A builtin run posts the newest envelope on its own trigger stream
         when the broker's writer stamp names this run's task
-        (`envelopeMismatch`). A canary of audit A runs on stream A-canary,
+        (`envelopeNotTheRuns`, which `storedReportFor` checks before it reads
+        the envelope's report). A canary of audit A runs on stream A-canary,
         and its envelope's `audit_id` stays A (#8623). So an `audit_id`
         other than the stream passes only for a shadow envelope whose
         `shadow_stream` is the stream, whose stream is its audit's name with
@@ -2988,17 +3084,25 @@ class C1IsolationIsStructural(unittest.TestCase):
             "storedReportFor no longer reads the store under the run's own trigger stream",
         )
         self.assertEqual(read.count(".latest("), 1, "storedReportFor reads the store more than once, or not at all")
-        mismatch = _go_code(src, "envelopeMismatch")
+        # The ownership check comes before anything is taken from the
+        # envelope: a run posts nothing from an envelope it didn't write.
+        self.assertRegex(
+            read,
+            r"if why := g\.envelopeNotTheRuns\(env, ref\); why != \"\" \{[\s\S]*?return nil,[\s\S]*?\}[\s\S]*?"
+            r"if why := envelopeReportUnusable\(env\); why != \"\" \{[\s\S]*?return nil, \"\"\s*\}[\s\S]*?out := &storedReport\{",
+            "storedReportFor no longer checks that the run wrote the envelope, and that it carries a report, before posting it",
+        )
+        mismatch = _go_code(src, "envelopeNotTheRuns")
         self.assertRegex(
             mismatch,
             r"if env\.AuditID != ref\.TriggerStream \{\s*if !env\.Shadow \{\s*return \"another audit's envelope\"\s*\}\s*"
             r"if why := g\.shadowCanaryMismatch\(env, ref\); why != \"\" \{\s*return [^\n]*why\s*\}\s*\}",
-            "envelopeMismatch passes an envelope of another audit without shadowCanaryMismatch",
+            "envelopeNotTheRuns passes an envelope of another audit without shadowCanaryMismatch",
         )
         self.assertIn(
             "env.Writer != reportStoreWriterSchedule+ref.TriggerStream+\":\"+ref.ID",
             mismatch,
-            "envelopeMismatch no longer ties the envelope to this run's task on this run's stream",
+            "envelopeNotTheRuns no longer ties the envelope to this run's task on this run's stream",
         )
         canary = _go_code(src, "shadowCanaryMismatch")
         for check, what in (
@@ -3165,11 +3269,25 @@ class C1IsolationIsStructural(unittest.TestCase):
             '"script"', schema,
             "the model's delegate tool offers a script; only a script run asks for a script child",
         )
+        # text_file is the schema's one property beyond the wire's: the
+        # delegate tool reads it into text before anything is forwarded
+        # (A4's test_A4_a_delegate_calls_text_file_reads_only_the_task_directory),
+        # so the call's own type is the wire's tags plus text_file. The call
+        # still carries a script it is sent, so the adapter's refusal of a
+        # script on the model's path sees it.
         self.assertEqual(
-            [t for t in entry_tags if t != "script"],
+            sorted([t for t in entry_tags if t != "script"] + ["text_file"]),
             properties,
-            "the tool schema's task properties no longer match lib.DelegateRequest's json tags",
+            "the tool schema's task properties no longer match lib.DelegateRequest's json tags and text_file",
         )
+        call = h.text("a2a_worker_adapter_delegatetaskfile")
+        for struct_name, wire_tags in (("delegateCall", all_tags), ("delegateCallTask", entry_tags)):
+            body = call.split(f"type {struct_name} struct {{")[1].split("\n}")[0]
+            self.assertEqual(
+                sorted(wire_tags + ["text_file"]),
+                sorted(re.findall(r'`json:"(\w+)[,"]', body)),
+                f"{struct_name}'s fields are no longer lib.DelegateRequest's and text_file",
+            )
         self.assertRegex(
             schema,
             r'props\["tasks"\]\s*=\s*map\[string\]any\{\s*"type":\s*"array"',
@@ -3181,15 +3299,18 @@ class C1IsolationIsStructural(unittest.TestCase):
             "a batch item's properties are no longer one task's",
         )
         # `parameters` is optional on both sides: platform takes none, and the
-        # wire struct's tag is omitempty.
+        # wire struct's tag is omitempty. `text` is required of the request,
+        # but the schema can't say "text or text_file", so it requires
+        # neither and the adapter refuses a request with no text.
         required_block = re.search(r'required\s*:=\s*\[\]string\{([^}]*)\}', schema)
         self.assertIsNotNone(required_block, "delegateToolSchema's required list moved or changed shape")
         required = sorted(re.findall(r'"(\w+)"', required_block.group(1)))
         self.assertEqual(
-            [t for t in entry_tags if t not in ("parameters", "script")],
+            [t for t in entry_tags if t not in ("parameters", "text", "script")],
             required,
             "the tool schema's required list no longer matches lib.DelegateRequest's json tags",
         )
+        self.assertIn('return "text is required"', h.text("a2a_worker_adapter_delegate"))
 
     def test_C1_the_worker_adapter_refuses_a_script_on_the_model_path(self) -> None:
         """A model's delegation names an agent and text, never a script.

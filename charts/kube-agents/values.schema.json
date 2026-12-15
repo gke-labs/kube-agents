@@ -232,6 +232,9 @@
         "imageRegistry": {
           "type": "string"
         },
+        "imageRegistryKeepsDigest": {
+          "type": "boolean"
+        },
         "thirdPartyImageRegistry": {
           "type": "string"
         },
@@ -837,9 +840,35 @@
                     "required": ["kind"],
                     "properties": {
                       "kind": {
-                        "const": "replay-lane"
+                        "enum": ["replay-lane", "presubmit"]
                       }
                     }
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "mode": {
+                    "const": "replay"
+                  },
+                  "job": {
+                    "properties": {
+                      "kind": {
+                        "const": "presubmit"
+                      }
+                    },
+                    "required": ["kind"]
+                  }
+                },
+                "required": ["mode", "job"]
+              },
+              "then": {
+                "required": ["serveCases"],
+                "properties": {
+                  "serveCases": {
+                    "minItems": 1
                   }
                 }
               }
@@ -1854,6 +1883,11 @@
                       "minimum": 1,
                       "maximum": 999
                     },
+                    "scriptReserve": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 100
+                    },
                     "leaseSeconds": {
                       "type": "integer",
                       "minimum": 15,
@@ -2224,6 +2258,32 @@
             },
             "disallowSecretsRead": {
               "type": ["boolean", "null"]
+            },
+            "tierIdentity": {
+              "type": "string",
+              "enum": ["Disabled", "Enabled"]
+            },
+            "builtinTierExtraReadRules": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["apiGroups", "resources", "verbs"],
+                "properties": {
+                  "apiGroups": { "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true, "items": { "type": "string", "maxLength": 253, "pattern": "^[^*]*$" } },
+                  "resources": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "uniqueItems": true,
+                    "items": { "type": "string", "maxLength": 253, "pattern": "^[^*]*$", "not": { "pattern": "(/proxy|/exec|/attach|/portforward)$|^nodes/" } }
+                  },
+                  "resourceNames": { "type": "array", "maxItems": 32, "uniqueItems": true, "items": { "type": "string", "maxLength": 253 } },
+                  "verbs": { "type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": true, "items": { "type": "string", "enum": ["get", "list", "watch"] } }
+                },
+                "if": { "properties": { "apiGroups": { "contains": { "const": "" } } } },
+                "then": { "properties": { "resources": { "items": { "not": { "pattern": "^secrets(/|$)" } } } } }
+              }
             }
           }
         },
@@ -2493,6 +2553,42 @@
                     "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._/-]*$",
                     "not": {
                       "pattern": "^heads/|^refs/heads/(refs/heads/|heads/)"
+                    }
+                  }
+                }
+              }
+            },
+            "mcpServers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "site",
+                  "credentialsRef"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "site": {
+                    "type": "string"
+                  },
+                  "credentialsRef": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "name",
+                      "key"
+                    ],
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "key": {
+                        "type": "string"
+                      }
                     }
                   }
                 }
@@ -3045,6 +3141,17 @@
                       "maxLength": 512
                     }
                   }
+                },
+                "gatewayAudiences": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 16,
+                  "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+                },
+                "maxLifetimeSeconds": {
+                  "type": "integer",
+                  "minimum": 60,
+                  "maximum": 86400
                 }
               }
             }

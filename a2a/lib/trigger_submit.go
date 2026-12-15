@@ -575,7 +575,8 @@ type TriggerStatusReply struct {
 	Found bool `json:"found"`
 	// State is the task's A2A state, and Terminal whether it has ended. A
 	// completed run the gateway fails for want of its stored report answers
-	// failed, with Reason no-stored-report; until such a run's record has
+	// failed, with Reason no-stored-report (no-cluster-in-scope when the
+	// install's scope definitely holds no cluster); until such a run's record has
 	// decided, its terminal is held back for at most three minutes
 	// (working, not Terminal). See a2a/gateway/trigger_ingress.go
 	// handleTriggerStatus.
@@ -593,8 +594,9 @@ type TriggerStatusReply struct {
 	// Reason is why a Terminal task ended: the bare token of the executor's
 	// `reason: <token>[ - detail]` terminal message, never its detail, and
 	// only a token the gateway knows (its reason tables); or, on a completed
-	// run the gateway fails for want of its stored report, no-stored-report.
-	// Omitted otherwise.
+	// run the gateway fails for want of its stored report, no-stored-report,
+	// or no-cluster-in-scope when the install's scope definitely holds no
+	// cluster. Omitted otherwise.
 	// The reconciler stores it on the run (AgentScheduleRun.reason).
 	Reason string `json:"reason,omitempty"`
 	// DeliveryReason is why the report was not posted, or may not have been:
@@ -628,7 +630,8 @@ const (
 	// reached, timed out, or answered with a server error.
 	ScheduleReportPlatformUnavailable = "platform_unavailable"
 	// ScheduleReportRouteUnavailable: the gateway's own notify route did not
-	// take the post (stopping, not started, or its queue full).
+	// take the post (stopping, not started, its queue full, or no check
+	// for a schedule's destination).
 	ScheduleReportRouteUnavailable = "route_unavailable"
 	// ScheduleReportNoAnswer: the post was handed to the route and no answer
 	// came back in time (post_unknown).

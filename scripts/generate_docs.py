@@ -193,18 +193,21 @@ FOOTPRINT_PAGE = REPO / "docs/site/src/content/docs/install/prerequisites.md"
 FOOTPRINT_PROFILES_JSON = REPO / "tests/data/footprint_profiles.json"
 HELM_BINARY = install_footprint.HELM_BINARY
 # The paragraph above the tables, rendered once here rather than kept by hand
-# on each page, so the three pages cannot drift apart. It states what the
+# on each page, so the field pages cannot drift apart. It states what the
 # tables leave out: standard metadata, the inside of upstream Kubernetes
-# types, every paragraph of a field's documentation after the first other
-# than its deprecation notice, and the CEL rules the Constraints column does
-# not carry.
+# types (which the CRD itself leaves undescribed: k8s-operator/cmd/crd-trim),
+# every paragraph of a field's documentation after the first other than its
+# deprecation notice, and the CEL rules the Constraints column does not carry.
 CRD_GROUP = "kubeagents.x-k8s.io"
 CRD_INTRO = (
     "Every field of the `{kind}` resource's `spec` and `status`, generated from the "
     "operator's Go API types. The standard Kubernetes `apiVersion`, `kind` and "
     "`metadata` are not listed. A field whose type comes from the Kubernetes API "
     "(`corev1`, `metav1`, `networkingv1`, `resource.Quantity`) names that type and is "
-    "not expanded; the Kubernetes API reference describes it. Paths read "
+    "not expanded; the Kubernetes API reference describes it. The CRD leaves the "
+    "inside of those types undescribed too, to stay small, so `kubectl explain` prints "
+    "no text below such a field; run it on the built-in resource that uses the type "
+    "instead (`kubectl explain pod.spec.volumes` for `corev1.Volume`). Paths read "
     "`parent.child`, with `[]` for each item of a list and `{{}}` for each value of a "
     "map. Each description is the opening paragraph of the field's documentation, "
     "plus its deprecation notice when it has one, and names other fields in their Go "
@@ -811,7 +814,10 @@ ORIGIN_SECTIONS: list[tuple[str, str, str]] = [
         "build-time",
         "Base images",
         "Needed only to rebuild the images above from source, not to run an install. "
-        "Each is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference.",
+        "Each is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference. "
+        "Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), the digest of the "
+        "multi-platform index, so a rebuild starts from the image the pin names even if upstream "
+        "builds the tag again.",
     ),
 ]
 

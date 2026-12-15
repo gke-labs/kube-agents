@@ -516,6 +516,68 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(summary[FC.SUMMARY_DISK], 4 * each)
         self.assertEqual(summary["left_out"], {"messages": 1})
 
+    # ── #8230: only builds that graded a run supply objects other than alternates. ──
+
+    SLACK_NIGHTLY = {"name": "ci-kube-agents-eval-nightly-slack", "mode": "next", "forge": "github"}
+
+    def test_a_build_that_graded_no_run_supplies_no_messages_variants_or_slots(self):
+        answer = f"answers/{fp(1)}.json"
+        kept = [f"slots/{fp(2)}.json", f"variants/{fp(3)}-{'a' * 16}.json", f"messages/{'b' * 16}.json"]
+        ungraded = [f"slots/{fp(4)}.json", f"variants/{fp(5)}-{'c' * 16}.json", f"messages/{'d' * 16}.json"]
+        self.targets[kept[0]] = self.targets[ungraded[0]] = fp(1)
+        self.objects(VERSION, answer, *kept, *ungraded)
+        self.record("100", 1, {VERSION: [answer, *kept]}, created=NOW - 7 * HOUR)
+        # The Slack nightly records as the lane's mode and forge, newer, and never lists a run.
+        self.record("300", 1, {VERSION: ungraded}, runs=(), created=NOW - 1 * HOUR, job=self.SLACK_NIGHTLY)
+        self.record("300", 2, {VERSION: ungraded}, runs=(), created=NOW, job=self.SLACK_NIGHTLY)
+        original = FC.default_run
+        FC.default_run = self.bucket
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION])
+        finally:
+            FC.default_run = original
+        summary = json.loads(out.getvalue())
+        self.assertEqual(status, 0)
+        self.assertEqual(summary["fetched"], {"answers": 1, "slots": 1, "variants": 1, "messages": 1})
+        for name in ungraded:
+            self.assertFalse(os.path.exists(FC.object_path(self.dest, name)), name)
+        self.assertEqual(summary[FC.SUMMARY_UNGRADED_BUILD], {"slots": 1, "variants": 1, "messages": 1},
+                         "each object once, however many of the build's records confirmed it")
+        self.assertEqual((summary["records"], summary["builds"], summary["objects"]), (3, 2, 4))
+
+    def test_an_ungraded_builds_newer_messages_leave_a_graded_builds_older_one_its_room(self):
+        graded_message, *newer = [f"messages/{n:016x}.json" for n in (1, 2, 3)]
+        self.objects(VERSION, graded_message, *newer, content="x" * 100)
+        self.record("100", 1, {VERSION: [graded_message]}, created=NOW - 10 * HOUR)
+        self.record("300", 1, {VERSION: newer}, runs=(), created=NOW - 1 * HOUR, job=self.SLACK_NIGHTLY)
+        # Room for one message: newest first would have given it to the ungraded build.
+        result = self.fetcher(max_message_bytes=FC.disk_cost(100)).fetch(self.dest)
+        self.assertEqual(result.by_kind, {"messages": 1})
+        self.assertTrue(os.path.isfile(FC.object_path(self.dest, graded_message)))
+        self.assertEqual(result.left_out, {})
+        self.assertEqual(result.ungraded_build, {"messages": 2})
+
+    def test_an_object_an_ungraded_and_a_graded_build_both_confirmed_comes_in(self):
+        message = f"messages/{'b' * 16}.json"
+        self.objects(VERSION, message)
+        self.record("100", 1, {VERSION: [message]}, created=NOW - 10 * HOUR)
+        self.record("300", 1, {VERSION: [message]}, runs=(), created=NOW - 1 * HOUR, job=self.SLACK_NIGHTLY)
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(result.by_kind, {"messages": 1})
+        self.assertEqual(result.ungraded_build, {})
+
+    def test_a_build_whose_newest_record_lists_no_runs_still_supplies_objects_when_an_older_one_does(self):
+        # publish_cache.py rebuilds `runs` each pass; a pass that can't read its verdicts lists none.
+        first, last = f"messages/{'b' * 16}.json", f"messages/{'c' * 16}.json"
+        self.objects(VERSION, first, last)
+        self.record("202", 1, {VERSION: [first]}, created=NOW - 2 * HOUR)
+        self.record("202", 2, {VERSION: [last]}, runs=(), created=NOW)
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(result.by_kind, {"messages": 2})
+        self.assertEqual(result.ungraded_build, {})
+
     def test_the_default_message_budget_is_the_lanes(self):
         # hack/ci-env.sh passes REPLAY_LANE_MESSAGE_MAX_BYTES; the default is the same figure.
         env = (pathlib.Path(__file__).resolve().parents[1] / "ci-env.sh").read_text(encoding="utf-8")
@@ -685,6 +747,100 @@ class FetchTest(unittest.TestCase):
         self.objects(VERSION, f"answers/{fp(1)}.json")
         self.record("101.2", 1, {VERSION: [f"answers/{fp(1)}.json"]})
         self.assertEqual(self.fetcher().fetch(self.dest).builds, ["101.2"])
+
+
+def _runs(*cases):
+    return [{"case": case, "rep": 1, "outcome": "pass"} for case in cases]
+
+
+class CasesFilterTest(FetchTest):
+    """--cases: a pull request's replay fetches only from builds that graded a listed case."""
+
+    def _main(self, *extra):
+        original = FC.default_run
+        FC.default_run = self.bucket
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION, *extra])
+        except SystemExit as exc:
+            status = exc.code
+        finally:
+            FC.default_run = original
+        return status, out.getvalue(), err.getvalue()
+
+    def test_only_builds_that_graded_a_listed_case_give_objects_and_weights(self):
+        a, b, c = f"alts/{fp(1)}-{fp(7)}.json", f"alts/{fp(1)}-{fp(8)}.json", f"alts/{fp(2)}-{fp(9)}.json"
+        self.objects(VERSION, a, b, c)
+        # Build 100 graded "probe-a": its answers and its count come in.
+        self.record("100", 1, {VERSION: [a, b]}, runs=_runs("probe-a", "other"),
+                    produced={VERSION: {fp(1): [fp(7), fp(8)]}}, counts={VERSION: {fp(1): {fp(7): 2, fp(8): 1}}})
+        # Build 101 graded only other cases: neither its own answer nor its count of fp(7).
+        self.record("101", 1, {VERSION: [a, c]}, runs=_runs("other", "another"),
+                    produced={VERSION: {fp(1): [fp(7)], fp(2): [fp(9)]}},
+                    counts={VERSION: {fp(1): {fp(7): 5}, fp(2): {fp(9): 1}}})
+        result = self.fetcher(cases=["probe-a", "probe-b"]).fetch(self.dest)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dest, "alts"))), [fp(1)])
+        self.assertEqual(self.weights(fp(1)), {fp(7): 2, fp(8): 1}, "build 101's count stays out")
+        self.assertEqual((result.case_builds, result.other_case_records), (["100"], 1))
+        unfiltered = self.fetcher().fetch(os.path.join(self.dest, "all"))
+        self.assertEqual(unfiltered.by_kind["alts"], 3, "without --cases every build counts")
+
+    def test_a_build_is_kept_when_any_of_its_in_window_records_lists_the_case(self):
+        older, newer = f"answers/{fp(1)}.json", f"answers/{fp(2)}.json"
+        self.objects(VERSION, older, newer)
+        # The case's run is graded in the second call; the first record's objects come in too.
+        self.record("100", 1, {VERSION: [older]}, runs=_runs("other"), created=NOW - HOUR)
+        self.record("100", 2, {VERSION: [newer]}, runs=_runs("other", "probe-a"))
+        result = self.fetcher(cases=["probe-a"]).fetch(self.dest)
+        self.assertEqual(result.downloaded, 2)
+        self.assertEqual(result.other_case_records, 0)
+
+    def test_no_build_of_a_listed_case_fetches_nothing_and_exits_1(self):
+        self.objects(VERSION, f"answers/{fp(1)}.json")
+        self.record("100", 1, {VERSION: [f"answers/{fp(1)}.json"]}, runs=_runs("other"))
+        status, out, _ = self._main("--cases", "probe-a")
+        summary = json.loads(out)
+        self.assertEqual(status, 1)
+        self.assertEqual((summary["cases"], summary["case_builds"], summary["other_case_records"]), (["probe-a"], 0, 1))
+        self.assertFalse(FC.answers_arrived(self.dest))
+
+    def test_a_run_case_that_is_not_a_string_matches_nothing(self):
+        self.objects(VERSION, f"answers/{fp(1)}.json", f"answers/{fp(2)}.json")
+        odd = [{"case": ["probe-a"], "rep": 1, "outcome": "pass"}, {"case": {"probe-a": 1}, "rep": 1, "outcome": "pass"},
+               {"case": None, "rep": 1, "outcome": "pass"}]
+        self.record("100", 1, {VERSION: [f"answers/{fp(1)}.json"]}, runs=odd)
+        self.record("101", 1, {VERSION: [f"answers/{fp(2)}.json"]}, runs=odd + _runs("probe-a"))
+        result = self.fetcher(cases=["probe-a"]).fetch(self.dest)
+        self.assertEqual((result.case_builds, result.downloaded), (["101"], 1))
+
+    def test_the_summary_names_the_cases_and_the_builds_kept(self):
+        self.objects(VERSION, f"answers/{fp(1)}.json")
+        self.record("100", 1, {VERSION: [f"answers/{fp(1)}.json"]}, runs=_runs("probe-b"))
+        status, out, _ = self._main("--cases", " probe-b,probe-a,probe-b ")
+        summary = json.loads(out)
+        self.assertEqual(status, 0)
+        self.assertEqual((summary["cases"], summary["case_builds"]), (["probe-a", "probe-b"], 1))
+        status, out, _ = self._main()
+        self.assertNotIn("cases", json.loads(out), "without --cases the summary is what it was")
+
+    def test_an_empty_or_malformed_list_is_refused_never_read_as_every_case(self):
+        for value in ("", ",", "probe-a,", "probe a", "../x", "probe-a,probe/b", ".probe", "p" * 81):
+            with self.subTest(value=value):
+                status, _, err = self._main("--cases", value)
+                self.assertEqual(status, 2)
+                self.assertIn("--cases", err)
+        status, _, err = self._main("--cases", "probe-a", "--print-commit")
+        self.assertEqual(status, 2)
+
+    def test_the_filter_still_refuses_a_name_outside_the_layout_in_a_build_it_leaves_out(self):
+        self.record("101", 1, {VERSION: [("answers/../x.json", 1, "")]}, runs=_runs("other"))
+        with self.assertRaises(FC.Refused):
+            self.fetcher(cases=["probe-a"]).fetch(self.dest)
+
+    def test_the_case_shape_is_the_proxys(self):
+        import replay_proxy
+        self.assertEqual(FC.CASE_ID_RE.pattern, f"^{replay_proxy.CASE_ID_RE.pattern}\\Z")
 
 
 COMMIT_A, COMMIT_B, COMMIT_C = "a" * 40, "b" * 40, "c" * 40
@@ -1072,7 +1228,7 @@ class PrintCommitTest(FetchTest):
         status, out, _ = self.main()
         self.assertEqual((status, out), (0, COMMIT_B + "\n"))
 
-    def test_the_night_file_leaves_out_a_build_that_graded_nothing_but_fetches_its_objects(self):
+    def test_the_night_file_and_the_fetch_leave_out_a_build_that_graded_nothing(self):
         self.objects(VERSION, f"answers/{fp(1)}.json", f"answers/{fp(2)}.json")
         self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json"]}, created=NOW - 7 * HOUR, job=self.job(COMMIT_B))
         self.record("300", 1, {VERSION: [f"answers/{fp(2)}.json"]}, runs=(), created=NOW - 1 * HOUR,
@@ -1081,8 +1237,9 @@ class PrintCommitTest(FetchTest):
         result = self.fetcher().fetch(self.dest, self.runs_out, night_out)
         with open(night_out) as handle:
             self.assertEqual(json.load(handle), {"builds": ["200"], "commit_builds": {COMMIT_B: ["200"]}})
-        self.assertEqual(sorted(os.listdir(os.path.join(self.dest, "answers"))), [f"{fp(1)}.json", f"{fp(2)}.json"],
-                         "the ungraded build's objects still come in")
+        self.assertEqual(os.listdir(os.path.join(self.dest, "answers")), [f"{fp(1)}.json"],
+                         "only a build that graded a run supplies objects other than alternates")
+        self.assertEqual(result.ungraded_build, {"answers": 1})
         with open(self.runs_out) as handle:
             self.assertEqual(json.load(handle), {"200": list(GRADED)},
                              "runs as before: a build with none never had an entry")
@@ -1358,11 +1515,11 @@ class PreferAnchorTest(unittest.TestCase):
         self.objects(VERSION, *names)
         return names
 
-    def night(self, build, created, counts, roots, job=None):
+    def night(self, build, created, counts, roots, job=None, runs=GRADED):
         """One night's build: `counts` maps a key to {answer: count}; `roots` its root counts, or None for none."""
         names = [f"alts/{fp(k)}-{fp(a)}.json" for k, answers in counts.items() for a in answers]
         self.objects(VERSION, *names)
-        self.record(build, 1, {VERSION: names}, created=created, job=job or self.NEXT_GITHUB,
+        self.record(build, 1, {VERSION: names}, created=created, job=job or self.NEXT_GITHUB, runs=runs,
                     produced={VERSION: {fp(k): sorted(fp(a) for a in answers) for k, answers in counts.items()}},
                     counts={VERSION: {fp(k): {fp(a): c for a, c in answers.items()} for k, answers in counts.items()}},
                     roots=None if roots is None else {VERSION: roots})
@@ -1522,6 +1679,36 @@ class PreferAnchorTest(unittest.TestCase):
                 result = self.fetcher().fetch(self.dest)
                 self.assertEqual(self.rules(result), {older: FC.NIGHT_ANCHOR_PREFERRED})
                 self.assertEqual(self.arrived(1), [7])
+
+    def test_cases_narrow_what_is_fetched_after_the_anchor_is_chosen_from_every_build(self):
+        # probe-a ran on one shard of each night: anchor 202, older 101. The
+        # anchor's roots come from 201, which ran other cases only.
+        def nights():
+            older = ("101", "102", "103", "104")
+            for i, (build, job) in enumerate(zip(self.ANCHOR_SHARDS, self.JOBS)):
+                self.night(build, NOW + i, self.NEWEST if i == 0 else {SHARD_KEY + i: {1: 1}},
+                           {FRONT_ROOT: MANY, WORKER_ROOT: MANY} if i == 0 else {},
+                           job=dict(self.NEXT_GITHUB, name=job), runs=_runs("probe-a" if i == 1 else "other"))
+            for i, (build, job) in enumerate(zip(older, self.JOBS)):
+                self.night(build, NOW - 24 * HOUR + i, self.SHARED if i == 0 else {2 * SHARD_KEY + i: {1: 1}},
+                           {FRONT_ROOT: MANY} if i == 0 else {},
+                           job=dict(self.NEXT_GITHUB, name=job), runs=_runs("probe-a" if i == 0 else "other"))
+            return older
+
+        older = nights()
+        every = self.fetcher().fetch(os.path.join(self.dest, "every"))
+        self.assertEqual((every.night_builds, self.rules(every)),
+                         (list(self.ANCHOR_SHARDS), {older: FC.NIGHT_ANCHOR_PREFERRED}))
+        result = self.fetcher(cases=["probe-a"]).fetch(self.dest)
+        self.assertEqual(result.case_builds, ["101", "202"])
+        self.assertEqual((result.night_builds, self.rules(result)), (every.night_builds, self.rules(every)),
+                         "the anchor and each night's rule are the unfiltered run's")
+        self.assertEqual(FC.nights_summary(result)[FC.NIGHT_ANCHOR_PREFERRED][0][FC.NIGHT_BUILDS_FIELD], list(older))
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dest, "alts"))),
+                         sorted(fp(k) for k in (1, 2, SHARD_KEY + 1)), "only probe-a's builds' keys arrive")
+        self.assertEqual(self.arrived(1), [7], "101's answer the anchor gave too; 8 is left out for the anchor")
+        self.assertEqual(self.arrived(2), [9, 10])
+        self.assertEqual(result.skipped, {FC.ANCHOR_PREFERRED: 1})
 
     def test_a_key_whose_anchor_answer_never_arrives_gets_the_differing_nights_back(self):
         # The anchor's only answer at key 1 is gone from the bucket (lifecycle,

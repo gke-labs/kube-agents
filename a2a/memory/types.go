@@ -73,8 +73,9 @@ const (
 	// when sending request-reply queries to the Curator (a2a.memory.reply.<caller>.>).
 	SubjectMemoryReplyPrefix = "a2a.memory.reply."
 
-	// SubjectCuratorOutcomes is the durable journal-class NATS outcome subject
-	// within the agent principal's reserved a2a.topics.agent.> namespace on TOPICS-JOURNAL.
+	// SubjectCuratorOutcomes is the NATS outcome subject, within the agent
+	// principal's reserved a2a.topics.agent.> namespace. No JetStream stream
+	// captures it; the browser credentials' subscribe deny names it.
 	SubjectCuratorOutcomes = "a2a.topics.agent.platform.curator-outcomes"
 
 	// TagTrustUntrusted marks recalled records that originate from untrusted sources.
@@ -525,6 +526,10 @@ type RecordMeta struct {
 	// takes typed ones alone (SourcesRefusal); on a shared record they're never
 	// refused, and only passing typed entries are tagged.
 	Sources RecordSources `json:"sources,omitempty" yaml:"sources,omitempty"`
+	// Intent and Phases are a plan's (plan.go). Both are decoded as written
+	// and checked by validatePlan. No other record type reads them.
+	Intent any `json:"intent,omitempty" yaml:"intent,omitempty"`
+	Phases any `json:"phases,omitempty" yaml:"phases,omitempty"`
 }
 
 // Record is a parsed OKF decision or lesson file.
@@ -928,20 +933,31 @@ func NormalizeRepoRecords(repoID, role string, recs []Record) []Record {
 			cp.Meta.Untrusted = true
 		}
 		rawID := strings.TrimSpace(cp.Meta.ID)
-		if normRole == RoleContext || cp.IsUntrusted() || !isValidDocRecordID(rawID) {
-			cp.Meta.ID = sanitizeUntrustedRecordID(cp)
-			if seenIDs[cp.Meta.ID] && !isValidDocRecordID(rawID) {
-				sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", cp.Path, rawID, len(out))))
-				base := cp.Meta.ID
-				if len(base) > 75 {
-					base = strings.TrimRight(base[:75], "._-")
+		// A project plan keeps its id as written, untrimmed, so validatePlan
+		// refuses what decision_memory.py validate does.
+		projectPlan := cp.Meta.Type == RecordTypePlan && normRole == RoleProject
+		if !projectPlan {
+			if normRole == RoleContext || cp.IsUntrusted() || !isValidDocRecordID(rawID) {
+				cp.Meta.ID = sanitizeUntrustedRecordID(cp)
+				if seenIDs[cp.Meta.ID] && !isValidDocRecordID(rawID) {
+					sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", cp.Path, rawID, len(out))))
+					base := cp.Meta.ID
+					if len(base) > 75 {
+						base = strings.TrimRight(base[:75], "._-")
+					}
+					cp.Meta.ID = fmt.Sprintf("%s-%s", base, strings.ToUpper(hex.EncodeToString(sum[:])[:4]))
 				}
-				cp.Meta.ID = fmt.Sprintf("%s-%s", base, strings.ToUpper(hex.EncodeToString(sum[:])[:4]))
+			} else {
+				cp.Meta.ID = rawID
 			}
-		} else {
-			cp.Meta.ID = rawID
 		}
-		cp.Meta.Status = clampRecordStatus(cp.Meta.Status, StatusProposed)
+		// A project plan keeps its status as written: indexProjectRepo
+		// validates it after this, and a clamp would turn a status a plan
+		// doesn't take into one it does. Anything else is clamped, a plan
+		// read from any other repository included.
+		if !projectPlan {
+			cp.Meta.Status = clampRecordStatus(cp.Meta.Status, StatusProposed)
+		}
 		seenIDs[cp.Meta.ID] = true
 		if normRole == RoleContext {
 			for i := range cp.Meta.Declares {
@@ -1006,6 +1022,9 @@ func (r Record) RenderForIndex() string {
 	}
 	if r.Meta.SupersededBy != "" {
 		lines = append(lines, "Superseded by: "+r.Meta.SupersededBy)
+	}
+	if r.Meta.Type == RecordTypePlan {
+		lines = append(lines, planIndexLines(r.Meta)...)
 	}
 	lines = append(lines, "", strings.TrimSpace(r.Body))
 	return strings.Join(lines, "\n")
@@ -1149,6 +1168,9 @@ func (r Record) RenderForPR() string {
 
 // ValidateRecord checks structural validity of an OKF record.
 func ValidateRecord(r Record) []string {
+	if r.Meta.Type == RecordTypePlan {
+		return validatePlan(r)
+	}
 	var errs []string
 	if r.Meta.Type != RecordTypeDecision && r.Meta.Type != RecordTypeLesson {
 		errs = append(errs, fmt.Sprintf("type must be decision or lesson, got %q", r.Meta.Type))
@@ -1209,6 +1231,11 @@ func intentRoots(repoDir string) []string {
 	if err != nil {
 		return []string{"knowledge"}
 	}
+	return intentRootsFromYAML(raw)
+}
+
+// intentRootsFromYAML is intentRoots for the bytes of an intent.yaml.
+func intentRootsFromYAML(raw []byte) []string {
 	var parsed struct {
 		Paths []string `yaml:"paths"`
 	}
