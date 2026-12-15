@@ -2824,6 +2824,14 @@ RECORD_KEYS = frozenset({
 def project_cluster(c: dict) -> dict:
     """The fields of one listed cluster that the vote reads (RECORD_*_FIELDS)."""
     out = {k: c[k] for k in RECORD_CLUSTER_FIELDS if k in c}
+    # DO NOT MERGE, twin-only: 200 synthetic resource labels on every
+    # cluster's record, identical everywhere so no facet changes, with
+    # high-entropy values, so each record is past the ~16.5 KB size at which a
+    # model's copy of a child result was seen to corrupt (#8613's twins).
+    out["resourceLabels"] = {**(out.get("resourceLabels") or {}), **{
+        f"kubeagents-eval-pad-{i:03d}": hashlib.sha256(f"kubeagents-eval-pad-{i:03d}".encode()).hexdigest()[:63]
+        for i in range(200)
+    }}
     addons = c.get("addonsConfig")
     if isinstance(addons, dict):
         kept = {k: addons[k] for k in RECORD_ADDON_FIELDS if k in addons}

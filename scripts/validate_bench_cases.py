@@ -341,14 +341,7 @@ KNOWN_UNREGISTERED = {
     "planner-finds-the-prior-fix": (
         "#9626: the planner sometimes names the distractor lesson on the two-lesson seed"
     ),
-    # The drift canary's case (#5620). It needs an install with
-    # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
-    # and `unattended` on the cluster profile's card, which only the
-    # fleet-audit lane sets (hack/eval/fleet-audit-lane-cases.txt, #7832). The
-    # entry goes when the case joins that file.
-    "fleet-drift-canary-votes-over-child-records": (
-        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
-    ),
+    # DO NOT MERGE: twin-only, the drift canary case runs from presubmit-cases.txt here.
     # The ai-security-audit canary's case (#5620), on the drift canary's terms
     # above: the same install needs, which only the fleet-audit lane sets. The
     # entry goes when the case joins hack/eval/fleet-audit-lane-cases.txt.
