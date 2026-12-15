@@ -723,7 +723,9 @@ A click on a choice arrives like any message in the conversation: a new turn onc
 has ended, a steer while it runs, under the steering rules above (so on the fixed route,
 which refuses steers, a click on a mid-task `notice` gets the refusal). The one exception is a
 click whose reply is a fixed option reply (below): it is never a steer, and with a task running
-the gateway refuses it and runs no turn (`spec-chatops-gateway.md`, "Proactive posts"). (The Hermes bridge emits
+the gateway refuses it and runs no turn (`spec-chatops-gateway.md`, "Proactive posts"). The gateway
+also refuses such a click, and runs no turn, where the turn would run on a session pod and the
+gateway holds no report for the clicked message (the same section). (The Hermes bridge emits
 no `input-required` today, so choices live on `result` and `notice` for now.)
 
 ### The object
@@ -802,7 +804,7 @@ table in markdown is text, never a table (use `fold.table`).
 
 A fixed option reply is exactly `apply` or `apply Option <letter>`, with one capital letter. It is the one `reply` that may leave `text` out, and the validator takes it on any choice: it names an option by its letter and holds no other text. Its one emitter is the triage of an alert, where the option's title stays display only (`<title>` on the button, `apply Option B` as its reply). An incident option button that an earlier release drew carries `<title> — apply Option B` as its reply and keeps working: where the adapter has the button's label, a click whose text is exactly `<label> — <fixed option reply>` arrives as the fixed option reply alone.
 
-A choice may also carry `next: true`, which marks a finished answer's optional next step: a click arrives as the `choices` rule says, but nothing waits on it, so a renderer never reads a typed reply as its answer. A choice's `gateway` mark, which hands its press to the gateway unclaimed (#8959), is set by the gateway alone: a message that carries it is refused.
+A choice may also carry `next: true`, which marks a finished answer's optional next step: a click arrives as the `choices` rule says, but nothing waits on it, so a renderer never reads a typed reply as its answer. A choice's `gateway` mark, which hands its press to the gateway unclaimed (#8959), is set by the gateway alone: a message that carries it is refused. A choice whose `text` or `reply` reads as a gateway confirm card's answer (`confirm proposal` or `cancel proposal`, case aside, alone or followed by more) is refused too: only the gateway's own card offers one ([scheduling section 6](scheduling-on-profiles.md#6-user-created-schedules)).
 
 Block order is fixed so every renderer agrees: headline and note, detail, rows, after, fold,
 then the buttons, choices before links. In `progress` the `plan` follows the headline and
@@ -1025,7 +1027,7 @@ credential (`requester` and `interactive`, no target, permit, trigger or schedul
 the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
 mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
 requester's tier when it is minted (at submission, or at the pod's ask below), and the session pod and the UID the API server gives it at that
-moment. It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
+moment. The tier is the turn's own author's (`tierOf`): the claim the credential broker and kube-proxy will select the tier's ServiceAccount from once tiers have their own identities (#9489). With that switch on (`A2A_TIER_IDENTITY=true`), a session thread runs at one tier, as a profile task's does: a turn by a person at a different tier from the thread's other authors is refused before it is minted, with the profile rule's notice (#9519). It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
 skew, capped at the credential lifetime ceiling (`A2A_TASK_CREDENTIAL_MAX_LIFETIME`, which the
 operator renders on the gateway beside the seed). It goes only on a person's own turn: no role
 (never a child or a wake), no `via`, not below a scheduled run, from a door a person speaks through
@@ -1065,7 +1067,7 @@ when the task ends, however it ends. A warm or restarted worker removes a file l
 it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
 isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
 audit-report routes, or on the version-control read verbs when it claims `repo_read` or is a
-report credential (the `unattended` tier with a trigger). So it sends none of these yet; the route that reads one will make it.
+report credential (the `unattended` tier with a trigger), or on the verbs of an unattended write when it is a report credential. So it sends none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
@@ -1129,10 +1131,12 @@ can't be read, gets an empty page with a known `count` of 0.
 - `unknown` is set when the document has no `clusters` map to count from: no document, one that
   isn't `ok`, or one the publisher wrote without the map (it drops the map first when the document
   would pass its 900 KiB budget, and writes none when it has nothing listed). `count` is then only
-  the clusters the gateway knows of, and `truncated` is always set. The map's entries are read one by
-  one, as the publisher reads a previous document's: an entry that isn't whole (an `at` not in the
-  publisher's time format, a pair that isn't two strings) is left out, and its project reads as one
-  no probe has listed.
+  the clusters the gateway knows of, and `truncated` is always set. A dropped map is marked in the
+  document as `clustersOmitted`, the number of projects whose listings went (#9649). The operator
+  reports it as `ScopeClustersListed=False/TooLarge`, and the gateway logs it once per document. The
+  map's entries are read one by one, as the publisher reads a previous document's: an entry that
+  isn't whole (an `at` not in the publisher's time format, a pair that isn't two strings) is left
+  out, and its project reads as one no probe has listed.
 - `unlistedProjects` names the projects in scope whose clusters no map entry carries, "listed
   elsewhere": a member no probe has listed yet, and, from a publisher that predates #7107, an
   explicitly declared project and the management project, which it never probes (from #7107 the
@@ -1185,7 +1189,12 @@ bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). A click on a choice button that
 opens a turn in a chat thread carries the report kept as the message the click was made on, or no
 part, whatever the thread's newest is, on either route; the gateway reads its memory alone for a
-click, since a stored report names no message. The hermes-bridge (the platform route, the install's default) frames
+click, since a stored report names no message. With no report kept as that message, a click whose
+text is a fixed option reply opens a turn on the platform route alone: the turn carries no part, and
+the bridge looks the report up; with none stored for the thread the turn carries the fixed option
+reply alone. On the session route the gateway opens no turn for that click and says so in the thread
+(`spec-chatops-gateway.md`, "Proactive posts"): it opens the turn of an option click there only
+when it finds the report of the clicked message kept as the click arrives. The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
 (`a2a/docs/hermes-bridge.md`); the a2a-worker (the session route) frames it the same way
 (`lib.FrameReport`) on the task's opening prompt. `text` is at most 64 KiB
@@ -1252,7 +1261,9 @@ declares its one next step on a last line of its own, `[next: <label>]`, carries
 step as its only choice, `next` and not `primary`, and leaves the line out of `headline`, `detail`
 and `fold`, by `slack_moments.next_step`'s rule; a step that rule refuses for its length or a
 bracket (`slack_moments.refused_step`, a scrubbed `[redacted]` in it, say), or that the gateway
-would read as a command, is no choice; one refused for its length or a bracket closes the
+would read as a command, or that reads as a fixed option reply (above), is no choice, and an
+option whose label reads as either keeps the options as text; a step refused for its length or a
+bracket, or because it reads as a fixed option reply, closes the
 layout's rest (the `detail`, or the `fold` past its cap) in words as `Next step: <label>`, unless
 it holds a link or a mention or the answer offers options, and a command word is never said, so
 the text invites no command its button was refused to prevent; the line is plumbing, so the text fallback

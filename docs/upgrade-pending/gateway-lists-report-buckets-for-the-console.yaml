@@ -1,0 +1,2 @@
+change: "the A2A gateway can list the report buckets for the web console's #scheduled and #alerts reads"
+meets: "Every install with a bus. The gateway's bus grant gains consumer create and delete on `KV_SCHEDULED_REPORTS` and `KV_EVENT_REPORTS`, so the rendered `nats.conf` changes and the A2A bus rolls once, one server at a time, and again on rollback. On a one-server bus a turn caught by the restart can fail; ask again. The reads answer only where `spec.integration.console.identityToken` is set, and the web console doesn't ask them yet."

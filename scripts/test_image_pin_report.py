@@ -41,6 +41,9 @@ T0 = 1_780_000_000
 NOW = datetime.datetime.fromtimestamp(T0 + 100 * DAY, tz=datetime.timezone.utc)
 DIGEST_A = "sha256:" + "a" * 64
 DIGEST_B = "sha256:" + "b" * 64
+DIGEST_C = "sha256:" + "c" * 64
+# The override of the NATS hop entries of images.json.
+HOP_OVERRIDE = "A2A_NATS_HOP_IMAGES"
 # The identity and the signing switch go on the command line, so that the test
 # commits need no git configuration of the host and change none.
 GIT_IDENTITY = ("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false")
@@ -112,8 +115,10 @@ class GitRepoCase(unittest.TestCase):
 class FakeRegistry:
     """Tag lists and digests from dicts. A value that is an exception is raised. Each call is recorded."""
 
-    def __init__(self, tags=None, digests=None):
+    def __init__(self, tags=None, digests=None, platforms=None):
         self._tags, self._digests, self.calls = tags or {}, digests or {}, []
+        # The entry digests of each reference (`:tag`, `@digest`). One that is not here is no index.
+        self._platforms = platforms or {}
 
     def _answer(self, table, key):
         answer = table[key]
@@ -128,6 +133,10 @@ class FakeRegistry:
     def digest(self, repository, tag):
         self.calls.append(("digest", repository))
         return self._answer(self._digests, (repository, tag))
+
+    def entry_digests(self, repository, reference):
+        self.calls.append(("entry_digests", repository, reference))
+        return self._answer({(repository, reference): [], **self._platforms}, (repository, reference))
 
 
 class NewerTagsTest(unittest.TestCase):
@@ -385,6 +394,30 @@ class ReportTest(GitRepoCase):
         # Due: old and something newer upstream. Not due: old and current, or behind and young.
         self.assertIn("upstream): `old-behind`, `old-moved`.", text)
 
+    def test_a_newer_line_does_not_make_a_pin_with_a_hold_due_and_a_newer_patch_still_does(self):
+        def due_names(*entries):
+            if entries:
+                self.repo.commit({"images.json": inventory(*entries)}, at=T0)
+            with tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output.txt"
+                code, text = self.run_report("--tracking-output", str(output))
+                data = json.loads(output.read_text(encoding="utf-8").partition("=")[2])
+            self.assertEqual(code, 0)
+            return [pin["name"] for pin in data["pins"]], self.rows(text)
+
+        self.registry = FakeRegistry(tags={"reg.example/kept": ["1.0.0", "1.1.0", "2.0.0"]}, digests={})
+        hold = {"lineHeld": "The owners keep this line."}
+        # With no hold, the newer line makes the old pin due.
+        names, rows = due_names(entry("kept", "1.0.0"))
+        self.assertEqual((names, rows["`kept`"][3]), (["kept"], "`2.0.0`"))
+        # With the hold, the same pin is not due, so it is not in the data of the tracking issue.
+        names, rows = due_names(dict(entry("kept", "1.0.0"), **hold))
+        self.assertEqual((names, rows["`kept`"][3]), ([], report.NO_VALUE))
+        # The same inventory, and the registry has a newer patch of the held line: the pin is due for it.
+        self.registry = FakeRegistry(tags={"reg.example/kept": ["1.0.0", "1.0.3", "2.0.0"]}, digests={})
+        names, rows = due_names()
+        self.assertEqual((names, rows["`kept`"][2:4]), (["kept"], ["`1.0.3`", report.NO_VALUE]))
+
     def test_the_tracking_output_holds_the_due_pins_and_the_old_pins_with_a_failed_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output.txt"
@@ -442,19 +475,47 @@ class ReportTest(GitRepoCase):
         tags[repo].remove("2.12.16-alpine")
         row = report.assess(held, 100, FakeRegistry(tags, digests), report.MAX_AGE_DAYS)
         self.assertFalse(report.is_due(row))
+        # A new digest of the tag alone makes the held pin due.
+        moved = {(repo, "2.12.15-alpine"): DIGEST_B}
+        row = report.assess(held, 100, FakeRegistry(tags, moved), report.MAX_AGE_DAYS)
+        self.assertEqual((row["newer_line"], row["digest_moved"], report.is_due(row)), (None, True, True))
         # The same pin without the mark is due for the newer line.
         row = report.assess(dict(held, line_held=False), 100, FakeRegistry(tags, digests), report.MAX_AGE_DAYS)
         self.assertEqual(row["newer_line"], "2.14.10-alpine")
         self.assertTrue(report.is_due(row))
 
-    def test_only_the_hop_override_holds_the_line(self):
+    def test_an_entry_states_its_hold_and_no_other_entry_holds_its_line(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            hop = dict(entry("nats-hop-2-12-15", "2.12.15-alpine"), override="A2A_NATS_HOP_IMAGES")
+            hop = dict(entry("nats-hop-2-12-15", "2.12.15-alpine"), override=HOP_OVERRIDE, lineHeld="A bus upgrade steps through it.")
+            kept = dict(entry("gateway", "v1.108.6"), lineHeld="The owners keep this line.")
             pin = dict(entry("nats", "2.10.29-alpine"), override="A2A_NATS_IMAGE")
-            (root / "images.json").write_text(inventory(pin, hop), encoding="utf-8")
+            # The override of a hop states no hold by itself: the entry states it.
+            bare = dict(entry("nats-hop-2-11-17", "2.11.17-alpine"), override=HOP_OVERRIDE)
+            # A `build-time` entry and an entry that reads its tag from a file state a hold the same way.
+            base = dict(entry("python", "3.13-slim", origin="build-time"), lineHeld="The owners keep this line.")
+            from_file = {"name": "hermes", "origin": "build-time", "repository": "reg.example/hermes", "tagFrom": {"file": "tags.env", "key": "TAG"}, "lineHeld": "The owners keep this line."}
+            (root / "tags.env").write_text("TAG=v1.2.3\n", encoding="utf-8")
+            (root / "images.json").write_text(inventory(pin, hop, kept, bare, base, from_file), encoding="utf-8")
             held = {p["name"]: p["line_held"] for p in report.load_pins(root)}
-        self.assertEqual(held, {"nats": False, "nats-hop-2-12-15": True})
+        self.assertEqual(held, {"nats": False, "nats-hop-2-12-15": True, "gateway": True, "nats-hop-2-11-17": False, "python": True, "hermes": True})
+
+    def test_a_hold_with_no_reason_fails_the_run_as_a_fault_of_the_inventory(self):
+        for value in ("", "  ", True, None, 1, ["a reason"]):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                broken = dict(entry("gateway", "v1.108.6"), lineHeld=value)
+                (root / "images.json").write_text(inventory(entry("a", "v1.0.0"), broken), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=repr(value)):
+                    report.load_pins(root)
+
+    def test_each_nats_hop_of_the_inventory_states_its_hold(self):
+        """Each hop entry of images.json states its hold: a hop entry with no hold, when it is
+        older than the cadence, is due for a newer line."""
+        hops = [i["name"] for i in json.loads((REPO_ROOT / "images.json").read_text(encoding="utf-8"))["images"] if i.get("override") == HOP_OVERRIDE]
+        held = {p["name"]: p["line_held"] for p in report.load_pins(REPO_ROOT)}
+        self.assertTrue(hops)
+        self.assertEqual({name: held.get(name) for name in hops}, {name: True for name in hops})
 
     def test_each_pin_holds_the_origin_of_its_entry(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -507,6 +568,105 @@ class ReportTest(GitRepoCase):
             self.assertEqual(report.is_due(row), due, (origin, age))
             # A third-party pin with no age and a new digest is still one that the report cannot say.
             self.assertEqual(report.cannot_say(row), origin == "third-party" and age is None, (origin, age))
+
+    def platform_row(self, origin, platforms, tag="stable", pinned=()):
+        """The row of a pin DIGEST_A whose tag serves DIGEST_B. `platforms` is the answer of the read of
+        the tag, and `pinned` of the read of the pin itself (empty: the pin is the manifest of one image)."""
+        pin = {"name": "p", "origin": origin, "repository": "reg.example/p", "tag": tag, "digest": DIGEST_A}
+        registry = FakeRegistry(
+            tags={"reg.example/p": [tag]},
+            digests={("reg.example/p", tag): DIGEST_B},
+            platforms={("reg.example/p", f":{tag}"): platforms, ("reg.example/p", f"@{DIGEST_A}"): pinned},
+        )
+        return report.assess(pin, 0, registry, report.MAX_AGE_DAYS), registry
+
+    def test_a_pin_that_is_an_index_is_a_new_digest_also_when_the_tag_names_it_as_an_entry(self):
+        # An upstream that pushes a release tag again can name the old index as an entry of the new one.
+        # The pin itself says what it is: an index is no platform, so the move and its line stay.
+        for pinned in ([DIGEST_C], RuntimeError("the registry does not have the pin")):
+            row, registry = self.platform_row("build-time", [DIGEST_A], tag="1.2.3", pinned=pinned)
+            self.assertIs(row["digest_moved"], True, repr(pinned))
+            self.assertEqual(row["not_checked"], [], repr(pinned))
+            self.assertTrue(report.is_due(row) and row["release_tag"], repr(pinned))
+            self.assertEqual(
+                registry.calls[-2:],
+                [("entry_digests", "reg.example/p", ":1.2.3"), ("entry_digests", "reg.example/p", f"@{DIGEST_A}")],
+            )
+
+    def test_a_pin_that_is_one_platform_of_its_tag_is_not_checked_and_not_due(self):
+        for origin in report.REPORTED_ORIGINS:
+            row, _ = self.platform_row(origin, [DIGEST_C, DIGEST_A])
+            self.assertIsNone(row["digest_moved"], origin)
+            self.assertEqual(row["not_checked"], [report.PLATFORM_PIN_FAULT], origin)
+            self.assertFalse(report.is_due(row), origin)
+            # A build-time pin by digest that the report cannot compare stays in the tracking data.
+            self.assertEqual(report.cannot_say(row), origin == "build-time", origin)
+
+    def test_a_tag_with_other_platforms_or_a_platform_read_that_fails_keeps_the_new_digest(self):
+        for platforms in ([DIGEST_C], [], RuntimeError("busy"), ValueError("no JSON"), KeyError("digest")):
+            row, _ = self.platform_row("build-time", platforms)
+            self.assertIs(row["digest_moved"], True, repr(platforms))
+            self.assertEqual(row["not_checked"], [], repr(platforms))
+            self.assertTrue(report.is_due(row), repr(platforms))
+
+    def test_the_platforms_are_read_only_for_a_tag_with_a_new_digest(self):
+        _, registry = self.platform_row("build-time", [DIGEST_C])
+        # The tag does not hold the pin, so the pin itself is not read.
+        self.assertEqual([call[0] for call in registry.calls], ["digest", "entry_digests"])
+        for served in (DIGEST_A, RuntimeError("busy")):
+            registry = FakeRegistry(digests={("reg.example/p", "stable"): served})
+            pin = {"name": "p", "origin": "build-time", "repository": "reg.example/p", "tag": "stable", "digest": DIGEST_A}
+            report.assess(pin, 0, registry, report.MAX_AGE_DAYS)
+            self.assertEqual([call[0] for call in registry.calls], ["digest"], repr(served))
+
+    def test_a_release_tag_is_a_version_with_a_patch_number_and_no_suffix(self):
+        for tag, release in (
+            ("v2026.9.14", True),
+            ("v1.39.6", True),
+            ("5.2.1", True),
+            ("1.2.3.4", True),
+            ("1.27.5-alpine", False),
+            ("0.8.7-pg15", False),
+            ("3.14-slim", False),
+            ("3.14", False),
+            ("26", False),
+            ("nonroot", False),
+            ("trixie-slim", False),
+            ("", False),
+            (None, False),
+        ):
+            self.assertEqual(report.is_release_tag(tag), release, repr(tag))
+
+    def test_the_report_names_a_release_tag_with_a_new_digest_and_no_other_tag(self):
+        text = (self.repo.root / "images.json").read_text(encoding="utf-8")
+        more = [
+            entry("rebuilt-moved", f"1.27.5-alpine@{DIGEST_A}", origin="build-time"),
+            entry("release-same", f"9.0.0@{DIGEST_A}", origin="build-time"),
+            entry("release-platform", f"9.1.0@{DIGEST_A}", origin="build-time"),
+            entry("young-release", f"9.2.0@{DIGEST_A}"),
+        ]
+        self.repo.commit({"images.json": inventory(*json.loads(text)["images"], *more)}, at=T0 + 95 * DAY)
+        for name, served in (("rebuilt-moved", DIGEST_B), ("release-same", DIGEST_A), ("release-platform", DIGEST_B)):
+            tag = next(e["tag"] for e in more if e["name"] == name).partition("@")[0]
+            self.registry._tags[f"reg.example/{name}"] = [tag]
+            self.registry._digests[(f"reg.example/{name}", tag)] = served
+        self.registry._platforms[("reg.example/release-platform", ":9.1.0")] = [DIGEST_A]
+        # A release tag of a third-party pin inside the cadence: not due, and still in the line.
+        self.registry._tags["reg.example/young-release"] = ["9.2.0"]
+        self.registry._digests[("reg.example/young-release", "9.2.0")] = DIGEST_B
+        _, text = self.run_report()
+        # `old-moved` (3.0.0) and `young-release` are the release tags with a new digest.
+        self.assertIn("\n\n" + report.RELEASE_TAG_MOVED.format(names="`old-moved`, `young-release`") + "\n\n", text)
+        self.assertNotIn("`young-release`", text.split("Due for a refresh")[1].split("\n")[0])
+        self.assertEqual(text.count("A release tag has a new digest"), 1)
+        rows = self.rows(text)
+        self.assertEqual(rows["`rebuilt-moved`"][-2:], ["**new digest**", "—"])
+        self.assertEqual(rows["`release-platform`"][-2:], ["—", report.PLATFORM_PIN_FAULT])
+
+    def test_a_run_with_no_release_tag_that_moved_has_no_such_line(self):
+        self.registry._digests[("reg.example/old-moved", "3.0.0")] = DIGEST_A
+        _, text = self.run_report()
+        self.assertNotIn("A release tag has a new digest", text)
 
     def test_a_digest_that_did_not_change_makes_no_pin_due(self):
         for origin in report.REPORTED_ORIGINS:
@@ -647,6 +807,36 @@ class CraneTest(unittest.TestCase):
         self.assertEqual(len(row["not_checked"]), 1)
         self.assertIn("digest: RuntimeError", row["not_checked"][0])
         self.assertIn("unknown tag=v9", row["not_checked"][0])
+
+    def test_the_entries_are_one_crane_manifest_of_the_tag_or_of_the_digest(self):
+        index = json.dumps({"manifests": [{"digest": DIGEST_A, "platform": {}}, {"digest": DIGEST_B}]})
+        crane = self.crane([self.done(index), self.done(index)])
+        self.assertEqual(crane.entry_digests("quay.io/o/i", ":v1"), [DIGEST_A, DIGEST_B])
+        self.assertEqual(crane.entry_digests("quay.io/o/i", f"@{DIGEST_C}"), [DIGEST_A, DIGEST_B])
+        self.assertEqual(self.calls[0][0], ["crane", "manifest", "--", "quay.io/o/i:v1"])
+        self.assertEqual(self.calls[1][0], ["crane", "manifest", "--", f"quay.io/o/i@{DIGEST_C}"])
+        # The manifest of one image has no list of entries.
+        for single in ('{"config": {}, "layers": []}', '{"manifests": null}'):
+            self.assertEqual(self.crane([self.done(single)]).entry_digests("quay.io/o/i", ":v1"), [], single)
+
+    def test_through_the_wrapper_a_pin_of_one_image_in_the_index_of_its_tag_is_not_checked(self):
+        pin = {"name": "p", "origin": "build-time", "repository": "quay.io/o/i", "tag": "stable", "digest": DIGEST_A}
+        index = self.done(json.dumps({"manifests": [{"digest": DIGEST_C}, {"digest": DIGEST_A}]}))
+        answers = [self.done(DIGEST_B + "\n"), index, self.done('{"config": {}, "layers": []}')]
+        row = report.assess(pin, 0, self.crane(answers), report.MAX_AGE_DAYS)
+        self.assertIsNone(row["digest_moved"])
+        self.assertEqual(row["not_checked"], [report.PLATFORM_PIN_FAULT])
+        self.assertEqual(
+            [call[0][1:] for call in self.calls],
+            [["digest", "--", "quay.io/o/i:stable"], ["manifest", "--", "quay.io/o/i:stable"], ["manifest", "--", f"quay.io/o/i@{DIGEST_A}"]],
+        )
+
+    def test_a_platform_read_that_fails_through_the_wrapper_keeps_the_new_digest(self):
+        pin = {"name": "p", "origin": "build-time", "repository": "quay.io/o/i", "tag": "stable", "digest": DIGEST_A}
+        for manifest in (self.done(returncode=1, stderr="busy"), self.done("no JSON"), self.done('{"manifests": [{}]}')):
+            row = report.assess(pin, 0, self.crane([self.done(DIGEST_B + "\n"), manifest]), report.MAX_AGE_DAYS)
+            self.assertIs(row["digest_moved"], True, manifest.stdout)
+            self.assertEqual(row["not_checked"], [], manifest.stdout)
 
     def test_an_answer_that_is_no_digest_is_a_fault_and_not_a_new_digest(self):
         # Empty, a line beside the digest, and a digest that is too short.
