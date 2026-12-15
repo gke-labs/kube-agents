@@ -295,7 +295,13 @@ tmp=$(mktemp)
   echo "# GENERATED from $SCHEDULE_PROVENANCE_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
   echo '# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,'
   echo '# where ValidatingAdmissionPolicy is not v1 yet, installable.'
-  sed "s|'system:serviceaccount:kubeagents-system:kubeagents-controller'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$SCHEDULE_PROVENANCE_VAP_SRC"
+  # Exactly one replacement, or fail: a reworded source must not leave the chart exempting the
+  # kustomize path's operator, which the release's operator isn't.
+  awk -v from="'system:serviceaccount:kubeagents-system:kubeagents-controller'" \
+      -v to="'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'" '
+    { n = index($0, from); if (n) { $0 = substr($0, 1, n - 1) to substr($0, n + length(from)); replaced++ } print }
+    END { if (replaced != 1) exit 1 }
+  ' "$SCHEDULE_PROVENANCE_VAP_SRC" || { rm -f "$tmp"; fail "the operator identity is not on exactly one line of $SCHEDULE_PROVENANCE_VAP_SRC"; }
   echo '{{- end }}'
 } >"$tmp"
 

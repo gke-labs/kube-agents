@@ -1613,7 +1613,9 @@ Another, `kube-agents-agentschedule-provenance`, is generated from
 only the operator's ServiceAccount create an `AgentSchedule` carrying the
 `kubeagents.x-k8s.io/migrated-from` label or the
 `kubeagents.x-k8s.io/migrated-job-id` annotation, and no update, the operator's
-included, may add, remove or change either. A schedule without them is
+included, may add, remove or change either. On a schedule carrying them, anyone
+but the operator may change only `spec.suspend`, and only the operator or an
+admin may add `run-now`. A schedule without them is
 untouched. The marks name the Hermes cron job a migrated schedule came from; the
 import that writes them hasn't shipped yet.
 
