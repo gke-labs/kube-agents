@@ -39,9 +39,11 @@ const (
 	// each, the names the broker's audit record is to use too, so one task is
 	// found under one set of names in each signal: the task id, the task
 	// credential's id, the profile, the tier, and the trigger's name and
-	// origin for a task a trigger started. Beside them, the submission kind
-	// and, on the span that ends the task, its end. No correlationId: the
-	// task credential carries none.
+	// origin for a task whose grant binds a trigger. Beside them, the
+	// submission kind and, on the span that ends the task, its end. No
+	// correlationId, though the gateway and the dispatcher hold it: the task
+	// id is the join, the one key the broker's record, built from the task
+	// credential, carries too.
 	AttrTask          = "task"
 	AttrJTI           = "jti"
 	AttrProfile       = "profile"

@@ -13,6 +13,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/spans"
 )
 
 // series finds the series of family name with exactly these label values
@@ -422,6 +423,7 @@ func noTombstoneUser(profile, tier, taskID string) []*natsserver.User {
 // dispatcher stops has no tombstone, so it has no counted end, and no
 // terminal either: the end is decided at the next delivery's attempt.
 func TestAnUnstartedEndIsNotCountedBeforeItsTombstoneIsWritten(t *testing.T) {
+	recorder := recordSpans(t)
 	b := newBusWith(t, noTombstoneUser("tse", "read", "task-refused"), "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	var g grantSwitch
@@ -451,6 +453,12 @@ func TestAnUnstartedEndIsNotCountedBeforeItsTombstoneIsWritten(t *testing.T) {
 	}
 	if n := len(b.terminalsOf("task-refused")); n != 0 {
 		t.Errorf("%d terminals with no tombstone written, want none", n)
+	}
+	// Nor is it on a span: endOnSpan follows the tombstone as the count does.
+	for _, s := range recorder.Ended() {
+		if end, ok := attrsOf(s)[spans.AttrEnd]; ok {
+			t.Errorf("span %s carries end %q with no tombstone written, want none", s.Name(), end)
+		}
 	}
 }
 
