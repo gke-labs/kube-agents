@@ -1,13 +1,15 @@
 // Package capability implements the attenuating capability envelope of
 // docs/architecture/09-capability-envelope.md.
 //
-// There is no token format here, nothing is signed, and no key sits on the
-// capability path. A capability lives in the NATS KV bucket `cap`; a message
-// carries a lookup id and the revision the write returned, never the
-// capability itself. Integrity comes from two places and neither is
-// cryptography: the server's subject permissions, fixed when a client
-// authenticates, decide who could have written a key; and every reference pins
-// a revision, so an entry rewritten after it was resolved no longer resolves.
+// There is no token format here, and no key sits at any hop. A capability
+// lives in the NATS KV bucket `cap`; a message carries a lookup id and the
+// revision the write returned, never the capability itself. Integrity comes
+// from two places and neither is cryptography: the server's subject
+// permissions, fixed when a client authenticates, decide who could have
+// written a key; and every reference pins a revision, so an entry rewritten
+// after it was resolved no longer resolves. The gateway also signs the entries
+// it mints, and the verifier checks a signature when an entry carries one
+// (signing.go); an unsigned entry is still accepted.
 //
 // The package holds the data shapes and the rules. The chain walk is in
 // verify.go and is the verification service's alone — 09 §4 is explicit that no

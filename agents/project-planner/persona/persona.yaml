@@ -22,9 +22,10 @@ requires:
 answer:
   # The opening lines instructions.md tells the model to start with: the
   # three verdict lines of "## The answer", the weekly review's digest header
-  # and its [SILENT], its failure line, and a record proposal's two openings. The worker withholds a reply that opens any
-  # other way, so a reply carrying the model's working ahead of its answer
-  # never reaches the asker (#8767).
+  # and its [SILENT], its failure line, and a record or plan proposal's
+  # two openings. The worker withholds a reply that opens any other way, so
+  # a reply carrying the model's working ahead of its answer never reaches
+  # the asker (#8767).
   # TestTheProjectPlannerAnswerContractMatchesItsVerdictLines keeps this list
   # and those lines the same.
   opensWith:

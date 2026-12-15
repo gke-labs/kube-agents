@@ -442,6 +442,8 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	rec, recErr := a2aBusVersionRecordOf(agent)
 	stored := rec
 	want := a2aNATSImage()
+	_, hopsIgnored := a2aBusHopsRead()
+	r.warnA2ABusHopsIgnored(agent, hopsIgnored)
 	live := ""
 	sts := &appsv1.StatefulSet{}
 	switch err := r.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aNATSName(agent)}, sts); {

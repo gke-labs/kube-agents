@@ -308,7 +308,8 @@ func TestRedactNodeMetadataResponse(t *testing.T) {
 
 	t.Run("a later event's column definitions are judged again", func(t *testing.T) {
 		good := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[{"name":"Name"}],"rows":[{"cells":["c"]}]}`
-		bad := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[{"name":"Name"},{"name":"Startup"}],"rows":[{"cells":["c","planted-node-metadata-value"]}]}`
+		// One column, one cell: only the column rule can refuse it, not the cell count.
+		bad := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[{"name":"Startup"}],"rows":[{"cells":["planted-node-metadata-value"]}]}`
 		resp := jsonResponse([]byte(`{"type":"ADDED","object":`+good+"}\n"+`{"type":"MODIFIED","object":`+bad+"}\n"), nil)
 		var refused error
 		redactNodeMetadataResponse(resp, &nodeMetadataRedaction{verb: verbWatch}, func(err error) { refused = err })
@@ -352,6 +353,14 @@ func TestRewriteNodeMetadataRequest(t *testing.T) {
 		}
 		if h.Get(headerAcceptEncoding) != "" {
 			t.Error("Accept-Encoding was kept")
+		}
+	} // A list, or a deletecollection's answer, in the metadata-only view asks for the list form.
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		collection := mustRequestInfo(t, method, "/apis/compute.cnrm.cloud.google.com/v1beta1/namespaces/infra/computeinstances")
+		h := http.Header{headerAccept: {acceptPartial}}
+		rewriteNodeMetadataRequest(h, collection)
+		if got := h.Get(headerAccept); got != acceptPartialLst {
+			t.Errorf("%s %s: Accept became %q, want %q", method, collection.Verb, got, acceptPartialLst)
 		}
 	}
 }

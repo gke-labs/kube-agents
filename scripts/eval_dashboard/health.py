@@ -803,6 +803,12 @@ ADVICE_POOL_DRIFT_SILENT = (
 ADVICE_POOL_DRIFT_SILENT_TAIL = (
     " {findings} reds no run: an install passes its lease with that gap, so a red on a project with only that finding is yours to read."
 )
+# Appended when a lease-silent finding is one that still reds a nightly drift
+# case (pool_state.reds_nightly_drift_case): no pull request's run reds on it,
+# but the nightly does.
+ADVICE_POOL_DRIFT_NIGHTLY_TAIL = (
+    " A nightly drift case on a project with {findings} does red: it publishes to the drift topic and reads its subscription itself."
+)
 ADVICE_CEILING = (
     "Retest once workers are finishing again; those runs read NOT EVALUATED, not red."
     " platform-agent-gateway.log in a run's artifacts says whether the dispatcher stalled (#1879) or 429s starved the workers."
@@ -2568,18 +2574,20 @@ def _pool_drift_advice(incident: dict) -> str:
     projects they are on; a finding a leased run passes with gets the
     opposite advice, on its own or as a tail after the others."""
     loud, silent, loud_projects = pool_drift_split(incident)
+    nightly = [finding for finding in silent if pool_state.reds_nightly_drift_case(finding)]
+    nightly_tail = ADVICE_POOL_DRIFT_NIGHTLY_TAIL.format(findings=", ".join(nightly)) if nightly else ""
     if silent and not loud:
         return ADVICE_POOL_DRIFT_SILENT.format(
             findings=", ".join(silent),
             projects=_project_list(list(incident.get("projects") or [])) or "the drifted projects",
-        )
+        ) + nightly_tail
     text = ADVICE_POOL_DRIFT.format(
         findings=", ".join(loud) or "the findings",
         projects=_project_list(loud_projects) or "the drifted projects",
     )
     if silent:
         text += ADVICE_POOL_DRIFT_SILENT_TAIL.format(findings=", ".join(silent))
-    return text
+    return text + nightly_tail
 
 
 # --------------------------------------------------------------------------- #

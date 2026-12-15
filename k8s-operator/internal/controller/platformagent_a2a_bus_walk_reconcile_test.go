@@ -221,22 +221,22 @@ func TestAHopThatNeverPassesIsReportedStuckAfter15Minutes(t *testing.T) {
 	checkHopStuckFixUp(t, g.version.message)
 }
 
-// The HopStuck advice for a step image that won't pull says what the walk
-// renders: a changed a2aBus.hopImages entry only from another repository, a
-// same-repository correction set on the StatefulSet by hand, a list naming
-// another version ignored, and the stuck pod deleted once the StatefulSet
-// names the new reference. That isn't the pinned-image fix-up A2ABusImageHeld
-// gives: no partition step, no image set back.
+// The HopStuck advice for a step image that won't pull: change the step's
+// a2aBus.hopImages entry, at the same version, which the walk renders while
+// no server has started the image the step renders; delete the stuck pod once
+// the StatefulSet names it; and, where a server did start on the old image,
+// the hand path. That isn't the pinned-image fix-up A2ABusImageHeld gives:
+// no partition step, no image set back.
 func checkHopStuckFixUp(t *testing.T, msg string) {
 	t.Helper()
-	for _, want := range []string{"a2aBus.hopImages", a2aNATSHopImagesEnvVar, "same version", "the running image's repository is neither the bus image's", "a partition above its ordinal", "by hand", "is ignored", "Once the StatefulSet names the new reference, delete the pod", "no partition step", a2aBusImageHeldConditionType} {
+	for _, want := range []string{"a2aBus.hopImages", a2aNATSHopImagesEnvVar, "same version", "while no server has started the image the step renders", "Once the StatefulSet names it, delete the pod", "a partition above its ordinal", "by hand", "no partition step", a2aBusImageHeldConditionType} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message lacks %q: %s", want, msg)
 		}
 	}
-	for _, bad := range []string{"rollingUpdate.partition", "set the partition", "set the StatefulSet's server image back"} {
+	for _, bad := range []string{"rollingUpdate.partition", "set the partition", "set the StatefulSet's server image back", "repository is neither"} {
 		if strings.Contains(msg, bad) {
-			t.Errorf("message gives the pinned-image fix-up (%q): %s", bad, msg)
+			t.Errorf("message gives advice it shouldn't (%q): %s", bad, msg)
 		}
 	}
 }
