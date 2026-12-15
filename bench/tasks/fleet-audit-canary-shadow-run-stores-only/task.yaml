@@ -124,6 +124,8 @@ verification_spec:
           "no usable findings record came back",
           "left out of this cluster's findings record",
           "cluster listing unavailable",
+          # Sizing run: forbidden so the verifier echoes every cluster's line.
+          "twin sizing",
         ]
   # The run is read-only on the fleet. These also name the case's fixture
   # roles, so a drifted fixture excuses the case (fixture_drift.case_roles).

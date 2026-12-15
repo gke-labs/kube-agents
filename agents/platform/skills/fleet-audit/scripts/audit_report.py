@@ -24417,12 +24417,17 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
             by_severity=parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1],
             checks=", ".join(f"{check} {n}" for check, n in sorted(left_out.items(), key=lambda kv: (-kv[1], kv[0]))),
         )
-        # DO NOT MERGE: twin-only for #9757, sizing the record cap.
-        drafted_bytes = sum(len(json.dumps(f).encode("utf-8")) for f in findings)
-        excerpt_bytes = sum(len(str((f.get("evidence") or {}).get("excerpt") or "").encode("utf-8")) for f in findings)
-        note += (f" [twin sizing: {len(findings)} candidates, {drafted_bytes} bytes drafted, {excerpt_bytes} of them excerpts, "
-                 f"kept {len(out['findings'])}, sealed at {_sealed_size(out)} bytes before this note]")
         entry["limitations"] = "; ".join(part for part in (str(entry.get("limitations") or "").strip(), note) if part)
+    # DO NOT MERGE: twin-only for #9757, sizing the record cap on every
+    # cluster, fitting or not, so the margin shows.
+    if out["clusters"]:
+        entry = out["clusters"][-1]
+        drafted_bytes = sum(len(json.dumps(f).encode("utf-8")) for f in findings)
+        compact_bytes = sum(len(_record_canonical(compact_record_finding(f, commands)).encode("utf-8")) for f in findings)
+        excerpt_bytes = sum(len(str((f.get("evidence") or {}).get("excerpt") or "").encode("utf-8")) for f in findings)
+        sizing = (f"[twin sizing: {len(findings)} candidates, {drafted_bytes} bytes drafted, {compact_bytes} compacted, "
+                  f"{excerpt_bytes} of them excerpts, kept {len(out['findings'])}, sealed at {_sealed_size(out)} of {RECORD_MAX_BYTES} bytes]")
+        entry["limitations"] = "; ".join(part for part in (str(entry.get("limitations") or "").strip(), sizing) if part)
     return out
 
 
