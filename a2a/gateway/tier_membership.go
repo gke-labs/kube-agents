@@ -186,7 +186,7 @@ func (g *Gateway) sessionPodTierFits(rec *SessionRecord, requester TaskRequester
 // sessionTierUncredentialed is the stamp a turn without a session turn
 // credential leaves: not a tier name (tier names are DNS labels), so no
 // tier's turn matches it.
-const sessionTierUncredentialed = "(uncredentialed)"
+const sessionTierUncredentialed = "(uncredentialed)" // #nosec G101 -- a pod-reuse stamp value, not a credential
 
 // sessionTurnStamp is what a person's turn by requester stamps: its tier
 // when it is credentialed, sessionTierUncredentialed otherwise.
