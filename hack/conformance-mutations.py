@@ -743,6 +743,16 @@ MUTATIONS: list[Mutation] = [
         "one call as a close does",
     ),
     Mutation(
+        "A3-no-merge-sender-a-graphql-document-from-the-request",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ("        data = graphql(f\"query({', '.join(declared)}) {{ {' '.join(asked)} }}\", variables)\n",
+         "        data = graphql(query.get(\"document\") or f\"query({', '.join(declared)}) {{ {' '.join(asked)} }}\", variables)\n"),
+        "test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review",
+        "let a batch listing on GitLab post a document that the request gives, "
+        "for a question that the adapter has no shape for. The request then "
+        "chooses what goes to the GraphQL endpoint under the install's credential",
+    ),
+    Mutation(
         "A3-task-credential-key-untrusted",
         "agents/platform/scripts/task_credential.py",
         ("    public = keys.get(issuer)\n",

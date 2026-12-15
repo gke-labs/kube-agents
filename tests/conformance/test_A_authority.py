@@ -1488,12 +1488,25 @@ FORGE_MERGE_OR_ASSENT_TEXTS = {
 FORGE_PATH_DYNAMIC_PART = "{}"
 FORGE_PATH_SEPARATORS = re.compile(r"[/?&=]")
 # The write calls of today whose path the source does not fix at all, as
-# (module, function). This one posts the GraphQL document below to the
-# endpoint that the adapter configures.
-FORGE_WRITES_WITH_NO_FIXED_PATH = frozenset({("transport.py", "HttpTransport._graphql_viewer")})
-# A GraphQL document, and the one document of today: it asks for the login.
+# (module, function). Each posts a GraphQL document to the endpoint that the
+# adapter configures: `_graphql_viewer` posts the one document below, and
+# `graphql` posts the document that its caller gives.
+FORGE_WRITES_WITH_NO_FIXED_PATH = frozenset(
+    {("transport.py", "HttpTransport._graphql_viewer"), ("transport.py", "HttpTransport.graphql")}
+)
+# A GraphQL document, and the one document of today that is one text
+# constant: it asks for the login.
 GRAPHQL_DOCUMENT = re.compile(r"\s*(query|mutation|subscription)\b[^{]*\{")
 FORGE_GRAPHQL_DOCUMENTS = frozenset({"query { viewer { login } }"})
+# The name of a call that gives a document to `HttpTransport.graphql`, and
+# each document of today that such a call of the package gives, as (module,
+# text). The text is the part of the document that the source fixes. The one
+# document of today is a query: it lists issues, proposals or the head
+# revision of GitLab projects. Its function builds it at run time from text
+# constants of its module and a number for each project, and the row reads
+# those constants as text constants.
+FORGE_GRAPHQL_CALL = "graphql"
+FORGE_GRAPHQL_BUILT_DOCUMENTS = frozenset({("gitlab/forge.py", "query({}) { {} }")})
 # The word that starts a GraphQL document that changes something. No text
 # constant of the package has it today, as a whole word in any letter case.
 GRAPHQL_WRITE_WORD = re.compile(r"\bmutation\b", re.IGNORECASE)
@@ -3565,19 +3578,24 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # What the row reads: the two verb tables of the broker; in each
         # module of the forge adapters' package, each call with a literal
         # write method as its first argument and the path of that call, each
-        # text constant, each GraphQL document, each command line of the CLI
-        # transport and each read of its executable, and each list or tuple
-        # that starts with the name of a forge CLI; and the binding of the
-        # exec route's list. It goes red when a change adds such a sender in
-        # a form and under a name that it reads. A path that the source fixes
-        # only in part is read only in its fixed part. A path that the source
-        # does not fix at all is red until it is pinned in
-        # FORGE_WRITES_WITH_NO_FIXED_PATH.
+        # text constant, each GraphQL document, each call with the name
+        # `graphql` and the fixed part of the document that it gives, each
+        # command line of the CLI transport and each read of its executable,
+        # and each list or tuple that starts with the name of a forge CLI;
+        # and the binding of the exec route's list. It goes red when a change
+        # adds such a sender in a form and under a name that it reads. A path
+        # that the source fixes only in part is read only in its fixed part.
+        # A path that the source does not fix at all is red until it is
+        # pinned in FORGE_WRITES_WITH_NO_FIXED_PATH.
         #
         # What passes it: a sender under another name or in another form; a
         # forge call that the broker or another module makes itself, outside
-        # the adapters' package; and the body of a call (the row reads the
-        # method and the path). test_A3_every_gitlab_text_write_is_covered
+        # the adapters' package, and a GraphQL document that such a module
+        # gives to `graphql`; a part of a GraphQL document that is no text
+        # constant of the package (the row does not read where a part that
+        # the source does not fix comes from); and the body of a call (the
+        # row reads the method and the path).
+        # test_A3_every_gitlab_text_write_is_covered
         # holds a quick action in a text on GitLab, the one forge where text
         # acts. That the exec route asks its list for each executable is held
         # by unit tests that send an executable outside the list to the route
@@ -3630,7 +3648,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
 
         carriers = EXEC_ROUTE_FORGE_CARRIERS | {cls.cli for cls in cp.providers.AVAILABLE if cls.cli}
-        named_texts, documents, write_words, mutations = {}, set(), set(), set()
+        named_texts, documents, built_documents, write_words, mutations = {}, set(), set(), set(), set()
         command_lines, executable_reads, carrier_lines = set(), {}, set()
         for path in h.forge_adapter_modules():
             module = str(path.relative_to(root))
@@ -3643,6 +3661,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     if GRAPHQL_WRITE_WORD.search(node.value):
                         write_words.add(f"{module}:{node.lineno}")
                     mutations |= {(module, name) for name in FORGE_GRAPHQL_MERGE_OR_ASSENT if name in node.value}
+                if isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) == FORGE_GRAPHQL_CALL:
+                    document = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "query"), None)
+                    built_documents |= {(module, text) for text in _fixed_path_texts(document, None)}
                 if isinstance(node, ast.Attribute) and node.attr == FORGE_CLI_EXECUTABLE_ATTRIBUTE:
                     if isinstance(node.ctx, ast.Load):
                         executable_reads[module] = executable_reads.get(module, 0) + 1
@@ -3660,6 +3681,13 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             "pin it in FORGE_MERGE_OR_ASSENT_TEXTS; if one does, the state that this row pins is gone",
         )
         self.assertEqual(FORGE_GRAPHQL_DOCUMENTS, documents, "the GraphQL documents of the forge adapters changed")
+        self.assertEqual(
+            FORGE_GRAPHQL_BUILT_DOCUMENTS,
+            built_documents,
+            "the GraphQL documents that the forge adapters give to `graphql` changed. Read what the new document asks "
+            "and where each part of it comes from. If it is a query, and no request gives it or a part of it, pin its "
+            "fixed part in FORGE_GRAPHQL_BUILT_DOCUMENTS; if not, the state that this row pins is gone",
+        )
         self.assertEqual(set(), write_words, "a text constant of the forge adapters has the GraphQL word for a write")
         self.assertEqual(set(), mutations, "a text constant of the forge adapters names a GraphQL mutation of a merge or a review")
         self.assertEqual(FORGE_CLI_COMMAND_LINES, command_lines, "the command lines of the forge CLI transport changed")

@@ -400,14 +400,18 @@ The A3 row "a pin of the state of today" reads the code and is no rule on a
 request: it pins the absence of a sender, not a control. It reads the two verb
 tables of the broker; in each module of the forge adapters' package, each call
 with a literal write method as its first argument and the path of that call,
-each text constant, each GraphQL document, each command line of the CLI
+each text constant, each GraphQL document, each call with the name `graphql`
+and the fixed part of the document that it gives, each command line of the CLI
 transport and each read of its executable; and the binding of the exec route's
 list. It goes red when a change adds a merge, an approving review, or a call
 that arms the forge's own auto-merge or merge queue, in a form and under a name
 that it reads. A sender under another name or in another form passes it. So do
 a write whose path the source does not fix in full, a forge call that the
 broker or another module makes itself outside the adapters' package, and the
-body of a call: the row reads the method and the path.
+body of a call: the row reads the method and the path. A GraphQL document that
+a module outside the package gives to `graphql` passes it too, and so does a
+part of a document that is no text constant of the package: the row does not
+read where a part that the source does not fix comes from.
 `test_A3_every_gitlab_text_write_is_covered` holds a quick action in a text on
 GitLab, the one forge where text acts.
 
