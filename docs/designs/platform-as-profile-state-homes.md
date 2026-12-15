@@ -204,7 +204,9 @@ by verb. Question 3 has the verbs of a script run with no model turn.
   routes have no read by id. So a row can grant or refuse the verb, and it cannot limit the verb
   to the findings of its source. To limit it, Session KV must check the source: the listener
   passes the row's source with the request, and Session KV refuses a finding of another source.
-  That is a change of Session KV, and question 5 has it as decided.
+  That is a change of Session KV, and question 5 has it as decided. Session KV has the check: the
+  three routes take an optional `source` query parameter
+  ([the queue design](inventory-findings-queue.md), §6.1).
 - The snooze expiry has no argument and changes rows of each source. Only the row of the nudge
   gets it.
 
