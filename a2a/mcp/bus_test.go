@@ -385,7 +385,7 @@ func TestStatusReadsDoNotExhaustTheDirectoryCap(t *testing.T) {
 // A status read is bounded by its own timeout and the caller's, whatever the
 // bus does: here the caller's context is already done.
 func TestStatusHonoursTheCallersDeadline(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	url, js := testBus(t)
 	publishCard(t, js, "platform", map[string]any{"name": "Platform agent"})
 	b := dial(t, url)
@@ -439,7 +439,7 @@ func TestAReadACallerGaveUpOnIsStillCached(t *testing.T) {
 // gives up during a stalled read returns at once, the read runs on, and its
 // answer is every later caller's, from one read.
 func TestACallerDoesNotWaitOutAStalledRead(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	release := make(chan struct{})
 	var mu sync.Mutex
 	reads := 0

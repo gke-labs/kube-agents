@@ -498,6 +498,7 @@ func TestSubscribeHeldWaitsForTheOperatorToCreateTheDurable(t *testing.T) {
 // a refused grant and reconnects again, where a missing durable is left to
 // the bind retries.
 func TestSubscribeHeldKeepsTheAnswerWhenTheDeadlineCutsARetryShort(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	h, worker := newHeldHarness(t, "cutshort")
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
@@ -524,6 +525,7 @@ func TestSubscribeHeldKeepsTheAnswerWhenTheDeadlineCutsARetryShort(t *testing.T)
 // never answered, so it ends on the context's error alone, without a
 // consumer verdict the server never gave.
 func TestSubscribeHeldCutShortBeforeAnyAnswerReturnsTheContextError(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	h, worker := newHeldHarness(t, "cutfirst")
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()

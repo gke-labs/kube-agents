@@ -363,7 +363,7 @@ func TestManageSessionAnswersDroppedActions(t *testing.T) {
 
 // Bad input is refused before anything reaches the bus.
 func TestManageSessionRefusesBadInput(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	s, _, frames := sessionServer(t)
 	for name, args := range map[string]map[string]any{
 		"a name past the cap":     {"action": actionNew, "conversation": strings.Repeat("n", maxAliasRunes+1)},

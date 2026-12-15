@@ -191,7 +191,7 @@ func mustJSONEnv(t *testing.T, m *nats.Msg) *lib.Envelope {
 // Before the names, the directory decided, and with it unreadable a held
 // message waited for it.
 func TestAnUnreadableDirectoryDecidesNothing(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	url, js := testBus(t)
 	ctx, stop := context.WithTimeout(context.Background(), 20*time.Second)
 	defer stop()
@@ -363,7 +363,7 @@ func TestAnUnlatchedServerReadsBothFormsAsBefore(t *testing.T) {
 // found at once, as ReadTask does, rather than holding a reader for the whole
 // wait to say the same.
 func TestAWaitOnATaskWithOnlyARefusedTerminalIsNotFoundAtOnce(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	url, js := testBus(t)
 	b := dialCutoff(t, url, time.Now().Add(-time.Minute))
 	ref := TaskRef{Addressee: cutoffSessionShaped, TaskID: "task-only-refused"}

@@ -309,7 +309,7 @@ func TestReadOfAnUnknownOrEmptyTopic(t *testing.T) {
 // no wildcard, space, empty token, upper case, backtick, or more tokens or
 // bytes than a topic subject has.
 func TestAMaliciousTopicNameIsRefused(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	b, js := topicBus(t, topicStreamMaxConsumers)
 	publishTopic(t, js, subjBlueprint, "secret-ish", nil)
 	s := mustServer(t, ReadTopicsTool(b))

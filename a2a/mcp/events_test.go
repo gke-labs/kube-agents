@@ -292,7 +292,7 @@ func cursorReaches(e *Events, n uint64, within time.Duration) bool {
 }
 
 func TestPollEventsCursors(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	s, b, nc, convs := eventsServer(t)
 	// A name this server does not know is refused, not created.
 	if res := callTool(t, s, ToolPollEvents, map[string]any{"conversation": "ops"}); !res.IsError ||

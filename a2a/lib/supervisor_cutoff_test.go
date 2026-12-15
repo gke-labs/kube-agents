@@ -756,6 +756,7 @@ func TestABlankLineInTheHeaderBlockDoesNotPassTheCutoff(t *testing.T) {
 // call: a forged low one used to stop the replay at the first event, and a
 // forged high one to fold whatever was stored while it ran.
 func TestAForgedSequenceDoesNotMoveTheReplayHorizon(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	cases := []struct {
 		name string
 		seq  uint64
@@ -971,6 +972,7 @@ func TestAnUnparseableHeaderBlockFailsTheRead(t *testing.T) {
 // every slot to come back first, so no earlier test's hold leaks in.
 func storedTimeReadHook(t *testing.T, hold time.Duration) (maxInUse, creates func() int) {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	waitFor(t, 10*time.Second, "every stored-time read slot free", func() bool { return len(storedTimeReadSlots) == 0 })
 	var mu sync.Mutex
 	var most, n int

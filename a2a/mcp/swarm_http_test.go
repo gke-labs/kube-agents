@@ -257,6 +257,7 @@ func TestTheSwarmRouteIgnoresTheDeployment(t *testing.T) {
 // nothing delegated, and one older than the window are not. A second call
 // with the returned ledger posts nothing again.
 func TestTheSwarmRouteProjectsTheConversationsTasks(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	sh, _, js := swarmBus(t)
 	h := Handler(mustServer(t), writeToken(t, testToken), quietLog(), func(c *handlerConfig) { c.swarm = sh })
 	publishSubmission(t, js, "s-triage", "t-old", consoleConversationPrefix+convTriage, "old work", "")
@@ -533,6 +534,7 @@ func TestMergeSwarmConversations(t *testing.T) {
 // Past its limit, the read takes the newest messages and says the oldest
 // were dropped.
 func TestTheSwarmRouteReadsTheNewestTasks(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	h, js, _ := swarmServer(t)
 	for i := 0; i < 6; i++ {
 		id := fmt.Sprintf("t-%d", i)
@@ -735,6 +737,7 @@ func TestTheSwarmRouteSaysWhenTheReadersAreBusy(t *testing.T) {
 // shown, but the steer is not its submission: no prompt, and the time is the
 // submission's, which the read saw before the window.
 func TestASteerIsNotTheSubmission(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	sh, bus, js := swarmBus(t)
 	publishSubmission(t, js, "s-triage", "t-straddle", consoleConversationPrefix+convTriage, "original prompt", "")
 	time.Sleep(150 * time.Millisecond)
@@ -762,6 +765,7 @@ func TestASteerIsNotTheSubmission(t *testing.T) {
 // When the read starts after a task's submission (its oldest messages past
 // the limit), an .in after the task's events is a steer, not a submission.
 func TestAnInAfterTheTasksEventsIsNotItsPrompt(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	_, bus, js := swarmBus(t)
 	publishSubmission(t, js, "s-triage", "t-1", consoleConversationPrefix+convTriage, "original prompt", "")
 	publishRun(t, js, "s-triage", "t-1", "", false)

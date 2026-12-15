@@ -652,7 +652,7 @@ func TestAStreamedLookFoldsATaskOnlyWhenItHasNewEvents(t *testing.T) {
 // the handoff as if a wake task were coming: the cards report over the
 // console door, never on TASKS.
 func TestAHandoffToCardsIsNotFollowed(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	s, _, _, _ := turnServer(t, gatewayScenario{handoff: true})
 	start := time.Now()
 	res := callTool(t, s, ToolSendMessage, map[string]any{"text": "check the cluster", "wait_seconds": 20})
@@ -911,7 +911,7 @@ func TestTurnFate(t *testing.T) {
 // Bad input is refused before anything reaches the bus: each case fails fast,
 // which a refusal that came from the bus or a timeout would not.
 func TestTurnToolsRefuseBadInput(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	s, _, n, _ := turnServer(t, gatewayScenario{finish: true})
 	for name, args := range map[string]struct {
 		tool string
@@ -1322,7 +1322,7 @@ func TestAConcurrentMessageQueuesBehindTheTurn(t *testing.T) {
 // task_control get on a reference with no events says so at once, rather
 // than holding a reader for the whole wait.
 func TestWaitingOnAnUnknownTaskEndsAtOnce(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	url, _ := testBus(t)
 	start := time.Now()
 	_, err := dial(t, url).WaitForTask(context.Background(), TaskRef{Addressee: fakeAddressee, TaskID: "task-typo"}, time.Minute)
@@ -3023,7 +3023,7 @@ func TestAChildThatTrailsItsDelegatingRootIsStillStreamed(t *testing.T) {
 // this kills: a stop that discards the step state before sending, and a
 // discard that waits for the poll's lock rather than cancel the poll.
 func TestAStopDuringAStreamedPollGoesOutPromptly(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	url, js := testBus(t)
 	frames := &frameLog{}
 	runFakeGateway(t, url, js, gatewayScenario{
@@ -3258,6 +3258,7 @@ func TestAStreamedTurnLeavesAReaderSlotForOthers(t *testing.T) {
 // does not parse their steps again on every idle tick: nothing it reads can
 // change. The mutant this kills: re-collecting the steps each iteration.
 func TestAPollOnCachedFinalTasksDoesNotReparseThem(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	url, js := testBus(t)
 	b := dial(t, url)
 	convs := NewConversations().WithEvents(b.Events())
@@ -3431,6 +3432,7 @@ func TestALookKeepsATooLargeReadFromEitherPullItsWindowEndsOn(t *testing.T) {
 // (sameTurnSnapshot). The mutant this kills: folding on every look, which
 // makes a new task of the same events each time.
 func TestAPollOnARunningTaskWithNoNewEventsDoesNotReparseIt(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	url, js := testBus(t)
 	b := dial(t, url)
 	convs := NewConversations().WithEvents(b.Events())
@@ -3592,7 +3594,7 @@ func TestSendMessageAdvertisesAddressing(t *testing.T) {
 // its submission is on a2a.submit, out of the console's sight; the turn is
 // answered from that task, under its profile, well within the wait.
 func TestAnAddressedTurnIsAnsweredFromTheProfileTask(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	s, _, _, _ := turnServer(t, gatewayScenario{finish: true})
 	start := time.Now()
 	res := callTool(t, s, ToolSendMessage, map[string]any{
@@ -3612,7 +3614,7 @@ func TestAnAddressedTurnIsAnsweredFromTheProfileTask(t *testing.T) {
 // own result, is answered from that result at once: a profile parent ends
 // after its children, so no wake follows and the chain has ended.
 func TestAnAddressedTurnWhoseProfileDelegatedIsAnsweredAtOnce(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	s, _, _, _ := turnServer(t, gatewayScenario{profileDelegates: true})
 	start := time.Now()
 	res := callTool(t, s, ToolSendMessage, map[string]any{

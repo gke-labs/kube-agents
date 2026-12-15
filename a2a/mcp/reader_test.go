@@ -247,7 +247,7 @@ func TestTheServerCapsEveryPull(t *testing.T) {
 // refusal with a clear error, not hung on, not pulled for again and again,
 // and not reported as done.
 func TestADrainStopsAtAMessageOverThePullCap(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	url, js := readerTestBus(t, 8<<20)
 	ctx := context.Background()
 	const subject = "a2a.tasks.platform.task-huge.in"

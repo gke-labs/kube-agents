@@ -197,6 +197,7 @@ func TestTheLeastRecentlyWrittenLineGoesFirst(t *testing.T) {
 // past it a new one isn't kept, and a removed conversation gives its bytes
 // back.
 func TestStatusBytesAreBoundedAcrossConversations(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	old := maxStatusBytesTotal
 	maxStatusBytesTotal = 200
 	t.Cleanup(func() { maxStatusBytesTotal = old })
@@ -306,6 +307,7 @@ func TestAPlainGetOfAWaitingTaskShowsItsLine(t *testing.T) {
 // still find it; a notice naming no task isn't kept; and a step state with
 // no conversation reads the task's own (#9081).
 func TestStatusEdgeCases(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	old := maxStatusBytesTotal
 	t.Cleanup(func() { maxStatusBytesTotal = old })
 	e := statusEvents(t, "tok")

@@ -161,6 +161,7 @@ func TestReadTokenRefusesNothing(t *testing.T) {
 // A batch's members share one budget, so two slow calls together still answer
 // inside it, and with it the server's write timeout.
 func TestABatchSharesOneBudget(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	old := requestBudget
 	requestBudget = 200 * time.Millisecond
 	t.Cleanup(func() { requestBudget = old })

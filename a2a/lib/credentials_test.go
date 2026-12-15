@@ -58,7 +58,7 @@ func TestWithKSATokenPresentsTheFileAndPinsTheInbox(t *testing.T) {
 // token rotates and a bus restart is a routine operation. A client that
 // cached "tok-a" can never rejoin a server that now wants "tok-b".
 func TestWithKSATokenRereadsTheFileOnReconnect(t *testing.T) {
-	t.Parallel()
+	// Serial: it frees a port and binds it again with nothing holding the port between.
 	s1 := tokenServer(t, -1, "tok-a")
 	port := serverPort(s1)
 	path := filepath.Join(t.TempDir(), "token")

@@ -209,7 +209,7 @@ func TestAJobNoWorkerIsTombstonedBeforeItsTerminal(t *testing.T) {
 // earlier pass) left, created longer ago than jobStartSeconds and still
 // with no ready pod, fails its task at once rather than waiting afresh.
 func TestAJobsStartWindowCountsFromItsCreation(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	b := newBus(t)
 	b.ensure("inv", 1, 0, "unattended")
 	jobs := newFakeJobs(-1)
@@ -247,7 +247,7 @@ func TestAStoppedTaskLaunchesNoJob(t *testing.T) {
 // A Job that fails before its pod is Ready ends its task at once, without
 // waiting out jobStartSeconds.
 func TestAFailedJobFailsItsTaskAtOnce(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	b := newBus(t)
 	b.ensure("inv", 1, 0, "unattended")
 	jobs := newFakeJobs(-1)
@@ -756,7 +756,7 @@ func TestAnUnreadableJobAtItsStartLimitKeepsTheTaskQueued(t *testing.T) {
 // the Job never gets a worker, which it wouldn't once the tier is torn down
 // (#6134).
 func TestATierEndedWhileItsJobStartsEndsTheTaskTierEnded(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	b := newBus(t)
 	b.ensure("inv", 1, 0, "read", "unattended")
 	jobs := newFakeJobs(-1) // never ready

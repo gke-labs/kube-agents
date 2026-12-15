@@ -78,7 +78,7 @@ func fastOpts(s *slots) EphemeralCreateOptions {
 }
 
 func TestACreatePlacedOnADownServerIsRetriedWithinTheWait(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	p := &placedCreator{plan: []string{"hang", "ok"}}
 	s := &slots{}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -106,7 +106,7 @@ func TestACreatePlacedOnADownServerIsRetriedWithinTheWait(t *testing.T) {
 }
 
 func TestACreateThatAlwaysHangsFailsLoudlyAfterItsAttempts(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	p := &placedCreator{plan: []string{"hang"}}
 	s := &slots{}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -201,7 +201,7 @@ func TestNoSlotForTheRetrySaysATimeoutCameFirst(t *testing.T) {
 }
 
 func TestACreateHangingPastTheCallersDeadlineEndsAtTheDeadline(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	p := &placedCreator{plan: []string{"hang"}}
 	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 	defer cancel()

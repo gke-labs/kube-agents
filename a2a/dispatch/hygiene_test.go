@@ -234,7 +234,7 @@ func TestATaskIDIsHeldPerProfile(t *testing.T) {
 // A task re-adopted after a restart keeps the deadline its offer carried,
 // not the profile's current limit.
 func TestARestartKeepsTheOffersDeadline(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)

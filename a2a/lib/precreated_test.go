@@ -124,7 +124,7 @@ func TestPrecreated_WaitsForTheOperatorToCreateIt(t *testing.T) {
 }
 
 func TestPrecreated_RefusesADurableMadeDifferently(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	s := startServer(t)
 	admin, err := Connect(context.Background(), clientURL(s), WithName("provision"))
 	if err != nil {

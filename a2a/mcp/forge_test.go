@@ -260,7 +260,7 @@ func TestBrokerClientRefusesADeclaredOversizedAnswerUnread(t *testing.T) {
 }
 
 func TestBrokerClientTimesOut(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	release := make(chan struct{})
 	srv, _ := fakeBroker(t, func(w http.ResponseWriter, r *http.Request) {
 		select {

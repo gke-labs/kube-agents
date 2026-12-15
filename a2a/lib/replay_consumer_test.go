@@ -190,7 +190,7 @@ func replayReader(t *testing.T, url, name string, log *slog.Logger) *Client {
 // (#1739). The threshold is read back off the consumer as the server holds
 // it, not off the config struct TasksGet passed in.
 func TestTasksGet_ReplayConsumerCarriesTheInactiveThreshold(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	s := startPermissionedServer(t)
 	url := clientURL(s)
 	admin := adminJetStream(t, url)

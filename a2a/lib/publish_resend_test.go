@@ -264,6 +264,7 @@ func createDispatchStops(t *testing.T, busURL string) {
 // like, and callers report that as the bus failing. Only a caller that also
 // passes ResendOnNoResponders waits for a stream to answer.
 func TestAPublishNoStreamAnswersReturnsAtOnceUnlessTheCallerAsks(t *testing.T) {
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	busURL := busproxy.StartBareBus(t)
 	proxy, proxyURL := busproxy.Start(t, busURL)
 	c := resendClient(t, proxyURL)
@@ -332,7 +333,7 @@ func TestAPublishWithoutWithResendIsOneAttempt(t *testing.T) {
 // a connection that stays up, ends after jetstream's default request timeout
 // as it did before the resend, not after the whole publish limit.
 func TestAnUnansweredPublishWithNoDeadlineEndsAtTheAttemptTimeout(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	busURL := busproxy.StartBus(t)
 	proxy, proxyURL := busproxy.Start(t, busURL)
 	c := resendClient(t, proxyURL)

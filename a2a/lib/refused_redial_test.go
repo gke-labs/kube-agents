@@ -267,6 +267,7 @@ func TestARebuildRefusedByTheServerCountsFromOneAfterEachConnect(t *testing.T) {
 // A rebuild waiting out a long redial delay ends soon after Close, rather
 // than outliving its client by up to the refused cap.
 func TestARebuildWaitingBetweenRefusedDialsEndsOnClose(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	waiting := make(chan struct{}, 1)
 	was := rebuildRedialDelay
 	rebuildRedialDelay = func(int, error, time.Duration) time.Duration {
@@ -307,6 +308,7 @@ func TestARebuildWaitingBetweenRefusedDialsEndsOnClose(t *testing.T) {
 // dies before the rebuild completes: the next refusal is timed from zero,
 // while the attempt count carries on across the rebuild.
 func TestARefusalAfterAConnectionThatDiedMidRebuildIsTimedFromZero(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	snapshot, _ := recordRedials(t)
 	s, err := natsserver.NewServer(authServerOpts("right"))
 	if err != nil {
