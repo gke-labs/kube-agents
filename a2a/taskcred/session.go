@@ -74,6 +74,14 @@ func (s SessionKeys) Overlaps(taskKeys []string) bool {
 // as Verify holds it. Binding to the caller's pod, pod UID and profile is the
 // verifier's, as for Verify.
 func VerifySession(token string, trusted SessionKeys, now time.Time, maxLifetime, skew time.Duration) (Claims, error) {
+	return VerifySessionWith(token, trusted, now, maxLifetime, skew, nil)
+}
+
+// VerifySessionWith is VerifySession with the reader's own answer for which
+// tiers are in unattended mode (UnattendedMode; nil knows only ReportTier),
+// so the claims-only shape refuses a session credential at any of them, as
+// Verify's shapes do under VerifyWith.
+func VerifySessionWith(token string, trusted SessionKeys, now time.Time, maxLifetime, skew time.Duration, unattended UnattendedMode) (Claims, error) {
 	if trusted.Empty() {
 		return Claims{}, fmt.Errorf("no session-signing key is trusted")
 	}
@@ -81,7 +89,7 @@ func VerifySession(token string, trusted SessionKeys, now time.Time, maxLifetime
 	if err != nil {
 		return Claims{}, fmt.Errorf("session credential: %w", err)
 	}
-	if !c.ClaimsOnly(nil) {
+	if !c.ClaimsOnly(unattended) {
 		return Claims{}, fmt.Errorf("a session credential must be claims-only: a requester and interactive, with no target, permit, trigger or scheduled run")
 	}
 	present, err := sessionAbsentClaimsPresent(token)

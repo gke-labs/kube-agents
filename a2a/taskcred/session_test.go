@@ -336,3 +336,26 @@ func TestTheSessionNullAndCeilingFixturesAreRefusedForTheirOwnReason(t *testing.
 		t.Errorf("past the ceiling: VerifySession err = %v, want the ceiling refusal", err)
 	}
 }
+
+// VerifySessionWith holds the claims-only shape to the reader's tier modes,
+// as Verify's shapes are: a session credential at a tier in unattended mode
+// is refused, whatever the tier is called. VerifySession, with no mode, knows
+// only the built-in unattended tier.
+func TestASessionCredentialIsRefusedAtAnyUnattendedModeTier(t *testing.T) {
+	sessionKP, sessionPub := signingKey(t)
+	now := time.Now()
+	c := sessionClaims(now)
+	c.Tier = "nightly"
+	token := mint(t, sessionKP, c)
+	nightlyUnattended := func(tier string) bool { return tier == "nightly" || tier == ReportTier }
+	if _, err := VerifySessionWith(token, sessionKeysFor(t, sessionPub), now, testLifetime, testSkew, nightlyUnattended); err == nil || !strings.Contains(err.Error(), "claims-only") {
+		t.Fatalf("VerifySessionWith = %v, want the claims-only refusal at an unattended-mode tier", err)
+	}
+	if _, err := VerifySession(token, sessionKeysFor(t, sessionPub), now, testLifetime, testSkew); err != nil {
+		t.Fatalf("VerifySession with the default mode refused a tier it does not know as unattended: %v", err)
+	}
+	c.Tier = "oncall"
+	if _, err := VerifySessionWith(mint(t, sessionKP, c), sessionKeysFor(t, sessionPub), now, testLifetime, testSkew, nightlyUnattended); err != nil {
+		t.Fatalf("VerifySessionWith refused a session credential at an interactive-mode tier: %v", err)
+	}
+}
