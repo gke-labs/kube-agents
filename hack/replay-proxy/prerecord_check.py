@@ -18,9 +18,12 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
 - the agent namespace holds no Service, EndpointSlice, NetworkPolicy, workload
   or bare Pod the chart doesn't label or something else doesn't own;
 - every DaemonSet outside it is GKE's or owned;
-- no pod outside it and GKE's namespaces, whatever controls it, runs with
-  the host's network or PID namespace, privileged, or with a capability that
-  reaches other pods' traffic, unless the chart labels it;
+- no pod outside it, whatever controls it, runs with the host's network, PID
+  or IPC namespace, a hostPath volume, privileged, or with a capability that
+  reaches other pods' traffic (ephemeral containers included), unless the
+  chart labels it or, in GKE's namespaces, GKE manages it (its owner chain
+  reaches a controller with GKE's add-on label, or it is a bare pod running
+  only gke.gcr.io images);
 - the project's Cloud DNS zones are the expected ones plus GKE's per-cluster zones;
 - the project's IAM passes scripts/verify_ci_pool_project.py's IAM check;
 - LiteLLM, the replay proxy, their ConfigMap and the two inference Services
@@ -28,6 +31,10 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
   the template's containers, and its image digest is the one pinned (LiteLLM)
   or the one the registry holds for the tag (the proxy); the Services'
   EndpointSlices point only at those pods.
+
+It bounds itself (--deadline-seconds) and, when the budget runs out or the
+caller's `timeout` sends SIGTERM, still prints and writes what it found and
+names the checks it did not run.
 
 Exit 0 when every check passes, 1 when any finds a mismatch, 2 when something
 could not be read (the caller treats it as 1: an answer path it can't vouch for
@@ -41,8 +48,10 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import signal
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 EXIT_CLEAN = 0
@@ -69,16 +78,44 @@ ANSWER_DEPLOYMENTS = ("litellm", "inference-replay-shadow")
 ANSWER_CONFIGMAPS = ("litellm-config",)
 ANSWER_SERVICES = ("inference-gateway", "inference-gateway-upstream")
 DIGEST_RE = re.compile(r"@(sha256:[0-9a-f]{64})$")
+# GKE's own image registry: a bare pod in a GKE namespace whose every image
+# comes from here (GKE's balloon pod runs gke.gcr.io/pause) is GKE's.
+GKE_IMAGE_REGISTRY = "gke.gcr.io/"
+# The controllers a pod's owner chain is followed through, by kind.
+OWNER_KINDS = {"ReplicaSet": "replicasets", "Deployment": "deployments", "DaemonSet": "daemonsets",
+               "StatefulSet": "statefulsets", "Job": "jobs", "CronJob": "cronjobs"}
 # Capabilities that let a pod reach other pods' traffic or processes.
 HOST_REACHING_CAPABILITIES = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE", "ALL"})
 
 Runner = Callable[[Sequence[str], Optional[str]], Tuple[int, str, str]]
 
 
+# The longest any one read may take, and the script's own budget unless
+# --deadline-seconds says otherwise: it bounds itself, so a host without
+# `timeout` still has a bound, and it stops in time to write its report.
+CALL_TIMEOUT_SECONDS = 120
+DEFAULT_DEADLINE_SECONDS = 170
+
+
+class TimedOut(Exception):
+    """The budget ran out, or the caller's `timeout` sent SIGTERM."""
+
+
+_DEADLINE = [float("inf")]
+
+
 def run(cmd: Sequence[str], stdin: Optional[str] = None) -> Tuple[int, str, str]:
+    left = _DEADLINE[0] - time.monotonic()
+    if left <= 0:
+        raise TimedOut("the budget ran out")
     try:
-        done = subprocess.run(list(cmd), input=stdin, capture_output=True, text=True, timeout=120)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        done = subprocess.run(list(cmd), input=stdin, capture_output=True, text=True,
+                              timeout=min(CALL_TIMEOUT_SECONDS, left))
+    except subprocess.TimeoutExpired as exc:
+        if _DEADLINE[0] - time.monotonic() <= 0:
+            raise TimedOut("the budget ran out") from exc
+        return 127, "", str(exc)
+    except OSError as exc:
         return 127, "", str(exc)
     return done.returncode, done.stdout, done.stderr
 
@@ -225,7 +262,13 @@ class Check:
             return "the host's network"
         if spec.get("hostPID"):
             return "the host's PID namespace"
-        for c in (spec.get("initContainers") or []) + (spec.get("containers") or []):
+        if spec.get("hostIPC"):
+            return "the host's IPC namespace"
+        for vol in spec.get("volumes") or []:
+            if vol.get("hostPath"):
+                return f"a hostPath volume ({vol['hostPath'].get('path', '')})"
+        for c in ((spec.get("initContainers") or []) + (spec.get("containers") or [])
+                  + (spec.get("ephemeralContainers") or [])):
             sc = c.get("securityContext") or {}
             if sc.get("privileged"):
                 return "privileged"
@@ -234,14 +277,57 @@ class Check:
                 return "capability " + ",".join(sorted(added & HOST_REACHING_CAPABILITIES))
         return None
 
+    def gke_managed(self, pod: Dict[str, Any], owners: Dict[Tuple[str, str, str], Dict[str, Any]]) -> bool:
+        """Whether a pod in a GKE namespace is GKE's: its owner chain reaches a
+        controller carrying GKE's add-on label, or it is a bare or static
+        (Node-owned) pod whose every image comes from GKE's registry."""
+        meta = pod["metadata"]
+        refs = meta.get("ownerReferences") or []
+        spec = pod.get("spec") or {}
+        images = [c.get("image") or "" for c in (spec.get("initContainers") or []) + (spec.get("containers") or [])
+                  + (spec.get("ephemeralContainers") or [])]
+        gke_images = bool(images) and all(i.startswith(GKE_IMAGE_REGISTRY) for i in images)
+        # A bare pod, or a static pod the kubelet mirrors (owned by its Node,
+        # as kube-proxy is on a cluster without Dataplane V2), is GKE's when
+        # it runs only GKE's images.
+        if not refs or all(r.get("kind") == "Node" for r in refs):
+            return gke_images
+        seen = set()
+        while refs:
+            ref = refs[0]
+            key = (OWNER_KINDS.get(ref.get("kind", ""), ""), meta["namespace"], ref.get("name", ""))
+            owner = owners.get(key)
+            if owner is None or key in seen:
+                return False
+            seen.add(key)
+            if GKE_ADDON_LABEL in (owner.get("labels") or {}):
+                return True
+            refs = owner.get("ownerReferences") or []
+        return False
+
     def check_host_pods(self) -> None:
-        """Pods outside the agent and GKE namespaces that could reach the answer path from the node."""
+        """Pods outside the agent namespace that could reach the answer path from the node.
+
+        Outside GKE's namespaces a pod that reaches the host is a finding unless
+        the chart labels it; inside them, unless GKE manages it (gke_managed).
+        """
+        owners: Optional[Dict[Tuple[str, str, str], Dict[str, Any]]] = None
         for pod in self.items("pods", all_namespaces=True):
             meta = pod["metadata"]
-            if meta["namespace"] == self.args.namespace or GKE_NAMESPACE_RE.match(meta["namespace"]):
+            if meta["namespace"] == self.args.namespace:
                 continue
             how = self.reaches_host(pod)
-            if how and not self.chart_owned(pod):
+            if not how:
+                continue
+            if GKE_NAMESPACE_RE.match(meta["namespace"]):
+                if owners is None:  # read once, only when a GKE pod reaches the host
+                    owners = {(kind, o["metadata"].get("namespace", ""), o["metadata"]["name"]): o["metadata"]
+                              for kind in set(OWNER_KINDS.values())
+                              for o in self.items(kind, all_namespaces=True)}
+                if not self.gke_managed(pod, owners):
+                    self.findings.append(f"pod {meta['namespace']}/{meta['name']} in a GKE namespace runs with {how} "
+                                         "and GKE doesn't manage it")
+            elif not self.chart_owned(pod):
                 self.findings.append(f"pod {meta['namespace']}/{meta['name']} runs with {how}")
 
     def check_dns_zones(self) -> None:
@@ -370,12 +456,18 @@ class Check:
             self.findings.append(f"pod {pod} container {status.get('name')} runs a digest other than {image}'s")
 
     def run_all(self) -> int:
-        for check in (self.check_webhooks, self.check_kube_dns, self.check_namespace, self.check_daemonsets,
-                      self.check_host_pods, self.check_dns_zones, self.check_iam, self.check_answer_path):
+        checks = (self.check_webhooks, self.check_kube_dns, self.check_namespace, self.check_daemonsets,
+                  self.check_host_pods, self.check_dns_zones, self.check_iam, self.check_answer_path)
+        for i, check in enumerate(checks):
             try:
                 check()
             except (Unread, ValueError, KeyError) as exc:
                 self.unread.append(f"{check.__name__}: {exc}")
+            except TimedOut as exc:
+                # What ran so far stays on record; what didn't is named.
+                left = ", ".join(c.__name__ for c in checks[i:])
+                self.unread.append(f"timed out ({exc}) in {check.__name__}; not run: {left}")
+                break
         if self.findings:
             return EXIT_MISMATCH
         return EXIT_UNREAD if self.unread else EXIT_CLEAN
@@ -395,16 +487,31 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--kubectl", default="kubectl")
     p.add_argument("--helm", default="helm")
     p.add_argument("--gcloud", default="gcloud")
+    p.add_argument("--deadline-seconds", type=float, default=DEFAULT_DEADLINE_SECONDS,
+                   help="the script's own budget; it stops and writes its report when it runs out")
     args = p.parse_args(list(argv))
     args.releases = {r for r in args.releases.split(",") if r}
     args.allowed_zones = {z for z in args.allowed_zones.split(",") if z}
     return args
 
 
+def _on_term(signum: int, frame: Any) -> None:
+    raise TimedOut(f"signal {signum}")
+
+
 def main(argv: Sequence[str] = tuple(sys.argv[1:]), runner: Runner = run) -> int:
     args = parse(argv)
+    _DEADLINE[0] = time.monotonic() + args.deadline_seconds
+    # The caller's `timeout` sends SIGTERM: stop, and still report what was found.
+    signal.signal(signal.SIGTERM, _on_term)
     check = Check(args, runner)
-    code = check.run_all()
+    try:
+        code = check.run_all()
+    except TimedOut as exc:  # between two checks
+        check.unread.append(f"timed out ({exc}) between checks")
+        code = EXIT_MISMATCH if check.findings else EXIT_UNREAD
+    # From here on a second SIGTERM must not cut the report short.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     for line in check.findings:
         print(f"MISMATCH {line}")
     for line in check.unread:
