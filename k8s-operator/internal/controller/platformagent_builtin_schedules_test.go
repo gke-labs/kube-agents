@@ -820,7 +820,7 @@ func TestABuiltinWhoseProfileIsNotInstalledIsNotRendered(t *testing.T) {
 // The shipped table holds the fleet-audit canaries: each a shadow run on the fleet-audit
 // profile, local delivery and dry_run=true forced, at its Hermes job's time
 // (agents/platform/cron/jobs.json).
-func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
+func TestTheShippedTableIsTheCanaries(t *testing.T) {
 	want := map[string]string{
 		"compliance-audit-canary":        "20 6 * * *",
 		"fleet-consistency-drift-canary": "20 8 * * 1",
@@ -828,10 +828,15 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 		"upgrade-retrospective-canary":   "0 18 * * 0",
 	}
 	rows := builtinSchedules(builtinTestAgent())
-	if len(rows) != len(want) {
-		t.Fatalf("shipped rows %d, want %d", len(rows), len(want))
+	// The fleet-audit canaries, and the feedback-prompt canary on the helpers profile
+	// (TestFeedbackPromptCanaryRow holds its shape).
+	if len(rows) != len(want)+1 || !slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == feedbackPromptCanaryName }) {
+		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %s", builtinScheduleNames(rows), len(want), feedbackPromptCanaryName)
 	}
 	for _, row := range rows {
+		if row.Name == feedbackPromptCanaryName {
+			continue
+		}
 		schedule, ok := want[row.Name]
 		if !ok || !row.Canary || row.RunNowOnly || !row.StoredReport {
 			t.Errorf("row %+v, want one of the fleet-audit canaries, storing its report, not run-now-only", row)

@@ -734,7 +734,7 @@ class HelmHelpersProfileTest(unittest.TestCase):
         # Its allowlist is each ported helper's entry, which a built-in
         # schedule runs, at the path a2a/Dockerfile.worker copies it to.
         self.assertEqual(spec["scripts"], [
-            {"name": "feedback-prompt", "path": "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py", "timeoutSeconds": 120},
+            {"name": "feedback-prompt", "path": "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py", "timeoutSeconds": 300},
         ])
         dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
         for script in spec["scripts"]:

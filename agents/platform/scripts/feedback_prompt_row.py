@@ -1,43 +1,46 @@
 #!/usr/bin/env python3
 """The feedback request as a helpers script row (#9839): once per install.
 
-The built-in schedule `feedback-prompt` runs this on the helpers profile
-(#5622) as a script-run task, with no model turn, at the Hermes job's time
-(13:00 UTC daily). What it prints is the run's result, which the gateway posts
-in the install's home channel. A quiet run prints exactly `[SILENT]`, because
-an empty result is posted. The message, the delay format and the due rule are
+A built-in schedule on the helpers profile (#5622) runs this as a script-run
+task, with no model turn, at the Hermes job's time, 13:00 UTC daily. It ships
+as the canary `feedback-prompt-canary`; the live row replaces the Hermes job
+later. What it prints is the run's result, which the gateway posts in the
+install's home channel. A quiet run prints exactly `[SILENT]`, because an
+empty result is posted. The message and the delay format are
 `feedback_prompt.py`'s, the Hermes job this replaces.
 
 Its inputs are task parameters (`KA_PARAM_<NAME>`), which the operator sets on
 the row:
 
-- `installed_at`: the PlatformAgent's creation time (RFC 3339). The request is
-  due at `installed_at` plus the delay.
+- `installed_at`: the PlatformAgent's creation time (RFC 3339).
 - `enabled` and `delay`: the PlatformAgent's `FEEDBACK_PROMPT_ENABLED` and
   `FEEDBACK_PROMPT_DELAY`, read as `feedback_prompt.py` reads them. Off means
   the run does nothing and writes nothing.
-- `dry_run`: a canary's run reads and decides, writes nothing, and prints
-  `[SILENT]` whatever it decided; the decision goes to stderr.
+- `dry_run`: a canary's run. It decides and records its decision in its own
+  stream, as a live run would, and prints `[SILENT]` whatever it decided.
+
+When it asks: on Hermes's schedule, computed rather than carried over. Hermes
+armed on its first tick after the install, the first 13:00 UTC after
+`installed_at`, and asked on the first later tick at least the delay after
+that (less `feedback_prompt.due`'s slack). That tick is `hermes_due`. The row
+asks on the first run at or after `hermes_due`, so a new install is asked when
+Hermes would have asked it.
+
+Hermes ran this request in every release before the row. So when the row's
+first run came a tick or more after `hermes_due`, Hermes asked on that tick (or
+the request was off), and the row records it as sent without posting. A first
+run on `hermes_due`'s own tick or before it asks, because Hermes never reached
+that tick. An install that turns the request on after its due date isn't asked.
+Neither is one whose Hermes armed a tick later than computed, because its pod
+wasn't up for the first 13:00 after the install, when its upgrade lands on its
+due day. Both fail silent, never twice. A recreated PlatformAgent is a new
+install.
 
 Its state is one record a run in the audit-report store (#5619), under its own
 schedule's stream, through the broker's report routes. A run writes only its
 own `state-<run>`, and the next run reads the newest published run's through
-`latest`. Only two runs ever write:
-
-- **The first run** records when the row first ran (`first_seen`).
-- **The run that settles the request** records `sent`. It either posts, or
-  finds that Hermes already asked.
-
-The Hermes job ran this request in every release before the row, ticking at
-the same 13:00 UTC. Hermes counted its delay from its own first tick, which
-came after the install, so it asked on a tick at or after this row's due time.
-If Hermes asked, it did so on a tick before the row's first run, a day or more
-earlier. So when the row first ran at least a day after the due time
-(less the tick slack), Hermes asked, or the request was off, and the row
-records it as sent without posting. Otherwise the row asks. An install that
-turns the request on after its due date isn't asked, and neither is one
-created in the few minutes after a tick whose upgrade lands on its due day
-(HERMES_TICK_SECONDS). A recreated PlatformAgent is a new install.
+`latest`. Only two runs ever write: the first run, which records when the row
+first ran (`first_seen`), and the run that settles the request (`sent`).
 
 At most once: the settling run writes its state, its ring entry and `latest`,
 in that order, and prints only once all three are written. The next run reads
@@ -53,6 +56,7 @@ to stderr, and nothing is printed.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from datetime import datetime, timezone
@@ -73,7 +77,7 @@ INSTALLED_AT_PARAM = "INSTALLED_AT"
 ENABLED_PARAM = "ENABLED"
 DELAY_PARAM = "DELAY"
 DRY_RUN_PARAM = "DRY_RUN"
-# As the operator's canary rows set it: only an explicit false is live.
+# Unset, empty or an explicit false is a live run; the operator's canary rows set "true".
 DRY_RUN_FALSE = frozenset({"", "false", "0", "no", "off"})
 
 SILENT = "[SILENT]"
@@ -81,16 +85,14 @@ LOG_PREFIX = "feedback_prompt_row"
 STATE_VERSION = 1
 RING_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
 
-# Hermes and the row tick a day apart at the same minute. A first run this long
-# or longer after the due time came at least one tick after the due time's own,
-# so Hermes's tick before it asked. A first run sooner than this is the due
-# time's own tick, which Hermes never reached. The slack covers the seconds a
-# tick's phase drifts by. It's smaller than feedback_prompt.DUE_SLACK_SECONDS
-# because it costs the other way: an install whose first Hermes tick came a day
-# or more after it (created in the minutes after a tick, or before one its pod
-# wasn't up for) reads as asked when the upgrade lands between that day's tick
-# and the next. Such an install isn't asked: silent, never twice.
-HERMES_TICK_SECONDS = fp.UNIT_SECONDS["d"] - 5 * 60
+DAY = fp.UNIT_SECONDS["d"]
+# The Hermes job's tick, and the row's schedule (feedbackPromptSchedule in the
+# operator): 13:00 UTC, as seconds into the UTC day.
+TICK_SECONDS_OF_DAY = 13 * 3600
+# How far a run may sit from its tick: the seconds a tick's phase drifts by,
+# the Job's start, and the schedule's starting deadline. Far below the day
+# between ticks, so it never moves a decision by a tick.
+TICK_TOLERANCE_SECONDS = 3600
 
 HOW_POSTED = "posted"
 HOW_BEFORE_ROW = "before-row"
@@ -122,8 +124,24 @@ def parse_installed_at(value: str | None) -> float:
     return when.timestamp()
 
 
-def decide(previous: dict | None, due_at: float, now: float, delay: int) -> tuple[str, dict | None]:
-    """What this run does: `(action, state to write or None)`.
+def hermes_due(installed_at: float, delay: int) -> float:
+    """The tick the Hermes job asked on, for an install at `installed_at`.
+
+    Its first tick, the first 13:00 UTC after the install, arms and asks
+    nothing. It asks on the first later tick `t` with `fp.due(first, t, delay)`.
+    """
+    day_start = math.floor(installed_at / DAY) * DAY
+    first = day_start + TICK_SECONDS_OF_DAY
+    if first <= installed_at:
+        first += DAY
+    ticks = max(1, math.ceil((delay - (fp.DUE_SLACK_SECONDS if delay >= DAY else 0)) / DAY))
+    while not fp.due(first, first + ticks * DAY, delay):
+        ticks += 1
+    return first + ticks * DAY
+
+
+def decide(previous: dict | None, due: float, now: float) -> tuple[str, dict | None]:
+    """What this run does: `(action, state to write or None)`, for Hermes's tick `due`.
 
     Actions: `silent` (write nothing), `first` (record first_seen, stay
     silent), `before-row` (record sent, stay silent) and `post` (record sent,
@@ -134,14 +152,14 @@ def decide(previous: dict | None, due_at: float, now: float, delay: int) -> tupl
     first_seen = previous.get("first_seen") if previous is not None else None
     if not isinstance(first_seen, (int, float)) or isinstance(first_seen, bool):
         first_seen = None
-    is_due = fp.due(due_at - delay, now, delay)
-    if not is_due:
+    if now < due - TICK_TOLERANCE_SECONDS:
         if first_seen is None:
             return "first", {"v": STATE_VERSION, "first_seen": int(now), "sent": False}
         return "silent", None
     seen = now if first_seen is None else first_seen
     state = {"v": STATE_VERSION, "first_seen": int(seen), "sent": True, "sent_at": int(now)}
-    if seen - due_at >= HERMES_TICK_SECONDS:
+    # The row first ran a tick or more after Hermes's: Hermes's tick asked.
+    if seen >= due + DAY - TICK_TOLERANCE_SECONDS:
         return HOW_BEFORE_ROW, {**state, "how": HOW_BEFORE_ROW}
     return "post", {**state, "how": HOW_POSTED}
 
@@ -191,6 +209,9 @@ class Store:
             "status": "ok",
             "silent_ok": True,
         }
+        # A canary's run (dry_run) is a shadow stream, which the store's default views leave out.
+        if dry_run():
+            envelope[rs.SHADOW_KEY] = True
         text = (json.dumps(envelope, indent=2, sort_keys=True) + "\n").encode("utf-8")
         done = "none"
         try:
@@ -212,9 +233,9 @@ def open_store() -> Store:
     stream = rs.task_trigger_stream()
     if not run or not stream:
         raise StoreError("no scheduled task: this runs only as its built-in schedule's run")
-    store, _ = rs.select_report_store(None)
-    if not isinstance(store, rs.BrokerReportStore):
-        store = rs.BrokerReportStore(os.environ.get(rs.BROKER_URL_ENV, "").strip())
+    # Script mode clears the environment, so select_report_store's switch is
+    # never set here: the broker store is the only one a helper reaches.
+    store = rs.BrokerReportStore(os.environ.get(rs.BROKER_URL_ENV, "").strip())
     import audit_report  # noqa: PLC0415 -- the worker image's, beside report_status
 
     try:
@@ -241,21 +262,16 @@ def main(store_factory: Callable[[], Store] = open_store, clock: Callable[[], da
         _log(str(exc).replace(fp.DELAY_ENV, PARAM_PREFIX + DELAY_PARAM))
         return 1
     when = clock() if clock is not None else datetime.now(timezone.utc)
-    now = when.timestamp()
-    due_at = installed_at + delay
     try:
         store = store_factory()
-        action, state = decide(store.current(), due_at, now, delay)
-        if dry_run():
-            _log(f"dry run: {action}, due {fp.stamp(due_at)}, wrote nothing")
-            out.write(SILENT + "\n")
-            return 0
+        action, state = decide(store.current(), hermes_due(installed_at, delay), when.timestamp())
         if state is not None:
             store.save(state, when)
     except StoreError as exc:
         _log(str(exc))
         return 1
-    out.write(fp.MESSAGE if action == "post" else SILENT + "\n")
+    # A canary records its decision in its own stream and posts nothing.
+    out.write(fp.MESSAGE if action == "post" and not dry_run() else SILENT + "\n")
     out.flush()
     return 0
 

@@ -11,8 +11,8 @@ description: >-
 parameters:
   - name: dry_run
     description: >-
-      "true" for a canary run: the script reports what it would say and
-      writes no state.
+      "true" for a canary run: the script posts nothing and writes nothing
+      but its own report-store stream.
     required: false
   - name: namespace
     description: The install's namespace, for a script that reads its own objects.

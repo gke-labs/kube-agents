@@ -9,8 +9,11 @@ semantics (write-once run records, writer stamps), read through the real
 report_status.current_run_record.
 """
 
+import contextlib
 import io
+import json
 import os
+import tempfile
 import sys
 import unittest
 import unittest.mock
@@ -152,43 +155,60 @@ class GoLiveOnAnOlderInstall(Case):
         self.assertSilent(self.run_at(tick(8)))
 
     def test_boundary(self):
-        due = INSTALLED + timedelta(days=7)
-        self.assertSilent(self.run_at(due + timedelta(seconds=row.HERMES_TICK_SECONDS)))
+        due = datetime.fromtimestamp(row.hermes_due(INSTALLED.timestamp(), fp.DEFAULT_DELAY_SECONDS), timezone.utc)
+        self.assertEqual(due, tick(7))
+        self.assertSilent(self.run_at(due + timedelta(seconds=row.DAY - row.TICK_TOLERANCE_SECONDS)))
         self.store = FakeStore()
-        self.assertPosted(self.run_at(due + timedelta(seconds=row.HERMES_TICK_SECONDS - 1)))
+        self.assertPosted(self.run_at(due + timedelta(seconds=row.DAY - row.TICK_TOLERANCE_SECONDS - 1)))
+        self.store = FakeStore()
+        self.assertSilent(self.run_at(due - timedelta(seconds=row.TICK_TOLERANCE_SECONDS + 1)))
+
+    def test_hermes_due_follows_the_hermes_schedule(self):
+        # The first tick after the install arms; the ask is the first later tick a delay on.
+        cases = [("7d", tick(7)), ("2d", tick(2)), ("25h", tick(2)), ("36h", tick(2)), ("1h", tick(1)), ("0m", tick(1))]
+        for delay, want in cases:
+            with self.subTest(delay=delay):
+                got = row.hermes_due(INSTALLED.timestamp(), fp.parse_delay(delay))
+                self.assertEqual(datetime.fromtimestamp(got, timezone.utc), want)
+        # An install after the day's tick arms on the next day's.
+        late = datetime(2026, 11, 2, 13, 0, tzinfo=timezone.utc)
+        self.assertEqual(datetime.fromtimestamp(row.hermes_due(late.timestamp(), 7 * row.DAY), timezone.utc), tick(8))
 
     def test_hermes_and_the_row_ask_exactly_once_between_them(self):
-        """For installs across a day and upgrades across a fortnight: Hermes or the row asks, never both.
+        """The real Hermes job until the upgrade, the row after it: exactly one request.
 
-        Never neither, but for an install whose first Hermes tick came a day or
-        more after it: there the row's first run on its due day reads as
-        Hermes's and stays silent (HERMES_TICK_SECONDS).
+        For delays whole and not, installs across a day and upgrades across a
+        fortnight. Hermes ticks at 13:00 from its first tick after the install
+        (a pod up in time); the row's runs start a few minutes after theirs, as
+        a Job does.
         """
-        for install_minute in range(0, 24 * 60, 17):
-            installed = datetime(2026, 11, 2, tzinfo=timezone.utc) + timedelta(minutes=install_minute)
-            # Hermes's first tick: the first 13:00 after the install; it asks a week later.
-            first = installed.replace(hour=13, minute=0, second=0, microsecond=0)
-            if first <= installed:
-                first += timedelta(days=1)
-            hermes_asks = first + timedelta(days=7)
-            for upgrade_hour in range(0, 15 * 24, 5):
-                upgraded = installed + timedelta(hours=upgrade_hour)
-                row_first = upgraded.replace(hour=13, minute=0, second=0, microsecond=0)
-                if row_first < upgraded:
-                    row_first += timedelta(days=1)
-                hermes_asked = hermes_asks < upgraded
-                self.store = FakeStore()
-                with unittest.mock.patch.dict(os.environ, {"KA_PARAM_INSTALLED_AT": installed.isoformat()}):
-                    posted = 0
-                    for day in range(0, 20):
-                        code, text = self.run_at(row_first + timedelta(days=day))
-                        self.assertEqual(code, 0)
-                        posted += text == fp.MESSAGE
-                late_first_tick = first - installed >= timedelta(hours=24, minutes=-5)  # not the script's constant
-                with self.subTest(installed=installed.isoformat(), upgraded=upgraded.isoformat()):
-                    self.assertLessEqual(int(hermes_asked) + posted, 1)
-                    if not late_first_tick:
-                        self.assertEqual(int(hermes_asked) + posted, 1)
+        lag = timedelta(minutes=7)
+        for delay in ("7d", "2d", "25h", "36h", "1h", "0m"):
+            for install_minute in range(0, 24 * 60, 53):
+                installed = datetime(2026, 11, 2, tzinfo=timezone.utc) + timedelta(minutes=install_minute)
+                first = installed.replace(hour=13, minute=0, second=0, microsecond=0)
+                if first <= installed:
+                    first += timedelta(days=1)
+                for upgrade_hour in range(0, 12 * 24, 7):
+                    upgraded = installed + timedelta(hours=upgrade_hour)
+                    asked = 0
+                    with tempfile.TemporaryDirectory() as home, \
+                            unittest.mock.patch.dict(os.environ, {fp.DELAY_ENV: delay, "KA_PARAM_DELAY": delay,
+                                                                  "KA_PARAM_INSTALLED_AT": installed.isoformat()}):
+                        at = first
+                        while at < upgraded:
+                            buf = io.StringIO()
+                            with contextlib.redirect_stdout(buf):
+                                self.assertEqual(fp.main(home=Path(home), now=at.timestamp()), 0)
+                            asked += buf.getvalue() == fp.MESSAGE
+                            at += timedelta(days=1)
+                        self.store = FakeStore()
+                        for day in range(0, 12):
+                            code, text = self.run_at(at + lag + timedelta(days=day))
+                            self.assertEqual(code, 0)
+                            asked += text == fp.MESSAGE
+                    with self.subTest(delay=delay, installed=installed.isoformat(), upgraded=upgraded.isoformat()):
+                        self.assertEqual(asked, 1)
 
 
 class ClaimBeforePost(Case):
@@ -240,11 +260,17 @@ class Inputs(Case):
         for day in range(9, 30):
             self.assertSilent(self.run_at(tick(day)))
 
-    def test_dry_run_writes_nothing_and_prints_silent_when_due(self):
+    def test_dry_run_records_its_decision_in_a_shadow_stream_and_posts_nothing(self):
         os.environ["KA_PARAM_DRY_RUN"] = "true"
         for day in range(0, 20):
             self.assertSilent(self.run_at(tick(day)))
-        self.assertEqual(self.store.writes, 0)
+        states = [json.loads(v) for v in self.store.records.values()]
+        self.assertEqual([(s["sent"], s.get("how")) for s in states], [(False, None), (True, row.HOW_POSTED)])
+        self.assertIs(json.loads(self.store.latest)[rs.SHADOW_KEY], True)
+
+    def test_a_live_run_is_not_a_shadow(self):
+        self.assertSilent(self.run_at(tick(0)))
+        self.assertNotIn(rs.SHADOW_KEY, json.loads(self.store.latest))
 
     def test_bad_inputs_fail_and_print_nothing(self):
         for name, value in (("KA_PARAM_DELAY", "a week"), ("KA_PARAM_INSTALLED_AT", ""),

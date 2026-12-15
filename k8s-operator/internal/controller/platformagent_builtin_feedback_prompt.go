@@ -24,19 +24,20 @@ import (
 
 // The feedback request as a helpers script row (#9839): the Hermes job
 // feedback-prompt's replacement. It ships as a canary beside the unchanged
-// Hermes job, so it decides and writes nothing (dry_run), and its result is
-// delivered locally. Going live (after #5625 piece 2) takes the canary out,
+// Hermes job: it records its decision in its own report-store stream and
+// posts nothing (dry_run), and its result is delivered locally. Going live (after #5625 piece 2) takes the canary out,
 // adds the live row and retires the Hermes job in one release.
 const (
 	feedbackPromptCanaryName = "feedback-prompt" + builtinCanarySuffix
-	// The Hermes job's time, so the row's first run after an upgrade lands a
-	// whole number of days after Hermes's last tick (feedback_prompt_row.py).
+	// The Hermes job's time, which feedback_prompt_row.py's TICK_SECONDS_OF_DAY
+	// assumes: it computes the tick Hermes asked on.
 	feedbackPromptSchedule = "0 13 * * *"
 	helpersProfileName     = "helpers"
 	// The helpers profile's spec.scripts name for feedback_prompt_row.py.
 	feedbackPromptScript = "feedback-prompt"
-	// A run reads and writes a few small store records and prints one line.
-	feedbackPromptDeadlineSeconds = 300
+	// A run reads and writes a few small store records and prints one line;
+	// the script's own timeout is 300 s (the chart's spec.scripts entry).
+	feedbackPromptDeadlineSeconds = 600
 
 	// The row's parameters (agents/helpers/persona/persona.yaml).
 	feedbackPromptInstalledAtParameter = "installed_at"
@@ -49,10 +50,10 @@ const (
 	feedbackPromptDelayEnv   = "FEEDBACK_PROMPT_DELAY"
 )
 
-// feedbackPromptRow is the canary row. Its due time counts from the
-// PlatformAgent's creation, which no later reconcile moves, so the row needs
-// no state carried over from Hermes: a first run more than a day after the
-// due time reads as Hermes having asked already (feedback_prompt_row.py).
+// feedbackPromptRow is the canary row. The script computes the tick Hermes
+// asked on from the PlatformAgent's creation, which no later reconcile moves,
+// so the row needs no state carried over from Hermes: a first run a tick or
+// more after it reads as Hermes having asked already (feedback_prompt_row.py).
 func feedbackPromptRow(agent *agentv1alpha1.PlatformAgent) builtinSchedule {
 	return builtinSchedule{
 		Name:   feedbackPromptCanaryName,
@@ -71,8 +72,9 @@ func feedbackPromptRow(agent *agentv1alpha1.PlatformAgent) builtinSchedule {
 // PlatformAgent's spec.deployment.env sets them: the last literal entry of
 // each, as the container's environment would take it. A valueFrom is never
 // read, and an empty value is left out, which the script reads as unset, as
-// Hermes's does an empty variable. The script refuses a value that doesn't
-// parse, as Hermes's does.
+// Hermes's does an empty variable. The script refuses a delay that doesn't
+// parse, and reads any enabled value but an explicit false as on, as
+// Hermes's does.
 func feedbackPromptParameters(agent *agentv1alpha1.PlatformAgent) map[string]string {
 	params := map[string]string{
 		feedbackPromptInstalledAtParameter: agent.CreationTimestamp.UTC().Format(time.RFC3339),

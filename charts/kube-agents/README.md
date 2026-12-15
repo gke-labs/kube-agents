@@ -2006,13 +2006,16 @@ which must list `unattended` for a scheduled run's children.
 `profiles.helpers.enabled` (default `false`) renders `AgentProfile/helpers`, which
 runs the install's deterministic helper scripts as script-run tasks: each task
 runs one script from the profile's `spec.scripts` allowlist, with no model turn.
-It ships with an empty allowlist, so it has nothing to run yet; each helper adds
-its script with the schedule that runs it. Its persona is the `persona-helpers`
+Its allowlist is the chart's, not a value: each entry is a ported Hermes job's
+script, which a built-in schedule runs. The first is `feedback-prompt`, run by
+the `feedback-prompt-canary` built-in at 13:00 UTC daily, a shadow run of the
+feedback request that records its decision in the report store and posts
+nothing. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
-`management_project`, `min_age_minutes` and leeway-watch's thresholds), all
-optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+`management_project`, `min_age_minutes`, leeway-watch's thresholds, and
+feedback-prompt's `installed_at`, `enabled` and `delay`), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
 prompt task on it (a chat turn, a model child, a schedule's prompt run).

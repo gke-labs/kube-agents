@@ -318,7 +318,7 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   scripts:
     - name: feedback-prompt
       path: /opt/kube-agents/scripts/helpers/feedback_prompt_row.py
-      timeoutSeconds: 120
+      timeoutSeconds: 300
   {{- include "kube-agents.helpersProfileTail" $hp }}
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpersCluster .Values.profiles.helpersCluster.enabled }}

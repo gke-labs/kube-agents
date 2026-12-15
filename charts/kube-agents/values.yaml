@@ -2926,8 +2926,10 @@ profiles:
   # scripts as script-run tasks, each one script from the profile's allowlist,
   # with no model turn (`agents/helpers/persona` grants no tools). Its
   # allowlist is the chart's, not a value: each entry is a ported Hermes job's
-  # script, run by a built-in schedule. It always sets scriptsOnly (not a
-  # value), so the gateway refuses a prompt task on it.
+  # script, run by a built-in schedule: feedback-prompt, by the
+  # feedback-prompt-canary built-in (13:00 UTC daily, a shadow run that posts
+  # nothing). It always sets scriptsOnly (not a value), so the gateway refuses
+  # a prompt task on it.
   # Enabling it needs this chart's AgentProfile CRD: apply crds/ first, since
   # helm upgrade doesn't. Off until the first helper schedule runs on it.
   helpers:
