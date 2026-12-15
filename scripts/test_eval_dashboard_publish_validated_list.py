@@ -71,7 +71,7 @@ class PublishTest(unittest.TestCase):
     def publish(self):
         self.stderr = io.StringIO()
         with contextlib.redirect_stderr(self.stderr):
-            return pvl.main(["--out", str(self.out), "--repo-root", str(self.repo)], runner=self.bucket, git_runner=self.git)
+            return pvl.main(["publish", "--out", str(self.out), "--repo-root", str(self.repo)], runner=self.bucket, git_runner=self.git)
 
     def assertNothingWritten(self):
         self.assertEqual(list(self.out.parent.iterdir()), [])
@@ -138,6 +138,187 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(self.publish(), 1)
         self.assertNothingWritten()
 
+
+
+PUBLISH_JOB = "ci-kube-agents-validated-capabilities-publish"
+CUT_RELEASE = "0.11.0-rc.1"
+CUT_COMMIT = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c"
+PUBLISHED = {"schema": 1, "release": RELEASE, "commit": COMMIT, "graded_release": RELEASE, "cases": ["b", "a"]}
+
+
+class FakePublishBucket:
+    """The publish periodic's builds as gcloud storage answers them: ls of the job, a build or its artifacts, and cp."""
+
+    def __init__(self):
+        # build -> (finished.json result or None for a running build, list body or None)
+        self.builds = {}
+        self.fail_cp = set()
+        self.calls = []
+
+    def add(self, build, listed=PUBLISHED, result="SUCCESS"):
+        """listed: a dict written as JSON, a str written as is, or None for no list."""
+        self.builds[str(build)] = (result, listed)
+
+    def __call__(self, cmd, **_):
+        self.calls.append(cmd[2:])
+        verb, args = cmd[2], cmd[3:]
+        if verb == "ls":
+            return self._ls(args[0])
+        return self._cp(args[0], pathlib.Path(args[1]))
+
+    def read(self, build):
+        """Whether any call read anything of one build."""
+        return any(arg.startswith(f"{LOGS}/{PUBLISH_JOB}/{build}/") for call in self.calls for arg in call)
+
+    def _ls(self, url):
+        parts = url[len(LOGS) + 1 :].rstrip("/").split("/")
+        assert parts[0] == PUBLISH_JOB, url
+        if len(parts) == 1:
+            return subprocess.CompletedProcess(url, 0, stdout="".join(f"{LOGS}/{PUBLISH_JOB}/{b}/\n" for b in self.builds), stderr="")
+        result, listed = self.builds[parts[1]]
+        if len(parts) == 2:
+            names = ["started.json", "artifacts/"] + (["finished.json"] if result is not None else [])
+        else:
+            names = [] if listed is None else ["validated-capabilities.json"]
+        if not names:
+            return subprocess.CompletedProcess(url, 1, stdout="", stderr="One or more URLs matched no objects")
+        return subprocess.CompletedProcess(url, 0, stdout="".join(f"{url.rstrip('/')}/{n}\n" for n in names), stderr="")
+
+    def _cp(self, source, dest):
+        if source in self.fail_cp:
+            return subprocess.CompletedProcess(source, 1, stdout="", stderr="ERROR: copy timed out")
+        build, name = source[len(f"{LOGS}/{PUBLISH_JOB}/") :].split("/")[0], source.rsplit("/", 1)[-1]
+        result, listed = self.builds[build]
+        if name == "finished.json" and result is None:
+            return subprocess.CompletedProcess(source, 1, stdout="", stderr="One or more URLs matched no objects")
+        if name == "finished.json":
+            body = json.dumps({"result": result})
+        else:
+            body = listed if isinstance(listed, str) else json.dumps(listed)
+        (dest / name).write_text(body)
+        return subprocess.CompletedProcess(source, 0, stdout="", stderr="")
+
+
+class CarryTest(unittest.TestCase):
+    def setUp(self):
+        self.bucket = FakePublishBucket()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        self.out = root / "assets" / "validated-capabilities.json"
+        self.out.parent.mkdir()
+        self.scratch = root / "scratch"
+        self.scratch.mkdir()
+        for patch in (mock.patch.object(vcl, "LOGS_ROOT", LOGS), mock.patch.object(tempfile, "tempdir", str(self.scratch))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def carry(self, release=CUT_RELEASE, commit=CUT_COMMIT):
+        self.stderr = io.StringIO()
+        with contextlib.redirect_stderr(self.stderr), contextlib.redirect_stdout(io.StringIO()):
+            return pvl.main(["carry", "--release", release, "--commit", commit, "--out", str(self.out)], runner=self.bucket)
+
+    def carried(self):
+        return json.loads(self.out.read_text())
+
+    def assertNothingWritten(self):
+        self.assertEqual(list(self.out.parent.iterdir()), [])
+        self.assertTrue(self.stderr.getvalue().startswith("error: "), self.stderr.getvalue())
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_the_newest_published_list_is_restamped_for_the_release_being_cut(self):
+        self.bucket.add(5, {**PUBLISHED, "release": OLDER_RELEASE, "graded_release": OLDER_RELEASE, "cases": ["z"]})
+        self.bucket.add(6)
+        self.assertEqual(self.carry(), 0)
+        self.assertEqual(
+            self.carried(),
+            {"schema": 1, "release": CUT_RELEASE, "commit": CUT_COMMIT, "graded_release": RELEASE, "cases": ["a", "b"]},
+        )
+        self.assertFalse(self.bucket.read(5))
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_builds_are_walked_by_build_id_not_by_listing_order(self):
+        self.bucket.add(10)
+        self.bucket.add(9, {**PUBLISHED, "release": OLDER_RELEASE, "graded_release": OLDER_RELEASE})
+        self.assertEqual(self.carry(), 0)
+        self.assertEqual(self.carried()["graded_release"], RELEASE)
+
+    def test_a_newer_publish_build_that_failed_is_passed_over_for_an_older_success(self):
+        self.bucket.add(5)
+        self.bucket.add(6, {**PUBLISHED, "release": "0.12.0", "graded_release": "0.12.0"}, result="FAILURE")
+        self.assertEqual(self.carry(), 0)
+        self.assertEqual(self.carried()["graded_release"], RELEASE)
+
+    def test_a_running_or_listless_publish_build_is_passed_over(self):
+        self.bucket.add(5)
+        self.bucket.add(6, {**PUBLISHED, "release": "0.12.0", "graded_release": "0.12.0"}, result=None)
+        self.bucket.add(7, None)
+        self.assertEqual(self.carry(), 0)
+        self.assertEqual(self.carried()["graded_release"], RELEASE)
+
+    def test_only_the_newest_walk_of_builds_is_read(self):
+        self.bucket.add(1)
+        for build in range(2, 2 + vcl.MAX_BUILDS_WALKED):
+            self.bucket.add(build, None)
+        self.assertEqual(self.carry(), 1)
+        self.assertNothingWritten()
+        self.assertFalse(self.bucket.read(1))
+
+    def test_no_passed_publish_build_with_a_list_writes_nothing(self):
+        for builds in ({}, {5: ("FAILURE", PUBLISHED)}, {5: ("SUCCESS", None)}, {5: ("ABORTED", PUBLISHED)}):
+            with self.subTest(builds=builds):
+                self.out.unlink(missing_ok=True)
+                self.bucket.builds = {str(b): v for b, v in builds.items()}
+                self.assertEqual(self.carry(), 1)
+                self.assertNothingWritten()
+
+    def test_a_malformed_published_list_writes_nothing(self):
+        for listed in (
+            {**PUBLISHED, "schema": 2},
+            {**PUBLISHED, "schema": "1"},
+            {**PUBLISHED, "schema": True},
+            {k: v for k, v in PUBLISHED.items() if k != "schema"},
+            {**PUBLISHED, "graded_release": OLDER_RELEASE},
+            {**PUBLISHED, "release": "latest", "graded_release": "latest"},
+            {**PUBLISHED, "cases": "a"},
+            {**PUBLISHED, "cases": ["a", ""]},
+            {**PUBLISHED, "cases": ["a", 7]},
+            {k: v for k, v in PUBLISHED.items() if k != "cases"},
+            [PUBLISHED],
+            '{"schema": 1, "rel',
+        ):
+            with self.subTest(listed=listed):
+                # A subtest that wrote must not make the next one fail.
+                self.out.unlink(missing_ok=True)
+                self.bucket.builds = {}
+                self.bucket.add(5, listed)
+                self.assertEqual(self.carry(), 1)
+                self.assertNothingWritten()
+
+    def test_an_empty_published_list_is_carried(self):
+        self.bucket.add(5, {**PUBLISHED, "cases": []})
+        self.assertEqual(self.carry(), 0)
+        self.assertEqual(self.carried()["cases"], [])
+
+    def test_a_release_or_commit_that_is_malformed_writes_nothing_and_reads_nothing(self):
+        self.bucket.add(5)
+        for release, commit in (("v0.11.0", CUT_COMMIT), ("", CUT_COMMIT), (CUT_RELEASE, CUT_COMMIT[:7]), (CUT_RELEASE, CUT_COMMIT.upper())):
+            with self.subTest(release=release, commit=commit):
+                self.assertEqual(self.carry(release, commit), 1)
+                self.assertNothingWritten()
+        self.assertEqual(self.bucket.calls, [])
+
+    def test_a_failed_copy_writes_nothing(self):
+        for name in ("finished.json", "artifacts/validated-capabilities.json"):
+            with self.subTest(name=name):
+                self.out.unlink(missing_ok=True)
+                self.bucket.builds = {}
+                # A failed read fails closed: the older list behind it is not carried instead.
+                self.bucket.add(4, {**PUBLISHED, "release": OLDER_RELEASE, "graded_release": OLDER_RELEASE})
+                self.bucket.add(5)
+                self.bucket.fail_cp = {f"{LOGS}/{PUBLISH_JOB}/5/{name}"}
+                self.assertEqual(self.carry(), 1)
+                self.assertNothingWritten()
 
 if __name__ == "__main__":
     unittest.main()
