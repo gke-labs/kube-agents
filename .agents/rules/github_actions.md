@@ -171,13 +171,14 @@ Do not add a step to a pool job that needs a credential stored on the runner.
 A workflow behind a required check stays on a GitHub-hosted runner: the merge queue waits for
 every required check, so a pool that is down would hold every merge.
 `tests/test_merge_group_triggers.py` holds that for the workflows on its roster. A check that
-becomes required goes back to `ubuntu-latest` in the same change. To take any job off the pool,
-set its `runs-on` back to `ubuntu-latest`; nothing else names the pool.
+becomes required goes back to `ubuntu-latest` in the same change. To take any other job off the
+pool, set its `runs-on` back to `ubuntu-latest`; nothing else names the pool.
 
 `python-tests-pool.yml` is a copy of the required Python shards that runs on the pool for pull
 requests. It is not a required check and gates nothing: it puts a measured load on the pool before
 a required check moves there. `tests/test_python_tests_pool_copy.py` holds its steps to the hosted
-job's. Remove the workflow when the shards themselves move.
+job's. To take it off the pool, remove the workflow and that test together; do the same when the
+shards themselves move.
 
 A job on the pool that restores an Actions cache keeps the segment cap above, but the restore
 speeds that rule quotes were measured on GitHub-hosted runners. The flaky-check sweep still

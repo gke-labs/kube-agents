@@ -17,6 +17,10 @@ name: Python Unit Tests on the self-hosted pool
 # The flaky-check sweep watches it: a shard that a lost runner fails and a
 # re-run passes is a report about the pool.
 # tests/test_python_tests_pool_copy.py holds the steps to the hosted job's.
+#
+# The pool image lacks some tools the hosted image has, so a few tests that
+# need one skip here and run on the hosted shards. That is fine for a load
+# measurement, and it is to be closed before the shards themselves move.
 # Remove this file when the shards themselves move to the pool.
 on:
   pull_request:

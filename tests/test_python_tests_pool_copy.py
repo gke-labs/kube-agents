@@ -23,9 +23,12 @@ _POOL_LABEL = "kube-agents-ubuntu-latest"
 _HOSTED_ONLY_STEP = "Upload this shard's coverage"
 #: Triggers that would put the copy in the merge queue or on main's record.
 _TRIGGERS_THE_COPY_LEAVES_OUT = ("merge_group", "push")
-#: Action inputs that turn a cache on. The copy sets none or turns them off, so
-#: a pool job writes no cache that the required check restores.
+#: Action inputs that turn a cache on. They are left out of the step comparison
+#: and held by a test of their own: a pool job writes no cache that the
+#: required check restores.
 _CACHE_INPUTS = ("cache", "cache-dependency-path")
+#: The actions that cache unless told not to; the copy sets `cache: false` on each.
+_ACTIONS_THAT_CACHE_BY_DEFAULT = ("actions/setup-go",)
 
 
 def _doc(path: pathlib.Path) -> dict:
@@ -41,7 +44,7 @@ def _inputs(step: dict) -> dict:
 
 
 def _what_runs(job: dict) -> list[tuple]:
-    """Each step's name, action, inputs, command, working directory and environment."""
+    """Each step's name, action, inputs, command, directory, environment and conditions."""
     return [
         (
             step.get("name"),
@@ -50,6 +53,8 @@ def _what_runs(job: dict) -> list[tuple]:
             step.get("run"),
             step.get("working-directory"),
             step.get("env"),
+            step.get("if"),
+            step.get("continue-on-error"),
         )
         for step in job["steps"]
         if step.get("name") != _HOSTED_ONLY_STEP
@@ -65,6 +70,16 @@ class PythonTestsPoolCopyTest(unittest.TestCase):
         self.assertEqual(copy["strategy"], hosted["strategy"])
         self.assertEqual(copy["timeout-minutes"], hosted["timeout-minutes"])
         self.assertEqual(copy["env"], hosted["env"])
+
+    def test_the_copy_turns_every_cache_off(self) -> None:
+        for step in _job(_COPY, _COPY_JOB)["steps"]:
+            inputs = step.get("with") or {}
+            with self.subTest(step=step.get("name")):
+                self.assertNotIn("cache-dependency-path", inputs)
+                if str(step.get("uses")).startswith(_ACTIONS_THAT_CACHE_BY_DEFAULT):
+                    self.assertIs(inputs.get("cache"), False)
+                else:
+                    self.assertIn(inputs.get("cache"), (None, False))
 
     def test_the_copy_is_the_only_job_and_runs_on_the_pool(self) -> None:
         jobs = _doc(_COPY)["jobs"]
