@@ -191,8 +191,8 @@ jobs:
           path: ~/.kwok/cache
           key: ${{ steps.pins.outputs.key }}
 
-      # From k8s-operator, because the seeder imports that module's
-      # fakeapiserver package, which only the module tree may. The summary
+      # From k8s-operator, because the seeder is a command of that module.
+      # The summary
       # goes to the runner's temp directory and baseline.sh embeds it in its
       # JSON, so it needs no upload of its own.
       - name: Seed the cluster

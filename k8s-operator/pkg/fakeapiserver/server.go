@@ -23,7 +23,7 @@
 // answers in JSON or protobuf as the Accept header asks, keeps a compaction
 // floor below which a resource version is 410 Gone, and injects the faults a
 // reflector has to live through: 429s with Retry-After on the first requests
-// (or every N-th request), and the expiry of every open watch.
+// (or every N-th resource read), and the expiry of every open watch.
 //
 // The event watcher reads Events and looks up named Pods (including as
 // PartialObjectMetadata) to resolve ReplicaSet→Deployment owners. Every kind
@@ -38,6 +38,8 @@
 // What it does not do: a watch as PartialObjectMetadata (a list or a get
 // honours it; a watch sends full objects, which a metadata client refuses), a
 // get of a generated Event by name (only an Event AddEvent appended is found),
+// edges between the kinds (a Pod's owner ReplicaSet is not among the served
+// ReplicaSets, and no Service or PodDisruptionBudget selector matches a Pod),
 // selectors beyond `reason=<value>` on Events (every other
 // request sees every object in scope), writes (AddEvent is the one way an
 // object appears after start), and any resource outside the registered kinds,
@@ -455,8 +457,11 @@ func (s *Handler) ThrottleFirst(k int, retryAfter time.Duration) {
 	}
 }
 
-// ThrottleEveryN answers every N-th request (when N > 0) with 429 and
-// Retry-After, for steady chaos fault injection. Pass 0 to disable.
+// ThrottleEveryN answers every N-th resource read (when N > 0) with 429 and
+// Retry-After, for steady chaos fault injection. It counts a GET on a
+// registered kind that ThrottleFirst did not take: discovery, the access
+// review, a not-found path and any other method are in Counts.Requests and
+// not in this sequence. Pass 0 to disable; the sequence is not reset.
 func (s *Handler) ThrottleEveryN(n int64, retryAfter time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
