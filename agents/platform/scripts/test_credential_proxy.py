@@ -12750,6 +12750,12 @@ class ReadCredentialMintTest(unittest.TestCase):
     """The read-only mint: admitted by role, spelled with the helper's flag, token never logged."""
 
     def setUp(self):
+        # Every mint names its repository as an entry registers it
+        # (credential_proxy.minter_repository_name); nothing is registered here, so
+        # each is named as it came.
+        registered = mock.patch("gitops_workspace.registered_github_names", return_value={})
+        registered.start()
+        self.addCleanup(registered.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         helpers = Path(self.temp_dir.name)
@@ -12851,6 +12857,12 @@ class SweepCredentialMintTest(unittest.TestCase):
     """The sweep mint: managed repositories only, one token per repository, the helper's flag."""
 
     def setUp(self):
+        # Every mint names its repository as an entry registers it
+        # (credential_proxy.minter_repository_name); nothing is registered here, so
+        # each is named as it came.
+        registered = mock.patch("gitops_workspace.registered_github_names", return_value={})
+        registered.start()
+        self.addCleanup(registered.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         helpers = Path(self.temp_dir.name)

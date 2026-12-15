@@ -5785,6 +5785,30 @@ def _repository_key(repository: str, forge: providers.Forge | None) -> str:
     return f"{forge.name}:" + f"{forge.hosts[0]}/{repository}".lower()
 
 
+# gitops_workspace's list keys, named here for `minter_repository_name`'s callers
+# without importing that module at load.
+MANAGED_REPOS_LIST = "managed_repos"
+CONTEXT_REPOS_LIST = "context_repos"
+PROJECT_REPOS_LIST = "project_repos"
+
+
+def minter_repository_name(repository: str, forge: providers.Forge, lists: tuple[str, ...]) -> str:
+    """`repository` named as its entry in `lists` registers it, for a mint helper's argument.
+
+    The GitHub minter reads its policy at `/etc/minty/<org>/<repo>.yaml`. The
+    operator writes the `<repo>.yaml` key from the entry, and `<org>` is the
+    organization the minter is bound to, so every mint names the repository as
+    registered, with its owner as bound (`gitops_workspace.registered_github_names`).
+    A repository no GitHub entry of those lists names is returned as it came:
+    another forge's, which names nothing to the minter.
+    """
+    import gitops_workspace
+
+    return gitops_workspace.registered_github_names(*lists).get(
+        _repository_key(repository, forge), repository
+    )
+
+
 def repository_is_managed(repository: str, forge: providers.Forge | None = None) -> bool:
     """Is ``repository`` on ``forge`` one this install registered?
 
@@ -17124,7 +17148,11 @@ class CommandExecutor:
                     ) from exc
             try:
                 result = self._run_forge_helper(
-                    provider, helper, [repository], "credential refresh", log_success=True
+                    provider,
+                    helper,
+                    [minter_repository_name(repository, _provider_forge(provider), (MANAGED_REPOS_LIST,))],
+                    "credential refresh",
+                    log_success=True,
                 )
             except Exception as e:
                 # The helper may have replaced the slot before it failed; a
@@ -17230,7 +17258,10 @@ class CommandExecutor:
         # A vcs `snapshot`'s reservation covers the helper, as it covers the
         # write mint; an uncovered caller takes a transient one (`_execute`).
         result = self._run_forge_helper(
-            provider, helper, [FORGE_READ_ONLY_FLAG, repository], "read-only credential mint"
+            provider,
+            helper,
+            [FORGE_READ_ONLY_FLAG, minter_repository_name(repository, _provider_forge(provider), (CONTEXT_REPOS_LIST, PROJECT_REPOS_LIST))],
+            "read-only credential mint",
         )
         token = result.stdout.strip()
         if not token:
@@ -17279,7 +17310,10 @@ class CommandExecutor:
             # can afford.
             with self.reserve_child_memory():
                 result = self._run_forge_helper(
-                    provider, helper, [FORGE_SWEEP_FLAG, repository], "sweep credential mint"
+                    provider,
+                    helper,
+                    [FORGE_SWEEP_FLAG, minter_repository_name(repository, forge, (MANAGED_REPOS_LIST,))],
+                    "sweep credential mint",
                 )
             token = result.stdout.strip()
             if not token:
@@ -17330,7 +17364,7 @@ class CommandExecutor:
             token = cached()
             if token:
                 return token
-            arguments = [FORGE_WRITE_MINT_FLAG, FORGE_HOST_FLAG, host, repository]
+            arguments = [FORGE_WRITE_MINT_FLAG, FORGE_HOST_FLAG, host, minter_repository_name(repository, forge, (MANAGED_REPOS_LIST,))]
             # A vcs verb's reservation covers the helper, as it covers a
             # refresh; an uncovered caller takes a transient one (`_execute`).
             try:

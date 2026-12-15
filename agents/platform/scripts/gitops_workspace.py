@@ -1516,6 +1516,48 @@ def get_project_repo_keys() -> list[str]:
     return _repository_keys(get_project_repo_entries(), PROJECT_REPOS_KEY)
 
 
+def registered_github_names(*lists: str) -> dict[str, str]:
+    """Each GitHub entry's key, as `get_managed_repo_keys` writes it, to its `owner/name` as registered.
+
+    For the lists named (`MANAGED_REPOS_KEY`, `CONTEXT_REPOS_KEY`,
+    `PROJECT_REPOS_KEY`), each read as its own getter reads it. The value is
+    the name the operator writes the minter's policy for, and the broker names
+    a repository to the minter with it (`credential_proxy.minter_repository_name`).
+    The first entry wins. An entry of another forge, or one the key reader
+    skips, has no value. An owner the minter is bound to (`GITHUB_ORG`) is
+    named as bound, since that names the directory the minter reads its
+    policies from. Any other owner is kept as registered.
+    """
+    names: dict[str, str] = {}
+    install_host = github_host()
+    bound_org = (os.environ.get("GITHUB_ORG") or "").strip("/")
+    readers = {
+        MANAGED_REPOS_KEY: get_managed_repo_entries,
+        CONTEXT_REPOS_KEY: get_context_repo_entries,
+        PROJECT_REPOS_KEY: get_project_repo_entries,
+    }
+    for entries in (readers[name]() for name in lists):
+        for entry in entries:
+            if str(entry.get("type") or "") != GITHUB_REPO_TYPE:
+                continue
+            url = entry.get("url", "")
+            slug = extract_github_slug(url)
+            if slug:
+                if install_host != repo_ref.GITHUB_CANONICAL_HOST:
+                    continue
+                item, path = f"{repo_ref.GITHUB_CANONICAL_HOST}/{slug}", slug
+            else:
+                enterprise = github_enterprise_ref(url, install_host)
+                if enterprise is None:
+                    continue
+                item, path = "/".join(enterprise), enterprise[1]
+            owner, sep, name = path.partition("/")
+            if sep and bound_org and "/" not in bound_org and owner.lower() == bound_org.lower():
+                path = f"{bound_org}/{name}"
+            names.setdefault(f"{GITHUB_REPO_TYPE}:{item.lower()}", path)
+    return names
+
+
 def get_managed_repos() -> list[str]:
     """Every managed repository, with the name that the verbs accept.
 
