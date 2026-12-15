@@ -33,6 +33,7 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -309,8 +310,9 @@ func main() {
 	// version guard compares it with OPERATOR_IMAGE when that is set
 	// (controller.SetRunningOperatorImage): an env var left behind by an
 	// image bump would otherwise derive the gateway and broker of an older
-	// release. Unread (off the cluster), the guard refuses; a GET that keeps
-	// failing through the startup wait exits the operator below.
+	// release. Unread (off the cluster, or the GET refused as Forbidden or
+	// NotFound), the guard refuses; a GET that keeps failing any other way
+	// through the startup wait exits the operator below.
 	runningImage, runningImageID, err := discoverOwnImage(mgr.GetAPIReader())
 	if err != nil {
 		// Read once, at start, for the operator's whole life: carrying on
@@ -597,7 +599,11 @@ const ownDigestWait = 30 * time.Second
 // or its spec image carries no digest and the status has not reported one
 // yet, reads it again every interval until wait has passed. A read still
 // failing then is returned as the error: the caller exits rather than run
-// for its whole life on a startup read the API happened to fail. The kubelet writes a container's
+// for its whole life on a startup read the API happened to fail. A read the
+// API answers Forbidden (RBAC without get on pods) or NotFound (HOSTNAME is
+// not the pod's name) won't come right on a restart, so it is not retried
+// and not an error: the operator runs as before this wait existed, with the
+// shell staging scripts and run claims refused, and says so. The kubelet writes a container's
 // imageID to the API after the container starts, so a first read can race
 // it; without the wait, a restart that lost the race would render the shell
 // staging scripts for that operator's whole life, and every staged pod would
@@ -607,6 +613,9 @@ func waitForOwnDigest(read func() (string, string, error), wait, interval time.D
 	for {
 		img, id, err := read()
 		switch {
+		case apierrors.IsForbidden(err) || apierrors.IsNotFound(err):
+			setupLog.Info("Could not read the operator's own pod; the run claims switch stays refused and staging keeps the shell scripts", "error", err.Error())
+			return "", "", nil
 		case err != nil && !time.Now().Before(deadline):
 			return "", "", err
 		case err != nil:

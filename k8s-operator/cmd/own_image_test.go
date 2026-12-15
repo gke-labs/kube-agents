@@ -6,6 +6,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // The manager container's spec image and the imageID its status reports,
@@ -108,5 +110,25 @@ func TestAnOwnPodReadFailingForTheWholeBoundIsAnError(t *testing.T) {
 	}
 	if reads < 2 || time.Since(start) < 50*time.Millisecond {
 		t.Fatalf("gave up after %d reads in %s, want it to keep reading for the bound", reads, time.Since(start))
+	}
+}
+
+// Forbidden (RBAC without get on pods) and NotFound (HOSTNAME isn't the pod's
+// name) won't clear on a restart, so they are neither retried nor an error:
+// exiting on them would crash-loop the operator. It runs degraded instead,
+// with the shell staging scripts and run claims refused, as it did before
+// the startup wait.
+func TestAnOwnPodReadThatCannotSucceedIsNotRetriedOrFatal(t *testing.T) {
+	pods := schema.GroupResource{Resource: "pods"}
+	for name, failure := range map[string]error{
+		"forbidden": apierrors.NewForbidden(pods, "op-0", errors.New("no get on pods")),
+		"not found": apierrors.NewNotFound(pods, "op-0"),
+	} {
+		reads := 0
+		read := func() (string, string, error) { reads++; return "", "", failure }
+		img, id, err := waitForOwnDigest(read, time.Hour, time.Millisecond)
+		if err != nil || img != "" || id != "" || reads != 1 {
+			t.Errorf("%s: image=%q imageID=%q err=%v after %d reads, want one read and no image, no error", name, img, id, err, reads)
+		}
 	}
 }
