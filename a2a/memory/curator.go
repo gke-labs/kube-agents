@@ -4328,34 +4328,13 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 	// like any other, and one that isn't (an ADR, a runbook, a record
 	// missing a field) is not a valid record, so it is dropped too. Each
 	// refusal is logged by id.
-	var loaded, valid []Record
-	if st, sErr := os.Stat(vDir); sErr == nil && st.IsDir() {
-		loaded, err = LoadRecords(vDir)
-		if err != nil {
-			resp := refuse("the project snapshot could not be read")
-			resp.Revision = rev
-			return resp
-		}
-		if ext, eErr := LoadSingleRepoExternalDocRecords(vDir); eErr == nil {
-			loaded = append(loaded, ext...)
-		}
-		for _, r := range loaded {
-			// A plan is read from a plan directory alone (below), so one
-			// found anywhere else is refused, role: project or not.
-			if r.Meta.Type == RecordTypePlan || len(ValidateRecord(r)) != 0 {
-				c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", loggableRecordID(r), "refusal", "the record is not valid")
-				continue
-			}
-			valid = append(valid, r)
-		}
-	}
-	kept := make([]Record, 0, len(valid))
-	for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {
-		if why := SourcesRefusal(r.Meta.Sources); why != "" {
-			c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", r.Meta.ID, "refusal", why)
-			continue
-		}
-		kept = append(kept, r)
+	kept, loaded, err := projectRecords(vDir, cleanRepo, func(id, refusal string) {
+		c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", id, "refusal", refusal)
+	})
+	if err != nil {
+		resp := refuse("the project snapshot could not be read")
+		resp.Revision = rev
+		return resp
 	}
 	// Plans are read from their own directories, and only here: a plan is
 	// a project record and nothing else loads one. A plan is checked after
@@ -4390,7 +4369,7 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 		planIDs[r.Meta.ID] = true
 		kept = append(kept, r)
 	}
-	read := len(loaded) + len(plans) + unparsed
+	read := loaded + len(plans) + unparsed
 	upserted, deleted, err := SyncProjectRecordsToHindsight(ctx, c.cfg.Hindsight, cleanRepo, kept)
 	if err != nil {
 		c.log.Warn("curator: project bank sync failed", "repo", cleanRepo, "upserted", len(upserted))
@@ -4409,6 +4388,43 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 		Upserted: upserted,
 		Deleted:  deleted,
 	}
+}
+
+// projectRecords loads the records a project snapshot unpacked at vDir
+// indexes, plans aside: the knowledge records and external docs that pass
+// ValidateRecord and, as project records, SourcesRefusal. It also returns how
+// many files it loaded. logf hears each refusal by id. The project review's
+// planner_state.py reads the same set (tests/data/project_record_set.json).
+func projectRecords(vDir, cleanRepo string, logf func(id, refusal string)) ([]Record, int, error) {
+	var loaded, valid []Record
+	var err error
+	if st, sErr := os.Stat(vDir); sErr == nil && st.IsDir() {
+		loaded, err = LoadRecords(vDir)
+		if err != nil {
+			return nil, 0, err
+		}
+		if ext, eErr := LoadSingleRepoExternalDocRecords(vDir); eErr == nil {
+			loaded = append(loaded, ext...)
+		}
+		for _, r := range loaded {
+			// A plan is read from a plan directory alone (below), so one
+			// found anywhere else is refused, role: project or not.
+			if r.Meta.Type == RecordTypePlan || len(ValidateRecord(r)) != 0 {
+				logf(loggableRecordID(r), "the record is not valid")
+				continue
+			}
+			valid = append(valid, r)
+		}
+	}
+	kept := make([]Record, 0, len(valid))
+	for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {
+		if why := SourcesRefusal(r.Meta.Sources); why != "" {
+			logf(r.Meta.ID, why)
+			continue
+		}
+		kept = append(kept, r)
+	}
+	return kept, len(loaded), nil
 }
 
 // loggableRecordID is r's id when it is a well-formed record or plan id, and empty
