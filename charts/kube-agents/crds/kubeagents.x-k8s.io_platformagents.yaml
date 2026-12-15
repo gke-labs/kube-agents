@@ -5215,8 +5215,10 @@ spec:
                             the bridge runs more workers than its default of 2, where fewer is
                             offered too (the operator's A2A_BRIDGE_CONCURRENCY for the bridge it
                             renders, BRIDGE_CONCURRENCY for a bridge sidecar the CR declares) -
-                            and none is a stream edit, because max_consumers is the one limit
-                            nats-server will not change on a stream that already exists: lower
+                            and none is a stream edit: a nats-server before 2.12 will not change
+                            max_consumers on a stream that already exists, and on a bus whose
+                            servers all run 2.12 or later, where it would, provisioning does not
+                            make that change yet: lower
                             this number (or that worker count) until it fits the stream, or
                             delete TASKS and let provisioning recreate it at the width this
                             number asks for, paying the task history the stream was holding.
