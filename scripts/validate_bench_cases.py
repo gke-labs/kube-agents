@@ -349,6 +349,10 @@ KNOWN_UNREGISTERED = {
     "ai-security-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
     ),
+    # The obtainability-audit canary's case (#5620), on the same terms.
+    "obtainability-canary-shadow-run-stores-only": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
+    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record

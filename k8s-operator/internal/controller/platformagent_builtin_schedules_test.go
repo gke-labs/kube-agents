@@ -826,6 +826,7 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 		"fleet-consistency-drift-canary": "20 8 * * 1",
 		"ai-security-audit-canary":       "50 8 * * *",
 		"upgrade-retrospective-canary":   "0 18 * * 0",
+		"obtainability-audit-canary":     "50 6 * * *",
 	}
 	rows := builtinSchedules(builtinTestAgent())
 	if len(rows) != len(want) {

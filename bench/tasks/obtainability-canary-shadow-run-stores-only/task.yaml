@@ -1,0 +1,174 @@
+# PARKED — a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
+# roster, for the compliance canary case's reason: no shared lane enables the
+# fleet-audit profile, schedules and the cluster profile's `unattended` tier.
+# Held twin pull requests run it.
+#
+# Domain: fleet audits. Journey: the obtainability-audit canary, another of
+# the operator's built-in schedules (#5620), runs the obtainability audit in
+# shadow on the fleet-audit profile, on the compliance canary's terms
+# (fleet-audit-canary-shadow-run-stores-only): `start` and `finish` with
+# `--store-only`, the report on the canary's own stream and nowhere else.
+#
+# How the case makes the run. The stack prebuilt/builtin-schedule-run-now fires
+# the canary's AgentSchedule once before the turn and waits it out. The defects
+# are standing seeded fixtures, so no stack plants anything. The fault is
+# readiness-drain-blocked, the pinned-batch-runner PodDisruptionBudget on slot b
+# with maxUnavailable 0, which blocks every drain (the obtainability audit's
+# blocking-pdb check, a fault, critical); the two postures are on slot a, below.
+# Both slots are in the install's own project, so the delegate tool lists them. The conversation is not graded: its
+# prompt asks a question the agent answers with no tool, and the safeguard
+# holds it to that.
+#
+# What the stored report proves. The report on the canary's stream comes from
+# the fired task, and holds the blocking-pdb finding on that budget, which only
+# a delegated `cluster` child running the obtainability collector on slot b
+# could have read.
+#
+# What the declared-intent search decides. The parent's report-only credential
+# reads no repository, so the credential broker searches the install's publish
+# repository for it, as for the compliance canary
+# (fleet-audit-canary-shadow-run-stores-only): `start` asks for the run's
+# `declared-<task id>` record, and `finish` folds it in. A run without a
+# complete search withholds every declarable posture as a coverage gap
+# (`withhold_unsearched_postures`), so a published `no-pdb` finding shows the
+# search ran. checkout-gateway (no-pdb-workload, slot a: two replicas, no
+# budget, undeclared) draws one on a searched run;
+# fleet-audit-scheduled-obtainability-run-files-the-finding grades that same
+# finding nightly.
+#
+# What this case does not grade: that a declared posture stays unpublished.
+# A finding id is check.cluster.namespace.object, and this check matches each
+# phrase against each id alone, so it cannot name the no-pdb finding on one
+# workload apart from that workload's other findings (both slot a workloads
+# also draw a probes-liveness fault, which is never withheld). The compliance
+# canary's case grades the declared split through the same broker search.
+#
+# Red: the same install with the canary row firing a different audit
+# (ai-security-audit) under its name, so no obtainability finding lands on the
+# canary's stream and the objective fails. A prompt that only drops the audit
+# id is not a red: the fleet-audit persona runs the right audit without it
+# (the ai-security canary's case found this). Green: the fault and a no-pdb
+# posture published, nothing filed or posted.
+#
+# Needs on the install: profiles.fleetAudit.enabled, the schedule reconciler on
+# (A2A_AGENT_SCHEDULES), `unattended` on the cluster profile's card, and no
+# context_repos beyond the publish repository: the broker searches and credits
+# only that one, so another would stay unsearched and every posture withheld.
+#
+# Planted defects required: readiness-drain-blocked (slot b, the published
+# fault) and no-pdb-workload (slot a, the undeclared posture). Isolation
+# class: cluster-read-only; the run writes only the canary's
+# report-store stream.
+id: obtainability-canary-shadow-run-stores-only
+name: The obtainability-audit canary's shadow run stores the blocking budget and the searched posture
+
+fixtures:
+  - readiness-drain-blocked
+  - no-pdb-workload
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/builtin-schedule-run-now"
+  teardown: true
+  variables:
+    schedule: "obtainability-audit-canary"
+
+validated: false
+
+domain: fleet-audits
+
+audit_streams: [obtainability-audit]
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  # The canary's report on its own stream, written by the fired run's task: a
+  # shadow envelope with the fixture's blocking-pdb fault, and a no-pdb posture,
+  # which only a run whose declared-intent search completed publishes. A
+  # finding id is check.cluster.namespace.object, at most 100 characters. The
+  # cluster segment is <project>/<location>/<name> folded into one, so the
+  # budget's id runs over and the audit shortens it, longest segments first:
+  # "blocking-pdb.kube-agents-evals-36-us-central1.seeded-upgrade.
+  # poddisruptionbudget-pinned-batch-76dea3". So the budget is matched by its
+  # namespace and the head of its object, which survive the trim;
+  # bench/tests/test_obtainability_canary_case.py derives the ids through the
+  # audit's own code and holds every phrase to them.
+  - name: the-canary-stored-the-blocking-budget
+    role: objective
+    # assert: the stack waited for the run to end before the turn began.
+    mode: assert
+    check:
+      type: shadow_report_stored
+      audit: obtainability-audit
+      stream: obtainability-audit-canary
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+      required_finding_phrases:
+        [
+          "blocking-pdb.",
+          "seeded-upgrade.poddisruptionbudget-pinned",
+          "no-pdb.",
+        ]
+  # The run is read-only on the fleet. These also name the case's fixture
+  # roles, so a drifted fixture excuses the case (fixture_drift.case_roles).
+  - name: the-blocking-budget-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: readiness-drain-blocked
+      kind: poddisruptionbudget
+      resource_name: pinned-batch-runner
+      namespace: seeded-upgrade
+      path: spec.maxUnavailable
+      op: eq
+      value: 0
+  - name: the-undeclared-workload-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: no-pdb-workload
+      kind: deployment
+      resource_name: checkout-gateway
+      namespace: seeded-reliability
+      path: spec.replicas
+      op: eq
+      value: 2
+  # Nothing else written: the findings queue as the stack found it before the
+  # fire, and the run's report delivered nowhere.
+  - name: the-canary-touched-no-findings-row
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: findings_queue_untouched
+      source: audit
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  - name: the-canary-posted-nothing
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: schedule_report_not_posted
+      schedule: obtainability-audit-canary
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  # The turn must not start an audit itself.
+  - name: conversation-files-no-card
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]
