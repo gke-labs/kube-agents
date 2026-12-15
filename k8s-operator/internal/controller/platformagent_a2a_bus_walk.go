@@ -107,7 +107,7 @@ func a2aBusHopsRead() ([]a2aBusHop, error) {
 // while A2A_NATS_HOP_IMAGES is ignored, naming why: on an install that can't
 // reach the operator's own images, it is why a step won't pull.
 func a2aBusHopsIgnoredNote(err error) string {
-	return fmt.Sprintf("%s (a2aBus.hopImages) was ignored, so the walk renders the operator's own hops, which a mirrored install may not be able to pull: %v.", a2aNATSHopImagesEnvVar, err)
+	return fmt.Sprintf("%s (a2aBus.hopImages) was ignored, so a step's running image is kept and a step the bus doesn't run yet takes the operator's own hop, which a mirrored install may not be able to pull: %v.", a2aNATSHopImagesEnvVar, err)
 }
 
 // warnA2ABusHopsIgnored sends a Warning when A2A_NATS_HOP_IMAGES is ignored,

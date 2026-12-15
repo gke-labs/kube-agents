@@ -220,6 +220,14 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 func (r *PlatformAgentReconciler) walkA2ABusOn(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool, srv a2aBusServers, hops []a2aBusHop, hopsSet bool) a2aBusWalkStep {
 	hop := start
 	keep := a2aBusHopImage(hop, live, want, hops)
+	// While A2A_NATS_HOP_IMAGES is ignored, hops is the operator's own, which
+	// an install that mirrors its images may not reach: a step the bus
+	// already runs keeps its image, from any repository, so servers that run
+	// aren't rolled onto them. A step it doesn't run yet takes the operator's
+	// hop, as there's nothing else to render.
+	if v, ok := a2aBusImageVersion(live); !hopsSet && ok && v == hop {
+		keep = live
+	}
 	next, more := nextA2ABusStep(hop, target, want, hops)
 	progress := r.busWalkProgressOf(agent, hop)
 	now := a2aBusWalkNow()

@@ -81,8 +81,9 @@ pull, a changed `a2aBus.hopImages` entry at the same version is rendered while n
 started the image the step renders, since nothing runs it; the stuck pod is then deleted by hand
 and comes back on the new reference. A server that started on the old image keeps it (the walk
 never respells an image a server runs), so a correction then goes on the StatefulSet by hand. A
-hop list that is ignored for the operator's own hops is reported with an `A2ABusHopImagesIgnored`
-Warning event and, while the walk steps, in `A2ABusServerVersion`'s message. An image set in
+hop list that is ignored keeps the image of a step the bus already runs (so a mirrored bus isn't
+rolled toward images it may not reach), gives a step it doesn't run yet the operator's own hop, and
+is reported with an `A2ABusHopImagesIgnored` Warning event and, while the walk steps, in `A2ABusServerVersion`'s message. An image set in
 `A2A_NATS_IMAGE` (the chart sets it from `a2aBus.images.nats`) at a version other than the
 pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
 guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out

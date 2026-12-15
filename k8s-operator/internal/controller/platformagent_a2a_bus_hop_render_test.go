@@ -96,7 +96,7 @@ func TestARejectedHopListIsReportedOnceAndNamedWhenStuck(t *testing.T) {
 	if g.version.reason != a2aBusVersionReasonHopStuck {
 		t.Fatalf("guard = %+v, want HopStuck", g)
 	}
-	for _, want := range []string{a2aNATSHopImagesEnvVar, "was ignored", "lists 2 versions", "the operator's own hops"} {
+	for _, want := range []string{a2aNATSHopImagesEnvVar, "was ignored", "lists 2 versions", "a step's running image is kept"} {
 		if !strings.Contains(g.version.message, want) {
 			t.Errorf("HopStuck message lacks %q: %s", want, g.version.message)
 		}
@@ -254,5 +254,56 @@ func TestTheIgnoredHopListWarningIsPerPlatformAgent(t *testing.T) {
 	r.forgetA2ABusWalk(a)
 	if _, ok := r.busHopsIgnoredWarned.Load(a.UID); ok {
 		t.Error("forgetting the walk kept the ignored-list warning")
+	}
+}
+
+// A mirrored bus running a step, with A2A_NATS_HOP_IMAGES ignored, keeps the
+// image it runs: the operator's own hop for that version, a Docker Hub image
+// an air-gapped install can't pull, would roll servers that run onto it.
+func TestAnIgnoredHopListDoesntRespellARunningMirroredStep(t *testing.T) {
+	running := "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine"
+	rig := newWalkRig(t, 3, "2.12.15", running, recJSON("2.12.15"))
+	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	for i := 0; i < 3; i++ {
+		if g := rig.reconcile(); g.image != running {
+			t.Fatalf("pass %d: guard = %+v, want the running %s kept", i, g, running)
+		}
+	}
+}
+
+// With the list ignored, a step the bus doesn't run yet still renders the
+// operator's own hop, as before: there is no running image to keep.
+func TestAnIgnoredHopListStillRendersTheOperatorsHopForANewStep(t *testing.T) {
+	running := "mirror.example/x/nats-hop-2-11-17:2.11.17-alpine"
+	rig := newWalkRig(t, 3, "2.11.17", running, recJSON("2.11.17"))
+	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17="+running)
+	var g a2aBusGuard
+	for i := 0; i < 4; i++ {
+		g = rig.reconcile()
+	}
+	if g.image != busWalkImage21215 {
+		t.Fatalf("guard = %+v, want the operator's own 2.12.15 hop %s", g, busWalkImage21215)
+	}
+}
+
+// The ignored-list Warning says running step images are kept.
+func TestTheIgnoredHopListNoteSaysRunningImagesAreKept(t *testing.T) {
+	if msg := a2aBusHopsIgnoredNote(errors.New("x")); !strings.Contains(msg, "a step's running image is kept") {
+		t.Errorf("note = %q, want it to say a step's running image is kept", msg)
+	}
+}
+
+// With a hop list that reads, an image of the step's version edited into the
+// StatefulSet from a foreign repository isn't kept: the step's entry is
+// rendered. Only an ignored list keeps whatever runs.
+func TestAValidHopListStillReplacesAForeignStepImage(t *testing.T) {
+	foreign := "registry.example/y/nats:2.12.15-alpine"
+	rig := newWalkRig(t, 3, "2.12.15", foreign, recJSON("2.12.15"))
+	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
+	t.Setenv(a2aNATSHopImagesEnvVar, hopRenderList("mirror.example/x/nats-hop-2-12-15:2.12.15-alpine"))
+	if g := rig.reconcile(); g.image != "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine" {
+		t.Fatalf("guard = %+v, want the step's entry rendered over the foreign %s", g, foreign)
 	}
 }
