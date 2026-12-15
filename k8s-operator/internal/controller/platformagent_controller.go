@@ -586,6 +586,9 @@ const (
 	// ServiceAccount the operator creates for another workload. See
 	// ReservedServiceAccountOverride.
 	reasonReservedServiceAccount = "ReservedServiceAccountName"
+	// reasonRestrictedServiceAccount: spec.security.serviceAccountName is a
+	// name the broker may not run as. See RestrictedServiceAccountOverride.
+	reasonRestrictedServiceAccount = "RestrictedServiceAccountName"
 )
 
 var (
@@ -663,6 +666,13 @@ type PlatformAgentReconciler struct {
 	// goes once per request and kind of reason, not once per pass. Keyed by
 	// ObjectKey, value "<nonce>/<kind>".
 	busReshapeRefused sync.Map
+	// gatewayScaleHeld records, per CR, the gateway Deployment generation a
+	// switch to Recreate is waiting on and when the wait began
+	// (a2aGatewayScaleHold), so a kube-controller-manager that never
+	// observes the scale is logged once past a2aGatewayScaleSettleWarnAfter
+	// rather than looking like an operator hang. Keyed by ObjectKey. A
+	// restart starts the clock again.
+	gatewayScaleHeld sync.Map
 	// prunedBusMigrationStatus records, per CR, that a status write carrying
 	// status.busMigration came back without it: the served CRD predates the
 	// field. A run the API server drops is gone by the next pass, which would
@@ -807,6 +817,12 @@ type PlatformAgentReconciler struct {
 	// the claim's ObjectKey, value string; removed when the claim is no longer
 	// undersized and cleared when the CR is deleted.
 	dataVolumeUndersizedWarned sync.Map
+
+	// foreignFieldMemory holds, per CR, which foreign pod-template fields
+	// reportForeignTemplateFields has written an Event for while they stay.
+	// Keyed by the CR's ObjectKey, value *foreignFieldMemory; cleared when the
+	// CR is deleted.
+	foreignFieldMemory sync.Map
 
 	// gatewayLeaseSeen records each A2A gateway Lease this process has seen
 	// exist, and gatewayLeaseGoneAt when it first saw a seen one missing:
@@ -1265,6 +1281,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The pass's profile-namespace failures, for the ProfileNamespaceReady
 	// condition the status writers set (profile_namespace_condition.go).
 	ctx = withProfileNamespaceFailures(ctx)
+	// The pass's foreign pod-template fields, for the ForeignPodTemplateFields
+	// condition the status writers set (foreign_template_fields.go).
+	ctx = withForeignTemplateFields(ctx)
 	// A bus migration's Jobs and pods are not watched, so while one runs
 	// every return polls it (busMigrationRequeue), whichever branch it takes;
 	// a clean requeue and an error keep their own retry.
@@ -1425,11 +1444,16 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Identity annotation. The webhook refuses it at admission, but the chart
 	// ships the webhook off and it fails open, so this is the check that holds.
 	// The same rescue as the volume refusal below: keep the guardrails, render
-	// no workload.
-	if msg := ReservedServiceAccountOverride(instance); msg != "" {
+	// no workload. A restricted name (RestrictedServiceAccountName) is refused
+	// the same way, under its own reason.
+	saReason, msg := reasonReservedServiceAccount, ReservedServiceAccountOverride(instance)
+	if msg == "" {
+		saReason, msg = reasonRestrictedServiceAccount, RestrictedServiceAccountOverride(instance)
+	}
+	if msg != "" {
 		log.Info(msg)
 		guardrailErr := r.reconcileAgentNetworkGuardrails(ctx, instance)
-		if statusErr := r.updateStatusDegraded(ctx, instance, reasonReservedServiceAccount, msg, brokerNotReconciled); statusErr != nil {
+		if statusErr := r.updateStatusDegraded(ctx, instance, saReason, msg, brokerNotReconciled); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
 		if guardrailErr != nil {
@@ -2378,6 +2402,7 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		r.replicasLimitedLogged.Delete(client.ObjectKeyFromObject(agent))
 		r.forgetDataVolumeExpansion(agent)
 		r.forgetA2AGatewayLease(agent)
+		r.forgetForeignTemplateFields(agent)
 		controllerutil.RemoveFinalizer(agent, platformAgentFinalizer)
 		if err := r.Update(ctx, agent); err != nil {
 			return ctrl.Result{}, err
@@ -2392,9 +2417,19 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 // resource cannot reach the cluster unlabelled. Owner references are still set
 // by the caller: the cluster-scoped RBAC objects deliberately have none,
 // because a namespaced owner cannot own a cluster-scoped resource.
+//
+// A Deployment then has the pod-template fields another manager added
+// reported (reportForeignTemplateFields): the apply takes back what the
+// render sets but leaves what another manager added.
 func (r *PlatformAgentReconciler) applyManaged(ctx context.Context, agent *agentv1alpha1.PlatformAgent, obj client.Object) error {
 	withCommonLabels(obj, agent)
-	return r.Patch(ctx, obj, client.Apply, client.ForceOwnership, client.FieldOwner(fieldOwner))
+	if err := r.Patch(ctx, obj, client.Apply, client.ForceOwnership, client.FieldOwner(fieldOwner)); err != nil {
+		return err
+	}
+	if dep, ok := obj.(*appsv1.Deployment); ok {
+		r.reportForeignTemplateFields(ctx, agent, dep)
+	}
+	return nil
 }
 
 func (r *PlatformAgentReconciler) reconcileServiceAccount(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
@@ -4506,7 +4541,7 @@ func (r *PlatformAgentReconciler) reconcileAgentNetworkGuardrails(ctx context.Co
 	// No server count is resolved here: this path does not reconcile the
 	// bus, so it must not write status.busReplicas or announce a
 	// conversion, and the bus fence does not depend on the count.
-	if _, _, err := r.reconcileA2ANetworkFencesNow(ctx, guardrailAgent); err != nil {
+	if _, _, _, err := r.reconcileA2ANetworkFencesNow(ctx, guardrailAgent); err != nil {
 		var pnErr *profileNamespaceError
 		if goerrors.As(err, &pnErr) {
 			r.profileNamespaceFailure(ctx, guardrailAgent, "fence", pnErr.err)
@@ -5989,6 +6024,12 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// A full pass: no failure means a clean one, so the condition goes.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
 	profileNamespaceUnchanged := profileNamespaceConditionCurrent(agent, profileNamespaceMsg, true)
+	// Foreign pod-template fields, on the same terms: what this pass found,
+	// cleared by a full pass that found none. A Deployment the pass didn't
+	// apply is looked at again first, so its fields aren't cleared unseen.
+	r.recheckUnappliedForeignTemplateFields(ctx, agent)
+	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
+	foreignFieldsUnchanged := foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, true)
 
 	// The replica cap, the same class: present while the spec asks for more
 	// gateway replicas than the render runs, absent otherwise, and compared on
@@ -6132,6 +6173,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		hostPathDroppedUnchanged &&
 		containersDroppedUnchanged &&
 		profileNamespaceUnchanged &&
+		foreignFieldsUnchanged &&
 		replicasLimitedUnchanged &&
 		execReadyUnchanged &&
 		a2aGatewayUnchanged &&
@@ -6221,6 +6263,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
 	setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
+	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 
@@ -6395,6 +6438,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.steppedBackAt.Delete(client.ObjectKeyFromObject(agent))
 	r.heldBusMigrationWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.busReshapeRefused.Delete(client.ObjectKeyFromObject(agent))
+	r.gatewayScaleHeld.Delete(client.ObjectKeyFromObject(agent))
 	r.a2aKVCompactForeignLogged.Delete(client.ObjectKeyFromObject(agent))
 	r.a2aKVCompactFailureLogged.Range(func(uid, owner any) bool {
 		if owner == client.ObjectKeyFromObject(agent) {
@@ -6633,7 +6677,9 @@ func setHomeChannelUnsetCondition(agent *agentv1alpha1.PlatformAgent, msg string
 // entries the render strips: HostPathVolumeDropped whenever a hostPath volume
 // is among them, WatcherTokenVolumeDropped when a watcher-token volume or
 // mount is and no hostPath is, A2ACABundleEntryDropped when entries
-// shadowing the bus CA bundle are among them, ManagedClaimEntryDropped
+// shadowing the bus CA bundle are among them, InferenceKeySourceDropped
+// when volumes sourcing an inference key Secret are and none of those is,
+// ManagedClaimEntryDropped
 // when entries naming a managed claim are and none of those is,
 // OperatorVolumeEntryDropped when the entries gatewayVolumeDroppedEntries
 // names are, StorageEntryDropped when storages are and none of those is,
@@ -6647,6 +6693,9 @@ func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent, pv pluginVolumes) 
 	}
 	if len(caBundleDroppedEntries(agent)) > 0 {
 		return caBundleDroppedReason
+	}
+	if len(inferenceKeySourceDroppedEntries(agent)) > 0 {
+		return inferenceKeySourceDroppedReason
 	}
 	if len(managedClaimDroppedEntries(agent)) > 0 {
 		return managedClaimDroppedReason
@@ -6830,6 +6879,9 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 	}
 	if entries := caBundleDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(caBundleDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
+	if entries := inferenceKeySourceDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(inferenceKeySourceDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
 	if entries := gatewayVolumeDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(gatewayVolumeDroppedMessageFormat, hostPathDroppedEntryList(entries)))
@@ -7481,10 +7533,10 @@ func requestedRuntimeClasses(agent *agentv1alpha1.PlatformAgent) []string {
 type workloadRenderState int
 
 const (
-	// brokerNotReconciled is the four refusals above reconcileCredentialProxy,
+	// brokerNotReconciled is the refusals above reconcileCredentialProxy,
 	// which return with the broker and its exec tier untouched:
-	// ReservedServiceAccountName, ForbiddenVolumeMount,
-	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound.
+	// ReservedServiceAccountName, RestrictedServiceAccountName, ForbiddenVolumeMount,
+	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound, UniverseDomainMismatch.
 	brokerNotReconciled workloadRenderState = iota
 	// workloadNotRendered is the refusals between the broker's reconcile and
 	// the render, which return with the workload untouched:
@@ -7614,7 +7666,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	}
 	// DataVolumeNotExpanded rides along on every park, rendered or not:
 	// reconcilePVC grows the agent's claim before every refusal but the
-	// reserved-ServiceAccount one, and on that one the record is the previous
+	// reserved- and restricted-ServiceAccount ones, and on those the record is the previous
 	// pass's, which still describes the claims. An unknown state (no claim
 	// read by this process yet) leaves the condition as it stands.
 	dataVolumeMsg, dataVolumeKnown := r.dataVolumeExpansionMessage(agent)
@@ -7631,8 +7683,16 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// A park reached few of the profile-namespace sites, so it writes a
 	// failure it hit and never clears one.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
+	// Foreign pod-template fields, on the same terms: a park writes what it
+	// found and never clears. A park stops partway, so every Deployment the
+	// pass didn't reach is looked at again first (from the API server, with
+	// its remembered scope): without that, a message holding only the early
+	// Deployments' findings would replace the condition and drop the rest.
+	r.recheckUnappliedForeignTemplateFields(ctx, agent)
+	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
 	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
-		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) {
+		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) &&
+		foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, false) {
 		return nil
 	}
 
@@ -7640,7 +7700,8 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// check the live object before attempting an Update that would conflict (409).
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
 		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
-			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false)
+			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false) &&
+			foreignTemplateFieldsConditionCurrent(live, foreignFieldsMsg, false)
 	}) {
 		return nil
 	}
@@ -7667,6 +7728,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
+	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, false, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
 	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
 	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
@@ -7692,6 +7754,14 @@ const conditionReasonIntegrationWarning = "IntegrationWarning"
 func (r *PlatformAgentReconciler) recordIntegrationWarnings(agent *agentv1alpha1.PlatformAgent) {
 	if agent.Spec.Integration == nil {
 		return
+	}
+	// An external MCP server item that the operator does not give to the
+	// broker: an item that the Go list does not know, or one whose
+	// credentialsRef names a Secret with a name form of the operator's
+	// credential Secrets or the Secret of a forge's credentialsRef, which only
+	// the webhook refuses at admission.
+	for _, warning := range agent.Spec.Integration.ExternalMCPServerWarnings() {
+		r.recordEvent(agent, corev1.EventTypeWarning, conditionReasonIntegrationWarning, warning)
 	}
 	resolved, err := agent.Spec.Integration.ResolveGit()
 	if err != nil {

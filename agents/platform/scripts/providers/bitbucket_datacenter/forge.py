@@ -46,7 +46,15 @@ from typing import Any, Callable, Iterable, Mapping
 
 import repo_ref
 
-from ..base import Forge, WorkspaceError, listing
+from ..base import (
+    BATCH_HEAD_REVISION,
+    BATCH_PROPOSALS_OPEN,
+    Forge,
+    WorkspaceError,
+    batch_answer,
+    listing,
+    newest_update_first,
+)
 from ..credentials import BEARER_GIT_USERNAME, Credential, NoCredential, StaticFileCredential
 from ..validate import (
     MAX_CONVERSATION_SIZE,
@@ -696,6 +704,32 @@ class BitbucketDataCenterForge(Forge):
             "truncated": len(own) > page * limit,
             "total": None,
         }
+
+    # -- the batch listing, one call per repository ------------------------------
+
+    def batch_rows(self, api: Callable, repo: str, query: Mapping[str, Any]) -> dict[str, Any]:
+        shape = query["shape"]
+        if shape == BATCH_HEAD_REVISION:
+            # The commit listing starts at the head of the default branch.
+            answer = api("GET", f"{self._repo(repo)}/commits", params={"limit": 1}) or {}
+            values = answer.get("values") or []
+            head = values[0] if values and isinstance(values[0], dict) else {}
+            return {"revision": str(head.get("id") or "")}
+        if shape != BATCH_PROPOSALS_OPEN:
+            # No issue tracker, so no issue shape.
+            return super().batch_rows(api, repo, query)
+        rows = query["rows"]
+        # Asked without the author: the broker compares it.
+        answer = api(
+            "GET",
+            f"{self._repo(repo)}/pull-requests",
+            params={"state": "OPEN", "order": "NEWEST", "limit": rows},
+        ) or {}
+        nodes = [node for node in (answer.get("values") or []) if isinstance(node, dict)]
+        # `NEWEST` is not known to be update order, so the rows the instance
+        # sent are put in update order here.
+        items = newest_update_first([translate.proposal(node, repo) for node in nodes])
+        return batch_answer(shape, items, rows)
 
     def proposal_tally(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         # Counted from the same read as the listing. A repository past the

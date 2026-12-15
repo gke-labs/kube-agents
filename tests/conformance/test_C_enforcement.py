@@ -307,6 +307,66 @@ class C1IsolationIsStructural(unittest.TestCase):
             with self.subTest(fixture=fixture):
                 self.assertNotIn(self._GATEWAY_MASTER_KEY_SECRET, json.dumps(documents))
 
+    _EXTERNAL_MCP_SECRET = "datadog-mcp"
+    _EXTERNAL_MCP_READER = ("platformagent-credential-proxy", "envoy-credential-proxy")
+    _EXTERNAL_MCP_LIST_ENV = "EXTERNAL_MCP_SERVERS_CONFIG"
+    _EXEC_TIER = "platformagent-credential-proxy-exec-tier"
+
+    def test_C1_an_external_mcp_credential_reaches_only_the_stateful_broker(self) -> None:
+        """The credential of an external MCP server is sent to a host outside
+        the cluster by the broker's relay, so its Secret is read by the
+        stateful broker's container alone, as one key. The fixture renders the
+        exec tier too: that tier is a copy of the broker and serves no relay,
+        so it gets no credential and no list of the servers that are on."""
+        documents = h.yaml_documents("golden_external_mcp")
+        deployments = {d["metadata"]["name"]: d for d in h.objects_of_kind(documents, "Deployment")}
+        self.assertIn(self._EXEC_TIER, deployments, "the fixture renders no exec tier to compare")
+        self.assertEqual(
+            self._secret_readers(documents, self._EXTERNAL_MCP_SECRET),
+            {self._EXTERNAL_MCP_READER},
+        )
+        broker = deployments[self._EXTERNAL_MCP_READER[0]]
+        volumes = [
+            v for v in broker["spec"]["template"]["spec"]["volumes"]
+            if (v.get("secret") or {}).get("secretName") == self._EXTERNAL_MCP_SECRET
+        ]
+        self.assertEqual(len(volumes), 1)
+        self.assertEqual(
+            volumes[0]["secret"].get("items"),
+            [{"key": "service-access-token", "path": "credential"}],
+            "the broker mounts more of the Secret than the named key",
+        )
+        holders = set()
+        for kind in self._POD_WORKLOAD_KINDS:
+            for workload in h.objects_of_kind(documents, kind):
+                for container in h.containers_of(workload):
+                    if any(e["name"] == self._EXTERNAL_MCP_LIST_ENV for e in container.get("env") or []):
+                        holders.add((workload["metadata"]["name"], container["name"]))
+        self.assertEqual(holders, {self._EXTERNAL_MCP_READER})
+
+    def test_C1_the_operator_refuses_a_cr_reference_to_an_external_mcp_credential(self) -> None:
+        """A volume or an env reference that the CR writes for the Secret would
+        put the credential in the agent's pod. The operator refuses it at
+        admission and at reconcile with the checks it has for a forge
+        credential: both ask one list, which holds the Secrets of the forges
+        and of the external MCP servers, and the volume name prefix is
+        reserved with the forge prefixes."""
+        api = h.text("external_mcp_api_go")
+        self.assertIn("in.ExternalMCPCredentialSecretNames()", _go_code(api, "BrokerCredentialSecretNames"))
+        self.assertIn("in.ForgeCredentialSecretNames()", _go_code(api, "BrokerCredentialSecretNames"))
+        self.assertIn("in.BrokerCredentialSecretNames()", _go_code(api, "BrokerCredentialRoutes"))
+        webhook = h.text("operator_webhook_go")
+        self.assertIn(".BrokerCredentialRoutes(vol)", _go_code(webhook, "validateForgeCredentialSource"))
+        for function in ("validateForgeCredentialEnvVars", "validateForgeCredentialContainerEnv"):
+            self.assertIn(".BrokerCredentialSecretNames()", _go_code(webhook, function), function)
+        render = _go_code(h.text("broker_manifests_go"), "validateExtraVolumeMounts")
+        self.assertIn(".BrokerCredentialSecretNames()", render)
+        self.assertIn(".BrokerCredentialRoutes(vol)", render)
+        self.assertRegex(
+            h.text("operator_bus_api"),
+            r"var ReservedVolumePrefixes = \[\]string\{[^}]*\bExternalMCPCredentialVolumePrefix,",
+        )
+
     def test_C1_the_watcher_cluster_read_never_relays_a_client_credential(self) -> None:
         """A GKE clusters.get answer carries masterAuth's client certificate and key
         on a cluster with issuance on: a credential for that API server, wider

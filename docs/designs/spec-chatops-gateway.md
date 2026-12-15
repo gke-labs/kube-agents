@@ -1655,7 +1655,7 @@ not be silent about it.
   "Chat messages") is preceded by a `chat` entry: that message, already validated, with its whole
   text fallback in `text`, and, when it lays out a chain's final answer, `answerTo`: the chain root's
   task id, the task the caller submitted. It records the layout a chat user would have seen, and is not a post:
-  the text posts after it are still the reply. An edit's chat message is not recorded. With `probe=1` the same read is also the **read route**: a pure read of the
+  the text posts after it are still the reply. An edit's chat message is not recorded. A `terminal` entry carries `cards` when the chain's turn handed the ask to kanban cards (`HandOffObserver`): the turn's own posts are then its acknowledgement and a card's report, relayed later as a `report` entry, is the answer. The posts are what any conversation gets; the mark is for a caller grading the answer, and an older gateway omits it. With `probe=1` the same read is also the **read route**: a pure read of the
   conversation's session record and of the active task's stream (or, with `task=`, of a named task the record owns, its active one or one of the last fifty it ran; another conversation's task, or one older than that, is not read; the named
   task's stream whether or not the record still holds it as active - the relay clears the active
   task when it posts the terminal, and that is how a harness reads a finished run's trace after
@@ -1753,6 +1753,10 @@ not be silent about it.
   answers 404 unless the gateway handed the door its report keeper, which `realMain` does
   beside the inject notify route, for an armed door alone. No other door or route can produce
   a planted report.
+
+A turn through the door carries no click mark and names no clicked message. A proposal for a
+turn that the door delivers as a click on a planted report is
+[`inject-door-click.md`](inject-door-click.md).
 
 All five adapter operations are implemented rather than a subset the session manager has to
 special-case. The session key is `inject:<key>`, `Kind` is `dm`, `Roster` is the requester alone

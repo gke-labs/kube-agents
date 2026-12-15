@@ -312,7 +312,9 @@ Critical or High fix in a base image does not wait for the cadence: move the dig
 [`image-pin-report.yml`](../.github/workflows/image-pin-report.yml) runs each Monday and lists in
 its job summary the age of each pin, a newer patch release or release line where the registry has
 one, and a tag that has a new digest. Above the table, one line names the pins that are due: older
-than the cadence, with something newer upstream. A NATS hop entry (override `A2A_NATS_HOP_IMAGES`)
+than the cadence, with something newer upstream. A `build-time` pin whose tag has a new digest is
+due at any age, with no wait for the cadence: no image build gets the new base until the pin moves.
+A `third-party` pin whose tag has a new digest is due only when it is older than the cadence. A NATS hop entry (override `A2A_NATS_HOP_IMAGES`)
 holds its release line, since it pins a version the bus upgrade steps through, so the report reads
 only its patch releases and digest. The report changes no pin and opens no pull
 request. It does not read the release date of a tag, so it also shows a release that is only some
@@ -324,7 +326,7 @@ a pin is due, with the primary owner of the area as its assignee. While the issu
 replaces its text and adds a comment when another pin becomes due. The run closes the issue when no
 pin is due; if a person closes it while a pin is due, the next run opens it again. The report cannot
 say whether some pins are due: a pin that is older than the cadence and whose registry read failed,
-and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
+a `build-time` pin by digest whose digest read failed, and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
 keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand is a dry run
 that prints the action and sends only reads, a run by hand with `dry_run` off writes, and the weekly
 run writes only while the repository variable `IMAGE_PIN_TRACKING` is `on`. A run that writes
@@ -334,12 +336,14 @@ the issue.
 
 **Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
 Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
-Each pin is a version and the sha256 of the download for amd64 and for arm64. gh also pins the
-sha256 of the license text that the image ships (`GH_LICENSE_SHA256`). The build reads that text
-from the source repository at the tag of the version. yq is different: the image build compiles it
-from its Go module, so its pin is a version and one module sum (`YQ_MODULE_SUM`). That sum is the
-`h1:` hash of the module in a `go.sum` line. The build stops unless the module it downloads has that
-sum. The image ships the license text of that same module.
+The report also has a row for Node and a row for kubectl, which stay a bump by hand; the next
+paragraph has their rules, and the rest of this one is about the four tools above.
+gh pins a version and the sha256 of the download for amd64 and for arm64, plus the sha256 of the
+license text that the image ships (`GH_LICENSE_SHA256`), read from the source repository at the tag
+of the version. helm, yq and tofu are compiled from their Go modules in builder stages, so each
+pins a version and one module sum (`HELM_MODULE_SUM`, `YQ_MODULE_SUM`, `OPENTOFU_MODULE_SUM`).
+That sum is the `h1:` hash of the module in a `go.sum` line. Each builder stage stops unless the
+module it downloads has that sum, and the image ships the license text of that same module.
 [`scripts/tool_pin_report.py`](../scripts/tool_pin_report.py) holds the rules. The job changes no
 pin and opens no pull request: its report is the job summary, with one row for each tool. A pin
 moves only to a patch release on the line of the pin (`3.22.1` to `3.22.2`). A newer line (`4.3.3`)
@@ -347,24 +351,36 @@ is in the table for a person, who decides that bump. The cooldown is 7 days: a p
 release only when its publish time on GitHub is 7 days old or more. That is the same number as the
 `cooldown` of Dependabot in `.github/dependabot.yml`; `scripts/test_tool_pin_report.py` holds the
 two equal. A younger release is in the table with the day on which it leaves the cooldown. Before
-a pin moves, the job downloads the release file of each arch, computes its sha256, and requires
-that sum in the checksum file of the release; a tool with a failed read shows as not checked. For
-yq, the job downloads the zip file of the module from `proxy.golang.org`, computes the module sum,
-and requires that sum in the answer of the Go checksum database (`sum.golang.org`). The job does not
-verify the signed tree of that answer: the comparison trusts that host and the HTTPS transport. To
-get the sum by hand, run `go mod download -json github.com/mikefarah/yq/v4@v<version>` and read
-`Sum`. The run keeps the pins that can move as one patch file, the artifact `tool-pin-patch`. To apply it, run
+a pin moves for gh, the job downloads the release file of each arch, computes its sha256, and
+requires that sum in the checksum file of the release; a tool with a failed read shows as not
+checked. For helm, yq and tofu, the job downloads the zip file of the module from `proxy.golang.org`,
+computes the module sum, and requires that sum in the answer of the Go checksum database
+(`sum.golang.org`). The job does not verify the signed tree of that answer: the comparison trusts
+that host and the HTTPS transport. To get the sum by hand, run
+`go mod download -json <module>@v<version>` and read `Sum`. The run keeps the pins that can move as
+one patch file, the artifact `tool-pin-patch`. To apply it, run
 `gh run download <run id> -n tool-pin-patch` and then `git apply tool-pins.patch` in the repository
 root, and open a pull request with the change. A Critical or High security fix does not wait for
 the weekly run or for the cooldown: bump the pin by hand at once. A run by hand with `skip_cooldown`
 on, and `dry_run` left on, gives the patch for a release that is younger than 7 days. That patch
-holds each tool with a newer patch release; remove the part of a tool that must wait. kubectl,
-leeway and gcloud stay a bump by hand. kubectl has a copy in each Dockerfile that installs it, and a
-version change measures its cost table again. The Go that compiles yq is not a tool pin: it is the
-Go builder image (`GOLANG_VERSION`), and `YQ_MIN_GO_VERSION` in the Dockerfile is the lowest Go the
-build accepts. The builder tag names a Go patch, so the images do not take a new Go patch by
-themselves. On each Go patch release, move the `toolchain` line of every `go.mod`, the `golang` tag
-of `images.json` and each `GOLANG_VERSION` default together in one change;
+holds each of those four tools with a newer patch release; remove the part of a tool that must wait.
+
+Node, kubectl, leeway and gcloud stay a bump by hand. The report has a row for Node (`NODE_VERSION`
+in `deploy/docker/Dockerfile`) and a row for kubectl (`KUBECTL_VERSION` in
+`deploy/sandbox/Dockerfile`), and the patch never holds them. A newer release on the line of such a
+pin shows with the words `by hand`, and the cooldown applies to it. The line of Node is its major
+(`26`); the line of kubectl is its minor (`1.36`), and a newer minor shows as a newer line. kubectl
+has a copy in each Dockerfile that installs it, and a version change measures its cost table again.
+The report reads the copy in `deploy/sandbox/Dockerfile` only. A Node bump moves `NODE_VERSION` and
+the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release. leeway and gcloud are not in the
+report.
+
+The Go that compiles yq, helm, leeway and tofu is not
+a tool pin: it is the Go builder image (`GOLANG_VERSION`), and `*_MIN_GO_VERSION` in the Dockerfile
+(`YQ_MIN_GO_VERSION`, `HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION`, `OPENTOFU_MIN_GO_VERSION`)
+is the lowest Go each build accepts. The builder tag names a Go patch, so the images do not take a
+new Go patch by themselves. On each Go patch release, move the `toolchain` line of every `go.mod`,
+the `golang` tag of `images.json` and each `GOLANG_VERSION` default together in one change;
 `tests/test_go_toolchain_floor.py` fails when they name different patches. Check first that the
 mirror the presubmit build pulls `golang` from serves the digest of the pin
 (`crane manifest mirror.gcr.io/library/golang@sha256:<digest>`). The build pulls by digest, so the
