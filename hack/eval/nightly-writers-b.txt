@@ -42,3 +42,6 @@ runbook-lookup-applies-and-cites-pr
 remediation-triage-option-reply-opens-that-option
 # Listed here (#7241) to keep the three writers counts within one.
 cost-billing-export-figures-stay-in-chat
+# Moved from writers-a when the planner's relevance case and plan-drafting case
+# both landed there (#9626, #9515): beside its stop siblings, 11/11/10.
+stop-on-unknown-flag-write-refusal
