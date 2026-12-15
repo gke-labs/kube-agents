@@ -176,12 +176,19 @@ FLOW_CLOSE = "]}"
 FLOW_SEQUENCE_OPEN = "["
 FLOW_SEQUENCE_CLOSE = "]"
 FLOW_SEPARATOR = ","
-# YAML opens a quoted scalar only where a scalar starts: first on the line, or
-# after `- ` (a sequence item), `: ` (a mapping value), `[`, `{` or `,` (flow
-# collections). A quote anywhere else belongs to a plain scalar, and the
-# reader refuses it rather than guess where a quote opens.
-QUOTE_AFTER_SPACE = (":",)
-QUOTE_AFTER = ("[", "{", ",")
+# Where a quoted scalar or a flow collection may open; a quote, `[` or `{`
+# anywhere else belongs to a plain scalar, and the reader refuses it rather
+# than guess. A scalar starts:
+# - at the start of the line, after any `- ` sequence items (each dash alone,
+#   then at least one space): SEQUENCE_PREFIX_RE;
+# - right after a plain `KEY:` and at least one space, the key itself at such a
+#   start: SCALAR_KEY_RE;
+# - inside a flow collection that itself opened at a scalar start, after `[`,
+#   `{` or `,` (spaces allowed), or after `:` and at least one space.
+SEQUENCE_PREFIX_RE = re.compile(r"(?:-[ ]+)*")
+SCALAR_KEY_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-/]*:[ ]+")
+FLOW_ENTRY_AFTER = ("[", "{", ",")
+FLOW_VALUE_AFTER = ":"
 # A value that is only a block scalar indicator (`|`, `>-`, `|2+` ...): the
 # lines under it are text, whatever they look like.
 BLOCK_INDICATOR_RE = re.compile(r"[|>][-+0-9]*")
@@ -268,16 +275,20 @@ class Unparsed(ValueError):
     """config.yaml holds something the line reader does not follow; the key falls back to full."""
 
 
-def _quote_may_open(text: str, index: int) -> bool:
-    """Whether a quote at `index` starts a scalar, as YAML reads it (QUOTE_AFTER, QUOTE_AFTER_SPACE)."""
+def _scalar_starts(text: str) -> FrozenSet[int]:
+    """Where a scalar starts on a line outside flow collections (SEQUENCE_PREFIX_RE, SCALAR_KEY_RE)."""
+    start = SEQUENCE_PREFIX_RE.match(text).end()
+    key = SCALAR_KEY_RE.match(text, start)
+    return frozenset((start, key.end()) if key else (start,))
+
+
+def _flow_scalar_start(text: str, index: int) -> bool:
+    """Inside a flow collection, whether a scalar starts at `index` (FLOW_ENTRY_AFTER, FLOW_VALUE_AFTER)."""
     before = text[:index]
     trimmed = before.rstrip(SPACE)
-    if not trimmed.strip(SPACE + SEQUENCE_ITEM):
-        # The start of the line, or after `- ` items: each dash needs its space.
-        return not trimmed or len(before) > len(trimmed)
-    if trimmed.endswith(QUOTE_AFTER):
+    if trimmed.endswith(FLOW_ENTRY_AFTER):
         return True
-    return trimmed.endswith(QUOTE_AFTER_SPACE) and len(before) > len(trimmed)
+    return trimmed.endswith(FLOW_VALUE_AFTER) and len(before) > len(trimmed)
 
 
 def _names_a_pinned_file(name: Any, pinned: FrozenSet[str]) -> bool:
@@ -287,7 +298,12 @@ def _names_a_pinned_file(name: Any, pinned: FrozenSet[str]) -> bool:
 
 
 def _code(text: str) -> str:
-    """The line without its comment; raise Unparsed if a quote or a flow collection does not close on it."""
+    """The line without its comment; raise Unparsed if a quote or a flow collection does not close on it.
+
+    Also raises for a quote, `[` or `{` anywhere a scalar does not start
+    (SEQUENCE_PREFIX_RE, SCALAR_KEY_RE, _flow_scalar_start).
+    """
+    starts = _scalar_starts(text)
     quote = None
     depth = 0
     index = 0
@@ -307,13 +323,15 @@ def _code(text: str) -> str:
             if char == DOUBLE_QUOTE:
                 quote = None
         elif char in (SINGLE_QUOTE, DOUBLE_QUOTE):
-            if not _quote_may_open(text, index):
+            if not (index in starts if not depth else _flow_scalar_start(text, index)):
                 raise Unparsed("quote inside a plain scalar")
             quote = char
         elif char == COMMENT_CHAR and (index == 0 or text[index - 1] == " "):
             end = index
             break
         elif char in FLOW_OPEN:
+            if not (index in starts if not depth else _flow_scalar_start(text, index)):
+                raise Unparsed("flow collection inside a plain scalar")
             depth += 1
         elif char in FLOW_CLOSE:
             depth -= 1

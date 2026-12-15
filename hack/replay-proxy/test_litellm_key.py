@@ -513,11 +513,41 @@ class ReaderTest(unittest.TestCase):
                     config = twin.format(q1=q1, q2=q2, model=model, tokens=tokens)
                     with self.assertRaises(K.Unparsed):
                         K.answer_config_yaml(config, PINNED)
-        for line in ("  a: it's", '  a: say "hi"', "  a: [x, y'z]", "  a: -'x'", "  a:'x'", "  -'x'"):
+        # A quote after a run of dashes, or after `,`, `{` or `[` outside a flow
+        # collection, is part of a plain scalar too: each gave one answer config
+        # for both models in this template.
+        template = (
+            "model_list:\n"
+            "  - model_name: model-default\n"
+            "    model_info:\n"
+            "      {op}\n"
+            "general_settings:\n"
+            "  master_key:\n"
+            "      ' # '\n"
+            "    litellm_params:\n"
+            "      model: {model}\n"
+            "      max_tokens: {tokens}\n"
+            "litellm_settings:\n"
+            '  callbacks: ["prometheus"]\n'
+        )
+        operators = ("-- \"x: 'c\" # d", "b,\"x: 'c\" # d", "b{\"x: 'c\"} # d", "b[\"x: 'c\"] # d",
+                     "- -- \"x: 'c\" # d")
+        for op in operators:
+            for model, tokens in (("gemini/gemini-3.8-flash", 8192), ("gemini/some-other-model", 16)):
+                with self.subTest(op=op, model=model):
+                    with self.assertRaises(K.Unparsed):
+                        K.answer_config_yaml(template.format(op=op, model=model, tokens=tokens), PINNED)
+            with self.subTest(op=op, alone=True):
+                with self.assertRaises(K.Unparsed):
+                    K._code(op)
+        for line in ("  a: it's", '  a: say "hi"', "  a: [x, y'z]", "  a: -'x'", "  a:'x'", "  -'x'",
+                     '  a: b["x"]', "  a: b{'x'}", '  b,"x"', '  a: x, "y"', '  a: [x]"y"', '  -- "x"',
+                     '  - -- "x"', '  a: b - "x"', '  "k": "v"', '  - a: b: "c"', '  a: {k:"v"}'):
             with self.subTest(line=line):
                 with self.assertRaises(K.Unparsed):
                     K.answer_config_yaml("general_settings:\n" + line + "\n", PINNED)
-        for line in ("  a: 'x'", '  a: "x"', '  a: ["x", \'y\']', '  a: {"k": "v"}', '  - "x"', '  a: ["x","y"]'):
+        for line in ("  a: 'x'", '  a: "x"', '  a: ["x", \'y\']', '  a: {"k": "v"}', '  - "x"', '  a: ["x","y"]',
+                     '  - - "x"', '  - a: ["x"]', '  a: [["x"], {"k": ["y"]}]', '  a: {k: "v"}', "  'k'"):
             with self.subTest(line=line):
                 K.answer_config_yaml("general_settings:\n" + line + "\n", PINNED)
 
@@ -531,6 +561,9 @@ class ReaderTest(unittest.TestCase):
         self.assertNotEqual(key(auth), key(files(edited("  custom_auth: litellm_caller_auth.caller_auth\n", ""))))
         callback = files(CONFIG.replace('"otel"', '"otel' + nbsp + '"'))
         self.assertEqual(classify(callback).fallback, K.FALLBACK_CONFIG_UNPARSED)
+        # Unquoted, the name keeps the no-break space YAML keeps.
+        unquoted = files(CONFIG.replace('["otel", "prometheus", ', '[otel' + nbsp + ', "prometheus", '))
+        self.assertEqual(classify(unquoted).fallback, K.FALLBACK_CONFIG_UNPARSED)
 
     def test_a_quoted_or_nested_key_is_keyed(self):
         for config in (CONFIG.replace("  master_key:", '  "master_key":'),
