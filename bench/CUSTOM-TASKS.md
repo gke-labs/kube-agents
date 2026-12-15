@@ -179,6 +179,13 @@ check's `max_clock_skew_sec` after the last one before the stack returns, as
 installation's rate limit, so wait out a 429 or a rate-limited 403 within a bounded budget, as that file's
 `github_http` does (`RATE_LIMIT_BUDGET_S`), and let the apply fail past it.
 
+A stack that writes to the leased project's project repository declares `variable
+"project_repo_write_token_file"` beside `variable "project_repo"`. Where the install declares a project
+repository, the unit gets a token narrowed to that repository and `contents: write` alone, in a file that
+`TF_VAR_project_repo_write_token_file` names, and the repository as `TF_VAR_project_repo` (`owner/name`).
+Where it declares none, both stay unset, and a case that needs the repository should be refused at apply
+([`docs/ci-pool-projects.md`](../docs/ci-pool-projects.md#514-the-project-repository)).
+
 Declare each of these in your stack's `variables.tf` to receive it. An injected variable the stack
 does not declare is dropped with nothing but a log warning, so a missing declaration surfaces as a
 stack built with the wrong defaults rather than as an error. A variable the _task_ sets and the

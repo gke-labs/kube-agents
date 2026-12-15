@@ -914,6 +914,18 @@ PROW_BUILD_CLUSTER_PROJECT = "kube-agents-prow"
 # repository's issues needs `issues: read`. The installation's repository list
 # needs only `metadata: read`, so it would have passed the evals-6 case.
 GITHUB_ISSUES_URL = "https://api.github.com/repos/{repo}/issues?per_page=1&state=all"
+# The project repository's own record (docs/ci-pool-projects.md 5.14), read
+# with the same ledger-reader token for a project listed in
+# PROJECT_REPOS_FILE. The read needs only `metadata: read`, which is the
+# question: whether the shard's installation holds the repository at all. The
+# fixture token hack/ci-eval-pr.sh mints there is narrowed to it by name, so a
+# repository outside the installation refuses that mint on every lease.
+GITHUB_REPO_URL = "https://api.github.com/repos/{repo}"
+# Pool projects whose project repository is onboarded, one PROJECT_ID per
+# line; hack/ci-deploy.sh (EVAL_PROJECT_REPOS_FILE, project_repo_for_project)
+# reads the same file by the same rule, and a test holds the two together.
+PROJECT_REPOS_FILE = _ROOT / "hack" / "eval" / "project-repos.txt"
+PROJECT_REPO_SUFFIX = "-project"
 
 # The branch every GitOps repository must default to. submit_suggestion.py
 # prepare starts each remediation workspace from the repository's default
@@ -4663,6 +4675,62 @@ def _mint_ledger_token(
     return token, "ok", ""
 
 
+def listed_project_repo(project_id: str, path: Optional[Path] = None) -> Optional[str]:
+    """`gke-agentic/<project>-project` when project_id is listed in path, else None.
+
+    hack/ci-deploy.sh's project_repo_for_project, line for line: text after a
+    `#` and all whitespace are dropped, blank lines skipped, and the rest must
+    equal the project id. A missing file lists nothing. path defaults to
+    PROJECT_REPOS_FILE.
+    """
+    try:
+        text = (path or PROJECT_REPOS_FILE).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    if not project_id:
+        return None
+    # "\n" alone, as bash's `read` splits; splitlines() would also split on
+    # \v, \f and the Unicode separators.
+    for raw in text.split("\n"):
+        if "".join(raw.split("#", 1)[0].split()) == project_id:
+            return f"{GITOPS_REPO_ORG}/{project_id}{PROJECT_REPO_SUFFIX}"
+    return None
+
+
+def _read_project_repo(token: str, slug: str, where: str, timeout: int) -> Tuple[Optional[str], Optional[str]]:
+    """(failure detail, unread reason) for the ledger reader's view of the
+    project repository; both None when the installation holds it."""
+    request = urllib.request.Request(
+        GITHUB_REPO_URL.format(repo=slug),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "kube-agents-verify-ci-pool-project",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=_net_timeout(timeout)) as response:
+            response.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return (
+                f"{where} cannot see the project repository {slug} (404), and the project is listed "
+                f"in hack/eval/project-repos.txt. hack/ci-eval-pr.sh mints the planner fixture's token "
+                "there through this App, so every lease of this project would stop at that mint. An "
+                "organisation owner adds the repository to the same installation as the GitOps one "
+                "(and, until the Prow job mounts this App's key, to reader App 1's installation as well, "
+                "which is where the eval mints meanwhile; sections 5.4 and 5.14 of "
+                "docs/ci-pool-projects.md), or the project comes off the list. "
+                "(The same 404 covers a repository that does not exist.)"
+            ), None
+        if exc.code == 403 and (exc.headers or {}).get("x-ratelimit-remaining") == "0":
+            return None, f"GitHub rate-limited the read of the project repository {slug}"
+        return None, f"GitHub answered HTTP {exc.code} ({exc.reason}) to the read of the project repository {slug}"
+    except Exception as exc:  # timeout, DNS, blocked egress, untrusted CA
+        return None, f"Could not reach api.github.com to read the project repository {slug} ({type(exc).__name__}: {exc})"
+    return None, None
+
+
 def check_ledger_read_credential(project_id: str, timeout: int = 15) -> CheckResult:
     """Verify the credential the eval runner grades ledgers with can read this repo's issues.
 
@@ -4673,7 +4741,10 @@ def check_ledger_read_credential(project_id: str, timeout: int = 15) -> CheckRes
     the Prow runner, needing `issues: read`; `pull_request_opened` reads a
     remediation pull request the same way, needing `pull_requests: read`. This
     check covers the issues half. Nothing in the project implies it, and
-    nothing else here looks at it.
+    nothing else here looks at it. For a project listed in
+    hack/eval/project-repos.txt it also checks that the same installation holds
+    the project repository, where hack/ci-eval-pr.sh mints the planner
+    fixture's token: a repository left off it fails here, not on a lease.
 
     kube-agents-evals-6 is why this exists. It passed every other check, was
     registered, and redded the first pull request that leased it: the agent filed
@@ -4787,7 +4858,17 @@ def check_ledger_read_credential(project_id: str, timeout: int = 15) -> CheckRes
             f"({type(exc).__name__}: {exc}), so the eval runner's access is unknown; {remedy}"
         )])
 
-    return CheckResult(name, True, f"{where} can read {repo_slug}'s issues", warnings=warnings)
+    project_repo = listed_project_repo(project_id)
+    if project_repo is None:
+        return CheckResult(name, True, f"{where} can read {repo_slug}'s issues", warnings=warnings)
+    failure, unread = _read_project_repo(token, project_repo, where, timeout)
+    if failure:
+        return CheckResult(name, False, "Project repository not in the ledger installation", details=[failure], warnings=warnings)
+    if unread:
+        return CheckResult(name, True, f"{where} can read {repo_slug}'s issues", warnings=[*warnings, Unread(
+            f"{unread}, so whether the ledger installation holds it is unknown. Re-run when it clears"
+        )])
+    return CheckResult(name, True, f"{where} can read {repo_slug}'s issues and sees {project_repo}", warnings=warnings)
 
 
 def check_gemini_api_key(project_id: str) -> CheckResult:

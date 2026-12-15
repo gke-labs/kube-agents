@@ -1735,6 +1735,16 @@ AGENT_PULLS_RESET_PERMISSIONS='{"pull_requests":"write","contents":"write","issu
 # earns no token.
 BENCH_GITOPS_WRITE_VARIABLE="bench_gitops_write_token_file"
 BENCH_GITOPS_WRITE_MARKER_RE="^[[:space:]]*variable[[:space:]]+\"${BENCH_GITOPS_WRITE_VARIABLE}\"[[:space:]]*\\{"
+# The marker a stack declares to say that it writes to the leased project's
+# project repository (EVAL_PROJECT_REPO, below; docs/ci-pool-projects.md 5.14),
+# the planner-only repository the install declares with role project. Such a
+# unit gets a second token, contents: write only and narrowed to that one
+# repository by name, as TF_VAR_project_repo_write_token_file beside
+# TF_VAR_project_repo (start_project_write_token). The GitOps token above never
+# names the project repository, and this one never names the GitOps one.
+PROJECT_REPO_WRITE_VARIABLE="project_repo_write_token_file"
+PROJECT_REPO_WRITE_MARKER_RE="^[[:space:]]*variable[[:space:]]+\"${PROJECT_REPO_WRITE_VARIABLE}\"[[:space:]]*\\{"
+PROJECT_REPO_WRITE_PERMISSIONS='{"contents":"write"}'
 # The seeded slot whose cluster runs Config Connector
 # (bench/tf/fleet/config-connector.tf), and the Google service account with no
 # project role that the fleet creates there for an eval stack's
@@ -1949,6 +1959,16 @@ stack_writes_gitops() { # <task.yaml, relative to BENCH_DIR>
   [ -n "${stack}" ] && grep -qsE "${BENCH_GITOPS_WRITE_MARKER_RE}" "${BENCH_DIR}/tf/${stack}"/*.tf
 }
 
+# True when the case's stack declares PROJECT_REPO_WRITE_VARIABLE: it writes
+# to the leased project's project repository, and its unit gets that
+# repository's token (start_project_write_token). Read as stack_writes_gitops
+# reads its marker.
+stack_writes_project_repo() { # <task.yaml, relative to BENCH_DIR>
+  local stack
+  stack="$(task_stack "${BENCH_DIR}/$1")"
+  [ -n "${stack}" ] && grep -qsE "${PROJECT_REPO_WRITE_MARKER_RE}" "${BENCH_DIR}/tf/${stack}"/*.tf
+}
+
 # True when the stack creates a GKE cluster in the leased project. The install
 # scaffolds a Cluster Agent for every cluster in scope, so from the next
 # reconcile until the one after the stack's destroy that cluster is on the
@@ -1972,6 +1992,47 @@ collect_cluster_phase_gateway_log() {
   kubectl --context "${AGENT_CLUSTER_CONTEXT}" -n "${TARGET_NAMESPACE}" logs "deployment/${AGENT_SERVICE_NAME}-gateway" \
     --tail="${GATEWAY_LOG_TAIL_LINES}" 2>&1 \
     | last_bytes "${GATEWAY_LOG_MAX_BYTES}" "${ARTIFACT_DIR}/${EVAL_CLUSTER_PHASE_GATEWAY_LOG}" || true
+}
+
+# The renewer of a stack's write token (start_gitops_write_token,
+# start_project_write_token), run in the background: every
+# LEDGER_TOKEN_RENEW_SECONDS it mints <owner/repo>'s token again with
+# <permissions> and swaps it into <file>, until TERM or until <owner pid> is
+# gone. A failed renewal keeps the previous token and is tried again after
+# LEDGER_TOKEN_RENEW_RETRY_SECONDS, with one warning. Only ever run with `&`:
+# it ends with `exit`, which would end the caller's shell in the foreground.
+write_token_renewer() { # <label> <file> <owner/repo> <permissions JSON> <owner pid> <what>
+  local label="$1" file="$2" repo="$3" permissions="$4" owner="$5" what="$6" waited=0 failures=0
+  LEDGER_RESET_MINT_SCRATCH="${file}.mint"
+  # See stop_ledger_token_renewal: TERM ends a nap at once and a renewal
+  # command only once it has returned. The nap is the renewer's only job, so
+  # the trap ends it by job spec (`kill %%`) without a command substitution,
+  # and removes any scratch directory a mint in progress left behind.
+  trap 'kill %% 2>/dev/null || true; rm -rf "${LEDGER_RESET_MINT_SCRATCH}"; exit 0' TERM
+  while :; do
+    sleep "${LEDGER_TOKEN_RENEW_TICK_SECONDS}" &
+    wait $! 2>/dev/null || true
+    kill -0 "${owner}" 2>/dev/null || { rm -rf "${LEDGER_RESET_MINT_SCRATCH}"; exit 0; }
+    waited=$((waited + LEDGER_TOKEN_RENEW_TICK_SECONDS))
+    if [ "${waited}" -ge "${LEDGER_TOKEN_RENEW_SECONDS}" ]; then
+      if (umask 077 && forge_write_token "${repo}" "${permissions}" > "${file}.next" 2>/dev/null) \
+        && [ -s "${file}.next" ] \
+        && mv -f "${file}.next" "${file}"; then
+        if [ "${failures}" -gt 0 ]; then
+          echo "${what} (${label} renewal): renewed after ${failures} failed attempt(s)" >&2
+        fi
+        failures=0
+        waited=0
+      else
+        rm -f "${file}.next"
+        failures=$((failures + 1))
+        if [ "${failures}" -eq 1 ]; then
+          echo "WARNING: ${label}: could not renew the ${what}; the previous token stays in ${file} until it expires, and renewal is retried every ${LEDGER_TOKEN_RENEW_RETRY_SECONDS}s without repeating this warning." >&2
+        fi
+        waited=$((LEDGER_TOKEN_RENEW_SECONDS - LEDGER_TOKEN_RENEW_RETRY_SECONDS))
+      fi
+    fi
+  done
 }
 
 # The write token for a stack that writes to the leased GitOps repository:
@@ -2030,40 +2091,7 @@ start_gitops_write_token() { # <label> <file>
   fi
   GITOPS_WRITE_TOKEN_MINTED="yes"
   export TF_VAR_bench_gitops_write_token_file="${file}"
-  (
-    waited=0
-    failures=0
-    LEDGER_RESET_MINT_SCRATCH="${file}.mint"
-    # See stop_ledger_token_renewal: TERM ends a nap at once and a renewal
-    # command only once it has returned. The nap is the renewer's only job, so
-    # the trap ends it by job spec (`kill %%`) without a command substitution,
-    # and removes any scratch directory a mint in progress left behind.
-    trap 'kill %% 2>/dev/null || true; rm -rf "${LEDGER_RESET_MINT_SCRATCH}"; exit 0' TERM
-    while :; do
-      sleep "${LEDGER_TOKEN_RENEW_TICK_SECONDS}" &
-      wait $! 2>/dev/null || true
-      kill -0 "${owner}" 2>/dev/null || { rm -rf "${LEDGER_RESET_MINT_SCRATCH}"; exit 0; }
-      waited=$((waited + LEDGER_TOKEN_RENEW_TICK_SECONDS))
-      if [ "${waited}" -ge "${LEDGER_TOKEN_RENEW_SECONDS}" ]; then
-        if (umask 077 && forge_write_token "${EVAL_LEDGER_REPO}" "${AGENT_PULLS_RESET_PERMISSIONS}" > "${file}.next" 2>/dev/null) \
-          && [ -s "${file}.next" ] \
-          && mv -f "${file}.next" "${file}"; then
-          if [ "${failures}" -gt 0 ]; then
-            echo "GitOps write token (${label} renewal): renewed after ${failures} failed attempt(s)" >&2
-          fi
-          failures=0
-          waited=0
-        else
-          rm -f "${file}.next"
-          failures=$((failures + 1))
-          if [ "${failures}" -eq 1 ]; then
-            echo "WARNING: ${label}: could not renew the GitOps write token; the previous token stays in ${file} until it expires, and renewal is retried every ${LEDGER_TOKEN_RENEW_RETRY_SECONDS}s without repeating this warning." >&2
-          fi
-          waited=$((LEDGER_TOKEN_RENEW_SECONDS - LEDGER_TOKEN_RENEW_RETRY_SECONDS))
-        fi
-      fi
-    done
-  ) &
+  write_token_renewer "${label}" "${file}" "${EVAL_LEDGER_REPO}" "${AGENT_PULLS_RESET_PERMISSIONS}" "${owner}" "GitOps write token" &
   GITOPS_WRITE_TOKEN_RENEWER=$!
   echo "GitOps write token (${label}): minted from App ${EVAL_LEDGER_APP_ID}, narrowed to ${EVAL_LEDGER_REPO} and contents, pull_requests and issues write, in ${file}"
 }
@@ -2083,6 +2111,89 @@ stop_gitops_write_token() { # <file>
     unset TF_VAR_bench_gitops_write_token_file
   fi
   GITOPS_WRITE_TOKEN_MINTED=""
+}
+
+# The project repository's token for a stack that writes there: the ledger
+# App's, as the GitOps write token is, but narrowed to EVAL_PROJECT_REPO by name
+# and to PROJECT_REPO_WRITE_PERMISSIONS (contents: write) alone, written to
+# <file> with mode 0600 and exported as TF_VAR_project_repo_write_token_file,
+# with TF_VAR_project_repo (owner/name), and renewed as that token is
+# (write_token_renewer). The mint needs the project repository on the ledger
+# App's installation as well as the minter App's (docs/ci-pool-projects.md
+# 5.14), so a project is listed in hack/eval/project-repos.txt only once both
+# hold it.
+#
+# A project with no project repository (EVAL_PROJECT_REPO empty: not listed,
+# a local EVAL_GITOPS_REPO, the GitLab forge) mints nothing, exports nothing
+# and returns 0 with a line saying so: the unit runs, and a case whose plant
+# needs the repository is refused by the stack at apply. Otherwise returns as
+# start_gitops_write_token does: LEDGER_MINT_RETRYABLE on a transient failure
+# (PROJECT_WRITE_TOKEN_LAST_FAILURE holds its last line), 1 on any other, and
+# the unit does not run. Without the App key, a
+# TF_VAR_project_repo_write_token_file the environment already sets is used as
+# it is.
+start_project_write_token() { # <label> <file>
+  local label="$1" file="$2" owner="${BASHPID:-$$}" minted rc=0 diagnostics
+  PROJECT_WRITE_TOKEN_RENEWER=""
+  PROJECT_WRITE_TOKEN_LAST_FAILURE=""
+  PROJECT_WRITE_TOKEN_MINTED=""
+  if [ "${EVAL_FORGE_KIND:-github}" = "gitlab" ] && [ -n "${EVAL_PROJECT_REPO:-}" ]; then
+    echo "WARNING: Project repo write token (${label}): a project repository is set on a GitLab run, which declares none; the unit does not run." >&2
+    return 1
+  fi
+  if [ -z "${EVAL_PROJECT_REPO:-}" ]; then
+    echo "Project repo write token (${label}): PROJECT_ID=${PROJECT_ID:-unset} has no project repository on this install (hack/eval/project-repos.txt); nothing minted, and a case that plants there is refused by its stack"
+    return 0
+  fi
+  if [ -z "${EVAL_LEDGER_APP_KEY_FILE:-}" ]; then
+    if [ -n "${TF_VAR_project_repo_write_token_file:-}" ]; then
+      export TF_VAR_project_repo="${EVAL_PROJECT_REPO}"
+      echo "Project repo write token (${label}): EVAL_LEDGER_APP_KEY_FILE is unset; the stack uses the file that TF_VAR_project_repo_write_token_file names"
+      return 0
+    fi
+    echo "WARNING: Project repo write token (${label}): EVAL_LEDGER_APP_KEY_FILE and TF_VAR_project_repo_write_token_file are both unset, so the stack has no token to write to ${EVAL_PROJECT_REPO} with; the unit does not run." >&2
+    return 1
+  fi
+  diagnostics="$(mktemp)"
+  minted="$(forge_write_token "${EVAL_PROJECT_REPO}" "${PROJECT_REPO_WRITE_PERMISSIONS}" 2>"${diagnostics}")" || rc=$?
+  cat "${diagnostics}" >&2
+  if [ "${rc}" -ne 0 ]; then
+    PROJECT_WRITE_TOKEN_LAST_FAILURE="$(tail -n 1 "${diagnostics}")"
+    rm -f "${diagnostics}"
+    echo "WARNING: Project repo write token (${label}): App ${EVAL_LEDGER_APP_ID} could not mint contents: write narrowed to ${EVAL_PROJECT_REPO}; the unit does not run. A 404 or 422 above means the App's installation does not hold that repository (docs/ci-pool-projects.md 5.14)." >&2
+    if [ "${rc}" -eq "${LEDGER_MINT_RETRYABLE}" ]; then
+      return "${LEDGER_MINT_RETRYABLE}"
+    fi
+    return 1
+  fi
+  rm -f "${diagnostics}"
+  if ! (umask 077 && printf '%s\n' "${minted}" > "${file}"); then
+    echo "WARNING: Project repo write token (${label}): could not write ${file}; the unit does not run." >&2
+    rm -f "${file}"
+    return 1
+  fi
+  PROJECT_WRITE_TOKEN_MINTED="yes"
+  export TF_VAR_project_repo_write_token_file="${file}" TF_VAR_project_repo="${EVAL_PROJECT_REPO}"
+  write_token_renewer "${label}" "${file}" "${EVAL_PROJECT_REPO}" "${PROJECT_REPO_WRITE_PERMISSIONS}" "${owner}" "project repo write token" &
+  PROJECT_WRITE_TOKEN_RENEWER=$!
+  echo "Project repo write token (${label}): minted from App ${EVAL_LEDGER_APP_ID}, narrowed to ${EVAL_PROJECT_REPO} and contents write, in ${file}"
+}
+
+# Ends the renewer and removes the file, as stop_gitops_write_token does, and
+# unsets TF_VAR_project_repo. A developer's own
+# TF_VAR_project_repo_write_token_file stays as the environment set it.
+stop_project_write_token() { # <file>
+  if [ -n "${PROJECT_WRITE_TOKEN_RENEWER:-}" ]; then
+    kill "${PROJECT_WRITE_TOKEN_RENEWER}" 2>/dev/null || true
+    wait "${PROJECT_WRITE_TOKEN_RENEWER}" 2>/dev/null || true
+  fi
+  PROJECT_WRITE_TOKEN_RENEWER=""
+  rm -rf "$1" "$1.next" "$1.mint"
+  if [ -n "${PROJECT_WRITE_TOKEN_MINTED:-}" ]; then
+    unset TF_VAR_project_repo_write_token_file
+  fi
+  unset TF_VAR_project_repo
+  PROJECT_WRITE_TOKEN_MINTED=""
 }
 
 # The other inputs of a writing stack, exported in its unit only, after
@@ -2265,6 +2376,20 @@ eval_gitops_repo() { # <project-id>
   [ -n "${body}" ] || return 1
   eval "${body}"
   gitops_repo_for_project "$1"
+}
+
+# The project repository hack/ci-deploy.sh declares on the install for
+# <project-id>, beside its GitOps repository <owner/name>: printed only when
+# the project is listed in that script's EVAL_PROJECT_REPOS_FILE, so the
+# deploy and the resets name the same repository or none. Lifted, list name
+# included, as gitops_repo_for_project is.
+eval_project_repo() { # <project-id> <GitOps owner/name>
+  local body
+  eval "$(sed -n 's/^\(EVAL_PROJECT_REPOS_FILE=.*\)$/\1/p' "${SCRIPT_DIR}/ci-deploy.sh")"
+  body="$(sed -n '/^project_repo_for_project() {/,/^}$/p' "${SCRIPT_DIR}/ci-deploy.sh")"
+  [ -n "${EVAL_PROJECT_REPOS_FILE:-}" ] && [ -n "${body}" ] || return 1
+  eval "${body}"
+  project_repo_for_project "$1" "$2"
 }
 
 eval_gitlab_project() { # <project-id>
@@ -2523,6 +2648,47 @@ reset_agent_pulls() { # <label>  -> 0 when the repository is clean, non-zero whe
   [ -n "${out}" ] && printf '%s\n' "${out}" | sed "s/^/Agent pulls reset (${label}): /"
   if [ "${rc}" -ne 0 ]; then
     echo "WARNING: Agent pulls reset (${label}): the helper exited ${rc}; the repository is not clean (${record}), and a unit that requests a pull request does not run on it." >&2
+    return 1
+  fi
+  return 0
+}
+
+# The project repository's half of the reset, at lease time: the files the
+# planner fixture plants there (PROJECT_PLANTED_FILES in the helper), deleted
+# when they carry the stack label and read back, with a token minted narrowed
+# to EVAL_PROJECT_REPO and PROJECT_REPO_WRITE_PERMISSIONS (contents: write)
+# alone; no pull request or branch there is read. The fixture's apply is to
+# rewrite or remove the same files in each unit, so this is for a run killed
+# before its destroy. Skipped, with a line, where the install declares no
+# project repository. Like the lease-time pulls reset, a failure is a warning
+# and the run goes on. Returns 0 when the files are gone.
+reset_project_repo() { # <label>
+  local label="$1" token out rc=0 slug record diagnostics mint_rc=0
+  if [ -z "${EVAL_PROJECT_REPO:-}" ]; then
+    echo "Project repo reset (${label}): skipped, PROJECT_ID=${PROJECT_ID:-unset} has no project repository on this install (hack/eval/project-repos.txt)"
+    return 0
+  fi
+  if [ -z "${EVAL_LEDGER_APP_KEY_FILE:-}" ]; then
+    echo "Project repo reset (${label}): skipped, EVAL_LEDGER_APP_KEY_FILE is unset; ${EVAL_PROJECT_REPO} keeps whatever a stack left"
+    return 0
+  fi
+  diagnostics="$(mktemp)"
+  token="$(forge_write_token "${EVAL_PROJECT_REPO}" "${PROJECT_REPO_WRITE_PERMISSIONS}" 2>"${diagnostics}")" || mint_rc=$?
+  cat "${diagnostics}" >&2
+  rm -f "${diagnostics}"
+  if [ "${mint_rc}" -ne 0 ]; then
+    echo "WARNING: Project repo reset (${label}): App ${EVAL_LEDGER_APP_ID} could not mint contents: write narrowed to ${EVAL_PROJECT_REPO}. A 404 or 422 above means the App's installation does not hold that repository (docs/ci-pool-projects.md 5.14)." >&2
+    return 1
+  fi
+  slug="$(printf '%s' "${label}" | tr -c 'A-Za-z0-9._-' '_')"
+  record="${ARTIFACT_DIR}/agent-pulls-reset/project-${slug}.json"
+  # The token rides in the environment of this one process, never on argv.
+  out="$(AGENT_PULLS_RESET_TOKEN="${token}" python3 "${SCRIPT_DIR}/ci_reset_agent_pulls.py" \
+    --role project --repo "${EVAL_PROJECT_REPO}" --project "${PROJECT_ID}" --build "${BUILD_ID:-local}" \
+    --scope "${label}" --record "${record}" 2>&1)" || rc=$?
+  [ -n "${out}" ] && printf '%s\n' "${out}" | sed "s/^/Project repo reset (${label}): /"
+  if [ "${rc}" -ne 0 ]; then
+    echo "WARNING: Project repo reset (${label}): the helper exited ${rc}; a planted file may be left in ${EVAL_PROJECT_REPO} (${record})." >&2
     return 1
   fi
   return 0
@@ -3528,6 +3694,13 @@ if [ "${EVAL_FORGE_KIND}" = "gitlab" ]; then
 else
   EVAL_LEDGER_REPO="$(eval_gitops_repo "${PROJECT_ID:-}" 2>/dev/null)" || EVAL_LEDGER_REPO=""
 fi
+# The project repository, under the conditions hack/ci-deploy.sh declares one
+# (a listed project on the GitHub forge, with no EVAL_GITOPS_REPO): empty
+# otherwise, and then no unit mints for it or resets it.
+EVAL_PROJECT_REPO=""
+if [ "${EVAL_FORGE_KIND}" = "github" ] && [ -z "${EVAL_GITOPS_REPO:-}" ] && [ -n "${EVAL_LEDGER_REPO}" ]; then
+  EVAL_PROJECT_REPO="$(eval_project_repo "${PROJECT_ID:-}" "${EVAL_LEDGER_REPO}" 2>/dev/null)" || EVAL_PROJECT_REPO=""
+fi
 
 # ─── The leased project's fixtures, in their designed state? ─────────────────
 # scan_lease_fixtures (section 2, beside the fleet kubeconfigs it reads); run
@@ -3543,6 +3716,7 @@ profile_begin "lease resets: ledgers, agent pulls, scope exclusion, scheduled au
 reset_audit_ledgers "lease"
 reset_agent_pulls "lease" || echo "WARNING: Agent pulls reset (lease): the repository is not clean; every unit of a case that requests a pull request runs its own reset first and does not run when that fails too." >&2
 probe_gitlab_ledger_path "lease" || exit 1
+reset_project_repo "lease" || echo "WARNING: Project repo reset (lease): the project repository may hold a planted file; a stack that plants there rewrites or removes its own at apply." >&2
 # A scope a killed run left excluded (scope_exclude_restore, above), put back
 # before anything is graded. A restore that does not settle stops the run: every
 # case on the excluded slots would grade an install without their Cluster Agent.
@@ -7040,12 +7214,37 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
     fi
     export_writing_stack_inputs "${name} rep ${rep}"
   fi
+  # The same for a stack that writes to the project repository, with its own
+  # token (start_project_write_token): contents write on that repository alone.
+  # A project without one runs the unit with neither input set.
+  local project_token_file="${STATE_DIR}/${name}.rep${rep}.project-token" project_writer=""
+  if stack_writes_project_repo "${task}"; then
+    project_writer="yes"
+    local project_rc=0
+    start_project_write_token "${name} rep ${rep}" "${project_token_file}" || project_rc=$?
+    if [ "${project_rc}" -ne 0 ]; then
+      local project_infra=""
+      if [ "${project_rc}" -eq "${LEDGER_MINT_RETRYABLE}" ]; then
+        project_infra="the project repo write token could not be minted before launch: ${PROJECT_WRITE_TOKEN_LAST_FAILURE:-the mint printed no diagnostic}"
+      fi
+      stop_project_write_token "${project_token_file}"
+      if [ -n "${gitops_writer}" ]; then
+        stop_gitops_write_token "${gitops_token_file}"
+        unset_writing_stack_inputs
+      fi
+      skip_unit "${task}" "${name}" "${rep}" "${streams}" "${has_stack}" "did not run: no project repo write token for its stack" "${project_infra}"
+      return 0
+    fi
+  fi
   local token_file="${STATE_DIR}/${name}.rep${rep}.ledger-token"
   start_ledger_token_renewal "${name} rep ${rep}" "${token_file}"
   start="$(_now_ms)"
   (cd "${BENCH_DIR}" && KUBE_AGENTS_TIMING_FILE="${timing}" KUBE_AGENTS_SHAPE_FILE="${shape}" KUBE_AGENTS_EVAL_RUN_FILE="${eval_run}" KUBE_AGENTS_WORKER_MEMORY_FILE="${worker_memory}" KUBE_AGENTS_PRIOR_PRS_FILE="${prior_prs}" uv run devops-bench "${run_task}" --agent-type kubeagents 2>&1 | _ts_lines > "${log}") || true
   end="$(_now_ms)"
   stop_ledger_token_renewal "${token_file}"
+  if [ -n "${project_writer}" ]; then
+    stop_project_write_token "${project_token_file}"
+  fi
   if [ -n "${gitops_writer}" ]; then
     stop_gitops_write_token "${gitops_token_file}"
     unset_writing_stack_inputs
