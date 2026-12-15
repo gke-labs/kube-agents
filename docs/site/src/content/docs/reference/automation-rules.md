@@ -186,7 +186,8 @@ the broker also runs deterministic git risk classification (`proposal-risk-label
 
 A pull request that carries a label and no longer qualifies loses it when re-evaluated, which
 includes after the switch is turned back to `off` or if a pull request is retargeted. A change of
-switch value swaps one label for the other. While the autonomy dial is below Auto-merge, or
+switch value swaps one label for the other. A green `kube-agents/auto-merge` commit status on the
+current head is set to pending at the same re-evaluation, label or no label. While the autonomy dial is below Auto-merge, or
 [draft mode](/kube-agents/reference/security-and-iam/#draft-mode) is on, `kube-agents:auto-merge`
 is held back and a carried one comes off. The broker reads all of this
 itself, verifies the head commit SHA before and after applying labels, and refuses any caller request
@@ -200,7 +201,7 @@ queue), rather than merging on the `kube-agents:auto-merge` label alone.
 GitHub, GitLab, and Bitbucket branch protection cannot exempt pull requests from required human approvals by path or label. GitHub auto-merge and merge queues also enforce required review counts even for ruleset bypass actors. Unattended `max_risk` auto-merge therefore requires a dedicated zero-approval `dev` or `test` branch or repository gated on CI and the `kube-agents/auto-merge` commit status.
 
 Commit statuses (`kube-agents/risk` and `kube-agents/auto-merge`) are posted on GitHub, Gitea, GitLab, Bitbucket Cloud, and Bitbucket Data Center. Pull request labels are applied only on GitHub and Gitea. Bitbucket has no labels, and on GitLab a `/label` line in a comment or a description sets a
-label, so no label there is kube-agents' alone. Under `practice` the label is the whole effect:
+label, so no label there is kube-agents' alone. Under `practice` the label is the only signal kube-agents grants:
 compare the pull requests that carry it with the ones your team merged. Under `on` your pipeline may
 merge a pull request that carries `kube-agents:auto-merge` or a green `kube-agents/auto-merge` commit status. kube-agents merges nothing in either
 mode.
