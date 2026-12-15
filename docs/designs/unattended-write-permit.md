@@ -219,7 +219,19 @@ holds no trigger claim. The proof is a run that a built-in schedule starts.
   (row 13); the ref cases of row 7: the schedule's prefix with `refs/heads/` in front and a
   confirmed permit, a ref with `..` (for example `platform-agent/schedule/<stream>/../x`), and
   a stream name with a character that the check of row 7 refuses; a forge kind that the broker
-  does not know (row 13); a `proposal-create` with no pinned base branch (row 16).
+  does not know (row 13); a repository whose CODEOWNERS names the install's forge login as a
+  user (row 13; an owner that is a team, a group, a role or an email is not compared with the
+  login); a `proposal-create` with no pinned base branch (row 16).
+- A pin of the state of today, as a conformance row with its mutations: the broker sends no
+  approving review and no merge as the install's forge login. No verb of the version-control
+  route and no write call of a forge adapter is a merge, an approving review, or a call that
+  arms the forge's own auto-merge or merge queue, and the exec route's list has no forge CLI,
+  `git` or `curl`. The reserved auto-merge label and status of row 13 are not in this row. The
+  row reads the verb tables, the write calls and the text constants of the forge adapters, their
+  GraphQL documents and command lines, and the exec route's list. It goes red when a change adds
+  such a sender in a form and under a name that it reads. A sender under another name or in
+  another form passes it, and so do a write whose path the source does not fix in full and a
+  forge call that the broker makes outside the adapters. It is no rule on a request.
 - Mint refusals, as Go tests: a pool pod; a child of an opted-in run.
 
 ## What stays out
@@ -289,19 +301,20 @@ install pins the broker's, the dispatcher's or a profile worker's image apart; w
 has a built-in or canary row; how the API server and the Helm step treat a stored override entry
 that has `writes` and no `suspend` after a rollback applies the older CRD.
 
-Step 1 of [Version skew](#version-skew) does not name two cases of the [Proof](#proof) list in
-each list of its rules. The pinned base of row 16 is in neither list. The forge kind of row 13 is
-in the list of rows that the broker holds, and not in the merge order. The sentence of step 1 on
-each broker case of that list covers both.
+Step 1 of [Version skew](#version-skew) does not name three cases of the [Proof](#proof) list in
+each list of its rules. The pinned base of row 16 is in neither list. The forge kind of row 13 and
+the CODEOWNERS file of row 13 are in the list of rows that the broker holds, and not in the merge
+order. The sentence of step 1 on each broker case of that list covers the three. The pin of the
+state of today is no broker case: it refuses nothing.
 
 The answer of 2026-12-11 is recorded in rows 4, 11, 13, 15, 16 and 17. Sentences in the head of this
 document, in the intro of [Decisions](#decisions), in row 3, in "The older child issue (#5946)", in
 [Version skew](#version-skew), in [Proof](#proof) and in this section follow these rows.
 The "Where" cells of rows 4, 13, 15 and 16, the steps of [Version skew](#version-skew) and the
 [Proof](#proof) list do not yet name these parts of it: the policy for the ConfigMap of the table, the field
-for the account, the bound on the reads, the two checks of row 13, and the test of row 16.
+for the account, the bound on the reads, and the test of row 16.
 Step 1 of [Version skew](#version-skew) names rows 13 and 15 by their numbers. The item "Merge" of
 [What stays out](#what-stays-out) is not changed for the two checks. The repository list of an
 entry is in the lane of [Proof](#proof), and in no "Where" cell and no step of
-[Version skew](#version-skew). The statement of row 13 on the CODEOWNERS file is from a word search of
-the code on `main` at `8845d0a3f`.
+[Version skew](#version-skew). The statement of row 13 that the broker reads no CODEOWNERS file is
+from a word search of the code on `main` at `8845d0a3f`.

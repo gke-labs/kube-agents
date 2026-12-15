@@ -67,9 +67,16 @@ type credRig struct {
 
 func startCredRig(t *testing.T, tweak func(*Config)) *credRig {
 	t.Helper()
+	return startCredRigTo(t, RouteSession, tweak)
+}
+
+// startCredRigTo is startCredRig on an install whose default addressee is
+// defaultAddressee.
+func startCredRigTo(t *testing.T, defaultAddressee string, tweak func(*Config)) *credRig {
+	t.Helper()
 	seed := filepath.Join(t.TempDir(), "seed")
 	pub := writeSessionSeed(t, seed)
-	r, spawn := startRigWithSpawnerCap(t, RouteSession, 0, func(c *Config) {
+	r, spawn := startRigWithSpawnerCap(t, defaultAddressee, 0, func(c *Config) {
 		c.MintRunClaims, c.SessionClusterView, c.CredentialProxyURL = true, true, "http://credential-proxy:8080"
 		c.SessionSigningSeedFile = seed
 		c.TaskDeadline = 30 * time.Minute

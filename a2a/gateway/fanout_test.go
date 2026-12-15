@@ -1167,17 +1167,9 @@ func TestASessionCommandSteerDuringAFanOutIsRefused(t *testing.T) {
 func TestABareSessionCommandDuringAFanOutIsTruthful(t *testing.T) {
 	t.Parallel()
 	r, spawn := startBatchRig(t, 2)
-	ctx := context.Background()
 	conv := "discord:g1/t-fanout-bare-session"
 	fanOut(t, r, spawn, conv, platformTask("one"), platformTask("two"))
-	rec, err := r.g.reg.Get(ctx, conv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec.SessionRouted = false
-	if err := r.g.reg.Put(ctx, rec); err != nil {
-		t.Fatal(err)
-	}
+	putRecord(t, r, conv, func(rec *SessionRecord) { rec.SessionRouted = false })
 	sessionRigTurn(r, conv, "bare-1", "/session")
 	want := fmt.Sprintf(noticeSessionOnDuringFanOut, 2, "platform")
 	waitFor(t, "the fan-out reply", postedContaining(r, want))

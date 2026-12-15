@@ -1417,6 +1417,12 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			return true
 		}
 	}
+	// An event trigger's run is also kept in EVENT_REPORTS, best effort: the
+	// record is for readers, nothing waits on it, and a failed write is
+	// logged and never redelivered (recordEventReport).
+	if recordsEventRun(rec, ref, muted) {
+		g.recordEventReport(ctx, rec, ref, taskID, s, result)
+	}
 
 	// The terminal's chat message is its mark alone, with no fallback; a
 	// terminal without one takes the default (applyTerminalMark), drawn below
