@@ -157,8 +157,10 @@
 #      miss shape the seat counts as the case's own; this file never lists a
 #      presubmit case twice. pdb-remediation-pr took the remediation roster
 #      line on 2026-10-14 (#2016 step 4), was demoted back to this file on
-#      2026-10-17 (#3120) and returned to the presubmit file and the roster
-#      on 2026-10-26 after #3145; rca-remediation-pr below stays nightly.
+#      2026-10-17 (#3120), returned to the presubmit file and the roster
+#      on 2026-10-26 after #3145, and is in this file again since
+#      2026-12-15 (#9784, its line in the sorted section);
+#      rca-remediation-pr below stays nightly.
 ./tasks/chat-routing-board-read/task.yaml
 
 # #1023's incident-triage probe, incident-triage-oom-event-probe, was listed

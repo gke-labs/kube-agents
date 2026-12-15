@@ -241,7 +241,8 @@
 # seeds its own spent branch, so no fixture and no seeded cluster. It opens
 # two pull requests a repetition on the leased *-infra repository through
 # submit-suggestion, so it requests a pull request (the presubmit's one such
-# case until pdb-remediation-pr returned on 2026-10-26): its three
+# case, as it was before pdb-remediation-pr's return of 2026-10-26 and is
+# again since that case left on 2026-12-15, #9784): its three
 # repetitions run in the fan-out's second phase, one at a time after every
 # other unit, each after the repository reset and, on
 # the inject lane, the GitHub-write settle. Priced at 1000s in
@@ -262,7 +263,8 @@
 # roster 2026-09-02 (#1171, closed 2026-09-08; the bar then lived on #2013
 # step 3), nightly 2026-09-22 to 2026-09-29, held out here 2026-09-29 to
 # 2026-11-02. One of the presubmit cases that write to GitHub, with
-# pdb-remediation-pr and vcs-spent-branch-reuse above, and one of the two
+# vcs-spent-branch-reuse above (and pdb-remediation-pr until 2026-12-15,
+# #9784), and one of the two
 # that write a ledger, with consistency-drift-outlier above: the minted
 # token, the cloned *-infra workspace, the ledger write; it requests no pull
 # request, so it runs in the first phase, its three repetitions one after

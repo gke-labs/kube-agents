@@ -1361,10 +1361,12 @@ class SeatBarTest(unittest.TestCase):
         # which is a c-slot finding of its own.
         # (vcs-spent-branch-reuse lists no role, so the scan's declared-intent
         # note assertion, anywhere in the catalog, cleared its entry.)
-        self.assertTrue(all(len(entry) == 4 for entry in SEAT_BAR_EXEMPT))
         doc = {"verification_spec": [{"name": "o", "role": "objective", "check": {
             "type": "report_contains", "required_phrases": ["seeded-b"]}}]}
-        self.assertEqual(sorted(r for r, _ in self.findings_for(doc, requests=True, repository_roles=set())), ["c-repository", "c-slot"])
+        findings = sorted(r for r, _ in self.findings_for(doc, requests=True, repository_roles=set()))
+        self.assertEqual(findings, ["c-repository", "c-slot"])
+        exempt = {("a-case", "c-repository")}  # as test_every_roster_case_clears_c_and_d_or_is_exempt keys them
+        self.assertEqual([r for r in findings if ("a-case", r) not in exempt], ["c-slot"])
 
     def test_a_pull_request_into_the_pool_repository_needs_a_repository_assertion(self):
         doc = {"fixtures": ["no-pdb-workload"], "verification_spec": [
@@ -1580,7 +1582,11 @@ class PresubmitWallTimeTest(unittest.TestCase):
             base = eval_rosters.presubmit_wall_estimate()
         self.assertEqual(with_seat["phase one"], base["phase one"])
         self.assertEqual(with_seat["phase two"], base["phase two"])
-        self.assertEqual(base["deferred tail"], 0)
+        # What runs past both phases: the deferred chain from DEFERRED_READY_SECONDS at its own
+        # per-repetition price, less the phases it runs beside, and never below zero. Since
+        # pdb-remediation-pr left the presubmit (#9784), phase two no longer outlasts it.
+        chain_end = eval_rosters.DEFERRED_READY_SECONDS + with_seat["repetitions"] * sum(deferred.values())
+        self.assertEqual(with_seat["deferred tail"], max(0, chain_end - (base["phase one"] + base["phase two"])))
         self.assertEqual(with_seat["total"], base["total"] + with_seat["deferred tail"])
         self.assertEqual(with_seat["deferred"], sorted(deferred))
         with mock.patch.object(eval_rosters, "parse_deferred_cases", return_value={}):

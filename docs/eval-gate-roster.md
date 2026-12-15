@@ -713,13 +713,15 @@ erroring verifier or an empty record is a rung-1–3 red for every case, admitte
 graded miss on the canary's seat (no ledger URL or the planted binding skipped) was reported as
 UNSTABLE and "(held out)" and blocked nothing until its roster line on 2026-11-02; since then it
 arms rung 4 like any roster case. pdb-remediation-pr's (no pull request URL in the
-final answer) arms rung 4 like any roster case, as it did from 2026-10-14 until its demotion to
-the nightly on 2026-10-17 (#3120) and again since 2026-10-26. From 2026-10-17 until 2026-10-23
+final answer) armed rung 4 like any roster case from 2026-10-14 until its demotion to the
+nightly on 2026-10-17 (#3120) and again from 2026-10-26 until its demotion of 2026-12-15
+(#9784); it is nightly-only since. From 2026-10-17 until 2026-10-23
 the submit-suggestion path was not in the presubmit at all; since then `vcs-spent-branch-reuse`,
 on the roster, opens two pull requests a repetition through it on the leased `*-infra`
 repository, so a change that breaks that path is a rung-4 red on the pull request that introduces
-it, or a rung-1–3 red when the verifier errors. Since 2026-10-26 a remediation is graded there
-too: a pdb-remediation-pr fix that never becomes a pull request is a rung-4 red. What
+it, or a rung-1–3 red when the verifier errors. From 2026-10-26 until 2026-12-15 a remediation
+was graded there too (a pdb-remediation-pr fix that never became a pull request was a rung-4
+red); since its demotion (#9784) that is nightly-only again. What
 `rca-remediation-pr` alone grades, the RCA delegation chain ending in a pull request, is still
 nightly-only, so it is first seen by the next nightly that finishes grading. The eval crew took
 that trade with the policy. The ledger path blocks since 2026-10-26: consistency-drift-outlier,
@@ -988,7 +990,8 @@ presubmit. pdb-remediation-pr was on the roster from 2026-10-14
 2026-10-17 ([#3120](https://github.com/gke-labs/kube-agents/issues/3120)), and while it was, its
 collapse redded the lane's verdict. From then until 2026-10-23 no lane case was on the roster and
 rung 4 was disarmed on the lane; `vcs-spent-branch-reuse` took its roster line that day and
-pdb-remediation-pr took its own back on 2026-10-26, so both arm rung 4 there,
+pdb-remediation-pr took its own back on 2026-10-26 and lost it again on 2026-12-15 (#9784), so
+`vcs-spent-branch-reuse` alone arms rung 4 there, pdb-remediation-pr runs held out,
 `vcs-review-feedback-read-back` is held out, and rungs 1 to 3 red the lane like every case. GitLab
 runs on demand (`/test pull-kube-agents-smoke-test-gitlab`) and nightly, not as a blocking
 presubmit: the agent goes through the same forge abstraction on both forges, so the GitHub

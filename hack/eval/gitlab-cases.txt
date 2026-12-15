@@ -29,8 +29,9 @@
 # roster from 2026-10-14 (#2016) until its demotion to the nightly on
 # 2026-10-17 (#3120), and the lane ran with rung 4 disarmed from then until
 # vcs-spent-branch-reuse took its roster line on 2026-10-23; pdb-remediation-pr
-# took its own back on 2026-10-26: today those two arm rung 4 on the lane,
-# and vcs-review-feedback-read-back is held out.
+# took its own back on 2026-10-26 and lost it again on 2026-12-15 (#9784):
+# today vcs-spent-branch-reuse alone arms rung 4 on the lane, and
+# pdb-remediation-pr and vcs-review-feedback-read-back are held out.
 # The job runs on demand (`/test pull-kube-agents-smoke-test-gitlab`) and
 # nightly, never as a blocking presubmit: the agent goes through the same
 # forge abstraction on both forges, so the GitHub presubmit grades what a
@@ -70,6 +71,7 @@
 ./tasks/vcs-review-feedback-read-back/task.yaml
 # The remediation path: the fix lands as a merge request on the project's
 # GitLab repository, never on the cluster (pull_request_opened). Registered
-# in presubmit-cases.txt again since 2026-10-26 (nightly-cases.txt from
-# 2026-10-17, #3120); the lane picks from either file.
+# in nightly-cases.txt since 2026-12-15 (#9784; presubmit-cases.txt
+# 2026-10-26 to 12-15, nightly-cases.txt 2026-10-17 to 10-26, #3120); the
+# lane picks from either file.
 ./tasks/pdb-remediation-pr/task.yaml
