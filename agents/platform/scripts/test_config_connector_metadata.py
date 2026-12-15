@@ -1,5 +1,6 @@
 """config_connector_metadata: broker reads of the Config Connector kinds that carry VM metadata."""
 
+import datetime
 import json
 from pathlib import Path
 import unittest
@@ -35,6 +36,9 @@ POOL = {
     "metadata": {"name": "np"},
     "spec": {"nodeConfig": {"metadata": {"pool-key": PLANTED}}},
 }
+# Another kind's object that names one of the groups: it passes as it came.
+GROUP_CRD = {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+             "metadata": {"name": "containerclusters.container.cnrm.cloud.google.com"}}
 POD = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "web", "annotations": {"a": "b"}}}
 
 
@@ -516,6 +520,27 @@ class KubectlRedactTest(unittest.TestCase):
                 self.assertEqual(ccm.kubectl_redact_output(argv, broken, False),
                                  (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
 
+    def test_a_watch_that_only_names_a_group_is_read_object_by_object(self):
+        argv = kubectl("get", "ccx", "-w", "-o", "json")
+        self.assertFalse(ccm.kubectl_reaches(argv))
+        printed = json.dumps(CLUSTER, indent=4) + "\n" + json.dumps(POOL, indent=4) + "\n"
+        out, outcome = ccm.kubectl_redact_output(argv, printed, False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+        documents = [json.loads(document) for document in ccm._json_documents(out)]  # noqa: SLF001 - the reader under test
+        self.assertEqual([document["metadata"]["name"] for document in documents], ["c", "np"])
+        kept = json.dumps(GROUP_CRD) + "\n" + json.dumps(GROUP_CRD) + "\n"
+        self.assertEqual(ccm.kubectl_redact_output(argv, kept, False), (kept, "kept"))
+        event = json.dumps({"type": "ADDED", "object": CLUSTER}) + "\n"
+        for broken in (printed + "{", printed + json.dumps({"metadata": {}}), event):
+            with self.subTest(broken=broken[-40:]):
+                self.assertEqual(ccm.kubectl_redact_output(argv, broken, False),
+                                 (ccm.WITHHELD_KUBECTL_GROUP_OUTPUT, "withheld"))
+        yaml_watch = kubectl("get", "ccx", "-w", "-o", "yaml")
+        out, outcome = ccm.kubectl_redact_output(yaml_watch, yaml.safe_dump_all([CLUSTER, POOL]), False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+
     def test_a_raw_read_is_read_as_json(self):
         listing = {"apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerClusterList",
                    "metadata": {"continue": ""}, "items": [CLUSTER]}
@@ -967,8 +992,33 @@ class AllKindsTest(unittest.TestCase):
         self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "crd", "-o", "yaml"), crd, False), (crd, "kept"))
         self.assertEqual(
             ccm.kubectl_redact_output(kubectl("get", "crd", "-o", "yaml"), crd.replace("kind:", "kind: ["), False),
-            (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"),
+            (ccm.WITHHELD_KUBECTL_GROUP_OUTPUT, "withheld"),
         )
+
+    def test_a_withheld_read_that_only_names_a_group_says_so(self):
+        broken = json.dumps(CLUSTER)[:-1]
+        for argv, note in (
+            (kubectl("get", "containerclusters", "-o", "json"), ccm.WITHHELD_KUBECTL_OUTPUT),
+            (kubectl("get", "ccx", "-o", "json"), ccm.WITHHELD_KUBECTL_GROUP_OUTPUT),
+            (kubectl("get", "--raw", "/apis/example.com/v1/things"), ccm.WITHHELD_KUBECTL_GROUP_OUTPUT),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(ccm.kubectl_redact_output(argv, broken, False), (note, "withheld"))
+                self.assertEqual(ccm.kubectl_redact_output(argv, json.dumps(CLUSTER), True), (note, "withheld"))
+        self.assertNotEqual(ccm.WITHHELD_KUBECTL_OUTPUT, ccm.WITHHELD_KUBECTL_GROUP_OUTPUT)
+
+    def test_a_scalar_shaped_like_a_date_that_isnt_one_is_a_string(self):
+        argv = kubectl("get", "ccx", "-o", "yaml")
+        self.assertFalse(ccm.kubectl_reaches(argv))
+        kept = yaml.safe_dump(GROUP_CRD).replace("metadata:\n", "metadata:\n  note: 2001-99-99\n", 1)
+        self.assertIn("note: 2001-99-99\n", kept)
+        self.assertEqual(ccm.kubectl_redact_output(argv, kept, False), (kept, "kept"))
+        planted = yaml.safe_dump(CLUSTER).replace("metadata:\n", "metadata:\n  note: 2001-99-99\n  day: 2001-02-03\n", 1)
+        out, outcome = ccm.kubectl_redact_output(argv, planted, False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+        self.assertEqual(yaml.safe_load(out)["metadata"]["note"], "2001-99-99")
+        self.assertEqual(yaml.safe_load(out)["metadata"]["day"], datetime.date(2001, 2, 3))
 
     def test_a_list_of_scripts_is_replaced_item_by_item_and_any_other_item_withheld(self):
         group, kind = "hypercomputecluster.cnrm.cloud.google.com", "HypercomputeClusterCluster"
