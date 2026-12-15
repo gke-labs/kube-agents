@@ -186,12 +186,14 @@ the broker also runs deterministic git risk classification (`proposal-risk-label
 
 A pull request that carries a label and no longer qualifies loses it when re-evaluated, which
 includes after the switch is turned back to `off` or if a pull request is retargeted. A change of
-switch value swaps one label for the other. A green `kube-agents/auto-merge` commit status on the
-current head is set to pending at the same re-evaluation, label or no label. While the autonomy dial is below Auto-merge, or
+switch value swaps one label for the other. While the autonomy dial is below Auto-merge, or
 [draft mode](/kube-agents/reference/security-and-iam/#draft-mode) is on, `kube-agents:auto-merge`
 is held back and a carried one comes off. The broker reads all of this
 itself, verifies the head commit SHA before and after applying labels, and refuses any caller request
 to add, remove, or create `kube-agents:*` auto-merge or `risk:*` labels.
+
+A green `kube-agents/auto-merge` commit status on the current head of a pull request that no longer
+qualifies is set to pending at its next risk classification, label or no label.
 
 Before pushing a new commit in `publish`, the broker strips carried `risk:*` and auto-merge labels,
 then re-evaluates the pushed head SHA. Your auto-merge pipeline should require the green

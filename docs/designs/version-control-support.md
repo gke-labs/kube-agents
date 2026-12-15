@@ -1046,7 +1046,8 @@ post-merge check, which asks whether a reconciler's applied commit contains a fi
 `audit_report.py` after it opens a disruption-budget fix: the broker judges the proposal from its own reads
 and adds or removes the reserved `kube-agents:would-auto-merge` or `kube-agents:auto-merge` label
 ([automation rules](../site/src/content/docs/reference/automation-rules.md) says when) and sets a green `kube-agents/auto-merge` status on the proposal's head to pending when it
-grants no `kube-agents:auto-merge` label, and every other
+grants no `kube-agents:auto-merge` label (where no label is the broker's alone, only under a hold on
+every proposal: the switch, the dial, draft mode or the risk ceiling), and every other
 verb refuses those labels in a label field, or as `label-ensure`'s name, with 403 `RESERVED_LABEL` before it
 calls the forge. The rest are the union of
 what the shipped consumers do to a forge — edit and close what they opened, read
@@ -1302,10 +1303,13 @@ alone stops as well. The practice label is
 unaffected.
 
 The same take-back applies whenever a judgement grants no `on` signal: the dial below Auto-merge,
-a switch value other than `on`, an unset `KUBEAGENTS_AUTOMERGE_MAX_RISK`, rules that no longer
-allow the change, or a proposal retargeted off the base branch. The broker reads the head's
-status first through the provider's `commit_status_get`, so a head that was never green gets no
-`pending`, and a read that fails or is incomplete takes nothing back.
+a switch value other than `on`, `KUBEAGENTS_AUTOMERGE_MAX_RISK` unset or `off`, rules that no longer
+allow the change, or a proposal retargeted off the base branch. `proposal-risk-label` takes it back
+for each of these on every forge; `proposal-practice-label` does so for the last two only where
+labels are the broker's alone. For these, where the proposal carries no `kube-agents:auto-merge`
+label, the broker reads the head's status first through the provider's `commit_status_get`, so an
+unlabelled head that was never green gets no `pending`, and a read that fails or is incomplete
+takes nothing back.
 
 The chat announcement says "draft". The broker's `proposal-claim` answer carries the forge's
 `draft`, the `pr_opened` event carries it on, and the headline reads "I opened draft PR #N".
