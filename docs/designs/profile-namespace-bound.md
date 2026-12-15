@@ -470,14 +470,14 @@ Limits of the rule:
 ### Each other route
 
 A grant to the profile role goes to each profile; that is rule 1 of the broker-surface design.
-That design plans more grants. One is the Logging read of the Cloud API relay for "Each
+That design plans more grants, and one is built: the Logging read of the Cloud API relay for "Each
 profile", which returns the container logs of each namespace. So a bound task needs a default
 that the broker holds:
 
 - The broker has a closed list of routes for a bound credential: the documentation relay, which
   reads public documents only. A route that is not on the list is a refusal.
-- So `/v1/exec` is refused, with `kubectl` and `gcloud`, and so are each version-control verb
-  and the audit-report store. `logging read` and the serial console read data of each
+- So `/v1/exec` is refused, with `kubectl` and `gcloud`, and so are each version-control verb,
+  the Cloud API relay and the audit-report store. `logging read` and the serial console read data of each
   namespace, and the version-control reads reach each managed repository.
 - The other way for the list: more routes on it, such as the version-control read verbs. Such
   a route needs a tie to the team first, and none exists today.
