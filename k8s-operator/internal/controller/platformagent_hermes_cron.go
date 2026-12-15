@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -51,12 +52,18 @@ const (
 	// cron off ("Disabled": not "Off", which YAML 1.1 reads as a boolean).
 	hermesCronOff = "Disabled"
 
-	reasonHermesCronGatesUnmet       = "GatesUnmet"
-	reasonHermesCronInstallNotReady  = "InstallNotReady"
-	reasonHermesCronReplacementLost  = "ReplacementLost"
-	reasonHermesCronYieldNotApplied  = "YieldNotApplied"
-	reasonHermesCronOff              = "Off"
-	hermesCronMaxNamed               = 5
+	reasonHermesCronGatesUnmet      = "GatesUnmet"
+	reasonHermesCronInstallNotReady = "InstallNotReady"
+	reasonHermesCronReplacementLost = "ReplacementLost"
+	reasonHermesCronYieldNotApplied = "YieldNotApplied"
+	reasonHermesCronOff             = "Off"
+	hermesCronMaxNamed              = 5
+	// hermesCronMessageMaxChars bounds the HermesCron condition's message, which
+	// can carry an API error and a list of job ids.
+	hermesCronMessageMaxChars = 1024
+	// hermesCronNewerField is the status field a CRD from before #5625 prunes
+	// (hermesCronPruned).
+	hermesCronNewerField             = "status.hermesCron"
 	hermesCronYieldConfigMapSuffix   = "-hermes-cron-yield"
 	hermesCronYieldKey               = "yield.json"
 	hermesCronYieldVolumeName        = "hermes-cron-yield"
@@ -300,10 +307,12 @@ func hermesCronYieldConfigMap(agent *agentv1alpha1.PlatformAgent, yield []string
 	}
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		// No labels of its own: applyManaged adds commonLabels, so the
+		// managed-by label matches the operator's field owner and the agent's
+		// name reaches a label value only through instanceLabel's truncation.
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      hermesCronYieldConfigMapName(agent),
 			Namespace: agent.Namespace,
-			Labels:    map[string]string{"app.kubernetes.io/managed-by": "kube-agents-operator", "kubeagents.x-k8s.io/platform-agent": agent.Name},
 		},
 		Data: map[string]string{hermesCronYieldKey: string(raw) + "\n"},
 	}, nil
@@ -363,7 +372,7 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		}
 		apimeta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
 			Type: hermesCronConditionType, Status: v.status, Reason: v.reason,
-			Message: truncateForCondition(v.message, 1024), ObservedGeneration: agent.Generation,
+			Message: truncateForCondition(v.message, hermesCronMessageMaxChars), ObservedGeneration: agent.Generation,
 		})
 	}
 	agent.Status.HermesCron = st
@@ -386,17 +395,61 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		}
 		apimeta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
 			Type: hermesCronConditionType, Status: metav1.ConditionFalse, Reason: reasonHermesCronYieldNotApplied,
-			Message: truncateForCondition(msg, 1024), ObservedGeneration: agent.Generation,
+			Message: truncateForCondition(msg, hermesCronMessageMaxChars), ObservedGeneration: agent.Generation,
 		})
 	}
 	if hermesCronStatusEqual(before, &agent.Status) {
 		return nil
 	}
+	// A CRD from before #5625 prunes status.hermesCron, so the cache never
+	// holds what was written and every pass would differ: while the echo
+	// record is fresh, write only a change to the condition.
+	if r.hermesCronPruned(agent) && hermesCronConditionEqual(before, &agent.Status) {
+		return nil
+	}
+	wrote := agent.Status.HermesCron.DeepCopy()
 	if err := r.Status().Update(ctx, agent); err != nil {
 		log.Error(err, "Hermes cron: can't write the HermesCron condition; leaving the status as it was")
 		agent.Status = *before
+		return nil
 	}
+	r.noteHermesCronEcho(ctx, agent, wrote)
 	return nil
+}
+
+// hermesCronPruned reports a fresh record that the served CRD prunes
+// status.hermesCron, as universeDomainPruned does for its field.
+func (r *PlatformAgentReconciler) hermesCronPruned(agent *agentv1alpha1.PlatformAgent) bool {
+	r.prunedNewerFieldsMu.Lock()
+	defer r.prunedNewerFieldsMu.Unlock()
+	recorded, ok := r.prunedNewerFields[usagePollKey(agent)][hermesCronNewerField]
+	return ok && time.Since(recorded) < usageStatusReprobeInterval
+}
+
+// noteHermesCronEcho compares the status.hermesCron the write sent with the
+// one the API server stored: a CRD that prunes it gets a record, re-probed
+// after usageStatusReprobeInterval; one that stores it clears the record.
+func (r *PlatformAgentReconciler) noteHermesCronEcho(ctx context.Context, agent *agentv1alpha1.PlatformAgent, wrote *agentv1alpha1.HermesCronStatus) {
+	key := usagePollKey(agent)
+	r.prunedNewerFieldsMu.Lock()
+	defer r.prunedNewerFieldsMu.Unlock()
+	if wrote == nil || (agent.Status.HermesCron != nil && *agent.Status.HermesCron == *wrote) {
+		delete(r.prunedNewerFields[key], hermesCronNewerField)
+		return
+	}
+	if r.prunedNewerFields == nil {
+		r.prunedNewerFields = map[string]map[string]time.Time{}
+	}
+	if r.prunedNewerFields[key] == nil {
+		r.prunedNewerFields[key] = map[string]time.Time{}
+	}
+	recorded, held := r.prunedNewerFields[key][hermesCronNewerField]
+	fresh := held && time.Since(recorded) < usageStatusReprobeInterval
+	r.prunedNewerFields[key][hermesCronNewerField] = time.Now()
+	if !fresh {
+		logf.FromContext(ctx).Info("the served CRD does not serve a status field this operator writes; apply this release's CRD to get it, which is probed again after the interval",
+			"platformagent", key, "field", hermesCronNewerField, "reprobeAfter", usageStatusReprobeInterval.String())
+	}
 }
 
 // syncHermesCronYield applies the yield list while Off is in effect, and
@@ -426,12 +479,7 @@ func (r *PlatformAgentReconciler) syncHermesCronYield(ctx context.Context, agent
 // hermesCronStatusEqual compares what the switch writes: its condition (time
 // aside) and status.hermesCron.
 func hermesCronStatusEqual(a, b *agentv1alpha1.AgentStatus) bool {
-	ca := apimeta.FindStatusCondition(a.Conditions, hermesCronConditionType)
-	cb := apimeta.FindStatusCondition(b.Conditions, hermesCronConditionType)
-	if (ca == nil) != (cb == nil) {
-		return false
-	}
-	if ca != nil && (ca.Status != cb.Status || ca.Reason != cb.Reason || ca.Message != cb.Message || ca.ObservedGeneration != cb.ObservedGeneration) {
+	if !hermesCronConditionEqual(a, b) {
 		return false
 	}
 	sa, sb := a.HermesCron, b.HermesCron
@@ -439,4 +487,14 @@ func hermesCronStatusEqual(a, b *agentv1alpha1.AgentStatus) bool {
 		return false
 	}
 	return sa == nil || *sa == *sb
+}
+
+// hermesCronConditionEqual compares the HermesCron condition of two statuses.
+func hermesCronConditionEqual(a, b *agentv1alpha1.AgentStatus) bool {
+	ca := apimeta.FindStatusCondition(a.Conditions, hermesCronConditionType)
+	cb := apimeta.FindStatusCondition(b.Conditions, hermesCronConditionType)
+	if (ca == nil) != (cb == nil) {
+		return false
+	}
+	return ca == nil || (ca.Status == cb.Status && ca.Reason == cb.Reason && ca.Message == cb.Message && ca.ObservedGeneration == cb.ObservedGeneration)
 }

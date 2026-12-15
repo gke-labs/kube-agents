@@ -221,6 +221,11 @@ func TestReconcileHermesCron(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The operator's common labels, not ones of its own: managed-by
+		// matches the field owner, as on every other object it applies.
+		if got := cm.Labels[labelManagedBy]; got != fieldOwner {
+			t.Errorf("the yield list's %s label is %q, want %q", labelManagedBy, got, fieldOwner)
+		}
 		return cm.Data[hermesCronYieldKey], true
 	}
 
@@ -433,6 +438,13 @@ func olderCRDWithoutHermesCronDir(t *testing.T) string {
 				}
 				delete(schedules, "hermesCron")
 			}
+			for _, version := range doc["spec"].(map[string]any)["versions"].([]any) {
+				status := version.(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["properties"].(map[string]any)["status"].(map[string]any)["properties"].(map[string]any)
+				if _, ok := status["hermesCron"]; !ok {
+					t.Fatal("this release's CRD has no status.hermesCron; the fixture would not be a skew")
+				}
+				delete(status, "hermesCron")
+			}
 			if raw, err = yaml.Marshal(doc); err != nil {
 				t.Fatal(err)
 			}
@@ -451,10 +463,19 @@ func olderCRDWithoutHermesCronDir(t *testing.T) string {
 // no AgentSchedule: the switch acts only on the agent image's Hermes cron.
 func TestAnOlderCRDPrunesHermesCronEnvtest(t *testing.T) {
 	cfg, scheme := startEnvtestConfigWithCRDs(t, olderCRDWithoutHermesCronDir(t))
-	cl, err := client.New(cfg, client.Options{Scheme: scheme})
+	base, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Counts the status writes sent: the API server drops one that changes
+	// nothing once pruned, so the resourceVersion alone can't show it.
+	statusWrites := 0
+	cl := interceptor.NewClient(base, interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, o client.Object, opts ...client.SubResourceUpdateOption) error {
+		if _, ok := o.(*agentv1alpha1.PlatformAgent); ok && sub == "status" {
+			statusWrites++
+		}
+		return c.SubResource(sub).Update(ctx, o, opts...)
+	}})
 	ctx := context.Background()
 	agent := hermesCronAgent(hermesCronOff, 0)
 	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{ClusterName: "c", Location: "l", ProjectID: "p"}
@@ -475,6 +496,27 @@ func TestAnOlderCRDPrunesHermesCronEnvtest(t *testing.T) {
 	}
 	if apimeta.FindStatusCondition(stored.Status.Conditions, hermesCronConditionType) != nil || hermesCronInEffect(stored) || hermesCronEnv(stored) != nil {
 		t.Fatalf("a pruned hermesCron acted: %+v", stored.Status)
+	}
+	// The CRD prunes status.hermesCron too, so what the first pass wrote never
+	// comes back: the echo record stops the next pass writing it again.
+	if !r.hermesCronPruned(stored) {
+		t.Fatal("the first pass found status.hermesCron pruned but kept no record")
+	}
+	first := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), first); err != nil {
+		t.Fatal(err)
+	}
+	if first.Status.HermesCron != nil {
+		t.Fatalf("the older CRD stored status.hermesCron %+v; the fixture is not a skew", first.Status.HermesCron)
+	}
+	if statusWrites != 1 {
+		t.Fatalf("the first pass sent %d status writes, want 1", statusWrites)
+	}
+	if err := r.reconcileHermesCron(ctx, first, "img:1"); err != nil {
+		t.Fatal(err)
+	}
+	if statusWrites != 1 {
+		t.Fatalf("the second pass sent the status write again (%d sent) though the CRD prunes what it writes", statusWrites)
 	}
 }
 
