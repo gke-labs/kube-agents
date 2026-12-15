@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -847,6 +847,10 @@ REPO = "acme/gitops"
 DRIFT_POLICY = {"bindings": [*read_only_policy()["bindings"], binding("roles/container.admin", AGENT_GSA)]}
 
 
+#: The real resolver: ScriptMode stubs sa_role_watch.publish_repo.
+PUBLISH_REPO = sa_role_watch.publish_repo
+
+
 class FakeStore:
     """The audit-report store as BrokerReportStore answers it, in memory: a
     state record is written once (the same bytes again is a retry, other bytes
@@ -944,6 +948,37 @@ class ScriptMode(unittest.TestCase):
             k: envelope[k] for k in ("audit_id", "repo", "outcome", "silent_ok")})
         name = next(iter(self.store.ring))
         self.assertRegex(name, report_status.RUN_NAME_RE)
+
+    def test_the_ring_entry_is_named_for_the_runs_finished_at(self):
+        # A status view reads a ring entry named later than latest's
+        # finished_at as a run whose latest write did not land
+        # (report_status._newer_ring_entry): one clock reading names both.
+        ticks = iter(range(1, 1000))
+        self.clock_at = lambda: self.clock.replace(microsecond=0) + timedelta(microseconds=123457 * next(ticks))
+        with patch.object(sa_role_watch, "utc_now", side_effect=lambda: self.clock_at()):
+            code, _, _ = self.run_once()
+        self.assertEqual(0, code)
+        finished = datetime.fromisoformat(json.loads(self.store.latest)["finished_at"])
+        self.assertNotEqual(0, finished.microsecond)
+        self.assertEqual([finished.strftime(report_status.RUN_STAMP_FORMAT) + ".json"], list(self.store.ring))
+
+    def test_the_store_key_is_read_fail_closed(self):
+        import gitops_workspace
+
+        for answer, want in ((None, sa_role_watch.NO_FORGE_REPO), ("acme/infra", "acme/infra")):
+            with self.subTest(answer=answer), patch.object(gitops_workspace, "report_publish_repository", return_value=answer):
+                self.assertEqual(want, PUBLISH_REPO())
+
+        def unusable():
+            raise RuntimeError("managed_repos holds a value this image cannot use")
+
+        with patch.object(gitops_workspace, "report_publish_repository", unusable), \
+                patch.object(sa_role_watch, "publish_repo", PUBLISH_REPO):
+            code, out, err = self.run_once()
+        self.assertEqual((1, ""), (code, out))
+        self.assertIn("could not be read", err)
+        self.assertEqual([], self.store.writes)
+        self.assertEqual([], self.sandbox.calls)
 
     def test_the_next_run_starts_from_the_last_runs_state(self):
         self.sandbox.policies = {MANAGEMENT: DRIFT_POLICY}

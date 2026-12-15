@@ -985,8 +985,6 @@ DRY_RUN_TRUE = frozenset({"true", "1", "yes"})
 DRY_RUN_FALSE = frozenset({"", "false", "0", "no"})
 #: How much of a refused read's answer is read for its plain text.
 BROKER_ANSWER_MAX_BYTES = 4096
-#: The run's ring entry's name (report_status.RUN_NAME_RE).
-RUN_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
 #: The store key an install that registers no repository writes under
 #: (audit_report.NO_FORGE_REPO).
 NO_FORGE_REPO = "no_forge/local"
@@ -1078,18 +1076,12 @@ class BrokerReads:
 
 def publish_repo() -> str:
     """The repository the install's report store key is made of, as the broker
-    reads it for a profile task's write (credential_proxy.
-    report_publish_repository_for): none registered is no_forge, one is that
-    one, several are the gitops_repo key's when it names one of them, else
-    no_forge. Read from the gitops-state copy the worker pod mounts."""
+    reads it for a profile task's write (gitops_workspace.
+    report_publish_repository), read from the gitops-state copy the worker pod
+    mounts. Raises for a list or key it cannot use, rather than answer no_forge."""
     import gitops_workspace
 
-    managed = gitops_workspace.get_managed_repos()
-    if not managed:
-        return NO_FORGE_REPO
-    if len(managed) == 1:
-        return managed[0]
-    return gitops_workspace.get_gitops_repo(managed) or NO_FORGE_REPO
+    return gitops_workspace.report_publish_repository() or NO_FORGE_REPO
 
 
 def state_record(run: str, state: dict) -> bytes:
@@ -1102,16 +1094,19 @@ def state_record(run: str, state: dict) -> bytes:
     return data
 
 
-def run_envelope(stream: str, repo: str, run: str, state: dict, lines: list[str]) -> bytes:
+def run_envelope(stream: str, repo: str, run: str, state: dict, lines: list[str], now: datetime) -> bytes:
     """The run's ring entry and ``latest``: a failed check is a failed run
-    (report_status.FAILED_OUTCOME), anything else a good one."""
+    (report_status.FAILED_OUTCOME), anything else a good one. ``finished_at``
+    keeps the microseconds of ``now``, the time the ring entry is named for:
+    a status view reads a ring entry named later than ``finished_at`` as a run
+    whose ``latest`` write did not land."""
     import report_status
 
     envelope: dict = {
         "audit_id": stream,
         "repo": repo,
         "run_id": run,
-        "finished_at": utc_now().isoformat(timespec="seconds"),
+        "finished_at": now.isoformat(),
         "silent_ok": not lines,
     }
     if state.get("check_error"):
@@ -1134,8 +1129,9 @@ def save_run(store, stream: str, repo: str, run: str, state: dict, lines: list[s
         if exc.status == 409:
             return False
         raise
-    envelope = run_envelope(stream, repo, run, state, lines)
-    store.write_run(stream, repo, utc_now().strftime(RUN_STAMP_FORMAT) + ".json", envelope)
+    now = utc_now()
+    envelope = run_envelope(stream, repo, run, state, lines, now)
+    store.write_run(stream, repo, now.strftime(report_status.RUN_STAMP_FORMAT) + ".json", envelope)
     store.write_latest(stream, repo, envelope)
     return True
 

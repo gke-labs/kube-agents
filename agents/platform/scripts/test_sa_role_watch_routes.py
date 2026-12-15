@@ -588,6 +588,61 @@ class Answers(unittest.TestCase):
         status, body = serve(tick(), "GET", PLATFORM_AGENT, Raises())
         self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_FAILED}), (status, body))
 
+    def test_a_failed_read_counts_one_broker_failure(self):
+        # The 502 is counted by log_request, as send_response calls it; the
+        # handler adds no count of its own.
+        handler, replies = handler_for(tick(), "GET", f"{IAM_POLICY}?project={MANAGEMENT}", FakeExecutor(FakeSandbox(agents=[platform_agent()])))
+        handler.metrics = cp.ProxyMetrics()
+
+        def answer(status, body):
+            replies.append((int(status), body))
+            handler.log_request(int(status))
+
+        handler._json = answer
+        with mock.patch.dict(os.environ, {cp.PLATFORM_NAMESPACE_ENV: NAMESPACE}), \
+                mock.patch("http.server.BaseHTTPRequestHandler.log_request"):
+            handler._handle_sa_role_watch()
+        self.assertEqual([502], [status for status, _ in replies])
+        self.assertEqual({(cp.BROKER_FAILURE_OTHER_FAILED, cp.BROKER_FAILURE_TOOL_NONE): 1}, handler.metrics._failures)
+
+    def test_the_reads_take_the_profile_roles_share_and_class(self):
+        handler, replies = handler_for(tick(), "GET", PLATFORM_AGENT, FakeExecutor(FakeSandbox(agents=[agent_with_harness()])))
+        taken = []
+
+        @contextlib.contextmanager
+        def slot(name, arg):
+            taken.append((name, arg))
+            yield
+
+        handler._session_slot = lambda role: slot("session", role)
+        handler._request_slot = lambda klass=cp.CLASS_INTERACTIVE, charge=None: slot("request", klass)
+        with mock.patch.dict(os.environ, {cp.PLATFORM_NAMESPACE_ENV: NAMESPACE}):
+            handler._handle_sa_role_watch()
+        self.assertEqual(200, replies[0][0], replies)
+        self.assertEqual([("session", cp.CALLER_ROLE_PROFILE), ("request", cp.CLASS_BACKGROUND)], taken)
+        self.assertEqual(cp.CLASS_BACKGROUND, cp.admission_class(cp.CALLER_ROLE_PROFILE))
+
+    def test_a_refused_slot_is_the_brokers_busy_answer(self):
+        for exc, status in (
+            (cp.ResourcePressure("over the hard watermark", 7, klass=cp.CLASS_BACKGROUND), 429),
+            (cp.CommandSlotUnavailable("queued too long", bound=cp.ADMISSION_BOUND_OTHER, klass=cp.CLASS_BACKGROUND), 503),
+        ):
+            with self.subTest(refusal=type(exc).__name__):
+                handler, _ = handler_for(tick(), "GET", PLATFORM_AGENT, FakeExecutor(FakeSandbox(agents=[agent_with_harness()])))
+                refusals, replies = [], []
+                handler.metrics = types.SimpleNamespace(record_refusal=lambda bound, klass: refusals.append((bound, klass)))
+                handler._json = lambda status, body, headers=None: replies.append((int(status), body, headers))
+
+                def refused(klass=cp.CLASS_INTERACTIVE, charge=None, exc=exc):
+                    raise exc
+
+                handler._request_slot = refused
+                with mock.patch.dict(os.environ, {cp.PLATFORM_NAMESPACE_ENV: NAMESPACE}):
+                    handler._handle_sa_role_watch()
+                self.assertEqual([status], [r[0] for r in replies])
+                self.assertEqual("busy", replies[0][1]["status"])
+                self.assertEqual([(exc.bound, cp.CLASS_BACKGROUND)], refusals)
+
     def test_the_reader_runs_only_the_fixed_argvs(self):
         calls = []
         read = cp.sa_role_watch_reader(lambda argv, bound: calls.append(argv), NAMESPACE)

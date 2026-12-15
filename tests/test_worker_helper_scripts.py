@@ -52,9 +52,18 @@ def copies(dockerfile: str) -> list[list[str]]:
 # source's env line): an absolute path, so no PATH entry picks the interpreter.
 IMAGE_SHEBANG = "#!/usr/bin/python3 -sE"
 SOURCE_SHEBANG = "#!/usr/bin/env python3"
+# The runs below use the image's line with this suite's own interpreter in it:
+# still an absolute path, so the PATH check holds on a host with no
+# /usr/bin/python3 or another python3 there. Linux reads at most 255 bytes of
+# a "#!" line.
+HOST_SHEBANG = f"#!{sys.executable} -sE"
+HOST_SHEBANG_FITS = Path(sys.executable).is_absolute() and " " not in sys.executable and len(HOST_SHEBANG) < 255
+# in_operator_pod() keys on the real /etc/gitops, and a script run there reads
+# that mount, not the GITOPS_STATE_PATH the run below sets.
+ON_AN_OPERATOR_POD = Path("/etc/gitops").is_dir()
 
 
-def image_layout(tmp: str, interpreter: str = IMAGE_SHEBANG) -> Path:
+def image_layout(tmp: str, interpreter: str = HOST_SHEBANG) -> Path:
     d = Path(tmp) / DEST.strip("/")
     d.mkdir(parents=True)
     source = (REPO_ROOT / SCRIPT).read_text()
@@ -194,7 +203,9 @@ class WorkerHelperScriptsTest(unittest.TestCase):
         for a profile pod (agentprofile_pool.go: rendered.PathPrefix, then
         /opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin),
         which a script run inherits."""
-        for interpreter, shadowed in ((SOURCE_SHEBANG, True), (IMAGE_SHEBANG, False)):
+        if not HOST_SHEBANG_FITS:
+            self.skipTest("this suite's interpreter path does not fit a #! line")
+        for interpreter, shadowed in ((SOURCE_SHEBANG, True), (HOST_SHEBANG, False)):
             with self.subTest(interpreter=interpreter), tempfile.TemporaryDirectory() as tmp:
                 d = image_layout(tmp, interpreter)
                 shadow = Path(tmp) / "tools-bin"
@@ -222,6 +233,10 @@ class WorkerHelperScriptsTest(unittest.TestCase):
     def test_the_script_runs_as_the_worker_runs_it(self):
         """By its path, with no arguments, and only the worker's hand-off
         variables and the task's parameters (a2a/worker-adapter/script.go)."""
+        if not HOST_SHEBANG_FITS:
+            self.skipTest("this suite's interpreter path does not fit a #! line")
+        if ON_AN_OPERATOR_POD:
+            self.skipTest("an operator pod's /etc/gitops is read in place of this run's state")
         policy = {"bindings": [{"role": "roles/container.admin", "members": [f"serviceAccount:{AGENT_GSA}"]}]}
         broker = FakeBroker(policy)
         self.addCleanup(broker.close)

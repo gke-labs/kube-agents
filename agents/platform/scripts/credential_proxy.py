@@ -21254,7 +21254,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "status": "blocked",
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPORT_CREDENTIAL_ROUTE,
-                    "message": "A report credential names no cluster and reaches only the audit-report routes, and the version-control read verbs for a schedule the broker lists.",
+                    "message": "A report credential names no cluster and reaches only the audit-report routes, the version-control read verbs for a schedule the broker lists, and the sa-role-watch reads for a built-in run of that helper script on the helpers profile.",
                 },
             )
             return False
@@ -21807,8 +21807,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return
         caller = getattr(self, "connection", None)
         read = sa_role_watch_reader(lambda argv, bound: executor.execute_helper_read(argv, bound, caller=caller), ns)
+        # The profile role's own share and its admission class, as /v1/exec
+        # and the vcs routes take them: this route is the profile role's alone.
         try:
-            with self._request_slot():
+            with self._session_slot(CALLER_ROLE_PROFILE), self._request_slot(admission_class(CALLER_ROLE_PROFILE)):
                 body = sa_role_watch_answer(route, project, ns, read)
         except SaRoleWatchProjectRefused:
             self._json(
@@ -21823,17 +21825,17 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return
         except CallerHungUp:
             return
-        except CommandSlotUnavailable:
-            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "the broker is busy"})
+        except CommandSlotUnavailable as exc:
+            LOGGER.warning("an sa-role-watch read %s: %s", _busy_phrase(exc), exc)
+            self._busy(exc)
             return
+        # A 502 is counted once, by log_request (BROKER_FAILURE_STATUS_CODES).
         except SaRoleWatchReadFailed as exc:
             LOGGER.warning("an sa-role-watch read failed path=%s reason=%s", _sanitize_for_logging(self.path), exc)
-            self.metrics.record_failure(BROKER_FAILURE_OTHER_FAILED)
             self._json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
             return
         except Exception as exc:  # noqa: BLE001 - no failure's own text reaches the caller
             LOGGER.warning("an sa-role-watch read failed path=%s type=%s", _sanitize_for_logging(self.path), type(exc).__name__)
-            self.metrics.record_failure(BROKER_FAILURE_OTHER_FAILED)
             self._json(HTTPStatus.BAD_GATEWAY, {"error": SA_ROLE_WATCH_READ_FAILED})
             return
         self._json(HTTPStatus.OK, body)
