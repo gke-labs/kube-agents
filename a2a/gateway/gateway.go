@@ -26,6 +26,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/memory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // sessionProfile is the AgentProfile a /session conversation runs as - the
@@ -4838,7 +4839,15 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// per-subject cap, and past that cap a worker scanning the subject
 	// cannot tell the evicted submission's replacement from the real thing
 	// (lib.EnvOriginSeq).
-	originSeq, err := g.client.PublishSeq(ctx, submissionSubject(addressee, taskID, ts.Route), env)
+	pubCtx := ctx
+	var submitSpan trace.Span
+	if ts.Route != nil {
+		pubCtx, submitSpan = startSubmitSpan(ctx, env, ts.Route.Profile, string(ts.Route.Tier), ts.Route.Kind)
+	}
+	originSeq, err := g.client.PublishSeq(pubCtx, submissionSubject(addressee, taskID, ts.Route), env)
+	if submitSpan != nil {
+		endSubmitSpan(submitSpan, err)
+	}
 	if err != nil {
 		g.log.Error("task publish failed", "taskId", taskID, "err", err)
 		if statusMsgID != "" {

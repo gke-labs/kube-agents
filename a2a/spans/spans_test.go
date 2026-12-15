@@ -1,0 +1,96 @@
+package spans
+
+import (
+	"context"
+	"testing"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+)
+
+func TestExportIsOffWithoutAnEndpointOrWhenDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		name, endpoint, disabled string
+		want                     bool
+	}{
+		{"no endpoint", "", "", false},
+		{"endpoint", "http://otel.obs.svc:4318", "", true},
+		{"disabled wins", "http://otel.obs.svc:4318", "true", false},
+		{"disabled in any case", "http://otel.obs.svc:4318", "TRUE", false},
+		{"disabled false", "http://otel.obs.svc:4318", "false", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(endpointEnvVar, tc.endpoint)
+			t.Setenv(disabledEnvVar, tc.disabled)
+			if got := exportEnabled(); got != tc.want {
+				t.Errorf("exportEnabled() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSetupWithExportOffStillPassesTraceparentThrough(t *testing.T) {
+	t.Setenv(endpointEnvVar, "")
+	shutdown, err := Setup(context.Background())
+	if err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	defer func() { _ = shutdown(context.Background()) }()
+	const tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	if got := Traceparent(FromTraceparent(context.Background(), tp)); got != tp {
+		t.Errorf("traceparent through a remote context = %q, want %q", got, tp)
+	}
+}
+
+func TestAChildSpanJoinsTheSendersTrace(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	otel.SetTracerProvider(provider)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+
+	sendCtx, send := Tracer().Start(context.Background(), "send")
+	tp := Traceparent(sendCtx)
+	send.End()
+	if tp == "" {
+		t.Fatal("no traceparent for a recorded span")
+	}
+	_, recv := Tracer().Start(FromTraceparent(context.Background(), tp), "receive")
+	recv.End()
+
+	ended := recorder.Ended()
+	if len(ended) != 2 {
+		t.Fatalf("%d spans ended, want 2", len(ended))
+	}
+	if ended[0].SpanContext().TraceID() != ended[1].SpanContext().TraceID() {
+		t.Errorf("the receiver's trace %s is not the sender's %s", ended[1].SpanContext().TraceID(), ended[0].SpanContext().TraceID())
+	}
+	if ended[1].Parent().SpanID() != ended[0].SpanContext().SpanID() {
+		t.Errorf("the receiver's parent %s is not the sender's span %s", ended[1].Parent().SpanID(), ended[0].SpanContext().SpanID())
+	}
+}
+
+func TestATraceparentNeedsASpan(t *testing.T) {
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	if got := Traceparent(context.Background()); got != "" {
+		t.Errorf("traceparent with no span = %q, want empty", got)
+	}
+	if got := Traceparent(FromTraceparent(context.Background(), "not-a-traceparent")); got != "" {
+		t.Errorf("traceparent from a malformed one = %q, want empty", got)
+	}
+}
+
+func TestTaskAttributesAreTheAllowedKeysAlone(t *testing.T) {
+	allowed := map[string]bool{AttrProfile: true, AttrTier: true, AttrKind: true, AttrEnd: true}
+	attrs := append(TaskAttributes("cluster", "read", "top"), End("finished"))
+	if len(attrs) != len(allowed) {
+		t.Fatalf("%d attributes, want %d", len(attrs), len(allowed))
+	}
+	for _, a := range attrs {
+		if !allowed[string(a.Key)] {
+			t.Errorf("attribute %s is not one the design allows on a task span", a.Key)
+		}
+	}
+}
