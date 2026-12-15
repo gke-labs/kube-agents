@@ -931,6 +931,8 @@ class CliTest(unittest.TestCase):
     def test_a_commit_that_is_not_a_full_lowercase_sha_writes_nothing_even_when_the_builds_name_it(self):
         for build, commit in enumerate(NOT_A_FULL_SHA, start=1):
             with self.subTest(commit=commit):
+                # Each subtest reads only its own build: a refused leftover would answer before the check under test.
+                shutil.rmtree(self.lane.root / JOB, ignore_errors=True)
                 self.lane.build(build, release=f"0.{build}.0", commit=commit, cases={"a": passes(10)})
                 self.assertEqual(self.write(f"0.{build}.0", "--commit", commit), 1)
                 self.assertFalse(self.out.exists())
@@ -938,6 +940,8 @@ class CliTest(unittest.TestCase):
     def test_a_build_commit_that_is_not_a_full_lowercase_sha_writes_nothing_without_a_commit_flag(self):
         for build, commit in enumerate(["abc", "", None], start=1):
             with self.subTest(commit=commit):
+                # Each subtest reads only its own build: a refused leftover would answer before the check under test.
+                shutil.rmtree(self.lane.root / JOB, ignore_errors=True)
                 release = f"0.{build}.0"
                 self.lane.build(build, release=release, commit=commit, cases={"a": passes(10)})
                 if commit is None:
@@ -956,6 +960,8 @@ class CliTest(unittest.TestCase):
     def test_a_release_that_is_not_a_release_tag_writes_nothing_even_when_the_builds_name_it(self):
         for build, release in enumerate(NOT_A_RELEASE, start=1):
             with self.subTest(release=release):
+                # Each subtest reads only its own build: a refused leftover would answer before the check under test.
+                shutil.rmtree(self.lane.root / JOB, ignore_errors=True)
                 self.lane.build(build, release=release, cases={"a": passes(10)})
                 self.assertEqual(self.write(release, "--commit", COMMIT), 1)
                 self.assertFalse(self.out.exists())
@@ -963,6 +969,8 @@ class CliTest(unittest.TestCase):
     def test_release_tags_with_and_without_an_rc_suffix_are_written(self):
         for build, release in enumerate(["0.60.0", "1.0.0-rc.10"], start=1):
             with self.subTest(release=release):
+                # Each subtest reads only its own build: a refused leftover would answer before the check under test.
+                shutil.rmtree(self.lane.root / JOB, ignore_errors=True)
                 self.lane.build(build, release=release, cases={"a": passes(10)})
                 self.assertEqual(self.write(release, "--commit", COMMIT), 0)
                 self.assertEqual(json.loads(self.out.read_text())["release"], release)
