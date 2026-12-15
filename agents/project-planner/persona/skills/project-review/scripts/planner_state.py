@@ -342,7 +342,7 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
         # record id, as before the plans check.
         if plans is None:
             for line in digest.splitlines():
-                if PLAN_LINE_START_RE.match(line):
+                if starts_as_plan_line(line):
                     raise Refused(f"a digest reports a plan only when save reads the plans with --repo: {line[:120]!r}")
         in_plans = digest_plan_lines(digest) if plans is not None else []
         for line in in_plans:
@@ -557,9 +557,15 @@ GATE_NOT_MET = "not-met"
 GATE_UNKNOWN = "unknown"
 GATE_RESULTS = (GATE_MET, GATE_NOT_MET, GATE_UNKNOWN)
 # A digest line that names a plan, or starts as a plan line would: it must be
-# one the plans computation wrote, byte for byte.
-PLAN_ID_IN_TEXT_RE = re.compile(r"PLN-[0-9]")
-PLAN_LINE_START_RE = re.compile(r"\A- plan\b")
+# one the plans computation wrote, byte for byte. A plan line is recognised
+# in any case, past any indent, bullet or emphasis, as a candidate line is.
+PLAN_ID_IN_TEXT_RE = re.compile(r"(?i)PLN-[0-9]")
+PLAN_LINE_START_RE = re.compile(r"(?i)plan(?![a-z0-9])")
+PLAN_LINE_LEAD = " \t-*+_"
+
+
+def starts_as_plan_line(line: str) -> bool:
+    return bool(PLAN_LINE_START_RE.match(line.lstrip(PLAN_LINE_LEAD)))
 
 
 def _plain(value: Any) -> str:
@@ -1084,7 +1090,7 @@ def check_plan_results(plans: Any) -> None:
 
 def digest_plan_lines(digest: str) -> list[str]:
     """Every digest line that names a plan or starts as a plan line would."""
-    return [line for line in digest.splitlines() if PLAN_ID_IN_TEXT_RE.search(line) or PLAN_LINE_START_RE.match(line)]
+    return [line for line in digest.splitlines() if PLAN_ID_IN_TEXT_RE.search(line) or starts_as_plan_line(line)]
 
 
 # --- a drafted plan, for a person to commit ------------------------------------------

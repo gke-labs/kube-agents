@@ -716,6 +716,18 @@ MET = {"PLN-2026-014": {"phase": 1, "gate": "met"}}
 MET_LINE = "- plan: PLN-2026-014 phase 1: gate met (2/2). Phase 2 awaits approval: ask me to approve it."
 
 
+# Plan lines as a run might dress them: indented, another bullet, bold, capitalised,
+# or with the id in lower case. Each is still a plan line.
+DRESSED_PLAN_LINES = (
+    "  - plan: PLN-2026-014 phase 1: gate met (1/1).",
+    "* plan: 2 more plans changed since the last review; ask me about them.",
+    "- **plan**: PLN-2026-014 phase 1: gate met (1/1).",
+    "- Plan: all active plan gates met.",
+    "- plan: pln-2026-014 phase 1: gate met (1/1).",
+    "\t+ _plan_: all met.",
+)
+
+
 class TheSaveRules(unittest.TestCase):
     def test_a_changed_plan_is_reported_by_its_line(self):
         saved = ps.next_state({}, given(), digest(MET_LINE), NOW, found())
@@ -758,9 +770,18 @@ class TheSaveRules(unittest.TestCase):
             "- plan: the checkout rollout is on track",
             "PLN-2026-014's intent: stop the crash loop.",
             "- stalled: acme/gitops#7 (PLN-2026-014 names it).",
+            "- stalled: acme/gitops#7 (pln-2026-014 names it).",
+            *DRESSED_PLAN_LINES,
         ):
             with self.subTest(line=line), self.assertRaisesRegex(ps.Refused, "word for word"):
                 ps.next_state({}, given(), digest(MET_LINE, line), NOW, found())
+
+    def test_without_the_plans_read_a_plan_line_in_any_dress_is_refused(self):
+        for line in (MET_LINE, *DRESSED_PLAN_LINES):
+            with self.subTest(line=line), self.assertRaisesRegex(ps.Refused, "with --repo"):
+                ps.next_state({}, given(), digest(line), NOW)
+        # A plan's record id in an item line, as the review cites a record, passes.
+        ps.next_state({}, given(), digest(CITING_LINE), NOW)
 
     def test_a_plan_reported_twice_is_refused(self):
         with self.assertRaisesRegex(ps.Refused, "twice"):
