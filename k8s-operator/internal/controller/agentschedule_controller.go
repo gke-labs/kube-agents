@@ -85,6 +85,19 @@ const (
 	// agentScheduleEventRunNowIgnored: the Warning a not-admitted user
 	// schedule's run-now token gets (ignoreUserRunNow).
 	agentScheduleEventRunNowIgnored = "RunNowIgnored"
+	// agentScheduleEventRunStoredNoReport and
+	// agentScheduleEventRunHadNoClusterInScope: the Warnings a built-in run
+	// gets when the gateway fails it for storing no report (#9934), apart so
+	// they filter apart: the second is the install's scope holding no
+	// cluster, a configuration state rather than a run going wrong.
+	agentScheduleEventRunStoredNoReport      = "RunStoredNoReport"
+	agentScheduleEventRunHadNoClusterInScope = "RunHadNoClusterInScope"
+	// agentScheduleCauseNoStoredReport and agentScheduleCauseNoClusterInScope
+	// are the reasons the gateway fails such a run with (#7966, #9372). The
+	// modules can't import each other, so both hold their constants to
+	// a2a/lib/testdata/schedule-run-causes.json.
+	agentScheduleCauseNoStoredReport   = "no-stored-report"
+	agentScheduleCauseNoClusterInScope = "no-cluster-in-scope"
 	// agentScheduleReasonNeedsAdoption: a user schedule with no creator
 	// stamped on it (a migrated job, or one written around the broker), or a
 	// creator not written under the live creator policy (created-under-policy
@@ -984,10 +997,29 @@ func (r *AgentScheduleReconciler) settle(pass *schedulePass, sched *agentv1alpha
 		}
 	}
 	pass.count(agentScheduleRunsTotal.WithLabelValues(sched.Name, strings.ToLower(outcome)))
+	r.warnNoReport(pass, sched, outcome, reason)
 	st.ActiveTaskID = ""
 	st.ActiveTaskStartedAt = nil
 	st.ActiveTaskDeadlineSeconds = nil
 	st.StoppedTaskID = ""
+}
+
+// warnNoReport emits a Warning on a built-in schedule whose run the gateway
+// failed for storing no report, naming the run. The status already says so
+// (lastReason); the Warning is what alerting and kubectl describe see.
+func (r *AgentScheduleReconciler) warnNoReport(pass *schedulePass, sched *agentv1alpha1.AgentSchedule, outcome, reason string) {
+	if r.Recorder == nil || outcome != agentv1alpha1.AgentScheduleOutcomeFailed || !positivelyBuiltin(sched, pass.origin) {
+		return
+	}
+	task := sched.Status.ActiveTaskID
+	switch reason {
+	case agentScheduleCauseNoStoredReport:
+		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunStoredNoReport,
+			"run %s completed without storing its report, so it is recorded as Failed", task)
+	case agentScheduleCauseNoClusterInScope:
+		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunHadNoClusterInScope,
+			"run %s stored no report because the install's scope holds no cluster; it is recorded as Failed", task)
+	}
 }
 
 // handleStop acts on a stop token the status hasn't handled yet. It reports
