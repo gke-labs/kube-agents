@@ -324,13 +324,22 @@ steps through. The report changes no pin and opens no pull
 request. It does not read the release date of a tag, so it also shows a release that is only some
 days old.
 
+A release tag is a version with a patch number and no suffix (`v1.2.3`, and not `1.2.3-alpine`). It
+names one release, and upstream does not usually build it again. When such a tag has a new digest,
+the report says so on its own line, at any age of the pin. Examine the new image and the reason for
+the change before you move the pin. A pin can also be the manifest of one platform in the index of
+its tag, and not the digest of that index. The report shows such a pin as not checked, because it
+can never equal the digest of the tag. First find why the tag and the pin differ, then write the
+digest of the index with `crane digest`. If the report cannot read the two manifests for this check,
+the pin shows a new digest.
+
 The same run can keep one tracking issue current with the pins that are due, so that the owners do
 not have to open the run. The issue has the label `images:pin-refresh`. The run opens the issue when
 a pin is due, with the primary owner of the area as its assignee. While the issue is open, each run
 replaces its text and adds a comment when another pin becomes due. The run closes the issue when no
 pin is due; if a person closes it while a pin is due, the next run opens it again. The report cannot
-say whether some pins are due: a pin that is older than the cadence and whose registry read failed,
-a `build-time` pin by digest whose digest read failed, and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
+say whether some pins are due: a pin that is older than the cadence and whose registry read failed or whose pin is a platform digest,
+a `build-time` pin by digest whose digest the report could not compare, and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
 keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand with `dry_run`
 left on prints the action for the tracking issue and sends only reads for it, a run by hand with
 `dry_run` off writes, and the weekly run writes only while the repository variable
