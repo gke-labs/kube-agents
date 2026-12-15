@@ -130,7 +130,7 @@ func openScriptDelegateDir(root string, origin *lib.Envelope, log *slog.Logger) 
 			_ = os.RemoveAll(dir)
 		}
 	}()
-	if err := os.Chmod(dir, scriptDelegateDirMode); err != nil {
+	if err := os.Chmod(dir, scriptDelegateDirMode); err != nil { // #nosec G302 -- a directory needs its search bit; 0700 is owner-only
 		return nil, err
 	}
 	d := &scriptDelegateDir{dir: dir, socket: filepath.Join(dir, scriptDelegateSocketName),
