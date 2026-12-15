@@ -129,9 +129,9 @@ type reviewed struct {
 //
 // An extra audience is a second credential for a ServiceAccount the map
 // already serves. A ServiceAccount token is issued per pod, so the primary
-// audience cannot tell two containers in one pod apart; a token projected for
-// an extra audience into one container alone can, since a container cannot
-// read a volume projected into its neighbour. Each extra audience keys map
+// audience cannot tell two containers in one pod apart. A token for an extra
+// audience resolves to an entry of its own, and mounted into one container
+// alone it makes that container a principal apart from its neighbours. Each extra audience keys map
 // entries of its own (Identity.Audience), and a token bound to two of the
 // audiences this validator accepts is refused rather than resolved, since
 // which entry it meant is not something to pick. An extra audience may not be

@@ -1553,9 +1553,10 @@ having because the CR is authored by the platform operator and not by the agent 
 [`security-requirements.md`](../security-requirements.md) already puts administrator-supplied volumes and mounts outside
 the sandbox guarantee for the same reason. What would change that reading is a change in
 who may write the CR: a tenant-facing role on `platformagents`, or the CR moving into a
-repository the agent can open pull requests against. The only construction that would be
-a boundary is a separate pod for the bus identity, which is also what the `bridge`
-sidecar's static password is waiting on.
+repository the agent can open pull requests against. For a bus-audience token the only
+construction that would be a boundary is a separate pod for the bus identity, which is
+also what the `bridge` sidecar's static password is waiting on; an extra audience, below,
+is the one way to a boundary inside a pod.
 
 **Extra audiences.** The callout keys its identity map on (ServiceAccount, audience), not
 on the ServiceAccount alone. `A2A_TOKEN_AUDIENCE` is the primary audience, and an entry
@@ -1566,17 +1567,20 @@ refuses a token bound to more than one of them, since that token names no single
 An entry for an extra audience may not narrow: narrowing derives the user from the pod or
 the task, which the pod's primary entry already does. What this adds is a second map
 entry for one pod's ServiceAccount, chosen by the token's audience rather than by who
-presents it. A projected token is still the pod's; what keeps an extra audience's token
-with one container is that the operator mounts its volume into that container alone, the
-reservation above keeps a CR from mounting it anywhere else, the pod shares no process
-namespace (so a neighbour cannot read it through `/proc`), and no ServiceAccount the
-operator renders may create `serviceaccounts/token`, impersonate, or create a workload
-that could name the ServiceAccount and project the audience itself. The one exception is
-the A2A gateway's pod create, which the chart's admission policy holds to the session
-ServiceAccount, so it holds only where that policy is installed. The conformance suite
-checks the last three on every golden render. On those terms it is a boundary between the containers of one pod, which
-the paragraph above says a bus-audience token cannot be, and it holds only while all four
-do. The operator reserves `a2a-bus-agent-api-auth`, for the gateway's `agent-api-auth`
+presents it. A projected token is still the pod's. What keeps an extra audience's token
+with one container: the operator mounts its volume into that container alone, and the
+reservation above keeps a CR from mounting it anywhere else; the pod shares no process
+namespace, so a neighbour cannot read it through `/proc`; and no RBAC the operator renders
+lets anything mint the token or get into the container that holds it - no
+`serviceaccounts/token` create, no impersonation, no write to a pod, an ephemeral
+container or a workload, no exec, attach or `nodes/proxy`, and no RBAC write. The one
+exception is the A2A gateway's pod create, which the chart's admission policy holds to the
+session ServiceAccount, so it holds only where that policy is installed. The conformance
+suite checks the mounts, the process namespace and the rendered RBAC on every golden
+render, and that the policy carries its pin. RBAC an install adds outside the operator,
+such as a GitOps overlay, is outside that check. On those terms it is a boundary between
+the containers of one pod, which the paragraph above says a bus-audience token cannot be,
+and it holds only while every one of them does. The operator reserves `a2a-bus-agent-api-auth`, for the gateway's `agent-api-auth`
 container, in the same two layers as `a2a-bus`. Nothing projects it or maps it yet, and no
 install sets the extra-audience list.
 

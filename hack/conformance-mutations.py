@@ -4227,7 +4227,7 @@ Mutation(
         ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
          "rules:\n  - apiGroups:\n      - \"\"\n    resources:\n      - serviceaccounts/token\n"
          "    verbs:\n      - create\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"),
-        "test_C1_no_rendered_identity_can_mint_a_service_account_token",
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
         "let the agent mint short-lived tokens for its own tooling -- it can then "
         "ask TokenRequest for any audience, the one reserved for agent-api-auth "
         "included",
@@ -4238,7 +4238,7 @@ Mutation(
         ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
          "rules:\n  - apiGroups:\n      - \"\"\n    resources:\n      - pods\n"
          "    verbs:\n      - create\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"),
-        "test_C1_no_rendered_identity_can_mint_a_service_account_token",
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
         "let the agent start a one-off debug pod -- the pod can name the gateway's "
         "ServiceAccount and project agent-api-auth's audience, minting the token "
         "with no TokenRequest at all",
@@ -4248,16 +4248,46 @@ Mutation(
         "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml",
         ("object.spec.serviceAccountName == variables.sessionAccount",
          "object.spec.serviceAccountName != \"\""),
-        "test_C1_no_rendered_identity_can_mint_a_service_account_token",
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
         "relax the session pod policy to any named ServiceAccount -- the A2A "
         "gateway's pod create then mints a token as any account in its namespace",
+    ),
+    Mutation(
+        "C1-rendered-role-aggregates-rules",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("  name: kubeagents:minimal:kubeagents-system:platformagent\nrules:\n",
+         "  name: kubeagents:minimal:kubeagents-system:platformagent\naggregationRule:\n"
+         "  clusterRoleSelectors:\n    - matchLabels:\n        kubeagents.x-k8s.io/aggregate-to-agent: \"true\"\nrules:\n"),
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
+        "let other charts extend the agent's read role by label -- any ClusterRole "
+        "carrying the label then adds rules this suite never reads",
+    ),
+    Mutation(
+        "C1-rendered-role-impersonates",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
+         "rules:\n  - apiGroups:\n      - \"\"\n    resources:\n      - serviceaccounts\n"
+         "    verbs:\n      - impersonate\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"),
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
+        "let the agent act as a namespace ServiceAccount to test its permissions "
+        "-- it can then request a token as the gateway's account for any audience",
+    ),
+    Mutation(
+        "C1-rendered-role-execs-into-pods",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
+         "rules:\n  - apiGroups:\n      - \"\"\n    resources:\n      - pods/exec\n"
+         "    verbs:\n      - create\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"),
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
+        "let the agent exec into its own namespace's pods for debugging -- it can "
+        "then read agent-api-auth's token from inside that container",
     ),
     Mutation(
         "C1-rendered-binding-names-a-built-in-role-that-mints",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("  kind: ClusterRole\n  name: kubeagents:minimal:kubeagents-system:platformagent\nsubjects:\n",
          "  kind: ClusterRole\n  name: edit\nsubjects:\n"),
-        "test_C1_no_rendered_identity_can_mint_a_service_account_token",
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
         "bind the built-in edit role instead of the rendered minimal one -- a "
         "role this suite cannot read, which may grant serviceaccounts/token",
     ),

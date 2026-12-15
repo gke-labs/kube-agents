@@ -292,107 +292,112 @@ class C1IsolationIsStructural(unittest.TestCase):
             )
 
     # Built-in ClusterRoles a rendered binding may name, and that none of them
-    # grants serviceaccounts/token. system:auth-delegator is tokenreviews and
+    # grants anything below. system:auth-delegator is tokenreviews and
     # subjectaccessreviews create, both questions to the API server.
-    _BUILTIN_ROLES_WITHOUT_TOKEN_CREATE = frozenset({"system:auth-delegator"})
+    _BUILTIN_ROLES_WITHOUT_TOKEN_REACH = frozenset({"system:auth-delegator"})
 
-    # Creating a workload is the other way to mint a token: a pod that names a
-    # ServiceAccount may project a token for any audience. The one rendered
-    # role that may create pods is the A2A gateway's, for session pods, and
-    # the chart's admission policy pins those to the session ServiceAccount.
+    _WRITE_VERBS = frozenset({"create", "update", "patch", "*"})
+    # Each of these, with a write verb, yields a pod that names a
+    # ServiceAccount and projects any audience, or rewrites one that does.
     _WORKLOAD_RESOURCES = frozenset({
-        "pods", "deployments", "statefulsets", "daemonsets", "replicasets",
-        "replicationcontrollers", "jobs", "cronjobs", "*",
+        "pods", "pods/ephemeralcontainers", "deployments", "statefulsets",
+        "daemonsets", "replicasets", "replicationcontrollers", "jobs", "cronjobs",
     })
-    _POD_CREATORS = {"platformagent-a2a-gateway": frozenset({"pods"})}
-    _SESSION_POD_ACCOUNT_PIN = (
-        "object.spec.serviceAccountName == variables.sessionAccount"
-    )
+    # Each of these, with any verb, runs a command in a container that holds
+    # a token, or grants a role that could.
+    _EXEC_RESOURCES = frozenset({"pods/exec", "pods/attach", "nodes/proxy"})
+    _RBAC_RESOURCES = frozenset({"roles", "rolebindings", "clusterroles", "clusterrolebindings"})
+    _IDENTITY_RESOURCES = frozenset({"serviceaccounts", "users", "groups"})
 
     @classmethod
-    def _creates_workloads(cls, rule: dict) -> set:
-        groups = rule.get("apiGroups") or []
-        verbs = rule.get("verbs") or []
-        if not ("create" in verbs or "*" in verbs):
+    def _token_reach(cls, rule: dict) -> set:
+        """What a rule grants that could mint, read or run beside a token:
+        resources named with the verbs that make them dangerous. The A2A
+        gateway's pod create is the one such grant a rendered role holds."""
+        groups = set(rule.get("apiGroups") or [])
+        resources = set(rule.get("resources") or [])
+        verbs = set(rule.get("verbs") or [])
+        if "*" in resources:
+            resources |= cls._WORKLOAD_RESOURCES | cls._EXEC_RESOURCES | cls._RBAC_RESOURCES | cls._IDENTITY_RESOURCES | {"serviceaccounts/token"}
+        if not groups & {"", "apps", "batch", "rbac.authorization.k8s.io", "*"}:
             return set()
-        if not any(g in ("", "apps", "batch", "*") for g in groups):
-            return set()
-        return set(rule.get("resources") or []) & cls._WORKLOAD_RESOURCES
+        reach = set()
+        writes = bool(verbs & cls._WRITE_VERBS)
+        if writes and "serviceaccounts/token" in resources:
+            reach.add("serviceaccounts/token")
+        if writes:
+            reach |= resources & cls._WORKLOAD_RESOURCES
+        if verbs:
+            reach |= resources & cls._EXEC_RESOURCES
+        if writes or verbs & {"bind", "escalate"}:
+            reach |= resources & cls._RBAC_RESOURCES
+        if verbs & {"impersonate", "*"}:
+            reach |= resources & cls._IDENTITY_RESOURCES
+        return reach
 
-    @staticmethod
-    def _impersonates(rule: dict) -> bool:
-        verbs = rule.get("verbs") or []
-        return "impersonate" in verbs or ("*" in verbs and "*" in (rule.get("apiGroups") or []))
+    # The A2A gateway creates session pods, and the chart's admission policy
+    # holds a pod created by a `*-a2a-gateway` ServiceAccount to the session
+    # ServiceAccount and the session's audiences
+    # (a2a_gateway_pod_policy_envtest_test.go runs that policy). So the
+    # exemption is pod create by a role whose every subject is that
+    # ServiceAccount, not a role name.
+    _POD_POLICY = "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml"
+    _POD_POLICY_PINS = (
+        "object.spec.serviceAccountName == variables.sessionAccount",
+        'validationActions: ["Deny"]',
+    )
 
-    @staticmethod
-    def _grants_token_create(rule: dict) -> bool:
-        groups = rule.get("apiGroups") or []
-        resources = rule.get("resources") or []
-        verbs = rule.get("verbs") or []
-        return (
-            ("" in groups or "*" in groups)
-            and any(r in ("serviceaccounts/token", "serviceaccounts/*", "*") for r in resources)
-            and ("create" in verbs or "*" in verbs)
-        )
-
-    def test_C1_no_rendered_identity_can_mint_a_service_account_token(self) -> None:
-        """No ServiceAccount the operator renders can create serviceaccounts/token.
+    def test_C1_no_rendered_identity_can_reach_a_service_account_token(self) -> None:
+        """No RBAC the operator renders reaches a token another container holds.
 
         A token audience reserved for one container is that container's alone
-        only while nothing in the pod can ask the API server for one: TokenRequest
-        mints a token for any audience the caller names, and so does a pod that
-        names the ServiceAccount and projects one. So no Role or ClusterRole
-        the operator renders grants create on serviceaccounts/token (or a
-        wildcard that covers it), impersonation, or create on a workload,
-        except the A2A gateway's pod create, which the chart's admission
-        policy holds to the session ServiceAccount; none aggregates rules it
-        does not list; and every binding it renders names one of those roles
-        or a built-in role known not to grant them. Checked on every golden.
+        only while nothing can mint one or get into the container: TokenRequest
+        mints a token for any audience the caller names, a pod that names the
+        ServiceAccount projects one, a write to a workload or an ephemeral
+        container rewrites the pod that holds it, exec and attach run beside
+        it, impersonation borrows the ServiceAccount, and RBAC writes grant any
+        of these. No Role or ClusterRole the operator renders grants one,
+        except pod create on a Role bound only to a `*-a2a-gateway`
+        ServiceAccount, which the admission policy pins; none aggregates rules
+        it does not list; and every binding names a rendered role or a built-in
+        one known to grant none of them. Checked on every golden. RBAC an
+        install adds outside the operator is outside this check.
         """
-        policy = (h.REPO_ROOT / "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml").read_text()
-        self.assertIn(
-            self._SESSION_POD_ACCOUNT_PIN, policy,
-            "the A2A gateway's pod create is allowed below only because the chart's "
-            "admission policy pins its pods to the session ServiceAccount",
-        )
+        policy = (h.REPO_ROOT / self._POD_POLICY).read_text()
+        for pin in self._POD_POLICY_PINS:
+            self.assertIn(pin, policy, "the A2A gateway's pod create is exempt below only under the policy's pin")
         for fixture, documents in h.golden_documents().items():
-            rendered = {
-                (d["kind"], d["metadata"]["name"])
-                for d in documents
-                if d.get("kind") in ("Role", "ClusterRole")
-            }
-            for d in documents:
-                if d.get("kind") not in ("Role", "ClusterRole"):
-                    continue
-                name = d["metadata"]["name"]
-                self.assertNotIn(
-                    "aggregationRule", d,
-                    f"{fixture}: {d['kind']} {name} aggregates rules this test cannot read",
-                )
-                for rule in d.get("rules") or []:
-                    self.assertFalse(
-                        self._grants_token_create(rule),
-                        f"{fixture}: {d['kind']} {name} grants serviceaccounts/token create: {rule}",
-                    )
-                    self.assertFalse(
-                        self._impersonates(rule),
-                        f"{fixture}: {d['kind']} {name} grants impersonation: {rule}",
-                    )
-                    allowed = self._POD_CREATORS.get(name, frozenset()) if d["kind"] == "Role" else frozenset()
-                    self.assertLessEqual(
-                        self._creates_workloads(rule), allowed,
-                        f"{fixture}: {d['kind']} {name} may create workloads, each of which may "
-                        f"project a token for any audience: {rule}",
-                    )
+            roles = {(d["kind"], d["metadata"].get("namespace"), d["metadata"]["name"]): d
+                     for d in documents if d.get("kind") in ("Role", "ClusterRole")}
+            subjects: dict = {}
             for d in documents:
                 if d.get("kind") not in ("RoleBinding", "ClusterRoleBinding"):
                     continue
                 ref = d["roleRef"]
+                ns = d["metadata"].get("namespace") if ref["kind"] == "Role" else None
+                key = (ref["kind"], ns, ref["name"])
                 self.assertTrue(
-                    (ref["kind"], ref["name"]) in rendered or ref["name"] in self._BUILTIN_ROLES_WITHOUT_TOKEN_CREATE,
+                    key in roles or ref["name"] in self._BUILTIN_ROLES_WITHOUT_TOKEN_REACH,
                     f"{fixture}: {d['kind']} {d['metadata']['name']} binds {ref['kind']} {ref['name']}, "
-                    "which is neither rendered here nor known not to grant serviceaccounts/token",
+                    "which is neither rendered here nor known to grant no token reach",
                 )
+                subjects.setdefault(key, []).extend(d.get("subjects") or [])
+            for key, d in roles.items():
+                name = key[2]
+                self.assertNotIn("aggregationRule", d, f"{fixture}: {d['kind']} {name} aggregates rules this test cannot read")
+                gateway_only = key[0] == "Role" and bool(subjects.get(key)) and all(
+                    sub.get("kind") == "ServiceAccount" and sub.get("name", "").endswith("-a2a-gateway")
+                    for sub in subjects[key]
+                )
+                for rule in d.get("rules") or []:
+                    reach = self._token_reach(rule)
+                    if gateway_only and set(rule.get("verbs") or []) & self._WRITE_VERBS <= {"create"}:
+                        reach -= {"pods"}
+                    self.assertEqual(
+                        reach, set(),
+                        f"{fixture}: {d['kind']} {name} grants {sorted(reach)}, a route to a token "
+                        f"another container holds: {rule}",
+                    )
 
     # The inference gateway's master key: the Secret the chart generates, the
     # one workload and container allowed to read it, and the chart values that
