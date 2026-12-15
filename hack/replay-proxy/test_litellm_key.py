@@ -369,6 +369,12 @@ class ChecksumTest(unittest.TestCase):
 class ReaderTest(unittest.TestCase):
     """What the config.yaml reader refuses falls back to the full key."""
 
+    def test_the_refused_characters_are_exactly_the_controls_and_unicode_breaks(self):
+        expected = (set(range(0x00, 0x0A)) | set(range(0x0B, 0x20)) | set(range(0x7F, 0xA0))
+                    | {0x2028, 0x2029, 0xFEFF})
+        refused = {c for c in range(0x110000) if K.REFUSED_CHARS_RE.match(chr(c))}
+        self.assertEqual(refused, expected)
+
     def test_the_answer_config_drops_only_neutral_lines(self):
         read = K.answer_config_yaml(CONFIG)
         for gone in ("master_key", "custom_auth", "require_auth", '"otel"', '"prometheus"', "litellm_redaction_callback"):

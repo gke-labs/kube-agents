@@ -181,7 +181,7 @@ TAB = "\t"
 # Every C0 and C1 control but `\n`, DEL, the Unicode line and paragraph
 # separators and a byte-order mark. `\r`, `\x85`, U+2028 and U+2029 are line
 # breaks to PyYAML, which this reader splits on `\n` alone.
-REFUSED_CHARS_RE = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029\ufeff]")
+REFUSED_CHARS_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029\ufeff]")
 # A callback name written plain, and the labels a path step takes when it is
 # not a mapping key (a sequence item, a line this reader does not parse).
 PLAIN_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
