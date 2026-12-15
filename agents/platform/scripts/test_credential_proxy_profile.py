@@ -3973,6 +3973,36 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
             with self.subTest(forge=repr(forge)):
                 self.assertEqual(self.unknown, self.refusal(forge))
 
+    def test_the_class_of_the_forge_is_compared_by_identity(self):
+        # The class of the forge is compared by identity with each adapter
+        # class: a class that is none of them is refused, whatever it has in
+        # common with one.
+        for adapter in self.providers.AVAILABLE:
+            with self.subTest(kind=adapter.name):
+                kind = type(
+                    "Kind",
+                    (type,),
+                    {"__eq__": lambda cls, other: True, "__hash__": lambda cls, adapter=adapter: hash(adapter)},
+                )
+                other = kind(
+                    adapter.__name__,
+                    (),
+                    {
+                        "name": adapter.name,
+                        "text_sets_labels": False,
+                        "__module__": adapter.__module__,
+                        "__qualname__": adapter.__qualname__,
+                    },
+                )
+                self.assertIsNot(other, adapter)
+                self.assertIn(other, self.providers.AVAILABLE)
+                self.assertIn(other, frozenset(self.providers.AVAILABLE))
+                self.assertEqual(
+                    (adapter.__module__, adapter.__qualname__), (other.__module__, other.__qualname__)
+                )
+                self.assertIs(False, other().text_sets_labels)
+                self.assertEqual(self.unknown, self.refusal(other()))
+
     def test_only_a_plain_no_to_the_label_question_passes(self):
         for cls, forge in self.adapters():
             if cls.text_sets_labels is not False:

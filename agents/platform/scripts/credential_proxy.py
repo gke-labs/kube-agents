@@ -3633,7 +3633,8 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
     (``providers.AVAILABLE``), the list that the registry holds a configured
     provider to. So the class of ``forge`` must be one of them, exactly: a
     stub for a host that the install has no credential for, a stand-in, a
-    subclass and no forge at all are refused. The rule is necessary because a
+    subclass and no forge at all are refused. The class is compared by
+    identity. The rule is necessary because a
     stub has the base class's answer to the next one. It comes first so that
     an object with no such attribute gets a refusal and not an AttributeError.
 
@@ -3651,7 +3652,7 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
     change that makes the gate read the permit asks this for the forge of the
     repository that the write names.
     """
-    if type(forge) not in providers.AVAILABLE:
+    if not any(type(forge) is cls for cls in providers.AVAILABLE):
         return UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL
     if forge.text_sets_labels is not False:
         return UNATTENDED_WRITE_LABEL_TEXT_REFUSAL
