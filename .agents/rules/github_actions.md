@@ -4,7 +4,7 @@ paths:
   - ".github/workflows/**"
   - ".github/buildkitd.toml"
 trigger: model_decision
-description: "GitHub Actions workflow rules: pinning third-party actions to full commit SHAs, guarding credentialed workflows against forks, hardening pull_request_target workflows, collapsing superseded pull-request runs with a concurrency group, detecting changed files with git rather than the API, pulling Docker Hub images through mirror.gcr.io, and capping the Actions cache segment download wait."
+description: "GitHub Actions workflow rules: pinning third-party actions to full commit SHAs, guarding credentialed workflows against forks, hardening pull_request_target workflows, collapsing superseded pull-request runs with a concurrency group, detecting changed files with git rather than the API, pulling Docker Hub images through mirror.gcr.io, capping the Actions cache segment download wait, and what may run on the self-hosted runner pool."
 ---
 
 # GitHub Actions rules
@@ -154,6 +154,30 @@ unless told `cache: false`. A composite action that runs `actions/cache` as a ne
 `aquasecurity/trivy-action` and `github/codeql-action/init` here, restores the same way.
 `tests/test_cache_segment_timeout.py` finds every workflow with a step on that list and holds the
 variable and its ceiling on each; its synthetic cases hold the classification and each wrong value.
+
+## What may run on the self-hosted runner pool
+
+A job with `runs-on: kube-agents-ubuntu-latest` runs on the project's self-hosted pool, not on a
+GitHub-hosted runner. [`docs/ownership.md`](../../docs/ownership.md) names who to ask about the
+pool. Each job gets a new sandboxed pod. The pod runs as a user that is not root, so `sudo` fails.
+It has no Docker daemon, so `container:`, `services:`, `docker` and buildx do not work there. It
+reaches DNS and public TCP port 443 and nothing else.
+
+A pull request from a fork runs its jobs on the pool like any other, once a maintainer approves
+the run, which the repository requires for every outside contributor. The pod is built for code
+that is not trusted: each job gets a sandbox of its own, and the pod is gone when the job ends.
+Do not add a step to a pool job that needs a credential stored on the runner.
+
+A workflow behind a required check stays on a GitHub-hosted runner: the merge queue waits for
+every required check, so a pool that is down would hold every merge.
+`tests/test_merge_group_triggers.py` holds that for the workflows on its roster. A check that
+becomes required goes back to `ubuntu-latest` in the same change. To take any job off the pool,
+set its `runs-on` back to `ubuntu-latest`; nothing else names the pool.
+
+A job on the pool that restores an Actions cache keeps the segment cap above, but the restore
+speeds that rule quotes were measured on GitHub-hosted runners. The flaky-check sweep still
+watches a check that runs on the pool, so a job that a lost runner fails and a re-run passes is
+reported against the check; read such a report as a question about the pool first.
 
 ## Harden `pull_request_target` workflows
 

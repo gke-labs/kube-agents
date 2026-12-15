@@ -31,17 +31,22 @@ where it is absorbed:
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import quote
 
 import repo_ref
 
 from ..base import (
+    BATCH_HEAD_REVISION,
+    BATCH_ISSUES_LABELLED,
+    BATCH_ISSUES_UPDATED,
+    BATCH_PROPOSALS_OPEN,
     COLLABORATION_VERBS,
     TALLY_TOTAL,
     Forge,
     QuotaReading,
     WorkspaceError,
+    batch_answer,
     listing,
     quota_reading,
     tally_with_open,
@@ -128,6 +133,49 @@ RATE_LIMIT_HEADER = "ratelimit-limit"
 RATE_REMAINING_HEADER = "ratelimit-remaining"
 RATE_RESET_HEADER = "ratelimit-reset"
 
+#: The seconds GitLab counts its request limit over. The headers above report
+#: the limit of the current minute.
+QUOTA_WINDOW_SECONDS = 60.0
+
+#: GitLab's GraphQL endpoint, beside the REST root and not under it.
+GRAPHQL_PATH = "/api/graphql"
+
+#: What a batch listing asks of each project in a combined request, by shape,
+#: and the variables each uses with their GraphQL types. The issue shapes ask
+#: the same fields. Fewer fields than the REST listings return, because GitLab
+#: scores a request by its fields and refuses one that scores over its limit.
+_BATCH_ISSUE_FIELDS = "nodes { iid title state updatedAt labels { nodes { title } } }"
+BATCH_SELECTIONS = {
+    BATCH_ISSUES_UPDATED: f"issues(updatedAfter: $since, sort: UPDATED_DESC, first: $rows) {{ {_BATCH_ISSUE_FIELDS} }}",
+    BATCH_ISSUES_LABELLED: (
+        f"issues(state: opened, labelName: $label, sort: UPDATED_DESC, first: $rows) {{ {_BATCH_ISSUE_FIELDS} }}"
+    ),
+    BATCH_PROPOSALS_OPEN: (
+        "mergeRequests(state: opened, authorUsername: $author, sort: UPDATED_DESC, first: $rows) "
+        "{ nodes { iid updatedAt sourceBranch sourceProjectId targetProjectId labels { nodes { title } } } }"
+    ),
+    BATCH_HEAD_REVISION: "repository { tree { lastCommit { sha } } }",
+}
+BATCH_VARIABLES = {
+    BATCH_ISSUES_UPDATED: {"since": "Time", "rows": "Int"},
+    BATCH_ISSUES_LABELLED: {"label": "[String]", "rows": "Int"},
+    BATCH_PROPOSALS_OPEN: {"author": "String", "rows": "Int"},
+    BATCH_HEAD_REVISION: {},
+}
+#: Projects in one combined request, by shape. gitlab.com refuses a request
+#: that scores over 250 (200 without a token). At `BATCH_ROWS_MAX` rows a
+#: request scores 3, plus for each project 16 for an issue shape, 19 for open
+#: merge requests and 15 for the head revision (measured on gitlab.com). These
+#: sizes keep a request near 210.
+BATCH_SIZES = {
+    BATCH_ISSUES_UPDATED: 13,
+    BATCH_ISSUES_LABELLED: 13,
+    BATCH_PROPOSALS_OPEN: 11,
+    BATCH_HEAD_REVISION: 14,
+}
+#: The alias a project is asked under in a combined request, by its position.
+BATCH_ALIAS = "r{index}"
+
 #: How an author's merge requests are asked for: every state, newest activity
 #: first, as GitHub's search is asked.
 AUTHORED_STATE = "all"
@@ -193,6 +241,8 @@ class GitLabForge(Forge):
     # title, and the draft marker is the title's prefix.
     draft_quick_actions = ("ready", "draft", "title")
     whoami_route = ("user", "username")
+    quota_window_seconds = QUOTA_WINDOW_SECONDS
+    batch_sizes = BATCH_SIZES
     # What an install that has not configured GitLab answers for gitlab.com: a
     # named gap rather than "not a forge this install serves".
     default_hosts = ("gitlab.com",)
@@ -229,6 +279,7 @@ class GitLabForge(Forge):
         # are built from it.
         self.hosts = (host, "www.gitlab.com") if host == "gitlab.com" else (host,)
         self.api_url = f"https://{host}/api/v4"
+        self.graphql_url = f"https://{host}{GRAPHQL_PATH}"
         self.credential = self._stored(token_path)
         self.read_token_path = read_token_path
         if read_token_path:
@@ -822,6 +873,62 @@ class GitLabForge(Forge):
         answer = listing([translate.authored(node) for node in nodes], limit, "proposals")
         answer["total"] = total
         return answer
+
+    # -- the batch listing -------------------------------------------------------
+
+    def batch_list(self, graphql: Callable, repos: Sequence[str], query: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        shape = query["shape"]
+        variables: dict[str, Any] = {}
+        if "since" in BATCH_VARIABLES[shape]:
+            variables["since"] = query["since"]
+        if "label" in BATCH_VARIABLES[shape]:
+            # GitLab reads `None` and `Any` here as keywords, as the REST filter does.
+            variables["label"] = _filter_labels([query["label"]])
+        if "author" in BATCH_VARIABLES[shape]:
+            variables["author"] = validate_login(query.get("author"))
+        if "rows" in BATCH_VARIABLES[shape]:
+            variables["rows"] = query["rows"]
+        declared = [f"${name}: {kind}" for name, kind in BATCH_VARIABLES[shape].items()]
+        asked = []
+        # A project's path travels as a variable, never inside the document.
+        for index, repo in enumerate(repos):
+            alias = BATCH_ALIAS.format(index=index)
+            declared.append(f"${alias}: ID!")
+            variables[alias] = repo
+            asked.append(f"{alias}: project(fullPath: ${alias}) {{ {BATCH_SELECTIONS[shape]} }}")
+        data = graphql(f"query({', '.join(declared)}) {{ {' '.join(asked)} }}", variables)
+        answers: dict[str, dict[str, Any]] = {}
+        # Read by the alias each project was asked under: a key the answer
+        # carries beside them is never read.
+        for index, repo in enumerate(repos):
+            project = data.get(BATCH_ALIAS.format(index=index)) if isinstance(data, dict) else None
+            if not isinstance(project, dict):
+                # GitLab answers null for a project that does not exist and for
+                # one the token cannot read, alike.
+                raise WorkspaceError(
+                    f"GitLab has no project {repo}, or this credential cannot read it",
+                    status=404,
+                    code="REPOSITORY_NOT_FOUND",
+                    repository=repo,
+                )
+            answers[repo] = self._batch_project(project, repo, query)
+        return answers
+
+    @staticmethod
+    def _batch_project(project: Mapping[str, Any], repo: str, query: Mapping[str, Any]) -> dict[str, Any]:
+        shape = query["shape"]
+        if shape == BATCH_HEAD_REVISION:
+            tree = (project.get("repository") or {}).get("tree") or {}
+            # Empty for a project with no commit yet.
+            return {"revision": str((tree.get("lastCommit") or {}).get("sha") or "")}
+        connection = project.get("mergeRequests" if shape == BATCH_PROPOSALS_OPEN else "issues") or {}
+        nodes = [node for node in (connection.get("nodes") or []) if isinstance(node, dict)]
+        if shape == BATCH_PROPOSALS_OPEN:
+            # Filtered on the author by GitLab, so every row is that author's.
+            items = [translate.batch_proposal(node, repo, str(query.get("author") or "")) for node in nodes]
+        else:
+            items = [translate.batch_issue(node) for node in nodes]
+        return batch_answer(shape, items, query["rows"])
 
     def proposal_tally(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         # One row a state is enough: the count is in the header.

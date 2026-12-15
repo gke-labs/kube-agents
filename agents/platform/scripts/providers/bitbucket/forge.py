@@ -40,7 +40,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 import repo_ref
 
-from ..base import Forge, WorkspaceError, listing
+from ..base import BATCH_HEAD_REVISION, BATCH_PROPOSALS_OPEN, Forge, WorkspaceError, batch_answer, listing
 from ..credentials import Credential, NoCredential, StaticFileCredential
 from ..validate import (
     MAX_CONVERSATION_SIZE,
@@ -692,6 +692,28 @@ class BitbucketCloudForge(Forge):
         proposals = [translate.authored(node) for node in window]
         more = len(rows) > offset + limit or bool(following)
         return {"proposals": proposals, "count": len(proposals), "truncated": more, "total": total}
+
+    # -- the batch listing, one call per repository ------------------------------
+
+    def batch_rows(self, api: Callable, repo: str, query: Mapping[str, Any]) -> dict[str, Any]:
+        shape = query["shape"]
+        if shape == BATCH_HEAD_REVISION:
+            # `HEAD` is the main branch's last commit. The commit listing with
+            # no revision is of every branch, so its first row can be another's.
+            head = api("GET", f"{self._repo(repo)}/commit/HEAD")
+            return {"revision": str(head.get("hash") or "") if isinstance(head, dict) else ""}
+        if shape != BATCH_PROPOSALS_OPEN:
+            # No issue tracker, so no issue shape.
+            return super().batch_rows(api, repo, query)
+        rows = query["rows"]
+        # Asked without the author: the broker compares it.
+        answer = api(
+            "GET",
+            f"{self._repo(repo)}/pullrequests",
+            params={"state": list(translate.NEUTRAL_STATES["open"]), "sort": "-updated_on", "pagelen": rows},
+        ) or {}
+        nodes = [node for node in (answer.get("values") or []) if isinstance(node, dict)]
+        return batch_answer(shape, [translate.proposal(node, repo) for node in nodes], rows)
 
     def proposal_tally(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         # One row a state is enough: the count is the page's `size`.

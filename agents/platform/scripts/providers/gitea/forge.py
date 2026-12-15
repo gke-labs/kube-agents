@@ -29,7 +29,18 @@ from urllib.parse import quote
 
 import repo_ref
 
-from ..base import COLLABORATION_VERBS, Forge, WorkspaceError, listing
+from ..base import (
+    BATCH_HEAD_REVISION,
+    BATCH_ISSUES_UPDATED,
+    BATCH_PROPOSALS_OPEN,
+    COLLABORATION_VERBS,
+    Forge,
+    WorkspaceError,
+    batch_answer,
+    empty_repository,
+    listing,
+    newest_update_first,
+)
 from ..credentials import Credential, StaticFileCredential
 from ..validate import (
     MAX_CONVERSATION_SIZE,
@@ -679,6 +690,43 @@ class GiteaForge(Forge):
             "truncated": len(nodes) >= limit or more,
             "total": total,
         }
+
+    # -- the batch listing, one call per repository ------------------------------
+
+    def batch_rows(self, api: Callable, repo: str, query: Mapping[str, Any]) -> dict[str, Any]:
+        shape = query["shape"]
+        if shape == BATCH_HEAD_REVISION:
+            # The commit listing starts at the head of the default branch. An
+            # empty repository is refused, not answered with no row.
+            try:
+                nodes = api("GET", f"repos/{repo}/commits", params={"limit": 1}) or []
+            except WorkspaceError as refused:
+                if not empty_repository(refused):
+                    raise
+                nodes = []
+            head = nodes[0] if nodes and isinstance(nodes[0], dict) else {}
+            return {"revision": str(head.get("sha") or "")}
+        rows = query["rows"]
+        if shape == BATCH_PROPOSALS_OPEN:
+            # Asked without the author: the broker compares it.
+            nodes = api(
+                "GET", f"repos/{repo}/pulls", params={"state": "open", "sort": AUTHORED_SORT, "limit": rows}
+            ) or []
+            return batch_answer(shape, [translate.proposal(node) for node in nodes], rows)
+        # Gitea's issue list carries pull requests unless told not to.
+        params: dict[str, Any] = {"type": "issues", "limit": rows}
+        if shape == BATCH_ISSUES_UPDATED:
+            params.update({"state": "all", "since": query["since"]})
+        else:
+            params.update({"state": "open", "labels": query["label"]})
+        nodes = api("GET", f"repos/{repo}/issues", params=params) or []
+        issues = [translate.issue(node) for node in nodes if not node.get("pull_request")]
+        if shape != BATCH_ISSUES_UPDATED:
+            wanted = str(query["label"]).casefold()
+            issues = [item for item in issues if wanted in {label.casefold() for label in item["labels"]}]
+        # Asked with no order parameter, so the rows Gitea sent are put in
+        # update order here.
+        return batch_answer(shape, newest_update_first(issues), rows, returned=len(nodes))
 
     def proposal_tally(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         # Only the open ones can be counted from a header. Closed and merged
