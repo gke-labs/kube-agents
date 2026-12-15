@@ -5455,7 +5455,7 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
         self.assertEqual("redacted", outcome)
         self.assertNotIn(self.PLANTED, got)
         unknown = dict(instance, kind="ComputeNewThing")
-        self.assertEqual((ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"),
+        self.assertEqual((ccm.WITHHELD_KUBECTL_GROUP_OUTPUT, "withheld"),
                          ccm.kubectl_redact_output(argv, json.dumps(unknown), False))
         # A label column is judged after the printer columns, in the order asked:
         # it can't stand in for a printer column the CRD adds later.

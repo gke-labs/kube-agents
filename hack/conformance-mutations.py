@@ -8516,8 +8516,8 @@ Mutation(
     Mutation(
         "A3-kcc-output-backstop-off",
         "agents/platform/scripts/config_connector_metadata.py",
-        ("    if not kubectl_reaches(argv) and not _parsed_output_names_the_group(argv, verb, stdout):\n",
-         "    if not kubectl_reaches(argv):\n"),
+        ("    if not reaches and not _parsed_output_names_the_group(argv, verb, stdout):\n",
+         "    if not reaches:\n"),
         "test_A3_json_or_yaml_that_names_a_group_of_the_kinds_is_redacted_whatever_the_word",
         "return JSON or YAML of the kinds as it came when the word that read it isn't in the word list",
     ),
