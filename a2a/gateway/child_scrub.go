@@ -10,12 +10,10 @@ import (
 // wake (wakeSession), a fan-out's wake (batchChildEnded) and a re-spawned
 // parent's rehydration primer (buildRehydrationPrimer).
 const (
-	// childResultScrubMargin is the most text past a route's cap the scrub
-	// reads, so a credential shape the cap would split is read whole.
+	// childResultScrubMargin is how much text past a route's cap the scrub
+	// reads, on every route, so a credential shape the cap would split is
+	// read whole: a long JWT's first parts, or a PEM block, included.
 	childResultScrubMargin = 16 << 10
-	// childResultScrubMarginMin is the least: a cap smaller than it (the
-	// primer's) is read with this much past it, which holds a PEM block.
-	childResultScrubMarginMin = 4 << 10
 	// childScrubbedWarning is the Warn a changed text logs. It names the
 	// child, its profile, the parent, the state and the route, never the text.
 	childScrubbedWarning = "child result scrubbed at the gateway: the executor's own scrub let a credential shape through"
@@ -23,16 +21,12 @@ const (
 
 // gatewayScrub is the gateway's pass over a child's words: the executors' own
 // two steps (answerscrub.Scrub with no seen values is ScrubInline, then
-// ScrubMarkerBracketRuns), so a text an executor scrubbed passes unchanged,
-// and a second pass changes nothing (answerscrub's contract tests).
+// ScrubMarkerBracketRuns). A text an executor scrubbed mostly passes
+// unchanged; the bracket step's output is not always a fixed point of
+// ScrubInline, so a few such texts change again, failing closed, with a
+// Warn.
 func gatewayScrub(s string) string {
 	return answerscrub.ScrubMarkerBracketRuns(answerscrub.ScrubInline(s))
-}
-
-// scrubMargin is how far past capBytes the scrub reads: as far as the cap
-// itself, between childResultScrubMarginMin and childResultScrubMargin.
-func scrubMargin(capBytes int) int {
-	return min(childResultScrubMargin, max(childResultScrubMarginMin, capBytes))
 }
 
 // scrubWindow is text scrubbed over the part of it that can survive a cut to
@@ -42,11 +36,11 @@ func scrubWindow(text string, capBytes int) (out string, changed, cut bool) {
 }
 
 // scrubWindowWith is scrubWindow with the scrub passed in, for tests. The
-// window is capBytes plus scrubMargin. When it cut the text, the scrubbed
-// window drops its last scrubMargin bytes, so a scrub that shortened it can't
+// window is capBytes plus childResultScrubMargin. When it cut the text, the
+// scrubbed window drops its last childResultScrubMargin bytes, so a scrub that shortened it can't
 // bring the window's edge, which may split a credential shape, inside the cap.
 func scrubWindowWith(text string, capBytes int, scrub func(string) string) (out string, changed, cut bool) {
-	margin := scrubMargin(capBytes)
+	margin := childResultScrubMargin
 	window := truncateBytes(text, capBytes+margin)
 	out = scrub(window)
 	changed = out != window

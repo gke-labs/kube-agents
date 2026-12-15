@@ -157,7 +157,7 @@ func batchWakeText(ask string, kids []TaskRef, audience wakeAudience, cards, may
 		asked = asked || end.State == lib.StateInputRequired
 		// Scrubbed again, uncounted: an end a gateway from before #9807
 		// recorded holds its text raw. One this gateway recorded was
-		// scrubbed before its cut, and a second pass changes nothing.
+		// scrubbed before its cut, and a second pass only fails closed.
 		body := gatewayScrub(end.Text)
 		if strings.TrimSpace(body) == "" {
 			body = wakeBatchNoText

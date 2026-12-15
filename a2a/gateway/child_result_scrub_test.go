@@ -135,8 +135,9 @@ func TestAnExecutorScrubbedTextPassesTheGatewayUnchanged(t *testing.T) {
 	// The executors publish ScrubMarkerBracketRuns(Scrub(text, seen)), and
 	// the gateway's pass is the same two steps, so a result the executor
 	// scrubbed is not changed again in transit: read over the shared
-	// fixture's texts, and over the bracket-glued spelling the second step
-	// exists for.
+	// fixture's texts, and over a bracket-glued spelling the second step
+	// exists for. (A word right after a run the bracket step took is the
+	// known exception: the gateway masks it again, failing closed.)
 	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "conformance", "fixtures", "credential-shapes.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -153,11 +154,6 @@ func TestAnExecutorScrubbedTextPassesTheGatewayUnchanged(t *testing.T) {
 	}
 	n := 0
 	fixture.Cases = append(fixture.Cases,
-		struct {
-			ID    string   `json:"id"`
-			Text  string   `json:"text"`
-			Scope []string `json:"scope"`
-		}{ID: "bracket-glued-run", Text: "token=v1.[REDACTED]a1B2c3D4e5 f6G7h8J9k0"},
 		struct {
 			ID    string   `json:"id"`
 			Text  string   `json:"text"`
@@ -525,5 +521,23 @@ func TestTheScrubWarningNamesTheSameFieldsOnEveryRoute(t *testing.T) {
 				t.Errorf("%s: warning %q lacks %q", path, line, want)
 			}
 		}
+	}
+}
+
+// TestALongJWTTheCapSplitsIsMaskedOnEveryRoute: a JWT whose first parts run
+// for kilobytes past a small cap is read whole by the window, so no head of it
+// survives the primer's caps or a full fan-out's share.
+func TestALongJWTTheCapSplitsIsMaskedOnEveryRoute(t *testing.T) {
+	g := &Gateway{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	token := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9." + strings.Repeat("mHJ10bJLom4u", 500) + "." + strings.Repeat("Sg", 171)
+	text := "failed: " + token
+	for _, limit := range []int{primerTurnEndCap, primerTaskResultCap} {
+		if got := g.scrubPrimerText(text, limit, TaskRef{ID: "c"}, lib.StateFailed); strings.Contains(got, "eyJhbGci") || strings.Contains(got, "mHJ10bJL") {
+			t.Errorf("primer cap %d: a JWT head survived: %q", limit, got[:min(len(got), 80)])
+		}
+	}
+	out, _, cut := scrubWindow(text, batchShare(lib.DelegateBatchMax))
+	if got := cutBatchText(out, lib.DelegateBatchMax, false, cut); strings.Contains(got, "eyJhbGci") || strings.Contains(got, "mHJ10bJL") {
+		t.Errorf("fan-out share: a JWT head survived: %q", got[:min(len(got), 80)])
 	}
 }
