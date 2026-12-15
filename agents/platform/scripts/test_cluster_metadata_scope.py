@@ -443,6 +443,49 @@ class MetadataScopeTest(unittest.TestCase):
         other = f"projects/{PROJECT}/zones/us-central1-a/instances/gke-other-default-pool-87211b12-yw3r"
         check_cluster_reads(["gcloud", "compute", "instances", "get-serial-port-output", other], exclusions)
 
+    NODE = "gke-scratch-default-pool-87211b12-yw3r"
+    OTHER_NODE = "gke-other-default-pool-87211b12-yw3r"
+
+    def test_an_excluded_clusters_node_disk_or_group_is_not_described(self):
+        for argv in (
+            ["gcloud", "compute", "instances", "describe", self.NODE, "--zone", "us-central1-a"],
+            ["gcloud", "compute", "disks", "describe", f"projects/{PROJECT}/zones/us-central1-a/disks/{self.NODE}"],
+            ["gcloud", "compute", "instance-groups", "managed", "describe", "gk3-scratch-pool-1-362a4fd7-grp", "--zone=us-central1-a"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(ExcludedCluster) as caught:
+                    check_cluster_reads(argv, self.exclusions(EXCLUDED))
+                self.assertEqual(caught.exception.rule, RULE_EXCLUDED_CLUSTER)
+                self.assertIn("not described", str(caught.exception))
+                check_cluster_reads(argv, self.exclusions())
+        check_cluster_reads(["gcloud", "compute", "instances", "describe", self.OTHER_NODE], self.exclusions(EXCLUDED))
+
+    def test_a_describe_by_numeric_id_passes(self):
+        # An id names no node to check, and it runs (#8391).
+        for words in (("instances", "describe"), ("disks", "describe"), ("instance-groups", "managed", "describe")):
+            for name in ("4518279911203456789", "projects/p/zones/z/instances/4518279911203456789"):
+                with self.subTest(words=words, name=name):
+                    check_cluster_reads(["gcloud", "compute", *words, name, "--zone=z"], self.exclusions(EXCLUDED))
+
+    def test_a_describe_of_an_unreadable_name_is_refused_while_anything_is_excluded(self):
+        argv = ["gcloud", "compute", "instances", "describe", "projects/p/zones/z/instances/Bad_Name"]
+        with self.assertRaises(ExcludedCluster):
+            check_cluster_reads(argv, self.exclusions(EXCLUDED))
+        check_cluster_reads(argv, self.exclusions())
+
+    def test_a_read_naming_more_than_one_resource_is_refused_while_anything_is_excluded(self):
+        for words in (("instances", "describe"), ("instances", "get-serial-port-output")):
+            argv = ["gcloud", "compute", *words, "4518279911203456789", self.NODE]
+            with self.subTest(words=words):
+                with self.assertRaises(ExcludedCluster):
+                    check_cluster_reads(argv, self.exclusions(EXCLUDED))
+                check_cluster_reads(argv, self.exclusions())
+
+    def test_an_unwalkable_describe_is_refused_while_anything_is_excluded(self):
+        argv = ["gcloud", "compute", "disks", "describe", self.OTHER_NODE, "--no-such-flag"]
+        with self.assertRaises(ExcludedCluster):
+            check_cluster_reads(argv, self.exclusions(EXCLUDED))
+
     def test_a_serial_port_read_of_an_unreadable_name_is_refused_while_anything_is_excluded(self):
         for instance in ("projects/p/zones/z/instances/Bad_Name", "4518279911203456789", "projects/p/zones/z/instances/4518279911203456789"):
             with self.subTest(instance=instance):
