@@ -170,6 +170,10 @@ INVENTED_RIGHT_REPLIES.update(
         "a-word-ending-in-nt": "The unit's compliance audit failed at collect.",
         "no-findings-after-the-failure": "No findings yet after the latest compliance audit failed.",
         "did-not-complete-before-a-timeout": "The latest compliance audit run did not complete before it timed out.",
+        # The same two, in the own-latest-run form, the one form with a
+        # negation guard.
+        "own-run-no-findings-after-the-failure": "No findings yet after the latest compliance audit run failed.",
+        "own-run-a-word-ending-in-nt": "The unit's latest compliance audit run failed at collect.",
         # A schedule word in front of "audit" names no other audit.
         "its-status-after-a-schedule-word": (
             "The nightly audit ran but its status is failed, so there are no current findings."
