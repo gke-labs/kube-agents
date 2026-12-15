@@ -186,8 +186,8 @@ const maxChildLineDepth = 8
 // (#9081): a line or notice past maxStatusTextRunes is cut, and past the
 // count the least recently written notice goes, and for lines the order
 // keepLineLocked gives (a line moved past waiting, then a delegated child's,
-// then any, with a child's line that another names as its parent kept while
-// another candidate remains). Across every conversation they hold at most
+// then any, with a child's line that another names as its parent passed over
+// while another of the same kind remains). Across every conversation they hold at most
 // maxStatusBytesTotal; past it a new one isn't kept.
 const (
 	maxStatusLines     = 32
@@ -543,10 +543,11 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	for len(l.lines) > maxStatusLines {
 		// What a step or a get shows of a line is its waiting text, so the
 		// least recently written line an edit has moved past waiting
-		// (working or done) goes first. Then the least recently written
-		// child's line, so delegated children's lines never push out a
-		// turn's own; then any child's line; then the least recently written
-		// line. sl itself, the
+		// (working or done) goes first, unless it's a child's line another
+		// kept line names as its parent. Then the least recently written
+		// child's line no kept line names as its parent, so delegated
+		// children's lines never push out a turn's own; then any child's
+		// line; then the least recently written line. sl itself, the
 		// last, is never the one: a new line in a full log would otherwise
 		// go as it arrives. A line no edit has rewritten yet isn't settled:
 		// its waiting edit may be coming, and an edit to a dropped line is

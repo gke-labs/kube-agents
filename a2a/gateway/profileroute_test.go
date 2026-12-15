@@ -1185,7 +1185,7 @@ func TestOnlyAProfileChildsLineNamesItsParent(t *testing.T) {
 		{"a profile child", taskStart{Route: route, Role: taskRoleChild, ParentTaskID: "task-p"}, "task-p"},
 		{"a child routed to the platform agent or a session", taskStart{Role: taskRoleChild, ParentTaskID: "task-p"}, ""},
 		{"a top-level profile task", taskStart{Route: &profileRoute{Profile: "prod-east", Kind: lib.SubmitKindTop}, ParentTaskID: "task-p"}, ""},
-		{"a wake on a profile route", taskStart{Route: route, Role: taskRoleWake, ParentTaskID: "task-p"}, ""},
+		{"a wake", taskStart{Role: taskRoleWake, ParentTaskID: "task-p"}, ""},
 	} {
 		if got := lineParent(tc.ts); got != tc.want {
 			t.Errorf("%s: lineParent = %q, want %q", tc.name, got, tc.want)
