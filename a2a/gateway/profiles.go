@@ -1090,16 +1090,10 @@ func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, pa
 	if state == lib.StateCompleted {
 		text = result
 	}
-	window := truncateBytes(text, lib.ChildResultTextCap+childResultScrubMargin)
-	if scrubbed := answerscrub.ScrubInline(window); scrubbed != window {
+	text, scrubbed := childResultText(text)
+	if scrubbed {
 		g.log.Warn("child result scrubbed at the gateway: the executor's own scrub let a credential shape through",
 			"child", child.ID, "profile", child.Addressee, "parent", parent.ID, "state", string(state))
-		text = scrubbed
-	} else {
-		text = window
-	}
-	if len(text) > lib.ChildResultTextCap {
-		text = truncateBytes(text, lib.ChildResultTextCap-len(childResultCutNote)) + childResultCutNote
 	}
 	if g.childResultFails != nil && g.childResultFails() {
 		return errors.New("publish: failed by the test hook")
@@ -1129,6 +1123,25 @@ func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, pa
 		return fmt.Errorf("publish: %w", err)
 	}
 	return nil
+}
+
+// childResultScrub is the scrub childResultText runs; a variable so a test
+// can see what it is handed.
+var childResultScrub = answerscrub.ScrubInline
+
+// childResultText is what of a child's result or reason the parent's .in
+// carries, and whether the scrub changed it: the text cut to the part that
+// can survive the cut (lib.ChildResultTextCap plus childResultScrubMargin),
+// scrubbed (answerscrub.ScrubInline), then cut to the cap with
+// childResultCutNote when it is still over it.
+func childResultText(text string) (string, bool) {
+	window := truncateBytes(text, lib.ChildResultTextCap+childResultScrubMargin)
+	out := childResultScrub(window)
+	scrubbed := out != window
+	if len(out) > lib.ChildResultTextCap {
+		out = truncateBytes(out, lib.ChildResultTextCap-len(childResultCutNote)) + childResultCutNote
+	}
+	return out, scrubbed
 }
 
 // truncateBytes cuts s to at most n bytes without splitting a UTF-8 rune.
