@@ -257,8 +257,8 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 		stay.version = a2aBusVersionState{
 			status: metav1.ConditionFalse,
 			reason: a2aBusVersionReasonHopStuck,
-			message: fmt.Sprintf("The A2A bus is stepping its NATS server to %s, one version at a time, and its step to %s hasn't had every server current for %s or more after its roll: %s. Check that the %s image pulled on every bus pod (a mirrored install needs every hop image), and that the bus has a quorum of running, current servers. The operator keeps the bus on that step, a version upstream supports, and takes the next by itself once they are; a pod that never pulled its image retries on its own once the image is there, and has to be deleted only if the image is changed instead.",
-				target, hop, a2aBusWalkStuckAfter, gate.Failed, hop),
+			message: fmt.Sprintf("The A2A bus is stepping its NATS server to %s, one version at a time, and its step to %s hasn't had every server current for %s or more after its roll: %s. Check that the %s image pulled on every bus pod (a mirrored install needs every hop image), and that the bus has a quorum of running, current servers. The operator keeps the bus on that step, a version upstream supports, and takes the next by itself once they are; a pod that never pulled its image retries on its own once the image is there. To use another reference instead (a mirror, say), change the step's entry in a2aBus.hopImages (%s) to an image of the same version, then delete the pod stuck on the old one, which an OrderedReady StatefulSet doesn't replace while it was never Ready: it comes back on the new reference. That isn't the %s fix-up for a pinned image that never pulled: the step's version stays the same, so it needs no partition step and no image set back.",
+				target, hop, a2aBusWalkStuckAfter, gate.Failed, hop, a2aNATSHopImagesEnvVar, a2aBusImageHeldConditionType),
 		}
 		return stay
 	}

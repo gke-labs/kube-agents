@@ -218,6 +218,23 @@ func TestAHopThatNeverPassesIsReportedStuckAfter15Minutes(t *testing.T) {
 			t.Errorf("message lacks %q: %s", want, g.version.message)
 		}
 	}
+	checkHopStuckFixUp(t, g.version.message)
+}
+
+// A hop's image is changed through its entry in a2aBus.hopImages, which keeps
+// the step's version: the stuck pod is deleted and comes back on the new
+// reference. That isn't the pinned-image fix-up A2ABusImageHeld gives, whose
+// partition step would stop the walk's roll onto the new reference.
+func checkHopStuckFixUp(t *testing.T, msg string) {
+	t.Helper()
+	for _, want := range []string{"a2aBus.hopImages", "same version", "comes back on the new reference", a2aBusImageHeldConditionType} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("message lacks %q: %s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "rollingUpdate.partition") || strings.Contains(msg, "set the StatefulSet's server image back") {
+		t.Errorf("message gives the pinned-image fix-up: %s", msg)
+	}
 }
 
 func TestAMirroredHopIsRenderedAndNotRefused(t *testing.T) {
