@@ -29,6 +29,10 @@ the module README, which links the upstream guide for doing it by hand).
 {{- fail (printf "githubMinter.enabled is set but platformAgent.integration declares no github forge (providers: %s); the GitHub token minter issues GitHub App tokens only" $providers) }}
 {{- end }}
 {{- $m := .Values.githubMinter }}
+{{- /* An image this project builds: the tag resolution of the web console, so an install pinned to an agent image of one commit gets the minter of that commit. A values file gives an integer tag as a float64, which toString would write with an exponent. */ -}}
+{{- $minterTagValue := $m.image.tag | default .Values.platformAgent.deployment.image.tag | default .Chart.AppVersion }}
+{{- $minterTag := ternary ($minterTagValue | int64 | toString) (toString $minterTagValue) (kindIs "float64" $minterTagValue) }}
+{{- $minterRepo := include "kube-agents.imageRepository" (dict "repository" $m.image.repository "registry" (include "kube-agents.imageRegistry" .)) }}
 {{- $org := required "githubMinter.org is required when githubMinter.enabled" $m.org }}
 {{- $rawRepo := required "githubMinter.repo is required when githubMinter.enabled" $m.repo }}
 {{- $repo := regexReplaceAll "^.*/" (regexReplaceAll "\\.git$" $rawRepo "") "" }}
@@ -237,7 +241,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: token-minter
-          image: {{ include "kube-agents.thirdPartyImage" (dict "repository" $m.image.repository "tag" $m.image.tag "root" .) }}
+          image: {{ printf "%s:%s" $minterRepo $minterTag | quote }}
           imagePullPolicy: {{ $m.image.pullPolicy }}
           command: ["/minty"]
           args: ["server", "run"]

@@ -38,8 +38,8 @@ them on their public defaults. Takes the root context.
 _before the define, above:_ `{{- define "kube-agents.thirdPartyImageRegistry" -}}`
 
 ```text
-The same for images this project does not build (LiteLLM, fluent-bit, the
-GitHub token minter, Hindsight). Empty leaves them on their
+The same for images this project does not build (LiteLLM, fluent-bit,
+Hindsight). Empty leaves them on their
 upstream registries; it does NOT fall back to imageRegistry. That matches
 third_party_registry_prefix in scripts/installer/common.sh and
 local.third_party_registry in terraform/examples/full-install/main.tf, so an

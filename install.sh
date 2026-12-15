@@ -1071,7 +1071,7 @@ Flags for AI Agents & Automation:
                                 proxy)
   --third-party-registry-prefix=PATH
                                 Registry path holding the mirrored third-party images
-                                (LiteLLM, fluent-bit, the NATS bus, the GitHub token minter,
+                                (LiteLLM, fluent-bit, the NATS bus,
                                 Hindsight).
                                 Unset, they stay on their upstream registries --
                                 --registry-prefix deliberately does not cover them.

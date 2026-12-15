@@ -164,7 +164,7 @@ published chart, drop them and let `appVersion` pick the release.
 `global.imageRegistry` rewrites each image onto the prefix keeping the trailing
 name only, matching the flat layout `mirror-images` writes. Set
 `global.thirdPartyImageRegistry` to mirror third-party images (LiteLLM,
-fluent-bit, the NATS bus's four, the GitHub token minter, Hindsight); empty leaves them on their
+fluent-bit, the NATS bus's four, Hindsight); empty leaves them on their
 upstream registries.
 
 > **Breaking:** `global.thirdPartyImageRegistry` previously fell back to
@@ -718,6 +718,12 @@ private key must be imported into that key (see the module README) before the
 Deployment passes its readiness probe. The chart never imports it;
 `install.sh --github-pem-path` does, or you import it yourself Ahead-Of-Time —
 see the [Token minter guide](https://gke-labs.github.io/kube-agents/deploy/token-minter/).
+
+The image is `github-token-minter`, which this project builds: minty compiled
+from upstream's source with newer Go modules than upstream's own image. It
+renders like the other first-party images: `githubMinter.image.tag` empty
+takes the agent image's tag, else the chart's `appVersion`, and
+`global.imageRegistry` moves it to a mirror.
 
 When the GitHub forge in `platformAgent.integration.forges` is at a GitHub
 Enterprise Server host, the minter mints there, from the forge declaration

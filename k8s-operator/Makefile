@@ -249,7 +249,11 @@ require-var = @test -n "$${$(1)}" || { echo "$(1) is not set. Export it; the ref
 IMAGES_JSON ?= $(CURDIR)/../images.json
 image_from_inventory = $(shell jq -r --arg n "$(1)" '.images[] | select(.name == $$n) | "\(.repository):\(.tag)"' "$(IMAGES_JSON)" 2>/dev/null)
 LITELLM_IMAGE ?= $(call image_from_inventory,litellm)
-GITHUB_MINTER_IMAGE ?= $(call image_from_inventory,github-token-minter-server)
+# The GitHub token minter is an image this project builds, so its inventory
+# entry has a repository and no tag: the tag is VERSION, as for IMG.
+repository_from_inventory = $(shell jq -r --arg n "$(1)" '.images[] | select(.name == $$n) | .repository' "$(IMAGES_JSON)" 2>/dev/null)
+GITHUB_MINTER_REPOSITORY := $(call repository_from_inventory,github-token-minter)
+GITHUB_MINTER_IMAGE ?= $(if $(GITHUB_MINTER_REPOSITORY),$(GITHUB_MINTER_REPOSITORY):$(VERSION))
 HINDSIGHT_API_IMAGE ?= $(call image_from_inventory,hindsight-api)
 HINDSIGHT_POSTGRES_IMAGE ?= $(call image_from_inventory,hindsight-postgresql)
 # The recipes read these through the shell (envsubst and require-var both want
