@@ -15,7 +15,7 @@ name: Config Connector Instance Metadata Sweep
 # The job writes with its own GITHUB_TOKEN. An issue that GITHUB_TOKEN opens
 # starts no other workflow, so this cannot start a loop. A dispatch is a dry
 # run unless `dry_run` is turned off; the monthly run writes, and only a run
-# on main can.
+# on main can. A dispatch from another branch with `dry_run` off runs no job.
 
 on:
   schedule:
@@ -72,8 +72,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: python scripts/kcc_sweep_latest_release.py --report --dry-run
 
-  # The monthly run, and a dispatch from main with `dry_run` off. It runs main's
-  # script, whichever ref started it.
+  # The monthly run, and a dispatch from main with `dry_run` off. The checkout
+  # names main as well, so the script that writes is always main's.
   sweep:
     name: Sweep the latest Config Connector release
     # The guard keeps the monthly run off a fork, where nobody reads it.

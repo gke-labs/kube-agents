@@ -110,7 +110,7 @@ class CompareTest(unittest.TestCase):
 
 
 class CrdNamesTest(unittest.TestCase):
-    def test_the_directory_is_listed_through_the_trees_api_at_the_tag(self):
+    def test_the_directory_is_listed_through_the_trees_api_at_the_release_commit(self):
         client, fake = api(release_routes())
         self.assertEqual(sorted([CRD, OTHER]), job.crd_names(client, COMMIT))
         self.assertIn(urllib.parse.quote(f"{COMMIT}:config/crds/resources", safe=""), fake.requests[-1][1])
@@ -142,7 +142,7 @@ class CrdNamesTest(unittest.TestCase):
 
 
 class DownloadTest(unittest.TestCase):
-    def test_each_file_is_read_from_the_tag_and_written_by_its_name(self):
+    def test_each_file_is_read_at_the_release_commit_and_written_by_its_name(self):
         seen = []
 
         def fetcher(url):
@@ -258,6 +258,18 @@ class PlanTest(unittest.TestCase):
         body = job.issue_body(TAG, COMMIT, OUTPUT, "run")
         self.assertEqual(job.OPEN, job.plan([issue(5, "no marker"), issue(6, body, pull=True)], TAG, OUTPUT)[0])
 
+    def test_an_issue_write_that_fails_fails_the_run(self):
+        env = {"GITHUB_TOKEN": "t", "GITHUB_REF": "refs/heads/main"}
+        with mock.patch.dict(job.os.environ, env, clear=True), \
+                mock.patch.object(job, "latest_release", return_value=(TAG, COMMIT)), \
+                mock.patch.object(job, "compare_status", return_value="behind"), \
+                mock.patch.object(job, "crd_names", return_value=[CRD]), \
+                mock.patch.object(job, "download", return_value=1), \
+                mock.patch.object(job, "run_sweep", return_value=(1, OUTPUT, "")), \
+                mock.patch.object(job, "report", side_effect=RuntimeError("two issues")), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(job.EXIT_FAILED, job.main(["--report"]))
+
     def test_two_open_issues_with_the_marker_stop_the_run(self):
         body = job.issue_body(TAG, COMMIT, OUTPUT, "run")
         with self.assertRaises(RuntimeError):
@@ -372,7 +384,7 @@ class RealSweepTest(unittest.TestCase):
     """The real sweep and the real record, on a synthetic release's CRDs."""
 
     def run_main(self, files: dict[str, str]) -> tuple[int, str]:
-        def download(tag, names, into, fetcher=None):
+        def download(commit, names, into, fetcher=None):
             for name, text in files.items():
                 (into / name).write_text(text, encoding="utf-8")
             return sum(len(text) for text in files.values())

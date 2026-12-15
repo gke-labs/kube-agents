@@ -151,8 +151,8 @@ a bare short name a newer release adds is only caught by this re-run outside JSO
 (`scripts/kcc_sweep_latest_release.py`). It is red, and opens or updates one tracking issue, when the
 release has something the record doesn't account for. A release can lag the commit the record was
 taken from, and a line that only says the release lacks a kind the record has fails nothing. The
-job reads releases only: the broker reads an unlisted word in a covered group as one of the table's
-kinds, so a kind added upstream is held to the table's read forms until it's reviewed.
+job reads releases only, since a kind on Config Connector's main branch reaches no customer until a
+release ships it.
 
 ## Where it applies
 

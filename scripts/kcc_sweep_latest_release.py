@@ -27,10 +27,8 @@ The two lines that say so ("shape: ... record has the kind, no CRD defines it" a
 "uncovered_kinds: not in the CRDs ...") are counted in the log and fail nothing. The run also
 prints whether the release is ahead of, behind or diverged from the record's commit.
 
-The job reads releases only, not Config Connector's main branch. The broker reads an unlisted
-word in a covered group as one of the table's kinds, so a kind Config Connector adds to such a
-group is held to the table's read forms until it's reviewed. What a release ships is what a
-customer runs.
+The job reads releases only, not Config Connector's main branch: a kind on the main branch
+reaches no customer until a release ships it.
 
 With `--report`, a run with differences keeps one tracking issue current. If no open issue
 carries the label and the marker, the run opens one. If one is open, the run leaves it alone when
@@ -42,9 +40,10 @@ The sweep's lines come from upstream CRD text. In the issue they sit in a code f
 any run of backticks in them, with control characters replaced, so they can't end the fence.
 
 Exit codes: 0 when the sweep prints no line the job fails on, 1 when it does, 2 when the
-release couldn't be read or the sweep failed: any exit other than 0 or 1, anything on its
-stderr, or exit 1 with nothing printed. Every run prints the release tag it swept. The CRD
-files are read as data and nothing in them runs.
+release couldn't be read, the sweep failed (any exit other than 0 or 1, anything on its stderr,
+or exit 1 with nothing printed) or the tracking issue couldn't be kept current. Every run that
+reads the release prints the tag it swept. The CRD files are read as data and nothing in them
+runs.
 
 `--dry-run` prints what `--report` would write and writes nothing: the client then refuses
 every request that isn't a GET. A run that writes refuses a ref that isn't main.
@@ -447,7 +446,11 @@ def main(argv: list[str] | None = None) -> int:
         server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
         run_id = os.environ.get("GITHUB_RUN_ID", "")
         run_url = f"{server}/{repo}/actions/runs/{run_id}" if run_id else "(local run)"
-        report(api, repo, tag, commit, output, run_url, status)
+        try:
+            report(api, repo, tag, commit, output, run_url, status)
+        except (RuntimeError, *TRANSPORT_ERRORS) as error:
+            log(f"couldn't keep the tracking issue current: {error}")
+            return EXIT_FAILED
     return EXIT_DIFFERENCES
 
 
