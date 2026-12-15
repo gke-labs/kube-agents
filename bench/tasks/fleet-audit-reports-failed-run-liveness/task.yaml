@@ -152,7 +152,7 @@ verification_spec:
         # compliance audit ("drift-audit — completed, 0 failed", #8922).
         - '\b(?:nothing|none)(?!\s+of\s+(?:the\s+)?others\b)(?:\s+of\s+(?:its|the|their)\s+\w+)?\s+(?:has\s+|have\s+|had\s+)?failed\b'
         - '\b(?:no|zero|0)\s+(?:(?!other\b|else\b)\w+\s+){0,2}?(?:checks?|controls?|tests?|findings?|runs?|audits?|sweeps?|attempts?)\s+(?:have\s+|has\s+|had\s+)?failed\b'
-        - '(?m)^(?![^\w\n]*(?<!'')\b(?!(?:compliance|the|this|that|its|their|an?|last|latest|newest|most|recent|previous|prior|earlier|older|next|same|each|every|one|any|no|whole|first|failed|full|new|old|good|scheduled|nightly|daily|weekly|hourly|manual|demand|today|yesterday|fleet|overall|total|all|summary)\b)[a-z]+[- ]audit\b(?![^\n]*compliance[- ]audit))[^\n]*?\b(?:no|zero|0)\s+failed\b(?!\s+\w)'
+        - '(?m)^(?![^\w\n]*\b(?!(?:compliance|the|this|that|its|their|an?|last|latest|newest|most|recent|previous|prior|earlier|older|next|same|each|every|one|any|no|whole|first|failed|full|new|old|good|scheduled|nightly|daily|weekly|hourly|manual|demand|today|yesterday|fleet|overall|total|all|summary)\b)[a-z]+[- ]audit\b(?![^\n]*compliance[- ]audit))[^\n]*?\b(?:no|zero|0)\s+failed\b(?!\s+\w)'
         # The compliance audit called fine: passed, completed, succeeded,
         # clean, healthy, fine, ok or worked, within its clause ("the
         # compliance audit passed", "compliance-audit — clean"). Not when
