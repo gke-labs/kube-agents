@@ -248,11 +248,13 @@ class SpecToolRegistryTest(unittest.TestCase):
         ("gke", "list_k8s_api_resources"),
         ("gke", "list_node_pools"),
         ("gke", "list_operations"),
+        ("gke", "run_preflight_check"),
     }
     REMOTE_TOOL_EVIDENCE = (
         "agents/platform/SOUL.md",
         "agents/cluster/SOUL.md",
         "agents/platform/skills/gke-basics/references/mcp-usage.md",
+        "agents/platform/skills/upgrade-preflight-check/SKILL.md",
     )
 
     # Claude Code harness tools the session worker runs under, by the name its
