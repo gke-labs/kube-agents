@@ -13,10 +13,9 @@
 # profile (docs/designs/spec-profiles-dispatch.md, "How tasks are routed"). It
 # refuses a target that two pinned profiles claim.
 #
-# Both run the same persona, so both declare its parameters, in its order: the
-# design has the worker refuse a task when the CR's list and the persona's
-# differ (docs/designs/spec-subagent-profiles.md). The profile dispatcher, on
-# by default, runs their workers.
+# Both run the same persona, so both declare its parameters, in its order.
+# Nothing compares the CR's list with the persona's, so keep them the same.
+# The profile dispatcher, on by default, runs their workers.
 apiVersion: kubeagents.x-k8s.io/v1alpha1
 kind: AgentProfile
 metadata:
