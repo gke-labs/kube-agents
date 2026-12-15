@@ -86,7 +86,7 @@ func (s *server) buildChannelPostsResponse(ctx context.Context, name, kind strin
 					if !s.channelCacheRefreshing[name] {
 						s.channelCacheRefreshing[name] = true
 						go func(chName, chKind string) {
-							bgCtx, cancel := context.WithTimeout(context.Background(), channelWarmTimeout)
+							bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), channelWarmTimeout)
 							defer cancel()
 							_, _, _ = s.buildChannelPostsResponse(bgCtx, chName, chKind, false)
 							s.channelCacheMu.Lock()
@@ -138,13 +138,21 @@ func (s *server) buildChannelPostsResponse(ctx context.Context, name, kind strin
 		cachedAt = cachedAt.Add(-channelPartialCacheBackdate)
 	}
 	resp := map[string]any{"channel": name, "posts": posts}
-	s.channelCacheMu.Lock()
-	if s.channelCache == nil {
-		s.channelCache = map[string]channelSnapshotEntry{}
+	if ctx.Err() == nil {
+		s.channelCacheMu.Lock()
+		if s.channelCache == nil {
+			s.channelCache = map[string]channelSnapshotEntry{}
+		}
+		s.channelCache[name] = channelSnapshotEntry{at: cachedAt, resp: resp, posts: posts}
+		s.channelCacheMu.Unlock()
 	}
-	s.channelCache[name] = channelSnapshotEntry{at: cachedAt, resp: resp, posts: posts}
-	s.channelCacheMu.Unlock()
 	return resp, posts, nil
+}
+
+func (s *server) invalidateChannelCache() {
+	s.channelCacheMu.Lock()
+	clear(s.channelCache)
+	s.channelCacheMu.Unlock()
 }
 
 // warmChannelCaches primes alerts, scheduled, model, and usage caches at

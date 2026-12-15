@@ -18,6 +18,10 @@ func TestChannelPostsStaleFallbackOnUpstreamError(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/messages") {
+			_, _ = w.Write([]byte(`{"data":[{"id":1,"role":"user","content":"Alert","timestamp":1700000001},{"id":2,"role":"assistant","content":"Checked.","timestamp":1700000002}]}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"data":[{"id":"k8s-evt-11112222","source":"` + sourceAPIServer + `","title":"` + titlePrefix + `k8s-evt-11112222","started_at":1700000000,"last_active":1700000100,"message_count":2}]}`))
 	}))
 	defer gw.Close()
@@ -33,9 +37,36 @@ func TestChannelPostsStaleFallbackOnUpstreamError(t *testing.T) {
 		t.Fatalf("expected healthy initial channel fetch, got failure=%+v posts=%d", failure, len(posts))
 	}
 
-	// Expire cache beyond stale max age and simulate upstream 502.
+	// Stale-while-revalidate window (between TTL and StaleMaxAge) returns cached data
+	// immediately and kicks off a background refresh.
+	var bgRefreshed atomic.Bool
 	s.channelCacheMu.Lock()
 	entry := s.channelCache["alerts"]
+	entry.at = time.Now().Add(-(channelSnapshotCacheTTL + time.Second))
+	s.channelCache["alerts"] = entry
+	s.channelCacheMu.Unlock()
+	respSWR, postsSWR, failureSWR := s.buildChannelPostsResponse(context.Background(), "alerts", kindEventTriage, true)
+	if failureSWR != nil || len(postsSWR) != 1 || respSWR == nil {
+		t.Fatalf("expected stale-while-revalidate hit, got failure=%+v posts=%d", failureSWR, len(postsSWR))
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s.channelCacheMu.Lock()
+		refreshed := !s.channelCacheRefreshing["alerts"] && time.Since(s.channelCache["alerts"].at) < channelSnapshotCacheTTL
+		s.channelCacheMu.Unlock()
+		if refreshed {
+			bgRefreshed.Store(true)
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !bgRefreshed.Load() {
+		t.Fatalf("expected background refresh to update alerts cache during stale-while-revalidate window")
+	}
+
+	// Expire cache beyond stale max age and simulate upstream 502.
+	s.channelCacheMu.Lock()
+	entry = s.channelCache["alerts"]
 	entry.at = time.Now().Add(-(channelSnapshotStaleMaxAge + time.Second))
 	s.channelCache["alerts"] = entry
 	s.channelCacheMu.Unlock()
@@ -105,6 +136,9 @@ func TestFaviconRequiresLocalHostAndReturns204(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("GET /favicon.ico local status=%d, want 204", rec.Code)
 	}
+	if got := rec.Header().Get("Cache-Control"); got != faviconCacheControl {
+		t.Fatalf("GET /favicon.ico Cache-Control=%q, want %q", got, faviconCacheControl)
+	}
 
 	foreign := httptest.NewRequest(http.MethodGet, "http://evil.example/favicon.ico", nil)
 	foreign.RemoteAddr = "127.0.0.1:12345"
@@ -144,13 +178,37 @@ func TestModelsGetCachesAndInvalidates(t *testing.T) {
 		t.Fatalf("expected at least 1 LiteLLM hit on initial /api/models call")
 	}
 
-	s.invalidateModelsCache()
+	// ?probe=1 bypasses the TTL cache and makes a fresh LiteLLM read.
+	probeReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/models?probe=1", nil)
+	probeReq.RemoteAddr = "127.0.0.1:12345"
+	probeRec := httptest.NewRecorder()
+	h.ServeHTTP(probeRec, probeReq)
+	if probeRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/models?probe=1 status=%d, want 200", probeRec.Code)
+	}
+	afterProbe := hits.Load()
+	if afterProbe <= firstHits {
+		t.Fatalf("expected ?probe=1 to bypass models cache (before=%d after=%d)", firstHits, afterProbe)
+	}
+
+	// POST /api/models/test invalidates the cached GET /api/models snapshot.
+	testReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/models/test", strings.NewReader(`{"model":"gemini-4-neon"}`))
+	testReq.RemoteAddr = "127.0.0.1:12345"
+	testReq.Header.Set("Content-Type", "application/json")
+	testReq.Header.Set(consoleHeader, consoleHeaderValue)
+	testRec := httptest.NewRecorder()
+	h.ServeHTTP(testRec, testReq)
+	if testRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/models/test status=%d, want 200 (body=%s)", testRec.Code, testRec.Body.String())
+	}
+	afterTestPost := hits.Load()
+
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/models", nil)
 	req.RemoteAddr = "127.0.0.1:12345"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if hits.Load() <= firstHits {
-		t.Fatalf("expected invalidateModelsCache to trigger fresh LiteLLM read (before=%d after=%d)", firstHits, hits.Load())
+	if hits.Load() <= afterTestPost {
+		t.Fatalf("expected POST /api/models/test to invalidate models cache (before=%d after=%d)", afterTestPost, hits.Load())
 	}
 }
 

@@ -101,8 +101,9 @@ import (
 )
 
 const (
-	defaultListenPort = "8080"
-	defaultHermesURL  = "http://127.0.0.1:8642"
+	defaultListenPort   = "8080"
+	defaultHermesURL    = "http://127.0.0.1:8642"
+	faviconCacheControl = "public, max-age=86400"
 
 	envListenPort   = "PORT"
 	envHermesURL    = "HERMES_URL"
@@ -609,6 +610,7 @@ func (s *server) routes() http.Handler {
 	// pod IP), so an older image behind the setting never becomes ready.
 	mux.HandleFunc("GET /healthz/gateway", s.handleHealthz)
 	mux.Handle("GET /favicon.ico", s.requireLocalHost(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", faviconCacheControl)
 		w.WriteHeader(http.StatusNoContent)
 	})))
 	mux.Handle("GET /", s.requireLocalHost(http.FileServer(http.FS(static))))
@@ -794,18 +796,24 @@ func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
 			consoleOnly = append(consoleOnly, sessions[i])
 		}
 	}
+	var sumErr error
 	if len(consoleOnly) > 0 {
-		s.attachSummaries(ctx, consoleOnly)
+		sumCtx, sumCancel := context.WithTimeout(r.Context(), summaryTimeout)
+		s.attachSummaries(sumCtx, consoleOnly)
+		sumErr = sumCtx.Err()
+		sumCancel()
 		for j, idx := range consoleIdx {
 			sessions[idx].Summary = consoleOnly[j].Summary
 		}
 	}
-	s.recentCacheMu.Lock()
-	if s.recentCacheGen == gen {
-		s.recentCacheAt = time.Now()
-		s.recentCache = sessions
+	if r.Context().Err() == nil && sumErr == nil {
+		s.recentCacheMu.Lock()
+		if s.recentCacheGen == gen {
+			s.recentCacheAt = time.Now()
+			s.recentCache = sessions
+		}
+		s.recentCacheMu.Unlock()
 	}
-	s.recentCacheMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
 
@@ -1041,6 +1049,7 @@ type chatResponse struct {
 
 func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 	defer s.invalidateRecentCache()
+	defer s.invalidateChannelCache()
 	sid, msg, agentSession, ok := s.beginTurn(w, r)
 	if !ok {
 		return

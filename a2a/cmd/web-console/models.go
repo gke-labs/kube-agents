@@ -810,13 +810,15 @@ func (s *server) handleModelsGet(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	resp := s.getModelsResponse(ctx, probeAll)
-	s.modelsRespMu.Lock()
-	if s.modelsRespGen == gen {
-		cp := resp
-		s.modelsResp = &cp
-		s.modelsRespAt = time.Now()
+	if ctx.Err() == nil && r.Context().Err() == nil {
+		s.modelsRespMu.Lock()
+		if s.modelsRespGen == gen {
+			cp := resp
+			s.modelsResp = &cp
+			s.modelsRespAt = time.Now()
+		}
+		s.modelsRespMu.Unlock()
 	}
-	s.modelsRespMu.Unlock()
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -856,8 +858,8 @@ func (s *server) handleModelsTest(w http.ResponseWriter, r *http.Request) {
 		probeCache.mu.Lock()
 		probeCache.tested[target] = true
 		probeCache.mu.Unlock()
-		s.invalidateModelsCache()
 	}
+	s.invalidateModelsCache()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"model":    modelID,
 		"target":   target,

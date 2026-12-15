@@ -184,6 +184,7 @@ func (e *sseWriter) keepalive() { e.write(sseKeepalive) }
 
 func (s *server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	defer s.invalidateRecentCache()
+	defer s.invalidateChannelCache()
 	sid, msg, agentSession, ok := s.beginTurn(w, r)
 	if !ok {
 		return
