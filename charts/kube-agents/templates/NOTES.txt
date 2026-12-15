@@ -22,7 +22,7 @@ hindsight.api.networkPolicy.enabled=false or name the gateway in
 hindsight.api.networkPolicy.additionalEgress, and leave this one on.
 {{- end }}
 {{- $releaseDigests := (.Files.Get "release-digests.yaml" | fromYaml) | default dict }}
-{{- if and .Values.platformAgent.enabled $releaseDigests.images }}
+{{- if and .Values.platformAgent.enabled (kindIs "map" $releaseDigests.images) $releaseDigests.images }}
 {{- $defaultWorkerImage := include "kube-agents.profileImage" (dict "root" . "repository" "ghcr.io/gke-labs/kube-agents/a2a-worker" "tag" "" "name" "a2a-worker") | fromJson }}
 
 {{- if $defaultWorkerImage.pinned }}

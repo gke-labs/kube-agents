@@ -286,6 +286,15 @@ class ProfileImageDigestTest(unittest.TestCase):
         self.assertIn("the recorded digests are for another chart version", " ".join(stale.stdout.split()))
 
 
+    def test_the_install_notes_say_nothing_of_digests_for_a_non_map_images_entry(self):
+        """The notes' digest notice follows the helper: an `images` that is not a
+        map records no digests, so the notes claim none were recorded."""
+        self._stamp(digests={"appVersion": _VERSION, "images": ["persona-tse", "a2a-worker"]})
+        notes = self._install_notes()
+        self.assertEqual(notes.returncode, 0, notes.stderr)
+        self.assertNotIn("digests this release recorded", " ".join(notes.stdout.split()))
+        self.assertNotIn("render by the digests this", notes.stdout)
+
     def test_every_shipped_profile_pins_each_image_by_its_own_digest(self):
         names = _stamped_images()
         self._stamp(digests=_digests(images={n: _digest_of(n) for n in names}))
