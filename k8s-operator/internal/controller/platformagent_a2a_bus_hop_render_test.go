@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -159,5 +160,99 @@ func countBusEvents(rig *walkRig, reason string) int {
 		default:
 			return n
 		}
+	}
+}
+
+// An ignored hop list leaves the walk on the operator's own hops. Those
+// aren't an entry anyone set, so a step that never pulled isn't moved onto
+// them by the never-started rule: here the running image, a Docker Hub
+// digest that won't pull, is in the operator's repository and is kept.
+func TestAnIgnoredHopListIsntTakenAsAnEntryForAStuckStep(t *testing.T) {
+	bad := "nats:2.12.15-alpine@sha256:" + strings.Repeat("c", 64)
+	rig := hopRenderStuckRig(t, bad, "", "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	if g := rig.reconcile(); g.image != bad {
+		t.Fatalf("guard = %+v, want the running %s kept", g, bad)
+	}
+}
+
+// A server that restarted on the step's image has run it, though it now
+// waits on a pull: the image is kept.
+func TestAServerThatRestartedOnTheStepImageKeepsIt(t *testing.T) {
+	rig := hopRenderStuckRig(t, hopRenderBad21215, hopRenderMirrorPin, hopRenderList(hopRenderFix21215))
+	pod := &corev1.Pod{}
+	if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: "test-agent-a2a-nats-2"}, pod); err != nil {
+		t.Fatal(err)
+	}
+	for i := range pod.Status.ContainerStatuses {
+		if pod.Status.ContainerStatuses[i].Name == a2aNATSServerContainer {
+			pod.Status.ContainerStatuses[i].LastTerminationState.Terminated = &corev1.ContainerStateTerminated{ExitCode: 1}
+		}
+	}
+	if err := rig.cl.Status().Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if g := rig.reconcile(); g.image != hopRenderBad21215 {
+		t.Fatalf("guard = %+v, want the running %s kept", g, hopRenderBad21215)
+	}
+}
+
+// With no pod on the step's image, there is nothing to say it never ran: the
+// image is kept.
+func TestAStepImageNoPodNamesIsKept(t *testing.T) {
+	rig := hopRenderStuckRig(t, hopRenderBad21215, hopRenderMirrorPin, hopRenderList(hopRenderFix21215))
+	setBusServerPodStatus(t, rig, "test-agent-a2a-nats-2", "mirror.example/x/other:2.12.15-alpine", false)
+	if g := rig.reconcile(); g.image != hopRenderBad21215 {
+		t.Fatalf("guard = %+v, want the running %s kept", g, hopRenderBad21215)
+	}
+}
+
+// The last step renders the operator's own image, which the guard decides:
+// a hop entry for that version doesn't replace it, and an ignored hop list
+// isn't named there, since hop images no longer apply.
+func TestTheLastStepIsLeftToTheGuard(t *testing.T) {
+	bad := "mirror.example/x/nats:2.14.10-alpine@sha256:" + strings.Repeat("d", 64)
+	for _, tc := range []struct{ name, hops string }{
+		{"entry", "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.12.15=mirror.example/x/nats-hop-2-12-15:2.12.15-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine"},
+		{"ignored", "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newWalkRig(t, 3, "2.12.15", bad, recJSON("2.14.10"))
+			t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
+			t.Setenv(a2aNATSHopImagesEnvVar, tc.hops)
+			setBusServerPod(t, rig, "test-agent-a2a-nats-0", "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine", true)
+			setBusServerPod(t, rig, "test-agent-a2a-nats-1", "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine", true)
+			setBusServerPod(t, rig, "test-agent-a2a-nats-2", bad, false)
+			unreadBusServers(rig, "test-agent-a2a-nats-2")
+			v, _ := parseA2ABusServerVersion("2.14.10")
+			rig.poller.r.busWalkProgress.Store(rig.agent().UID, &a2aBusWalkProgress{Hop: v, Stepped: true, StepAt: rig.clock})
+			g := rig.reconcile()
+			if g.image == "mirror.example/x/nats-hop-2-14-10:2.14.10-alpine" {
+				t.Fatalf("guard = %+v, want the hop entry not rendered on the last step", g)
+			}
+			if strings.Contains(g.version.message, "was ignored") {
+				t.Errorf("last step's message names the hop list: %s", g.version.message)
+			}
+		})
+	}
+}
+
+// The ignored-list Warning is kept per PlatformAgent: each is told once.
+func TestTheIgnoredHopListWarningIsPerPlatformAgent(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	r := rig.poller.r
+	a := rig.agent()
+	b := a.DeepCopy()
+	b.UID = "other-uid"
+	err := errors.New("A2A_NATS_HOP_IMAGES lists 2 versions")
+	countBusEvents(rig, a2aBusHopImagesIgnoredReason)
+	r.warnA2ABusHopsIgnored(a, err)
+	r.warnA2ABusHopsIgnored(b, err)
+	r.warnA2ABusHopsIgnored(a, err)
+	if n := countBusEvents(rig, a2aBusHopImagesIgnoredReason); n != 2 {
+		t.Errorf("%d warnings for two PlatformAgents told three times, want 2", n)
+	}
+	r.forgetA2ABusWalk(a)
+	if _, ok := r.busHopsIgnoredWarned.Load(a.UID); ok {
+		t.Error("forgetting the walk kept the ignored-list warning")
 	}
 }

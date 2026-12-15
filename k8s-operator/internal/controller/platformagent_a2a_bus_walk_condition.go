@@ -87,6 +87,7 @@ func (r *PlatformAgentReconciler) busWalkProgressOf(agent *agentv1alpha1.Platfor
 // forgetA2ABusWalk drops a deleted PlatformAgent's walk memory.
 func (r *PlatformAgentReconciler) forgetA2ABusWalk(agent *agentv1alpha1.PlatformAgent) {
 	r.busWalkProgress.Delete(agent.UID)
+	r.busHopsIgnoredWarned.Delete(agent.UID)
 	r.busServersSeen.Delete(agent.UID)
 	r.busServersSettled.Delete(agent.UID)
 	prefix := string(agent.UID) + "/"
@@ -206,23 +207,19 @@ const a2aBusRecordAhead = "RecordNotRunning"
 // While A2A_NATS_HOP_IMAGES is ignored, the condition says so and why.
 func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool, srv a2aBusServers) a2aBusWalkStep {
 	hops, ignored := a2aBusHopsRead()
-	step := r.walkA2ABusOn(ctx, agent, sts, start, seeded, target, want, live, configRolls, srv, hops)
-	if ignored != nil && (step.version.reason == a2aBusVersionReasonStepping || step.version.reason == a2aBusVersionReasonHopStuck) {
+	step := r.walkA2ABusOn(ctx, agent, sts, start, seeded, target, want, live, configRolls, srv, hops, ignored == nil)
+	// Hop images apply below the operator's own version only.
+	if ignored != nil && start != target && (step.version.reason == a2aBusVersionReasonStepping || step.version.reason == a2aBusVersionReasonHopStuck) {
 		step.version.message += " " + a2aBusHopsIgnoredNote(ignored)
 	}
 	return step
 }
 
-func (r *PlatformAgentReconciler) walkA2ABusOn(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool, srv a2aBusServers, hops []a2aBusHop) a2aBusWalkStep {
+// hopsSet is whether hops is the list A2A_NATS_HOP_IMAGES gave, not the
+// operator's own hops in its place.
+func (r *PlatformAgentReconciler) walkA2ABusOn(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool, srv a2aBusServers, hops []a2aBusHop, hopsSet bool) a2aBusWalkStep {
 	hop := start
 	keep := a2aBusHopImage(hop, live, want, hops)
-	// A step's image that no server has started is replaced by the step's
-	// entry when that differs (a corrected tag or digest, or a mirror):
-	// nothing runs it, so there's no running server to respell. The
-	// operator's own image, the last step, is left to the guard.
-	if own := a2aBusHopEntry(hop, target, hops); live != "" && keep == live && own != "" && own != live && r.a2aBusImageNeverStarted(ctx, agent, live) {
-		keep = own
-	}
 	next, more := nextA2ABusStep(hop, target, want, hops)
 	progress := r.busWalkProgressOf(agent, hop)
 	now := a2aBusWalkNow()
@@ -270,6 +267,18 @@ func (r *PlatformAgentReconciler) walkA2ABusOn(ctx context.Context, agent *agent
 		progress.Passes = 0
 		stay.version = a2aBusSteppingState(hop, target, next.Version, "rolls its new config at that version before the next step")
 		return stay
+	}
+	// A step's image that no server has started is replaced by the step's
+	// entry when that differs (a corrected tag or digest, or a mirror):
+	// nothing runs it, so there's no running server to respell. It is judged
+	// per pod, so a pod that ran the image and was replaced by one that can't
+	// pull it counts as never started; the entry is the same version, so the
+	// stores are safe either way. Only a list someone set counts as entries
+	// (an ignored one leaves the operator's own hops, which a mirrored install
+	// may not reach), and the operator's own image, the last step, is left to
+	// the guard. It waits, like a step, for a migration or a config roll.
+	if own := a2aBusHopEntry(hop, target, hops); hopsSet && live != "" && keep == live && own != "" && own != live && r.a2aBusImageNeverStarted(ctx, agent, live) {
+		stay.decision.Image = own
 	}
 	if progress.StepAt.IsZero() {
 		progress.StepAt = now
