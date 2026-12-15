@@ -1,0 +1,236 @@
+/*
+Copyright 2026 Google LLC.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package webhook
+
+import (
+	"context"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	ctrlwebhook "sigs.k8s.io/controller-runtime/pkg/webhook"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
+)
+
+// admissionEnvtest is an API server running this package's PlatformAgent
+// webhooks from the operator's own manifest, served by a manager in the test.
+type admissionEnvtest struct {
+	t      *testing.T
+	ctx    context.Context
+	client client.Client
+	scheme *runtime.Scheme
+}
+
+func startAdmissionEnvtest(t *testing.T) *admissionEnvtest {
+	t.Helper()
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS is unset: run through `make -C k8s-operator test`, or export it from `bin/setup-envtest use -p path`")
+	}
+	logf.SetLogger(logr.Discard())
+	env := &envtest.Environment{
+		CRDDirectoryPaths:     []string{"../../config/crd/bases"},
+		ErrorIfCRDPathMissing: true,
+		WebhookInstallOptions: envtest.WebhookInstallOptions{Paths: []string{"../../config/webhook/manifests.yaml"}},
+	}
+	cfg, err := env.Start()
+	if err != nil {
+		t.Fatalf("envtest start: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := env.Stop(); err != nil {
+			t.Errorf("envtest stop: %v", err)
+		}
+	})
+	scheme := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(agentv1alpha1.AddToScheme(scheme))
+	wo := env.WebhookInstallOptions
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme:                 scheme,
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		Controller:             config.Controller{SkipNameValidation: ptr.To(true)},
+		WebhookServer:          ctrlwebhook.NewServer(ctrlwebhook.Options{Host: wo.LocalServingHost, Port: wo.LocalServingPort, CertDir: wo.LocalServingCertDir}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetupPlatformAgentWebhookWithManager(mgr, ""); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("manager stopped with: %v", err)
+		}
+	})
+	direct, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &admissionEnvtest{t: t, ctx: ctx, client: direct, scheme: scheme}
+}
+
+// retry runs f until it succeeds, for up to 30s: the webhook server and a
+// changed webhook registration each take a moment to answer.
+func (e *admissionEnvtest) retry(step string, f func() error) {
+	e.t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		err := f()
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatalf("%s: %v", step, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// storeWithoutAdmission creates objs with the webhook registrations removed,
+// then puts them back and waits until probe is refused again.
+func (e *admissionEnvtest) storeWithoutAdmission(probe *agentv1alpha1.PlatformAgent, refusal string, objs ...*agentv1alpha1.PlatformAgent) {
+	e.t.Helper()
+	var validating admissionregistrationv1.ValidatingWebhookConfigurationList
+	var mutating admissionregistrationv1.MutatingWebhookConfigurationList
+	if err := e.client.List(e.ctx, &validating); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := e.client.List(e.ctx, &mutating); err != nil {
+		e.t.Fatal(err)
+	}
+	if len(validating.Items) == 0 || len(mutating.Items) == 0 {
+		e.t.Fatalf("envtest registered %d validating and %d mutating webhook configurations", len(validating.Items), len(mutating.Items))
+	}
+	for i := range validating.Items {
+		if err := e.client.Delete(e.ctx, &validating.Items[i]); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	for i := range mutating.Items {
+		if err := e.client.Delete(e.ctx, &mutating.Items[i]); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	for _, o := range objs {
+		e.retry("store "+o.Name+" without admission", func() error { return e.client.Create(e.ctx, o) })
+		// The API server may still have run a cached registration: the stored
+		// object must not carry what the defaulter writes.
+		got := &agentv1alpha1.PlatformAgent{}
+		if err := e.client.Get(e.ctx, client.ObjectKeyFromObject(o), got); err != nil {
+			e.t.Fatal(err)
+		}
+		if got.Spec.Harness != nil && got.Spec.Harness.Memory != nil {
+			e.t.Fatalf("%s was stored through the defaulter (harness.memory %+v): not stored without admission", o.Name, *got.Spec.Harness.Memory)
+		}
+	}
+	for _, v := range validating.Items {
+		v.ResourceVersion, v.UID = "", ""
+		if err := e.client.Create(e.ctx, &v); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	for _, m := range mutating.Items {
+		m.ResourceVersion, m.UID = "", ""
+		if err := e.client.Create(e.ctx, &m); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	e.retry("admission back", func() error {
+		err := e.client.Create(e.ctx, probe.DeepCopy())
+		if err == nil {
+			_ = e.client.Delete(e.ctx, probe)
+			return context.DeadlineExceeded
+		}
+		if !strings.Contains(err.Error(), refusal) {
+			return err
+		}
+		return nil
+	})
+}
+
+func (e *admissionEnvtest) namespaces(names ...string) {
+	e.t.Helper()
+	for _, n := range names {
+		if err := e.client.Create(e.ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: n}}); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+// finalizerAdded runs the operator's pass that adds its finalizer, an update
+// that leaves the spec as stored, through admission, and checks it landed.
+func (e *admissionEnvtest) finalizerAdded(r *controller.PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent) {
+	e.t.Helper()
+	if _, err := r.Reconcile(e.ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)}); err != nil {
+		e.t.Fatalf("the pass that adds the finalizer: %v", err)
+	}
+	got := &agentv1alpha1.PlatformAgent{}
+	if err := e.client.Get(e.ctx, client.ObjectKeyFromObject(agent), got); err != nil {
+		e.t.Fatal(err)
+	}
+	if !slices.Contains(got.Finalizers, "kubeagents.x-k8s.io/finalizer") {
+		e.t.Fatalf("finalizers %v: the operator's finalizer is missing", got.Finalizers)
+	}
+}
+
+// envtestAgent has a harness and no memory block, as an agent written
+// without the defaulter is stored.
+func envtestAgent(ns, name string) *agentv1alpha1.PlatformAgent {
+	return &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		Spec: agentv1alpha1.PlatformAgentSpec{Harness: &agentv1alpha1.HarnessSpec{ProjectID: "p", Location: "l", ClusterName: "c"}}}
+}
+
+// An agent stored without admission, with an entry the webhook refuses and
+// the render leaves out and no memory block, takes the operator's finalizer
+// add once admission runs. The API server writes the memory block's schema
+// defaults into the update, which the spec-unchanged check must count as the
+// stored spec.
+func TestAStoredAgentWithoutAMemoryBlockTakesItsFinalizerEnvtest(t *testing.T) {
+	e := startAdmissionEnvtest(t)
+	stored := envtestAgent("leaves-out", "agent")
+	stored.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		ExtraVolumes: []corev1.Volume{{Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var"}}}},
+	}
+	probe := stored.DeepCopy()
+	probe.Name = "probe"
+	e.namespaces(stored.Namespace)
+	e.storeWithoutAdmission(probe, "hostPath", stored)
+	e.finalizerAdded(&controller.PlatformAgentReconciler{Client: e.client, APIReader: e.client, Scheme: e.scheme}, stored)
+}

@@ -133,6 +133,9 @@ type PlatformAgentCustomDefaulter struct{}
 
 var _ admission.Defaulter[*agentv1alpha1.PlatformAgent] = &PlatformAgentCustomDefaulter{}
 
+// memorySpecDefaultProvider is MemorySpec.Provider's schema default.
+const memorySpecDefaultProvider = "multiuser_memory"
+
 // Default implements admission.Defaulter so a webhook will be registered for the type PlatformAgent.
 func (d *PlatformAgentCustomDefaulter) Default(ctx context.Context, platformAgent *agentv1alpha1.PlatformAgent) error {
 	platformagentlog.Info("defaulting PlatformAgent", "name", platformAgent.Name)
@@ -151,6 +154,16 @@ func (d *PlatformAgentCustomDefaulter) Default(ctx context.Context, platformAgen
 		}
 		if platformAgent.Spec.Harness.Memory.UserProfileEnabled == nil {
 			platformAgent.Spec.Harness.Memory.UserProfileEnabled = ptr.To(false)
+		}
+		// The schema's own defaults for the block (MemorySpec), which the API
+		// server writes into a block this defaulter creates. Writing them here
+		// too lets specUnchanged's defaulted copy of a stored object without
+		// the block match the update the API server admits for it.
+		if platformAgent.Spec.Harness.Memory.MemoryEnabled == nil {
+			platformAgent.Spec.Harness.Memory.MemoryEnabled = ptr.To(false)
+		}
+		if platformAgent.Spec.Harness.Memory.Provider == "" {
+			platformAgent.Spec.Harness.Memory.Provider = memorySpecDefaultProvider
 		}
 	}
 	// The retired mode. An apply that still says "today" (an install.env or a
