@@ -1793,7 +1793,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-list-read-leniently",
         "a2a/memory/project_query_client.go",
-        ("\treturn parseProjectReposStrict(raw, configuredGitHubHost())\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
+        ("\tslugs, err := parseProjectReposStrict(raw, host)\n", "\tslugs, _ := parseRepoStateEntries(raw)\n\tvar err error\n"),
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "read project_repos with the curator's parser, as the managed list is "
         "read -- bare names and untyped entries then count as visible, though "
@@ -1802,7 +1802,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-managed-list-read-leniently",
         "a2a/memory/project_query_client.go",
-        ("\treturn parseManagedReposStrict(raw, configuredGitHubHost())\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
+        ("\tkeys, err := parseManagedReposStrict(raw, host)\n", "\tkeys, _ := parseRepoStateEntries(raw)\n\tvar err error\n"),
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "keep the managed list on the curator's parser, since the operator "
         "writes it -- a hand-edited value of bare names then counts as "
