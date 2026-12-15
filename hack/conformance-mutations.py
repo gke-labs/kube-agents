@@ -569,6 +569,42 @@ MUTATIONS: list[Mutation] = [
         "branch, though a merge writes the target",
     ),
     Mutation(
+        "A3-unattended-branch-of-another-stream",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    stream_prefix = f\"{SCHEDULE_BRANCH_NAMESPACE}/{stream}/\"\n",
+         "    stream_prefix = f\"{SCHEDULE_BRANCH_NAMESPACE}/\"\n"),
+        "test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix",
+        "match the schedule namespace alone, since the permit gate is to "
+        "hold the trigger to a listed schedule",
+    ),
+    Mutation(
+        "A3-unattended-branch-of-a-longer-stream-name",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    stream_prefix = f\"{SCHEDULE_BRANCH_NAMESPACE}/{stream}/\"\n",
+         "    stream_prefix = f\"{SCHEDULE_BRANCH_NAMESPACE}/{stream}\"\n"),
+        "test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix",
+        "match the stream as the start of the name, so the branches of "
+        "drift-audit are the drift schedule's too",
+    ),
+    Mutation(
+        "A3-unattended-branch-with-two-dots",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if ref != ref.strip() or \"..\" in ref:\n",
+         "    if ref != ref.strip():\n"),
+        "test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix",
+        "leave a name with .. to git, which refuses the refspec today, though "
+        "the prefix then matches a name that reads as another stream's",
+    ),
+    Mutation(
+        "A3-unattended-branch-of-a-stream-that-is-no-name",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if SCHEDULE_STREAM_NAME_RE.fullmatch(stream) is None:\n",
+         "    if not stream:\n"),
+        "test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix",
+        "trust the verifier to have held the stream to a label, so a stream "
+        "with a slash takes a prefix two parts deep",
+    ),
+    Mutation(
         "A3-profile-create-claim-token",
         "agents/platform/scripts/credential_proxy.py",
         ("    return verb == PROPOSAL_CREATE_VERB and role != CALLER_ROLE_PROFILE\n",

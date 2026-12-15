@@ -216,6 +216,13 @@ AGENT_BRANCH_PREFIX = "platform-agent/"
 # (`schedule_label_refusal`). No gate accepts the unattended permit yet, so
 # today every profile task is refused.
 SCHEDULE_BRANCH_NAMESPACE = AGENT_BRANCH_PREFIX + "schedule"
+# A schedule's report stream, the `<stream>` of that name: the schedule's own
+# name, a label as the credential's verifiers hold it (`task_credential._is_label`):
+# lower-case letters, digits and hyphens, a letter or a digit at each end, 63
+# characters at most. Row 7 asks for a check of the stream name's characters
+# and names no set; this is the set that the mint and the verifiers hold a
+# stream to.
+SCHEDULE_STREAM_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 # Why `schedule_label_refusal` holds a label back, as the label verbs answer it.
 SCHEDULE_HEAD_LABEL_REASON = (
     f"the proposal's head branch is under {SCHEDULE_BRANCH_NAMESPACE}, a schedule's "
@@ -846,6 +853,47 @@ def schedule_branch_reserved(ref: str) -> bool:
         return True
     name = "/".join(part for part in name.split("/") if part and part != ".")
     return name == SCHEDULE_BRANCH_NAMESPACE or name.startswith(SCHEDULE_BRANCH_NAMESPACE + "/")
+
+
+def under_schedule_stream(ref: Any, stream: Any) -> bool:
+    """Whether a ref names a branch under `SCHEDULE_BRANCH_NAMESPACE/<stream>/`.
+
+    The half of row 7 that admits (docs/designs/unattended-write-permit.md):
+    an unattended write of the schedule whose report stream is `stream`
+    reaches these branches and no other. The row's normal form: one leading
+    `refs/heads/` is removed, a ref with `..` is under no prefix, and `stream`
+    is held to `SCHEDULE_STREAM_NAME_RE`.
+
+    Every doubt answers False. The name is compared as written, letter case
+    included. A ref with white space around it, with an empty part (`//`) or
+    a `.` part, or with nothing below the stream is under no prefix, and so
+    is one that still has a ref prefix in front after the one `refs/heads/`
+    (`refs/heads/` again, `heads/`, `refs/tags/`). Every ref this admits is
+    one that `schedule_branch_reserved` reserves.
+
+    Two things are the caller's. True for `refs/heads/<name>` answers for the
+    branch `<name>`: `publish` pushes `refs/heads/<text>` with the text as
+    given, so a verb that writes the text asks with the bare name, as
+    `_canonical_branch` returns it. And the characters of the name below the
+    stream are not checked here: `validate_branch` holds a request's branch
+    name to them, and a proposal's head branch is the name the forge gives.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (`credential_proxy.profile_vcs_refusal`); the change that makes the gate
+    read the permit asks this for the branch of a `publish` and for the head
+    branch of a proposal, with the stream of the task's trigger.
+    """
+    if not isinstance(ref, str) or not isinstance(stream, str):
+        return False
+    if SCHEDULE_STREAM_NAME_RE.fullmatch(stream) is None:
+        return False
+    if ref != ref.strip() or ".." in ref:
+        return False
+    stream_prefix = f"{SCHEDULE_BRANCH_NAMESPACE}/{stream}/"
+    branch = short_branch(ref)
+    if not branch.startswith(stream_prefix):
+        return False
+    return all(part not in ("", ".") for part in branch[len(stream_prefix):].split("/"))
 
 
 def schedule_label_refusal(proposal: Mapping[str, Any]) -> str | None:
