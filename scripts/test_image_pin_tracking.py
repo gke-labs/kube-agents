@@ -149,6 +149,7 @@ class TrackingCase(unittest.TestCase):
             image("beta", "2.0.0"),
             image("gamma", "stable"),
             image("base", f"3.0.0@{DIGEST}", origin="build-time"),
+            image("slim", f"3.14-slim@{DIGEST}", origin="build-time"),
         ]
         (self.root / "images.json").write_text(json.dumps({"images": images}, indent=2), encoding="utf-8")
         (self.root / "docs").mkdir()
@@ -196,7 +197,8 @@ class ActionTest(TrackingCase):
         )
         self.assertIn("| `alpha` | `1.0.0` | 100 | `1.0.4` | `1.1.0` | — |", body)
         self.assertIn("| `beta` | `2.0.0` | 45 | — | — | **new digest** |", body)
-        self.assertIn("Not checked in this run: `gamma`. For each, a registry read failed on a pin that is older than 30 days, the digest read failed on a `build-time` pin, or git gave no age.", body)
+        self.assertIn("Not checked in this run: `gamma`. For each, the pin is older than 30 days and a registry read failed or the pin is a "
+            "platform digest, the report could not compare the digest of a `build-time` pin, or git gave no age.", body)
         self.assertIn(f"[`docs/pull-request-workflow.md`](https://github.com/{REPO}/blob/main/docs/pull-request-workflow.md)", body)
         self.assertIn(f"(https://github.com/{REPO}/actions/workflows/image-pin-report.yml)", body)
         self.assertIn("This text is the state of 2026-12-07.", body)
@@ -294,6 +296,29 @@ class ActionTest(TrackingCase):
         body = self.github.issues[0]["body"]
         self.assertIn("| `base` | `3.0.0` | 10 | — | — | **new digest** |", body)
         self.assertEqual(tracking.marker_names(body), ["base"])
+
+    def test_the_issue_names_a_release_tag_with_a_new_digest(self):
+        # `beta` (2.0.0) and `base` (3.0.0) are release tags with a new digest; `alpha` has a newer version only.
+        self.run_tracking(self.data(self.alpha, self.beta, self.base(moved=True)))
+        body = self.github.issues[0]["body"]
+        line = report.RELEASE_TAG_MOVED.format(names="`base`, `beta`")
+        # A blank line on each side: with none above, the line is one more row of the table.
+        self.assertIn(f"| `beta` | `2.0.0` | 45 | — | — | **new digest** |\n\n{line}\n\n## Steps", body)
+
+    def test_the_release_tag_line_is_above_the_pins_that_are_not_checked(self):
+        self.run_tracking(self.data(self.beta, self.gamma_failed))
+        body = self.github.issues[0]["body"]
+        line = report.RELEASE_TAG_MOVED.format(names="`beta`")
+        self.assertIn(f"|\n\n{line}\n\nNot checked in this run: `gamma`.", body)
+        self.assertIn("in this line.\n\n## Steps", body)
+
+    def test_the_issue_has_no_release_tag_line_with_no_new_digest_and_for_a_tag_that_names_no_release(self):
+        # `slim` (3.14-slim) is a tag that upstream builds again: its new digest is a usual refresh.
+        slim = row("slim", "3.14-slim", age=10, origin="build-time", digest_pinned=True, moved=True)
+        self.run_tracking(self.data(self.alpha, slim))
+        body = self.github.issues[0]["body"]
+        self.assertIn("| `slim` | `3.14-slim` | 10 | — | — | **new digest** |", body)
+        self.assertNotIn("A release tag has a new digest", body)
 
     def test_a_build_time_pin_with_a_new_digest_on_the_day_of_its_pin_is_due(self):
         code, out, _ = self.run_tracking(self.data(self.base(moved=True, age=0)))

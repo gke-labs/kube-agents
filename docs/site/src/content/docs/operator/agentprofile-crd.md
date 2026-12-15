@@ -15,6 +15,7 @@ An `AgentProfile` is not a Hermes profile on its own: the platform and cluster t
 - **Source**: [`k8s-operator/api/v1alpha1/agentprofile_types.go`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/api/v1alpha1/agentprofile_types.go)
 - **Samples**: [`k8s-operator/examples/agentprofile-chat.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/examples/agentprofile-chat.yaml), [`k8s-operator/examples/agentprofile-tse.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/examples/agentprofile-tse.yaml), [`k8s-operator/examples/agentprofile-cluster.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/examples/agentprofile-cluster.yaml) (the generic cluster agent and a pinned variant)
 - **Fields**: [AgentProfile fields](/kube-agents/operator/agentprofile-fields/), every `spec` and `status` field with its type, default and constraints, generated from the Go API types.
+- **How-to**: [Create your own AgentProfile](/kube-agents/operator/agentprofile-create/), from writing the persona to removing the profile.
 
 ## Specification
 
@@ -195,7 +196,7 @@ Setting `A2A_PROFILE_KUBE_PROXY` on the operator (`operator.extraEnv` in the cha
 
 The profile's ServiceAccounts live there too. While the namespace is missing, or doesn't carry the chart's markers, a profile renders no identity and withdraws its card, and `IdentityReady` says `ProfileNamespaceAbsent`.
 
-A profile task's log read leaves out the container logs of the profile namespace and of the agent's namespace. The broker adds a clause that drops them to the filter of a task's `gcloud logging read`, and refuses a read whose filter cannot take the clause. It refuses a task's `kubectl logs` in either namespace, and with `--all-namespaces`. Each refusal carries the rule `caller.profile-log-read`. The rule goes by the namespace's name, so a namespace with either name on another cluster that a task reads is left out too.
+A profile task's log read leaves out the container logs of the profile namespace and of the agent's namespace. The broker adds a clause that drops them to the filter of a task's `gcloud logging read` and of its Logging read through the Cloud API relay, and refuses a read whose filter cannot take the clause. It refuses a task's `kubectl logs` in either namespace, and with `--all-namespaces`. Each refusal carries the rule `caller.profile-log-read`. The rule goes by the namespace's name, so a namespace with either name on another cluster that a task reads is left out too.
 
 The dispatcher, `<agent>-a2a-dispatcher`, reads the profiles' submissions and hands each to a ready worker. It is the only component that publishes directly to a profile task's supervisor subject, because the bus's config denies the A2A gateway each profile's by name. An install runs it by default; the chart's `operator.profileDispatcher.enabled: false` switches it off.
 

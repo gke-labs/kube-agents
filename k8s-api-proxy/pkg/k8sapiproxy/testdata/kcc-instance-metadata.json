@@ -205,6 +205,14 @@
         {
           "path": "spec.orchestrator.slurm.nodeSets[].computeInstance.startupScript",
           "shape": "string"
+        },
+        {
+          "path": "spec.orchestrator.slurm.prologBashScripts",
+          "shape": "strings"
+        },
+        {
+          "path": "spec.orchestrator.slurm.epilogBashScripts",
+          "shape": "strings"
         }
       ]
     },
@@ -249,6 +257,11 @@
     "APIHubAPI apihub status.observedState.sourceMetadata",
     "APIHubVersion apihub status.observedState.sourceMetadata",
     "AgentRegistrySkill agentregistry status.observedState.frontmatter.metadata",
+    "AppEngineFlexibleAppVersion appengine spec.apiConfig.script",
+    "AppEngineFlexibleAppVersion appengine spec.handlers[].script",
+    "AppEngineFlexibleAppVersion appengine spec.handlers[].script.scriptPath",
+    "AppEngineStandardAppVersion appengine spec.handlers[].script",
+    "AppEngineStandardAppVersion appengine spec.handlers[].script.scriptPath",
     "AutoMLDataset automl spec.imageClassificationDatasetMetadata",
     "AutoMLDataset automl spec.imageObjectDetectionDatasetMetadata",
     "AutoMLDataset automl spec.textClassificationDatasetMetadata",
@@ -256,6 +269,8 @@
     "AutoMLDataset automl spec.textSentimentDatasetMetadata",
     "AutoMLDataset automl spec.translationDatasetMetadata",
     "BatchJob batch spec.allocationPolicy.instances[].instanceTemplate",
+    "BatchJob batch spec.taskGroups[].taskSpec.runnables[].script",
+    "BigQueryJob bigquery spec.query.scriptOptions",
     "BigQueryTable bigquery spec.externalDataConfiguration.objectMetadata",
     "CCInsightsConversation contactcenterinsights spec.callMetadata",
     "CCInsightsConversation contactcenterinsights spec.qualityMetadata",
@@ -269,6 +284,8 @@
     "CCInsightsQaQuestion contactcenterinsights spec.tuningMetadata",
     "CESApp ces spec.metadata",
     "ChronicleRule chronicle status.observedState.metadata",
+    "CloudBuildBuild cloudbuild spec.steps[].script",
+    "CloudBuildTrigger cloudbuild spec.build.step[].script",
     "CloudDeployRelease clouddeploy status.observedState.targetRenders{}.metadata",
     "CloudDeployRollout clouddeploy status.observedState.metadata",
     "CloudIOTDevice cloudiot spec.metadata",
@@ -291,9 +308,19 @@
     "DataformWorkflowConfig dataform status.observedState.internalMetadata",
     "DataformWorkspace dataform status.observedState.internalMetadata",
     "DataformWorkspace dataform status.observedState.privateResourceMetadata",
+    "DataplexContent dataplex spec.sqlScript",
     "DataplexEnvironment dataplex spec.sessionSpec.enableFastStartup",
+    "DataplexTask dataplex spec.spark.pythonScriptFile",
+    "DataplexTask dataplex spec.spark.sqlScript",
+    "DataplexTask dataplex spec.spark.sqlScriptFile",
     "DataprocCluster dataproc spec.config.gceClusterConfig",
+    "DataprocJob dataproc spec.hiveJob.scriptVariables",
+    "DataprocJob dataproc spec.pigJob.scriptVariables",
+    "DataprocJob dataproc spec.sparkSQLJob.scriptVariables",
     "DataprocNodeGroup dataproc spec.nodeGroupConfig.startupConfig",
+    "DataprocWorkflowTemplate dataproc spec.jobs[].hiveJob.scriptVariables",
+    "DataprocWorkflowTemplate dataproc spec.jobs[].pigJob.scriptVariables",
+    "DataprocWorkflowTemplate dataproc spec.jobs[].sparkSqlJob.scriptVariables",
     "DataprocWorkflowTemplate dataproc spec.placement.managedCluster.config.gceClusterConfig",
     "DesignCenterApplication designcenter status.observedState.deploymentGroupMetadata",
     "DesignCenterApplication designcenter status.observedState.deploymentMetadata",
@@ -401,9 +428,16 @@
     "NotebooksEnvironment notebooks spec.postStartupScript",
     "NotebooksRuntime notebooks spec.softwareConfig.postStartupScript",
     "NotebooksRuntime notebooks spec.softwareConfig.postStartupScriptBehavior",
+    "OSConfigGuestPolicy osconfig spec.recipes[].installSteps[].scriptRun",
+    "OSConfigGuestPolicy osconfig spec.recipes[].installSteps[].scriptRun.script",
+    "OSConfigGuestPolicy osconfig spec.recipes[].updateSteps[].scriptRun",
+    "OSConfigGuestPolicy osconfig spec.recipes[].updateSteps[].scriptRun.script",
+    "OSConfigOSPolicyAssignment osconfig spec.osPolicies[].resourceGroups[].resources[].exec.enforce.script",
+    "OSConfigOSPolicyAssignment osconfig spec.osPolicies[].resourceGroups[].resources[].exec.validate.script",
     "PubSubSubscription pubsub spec.bigqueryConfig.writeMetadata",
     "PubSubSubscription pubsub spec.cloudStorageConfig.avroConfig.writeMetadata",
     "PubSubSubscription pubsub spec.pushConfig.noWrapper.writeMetadata",
+    "ReCAPTCHAEnterpriseFirewallPolicy recaptchaenterprise spec.actions[].includeRecaptchaScript",
     "RunInstance run spec.containers[].resources.startupCPUBoost",
     "RunInstance run spec.containers[].startupProbe",
     "RunJob run spec.template.template.containers[].startupProbe",
@@ -411,6 +445,10 @@
     "RunService run spec.template.containers[].startupProbe",
     "RunWorkerPool run spec.template.containers[].resources.startupCPUBoost",
     "RunWorkerPool run spec.template.containers[].startupProbe",
+    "TestingTestMatrix testing spec.testSpecification.androidRoboTest.roboScript",
+    "TestingTestMatrix testing spec.testSpecification.iosRoboTest.roboScript",
+    "TestingTestMatrix testing status.observedState.testExecutions[].testSpecification.androidRoboTest.roboScript",
+    "TestingTestMatrix testing status.observedState.testExecutions[].testSpecification.iosRoboTest.roboScript",
     "VertexAIIndex vertexai spec.metadata",
     "VertexAITrainingPipeline aiplatform spec.modelToUpload.containerSpec.startupProbe",
     "VertexAITrainingPipeline aiplatform spec.modelToUpload.explanationSpec.metadata",
@@ -420,7 +458,1476 @@
     "VisionAIApplication visionai spec.applicationConfigs.nodes[].nodeConfig.vertexCustomConfig.attachApplicationMetadata"
   ],
   "notes": {
+    "AIPlatformArtifact aiplatform spec.metadata": "Vertex AI metadata of an ML resource (artifact, context, execution, model, index); not VM metadata.",
+    "AIPlatformBatchPredictionJob aiplatform spec.explanationSpec.metadata": "Vertex AI explanation metadata describing a model's inputs and outputs.",
+    "AIPlatformBatchPredictionJob aiplatform spec.unmanagedContainerModel.containerSpec.startupProbe": "A container startup probe.",
+    "AIPlatformCachedContent aiplatform spec.contents[].parts[].videoMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "AIPlatformCachedContent aiplatform spec.systemInstruction.parts[].videoMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "AIPlatformCachedContent aiplatform status.observedState.usageMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "AIPlatformContext aiplatform spec.metadata": "Vertex AI metadata of an ML resource (artifact, context, execution, model, index); not VM metadata.",
+    "AIPlatformExecution aiplatform spec.metadata": "Vertex AI metadata of an ML resource (artifact, context, execution, model, index); not VM metadata.",
+    "AIPlatformFeatureView aiplatform status.observedState.bigtableMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "AIPlatformModel aiplatform spec.containerSpec.startupProbe": "A container startup probe.",
+    "AIPlatformModel aiplatform spec.explanationSpec.metadata": "Vertex AI explanation metadata describing a model's inputs and outputs.",
+    "AIPlatformModel aiplatform spec.metadata": "Vertex AI metadata of an ML resource (artifact, context, execution, model, index); not VM metadata.",
+    "AIPlatformModelDeploymentMonitoringJob aiplatform status.observedState.latestMonitoringPipelineMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "AIPlatformModelMonitor aiplatform spec.explanationSpec.metadata": "Vertex AI explanation metadata describing a model's inputs and outputs.",
+    "AIPlatformNotebookRuntimeTemplate aiplatform spec.softwareConfig.postStartupScriptConfig": "The parent object of a path in the table; the metadata under it is redacted, and its other fields are settings.",
+    "AIPlatformNotebookRuntimeTemplate aiplatform spec.softwareConfig.postStartupScriptConfig.postStartupScriptBehavior": "An enum for when the post-startup script runs again; no script body.",
+    "AIPlatformNotebookRuntimeTemplate aiplatform spec.softwareConfig.postStartupScriptConfig.postStartupScriptURL": "A URL or Cloud Storage path to a script, not the script body (the schema says the path must be a URL or a gs:// path).",
+    "AIPlatformPipelineJob aiplatform status.observedState.jobDetail.pipelineContext.metadata": "Vertex AI metadata of an ML resource (artifact, context, execution, model, index); not VM metadata.",
+    "AIPlatformPipelineJob aiplatform status.observedState.jobDetail.pipelineRunContext.metadata": "Vertex AI metadata of an ML resource (artifact, context, execution, model, index); not VM metadata.",
+    "AIPlatformPipelineJob aiplatform status.observedState.jobDetail.taskDetails[].execution.metadata": "Vertex AI metadata of an ML resource (artifact, context, execution, model, index); not VM metadata.",
+    "AIPlatformPipelineJob aiplatform status.observedState.templateMetadata": "Labels and annotations for the objects created from a template, as Kubernetes object metadata.",
+    "AIPlatformSchedule aiplatform status.observedState.createPipelineJobRequest.pipelineJob.jobDetail.pipelineContext.metadata": "Vertex AI metadata of an ML resource (artifact, context, execution, model, index); not VM metadata.",
+    "AIPlatformSchedule aiplatform status.observedState.createPipelineJobRequest.pipelineJob.jobDetail.pipelineRunContext.metadata": "Vertex AI metadata of an ML resource (artifact, context, execution, model, index); not VM metadata.",
+    "AIPlatformSchedule aiplatform status.observedState.createPipelineJobRequest.pipelineJob.jobDetail.taskDetails[].execution.metadata": "Vertex AI metadata of an ML resource (artifact, context, execution, model, index); not VM metadata.",
+    "AIPlatformSchedule aiplatform status.observedState.createPipelineJobRequest.pipelineJob.templateMetadata": "Labels and annotations for the objects created from a template, as Kubernetes object metadata.",
+    "APIHubAPI apihub status.observedState.sourceMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "APIHubVersion apihub status.observedState.sourceMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "AgentRegistrySkill agentregistry status.observedState.frontmatter.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "AppEngineFlexibleAppVersion appengine spec.apiConfig.script": "The path of an App Engine handler's script in the app, not a script body.",
+    "AppEngineFlexibleAppVersion appengine spec.handlers[].script": "The path of an App Engine handler's script in the app, not a script body.",
+    "AppEngineFlexibleAppVersion appengine spec.handlers[].script.scriptPath": "The path of an App Engine handler's script in the app, not a script body.",
+    "AppEngineStandardAppVersion appengine spec.handlers[].script": "The path of an App Engine handler's script in the app, not a script body.",
+    "AppEngineStandardAppVersion appengine spec.handlers[].script.scriptPath": "The path of an App Engine handler's script in the app, not a script body.",
+    "AutoMLDataset automl spec.imageClassificationDatasetMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "AutoMLDataset automl spec.imageObjectDetectionDatasetMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "AutoMLDataset automl spec.textClassificationDatasetMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "AutoMLDataset automl spec.textExtractionDatasetMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "AutoMLDataset automl spec.textSentimentDatasetMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "AutoMLDataset automl spec.translationDatasetMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "BatchJob batch spec.allocationPolicy.instances[].instanceTemplate": "The name of an instance template, a reference, not the template's contents.",
+    "BatchJob batch spec.taskGroups[].taskSpec.runnables[].script": "A Batch task step's script (a path or text) that Batch runs as part of the job. A workload definition, not VM instance metadata, so outside this rule; seen in the review and left out.",
+    "BigQueryJob bigquery spec.query.scriptOptions": "Options for running a BigQuery script (budgets, timeouts); no script body.",
+    "BigQueryTable bigquery spec.externalDataConfiguration.objectMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "CCInsightsConversation contactcenterinsights spec.callMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "CCInsightsConversation contactcenterinsights spec.qualityMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "CCInsightsConversation contactcenterinsights status.observedState.latestSummary.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "CCInsightsConversation contactcenterinsights status.observedState.runtimeAnnotations[].articleSuggestion.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "CCInsightsConversation contactcenterinsights status.observedState.runtimeAnnotations[].conversationSummarizationSuggestion.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "CCInsightsConversation contactcenterinsights status.observedState.runtimeAnnotations[].faqAnswer.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "CCInsightsConversation contactcenterinsights status.observedState.runtimeAnnotations[].smartComposeSuggestion.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "CCInsightsConversation contactcenterinsights status.observedState.runtimeAnnotations[].smartReply.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "CCInsightsConversation contactcenterinsights status.observedState.transcript.transcriptSegments[].dialogflowSegmentMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "CCInsightsQaQuestion contactcenterinsights spec.tuningMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "CESApp ces spec.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "ChronicleRule chronicle status.observedState.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "CloudBuildBuild cloudbuild spec.steps[].script": "A Cloud Build step's script, run in the step's container by Cloud Build. A build definition, not VM instance metadata, so outside this rule; seen in the review and left out.",
+    "CloudBuildTrigger cloudbuild spec.build.step[].script": "A Cloud Build step's script, run in the step's container by Cloud Build. A build definition, not VM instance metadata, so outside this rule; seen in the review and left out.",
+    "CloudDeployRelease clouddeploy status.observedState.targetRenders{}.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "CloudDeployRollout clouddeploy status.observedState.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "CloudIOTDevice cloudiot spec.metadata": "Key/value metadata of an IoT Core device, read by the device registry; not metadata a customer sets on VMs.",
+    "CloudSecurityComplianceFrameworkDeployment cloudsecuritycompliance spec.cloudControlMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "CloudSecurityComplianceFrameworkDeployment cloudsecuritycompliance status.observedState.ccDeployments[].cloudControlMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "CloudSecurityComplianceFrameworkDeployment cloudsecuritycompliance status.observedState.ccGroupDeployments[].ccDeployments[].cloudControlMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "ComputeFirewall compute spec.logConfig.metadata": "Which fields flow logs include, an enum, not VM metadata.",
+    "ComputeInstanceSetting compute spec.metadata": "The parent object of a path in the table; the metadata under it is redacted, and its other fields are settings.",
+    "ComputeRolloutPlan compute spec.waves[].validation.timeBasedValidationMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "ComputeSubnetwork compute spec.logConfig.metadata": "Which fields flow logs include, an enum, not VM metadata.",
+    "ContainerCluster container spec.nodeConfig.workloadMetadataConfig.nodeMetadata": "The GKE metadata server mode, an enum, not metadata values.",
+    "ContainerNodePool container spec.nodeConfig.workloadMetadataConfig.nodeMetadata": "The GKE metadata server mode, an enum, not metadata values.",
+    "ContentWarehouseDocumentSchema contentwarehouse spec.propertyDefinitions[].isMetadata": "A switch (whether to write or attach metadata), not metadata values.",
+    "DataLabelingEvaluationJob datalabeling spec.evaluationJobConfig.inputConfig.classificationMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DataLabelingEvaluationJob datalabeling spec.evaluationJobConfig.inputConfig.textMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DataformConfig dataform status.observedState.internalMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DataformFolder dataform status.observedState.internalMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DataformReleaseConfig dataform status.observedState.internalMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DataformTeamFolder dataform status.observedState.internalMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DataformWorkflowConfig dataform status.observedState.internalMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DataformWorkspace dataform status.observedState.internalMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DataformWorkspace dataform status.observedState.privateResourceMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DataplexContent dataplex spec.sqlScript": "Settings of a SQL script content item (its engine); no script body.",
+    "DataplexEnvironment dataplex spec.sessionSpec.enableFastStartup": "A startup setting (CPU boost or fast startup), no script or metadata.",
+    "DataplexTask dataplex spec.spark.pythonScriptFile": "The Cloud Storage URI of a script, not its body.",
+    "DataplexTask dataplex spec.spark.sqlScript": "The SQL query text of a Dataplex Spark task, run by the Dataplex service; a query, not VM instance metadata.",
+    "DataplexTask dataplex spec.spark.sqlScriptFile": "The Cloud Storage URI of a script, not its body.",
+    "DataprocCluster dataproc spec.config.gceClusterConfig": "The parent object of a path in the table; the metadata under it is redacted, and its other fields are settings.",
+    "DataprocJob dataproc spec.hiveJob.scriptVariables": "Variables substituted into a Hive, Pig or Spark SQL query.",
+    "DataprocJob dataproc spec.pigJob.scriptVariables": "Variables substituted into a Hive, Pig or Spark SQL query.",
+    "DataprocJob dataproc spec.sparkSQLJob.scriptVariables": "Variables substituted into a Hive, Pig or Spark SQL query.",
+    "DataprocNodeGroup dataproc spec.nodeGroupConfig.startupConfig": "Node group startup settings (the fraction of nodes that must register), no script or metadata.",
+    "DataprocWorkflowTemplate dataproc spec.jobs[].hiveJob.scriptVariables": "Variables substituted into a Hive, Pig or Spark SQL query.",
+    "DataprocWorkflowTemplate dataproc spec.jobs[].pigJob.scriptVariables": "Variables substituted into a Hive, Pig or Spark SQL query.",
+    "DataprocWorkflowTemplate dataproc spec.jobs[].sparkSqlJob.scriptVariables": "Variables substituted into a Hive, Pig or Spark SQL query.",
+    "DataprocWorkflowTemplate dataproc spec.placement.managedCluster.config.gceClusterConfig": "The parent object of a path in the table; the metadata under it is redacted, and its other fields are settings.",
+    "DesignCenterApplication designcenter status.observedState.deploymentGroupMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DesignCenterApplication designcenter status.observedState.deploymentMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DesignCenterApplication designcenter status.observedState.templateMetadata": "Labels and annotations for the objects created from a template, as Kubernetes object metadata.",
+    "DesignCenterApplication designcenter status.observedState.templateMetadata.uiMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DesignCenterApplicationTemplate designcenter status.observedState.templateMetadata": "Labels and annotations for the objects created from a template, as Kubernetes object metadata.",
+    "DesignCenterApplicationTemplate designcenter status.observedState.templateMetadata.uiMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DesignCenterCatalogTemplateRevision designcenter status.observedState.helmChartMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DesignCenterCatalogTemplateRevision designcenter status.observedState.inferredMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DesignCenterCatalogTemplateRevision designcenter status.observedState.inferredMetadata.templateMetadata": "Labels and annotations for the objects created from a template, as Kubernetes object metadata.",
+    "DesignCenterCatalogTemplateRevision designcenter status.observedState.inferredMetadata.templateMetadata.uiMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DesignCenterCatalogTemplateRevision designcenter status.observedState.templateMetadata": "Labels and annotations for the objects created from a template, as Kubernetes object metadata.",
+    "DesignCenterCatalogTemplateRevision designcenter status.observedState.templateMetadata.uiMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DialogflowCXFlow dialogflowcx spec.eventHandlers[].triggerFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowCXFlow dialogflowcx spec.eventHandlers[].triggerFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowCXFlow dialogflowcx spec.transitionRoutes[].triggerFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowCXFlow dialogflowcx spec.transitionRoutes[].triggerFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowCXPage dialogflowcx spec.entryFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowCXPage dialogflowcx spec.entryFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowCXPage dialogflowcx spec.eventHandlers[].triggerFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowCXPage dialogflowcx spec.eventHandlers[].triggerFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowCXPage dialogflowcx spec.form.parameters[].fillBehavior.initialPromptFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowCXPage dialogflowcx spec.form.parameters[].fillBehavior.initialPromptFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowCXPage dialogflowcx spec.form.parameters[].fillBehavior.repromptEventHandlers[].triggerFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowCXPage dialogflowcx spec.form.parameters[].fillBehavior.repromptEventHandlers[].triggerFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowCXPage dialogflowcx spec.transitionRoutes[].triggerFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowCXPage dialogflowcx spec.transitionRoutes[].triggerFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowConversationModel dialogflow spec.articleSuggestionModelMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DialogflowConversationModel dialogflow spec.smartReplyModelMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DialogflowFlow dialogflow spec.eventHandlers[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowFlow dialogflow spec.eventHandlers[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowFlow dialogflow spec.eventHandlers[].triggerFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowFlow dialogflow spec.eventHandlers[].triggerFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowFlow dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowFlow dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowFlow dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowFlow dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowFlow dialogflow spec.transitionRoutes[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowFlow dialogflow spec.transitionRoutes[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowFlow dialogflow spec.transitionRoutes[].triggerFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowFlow dialogflow spec.transitionRoutes[].triggerFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.entryFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.entryFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.entryFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.entryFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.eventHandlers[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.eventHandlers[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.eventHandlers[].triggerFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.eventHandlers[].triggerFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.initialPromptFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.initialPromptFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.initialPromptFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.initialPromptFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.repromptEventHandlers[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.repromptEventHandlers[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.repromptEventHandlers[].triggerFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.repromptEventHandlers[].triggerFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.transitionRoutes[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.transitionRoutes[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.transitionRoutes[].triggerFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPage dialogflow spec.transitionRoutes[].triggerFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPlaybook dialogflow spec.handlers[].eventHandler.fulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPlaybook dialogflow spec.handlers[].eventHandler.fulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPlaybook dialogflow spec.handlers[].eventHandler.fulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPlaybook dialogflow spec.handlers[].eventHandler.fulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPlaybook dialogflow spec.handlers[].lifecycleHandler.fulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPlaybook dialogflow spec.handlers[].lifecycleHandler.fulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPlaybook dialogflow spec.handlers[].lifecycleHandler.fulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowPlaybook dialogflow spec.handlers[].lifecycleHandler.fulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowTransitionRouteGroup dialogflow spec.transitionRoutes[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowTransitionRouteGroup dialogflow spec.transitionRoutes[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowTransitionRouteGroup dialogflow spec.transitionRoutes[].triggerFulfillment.messages[].conversationSuccess.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DialogflowTransitionRouteGroup dialogflow spec.transitionRoutes[].triggerFulfillment.messages[].liveAgentHandoff.metadata": "Dialogflow message metadata, a free-form object handed to the conversation or the live agent; nothing a VM reads.",
+    "DiscoveryEngineConversation discoveryengine spec.messages[].reply.summary.summaryWithMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DiscoveryEngineConversation discoveryengine spec.messages[].reply.summary.summaryWithMetadata.citationMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DiscoveryEngineDataConnector discoveryengine spec.dataConnector.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "DiscoveryEngineSession discoveryengine status.observedState.turns[].detailedAnswer.references[].chunkInfo.documentMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DiscoveryEngineSession discoveryengine status.observedState.turns[].detailedAssistAnswer.replies[].groundedContent.textGroundingMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DiscoveryEngineSession discoveryengine status.observedState.turns[].detailedAssistAnswer.replies[].groundedContent.textGroundingMetadata.references[].documentMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "DiscoveryEngineWidgetConfig discoveryengine status.observedState.collectionComponents[].metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "DocumentAIProcessorVersion documentai status.observedState.document_schema.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "GKEBackupBackup gkebackup status.observedState.clusterMetadata": "A summary of a cluster (versions, resource counts) that the service records; no VM metadata.",
+    "GKEHubMembership gkehub status.endpoint.kubernetesMetadata": "A summary of a cluster (versions, resource counts) that the service records; no VM metadata.",
+    "LoggingLogMetric logging spec.metricDescriptor.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "ManagedKafkaConsumerGroup managedkafka status.observedState.topics{}.partitions[].metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "ModelArmorFloorSetting modelarmor spec.floorSettingMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "ModelArmorTemplate modelarmor spec.templateMetadata": "Labels and annotations for the objects created from a template, as Kubernetes object metadata.",
+    "MonitoringMetricDescriptor monitoring spec.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
     "NetworkConnectivityServiceConnectionMap networkconnectivity spec.consumerPSCConfigs[].producerInstanceMetadata": "Private Service Connect producer instance metadata on a service connection map, not metadata a customer sets on VMs; redacting it would hide PSC details for no gain.",
-    "NetworkConnectivityServiceConnectionMap networkconnectivity status.observedState.consumerPSCConnections[].producerInstanceMetadata": "Private Service Connect producer instance metadata on a service connection map, not metadata a customer sets on VMs; redacting it would hide PSC details for no gain."
-  }
+    "NetworkConnectivityServiceConnectionMap networkconnectivity status.observedState.consumerPSCConnections[].errorInfo.metadata": "Error details the API returns; not metadata a customer sets on VMs.",
+    "NetworkConnectivityServiceConnectionMap networkconnectivity status.observedState.consumerPSCConnections[].producerInstanceMetadata": "Private Service Connect producer instance metadata on a service connection map, not metadata a customer sets on VMs; redacting it would hide PSC details for no gain.",
+    "NetworkConnectivityServiceConnectionPolicy networkconnectivity status.observedState.pscConnections[].errorInfo.metadata": "Error details the API returns; not metadata a customer sets on VMs.",
+    "NetworkManagementVPCFlowLogsConfig networkmanagement spec.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "NetworkServicesAuthzExtension networkservices spec.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "NetworkServicesLBEdgeExtension networkservices spec.extensionChains[].extensions[].metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "NetworkServicesLBRouteExtension networkservices spec.extensionChains[].extensions[].metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "NetworkServicesLBRouteExtension networkservices spec.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "NetworkServicesLBTrafficExtension networkservices spec.extensionChains[].extensions[].metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "NetworkServicesLBTrafficExtension networkservices spec.metadata": "Metadata of the service's own resource or message; not metadata a customer sets on VMs.",
+    "NotebookInstance notebooks spec.postStartupScript": "A URL or Cloud Storage path to a script, not the script body (the schema says the path must be a URL or a gs:// path).",
+    "NotebooksEnvironment notebooks spec.postStartupScript": "A URL or Cloud Storage path to a script, not the script body (the schema says the path must be a URL or a gs:// path).",
+    "NotebooksRuntime notebooks spec.softwareConfig.postStartupScript": "A URL or Cloud Storage path to a script, not the script body (the schema says the path must be a URL or a gs:// path).",
+    "NotebooksRuntime notebooks spec.softwareConfig.postStartupScriptBehavior": "An enum for when the post-startup script runs again; no script body.",
+    "OSConfigGuestPolicy osconfig spec.recipes[].installSteps[].scriptRun": "An OS Config policy's script, run on VMs by the OS Config agent. A configuration management policy, not VM instance metadata, so outside this rule; seen in the review and left out.",
+    "OSConfigGuestPolicy osconfig spec.recipes[].installSteps[].scriptRun.script": "An OS Config policy's script, run on VMs by the OS Config agent. A configuration management policy, not VM instance metadata, so outside this rule; seen in the review and left out.",
+    "OSConfigGuestPolicy osconfig spec.recipes[].updateSteps[].scriptRun": "An OS Config policy's script, run on VMs by the OS Config agent. A configuration management policy, not VM instance metadata, so outside this rule; seen in the review and left out.",
+    "OSConfigGuestPolicy osconfig spec.recipes[].updateSteps[].scriptRun.script": "An OS Config policy's script, run on VMs by the OS Config agent. A configuration management policy, not VM instance metadata, so outside this rule; seen in the review and left out.",
+    "OSConfigOSPolicyAssignment osconfig spec.osPolicies[].resourceGroups[].resources[].exec.enforce.script": "An OS Config policy's script, run on VMs by the OS Config agent. A configuration management policy, not VM instance metadata, so outside this rule; seen in the review and left out.",
+    "OSConfigOSPolicyAssignment osconfig spec.osPolicies[].resourceGroups[].resources[].exec.validate.script": "An OS Config policy's script, run on VMs by the OS Config agent. A configuration management policy, not VM instance metadata, so outside this rule; seen in the review and left out.",
+    "PubSubSubscription pubsub spec.bigqueryConfig.writeMetadata": "A switch (whether to write or attach metadata), not metadata values.",
+    "PubSubSubscription pubsub spec.cloudStorageConfig.avroConfig.writeMetadata": "A switch (whether to write or attach metadata), not metadata values.",
+    "PubSubSubscription pubsub spec.pushConfig.noWrapper.writeMetadata": "A switch (whether to write or attach metadata), not metadata values.",
+    "ReCAPTCHAEnterpriseFirewallPolicy recaptchaenterprise spec.actions[].includeRecaptchaScript": "A firewall policy action that adds the reCAPTCHA script to a page; it holds no script body.",
+    "RunInstance run spec.containers[].resources.startupCPUBoost": "A startup setting (CPU boost or fast startup), no script or metadata.",
+    "RunInstance run spec.containers[].startupProbe": "A container startup probe.",
+    "RunJob run spec.template.template.containers[].startupProbe": "A container startup probe.",
+    "RunService run spec.template.containers[].resources.startupCpuBoost": "A startup setting (CPU boost or fast startup), no script or metadata.",
+    "RunService run spec.template.containers[].startupProbe": "A container startup probe.",
+    "RunWorkerPool run spec.template.containers[].resources.startupCPUBoost": "A startup setting (CPU boost or fast startup), no script or metadata.",
+    "RunWorkerPool run spec.template.containers[].startupProbe": "A container startup probe.",
+    "TestingTestMatrix testing spec.testSpecification.androidRoboTest.roboScript": "The Cloud Storage path of a Robo test script.",
+    "TestingTestMatrix testing spec.testSpecification.iosRoboTest.roboScript": "The Cloud Storage path of a Robo test script.",
+    "TestingTestMatrix testing status.observedState.testExecutions[].testSpecification.androidRoboTest.roboScript": "The Cloud Storage path of a Robo test script.",
+    "TestingTestMatrix testing status.observedState.testExecutions[].testSpecification.iosRoboTest.roboScript": "The Cloud Storage path of a Robo test script.",
+    "VertexAIIndex vertexai spec.metadata": "Vertex AI metadata of an ML resource (artifact, context, execution, model, index); not VM metadata.",
+    "VertexAITrainingPipeline aiplatform spec.modelToUpload.containerSpec.startupProbe": "A container startup probe.",
+    "VertexAITrainingPipeline aiplatform spec.modelToUpload.explanationSpec.metadata": "Vertex AI explanation metadata describing a model's inputs and outputs.",
+    "VertexAITrainingPipeline aiplatform spec.modelToUpload.metadata": "Vertex AI metadata of an ML resource (artifact, context, execution, model, index); not VM metadata.",
+    "VertexAITrainingPipeline aiplatform status.observedState.trainingTaskMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "VertexAITuningJob aiplatform status.observedState.tuningDataStats.supervisedTuningDataStats.userDatasetExamples[].parts[].videoMetadata": "Metadata that the field's name describes (a dataset, model, document, operation or UI), held by the service; not metadata a customer sets on VMs.",
+    "VisionAIApplication visionai spec.applicationConfigs.nodes[].nodeConfig.vertexCustomConfig.attachApplicationMetadata": "A switch (whether to write or attach metadata), not metadata values."
+  },
+  "uncovered_kinds": [
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformAgentAnomalyDetectionScope",
+      "resource": "aiplatformagentanomalydetectionscopes",
+      "short_names": [
+        "gcpaiplatformagentanomalydetectionscope",
+        "gcpaiplatformagentanomalydetectionscopes"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformArtifact",
+      "resource": "aiplatformartifacts",
+      "short_names": [
+        "gcpaiplatformartifact",
+        "gcpaiplatformartifacts"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformBatchPredictionJob",
+      "resource": "aiplatformbatchpredictionjobs",
+      "short_names": [
+        "gcpaiplatformbatchpredictionjob",
+        "gcpaiplatformbatchpredictionjobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformCachedContent",
+      "resource": "aiplatformcachedcontents",
+      "short_names": [
+        "gcpaiplatformcachedcontent",
+        "gcpaiplatformcachedcontents"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformContext",
+      "resource": "aiplatformcontexts",
+      "short_names": [
+        "gcpaiplatformcontext",
+        "gcpaiplatformcontexts"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformCustomJob",
+      "resource": "aiplatformcustomjobs",
+      "short_names": [
+        "gcpaiplatformcustomjob",
+        "gcpaiplatformcustomjobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformExecution",
+      "resource": "aiplatformexecutions",
+      "short_names": [
+        "gcpaiplatformexecution",
+        "gcpaiplatformexecutions"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformFeatureView",
+      "resource": "aiplatformfeatureviews",
+      "short_names": [
+        "gcpaiplatformfeatureview",
+        "gcpaiplatformfeatureviews"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformHyperparameterTuningJob",
+      "resource": "aiplatformhyperparametertuningjobs",
+      "short_names": [
+        "gcpaiplatformhyperparametertuningjob",
+        "gcpaiplatformhyperparametertuningjobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformMetadataSchema",
+      "resource": "aiplatformmetadataschemas",
+      "short_names": [
+        "gcpaiplatformmetadataschema",
+        "gcpaiplatformmetadataschemas"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformModel",
+      "resource": "aiplatformmodels",
+      "short_names": [
+        "gcpaiplatformmodel",
+        "gcpaiplatformmodels"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformModelDeploymentMonitoringJob",
+      "resource": "aiplatformmodeldeploymentmonitoringjobs",
+      "short_names": [
+        "gcpaiplatformmodeldeploymentmonitoringjob",
+        "gcpaiplatformmodeldeploymentmonitoringjobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformModelMonitor",
+      "resource": "aiplatformmodelmonitors",
+      "short_names": [
+        "gcpaiplatformmodelmonitor",
+        "gcpaiplatformmodelmonitors"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformNasJob",
+      "resource": "aiplatformnasjobs",
+      "short_names": [
+        "gcpaiplatformnasjob",
+        "gcpaiplatformnasjobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformNotebookExecutionJob",
+      "resource": "aiplatformnotebookexecutionjobs",
+      "short_names": [
+        "gcpaiplatformnotebookexecutionjob",
+        "gcpaiplatformnotebookexecutionjobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformOnlineEvaluator",
+      "resource": "aiplatformonlineevaluators",
+      "short_names": [
+        "gcpaiplatformonlineevaluator",
+        "gcpaiplatformonlineevaluators"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformPersistentResource",
+      "resource": "aiplatformpersistentresources",
+      "short_names": [
+        "gcpaiplatformpersistentresource",
+        "gcpaiplatformpersistentresources"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformPipelineJob",
+      "resource": "aiplatformpipelinejobs",
+      "short_names": [
+        "gcpaiplatformpipelinejob",
+        "gcpaiplatformpipelinejobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformRAGCorpus",
+      "resource": "aiplatformragcorpuses",
+      "short_names": [
+        "gcpaiplatformragcorpora",
+        "gcpaiplatformragcorpus"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformRAGEngineConfig",
+      "resource": "aiplatformragengineconfigs",
+      "short_names": [
+        "gcpaiplatformragengineconfig",
+        "gcpaiplatformragengineconfigs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformRAGFile",
+      "resource": "aiplatformragfiles",
+      "short_names": [
+        "gcpaiplatformragfile",
+        "gcpaiplatformragfiles"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformReasoningEngine",
+      "resource": "aiplatformreasoningengines",
+      "short_names": [
+        "gcpaiplatformreasoningengine",
+        "gcpaiplatformreasoningengines"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformSchedule",
+      "resource": "aiplatformschedules",
+      "short_names": [
+        "gcpaiplatformschedule",
+        "gcpaiplatformschedules"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformSpecialistPool",
+      "resource": "aiplatformspecialistpools",
+      "short_names": [
+        "gcpaiplatformspecialistpool",
+        "gcpaiplatformspecialistpools"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "VertexAIFeatureOnlineStore",
+      "resource": "vertexaifeatureonlinestores",
+      "short_names": [
+        "gcpvertexaifeatureonlinestore",
+        "gcpvertexaifeatureonlinestores"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "VertexAIStudy",
+      "resource": "vertexaistudies",
+      "short_names": [
+        "gcpvertexaistudies",
+        "gcpvertexaistudy"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "VertexAITrainingPipeline",
+      "resource": "vertexaitrainingpipelines",
+      "short_names": [
+        "gcpvertexaitrainingpipeline",
+        "gcpvertexaitrainingpipelines"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "VertexAITuningJob",
+      "resource": "vertexaituningjobs",
+      "short_names": [
+        "gcpvertexaituningjob",
+        "gcpvertexaituningjobs"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeAddress",
+      "resource": "computeaddresses",
+      "short_names": [
+        "gcpcomputeaddress",
+        "gcpcomputeaddresses"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeAutoscaler",
+      "resource": "computeautoscalers",
+      "short_names": [
+        "gcpcomputeautoscaler",
+        "gcpcomputeautoscalers"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeBackendBucket",
+      "resource": "computebackendbuckets",
+      "short_names": [
+        "gcpcomputebackendbucket",
+        "gcpcomputebackendbuckets"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeBackendBucketSignedURLKey",
+      "resource": "computebackendbucketsignedurlkeys",
+      "short_names": [
+        "gcpcomputebackendbucketsignedurlkey",
+        "gcpcomputebackendbucketsignedurlkeys"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeBackendService",
+      "resource": "computebackendservices",
+      "short_names": [
+        "gcpcomputebackendservice",
+        "gcpcomputebackendservices"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeBackendServiceSignedURLKey",
+      "resource": "computebackendservicesignedurlkeys",
+      "short_names": [
+        "gcpcomputebackendservicesignedurlkey",
+        "gcpcomputebackendservicesignedurlkeys"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeCompositeHealthCheck",
+      "resource": "computecompositehealthchecks",
+      "short_names": [
+        "gcpcomputecompositehealthcheck",
+        "gcpcomputecompositehealthchecks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeCrossSiteNetwork",
+      "resource": "computecrosssitenetworks",
+      "short_names": [
+        "gcpcomputecrosssitenetwork",
+        "gcpcomputecrosssitenetworks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeDisk",
+      "resource": "computedisks",
+      "short_names": [
+        "gcpcomputedisk",
+        "gcpcomputedisks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeDiskResourcePolicyAttachment",
+      "resource": "computediskresourcepolicyattachments",
+      "short_names": [
+        "gcpcomputediskresourcepolicyattachment",
+        "gcpcomputediskresourcepolicyattachments"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeExternalVPNGateway",
+      "resource": "computeexternalvpngateways",
+      "short_names": [
+        "gcpcomputeexternalvpngateway",
+        "gcpcomputeexternalvpngateways"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeFirewall",
+      "resource": "computefirewalls",
+      "short_names": [
+        "gcpcomputefirewall",
+        "gcpcomputefirewalls"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeFirewallPolicy",
+      "resource": "computefirewallpolicies",
+      "short_names": [
+        "gcpcomputefirewallpolicies",
+        "gcpcomputefirewallpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeFirewallPolicyAssociation",
+      "resource": "computefirewallpolicyassociations",
+      "short_names": [
+        "gcpcomputefirewallpolicyassociation",
+        "gcpcomputefirewallpolicyassociations"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeFirewallPolicyRule",
+      "resource": "computefirewallpolicyrules",
+      "short_names": [
+        "gcpcomputefirewallpolicyrule",
+        "gcpcomputefirewallpolicyrules"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeForwardingRule",
+      "resource": "computeforwardingrules",
+      "short_names": [
+        "gcpcomputeforwardingrule",
+        "gcpcomputeforwardingrules"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeFutureReservation",
+      "resource": "computefuturereservations",
+      "short_names": [
+        "gcpcomputefuturereservation",
+        "gcpcomputefuturereservations"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeGlobalFrontendSetting",
+      "resource": "computeglobalfrontendsettings",
+      "short_names": [
+        "gcpcomputeglobalfrontendsetting",
+        "gcpcomputeglobalfrontendsettings"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeGlobalNetworkEndpoint",
+      "resource": "computeglobalnetworkendpoints",
+      "short_names": [
+        "gcpcomputeglobalnetworkendpoint",
+        "gcpcomputeglobalnetworkendpoints"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeGlobalNetworkEndpointGroup",
+      "resource": "computeglobalnetworkendpointgroups",
+      "short_names": [
+        "gcpcomputeglobalnetworkendpointgroup",
+        "gcpcomputeglobalnetworkendpointgroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeGlobalVMExtensionPolicy",
+      "resource": "computeglobalvmextensionpolicies",
+      "short_names": [
+        "gcpcomputeglobalvmextensionpolicies",
+        "gcpcomputeglobalvmextensionpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeHTTPHealthCheck",
+      "resource": "computehttphealthchecks",
+      "short_names": [
+        "gcpcomputehttphealthcheck",
+        "gcpcomputehttphealthchecks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeHTTPSHealthCheck",
+      "resource": "computehttpshealthchecks",
+      "short_names": [
+        "gcpcomputehttpshealthcheck",
+        "gcpcomputehttpshealthchecks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeHealthAggregationPolicy",
+      "resource": "computehealthaggregationpolicies",
+      "short_names": [
+        "gcpcomputehealthaggregationpolicies",
+        "gcpcomputehealthaggregationpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeHealthCheck",
+      "resource": "computehealthchecks",
+      "short_names": [
+        "gcpcomputehealthcheck",
+        "gcpcomputehealthchecks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeHealthCheckService",
+      "resource": "computehealthcheckservices",
+      "short_names": [
+        "gcpcomputehealthcheckservice",
+        "gcpcomputehealthcheckservices"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeHealthSource",
+      "resource": "computehealthsources",
+      "short_names": [
+        "gcpcomputehealthsource",
+        "gcpcomputehealthsources"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeImage",
+      "resource": "computeimages",
+      "short_names": [
+        "gcpcomputeimage",
+        "gcpcomputeimages"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstanceGroup",
+      "resource": "computeinstancegroups",
+      "short_names": [
+        "gcpcomputeinstancegroup",
+        "gcpcomputeinstancegroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstanceGroupManager",
+      "resource": "computeinstancegroupmanagers",
+      "short_names": [
+        "gcpcomputeinstancegroupmanager",
+        "gcpcomputeinstancegroupmanagers"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstanceGroupManagerResizeRequest",
+      "resource": "computeinstancegroupmanagerresizerequests",
+      "short_names": [
+        "gcpcomputeinstancegroupmanagerresizerequest",
+        "gcpcomputeinstancegroupmanagerresizerequests"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstanceGroupNamedPort",
+      "resource": "computeinstancegroupnamedports",
+      "short_names": [
+        "gcpcomputeinstancegroupnamedport",
+        "gcpcomputeinstancegroupnamedports"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstantSnapshot",
+      "resource": "computeinstantsnapshots",
+      "short_names": [
+        "gcpcomputeinstantsnapshot",
+        "gcpcomputeinstantsnapshots"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstantSnapshotGroup",
+      "resource": "computeinstantsnapshotgroups",
+      "short_names": [
+        "gcpcomputeinstantsnapshotgroup",
+        "gcpcomputeinstantsnapshotgroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInterconnect",
+      "resource": "computeinterconnects",
+      "short_names": [
+        "gcpcomputeinterconnect",
+        "gcpcomputeinterconnects"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInterconnectAttachment",
+      "resource": "computeinterconnectattachments",
+      "short_names": [
+        "gcpcomputeinterconnectattachment",
+        "gcpcomputeinterconnectattachments"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInterconnectAttachmentGroup",
+      "resource": "computeinterconnectattachmentgroups",
+      "short_names": [
+        "gcpcomputeinterconnectattachmentgroup",
+        "gcpcomputeinterconnectattachmentgroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInterconnectGroup",
+      "resource": "computeinterconnectgroups",
+      "short_names": [
+        "gcpcomputeinterconnectgroup",
+        "gcpcomputeinterconnectgroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeLicense",
+      "resource": "computelicenses",
+      "short_names": [
+        "gcpcomputelicense",
+        "gcpcomputelicenses"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeMachineImage",
+      "resource": "computemachineimages",
+      "short_names": [
+        "gcpcomputemachineimage",
+        "gcpcomputemachineimages"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeManagedSSLCertificate",
+      "resource": "computemanagedsslcertificates",
+      "short_names": [
+        "gcpcomputemanagedsslcertificate",
+        "gcpcomputemanagedsslcertificates"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetwork",
+      "resource": "computenetworks",
+      "short_names": [
+        "gcpcomputenetwork",
+        "gcpcomputenetworks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkAttachment",
+      "resource": "computenetworkattachments",
+      "short_names": [
+        "gcpcomputenetworkattachment",
+        "gcpcomputenetworkattachments"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkEdgeSecurityService",
+      "resource": "computenetworkedgesecurityservices",
+      "short_names": [
+        "gcpcomputenetworkedgesecurityservice",
+        "gcpcomputenetworkedgesecurityservices"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkEndpoint",
+      "resource": "computenetworkendpoints",
+      "short_names": [
+        "gcpcomputenetworkendpoint",
+        "gcpcomputenetworkendpoints"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkEndpointGroup",
+      "resource": "computenetworkendpointgroups",
+      "short_names": [
+        "gcpcomputenetworkendpointgroup",
+        "gcpcomputenetworkendpointgroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkFirewallPolicy",
+      "resource": "computenetworkfirewallpolicies",
+      "short_names": [
+        "gcpcomputenetworkfirewallpolicies",
+        "gcpcomputenetworkfirewallpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkFirewallPolicyAssociation",
+      "resource": "computenetworkfirewallpolicyassociations",
+      "short_names": [
+        "gcpcomputenetworkfirewallpolicyassociation",
+        "gcpcomputenetworkfirewallpolicyassociations"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkFirewallPolicyRule",
+      "resource": "computenetworkfirewallpolicyrules",
+      "short_names": [
+        "gcpcomputenetworkfirewallpolicyrule",
+        "gcpcomputenetworkfirewallpolicyrules"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkPeering",
+      "resource": "computenetworkpeerings",
+      "short_names": [
+        "gcpcomputenetworkpeering",
+        "gcpcomputenetworkpeerings"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkPeeringRoutesConfig",
+      "resource": "computenetworkpeeringroutesconfigs",
+      "short_names": [
+        "gcpcomputenetworkpeeringroutesconfig",
+        "gcpcomputenetworkpeeringroutesconfigs"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNodeGroup",
+      "resource": "computenodegroups",
+      "short_names": [
+        "gcpcomputenodegroup",
+        "gcpcomputenodegroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNodeTemplate",
+      "resource": "computenodetemplates",
+      "short_names": [
+        "gcpcomputenodetemplate",
+        "gcpcomputenodetemplates"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNotificationEndpoint",
+      "resource": "computenotificationendpoints",
+      "short_names": [
+        "gcpcomputenotificationendpoint",
+        "gcpcomputenotificationendpoints"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeOrganizationSecurityPolicy",
+      "resource": "computeorganizationsecuritypolicies",
+      "short_names": [
+        "gcpcomputeorganizationsecuritypolicies",
+        "gcpcomputeorganizationsecuritypolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeOrganizationSecurityPolicyAssociation",
+      "resource": "computeorganizationsecuritypolicyassociations",
+      "short_names": [
+        "gcpcomputeorganizationsecuritypolicyassociation",
+        "gcpcomputeorganizationsecuritypolicyassociations"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeOrganizationSecurityPolicyRule",
+      "resource": "computeorganizationsecuritypolicyrules",
+      "short_names": [
+        "gcpcomputeorganizationsecuritypolicyrule",
+        "gcpcomputeorganizationsecuritypolicyrules"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputePacketMirroring",
+      "resource": "computepacketmirrorings",
+      "short_names": [
+        "gcpcomputepacketmirroring",
+        "gcpcomputepacketmirrorings"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputePreviewFeature",
+      "resource": "computepreviewfeatures",
+      "short_names": [
+        "gcpcomputepreviewfeature",
+        "gcpcomputepreviewfeatures"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputePublicAdvertisedPrefix",
+      "resource": "computepublicadvertisedprefixes",
+      "short_names": [
+        "gcpcomputepublicadvertisedprefix",
+        "gcpcomputepublicadvertisedprefixes"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRegionAutoscaler",
+      "resource": "computeregionautoscalers",
+      "short_names": [
+        "gcpcomputeregionautoscaler",
+        "gcpcomputeregionautoscalers"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRegionDiskResourcePolicyAttachment",
+      "resource": "computeregiondiskresourcepolicyattachments",
+      "short_names": [
+        "gcpcomputeregiondiskresourcepolicyattachment",
+        "gcpcomputeregiondiskresourcepolicyattachments"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRegionNetworkEndpointGroup",
+      "resource": "computeregionnetworkendpointgroups",
+      "short_names": [
+        "gcpcomputeregionnetworkendpointgroup",
+        "gcpcomputeregionnetworkendpointgroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRegionSSLPolicy",
+      "resource": "computeregionsslpolicies",
+      "short_names": [
+        "gcpcomputeregionsslpolicies",
+        "gcpcomputeregionsslpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeReservation",
+      "resource": "computereservations",
+      "short_names": [
+        "gcpcomputereservation",
+        "gcpcomputereservations"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeResourcePolicy",
+      "resource": "computeresourcepolicies",
+      "short_names": [
+        "gcpcomputeresourcepolicies",
+        "gcpcomputeresourcepolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRolloutPlan",
+      "resource": "computerolloutplans",
+      "short_names": [
+        "gcpcomputerolloutplan",
+        "gcpcomputerolloutplans"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRoute",
+      "resource": "computeroutes",
+      "short_names": [
+        "gcpcomputeroute",
+        "gcpcomputeroutes"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRoutePolicy",
+      "resource": "computeroutepolicies",
+      "short_names": [
+        "gcpcomputeroutepolicies",
+        "gcpcomputeroutepolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRouter",
+      "resource": "computerouters",
+      "short_names": [
+        "gcpcomputerouter",
+        "gcpcomputerouters"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRouterInterface",
+      "resource": "computerouterinterfaces",
+      "short_names": [
+        "gcpcomputerouterinterface",
+        "gcpcomputerouterinterfaces"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRouterNAT",
+      "resource": "computerouternats",
+      "short_names": [
+        "gcpcomputerouternat",
+        "gcpcomputerouternats"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRouterPeer",
+      "resource": "computerouterpeers",
+      "short_names": [
+        "gcpcomputerouterpeer",
+        "gcpcomputerouterpeers"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSSLCertificate",
+      "resource": "computesslcertificates",
+      "short_names": [
+        "gcpcomputesslcertificate",
+        "gcpcomputesslcertificates"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSSLPolicy",
+      "resource": "computesslpolicies",
+      "short_names": [
+        "gcpcomputesslpolicies",
+        "gcpcomputesslpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSecurityPolicy",
+      "resource": "computesecuritypolicies",
+      "short_names": [
+        "gcpcomputesecuritypolicies",
+        "gcpcomputesecuritypolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeServiceAttachment",
+      "resource": "computeserviceattachments",
+      "short_names": [
+        "gcpcomputeserviceattachment",
+        "gcpcomputeserviceattachments"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSharedVPCHostProject",
+      "resource": "computesharedvpchostprojects",
+      "short_names": [
+        "gcpcomputesharedvpchostproject",
+        "gcpcomputesharedvpchostprojects"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSharedVPCServiceProject",
+      "resource": "computesharedvpcserviceprojects",
+      "short_names": [
+        "gcpcomputesharedvpcserviceproject",
+        "gcpcomputesharedvpcserviceprojects"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSnapshot",
+      "resource": "computesnapshots",
+      "short_names": [
+        "gcpcomputesnapshot",
+        "gcpcomputesnapshots"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSnapshotSetting",
+      "resource": "computesnapshotsettings",
+      "short_names": [
+        "gcpcomputesnapshotsetting",
+        "gcpcomputesnapshotsettings"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeStoragePool",
+      "resource": "computestoragepools",
+      "short_names": [
+        "gcpcomputestoragepool",
+        "gcpcomputestoragepools"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSubnetwork",
+      "resource": "computesubnetworks",
+      "short_names": [
+        "gcpcomputesubnetwork",
+        "gcpcomputesubnetworks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetGRPCProxy",
+      "resource": "computetargetgrpcproxies",
+      "short_names": [
+        "gcpcomputetargetgrpcproxies",
+        "gcpcomputetargetgrpcproxy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetHTTPProxy",
+      "resource": "computetargethttpproxies",
+      "short_names": [
+        "gcpcomputetargethttpproxies",
+        "gcpcomputetargethttpproxy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetHTTPSProxy",
+      "resource": "computetargethttpsproxies",
+      "short_names": [
+        "gcpcomputetargethttpsproxies",
+        "gcpcomputetargethttpsproxy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetInstance",
+      "resource": "computetargetinstances",
+      "short_names": [
+        "gcpcomputetargetinstance",
+        "gcpcomputetargetinstances"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetPool",
+      "resource": "computetargetpools",
+      "short_names": [
+        "gcpcomputetargetpool",
+        "gcpcomputetargetpools"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetSSLProxy",
+      "resource": "computetargetsslproxies",
+      "short_names": [
+        "gcpcomputetargetsslproxies",
+        "gcpcomputetargetsslproxy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetTCPProxy",
+      "resource": "computetargettcpproxies",
+      "short_names": [
+        "gcpcomputetargettcpproxies",
+        "gcpcomputetargettcpproxy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetVPNGateway",
+      "resource": "computetargetvpngateways",
+      "short_names": [
+        "gcpcomputetargetvpngateway",
+        "gcpcomputetargetvpngateways"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeURLMap",
+      "resource": "computeurlmaps",
+      "short_names": [
+        "gcpcomputeurlmap",
+        "gcpcomputeurlmaps"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeVMExtensionPolicy",
+      "resource": "computevmextensionpolicies",
+      "short_names": [
+        "gcpcomputevmextensionpolicies",
+        "gcpcomputevmextensionpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeVPNGateway",
+      "resource": "computevpngateways",
+      "short_names": [
+        "gcpcomputevpngateway",
+        "gcpcomputevpngateways"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeVPNTunnel",
+      "resource": "computevpntunnels",
+      "short_names": [
+        "gcpcomputevpntunnel",
+        "gcpcomputevpntunnels"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeWireGroup",
+      "resource": "computewiregroups",
+      "short_names": [
+        "gcpcomputewiregroup",
+        "gcpcomputewiregroups"
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocAutoscalingPolicy",
+      "resource": "dataprocautoscalingpolicies",
+      "short_names": [
+        "gcpdataprocautoscalingpolicies",
+        "gcpdataprocautoscalingpolicy"
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocBatch",
+      "resource": "dataprocbatches",
+      "short_names": [
+        "gcpdataprocbatch",
+        "gcpdataprocbatches"
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocJob",
+      "resource": "dataprocjobs",
+      "short_names": [
+        "gcpdataprocjob",
+        "gcpdataprocjobs"
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocNodeGroup",
+      "resource": "dataprocnodegroups",
+      "short_names": [
+        "gcpdataprocnodegroup",
+        "gcpdataprocnodegroups"
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocSession",
+      "resource": "dataprocsessions",
+      "short_names": [
+        "gcpdataprocsession",
+        "gcpdataprocsessions"
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocSessionTemplate",
+      "resource": "dataprocsessiontemplates",
+      "short_names": [
+        "gcpdataprocsessiontemplate",
+        "gcpdataprocsessiontemplates"
+      ]
+    },
+    {
+      "group": "notebooks.cnrm.cloud.google.com",
+      "kind": "NotebooksEnvironment",
+      "resource": "notebooksenvironments",
+      "short_names": [
+        "gcpnotebooksenvironment",
+        "gcpnotebooksenvironments"
+      ]
+    },
+    {
+      "group": "notebooks.cnrm.cloud.google.com",
+      "kind": "NotebooksExecution",
+      "resource": "notebooksexecutions",
+      "short_names": [
+        "gcpnotebooksexecution",
+        "gcpnotebooksexecutions"
+      ]
+    },
+    {
+      "group": "notebooks.cnrm.cloud.google.com",
+      "kind": "NotebooksSchedule",
+      "resource": "notebooksschedules",
+      "short_names": [
+        "gcpnotebooksschedule",
+        "gcpnotebooksschedules"
+      ]
+    },
+    {
+      "group": "tpu.cnrm.cloud.google.com",
+      "kind": "TPUNode",
+      "resource": "tpunodes",
+      "short_names": [
+        "gcptpunode",
+        "gcptpunodes"
+      ]
+    },
+    {
+      "group": "vmmigration.cnrm.cloud.google.com",
+      "kind": "VMMigrationDatacenterConnector",
+      "resource": "vmmigrationdatacenterconnectors",
+      "short_names": [
+        "gcpvmmigrationdatacenterconnector",
+        "gcpvmmigrationdatacenterconnectors"
+      ]
+    },
+    {
+      "group": "vmmigration.cnrm.cloud.google.com",
+      "kind": "VMMigrationGroup",
+      "resource": "vmmigrationgroups",
+      "short_names": [
+        "gcpvmmigrationgroup",
+        "gcpvmmigrationgroups"
+      ]
+    },
+    {
+      "group": "vmmigration.cnrm.cloud.google.com",
+      "kind": "VMMigrationSource",
+      "resource": "vmmigrationsources",
+      "short_names": [
+        "gcpvmmigrationsource",
+        "gcpvmmigrationsources"
+      ]
+    },
+    {
+      "group": "vmmigration.cnrm.cloud.google.com",
+      "kind": "VMMigrationTargetProject",
+      "resource": "vmmigrationtargetprojects",
+      "short_names": [
+        "gcpvmmigrationtargetproject",
+        "gcpvmmigrationtargetprojects"
+      ]
+    }
+  ]
 }

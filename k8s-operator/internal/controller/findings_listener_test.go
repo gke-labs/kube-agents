@@ -1,0 +1,68 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// The port findings_listener.py binds (its LISTEN_PORT).
+const findingsListenerTestPort = int32(8701)
+
+// The operator renders nothing for the listener: none of its names on a
+// container of the gateway pod or of the broker, and no container port.
+func TestFindingsListenerIsNotRendered(t *testing.T) {
+	agent := reportStoreAgent("")
+	containers := buildDeployment(agent, "", "", "", "", nil, renderOptions{}).Spec.Template.Spec.Containers
+	containers = append(containers, buildAgentAPIAuthSidecar(agent, "/opt/data"), buildCredentialProxyContainer(agent))
+	for _, c := range containers {
+		for _, name := range findingsListenerEnvNames {
+			if value, ok := storeEnvValue(c.Env, name); ok {
+				t.Errorf("container %s carries %s=%q", c.Name, name, value)
+			}
+		}
+		for _, p := range c.Ports {
+			if p.ContainerPort == findingsListenerTestPort {
+				t.Errorf("container %s declares the listener's port", c.Name)
+			}
+		}
+	}
+}
+
+// A CR cannot set the listener's names through spec.deployment.env.
+func TestFindingsListenerEnvIsReserved(t *testing.T) {
+	const fromTheCR = "from-the-cr"
+	agent := reportStoreAgent("")
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{}
+	for _, name := range findingsListenerEnvNames {
+		agent.Spec.Deployment.Env = append(agent.Spec.Deployment.Env, corev1.EnvVar{Name: name, Value: fromTheCR})
+	}
+	if len(agent.Spec.Deployment.Env) != 4 {
+		t.Fatalf("findingsListenerEnvNames has %d names, want the switch, the subject, the prefix and the key", len(agent.Spec.Deployment.Env))
+	}
+	for _, env := range [][]corev1.EnvVar{buildAgentAPIAuthEnv(agent), buildCredentialProxyContainer(agent).Env} {
+		for _, e := range env {
+			if e.Value == fromTheCR {
+				t.Errorf("spec.deployment.env set %s", e.Name)
+			}
+		}
+	}
+}
