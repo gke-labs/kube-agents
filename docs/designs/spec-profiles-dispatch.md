@@ -437,7 +437,7 @@ leave open:
   worker image. The CRD and the dispatcher's config check both hold paths to it, and
   `deploy/docker/test_script_root_ownership.py` keeps what a Dockerfile puts there root-owned and not
   group- or world-writable (#5622). A task that names no cluster gets
-  no `proxyToken`, except an `unattended` task a trigger started (and a claims-only or
+  no `proxyToken`, except a task a trigger started at an unattended-mode tier (and a claims-only or
   repository-read one, below): it gets a report credential, a
   `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
   the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). The one exception is the seven
@@ -475,10 +475,10 @@ leave open:
   The [unattended write permit](unattended-write-permit.md) design names version-control
   routes on both lists for a run that holds its permit. The worker's list has them already; the broker's list is as stated here until its gate reads the permit.
   Any other task with a trigger and no cluster gets no `proxyToken`, and the dispatcher logs the
-  trigger as dropped. The tier must be `unattended` exactly. A grant binds a trigger at any
-  unattended-mode tier (#9769), but taskcred and the broker grant a report credential at the
-  built-in one alone, so the gateway refuses a trigger run at a Tier resource of that mode that
-  names no cluster. When the submission's
+  trigger as dropped. The tier is any unattended-mode tier: the built-in `unattended`, or a Tier
+  resource of that mode. The dispatcher passes taskcred its own answer for the tier's mode, and the
+  broker reads the mode again from its tiers file (`tier_modes.py`), so a tier unknown to it gets
+  no report credential. When the submission's
   `taskParameters.changeRequested` is true, the `proxyToken` also carries
   `permits: ["vcs:proposal-create"]`, which admits the worker's version-control writes at the
   broker (#3993). A permit-carrying task runs in its own one-pod Job, never on a pool pod, at

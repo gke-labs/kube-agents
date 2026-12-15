@@ -818,9 +818,9 @@ func TestAgentScheduleTakesAProfilesUnattendedModeTierResource(t *testing.T) {
 	}{
 		{name: "a Tier of the unattended mode, naming a cluster", mode: tierModeUnattended, mutate: cluster, fires: true},
 		{name: "a Tier of the unattended mode, on a pinned profile", mode: tierModeUnattended, pinned: true, fires: true},
-		// The gateway refuses a run at a Tier resource that names no
-		// cluster, so the schedule isn't accepted to fire into that.
-		{name: "a Tier of the unattended mode, naming no cluster", mode: tierModeUnattended},
+		// A run naming no cluster gets its report credential at the tier's
+		// mode, so a Tier resource of the unattended mode takes it too.
+		{name: "a Tier of the unattended mode, naming no cluster", mode: tierModeUnattended, fires: true},
 		{name: "a Tier of the interactive mode", mode: tierModeInteractive, mutate: cluster},
 		{name: "no Tier", mode: "", mutate: cluster},
 	} {

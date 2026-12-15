@@ -339,10 +339,7 @@ func TestAScheduleGrantAtACustomUnattendedModeTierEndsInAReportCredential(t *tes
 	}
 	grant := capability.Entry{Tier: "nightly", Scope: "project/p", Delegate: "dispatcher", Profile: "tse", Trigger: &scheduleTrigger}
 	if err := grant.Validate(); err != nil {
-		// The grant side of a trigger at a custom unattended-mode tier
-		// lands separately; until it does, capability refuses the grant by
-		// the tier's name, and there is no run to mint for.
-		t.Skipf("capability does not yet bind a trigger at a custom unattended-mode tier: %v", err)
+		t.Fatalf("a grant binding a trigger at a custom unattended-mode tier is refused: %v", err)
 	}
 	confirm, pub, logs := triggeredRunAs(t, "nightly", "nightly", grantVerifier{}, scheduleTriggerJSON, nil)
 	if confirm.ProxyToken == "" {

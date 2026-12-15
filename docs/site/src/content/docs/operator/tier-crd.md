@@ -29,7 +29,7 @@ spec:
 ```
 
 - `mode` is whether people or triggers run at the tier. A profile renders worker pools for an `interactive` tier and Jobs for an `unattended` one, a trigger's (the event watcher, a named cron), and a profile serves at most one `unattended`-mode tier. What a tier may do will follow from its mode, so a tier can't name an action of its own.
-- A built-in schedule or an event runs a profile at whichever `unattended`-mode tier it lists. A run at an `unattended`-mode `Tier` you add must name a cluster, by the profile's `clusterRef` or the schedule's `cluster` parameter. A run that names none runs only at the built-in `unattended` tier, and an `AgentSchedule` that would start one reads `Accepted=False` (`ProfileTierDisallowed`). A profile pinned to a cluster admits a run there only at a tier it lists by name.
+- A built-in schedule or an event runs a profile at whichever `unattended`-mode tier it lists. A run that names no cluster gets its report credential at any `unattended`-mode tier, the built-in one or one you add: the credential broker reads each tier's mode from the install's tiers file. A profile pinned to a cluster admits a run there only at a tier it lists by name.
 - `writeMode` is whether a task at the tier may propose a change it finds (`propose`, the default) or only explain it (`none`). It has no effect yet.
 
 A tier's name is a token in the task submission subject, so it must be a DNS-1123 label.

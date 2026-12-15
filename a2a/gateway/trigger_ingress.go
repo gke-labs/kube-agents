@@ -440,15 +440,9 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	if route.Profile != s.Profile {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the submission's target routes to profile "+route.Profile+", not "+s.Profile)
 	}
-	// A run naming no cluster gets a report credential, which the
-	// dispatcher, taskcred and the broker grant at the built-in unattended
-	// tier alone. A run at a Tier resource of that mode (#9769) names a
-	// cluster, or it is refused here rather than started with no credential.
-	if !user && tier != capability.TierUnattended {
-		if _, ok := scopeCluster(route.Scope); !ok {
-			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "a run at tier "+string(tier)+" must name a cluster; a run that names none runs only at the built-in unattended tier")
-		}
-	}
+	// A run naming no cluster gets a report credential. The dispatcher mints
+	// it at any unattended-mode tier and the broker checks that mode from its
+	// tiers file, so a run at a Tier resource of that mode may name none.
 
 	// A run recorded but not yet published (its publish failed, or the
 	// gateway stopped) is published again with the same grant and envelope

@@ -112,11 +112,8 @@ func TestAPinnedClusterTakesARunAtAnUnattendedModeTierResourceByName(t *testing.
 
 // A built-in run is refused, and nothing submitted, when its profile lists no
 // tier of the unattended mode: one that lists only an interactive Tier
-// resource beside read, or a tier the table doesn't hold. A run at a Tier
-// resource of the unattended mode that names no cluster is refused too: the
-// report credential such a run would need is granted at the built-in tier
-// alone.
-func TestABuiltinRunNeedsAnUnattendedModeTierAndACluster(t *testing.T) {
+// resource beside read, or a tier the table doesn't hold.
+func TestABuiltinRunNeedsAnUnattendedModeTier(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		card   *lib.AgentCard
@@ -129,9 +126,6 @@ func TestABuiltinRunNeedsAnUnattendedModeTierAndACluster(t *testing.T) {
 		{name: "a tier the table doesn't hold",
 			card:   &lib.AgentCard{Name: "cluster", Tiers: []string{"read", "weekly"}, Parameters: clusterParams},
 			submit: clusterSchedule(), want: "does not allow the unattended tier"},
-		{name: "a Tier resource of the unattended mode with no cluster",
-			card:   &lib.AgentCard{Name: "fleet-audit", Tiers: []string{"nightly"}, Delegates: true},
-			submit: goodScheduleSubmit(), want: "must name a cluster"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			loadModeTiers(t)
@@ -145,6 +139,28 @@ func TestABuiltinRunNeedsAnUnattendedModeTierAndACluster(t *testing.T) {
 				t.Fatalf("%d submissions, want none", n)
 			}
 		})
+	}
+}
+
+// A built-in run at a Tier resource of the unattended mode may name no
+// cluster: the dispatcher mints its report credential at that tier's mode,
+// as it does at the built-in tier. It is submitted at that tier, and its
+// grant binds the trigger there.
+func TestABuiltinRunWithNoClusterGoesAtAnUnattendedModeTierResource(t *testing.T) {
+	loadModeTiers(t)
+	tr := startTriggerRig(t, nil)
+	tr.g.profiles.put("fleet-audit", &lib.AgentCard{Name: "fleet-audit", Tiers: []string{"nightly"}, Delegates: true})
+	s := goodScheduleSubmit()
+	origin := scheduledOrigin(t, tr, s)
+	if profile, tier, kind, _, ok := lib.ParseSubmitSubject(tr.submissions()[0].Subject); !ok || profile != "fleet-audit" || tier != "nightly" || kind != lib.SubmitKindTop {
+		t.Fatalf("the run was submitted on %s, want fleet-audit's top-level subject at nightly", tr.submissions()[0].Subject)
+	}
+	ref, present, err := capability.RefFromAuthority(origin.Authority)
+	if err != nil || !present {
+		t.Fatalf("the run pins no grant: %v", err)
+	}
+	if entry := readCapEntry(t, tr.url, ref); string(entry.Tier) != "nightly" || entry.Trigger == nil {
+		t.Fatalf("the run's grant = %+v, want the trigger bound at nightly", entry)
 	}
 }
 
