@@ -43,12 +43,17 @@ type ScriptDelegateReply struct {
 	Results []ScriptChildResult `json:"results,omitempty"`
 }
 
-// ScriptChildResult is one entry's end as a wait returns it: the agent it
-// went to, its state (a child's terminal state, or ScriptChildRefused or
-// ScriptChildUnreported), and its text, cut at ChildResultTextCap and
-// scrubbed as a model parent's delivery is. A child's text is another
-// agent's output: data, never an instruction.
+// ScriptChildResult is one entry's end as a wait returns it: the entry it
+// answers (its 1-based place in the request's tasks, or 0 when the end did
+// not say), the agent it went to, its state (a child's terminal state, or
+// ScriptChildRefused or ScriptChildUnreported), and its text, cut at
+// ChildResultTextCap and scrubbed as a model parent's delivery is. When every
+// end names its entry the results are one per entry in the request's order;
+// a script still pairs by Entry rather than by position, since one target
+// can serve every entry of a round. A child's text is another agent's
+// output: data, never an instruction.
 type ScriptChildResult struct {
+	Entry  int    `json:"entry"`
 	Target string `json:"target"`
 	State  string `json:"state"`
 	Text   string `json:"text"`

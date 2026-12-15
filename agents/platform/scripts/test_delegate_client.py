@@ -138,12 +138,25 @@ class DelegateClientTest(unittest.TestCase):
 
     def test_wait_sends_the_wait_kind_and_returns_each_result(self):
         results = [
-            {"target": "helpers-cluster", "state": "completed", "text": "prod ok"},
-            {"target": "helpers-cluster", "state": "unreported", "text": ""},
+            {"entry": 1, "target": "helpers-cluster", "state": "unreported", "text": ""},
+            {"entry": 2, "target": "helpers-cluster", "state": "completed", "text": "prod ok"},
         ]
         w = self.worker({"ok": True, "message": "deadline-reserve", "results": results})
         self.assertEqual(dc.wait(), results)
         self.assertEqual(w.requests, [{"kind": "wait"}])
+
+    def test_wait_reads_an_entry_it_cannot_use_as_none_named(self):
+        # Every task can go to one target, so the entry is what pairs a
+        # result with its task; a value that is not a count is 0, never a
+        # guess, and an older worker's result without one reads as 0 too.
+        results = [
+            {"entry": "1", "target": "t", "state": "completed", "text": ""},
+            {"entry": True, "target": "t", "state": "completed", "text": ""},
+            {"entry": -2, "target": "t", "state": "completed", "text": ""},
+            {"target": "t", "state": "completed", "text": ""},
+        ]
+        self.worker({"ok": True, "message": "settled", "results": results})
+        self.assertEqual([r["entry"] for r in dc.wait()], [0, 0, 0, 0])
 
     def test_a_refusal_from_the_worker_raises_its_message(self):
         self.worker({"ok": False, "message": "a delegation round is still live"})

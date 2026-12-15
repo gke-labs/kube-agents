@@ -294,38 +294,52 @@ func scriptEntryRefusal(e lib.DelegateTask, targets lib.DelegateTargets) string 
 
 // scriptResults is the settled wait's ends as a script's wait returns them,
 // built as childDelivery builds a model's (childText: capped, scrubbed): a
-// refused round is every entry refused with the gateway's notice; otherwise
-// each end in entry order, then each entry the reserve settled without.
+// refused round is every entry refused with the gateway's notice. When every
+// end names its entry, one result per entry in the request's order, each
+// carrying its entry and an entry the reserve settled without reported in
+// its own place; one target can serve every entry of a round, so the entry
+// is what tells a script which task an end answers. Otherwise each end in
+// entry order, then the ends still out, which can only be counted.
 func (w *childWait) scriptResults(scrub func(string) string) []lib.ScriptChildResult {
+	// Trimmed as scriptEntryRefusal trims before it checks the target, so a
+	// padded addressee it accepted is named here too.
 	target := func(addressee string) string {
-		if lib.ValidSubjectToken(addressee) {
-			return addressee
+		if a := strings.TrimSpace(addressee); lib.ValidSubjectToken(a) {
+			return a
 		}
 		return ""
 	}
 	out := []lib.ScriptChildResult{}
 	if w.refusal != nil {
 		notice := childText(scrub, w.refusal.Text)
-		for _, e := range w.asked {
-			out = append(out, lib.ScriptChildResult{Target: target(e.Addressee), State: lib.ScriptChildRefused, Text: notice})
+		for i, e := range w.asked {
+			out = append(out, lib.ScriptChildResult{Entry: i + 1, Target: target(e.Addressee), State: lib.ScriptChildRefused, Text: notice})
+		}
+		return out
+	}
+	end := func(c lib.ChildResult) lib.ScriptChildResult {
+		entry := 0
+		if c.Entry >= 1 && c.Entry <= len(w.asked) {
+			entry = c.Entry
+		}
+		return lib.ScriptChildResult{Entry: entry, Target: target(w.addresseeOf(c)), State: plainState(c.State), Text: childText(scrub, c.Text)}
+	}
+	if len(w.entries) == len(w.got) {
+		byEntry := make(map[int]lib.ChildResult, len(w.got))
+		for _, c := range w.got {
+			byEntry[c.Entry] = c
+		}
+		for i, e := range w.asked {
+			if c, ok := byEntry[i+1]; ok {
+				out = append(out, end(c))
+				continue
+			}
+			out = append(out, lib.ScriptChildResult{Entry: i + 1, Target: target(e.Addressee), State: lib.ScriptChildUnreported})
 		}
 		return out
 	}
 	for _, c := range w.sortedEnds() {
-		out = append(out, lib.ScriptChildResult{Target: target(w.addresseeOf(c)), State: plainState(c.State), Text: childText(scrub, c.Text)})
-	}
-	if w.outstanding() == 0 {
-		return out
-	}
-	// The entries with no end are named when every counted end carries its
-	// entry; otherwise they can only be counted.
-	if len(w.entries) == len(w.got) {
-		for i, e := range w.asked {
-			if !w.entries[roundEntry{w.round, i + 1}] {
-				out = append(out, lib.ScriptChildResult{Target: target(e.Addressee), State: lib.ScriptChildUnreported})
-			}
-		}
-		return out
+		out = append(out, end(c))
 	}
 	for range w.outstanding() {
 		out = append(out, lib.ScriptChildResult{State: lib.ScriptChildUnreported})

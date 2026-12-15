@@ -3260,7 +3260,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertEqual(["kind"], tags("ScriptDelegateRequest"), "lib.ScriptDelegateRequest's kind tag moved")
         for struct, want, reads in (
             ("ScriptDelegateReply", ["message", "ok", "results"], 'reply.get("%s"'),
-            ("ScriptChildResult", ["state", "target", "text"], 'r.get("%s"'),
+            ("ScriptChildResult", ["entry", "state", "target", "text"], 'r.get("%s"'),
         ):
             self.assertEqual(want, tags(struct), "lib.%s's wire shape changed; this test compared nothing" % struct)
             for tag in want:

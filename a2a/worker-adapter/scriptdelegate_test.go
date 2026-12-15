@@ -214,14 +214,22 @@ func (r *scriptDelegateRig) run(ctx context.Context, sr *scriptRun, abandon chan
 	return done
 }
 
-// replies waits for n replies from the helper and returns them.
+// replies waits for n replies from the helper and returns them. Only lines
+// ended by their newline count: the helper writes each reply and its newline
+// in one write, and a read can land inside a long one.
 func (r *scriptDelegateRig) replies(t *testing.T, n int) []lib.ScriptDelegateReply {
 	t.Helper()
 	deadline := time.Now().Add(waitDeadline)
 	for {
 		raw, _ := os.ReadFile(r.path("replies"))
-		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-		if len(raw) > 0 && len(lines) >= n {
+		complete := string(raw)
+		if i := strings.LastIndexByte(complete, '\n'); i >= 0 {
+			complete = complete[:i]
+		} else {
+			complete = ""
+		}
+		lines := strings.Split(complete, "\n")
+		if complete != "" && len(lines) >= n {
 			out := make([]lib.ScriptDelegateReply, len(lines))
 			for i, l := range lines {
 				if err := json.Unmarshal([]byte(l), &out[i]); err != nil {
@@ -545,7 +553,7 @@ func TestAScriptsDelegateDirectoryIsRemovedHoweverTheScriptEnds(t *testing.T) {
 			if timeout == 0 {
 				timeout = 30 * time.Second
 			}
-			sr := r.script(t, origin, "#!/bin/sh\necho \"$A2A_DELEGATE_SOCKET\" > '"+r.path("sock")+"'\necho $$ > '"+r.path("pid")+"'\n"+tc.body, mode, timeout)
+			sr := r.script(t, origin, "#!/bin/sh\necho \"$A2A_DELEGATE_SOCKET\" > '"+r.path("sock")+".tmp' && mv '"+r.path("sock")+".tmp' '"+r.path("sock")+"'\necho $$ > '"+r.path("pid")+".tmp' && mv '"+r.path("pid")+".tmp' '"+r.path("pid")+"'\n"+tc.body, mode, timeout)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			abandon := make(chan string, 1)
@@ -609,8 +617,8 @@ func TestAScriptsOutOfScopeEntryIsForwardedUnalteredAndItsRefusalReachesItsWait(
 	sendChildEnd(t, r.c, r.addressee, r.taskID, refusalPart(t, lib.DelegationRefusal{Text: notice}))
 	replies := r.replies(t, 2)
 	want := []lib.ScriptChildResult{
-		{Target: "helpers-cluster", State: lib.ScriptChildRefused, Text: notice},
-		{Target: "helpers-cluster", State: lib.ScriptChildRefused, Text: notice},
+		{Entry: 1, Target: "helpers-cluster", State: lib.ScriptChildRefused, Text: notice},
+		{Entry: 2, Target: "helpers-cluster", State: lib.ScriptChildRefused, Text: notice},
 	}
 	if !replies[1].OK || !reflect.DeepEqual(replies[1].Results, want) {
 		t.Errorf("the wait answered %+v, want %+v", replies[1], want)
@@ -762,7 +770,7 @@ func TestAScriptsWaitAnswersAtTheDeadlineReserveWithTheUnreportedEntry(t *testin
 		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
 	}
 	replies := r.replies(t, 3)
-	want := []lib.ScriptChildResult{{Target: "helpers-cluster", State: lib.ScriptChildUnreported}}
+	want := []lib.ScriptChildResult{{Entry: 1, Target: "helpers-cluster", State: lib.ScriptChildUnreported}}
 	if !replies[1].OK || replies[1].Message != "deadline-reserve" || !reflect.DeepEqual(replies[1].Results, want) {
 		t.Errorf("the wait answered %+v, want the reserve's %+v", replies[1], want)
 	}
@@ -843,20 +851,66 @@ func TestAScriptsDelegationIsRefusedUnlessEveryEntryIsAnAdvertisedScript(t *test
 	}
 }
 
-// A refused round's results, and the reserve's, name each entry; a round
-// whose ends carry no entry can only count what is missing.
-func TestAScriptsResultsNameEachEntryTheyCan(t *testing.T) {
-	req := lib.DelegateRequest{Tasks: []lib.DelegateTask{sweepEntry("a"), sweepEntry("b")}}
-	w := newChildWait(req, 1)
-	w.add(lib.ChildResult{ChildTaskID: "c2", Addressee: "helpers-cluster", Entry: 2, State: lib.StateCompleted, Text: "b ok"})
-	got := w.scriptResults(func(s string) string { return s })
-	want := []lib.ScriptChildResult{
-		{Target: "helpers-cluster", State: "completed", Text: "b ok"},
-		{Target: "helpers-cluster", State: lib.ScriptChildUnreported},
-	}
-	if !slices.Equal(got, want) {
-		t.Errorf("results %+v, want %+v", got, want)
-	}
+// The results a wait returns pair with the request's tasks by entry. Every
+// task can go to one target, so the entry is the only thing that tells a
+// script which task an end answers: when every end names its entry, the
+// results are one per task in the request's order, an entry the reserve
+// settled without reported in its own place. Ends that do not name their
+// entry come in entry order, and what is still out can only be counted.
+func TestAScriptsResultsPairWithTheirTasksByEntry(t *testing.T) {
+	scrub := func(s string) string { return s }
+	req := lib.DelegateRequest{Tasks: []lib.DelegateTask{sweepEntry("a"), sweepEntry("b"), sweepEntry("c")}}
+
+	t.Run("an earlier entry still out at the reserve", func(t *testing.T) {
+		w := newChildWait(req, 1)
+		w.add(lib.ChildResult{ChildTaskID: "c3", Addressee: "helpers-cluster", Entry: 3, State: lib.StateCompleted, Text: "c ok"})
+		w.add(lib.ChildResult{ChildTaskID: "c2", Addressee: "helpers-cluster", Entry: 2, State: lib.StateFailed, Text: "b failed"})
+		want := []lib.ScriptChildResult{
+			{Entry: 1, Target: "helpers-cluster", State: lib.ScriptChildUnreported},
+			{Entry: 2, Target: "helpers-cluster", State: "failed", Text: "b failed"},
+			{Entry: 3, Target: "helpers-cluster", State: "completed", Text: "c ok"},
+		}
+		if got := w.scriptResults(scrub); !slices.Equal(got, want) {
+			t.Errorf("results %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("ends that name no entry", func(t *testing.T) {
+		w := newChildWait(req, 1)
+		w.add(lib.ChildResult{ChildTaskID: "c9", Addressee: "helpers-cluster", State: lib.StateCompleted, Text: "an end"})
+		want := []lib.ScriptChildResult{
+			{Target: "helpers-cluster", State: "completed", Text: "an end"},
+			{State: lib.ScriptChildUnreported},
+			{State: lib.ScriptChildUnreported},
+		}
+		if got := w.scriptResults(scrub); !slices.Equal(got, want) {
+			t.Errorf("results %+v, want %+v", got, want)
+		}
+	})
+
+	// scriptEntryRefusal trims the addressee before it checks the target,
+	// so a padded one it accepted is named in the results as well.
+	t.Run("a padded addressee", func(t *testing.T) {
+		padded := lib.DelegateRequest{Tasks: []lib.DelegateTask{
+			{Addressee: " helpers-cluster ", Script: "stall-scan"},
+			{Addressee: "helpers-cluster\t", Script: "stall-scan"},
+		}}
+		w := newChildWait(padded, 1)
+		w.add(lib.ChildResult{ChildTaskID: "c2", Addressee: "", Entry: 2, State: lib.StateCompleted, Text: "ok"})
+		want := []lib.ScriptChildResult{
+			{Entry: 1, Target: "helpers-cluster", State: lib.ScriptChildUnreported},
+			{Entry: 2, Target: "helpers-cluster", State: "completed", Text: "ok"},
+		}
+		if got := w.scriptResults(scrub); !slices.Equal(got, want) {
+			t.Errorf("results %+v, want %+v", got, want)
+		}
+		w.refusal = &lib.DelegationRefusal{Text: "refused"}
+		for _, r := range w.scriptResults(scrub) {
+			if r.Target != "helpers-cluster" {
+				t.Errorf("a refused round named %q, want helpers-cluster", r.Target)
+			}
+		}
+	})
 }
 
 // The Python client (agents/platform/scripts/delegate_client.py), run as a
