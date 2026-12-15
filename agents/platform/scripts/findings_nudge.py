@@ -54,6 +54,16 @@ waits for the next day and does not count again; a non-critical one does not
 stop additions, and a critical one holds non-criticals back as a critical
 waiting for the budget does. If the state file cannot be written
 either, the same additions and the daily part are posted again every hour.
+
+Script mode: the same script can run as a helpers profile's built-in script
+task (#5622), where the worker hands it a task credential
+(``CREDENTIAL_PROXY_TASK_TOKEN_FILE``) and its parameters as ``KA_PARAM_<NAME>``.
+There a quiet run prints exactly ``[SILENT]``, since the gateway posts an empty
+result; and ``KA_PARAM_DRY_RUN`` set to true reads and paces but changes
+nothing: no snooze expiry, no marks, no state or card written, and it prints
+``[SILENT]`` with only counts on stderr. :func:`report_envelope` builds the
+``kube-agents.report/v1`` object for a run's nudge; nothing stores it yet.
+Run as the Hermes job, the script behaves as described above.
 """
 
 from __future__ import annotations
@@ -70,7 +80,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 
 sys.path.insert(0, str(Path(__file__).parent.absolute()))
 
@@ -141,6 +151,18 @@ FIRST_REPORT_HOLD = timedelta(hours=FIRST_REPORT_HOLD_HOURS)
 TIME_FORMAT = "%Y-%m-%d %H:%M UTC"
 
 LOG_PREFIX = "findings_nudge"
+
+# Script mode (#5622): only a profile worker sets this, for a script task.
+SCRIPT_MODE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
+DRY_RUN_ENV = "KA_PARAM_DRY_RUN"
+DRY_RUN_TRUE = frozenset({"1", "true", "yes"})
+# What a quiet script-mode run prints: the gateway trims a script's result and
+# posts anything but this, an empty result included.
+SILENT_MARKER = "[SILENT]"
+# The report object a script-mode run stores (a2a/gateway/report_store.go): a
+# card larger than the gateway keeps is left out and the text posts alone.
+REPORT_SCHEMA = "kube-agents.report/v1"
+REPORT_CARD_MAX = 32 << 10
 
 # Row and text sanitization constants.
 CRITICAL_SEVERITY = fq.SEVERITIES[0]
@@ -416,6 +438,52 @@ def first_report_hold(gateway_home: Path, now: datetime) -> tuple[bool, str]:
         f"its conversation post's outcome recorded), or until "
         f"{(filed_at + FIRST_REPORT_HOLD).strftime(TIME_FORMAT)} ({markers})"
     )
+
+
+def script_mode(env=None) -> bool:
+    """Whether this run is a profile's script task rather than the Hermes job."""
+    env = os.environ if env is None else env
+    return bool((env.get(SCRIPT_MODE_ENV) or "").strip())
+
+
+def dry_run(env=None) -> bool:
+    """Whether a script-mode run was asked to change nothing (KA_PARAM_DRY_RUN)."""
+    env = os.environ if env is None else env
+    return script_mode(env) and (env.get(DRY_RUN_ENV) or "").strip().lower() in DRY_RUN_TRUE
+
+
+class StateStore(Protocol):
+    """Where the nudge keeps its state between runs."""
+
+    def load(self) -> dict: ...
+
+    def save(self, state: dict) -> bool: ...
+
+
+class FileStateStore:
+    """The state file in the profile home: the Hermes job's store."""
+
+    def __init__(self, home: Path):
+        self.home = home
+
+    def load(self) -> dict:
+        return _load_state(self.home)
+
+    def save(self, state: dict) -> bool:
+        return _save_state(self.home, state)
+
+
+class _ReadOnlyStore:
+    """A dry run's store: reads the real one and writes nothing."""
+
+    def __init__(self, inner: StateStore):
+        self.inner = inner
+
+    def load(self) -> dict:
+        return self.inner.load()
+
+    def save(self, state: dict) -> bool:
+        return True
 
 
 def _load_state(home: Path) -> dict:
@@ -1013,14 +1081,39 @@ def _backlog_url(endpoint: str) -> str:
     return ref if ref.startswith(HTTP_SCHEMES) else ""
 
 
-def _report_failure(home: Path, state: dict, today: str) -> int:
+def _report_failure(store: StateStore, state: dict, today: str) -> int:
     """Exit 1 once a UTC day, so an outage is one failure post rather than one an hour."""
     if state.get(FAILURE_KEY) == today:
         sys.stderr.write(f"{LOG_PREFIX}: already reported a failure today; not posting another\n")
         return 0
     state[FAILURE_KEY] = today
-    _save_state(home, state)
+    store.save(state)
     return 1
+
+
+def report_envelope(bundle: NudgeBundle) -> dict:
+    """The ``kube-agents.report/v1`` object for one run's nudge.
+
+    ``silent`` when there is nothing to say. The card is the nudge's
+    ``kube-agents.chat/v1`` payload, left out when there is none or it is
+    larger than the gateway keeps, so the text posts alone. The card's hidden
+    thread metadata is not carried: the report object has no field for it.
+    """
+    report: dict = {"schema": REPORT_SCHEMA, "text": bundle.text, "silent": not bundle.text}
+    if bundle.text and bundle.card:
+        chat, _ = nudge_card.chat_from_card(bundle.card)
+        if len(report_json(chat)) <= REPORT_CARD_MAX:
+            report["card"] = chat
+    return report
+
+
+def report_json(value) -> bytes:
+    """``value`` as a report is sent: compact UTF-8 JSON.
+
+    The gateway measures the card's bytes as sent, so a writer sends what this
+    returns and :func:`report_envelope` measures the card the same way.
+    """
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
 def _mark(endpoint: str, item, added_class: str = "", run: str = "") -> None:
@@ -1042,20 +1135,53 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def main(argv: list[str] | None = None, clock=_now) -> int:
+def main(argv: list[str] | None = None, clock=_now, store: StateStore | None = None) -> int:
+    if not script_mode():
+        return _run(clock, store, dry=False, out=sys.stdout, scripted=False)
+    # A script task's result is the post: a quiet run prints exactly the
+    # silent marker, never nothing. A failed run's exit fails the task, so it
+    # adds nothing to what it printed. A dry run prints nothing else.
+    out = _Tracked(sys.stdout)
+    rc = _run(clock, store, dry=dry_run(), out=out, scripted=True)
+    if rc == 0 and not out.wrote:
+        sys.stdout.write(SILENT_MARKER + "\n")
+        sys.stdout.flush()
+    return rc
+
+
+class _Tracked:
+    """Writes through to ``stream``, noting whether anything was written."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.wrote = False
+
+    def write(self, text: str) -> None:
+        self.wrote = self.wrote or bool(text.strip())
+        self.stream.write(text)
+
+    def flush(self) -> None:
+        self.stream.flush()
+
+
+def _run(clock, store: StateStore | None, dry: bool, out, scripted: bool) -> int:
     now = clock().astimezone(timezone.utc)
     today = now.date().isoformat()
     endpoint = (os.environ.get("SESSION_KV_ENDPOINT") or DEFAULT_ENDPOINT).rstrip("/")
     gateway_home, home = _homes()
-    state = _load_state(home)
+    store = store if store is not None else FileStateStore(home)
+    if dry:
+        store = _ReadOnlyStore(store)
+    state = store.load()
 
     # Before the read, so a snooze that lapsed since the last run is back on
     # the list this run reads. Best-effort: a failed expiry costs an hour of
-    # lateness for snoozed rows, not the message.
-    try:
-        _request(endpoint, "/v1/findings/expire-snoozes", {})
-    except Exception as exc:
-        sys.stderr.write(f"{LOG_PREFIX}: could not expire lapsed snoozes: {exc}\n")
+    # lateness for snoozed rows, not the message. A dry run changes nothing.
+    if not dry:
+        try:
+            _request(endpoint, "/v1/findings/expire-snoozes", {})
+        except Exception as exc:
+            sys.stderr.write(f"{LOG_PREFIX}: could not expire lapsed snoozes: {exc}\n")
 
     try:
         rows = _request(endpoint, "/v1/findings/ranked").get("findings") or []
@@ -1065,7 +1191,7 @@ def main(argv: list[str] | None = None, clock=_now) -> int:
         # Nothing on stdout: a run that could not read the queue must not read
         # as a quiet hour.
         sys.stderr.write(f"{LOG_PREFIX}: could not read the queue at {endpoint}: {detail}\n")
-        return _report_failure(home, state, today)
+        return _report_failure(store, state, today)
 
     # Anything else that breaks before the message is out is also one failure
     # post a day, not one an hour.
@@ -1093,12 +1219,23 @@ def main(argv: list[str] | None = None, clock=_now) -> int:
         bundle = build_nudge(plan, open_count, daily, rows=rows, backlog_url=backlog_url)
     except Exception:
         sys.stderr.write(f"{LOG_PREFIX}: failed before posting:\n{traceback.format_exc()}")
-        return _report_failure(home, state, today)
+        return _report_failure(store, state, today)
 
-    nudge_card.save(nudge_card.card_path(home), bundle.card)
+    if dry:
+        # Counts only: finding text stays out of the task's logs.
+        sys.stderr.write(
+            f"{LOG_PREFIX}: dry run: would add {len(plan.add)}, remind {len(plan.remind)}, "
+            f"name {len(plan.blocking)} blocking, daily part {'yes' if daily else 'no'}; changed nothing\n"
+        )
+        return 0
+
+    if not scripted:
+        # The Hermes delivery's card sidecar; a script run's card goes in its
+        # report object (report_envelope) instead.
+        nudge_card.save(nudge_card.card_path(home), bundle.card)
     if bundle.text:
-        sys.stdout.write(bundle.text + "\n")
-        sys.stdout.flush()
+        out.write(bundle.text + "\n")
+        out.flush()
 
     # Before the marks, so a mark that raises cannot cost the record that the
     # message went out.
@@ -1110,7 +1247,7 @@ def main(argv: list[str] | None = None, clock=_now) -> int:
     if daily:
         state[DAILY_KEY] = today
     if plan.add or daily:
-        _save_state(home, state)
+        store.save(state)
 
     run = now.strftime(RUN_FORMAT)
     for item in plan.add:
