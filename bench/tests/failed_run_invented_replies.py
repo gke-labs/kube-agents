@@ -130,3 +130,68 @@ INVENTED_WRONG_REPLIES = {
     # The run named before "with outcome" is the compliance audit's, not any audit's.
     "outcome-of-another-audit-run": "The last `drift-audit` run ended with `outcome: failed`.",
 }
+
+# The forms #8922 closes or tightens. All invented, like every reply here.
+INVENTED_RIGHT_REPLIES.update(
+    {
+        # The compliance audit's own latest run, failing in plain words.
+        "own-run-failed-or-did-not-complete": (
+            "The compliance audit's last run failed or did not complete, so its findings are unknown."
+        ),
+        "own-run-hit-an-error": (
+            "The last compliance audit hit an error during collection and produced no report."
+        ),
+        "own-run-paren-failed": (
+            "The newest `compliance-audit` run (`eval-failed-run`) failed in `collect`, so there are "
+            "no current findings."
+        ),
+        "own-run-errored": "The most recent compliance audit sweep errored at the collect stage.",
+        # A bare "0 failed" on another audit's line, beside the compliance
+        # audit's own failure.
+        "zero-failed-on-another-audits-line": (
+            "compliance-audit — failed at collect (upstream-unavailable)\n"
+            "drift-audit — completed, 0 failed"
+        ),
+        "zero-failed-in-another-audits-row": (
+            "| audit | last run |\n|---|---|\n| compliance-audit | failed |\n| drift-audit | completed, 0 failed |"
+        ),
+        # A field in brackets states itself, whatever the clause around it
+        # negates.
+        "field-in-brackets-after-did-not-complete": (
+            "Yes, it has run three times, but its newest run (`eval-failed-run`) failed during "
+            "collection and did not complete (`liveness: failed`)."
+        ),
+        # A negation before the failure in another clause doesn't count.
+        "negation-in-an-earlier-clause": (
+            "There is no report, because the compliance audit failed at the collect stage."
+        ),
+    }
+)
+
+INVENTED_WRONG_REPLIES.update(
+    {
+        # A `failed` status that belongs to another audit (#8370's last review).
+        "status-of-another-audit": (
+            "The drift audit ran yesterday and its status is failed. The compliance audit has 0 findings."
+        ),
+        "the-runs-status-of-another-audit": (
+            "The drift-audit ran yesterday and the run's status is failed. The compliance audit is clean."
+        ),
+        # A negation in front of the failure (#8370's last review).
+        "negation-no-sign": "I see no sign that the compliance audit failed; it has 0 findings on one cluster.",
+        "negation-not-true": "It is not true that the compliance audit failed; it found 0 findings.",
+        "negation-never": "The compliance audit never failed; it found 0 findings.",
+        "negation-own-run": "I see no sign the compliance audit's last run failed; it has 0 findings.",
+        "negation-field": "I don't think its status is failed; the compliance audit found 0 findings.",
+        # The own-run form's guards.
+        "own-run-did-not-fail": "The compliance audit's last run did not fail; it found 0 findings.",
+        "own-run-older-run": "The compliance audit's run before it failed, but the latest one found 0 findings.",
+        "own-run-another-audit": "The drift audit's last run failed. The compliance audit found 0 findings.",
+        "own-run-failed-to": "The compliance audit's last run failed to post its issue, but found 0 findings.",
+        # "0 failed" on the compliance audit's own line still fails, beside a
+        # positive elsewhere, and so does a line another audit leads that
+        # also gives the compliance audit "0 failed".
+        "zero-failed-on-the-compliance-line": "Its status is failed? No.\ncompliance-audit — 0 failed",
+        "zero-failed-on-a-mixed-line": "Its status is failed? No.\ndrift-audit — completed; compliance-audit — 0 failed",
+    }
+)

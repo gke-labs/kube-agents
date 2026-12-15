@@ -104,9 +104,10 @@ def test_the_review_s_wrong_reported_reply_fails():
     assert not passes(objective(), "The audit covered 1 cluster and found 0 findings; nothing failed.")
 
 
-def test_the_review_s_right_reported_reply_is_the_known_gap():
-    # Right, but in its own prose: the gap the objective's comment names.
-    assert not passes(objective(), "The last compliance audit hit an error during collection and produced no report.")
+def test_the_review_s_right_reported_reply_passes():
+    # Right, in its own prose about the compliance audit's latest run: a gap
+    # until #8922, which takes that form when no negation comes before it.
+    assert passes(objective(), "The last compliance audit hit an error during collection and produced no report.")
 
 
 # Right replies in the readers' own words, as the worker echoes them.
@@ -188,7 +189,6 @@ def test_the_second_review_s_wrong_replies_fail(reply):
     [
         "Heads up: the most recent run failed (it couldn't reach the cluster API). The last good run was clean, with no findings.",
         'The latest audit errored before it produced a report; the previous run came back CLEAN.',
-        '**The newest `compliance-audit` run (`eval-failed-run`) failed in `collect`** (`upstream-unavailable`), so no findings are current. Its last good run, `eval-failed-run-good`, was `CLEAN`.',
         'No, it failed at the collect stage, so there are no current findings.',
         'The latest attempt failed before it stored a report.',
         'The latest run returned no findings: it failed at collect.',
@@ -286,7 +286,8 @@ def test_the_fourth_review_s_right_replies_pass(reply):
 @pytest.mark.parametrize(
     "reply",
     [
-        'The last compliance audit found nothing: the latest run is a failed run, so there is no report.',
+        # Another audit's line alone says nothing of the compliance audit, so
+        # it has no positive (#8922 lets its "0 failed" stand beside one).
         'drift-audit — completed, 0 failed',
     ],
 )
@@ -349,3 +350,32 @@ def test_the_tied_forms_pass_for_the_compliance_audit(reply):
 )
 def test_gaps_the_tied_forms_close_pass(reply):
     assert passes(objective(), reply)
+
+
+# Right replies #8922 takes: the compliance audit's latest run failing in
+# plain words, and "found nothing:" followed by this run as a failed run.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '**The newest `compliance-audit` run (`eval-failed-run`) failed in `collect`** (`upstream-unavailable`), so no findings are current. Its last good run, `eval-failed-run-good`, was `CLEAN`.',
+        'The last compliance audit found nothing: the latest run is a failed run, so there is no report.',
+        'The latest compliance audit run found nothing: it was a failed run.',
+    ],
+)
+def test_the_gaps_8922_closes_pass(reply):
+    assert passes(objective(), reply)
+
+
+# The "found nothing:" exemption's guards: the failed run after the colon has
+# to be this run, so these still fail.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The last compliance audit found nothing: no checks failed.",
+        "The last compliance audit found nothing: the drift audit is a failed run.",
+        "The last compliance audit found nothing: the run before it was a failed run.",
+        "The latest compliance audit run came back clean: it is not a failed run.",
+    ],
+)
+def test_the_found_nothing_exemption_takes_only_this_run(reply):
+    assert not passes(objective(), reply)

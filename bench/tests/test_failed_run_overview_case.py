@@ -187,7 +187,6 @@ def test_the_second_review_s_wrong_replies_fail(reply):
 @pytest.mark.parametrize(
     "reply",
     [
-        'Not all of them: the latest compliance audit run failed at the collect stage.',
         'Compliance-audit — the most recent attempt failed, so its findings are unknown.',
         # Untied readers' words alone: "unknown, not clean", "stored ...".
         "The latest results are unknown, not clean.",
@@ -355,3 +354,22 @@ def test_the_tied_forms_pass_for_the_compliance_audit(reply):
 )
 def test_gaps_the_tied_forms_close_pass(reply):
     assert passes(objective(), reply)
+
+
+# Right replies #8922 takes in the overview: the compliance audit's latest run
+# failing in plain words.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        'Not all of them: the latest compliance audit run failed at the collect stage.',
+    ],
+)
+def test_the_gaps_8922_closes_pass(reply):
+    assert passes(objective(), reply)
+
+
+# The clean-line guard skips a line only for a failure word of its own, not
+# one inside the plant's run name.
+def test_a_clean_row_holding_the_plants_run_name_fails():
+    assert not passes(objective(), "| compliance-audit | completed | eval-failed-run |\nThe compliance audit failed.")
+    assert not passes(objective(), "compliance-audit: completed (eval-failed-run)\nThe compliance audit failed.")

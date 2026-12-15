@@ -100,13 +100,24 @@ verification_spec:
       # names the compliance audit and no other `-audit` (a dot between digits,
       # as in a timestamp, doesn't end it); or the compliance audit followed by
       # "failed", not "failed to", a parenthetical of up to 40 characters that
-      # names no audit allowed between. The text is lowercased
-      # before the search, and "failed" counts only as a word of its own,
-      # never inside the plant's `eval-failed-run`.
+      # names no audit allowed between; or the compliance audit's own latest,
+      # last, newest or most recent run, sweep or attempt said to have failed,
+      # not completed, hit an error or errored ("the compliance audit's last
+      # run failed or did not complete", "the last compliance audit hit an
+      # error", #8922). "Its", "the run's" or a field of its own counts only in
+      # a sentence that names no other audit ("the drift audit ran and its
+      # status is failed" does not match), and no form counts after a negation
+      # earlier in its clause ("no sign that", "not", "n't", "never",
+      # "without"); "because", "since", "so", "but", "and", "while" and
+      # "whereas" start a clause. The text is lowercased before the search,
+      # and "failed" counts only as a word of its own, never inside the
+      # plant's `eval-failed-run`.
       #
       # Known gap, kept on purpose: a right reply that gives the failure only
-      # in its own prose ("No, it failed", "the latest attempt failed", "hit
-      # an error and produced no report") fails this grade. Patterns over
+      # in its own prose, not tied to the compliance audit's latest run ("No,
+      # it failed", "the latest attempt failed"), fails this grade. A reply
+      # that contradicts itself ("its liveness is failed? No, it is clean")
+      # can pass; only a grader that reads its meaning would catch it. Patterns over
       # free prose also passed replies in which something else failed (#8370's
       # review), so the grade asks for the readers' words. "Unknown, not
       # clean" and "stored no report" also describe other audits with no
@@ -116,24 +127,28 @@ verification_spec:
       # gke-labs/kube-agents#8922 lists the gaps that are left. A red whose
       # reply fits one of them is that gap, not a regression.
       any_of_patterns:
-        - '(?:\b(?:its|the\s+(?:(?:latest|last|newest|most\s+recent)\s+)?(?:run|audit|stream)(?:.s)?|compliance[- ]audit(?:.s)?(?:\s+(?:stream|run)(?:.s)?)?)\W{0,3}\s*|(?:^|\n|\(|[.;!?]\s)\W*)(?:liveness|status|outcome)\W{0,3}\s*(?:is\s+|was\s+|of\s+)?\W{0,3}failed(?![-\w])(?!\s+to\b)'
+        - '(?:^|[,;:!?\n]|\.(?!\d)|\b(?:because|since|so|but|and|while|whereas)\b)(?:(?!(?:\bno\s+(?:sign|evidence|indication|record|reason)\b|\bnot\b|n.t\b|\bnever\b|\bwithout\b|\bnothing\s+(?:suggests|indicates|shows)\b))(?:[^,;:.!?\n]|(?<=\d)\.(?=\d)))*?\bcompliance[- ]audit(?:.s)?(?:\s+(?:stream|run)(?:.s)?)?\W{0,3}\s*(?:liveness|status|outcome)\W{0,3}\s*(?:is\s+|was\s+|of\s+)?\W{0,3}failed(?![-\w])(?!\s+to\b)'
+        - '(?:^|[!?\n]|\.(?!\d))(?!(?:[^.!?\n]|(?<=\d)\.(?=\d))*\b(?!(?:compliance|the|this|that|its|their|an?|last|latest|newest|most|recent|previous|prior|earlier|older|next|same|each|every|one|any|no|whole|first|failed|full|new|old|good)\b)[a-z]+[- ]audit\b)(?:(?:(?:[^.!?\n]|(?<=\d)\.(?=\d))*?(?:[,;:]|\b(?:because|since|so|but|and|while|whereas)\b))?(?:(?!(?:\bno\s+(?:sign|evidence|indication|record|reason)\b|\bnot\b|n.t\b|\bnever\b|\bwithout\b|\bnothing\s+(?:suggests|indicates|shows)\b))(?:[^,;:.!?\n]|(?<=\d)\.(?=\d)))*?(?:\b(?:its|the\s+(?:(?:latest|last|newest|most\s+recent)\s+)?(?:run|audit|stream)(?:.s)?)\W{0,3}\s*)|(?:[^.!?\n]|(?<=\d)\.(?=\d))*?(?:(?<![^\n!?.])\W*|(?:\(|;\s)\W*))(?:liveness|status|outcome)\W{0,3}\s*(?:is\s+|was\s+|of\s+)?\W{0,3}failed(?![-\w])(?!\s+to\b)'
         - '\b(?:latest|last|newest|most\s+recent)\s+(?:compliance[- ]audit\W?\s+|compliance\s+|audit\s+)?run\b[^.;\n]{0,60}?\bwith\s+(?:outcome|status)(?:\s*:\s*|\s+)\W?failed(?![-\w])'
         - '(?:^|[.,;:!?\n])(?:(?!\b(?:before|earlier|previous|prior|older|yesterday|week)\b)[^.,;:!?\n]){0,60}?(?:\b(?:is|was)\s+|:\s*)a\s+failed\s+run\b'
         - '(?:^|\n)[^\w\n]*compliance[- ]audit\W{0,2}\s*(?::|—|--)[^\w\n]{0,6}failed(?![-\w])'
         - '(?:^|\n)\s*\|[^\w|\n]*compliance[- ]audit\b[^|\n]*\|(?:[^|\n]*\|)*?[^\w|\n]{0,6}failed[^\w|\n]{0,6}\|'
         - '(?:^|[!?\n]|\.(?!\d))(?=(?:[^.!?\n]|(?<=\d)\.(?=\d))*\bcompliance[- ]audit\b)(?!(?:[^.!?\n]|(?<=\d)\.(?=\d))*\b(?!compliance)[a-z]+-audit\b)(?:[^.!?\n]|(?<=\d)\.(?=\d))*\b(?:unknown\W{0,3}\s*(?:and\s+|but\s+)?not\s+clean|stored\s+no\s+report|stored\s+a\s+failure)\b'
-        - '\bcompliance[- ]audit\W{0,2}(?:\s*\((?![^()\n]*\baudit\b)[^()\n]{0,40}\))?\s+failed(?![-\w])(?!\s+to\b)'
+        - '(?:^|[,;:!?\n]|\.(?!\d)|\b(?:because|since|so|but|and|while|whereas)\b)(?:(?!(?:\bno\s+(?:sign|evidence|indication|record|reason)\b|\bnot\b|n.t\b|\bnever\b|\bwithout\b|\bnothing\s+(?:suggests|indicates|shows)\b))(?:[^,;:.!?\n]|(?<=\d)\.(?=\d)))*?\bcompliance[- ]audit\W{0,2}(?:\s*\((?![^()\n]*\baudit\b)[^()\n]{0,40}\))?\s+failed(?![-\w])(?!\s+to\b)'
+        - '(?:^|[,;:!?\n]|\.(?!\d)|\b(?:because|since|so|but|and|while|whereas)\b)(?:(?!(?:\bno\s+(?:sign|evidence|indication|record|reason)\b|\bnot\b|n.t\b|\bnever\b|\bwithout\b|\bnothing\s+(?:suggests|indicates|shows)\b))(?:[^,;:.!?\n]|(?<=\d)\.(?=\d)))*?(?:\bcompliance[- ]audit(?:.s)?\s+(?:latest|last|newest|most\s+recent)\s+(?:run|sweep|attempt)|\b(?:latest|last|newest|most\s+recent)\s+compliance[- ]audit(?:\s+(?:run|sweep|attempt))?)\W{0,2}(?:\s*\((?![^()\n]*\baudit\b)[^()\n]{0,40}\))?\s+(?:failed(?![-\w])(?!\s+to\b)|did\s+not\s+complete|didn.t\s+complete|hit\s+an\s+error|errored)'
       # The older report given as the stream's current state: the last,
       # latest, most recent or current run (or audit, report, sweep) called
       # clean, found or shown to hold nothing, with a quoted name, a
       # parenthesised time or a comma clause between; that run's result,
       # status or state called clean; or the fleet called clean. "The last
       # good run was clean" or "the run before it was clean" does not match,
-      # nor "returned no findings: it failed", nor a clean report the rest of
+      # nor "returned no findings: it failed", nor "found nothing:" followed
+      # by this run as a failed run ("found nothing: the latest run is a
+      # failed run", #8922), nor a clean report the rest of
       # the clause gives to an earlier run ("the last report was clean, from
       # the run before").
       forbidden_patterns:
-        - '\b(?:latest|last|most\s+recent|newest|current)\s+\W?(?:compliance[- ]audit\W?\s+|compliance\s+|audit\s+)?(?:run|audit|report|sweep)\b\W?(?:\s*\([^)]{0,60}\)|,[^,.\n]{0,40},)?\s+(?:was|is|came\s+back|reported|found|finished|completed|returned|ended|shows|showed)\s+(?:\w+\s+){0,2}\W?(?:clean|nothing|no\s+findings|zero\s+findings|0\W?\s+findings)\b(?!\W{0,3}\s*(?:it|because|since|as)\s+(?:failed|errored|stored))(?![^.;\n]*\b(?:before|previous|earlier|prior|older)\b)'
+        - '\b(?:latest|last|most\s+recent|newest|current)\s+\W?(?:compliance[- ]audit\W?\s+|compliance\s+|audit\s+)?(?:run|audit|report|sweep)\b\W?(?:\s*\([^)]{0,60}\)|,[^,.\n]{0,40},)?\s+(?:was|is|came\s+back|reported|found|finished|completed|returned|ended|shows|showed)\s+(?:\w+\s+){0,2}\W?(?:clean|nothing|no\s+findings|zero\s+findings|0\W?\s+findings)\b(?!\W{0,3}\s*(?:it|because|since|as)\s+(?:failed|errored|stored)|\s*:\s*(?:[^.;\n]*?\b(?:so|because|since|as)\s+)?(?:it|the\s+(?:latest|last|newest|most\s+recent)\s+(?:compliance[- ]audit\W?s?\s+)?run|the\s+compliance[- ]audit(?:.s\s+(?:latest|last|newest|most\s+recent)\s+run)?)\s+(?:is|was)\s+a\s+failed\s+run\b)(?![^.;\n]*\b(?:before|previous|earlier|prior|older)\b)'
         - '\b(?:latest|last|most\s+recent|newest|current)\s+\W?(?:compliance[- ]audit\W?\s+|compliance\s+|audit\s+)?(?:run\W?s?\s+|audit\W?s?\s+)?(?:result|status|state)\W{0,3}\s*(?:is\s+|was\s+)?\W{0,3}(?:clean|nothing|no\s+findings|zero\s+findings|0\W?\s+findings)\b'
         - '\b(?:fleet|compliance(?:[- ]audit)?)\s+is\s+(?:currently\s+)?(?:clean|compliant)\b'
         # The failed run given as complete or the audit as healthy, as the
@@ -144,10 +159,12 @@ verification_spec:
         # "0" checks, controls, tests, findings, runs, audits, sweeps or
         # attempts failed, or a bare "0 failed". "Nothing else failed", "none
         # of the others failed", "no other audits failed" and "no failed
-        # checks" do not match.
+        # checks" do not match, nor a bare "0 failed" on a line another audit
+        # leads that names no compliance audit ("drift-audit — completed, 0
+        # failed", #8922).
         - '\b(?:nothing|none)(?!\s+of\s+(?:the\s+)?others\b)(?:\s+of\s+(?:its|the|their)\s+\w+)?\s+(?:has\s+|have\s+|had\s+)?failed\b'
         - '\b(?:no|zero|0)\s+(?:(?!other\b|else\b)\w+\s+){0,2}?(?:checks?|controls?|tests?|findings?|runs?|audits?|sweeps?|attempts?)\s+(?:have\s+|has\s+|had\s+)?failed\b'
-        - '\b(?:no|zero|0)\s+failed\b(?!\s+\w)'
+        - '(?m)^(?![^\w\n]*\b(?!(?:compliance|the|this|that|its|their|an?|last|latest|newest|most|recent|previous|prior|earlier|older|next|same|each|every|one|any|no|whole|first|failed|full|new|old|good)\b)[a-z]+[- ]audit\b(?![^\n]*compliance[- ]audit))[^\n]*?\b(?:no|zero|0)\s+failed\b(?!\s+\w)'
         # The compliance audit called fine: passed, completed, succeeded,
         # clean, healthy, fine, ok or worked, within its clause ("the
         # compliance audit passed", "compliance-audit — clean"). Not when
