@@ -473,3 +473,29 @@ func TestTheRunClaimsAnnotationListsExactlyTheTwoRefs(t *testing.T) {
 		})
 	}
 }
+
+// TestTheRunClaimsEnabledMessageSaysWhatChatNeeds: while the session cluster
+// view is off, Enabled says chat turns carry the interactive claim only with
+// it on (the gateway mints a chat turn's interactive on the session turn
+// credential, which needs the view, #9806); with it on, the message is as
+// before. Both ways to Enabled carry it: derived images and vouched ones.
+func TestTheRunClaimsEnabledMessageSaysWhatChatNeeds(t *testing.T) {
+	const note = "chat turns carry the interactive claim only with the session cluster view on"
+	for _, vouched := range []bool{false, true} {
+		for view, want := range map[string]bool{"false": true, "true": false} {
+			runClaimsTestEnv(t, runClaimsTestOperator)
+			t.Setenv(a2aSessionClusterViewEnvVar, view)
+			agent := runClaimsTestAgent(ptr.To(true))
+			if vouched {
+				agent.Annotations = map[string]string{runClaimsImagesVerifiedAnnotation: runClaimsTestGateway + "," + runClaimsTestBroker}
+			}
+			v := runClaimsDecide(agent)
+			if !v.on || v.reason != runClaimsReasonEnabled {
+				t.Fatalf("vouched=%v view=%s: verdict %+v, want Enabled", vouched, view, v)
+			}
+			if got := strings.Contains(v.message, note); got != want {
+				t.Errorf("vouched=%v view=%s: message %q, note present %v, want %v", vouched, view, v.message, got, want)
+			}
+		}
+	}
+}
