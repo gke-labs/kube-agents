@@ -80,6 +80,13 @@ func brokerRepoRef(raw string, port bool) (host, path string, ok bool) {
 			u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || u.RawPath != "" {
 			return "", "", false
 		}
+		// url.Parse decodes a percent-escape in the host, which Python's
+		// urlsplit keeps as written: g%c4%b0thub.com reads back here as a
+		// non-ASCII host that lower-cases to github.com, while the broker keys
+		// the escaped text. So the decoded host is held ASCII too.
+		if !isASCII(u.Hostname()) {
+			return "", "", false
+		}
 		host, path = strings.ToLower(u.Hostname()), u.Path
 		if host == "" {
 			return "", "", false
