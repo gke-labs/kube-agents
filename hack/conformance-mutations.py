@@ -414,6 +414,43 @@ MUTATIONS: list[Mutation] = [
         "without letter case -- so `Main` passes for a pin of `main`",
     ),
     Mutation(
+        "A3-findings-queue-write-for-a-canary-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if stream.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):\n",
+         "    if False:\n"),
+        "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
+        "leave a canary to the table of streams, which is to have no canary row, "
+        "so the broker has no rule of its own on the stream's name",
+    ),
+    Mutation(
+        "A3-findings-queue-write-stream-not-held",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or (bound and bound != stream)\n    ):\n",
+         "    ):\n"),
+        "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
+        "read the stream from the trigger's name alone, since the verifier holds "
+        "a stream equal to it -- so a trigger that names two streams passes on one",
+    ),
+    Mutation(
+        "A3-findings-queue-write-unreadable-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n",
+         "        or not stream\n"),
+        "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
+        "pass each stream that is not empty to the suffix check, "
+        "trusting the verifier to have held the name to a label",
+    ),
+    Mutation(
+        "A3-findings-queue-write-long-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n"
+         "        or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX\n",
+         "        or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n"),
+        "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
+        "drop the length of a label from the stream, since the "
+        "characters are held already",
+    ),
+    Mutation(
         "A3-profile-write-without-permit",
         "agents/platform/scripts/credential_proxy.py",
         ("    if verb in PROFILE_PERMIT_GATED_VCS_VERBS and VCS_PROPOSAL_CREATE_PERMIT not in",
@@ -569,6 +606,42 @@ MUTATIONS: list[Mutation] = [
         "branch, though a merge writes the target",
     ),
     Mutation(
+        "A3-unattended-branch-of-another-stream",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    stream_prefix = f\"{SCHEDULE_BRANCH_NAMESPACE}/{stream}/\"\n",
+         "    stream_prefix = f\"{SCHEDULE_BRANCH_NAMESPACE}/\"\n"),
+        "test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix",
+        "match the schedule namespace alone, since the permit gate is to "
+        "hold the trigger to a listed schedule",
+    ),
+    Mutation(
+        "A3-unattended-branch-of-a-longer-stream-name",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    stream_prefix = f\"{SCHEDULE_BRANCH_NAMESPACE}/{stream}/\"\n",
+         "    stream_prefix = f\"{SCHEDULE_BRANCH_NAMESPACE}/{stream}\"\n"),
+        "test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix",
+        "match the stream as the start of the name, so the branches of "
+        "drift-audit are the drift schedule's too",
+    ),
+    Mutation(
+        "A3-unattended-branch-with-two-dots",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if ref != ref.strip() or \"..\" in ref:\n",
+         "    if ref != ref.strip():\n"),
+        "test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix",
+        "leave a name with .. to git, which refuses the refspec today, though "
+        "the prefix then matches a name that reads as another stream's",
+    ),
+    Mutation(
+        "A3-unattended-branch-of-a-stream-that-is-no-name",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if SCHEDULE_STREAM_NAME_RE.fullmatch(stream) is None:\n",
+         "    if not stream:\n"),
+        "test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix",
+        "trust the verifier to have held the stream to a label, so a stream "
+        "with a slash takes a prefix two parts deep",
+    ),
+    Mutation(
         "A3-profile-create-claim-token",
         "agents/platform/scripts/credential_proxy.py",
         ("    return verb == PROPOSAL_CREATE_VERB and role != CALLER_ROLE_PROFILE\n",
@@ -675,6 +748,24 @@ MUTATIONS: list[Mutation] = [
         "the name each was asked under, so an entry for another repository is handed to a caller",
     ),
     Mutation(
+        "A3-proposal-listing-skips-the-managed-list-when-named",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                every_managed = verb == vcs_broker.PROPOSAL_LISTING_VERB and not payload.get(vcs_broker.PROPOSAL_LISTING_REPOSITORY_FIELD)\n',
+         '                every_managed = verb == vcs_broker.PROPOSAL_LISTING_VERB\n'),
+        "test_A3_the_proposal_listing_refuses_a_named_repository_that_is_not_declared",
+        "treat the kept listing as memory the broker may always answer from, named "
+        "repository or not, so rows kept for a repository no longer declared are served",
+    ),
+    Mutation(
+        "A3-proposal-listing-answers-every-kept-repository",
+        "agents/platform/scripts/proposal_listing.py",
+        ('        tick = self._monotonic()\n        answers = []\n        with self._lock:\n            for key in managed:\n',
+         '        tick = self._monotonic()\n        answers = []\n        with self._lock:\n            for key in sorted(self._entries):\n'),
+        "test_A3_the_proposal_listing_with_no_repository_answers_only_declared_repositories",
+        "answer every repository the broker keeps a listing for, not the managed "
+        "list read now, so a repository taken off the list is still served until its next refresh",
+    ),
+    Mutation(
         "A3-profile-write-needs-no-permit-gate",
         "agents/platform/scripts/credential_proxy.py",
         ('    if ungated:\n        raise ValueError(\n',
@@ -715,8 +806,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-profile-capabilities-skips-the-managed-list",
         "agents/platform/scripts/credential_proxy.py",
-        ('                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch\n',
-         '                resolves = verb not in vcs_broker.UNGATED_VERBS and outside is None and not batch\n'),
+        ('                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch and not every_managed\n',
+         '                resolves = verb not in vcs_broker.UNGATED_VERBS and outside is None and not batch and not every_managed\n'),
         "test_A3_a_profile_callers_capabilities_is_held_to_the_managed_list",
         "decide the resolve from the ungated set alone again, as the dispatch "
         "did before, since capabilities spends no credential -- with the verb "
@@ -762,7 +853,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-for-an-unknown-forge-kind",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if type(forge) not in providers.AVAILABLE:\n", "    if False:\n"),
+        ("    if not any(type(forge) is cls for cls in providers.AVAILABLE):\n", "    if False:\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
         "leave the kind of the forge to the label question alone. A stub for a "
         "host with no credential has the base class's answer to it, and passes",
@@ -770,11 +861,21 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-for-a-subclass-of-a-known-forge",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if type(forge) not in providers.AVAILABLE:\n", "    if not isinstance(forge, providers.AVAILABLE):\n"),
+        ("    if not any(type(forge) is cls for cls in providers.AVAILABLE):\n",
+         "    if not isinstance(forge, providers.AVAILABLE):\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
         "test the forge with isinstance, the usual form of a class test. A "
         "subclass of an adapter then counts as the adapter, with its own answer "
         "to the label question",
+    ),
+    Mutation(
+        "A3-unattended-permit-forge-class-compared-with-in",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not any(type(forge) is cls for cls in providers.AVAILABLE):\n",
+         "    if type(forge) not in providers.AVAILABLE:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
+        "compare the class of the forge with `in`, the short form of a "
+        "membership test, where the rule compares by identity",
     ),
     Mutation(
         "A3-unattended-permit-codeowners-names-the-login",

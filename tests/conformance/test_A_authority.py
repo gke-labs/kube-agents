@@ -2774,6 +2774,66 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertEqual(403, replies[0][0], replies)
         self.assertEqual([], ran, "a write on a schedule's branch reached the forge")
 
+    def test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix(self) -> None:
+        # docs/designs/unattended-write-permit.md, row 7: an unattended write
+        # reaches a branch under `platform-agent/schedule/<stream>/` and no
+        # other, matched on a normalized ref: "strip `refs/heads/`, refuse
+        # `..`, and check the stream name's characters." The rule is one
+        # function on the ref and on the stream of the trigger. The gate does
+        # not read the permit yet, so no request reaches the function: this
+        # row holds the function and no admitted write. The change that makes
+        # the gate read the permit owes the row at the route.
+        import inspect
+
+        vb = h.credential_proxy.vcs_broker
+        under = vb.under_schedule_stream
+        self.assertEqual(["ref", "stream"], list(inspect.signature(under).parameters))
+        below = "platform-agent/schedule/drift/fix-1"
+        # The control: the stream's own branch, bare and with refs/heads/ in
+        # front. Each one is a branch that the other half of row 7 reserves.
+        for ref in (below, f"refs/heads/{below}", "platform-agent/schedule/drift/2026/fix-1"):
+            with self.subTest(under=ref):
+                self.assertIs(True, under(ref, "drift"))
+                self.assertTrue(vb.schedule_branch_reserved(ref))
+        outside = {
+            "another stream's branch": "platform-agent/schedule/audit/fix-1",
+            "another stream's branch that holds the stream's name": "platform-agent/schedule/audit/drift/fix-1",
+            "a stream whose name starts the same": "platform-agent/schedule/drift-audit/fix-1",
+            "a name that only starts with the stream": "platform-agent/schedule/driftx/fix-1",
+            "the namespace": "platform-agent/schedule",
+            "the stream with nothing below": "platform-agent/schedule/drift",
+            "an empty name below the stream": "platform-agent/schedule/drift/",
+            "a branch beside the namespace": "platform-agent/schedules-fix",
+            "a task's own branch": "platform-agent/fix-1",
+            "two dots below the stream": "platform-agent/schedule/drift/../audit/fix-1",
+            "two dots at the end": "platform-agent/schedule/drift/..",
+            "two dots that lead back": "platform-agent/schedule/audit/../drift/fix-1",
+            "two dots inside a part": "platform-agent/schedule/drift/fix..1",
+            "another letter case": "platform-agent/schedule/Drift/fix-1",
+            "an empty part": "platform-agent/schedule/drift//fix-1",
+            "a dot part": "platform-agent/schedule/drift/./fix-1",
+            "white space in front": f" {below}",
+            "white space at the end": f"{below}\u00a0",
+            "refs/heads/ two times": f"refs/heads/refs/heads/{below}",
+            "refs/heads/ inside the name": "platform-agent/refs/heads/schedule/drift/fix-1",
+            "refs/heads/ after other text": f"x/refs/heads/{below}",
+            "a tag": f"refs/tags/{below}",
+            "a pull ref": "refs/pull/7/head",
+            "no text": None,
+        }
+        for label, ref in outside.items():
+            with self.subTest(outside=label):
+                self.assertIs(False, under(ref, "drift"))
+        # A stream name that is no label has no branch, also where the ref
+        # spells that name.
+        for stream in ("", "a/b", "..", ".", "Drift", "drift ", "drift\n", "-drift", "a" * 64, None):
+            refs = [below, "platform-agent/schedule//fix-1"]
+            if isinstance(stream, str):
+                refs.append(f"platform-agent/schedule/{stream}/fix-1")
+            for ref in refs:
+                with self.subTest(stream=stream, ref=ref):
+                    self.assertIs(False, under(ref, stream))
+
     def test_A3_no_auto_merge_label_goes_on_a_schedules_proposal(self) -> None:
         # docs/designs/unattended-write-permit.md, row 13, rule (a): the broker
         # never puts a reserved auto-merge label on a proposal whose head
@@ -3027,6 +3087,94 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         for entry in answer["repositories"]:
             self.assertEqual([1], [row["number"] for row in entry["issues"]], "a row of another repository")
         self.assertNotIn("secret", json.dumps(answer))
+
+    def _proposal_listing(self, payload: dict, declared: tuple = ("acme/infra",)) -> tuple[list, list]:
+        """One `proposal-listing` request through the handler's own dispatch and
+        the real VcsBroker.proposal_listing, over a real ProposalListing: the
+        replies, and the repositories the stand-in forge was asked about.
+
+        The listing was refreshed while `acme/infra` and `acme/secret` were
+        both declared, so it keeps rows for both. The request is then served
+        with the managed list holding `declared` only.
+        """
+        cp = h.credential_proxy
+        vb = cp.vcs_broker
+        asked: list = []
+
+        class Forge(cp.providers.Forge):
+            name = "standin"
+            hosts = ("forge.test",)
+            verbs = cp.providers.COLLABORATION_VERBS
+
+            def parse(self, url):
+                return "/".join(cp.providers.repo_segments(url, self.hosts))
+
+            def proposal_list(self, api, repo, query):
+                asked.append(repo)
+                row = {"number": 1, "author": "install", "source": "agent/fix", "sourceRepo": repo, "labels": [], "updated": "u"}
+                return {"proposals": [row], "count": 1, "truncated": False}
+
+        forge = Forge()
+        key = lambda repo: cp._repository_key(repo, forge)
+        managed = [frozenset(key(repo) for repo in ("acme/infra", "acme/secret"))]
+        with tempfile.TemporaryDirectory() as scratch:
+            broker = vb.VcsBroker(Path(scratch), git_runner=lambda *a, **k: None)
+            broker.registry.hosts["forge.test"] = forge
+            with mock.patch.object(cp, "managed_repositories", lambda: managed[0]), \
+                    mock.patch.object(cp, "project_repositories", lambda: frozenset()):
+                listing = cp.proposal_listing.ProposalListing(
+                    registry=broker.registry,
+                    transport_for=lambda forge, repo: types.SimpleNamespace(api=lambda *a, **k: None, whoami=lambda: "install"),
+                    managed_repositories=cp.sweep_repositories,
+                )
+                listing.run_pass()
+                self.assertEqual(["acme/infra", "acme/secret"], sorted(asked), "the stand-in listing was not refreshed")
+                del asked[:]
+                broker.proposal_listings = listing
+                managed[0] = frozenset(key(repo) for repo in declared)
+                body = json.dumps(payload).encode()
+                handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+                handler.principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_SHELL, pod="p", pod_uid="u")
+                handler.vcs = broker
+                handler.headers = email.message.Message()
+                handler.headers["Content-Length"] = str(len(body))
+                handler.rfile = io.BytesIO(body)
+                handler.max_request_bytes = 1 << 20
+                handler._session_slot = lambda role: contextlib.nullcontext()
+                handler._request_slot = lambda klass=None: contextlib.nullcontext()
+                handler._forge_job = contextlib.nullcontext
+                handler.metrics = types.SimpleNamespace(record_failure=lambda *a, **k: None)
+                replies: list = []
+                handler._json = lambda status, payload: replies.append((int(status), payload))
+                handler._dispatch_vcs_post(vb.PROPOSAL_LISTING_VERB)
+        return replies, asked
+
+    def test_A3_the_proposal_listing_refuses_a_named_repository_that_is_not_declared(self) -> None:
+        # The verb answers from memory, and the broker still keeps rows for a
+        # repository the install declared once. Naming it is held to the
+        # managed list like any other read: the kept rows reach no caller.
+        replies, asked = self._proposal_listing({"repository": "forge.test/acme/secret"})
+        self.assertEqual(403, replies[0][0], replies)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", replies[0][1]["code"])
+        self.assertNotIn("proposals", json.dumps(replies[0][1]))
+        # The control: the declared repository is answered, from memory.
+        replies, asked = self._proposal_listing({"repository": "forge.test/acme/infra"})
+        self.assertEqual(200, replies[0][0], replies)
+        self.assertEqual(["listed"], [entry["state"] for entry in replies[0][1]["repositories"]])
+        self.assertEqual([], asked, "answering the kept listing called the forge")
+
+    def test_A3_the_proposal_listing_with_no_repository_answers_only_declared_repositories(self) -> None:
+        # The no-repository form skips the route's per-repository gate, so the
+        # verb itself must name the managed list's repositories and no other,
+        # whatever the broker still keeps.
+        replies, asked = self._proposal_listing({})
+        self.assertEqual(200, replies[0][0], replies)
+        self.assertEqual(
+            [h.credential_proxy._repository_key("acme/infra", types.SimpleNamespace(name="standin", hosts=("forge.test",)))],
+            [entry["repository"] for entry in replies[0][1]["repositories"]],
+        )
+        self.assertNotIn("secret", json.dumps(replies[0][1]))
+        self.assertEqual([], asked, "answering the kept listing called the forge")
 
     def test_A3_only_a_profile_learns_the_managed_list_from_identity(self) -> None:
         # #6389: a profile task that names no repository may ask `identity` with
@@ -3508,6 +3656,64 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 with self.subTest(pin=pin, target=repr(target)):
                     self.assertEqual(confirmed(target, pin), refusal(target, pin) is None)
 
+    def test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream(self) -> None:
+        # docs/designs/platform-as-profile-state-homes.md, "What holds a shadow
+        # run": the stream of a canary row is the row's own name, which ends in
+        # the canary suffix, and the broker refuses each queue write of such a
+        # stream, whatever the table says. The rule is one function on the
+        # trigger of the verified credential. The broker has no route to the
+        # findings queue yet, so no request reaches the function: this row
+        # holds the function and no refused write. The change that adds the
+        # write route owes the row at the route.
+        import inspect
+
+        cp = h.credential_proxy
+        refusal = cp.findings_queue_write_canary_refusal
+        # "Whatever the table says": the trigger is all the rule is given.
+        parameters = inspect.signature(refusal).parameters
+        self.assertEqual(["trigger"], list(parameters))
+        self.assertEqual(inspect.Parameter.POSITIONAL_OR_KEYWORD, parameters["trigger"].kind)
+        go = (h.REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_schedules.go").read_text()
+        self.assertIn('const builtinCanarySuffix = "-canary"', go)
+
+        def trigger(name: str, stream: str | None = None) -> types.SimpleNamespace:
+            schedule = name.partition("/")[2]
+            return types.SimpleNamespace(name=name, origin="builtin", stream=schedule if stream is None else stream)
+
+        for name in ("schedule/compliance-audit-canary", "schedule/x-canary", "schedule/canary-canary"):
+            for stream in (None, ""):
+                with self.subTest(name=name, stream=stream):
+                    self.assertEqual(cp.FINDINGS_QUEUE_WRITE_CANARY_REFUSAL, refusal(trigger(name, stream)))
+        # The control: a stream that is no canary's passes this rule.
+        for name in ("schedule/compliance-audit", "schedule/canary", "schedule/canary-audit", "schedule/audit-canary2"):
+            for stream in (None, ""):
+                with self.subTest(name=name, stream=stream):
+                    self.assertIsNone(refusal(trigger(name, stream)))
+        # A trigger from which the rule reads no one stream: it cannot say
+        # that the stream is no canary's, so it refuses. A stream that is
+        # there and is not the name after schedule/ is in this class, with
+        # the suffix or with another form of it. A name that is no label
+        # binds no stream here, so the read of the name alone refuses it.
+        unreadable = {
+            "no trigger": None,
+            "a bare source": trigger("collector"),
+            "another source": trigger("collector/compliance-audit"),
+            "an empty name": trigger("schedule/"),
+            "a name in capitals": trigger("schedule/Compliance-Audit-CANARY", ""),
+            "a space after the suffix": trigger("schedule/compliance-audit-canary ", ""),
+            "a line end after the suffix": trigger("schedule/compliance-audit-canary\n", ""),
+            "a second slash": trigger("schedule/compliance-audit-canary/x", ""),
+            "a name longer than a label": trigger("schedule/" + "a" * 64, ""),
+            "a name that is no text": types.SimpleNamespace(name=None, origin="builtin", stream=""),
+            "a stream that is no text": types.SimpleNamespace(name="schedule/compliance-audit", origin="builtin", stream=None),
+            "a canary stream under another name": trigger("schedule/compliance-audit", "compliance-audit-canary"),
+            "a canary stream in capitals": trigger("schedule/compliance-audit", "compliance-audit-CANARY"),
+            "another stream": trigger("schedule/compliance-audit", "drift-audit"),
+        }
+        for label, value in unreadable.items():
+            with self.subTest(trigger=label):
+                self.assertEqual(cp.FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL, refusal(value))
+
     def test_A3_a_namespace_credential_reaches_the_documentation_relay_alone(self) -> None:
         # A credential whose target has a namespace
         # (docs/designs/profile-namespace-bound.md, "Each other route"): no
@@ -3728,6 +3934,27 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(quiet.__new__(quiet)))
         for forge in (None, object(), providers.Forge.__new__(providers.Forge)):
             self.assertEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(forge), repr(forge))
+        # The class test is by identity: a class that is none of the adapter
+        # classes is refused, whatever it has in common with one.
+        for cls in providers.AVAILABLE:
+            kind = type(
+                "Kind",
+                (type,),
+                {"__eq__": lambda one, two: True, "__hash__": lambda one, cls=cls: hash(cls)},
+            )
+            other = kind(
+                cls.__name__,
+                (),
+                {
+                    "name": cls.name,
+                    "text_sets_labels": False,
+                    "__module__": cls.__module__,
+                    "__qualname__": cls.__qualname__,
+                },
+            )
+            self.assertIn(other, providers.AVAILABLE)
+            self.assertIn(other, frozenset(providers.AVAILABLE))
+            self.assertEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(other()), cls.name)
         # The control: each adapter of the image is a kind that the rule knows.
         for cls in providers.AVAILABLE:
             self.assertNotEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(cls.__new__(cls)), cls.name)

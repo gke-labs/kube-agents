@@ -534,7 +534,7 @@ route; this executor frames it on the platform route (the install's default), an
 on its own session pod (the a2a-worker) frames it the same way (`lib.FrameReport`, the frame below),
 with no lookup behind it. There the gateway does not forget the report once a turn is on the bus:
 every opening typed turn in the thread carries its newest report within the 14 days below, and the pod
-frames it once per context; a click there carries the report kept as its message, or none. The gateway also stores each report it keeps in its
+frames it once per context; a click there carries the report kept as its message, or none, but for a click on an incident option, which the gateway refuses there when it holds no report for the clicked message (`docs/designs/spec-chatops-gateway.md`, "Proactive posts"). The gateway also stores each report it keeps in its
 session-state bucket for 14 days (a thread's newest at the thread's `(chat_id, thread_id)`, a console report at
 `(key, key#root)`, the addresses below), so a gateway restart or failover does not lose it: the first opening typed turn in
 a thread after one carries the thread's newest report once more. A click reads the gateway's memory alone, since a
