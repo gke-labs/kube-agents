@@ -1196,7 +1196,10 @@ text is a fixed option reply opens a turn on the platform route alone: the turn 
 the bridge looks the report up; with none stored for the thread the turn carries the fixed option
 reply alone. On the session route the gateway opens no turn for that click and says so in the thread
 (`spec-chatops-gateway.md`, "Proactive posts"): it opens the turn of an option click there only
-when it finds the report of the clicked message kept as the click arrives. The hermes-bridge (the platform route, the install's default) frames
+when it finds the report of the clicked message kept as the click arrives. A click through the
+inject door on a plant that the plant route no longer keeps has a fixed option reply as its text
+and no report kept on its root: its turn opens on the platform route with no part, and on the
+session route the gateway opens no turn for it. The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
 (`a2a/docs/hermes-bridge.md`); the a2a-worker (the session route) frames it the same way
 (`lib.FrameReport`) on the task's opening prompt. `text` is at most 64 KiB

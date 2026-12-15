@@ -1778,9 +1778,11 @@ of the other fields answer first, as before: a text past the door's bound keeps 
 - `clicked` with `replyTo`, with `intent`, or with `profile` or `parameters`.
 - `clicked` with a text that is not a fixed option reply (`apply` or `apply Option <letter>`).
 
-A plant can be clicked more than one time. A click on a plant that the plant route no longer
-keeps is not refused, and its turn carries no report. A turn without `clicked` carries no click
-mark and names no clicked message. [`inject-door-click.md`](inject-door-click.md) has the design.
+A plant can be clicked more than one time. The door does not refuse a click on a plant that the
+plant route no longer keeps. On the platform route its turn carries no report; on the session
+route the gateway opens no turn for it, as for an option click in a chat thread with no kept
+report, and says so in the conversation ("Proactive posts"). A turn without `clicked` carries no
+click mark and names no clicked message. [`inject-door-click.md`](inject-door-click.md) has the design.
 
 All five adapter operations are implemented rather than a subset the session manager has to
 special-case. The session key is `inject:<key>`, `Kind` is `dm`, `Roster` is the requester alone

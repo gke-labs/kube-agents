@@ -540,7 +540,7 @@ session-state bucket for 14 days (a thread's newest at the thread's `(chat_id, t
 a thread after one carries the thread's newest report once more. A click in a chat thread reads the gateway's memory alone, since a
 stored report names no message, so a click after a restart carries no part. A click through the inject door names the clicked message in its request, and the door
 sets the root of that planted report as the turn's `replyTo`: the turn carries the report kept on that root, or none when the plant
-route no longer keeps it. A report the inject door's eval-only plant route
+route no longer keeps it; on a session pod's route the gateway opens no turn for that click with none kept, as for the click on an incident option above. A report the inject door's eval-only plant route
 planted is kept in memory alone and never stored. Then, with no relayed part (the post was one
 the gateway does not keep, the thread's turn already carried it, a click was made on a message whose report the
 gateway's memory no longer holds, or the gateway could not read its bucket), the bridge asks session-kv for the row the poster stored

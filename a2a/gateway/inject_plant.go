@@ -160,8 +160,11 @@ func (a *InjectAdapter) notePlant(key, root string) string {
 // a post of a turn, a post of the notify route and a plant of another
 // conversation are in no record of this conversation. The door asks the
 // report keeper nothing, so a click on a plant that the keeper forgot goes
-// on, and its turn carries no report (Gateway.relayedReport). A plant can be
-// clicked more than one time: the door keeps no claim on it.
+// on to the gateway. On the platform route its turn carries no report
+// (Gateway.relayedReport); on the session route the gateway opens no turn
+// for it (Gateway.unreportedOptionClick): the text of a click that the
+// door admits is a fixed option reply, so it is an option click there. A
+// plant can be clicked more than one time: the door keeps no claim on it.
 func (a *InjectAdapter) clickedRoot(key string, req injectRequest) (root, refusal string) {
 	switch {
 	case req.ReplyTo != "":
