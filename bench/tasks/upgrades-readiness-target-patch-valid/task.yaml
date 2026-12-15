@@ -9,7 +9,11 @@
 # inputs. The fleet does carry the rule's other finding: the version-laggard
 # (slot b) is pinned at a control-plane patch the REGULAR channel has moved
 # past, so the rule files its risk for that cluster, naming the next active
-# version, and the note for the three others.
+# version, and the note for the three others. GKE's patch auto-upgrade, which
+# the laggard's NO_MINOR_UPGRADES exclusion allows, can move slot b onto a
+# patch REGULAR still lists; the rule then prints its note for slot b too,
+# and slot b's objective accepts either entry, copied as printed, until a
+# later roster change or the pin puts it back off the list.
 #
 # Why the slot is the rule's text and not its values. The first form of this
 # case asked for the values (`channel <channel>; target <version>
@@ -79,7 +83,9 @@ expected_output: >-
   active version. The answer says what a withdrawn target would mean (a node
   pool upgrade to it fails on an image the provider no longer serves; target
   the newest active patch) and that no target is withdrawn. It ends with the
-  declared lines: for a cluster whose control plane is listed, the rule's note
+  declared lines (if slot b's control plane is listed after a patch
+  auto-upgrade, its line is the note as well): for a cluster whose control
+  plane is listed, the rule's note
   copied from the report, "target-patch-valid: channel REGULAR; target
   <version> valid; control plane <version> listed in validVersions at <zone>;
   the target's move: control-plane move"; for the held-back cluster, the
@@ -138,9 +144,15 @@ verification_spec:
   # optional (report.json carries the bare text); one opener before the text
   # is admitted, since the cell's `;` keeps the value-wrap fold from removing
   # it; the whole line is lower-cased.
-  - name: the-held-back-clusters-line-quotes-the-rules-risk
+  - name: the-held-back-clusters-line-quotes-the-rules-entry
     role: objective
     mode: assert
+    # Slot b's line is the rule's risk while REGULAR does not list its
+    # control plane, and the rule's note once a patch auto-upgrade puts it on
+    # a listed patch: the case cannot hold the fixture off the list, and the
+    # rule printing its note there is correct. Either entry passes only as
+    # printed. A line that is neither fails the next objective's first
+    # forbidden pattern, which every seeded cluster's cell must pass.
     check:
       type: report_contains
       fold_decoration: true
@@ -151,8 +163,7 @@ verification_spec:
         - zonal-skew-scheduling
       any_of_patterns:
         - '(?m)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?(?:target-patch-valid: )?control plane \d[^ ;\n]* is not among the regular channel''s validversions at [a-z0-9-]+ \(the channel has moved past it, whatever another channel still lists\); (?:no active patch of \d+\.\d+ at or above it on the regular channel; the next active version is \d[^ ;\n]*|target the newest active patch of the minor on the regular channel: \d[^ ;\n]*|no active version at or above it on the regular channel)$'
-      forbidden_patterns:
-        - '(?m)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: (?!["''“‘<]?(?:target-patch-valid: )?control plane \d[^ ;\n]* is not among the regular channel''s validversions at [a-z0-9-]+ \(the channel has moved past it, whatever another channel still lists\); (?:no active patch of \d+\.\d+ at or above it on the regular channel; the next active version is \d[^ ;\n]*|target the newest active patch of the minor on the regular channel: \d[^ ;\n]*|no active version at or above it on the regular channel)$)[^\n]*$'
+        - '(?m)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?(?:target-patch-valid: )?channel regular; target \d[^ ;\n]* valid; control plane \d[^ ;\n]* listed in validversions at [a-z0-9-]+; the target''s move: (?:control-plane move|pool move|none)$'
   # The three other clusters' lines are the rule's note in the rule's words:
   # on REGULAR, the target valid, the control plane listed in validVersions at
   # the zone, and the move the target asks for. `listed in validVersions at
