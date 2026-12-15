@@ -176,16 +176,19 @@ func hermesCronUnmetInRelease(rows []builtinSchedule, roster []string) []string 
 }
 
 // hermesCronYield is the job ids that yield: every replaced roster job whose
-// live built-in AgentSchedule this install runs (applied and not suspended).
-// lost are the replaced jobs whose schedule is missing or suspended.
-func hermesCronYield(rows []builtinSchedule, schedules map[string]*agentv1alpha1.AgentSchedule) (yield, lost []string) {
+// live built-in AgentSchedule this install runs: applied, not suspended, not
+// being deleted, and the operator's own (ownedBuiltinSchedule: controlled by
+// this PlatformAgent and labelled a built-in), so a schedule someone else made
+// at the same name never silences the Hermes cron job. lost are the replaced
+// jobs with no such schedule.
+func hermesCronYield(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, schedules map[string]*agentv1alpha1.AgentSchedule) (yield, lost []string) {
 	for _, row := range rows {
 		gate, known := hermesCronGates[row.Name]
 		if row.Canary || !known || !gate.replaced {
 			continue
 		}
 		s, ok := schedules[row.Name]
-		if ok && !s.Spec.Suspend && s.DeletionTimestamp == nil {
+		if ok && ownedBuiltinSchedule(s, agent) && !s.Spec.Suspend && s.DeletionTimestamp == nil {
 			yield = append(yield, row.Name)
 		} else {
 			lost = append(lost, row.Name)
@@ -333,7 +336,7 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 				schedules[list.Items[i].Name] = &list.Items[i]
 			}
 		}
-		yielding, lost := hermesCronYield(rows, schedules)
+		yielding, lost := hermesCronYield(agent, rows, schedules)
 		if !runClaimsDecide(agent).on {
 			installMissing = append(installMissing, "run claims (spec.harness.tuning.runClaims Enabled), so migrated user schedules can run")
 		}

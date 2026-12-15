@@ -88,18 +88,36 @@ func TestHermesCronGatesAreUnmetInThisRelease(t *testing.T) {
 	}
 }
 
+// ownedBuiltin is name as the operator's own built-in AgentSchedule for agent.
+func ownedBuiltin(agent *agentv1alpha1.PlatformAgent, name, profile string, suspend bool) *agentv1alpha1.AgentSchedule {
+	return &agentv1alpha1.AgentSchedule{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: agent.Namespace,
+			Labels: map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginBuiltin},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent",
+				Name: agent.Name, UID: agent.UID, Controller: ptr.To(true)}},
+		},
+		Spec: agentv1alpha1.AgentScheduleSpec{ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: profile}, Schedule: "0 6 * * *", Suspend: suspend},
+	}
+}
+
 func liveRow(name string) builtinSchedule {
 	return builtinSchedule{Name: name, Spec: agentv1alpha1.AgentScheduleSpec{ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Schedule: "0 6 * * *"}}
 }
 
 func TestHermesCronYieldAndDecide(t *testing.T) {
 	rows := []builtinSchedule{liveRow("compliance-audit"), liveRow("stall-watch"), {Name: "ai-security-audit" + builtinCanarySuffix, Canary: true}}
+	owner := hermesCronAgent("", 0)
+	rows = append(rows, liveRow("post-merge-check"))
 	scheds := map[string]*agentv1alpha1.AgentSchedule{
-		"compliance-audit": {ObjectMeta: metav1.ObjectMeta{Name: "compliance-audit"}},
-		"stall-watch":      {ObjectMeta: metav1.ObjectMeta{Name: "stall-watch"}, Spec: agentv1alpha1.AgentScheduleSpec{Suspend: true}},
+		"compliance-audit": ownedBuiltin(owner, "compliance-audit", "fleet-audit", false),
+		"stall-watch":      ownedBuiltin(owner, "stall-watch", "helpers", true),
+		// A schedule someone else made at a built-in's name never silences
+		// the Hermes cron job.
+		"post-merge-check": {ObjectMeta: metav1.ObjectMeta{Name: "post-merge-check", Namespace: owner.Namespace}},
 	}
-	yield, lost := hermesCronYield(rows, scheds)
-	if !slices.Equal(yield, []string{"compliance-audit"}) || !slices.Equal(lost, []string{"stall-watch"}) {
+	yield, lost := hermesCronYield(owner, rows, scheds)
+	if !slices.Equal(yield, []string{"compliance-audit"}) || !slices.Equal(lost, []string{"post-merge-check", "stall-watch"}) {
 		t.Fatalf("yield %v lost %v", yield, lost)
 	}
 	for _, tc := range []struct {
@@ -167,8 +185,8 @@ func TestReconcileHermesCron(t *testing.T) {
 	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{RunClaims: ptr.To(true)}}
 	scheme := setupScheme()
 	scheds := []client.Object{
-		&agentv1alpha1.AgentSchedule{ObjectMeta: metav1.ObjectMeta{Name: "compliance-audit", Namespace: agent.Namespace}, Spec: agentv1alpha1.AgentScheduleSpec{ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Schedule: "0 6 * * *"}},
-		&agentv1alpha1.AgentSchedule{ObjectMeta: metav1.ObjectMeta{Name: "stall-watch", Namespace: agent.Namespace}, Spec: agentv1alpha1.AgentScheduleSpec{ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "helpers"}, Schedule: "*/30 * * * *"}},
+		ownedBuiltin(agent, "compliance-audit", "fleet-audit", false),
+		ownedBuiltin(agent, "stall-watch", "helpers", false),
 	}
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append(scheds, agent)...).
 		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
