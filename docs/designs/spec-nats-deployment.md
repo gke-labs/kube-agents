@@ -536,7 +536,7 @@ Job, which reaches the CR as `Degraded`/`A2AProvisionFailed`.
 
 W is TBD - see Open questions. It is not just a cost knob; see the audit section.
 
-Nine KV buckets ride the same JetStream deployment:
+Eleven KV buckets ride the same JetStream deployment:
 
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
@@ -669,6 +669,14 @@ Nine KV buckets ride the same JetStream deployment:
   no consumer verb: an entry is read by its key. A 1-hour max age (`--ttl=1h`) clears an entry
   after that, a 64KiB value cap and an 8MiB bucket cap. Provision and seed hold CREATE and
   INFO on it for the info-then-add guard.
+- `EVENT_REPORTS` - one record per finished run of an event trigger (every trigger source
+  but schedule), the same record `SCHEDULED_REPORTS` holds, keyed `<jobKey>.<taskID>`. It is
+  a separate bucket because both are discard=new: a burst of event runs fills this one and
+  refuses its own later records, never a schedule's; full, it keeps its oldest records until they
+  age out. The gateway is its only reader and
+  writer by grant, with STREAM.INFO and DIRECT.GET on `KV_EVENT_REPORTS` and no consumer
+  verb yet. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
+  Provision and seed hold CREATE and INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
 
