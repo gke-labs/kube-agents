@@ -61,6 +61,7 @@ import credential_shapes
 import feedback_broker
 import forge_budget
 import mcp_policy
+import proposal_listing
 import providers
 import repo_ref
 import schedule_tool
@@ -1678,6 +1679,14 @@ VCS_FORGE_QUOTA_LIMIT_METRIC = "kubeagents_vcs_forge_quota_limit"
 VCS_FORGE_QUOTA_REMAINING_METRIC = "kubeagents_vcs_forge_quota_remaining"
 VCS_PRIORITY_LABEL = "priority"
 VCS_RESOURCE_LABEL = "resource"
+# The shared proposal listing's series (`proposal_listing`), with the budget's
+# so the names of the forge-job series sit in one place: how far a job that
+# walks the repository list is behind its timer, by job (a closed set: the
+# jobs that report one), and the age of the oldest kept listing, absent until
+# a repository has one.
+VCS_FORGE_JOB_LAG_METRIC = "kubeagents_vcs_forge_job_lag_seconds"
+VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC = "kubeagents_vcs_forge_proposal_listing_oldest_age_seconds"
+VCS_JOB_LABEL = "job"
 DECISION_MEMORY_CHECKS_METRIC = "kubeagents_credential_proxy_decision_memory_checks_total"
 DECISION_MEMORY_VERDICT_LABEL = "verdict"
 DECISION_MEMORY_VERDICT_ALLOW = "allow"
@@ -3140,7 +3149,8 @@ CALLER_ROLES = (
 # `redact_tool_output` before answering: the callers whose model reads the
 # answer with nothing between it and the broker. The Cloud API relay's
 # handler has the same step for them (`_handle_api_relay`); the route table
-# admits neither role on that relay (ROUTE_ROLES). The shell is not one: its
+# admits the profile role on that relay and not the session role
+# (ROUTE_ROLES). The shell is not one: its
 # commands run for the gateway's Hermes runtime, whose terminal-output
 # redaction, with the patterns deploy/docker/patches/credential_redaction.py
 # adds, masks them before the model reads them. The scope Job's answers feed
@@ -3389,8 +3399,9 @@ def vcs_verb_asks_managed_list(role: str, verb: str) -> bool:
 
 # The entries of the Cloud API relay that the profile check passes
 # (docs/designs/profile-broker-surface.md): the Monitoring reads, the Logging
-# read and the Trace reads. The route table does not admit the role on the
-# relay yet (ROUTE_ROLES). The two GKE cluster entries stay the shell's.
+# read and the Trace reads. The route table admits the role on the relay
+# (ROUTE_ROLES), and this set is all that a profile caller gets there. The
+# two GKE cluster entries stay the shell's.
 PROFILE_API_RELAY_RULES = frozenset({
     "gcp.api.monitoring.timeseries-list",
     "gcp.api.monitoring.metricdescriptors-list",
@@ -3633,7 +3644,8 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
     (``providers.AVAILABLE``), the list that the registry holds a configured
     provider to. So the class of ``forge`` must be one of them, exactly: a
     stub for a host that the install has no credential for, a stand-in, a
-    subclass and no forge at all are refused. The rule is necessary because a
+    subclass and no forge at all are refused. The class is compared by
+    identity. The rule is necessary because a
     stub has the base class's answer to the next one. It comes first so that
     an object with no such attribute gets a refusal and not an AttributeError.
 
@@ -3651,7 +3663,7 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
     change that makes the gate read the permit asks this for the forge of the
     repository that the write names.
     """
-    if type(forge) not in providers.AVAILABLE:
+    if not any(type(forge) is cls for cls in providers.AVAILABLE):
         return UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL
     if forge.text_sets_labels is not False:
         return UNATTENDED_WRITE_LABEL_TEXT_REFUSAL
@@ -3730,6 +3742,113 @@ def unattended_write_canary_refusal(trigger: Any) -> str | None:
         return UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL
     if schedule.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):
         return UNATTENDED_WRITE_CANARY_REFUSAL
+    return None
+
+
+UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL = (
+    "a proposal under the unattended write permit targets only the base branch that this "
+    "install pins for the repository, and it pins none for this repository"
+)
+UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL = (
+    "a proposal under the unattended write permit targets only the base branch that this "
+    "install pins for the repository, and the target of this request is not that branch"
+)
+
+
+def unattended_write_pinned_base_refusal(target: Any, pinned_base: Any) -> str | None:
+    """Why an unattended ``proposal-create`` onto ``target`` is refused under the pinned base rule, or None.
+
+    Row 16 of docs/designs/unattended-write-permit.md: "an unattended
+    `proposal-create` targets only the pinned base branch, and is refused
+    where none is pinned." So this reads the target of the request and the
+    base that the install pins for the repository of the request, and nothing
+    else: no table, no trigger, no forge. ``pinned_base`` is the pin as the
+    broker stores it (``providers.pinned_base``), or None; where the pin is
+    kept and who reads it for the request is the caller's. The pin is
+    compared as it is given: ``parse_pinned_bases`` holds a stored pin to its
+    one spelling at boot, and this rule does not.
+
+    Where none is pinned the write is refused, whatever the target is: a pin
+    that is None, that is no text, or that is empty. A confirmed write is
+    different there: with no pin it is held to no branch, and the target of
+    the request stands (``VcsBroker._refuse_off_base`` answers None).
+
+    The row does not say how the two names are compared, and it does not name
+    a request with no target. Two picks:
+
+    * The compare is the one of the confirmed path
+      (``VcsBroker._refuse_off_base``): the target is held to a branch name,
+      with the white space around it removed, one leading ``refs/heads/`` is
+      removed, and what is left is compared with the pin exactly. ``Main`` is
+      another branch than ``main``, and so is ``heads/main``.
+    * A target that is absent, or that is no acceptable branch name, is not
+      the pinned base, so it is refused. This rule puts no target in for the
+      request.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (``profile_vcs_refusal``), so no credential reaches a write under it; the
+    change that makes the gate read the permit asks this for the target of a
+    ``proposal-create`` and the pin of its repository.
+    """
+    if not isinstance(pinned_base, str) or not pinned_base:
+        return UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL
+    try:
+        named = providers.short_branch(providers.validate_branch(target))
+    except providers.WorkspaceError:
+        return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+    if named != pinned_base:
+        return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+    return None
+
+
+FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL = (
+    "the broker reads no one stream from this credential's trigger, "
+    "so it cannot tell that a write to the findings queue is no canary's"
+)
+FINDINGS_QUEUE_WRITE_CANARY_REFUSAL = (
+    f"a stream whose name ends in {UNATTENDED_WRITE_CANARY_SUFFIX} is a canary's, "
+    "and a canary writes nothing to the findings queue"
+)
+
+
+def findings_queue_write_canary_refusal(trigger: Any) -> str | None:
+    """Why ``trigger`` may not write the findings queue under the suffix rule, or None.
+
+    docs/designs/platform-as-profile-state-homes.md, "What holds a shadow
+    run": the stream of a canary row is the row's own name, which ends in
+    ``-canary``, and the broker refuses each queue write of such a stream,
+    whatever the table says. So this reads the trigger of the verified task
+    credential and nothing else: no table of streams. A stream is the
+    schedule's own name, so it is the part of the trigger's name after
+    ``schedule/``, and a stream that ends in the suffix refuses. A trigger
+    from which this reads no one stream is refused too, as
+    ``unattended_write_canary_refusal`` refuses it and for its reason. This is
+    a second copy of that function's read of the trigger; a test holds the two
+    to one class of answer.
+
+    None is no admit. It says only that the suffix rule does not refuse. The
+    rest of "Who may write" in that design stays with the write route, and
+    this reads none of it: the allowlist of profiles; the trigger's origin
+    ``builtin``; a bound stream that is not empty, as for a report write (this
+    passes a trigger that binds none); and a row for the stream in the table
+    of streams that names the verb.
+
+    Nothing calls this yet. The broker has no route to the findings queue; the
+    change that adds the write route asks this ahead of the table of streams.
+    """
+    name = getattr(trigger, "name", None)
+    bound = getattr(trigger, "stream", "")
+    source, _, stream = name.partition("/") if isinstance(name, str) else ("", "", "")
+    if (
+        source != REPORT_TRIGGER_SCHEDULE_SOURCE
+        or not re.fullmatch(_REPORT_AUDIT_ID, stream)
+        or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX
+        or not isinstance(bound, str)
+        or (bound and bound != stream)
+    ):
+        return FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL
+    if stream.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):
+        return FINDINGS_QUEUE_WRITE_CANARY_REFUSAL
     return None
 
 
@@ -4159,8 +4278,8 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # here and falls back to four (broker_admission.sweep_width).
     (ADMISSION_PATH, (CALLER_ROLE_SHELL,)),
     # The profile role reaches this route, the MCP relay's profile set, the
-    # version-control routes (#4458) and the audit-report store: the Cloud API
-    # relay, the watcher and Pub/Sub routes all stay closed to it.
+    # version-control routes (#4458), the audit-report store and the Cloud API
+    # relay's profile set: the watcher and Pub/Sub routes stay closed to it.
     # The scope role reaches it alone too (scope_policy).
     ("/v1/exec", (CALLER_ROLE_SHELL, CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE, CALLER_ROLE_SCOPE)),
     # The feedback form verb: the sandbox's one way to file a report about
@@ -4170,8 +4289,10 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("/v1/forge/", (CALLER_ROLE_SHELL,)),
     # The constant, not a literal: required_roles() answers () on a miss and
     # _role_permits then admits every role, so a prefix spelled twice is a
-    # rename away from opening the relay to the gateway.
-    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL,)),
+    # rename away from opening the relay to the gateway. A profile worker
+    # reaches the entries of PROFILE_API_RELAY_RULES alone, for the project of
+    # the task in hand (profile_api_relay_refusal).
+    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE)),
     # The remote MCP relay belongs to the gateway, where Hermes runs the
     # mcp-remote children; the sandbox has no MCP client. Session pods are not
     # admitted here yet: that is a new read path for them, argued in the change
@@ -18348,6 +18469,11 @@ class _SweepTransport:
     def quota(self) -> "providers.QuotaReading | None":
         return self._inner.quota()
 
+    def retry_after(self) -> float | None:
+        """The wait the forge's last refusal asked for, as the transport under this one read it."""
+        read = getattr(self._inner, "retry_after", None)
+        return read() if callable(read) else None
+
     def _retried(self, call: Callable[[], Any]) -> Any:
         try:
             return call()
@@ -18461,18 +18587,42 @@ VCS_READINGS_OFF_VALUES = frozenset({VCS_READINGS_OFF, "false", "0", "no"})
 VCS_READINGS_ON_VALUES = frozenset({"", "on", "true", "1", "yes"})
 
 
-def readings_sweep_enabled() -> bool:
-    """Whether VCS_READINGS_ENV leaves the readings sweep on (the default)."""
-    value = os.environ.get(VCS_READINGS_ENV, "").strip().lower()
+# What each switch's warning calls the job, and what the job does when its
+# switch is unset.
+VCS_READINGS_JOB = "proposal readings sweep"
+VCS_READINGS_DEFAULT_ON = True
+VCS_PROPOSAL_LISTING_JOB = "shared proposal listing"
+VCS_PROPOSAL_LISTING_DEFAULT_ON = False
+VCS_JOB_STATE_ON = "on"
+VCS_JOB_STATE_OFF = "off"
+
+
+def _job_switch_on(env: str, job: str, default_on: bool) -> bool:
+    """Whether the switch `env` has the background job `job` on.
+
+    Off for a spelling in VCS_READINGS_OFF_VALUES and on for an "on" spelling.
+    Unset is `default_on`, and so is anything else, with a warning.
+    """
+    value = os.environ.get(env, "").strip().lower()
+    if not value:
+        return default_on
     if value in VCS_READINGS_OFF_VALUES:
         return False
-    if value not in VCS_READINGS_ON_VALUES:
-        LOGGER.warning(
-            "%s=%r is neither on nor off; the proposal readings sweep stays on",
-            VCS_READINGS_ENV,
-            _sanitize_for_logging(value),
-        )
-    return True
+    if value in VCS_READINGS_ON_VALUES:
+        return True
+    LOGGER.warning(
+        "%s=%r is neither on nor off; the %s stays %s",
+        env,
+        _sanitize_for_logging(value),
+        job,
+        VCS_JOB_STATE_ON if default_on else VCS_JOB_STATE_OFF,
+    )
+    return default_on
+
+
+def readings_sweep_enabled() -> bool:
+    """Whether VCS_READINGS_ENV leaves the readings sweep on (the default)."""
+    return _job_switch_on(VCS_READINGS_ENV, VCS_READINGS_JOB, VCS_READINGS_DEFAULT_ON)
 
 
 def start_readings_sweep(executor: CommandExecutor, broker) -> None:
@@ -18499,6 +18649,51 @@ def start_readings_sweep(executor: CommandExecutor, broker) -> None:
     CredentialProxyHandler.readings_sweep = sweep
     sweep.start()
     LOGGER.info("proposal readings sweep started")
+
+
+# "on" in the broker's environment (or "true", "1", "yes": the spellings
+# VCS_READINGS_ENV takes) to keep the shared proposal listing
+# (spec.deployment.env). It is off unless set: its refresh lists every managed
+# repository each interval, and no job reads the listing yet, so an install
+# would spend forge quota on it for nothing. Off, the broker starts no refresh,
+# makes no forge or identity call for the listing, and refuses
+# `proposal-listing` saying so. Unset or an "off" spelling leaves it off, and
+# so does anything else, with a warning.
+VCS_PROPOSAL_LISTING_ENV = "CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING"
+
+
+def proposal_listing_enabled() -> bool:
+    """Whether VCS_PROPOSAL_LISTING_ENV turns the shared proposal listing on (off is the default)."""
+    return _job_switch_on(VCS_PROPOSAL_LISTING_ENV, VCS_PROPOSAL_LISTING_JOB, VCS_PROPOSAL_LISTING_DEFAULT_ON)
+
+
+def start_proposal_listing(executor: CommandExecutor, broker) -> None:
+    """Start the refresh of the shared proposal listing beside the listeners.
+
+    In the roles that build the broker, when VCS_PROPOSAL_LISTING_ENV turns
+    it on. It reads what the readings sweep reads, through the same read
+    credential and the broker's forge-call budget: the managed list less
+    `project_repos`, read again on each pass. The broker answers
+    `proposal-listing` from it, and with it off refuses the verb by the
+    switch's name.
+    """
+    if not proposal_listing_enabled():
+        broker.proposal_listings_off = VCS_PROPOSAL_LISTING_ENV
+        LOGGER.info("proposal listing refresh off (set %s=%s to turn it on)", VCS_PROPOSAL_LISTING_ENV, VCS_JOB_STATE_ON)
+        return
+    listing = proposal_listing.ProposalListing(
+        registry=broker.registry,
+        transport_for=lambda forge, repo: sweep_transport_for(
+            executor, forge, repo, budget=getattr(broker, "forge_budget", None)
+        ),
+        managed_repositories=sweep_repositories,
+        budget=getattr(broker, "forge_budget", None),
+    )
+    broker.proposal_listings = listing
+    CredentialProxyHandler.metrics.proposal_listings = listing
+    CredentialProxyHandler.proposal_listings = listing
+    listing.start()
+    LOGGER.info("proposal listing refresh started")
 
 
 def warn_on_credential_reach(broker) -> None:
@@ -19112,6 +19307,8 @@ class ProxyMetrics:
         self._vcs: dict[tuple[str, str, str], int] = {}
         # The forge-call budget whose counts `render` reports; None renders none.
         self.forge_budget: forge_budget.ForgeBudget | None = None
+        # The shared proposal listing whose lag and age `render` reports; None renders none.
+        self.proposal_listings: proposal_listing.ProposalListing | None = None
         self._decision_memory_checks: dict[str, int] = {}
         # The sweep's last reading of each kind, None until the first; a
         # withheld reading leaves the previous one here.
@@ -19496,6 +19693,23 @@ class ProxyMetrics:
                 )
         return lines
 
+    def _proposal_listing_lines(self) -> list[str]:
+        """The shared proposal listing's series, or none when no listing is wired."""
+        listing = self.proposal_listings
+        if listing is None:
+            return []
+        lines = [
+            f"# HELP {VCS_FORGE_JOB_LAG_METRIC} Seconds a job that walks the repository list is behind its timer, by job: 0 while its passes finish inside their interval.",
+            f"# TYPE {VCS_FORGE_JOB_LAG_METRIC} gauge",
+            f'{VCS_FORGE_JOB_LAG_METRIC}{{{VCS_JOB_LABEL}="{forge_budget.JOB_PROPOSAL_LISTING}"}} {listing.lag():.3f}',
+            f"# HELP {VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC} Seconds since the oldest kept listing of a managed repository's open proposals was read. Absent until a repository is listed.",
+            f"# TYPE {VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC} gauge",
+        ]
+        oldest = listing.oldest_age()
+        if oldest is not None:
+            lines.append(f"{VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC} {oldest:.3f}")
+        return lines
+
     def render(self) -> str:
         with self._lock:
             invocations = sorted(self._tool_invocations.items())
@@ -19630,6 +19844,7 @@ class ProxyMetrics:
                 f'{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}"}} {count}'
             )
         lines += self._forge_budget_lines()
+        lines += self._proposal_listing_lines()
         lines += [
             f"# HELP {DECISION_MEMORY_CHECKS_METRIC} Stage B OKF decision-memory guard checks evaluated on /v1/vcs/publish, by verdict (allow, warn, block, error).",
             f"# TYPE {DECISION_MEMORY_CHECKS_METRIC} counter",
@@ -19969,6 +20184,9 @@ class BrokerLifecycle:
         sweep = CredentialProxyHandler.readings_sweep
         if sweep is not None:
             sweep.stop()
+        listing = CredentialProxyHandler.proposal_listings
+        if listing is not None:
+            listing.stop()
         idle = CredentialProxyHandler.in_flight.count() == 0
         unsettled = self._has_unsettled_work()
         if idle and not unsettled:
@@ -20093,9 +20311,17 @@ class MetricsHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _control_authorized(self, *, drain_on_reject: bool = False) -> BrokerLifecycle | None:
+    def _control_authorized(self, *, drain_on_reject: bool = False, handoff: bool = True) -> BrokerLifecycle | None:
+        """Return the lifecycle when the request carries the control credential.
+
+        handoff marks the active-standby routes (/control/status, /activate,
+        /drain): they answer only with standby on. The control file is also
+        mounted without standby, so the operator can read the tier-identity
+        probe's results (#9522); there, draining or activating the only broker
+        stays refused, as it was with no control file at all.
+        """
         lifecycle = CredentialProxyHandler.lifecycle
-        if lifecycle is None or lifecycle.control_file is None:
+        if lifecycle is None or lifecycle.control_file is None or (handoff and not lifecycle.enabled):
             if drain_on_reject:
                 drain_request_body(self, CONTROL_MAX_REQUEST_BYTES)
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -20440,6 +20666,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     draining = threading.Event()
     handoff_draining = threading.Event()
     readings_sweep: vcs_readings.ReadingsSweep | None = None
+    proposal_listings: proposal_listing.ProposalListing | None = None
     lifecycle: BrokerLifecycle | None = None
     in_flight = InFlight()
     # The read-only Cloud API relay's credential and transport. Armed by
@@ -22951,8 +23178,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             relay_exclusions = getattr(self, "exclusions", None)
             if (decision.rule_id == api_policy.GKE_CLUSTER_LIST_RULE and relay_exclusions is not None
                     and CALLER_ROLE_SHELL in LISTING_FILTERED_ROLES):
-                # The relay is the shell's: its listing drops excluded clusters
-                # only when the shell is among the filtered callers (#7031).
+                # The cluster listing is the shell's (the profile check refuses
+                # the entry): it drops excluded clusters only when the shell is
+                # among the filtered callers (#7031).
                 # The route's pattern fixes the path: v1/projects/<project>/...
                 try:
                     upstream = replace(upstream, body=cluster_metadata_scope.filtered_cluster_list(
@@ -24798,7 +25026,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                             },
                         )
                         return TOOL_STATUS_BLOCKED
-                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch
+                # `proposal-listing` with no repository answers every managed
+                # repository's kept listing from memory: the names are the
+                # broker's own managed list, no repository is resolved and no
+                # forge is called. With a repository it is held to the managed
+                # list like every other verb.
+                every_managed = verb == vcs_broker.PROPOSAL_LISTING_VERB and not payload.get(vcs_broker.PROPOSAL_LISTING_REPOSITORY_FIELD)
+                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch and not every_managed
                 if resolves:
                     try:
                         forge, repository = self.vcs.registry.resolve(named)
@@ -26389,6 +26623,7 @@ def serve(args: argparse.Namespace) -> None:
     def _activate_background() -> None:
         if role in BROKER_ROLES:
             start_readings_sweep(executor, CredentialProxyHandler.vcs)
+            start_proposal_listing(executor, CredentialProxyHandler.vcs)
         if start_slack_callback is not None:
             start_slack_callback()
 

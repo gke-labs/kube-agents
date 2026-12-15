@@ -115,12 +115,16 @@ type InboundMessage struct {
 	// False for a typed message, and for every backend but Slack, Google
 	// Chat and Teams.
 	Click bool
-	// GatewayPress marks a Click on a choice the gateway owns
-	// (chatmsg.Choice.Gateway, #8959): the gateway, not the adapter, settles
-	// the message it was pressed on, and a press it finds no open prompt
-	// for is dropped rather than read as a turn, since nobody typed it.
-	// Set by the three adapters that draw such choices; never authority.
-	GatewayPress bool
+	// GatewayPressOn is the message a press of a gateway-owned choice
+	// (chatmsg.Choice.Gateway) was made on, as the backend names it (the
+	// id PostMessage returned for it); "" for any other message. Set by an
+	// adapter only on its gateway-owned press path, so a confirm can be
+	// held to a press on the gateway's own card (confirm.go), never to a
+	// look-alike button on another message. Non-empty marks a gateway-owned
+	// press (#8959): the gateway, not the adapter, settles the message it
+	// was pressed on, and a press it finds no open prompt for is dropped
+	// rather than read as a turn, since nobody typed it. Never authority.
+	GatewayPressOn string
 	// Clicked, beside Click, is the id of the message the clicked button is
 	// on, as the adapter's post of that message returned it. A click that
 	// opens a turn in a chat thread is under the report the notify route
@@ -288,7 +292,9 @@ type MarkObserver interface {
 // who answered, or titling the thread -- must not act for a sender the
 // gateway drops, and only the gateway holds the principal map. A verified
 // click on an incident option that the gateway refuses (a task is running,
-// a turn waits at the session cap, or the cap refuses the click's own turn)
+// a turn waits at the session cap, the cap refuses the click's own turn, or
+// its turn would run on a session pod with no report kept for the clicked
+// message)
 // is reported as dropped too: no turn
 // runs, so the clicked message must keep its buttons. Called once per
 // message, and again for each retry of a turn from the session cap's line,

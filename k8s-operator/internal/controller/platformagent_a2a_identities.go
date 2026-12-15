@@ -826,12 +826,12 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			"(#1666): INFO, CONSUMER.CREATE, CONSUMER.MSG.NEXT and DIRECT.GET on\n" +
 			"TASKS, and INFO, DIRECT.GET and consumer create/delete on\n" +
 			"KV_session-state, its own registry, on KV_feedback, the kept\n" +
-			"answer ratings, and on KV_people, one hashed key per chat person;\n" +
-			"INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,\n" +
-			"on KV_SCHEDULE_THREADS, a schedule's thread for the day, on\n" +
-			"KV_NOTIFY_THREADS, the threads its keyed notify posts opened,\n" +
-			"KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm,\n" +
-			"and KV_EVENT_REPORTS, an event trigger's runs.\n" +
+			"answer ratings, on KV_people, one hashed key per chat person, and on\n" +
+			"KV_SCHEDULED_REPORTS and KV_EVENT_REPORTS, unattended runs' reports,\n" +
+			"which the console's report channels list; INFO and DIRECT.GET on\n" +
+			"KV_SCHEDULE_THREADS, a schedule's thread for the day, on\n" +
+			"KV_NOTIFY_THREADS, the threads its keyed notify posts opened, and on\n" +
+			"KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.\n" +
 			"So no STREAM.DELETE, PURGE,\n" +
 			"UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here\n" +
 			"used to destroy every task's history and the five consumers on it -\n" +

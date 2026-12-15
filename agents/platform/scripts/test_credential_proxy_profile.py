@@ -1930,19 +1930,21 @@ class ProfileSlotShareTest(unittest.TestCase):
 
 
 class ProfileRouteTableTest(unittest.TestCase):
-    def test_the_profile_role_reaches_exec_mcp_vcs_and_the_audit_reports_alone(self):
+    def test_the_profile_role_reaches_exec_mcp_vcs_the_api_relay_and_the_audit_reports_alone(self):
         # The MCP relay narrows a profile caller to PROFILE_SERVER_TOOLS inside
         # its handler (#3658), the version-control routes to the reads and the
-        # permit-gated writes (#3993), and the audit-report routes to the
-        # report rules (#5619), and the schedule tool's route to its
-        # fail-closed answer (schedule_tool); every other route stays closed
-        # to the role.
+        # permit-gated writes (#3993), the audit-report routes to the report
+        # rules (#5619), the schedule tool's route to its fail-closed answer
+        # (schedule_tool), and the Cloud API relay to PROFILE_API_RELAY_RULES
+        # on the project of the task; every other route stays closed to the
+        # role.
         reached = {
             "/v1/exec",
             credential_proxy.schedule_tool.SCHEDULE_ROUTE,
             credential_proxy.mcp_policy.MCP_RELAY_PREFIX,
             "/v1/vcs/",
             credential_proxy.AUDIT_REPORTS_PREFIX,
+            credential_proxy.API_RELAY_PREFIX,
         }
         for prefix, roles in credential_proxy.ROUTE_ROLES:
             with self.subTest(prefix=prefix):
@@ -3973,6 +3975,36 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
             with self.subTest(forge=repr(forge)):
                 self.assertEqual(self.unknown, self.refusal(forge))
 
+    def test_the_class_of_the_forge_is_compared_by_identity(self):
+        # The class of the forge is compared by identity with each adapter
+        # class: a class that is none of them is refused, whatever it has in
+        # common with one.
+        for adapter in self.providers.AVAILABLE:
+            with self.subTest(kind=adapter.name):
+                kind = type(
+                    "Kind",
+                    (type,),
+                    {"__eq__": lambda cls, other: True, "__hash__": lambda cls, adapter=adapter: hash(adapter)},
+                )
+                other = kind(
+                    adapter.__name__,
+                    (),
+                    {
+                        "name": adapter.name,
+                        "text_sets_labels": False,
+                        "__module__": adapter.__module__,
+                        "__qualname__": adapter.__qualname__,
+                    },
+                )
+                self.assertIsNot(other, adapter)
+                self.assertIn(other, self.providers.AVAILABLE)
+                self.assertIn(other, frozenset(self.providers.AVAILABLE))
+                self.assertEqual(
+                    (adapter.__module__, adapter.__qualname__), (other.__module__, other.__qualname__)
+                )
+                self.assertIs(False, other().text_sets_labels)
+                self.assertEqual(self.unknown, self.refusal(other()))
+
     def test_only_a_plain_no_to_the_label_question_passes(self):
         for cls, forge in self.adapters():
             if cls.text_sets_labels is not False:
@@ -4061,6 +4093,126 @@ def schedule_trigger(name, stream=None):
     return task_credential.TaskTrigger(
         name=name, origin=task_credential.TRIGGER_ORIGIN_BUILTIN, stream=schedule if stream is None else stream
     )
+
+
+class UnattendedWritePinnedBaseRefusalTest(unittest.TestCase):
+    """The pinned base rule of the unattended write permit (unattended-write-permit.md, row 16).
+
+    One function on the target of a ``proposal-create`` and the base that the
+    install pins for its repository. No gate calls it yet.
+    """
+
+    refusal = staticmethod(credential_proxy.unattended_write_pinned_base_refusal)
+    no_pin = credential_proxy.UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL
+    not_base = credential_proxy.UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+
+    # Each target that names the pin `main`, and each that does not.
+    THE_BASE = ("main", "refs/heads/main", " main ", "refs/heads/main\n")
+    NOT_THE_BASE = (
+        "Main",
+        "MAIN",
+        "heads/main",
+        "refs/heads/refs/heads/main",
+        "refs/heads/Main",
+        "origin/main",
+        "refs/remotes/origin/main",
+        "refs/remotes/upstream/main",
+        "main2",
+        "mai",
+        "main/x",
+        "main/",
+        "main.git",
+        "release-1.2",
+        "platform-agent/schedule/fleet-audit/x",
+    )
+    NO_BRANCH_NAME = (None, "", " ", 0, 1, True, b"main", ["main"], {"name": "main"}, "-main", "main..x", "main@{1}", "main.lock", "HEAD", "ma in", "a" * 201)
+
+    @staticmethod
+    def confirmed(target, pin):
+        """What the confirmed path answers for the same target and pin (VcsBroker._refuse_off_base)."""
+        broker = mock.Mock(spec=vcs_broker.VcsBroker)
+        broker._pinned_base.return_value = pin
+        return vcs_broker.VcsBroker._refuse_off_base(broker, mock.Mock(), "acme/infra", target)
+
+    def test_the_two_reasons_are_two_texts(self):
+        self.assertNotEqual(self.no_pin, self.not_base)
+
+    def test_the_pinned_base_passes(self):
+        for target in self.THE_BASE:
+            with self.subTest(target=target):
+                self.assertIsNone(self.refusal(target, "main"))
+        # A pin with a slash, as it is stored.
+        self.assertIsNone(self.refusal("release/1.2", "release/1.2"))
+        self.assertIsNone(self.refusal("refs/heads/release/1.2", "release/1.2"))
+
+    def test_a_target_that_is_another_branch_is_refused(self):
+        for target in self.NOT_THE_BASE:
+            with self.subTest(target=target):
+                self.assertEqual(self.not_base, self.refusal(target, "main"))
+
+    def test_a_request_with_no_target_or_no_branch_name_is_refused(self):
+        # The row does not name this case. A target that is absent or that is
+        # no branch name is not the pinned base.
+        for target in self.NO_BRANCH_NAME:
+            with self.subTest(target=repr(target)):
+                self.assertEqual(self.not_base, self.refusal(target, "main"))
+
+    def test_where_none_is_pinned_each_target_is_refused(self):
+        for pin in (None, "", 0, False, True, b"main", ["main"], ("main",), {"main": "main"}, object()):
+            for target in (*self.THE_BASE, *self.NOT_THE_BASE, *self.NO_BRANCH_NAME):
+                with self.subTest(pin=repr(pin), target=repr(target)):
+                    self.assertEqual(self.no_pin, self.refusal(target, pin))
+
+    def test_the_pin_is_compared_as_it_is_given(self):
+        # The rule does not hold the pin to a form: parse_pinned_bases does,
+        # at boot. A pin with white space or with refs/heads/ in front is
+        # compared as it is, so the branch that it would mean does not pass.
+        for pin in (" ", " main", "main ", "refs/heads/main"):
+            for target in (pin, pin.strip(), "main", "refs/heads/main"):
+                with self.subTest(pin=pin, target=target):
+                    self.assertEqual(self.not_base, self.refusal(target, pin))
+        # So the form of the pin is the caller's to hold. A pin in a spelling
+        # that the broker never stores has a target that passes, here and on
+        # the confirmed path.
+        self.assertIsNone(self.refusal("refs/heads/refs/heads/main", "refs/heads/main"))
+        self.assertEqual("refs/heads/main", self.confirmed("refs/heads/refs/heads/main", "refs/heads/main"))
+        for unstored in ("refs/heads/main", "refs/heads/refs/heads/main", "heads/main", "HEAD", "-main", " ", ""):
+            with self.subTest(unstored=unstored):
+                raw = json.dumps([{"repository": "https://github.com/acme/infra", "branch": unstored}])
+                try:
+                    stored = credential_proxy.parse_pinned_bases(raw)
+                except RuntimeError:
+                    continue
+                self.assertNotIn(unstored, stored.values())
+
+    def test_the_compare_is_the_one_of_the_confirmed_path(self):
+        # Two copies of one compare can drift. With a pin, this rule admits a
+        # target exactly where the confirmed path admits it.
+        for pin in ("main", "release/1.2", "Main"):
+            for target in (*self.THE_BASE, *self.NOT_THE_BASE, *self.NO_BRANCH_NAME, pin, f"refs/heads/{pin}"):
+                with self.subTest(pin=pin, target=repr(target)):
+                    try:
+                        admitted = self.confirmed(target, pin) == pin
+                    except credential_proxy.providers.WorkspaceError:
+                        admitted = False
+                    self.assertEqual(admitted, self.refusal(target, pin) is None)
+        # With no pin the two differ, by the row: the confirmed path holds the
+        # target to no branch, and this rule refuses.
+        self.assertIsNone(self.confirmed("anything", None))
+        self.assertEqual(self.no_pin, self.refusal("anything", None))
+
+    def test_the_rule_reads_the_target_and_the_pin_alone(self):
+        self.assertEqual(["target", "pinned_base"], list(inspect.signature(self.refusal).parameters))
+
+    def test_nothing_calls_the_rule_yet(self):
+        # A count of the call text in these two modules: a comment with that
+        # text counts too. The change that makes the gate read the permit adds
+        # the first call. It removes this test, and it changes the sentence "no
+        # request reaches the function" of the conformance row and the words
+        # "no route calls the rule yet" of its README cell.
+        call = "unattended_write_pinned_base_refusal("
+        self.assertEqual(1, inspect.getsource(credential_proxy).count(call))
+        self.assertEqual(0, inspect.getsource(vcs_broker).count(call))
 
 
 class UnattendedWriteCanaryRefusalTest(unittest.TestCase):
@@ -4162,6 +4314,142 @@ class UnattendedWriteCanaryRefusalTest(unittest.TestCase):
             stream=trigger.stream + credential_proxy.UNATTENDED_WRITE_CANARY_SUFFIX,
         )
         self.assertEqual(credential_proxy.UNATTENDED_WRITE_CANARY_REFUSAL, self.refusal(canary))
+
+
+class FindingsQueueWriteCanaryRefusalTest(unittest.TestCase):
+    """The suffix rule of the findings queue (platform-as-profile-state-homes.md, "What holds a shadow run").
+
+    One function on the trigger of a task credential. No route calls it yet.
+    """
+
+    refusal = staticmethod(credential_proxy.findings_queue_write_canary_refusal)
+    _restore = staticmethod(ProfileRouteTest._restore)
+    set_gate = ProfileRouteTest.set_gate
+
+    CANARY_NAMES = ("schedule/fleet-audit-canary", "schedule/x-canary", "schedule/canary-canary", "schedule/a-canary-canary")
+    PLAIN_NAMES = (
+        "schedule/fleet-audit",
+        "schedule/canary",
+        "schedule/canary-audit",
+        "schedule/fleet-canary-audit",
+        "schedule/fleet-audit-canary2",
+        "schedule/fleet-audit-canaryx",
+        "schedule/fleet-auditcanary",
+        "schedule/" + "a" * task_credential.MAX_LABEL,
+    )
+    # A stream that is there and is not the name after schedule/.
+    TWO_NAMES = (
+        ("schedule/fleet-audit", "fleet-audit-canary"),
+        ("schedule/fleet-audit", "fleet-audit-CANARY"),
+        ("schedule/fleet-audit", "fleet-audit-canary "),
+        ("schedule/fleet-audit", "fleet-audit "),
+        ("schedule/fleet-audit", "other"),
+        ("schedule/fleet-audit-canary", "fleet-audit"),
+    )
+
+    @staticmethod
+    def no_one_stream():
+        builtin = task_credential.TRIGGER_ORIGIN_BUILTIN
+        return {
+            "no trigger": None,
+            "not a trigger": object(),
+            "a bare source": task_credential.TaskTrigger(name="collector", origin=builtin),
+            "the schedule source alone": task_credential.TaskTrigger(name="schedule", origin=builtin),
+            "an empty name after the source": task_credential.TaskTrigger(name="schedule/", origin=builtin),
+            "another source": task_credential.TaskTrigger(name="collector/fleet-audit", origin=builtin),
+            "the source in capitals": task_credential.TaskTrigger(name="Schedule/fleet-audit", origin=builtin),
+            "a name in capitals": task_credential.TaskTrigger(name="schedule/Fleet-Audit-CANARY", origin=builtin),
+            "a name with a slash": task_credential.TaskTrigger(name="schedule/a/b", origin=builtin),
+            "a name with a space after it": task_credential.TaskTrigger(name="schedule/fleet-audit-canary ", origin=builtin),
+            "a name with a line end after it": task_credential.TaskTrigger(name="schedule/fleet-audit-canary\n", origin=builtin),
+            "a name that ends in a hyphen": task_credential.TaskTrigger(name="schedule/fleet-audit-", origin=builtin),
+            "a name longer than a label": task_credential.TaskTrigger(
+                name="schedule/" + "a" * (task_credential.MAX_LABEL + 1), origin=builtin
+            ),
+            "a name that is no text": task_credential.TaskTrigger(name=b"schedule/fleet-audit", origin=builtin),
+            "a stream that is no text": task_credential.TaskTrigger(name="schedule/fleet-audit", origin=builtin, stream=None),
+        }
+
+    def test_a_stream_that_ends_in_the_suffix_is_refused(self):
+        for name in self.CANARY_NAMES:
+            with self.subTest(name=name):
+                self.assertEqual(credential_proxy.FINDINGS_QUEUE_WRITE_CANARY_REFUSAL, self.refusal(schedule_trigger(name)))
+
+    def test_a_stream_that_is_no_canarys_passes(self):
+        for name in self.PLAIN_NAMES:
+            with self.subTest(name=name):
+                self.assertIsNone(self.refusal(schedule_trigger(name)))
+
+    def test_an_empty_stream_leaves_the_name_to_the_suffix_test(self):
+        # A trigger that binds no stream names one schedule all the same. What
+        # an empty stream means for a queue write is the write route's question.
+        for name in self.CANARY_NAMES:
+            with self.subTest(name=name):
+                self.assertEqual(credential_proxy.FINDINGS_QUEUE_WRITE_CANARY_REFUSAL, self.refusal(schedule_trigger(name, "")))
+        for name in self.PLAIN_NAMES:
+            with self.subTest(name=name):
+                self.assertIsNone(self.refusal(schedule_trigger(name, "")))
+
+    def test_a_stream_that_is_not_the_name_after_the_source_is_refused(self):
+        # Such a trigger names no one stream, so it is refused whether the
+        # suffix is on the stream, on the name or on neither.
+        for name, stream in self.TWO_NAMES:
+            with self.subTest(name=name, stream=stream):
+                self.assertEqual(
+                    credential_proxy.FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL, self.refusal(schedule_trigger(name, stream))
+                )
+
+    def test_a_trigger_with_no_one_stream_to_read_is_refused(self):
+        for label, trigger in self.no_one_stream().items():
+            with self.subTest(trigger=label):
+                self.assertEqual(credential_proxy.FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL, self.refusal(trigger))
+
+    def test_none_is_no_admit_the_origin_is_the_routes_to_check(self):
+        # The rule reads the name and the stream. A trigger of an origin that
+        # no write route admits passes it, so a caller owes the other checks.
+        for origin in ("", "user", None):
+            with self.subTest(origin=origin):
+                trigger = task_credential.TaskTrigger(name="schedule/fleet-audit", origin=origin, stream="fleet-audit")
+                self.assertIsNone(self.refusal(trigger))
+
+    def test_the_rule_answers_as_the_canary_rule_of_the_unattended_write_permit(self):
+        # The read of the trigger is a second copy of the one in
+        # unattended_write_canary_refusal. The two texts differ, so this
+        # compares the class of the answer.
+        classes = {
+            None: "passes",
+            credential_proxy.FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL: "names no one schedule",
+            credential_proxy.UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL: "names no one schedule",
+            credential_proxy.FINDINGS_QUEUE_WRITE_CANARY_REFUSAL: "a canary",
+            credential_proxy.UNATTENDED_WRITE_CANARY_REFUSAL: "a canary",
+        }
+        triggers = dict(self.no_one_stream())
+        for name in self.CANARY_NAMES + self.PLAIN_NAMES:
+            triggers[name] = schedule_trigger(name)
+            triggers[name + ", no stream"] = schedule_trigger(name, "")
+        for name, stream in self.TWO_NAMES:
+            triggers[f"{name}, stream {stream!r}"] = schedule_trigger(name, stream)
+        seen = set()
+        for label, trigger in triggers.items():
+            with self.subTest(trigger=label):
+                ours = classes[self.refusal(trigger)]
+                self.assertEqual(classes[credential_proxy.unattended_write_canary_refusal(trigger)], ours)
+                seen.add(ours)
+        self.assertEqual({"passes", "names no one schedule", "a canary"}, seen)
+
+    def test_the_trigger_of_a_verified_credential_is_read_as_the_verifier_made_it(self):
+        ProfileRouteTest.setUp(self)
+        self.identities = {PROFILE_SA: task_credential.ProfileIdentity("auditor", "read")}
+        self.set_gate()
+        trigger = CredentialProxyHandler.profile_gate.admit(self.principal, UNATTENDED["token"]).task.trigger
+        self.assertFalse(trigger.stream.endswith(credential_proxy.UNATTENDED_WRITE_CANARY_SUFFIX))
+        self.assertIsNone(self.refusal(trigger))
+        canary = dataclasses.replace(
+            trigger,
+            name=trigger.name + credential_proxy.UNATTENDED_WRITE_CANARY_SUFFIX,
+            stream=trigger.stream + credential_proxy.UNATTENDED_WRITE_CANARY_SUFFIX,
+        )
+        self.assertEqual(credential_proxy.FINDINGS_QUEUE_WRITE_CANARY_REFUSAL, self.refusal(canary))
 
 
 class ClaimsOnlyCredentialTest(unittest.TestCase):
