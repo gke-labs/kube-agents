@@ -383,9 +383,9 @@ A2A surface, because a volume hands a second container far more than the `bridge
 principal's one password. `<agent>-a2a-nats-creds` and the `nats.conf` in
 `<agent>-a2a-nats-config` both carry `sys-password`, which is the `$SYS` account, and
 `<agent>-a2a-callout-keys` holds the issuer seed the auth callout signs with. The same
-refusal covers the other four Secrets the bus renders with a key in them:
-`<agent>-a2a-nats-tls`, `<agent>-a2a-nats-ca`, `<agent>-a2a-task-signing-key` and
-`<agent>-a2a-session-signing-key`. The
+refusal covers the other five Secrets the bus renders with a key in them:
+`<agent>-a2a-nats-tls`, `<agent>-a2a-nats-ca`, `<agent>-a2a-task-signing-key`,
+`<agent>-a2a-session-signing-key` and `<agent>-a2a-cap-signing-key`. The
 agent's own credential is in none of them: under the callout the `agent` principal has
 no shared secret at all, and the `a2a-bus` audience projection is the only route to it
 as a credential. The seed is a way to mint one, which is the other reason that Secret is
@@ -868,8 +868,9 @@ failures name themselves in the status message:
 | `hermes-rate-limited`           | the run cap's 429 once its retry runs out, any other 429, or `X-Hermes-Failure-Reason` naming the provider's rate limit or billing                                                                   | infrastructure     |
 | `hermes-api-unreachable`        | no response: a connection still refused after the two-minute retry, the task's deadline passed before any connection, or the connection failed                                                       | infrastructure     |
 | `hermes-api-refused`            | the drain's 503 once its retry runs out, or a 4xx answer other than a 429: the server refused the request before running a turn                                                                      | infrastructure     |
+| `hermes-provider-error`         | `X-Hermes-Failure-Reason` naming the model provider's own server error (`server_error`, `overloaded`) on a 200 or a 5xx                                                                              | infrastructure     |
 | `session-busy`                  | the deadline passed while the task waited for the session's previous turn; no request was sent                                                                                                       | infrastructure     |
-| `hermes-api-failed`             | any other 5xx answer, or a 200 whose turn Hermes marks failed; the message carries the status, session and the error or a body tail                                                                  | persona            |
+| `hermes-api-failed`             | any other 5xx answer, or a 200 whose turn Hermes marks failed for another reason; the message carries the status, session and the error or a body tail                                               | persona            |
 | `hermes-api-unreadable`         | a 2xx answer that is not a chat completion with at least one choice                                                                                                                                  | persona            |
 | `hermes-api-read-failed`        | the response body broke off mid-read                                                                                                                                                                 | persona            |
 | `hermes-api-oversize`           | a 2xx body over the 8 MiB read cap (`apiResponseCap` in `api.go`); refused rather than truncated, with the limit named                                                                               | persona            |

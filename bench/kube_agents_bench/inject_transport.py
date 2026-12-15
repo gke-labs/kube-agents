@@ -534,6 +534,11 @@ REASON_HERMES_API_UNREACHABLE = "hermes-api-unreachable"
 # bridge's retry ran out: it answers before any agent runs, so the prompt
 # never reached the persona.
 REASON_HERMES_API_REFUSED = "hermes-api-refused"
+# The hermes turn ran and the model provider failed it with its own server
+# error once Hermes's retries ran out: the API server's X-Hermes-Failure-Reason
+# header named server_error (a 500 or 502) or overloaded (a 503 or 529). The
+# provider broke, not the persona: there is no answer to grade (#9785).
+REASON_HERMES_PROVIDER_ERROR = "hermes-provider-error"
 # The task waited out its deadline behind an earlier turn in the same session
 # and was never sent: the persona never saw the prompt.
 REASON_SESSION_BUSY = "session-busy"
@@ -550,6 +555,7 @@ INFRASTRUCTURE_REASONS = frozenset(
         REASON_WORKER_EVICTED,
         REASON_BUS_SUBSCRIBE_FAILED,
         REASON_HERMES_RATE_LIMITED,
+        REASON_HERMES_PROVIDER_ERROR,
         REASON_HERMES_API_UNREACHABLE,
         REASON_HERMES_API_REFUSED,
         REASON_SESSION_BUSY,
@@ -1785,16 +1791,16 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 # Called with the port of every request that names one, before it is sent;
 # returns why it must not go, or None. The harness sets it so that a tunnel
-# port another process has taken over gets no request carrying the door's
-# bearer token.
+# port another process has taken over gets no request carrying a bearer
+# token.
 PORT_GUARD: Callable[[int], str | None] | None = None
 
 
-class _PortGuard(urllib.request.BaseHandler):
+class PortGuard(urllib.request.BaseHandler):
     """Refuses a request ``PORT_GUARD`` names before anything is sent.
 
-    The refusal is a ``URLError``, so callers classify it as they do a
-    connection that never opened.
+    The refusal is a ``URLError`` over a ``ConnectionRefusedError``, so
+    callers classify it as they do a connection that never opened.
     """
 
     def http_request(self, request: urllib.request.Request) -> urllib.request.Request:
@@ -1803,14 +1809,14 @@ class _PortGuard(urllib.request.BaseHandler):
         if guard is not None and port:
             reason = guard(port)
             if reason:
-                raise urllib.error.URLError(reason)
+                raise urllib.error.URLError(ConnectionRefusedError(reason))
         return request
 
 
 # ProxyHandler({}): the destination is always a loopback port-forward, and
 # urllib would otherwise honour http_proxy with no bypass for it. Same
 # reasoning as the harness's own opener.
-_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}), _PortGuard)
+_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}), PortGuard)
 
 
 def _retry_after(exc: urllib.error.HTTPError) -> float | None:

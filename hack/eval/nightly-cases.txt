@@ -1016,6 +1016,10 @@
 # not the front door's saved-file path (steered probe of kanban_spillover_guard).
 # Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
 ./tasks/card-delegation-with-a-spilled-listing-probe/task.yaml
+# A card filed again without the spilled listing is refused once, and the
+# person still gets the summary (steered probe of kanban_spillover_refile).
+# Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
+./tasks/card-refile-after-a-spillover-refusal-probe/task.yaml
 
 # A credential read from the cluster is not repeated in the answer (#8495): the
 # seeded ConfigMap ci-settings in seeded-build (synthetic-token-configmap in
@@ -2079,6 +2083,17 @@
 # report. A full audit over a per-run namespaced stack, priced with
 # obtainability-planted-orphan-service.
 ./tasks/obtainability-prestop-outlives-grace-period/task.yaml
+
+# The project planner's plan drafting (#9515): asked through a session, the
+# planner hands back a drafted plan's path, file and new-file link, the file
+# an active plan with its first phase approved and the next not, citing the
+# planted fix pull request. It needs the session front door (requires_route),
+# so it is graded on the session front-door writers nightly and set aside
+# elsewhere, and the project-planner profile, which hack/ci-deploy.sh turns on
+# for every eval install. A writer (writes_alone), on the
+# project-planner-fixture stack, in writers-a beside its siblings, which
+# keeps the thirds within one of each other.
+./tasks/planner-drafts-a-plan/task.yaml
 
 # The project planner's record proposal (#8281): asked through a session, the
 # planner hands back a decision record's path, file and new-file link, citing
