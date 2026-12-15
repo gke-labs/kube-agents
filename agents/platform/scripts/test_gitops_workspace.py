@@ -2547,10 +2547,6 @@ class TestGetContextRepoSpecs(WorkspaceTestCase):
                 gitops_workspace.get_context_repo_specs()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestGitHubRegistrationSlugsTheGatewayMirrors(unittest.TestCase):
     """The broker column of tests/data/github_registration_slugs.json. The
     gateway reads the same rows (a2a/memory/broker_github_slug_test.go), so a
@@ -2579,3 +2575,7 @@ class TestGitHubRegistrationSlugsTheGatewayMirrors(unittest.TestCase):
                 with patch("gitops_workspace.github_host", return_value=case["github_host"]):
                     keys = gitops_workspace._repository_keys(entries, "managed_repos")
                 self.assertEqual(keys[0] if keys else None, case["broker"])
+
+
+if __name__ == "__main__":
+    unittest.main()
