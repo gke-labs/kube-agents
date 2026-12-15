@@ -1064,7 +1064,8 @@ COPY --chmod=0644 deploy/sandbox/kubectl-kuberc.yaml /usr/local/share/kube-agent
 # go.mod and go.sum of its build. A directory on one of those paths that only
 # root enters fails the read. The login cannot write the directory of the
 # source. All of it is inside the one quoted command, so a failure of any part
-# fails the build.
+# fails the build. tests/test_image_tool_notices.py requires this to be the
+# one `RUN su agent` after that COPY: add a later check to this command.
 RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents && /usr/local/bin/kubectl describe --help >/dev/null && for tool in yq helm leeway tofu; do cat /usr/share/licenses/$tool/README /usr/share/licenses/$tool/LICENSE /usr/share/licenses/$tool/third_party/go/LICENSE >/dev/null || exit 1; done && test -r /usr/share/licenses/tofu/third_party/github.com/opentofu/opentofu/LICENSE && head -c 4 /usr/share/licenses/tofu/source/opentofu-v*.zip >/dev/null && test -r /usr/share/licenses/tofu/source/build-module.tar.gz && test ! -w /usr/share/licenses/tofu/source'
 
 # What the agent's shell actually reads and runs, staged at /opt/defaults for the

@@ -211,6 +211,8 @@ if [ -n "$build_module" ]; then
     [ -s "$tmp/$BUILD_MODULE_DIR/$file" ] || fail "$build_module has no $file"
   done
   [ "$(find "$tmp/$BUILD_MODULE_DIR" -mindepth 1 | wc -l)" -eq 2 ] || fail "$build_module has more than $BUILD_MODULE_GO_MOD and $BUILD_MODULE_GO_SUM"
+  # Two regular files: a link would put a path of this stage into the image's archive.
+  [ "$(find "$tmp/$BUILD_MODULE_DIR" -mindepth 1 -type f | wc -l)" -eq 2 ] || fail "$build_module has a member that is not a regular file"
   # Each `require` of that go.mod, on one line or in a block: the path and the version.
   awk '
     $1 == "require" && $2 == "(" { block = 1; next }
@@ -266,7 +268,7 @@ esac
     echo "$build_module_file: the $BUILD_MODULE_GO_MOD and $BUILD_MODULE_GO_SUM of the module"
     echo "that the build compiled $package in, as a tar file"
     echo "with gzip. That $BUILD_MODULE_GO_MOD requires $module at"
-    echo "$module_version and sets the versions and the replacements that the build had:"
-    echo "it requires each module that the binary names, at the version the binary names."
+    echo "$module_version and sets the versions that the build had: it requires"
+    echo "each module that the binary names, at the version the binary names."
   fi
 } > "$out/$README_FILE"
