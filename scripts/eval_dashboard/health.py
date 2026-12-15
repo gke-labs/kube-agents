@@ -922,12 +922,17 @@ STORED_IDS_NOTE_RE = re.compile(r" \((?:its finding ids: [^)]*|its document hold
 # `<label> the report: [...]`, or the ledger verifier's `<label> <surface>: [...]`,
 # with the quoted check slugs in its surface. A case can expect storm wording
 # (`rate-limit-per-minute`, a check named `apiserver-429-rate-limit`), which is not
-# a storm (#9554). Nothing else is dropped, so what a verifier echoes of the agent's
-# own output stays, and a reply that relays a model's 429 still reads as one. A
+# a storm (#9554). Nothing else is dropped: what a verifier echoes of the agent's own
+# output stays, so a reply that relays a model's 429 still reads as one. Other verifiers
+# that quote a case's expectations under other wording (stored-report id phrases,
+# worker-command patterns, the scorer's not-applicable check list) aren't covered
+# here; #9885 has the scorer mark those spans instead. A
 # literal a trim cut off runs to the end. One that is closed but doesn't parse is
 # left in, so the storm stays visible, and EXPECTATION_PARSE_FAILURES counts it.
 GRADED_REASON_RE = re.compile(r"^VerificationCorrectness=\S+ \(floor [^)]*\) -- ")
-CHECK_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*: ")
+# A failed check is named by its case entry: lowercase, as every shipped entry name is.
+CHECK_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._@\[\]-]*: ")
+CUT_CHECK_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._@\[\]-]*")
 EXPECTATION_LABELS = (
     "required phrases absent from ",
     "forbidden phrases present in ",
@@ -965,11 +970,18 @@ def _literal_end(text: str, start: int) -> int | None:
     return None
 
 
+def _opens_literal(text: str, i: int) -> bool:
+    """Whether the quote at `i` opens a Python literal. repr() output in a reason follows a
+    space, `[`, `,` or `: `; a quote after a letter or digit is an apostrophe in prose
+    (`agent's`, `didn't`, a ledger surface's `<slug>'s block`)."""
+    return text[i] in "'\"" and (i == 0 or not text[i - 1].isalnum())
+
+
 def _next_clause(text: str, at: int) -> int | None:
     """The start of the clause after `at`: past the next "; " outside a quoted literal."""
     i = at
     while i < len(text):
-        if text[i] in "'\"":
+        if _opens_literal(text, i):
             end = _literal_end(text, i)
             if end is None:
                 return None
@@ -988,6 +1000,10 @@ def _expectation_spans(text: str, at: int) -> tuple[list[tuple[int, int]], int |
     if name:
         spans.append((at, name.end() - 2))
         at = name.end()
+    elif CUT_CHECK_NAME_RE.fullmatch(text, at):
+        # A check name a trim cut before its ": ".
+        spans.append((at, len(text)))
+        return spans, None
     label = next((lab for lab in EXPECTATION_LABELS if text.startswith(lab, at)), None)
     if label is None:
         return spans, at
@@ -995,7 +1011,7 @@ def _expectation_spans(text: str, at: int) -> tuple[list[tuple[int, int]], int |
     while i < len(text) and not text.startswith(": [", i):
         if text[i] == ";":
             return spans, i
-        if text[i] in "'\"":
+        if _opens_literal(text, i):
             end = _literal_end(text, i)
             if end is None:
                 spans.append((i, len(text)))

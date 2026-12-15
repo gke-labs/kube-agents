@@ -1230,7 +1230,7 @@ class StoredIdsNoteTest(unittest.TestCase):
 
 
 class StormFromHarnessTextTest(unittest.TestCase):
-    """#9554: a storm is read from the harness's and scorer's text, never what a case wrote."""
+    """#9554: in a graded reason, the report and ledger verifiers' expectation lists and the check names are not read for storm wording."""
 
     P = "VerificationCorrectness=0.0 (floor 1.0) -- "
     GITOPS = P + "triage-names-the-drifted-key: required phrases absent from the report: ['rate-limit-per-minute']"
@@ -1281,6 +1281,23 @@ class StormFromHarnessTextTest(unittest.TestCase):
             reason = self.P + "t: required phrases absent from the report: " + broken
             self.assertEqual(self.kind(reason), "storm" if "rate" in broken else "fail", reason)
             self.assertEqual(classify.EXPECTATION_PARSE_FAILURES["count"], before + 1)
+
+    def test_a_prose_apostrophe_does_not_open_a_literal(self):
+        """A ledger surface's possessive, and an earlier clause's `agent's`, are prose."""
+        for reason in (
+            self.P + "l: required phrases absent from the 3 finding id(s) in evals#1's audit block: ['apiserver-429-rate-limit.seeded-a']",
+            self.P + "a: the agent's reply was empty; triage: required phrases absent from the report: ['rate-limit-per-minute']",
+        ):
+            self.assertEqual(self.kind(reason), "fail", reason)
+
+    def test_a_token_after_a_verifiers_own_join_is_not_a_check_name(self):
+        """Only a lowercase case-entry name is dropped; harness wording that looks like `TOKEN: ` stays."""
+        self.assertEqual(self.kind(self.P + "reply-gate: reply failed check; RESOURCE_EXHAUSTED: model quota exceeded"), "storm")
+
+    def test_a_check_name_a_trim_cut_before_its_colon_is_dropped(self):
+        whole = self.P + "c1: required phrases absent from the report: ['0123456789']; apiserver-429-rate-limit: required phrases absent from the report: ['x']"
+        self.assertEqual(self.kind(whole), "fail")
+        self.assertEqual(self.kind(whole[:128]), "fail")
 
     def test_an_ungraded_reason_is_read_whole(self):
         harness = "the agent's model call hit 'rate limit' (HTTP 429) before it answered"
