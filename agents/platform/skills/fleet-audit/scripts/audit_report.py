@@ -23812,8 +23812,14 @@ RECORD_REASON_CHARS = 300
 # A delegated cluster no usable record covered. Which result was meant for it
 # isn't known when its record is refused, so the refusals are logged apart.
 RECORD_MISSING_REASON = "no usable findings record came back from its child task"
-# A cluster more than one child's record named: neither is used.
-RECORD_CONTESTED_TEXT = "more than one child's record named {cluster!r}, so neither was used"
+# A cluster `--record-file` names twice: neither result is used.
+RECORD_CONTESTED_TEXT = "--record-file names {cluster!r} more than once, so neither result was used"
+# `--record-file`'s cluster, spelled as the child's scope entry names it
+# (`<project>/<location>/<cluster>`, the delegate call's parameters), as
+# fleet_drift.py's --vote-records and upgrade_retrospective.py's
+# --merge-reviews take theirs.
+_RECORD_FILE_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+RECORD_FILE_TARGET = re.compile(rf"\A{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}\Z")
 RECORD_SPLIT_HINT = (
     "Split it: give a long scope entry's checks_run over more `record --scope` calls for the same "
     "cluster (each extends the last), and keep each finding's excerpt to what shows the problem."
@@ -23998,24 +24004,43 @@ def _record_clusters(record: dict) -> list[str]:
     return names + [str(e.get("cluster")) for e in record["skipped"] if isinstance(e, dict)]
 
 
+def parse_record_file_pairs(pairs: list[str]) -> list[tuple[str, str]]:
+    """`--record-file`'s `<project>/<location>/<cluster>=<path>` pairs, as
+    (cluster, path). An empty path is a delegated cluster whose child saved
+    no result (it never started), listed as skipped."""
+    out = []
+    for pair in pairs:
+        target, sep, path = pair.partition("=")
+        if not sep or not RECORD_FILE_TARGET.match(target):
+            raise ValidationError(f"--record-file takes PROJECT/LOCATION/CLUSTER=PATH, not {pair[:200]!r}")
+        out.append((target, path))
+    return out
+
+
 def assemble_document(
-    results: list[tuple[str, str]], own: dict | None, audit_id: str, expected: list[str]
+    results: list[tuple[str, str, str]], own: dict | None, audit_id: str
 ) -> tuple[dict, list[str]]:
     """The findings document merged from the children's saved results
-    (`(path, text)` pairs) and the parent's own record, plus one line per
-    record refused or entry dropped.
+    (`(cluster, path, text)`, one per delegated cluster) and the parent's own
+    record, plus one line per record refused or entry dropped.
 
-    Each record covers the one cluster its child was delegated, and only a
-    cluster in `expected`. A record is bound to no path, since the parent
-    can't tell the worker's files apart by cluster, so a cluster two records
-    name is taken from neither: a child that names a sibling's cluster can
-    leave it uninspected, which the report says, but can't stand in for it.
-    A refused record adds nothing, and every expected cluster no record
-    covers goes to `scope.skipped` with the reason."""
+    Each result is bound to the cluster the parent delegated it: its record
+    must cover exactly that cluster, so a child can't stand in for a sibling.
+    A cluster named twice is taken from neither result. A refused record adds
+    nothing, and every delegated cluster no record covers goes to
+    `scope.skipped` with the reason."""
     merged = empty_record(audit_id)
     refused: list[str] = []
     accepted: list[tuple[str, str, dict]] = []
-    for path, text in results:
+    expected = list(dict.fromkeys(target for target, _, _ in results))
+    claims: dict[str, int] = {}
+    for target, _, _ in results:
+        claims[target] = claims.get(target, 0) + 1
+    contested = {target for target, n in claims.items() if n > 1}
+    for target, path, text in results:
+        if target in contested:
+            refused.append(f"{path}: {RECORD_CONTESTED_TEXT.format(cluster=target[:80])}")
+            continue
         record, reason = parse_record(text, audit_id)
         if record is not None:
             try:
@@ -24030,24 +24055,16 @@ def assemble_document(
                 # Validation binds these to the record's scope entry; a record
                 # with none could name any cluster in them.
                 record, reason = None, "the record skips its cluster but carries findings, declared or resolved entries"
-            elif names[0] not in expected:
-                record, reason = None, f"the record names {names[0][:80]!r}, which was not delegated"
+            elif names[0] != target:
+                record, reason = None, f"the record names {names[0][:80]!r}, not {target!r}, the cluster this result was delegated"
         if record is None:
             refused.append(f"{path}: {reason[:RECORD_REASON_CHARS]}")
             continue
         accepted.append((path, names[0], record))
-    claims: dict[str, int] = {}
-    for _, name, _ in accepted:
-        claims[name] = claims.get(name, 0) + 1
-    contested: set[str] = set()
-    for path, name, record in accepted:
-        if claims[name] > 1:
-            refused.append(f"{path}: {RECORD_CONTESTED_TEXT.format(cluster=name[:80])}")
-            contested.add(name)
-            continue
+    for _, _, record in accepted:
         for part in RECORD_PARTS:
             merged[part].extend(record[part])
-    covered = {name for _, name, _ in accepted if name not in contested}
+    covered = {name for _, name, _ in accepted}
     own_skipped = {e["cluster"] for e in own["skipped"]} if own is not None else set()
     for name in expected:
         if name in contested:
@@ -24201,10 +24218,7 @@ def handle_assemble(args: argparse.Namespace) -> None:
     own = load_record_file(args.own_records, audit_id) if args.own_records else None
     if own is not None and (own["clusters"] or own["findings"]):
         raise ValidationError("--own-records: the parent's own record must carry no scope entry or finding; those come from the children's records")
-    if args.manifest_file and args.expect_cluster:
-        raise ValidationError("--expect-cluster: only with --record-file; a manifest names its own clusters")
-    if args.record_file and not args.expect_cluster:
-        raise ValidationError("--expect-cluster: required with --record-file, once per cluster a child was delegated")
+    pairs = parse_record_file_pairs(args.record_file) if args.record_file else []
     out = Path(args.out or findings_path_for(audit_id))
     if not args.overwrite and _assembled_has_fills(out):
         raise SystemExit(
@@ -24216,12 +24230,15 @@ def handle_assemble(args: argparse.Namespace) -> None:
         refused = merge_own_record(document, own) if own is not None else []
     else:
         results = []
-        for path in args.record_file or []:
+        for target, path in pairs:
+            if not path:
+                results.append((target, f"{target} (no saved result)", ""))
+                continue
             try:
-                results.append((path, Path(path).read_text(encoding="utf-8")))
+                results.append((target, path, Path(path).read_text(encoding="utf-8")))
             except (OSError, UnicodeDecodeError) as exc:
-                results.append((path, f"(unreadable: {exc})"))
-        document, refused = assemble_document(results, own, audit_id, list(args.expect_cluster or []))
+                results.append((target, path, f"(unreadable: {exc})"))
+        document, refused = assemble_document(results, own, audit_id)
     for line in refused:
         log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
     validate_findings(_with_pending_recommendations(document), audit_id)
@@ -29871,9 +29888,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     assemble_parser.add_argument("--audit", required=True, help="Audit id.")
     assemble_source = assemble_parser.add_mutually_exclusive_group(required=True)
-    assemble_source.add_argument("--record-file", action="append", metavar="PATH", help="A child's saved result (the delivery's `Saved verbatim to` path). Repeat per child.")
+    assemble_source.add_argument("--record-file", action="append", metavar="PROJECT/LOCATION/CLUSTER=PATH", help="A cluster the parent delegated and its child's saved result (the delivery's `Saved verbatim to` path); the record must cover that cluster, and a delegated cluster with no usable record is listed as skipped. Repeat per delegated cluster, a failed child's included.")
     assemble_source.add_argument("--manifest-file", metavar="PATH", help="A collector manifest, drafted as `draft` does.")
-    assemble_parser.add_argument("--expect-cluster", action="append", metavar="NAME", help="A cluster a child was delegated, spelled exactly as its scope entry names it; one no usable record covers is listed as skipped. Repeat per cluster. Required with --record-file.")
     assemble_parser.add_argument("--own-records", metavar="PATH", help="The parent's own working record (skipped, declared, resolved, searched), built with `record`.")
     assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
     assemble_parser.add_argument("--overwrite", action="store_true", help="Replace an assembled document whose recommendations `fill` already wrote.")

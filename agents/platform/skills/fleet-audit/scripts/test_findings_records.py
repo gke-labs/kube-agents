@@ -90,16 +90,16 @@ class RecordsTest(unittest.TestCase):
     # record
 
     def test_a_record_is_built_one_item_per_call_and_sealed(self):
-        saved = self.child_result("prod-a", [finding("prod-a")])
+        saved = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
         record, reason = audit_report.parse_record(saved.read_text(), AUDIT)
         self.assertEqual(reason, "")
-        self.assertEqual([c["name"] for c in record["clusters"]], ["prod-a"])
+        self.assertEqual([c["name"] for c in record["clusters"]], ["acme-prod/us-east1/prod-a"])
         self.assertEqual(len(record["findings"]), 1)
 
     def test_an_item_over_the_cap_is_refused_with_how_to_split_it(self):
         path = self.dir / "rec.json"
-        self.assertEqual(self.record(path, "scope", scope("prod-a"))[0], 0)
-        big = finding("prod-a")
+        self.assertEqual(self.record(path, "scope", scope("acme-prod/us-east1/prod-a"))[0], 0)
+        big = finding("acme-prod/us-east1/prod-a")
         big["evidence"]["excerpt"] = "x" * audit_report.RECORD_ITEM_MAX_BYTES
         rc, _, err = self.record(path, "finding", big)
         self.assertEqual(rc, 2)
@@ -109,14 +109,14 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(audit_report.load_record_file(str(path), AUDIT)["findings"], [])
 
     def test_a_finding_before_its_scope_entry_is_refused(self):
-        rc, _, err = self.record(self.dir / "rec.json", "finding", finding("prod-a"))
+        rc, _, err = self.record(self.dir / "rec.json", "finding", finding("acme-prod/us-east1/prod-a"))
         self.assertEqual(rc, 2)
         self.assertIn("scope entry first", err)
 
     def test_an_invalid_finding_is_refused_at_record_time(self):
         path = self.dir / "rec.json"
-        self.record(path, "scope", scope("prod-a"))
-        bad = finding("prod-a")
+        self.record(path, "scope", scope("acme-prod/us-east1/prod-a"))
+        bad = finding("acme-prod/us-east1/prod-a")
         bad["check"] = "not-a-check"
         rc, _, err = self.record(path, "finding", bad)
         self.assertEqual(rc, 2)
@@ -125,8 +125,8 @@ class RecordsTest(unittest.TestCase):
     def test_a_second_scope_entry_for_a_cluster_adds_its_checks(self):
         checks = list(audit_report.audit_checks(AUDIT))
         path = self.dir / "rec.json"
-        self.assertEqual(self.record(path, "scope", scope("prod-a", checks[:1]))[0], 0)
-        self.assertEqual(self.record(path, "scope", scope("prod-a", checks[1:]))[0], 0)
+        self.assertEqual(self.record(path, "scope", scope("acme-prod/us-east1/prod-a", checks[:1]))[0], 0)
+        self.assertEqual(self.record(path, "scope", scope("acme-prod/us-east1/prod-a", checks[1:]))[0], 0)
         record = audit_report.load_record_file(str(path), AUDIT)
         self.assertEqual(len(record["clusters"]), 1)
         self.assertEqual([e["check"] for e in record["clusters"][0]["checks_run"]], checks)
@@ -140,45 +140,44 @@ class RecordsTest(unittest.TestCase):
     # parse
 
     def test_a_record_changed_on_the_way_fails_its_digest(self):
-        saved = self.child_result("prod-a", [finding("prod-a")])
+        saved = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
         text = saved.read_text().replace("payments", "paymentz")
         record, reason = audit_report.parse_record(text, AUDIT)
         self.assertIsNone(record)
         self.assertIn("digest", reason)
 
     def test_a_record_cut_short_is_refused(self):
-        saved = self.child_result("prod-a", [finding("prod-a")])
+        saved = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
         record, reason = audit_report.parse_record(saved.read_text()[:-40], AUDIT)
         self.assertIsNone(record)
         self.assertIn("not JSON", reason)
 
     def test_another_audits_record_is_refused(self):
-        saved = self.child_result("prod-a")
+        saved = self.child_result("acme-prod/us-east1/prod-a")
         record, reason = audit_report.parse_record(saved.read_text(), "obtainability-audit")
         self.assertIsNone(record)
         self.assertIn("not 'obtainability-audit'", reason)
 
     # assemble
 
-    def assemble(self, files, expect=(), own=None):
+    def assemble(self, pairs, own=None):
+        """`assemble` over `(cluster, saved result)` pairs."""
         out = self.dir / "findings.json"
         argv = ["assemble", "--audit", AUDIT, "--out", str(out)]
-        for f in files:
-            argv += ["--record-file", str(f)]
-        for name in expect:
-            argv += ["--expect-cluster", name]
+        for name, f in pairs:
+            argv += ["--record-file", f"{name}={f}"]
         if own is not None:
             argv += ["--own-records", str(own)]
         rc, _, err = self.run_cmd(argv)
         return rc, out, err
 
     def test_assemble_merges_the_childrens_records_into_a_valid_document(self):
-        a = self.child_result("prod-a", [finding("prod-a")])
-        b = self.child_result("prod-b")
-        rc, out, err = self.assemble([a, b], expect=["prod-a", "prod-b"])
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
+        b = self.child_result("acme-prod/us-east1/prod-b")
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", a), ("acme-prod/us-east1/prod-b", b)])
         self.assertEqual(rc, 0, err)
         document = json.loads(out.read_text())
-        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["prod-a", "prod-b"])
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"])
         self.assertEqual(len(document["findings"]), 1)
         # Filled by the child: nothing left to fill, and finish's own check passes.
         self.assertIn("Nothing to fill", err)
@@ -186,77 +185,99 @@ class RecordsTest(unittest.TestCase):
         audit_report.check_assembled(str(out))
 
     def test_a_refused_record_leaves_its_cluster_skipped_with_the_reason_logged(self):
-        a = self.child_result("prod-a")
-        b = self.child_result("prod-b")
-        b.write_text(b.read_text().replace("prod-b", "prod-c"), encoding="utf-8")
-        rc, out, err = self.assemble([a, b], expect=["prod-a", "prod-b"])
+        a = self.child_result("acme-prod/us-east1/prod-a")
+        b = self.child_result("acme-prod/us-east1/prod-b")
+        b.write_text(b.read_text().replace("acme-prod/us-east1/prod-b", "acme-prod/us-east1/prod-c"), encoding="utf-8")
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", a), ("acme-prod/us-east1/prod-b", b)])
         self.assertEqual(rc, 0, err)
         self.assertIn("digest", err)
         document = json.loads(out.read_text())
-        self.assertEqual(document["scope"]["skipped"], [{"cluster": "prod-b", "reason": audit_report.RECORD_MISSING_REASON}])
+        self.assertEqual(document["scope"]["skipped"], [{"cluster": "acme-prod/us-east1/prod-b", "reason": audit_report.RECORD_MISSING_REASON}])
 
-    def test_a_record_naming_a_cluster_not_delegated_is_refused(self):
-        a = self.child_result("prod-a")
-        z = self.child_result("prod-z")
-        rc, out, err = self.assemble([a, z], expect=["prod-a"])
+    def test_a_record_naming_another_cluster_than_its_pair_is_refused(self):
+        a = self.child_result("acme-prod/us-east1/prod-a")
+        z = self.child_result("acme-prod/us-east1/prod-z")
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", a), ("acme-prod/us-east1/prod-b", z)])
         self.assertEqual(rc, 0, err)
-        self.assertIn("was not delegated", err)
-        self.assertEqual([c["name"] for c in json.loads(out.read_text())["scope"]["clusters"]], ["prod-a"])
+        self.assertIn("names 'acme-prod/us-east1/prod-z', not 'acme-prod/us-east1/prod-b'", err)
+        document = json.loads(out.read_text())
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["acme-prod/us-east1/prod-a"])
+        self.assertEqual(document["scope"]["skipped"], [{"cluster": "acme-prod/us-east1/prod-b", "reason": audit_report.RECORD_MISSING_REASON}])
 
-    def test_a_cluster_two_records_name_is_taken_from_neither(self):
-        a = self.child_result("prod-a", [finding("prod-a")])
-        b = self.child_result("prod-b")
+    def test_a_child_naming_its_siblings_cluster_cannot_stand_in_for_it(self):
+        # The sibling's own result is bound to prod-a, so the copy under
+        # prod-b's pair is refused and prod-a still comes from its own child.
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", a), ("acme-prod/us-east1/prod-b", a)])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["acme-prod/us-east1/prod-a"])
+        self.assertEqual(len(document["findings"]), 1)
+        self.assertEqual([e["cluster"] for e in document["scope"]["skipped"]], ["acme-prod/us-east1/prod-b"])
+
+    def test_a_cluster_named_twice_is_taken_from_neither_result(self):
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
+        b = self.child_result("acme-prod/us-east1/prod-b")
         # A second child claims prod-a too (a sibling's cluster).
         rogue = self.dir / "rogue.txt"
         rogue.write_text(a.read_text(), encoding="utf-8")
-        rc, out, err = self.assemble([a, b, rogue], expect=["prod-a", "prod-b"])
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", a), ("acme-prod/us-east1/prod-b", b), ("acme-prod/us-east1/prod-a", rogue)])
         self.assertEqual(rc, 0, err)
-        self.assertIn("more than one child's record named 'prod-a'", err)
+        self.assertIn("names 'acme-prod/us-east1/prod-a' more than once", err)
         document = json.loads(out.read_text())
-        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["prod-b"])
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["acme-prod/us-east1/prod-b"])
         self.assertEqual(document["findings"], [])
-        self.assertEqual([e["cluster"] for e in document["scope"]["skipped"]], ["prod-a"])
+        self.assertEqual([e["cluster"] for e in document["scope"]["skipped"]], ["acme-prod/us-east1/prod-a"])
 
     def test_a_record_covering_two_clusters_is_refused(self):
         path = self.dir / "two.json"
-        self.record(path, "scope", scope("prod-a"))
-        self.record(path, "skipped", {"cluster": "prod-b", "reason": "control plane unreachable"})
+        self.record(path, "scope", scope("acme-prod/us-east1/prod-a"))
+        self.record(path, "skipped", {"cluster": "acme-prod/us-east1/prod-b", "reason": "control plane unreachable"})
         rc, out, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(path), "--seal"])
         self.assertEqual(rc, 2)
         self.assertIn("this one names 2", err)
         # Sealed by hand anyway, assemble refuses it too.
         saved = self.dir / "two.txt"
         saved.write_text(audit_report.seal_record(audit_report.load_record_file(str(path), AUDIT)), encoding="utf-8")
-        a2 = self.child_result("prod-c")
-        rc, out, err = self.assemble([saved, a2], expect=["prod-a", "prod-b", "prod-c"])
+        a2 = self.child_result("acme-prod/us-east1/prod-c")
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", saved), ("acme-prod/us-east1/prod-c", a2)])
         self.assertEqual(rc, 0, err)
         self.assertIn("names 2 clusters", err)
 
     def test_a_skipped_only_record_carrying_a_resolved_entry_is_refused(self):
         path = self.dir / "skip.json"
-        self.record(path, "skipped", {"cluster": "prod-b", "reason": "control plane unreachable"})
+        self.record(path, "skipped", {"cluster": "acme-prod/us-east1/prod-b", "reason": "control plane unreachable"})
         # validate_record lets a cluster-less record carry resolved entries
         # (the parent's own record does); a child's is refused at assemble.
-        self.record(path, "resolved", {"check": "netpol-missing", "cluster": "prod-a", "namespace": "payments",
+        self.record(path, "resolved", {"check": "netpol-missing", "cluster": "acme-prod/us-east1/prod-a", "namespace": "payments",
                                        "object": "Namespace/payments", "reason": "Re-ran the check; the object is gone."})
         saved = self.dir / "skip.txt"
         saved.write_text(audit_report.seal_record(audit_report.load_record_file(str(path), AUDIT)), encoding="utf-8")
-        a = self.child_result("prod-a")
-        rc, out, err = self.assemble([a, saved], expect=["prod-a", "prod-b"])
+        a = self.child_result("acme-prod/us-east1/prod-a")
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", a), ("acme-prod/us-east1/prod-b", saved)])
         self.assertEqual(rc, 0, err)
         self.assertIn("skips its cluster but carries", err)
         self.assertEqual(json.loads(out.read_text())["resolved_because"], [])
 
-    def test_record_file_without_expect_cluster_is_refused(self):
-        a = self.child_result("prod-a")
-        rc, _, err = self.assemble([a])
-        self.assertEqual(rc, 2)
-        self.assertIn("--expect-cluster: required", err)
+    def test_a_record_file_without_its_cluster_is_refused(self):
+        a = self.child_result("acme-prod/us-east1/prod-a")
+        for bad in (str(a), f"prod-a={a}", f"Acme/us-east1/prod-a={a}"):
+            rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "f.json"), "--record-file", bad])
+            self.assertEqual(rc, 2, bad)
+            self.assertIn("--record-file takes PROJECT/LOCATION/CLUSTER=PATH", err)
+
+    def test_a_delegated_cluster_with_no_saved_result_is_skipped(self):
+        # A child that never started has no saved file: its pair names the
+        # cluster with an empty path, and the cluster is listed as skipped.
+        a = self.child_result("acme-prod/us-east1/prod-a")
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", a), ("acme-prod/us-east1/prod-b", "")])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out.read_text())["scope"]["skipped"], [{"cluster": "acme-prod/us-east1/prod-b", "reason": audit_report.RECORD_MISSING_REASON}])
 
     def test_no_usable_record_at_all_writes_nothing(self):
         bad = self.dir / "bad.txt"
         bad.write_text("I could not finish.", encoding="utf-8")
-        rc, out, err = self.assemble([bad], expect=["prod-a"])
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", bad)])
         self.assertEqual(rc, 2)
         self.assertIn("scope.clusters", err)
         self.assertFalse(out.exists())
@@ -264,16 +285,16 @@ class RecordsTest(unittest.TestCase):
     def test_the_parents_own_record_adds_skipped_and_searched(self):
         own = self.dir / "own.json"
         self.assertEqual(self.record(own, "skipped", {"cluster": "dr-west", "reason": "control plane unreachable"})[0], 0)
-        a = self.child_result("prod-a")
-        rc, out, err = self.assemble([a], expect=["prod-a"], own=own)
+        a = self.child_result("acme-prod/us-east1/prod-a")
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", a)], own=own)
         self.assertEqual(rc, 0, err)
         self.assertIn({"cluster": "dr-west", "reason": "control plane unreachable"}, json.loads(out.read_text())["scope"]["skipped"])
 
     # fill
 
     def test_fill_writes_one_recommendation_per_call_and_keeps_the_digest(self):
-        a = self.child_result("prod-a", [finding("prod-a", "payments", recommendation=False), finding("prod-a", "web", recommendation=False)])
-        rc, out, err = self.assemble([a], expect=["prod-a"])
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a", "payments", recommendation=False), finding("acme-prod/us-east1/prod-a", "web", recommendation=False)])
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", a)])
         self.assertEqual(rc, 0, err)
         ids = [audit_report._shorten_id(audit_report.derive_finding_id(f)) for f in json.loads(out.read_text())["findings"]]
         self.assertIn(ids[0], err)
@@ -292,8 +313,8 @@ class RecordsTest(unittest.TestCase):
         audit_report.check_assembled(str(out))
 
     def test_fill_refuses_a_document_edited_by_hand(self):
-        a = self.child_result("prod-a", [finding("prod-a", recommendation=False)])
-        _, out, _ = self.assemble([a], expect=["prod-a"])
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a", recommendation=False)])
+        _, out, _ = self.assemble([("acme-prod/us-east1/prod-a", a)])
         out.write_text(out.read_text().replace("unrestricted", "open"), encoding="utf-8")
         rc, _, err = self.run_cmd(
             ["fill", "--audit", AUDIT, "--findings-file", str(out), "--finding", "x",
@@ -303,8 +324,8 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("changed after `assemble` or `fill` wrote it", err)
 
     def test_fill_refuses_an_unknown_finding_and_lists_what_is_left(self):
-        a = self.child_result("prod-a", [finding("prod-a", recommendation=False)])
-        _, out, _ = self.assemble([a], expect=["prod-a"])
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a", recommendation=False)])
+        _, out, _ = self.assemble([("acme-prod/us-east1/prod-a", a)])
         rc, _, err = self.run_cmd(
             ["fill", "--audit", AUDIT, "--findings-file", str(out), "--finding", "nope",
              "--action", "a", "--rationale", "b", "--risk", "c"]
@@ -313,8 +334,8 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("Still to fill: netpol-missing", err)
 
     def test_fill_refuses_a_field_over_the_text_cap(self):
-        a = self.child_result("prod-a", [finding("prod-a", recommendation=False)])
-        _, out, err = self.assemble([a], expect=["prod-a"])
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a", recommendation=False)])
+        _, out, err = self.assemble([("acme-prod/us-east1/prod-a", a)])
         fid = audit_report._shorten_id(audit_report.derive_finding_id(json.loads(out.read_text())["findings"][0]))
         rc, _, err = self.run_cmd(
             ["fill", "--audit", AUDIT, "--findings-file", str(out), "--finding", fid,
@@ -354,7 +375,7 @@ class RecordsTest(unittest.TestCase):
     # review gaps
 
     def test_a_result_with_two_record_lines_is_refused(self):
-        saved = self.child_result("prod-a")
+        saved = self.child_result("acme-prod/us-east1/prod-a")
         line = [l for l in saved.read_text().splitlines() if l.startswith(audit_report.RECORD_PREFIX)][0]
         record, reason = audit_report.parse_record(saved.read_text() + line + "\n", AUDIT)
         self.assertIsNone(record)
@@ -371,8 +392,8 @@ class RecordsTest(unittest.TestCase):
         text = audit_report.RECORD_PREFIX + audit_report._record_canonical({**body, "digest": audit_report._record_digest(body)})
         bad = self.dir / "empty.txt"
         bad.write_text(text, encoding="utf-8")
-        a = self.child_result("prod-a")
-        rc, _, err = self.assemble([a, bad], expect=["prod-a"])
+        a = self.child_result("acme-prod/us-east1/prod-a")
+        rc, _, err = self.assemble([("acme-prod/us-east1/prod-a", a), ("acme-prod/us-east1/prod-b", bad)])
         self.assertEqual(rc, 0, err)
         self.assertIn("names 0 clusters", err)
 
@@ -380,12 +401,12 @@ class RecordsTest(unittest.TestCase):
         bad = self.dir / "bad.txt"
         bad.write_text("x", encoding="utf-8")
         with mock.patch.object(audit_report, "parse_record", return_value=(None, "r" * 1000)):
-            _, refused = audit_report.assemble_document([(str(bad), "x")], None, AUDIT, ["prod-a"])
+            _, refused = audit_report.assemble_document([("acme-prod/us-east1/prod-a", str(bad), "x")], None, AUDIT)
         self.assertEqual(len(refused[0]), len(str(bad)) + 2 + audit_report.RECORD_REASON_CHARS)
 
     def test_a_skipped_cluster_recorded_twice_is_refused_at_record_time(self):
         path = self.dir / "rec.json"
-        item = {"cluster": "prod-a", "reason": "control plane unreachable"}
+        item = {"cluster": "acme-prod/us-east1/prod-a", "reason": "control plane unreachable"}
         self.assertEqual(self.record(path, "skipped", item)[0], 0)
         rc, _, err = self.record(path, "skipped", item)
         self.assertEqual(rc, 2)
@@ -393,8 +414,8 @@ class RecordsTest(unittest.TestCase):
 
     def test_a_scope_entry_whose_fields_differ_is_refused(self):
         path = self.dir / "rec.json"
-        self.record(path, "scope", scope("prod-a"))
-        other = scope("prod-a")
+        self.record(path, "scope", scope("acme-prod/us-east1/prod-a"))
+        other = scope("acme-prod/us-east1/prod-a")
         other["location"] = "europe-west1"
         rc, _, err = self.record(path, "scope", other)
         self.assertEqual(rc, 2)
@@ -411,59 +432,59 @@ class RecordsTest(unittest.TestCase):
 
     def test_the_parents_own_skipped_wins_over_a_missing_child_and_loses_to_a_child_record(self):
         own = self.dir / "own.json"
-        self.record(own, "skipped", {"cluster": "prod-b", "reason": "the parent could not delegate it"})
-        self.record(own, "skipped", {"cluster": "prod-a", "reason": "stale guess"})
-        a = self.child_result("prod-a")
-        rc, out, err = self.assemble([a], expect=["prod-a", "prod-b"], own=own)
+        self.record(own, "skipped", {"cluster": "acme-prod/us-east1/prod-b", "reason": "the parent could not delegate it"})
+        self.record(own, "skipped", {"cluster": "acme-prod/us-east1/prod-a", "reason": "stale guess"})
+        a = self.child_result("acme-prod/us-east1/prod-a")
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", a), ("acme-prod/us-east1/prod-b", "")], own=own)
         self.assertEqual(rc, 0, err)
-        self.assertIn("skipped 'prod-a' dropped", err)
-        self.assertEqual(json.loads(out.read_text())["scope"]["skipped"], [{"cluster": "prod-b", "reason": "the parent could not delegate it"}])
+        self.assertIn("skipped 'acme-prod/us-east1/prod-a' dropped", err)
+        self.assertEqual(json.loads(out.read_text())["scope"]["skipped"], [{"cluster": "acme-prod/us-east1/prod-b", "reason": "the parent could not delegate it"}])
 
     def test_the_parents_resolved_entry_for_a_refused_cluster_is_dropped_not_fatal(self):
         own = self.dir / "own.json"
-        resolved = {"check": "netpol-missing", "cluster": "prod-b", "namespace": "payments", "object": "Namespace/payments",
+        resolved = {"check": "netpol-missing", "cluster": "acme-prod/us-east1/prod-b", "namespace": "payments", "object": "Namespace/payments",
                     "reason": "Re-ran the check on this cluster; the object is gone from the listing."}
-        kept = dict(resolved, cluster="prod-a")
+        kept = dict(resolved, cluster="acme-prod/us-east1/prod-a")
         self.assertEqual(self.record(own, "resolved", resolved)[0], 0)
         self.assertEqual(self.record(own, "resolved", kept)[0], 0)
-        a = self.child_result("prod-a")
-        rc, out, err = self.assemble([a], expect=["prod-a", "prod-b"], own=own)
+        a = self.child_result("acme-prod/us-east1/prod-a")
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", a), ("acme-prod/us-east1/prod-b", "")], own=own)
         self.assertEqual(rc, 0, err)
-        self.assertIn("resolved_because entry for 'prod-b' dropped", err)
+        self.assertIn("resolved_because entry for 'acme-prod/us-east1/prod-b' dropped", err)
         self.assertEqual(json.loads(out.read_text())["resolved_because"], [kept])
 
     def test_own_records_with_a_scope_entry_are_refused(self):
         own = self.dir / "own.json"
-        self.record(own, "scope", scope("prod-a"))
-        a = self.child_result("prod-a")
-        rc, _, err = self.assemble([a], expect=["prod-a"], own=own)
+        self.record(own, "scope", scope("acme-prod/us-east1/prod-a"))
+        a = self.child_result("acme-prod/us-east1/prod-a")
+        rc, _, err = self.assemble([("acme-prod/us-east1/prod-a", a)], own=own)
         self.assertEqual(rc, 2)
         self.assertIn("must carry no scope entry", err)
 
     def test_a_second_assemble_refuses_to_erase_fills_without_overwrite(self):
-        a = self.child_result("prod-a", [finding("prod-a", recommendation=False)])
-        _, out, _ = self.assemble([a], expect=["prod-a"])
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a", recommendation=False)])
+        _, out, _ = self.assemble([("acme-prod/us-east1/prod-a", a)])
         fid = audit_report._shorten_id(audit_report.derive_finding_id(json.loads(out.read_text())["findings"][0]))
         self.assertEqual(self.fill(out, fid)[0], 0)
         with self.assertRaises(SystemExit) as refused:
-            self.assemble([a], expect=["prod-a"])
+            self.assemble([("acme-prod/us-east1/prod-a", a)])
         self.assertIn("--overwrite", str(refused.exception))
         self.assertIn("Apply a default-deny policy.", out.read_text())
-        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--record-file", str(a), "--expect-cluster", "prod-a", "--overwrite"])
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--record-file", f"acme-prod/us-east1/prod-a={a}", "--overwrite"])
         self.assertEqual(rc, 0, err)
         self.assertNotIn("Apply a default-deny policy.", out.read_text())
 
     def test_fill_refuses_an_empty_field(self):
-        a = self.child_result("prod-a", [finding("prod-a", recommendation=False)])
-        _, out, _ = self.assemble([a], expect=["prod-a"])
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a", recommendation=False)])
+        _, out, _ = self.assemble([("acme-prod/us-east1/prod-a", a)])
         fid = audit_report._shorten_id(audit_report.derive_finding_id(json.loads(out.read_text())["findings"][0]))
         rc, _, err = self.fill(out, fid, action=" ")
         self.assertEqual(rc, 2)
         self.assertIn("--action: required", err)
 
     def test_fill_writes_the_remediation_and_caps_its_note(self):
-        a = self.child_result("prod-a", [finding("prod-a", recommendation=False)])
-        _, out, _ = self.assemble([a], expect=["prod-a"])
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a", recommendation=False)])
+        _, out, _ = self.assemble([("acme-prod/us-east1/prod-a", a)])
         fid = audit_report._shorten_id(audit_report.derive_finding_id(json.loads(out.read_text())["findings"][0]))
         rc, _, err = self.fill(out, fid, extra=["--remediation-note", "n" * (audit_report.MAX_NOTE_CHARS + 1)])
         self.assertEqual(rc, 2)
@@ -521,12 +542,14 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("skipped 'acme/us-west1/dr-west' dropped", err)
         audit_report.check_assembled(str(out))
 
-    def test_expect_cluster_is_refused_with_a_manifest(self):
+    def test_record_file_is_refused_with_a_manifest(self):
         path, name = self.manifest_file()
-        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--manifest-file", str(path), "--expect-cluster", name,
-                                   "--out", str(self.dir / "f.json")])
-        self.assertEqual(rc, 2)
-        self.assertIn("only with --record-file", err)
+        a = self.child_result("acme-prod/us-east1/prod-a")
+        with self.assertRaises(SystemExit) as refused, contextlib.redirect_stderr(io.StringIO()) as err:
+            audit_report.main(["assemble", "--audit", AUDIT, "--manifest-file", str(path),
+                               "--record-file", f"acme-prod/us-east1/prod-a={a}", "--out", str(self.dir / "f.json")])
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn("not allowed with argument", err.getvalue())
 
 
 if __name__ == "__main__":
