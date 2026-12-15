@@ -17,6 +17,8 @@
 #     A2A_GATEWAY_POD_POLICY env is set from too.
 #   - templates/web-console-cr-admission-policy.yaml is config/admission/web-console-cr-policy.yaml,
 #     verbatim, wrapped in the kube-agents.webConsoleCRPolicyEnabled helper.
+#   - templates/agentschedule-provenance-admission-policy.yaml is config/admission/agentschedule-provenance-policy.yaml
+#     under the admission values gate, with the chart's operator identity substituted.
 #   - templates/agentschedule-builtin-admission-policy.yaml is config/admission/agentschedule-builtin-policy.yaml
 #     under the admission values gate, with the chart's operator identity substituted for the
 #     second of its operator usernames, as for the agent RBAC policy.
@@ -63,6 +65,8 @@ readonly SCHEDULE_BUILTIN_VAP_SRC=k8s-operator/config/admission/agentschedule-bu
 readonly SCHEDULE_BUILTIN_VAP_TPL=charts/kube-agents/templates/agentschedule-builtin-admission-policy.yaml
 readonly OPERATOR_RBAC_VAP_SRC=k8s-operator/config/admission/operator-rbac-policy.yaml
 readonly OPERATOR_RBAC_VAP_TPL=charts/kube-agents/templates/operator-rbac-admission-policy.yaml
+readonly SCHEDULE_PROVENANCE_VAP_SRC=k8s-operator/config/admission/agentschedule-provenance-policy.yaml
+readonly SCHEDULE_PROVENANCE_VAP_TPL=charts/kube-agents/templates/agentschedule-provenance-admission-policy.yaml
 readonly SCHEDULE_CREATOR_VAP_SRC=k8s-operator/config/admission/agentschedule-creator-policy.yaml
 readonly SCHEDULE_CREATOR_VAP_TPL=charts/kube-agents/templates/agentschedule-creator-admission-policy.yaml
 readonly TEAMBINDING_VAP_SRC=k8s-operator/config/admission/teambinding-policy.yaml
@@ -279,6 +283,27 @@ if $check; then
   rm -f "$tmp"
 else
   mv "$tmp" "$TIER_PERMISSIONS_VAP_TPL"
+fi
+
+# The AgentSchedule provenance policy: the agent RBAC policy's gate, and one substitution: the
+# release's operator in place of the kustomize path's, the identity it lets create a migrated
+# schedule.
+[[ -f "$SCHEDULE_PROVENANCE_VAP_SRC" ]] || fail "admission policy source missing: $SCHEDULE_PROVENANCE_VAP_SRC"
+tmp=$(mktemp)
+{
+  echo '{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
+  echo "# GENERATED from $SCHEDULE_PROVENANCE_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
+  echo '# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,'
+  echo '# where ValidatingAdmissionPolicy is not v1 yet, installable.'
+  sed "s|'system:serviceaccount:kubeagents-system:kubeagents-controller'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$SCHEDULE_PROVENANCE_VAP_SRC"
+  echo '{{- end }}'
+} >"$tmp"
+
+if $check; then
+  diff -u "$SCHEDULE_PROVENANCE_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $SCHEDULE_PROVENANCE_VAP_SRC"; }
+  rm -f "$tmp"
+else
+  mv "$tmp" "$SCHEDULE_PROVENANCE_VAP_TPL"
 fi
 
 # The AgentSchedule creator policy: under its helper, because the operator Deployment's
