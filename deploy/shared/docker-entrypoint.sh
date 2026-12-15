@@ -1198,6 +1198,22 @@ if [ -f "/opt/defaults/cron/jobs.json" ] && [ -f "$SCAFFOLD" ]; then
         >/dev/null || echo "WARN: default-profile cron merge failed; jobs added by this image will not run" >&2
 fi
 
+# 2c-pre. The Hermes cron off-switch's persistent mark (#5625). Before the cron syncs
+# below, because they are what honour it: a job the operator's yield list marks is set
+# `enabled: false` with `disabled_by: kube-agents-hermes-cron`, and the syncs of this
+# image and later keep it off, so a rollback to an image without the tick gate doesn't
+# run it beside its built-in AgentSchedule. A mark the list no longer names is removed
+# here, and the sync that runs next gives the job the image's `enabled` back. With the
+# switch not in effect every mark is cleared; with a list that is missing or can't be
+# read nothing changes. The list is only the operator's mounted file. See the script's
+# docstring and deploy/docker/patches/cron_off_gate.py.
+YIELD_MARK="/opt/defaults/scripts/hermes_cron_yield_mark.py"
+if [ -f "$YIELD_MARK" ]; then
+    HOME=/tmp HERMES_HOME="$TARGET_DIR" "$INSTALL_DIR/.venv/bin/python3" \
+        "$YIELD_MARK" --home "$TARGET_DIR" \
+        || echo "WARN: Hermes cron yield mark failed; a job its built-in AgentSchedule runs may run on Hermes cron after a rollback" >&2
+fi
+
 # 2c-bis. Reconcile the image's cron jobs into the running agent's job file.
 # cron/jobs.json cannot join either force-sync above: the scheduler writes last_run into it
 # on every tick (which is also why `cp -u` never overwrites it — the PVC copy is always the

@@ -426,6 +426,21 @@ def read_json(path: Path) -> object | None:
         return None
 
 
+# The Hermes cron off-switch's persistent mark (#5625), as the entrypoint's
+# hermes_cron_yield_mark.py writes it on a job whose built-in AgentSchedule
+# runs it (MARK_FIELD/MARK_VALUE in deploy/docker/patches/cron_off_gate.py;
+# tests hold the copies equal). merge_cron_store and suspend_cron_jobs keep a
+# job that carries it off, whatever the image ships, so a rollback to an image
+# without the off-switch's gate doesn't run it beside its schedule. It only
+# ever holds a job off; clearing it returns the job to the image's value.
+YIELD_MARK_FIELD = "disabled_by"
+YIELD_MARK_VALUE = "kube-agents-hermes-cron"
+
+
+def _yield_marked(job: object) -> bool:
+    return isinstance(job, dict) and job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE
+
+
 def merge_cron_store(
     image: object, live: object, only_ids: tuple[str, ...] | None = None
 ) -> object:
@@ -499,7 +514,10 @@ def merge_cron_store(
             continue
         # Image fields first so the file still reads in the shipped order; the
         # volume contributes only the keys the image is silent about.
-        out.append({**job, **{k: v for k, v in existing.items() if k not in job}})
+        refreshed = {**job, **{k: v for k, v in existing.items() if k not in job}}
+        if _yield_marked(existing):
+            refreshed["enabled"] = False
+        out.append(refreshed)
 
     shipped = {str(j.get("id", "")) for j in image_jobs if isinstance(j, dict)}
     for j in live_jobs:
@@ -645,7 +663,8 @@ def suspend_cron_jobs(store: object, image: object, setting: dict | None) -> obj
     id decides, and with none, `suspendAll` does. So the setting can only hold a
     job off, never start one the image ships disabled, and lifting it returns
     the job to the image's value on the next start. Jobs the image doesn't ship
-    (an operator's own) are left alone, as is every key but `enabled`.
+    (an operator's own) are left alone, as is every key but `enabled`. A job
+    carrying the Hermes cron off-switch's mark (YIELD_MARK_FIELD) stays off.
     """
     if setting is None or not isinstance(store, dict) or not isinstance(image, dict):
         return store
@@ -661,7 +680,7 @@ def suspend_cron_jobs(store: object, image: object, setting: dict | None) -> obj
             out.append(job)
             continue
         suspended = overrides.get(str(job["id"]), setting[CRON_SUSPEND_ALL_KEY])
-        out.append({**job, "enabled": bool(image_job.get("enabled", True)) and not suspended})
+        out.append({**job, "enabled": bool(image_job.get("enabled", True)) and not suspended and not _yield_marked(job)})
     return {**store, "jobs": out}
 
 

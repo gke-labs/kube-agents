@@ -48,6 +48,9 @@ agents/**/test_*.py
 agents/**/conftest.py
 agents/**/tests
 agents/**/__tests__
+# Copies of two scripts from the release before the Hermes cron off-switch's
+# mark, which only test_hermes_cron_yield_mark.py (itself not shipped) loads.
+agents/**/*.py.fixture
 
 node_modules/
 **/node_modules/
