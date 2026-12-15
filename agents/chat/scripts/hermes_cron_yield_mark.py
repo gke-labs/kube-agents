@@ -46,7 +46,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from cron_jobs_sync import YIELD_MARK_FIELD, YIELD_MARK_VALUE, load_jobs, write_json
+from cron_jobs_sync import YIELD_MARK_FIELD, YIELD_MARK_PRIOR_FIELD, YIELD_MARK_VALUE, load_jobs, write_json
 from profile_scaffold import DEFAULT_YIELD_GATE, cron_jobs_lock, load_yield_gate
 
 #: Where deploy/docker/Dockerfile installs the gate.
@@ -71,9 +71,11 @@ def stores(home: Path) -> list[Path]:
 def remark(jobs: list, mark_ids: frozenset | None) -> tuple[list[str], list[str]]:
     """Mark the jobs ``mark_ids`` names and unmark every other; None unmarks all.
 
-    Changes ``jobs`` in place and returns the ids marked and unmarked. Unmarking
-    leaves ``enabled`` alone: the cron sync that runs next gives a shipped job
-    the image's value back, and a job the image doesn't ship keeps what it has.
+    Changes ``jobs`` in place and returns the ids marked and unmarked. Marking
+    records the job's ``enabled`` beside the mark (YIELD_MARK_PRIOR_FIELD), once;
+    unmarking gives it back, so a job something else had turned off stays off
+    and one the image doesn't ship isn't left off for good. The cron sync that
+    runs next then gives a shipped job the image's value, as on any start.
     """
     marked: list[str] = []
     unmarked: list[str] = []
@@ -84,11 +86,16 @@ def remark(jobs: list, mark_ids: frozenset | None) -> tuple[list[str], list[str]
         carries = job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE
         if mark_ids is not None and isinstance(job_id, str) and job_id in mark_ids:
             if not carries or job.get("enabled") is not False:
+                if not carries:
+                    job[YIELD_MARK_PRIOR_FIELD] = job.get("enabled", True) is not False
                 job["enabled"] = False
                 job[YIELD_MARK_FIELD] = YIELD_MARK_VALUE
                 marked.append(str(job_id))
         elif carries:
             del job[YIELD_MARK_FIELD]
+            prior = job.pop(YIELD_MARK_PRIOR_FIELD, None)
+            if isinstance(prior, bool):
+                job["enabled"] = prior
             unmarked.append(str(job_id))
     return marked, unmarked
 

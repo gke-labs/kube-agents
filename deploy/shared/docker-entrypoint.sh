@@ -1203,10 +1203,11 @@ fi
 # `enabled: false` with `disabled_by: kube-agents-hermes-cron`, and the syncs of this
 # image and later keep it off, so a rollback to an image without the tick gate doesn't
 # run it beside its built-in AgentSchedule. A mark the list no longer names is removed
-# here, and the sync that runs next gives the job the image's `enabled` back. With the
-# switch not in effect every mark is cleared; with a list that is missing or can't be
-# read nothing changes. The list is only the operator's mounted file. See the script's
-# docstring and deploy/docker/patches/cron_off_gate.py.
+# here, its `enabled` from before the mark is given back, and the sync that runs next
+# gives a shipped job the image's value. With no list (not in effect, or not there)
+# every mark is cleared; with a list that can't be read the marks stay. The list is only
+# the operator's mounted file. See the script's docstring and
+# deploy/docker/patches/cron_off_gate.py.
 YIELD_MARK="/opt/defaults/scripts/hermes_cron_yield_mark.py"
 if [ -f "$YIELD_MARK" ]; then
     HOME=/tmp HERMES_HOME="$TARGET_DIR" "$INSTALL_DIR/.venv/bin/python3" \

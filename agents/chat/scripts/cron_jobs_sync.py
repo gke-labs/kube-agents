@@ -142,6 +142,9 @@ RUNTIME_WINS = ("deliver",)
 # returns the job to the image's value on the next start.
 YIELD_MARK_FIELD = "disabled_by"
 YIELD_MARK_VALUE = "kube-agents-hermes-cron"
+# Beside the mark: the job's `enabled` before the mark set it false
+# (MARK_PRIOR_FIELD in cron_off_gate.py), given back when the mark is lifted.
+YIELD_MARK_PRIOR_FIELD = "enabled_before_yield_mark"
 
 # oobe took over the delivery job's chat link (docs/designs/oobe.md section 5). The plugin
 # links once, on the first human turn, so an install that spoke before oobe ran has the link

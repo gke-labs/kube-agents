@@ -93,6 +93,7 @@ class ListFixture(unittest.TestCase):
 
 class TheMarkIsOneValueTest(unittest.TestCase):
     def test_every_copy_of_the_mark_is_the_gates(self):
+        self.assertEqual(cron_jobs_sync.YIELD_MARK_PRIOR_FIELD, gate.MARK_PRIOR_FIELD)
         for module in (cron_jobs_sync, profile_scaffold):
             with self.subTest(module=module.__name__):
                 self.assertEqual((module.YIELD_MARK_FIELD, module.YIELD_MARK_VALUE), (gate.MARK_FIELD, gate.MARK_VALUE))
@@ -176,6 +177,22 @@ class StepTest(ListFixture):
         self.assertEqual(self.jobs(platform)["compliance-audit"]["last_run_at"], "t")
         self.assertNotIn("disabled_by", self.jobs(platform)["stall-watch"])  # yielded, not marked: in-process only
         self.assertIs(self.jobs(platform)["stall-watch"]["enabled"], True)
+
+    def test_marking_records_what_the_mark_replaces_and_unmarking_gives_it_back(self):
+        platform = self.store("profiles/platform", [{"id": "was-off", "enabled": False}, {"id": "was-on", "enabled": True},
+                                                    {"id": "alice-job"}])
+        self.list({"yield": ["was-off", "was-on", "alice-job"], "mark": ["was-off", "was-on", "alice-job"]})
+        self.run_step()
+        jobs = self.jobs(platform)
+        self.assertEqual([jobs[i][cron_jobs_sync.YIELD_MARK_PRIOR_FIELD] for i in ("was-off", "was-on", "alice-job")], [False, True, True])
+        self.run_step()  # a second start doesn't overwrite the record with the mark's own false
+        self.assertIs(self.jobs(platform)["was-on"][cron_jobs_sync.YIELD_MARK_PRIOR_FIELD], True)
+        self.no_list()
+        self.run_step()
+        jobs = self.jobs(platform)
+        self.assertEqual([jobs[i]["enabled"] for i in ("was-off", "was-on", "alice-job")], [False, True, True])
+        for job in jobs.values():
+            self.assertNotIn(cron_jobs_sync.YIELD_MARK_PRIOR_FIELD, job)
 
     def test_a_job_leaving_the_list_loses_its_mark_and_the_sync_restores_it(self):
         platform = self.store("profiles/platform", [{"id": "compliance-audit", **MARK}])

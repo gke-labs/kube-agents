@@ -11,8 +11,8 @@ ticks, so it sees what a second scan does with what the first left behind:
   slot; a job the list doesn't name is submitted;
 - ``claim_job_for_fire`` refuses the yielded job, manual run or not;
 - a job our mark turned off that a readable list no longer marks is turned
-  back on, its mark dropped and its next run in the future; with an
-  unreadable list it stays off;
+  back on, its mark dropped and its next run in the future, unless it was off
+  before the mark; with an unreadable list it stays off;
 - without the switch the yielded job runs.
 """
 
@@ -97,6 +97,12 @@ def main(root: Path) -> None:
             problems.append(f"a job no longer marked was not turned back on: {back!r}")
         elif jobs._ensure_aware(jobs.datetime.fromisoformat(back["next_run_at"])) <= jobs._hermes_now():
             problems.append("a job turned back on kept a past next run")
+
+        was_off = make("was-off", **MARK, enabled_before_yield_mark=False)
+        switch({"yield": [yields]})
+        scheduler.tick(verbose=False, sync=True)
+        if record(was_off).get("enabled") is not False or "disabled_by" in record(was_off):
+            problems.append(f"lifting the mark from a job that was off before it turned it on: {record(was_off)!r}")
 
         held = make("held", **MARK)
         switch("{not json")

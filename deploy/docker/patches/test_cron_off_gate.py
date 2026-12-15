@@ -249,6 +249,57 @@ class ReplacementLostTest(GateFixture):
         self.assertEqual([j["id"] for j in evaluated], ["planted"])
 
 
+class SecondReviewTest(GateFixture):
+    def test_lifting_the_mark_gives_back_what_it_replaced(self):
+        self.write({"yield": ["other"]})
+        raw = [recurring("was-off", **MARK, **{gate.MARK_PRIOR_FIELD: False}),
+               recurring("was-on", **MARK, **{gate.MARK_PRIOR_FIELD: True}),
+               recurring("no-record", **MARK)]
+        with self.assertLogs(gate.logger, logging.WARNING):
+            evaluated, _, _ = self.scan(raw)
+        self.assertEqual([j["enabled"] for j in raw], [False, True, True])
+        for job in raw:
+            self.assertNotIn(gate.MARK_FIELD, job)
+            self.assertNotIn(gate.MARK_PRIOR_FIELD, job)
+        self.assertEqual(raw[0]["next_run_at"], recurring("x")["next_run_at"])  # off: its slot isn't moved
+
+    def test_lifting_the_mark_never_resumes_a_paused_job(self):
+        self.write({"yield": ["other"]})
+        raw = [recurring("p", **MARK, **{gate.MARK_PRIOR_FIELD: True}, state="paused"),
+               recurring("q", **MARK, **{gate.MARK_PRIOR_FIELD: True}, paused_at="t")]
+        with self.assertLogs(gate.logger, logging.WARNING):
+            self.scan(raw)
+        self.assertEqual([j["enabled"] for j in raw], [False, False])
+
+    def test_a_trigger_on_a_marked_yielded_job_is_swallowed_and_the_job_put_back_off(self):
+        self.write({"yield": ["a"], "mark": ["a"]})
+        raw = [recurring("a", **{**MARK, "enabled": True}, manual_run_at="t", manual_run_prompt="extra")]
+        evaluated, recorded, scan = self.scan(raw)
+        self.assertEqual(evaluated, [])
+        self.assertIs(raw[0]["enabled"], False)
+        self.assertNotIn("manual_run_at", raw[0])
+        self.assertNotIn("manual_run_prompt", raw[0])
+
+    def test_a_yielded_unmarked_job_keeps_its_enabled(self):
+        self.write({"yield": ["a"]})
+        raw = [recurring("a", enabled=True)]
+        self.scan(raw)
+        self.assertIs(raw[0]["enabled"], True)
+
+    def test_no_next_slot_records_nothing(self):
+        self.write({"yield": ["a"]})
+        scan = Scan([recurring("a")])
+        recorded = []
+        for _ in range(3):
+            gate.scan_job(dict(scan.raw_jobs[0]), scan, lambda job: None, aware, recorded.append, self.env)
+        self.assertEqual(recorded, [])
+
+    def test_null_lists_read_as_empty(self):
+        self.write({"yield": None, "mark": None})
+        listed = gate.read_yield_list(self.env)
+        self.assertEqual((listed.state, listed.yield_ids, listed.mark_ids), (gate.STATE_OK, frozenset(), frozenset()))
+
+
 class ClaimTest(GateFixture):
     def test_a_yielded_job_is_refused_and_others_are_not(self):
         self.write({"yield": ["a"]})
@@ -284,6 +335,8 @@ JOBS = (
     "            if not job.get(\"enabled\", True):\n"
     "                continue\n"
     "            if _has_pause_marker(job):\n"
+    "                continue\n"
+    "            if job.get(\"next_run_at\", \"\") > NOW_ISO:\n"
     "                continue\n"
     "            due.append(job[\"id\"])\n"
     "        except Exception:\n"
@@ -325,6 +378,7 @@ class ApplierTest(unittest.TestCase):
             "_has_pause_marker": lambda job: False,
             "compute_next_run": lambda schedule, last: (NOW + timedelta(minutes=5)).isoformat(),
             "_ensure_aware": aware,
+            "NOW_ISO": NOW.isoformat(),
             "_cron_off_gate": _Gate,
             "_CRON_OFF_GATE_REASON": SKIP_YIELDED,
             "_cron_off_gate_record_skip": lambda job_id, **kw: recorded.append((job_id, kw)),
@@ -348,7 +402,8 @@ class ApplierTest(unittest.TestCase):
         env = {gate.SWITCH_ENV: gate.SWITCH_OFF, gate.YIELD_FILE_ENV: str(self.listing)}
         raw = [recurring("yields"), recurring("keeps"), recurring("unmarked", **MARK)]
         namespace, recorded = self.load(source, env, raw)
-        self.assertEqual(namespace["_get_due_jobs_locked"](), ["keeps", "unmarked"])
+        # "unmarked" is turned back on and moved to its next slot, so not due now.
+        self.assertEqual(namespace["_get_due_jobs_locked"](), ["keeps"])
         self.assertEqual(recorded, [("yields", {"source": "builtin", "reason": SKIP_YIELDED})])
         self.assertIs(raw[2]["enabled"], True)
         self.assertFalse(namespace["claim_job_for_fire"]("yields"))

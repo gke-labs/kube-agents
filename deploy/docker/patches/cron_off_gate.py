@@ -38,11 +38,13 @@ only the entrypoint clears marks, at start; so the scan turns a job carrying
 our mark that a readable list no longer marks back on (``_reenable_unmarked``),
 moving it to its next slot. An unreadable list never turns anything on.
 
-**Run now** (``claim_refused``, called first in ``claim_job_for_fire``). Every
-run-now path ends in that claim (``hermes cron run``, the ``cronjob`` tool's
-run actions, the dashboard's trigger, ``fire_due``), and none goes through the
-scan, so a yielded job is refused there: its built-in AgentSchedule's run-now
-is the way to run it.
+**Run now.** The direct run paths (the ``cronjob`` tool's run actions, the
+dashboard's trigger, ``fire_due``) end in ``claim_job_for_fire`` without the
+scan, and ``claim_refused``, called first there, refuses a yielded job. The
+trigger path (``trigger_job``, behind ``hermes cron run`` and a resume) only
+stamps the job due for the next scan, which swallows it, drops the stamps and
+puts a marked job back off. Either way its built-in AgentSchedule's run-now is
+the way to run it.
 
 **Trust.** The list comes only from the operator's mounted file. The jobs'
 own records live on the agent-writable volume. The gate never skips a job
@@ -85,6 +87,12 @@ YIELD_FILE_ENV = "KUBE_AGENTS_HERMES_CRON_YIELD_FILE"
 #: profile_scaffold.merge_cron_store).
 MARK_FIELD = "disabled_by"
 MARK_VALUE = "kube-agents-hermes-cron"
+#: Beside the mark: the job's ``enabled`` before the mark set it false, so
+#: lifting the mark gives back what was there (a job the image, a suspension
+#: or a person had turned off stays off) rather than turning it on.
+MARK_PRIOR_FIELD = "enabled_before_yield_mark"
+#: Hermes' run-now stamps (cron/jobs.py trigger_job); a yielded scan consumes them.
+MANUAL_RUN_FIELDS = ("manual_run_at", "manual_run_prompt")
 
 #: The ledger reason for a yielded occurrence (SKIP_YIELDED in
 #: tools/cron_skip_ledger.py, restated so this module imports nothing from
@@ -138,6 +146,8 @@ _logged: dict = {}
 
 
 def _ids(value: Any, key: str) -> frozenset:
+    if value is None:  # Go's encoding/json writes a nil slice as null
+        return frozenset()
     if not isinstance(value, list):
         raise ValueError(f"{key} is not a list")
     if len(value) > MAX_IDS:
@@ -285,6 +295,17 @@ def scan_job(
         if raw.get("pending_slot") is not None:
             raw["pending_slot"] = None
             scan.needs_save = True
+        # A run now (trigger_job, behind `hermes cron run` and the cronjob
+        # tool's resume) stamps the job due and enabled; the scan swallows it,
+        # so its stamps go, and a job the list marks is put back off: the mark
+        # is what keeps it off across a rollback.
+        for stamp in MANUAL_RUN_FIELDS:
+            if raw.get(stamp) is not None:
+                raw.pop(stamp, None)
+                scan.needs_save = True
+        if job_id in listed.mark_ids and raw.get(MARK_FIELD) == MARK_VALUE and raw.get("enabled") is not False:
+            raw["enabled"] = False
+            scan.needs_save = True
         if (job.get("schedule") or {}).get("kind") not in RECURRING_KINDS:
             return True
         stored = job.get("next_run_at")
@@ -296,10 +317,13 @@ def scan_job(
                 due = True
         if due:
             following = next_run(job)
-            if following:
-                raw["next_run_at"] = following
-                job["next_run_at"] = following
-                scan.needs_save = True
+            if not following:
+                # No next slot (a schedule Hermes can't compute): the slot isn't
+                # consumed, so it isn't recorded, or it would be every scan.
+                return True
+            raw["next_run_at"] = following
+            job["next_run_at"] = following
+            scan.needs_save = True
             if isinstance(stored, str) and stored:
                 try:
                     record(job_id)
@@ -312,9 +336,12 @@ def scan_job(
 
 
 def _reenable_unmarked(job: dict, scan: Any, next_run: Callable[[dict], Optional[str]]) -> None:
-    """Turn back on a job our mark turned off that the operator's readable list
-    no longer marks (its replacement was lost), without waiting for a restart:
-    the mark step only runs at start, and until then the job would run nowhere.
+    """Lift our mark from a job the operator's readable list no longer marks
+    (its replacement was lost), without waiting for a restart: the mark step
+    only runs at start, and until then the job would run nowhere. ``enabled``
+    goes back to what the mark replaced (MARK_PRIOR_FIELD; true when absent),
+    so a job something else had turned off stays off, and a paused one is
+    never resumed.
 
     Only a job carrying our mark is touched, and only on a list that could be
     read, so a planted mark can at most be cleared here and an unreadable list
@@ -325,16 +352,22 @@ def _reenable_unmarked(job: dict, scan: Any, next_run: Callable[[dict], Optional
     raw = scan.find(job["id"])
     if raw is None:
         return
-    following = next_run(job)
+    prior = raw.get(MARK_PRIOR_FIELD)
+    enabled = prior if isinstance(prior, bool) else True
+    if raw.get("state") == "paused" or raw.get("paused_at"):
+        enabled = False  # a person paused it: lifting our mark doesn't resume it
+    following = next_run(job) if enabled else None
     for record in (raw, job):
-        record["enabled"] = True
+        record["enabled"] = enabled
         record.pop(MARK_FIELD, None)
+        record.pop(MARK_PRIOR_FIELD, None)
         if following:
             record["next_run_at"] = following
     scan.needs_save = True
     logger.warning(
-        "Hermes cron off-switch: job %s is no longer marked to yield; turned back on so it runs on Hermes cron",
+        "Hermes cron off-switch: job %s is no longer marked to yield; mark lifted, enabled %s as before it",
         job["id"],
+        enabled,
     )
 
 
