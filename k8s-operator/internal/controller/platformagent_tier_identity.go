@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"sort"
@@ -33,6 +34,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -67,7 +69,8 @@ const (
 	reasonTierIdentityReady                   = "Ready"
 
 	// tierIdentityResultsPath is where the broker serves its last probe run,
-	// read-only, behind its control credential (#9520). A read never mints.
+	// read-only, on its metrics listener behind its control credential
+	// (#9520). A read never mints.
 	tierIdentityResultsPath = "/tier-identity"
 
 	// tierIdentityProbeInterval is how often the broker runs its probe; a
@@ -93,9 +96,11 @@ type tierIdentityPrerequisite struct {
 	InRelease bool
 }
 
+// #9521's entry covers kube-proxy's own readiness report too: its pull
+// request adds reading it to reconcileTierIdentity, beside the broker's.
 var tierIdentityPrerequisites = []tierIdentityPrerequisite{
 	{Issue: "#9520", What: "the broker's per-tier token mint", InRelease: false},
-	{Issue: "#9521", What: "kube-proxy's per-tier token mint", InRelease: false},
+	{Issue: "#9521", What: "kube-proxy's per-tier token mint and its readiness report", InRelease: false},
 	{Issue: "#9693", What: "a fresh session pod when a thread's tier changes", InRelease: false},
 }
 
@@ -137,30 +142,138 @@ func tierIdentityEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	return []corev1.EnvVar{{Name: tierIdentityEnvVar, Value: tierIdentityEnvOn}}
 }
 
-// tierIdentityResults is the broker's last tier-identity probe run, as it
-// serves it at tierIdentityResultsPath.
+// tierIdentityScopeFileEnvVar names the resolved-scope document the broker's
+// probe reads its in-scope clusters from (#9520); without it the probe covers
+// the host cluster only.
+const tierIdentityScopeFileEnvVar = "A2A_TIER_IDENTITY_SCOPE_FILE"
+
+// credentialProxyControlMounted reports whether the broker mounts its control
+// credential: for standby's handoff, and whenever the tier-identity switch is
+// set, so the operator can read the probe's results before the switch is on.
+func credentialProxyControlMounted(agent *agentv1alpha1.PlatformAgent) bool {
+	return credentialProxyActiveStandby(agent) || tierIdentitySetting(agent) != ""
+}
+
+// tierIdentityBrokerEnv, tierIdentityBrokerVolumes and tierIdentityBrokerMounts
+// give the broker's probe the resolved scope's cluster list while the switch
+// is set and the scope publisher runs.
+func tierIdentityBrokerEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	if tierIdentitySetting(agent) == "" || !scopePublisherRendered(agent) {
+		return nil
+	}
+	return []corev1.EnvVar{{Name: tierIdentityScopeFileEnvVar, Value: resolvedScopeDir + "/" + scopeResolvedDataKey}}
+}
+
+func tierIdentityBrokerVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
+	if tierIdentitySetting(agent) == "" || !scopePublisherRendered(agent) {
+		return nil
+	}
+	return []corev1.Volume{{
+		Name: resolvedScopeVolumeName,
+		VolumeSource: corev1.VolumeSource{
+			ConfigMap: &corev1.ConfigMapVolumeSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: scopeResolvedConfigMapName(agent)},
+				Items:                []corev1.KeyToPath{{Key: scopeResolvedDataKey, Path: scopeResolvedDataKey}},
+				// The publisher writes it after the broker starts.
+				Optional:    ptr.To(true),
+				DefaultMode: ptr.To(int32(0444)),
+			},
+		},
+	}}
+}
+
+func tierIdentityBrokerMounts(agent *agentv1alpha1.PlatformAgent) []corev1.VolumeMount {
+	if tierIdentitySetting(agent) == "" || !scopePublisherRendered(agent) {
+		return nil
+	}
+	return []corev1.VolumeMount{{Name: resolvedScopeVolumeName, MountPath: resolvedScopeDir, ReadOnly: true}}
+}
+
+// tierIdentityResults is the broker's last tier-identity probe run, grouped by
+// cluster.
 type tierIdentityResults struct {
 	// ProbedAt is when the run finished.
-	ProbedAt time.Time `json:"probedAt"`
+	ProbedAt time.Time
 	// ServiceAccountUniqueID is the broker Google service account's numeric
-	// unique ID.
-	ServiceAccountUniqueID string `json:"serviceAccountUniqueID,omitempty"`
+	// unique ID, "" when the broker couldn't read it.
+	ServiceAccountUniqueID string
+	// Note is set when the broker couldn't read its cluster list.
+	Note string
 	// Clusters is every in-scope cluster the run reached.
-	Clusters []tierIdentityClusterResult `json:"clusters"`
+	Clusters []tierIdentityClusterResult
 }
 
 type tierIdentityClusterResult struct {
 	// Cluster is project/location/name.
-	Cluster string                   `json:"cluster"`
-	Tiers   []tierIdentityTierResult `json:"tiers"`
+	Cluster string
+	Tiers   []tierIdentityTierResult
 }
 
 type tierIdentityTierResult struct {
-	Tier string `json:"tier"`
+	Tier string
 	// Mint and Read are "ok", or why the mint of the tier's ServiceAccount
 	// token, or the read its rules allow, failed.
-	Mint string `json:"mint"`
-	Read string `json:"read"`
+	Mint string
+	Read string
+}
+
+// brokerTierIdentityReport is the broker's JSON at tierIdentityResultsPath
+// (#9520, agents/platform/scripts/tier_identity.py): one row per cluster and
+// tier.
+type brokerTierIdentityReport struct {
+	RanAt    float64 `json:"ranAt"`
+	Note     string  `json:"note,omitempty"`
+	UniqueID string  `json:"brokerServiceAccountUniqueId,omitempty"`
+	Results  []struct {
+		Project  string                    `json:"project"`
+		Location string                    `json:"location"`
+		Name     string                    `json:"name"`
+		Cluster  string                    `json:"cluster"`
+		Tier     string                    `json:"tier"`
+		Mint     brokerTierIdentityOutcome `json:"mint"`
+		Read     brokerTierIdentityOutcome `json:"read"`
+	} `json:"results"`
+}
+
+type brokerTierIdentityOutcome struct {
+	OK     bool   `json:"ok"`
+	Reason string `json:"reason,omitempty"`
+}
+
+func (o brokerTierIdentityOutcome) String() string {
+	if o.OK {
+		return "ok"
+	}
+	if o.Reason == "" {
+		return "failed"
+	}
+	return o.Reason
+}
+
+// results groups the report's rows by cluster, in the order the broker gave
+// them.
+func (rep brokerTierIdentityReport) results() *tierIdentityResults {
+	sec, frac := math.Modf(rep.RanAt)
+	res := &tierIdentityResults{
+		ProbedAt:               time.Unix(int64(sec), int64(frac*1e9)).UTC(),
+		ServiceAccountUniqueID: rep.UniqueID,
+		Note:                   rep.Note,
+	}
+	at := map[string]int{}
+	for _, row := range rep.Results {
+		key := row.Cluster
+		if row.Project != "" && row.Location != "" && row.Name != "" {
+			key = row.Project + "/" + row.Location + "/" + row.Name
+		}
+		i, ok := at[key]
+		if !ok {
+			i = len(res.Clusters)
+			at[key] = i
+			res.Clusters = append(res.Clusters, tierIdentityClusterResult{Cluster: key})
+		}
+		res.Clusters[i].Tiers = append(res.Clusters[i].Tiers, tierIdentityTierResult{Tier: row.Tier, Mint: row.Mint.String(), Read: row.Read.String()})
+	}
+	return res
 }
 
 // tierIdentityResultsSource reads the broker's last probe run. unavailable is
@@ -229,14 +342,14 @@ func (b brokerTierIdentityResults) readPod(ctx context.Context, podIP, bearer st
 	default:
 		return nil, "answered " + strconv.Itoa(resp.StatusCode)
 	}
-	var res tierIdentityResults
-	if err := json.Unmarshal(body, &res); err != nil {
+	var rep brokerTierIdentityReport
+	if err := json.Unmarshal(body, &rep); err != nil {
 		return nil, "served results that don't parse: " + err.Error()
 	}
-	if res.ProbedAt.IsZero() {
-		return nil, "served results with no probe time"
+	if rep.RanAt <= 0 {
+		return nil, "has not finished a probe run yet"
 	}
-	return &res, ""
+	return rep.results(), ""
 }
 
 func (r *PlatformAgentReconciler) tierIdentityResultsSource() tierIdentityResultsSource {
@@ -334,6 +447,9 @@ func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tie
 	if age := now.Sub(results.ProbedAt); age > 2*tierIdentityProbeInterval {
 		return notReady(reasonTierIdentityProbeStale,
 			fmt.Sprintf("the broker's last tier-identity run was at %s, %s ago", results.ProbedAt.UTC().Format(time.RFC3339), age.Round(time.Minute)))
+	}
+	if results.Note != "" {
+		return notReady(reasonTierIdentityNoClusters, "the broker couldn't read its cluster list: "+results.Note)
 	}
 	if len(results.Clusters) == 0 {
 		return notReady(reasonTierIdentityNoClusters, "the broker's last tier-identity run reached no in-scope cluster")

@@ -4242,7 +4242,11 @@ func (r *PlatformAgentReconciler) awaitStatefulSetGone(ctx context.Context, key 
 // (credentialProxyProfileConfigFor), which kube-proxy's gate rendered from too.
 // A failed reading is returned here, before the broker's Deployment renders.
 func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, policyHash string, agentPlugins []*agentv1alpha1.AgentPlugin, owned brokerCallerOwnership, profileRead credentialProxyProfileRead) (time.Duration, error) {
-	if credentialProxyActiveStandby(agent) && r.canControlBroker() {
+	// The control Secret, for standby's handoff where the operator can reach the
+	// broker, and whenever the tier-identity switch is set: the broker then
+	// mounts it (credentialProxyControlMounted), and the operator reads its
+	// tier-identity results behind it.
+	if (credentialProxyActiveStandby(agent) && r.canControlBroker()) || tierIdentitySetting(agent) != "" {
 		if err := r.ensureCredentialProxyControlSecret(ctx, agent); err != nil {
 			return 0, fmt.Errorf("failed to ensure credential proxy control Secret: %w", err)
 		}

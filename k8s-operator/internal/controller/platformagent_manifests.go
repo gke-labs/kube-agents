@@ -5512,6 +5512,12 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// identity on before TierIdentityReady, or off once it is active.
 		// Rendered only while active, so reserved by name.
 		tierIdentityEnvVar,
+		// The probe's cluster list and the control credential's path: one
+		// that could set them would point the probe, or the bearer check,
+		// at a file of its choosing. Rendered only while the switch is set,
+		// so reserved by name.
+		tierIdentityScopeFileEnvVar,
+		credentialProxyControlFileEnv,
 		// The Teams inbound receiver's audience and callers: one that could
 		// set them would choose who may post onto the Teams queue.
 		credentialProxyTeamsInboundAudienceEnvVar,
