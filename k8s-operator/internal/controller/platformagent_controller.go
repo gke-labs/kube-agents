@@ -2276,7 +2276,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // returns the secret re-read's interval, the ceiling the caller already
 // applies, so the min it feeds leaves the caller's value alone.
 func (r *PlatformAgentReconciler) usageStatusRequeue(agent *agentv1alpha1.PlatformAgent) time.Duration {
-	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) {
+	if r.usageStatusPruned(agent) || r.usageEnvScalePruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) {
 		return usageStatusReprobeInterval
 	}
 	return secretEnvReprobeInterval
@@ -6509,6 +6509,13 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// From the spec alone, so it is resolved here rather than passed in like the
 	// telemetry and policy results, which take a discovery to produce.
 	newActiveInterfaces := resolveActiveInterfaces(agent)
+	newRepositoriesCount := ptr.To(resolveRepositoriesCount(agent))
+	newSizingTier, newSizingCappedByQuota := resolveUsageSizing(agent)
+	usageEnvScalePruned := r.usageStatusPruned(agent) || r.usageEnvScalePruned(agent)
+	usageEnvScaleUnchanged := usageEnvScalePruned ||
+		(usageGaugeEqual(agent.Status.Usage.RepositoriesCount, newRepositoriesCount) &&
+			agent.Status.Usage.SizingTier == newSizingTier &&
+			usageBoolPtrEqual(agent.Status.Usage.SizingCappedByQuota, newSizingCappedByQuota))
 
 	// The install's default model, read from its LiteLLM config, with the reasoning
 	// effort its entry states (empty on a found read when it states none). A negative
@@ -6558,6 +6565,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		agent.Status.Telemetry.OTLPEndpointSource == otlpSource &&
 		networkPolicyStatusUnchanged(agent.Status.NetworkPolicy, netpolProfile) &&
 		(r.usageStatusPruned(agent) || slices.Equal(agent.Status.Usage.ActiveInterfaces, newActiveInterfaces)) &&
+		usageEnvScaleUnchanged &&
 		inferenceUnchanged &&
 		universeDomainUnchanged &&
 		externalEgressUnchanged &&
@@ -6606,10 +6614,18 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	agent.Status.NetworkPolicy.MetadataDaemonIP = netpolProfile.MetadataDaemonIP
 	agent.Status.NetworkPolicy.MetadataDaemonPort = netpolProfile.MetadataDaemonPort
 	agent.Status.NetworkPolicy.MetadataDaemonIPSource = netpolProfile.MetadataDaemonSource
-	// The one usage field this writer owns. The counters beside it are carried
-	// through as read: Update sends the whole status, so leaving them alone
-	// here is what keeps them intact once something does write them.
+	// The spec- and sizing-derived usage fields this writer owns. The counters
+	// beside them are carried through as read: Update sends the whole status,
+	// so leaving them alone here is what keeps them intact once something does
+	// write them. The newer environment-scale fields are written only while
+	// unpruned so an unrelated status write does not refresh a fresh pruning
+	// record.
 	agent.Status.Usage.ActiveInterfaces = newActiveInterfaces
+	if !usageEnvScalePruned {
+		agent.Status.Usage.RepositoriesCount = newRepositoriesCount
+		agent.Status.Usage.SizingTier = newSizingTier
+		agent.Status.Usage.SizingCappedByQuota = newSizingCappedByQuota
+	}
 	agent.Status.Inference = newInference
 	agent.Status.ResolvedUniverseDomain = resolvedUniverseDomain
 	agent.Status.UniverseDomainSource = universeDomainSource
@@ -6705,6 +6721,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	}
 	r.noteProvisionRetrying(agent, retryingRose, a2a.provisionRetrying)
 	r.noteUsageStatusEcho(ctx, agent, newActiveInterfaces)
+	if !usageEnvScalePruned {
+		r.noteUsageEnvScaleEcho(ctx, agent, newRepositoriesCount, newSizingTier, newSizingCappedByQuota)
+	}
 	r.noteBusReplicasEcho(agent, writtenBusReplicas)
 	r.noteBusMigrationEcho(agent, wroteBusMigration)
 	r.noteInferenceEcho(ctx, agent, wroteInference)
@@ -6765,6 +6784,55 @@ func (r *PlatformAgentReconciler) noteUsageStatusEcho(ctx context.Context, agent
 		return
 	}
 	r.noteUsageEcho(ctx, agent, len(agent.Status.Usage.ActiveInterfaces) != 0)
+}
+
+func usageBoolPtrEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// usageEnvScalePruned reports whether the served CRD was recently seen to
+// prune status.usage's environment-scale fields (repositoriesCount, sizingTier,
+// sizingCappedByQuota) while serving status.usage itself.
+func (r *PlatformAgentReconciler) usageEnvScalePruned(agent *agentv1alpha1.PlatformAgent) bool {
+	r.prunedNewerFieldsMu.Lock()
+	defer r.prunedNewerFieldsMu.Unlock()
+	recorded, ok := r.prunedNewerFields[usagePollKey(agent)][usageNewerFieldEnvScale]
+	return ok && time.Since(recorded) < usageStatusReprobeInterval
+}
+
+// noteUsageEnvScaleEcho records whether the served CRD echoed back the
+// environment-scale fields written to status.usage. RepositoriesCount is always
+// non-nil on write, so it is a reliable witness for the group.
+func (r *PlatformAgentReconciler) noteUsageEnvScaleEcho(ctx context.Context, agent *agentv1alpha1.PlatformAgent, wantRepos *int64, wantTier string, wantCapped *bool) {
+	if wantRepos == nil {
+		return
+	}
+	echoed := usageGaugeEqual(agent.Status.Usage.RepositoriesCount, wantRepos) &&
+		agent.Status.Usage.SizingTier == wantTier &&
+		usageBoolPtrEqual(agent.Status.Usage.SizingCappedByQuota, wantCapped)
+	key := usagePollKey(agent)
+	r.prunedNewerFieldsMu.Lock()
+	defer r.prunedNewerFieldsMu.Unlock()
+	if r.prunedNewerFields == nil {
+		r.prunedNewerFields = map[string]map[string]time.Time{}
+	}
+	if echoed {
+		delete(r.prunedNewerFields[key], usageNewerFieldEnvScale)
+		return
+	}
+	if r.prunedNewerFields[key] == nil {
+		r.prunedNewerFields[key] = map[string]time.Time{}
+	}
+	recorded, held := r.prunedNewerFields[key][usageNewerFieldEnvScale]
+	fresh := held && time.Since(recorded) < usageStatusReprobeInterval
+	r.prunedNewerFields[key][usageNewerFieldEnvScale] = time.Now()
+	if !fresh {
+		logf.FromContext(ctx).Info("the served CRD does not carry the newer status.usage field; apply this release's CRD to get it, which is probed again after the interval",
+			"platformagent", key, "field", usageNewerFieldEnvScale, "reprobeAfter", usageStatusReprobeInterval.String())
+	}
 }
 
 // noteUsageEcho is the one record both status.usage writers keep: echoed

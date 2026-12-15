@@ -116,6 +116,9 @@ const (
 	// field to that field.
 	usageStatusFieldChatSessions      = "chatSessionsTotal"
 	usageCounterToolExecutionsBlocked = "toolExecutionsBlockedTotal"
+	// usageCounterPRsScannedForMemory is the broker's count of pull requests
+	// fetched from a forge for decision-memory scanning.
+	usageCounterPRsScannedForMemory = "prsScannedForMemoryTotal"
 	// usagePodEntryKeySeparator joins a pod UID and a counter into an entry
 	// key; a UID carries no slash.
 	usagePodEntryKeySeparator = "/"
@@ -136,7 +139,7 @@ var (
 	// gateway's alone: the Hermes gateway's reaction hook counts thumbs-downs
 	// on answers only, so usageChatCounters does not ask for them.
 	usageA2AChatCounters = []string{usageCounterChatMessagesInbound, usageCounterSessionsChat, usageCounterChatTurnsErrored, usageCounterNegativeFeedback, usageCounterPositiveFeedback, usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback}
-	usageBrokerCounters  = []string{usageCounterToolExecutions, usageCounterRemediationsProposed, usageCounterToolExecutionsBlocked, usageCounterBrokerFailures}
+	usageBrokerCounters  = []string{usageCounterToolExecutions, usageCounterRemediationsProposed, usageCounterToolExecutionsBlocked, usageCounterBrokerFailures, usageCounterPRsScannedForMemory}
 	// usageExecTierCounters are the broker counters the exec tier's pods move:
 	// the commands they run, refuse or fail. The version-control counters are
 	// the stateful broker's alone, because /v1/vcs is not served on an exec pod.
@@ -146,7 +149,7 @@ var (
 	// (usageNewerFieldInference), since they arrived in one release.
 	usageLiteLLMCounters = []string{usageCounterInputTokens, usageCounterOutputTokens, usageCounterSpendMicros}
 	// usageCounters is every counter the document keeps and the status seeds.
-	usageCounters = []string{usageCounterToolExecutions, usageCounterEventsIngested, usageCounterRemediationsProposed, usageCounterChatMessagesInbound, usageCounterSessionsTriage, usageCounterSessionsChat, usageCounterToolExecutionsBlocked, usageCounterBrokerFailures, usageCounterChatTurnsErrored, usageCounterBackgroundTasksGaveUp, usageCounterNegativeFeedback, usageCounterPositiveFeedback, usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback, usageCounterInputTokens, usageCounterOutputTokens, usageCounterSpendMicros}
+	usageCounters = []string{usageCounterToolExecutions, usageCounterEventsIngested, usageCounterRemediationsProposed, usageCounterChatMessagesInbound, usageCounterSessionsTriage, usageCounterSessionsChat, usageCounterToolExecutionsBlocked, usageCounterBrokerFailures, usageCounterPRsScannedForMemory, usageCounterChatTurnsErrored, usageCounterBackgroundTasksGaveUp, usageCounterNegativeFeedback, usageCounterPositiveFeedback, usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback, usageCounterInputTokens, usageCounterOutputTokens, usageCounterSpendMicros}
 	// usageRetiredCounters are the counters an earlier release kept and this
 	// one does not: migrateUsageDocument drops them from a document.
 	usageRetiredCounters = []string{usageCounterRemediationsMerged, usageCounterRemediationsClosedUnmerged}
@@ -162,7 +165,7 @@ var (
 	// LiteLLM with nobody asking, where the turn or command that billed them
 	// has already moved the time when it was activity.
 	usageQuietCounters = map[string]bool{
-		usageCounterBrokerFailures: true, usageCounterChatTurnsErrored: true, usageCounterBackgroundTasksGaveUp: true, usageCounterNegativeFeedback: true, usageCounterPositiveFeedback: true,
+		usageCounterBrokerFailures: true, usageCounterPRsScannedForMemory: true, usageCounterChatTurnsErrored: true, usageCounterBackgroundTasksGaveUp: true, usageCounterNegativeFeedback: true, usageCounterPositiveFeedback: true,
 		usageCounterAutonomousNegativeFeedback: true, usageCounterAutonomousPositiveFeedback: true,
 		usageCounterInputTokens: true, usageCounterOutputTokens: true, usageCounterSpendMicros: true,
 	}

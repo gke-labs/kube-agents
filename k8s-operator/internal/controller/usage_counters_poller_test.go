@@ -572,6 +572,8 @@ type usageHarness struct {
 	pruningStockout bool
 	// pruningInference is a CRD serving all but the three inference totals.
 	pruningInference bool
+	// pruningPRsScanned is a CRD serving all but prsScannedForMemoryTotal.
+	pruningPRsScanned bool
 	// pruningStorage makes the fake behave like a served CRD from before
 	// status.storageStatus carried its byte fields.
 	pruningStorage bool
@@ -595,8 +597,11 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 			// the echo, so the store is stripped with a second patch the poller
 			// never sees, and the echo the poller reads is stripped the same way.
 			pa, isAgent := obj.(*agentv1alpha1.PlatformAgent)
-			if err == nil && isAgent && (h.pruning || h.pruningGauges || h.pruningReadings || h.pruningChat || h.pruningBlocked || h.pruningFailures || h.pruningHuman || h.pruningErrored || h.pruningBackground || h.pruningFeedback || h.pruningPositive || h.pruningAutonomous || h.pruningChatSessions || h.pruningPeople || h.pruningTopTools || h.pruningOrigins || h.pruningStockout || h.pruningInference) {
-				strip := `{"status":{"usage":{"clustersRegistered":null,"clustersMonitored":null,` + usageTestReadingsNulls + `,"chatMessagesInboundTotal":null,"toolExecutionsBlockedTotal":null,"brokerFailuresTotal":null,"lastHumanActiveTime":null,"chatTurnsErroredTotal":null,"backgroundTasksGaveUpTotal":null,"negativeFeedbackTotal":null,"positiveFeedbackTotal":null,"autonomousNegativeFeedbackTotal":null,"autonomousPositiveFeedbackTotal":null,"chatSessionsTotal":null,"topTools":null,` + usageTestPeopleNulls + `,` + usageTestOriginsNulls + `,` + usageTestStockoutNulls + `,` + usageTestInferenceNulls + `}}}`
+			if err == nil && isAgent && (h.pruning || h.pruningGauges || h.pruningReadings || h.pruningChat || h.pruningBlocked || h.pruningFailures || h.pruningPRsScanned || h.pruningHuman || h.pruningErrored || h.pruningBackground || h.pruningFeedback || h.pruningPositive || h.pruningAutonomous || h.pruningChatSessions || h.pruningPeople || h.pruningTopTools || h.pruningOrigins || h.pruningStockout || h.pruningInference) {
+				strip := `{"status":{"usage":{"clustersRegistered":null,"clustersMonitored":null,` + usageTestReadingsNulls + `,"chatMessagesInboundTotal":null,"toolExecutionsBlockedTotal":null,"brokerFailuresTotal":null,"prsScannedForMemoryTotal":null,"lastHumanActiveTime":null,"chatTurnsErroredTotal":null,"backgroundTasksGaveUpTotal":null,"negativeFeedbackTotal":null,"positiveFeedbackTotal":null,"autonomousNegativeFeedbackTotal":null,"autonomousPositiveFeedbackTotal":null,"chatSessionsTotal":null,"topTools":null,` + usageTestPeopleNulls + `,` + usageTestOriginsNulls + `,` + usageTestStockoutNulls + `,` + usageTestInferenceNulls + `}}}`
+				if h.pruningPRsScanned {
+					strip = `{"status":{"usage":{"prsScannedForMemoryTotal":null}}}`
+				}
 				if h.pruningReadings {
 					strip = `{"status":{"usage":{` + usageTestReadingsNulls + `}}}`
 				}
@@ -674,6 +679,9 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 			}
 			if isAgent && (h.pruningGauges || h.pruningFailures) {
 				pa.Status.Usage.BrokerFailuresTotal = 0
+			}
+			if isAgent && (h.pruningGauges || h.pruningPRsScanned) {
+				pa.Status.Usage.PRsScannedForMemoryTotal = 0
 			}
 			if isAgent && (h.pruningGauges || h.pruningHuman) {
 				pa.Status.Usage.LastHumanActiveTime = nil
@@ -1018,7 +1026,7 @@ func TestUsagePoller_RepairsAStatusBehindTheConfigMap(t *testing.T) {
 		Version:       usageDocumentVersion,
 		AgentUID:      usageTestAgentUID,
 		FirstRecorded: metav1.NewTime(usageClock(1)),
-		Totals:        map[string]int64{usageCounterToolExecutions: 10, usageCounterEventsIngested: 4, usageCounterRemediationsProposed: 0, usageCounterChatMessagesInbound: 0, usageCounterSessionsTriage: 0, usageCounterSessionsChat: 0, usageCounterToolExecutionsBlocked: 0, usageCounterBrokerFailures: 0, usageCounterChatTurnsErrored: 0, usageCounterBackgroundTasksGaveUp: 0, usageCounterNegativeFeedback: 0, usageCounterPositiveFeedback: 0, usageCounterAutonomousNegativeFeedback: 0, usageCounterAutonomousPositiveFeedback: 0, usageCounterInputTokens: 0, usageCounterOutputTokens: 0, usageCounterSpendMicros: 0},
+		Totals:        map[string]int64{usageCounterToolExecutions: 10, usageCounterEventsIngested: 4, usageCounterRemediationsProposed: 0, usageCounterChatMessagesInbound: 0, usageCounterSessionsTriage: 0, usageCounterSessionsChat: 0, usageCounterToolExecutionsBlocked: 0, usageCounterBrokerFailures: 0, usageCounterPRsScannedForMemory: 0, usageCounterChatTurnsErrored: 0, usageCounterBackgroundTasksGaveUp: 0, usageCounterNegativeFeedback: 0, usageCounterPositiveFeedback: 0, usageCounterAutonomousNegativeFeedback: 0, usageCounterAutonomousPositiveFeedback: 0, usageCounterInputTokens: 0, usageCounterOutputTokens: 0, usageCounterSpendMicros: 0},
 		LastMoved:     &moved,
 		Pods: map[string]*usagePodEntry{
 			usagePodEntryKey("gw-a", usageCounterEventsIngested):            {Name: "agent-gateway-aaa", PodUID: "gw-a", Counter: usageCounterEventsIngested, Sample: 4, Marker: moved},
@@ -1029,6 +1037,7 @@ func TestUsagePoller_RepairsAStatusBehindTheConfigMap(t *testing.T) {
 			usagePodEntryKey("gw-a", usageCounterSessionsChat):              {Name: "agent-gateway-aaa", PodUID: "gw-a", Counter: usageCounterSessionsChat, Sample: 0, Marker: moved},
 			usagePodEntryKey("broker-b", usageCounterToolExecutionsBlocked): {Name: "agent-credential-proxy-bbb", PodUID: "broker-b", Counter: usageCounterToolExecutionsBlocked, Sample: 0, Marker: moved},
 			usagePodEntryKey("broker-b", usageCounterBrokerFailures):        {Name: "agent-credential-proxy-bbb", PodUID: "broker-b", Counter: usageCounterBrokerFailures, Sample: 0, Marker: moved},
+			usagePodEntryKey("broker-b", usageCounterPRsScannedForMemory):   {Name: "agent-credential-proxy-bbb", PodUID: "broker-b", Counter: usageCounterPRsScannedForMemory, Sample: 0, Marker: moved},
 			usagePodEntryKey("gw-a", usageCounterChatTurnsErrored):          {Name: "agent-gateway-aaa", PodUID: "gw-a", Counter: usageCounterChatTurnsErrored, Sample: 0, Marker: moved},
 			usagePodEntryKey("gw-a", usageCounterBackgroundTasksGaveUp):     {Name: "agent-gateway-aaa", PodUID: "gw-a", Counter: usageCounterBackgroundTasksGaveUp, Sample: 0, Marker: moved},
 			usagePodEntryKey("gw-a", usageCounterNegativeFeedback):          {Name: "agent-gateway-aaa", PodUID: "gw-a", Counter: usageCounterNegativeFeedback, Sample: 0, Marker: moved},
@@ -1481,8 +1490,8 @@ func TestUsagePoller_ProposalsCountBesideToolExecutions(t *testing.T) {
 		t.Fatalf("the first poll wrote a counter: %+v", status)
 	}
 	doc := h.document()
-	if len(doc.Pods) != 11 {
-		t.Fatalf("the document holds %d entries, want 11 (gateway events, triage sessions, chat, chat sessions, turns errored and cards given up and thumbs-downs; broker tools, refusals, proposals and failures): %+v", len(doc.Pods), doc.Pods)
+	if len(doc.Pods) != 12 {
+		t.Fatalf("the document holds %d entries, want 12 (gateway events, triage sessions, chat, chat sessions, turns errored and cards given up and thumbs-downs; broker tools, refusals, proposals, failures and scanned PRs): %+v", len(doc.Pods), doc.Pods)
 	}
 
 	// A proposal opened and no command run: the proposals counter moves alone.
@@ -2355,6 +2364,72 @@ func TestUsagePoller_BrokerFailuresCount(t *testing.T) {
 	}
 }
 
+// PRs scanned for decision memory count monotonically across broker restarts,
+// refuse deltas past usageDeltaCeiling, and leave lastActiveTime untouched.
+func TestUsagePoller_PRsScannedForMemoryMonotonicAcrossRestartsAndCeiling(t *testing.T) {
+	created := usageClock(0).Add(-time.Hour)
+	h := newUsageHarness(t, usageTestAgent(created), usageDefaultObjects(created)...)
+	h.stub.set(gatewayAddr(), 0, nil)
+	h.stub.set(brokerAddr(), 0, ptr.To(200.0))
+	h.stub.setSample(brokerAddr(), usageCounterPRsScannedForMemory, 10)
+	h.poll(5)
+	h.stub.setSample(brokerAddr(), usageCounterPRsScannedForMemory, 35)
+	h.poll(10)
+	if got := h.status().PRsScannedForMemoryTotal; got != 25 {
+		t.Fatalf("after 25 scanned PRs: prsScannedForMemoryTotal = %d, want 25", got)
+	}
+	if h.status().LastActiveTime != nil {
+		t.Fatalf("PR memory scan moved lastActiveTime: %v", h.status().LastActiveTime)
+	}
+
+	// Broker restarts (new process_start_time_seconds) and scans 12 more PRs.
+	h.stub.set(brokerAddr(), 0, ptr.To(500.0))
+	h.stub.setSample(brokerAddr(), usageCounterPRsScannedForMemory, 12)
+	h.poll(15)
+	if got := h.status().PRsScannedForMemoryTotal; got != 37 {
+		t.Fatalf("after restart + 12 PRs: prsScannedForMemoryTotal = %d, want 37", got)
+	}
+
+	// A burst past usageDeltaCeiling is refused while advancing the baseline.
+	h.stub.setSample(brokerAddr(), usageCounterPRsScannedForMemory, 12+usageDeltaCeiling+5)
+	h.poll(20)
+	if got := h.status().PRsScannedForMemoryTotal; got != 37 {
+		t.Fatalf("after overflow delta: prsScannedForMemoryTotal = %d, want 37 (refused)", got)
+	}
+	// Next normal increment folds from the advanced baseline.
+	h.stub.setSample(brokerAddr(), usageCounterPRsScannedForMemory, 12+usageDeltaCeiling+10)
+	h.poll(25)
+	if got := h.status().PRsScannedForMemoryTotal; got != 42 {
+		t.Fatalf("after post-overflow normal delta: prsScannedForMemoryTotal = %d, want 42", got)
+	}
+}
+
+func TestUsagePoller_PRsScannedForMemoryPrunedDoesNotLoopOrBlockOthers(t *testing.T) {
+	created := usageClock(0).Add(-time.Hour)
+	agent := usageTestAgent(created)
+	h := newUsageHarness(t, agent, usageDefaultObjects(created)...)
+	h.pruningPRsScanned = true
+	h.stub.set(gatewayAddr(), 0, nil)
+	h.stub.set(chatAddr(), 1, ptr.To(1.0))
+	h.stub.set(brokerAddr(), 10, nil)
+	h.stub.setSample(brokerAddr(), usageCounterPRsScannedForMemory, 5)
+	h.poll(5)
+	h.stub.set(chatAddr(), 3, ptr.To(1.0))
+	h.stub.setSample(brokerAddr(), usageCounterPRsScannedForMemory, 15)
+	h.poll(10)
+	if status := h.status(); status.ChatMessagesInboundTotal != 2 || status.PRsScannedForMemoryTotal != 0 {
+		t.Fatalf("after chat + PR scan under pruning CRD: %+v, want 2 messages and 0 scanned PRs", status)
+	}
+	if !h.p.newerFieldPruned(agent, usageCounterPRsScannedForMemory) {
+		t.Fatal("expected prsScannedForMemoryTotal pruning to be recorded")
+	}
+	patches := h.patches
+	h.poll(12)
+	if h.patches != patches {
+		t.Fatal("a poll with prsScannedForMemoryTotal alone behind re-patched while its pruning record was fresh")
+	}
+}
+
 // A served CRD from the release before this one prunes brokerFailuresTotal
 // alone: its absence is recorded against it, the others keep landing, and a
 // poll with it alone behind does not re-patch while the record is fresh.
@@ -3144,7 +3219,7 @@ func TestUsagePoller_WarningNamesEveryFieldOfAFailingBroker(t *testing.T) {
 	h.poll(10)
 	select {
 	case ev := <-h.recorder.Events:
-		want := "agent-credential-proxy-bbb (status.usage.toolExecutionsTotal, status.usage.remediationsProposedTotal, status.usage.toolExecutionsBlockedTotal, status.usage.brokerFailuresTotal)"
+		want := "agent-credential-proxy-bbb (status.usage.toolExecutionsTotal, status.usage.remediationsProposedTotal, status.usage.toolExecutionsBlockedTotal, status.usage.brokerFailuresTotal, status.usage.prsScannedForMemoryTotal)"
 		if !strings.Contains(ev, want) {
 			t.Fatalf("event = %q, want it to name the broker's fields as %q", ev, want)
 		}
@@ -3159,7 +3234,7 @@ func TestUsageScrapeFailureMessage_NamesEachStatusField(t *testing.T) {
 		name: "agent-credential-proxy-bbb", counter: usageStatusFieldList(usageBrokerCounters), detail: "connection refused",
 		err: &usageScrapeError{Kind: usageScrapeKindRefused},
 	}})
-	want := "pod agent-credential-proxy-bbb (status.usage.toolExecutionsTotal, status.usage.remediationsProposedTotal, status.usage.toolExecutionsBlockedTotal, status.usage.brokerFailuresTotal): connection refused"
+	want := "pod agent-credential-proxy-bbb (status.usage.toolExecutionsTotal, status.usage.remediationsProposedTotal, status.usage.toolExecutionsBlockedTotal, status.usage.brokerFailuresTotal, status.usage.prsScannedForMemoryTotal): connection refused"
 	if !strings.Contains(msg, want) {
 		t.Fatalf("message %q does not name both fields as %q", msg, want)
 	}
