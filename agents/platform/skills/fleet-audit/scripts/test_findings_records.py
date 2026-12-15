@@ -670,7 +670,9 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual([c["name"] for c in record["clusters"]], [name])
         self.assertEqual(record["skipped"], [])
         self.assertEqual([f["object"] for f in record["findings"]], ["Namespace/payments"])
-        self.assertEqual(record["findings"][0]["recommendation"], audit_report.DRAFT_RECOMMENDATION)
+        # Compacted: the empty recommendation is restored when it is read.
+        self.assertNotIn("recommendation", record["findings"][0])
+        self.assertEqual(audit_report._record_as_document(record)["findings"][0]["recommendation"], audit_report.DRAFT_RECOMMENDATION)
         # Sealed, assembled and filled, it finishes.
         saved = self.dir / "result.txt"
         saved.write_text("Collected.\n" + self.seal(rec), encoding="utf-8")
@@ -680,6 +682,61 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(self.fill(out, fid)[0], 0)
         audit_report.validate_findings(json.loads(out.read_text()), AUDIT)
         audit_report.check_assembled(str(out))
+
+    def test_a_compacted_record_assembles_to_the_draft_of_the_same_manifest(self):
+        # Lossless: assembled from the child's compact record, the document's
+        # scope and findings are what `draft` makes of the same collection.
+        name = "acme-prod/us-east1/prod-a"
+        cands = self.candidates(3) + self.candidates(2, "wildcard-rbac", "major")
+        cands[0]["command"] = "kubectl get namespaces -o json"
+        manifest = self.child_manifest(candidates=cands)
+        rec = self.dir / "rec.json"
+        self.assertEqual(self.from_manifest(rec, manifest)[0], 0)
+        compact = audit_report.load_record_file(str(rec), AUDIT)
+        self.assertTrue(all("title" not in f and "id" not in f for f in compact["findings"]))
+        self.assertEqual(sum("command" in f["evidence"] for f in compact["findings"]), 1)
+        saved = self.dir / "result.txt"
+        saved.write_text(self.seal(rec), encoding="utf-8")
+        rc, out, err = self.assemble([(name, saved)])
+        self.assertEqual(rc, 0, err)
+        assembled = json.loads(out.read_text())
+        entry = next(e for e in json.loads(manifest.read_text())["clusters"] if e["name"] == name)
+        drafted = audit_report.draft_findings({"version": 1, "audit": AUDIT, "clusters": [entry]}, AUDIT)
+        by_id = lambda fs: sorted(fs, key=lambda f: f["id"])
+        self.assertEqual(by_id(assembled["findings"]), by_id(drafted["findings"]))
+        self.assertEqual(assembled["scope"]["clusters"], drafted["scope"]["clusters"])
+
+    def test_the_seal_covers_the_compact_form(self):
+        # An edit to a compacted record after the seal (here, restoring a
+        # different command than the scope's) fails its digest.
+        rec = self.dir / "rec.json"
+        self.assertEqual(self.from_manifest(rec, self.child_manifest(candidates=self.candidates(2)))[0], 0)
+        line = self.seal(rec).strip()
+        body = json.loads(line[len(audit_report.RECORD_PREFIX):])
+        body["findings"][0]["evidence"]["command"] = "kubectl get secrets -A -o yaml"
+        forged = audit_report.RECORD_PREFIX + audit_report._record_canonical(body)
+        record, reason = audit_report.parse_record(forged, AUDIT)
+        self.assertIsNone(record)
+        self.assertIn("digest", reason)
+
+    def test_a_supplied_id_that_differs_from_the_derived_one_is_refused(self):
+        name = "acme-prod/us-east1/prod-a"
+        path = self.dir / "rec.json"
+        self.assertEqual(self.record(path, "scope", scope(name))[0], 0)
+        good = dict(finding(name), id=f"netpol-missing.{name}.payments.Namespace/payments")
+        self.assertEqual(self.record(path, "finding", good)[0], 0)
+        bad = dict(finding(name, ns="web"), id=f"netpol-missing.{name}.payments.Namespace/payments")
+        rc, _, err = self.record(path, "finding", bad)
+        self.assertEqual(rc, 2)
+        self.assertIn("is not the one its check, cluster, namespace and object derive", err)
+        # Sealed by hand around `record`'s check, assemble refuses it too.
+        body = audit_report.empty_record(AUDIT)
+        body["clusters"].append(scope(name))
+        body["findings"].append(bad)
+        saved = self.dir / "forged.txt"
+        saved.write_text(audit_report.seal_record(body), encoding="utf-8")
+        rc, out, err = self.assemble([(name, saved)])
+        self.assertIn("is not the one its check", err)
 
     def test_from_manifest_on_a_clean_cluster_records_its_scope_and_no_finding(self):
         rec = self.dir / "rec.json"
