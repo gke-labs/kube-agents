@@ -322,6 +322,10 @@ type AgentScheduleReconciler struct {
 	// (creatorPolicyInPlace): the operator may get it by name and nothing
 	// more, so a cached read, which lists and watches, would be refused.
 	APIReader client.Reader
+	// TiersUnreadable is the operator's role refusing to read Tiers: the
+	// schedule's profile is then narrowed against the built-in tiers alone,
+	// as the AgentProfile controller's is (renderedUnattendedTier).
+	TiersUnreadable bool
 	// CreatorPolicySignalled, when set, replaces the chart's signal that it
 	// rendered the creator admission policy (A2A_AGENTSCHEDULE_CREATOR_POLICY).
 	// Tests set it.
@@ -586,6 +590,12 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	}
 	var profile agentv1alpha1.AgentProfile
 	err = r.Get(ctx, types.NamespacedName{Namespace: sched.Namespace, Name: sched.Spec.ProfileRef.Name}, &profile)
+	var tier string
+	if err == nil {
+		if tier, err = r.renderedUnattendedTier(ctx, agent, &profile); err != nil {
+			return nil, nil, false, err
+		}
+	}
 	switch {
 	case apierrors.IsNotFound(err):
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileNotFound
@@ -593,17 +603,17 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	case err != nil:
 		return nil, nil, false, err
 	// By mode (#9769): the built-in unattended, or a Tier resource of that
-	// mode the profile lists and the operator rendered (unattendedTierOf).
-	case unattendedTierOf(&profile) == "":
+	// mode the profile lists and the operator renders (renderedUnattendedTier).
+	case tier == "":
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileDisallowed
 		cond.Message = fmt.Sprintf("AgentProfile %q does not allow an unattended-mode tier", profile.Name)
 	// A run at a Tier resource of the unattended mode names a cluster, or
 	// the gateway refuses it: the report credential a run with none needs is
 	// granted at the built-in tier alone (#9769). The target is the
 	// profile's pin, or the schedule's cluster parameter.
-	case unattendedTierOf(&profile) != agentv1alpha1.AgentProfileTierUnattended && profile.Spec.ClusterRef == nil && sched.Spec.Parameters["cluster"] == "":
+	case tier != agentv1alpha1.AgentProfileTierUnattended && profile.Spec.ClusterRef == nil && sched.Spec.Parameters["cluster"] == "":
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileDisallowed
-		cond.Message = fmt.Sprintf("AgentProfile %q runs scheduled work at tier %q, a Tier resource, which needs a cluster target; the profile is pinned to none and the schedule names no cluster", profile.Name, unattendedTierOf(&profile))
+		cond.Message = fmt.Sprintf("AgentProfile %q runs scheduled work at tier %q, a Tier resource, which needs a cluster target; the profile is pinned to none and the schedule names no cluster", profile.Name, tier)
 	case sched.Spec.Script != "" && !slices.ContainsFunc(profile.Spec.Scripts, func(s agentv1alpha1.AgentProfileScript) bool {
 		return s.Name == sched.Spec.Script
 	}):
@@ -1353,6 +1363,19 @@ var (
 // checked here, and the operator doesn't submit user schedules yet (the
 // gateway takes them since #5624's fire path). The checks before the cap make the schedule fully
 // admissible, so the cap compares it only with schedules as admissible.
+// renderedUnattendedTier is the unattended-mode tier the operator renders for
+// p, "" for none. A profile as stored carries no tier modes: p is narrowed as
+// its renderers narrow it (renderableAgentProfiles), against the Tier
+// resources, so a Tier resource counts only at the mode the operator renders
+// it at, and the built-in unattended by name.
+func (r *AgentScheduleReconciler) renderedUnattendedTier(ctx context.Context, agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.AgentProfile) (string, error) {
+	narrowed, _, err := renderableAgentProfiles(ctx, r.Client, agent, []agentv1alpha1.AgentProfile{*p}, r.TiersUnreadable)
+	if err != nil || len(narrowed) == 0 {
+		return "", err
+	}
+	return unattendedTierOf(&narrowed[0]), nil
+}
+
 func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched *agentv1alpha1.AgentSchedule,
 	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule) (string, string, error) {
 	if !hasUserScheduleCreator(sched) {
