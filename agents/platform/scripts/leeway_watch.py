@@ -193,9 +193,10 @@ project's cluster list no longer names retires once that list was read.
 Clusters whose scan failed (`status == "error"`), that were not reached, or
 whose project could not be scanned retain their existing ledger entries so a
 transient outage does not erase state and re-page as new tomorrow. A quiet
-tick prints only the silence marker, `[SILENT]`, which both the Hermes chat
-relay and the A2A gateway post as nothing (an empty result the gateway would
-post).
+tick prints nothing. Run as a profile's script task (#5622), a quiet tick
+prints the silence marker, `[SILENT]`, since the gateway posts an empty
+result, and `KA_PARAM_DRY_RUN` set to anything but an explicit false makes it
+a dry run that prints only the marker, its preview going to stderr.
 """
 
 from __future__ import annotations
@@ -280,8 +281,15 @@ MANAGEMENT_PROJECT_ENV = "GCP_PROJECT_ID"
 # (KA_PARAM_MIN_SEVERITY), and the management project from KA_PARAM_MANAGEMENT_PROJECT,
 # then from the container's environment as the roster's run reads it.
 PARAM_ENV_PREFIX = "KA_PARAM_"
-# What a quiet tick prints: the scheduled-report silence marker.
+# What a quiet script-run tick prints: the scheduled-report silence marker.
 SILENT_MARKER = "[SILENT]"
+# Set only on a profile worker, for a script task: where a quiet tick must say
+# the marker (the gateway posts an empty result) and KA_PARAM_DRY_RUN counts.
+SCRIPT_MODE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
+DRY_RUN_PARAM_ENV = "KA_PARAM_DRY_RUN"
+# Only an explicit false (or no value) makes a script run live: a misspelled
+# true is a dry run, not one that writes.
+DRY_RUN_PARAM_FALSE = frozenset({"", "0", "false", "no", "off"})
 WATCH_ENV_PREFIX = "LEEWAY_WATCH_"
 # Not KA_PARAM_PROJECT: dispatch admission reads a `project` parameter as part
 # of a cluster target and refuses one without location and cluster
@@ -2992,6 +3000,16 @@ def tick(*, dry_run: bool = False, now: datetime | None = None) -> int:
     return 0
 
 
+def script_mode() -> bool:
+    """Whether this run is a profile's script task rather than the roster's job."""
+    return bool((os.environ.get(SCRIPT_MODE_ENV) or "").strip())
+
+
+def dry_run_param() -> bool:
+    """Whether a script task was asked to change nothing (KA_PARAM_DRY_RUN)."""
+    return script_mode() and (os.environ.get(DRY_RUN_PARAM_ENV) or "").strip().lower() not in DRY_RUN_PARAM_FALSE
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the daily fleet topology skew & leeway watch.")
     parser.add_argument(
@@ -3000,21 +3018,34 @@ def main(argv: list[str] | None = None) -> int:
         help="Run the fleet scan and gate without writing reports or modifying the ledger.",
     )
     args = parser.parse_args(argv)
-    # What the tick says is held back until it ends, so a tick that says
-    # nothing says the silence marker instead: on the helpers profile an empty
-    # result is posted as a non-text report, and only the exact marker is silent
-    # (a2a/gateway/scheduled_reports.go, scheduledReportFrom). The Hermes chat
-    # relay swallows the marker as it does an empty report
-    # (deploy/docker/plugins/chat/adapter.py, is_silent_report).
-    said = io.StringIO()
-    with contextlib.redirect_stdout(said):
+    if not script_mode():
+        # The roster's job: what the tick says goes straight out, and a quiet
+        # tick says nothing, as before.
         try:
-            code = tick(dry_run=args.dry_run)
+            return tick(dry_run=args.dry_run)
         except Exception as exc:  # noqa: BLE001
             for line in record_tick_failure(watch_home(), exc, dry_run=args.dry_run):
                 print(line)
+            return 0
+    # A script task (#5622): its result is the post. What the tick says is held
+    # back until it ends, so a quiet tick says the silence marker instead: the
+    # gateway posts an empty result, and only the exact marker is silent
+    # (a2a/gateway/scheduled_reports.go). A dry run (KA_PARAM_DRY_RUN; a script
+    # task gets no arguments) changes nothing and posts nothing: its preview
+    # goes to stderr, which the worker keeps only by size.
+    dry = args.dry_run or dry_run_param()
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        try:
+            code = tick(dry_run=dry)
+        except Exception as exc:  # noqa: BLE001
+            for line in record_tick_failure(watch_home(), exc, dry_run=dry):
+                print(line)
             code = 0
     text = said.getvalue()
+    if dry:
+        sys.stderr.write(text)
+        text = ""
     sys.stdout.write(text if text.strip() else SILENT_MARKER + "\n")
     return code
 

@@ -3940,8 +3940,9 @@ class PlainStatusAndDryRunTests(unittest.TestCase):
             "An admin needs to fix this before it can run; the details are in the agent's log.",
         )
         self.assertEqual(code2, 0)
-        # A suppressed repeat says nothing, so it says the silence marker.
-        self.assertEqual(buf2.getvalue(), watch.SILENT_MARKER + "\n")
+        # A suppressed repeat says nothing (the roster's job; a script task
+        # says the marker instead, SilenceMarkerTests).
+        self.assertEqual(buf2.getvalue(), "")
         self.assertIn("leeway watch: writing the ledger or the report failed: cannot write ledger: disk full", self.log_text())
 
     def test_non_daily_schedule_uses_next_scheduled_run_sentence(self) -> None:
@@ -4313,17 +4314,33 @@ class ScriptRunParameterTests(unittest.TestCase):
 
 
 class SilenceMarkerTests(unittest.TestCase):
-    """On the helpers profile only the exact marker is silent; an empty result
-    is posted (a2a/gateway/scheduled_reports.go)."""
+    """Run as a script task, only the exact marker is silent: an empty result
+    is posted (a2a/gateway/scheduled_reports.go). The roster's job is unchanged."""
 
-    def run_main(self, side_effect) -> str:
-        out = io.StringIO()
-        with mock.patch.object(watch, "tick", side_effect=side_effect), redirect_stdout(out):
-            self.assertEqual(0, watch.main([]))
-        return out.getvalue()
+    def run_main(self, side_effect, env=None, argv=None) -> tuple[str, str, list]:
+        calls: list = []
+
+        def tick(dry_run):
+            calls.append(dry_run)
+            if isinstance(side_effect, BaseException):
+                raise side_effect
+            return side_effect(dry_run)
+
+        environ = {"CREDENTIAL_PROXY_TASK_TOKEN_FILE": "/run/token"} if env is None else env
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, environ, clear=False), mock.patch.object(
+            watch, "tick", side_effect=tick
+        ), redirect_stdout(out), redirect_stderr(err):
+            for name in ("CREDENTIAL_PROXY_TASK_TOKEN_FILE", "KA_PARAM_DRY_RUN"):
+                if name not in environ:
+                    os.environ.pop(name, None)
+            self.assertEqual(0, watch.main(argv or []))
+        return out.getvalue(), err.getvalue(), calls
 
     def test_a_quiet_tick_prints_exactly_the_marker(self) -> None:
-        self.assertEqual("[SILENT]\n", self.run_main(lambda dry_run: 0))
+        out, _, calls = self.run_main(lambda dry_run: 0)
+        self.assertEqual("[SILENT]\n", out)
+        self.assertEqual([False], calls)
 
     def test_a_tick_that_says_something_prints_it_and_no_marker(self) -> None:
         def says(dry_run):
@@ -4331,13 +4348,52 @@ class SilenceMarkerTests(unittest.TestCase):
             print("two")
             return 0
 
-        self.assertEqual("one\ntwo\n", self.run_main(says))
+        self.assertEqual("one\ntwo\n", self.run_main(says)[0])
 
     def test_a_failed_tick_still_prints_its_failure_line(self) -> None:
         with mock.patch.object(watch, "record_tick_failure", return_value=["it failed"]), mock.patch.object(
             watch, "watch_home", return_value=Path("/nonexistent")
         ):
-            self.assertEqual("it failed\n", self.run_main(RuntimeError("boom")))
+            self.assertEqual("it failed\n", self.run_main(RuntimeError("boom"))[0])
+
+    def test_the_rosters_quiet_tick_prints_nothing(self) -> None:
+        for token in (None, "", "  "):
+            env = {} if token is None else {"CREDENTIAL_PROXY_TASK_TOKEN_FILE": token}
+            with self.subTest(token=token):
+                out, err, calls = self.run_main(lambda dry_run: 0, env=env)
+                self.assertEqual(("", ""), (out, err))
+                self.assertEqual([False], calls)
+
+    def test_the_roster_ignores_the_dry_run_parameter(self) -> None:
+        out, _, calls = self.run_main(lambda dry_run: 0, env={"KA_PARAM_DRY_RUN": "true"})
+        self.assertEqual("", out)
+        self.assertEqual([False], calls)
+
+    def test_a_dry_run_parameter_posts_only_the_marker_and_previews_on_stderr(self) -> None:
+        def says(dry_run):
+            print("would page")
+            return 0
+
+        for value in ("1", "true", "on", "TRUE", "yes", "ture"):
+            with self.subTest(value=value):
+                out, err, calls = self.run_main(
+                    says, env={"CREDENTIAL_PROXY_TASK_TOKEN_FILE": "/run/token", "KA_PARAM_DRY_RUN": value}
+                )
+                self.assertEqual("[SILENT]\n", out)
+                self.assertEqual("would page\n", err)
+                self.assertEqual([True], calls)
+
+    def test_only_an_explicit_false_makes_a_script_run_live(self) -> None:
+        for value in ("", "0", "false", "No", " off "):
+            with self.subTest(value=value):
+                _, _, calls = self.run_main(
+                    lambda dry_run: 0, env={"CREDENTIAL_PROXY_TASK_TOKEN_FILE": "/run/token", "KA_PARAM_DRY_RUN": value}
+                )
+                self.assertEqual([False], calls)
+
+    def test_the_dry_run_flag_still_works_in_a_script_run(self) -> None:
+        _, _, calls = self.run_main(lambda dry_run: 0, argv=["--dry-run"])
+        self.assertEqual([True], calls)
 
 
 if __name__ == "__main__":
