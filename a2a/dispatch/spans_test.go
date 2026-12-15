@@ -91,11 +91,7 @@ func TestAHeldTaskRecordsItsDeliveryAndItsRunInTheGatewaysTrace(t *testing.T) {
 	waitFor(t, 5*time.Second, "the delivery span", func() bool { return len(endedNamed(recorder, deliverySpanName)) == 1 })
 
 	gateway := trace.SpanContextFromContext(spans.FromTraceparent(context.Background(), gatewayTraceparent))
-	deliveries := endedNamed(recorder, deliverySpanName)
-	if len(deliveries) == 0 {
-		t.Fatal("no delivery span")
-	}
-	delivery := deliveries[0]
+	delivery := endedNamed(recorder, deliverySpanName)[0]
 	if delivery.SpanContext().TraceID() != gateway.TraceID() || delivery.Parent().SpanID() != gateway.SpanID() {
 		t.Errorf("the delivery span is in trace %s under %s, want the gateway's span %s in %s",
 			delivery.SpanContext().TraceID(), delivery.Parent().SpanID(), gateway.SpanID(), gateway.TraceID())
