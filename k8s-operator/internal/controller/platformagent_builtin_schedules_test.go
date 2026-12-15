@@ -980,7 +980,7 @@ func TestTheCollectorCanariesRunTheRecordRoute(t *testing.T) {
 			"/opt/kube-agents/scripts/fleet-audit/collect.py " + audit + " --project <project> --cluster <location>/<cluster> --scope-projects <project>",
 			"record --audit " + audit + " --file \"$d/record.json\" --from-manifest \"$d/manifest.json\" --cluster <project>/<location>/<cluster>",
 			"record --audit " + audit + " --file \"$d/record.json\" --seal",
-			"starting FLEET_AUDIT_RECORD, exactly as printed",
+			"starting FLEET_AUDIT_RECORD, as your reply's own text, never inside a tool call's arguments, exactly as printed",
 			"each child's report has a line `Saved verbatim to <path>`",
 			"Never copy a child's quoted text",
 			"gets its pair with nothing after the `=`",
