@@ -27,8 +27,8 @@ external entry also holds the text the model reads about it: `initialize` and
 `tools/list` are answered from the entry (`served_initialize`,
 `served_tools_list`), so the server's own text reaches the model only as a
 tool result. MCP_SERVERS holds no external entry yet, and the relay's handler
-does not call the functions for one yet: it refuses a request for an external
-entry as a server it does not relay (`not_relayed`).
+does not call the functions for one yet: it refuses a request that the policy
+allows for an external entry as a server it does not relay (`not_relayed`).
 
 Standard library only, like `api_policy`: the process holding the credential
 imports it, and so do its tests. `Decision` is reused from `command_policy` so
@@ -553,7 +553,8 @@ def not_relayed() -> Decision:
     """The refusal for a server the relay does not relay: ``gcp.mcp.server``.
 
     `evaluate` answers it for a name outside the table. The relay's handler
-    answers it for an external entry too, while no handler serves one.
+    answers it too for a request that the policy allows for an external entry,
+    while no handler serves one.
     """
     return Decision(
         allowed=False,

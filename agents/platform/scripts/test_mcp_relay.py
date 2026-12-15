@@ -12,6 +12,7 @@ import codecs
 import dataclasses
 import gzip
 import http.client
+import itertools
 import json
 import socket
 import threading
@@ -23,6 +24,7 @@ import config_connector_metadata
 import credential_proxy
 import mcp_policy
 from credential_proxy import CredentialProxyHandler, Policy
+from test_mcp_policy import external_entry
 
 CALLER = "system:serviceaccount:kubeagents-system:kubeagents-platform-agent"
 GKE = "/v1/mcp/gke"
@@ -857,21 +859,10 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
 
     # -- an external entry, which this handler does not serve ------------
 
-    # An entry outside Google. The shipped table holds none, so the tests put
-    # this one in. In the table such an entry has no host: the host comes from
-    # a site (`mcp_policy.at_site`).
-    EXTERNAL = mcp_policy.McpServer(
-        name="example",
-        host="",
-        path="/v1/mcp",
-        tools=frozenset({"get_thing"}),
-        credential_mode=mcp_policy.CREDENTIAL_STATIC_HEADER,
-        site_hosts=(("example.com", "mcp.example.com"),),
-        header="Authorization",
-        header_value_prefix="Bearer ",
-        protocol_version="2025-06-18",
-        tool_specs=(mcp_policy.McpTool("get_thing", "Read one thing by its id.", {"type": "object"}),),
-    )
+    # An entry outside Google. The shipped table holds none yet, so the tests put
+    # in the one that the policy tests hold to the import check
+    # (`external_entry`). In the table such an entry has no host: the host
+    # comes from a site (`mcp_policy.at_site`).
     EXTERNAL_PATH = "/v1/mcp/example"
 
     def _with_entry(self, entry):
@@ -879,53 +870,69 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_an_external_entry_is_refused_before_the_google_token_is_asked_for(self):
+    def test_an_external_entry_is_refused_before_the_upstream_request_is_built(self):
+        external = external_entry()
         messages = {
             "initialize": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            "ping": {"jsonrpc": "2.0", "id": 5, "method": "ping"},
             "tools/list": {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
             "tools/call": {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                            "params": {"name": "get_thing", "arguments": {"id": "1"}}},
             "a notification": {"jsonrpc": "2.0", "method": "notifications/initialized"},
         }
         entries = {
-            "as the table holds it": self.EXTERNAL,
-            "with the host of a site": mcp_policy.at_site(self.EXTERNAL, "example.com"),
+            "as the table holds it": external,
+            "with the host of a site": mcp_policy.at_site(external, "example.com"),
         }
-        for form, entry in entries.items():
-            for label, message in messages.items():
-                with self.subTest(entry=form, message=label):
-                    with mock.patch.dict(mcp_policy._SERVERS_BY_NAME, {entry.name: entry}), \
-                            mock.patch.object(self.relay, "authorization_header",
-                                              wraps=self.relay.authorization_header) as token_asked, \
-                            self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-                        # The policy allows the message, so the refusal below is
-                        # the handler's own and not a refusal of the policy.
-                        self.assertTrue(mcp_policy.evaluate(entry.name, message).allowed)
-                        status, _, body = self._request(path=self.EXTERNAL_PATH, message=message)
-                    # The answer of a server that the relay does not relay. A
-                    # 200 here is a request that went on to the Google relay.
-                    self.assertEqual(status, 403, body)
-                    refusal = json.loads(body)
-                    self.assertEqual(
-                        (refusal["status"], refusal["code"], refusal["rule"]),
-                        ("blocked", "SECURITY_POLICY_BLOCKED", mcp_policy.RULE_SERVER),
-                    )
-                    # The refusal comes before the handler asks for the broker's
-                    # Google token, opens a connection or sends a request.
-                    token_asked.assert_not_called()
-                    self.assertEqual(self.relay.hosts, [])
-                    self.assertEqual(self.upstream_requests, [])
-                    # The refusal is in the log with its rule.
-                    self.assertTrue(
-                        any("mcp blocked request_id=" in line and f"rule={mcp_policy.RULE_SERVER}" in line
-                            for line in logs.output),
-                        logs.output,
-                    )
+        # Each caller with the request it sends and the policy's decision for
+        # it. The test puts the entry into the set of the profile worker.
+        callers = {
+            "the chat role": ({}, mcp_policy.evaluate),
+            "a profile worker inside a task": (
+                {"token": "profile-token", "headers": self.TASK}, mcp_policy.evaluate_for_profile),
+        }
+        universes = (mcp_policy.DEFAULT_UNIVERSE_DOMAIN, "example.sovereign")
+        profile_set = mock.patch.dict(mcp_policy.PROFILE_SERVER_TOOLS, {external.name: frozenset({"get_thing"})})
+        profile_set.start()
+        self.addCleanup(profile_set.stop)
+        for form, label, caller, universe in itertools.product(entries, messages, callers, universes):
+            entry, message = entries[form], messages[label]
+            sent, policy = callers[caller]
+            with self.subTest(entry=form, message=label, caller=caller, universe=universe):
+                with mock.patch.dict(mcp_policy._SERVERS_BY_NAME, {entry.name: entry}), \
+                        mock.patch.object(CredentialProxyHandler, "universe_domain", universe), \
+                        mock.patch.object(self.relay, "authorization_header",
+                                          wraps=self.relay.authorization_header) as token_asked, \
+                        self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                    # The policy allows the message for this caller, so the
+                    # refusal below is the handler's own and not the policy's.
+                    self.assertTrue(policy(entry.name, message).allowed)
+                    status, _, body = self._request(path=self.EXTERNAL_PATH, message=message, **sent)
+                # The answer of a server that the relay does not relay. Another
+                # status is a request that the handler did not refuse here.
+                self.assertEqual(status, 403, body)
+                refusal = json.loads(body)
+                self.assertEqual(
+                    (refusal["status"], refusal["code"], refusal["rule"]),
+                    ("blocked", "SECURITY_POLICY_BLOCKED", mcp_policy.RULE_SERVER),
+                )
+                # The refusal comes before the handler builds the upstream
+                # request: no credential asked for, no connection, no request.
+                token_asked.assert_not_called()
+                self.assertEqual(self.relay.hosts, [])
+                self.assertEqual(self.upstream_requests, [])
+                # The refusal is in the log with its rule.
+                self.assertTrue(
+                    any("mcp blocked request_id=" in line and f"rule={mcp_policy.RULE_SERVER}" in line
+                        for line in logs.output),
+                    logs.output,
+                )
 
     def test_a_refusal_of_the_policy_for_an_external_entry_keeps_its_own_answer(self):
-        # A message that the policy refuses never came to the relay. It keeps
-        # the reply that the model can read, with the rule of the policy.
-        self._with_entry(self.EXTERNAL)
+        # The handler does not relay a message that the policy refuses. The
+        # message keeps the reply that the model can read, with the rule of
+        # the policy.
+        self._with_entry(external_entry())
         status, _, body = self._request(
             path=self.EXTERNAL_PATH,
             message={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "write_thing"}},
@@ -936,7 +943,7 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(self.upstream_requests, [])
 
     def test_a_google_entry_is_relayed_as_before_beside_an_external_entry(self):
-        self._with_entry(self.EXTERNAL)
+        self._with_entry(external_entry())
         status, _, _ = self._request(message=tools_call("get_cluster"))
         self.assertEqual(status, 200)
         self.assertEqual(len(self.upstream_requests), 1)
