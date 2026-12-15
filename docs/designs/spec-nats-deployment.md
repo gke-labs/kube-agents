@@ -648,8 +648,9 @@ Eleven KV buckets ride the same JetStream deployment:
   what a record holds (`lib.LeaseRecord`).
 - `SCHEDULED_REPORTS` - one record per finished run of a schedule trigger, keyed
   `<jobKey>.<taskID>`: the report, its delivery status, and where it was posted. The gateway
-  writes it before any post and is its only writer by grant, with STREAM.INFO and DIRECT.GET
-  on `KV_SCHEDULED_REPORTS` and no consumer verb. A 90-day max age (`--ttl=2160h`), a
+  writes it before any post and is its only writer by grant, with STREAM.INFO, DIRECT.GET,
+  and CONSUMER.CREATE and CONSUMER.DELETE on `KV_SCHEDULED_REPORTS`; the consumer verbs are
+  the console's `#scheduled` read, which lists the keys by their headers. A 90-day max age (`--ttl=2160h`), a
   256KiB value cap (the gateway cuts a report at 24KiB) and a 256MiB bucket cap: it is the
   durable record later readers enumerate, and without the age a full bucket would refuse
   every later run's record. Provision and seed hold CREATE and INFO on it for the
@@ -682,8 +683,8 @@ Eleven KV buckets ride the same JetStream deployment:
   a separate bucket because both are discard=new: a burst of event runs fills this one and
   refuses its own later records, never a schedule's; full, it keeps its oldest records until they
   age out. The gateway is its only reader and
-  writer by grant, with STREAM.INFO and DIRECT.GET on `KV_EVENT_REPORTS` and no consumer
-  verb yet. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
+  writer by grant, with STREAM.INFO, DIRECT.GET, and CONSUMER.CREATE and CONSUMER.DELETE on
+  `KV_EVENT_REPORTS`, for the console's `#alerts` read. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
   Provision and seed hold CREATE and INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
