@@ -989,7 +989,10 @@ dispatcher also needs its Job runner and a Job template at `read`, which the car
 mode, the operator renders a template at each live tier with an identity of a profile it admits, unless the profile's
 worker would never schedule, so the gateway
 keeps listing such scripts and the dispatcher's refusal names Job mode when it can't run one. Every rule above applies to it
-as to a model child, and it mints the script into that child's grant and authority block alone. A scriptsOnly profile
+as to a model child, and it mints the script into that child's grant and authority block alone. The
+script asks through a unix socket its worker serves for that one task, and its wait returns each child's
+end as JSON, held to the same per-child cap, scrub and deadline reserve as a profile parent's
+([the script's delegate socket](profile-worker-hooks.md)). A scriptsOnly profile
 takes a script child and refuses a model child. A child's
 end reaches a profile parent as a `childResult` message on the parent's `.in`, and a refusal as a
 `delegationRefused` one (#4860), which the parent reads while it waits open. Every request the gateway handles

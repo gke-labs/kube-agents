@@ -522,7 +522,10 @@ leave open:
 
   The script runs with no shell and a cleared environment. It gets the worker's `PATH`, `HOME` and three
   broker hand-off variables (`CREDENTIAL_PROXY_URL`, `CREDENTIAL_PROXY_TOKEN_FILE`,
-  `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`. (A model
+  `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`. A script run on
+  a scriptsOnly profile with delegates on also gets `A2A_DELEGATE_SOCKET` and `KA_DELEGATE_TARGETS_FILE`
+  when it isn't a delegated child: the socket it asks for script children through, and the targets
+  file it reads them from ([the script's delegate socket](profile-worker-hooks.md)). (A model
   turn's harness, unlike a script, also gets a triggered task's stream and origin as
   `PROFILE_TRIGGER_STREAM` and `PROFILE_TRIGGER_ORIGIN`, read from the submission's authority block,
   which the dispatcher held to the grant; the broker still decides any report write from the signed
@@ -537,8 +540,9 @@ leave open:
   A check that fails rejects the task as `script-refused`, and nothing runs. So does a parameter whose
   name can't be a `KA_PARAM_<NAME>` (upper case, at most 32 characters, where a task parameter may have
   63), and a confirm with no `script` whose credential or submission's trigger names one, or whose
-  submission's authority block can't be read: a script task never runs as a model turn. A cancel on the task's `.in` kills the script and ends it `canceled`, and other messages there are
-  refused. An abandon kills it and publishes nothing, since the dispatcher writes that terminal. A
+  submission's authority block can't be read: a script task never runs as a model turn. A cancel on the task's `.in` kills the script and ends it `canceled`. A delegating script's
+  children's `childResult` and `delegationRefused` messages there go to its wait, and other messages
+  there are refused. An abandon kills it and publishes nothing, since the dispatcher writes that terminal. A
   SIGTERM ends it as `worker-evicted`.
 
 - **Write refusals.** A model-turn task's worker stops at the first write refusal the broker
