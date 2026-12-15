@@ -205,3 +205,32 @@ func TestAWakePieceTheWindowCutEndsInTheTruncatedNote(t *testing.T) {
 		t.Fatalf("plain = %q (scrubbed %v)", plain, s)
 	}
 }
+
+func TestTheGatewaysScrubIsIdempotent(t *testing.T) {
+	// A second pass changes nothing (#9807; #9847's seal over ScrubInline's
+	// fixed point leans on it): over the shared fixture's texts raw, and over
+	// the masked sealed record.
+	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "conformance", "fixtures", "credential-shapes.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Cases []struct {
+			ID   string `json:"id"`
+			Text string `json:"text"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	texts := map[string]string{"planted sealed record": sealedPlantedRecord}
+	for _, c := range fixture.Cases {
+		texts[c.ID] = c.Text
+	}
+	for id, text := range texts {
+		once := answerscrub.ScrubInline(text)
+		if twice := answerscrub.ScrubInline(once); twice != once {
+			t.Errorf("%s: a second pass changed the text:\n once %q\ntwice %q", id, once, twice)
+		}
+	}
+}
