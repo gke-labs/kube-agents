@@ -338,22 +338,6 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
             raise Refused("the digest names a candidate twice")
         if sorted(keys) != new:
             raise Refused("the candidates the digest names must be exactly the state's newly named ones")
-        # No --repo, no plans read: no line can be a plan line, but prose may still cite a plan's
-        # record id, as before the plans check.
-        if plans is None:
-            for line in digest.splitlines():
-                if starts_as_plan_line(line):
-                    raise Refused(f"a digest reports a plan only when save reads the plans with --repo: {line[:120]!r}")
-        in_plans = digest_plan_lines(digest) if plans is not None else []
-        for line in in_plans:
-            if line not in report["lines"]:
-                raise Refused("a digest names a plan only in the plans check's own lines, word for word; run plans again and"
-                              f" copy its lines, and name no plan id anywhere else: {line[:120]!r}")
-        if len(set(in_plans)) != len(in_plans):
-            raise Refused("the digest reports a plan twice")
-        if sorted(in_plans) != sorted(report["lines"]):
-            raise Refused("the digest's plan lines must be exactly the plans check's lines; run plans again and copy them"
-                          f" (changed: {changed[:10]})")
     out = {key: value for key, value in given.items() if key not in PRUNE_KEYS}
     out["named"] = named
     out["plans"] = report["plans"]
@@ -556,18 +540,6 @@ GATE_MET = "met"
 GATE_NOT_MET = "not-met"
 GATE_UNKNOWN = "unknown"
 GATE_RESULTS = (GATE_MET, GATE_NOT_MET, GATE_UNKNOWN)
-# A digest line that names a plan, or starts as a plan line would: it must be
-# one the plans computation wrote, byte for byte. A plan line is recognised
-# in any case, past any indent, bullet or emphasis, as a candidate line is.
-PLAN_ID_IN_TEXT_RE = re.compile(r"(?i)PLN-[0-9]")
-PLAN_LINE_START_RE = re.compile(r"(?i)plan(?![a-z0-9])")
-PLAN_LINE_LEAD = " \t-*+_"
-
-
-def starts_as_plan_line(line: str) -> bool:
-    return bool(PLAN_LINE_START_RE.match(line.lstrip(PLAN_LINE_LEAD)))
-
-
 def _plain(value: Any) -> str:
     """A string field as the curator reads and trims it, else ""."""
     return _GO_EDGE_SPACE.sub("", value) if isinstance(value, str) else ""
@@ -1145,11 +1117,6 @@ def check_plan_results(plans: Any) -> None:
         if (not isinstance(entry, dict) or set(entry) != {"phase", "gate"} or entry["gate"] not in GATE_RESULTS
                 or not _whole_number_in(entry["phase"], 1, PLAN_MAX_PHASES)):
             raise Refused(f"{plan_id} in plans is {{\"phase\": 1-{PLAN_MAX_PHASES}, \"gate\": one of {list(GATE_RESULTS)}}}, as the plans subcommand prints it")
-
-
-def digest_plan_lines(digest: str) -> list[str]:
-    """Every digest line that names a plan or starts as a plan line would."""
-    return [line for line in digest.splitlines() if PLAN_ID_IN_TEXT_RE.search(line) or starts_as_plan_line(line)]
 
 
 # --- a drafted plan, for a person to commit ------------------------------------------
