@@ -132,3 +132,29 @@ func TestAnOptionalBlockDoesNotNest(t *testing.T) {
 		}
 	}
 }
+
+// maxOutputTokens reads as the README says, through the loader's own YAML
+// library (sigs.k8s.io/yaml), so the README's examples can't drift from the
+// code: a leading zero is octal only when every digit is below 8.
+func TestMaxOutputTokensReadsAsTheReadmeSays(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{
+		{"4096", 4096},
+		{"1e3", 1000},
+		{"0x10", 16},
+		{"017", 15},
+		{"010", 8},
+		{"018", 18},
+		{"08", 8},
+	} {
+		p, err := LoadWithOptions(withOptional(t, "  maxOutputTokens: "+tc.value+"\n"), Options{StrictOptional: true})
+		if err != nil {
+			t.Fatalf("maxOutputTokens: %s: %v", tc.value, err)
+		}
+		if got := p.Manifest.Optional.MaxOutputTokens; got == nil || *got != tc.want {
+			t.Errorf("maxOutputTokens: %s read as %v, want %d", tc.value, got, tc.want)
+		}
+	}
+}
