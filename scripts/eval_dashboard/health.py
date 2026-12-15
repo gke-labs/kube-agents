@@ -61,6 +61,7 @@ import gzip
 import json
 import math
 import pathlib
+import ast
 import re
 import sys
 from collections import Counter
@@ -911,17 +912,88 @@ STORED_IDS_NOTE_RE = re.compile(r" \((?:its finding ids: [^)]*|its document hold
 
 # What the storm wording is read in: the reason without a stored-report miss's id
 # note, and, for a graded reason (one that opens with the score), without the
-# verifier's quoted literals. A verifier quotes what the case expected ('…' and
-# ['…', …]), and a case can expect a phrase that holds storm wording
-# (`rate-limit-per-minute`, a check named `apiserver-429-rate-limit`), which is
-# not a storm. A grader's own HTTP 429 is reported unquoted, so it still reads as one.
+# verifier's expectation literals: the phrase and pattern lists the case wrote,
+# quoted after their labels (bench/kube_agents_bench/verifiers.py), and a ledger
+# check's slug (`of check '<slug>'`). A case can expect a phrase that holds storm
+# wording (`rate-limit-per-minute`, a check named `apiserver-429-rate-limit`), which
+# is not a storm (#9554). Only those spans are dropped: what a verifier echoes of
+# the agent's own output stays, so a reply that relays a model's 429 still reads as
+# one. A literal a trim cut off runs to the end. One that is closed but doesn't
+# parse is left in, so the storm stays visible, and is counted in
+# EXPECTATION_PARSE_FAILURES.
 GRADED_REASON_RE = re.compile(r"^VerificationCorrectness=\S+ \(floor [^)]*\) -- ")
-VERIFIER_QUOTED_RE = re.compile(r"'[^'\n]*'")
+EXPECTATION_LIST_LABELS = (
+    "required phrases absent from the report: ",
+    "forbidden phrases present in the report: ",
+    "forbidden patterns matched in the report: ",
+    "required patterns absent from the report: ",
+    "none of the alternative phrasings present: ",
+    "none of the alternative patterns matched: ",
+)
+EXPECTATION_SLUG_LABEL = "of check "
+EXPECTATION_PARSE_FAILURES = {"count": 0}
+
+
+def _literal_end(text: str, start: int, opener: str) -> int | None:
+    """Where the Python literal at `start` ends (exclusive): a list when `opener` is `[`,
+    else one string. None when the text ends first (a trim cut it)."""
+    depth, quote, i = 0, None, start
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+                if opener != "[":
+                    return i + 1
+        elif ch in "'\"":
+            quote = ch
+        elif opener == "[" and ch == "[":
+            depth += 1
+        elif opener == "[" and ch == "]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _drop_expectations(text: str) -> str:
+    spans = []
+    for label in (*EXPECTATION_LIST_LABELS, EXPECTATION_SLUG_LABEL):
+        at = 0
+        while (found := text.find(label, at)) >= 0:
+            start = found + len(label)
+            at = start
+            opener = text[start : start + 1]
+            if label is EXPECTATION_SLUG_LABEL and opener not in ("'", '"'):
+                continue
+            if label is not EXPECTATION_SLUG_LABEL and opener != "[":
+                continue
+            end = _literal_end(text, start, opener)
+            if end is None:
+                spans.append((start, len(text)))
+                break
+            try:
+                value = ast.literal_eval(text[start:end])
+            except (ValueError, SyntaxError):
+                value = None
+            wanted = str if opener != "[" else list
+            if not isinstance(value, wanted):
+                EXPECTATION_PARSE_FAILURES["count"] += 1
+                continue
+            spans.append((start, end))
+            at = end
+    for start, end in sorted(spans, reverse=True):
+        text = text[:start] + "''" + text[end:]
+    return text
 
 
 def storm_text(reason: str) -> str:
     text = STORED_IDS_NOTE_RE.sub("", reason)
-    return VERIFIER_QUOTED_RE.sub("''", text) if GRADED_REASON_RE.match(text) else text
+    return _drop_expectations(text) if GRADED_REASON_RE.match(text) else text
 
 
 def rep_kind(rep: dict) -> str:
@@ -932,7 +1004,7 @@ def rep_kind(rep: dict) -> str:
     before #1184, classified `infra` after it -- the text is the same).
     The other kinds are the markers above, read before the storm's
     fallthrough, as classify.py reads them.
-    A harness-declared replay error (#2328) is a graded fail, not a storm.
+    A harness-declared replay error (#2328) is a graded fail, not a storm. The storm wording is read in storm_text(reason), without a graded reason's expectation literals (#9554).
     """
     result = rep.get("result")
     if result == REP_RESULT_PASS:

@@ -3907,27 +3907,55 @@ class StoredIdsNoteTest(unittest.TestCase):
 class StormFromHarnessTextTest(unittest.TestCase):
     """#9554: a storm is read from the harness's and scorer's text, never a verifier's quoted expectation."""
 
+    GITOPS = (
+        "VerificationCorrectness=0.0 (floor 1.0) -- triage-names-the-drifted-key: "
+        "required phrases absent from the report: ['rate-limit-per-minute']"
+    )
+    LEASE = (
+        "VerificationCorrectness=0.0 (floor 1.0) -- the-ledger-names-the-storm: no finding of check "
+        "'apiserver-429-rate-limit' in evals-36-infra#12"
+    )
+
     def test_a_miss_on_a_case_that_expects_rate_limit_wording_is_a_fail(self):
-        gitops = (
-            "VerificationCorrectness=0.0 (floor 1.0) -- triage-names-the-drifted-key: "
-            "required phrases absent from the report: ['rate-limit-per-minute']"
-        )
-        lease = (
-            "VerificationCorrectness=0.0 (floor 1.0) -- the-ledger-names-the-storm: no finding of check "
-            "'apiserver-429-rate-limit' in evals-36-infra#12"
-        )
-        for reason in (gitops, lease):
+        for reason in (self.GITOPS, self.LEASE):
             self.assertEqual(health.rep_kind({"result": "fail", "reason": reason}), "fail", reason)
 
-    def test_a_graders_own_429_is_still_a_storm(self):
-        grader = (
-            "VerificationCorrectness=0.0 (floor 1.0) -- the-pr-was-opened: error: GitHub answered HTTP 429: "
-            "API rate limit exceeded for installation"
+    def test_an_echo_of_the_agents_own_reply_is_still_read(self):
+        """The verifier quotes what the gateway would post: that is the agent's output, not an expectation."""
+        echo = (
+            "VerificationCorrectness=0.0 (floor 1.0) -- reply-gate: the gateway would post the reply: "
+            "'Model call failed: HTTP 429 RESOURCE_EXHAUSTED'"
         )
-        self.assertEqual(health.rep_kind({"result": "fail", "reason": grader}), "storm")
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": echo}), "storm")
+
+    def test_an_expectation_a_trim_cut_off_is_dropped_to_the_end(self):
+        for cut in (128, len(self.GITOPS) - 3):
+            trimmed = self.GITOPS[:cut]
+            self.assertTrue(trimmed.endswith(trimmed[-1]) and "]" not in trimmed[-5:], trimmed)
+            self.assertEqual(health.rep_kind({"result": "fail", "reason": trimmed}), "fail", trimmed)
+
+    def test_a_list_element_with_an_apostrophe_is_read_as_python_writes_it(self):
+        mixed = (
+            "VerificationCorrectness=0.0 (floor 1.0) -- triage: required phrases absent from the report: "
+            "[\"the agent's key\", 'rate-limit-per-minute']"
+        )
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": mixed}), "fail")
+
+    def test_prose_apostrophes_do_not_hide_unquoted_storm_wording(self):
+        prose = (
+            "VerificationCorrectness=0.0 (floor 1.0) -- a: the agent's reply was empty; "
+            "b: the model call answered HTTP 429; c: it didn't name the key"
+        )
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": prose}), "storm")
+
+    def test_a_known_label_whose_list_does_not_parse_stays_visible_and_is_counted(self):
+        before = health.EXPECTATION_PARSE_FAILURES["count"]
+        broken = "VerificationCorrectness=0.0 (floor 1.0) -- t: required phrases absent from the report: [rate-limit]"
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": broken}), "storm")
+        self.assertEqual(health.EXPECTATION_PARSE_FAILURES["count"], before + 1)
 
     def test_an_ungraded_reason_is_read_whole(self):
-        """Harness text with a quote in it is not a verifier's expectation."""
+        """Harness text is not a verifier's expectation, quoted or not."""
         harness = "the agent's model call hit 'rate limit' (HTTP 429) before it answered"
         self.assertEqual(health.rep_kind({"result": "fail", "reason": harness}), "storm")
 

@@ -212,10 +212,16 @@ layout and are collected from the moment they start running.
       or `ReplayBroken`, e.g. `failure wake:`, `question wake:`, `block wake:`, `thread context:`
       in the reason) is recognized by `classify.py` and `health.py` as `fail`,
       not `storm`: a broken replay is a defect in the image under test, not
-      infrastructure weather (#2328). Both read the storm and replay wording
-      with a stored-report miss's id note (` (its finding ids: …)`, or
+      infrastructure weather (#2328). Both read the replay wording with a
+      stored-report miss's id note (` (its finding ids: …)`, or
       ` (its document holds no finding)`) taken out first, since a listed
-      finding id can hold `rate-limit`.
+      finding id can hold `rate-limit`. They read the storm wording with that
+      note out too, and, in a graded reason (one that opens with the
+      `VerificationCorrectness=… (floor …) -- ` score), with the verifier's
+      expectation literals out: the phrase and pattern lists after their
+      labels, and a ledger check's `'<slug>'`. A case can expect storm
+      wording, which is not a storm (#9554). What a verifier quotes of the
+      agent's own output stays, so a reply relaying a model's 429 still counts.
     - `reason` — the free text after the first space-padded `--` separator
       (later separators belong to the reason — fail reasons contain the
       delimiter themselves), with the trailing `[OutcomeScore=…]` metrics
