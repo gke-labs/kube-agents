@@ -468,6 +468,10 @@ class ReportTest(GitRepoCase):
         tags[repo].remove("2.12.16-alpine")
         row = report.assess(held, 100, FakeRegistry(tags, digests), report.MAX_AGE_DAYS)
         self.assertFalse(report.is_due(row))
+        # A new digest of the tag alone makes the held pin due.
+        moved = {(repo, "2.12.15-alpine"): DIGEST_B}
+        row = report.assess(held, 100, FakeRegistry(tags, moved), report.MAX_AGE_DAYS)
+        self.assertEqual((row["newer_line"], row["digest_moved"], report.is_due(row)), (None, True, True))
         # The same pin without the mark is due for the newer line.
         row = report.assess(dict(held, line_held=False), 100, FakeRegistry(tags, digests), report.MAX_AGE_DAYS)
         self.assertEqual(row["newer_line"], "2.14.10-alpine")
@@ -481,9 +485,13 @@ class ReportTest(GitRepoCase):
             pin = dict(entry("nats", "2.10.29-alpine"), override="A2A_NATS_IMAGE")
             # The override of a hop states no hold by itself: the entry states it.
             bare = dict(entry("nats-hop-2-11-17", "2.11.17-alpine"), override=HOP_OVERRIDE)
-            (root / "images.json").write_text(inventory(pin, hop, kept, bare), encoding="utf-8")
+            # A `build-time` entry and an entry that reads its tag from a file state a hold the same way.
+            base = dict(entry("python", "3.13-slim", origin="build-time"), lineHeld="The owners keep this line.")
+            from_file = {"name": "hermes", "origin": "build-time", "repository": "reg.example/hermes", "tagFrom": {"file": "tags.env", "key": "TAG"}, "lineHeld": "The owners keep this line."}
+            (root / "tags.env").write_text("TAG=v1.2.3\n", encoding="utf-8")
+            (root / "images.json").write_text(inventory(pin, hop, kept, bare, base, from_file), encoding="utf-8")
             held = {p["name"]: p["line_held"] for p in report.load_pins(root)}
-        self.assertEqual(held, {"nats": False, "nats-hop-2-12-15": True, "gateway": True, "nats-hop-2-11-17": False})
+        self.assertEqual(held, {"nats": False, "nats-hop-2-12-15": True, "gateway": True, "nats-hop-2-11-17": False, "python": True, "hermes": True})
 
     def test_a_hold_with_no_reason_fails_the_run_as_a_fault_of_the_inventory(self):
         for value in ("", "  ", True, None, 1, ["a reason"]):
@@ -495,8 +503,8 @@ class ReportTest(GitRepoCase):
                     report.load_pins(root)
 
     def test_each_nats_hop_of_the_inventory_states_its_hold(self):
-        """The hold of the hops was a list of names in the script. It is a field of each hop
-        entry now: a hop entry with no hold would be due for each newer line."""
+        """Each hop entry of images.json states its hold: a hop entry with no hold, when it is
+        older than the cadence, is due for a newer line."""
         hops = [i["name"] for i in json.loads((REPO_ROOT / "images.json").read_text(encoding="utf-8"))["images"] if i.get("override") == HOP_OVERRIDE]
         held = {p["name"]: p["line_held"] for p in report.load_pins(REPO_ROOT)}
         self.assertTrue(hops)
