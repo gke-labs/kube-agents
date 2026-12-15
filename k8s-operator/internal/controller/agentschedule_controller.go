@@ -592,9 +592,11 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 		cond.Message = fmt.Sprintf("AgentProfile %q does not exist in this namespace", sched.Spec.ProfileRef.Name)
 	case err != nil:
 		return nil, nil, false, err
-	case !slices.Contains(profile.AllowedTierList(), agentv1alpha1.AgentProfileTierUnattended):
+	// By mode (#9769): the built-in unattended, or a Tier resource of that
+	// mode the profile lists and the operator rendered (unattendedTierOf).
+	case unattendedTierOf(&profile) == "":
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileDisallowed
-		cond.Message = fmt.Sprintf("AgentProfile %q does not allow the unattended tier", profile.Name)
+		cond.Message = fmt.Sprintf("AgentProfile %q does not allow an unattended-mode tier", profile.Name)
 	case sched.Spec.Script != "" && !slices.ContainsFunc(profile.Spec.Scripts, func(s agentv1alpha1.AgentProfileScript) bool {
 		return s.Name == sched.Spec.Script
 	}):

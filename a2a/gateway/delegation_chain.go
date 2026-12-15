@@ -140,8 +140,12 @@ func scopeCluster(s capability.Scope) (clusterTarget, bool) {
 	return clusterTarget{}, false
 }
 
-// belowSchedule reports whether a task is a scheduled run (the unattended
-// tier) or a profile task below one (#6744).
+// belowSchedule reports whether a task is a scheduled run or a profile task
+// below one (#6744). A scheduled run is a profile task at a tier that isn't
+// interactive: the built-in unattended, a Tier resource of the unattended
+// mode (#9769), or a tier the table doesn't hold (a table that lags), which
+// is held to the schedule rules rather than let past them. A task with no
+// tier was addressed to platform or a session.
 func (t TaskRef) belowSchedule() bool {
-	return t.Tier == string(capability.TierUnattended) || t.Scheduled
+	return t.Scheduled || (t.Tier != "" && !capability.IsInteractiveProfileTier(capability.Tier(t.Tier)))
 }

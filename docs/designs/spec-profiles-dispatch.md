@@ -475,8 +475,10 @@ leave open:
   The [unattended write permit](unattended-write-permit.md) design names version-control
   routes on both lists for a run that holds its permit. The worker's list has them already; the broker's list is as stated here until its gate reads the permit.
   Any other task with a trigger and no cluster gets no `proxyToken`, and the dispatcher logs the
-  trigger as dropped. The tier must be `unattended` exactly, because that's the only tier a grant
-  binds a trigger at. When the submission's
+  trigger as dropped. The tier must be `unattended` exactly. A grant binds a trigger at any
+  unattended-mode tier (#9769), but taskcred and the broker grant a report credential at the
+  built-in one alone, so the gateway refuses a trigger run at a Tier resource of that mode that
+  names no cluster. When the submission's
   `taskParameters.changeRequested` is true, the `proxyToken` also carries
   `permits: ["vcs:proposal-create"]`, which admits the worker's version-control writes at the
   broker (#3993). A permit-carrying task runs in its own one-pod Job, never on a pool pod, at

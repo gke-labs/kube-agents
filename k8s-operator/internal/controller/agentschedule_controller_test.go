@@ -799,6 +799,48 @@ func TestAgentScheduleNotAcceptedFiresNothing(t *testing.T) {
 	}
 }
 
+// A built-in schedule's profile is held to a tier of the unattended mode by
+// its mode (#9769): a Tier resource the operator rendered at that mode fires,
+// as the built-in unattended does. One rendered interactive, or listed but
+// not yet rendered with a mode, doesn't.
+func TestAgentScheduleTakesAProfilesUnattendedModeTierResource(t *testing.T) {
+	for _, tc := range []struct {
+		name, modes string
+		fires       bool
+	}{
+		{name: "rendered at the unattended mode", modes: "nightly=" + tierModeUnattended, fires: true},
+		{name: "rendered at the interactive mode", modes: "nightly=" + tierModeInteractive},
+		{name: "not rendered", modes: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newScheduleFixture(t, nil, agentv1alpha1.AgentProfileTierRead, "nightly")
+			var p agentv1alpha1.AgentProfile
+			if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: "kubeagents-system", Name: "fleet-audit"}, &p); err != nil {
+				t.Fatal(err)
+			}
+			if p.Annotations == nil {
+				p.Annotations = map[string]string{}
+			}
+			p.Annotations[renderedTierModesAnnotation] = tc.modes
+			if err := f.c.Update(context.Background(), &p); err != nil {
+				t.Fatal(err)
+			}
+			f.at(t, hourAt(1, 0))
+			f.at(t, hourAt(2, 0))
+			c := meta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+			if tc.fires {
+				if len(f.gw.sends) == 0 || c == nil || c.Reason == agentScheduleReasonProfileDisallowed {
+					t.Fatalf("sends = %v, Accepted = %+v; want it fired", f.gw.sends, c)
+				}
+				return
+			}
+			if len(f.gw.sends) != 0 || c == nil || c.Reason != agentScheduleReasonProfileDisallowed {
+				t.Fatalf("sends = %v, Accepted = %+v; want none and reason %s", f.gw.sends, c, agentScheduleReasonProfileDisallowed)
+			}
+		})
+	}
+}
+
 // A schedule outside an install's namespace never fires.
 func TestAgentScheduleWithNoPlatformAgentFiresNothing(t *testing.T) {
 	f := newScheduleFixtureWith(t, nil, false)

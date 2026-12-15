@@ -315,8 +315,10 @@ func (e Entry) Validate() error {
 		return refuse("entry carries a requester whose shape is not valid")
 	case e.ScheduledRun != nil && e.ScheduledRun.validate() != nil:
 		return refuse("entry carries a scheduled run whose shape is not valid")
-	case e.Trigger != nil && e.Tier != TierUnattended:
-		return refuse("entry names a trigger at a tier that is not unattended")
+	// By verb set too (#9769): a trigger runs at the unattended-mode tier its
+	// profile lists, the built-in unattended or a Tier resource of that mode.
+	case e.Trigger != nil && !t.unattendedProfile(e.Tier):
+		return refuse("entry names a trigger at a tier that is not of the unattended mode")
 	case e.Trigger != nil && e.Trigger.validate() != nil:
 		return refuse("entry carries a trigger whose shape is not valid")
 	// The child-script claim (#8282): read tier only, on a profile grant,

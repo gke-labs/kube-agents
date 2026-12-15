@@ -806,7 +806,9 @@ func (g *Gateway) profileRouteRunning(addressee string, params map[string]string
 // yield to pinned profiles keeps its persona there, but not a tier the pin
 // refuses (spec-profiles-dispatch.md, "Tiers and identity"). A pin only ever
 // narrows, so every profile pinned to the target is checked, and a card with
-// no tiers (an operator from before them) isn't.
+// no tiers (an operator from before them) isn't. An unattended-mode tier is
+// met by any tier of that mode the pin lists (#9769), as each profile names
+// its own.
 func (g *Gateway) checkPinnedTiers(profile string, target *clusterTarget, tier capability.Tier) error {
 	if target == nil {
 		return nil
@@ -815,7 +817,7 @@ func (g *Gateway) checkPinnedTiers(profile string, target *clusterTarget, tier c
 		if pin == profile {
 			continue
 		}
-		if card, ok := g.profiles.lookup(pin); ok && len(card.Tiers) > 0 && !slices.Contains(card.Tiers, string(tier)) {
+		if card, ok := g.profiles.lookup(pin); ok && len(card.Tiers) > 0 && !cardAllowsTierOrMode(card, tier) {
 			return refused(noticePinnedTier, *target, pin, tier)
 		}
 	}
