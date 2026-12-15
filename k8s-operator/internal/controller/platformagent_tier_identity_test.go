@@ -26,11 +26,14 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -68,7 +71,7 @@ func tierWithPermissions(name string, perms bool) agentv1alpha1.Tier {
 }
 
 func passingResults(now time.Time, clusters ...string) *tierIdentityResults {
-	res := &tierIdentityResults{ProbedAt: now.Add(-time.Minute), ServiceAccountUniqueID: "112233"}
+	res := &tierIdentityResults{ProbedAt: now.Add(-time.Minute), ServiceAccountUniqueID: "112233", Ready: true}
 	for _, c := range clusters {
 		res.Clusters = append(res.Clusters, tierIdentityClusterResult{Cluster: c, Tiers: []tierIdentityTierResult{
 			{Tier: "read", Mint: "ok", Read: "ok"}, {Tier: "unattended", Mint: "ok", Read: "ok"},
@@ -105,6 +108,13 @@ func TestEvaluateTierIdentity(t *testing.T) {
 		}
 	})
 
+	t.Run("an active switch in a release without the prerequisites says it's off", func(t *testing.T) {
+		v := evaluateTierIdentity(tierIdentityEnabled, true, both, nil, "", now)
+		if v.Reason != reasonTierIdentityPrerequisitesMissing || !strings.Contains(v.Message, "commands use the shared identity") || strings.Contains(v.Message, "nothing has changed") {
+			t.Errorf("verdict = %+v", v)
+		}
+	})
+
 	withTierIdentityPrerequisites(t)
 	failing := passingResults(now, "p/l/c1", "p/l/c2")
 	failing.Clusters[1].Tiers[0].Mint = "forbidden: create serviceaccounts/token"
@@ -138,6 +148,14 @@ func TestEvaluateTierIdentity(t *testing.T) {
 			metav1.ConditionFalse, reasonTierIdentityNoClusters, nil, nil},
 		{"a run that probed nothing says why", tierIdentityEnabled, false, both, &tierIdentityResults{ProbedAt: now, Note: "no tier sets permissions"}, "",
 			metav1.ConditionFalse, reasonTierIdentityNoClusters, []string{"probed nothing: no tier sets permissions"}, nil},
+		{"a run in the future", tierIdentityEnabled, false, both, func() *tierIdentityResults { r := passingResults(now, "c1"); r.ProbedAt = now.Add(time.Hour); return r }(), "",
+			metav1.ConditionFalse, reasonTierIdentityProbeStale, []string{"in the future"}, nil},
+		{"a Tier the run didn't probe", tierIdentityEnabled, false, append(both, tierWithPermissions("oncall", true)), passingResults(now, "c1"), "",
+			metav1.ConditionFalse, reasonTierIdentityClustersNotReady, []string{"c1 tier oncall: not probed yet"}, nil},
+		{"a cluster with no tiers", tierIdentityEnabled, false, nil, &tierIdentityResults{ProbedAt: now, Ready: true, Clusters: []tierIdentityClusterResult{{Cluster: "c1"}}}, "",
+			metav1.ConditionFalse, reasonTierIdentityClustersNotReady, []string{"c1: no tier probed"}, nil},
+		{"the broker's own not-ready", tierIdentityEnabled, false, both, func() *tierIdentityResults { r := passingResults(now, "c1"); r.Ready = false; return r }(), "",
+			metav1.ConditionFalse, reasonTierIdentityClustersNotReady, []string{"reports its last tier-identity run not ready"}, nil},
 		{"failures name the cluster, the tier and why", tierIdentityEnabled, false, both, failing, "",
 			metav1.ConditionFalse, reasonTierIdentityClustersNotReady,
 			[]string{"1 of 2 clusters", "p/l/c2 tier read: mint: forbidden", "p/l/c2 tier unattended: read: role hash differs"}, []string{"p/l/c1", "stays on"}},
@@ -334,6 +352,19 @@ func TestReconcileTierIdentity(t *testing.T) {
 	}
 
 	withTierIdentityPrerequisites(t)
+	// A failing probe doesn't activate.
+	passing := src.results
+	src.results = passingResults(now, "p/l/c1")
+	src.results.Clusters[0].Tiers[1].Read = "forbidden"
+	if err := r.reconcileTierIdentity(ctx, agent); err != nil {
+		t.Fatal(err)
+	}
+	c, st = liveTierIdentity(t, cl, agent)
+	if c.Status != metav1.ConditionFalse || st.ActivatedGeneration != 0 || tierIdentityActive(agent) {
+		t.Fatalf("failing before activation: condition %+v, status %+v", c, st)
+	}
+	src.results = passing
+	r.tierIdentityReads.reads = nil
 	if err := r.reconcileTierIdentity(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
@@ -361,13 +392,36 @@ func TestReconcileTierIdentity(t *testing.T) {
 		t.Fatalf("failing after activation: condition %+v, status %+v", c, st)
 	}
 
+	// An older operator's status write drops status.tierIdentity; the
+	// annotation keeps the activation, so a failing probe after a roll
+	// forward still says it stays on, and the env still renders.
+	live := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), live); err != nil {
+		t.Fatal(err)
+	}
+	if live.Annotations[tierIdentityActivatedAnnotation] != fmt.Sprint(agent.Generation) {
+		t.Fatalf("annotation = %q", live.Annotations[tierIdentityActivatedAnnotation])
+	}
+	live.Status.TierIdentity = nil
+	if err := cl.Status().Update(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	r.tierIdentityReads.reads = nil
+	if err := r.reconcileTierIdentity(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	if _, st = liveTierIdentity(t, cl, live); st == nil || st.ActivatedGeneration != agent.Generation || !tierIdentityActive(live) {
+		t.Fatalf("after the status was dropped: status %+v", st)
+	}
+	agent = live
+
 	// Disabled clears the activation.
 	agent.Spec.Security.TierIdentity = "Disabled"
 	if err := r.reconcileTierIdentity(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
-	if _, st = liveTierIdentity(t, cl, agent); st.ActivatedGeneration != 0 || tierIdentityActive(agent) {
-		t.Fatalf("Disabled: status %+v", st)
+	if _, st = liveTierIdentity(t, cl, agent); st.ActivatedGeneration != 0 || tierIdentityActive(agent) || agent.Annotations[tierIdentityActivatedAnnotation] != "" {
+		t.Fatalf("Disabled: status %+v, annotation %q", st, agent.Annotations[tierIdentityActivatedAnnotation])
 	}
 
 	// Unset removes the condition and the status.
@@ -461,5 +515,106 @@ func TestTheBrokerMountsWhatItsProbeNeeds(t *testing.T) {
 		if !control || standby || scope != scopePublisherRendered(tierIdentityAgent(setting, 0)) {
 			t.Errorf("%s: control %v, standby %v, scope %v", setting, control, standby, scope)
 		}
+	}
+}
+
+// A cluster and tier passes only where every broker pod that answered says it
+// does; a pair one pod didn't report fails.
+func TestMergeTierIdentityResults(t *testing.T) {
+	now := time.Now()
+	a := passingResults(now, "c1", "c2")
+	b := passingResults(now.Add(-5*time.Minute), "c1")
+	b.Clusters[0].Tiers[1].Read = "forbidden"
+	m := mergeTierIdentityResults([]*tierIdentityResults{a, b})
+	if !m.ProbedAt.Equal(b.ProbedAt) {
+		t.Errorf("ProbedAt = %v, want the oldest %v", m.ProbedAt, b.ProbedAt)
+	}
+	got := map[string]string{}
+	for _, c := range m.Clusters {
+		for _, tr := range c.Tiers {
+			got[c.Cluster+"/"+tr.Tier] = tr.Mint + "|" + tr.Read
+		}
+	}
+	want := map[string]string{
+		"c1/read":       "ok|ok",
+		"c1/unattended": "ok|forbidden",
+		"c2/read":       "not probed by every broker pod|ok",
+		"c2/unattended": "not probed by every broker pod|ok",
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	b.Ready = false
+	if mergeTierIdentityResults([]*tierIdentityResults{a, b}).Ready {
+		t.Errorf("a pod reporting not ready left the merge ready")
+	}
+}
+
+// The reader asks only Ready pods off the host network, controlled by the
+// broker Deployment's ReplicaSet and on its current template.
+func TestBrokerTierIdentityResultsAsksOnlyTheBrokersPods(t *testing.T) {
+	ctx := context.Background()
+	agent := tierIdentityAgent("Disabled", 0)
+	dep := buildCredentialProxyDeployment(agent, "hash")
+	dep.UID = "dep-uid"
+	stampCredentialProxyTemplateHash(&dep.Spec.Template)
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: dep.Name + "-abc", Namespace: agent.Namespace, UID: "rs-uid",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: dep.Name, UID: dep.UID, Controller: ptr.To(true)}}}}
+	pod := func(name, ip string, edit func(*corev1.Pod)) *corev1.Pod {
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace, Labels: credentialProxySelector(agent),
+				Annotations:     map[string]string{credentialProxyTemplateHashAnnotation: dep.Spec.Template.Annotations[credentialProxyTemplateHashAnnotation]},
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: replicaSetKind, Name: rs.Name, UID: rs.UID, Controller: ptr.To(true)}}},
+			Status: corev1.PodStatus{PodIP: ip, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+		}
+		if edit != nil {
+			edit(p)
+		}
+		return p
+	}
+	objs := []client.Object{agent, dep, rs,
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: credentialProxyControlSecretName(agent), Namespace: agent.Namespace}, Data: map[string][]byte{credentialProxyControlDataKey: []byte("bearer")}},
+		pod("real", "10.0.0.1", nil),
+		pod("host-network", "10.0.0.2", func(p *corev1.Pod) { p.Spec.HostNetwork = true }),
+		pod("labels-only", "10.0.0.3", func(p *corev1.Pod) { p.OwnerReferences = nil }),
+		pod("old-template", "10.0.0.4", func(p *corev1.Pod) { p.Annotations[credentialProxyTemplateHashAnnotation] = "old" }),
+		pod("not-ready", "10.0.0.5", func(p *corev1.Pod) { p.Status.Conditions = nil }),
+	}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+	var asked []string
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, BrokerControlClient: &http.Client{Transport: rewriteTo{handler: func(req *http.Request) (int, string) {
+		asked = append(asked, req.URL.Hostname())
+		return http.StatusOK, `{"ranAt":100,"ready":true,"results":[{"project":"p","location":"l","name":"c","tier":"read","ok":true,"mint":{"ok":true},"read":{"ok":true}}]}`
+	}}}}
+	res, why, err := brokerTierIdentityResults{r: r}.Read(ctx, agent)
+	if err != nil || res == nil {
+		t.Fatalf("Read = %v, %q, %v", res, why, err)
+	}
+	if strings.Join(asked, ",") != "10.0.0.1" {
+		t.Errorf("asked %v, want only the broker's own pod 10.0.0.1", asked)
+	}
+}
+
+// A status write that fails doesn't fail the reconcile, and leaves the agent
+// as it was, so the builders don't render an activation that wasn't recorded.
+func TestReconcileTierIdentityNeverBlocksTheReconcile(t *testing.T) {
+	withTierIdentityPrerequisites(t)
+	agent := tierIdentityAgent(tierIdentityEnabled, 0)
+	tiers := []agentv1alpha1.Tier{tierWithPermissions("read", true), tierWithPermissions("unattended", true)}
+	scheme := setupScheme()
+	objs := []client.Object{agent, &tiers[0], &tiers[1]}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(interceptor.Funcs{SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+			return fmt.Errorf("conflict")
+		}}).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, TierIdentityResults: &fakeTierIdentityResults{results: passingResults(time.Now(), "c1")}}
+	if err := r.reconcileTierIdentity(context.Background(), agent); err != nil {
+		t.Fatalf("reconcileTierIdentity = %v, want nil", err)
+	}
+	if agent.Status.TierIdentity != nil || apimeta.FindStatusCondition(agent.Status.Conditions, tierIdentityReadyConditionType) != nil {
+		t.Errorf("a failed write left the agent changed: %+v", agent.Status)
 	}
 }

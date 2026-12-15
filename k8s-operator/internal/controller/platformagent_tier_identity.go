@@ -30,12 +30,15 @@ import (
 	"sync"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -76,6 +79,16 @@ const (
 	// tierIdentityProbeInterval is how often the broker runs its probe; a
 	// run older than two intervals is stale.
 	tierIdentityProbeInterval = 10 * time.Minute
+
+	// tierIdentityClockSkew is how far ahead of the operator's clock a
+	// reported run may be before it counts as wrong.
+	tierIdentityClockSkew = 2 * time.Minute
+
+	// tierIdentityActivatedAnnotation keeps the activation on the object's
+	// metadata as well as in status.tierIdentity: an older operator's typed
+	// status write drops a status field it doesn't know, but leaves an
+	// annotation, so a rollback and roll forward doesn't lose it.
+	tierIdentityActivatedAnnotation = "kubeagents.x-k8s.io/tier-identity-activated-generation"
 
 	// tierIdentityMaxFailuresNamed bounds how many failing cluster and tier
 	// pairs the condition's message names before it counts the rest.
@@ -130,7 +143,20 @@ func tierIdentitySetting(agent *agentv1alpha1.PlatformAgent) string {
 func tierIdentityActive(agent *agentv1alpha1.PlatformAgent) bool {
 	return tierIdentitySetting(agent) == tierIdentityEnabled &&
 		len(missingTierIdentityPrerequisites()) == 0 &&
-		agent.Status.TierIdentity != nil && agent.Status.TierIdentity.ActivatedGeneration > 0
+		tierIdentityActivatedGeneration(agent) > 0
+}
+
+// tierIdentityActivatedGeneration is the generation the switch took effect at:
+// status.tierIdentity's, or the annotation's when an older operator dropped
+// the status field.
+func tierIdentityActivatedGeneration(agent *agentv1alpha1.PlatformAgent) int64 {
+	if st := agent.Status.TierIdentity; st != nil && st.ActivatedGeneration > 0 {
+		return st.ActivatedGeneration
+	}
+	if g, err := strconv.ParseInt(agent.Annotations[tierIdentityActivatedAnnotation], 10, 64); err == nil && g > 0 {
+		return g
+	}
+	return 0
 }
 
 // tierIdentityEnv is the env the gateway, the broker and kube-proxy carry for
@@ -197,6 +223,8 @@ type tierIdentityResults struct {
 	// ServiceAccountUniqueID is the broker Google service account's numeric
 	// unique ID, "" when the broker couldn't read it.
 	ServiceAccountUniqueID string
+	// Ready is the broker's own verdict on the run.
+	Ready bool
 	// Note is set when the broker's run probed nothing: it couldn't read its
 	// cluster list, or no tier sets permissions.
 	Note string
@@ -223,6 +251,7 @@ type tierIdentityTierResult struct {
 // tier.
 type brokerTierIdentityReport struct {
 	RanAt    float64 `json:"ranAt"`
+	Ready    bool    `json:"ready"`
 	Note     string  `json:"note,omitempty"`
 	UniqueID string  `json:"brokerServiceAccountUniqueId,omitempty"`
 	Results  []struct {
@@ -258,6 +287,7 @@ func (rep brokerTierIdentityReport) results() *tierIdentityResults {
 	res := &tierIdentityResults{
 		ProbedAt:               time.Unix(int64(sec), int64(frac*1e9)).UTC(),
 		ServiceAccountUniqueID: rep.UniqueID,
+		Ready:                  rep.Ready,
 		Note:                   rep.Note,
 	}
 	at := map[string]int{}
@@ -283,9 +313,16 @@ type tierIdentityResultsSource interface {
 	Read(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (results *tierIdentityResults, unavailable string, err error)
 }
 
-// brokerTierIdentityResults reads the results from each Ready broker pod's
-// control listener, with the control credential. The first pod that serves
-// them wins.
+// brokerTierIdentityResults reads the results from the broker's pods, by pod
+// IP, with the control credential. A pod is asked only if it is Ready, off
+// the host network, controlled by a ReplicaSet the broker Deployment controls
+// (gatewayOwnsPod's check), and on the Deployment's current pod template.
+// That is a filter, not proof of identity: whoever can create pods in the
+// agent's namespace can copy those fields. So every pod that answers counts,
+// merged by mergeTierIdentityResults: a cluster and tier passes only where
+// every answering pod says it does, and a pod that answers alone is the
+// broker the operator rendered unless that namespace's pod writers say
+// otherwise.
 type brokerTierIdentityResults struct{ r *PlatformAgentReconciler }
 
 func (b brokerTierIdentityResults) Read(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*tierIdentityResults, string, error) {
@@ -296,26 +333,132 @@ func (b brokerTierIdentityResults) Read(ctx context.Context, agent *agentv1alpha
 	if !ok {
 		return nil, "the broker has no control credential yet", nil
 	}
+	dep := &appsv1.Deployment{}
+	switch err := b.r.a2aReader().Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: credentialProxyName(agent)}, dep); {
+	case apierrors.IsNotFound(err):
+		return nil, "the broker Deployment doesn't exist yet", nil
+	case err != nil:
+		return nil, "", err
+	}
 	pods := &corev1.PodList{}
 	if err := b.r.podReader().List(ctx, pods, client.InNamespace(agent.Namespace), client.MatchingLabels(credentialProxySelector(agent))); err != nil {
 		return nil, "", err
 	}
+	replicaSets := map[string]*appsv1.ReplicaSet{}
+	var answers []*tierIdentityResults
 	var why []string
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if !isPodReady(pod) || pod.Status.PodIP == "" || pod.DeletionTimestamp != nil {
+		if !isPodReady(pod) || pod.Status.PodIP == "" || pod.DeletionTimestamp != nil || !matchesProxyPodTemplate(pod, dep) {
+			continue
+		}
+		owned, err := b.r.gatewayOwnsPod(ctx, dep, pod, replicaSets)
+		if err != nil {
+			return nil, "", err
+		}
+		if !owned {
 			continue
 		}
 		res, reason := b.readPod(ctx, pod.Status.PodIP, bearer)
-		if res != nil {
-			return res, "", nil
+		if res == nil {
+			why = append(why, fmt.Sprintf("pod %s %s", pod.Name, reason))
+			continue
 		}
-		why = append(why, fmt.Sprintf("pod %s %s", pod.Name, reason))
+		answers = append(answers, res)
+	}
+	if len(answers) > 0 {
+		return mergeTierIdentityResults(answers), "", nil
 	}
 	if len(why) == 0 {
-		return nil, "no Ready broker pod", nil
+		return nil, "no Ready broker pod on the current template", nil
 	}
 	return nil, strings.Join(why, "; "), nil
+}
+
+// mergeTierIdentityResults combines the reports of every broker pod that
+// answered: the oldest run's time, every pod's note, and per cluster and tier
+// a pass only where every pod reported one. A pair one pod reported and
+// another didn't fails, as not probed by that pod; a pod reporting not ready
+// makes the merge not ready.
+func mergeTierIdentityResults(answers []*tierIdentityResults) *tierIdentityResults {
+	if len(answers) == 1 {
+		return answers[0]
+	}
+	out := &tierIdentityResults{ProbedAt: answers[0].ProbedAt, Ready: true}
+	var notes []string
+	type cell struct{ mint, read string }
+	cells := map[string]map[string]cell{}
+	var order []string
+	seenTier := map[string][]string{}
+	for _, a := range answers {
+		if a.ProbedAt.Before(out.ProbedAt) {
+			out.ProbedAt = a.ProbedAt
+		}
+		if out.ServiceAccountUniqueID == "" {
+			out.ServiceAccountUniqueID = a.ServiceAccountUniqueID
+		}
+		if a.Note != "" {
+			notes = append(notes, a.Note)
+		}
+		out.Ready = out.Ready && a.Ready
+		for _, c := range a.Clusters {
+			if cells[c.Cluster] == nil {
+				cells[c.Cluster] = map[string]cell{}
+				order = append(order, c.Cluster)
+			}
+			for _, t := range c.Tiers {
+				if _, ok := cells[c.Cluster][t.Tier]; !ok {
+					seenTier[c.Cluster] = append(seenTier[c.Cluster], t.Tier)
+					cells[c.Cluster][t.Tier] = cell{mint: "ok", read: "ok"}
+				}
+				cur := cells[c.Cluster][t.Tier]
+				if t.Mint != "ok" && cur.mint == "ok" {
+					cur.mint = t.Mint
+				}
+				if t.Read != "ok" && cur.read == "ok" {
+					cur.read = t.Read
+				}
+				cells[c.Cluster][t.Tier] = cur
+			}
+		}
+	}
+	for _, cl := range order {
+		for _, tier := range seenTier[cl] {
+			for _, a := range answers {
+				if !a.reports(cl, tier) {
+					cur := cells[cl][tier]
+					if cur.mint == "ok" {
+						cur.mint = "not probed by every broker pod"
+					}
+					cells[cl][tier] = cur
+				}
+			}
+		}
+	}
+	out.Note = strings.Join(notes, "; ")
+	for _, cl := range order {
+		c := tierIdentityClusterResult{Cluster: cl}
+		for _, tier := range seenTier[cl] {
+			v := cells[cl][tier]
+			c.Tiers = append(c.Tiers, tierIdentityTierResult{Tier: tier, Mint: v.mint, Read: v.read})
+		}
+		out.Clusters = append(out.Clusters, c)
+	}
+	return out
+}
+
+func (r *tierIdentityResults) reports(cluster, tier string) bool {
+	for _, c := range r.Clusters {
+		if c.Cluster != cluster {
+			continue
+		}
+		for _, t := range c.Tiers {
+			if t.Tier == tier {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (b brokerTierIdentityResults) readPod(ctx context.Context, podIP, bearer string) (*tierIdentityResults, string) {
@@ -424,6 +567,10 @@ func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tie
 		for i, p := range missing {
 			parts[i] = fmt.Sprintf("%s (%s)", p.What, p.Issue)
 		}
+		if active {
+			return tierIdentityVerdict{Status: metav1.ConditionFalse, Reason: reasonTierIdentityPrerequisitesMissing,
+				Message: "tier identity was on, and this release can't run it: it needs " + strings.Join(parts, ", ") + "; commands use the shared identity until a release that carries them runs"}
+		}
 		return tierIdentityVerdict{Status: metav1.ConditionFalse, Reason: reasonTierIdentityPrerequisitesMissing,
 			Message: "tier identity can't take effect in this release: it needs " + strings.Join(parts, ", ") + "; nothing has changed"}
 	}
@@ -445,6 +592,10 @@ func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tie
 	if results == nil {
 		return notReady(reasonTierIdentityProbeUnavailable, "the broker serves no tier-identity results: "+unavailable)
 	}
+	if results.ProbedAt.After(now.Add(tierIdentityClockSkew)) {
+		return notReady(reasonTierIdentityProbeStale,
+			fmt.Sprintf("the broker reports a tier-identity run at %s, which is in the future", results.ProbedAt.UTC().Format(time.RFC3339)))
+	}
 	if age := now.Sub(results.ProbedAt); age > 2*tierIdentityProbeInterval {
 		return notReady(reasonTierIdentityProbeStale,
 			fmt.Sprintf("the broker's last tier-identity run was at %s, %s ago", results.ProbedAt.UTC().Format(time.RFC3339), age.Round(time.Minute)))
@@ -455,10 +606,29 @@ func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tie
 	if len(results.Clusters) == 0 {
 		return notReady(reasonTierIdentityNoClusters, "the broker's last tier-identity run reached no in-scope cluster")
 	}
+	// Every Tier with permissions has to have been probed on every cluster:
+	// a Tier made after the broker's last run hasn't been.
+	var want []string
+	for i := range tiers {
+		if tiers[i].DeletionTimestamp == nil && tiers[i].Spec.Permissions != nil {
+			want = append(want, tiers[i].Name)
+		}
+	}
+	sort.Strings(want)
 	var failing []string
 	failedClusters, tierNames := 0, map[string]bool{}
 	for _, c := range results.Clusters {
 		bad := false
+		probed := map[string]bool{}
+		for _, t := range c.Tiers {
+			probed[t.Tier] = true
+		}
+		for _, w := range want {
+			if !probed[w] {
+				failing = append(failing, fmt.Sprintf("%s tier %s: not probed yet", c.Cluster, w))
+				bad = true
+			}
+		}
 		for _, t := range c.Tiers {
 			tierNames[t.Tier] = true
 			switch {
@@ -488,6 +658,9 @@ func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tie
 		return notReady(reasonTierIdentityClustersNotReady,
 			fmt.Sprintf("%d of %d clusters not ready: %s%s", failedClusters, len(results.Clusters), strings.Join(named, "; "), more))
 	}
+	if !results.Ready {
+		return notReady(reasonTierIdentityClustersNotReady, "the broker reports its last tier-identity run not ready")
+	}
 	summary := fmt.Sprintf("every tier minted and read on %d clusters (%d tiers)", len(results.Clusters), len(tierNames))
 	if setting != tierIdentityEnabled {
 		return tierIdentityVerdict{Status: metav1.ConditionTrue, Reason: reasonTierIdentityReadyNotEnabled,
@@ -500,38 +673,48 @@ func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tie
 // status.tierIdentity onto agent, persisting them only when they changed.
 // It runs before the render copy is taken, so the gateway, broker and
 // kube-proxy builders read the activation it records.
+//
+// It never fails the reconcile: a read it can't make is reported in the
+// condition, and a write it can't make leaves agent as it was (so a new
+// activation isn't rendered unrecorded) and is retried on the next pass.
 func (r *PlatformAgentReconciler) reconcileTierIdentity(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	log := logf.FromContext(ctx)
 	before := agent.Status.DeepCopy()
 	setting := tierIdentitySetting(agent)
+	wasActivated := tierIdentityActivatedGeneration(agent)
+	activated := int64(0)
 	if setting == "" {
 		apimeta.RemoveStatusCondition(&agent.Status.Conditions, tierIdentityReadyConditionType)
 		agent.Status.TierIdentity = nil
 	} else {
-		tiers := &agentv1alpha1.TierList{}
-		if err := r.a2aReader().List(ctx, tiers, client.InNamespace(agent.Namespace)); err != nil && !apimeta.IsNoMatchError(err) {
-			return err
-		}
 		now := time.Now()
+		tiers := &agentv1alpha1.TierList{}
 		var results *tierIdentityResults
 		unavailable := ""
-		if len(missingTierIdentityPrerequisites()) == 0 {
-			var err error
-			results, unavailable, err = r.readTierIdentityResults(ctx, agent, now)
-			if err != nil {
-				return err
+		if err := r.a2aReader().List(ctx, tiers, client.InNamespace(agent.Namespace)); err != nil && !apimeta.IsNoMatchError(err) {
+			unavailable = "the operator can't list Tiers: " + err.Error()
+		} else if len(missingTierIdentityPrerequisites()) == 0 {
+			res, why, err := r.readTierIdentityResults(ctx, agent, now)
+			switch {
+			case err != nil:
+				unavailable = "the operator can't read the broker: " + err.Error()
+			default:
+				results, unavailable = res, why
 			}
 		}
 		st := agent.Status.TierIdentity
 		if st == nil {
 			st = &agentv1alpha1.TierIdentityStatus{}
 		}
-		if setting != tierIdentityEnabled {
-			st.ActivatedGeneration = 0
+		st.ActivatedGeneration = 0
+		if setting == tierIdentityEnabled {
+			st.ActivatedGeneration = wasActivated
 		}
 		v := evaluateTierIdentity(setting, tierIdentityActive(agent), tiers.Items, results, unavailable, now)
 		if setting == tierIdentityEnabled && st.ActivatedGeneration == 0 && v.Status == metav1.ConditionTrue {
 			st.ActivatedGeneration = agent.Generation
 		}
+		activated = st.ActivatedGeneration
 		if results != nil {
 			st.BrokerServiceAccountUniqueID = results.ServiceAccountUniqueID
 			probed := metav1.NewTime(results.ProbedAt)
@@ -549,10 +732,50 @@ func (r *PlatformAgentReconciler) reconcileTierIdentity(ctx context.Context, age
 			ObservedGeneration: agent.Generation,
 		})
 	}
+	// The annotation first: a status that says activated with no annotation
+	// behind it would be lost to an older operator's write.
+	// The patch decodes the stored object back into agent, status included, so
+	// the status this pass decided is put back after it.
+	decided := agent.Status.DeepCopy()
+	if err := r.syncTierIdentityAnnotation(ctx, agent, activated); err != nil {
+		log.Error(err, "tier identity: can't record the activation on the PlatformAgent; leaving it as it was")
+		agent.Status = *before
+		return nil
+	}
+	agent.Status = *decided
 	if tierIdentityStatusEqual(before, &agent.Status) {
 		return nil
 	}
-	return r.Status().Update(ctx, agent)
+	if err := r.Status().Update(ctx, agent); err != nil {
+		log.Error(err, "tier identity: can't write TierIdentityReady; leaving the status as it was")
+		agent.Status = *before
+	}
+	return nil
+}
+
+// syncTierIdentityAnnotation sets tierIdentityActivatedAnnotation to
+// activated, or removes it at zero, with a merge patch of the annotation
+// alone.
+func (r *PlatformAgentReconciler) syncTierIdentityAnnotation(ctx context.Context, agent *agentv1alpha1.PlatformAgent, activated int64) error {
+	want := ""
+	if activated > 0 {
+		want = strconv.FormatInt(activated, 10)
+	}
+	if agent.Annotations[tierIdentityActivatedAnnotation] == want {
+		return nil
+	}
+	var value any
+	if want != "" {
+		value = want
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]any{tierIdentityActivatedAnnotation: value}}})
+	if err != nil {
+		return err
+	}
+	if err := r.Patch(ctx, agent, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		return err
+	}
+	return nil
 }
 
 // tierIdentityStatusEqual compares the parts of two statuses the switch
