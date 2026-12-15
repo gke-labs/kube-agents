@@ -742,16 +742,33 @@ func TestReconcileTierIdentityWritesOnlyChanges(t *testing.T) {
 	}
 }
 
-// The control Secret is ensured whenever the switch is set, whether or not
-// the operator can reach the broker, since the broker then mounts it.
+// The control Secret is ensured whenever the switch is set and the operator
+// can reach the broker, as the mount is; an operator that can't strips the
+// mount, and creates no Secret for it.
 func TestTheControlSecretIsEnsuredWithTheSwitch(t *testing.T) {
 	for _, tc := range []struct {
 		setting    string
 		canControl bool
 		want       bool
-	}{{"", true, false}, {"", false, false}, {"Disabled", false, true}, {tierIdentityEnabled, false, true}, {tierIdentityEnabled, true, true}} {
+	}{{"", true, false}, {"", false, false}, {"Disabled", true, true}, {tierIdentityEnabled, true, true}, {"Disabled", false, false}, {tierIdentityEnabled, false, false}} {
 		if got := credentialProxyControlSecretWanted(tierIdentityAgent(tc.setting, 0), tc.canControl); got != tc.want {
 			t.Errorf("setting %q, canControl %v: wanted = %v, want %v", tc.setting, tc.canControl, got, tc.want)
 		}
+	}
+}
+
+// Where the operator can't reach the broker, the Secret and the mount agree:
+// neither is rendered.
+func TestTheControlSecretAndMountAgreeOffCluster(t *testing.T) {
+	agent := tierIdentityAgent(tierIdentityEnabled, 0)
+	dep := buildCredentialProxyDeployment(agent, "hash")
+	disableCredentialProxyStandby(dep)
+	_, env := envValue(dep.Spec.Template.Spec.Containers[0], credentialProxyControlFileEnv)
+	vol := false
+	for _, v := range dep.Spec.Template.Spec.Volumes {
+		vol = vol || v.Name == credentialProxyControlVolume
+	}
+	if wanted := credentialProxyControlSecretWanted(agent, false); wanted || env || vol {
+		t.Errorf("off-cluster: Secret wanted %v, control env %v, control volume %v", wanted, env, vol)
 	}
 }

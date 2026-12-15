@@ -190,12 +190,14 @@ func credentialProxyControlMounted(agent *agentv1alpha1.PlatformAgent) bool {
 }
 
 // credentialProxyControlSecretWanted reports whether the operator ensures the
-// broker's control Secret: for standby's handoff where it can reach the
-// broker, and whenever the tier-identity switch is set, since the broker then
-// mounts it (credentialProxyControlMounted) whether or not the operator can
-// reach it.
+// broker's control Secret: wherever the broker mounts it
+// (credentialProxyControlMounted) and the operator can reach the broker. An
+// operator that can't (an off-cluster run) strips the mount from the broker
+// (disableCredentialProxyStandby), so it creates no Secret either; it can't
+// read the tier-identity results then, and TierIdentityReady says the broker
+// serves none.
 func credentialProxyControlSecretWanted(agent *agentv1alpha1.PlatformAgent, canControl bool) bool {
-	return (credentialProxyActiveStandby(agent) && canControl) || tierIdentitySetting(agent) != ""
+	return credentialProxyControlMounted(agent) && canControl
 }
 
 // tierIdentityScopeEnv, tierIdentityScopeVolumes and tierIdentityScopeMounts
