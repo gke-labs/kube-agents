@@ -307,7 +307,7 @@ class ImageToolNoticesTest(unittest.TestCase):
 
     def test_the_envoy_version_reaches_the_stage_that_downloads_its_license(self):
         found = instructions((REPO_ROOT / AGENT).read_text())
-        stage = found.index("FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS proxy-tools")
+        stage = found.index("FROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION} AS proxy-tools")
         download = next(index for index, line in enumerate(found) if "-o /usr/share/licenses/envoy/LICENSE " in line)
         self.assertIn("ARG ENVOY_VERSION", found[stage:download])
         self.assertFalse([line for line in found[stage:download] if line.startswith("FROM ") and line != found[stage]])

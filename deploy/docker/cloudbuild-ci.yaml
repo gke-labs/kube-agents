@@ -16,7 +16,7 @@
 # What this buys, and why one build instead of three submits: when this was
 # written the two agent images shared the whole `agent-base` chain, and as its
 # own submit credential-proxy rebuilt that chain on a cold daemon
-# (gke-labs/kube-agents#635). credential-proxy is built on the python base now
+# (gke-labs/kube-agents#635). credential-proxy is built on the Ubuntu base now
 # and shares only the Dockerfile's builder stages with platform -- the Envoy
 # image and the Go build of the watcher and the drift detector -- which the same
 # worker still has in its cache.
@@ -101,7 +101,7 @@ steps:
           --build-arg HERMES_AGENT_IMAGE="$_DOCKER_HUB_MIRROR/nousresearch/hermes-agent" \
           --build-arg ENVOY_IMAGE="$_DOCKER_HUB_MIRROR/envoyproxy/envoy" \
           --build-arg GOLANG_IMAGE="$_DOCKER_HUB_MIRROR/library/golang" \
-          --build-arg PYTHON_IMAGE="$_DOCKER_HUB_MIRROR/library/python" \
+          --build-arg UBUNTU_IMAGE="$_DOCKER_HUB_MIRROR/library/ubuntu" \
           --build-arg KUBE_AGENTS_VERSION="$_KUBE_AGENTS_VERSION" \
           .
 
@@ -133,7 +133,7 @@ steps:
           --build-arg HERMES_AGENT_IMAGE="$_DOCKER_HUB_MIRROR/nousresearch/hermes-agent" \
           --build-arg ENVOY_IMAGE="$_DOCKER_HUB_MIRROR/envoyproxy/envoy" \
           --build-arg GOLANG_IMAGE="$_DOCKER_HUB_MIRROR/library/golang" \
-          --build-arg PYTHON_IMAGE="$_DOCKER_HUB_MIRROR/library/python" \
+          --build-arg UBUNTU_IMAGE="$_DOCKER_HUB_MIRROR/library/ubuntu" \
           .
 
   # The shell sandbox every agent pod now talks to over ssh. Like the operator
@@ -141,7 +141,7 @@ steps:
   # context is the repository root rather than deploy/sandbox because it ships
   # the same credential-proxy client and PATH script the agent image does (the
   # root Makefile's docker-build-sandbox says why copying them would let the
-  # two drift). No cache ref: the base is a python image, the one Go build is
+  # two drift). No cache ref: the base is an Ubuntu image, the one Go build is
   # yq's, and the build is short enough that a cold one costs less than
   # maintaining the ref.
   - id: sandbox
@@ -158,7 +158,7 @@ steps:
       - "-f"
       - "deploy/sandbox/Dockerfile"
       - "--build-arg"
-      - "PYTHON_IMAGE=$_DOCKER_HUB_MIRROR/library/python"
+      - "UBUNTU_IMAGE=$_DOCKER_HUB_MIRROR/library/ubuntu"
       - "--build-arg"
       - "GOLANG_IMAGE=$_DOCKER_HUB_MIRROR/library/golang"
       - "."
@@ -278,7 +278,7 @@ steps:
         build_and_push() { # <Dockerfile suffix> <image URI> <build context> [extra docker build args...]
           docker build --platform linux/amd64 -t "$$2" -f "a2a/Dockerfile.$$1" \
             --build-arg GOLANG_IMAGE="$_DOCKER_HUB_MIRROR/library/golang" \
-            --build-arg DEBIAN_IMAGE="$_DOCKER_HUB_MIRROR/library/debian" \
+            --build-arg UBUNTU_IMAGE="$_DOCKER_HUB_MIRROR/library/ubuntu" \
             "$${@:4}" \
             "$$3"
           docker push "$$2"

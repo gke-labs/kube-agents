@@ -1142,7 +1142,7 @@ class SkillProvenanceContractTest(unittest.TestCase):
     def test_the_barrier_reaches_the_sidecars_copy_of_the_shared_scripts(self):
         # /opt/defaults/scripts exists twice. The platform stage's copy is
         # root-owned by the chown above; the credential-proxy stage builds FROM
-        # the python base and fills its own, so nothing above reaches it. Leaving that
+        # the Ubuntu base and fills its own, so nothing above reaches it. Leaving that
         # one hermes-owned would put the weaker copy in the container holding the
         # credentials — credential_proxy.py, github_token_refresh.py and
         # gke_endpoint.py all run out of it as uid 10000 — and would quietly
