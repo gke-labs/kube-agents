@@ -574,13 +574,15 @@ const (
 	// sync cannot read holds every tracked policy, so a repository removed
 	// from the lists keeps its write policy until the entry is fixed.
 	conditionReasonMinterPruningHeld = "MinterPruningHeld"
-	// conditionReasonMinterPolicyOverLimit: the minter policy ConfigMap
-	// would pass the API server's size limits with every active repository's
-	// policy, so the repositories it does not hold yet get none
-	// (planMinterPolicySync) and cannot be minted for.
+	// conditionReasonMinterPolicyOverLimit: the policy ConfigMap that bounds
+	// what the minter serves (minterShardsPlan.summary) would pass the API
+	// server's size limits with its share of the active repositories'
+	// policies, so the repositories it does not hold yet get none and cannot
+	// be minted for.
 	conditionReasonMinterPolicyOverLimit = "MinterPolicyOverLimit"
-	// minterPolicyNearLimitConditionType is present while the minter policy
-	// ConfigMap, with every active repository's policy, is past
+	// minterPolicyNearLimitConditionType is present while the policy
+	// ConfigMap that bounds what the minter serves, with its share of the
+	// active repositories' policies, is past
 	// minterPolicyNearLimitPercent of a size limit, and absent otherwise.
 	minterPolicyNearLimitConditionType = "MinterPolicyNearLimit"
 	minterPolicyNearLimitReason        = "ConfigMapSize"
@@ -3507,7 +3509,8 @@ func setMinterPolicyNearLimitCondition(agent *agentv1alpha1.PlatformAgent, msg s
 
 // syncGithubTokenMinterConfigMap ensures that for every repository in managed_repos that belongs
 // to the primary GitHub organization (minterPrimaryOrg, from the declaration), a corresponding <repo>.yaml
-// entry exists in github-token-minter-config ConfigMap, and that every same-organization
+// entry exists among the minter policy ConfigMaps (shard 0, github-token-minter-config, while it
+// has room, and the repository's hashed shard; platformagent_minter_shards.go), and that every same-organization
 // repository in context_repos or project_repos has a <repo>.yaml carrying the read-only scope alone.
 // Repositories belonging to a different organization are skipped because the minter instance is
 // bound to the primary organization directory (/etc/minty/<primary-org>/).
@@ -3535,7 +3538,8 @@ func setMinterPolicyNearLimitCondition(agent *agentv1alpha1.PlatformAgent, msg s
 // default.yaml on reconcile, and the key will be pruned when the repository is unregistered from
 // every list — unless a GitHub entry in any list cannot be read, which holds all pruning
 // (Degraded/MinterPruningHeld) until it is fixed. Keys for repositories present in neither list
-// (and default.yaml itself) are never claimed or pruned.
+// (and default.yaml itself) are never claimed or pruned on shard 0. A hashed shard holds only the
+// keys the operator tracks there: any other key is removed.
 func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Context, agent *agentv1alpha1.PlatformAgent, managedReposStr, contextReposStr, projectReposStr string) error {
 	logger := logf.FromContext(ctx)
 	stored, ok, err := r.readMinterPolicyShards(ctx, agent.Namespace)
@@ -6370,7 +6374,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	replicasLimitedUnchanged := replicasLimitedConditionCurrent(agent, replicasLimitedMsg)
 	// MinterPolicyNearLimit, the same class: present while the minter policy
 	// ConfigMap is near a size limit, compared on its message.
-	// A pass that cannot read the minter policy ConfigMap leaves it as it is.
+	// A pass that cannot read one of the minter policy ConfigMaps leaves it as it is.
 	minterNearLimitMsg, minterNearLimitKnown := r.minterPolicyNearLimitStatus(ctx, agent, minterPlan, minterPlanOK)
 	minterNearLimitUnchanged := !minterNearLimitKnown || minterPolicyNearLimitConditionCurrent(agent, minterNearLimitMsg)
 	execReady := r.readCredentialProxyExecReady(ctx, agent)

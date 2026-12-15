@@ -705,7 +705,8 @@ full.
 ### GitHub token minter
 
 `githubMinter.*` renders the minty Deployment, Service, NetworkPolicy,
-Workload Identity KSA, and rule ConfigMap, plus the `github-app-credentials`
+Workload Identity KSA, and rule ConfigMaps (`github-token-minter-config`, and
+`github-token-minter-config-1` to `-8`, rendered empty for the operator to fill), plus the `github-app-credentials`
 Secret when `githubMinter.appId` is set (leave it empty to manage that Secret
 yourself). `enabled` defaults to `false`; `org` and `repo` are required when
 it is on, and `org` must be a GitHub **organization**: Minty resolves App

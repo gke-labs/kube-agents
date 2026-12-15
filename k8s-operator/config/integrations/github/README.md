@@ -11,10 +11,12 @@ These manifests mint on github.com only. For a GitHub Enterprise Server, use the
 
 ## The policy ConfigMaps
 
-Minty reads its rules from nine ConfigMaps through one projected volume (`deployment.yaml.template`): `github-token-minter-config` (`configmap.yaml.template`) and `github-token-minter-config-1` to `-8` (`policy-shards.yaml`), which ship empty for the operator to fill. Re-applying these manifests keeps what the operator wrote. Going back to a release without the eight, delete them, so no policy copy outlives the operator that keeps it in step:
+Minty reads its rules from nine ConfigMaps through one projected volume (`deployment.yaml.template`): `github-token-minter-config` (`configmap.yaml.template`) and `github-token-minter-config-1` to `-8` (`policy-shards.yaml`), which ship empty for the operator to fill. Re-applying these manifests keeps what the operator wrote. Going back to a release without the eight, delete them (in the namespace the manifests went to, `kubeagents-system` unless `NAMESPACE` said otherwise), so no policy copy outlives the operator that keeps it in step:
 
 ```bash
-kubectl delete configmap -n kubeagents-system github-token-minter-config-{1..8}
+kubectl delete configmap -n kubeagents-system github-token-minter-config-1 github-token-minter-config-2 \
+  github-token-minter-config-3 github-token-minter-config-4 github-token-minter-config-5 \
+  github-token-minter-config-6 github-token-minter-config-7 github-token-minter-config-8
 ```
 
 ## How It All Works
@@ -70,7 +72,7 @@ When deploying manually via the Kustomize Makefile target (`make deploy-github`)
 
 Minty was originally designed for integration with GitHub Actions, which inherently provides OIDC tokens containing a specific `"repository"` claim. Deploying Minty in GKE introduces specific constraints regarding this validation model:
 
-- **Single-Organization Boundary:** Minty's rule ConfigMap is mounted in-container at `/etc/minty/<GITHUB_ORG>`. A single PlatformAgent instance and its associated Minty deployment manage multiple repositories within the primary GitHub Organization where the GitHub App is installed. Additional repositories registered in the `gitops-state` ConfigMap must belong to this primary organization.
+- **Single-Organization Boundary:** Minty's rule ConfigMaps are mounted in-container at `/etc/minty/<GITHUB_ORG>`. A single PlatformAgent instance and its associated Minty deployment manage multiple repositories within the primary GitHub Organization where the GitHub App is installed. Additional repositories registered in the `gitops-state` ConfigMap must belong to this primary organization.
 - **KSA Tokens are Unsupported:** Native Kubernetes Service Account (KSA) tokens do not support the injection of arbitrary custom claims such as `"repository"`. Consequently, Minty's default validation engine will reject KSA tokens due to the missing claim.
 - **GSA Tokens (The Solution):** To resolve this, Workload Identity is utilized to provide Google Service Account (GSA) OIDC tokens. Minty implements a specific exemption for tokens where the issuer is `https://accounts.google.com`. When processing a Google-issued token, Minty bypasses the `"repository"` claim requirement. Instead, it validates the caller's identity via the `assertion.email` rule and derives the target repository directly from the JSON POST payload.
 

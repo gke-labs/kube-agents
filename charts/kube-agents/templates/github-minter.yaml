@@ -342,8 +342,8 @@ spec:
       volumes:
         # The operator writes the policies across these ConfigMaps, each one
         # under the API server's object size limit: shard 0 first, then
-        # hashed shards 1 to 8, each optional, as the operator creates a
-        # shard only once it holds a policy. A policy on two of them has the
+        # hashed shards 1 to 8, each optional, so a shard deleted by hand,
+        # or not applied yet, doesn't stop the minter starting. A policy on two of them has the
         # same bytes on both, so the order a path is written in can't change
         # what the minter reads (k8s-operator/internal/controller/
         # platformagent_minter_shards.go).

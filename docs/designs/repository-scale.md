@@ -191,7 +191,9 @@ one token-minter policy per managed or context repository into one ConfigMap, ab
 for a managed one and less for a context one, and a ConfigMap cannot pass 1 MiB. That is reached
 near 950 managed repositories, and at 800 the ConfigMap is about 860 KiB. The figures depend on
 name lengths, so they are estimates. Forges with a stored token have no minter and no such
-object. Going past 800 means splitting the minter's policies, and is later work.
+object. The operator now spreads the minter's policies across nine ConfigMaps (#9647), which holds
+about 10,000 repositories, so this limit no longer sits near 950; 800 stays the cap for the other
+reasons here.
 
 A second size limit sits in the web console and is removed by this design for the default setup. The
 console is given the declared list as one environment variable, `GITOPS_REPOS`, and Linux refuses to
