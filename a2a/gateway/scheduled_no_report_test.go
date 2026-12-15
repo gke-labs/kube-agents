@@ -58,6 +58,8 @@ func TestACompletedRunWithNoStoredReportIsFailed(t *testing.T) {
 			t.Parallel()
 			logs := &lockedBuffer{}
 			tr := startTriggerRigWithLogger(t, nil, slog.New(slog.NewTextHandler(logs, nil)))
+			// The run had a cluster to audit, so its cause is no listing's.
+			listAClusterFor(t, tr)
 			tr.g.schedules = settledSource(storedReportSchedule())
 			tr.g.reportStore = &fakeReportStore{answer: answer}
 			s := goodScheduleSubmit()

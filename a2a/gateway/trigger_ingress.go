@@ -633,7 +633,10 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// worker to apply below its own (#8121).
 	taskRoute := *route
 	taskRoute.MaxTurns = s.MaxTurns
-	extra := g.profileTargetsParts(rec, entry, taskID)
+	extra, page := g.profileTargetsPartsWithPage(rec, entry, taskID)
+	// What the run's own page said of its listing, kept for the cause of a
+	// run that stores no report: that page, not one built later.
+	entry.ScopeListingUnavailable = page != nil && scopeListingUnavailable(*page)
 	// A run of the project planner (its tick) carries the project records
 	// its prompt recalls, as a turn's task does (project_recall.go). The run
 	// is its chain's root; a planner child delegated below it gets none.

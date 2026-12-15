@@ -144,6 +144,15 @@ const (
 	// the run could store nothing (#9372). Decided from the scope, never from
 	// what the run said. It fits the same run reason pattern.
 	scheduledCauseNoClusterInScope = "no-cluster-in-scope"
+	// scheduledCauseScopeListingUnavailable is the Cause in
+	// scheduledCauseNoStoredReport's place when the scope is not known to be
+	// empty but the run's cluster listing was unavailable: the page of
+	// clusters its delegate tool was given at submit listed none, and said it
+	// couldn't list them all (TaskRef.ScopeListingUnavailable, #9652): the
+	// tool listed no cluster for the run to delegate to. Decided from that
+	// page, never from what the run said. It fits the same run reason
+	// pattern.
+	scheduledCauseScopeListingUnavailable = "scope-listing-unavailable"
 	// scheduledOutcomeLostNote is the LastError of a record left saying a
 	// post started (lib.ScheduleReportOutcomeLost): the earlier attempt's
 	// error, if any, is not why this one's outcome is unknown.
@@ -169,7 +178,8 @@ type ScheduledReport struct {
 	Source string `json:"source,omitempty"`
 	// Cause is why a run that completed is failed all the same:
 	// scheduledCauseNoStoredReport, scheduledCauseNoClusterInScope when the
-	// install's scope holds no cluster, or empty. The task's own terminal stays
+	// install's scope holds no cluster, scheduledCauseScopeListingUnavailable
+	// when the run's cluster listing was unavailable, or empty. The task's own terminal stays
 	// completed; the trigger status reply answers failed with Cause as its
 	// reason (handleTriggerStatus). A gateway from before the field ignores
 	// it.
@@ -458,9 +468,13 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			report.Text, report.Silent, report.Chat, report.Source = truncateStoredReport(stored.Text), stored.Silent, stored.Card, scheduledSourceStore
 			report.Status = scheduledStatusFor(d, stored.Silent)
 		case miss != "" && g.expectsStoredReport(rec, ref):
-			report.Cause = scheduledCauseNoStoredReport
-			if g.scopeHoldsNoCluster() {
+			switch {
+			case g.scopeHoldsNoCluster():
 				report.Cause = scheduledCauseNoClusterInScope
+			case ref.ScopeListingUnavailable:
+				report.Cause = scheduledCauseScopeListingUnavailable
+			default:
+				report.Cause = scheduledCauseNoStoredReport
 			}
 			g.log.Warn("scheduled run ended without its report", append(logArgs, "cause", report.Cause, "why", miss)...)
 		}
@@ -1009,6 +1023,22 @@ func (g *Gateway) scopeHoldsNoCluster() bool {
 		}
 	}
 	return true
+}
+
+// scopeListingUnavailable reports whether a scopeClusters page says its
+// listing was unavailable (#9652): it lists no cluster, and it is Unknown (no
+// resolved document, one without its clusters map, as when the publisher
+// drops it for size, or a scope that declares no boundary, which no listing
+// can cover) or names projects in scope as unlisted (an empty map among
+// them). With no cluster counted a page is Truncated only when it is
+// Unknown, so Truncated needs no test of its own. A page with any cluster is
+// not this: the run had a target. Nor is a page that is known and empty with
+// nothing unlisted (a parent scoped to a cluster out of scope, or a scope
+// file that doesn't read). publishTriggerRun records it for the page a run's
+// delegate tool is given (TaskRef.ScopeListingUnavailable); a scope known to
+// be empty (scopeHoldsNoCluster) is still that, whatever its page said.
+func scopeListingUnavailable(page lib.ScopeClusters) bool {
+	return page.Count == 0 && (page.Unknown || page.UnlistedCount > 0)
 }
 
 // scheduleNameOfConversation is the AgentSchedule a schedule trigger's

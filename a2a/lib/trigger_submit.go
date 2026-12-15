@@ -576,7 +576,8 @@ type TriggerStatusReply struct {
 	// State is the task's A2A state, and Terminal whether it has ended. A
 	// completed run the gateway fails for want of its stored report answers
 	// failed, with Reason no-stored-report (no-cluster-in-scope when the
-	// install's scope definitely holds no cluster); until such a run's record has
+	// install's scope definitely holds no cluster, scope-listing-unavailable
+	// when the run's cluster listing was unavailable); until such a run's record has
 	// decided, its terminal is held back for at most three minutes
 	// (working, not Terminal). See a2a/gateway/trigger_ingress.go
 	// handleTriggerStatus.
@@ -595,8 +596,9 @@ type TriggerStatusReply struct {
 	// `reason: <token>[ - detail]` terminal message, never its detail, and
 	// only a token the gateway knows (its reason tables); or, on a completed
 	// run the gateway fails for want of its stored report, no-stored-report,
-	// or no-cluster-in-scope when the install's scope definitely holds no
-	// cluster. Omitted otherwise.
+	// or in its place no-cluster-in-scope when the install's scope definitely
+	// holds no cluster and scope-listing-unavailable when the run's cluster
+	// listing was unavailable. Omitted otherwise.
 	// The reconciler stores it on the run (AgentScheduleRun.reason).
 	Reason string `json:"reason,omitempty"`
 	// DeliveryReason is why the report was not posted, or may not have been:
