@@ -40,7 +40,7 @@ def tearDownModule():
 def _rerecord(**overrides):
     """resolve_replay_shadow on the re-record job's settings: a periodic as the recorder, switch on."""
     settings = {"EVAL_REPLAY_RERECORD": "true", "EVAL_REPLAY_SHADOW": None, "JOB_TYPE": "periodic",
-                "FAKE_GCLOUD_ACCOUNT": S._RECORDER}
+                "FAKE_GCLOUD_ACCOUNT": S._RECORDER, "JOB_NAME": "ci-kube-agents-replay-rerecord"}
     settings.update(overrides)
     return S._resolve(**settings)
 
@@ -74,6 +74,13 @@ class RerecordResolveTest(unittest.TestCase):
                 values, err = _rerecord(**overrides)
                 self.assertEqual((values["rc"], values["active"], values["mode"]), ("1", "false", "shadow"))
                 self.assertIn("ERROR: EVAL_REPLAY_RERECORD=true runs only as a periodic", err)
+
+    def test_only_the_job_fetch_keeps_out_of_every_night_runs_it(self):
+        for name in ("ci-kube-agents-eval-nightly", "", None):
+            with self.subTest(name=name):
+                values, err = _rerecord(JOB_NAME=name)
+                self.assertEqual((values["rc"], values["active"]), ("1", "false"))
+                self.assertIn("runs only as ci-kube-agents-replay-rerecord", err)
 
     def test_any_pull_request_ref_is_refused(self):
         for ref in ("PULL_NUMBER", "PULL_BASE_REF", "PULL_BASE_SHA", "PULL_PULL_SHA", "PULL_REFS"):

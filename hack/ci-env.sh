@@ -491,6 +491,11 @@ readonly REPLAY_PRESUBMIT_SERVE_CASES_VALUE="litellm.replayShadow.serveCases"
 readonly REPLAY_RERECORD_DEFAULT="false"
 readonly REPLAY_RERECORD_MAIN_URL="https://github.com/gke-labs/kube-agents.git"
 readonly REPLAY_RERECORD_MAIN_REF="refs/heads/main"
+# The re-record job's Prow name. fetch_cache.py keeps that job's builds out of
+# every night by it (RERECORD_JOB_NAME there, which a test holds equal), so a
+# re-record under any other name could join the nightly's night and anchor the
+# lane: the switch is refused on any other job.
+readonly REPLAY_RERECORD_JOB_NAME="ci-kube-agents-replay-rerecord"
 # A bucket name of 3-63 characters (dotted names past 63 are not accepted),
 # and the shapes of the tags that become object paths.
 readonly REPLAY_SHADOW_BUCKET_RE='^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$'
@@ -1217,6 +1222,10 @@ _resolve_replay_rerecord() {
   fi
   if [ "${JOB_TYPE:-}" != "${REPLAY_RECORD_JOB_TYPE}" ]; then
     echo "ERROR: EVAL_REPLAY_RERECORD=true runs only as a ${REPLAY_RECORD_JOB_TYPE} on main, not with JOB_TYPE='${JOB_TYPE:-}'." >&2
+    return 1
+  fi
+  if [ "${JOB_NAME:-}" != "${REPLAY_RERECORD_JOB_NAME}" ]; then
+    echo "ERROR: EVAL_REPLAY_RERECORD=true runs only as ${REPLAY_RERECORD_JOB_NAME}, the job fetch_cache.py keeps out of every night, not JOB_NAME='${JOB_NAME:-}'." >&2
     return 1
   fi
   for ref in "${REPLAY_SHADOW_PULL_REFS[@]}"; do

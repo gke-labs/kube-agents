@@ -28,6 +28,8 @@ NEW_FRONT = "7" * 64 + "-" + "8" * 16
 CLUSTER_ROOT = "9" * 64 + "-" + "a" * 16
 NEXT_GITHUB = {"name": "ci-kube-agents-eval-nightly", "mode": "next", "forge": "github", "commit": "c" * 40}
 RERECORD_JOB = dict(NEXT_GITHUB, name="ci-kube-agents-replay-rerecord", commit="d" * 40)
+MODEL = "gemini/gemini-4-argon"
+OTHER_MODEL = "gemini/gemini-4-flash"
 
 
 def snowflake(epoch):
@@ -47,6 +49,8 @@ class FakeBuckets:
         self.created = {}
         self.fail = {}
         self.calls = []
+        # Each call's stdin, by kind: what a `cp -I` was asked to copy.
+        self.inputs = []
 
     def put(self, bucket, key, content, created=NOON):
         path = os.path.join(self.root, bucket, key)
@@ -64,6 +68,7 @@ class FakeBuckets:
 
     def __call__(self, kind, cmd, timeout, input=None, env=None):
         self.calls.append((kind, list(cmd)))
+        self.inputs.append((kind, (input or b"").decode()))
         if kind in self.fail:
             status = self.fail[kind]
             return None if status is None else subprocess.CompletedProcess(cmd, 1, b"", status.encode())
@@ -126,19 +131,28 @@ class GateTest(unittest.TestCase):
         self.buckets.now = self.now
         return self.gate(**overrides).decide(switch)
 
-    def record(self, build, ms, created, roots, runs=(("probe-a", 1, "pass"),), job=NEXT_GITHUB, version=VERSION):
+    def record(self, build, ms, created, roots, runs=(("probe-a", 1, "pass"),), job=NEXT_GITHUB, version=VERSION,
+               recording_model=MODEL):
         body = {"build": build, "objects": {}, "runs": [{"case": c, "rep": r, "outcome": o} for c, r, o in runs],
                 "job": job, "root_counts": {version: roots} if roots is not None else None}
         if roots is None:
             del body["root_counts"]
         self.buckets.put(CACHE, f"replay-cache/builds/{build}/publish-{ms}.json", json.dumps(body), created)
+        if recording_model:
+            self.recording_lines(build, created, recording_model)
+
+    def recording_lines(self, build, created, model, day_of=None):
+        """The recording's own trusted lines, under nightly/ on the day its collector started."""
+        line = json.dumps({"event": "replay_shadow_request", "mode": "record", "litellm_model_name": model})
+        self.buckets.put(SHADOW, f"replay-shadow/nightly/{day(created if day_of is None else day_of)}/{build}/logs/"
+                                 f"p-1-000001.jsonl", (line + "\n") * 3, created)
 
     def nightly(self, created=NOON - 11 * HOUR, roots=None, build="2100"):
         """A trusted night that graded a listed case and counted the front door's and the platform's roots."""
         self.record(build, 1, created, roots or {FRONT: 60, PLATFORM: 80})
 
     def presubmit(self, started, pr, lines, build=None, pod="inference-replay-shadow-abc", seq=1, start_ms=1000,
-                  tag="run-1/probe-a/1"):
+                  tag="run-1/probe-a/1", mode="replay", model=MODEL):
         """A presubmit build's segment: `lines` are (agent profile, root, count), each tagged `tag`."""
         build = build or snowflake(started)
         out = []
@@ -146,6 +160,7 @@ class GateTest(unittest.TestCase):
             settings, _, first = root.partition("-")
             for _ in range(count):
                 out.append(json.dumps({"event": "replay_shadow_request", "eval_agent": f"{agent};card",
+                                       "mode": mode, "litellm_model_name": model,
                                        **({"eval_run": tag} if tag is not None else {}),
                                        "diag_settings_hash": settings, "diag_message_hashes": [first, "f" * 16],
                                        "job": {"kind": "presubmit", "build": build, "pr": str(pr),
@@ -345,6 +360,7 @@ class GateTest(unittest.TestCase):
         self.nightly()
         build = self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, 5)])
         line = {"event": "replay_shadow_request", "eval_agent": "platform;card", "eval_run": "r/probe-a/1",
+                "mode": "replay", "litellm_model_name": MODEL,
                 "diag_settings_hash": NEW_PLATFORM[:64], "diag_message_hashes": [NEW_PLATFORM[65:]]}
         planted = []
         for job in ({"kind": "presubmit", "build": "1" * 19, "pr": "102"},
@@ -381,7 +397,7 @@ class GateTest(unittest.TestCase):
         self.buckets.put(SHADOW, prefix + "stray.txt", "x")
         evidence = G.Evidence()
         urls = self.gate().segments(day(NOON), build, evidence)
-        self.assertEqual([u.rsplit("/", 1)[1] for u in urls], ["p-1000-000001.jsonl", "p-1000-000002.jsonl"])
+        self.assertEqual([u.rsplit("/", 1)[1] for u, _ in urls], ["p-1000-000001.jsonl", "p-1000-000002.jsonl"])
         self.assertEqual(evidence.off_layout, 1)
 
     def test_a_folder_that_is_not_a_snowflake_build_is_skipped_and_counted(self):
@@ -396,6 +412,150 @@ class GateTest(unittest.TestCase):
         self.assertTrue(summary["trigger"], summary)
         listed = [cmd[-1] for kind, cmd in self.buckets.calls if kind == "list_presubmits"]
         self.assertEqual([u.rstrip("/").rsplit("/", 1)[1] for u in listed], [day(NOON - 20 * HOUR), day(NOON)])
+
+    # ─── Pull-request data that must not stop or crash the gate (M1) ─────────
+
+    def empty_folder(self, started, name="p-1-000001.jsonl", body=""):
+        build = snowflake(started)
+        self.buckets.put(SHADOW, f"replay-shadow/presubmit/{day(min(started, NOON))}/{build}/logs/{name}", body)
+        return build
+
+    def test_build_ids_dated_in_the_future_are_skipped_and_take_no_slot(self):
+        self.nightly()
+        for i in range(G.MAX_BUILDS + 5):
+            self.empty_folder(NOON + 365 * 24 * HOUR + i)
+        self.empty_folder(NOON + G.FUTURE_SLACK_SECONDS + 60)
+        self.two_prs()
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((status, summary["trigger"], summary["future_builds"]), (0, True, G.MAX_BUILDS + 6))
+
+    def test_a_build_just_inside_the_slack_is_read(self):
+        self.nightly()
+        self.presubmit(NOON + G.FUTURE_SLACK_SECONDS - 60, 101, [("platform", NEW_PLATFORM, 5)])
+        self.presubmit(NOON - HOUR, 102, [("platform", NEW_PLATFORM, 5)])
+        self.assertEqual(self.decide(dry_run=True)[1]["future_builds"], 0)
+        self.assertTrue(self.decide(dry_run=True)[1]["trigger"])
+
+    def test_folders_with_nothing_to_count_take_no_slot(self):
+        self.nightly()
+        self.two_prs(start=NOON - 3 * HOUR)
+        for i in range(G.MAX_BUILDS + 5):
+            self.empty_folder(NOON - HOUR + i)
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((summary["trigger"], summary["presubmit_builds_read"]), (True, 2))
+        self.assertEqual(summary["presubmit_builds_examined"], G.MAX_BUILDS + 5 + 2)
+
+    def plant(self, started, lines=1):
+        """A planted folder: one segment of a line that is no replaying run's."""
+        line = json.dumps({"event": "replay_shadow_request", "mode": "shadow", "litellm_model_name": MODEL})
+        return self.empty_folder(started, body=(line + "\n") * lines)
+
+    def test_120_planted_folders_newer_than_the_real_runs_do_not_hide_them(self):
+        self.nightly()
+        self.two_prs(start=NOON - 3 * HOUR)
+        for i in range(120):
+            self.plant(NOON + G.FUTURE_SLACK_SECONDS - 120 - i)
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((status, summary["trigger"], summary["presubmit_builds_read"]), (0, True, 2))
+        self.assertEqual(summary["presubmit_builds_examined"], 122)
+
+    def test_a_folder_is_read_past_its_first_budget_only_once_it_shows_a_replaying_run(self):
+        self.nightly()
+        big = "x" * (G.FIRST_BYTES_PER_BUILD // 2) + "\n"
+        planted = self.plant(NOON - HOUR)
+        prefix = f"replay-shadow/presubmit/{day(NOON)}/{planted}/logs/"
+        for seq in range(2, 6):
+            self.buckets.put(SHADOW, f"{prefix}p-1-{seq:06d}.jsonl", big)
+        real = self.presubmit(NOON - 2 * HOUR, 101, [("platform", PLATFORM, 5)])
+        real_prefix = f"replay-shadow/presubmit/{day(NOON)}/{real}/logs/"
+        for seq in range(2, 6):
+            self.buckets.put(SHADOW, f"{real_prefix}inference-replay-shadow-abc-1000-{seq:06d}.jsonl", big)
+        status, summary = self.decide()
+        self.assertEqual((self.reads_of(planted), self.reads_of(real)), (1, 2),
+                         "the plant is read once, for its first budget; the real run is read on")
+        self.assertEqual(summary["presubmit_builds_read"], 1)
+        planted_bytes = G.FIRST_BYTES_PER_BUILD
+        self.assertLessEqual(summary["presubmit_bytes_read"], planted_bytes + 5 * len(big))
+
+    def reads_of(self, build):
+        """How many segment copies named `build`'s objects."""
+        return sum(1 for kind, urls in self.buckets.inputs if kind == "read_segments" and f"/{build}/" in urls)
+
+    def test_a_tick_reads_at_most_its_byte_bound(self):
+        self.nightly()
+        big = "x" * (G.FIRST_BYTES_PER_BUILD - 1024) + "\n"
+        for i in range(20):
+            self.empty_folder(NOON - HOUR + i, body=big)
+        self.two_prs(start=NOON - 3 * HOUR)
+        original = G.MAX_BYTES_PER_TICK
+        G.MAX_BYTES_PER_TICK = 5 * G.FIRST_BYTES_PER_BUILD
+        try:
+            status, summary = self.decide(dry_run=True)
+        finally:
+            G.MAX_BYTES_PER_TICK = original
+        self.assertEqual((summary["reason"], summary["presubmit_builds_examined"]), (G.NO_EVIDENCE, 5))
+        self.assertLessEqual(summary["presubmit_bytes_read"], 5 * G.FIRST_BYTES_PER_BUILD)
+
+    def test_at_most_max_builds_examined_are_listed_through(self):
+        self.nightly()
+        self.two_prs(start=NOON - 5 * HOUR)
+        for i in range(G.MAX_BUILDS_EXAMINED):
+            self.empty_folder(NOON - HOUR + i)
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((summary["reason"], summary["presubmit_builds_examined"]),
+                         (G.NO_EVIDENCE, G.MAX_BUILDS_EXAMINED))
+
+    def test_lines_too_long_or_too_deep_are_skipped_and_counted(self):
+        self.nightly()
+        self.two_prs()
+        build = snowflake(NOON - HOUR)
+        prefix = f"replay-shadow/presubmit/{day(NOON)}/{build}/logs/"
+        self.buckets.put(SHADOW, prefix + "p-1-000001.jsonl",
+                         "[" * 200000 + "\n" + "[" * (G.MAX_LINE_CHARS // 4) + "\n" + "x" * (G.MAX_LINE_CHARS + 1) + "\n")
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((status, summary["trigger"], summary["skipped_lines"]), (0, True, 3))
+
+    def test_parse_line_takes_only_request_objects(self):
+        for raw in ("[" * 100000, "x" * (G.MAX_LINE_CHARS + 1), "[1]", '{"event": "replay_shadow_start"}', "nope"):
+            with self.subTest(raw=raw[:10]):
+                self.assertIsNone(G.parse_line(raw))
+        self.assertEqual(G.parse_line('{"event": "replay_shadow_request"}'), {"event": "replay_shadow_request"})
+        long_request = json.dumps({"event": "replay_shadow_request", "pad": "x" * G.MAX_LINE_CHARS})
+        self.assertIsNone(G.parse_line(long_request), "a request line past the cap is not parsed at all")
+        self.assertIsNone(G.parse_line("[" * (G.MAX_LINE_CHARS // 2)), "nesting deep enough to recurse is skipped")
+
+    # ─── Only lines a re-record could record count (M2) ──────────────────────
+
+    def test_lines_of_a_lane_that_does_not_replay_do_not_count(self):
+        self.nightly()
+        self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, 5)], mode="shadow")
+        self.presubmit(NOON - 2 * HOUR + 60, 102, [("platform", NEW_PLATFORM, 5)], mode="shadow")
+        self.assertEqual(self.decide()[1]["reason"], G.NO_EVIDENCE)
+
+    def test_lines_another_model_answered_do_not_count(self):
+        # The -alt and -flash lanes: another model pair, whose roots no re-record records.
+        self.nightly()
+        self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, 5)], model=OTHER_MODEL)
+        self.presubmit(NOON - 2 * HOUR + 60, 102, [("platform", NEW_PLATFORM, 5)], model=OTHER_MODEL)
+        status, summary = self.decide()
+        self.assertEqual((summary["reason"], summary["recording_model"]), (G.NO_EVIDENCE, MODEL))
+        self.presubmit(NOON - HOUR, 103, [("platform", NEW_PLATFORM, 5)])
+        self.presubmit(NOON - HOUR + 60, 104, [("platform", NEW_PLATFORM, 5)])
+        self.assertEqual(self.decide()[1]["reason"], G.NEW_ROOT)
+
+    def test_the_recordings_model_is_read_from_its_own_trusted_lines(self):
+        self.record("2100", 1, NOON - 11 * HOUR, {FRONT: 60}, recording_model=None)
+        self.recording_lines("2100", NOON - 11 * HOUR, MODEL, day_of=NOON - 11 * HOUR - 5 * HOUR)
+        self.assertEqual(self.gate().recording_model(self.gate().recordings()), MODEL,
+                         "a collector that started the day before its first record")
+        line = json.dumps({"event": "replay_shadow_request", "mode": "replay", "litellm_model_name": OTHER_MODEL})
+        self.assertEqual(G.recording_model(line + "\n"), "", "only record-mode lines name the recording's model")
+
+    def test_a_recording_whose_model_cannot_be_read_is_an_error(self):
+        self.record("2100", 1, NOON - 11 * HOUR, {FRONT: 60}, recording_model=None)
+        self.two_prs()
+        status, summary = self.decide()
+        self.assertEqual((status, summary["trigger"], summary["error"]), (1, False, G.RECORDING_MODEL_UNKNOWN))
 
     # ─── Errors ──────────────────────────────────────────────────────────────
 

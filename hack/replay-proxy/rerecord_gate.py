@@ -45,15 +45,16 @@ runs. A line's root is `<diag_settings_hash>-<diag_message_hashes[0]>`, the
 root the recorder counts. A run shows a root when MIN_LINES_PER_RUN of its lines carry
 it. A root triggers when runs of MIN_PRS different pull requests show it: a
 pull request's own prompt change shows in its own runs alone. The newest
-builds are read first, at most MAX_BUILDS of them and MAX_BYTES_PER_BUILD of
-each build's earliest segments (the front door and the platform agent speak
-from a run's first cases on); reading stops once a root triggers.
+builds are read first, from their earliest segments: each for its first
+FIRST_BYTES_PER_BUILD, and on to MAX_BYTES_PER_BUILD only once those show a
+replaying run on the recording's model; at most MAX_BUILDS builds with lines to
+count, MAX_BUILDS_EXAMINED looked at and MAX_BYTES_PER_TICK in all. Reading
+stops once a root triggers.
 
 These lines are pull-request data: a pull request's code writes them, and a
-pull request could fake runs of other pull requests under its own prefix.
-They only decide whether to spend a re-record, never what is served: the
-re-record runs main's code as the recorder, and the cap bounds what a faked
-trigger can spend.
+pull request could fake runs of other pull requests under its own prefix, so
+faked lines can choose when the capped re-records happen. They never become
+answers: the re-record runs main's code as the recorder.
 
 The cap: before it triggers, this writes a claim,
 gs://<cache>/rerecord-claims/<build>.json (`--build`, the job's BUILD_ID), and
@@ -127,9 +128,39 @@ AGENT_SEPARATOR = ";"
 TAG_SEPARATOR = "/"
 TAG_PARTS = 3
 TAG_CASE_INDEX = 1
-# How much of the presubmit traffic a tick reads.
+# How much of the presubmit traffic a tick reads. A pull request can create
+# folders under its prefix, so each build is first read for its earliest
+# FIRST_BYTES_PER_BUILD only, and read on to MAX_BYTES_PER_BUILD only once that
+# shows it is a replaying run on the recording's model (a line in replay mode
+# that model answered, for this build); a build that does not takes no slot.
+# Reading stops at MAX_BUILDS builds that had lines to count, at
+# MAX_BUILDS_EXAMINED builds looked at, or at MAX_BYTES_PER_TICK read, so a
+# tick reads at most that much however many folders are planted. No line past
+# MAX_LINE_CHARS is parsed (a request line holds hashes, a few KiB).
 MAX_BUILDS = 30
+MAX_BUILDS_EXAMINED = 400
+FIRST_BYTES_PER_BUILD = 1024 * 1024
 MAX_BYTES_PER_BUILD = 8 * 1024 * 1024
+MAX_BYTES_PER_TICK = 256 * 1024 * 1024
+MAX_LINE_CHARS = 256 * 1024
+# A build id dated later than now by more than this is no job that ran (a
+# pull request can name any folder under its prefix): it is skipped and counted.
+FUTURE_SLACK_SECONDS = 10 * 60
+# Only lines a replaying presubmit wrote count (schema MODE_REPLAY: the main
+# smoke under EVAL_REPLAY_PRESUBMIT; the -alt, -flash and forge lanes run in
+# shadow mode), and of those only the ones LiteLLM answered with the model the
+# newest recording's own lines name (litellm_model_name): a root another model
+# pair answers is one no re-record can record. The recording's model is read
+# from its trusted lines under replay-shadow/nightly/, from the day its
+# collector can have started (RECORDING_COLLECTOR_LAG_HOURS before its first
+# record, at most) to the day of that record, RECORDING_SAMPLE_BYTES of them.
+REPLAY_MODE = F.MODE_REPLAY
+RECORD_MODE = F.MODE_RECORD
+RECORDING_KIND = "nightly"
+RECORDING_COLLECTOR_LAG_HOURS = 6.0
+RECORDING_SAMPLE_BYTES = 1024 * 1024
+# The re-record job's own name, which fetch_cache.py keeps out of every night.
+RERECORD_JOB_NAME = FC.RERECORD_JOB_NAME
 # A Prow build id: a 19-digit snowflake, milliseconds since this epoch shifted
 # left this many bits (scripts/eval_dashboard/nightly.py reads it the same way).
 PROW_BUILD_ID_RE = re.compile(r"^[0-9]{19}\Z")
@@ -161,6 +192,7 @@ NEW_ROOT = "new_root"
 ERROR = "error"
 CLAIM_FAILED = "claim_failed"
 REFUSED = "refused"
+RECORDING_MODEL_UNKNOWN = "recording_model_unknown"
 
 Run = Callable[..., Optional[subprocess.CompletedProcess]]
 
@@ -179,6 +211,8 @@ class Recordings:
     newest_commit: str = ""
     # The newest build's first record's creation time (T0).
     newest_started: float = 0.0
+    # The model LiteLLM answered the newest build's own lines with (recording_model()).
+    model: str = ""
 
 
 @dataclass
@@ -186,7 +220,12 @@ class Evidence:
     """What the presubmit lines since T0 showed."""
 
     builds_read: int = 0
+    builds_examined: int = 0
+    bytes_read: int = 0
     off_layout: int = 0
+    future_builds: int = 0
+    # Lines too long, or that would not parse, skipped.
+    skipped_lines: int = 0
     # (agent, root) absent from the recordings -> the pull requests whose runs showed it, and those runs.
     absent: Dict[Tuple[str, str], Set[str]] = field(default_factory=dict)
     absent_builds: Dict[Tuple[str, str], Set[str]] = field(default_factory=dict)
@@ -285,21 +324,48 @@ def line_case(entry: Dict[str, object]) -> str:
     return case if FC.CASE_ID_RE.match(case) else ""
 
 
-def run_roots(text: str, build: str, cases: Set[str]) -> Tuple[str, Dict[Tuple[str, str], int]]:
-    """A presubmit build's pull request and its front-door and platform lines of `cases` per (agent, root).
+def parse_line(raw: str) -> Optional[Dict[str, object]]:
+    """A request line's fields, or None for a line too long, out of shape or not a request (pull-request data)."""
+    if len(raw) > MAX_LINE_CHARS:
+        return None
+    try:
+        entry = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(entry, dict) or entry.get(F.EVENT) != F.REQUEST_EVENT:
+        return None
+    return entry
 
-    Only request lines tagged as this build's presubmit count, and of those
-    only the ones whose eval run tag names one of `cases`; the pull request is
-    the one most of them name (empty when none does).
+
+@dataclass
+class RunRoots:
+    """What one presubmit build's lines showed (run_roots())."""
+
+    pr: str = ""
+    counts: Dict[Tuple[str, str], int] = field(default_factory=dict)
+    skipped: int = 0
+    # Whether any line is this build's, in replay mode and answered by the recording's model.
+    replaying: bool = False
+
+
+def run_roots(text: str, build: str, cases: Set[str], model: str) -> RunRoots:
+    """A presubmit build's pull request, its counted lines per (agent, root), and how many lines it skipped.
+
+    Only request lines tagged as this build's presubmit count, written in
+    replay mode and answered by `model`, and of those only the front door's
+    and the platform agent's whose eval run tag names one of `cases`; the pull
+    request is the one most of them name (empty when none does). A line too
+    long or that would not parse is skipped and counted.
     """
-    counts: Dict[Tuple[str, str], int] = {}
+    out = RunRoots()
+    counts = out.counts
     prs: Dict[str, int] = {}
     for raw in text.splitlines():
-        try:
-            entry = json.loads(raw)
-        except ValueError:
+        entry = parse_line(raw)
+        if entry is None:
+            out.skipped += 1 if raw.strip() else 0
             continue
-        if not isinstance(entry, dict) or entry.get(F.EVENT) != F.REQUEST_EVENT:
+        if entry.get(F.MODE) != REPLAY_MODE or entry.get(F.LITELLM_MODEL_NAME) != model:
             continue
         job = entry.get(F.JOB)
         if not isinstance(job, dict) or job.get(F.JOB_KIND) != PRESUBMIT_KIND or job.get(F.JOB_BUILD) != build:
@@ -307,13 +373,25 @@ def run_roots(text: str, build: str, cases: Set[str]) -> Tuple[str, Dict[Tuple[s
         pr = job.get(F.JOB_PR)
         if not (isinstance(pr, str) and PR_RE.match(pr)):
             continue
+        out.replaying = True
         agent, root = line_agent(entry), line_root(entry)
         if not agent or not root or line_case(entry) not in cases:
             continue
         prs[pr] = prs.get(pr, 0) + 1
         counts[(agent, root)] = counts.get((agent, root), 0) + 1
-    pr = max(sorted(prs), key=lambda p: prs[p]) if prs else ""
-    return pr, counts
+    out.pr = max(sorted(prs), key=lambda p: prs[p]) if prs else ""
+    return out
+
+
+def recording_model(text: str) -> str:
+    """The model LiteLLM answered most of a recording's record-mode lines with, or empty."""
+    models: Dict[str, int] = {}
+    for raw in text.splitlines():
+        entry = parse_line(raw)
+        name = entry.get(F.LITELLM_MODEL_NAME) if entry is not None and entry.get(F.MODE) == RECORD_MODE else None
+        if isinstance(name, str) and name:
+            models[name] = models.get(name, 0) + 1
+    return max(sorted(models), key=lambda m: models[m]) if models else ""
 
 
 def default_run(kind: str, cmd: Sequence[str], timeout: float, input: Optional[bytes] = None,
@@ -443,8 +521,9 @@ class Gate:
     # ─── The evidence ────────────────────────────────────────────────────────
 
     def presubmit_builds(self, since: float, evidence: Evidence) -> List[Tuple[str, str]]:
-        """(day, build) of the presubmit builds started at or after `since`, newest first, at most MAX_BUILDS."""
+        """(day, build) of the presubmit builds started from `since` to now (FUTURE_SLACK_SECONDS on), newest first."""
         found: Dict[str, str] = {}
+        latest = self.clock() + FUTURE_SLACK_SECONDS
         day = since - since % SECONDS_PER_DAY
         while day <= self.clock():
             stamp = time.strftime(DAY_FORMAT, time.gmtime(day))
@@ -458,15 +537,19 @@ class Gate:
                 if started is None or "/" in build:
                     evidence.off_layout += 1
                     continue
+                if started > latest:
+                    evidence.future_builds += 1
+                    continue
                 if started >= since:
                     found.setdefault(build, stamp)
             day += SECONDS_PER_DAY
         ordered = sorted(found, key=lambda b: (snowflake_seconds(b), b), reverse=True)
-        return [(found[b], b) for b in ordered[:MAX_BUILDS]]
+        return [(found[b], b) for b in ordered]
 
-    def segments(self, day: str, build: str, evidence: Evidence) -> List[str]:
-        """The URLs of a build's earliest segments, in order, up to MAX_BYTES_PER_BUILD."""
-        prefix = f"gs://{self.shadow_bucket}/{SHADOW_ROOT}/{PRESUBMIT_KIND}/{day}/{build}/{LOGS_DIR}/"
+    def segments(self, day: str, build: str, evidence: Evidence, kind: str = PRESUBMIT_KIND,
+                 budget: int = MAX_BYTES_PER_BUILD) -> List[Tuple[str, int]]:
+        """(URL, size) of a build's earliest segments, in order, up to `budget` bytes."""
+        prefix = f"gs://{self.shadow_bucket}/{SHADOW_ROOT}/{kind}/{day}/{build}/{LOGS_DIR}/"
         found = []
         for raw in self._ls("list_segments", prefix, long=True).splitlines():
             line = raw.strip()
@@ -481,10 +564,10 @@ class Gate:
             found.append(((int(segment.group(1)), int(segment.group(2)), name), int(match.group(1))))
         urls, spent = [], 0
         for (_, _, name), size in sorted(found):
-            if spent + size > MAX_BYTES_PER_BUILD:
+            if spent + size > budget:
                 break
             spent += size
-            urls.append(prefix + name)
+            urls.append((prefix + name, size))
         return urls
 
     def read_segments(self, urls: Sequence[str]) -> str:
@@ -505,18 +588,47 @@ class Gate:
                     raise GateError("read_segments_failed_missing")
         return "".join(parts)
 
+    def recording_model(self, recordings: Recordings) -> str:
+        """The model the newest recording's own trusted lines name; GateError(RECORDING_MODEL_UNKNOWN) without one."""
+        days = sorted({time.strftime(DAY_FORMAT, time.gmtime(recordings.newest_started - lag))
+                       for lag in (RECORDING_COLLECTOR_LAG_HOURS * SECONDS_PER_HOUR, 0)})
+        for stamp in days:
+            urls = [url for url, _ in self.segments(stamp, recordings.newest_build, Evidence(), kind=RECORDING_KIND,
+                                                    budget=RECORDING_SAMPLE_BYTES)]
+            model = recording_model(self.read_segments(urls)) if urls else ""
+            if model:
+                return model
+        raise GateError(RECORDING_MODEL_UNKNOWN)
+
     def evidence(self, recordings: Recordings) -> Evidence:
         """Front-door and platform roots absent from the recordings, by the pull requests whose runs showed them."""
         out = Evidence()
         for day, build in self.presubmit_builds(recordings.newest_started, out):
-            urls = self.segments(day, build, out)
-            if not urls:
+            left = MAX_BYTES_PER_TICK - out.bytes_read
+            if out.builds_read >= MAX_BUILDS or out.builds_examined >= MAX_BUILDS_EXAMINED \
+                    or left < FIRST_BYTES_PER_BUILD:
+                break
+            out.builds_examined += 1
+            listed = self.segments(day, build, out, budget=min(MAX_BYTES_PER_BUILD, left))
+            first = within(listed, min(FIRST_BYTES_PER_BUILD, left))
+            if not first:
                 continue
-            text = self.read_segments(urls)
+            text = self.read_segments([url for url, _ in first])
+            out.bytes_read += sum(size for _, size in first)
+            run = run_roots(text, build, set(self.cases), recordings.model)
+            if not run.replaying:
+                out.skipped_lines += run.skipped
+                continue
+            rest = listed[len(first):]
+            if rest:
+                text += self.read_segments([url for url, _ in rest])
+                out.bytes_read += sum(size for _, size in rest)
+                run = run_roots(text, build, set(self.cases), recordings.model)
+            out.skipped_lines += run.skipped
+            if not run.pr:
+                continue
+            pr, counts = run.pr, run.counts
             out.builds_read += 1
-            pr, counts = run_roots(text, build, set(self.cases))
-            if not pr:
-                continue
             for pair, count in counts.items():
                 if count >= MIN_LINES_PER_RUN and pair[1] not in recordings.roots:
                     out.absent.setdefault(pair, set()).add(pr)
@@ -554,8 +666,13 @@ class Gate:
                 return EXIT_DECIDED, summary
             summary.update(newest_record_build=recordings.newest_build, newest_record_commit=recordings.newest_commit,
                            newest_record_started=iso(recordings.newest_started))
+            recordings.model = self.recording_model(recordings)
+            summary["recording_model"] = recordings.model
             evidence = self.evidence(recordings)
-            summary.update(presubmit_builds_read=evidence.builds_read, off_layout=evidence.off_layout,
+            summary.update(presubmit_builds_read=evidence.builds_read, presubmit_builds_examined=evidence.builds_examined,
+                           presubmit_bytes_read=evidence.bytes_read,
+                           off_layout=evidence.off_layout, future_builds=evidence.future_builds,
+                           skipped_lines=evidence.skipped_lines,
                            absent_roots=[{"agent": agent, "root": root[:ROOT_SHOWN_CHARS], "prs": len(prs),
                                           "builds": len(evidence.absent_builds[(agent, root)])}
                                          for (agent, root), prs in sorted(evidence.absent.items())])
@@ -574,6 +691,17 @@ class Gate:
             summary.update(reason=ERROR, error=str(exc))
         summary["trigger"] = False
         return EXIT_ERROR, summary
+
+
+def within(segments: Sequence[Tuple[str, int]], budget: int) -> List[Tuple[str, int]]:
+    """The leading segments whose sizes add up to no more than `budget`."""
+    out, spent = [], 0
+    for url, size in segments:
+        if spent + size > budget:
+            break
+        spent += size
+        out.append((url, size))
+    return out
 
 
 def iso(epoch: float) -> str:

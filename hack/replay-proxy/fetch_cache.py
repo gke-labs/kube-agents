@@ -175,7 +175,9 @@ two), it takes the night with the most jobs, the older on a tie, and the
 summary says `no_majority`. A build whose newest record lists no
 graded run (`runs` empty: one not yet past its first verdict, or a lane that
 grades no case on this matrix, such as the Slack nightly) never sets the
-night, here or in `--night-out`; its runs are fetched as before.
+night, here or in `--night-out`; its runs are fetched as before. Nor does a
+build of the re-record job (RERECORD_JOB_NAME), whatever hour it ran: it is
+fetched, and each such build pools on its own as `uncompared`.
 A build's records all name its job, so it reads the newest record of each
 build; only when the night's builds name more
 than one commit does it read all their records, and print the commit whose
@@ -275,6 +277,14 @@ NIGHT_SPAN_HOURS = 4.0
 # cover more than this share of the anchor night's (covers_most()), and then
 # only by the roots of the anchor's builds of those jobs.
 NIGHT_ROSTER_SHARE = 0.5
+# The re-record job's Prow name (hack/replay-proxy/README.md, "Re-recording after
+# main's prompts move"; hack/ci-env.sh's REPLAY_RERECORD_JOB_NAME and
+# rerecord_gate.py read this one). Its builds record the presubmit replay cases
+# at any hour, so they never join or form a night (newest_night()) and
+# prefer_anchor() pools each on its own as uncompared: a re-record whose first
+# record lands within NIGHT_SPAN_HOURS of the nightly's shards would otherwise
+# chain into their night, become anchor answers and give it a second commit.
+RERECORD_JOB_NAME = "ci-kube-agents-replay-rerecord"
 # --print-commit's staging: each build's newest record, then a contested night's records.
 NEWEST_RECORDS_DIR = "newest"
 NIGHT_RECORDS_DIR = "night"
@@ -596,6 +606,11 @@ def graded(record: Dict[str, object]) -> bool:
     return isinstance(runs, list) and len(runs) > 0
 
 
+def rerecords(builds, names: Dict[str, str]) -> Set[str]:
+    """The builds among `builds` whose newest record names the re-record job (RERECORD_JOB_NAME)."""
+    return {b for b in builds if names.get(b, "") == RERECORD_JOB_NAME}
+
+
 def nights_of(builds, started: Dict[str, float]) -> List[List[str]]:
     """`builds` by start, split wherever two starts are more than NIGHT_SPAN_HOURS apart."""
     nights: List[List[str]] = []
@@ -649,6 +664,8 @@ def newest_night(started: Dict[str, float], commits: Dict[str, str],
     lacked, so a lane held on an older night says why, and whether no night
     had most of the roster.
     """
+    skipped = rerecords(commits, names)
+    commits = {b: c for b, c in commits.items() if b not in skipped}
     if not commits:
         return [], {}, 0, [], [], False
     nights = nights_of(commits, started)
@@ -719,15 +736,18 @@ def prefer_anchor(anchor: Sequence[str], started: Dict[str, float], produced_by:
     its weight away.
     """
     anchor_builds = [b for b in anchor if b in produced_by]
-    others = nights_of([b for b, pairs in produced_by.items() if pairs and b not in anchor_builds], started)
-    rules = [NightRule(builds=sorted(night)) for night in others]
+    # A re-record forms no night: each pools on its own, uncompared, however close to a night it ran.
+    alone = sorted(rerecords([b for b, pairs in produced_by.items() if pairs and b not in anchor_builds], names))
+    others = nights_of([b for b, pairs in produced_by.items() if pairs and b not in anchor_builds and b not in alone],
+                       started)
+    rules = [NightRule(builds=sorted(night)) for night in others] + [NightRule(builds=[b]) for b in alone]
     if not anchor_builds or any(roots.get(b) is None for b in anchor_builds):
         return produced_by, rules, set()
     anchor_jobs = night_jobs(anchor, names)
     anchor_pairs = {pair for b in anchor_builds for pair in produced_by[b] if counted.get(b, {}).get(pair, 1) > 0}
     anchor_keys = {fingerprint for fingerprint, _ in anchor_pairs}
     kept = {build: set(pairs) for build, pairs in produced_by.items()}
-    for night, rule in zip(others, rules):
+    for night, rule in zip(others, rules[:len(others)]):
         jobs = night_jobs(night, names)
         if not covers_most(jobs, anchor_jobs) or any(roots.get(b) is None for b in night):
             continue
