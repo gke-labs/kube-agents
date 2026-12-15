@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -160,9 +161,71 @@ func TestABridgeUnderAStagingNameIsNamedAsTheBridge(t *testing.T) {
 	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Sidecars: []corev1.Container{
 		{Name: "stage-x", Image: "cr/bridge", Env: []corev1.EnvVar{{Name: "BRIDGE_CONCURRENCY", Value: "2"}}},
 	}}
-	ps := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false)
+	ps := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false, "")
 	got := containersDroppedEntries(agent, ps)
 	want := []string{`spec.deployment.sidecars[0] "stage-x" (the staging init container of AgentPlugin "x"; it is the declared bridge, so the agent Pod runs without a bridge)`}
+	if !slices.Equal(got, want) {
+		t.Errorf("entries = %q, want %q", got, want)
+	}
+}
+
+// A CR container under the stager's name is left out, and reported, only
+// where the render puts the operator's stager in the Pod: plugins staged and
+// the stager's image known. On a cluster with image volumes, with no plugin
+// attached, or with no stager image, the CR's container stays and nothing
+// is reported.
+func TestACRContainerUnderTheStagersNameIsLeftOutOnlyWhereTheStagerRenders(t *testing.T) {
+	for _, sidecar := range []bool{false, true} {
+		agent := a2aTestAgent()
+		cr := corev1.Container{Name: profilepod.StagerName, Image: "cr/stager"}
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{}
+		field := "initContainers"
+		if sidecar {
+			agent.Spec.Deployment.Sidecars = []corev1.Container{cr}
+			field = "sidecars"
+		} else {
+			agent.Spec.Deployment.InitContainers = []corev1.Container{cr}
+		}
+		plugins := []*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}
+		for name, tc := range map[string]struct {
+			plugins []*agentv1alpha1.AgentPlugin
+			iv      bool
+			stager  string
+			dropped bool
+		}{
+			"staged with the stager": {plugins, false, testStagerImage, true},
+			"image volumes":          {plugins, true, testStagerImage, false},
+			"no plugin attached":     {nil, false, testStagerImage, false},
+			"no stager image":        {plugins, false, "", false},
+		} {
+			spec := buildPodTemplateSpec(agent, "h", "h", "h", "h", tc.plugins, renderOptions{imageVolumeSupported: tc.iv, stagerImage: tc.stager}).Spec
+			assertNoDuplicateContainerName(t, spec)
+			kept := slices.ContainsFunc(append(slices.Clone(spec.InitContainers), spec.Containers...), func(c corev1.Container) bool { return c.Image == "cr/stager" })
+			if kept == tc.dropped {
+				t.Errorf("%s, %s: the pod carries the CR's %q = %v, want %v", field, name, profilepod.StagerName, kept, !tc.dropped)
+			}
+			got := containersDroppedEntries(agent, attachedPluginStaging(tc.plugins, tc.iv, tc.stager))
+			var want []string
+			if tc.dropped {
+				want = []string{fmt.Sprintf(`spec.deployment.%s[0] %q`, field, profilepod.StagerName)}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("%s, %s: entries = %q, want %q", field, name, got, want)
+			}
+		}
+	}
+}
+
+// A bridge sidecar under the stager's name, where the stager renders, leaves
+// the Pod with no bridge, as one under a staging name does; the entry says so.
+func TestABridgeUnderTheStagersNameIsNamedAsTheBridge(t *testing.T) {
+	agent := a2aTestAgent()
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Sidecars: []corev1.Container{
+		{Name: profilepod.StagerName, Image: "cr/bridge", Env: []corev1.EnvVar{{Name: "BRIDGE_CONCURRENCY", Value: "2"}}},
+	}}
+	ps := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false, testStagerImage)
+	got := containersDroppedEntries(agent, ps)
+	want := []string{`spec.deployment.sidecars[0] "kube-agents-stager" (the operator's plugin stager; it is the declared bridge, so the agent Pod runs without a bridge)`}
 	if !slices.Equal(got, want) {
 		t.Errorf("entries = %q, want %q", got, want)
 	}
@@ -217,7 +280,7 @@ func TestAStagingNameIsLeftOutOnlyWhereThePluginIsStaged(t *testing.T) {
 			t.Errorf("staged: the pod carries the CR's %q", c.Name)
 		}
 	}
-	entries := containersDroppedEntries(agent, attachedPluginStaging(plugins, false))
+	entries := containersDroppedEntries(agent, attachedPluginStaging(plugins, false, ""))
 	want := []string{
 		`spec.deployment.initContainers[0] "stage-x" (the staging init container of AgentPlugin "x")`,
 		`spec.deployment.sidecars[0] "stage-y" (the staging init container of AgentPlugin "y")`,
@@ -239,14 +302,14 @@ func TestAStagingNameIsLeftOutOnlyWhereThePluginIsStaged(t *testing.T) {
 		if !slices.Contains(names, "stage-x") || !slices.Contains(names, "stage-y") {
 			t.Errorf("%s: the CR's stage-x and stage-y should render; the pod has %v", name, names)
 		}
-		if msg := containersDroppedMessage(agent, attachedPluginStaging(tc.plugins, tc.iv)); msg != "" {
+		if msg := containersDroppedMessage(agent, attachedPluginStaging(tc.plugins, tc.iv, "")); msg != "" {
 			t.Errorf("%s: reported %s", name, msg)
 		}
 	}
 
 	// An invalid plugin is not staged, so its staging name is not taken.
 	bad := pluginVolumeTestPlugin("Bad", agent.Name)
-	if _, ok := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{bad}, false).byContainer[buildPluginStagingContainerName(bad.Name)]; ok {
+	if _, ok := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{bad}, false, "").byContainer[buildPluginStagingContainerName(bad.Name)]; ok {
 		t.Error("an invalid plugin's staging name is in the set")
 	}
 }
@@ -255,7 +318,7 @@ func TestAStagingNameIsLeftOutOnlyWhereThePluginIsStaged(t *testing.T) {
 // order, and the condition carries them under its reason.
 func TestContainersDroppedNamesEveryLeftOutEntry(t *testing.T) {
 	agent := operatorNamedContainersAgent()
-	ps := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false)
+	ps := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false, "")
 	got := containersDroppedEntries(agent, ps)
 	want := []string{
 		`spec.deployment.initContainers[1] "fluent-bit"`,
@@ -342,7 +405,7 @@ func TestReconcileReportsTheContainerItDropped(t *testing.T) {
 	}
 	assertNoDuplicateContainerName(t, dep.Spec.Template.Spec)
 	cond := meta.FindStatusCondition(got.Status.Conditions, containersDroppedConditionType)
-	want := containersDroppedMessage(agent, attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false))
+	want := containersDroppedMessage(agent, attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false, ""))
 	if cond == nil || cond.Reason != containersDroppedReason || cond.Message != want ||
 		!strings.Contains(cond.Message, `"stage-x" (the staging init container of AgentPlugin "x")`) {
 		t.Errorf("ContainersDropped = %+v, want %q", cond, want)

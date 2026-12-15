@@ -3216,7 +3216,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// it (#9120, platformagent_operator_container_names.go). So is one
 		// whose securityContext the operator refuses
 		// (platformagent_container_security.go).
-		staging := attachedPluginStaging(agentPlugins, opts.imageVolumeSupported)
+		staging := attachedPluginStaging(agentPlugins, opts.imageVolumeSupported, opts.stagerImage)
 		initContainers = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.InitContainers, false, staging), droppedVolumes)
 		sidecars = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.Sidecars, true, staging), droppedVolumes)
 		sidecarVolumes = stripMatching(stripHostPathVolumes(agent.Spec.Deployment.SidecarVolumes), dropUserVolume)

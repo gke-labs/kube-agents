@@ -27,7 +27,9 @@ import (
 //
 //   - The fixed ones, operatorContainerNames, rendered in every chat shape
 //     (TestEveryOperatorContainerNameIsListed), the dashboard only while it
-//     is enabled and the bridge only when the CR declares none. The webhook
+//     is enabled, the bridge only when the CR declares none, and the stager
+//     only where plugins are staged and the operator knows its own image
+//     digest (pluginStaging.stager). The webhook
 //     refuses a CR entry under any of them, with a ratchet for one the
 //     stored object already has. The one exception is a sidecar named
 //     hermes-bridge: that is how a CR declares its own bridge, and the
@@ -58,6 +60,11 @@ const (
 	// (keptCRSidecars), so the operator renders no bridge of its own, and the
 	// agent runs without one until the sidecar is renamed.
 	containersDroppedStagingBridgeEntryFormat = "%s[%d] %q (the staging init container of AgentPlugin %q; it is the declared bridge, so the agent Pod runs without a bridge)"
+	// containersDroppedStagerBridgeEntryFormat and its replaced variant are
+	// those two for a sidecar under the stager's name: the bridge readers
+	// have no plugin list either, so they don't know the stager renders.
+	containersDroppedStagerBridgeEntryFormat         = "%s[%d] %q (the operator's plugin stager; it is the declared bridge, so the agent Pod runs without a bridge)"
+	containersDroppedStagerReplacedBridgeEntryFormat = "%s[%d] %q (the operator's plugin stager; it is the declared bridge, and its securityContext is refused, so the operator renders its own bridge in its place)"
 	// containersDroppedStagingReplacedBridgeEntryFormat is that entry when
 	// its securityContext is refused as well: the bridge readers drop it for
 	// that (keptCRSidecars), so the operator renders its own bridge.
@@ -100,9 +107,12 @@ func OperatorContainerNameReserved(name string, sidecar bool) bool {
 // pass's attached plugins, each mapped to its plugin's name: empty when image
 // volumes are supported, since then nothing is staged. known is false when
 // the caller has either the plugin list or the image-volume answer missing:
-// see containersDroppedStatusUnknown.
+// see containersDroppedStatusUnknown. stager is whether the render puts the
+// operator's stager in front of them: only with a staging name and the
+// stager's image (renderOptions.stagerImage).
 type pluginStaging struct {
 	byContainer map[string]string
+	stager      bool
 	known       bool
 }
 
@@ -110,8 +120,9 @@ type pluginStaging struct {
 var noPluginStaging = pluginStaging{known: true}
 
 // attachedPluginStaging is the render's staging names for these plugins:
-// the ones it keeps, and only when it stages at all.
-func attachedPluginStaging(plugins []*agentv1alpha1.AgentPlugin, imageVolumeSupported bool) pluginStaging {
+// the ones it keeps, and only when it stages at all. stagerImage is the
+// render's (renderOptions.stagerImage).
+func attachedPluginStaging(plugins []*agentv1alpha1.AgentPlugin, imageVolumeSupported bool, stagerImage string) pluginStaging {
 	if imageVolumeSupported {
 		return noPluginStaging
 	}
@@ -119,7 +130,7 @@ func attachedPluginStaging(plugins []*agentv1alpha1.AgentPlugin, imageVolumeSupp
 	for _, p := range filterValidAgentPlugins(plugins) {
 		byContainer[buildPluginStagingContainerName(p.Name)] = p.Name
 	}
-	return pluginStaging{byContainer: byContainer, known: true}
+	return pluginStaging{byContainer: byContainer, stager: len(byContainer) > 0 && stagerImage != "", known: true}
 }
 
 // imageVolumeSupportKey carries the pass's image-volume answer on its
@@ -149,19 +160,20 @@ func attachedPluginStagingFrom(ctx context.Context) pluginStaging {
 	if !ok {
 		return pluginStaging{}
 	}
-	return attachedPluginStaging(plugins, supported)
+	return attachedPluginStaging(plugins, supported, stagerImageRef())
 }
 
 // operatorContainerRendered reports whether the operator renders a container
 // under this fixed name into this agent's Pod, so that a CR entry under it on
-// that list collides. Two of the names are conditional: the dashboard renders
-// only while enabled, and the operator renders no bridge beside a declared
-// one, so an init container named hermes-bridge collides only when no
-// sidecar is the declared bridge. The webhook refuses every fixed name
-// whatever the spec says, since a later edit could turn either on; the
+// that list collides. Three of the names are conditional: the dashboard
+// renders only while enabled, the operator renders no bridge beside a
+// declared one, so an init container named hermes-bridge collides only when
+// no sidecar is the declared bridge, and the stager renders only where ps
+// says so. The webhook refuses every fixed name whatever the spec says,
+// since a later edit or cluster could turn any of them on; the
 // render and ContainersDropped leave out only an entry that collides, so a
 // CR that reconciled keeps its container.
-func operatorContainerRendered(agent *agentv1alpha1.PlatformAgent, name string, sidecar bool) bool {
+func operatorContainerRendered(agent *agentv1alpha1.PlatformAgent, name string, sidecar bool, ps pluginStaging) bool {
 	if !OperatorContainerNameReserved(name, sidecar) {
 		return false
 	}
@@ -170,6 +182,8 @@ func operatorContainerRendered(agent *agentv1alpha1.PlatformAgent, name string, 
 		return isDashboardEnabled(agent)
 	case a2aBridgeContainerName:
 		return !a2aBridgeDeclared(agent)
+	case profilepod.StagerName:
+		return ps.stager
 	}
 	return true
 }
@@ -186,7 +200,7 @@ func crContainerDropped(agent *agentv1alpha1.PlatformAgent, c corev1.Container, 
 // operator name the operator renders for this agent, or under the staging
 // name of a plugin it stages.
 func crContainerNameDropped(agent *agentv1alpha1.PlatformAgent, c corev1.Container, sidecar bool, ps pluginStaging) bool {
-	if operatorContainerRendered(agent, c.Name, sidecar) {
+	if operatorContainerRendered(agent, c.Name, sidecar, ps) {
 		return true
 	}
 	_, staged := ps.byContainer[c.Name]
@@ -207,7 +221,8 @@ func keptCRContainers(agent *agentv1alpha1.PlatformAgent, containers []corev1.Co
 
 // keptCRSidecars is the CR's sidecars without those under a fixed operator
 // name: what the bridge readers count. A sidecar under a plugin's staging
-// name is not taken out here, since those readers have no plugin list. One
+// name or the stager's is not taken out here, since those readers have no
+// plugin list. One
 // that is also a bridge is still taken as the declared bridge, so where the
 // render drops it the Pod has no bridge at all; ContainersDropped says so
 // (containersDroppedStagingBridgeEntryFormat).
@@ -235,7 +250,13 @@ func containersDroppedEntries(agent *agentv1alpha1.PlatformAgent, ps pluginStagi
 		{sidecarsField, agent.Spec.Deployment.Sidecars, true},
 	} {
 		for i, c := range list.containers {
-			if operatorContainerRendered(agent, c.Name, list.sidecar) {
+			if c.Name == profilepod.StagerName && list.sidecar && a2aIsBridgeSidecar(c) && operatorContainerRendered(agent, c.Name, list.sidecar, ps) {
+				format := containersDroppedStagerBridgeEntryFormat
+				if containerSecurityDropped(c) {
+					format = containersDroppedStagerReplacedBridgeEntryFormat
+				}
+				entries = append(entries, fmt.Sprintf(format, list.field, i, c.Name))
+			} else if operatorContainerRendered(agent, c.Name, list.sidecar, ps) {
 				entries = append(entries, fmt.Sprintf(containersDroppedEntryFormat, list.field, i, c.Name))
 			} else if plugin, ok := ps.byContainer[c.Name]; ok {
 				format := containersDroppedStagingEntryFormat
