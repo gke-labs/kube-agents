@@ -171,6 +171,11 @@ func TestAChildsResultReachesTheParentsInScrubbed(t *testing.T) {
 	if strings.Contains(got.Text, childTestToken) || !strings.Contains(got.Text, answerscrub.Redacted) {
 		t.Fatalf("parent read %q, want the token masked", got.Text)
 	}
+	if r.g.metrics != nil {
+		if n := counterValue(t, r.g.metrics.childResultsScrubbed.WithLabelValues("child_result")); n != 1 {
+			t.Fatalf("child_results_scrubbed_total{path=child_result} = %v, want 1", n)
+		}
+	}
 }
 
 func TestASessionParentsWakeCarriesTheChildsResultScrubbed(t *testing.T) {
@@ -186,6 +191,11 @@ func TestASessionParentsWakeCarriesTheChildsResultScrubbed(t *testing.T) {
 	}
 	if !loggedContaining(r, "child result scrubbed at the gateway", child.TaskID)() {
 		t.Fatalf("no scrub warning naming the child:\n%s", r.logs.String())
+	}
+	if r.g.metrics != nil {
+		if n := counterValue(t, r.g.metrics.childResultsScrubbed.WithLabelValues("wake")); n != 1 {
+			t.Fatalf("child_results_scrubbed_total{path=wake} = %v, want 1", n)
+		}
 	}
 }
 
