@@ -55,7 +55,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -672,9 +672,8 @@ def scrubbed_blanks_restored(value: Any) -> Any:
     return value
 
 
-# A request normalized as of when it arrived, its exact fingerprint, and the
-# key context it was fingerprinted under (ShadowProxy.context_for).
-Keyed = Tuple[normalizer.NormalizedRequest, str, normalizer.KeyContext]
+# A request normalized as of when it arrived, and its exact fingerprint.
+Keyed = Tuple[normalizer.NormalizedRequest, str]
 # A servable replay hit: the restored answer, its saved entry, the fingerprint
 # it is saved under, how it matched (VIA_EXACT or VIA_ANSWER_SLOTS), which of
 # the key's answers it is (its identity; replay_cache.LEGACY_ANSWER for the
@@ -743,19 +742,19 @@ class ShadowProxy:
         self.index = replay_cache.PrefixIndex(self.cache.entries()) if config.mode == F.MODE_REPLAY else None
         self.index_empty = not (self.index and self.index.by_prefix)
         self._index_stamp: Optional[int] = self._seed_stamp() if config.mode == F.MODE_REPLAY else None
-        self.scrubber = request_store.Scrubber(config.redactor_path, config.transcript_rules_path)
         self.litellm_key = litellm_key.load(
-            config.litellm_key_mode, config.litellm_config_dir, config.litellm_image,
-            self.scrubber.redactor, config.redactor_path,
+            config.litellm_key_mode, config.litellm_config_dir, config.litellm_image, config.litellm_config_checksum,
         )
         # The full checksum and image always, for the log lines; with the
-        # answer key, also what keys on instead, less the request's redaction
-        # component (context_for).
+        # answer key, also what keys on in their place.
+        answer = self.litellm_key.answer
         self.key_context = normalizer.KeyContext(
             config.litellm_config_checksum, config.litellm_image,
-            litellm_answer_config=self.litellm_key.answer_config if self.litellm_key.answer else None,
-            litellm_image_tag=self.litellm_key.image_tag if self.litellm_key.answer else None,
+            litellm_answer_config=self.litellm_key.answer_config if answer else None,
+            litellm_image_tag=self.litellm_key.image_tag if answer else None,
+            litellm_redaction=self.litellm_key.redaction if answer else None,
         )
+        self.scrubber = request_store.Scrubber(config.redactor_path, config.transcript_rules_path)
         self.budget: Optional[spool.DataBudget] = None
         if config.data_max_bytes > 0:
             # Record mode's cache is emptied by the collector as it copies it,
@@ -799,17 +798,10 @@ class ShadowProxy:
         self._worker = threading.Thread(target=self._work, name="replay-shadow-analysis", daemon=True)
         self._worker.start()
 
-    def context_for(self, body: Dict[str, Any]) -> normalizer.KeyContext:
-        """The key context of this request: with the answer key, its redaction component set."""
-        if not self.litellm_key.answer:
-            return self.key_context
-        return replace(self.key_context, litellm_redaction=self.litellm_key.redaction_component(body))
-
     def keyed(self, body: Dict[str, Any], received: float) -> Keyed:
-        """The request normalized as of `received`, its exact fingerprint, and the context it holds."""
+        """The request normalized as of `received`, and its exact fingerprint."""
         normalized = normalizer.normalize_request(body, received)
-        context = self.context_for(body)
-        return normalized, normalizer.fingerprint(normalized, context), context
+        return normalized, normalizer.fingerprint(normalized, self.key_context)
 
     def lookup(
         self, body: Dict[str, Any], received: float, keyed: Optional[Keyed] = None,
@@ -840,13 +832,13 @@ class ShadowProxy:
         prefix_seen = self.prefix_first_seen(body, digests, received)
         if not self.serves_case(eval_run):
             return None, None
-        normalized, fingerprint, context = keyed or self.keyed(body, received)
+        normalized, fingerprint = keyed or self.keyed(body, received)
         via = F.VIA_EXACT
         saved = self.cache.answers(fingerprint)
         if not saved:
             # The same conversation recorded after a kanban_show called with
             # other arguments: every answer here must be one a recording stored.
-            slot_key, slots = normalizer.answer_slots(normalized, context)
+            slot_key, slots = normalizer.answer_slots(normalized, self.key_context)
             recorded = self.cache.load_slot(slot_key) if slots else None
             if recorded is None:
                 return None, None
@@ -1049,9 +1041,7 @@ class ShadowProxy:
                     asked = dict(body)
                     asked[request_store.MESSAGES_KEY] = messages[:index]
                     now = prefix_seen[index] if index else received
-                    # Under the context record mode keyed `asked` with: its own.
-                    variant = normalizer.answer_variant(
-                        normalizer.normalize_request(asked, now), message, self.context_for(asked))
+                    variant = normalizer.answer_variant(normalizer.normalize_request(asked, now), message, self.key_context)
                     with self._variant_lock:
                         self._variants[memo_key] = variant
                         while len(self._variants) > VARIANT_MEMO_CAPACITY:
@@ -1190,7 +1180,6 @@ class ShadowProxy:
     def record(
         self, entry: Dict[str, Any], upstream: Dict[str, Any], normalized: normalizer.NormalizedRequest,
         stored: Dict[str, Any], raw_messages: List[Any], diag_walked: List[Any], received: float,
-        context: normalizer.KeyContext,
     ) -> bool:
         """Record mode: save a storable answer under its fingerprint; True when this call saved it.
 
@@ -1210,7 +1199,7 @@ class ShadowProxy:
             self.metrics.add("record_budget_spent")
             return False
         try:
-            return self._record(entry, upstream, normalized, stored, raw_messages, diag_walked, received, context)
+            return self._record(entry, upstream, normalized, stored, raw_messages, diag_walked, received)
         except OSError as exc:
             entry[F.RECORD_ERROR] = type(exc).__name__
             return False
@@ -1218,14 +1207,13 @@ class ShadowProxy:
     def _record(
         self, entry: Dict[str, Any], upstream: Dict[str, Any], normalized: normalizer.NormalizedRequest,
         stored: Dict[str, Any], raw_messages: List[Any], diag_walked: List[Any], received: float,
-        context: normalizer.KeyContext,
     ) -> bool:
         # The model's own answer to this request, noted as one a later request's
         # slot may hold (answer_variant says how replay finds it). Only answers
         # this proxy recorded count: never a client's assistant message, a
         # fallback's answer or any other unstorable one. Each recording notes its
         # own, so two that answered differently both count.
-        variant = entry.get(F.ANSWER_VARIANT) or normalizer.answer_variant(normalized, upstream["message"], context)
+        variant = entry.get(F.ANSWER_VARIANT) or normalizer.answer_variant(normalized, upstream["message"], self.key_context)
         # The entry first and the slot pointer last, so a failure in between
         # never leaves a pointer to an entry that was not written. Every
         # distinct answer to the key is kept, each in a file of its own named
@@ -1257,7 +1245,7 @@ class ShadowProxy:
             replay_cache.ENTRY_EARLIER_ANSWERS_SILENT: answers_silent(raw_messages),
         })
         self.cache.add_variant(*variant)
-        slot_key, slots = normalizer.answer_slots(normalized, context)
+        slot_key, slots = normalizer.answer_slots(normalized, self.key_context)
         if slots:
             self.cache.save_slot(slot_key, entry[F.FINGERPRINT])
         # Each distinct message once, normalized and scrubbed, for a later miss's
@@ -1380,10 +1368,11 @@ class ShadowProxy:
             F.LITELLM_KEY_FALLBACK: self.litellm_key.fallback,
             F.LITELLM_ANSWER_CONFIG: self.litellm_key.answer_config,
             F.LITELLM_IMAGE_TAG: self.litellm_key.image_tag,
+            F.LITELLM_REDACTION: self.litellm_key.redaction,
             F.LITELLM_KEY_NEUTRAL: list(self.litellm_key.neutral),
             F.LITELLM_KEY_FILES: list(self.litellm_key.keyed_files),
+            F.LITELLM_KEY_UNPINNED: list(self.litellm_key.unpinned),
             F.LITELLM_KEY_UNKNOWN_FILES: self.litellm_key.unknown_files,
-            F.LITELLM_REDACTION_CHECK: self.litellm_key.redaction_check,
             F.SCRUBBERS_LOADED: self.scrubber.available,
             F.SCRUBBERS_ERROR: self.scrubber.error,
             F.MODE: self.config.mode,
@@ -1447,13 +1436,13 @@ class ShadowProxy:
         entry[F.TOKENS_ESTIMATED] = entry[F.PROMPT_TOKENS] is None
         if entry[F.TOKENS_ESTIMATED]:
             entry[F.PROMPT_TOKENS] = request_bytes // BYTES_PER_TOKEN
-        normalized, fingerprint, context = keyed or self.keyed(body, received)
+        normalized, fingerprint = keyed or self.keyed(body, received)
         entry[F.FINGERPRINT] = fingerprint
         # What the key held in place of the checksum and image (None with the full key).
-        entry[F.LITELLM_ANSWER_CONFIG] = context.litellm_answer_config
-        entry[F.LITELLM_IMAGE_TAG] = context.litellm_image_tag
-        entry[F.LITELLM_REDACTION] = context.litellm_redaction
-        entry[F.SETTINGS_HASH] = normalizer.settings_hash(normalized, context)
+        entry[F.LITELLM_ANSWER_CONFIG] = self.key_context.litellm_answer_config
+        entry[F.LITELLM_IMAGE_TAG] = self.key_context.litellm_image_tag
+        entry[F.LITELLM_REDACTION] = self.key_context.litellm_redaction
+        entry[F.SETTINGS_HASH] = normalizer.settings_hash(normalized, self.key_context)
         entry[F.ROLES] = normalized.roles()
         stored: Dict[str, Any] = {}
         if served is not None:
@@ -1484,10 +1473,10 @@ class ShadowProxy:
         raw_messages = messages if isinstance(messages, list) else []
         diag_hashes, diag_walked = self.diagnosis.normalized(raw_messages, received)
         entry[F.DIAG_MESSAGE_HASHES] = diag_hashes
-        entry[F.DIAG_SETTINGS_HASH] = self.diagnosis.settings_hash(body, context.as_dict(), received)
+        entry[F.DIAG_SETTINGS_HASH] = self.diagnosis.settings_hash(body, self.key_context.as_dict(), received)
         if self.config.mode == F.MODE_RECORD:
             if upstream["message"]:
-                entry[F.ANSWER_VARIANT] = list(normalizer.answer_variant(normalized, upstream["message"], context))
+                entry[F.ANSWER_VARIANT] = list(normalizer.answer_variant(normalized, upstream["message"], self.key_context))
             digests, _ = self.diagnosis.first_seen_with_digests(raw_messages, received)
             prefix_seen = self.prefix_first_seen(body, digests, received)
             # Diagnostic only (schema.PRIOR_ANSWER): no reader depends on it.
@@ -1498,8 +1487,7 @@ class ShadowProxy:
             # line, saved or not, so the publisher can tie each run to the file.
             if stored:
                 entry[F.STORED_ANSWER_HASH] = replay_cache.stored_hash(stored, upstream.get("finish_reason"))
-            entry[F.RECORDED] = self.record(entry, upstream, normalized, stored, raw_messages, diag_walked, received,
-                                            context)
+            entry[F.RECORDED] = self.record(entry, upstream, normalized, stored, raw_messages, diag_walked, received)
         if self.config.mode == F.MODE_REPLAY and served is None:
             if self.serves_case(upstream.get(F.EVAL_RUN)):
                 entry[F.MISS] = self.miss_block(entry, raw_messages, diag_walked, upstream.get("refused"))

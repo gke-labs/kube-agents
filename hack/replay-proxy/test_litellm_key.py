@@ -7,7 +7,6 @@ classified.
 """
 
 import io
-import json
 import os
 import shutil
 import tempfile
@@ -18,7 +17,6 @@ from pathlib import Path
 import litellm_key as K
 import normalizer
 import replay_proxy
-import request_store
 from test_replay_proxy import REDACTOR, RULES
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -53,16 +51,17 @@ router_settings:
       time_period: "1d"
 """
 REDACTION_CONFIG = 'ip:\n  action: "off"\n  allowCidrs: []\nrules: []\n'
+NO_REDACTION = CONFIG.replace(', "litellm_redaction_callback.proxy_handler_instance"', "")
 PLANTED = "sk-PLANTEDreplaykeycanary0123456789abcdef"
 
 
 def files(config=CONFIG, **overrides):
-    """The ConfigMap's files: the chart's real redaction files, stand-ins for the other hooks."""
+    """The ConfigMap's files: the chart's real redaction and neutral files, stand-ins for the other hooks."""
     out = {
         "config.yaml": config.encode(),
         "litellm_thinking_replay_callback.py": b"# thinking replay v1\n",
         "litellm_cache_control_strip_callback.py": b"# cache control strip v1\n",
-        "litellm_caller_auth.py": b"# caller auth v1\n",
+        "litellm_caller_auth.py": (CHART_FILES / "litellm_caller_auth.py").read_bytes(),
         "redaction.yaml": REDACTION_CONFIG.encode(),
         "redactor.py": (CHART_FILES / "redactor.py").read_bytes(),
         "litellm_redaction_callback.py": (CHART_FILES / "litellm_redaction_callback.py").read_bytes(),
@@ -76,12 +75,25 @@ def files(config=CONFIG, **overrides):
     return out
 
 
-SCRUBBER = request_store.Scrubber(REDACTOR, RULES)
-REDACTOR_BYTES = Path(REDACTOR).read_bytes()
+def unredacted(**overrides):
+    """The ConfigMap with the redaction hook off, as the chart renders it."""
+    base = dict(litellm_redaction_callback__py=None, redaction__yaml=None, redactor__py=None)
+    base.update(overrides)
+    return files(NO_REDACTION, **base)
 
 
-def classify(config_files=None, image=IMAGE, redactor_bytes=REDACTOR_BYTES):
-    return K.classify(files() if config_files is None else config_files, image, SCRUBBER.redactor, redactor_bytes)
+def traced(config=NO_REDACTION, **overrides):
+    """The hook off and the trace logger on: redactor.py and the trace rule file are the logger's."""
+    base = dict(llm_trace_logger__py=(CHART_FILES / "llm_trace_logger.py").read_bytes(),
+                trace_DASH_redaction__yaml=REDACTION_CONFIG, litellm_redaction_callback__py=None,
+                redaction__yaml=None)
+    base.update(overrides)
+    return files(config.replace('"otel", ', '"otel", "llm_trace_logger.proxy_handler_instance", '), **base)
+
+
+def classify(config_files=None, image=IMAGE, checksum=None):
+    config_files = files() if config_files is None else config_files
+    return K.classify(config_files, image, K.chart_checksum(config_files) if checksum is None else checksum)
 
 
 BODY = {"model": "model-default", "messages": [
@@ -90,13 +102,12 @@ BODY = {"model": "model-default", "messages": [
 ]}
 
 
-def key(config_files=None, image=IMAGE, body=BODY, redactor_bytes=REDACTOR_BYTES):
+def key(config_files=None, image=IMAGE, body=BODY):
     """The fingerprint of `body` under the answer key these files and image give."""
-    chosen = classify(config_files, image, redactor_bytes)
+    chosen = classify(config_files, image)
     assert chosen.answer, chosen.fallback
     context = normalizer.KeyContext("checksum", image, litellm_answer_config=chosen.answer_config,
-                                    litellm_image_tag=chosen.image_tag,
-                                    litellm_redaction=chosen.redaction_component(body))
+                                    litellm_image_tag=chosen.image_tag, litellm_redaction=chosen.redaction)
     return normalizer.fingerprint(normalizer.normalize_request(body, time.time()), context)
 
 
@@ -108,8 +119,8 @@ def edited(old, new, config=CONFIG):
 class MissTest(unittest.TestCase):
     """A change that can change an answer gives another key."""
 
-    def assertMisses(self, config_files=None, image=IMAGE, body=BODY, base_body=None):
-        self.assertNotEqual(key(config_files, image, body), key(files(), IMAGE, base_body or body))
+    def assertMisses(self, config_files=None, image=IMAGE, base=None):
+        self.assertNotEqual(key(config_files, image), key(files() if base is None else base, IMAGE))
 
     def test_a_model_change(self):
         self.assertMisses(files(edited("model: gemini/gemini-3.8-flash\n      thinking: {\"type\": \"enabled\"}\n  - model_name: hermes",
@@ -145,6 +156,12 @@ class MissTest(unittest.TestCase):
             with self.subTest(new=new):
                 self.assertMisses(files(edited(old, new)))
 
+    def test_another_custom_auth_hook(self):
+        self.assertMisses(files(CONFIG.replace("custom_auth: litellm_caller_auth.caller_auth",
+                                               "custom_auth: my_auth.route_by_key")))
+        self.assertMisses(files(CONFIG.replace("custom_auth: litellm_caller_auth.caller_auth",
+                                               'custom_auth: "litellm_caller_auth.caller_auth"')))
+
     def test_a_new_callback(self):
         self.assertMisses(files(CONFIG.replace('["otel", ', '["otel", "my_hook.proxy_handler_instance", ')))
 
@@ -170,105 +187,70 @@ class MissTest(unittest.TestCase):
                 self.assertNotEqual(key(with_hook), key(files()))
                 self.assertNotEqual(key(files(**{name: "# v2\n"})), key(with_hook))
 
+    def test_a_neutral_file_that_changed_is_keyed(self):
+        """A caller-auth hook that grew a pre-call hook, say: neutral no longer, until re-classified."""
+        for name, base in (("litellm_caller_auth__py", files()), ("llm_trace_logger__py", traced())):
+            with self.subTest(name=name):
+                real = base[name.replace("__", ".")]
+                once, twice = real + b"\n# edited\n", real + b"\n# edited again\n"
+                overrides = {k.replace(".", "__").replace("-", "_DASH_"): v for k, v in base.items()
+                             if k != "config.yaml"}
+                changed = files(base["config.yaml"].decode(), **dict(overrides, **{name: once}))
+                again = files(base["config.yaml"].decode(), **dict(overrides, **{name: twice}))
+                self.assertNotEqual(key(changed), key(again))
+                self.assertIn(name.replace("__", "."), classify(changed).unpinned)
+
+    def test_a_changed_trace_logger_keys_its_rule_file_and_the_redactor(self):
+        changed = traced(llm_trace_logger__py=b"# a logger that edits requests\n")
+        for edit in (dict(trace_DASH_redaction__yaml=REDACTION_CONFIG.replace('"off"', "mask")),
+                     dict(redactor__py=b"# another redactor\n")):
+            with self.subTest(edit=list(edit)):
+                self.assertNotEqual(key(traced(llm_trace_logger__py=b"# a logger that edits requests\n", **edit)),
+                                    key(changed))
+
     def test_an_image_version_tag(self):
         self.assertMisses(image="ghcr.io/berriai/litellm:v1.108.19@sha256:" + "1" * 64)
 
-    def test_a_redactor_rewrite_keys_only_the_requests_it_changes(self):
-        secret = {"model": "model-default", "messages": [
-            {"role": "user", "content": "my key is api_key=" + PLANTED}]}
-        email = {"model": "model-default", "messages": [{"role": "user", "content": "mail ops@example.com"}]}
-        tool_json = {"model": "model-default", "messages": [{"role": "tool", "tool_call_id": "c", "content": json.dumps(
-            {"env": [{"name": "DB_PASSWORD", "value": "hunter2hunter2"}]})}]}
-        tools = dict(BODY, tools=[{"type": "function", "function": {
-            "name": "notify", "description": "Pages oncall@example.com", "parameters": {"type": "object"}}}])
+    def test_redaction_on_keys_every_request_on_its_whole_input(self):
         chosen = classify()
-        self.assertEqual(chosen.redaction_check, K.REDACTION_CHECK_TRUSTED)
-        self.assertEqual(chosen.redaction_component(BODY), K.REDACTION_NONE)
-        rewritten_redactor = files(redactor__py=files()["redactor.py"] + b"\n# a fix\n")
-        for body in (secret, email, tool_json, tools):
-            with self.subTest(body=json.dumps(body)[-60:]):
-                self.assertEqual(chosen.redaction_component(body), chosen.redaction.input_hash)
-                # The redactor's own bytes: the proxy's copy changes with it.
-                self.assertNotEqual(key(rewritten_redactor, body=body,
-                                        redactor_bytes=rewritten_redactor["redactor.py"]), key(body=body))
-                self.assertNotEqual(key(files(redaction__yaml=REDACTION_CONFIG.replace('"off"', "mask")), body=body),
-                                    key(body=body))
-        self.assertEqual(key(rewritten_redactor, redactor_bytes=rewritten_redactor["redactor.py"]), key())
+        self.assertNotEqual(chosen.redaction, K.REDACTION_NONE)
+        for name, value in (("redactor__py", files()["redactor.py"] + b"\n# a fix\n"),
+                            ("redaction__yaml", REDACTION_CONFIG.replace('"off"', "mask")),
+                            ("litellm_redaction_callback__py", files()["litellm_redaction_callback.py"] + b"# edit\n")):
+            with self.subTest(name=name):
+                self.assertMisses(files(**{name: value}))
 
-    def test_json_inside_a_string_is_checked_as_a_document(self):
-        """The hook walks a tool's JSON output as the document it encodes; so does the check."""
-
-        class StructureOnly:
-            """A redactor whose one rule masks a value by its key: a string holding JSON is untouched."""
-
-            @classmethod
-            def redact(cls, value, rules=None):
-                if isinstance(value, dict):
-                    return {k: "[MASKED]" if k == "structured_only" else cls.redact(v) for k, v in value.items()}
-                if isinstance(value, list):
-                    return [cls.redact(v) for v in value]
-                return value
-
-        check = K.RedactionKey("input", StructureOnly, [], K.REDACTION_CHECK_TRUSTED)
-        inside = {"messages": [{"role": "tool", "tool_call_id": "c",
-                                "content": json.dumps({"out": json.dumps({"structured_only": "x"})})}]}
-        self.assertEqual(check.component(inside), "input")
-        self.assertEqual(check.component(BODY), K.REDACTION_NONE)
-        self.assertEqual(check.component({"messages": [{"role": "user", "structured_only": "x"}]}), "input")
-
-    def test_a_redactor_that_differs_from_the_proxys_keys_every_request_on_the_input(self):
-        gateway = files(redactor__py=files()["redactor.py"] + b"\n# the pull request's edit\n")
-        chosen = classify(gateway)
-        self.assertEqual(chosen.redaction_check, K.REDACTION_CHECK_REDACTOR_DIFFERS)
-        self.assertEqual(chosen.redaction_component(BODY), chosen.redaction.input_hash)
-        self.assertNotEqual(key(gateway), key())
-
-    def test_untrusted_redaction_keys_every_request_on_the_input(self):
-        hook = files()["litellm_redaction_callback.py"]
-        for check, config_files, redactor_bytes in (
-            (K.REDACTION_CHECK_HOOK_UNPINNED, files(litellm_redaction_callback__py=hook + b"# edit\n"), REDACTOR_BYTES),
-            (K.REDACTION_CHECK_CONFIG_UNPARSED,
-             files(redaction__yaml=REDACTION_CONFIG.replace("rules: []", "rules:\n- literal: prod\n  name: x")),
-             REDACTOR_BYTES),
-            (K.REDACTION_CHECK_REDACTOR_UNAVAILABLE, files(), None),
-            (K.REDACTION_CHECK_UNKNOWN_FILES, files(my_hook__py="x"), REDACTOR_BYTES),
-        ):
-            with self.subTest(check=check):
-                chosen = classify(config_files, redactor_bytes=redactor_bytes)
-                self.assertEqual(chosen.redaction_check, check)
-                self.assertEqual(chosen.redaction_component(BODY), chosen.redaction.input_hash)
-
-    def test_redaction_switched_on_for_a_request_it_changes(self):
-        off = files(CONFIG.replace(', "litellm_redaction_callback.proxy_handler_instance"', ""),
-                    litellm_redaction_callback__py=None, redaction__yaml=None, redactor__py=None)
-        body = {"model": "model-default", "messages": [{"role": "user", "content": "mail ops@example.com"}]}
-        self.assertNotEqual(key(off, body=body), key(body=body))
-        self.assertEqual(key(off), key(), "a request the redactor leaves alone reaches the model as sent either way")
+    def test_redaction_switched_on(self):
+        self.assertNotEqual(key(unredacted()), key())
+        self.assertEqual(classify(unredacted()).redaction, K.REDACTION_NONE)
 
     def test_the_redaction_hooks_position_among_the_rewriting_hooks(self):
-        moved = files(CONFIG.replace(
+        self.assertMisses(files(CONFIG.replace(
             '"litellm_thinking_replay_callback.proxy_handler_instance", "litellm_cache_control_strip_callback.proxy_handler_instance", "litellm_redaction_callback.proxy_handler_instance"',
-            '"litellm_redaction_callback.proxy_handler_instance", "litellm_thinking_replay_callback.proxy_handler_instance", "litellm_cache_control_strip_callback.proxy_handler_instance"'))
-        body = {"model": "model-default", "messages": [{"role": "user", "content": "mail ops@example.com"}]}
-        self.assertNotEqual(key(moved, body=body), key(body=body))
+            '"litellm_redaction_callback.proxy_handler_instance", "litellm_thinking_replay_callback.proxy_handler_instance", "litellm_cache_control_strip_callback.proxy_handler_instance"')))
+
+    def test_redaction_files_with_the_hook_off_and_an_unclassified_file(self):
+        base = unredacted(redactor__py=b"# redactor v1\n", redaction__yaml=REDACTION_CONFIG, my_hook__py="x")
+        self.assertNotEqual(key(unredacted(redactor__py=b"# redactor v2\n", redaction__yaml=REDACTION_CONFIG,
+                                           my_hook__py="x")), key(base))
 
 
 class NeutralTest(unittest.TestCase):
     """A change that cannot change an answer keeps the key."""
 
-    def assertKeeps(self, config_files=None, image=IMAGE):
+    def assertKeeps(self, config_files, image=IMAGE, base=None):
         chosen = classify(config_files, image)
         self.assertTrue(chosen.answer, chosen.fallback)
-        self.assertEqual(key(config_files, image), key())
+        self.assertEqual(key(config_files, image), key(files() if base is None else base))
 
     def test_a_digest_only_change(self):
-        self.assertKeeps(image="ghcr.io/berriai/litellm:v1.108.18@sha256:" + "2" * 64)
-        self.assertKeeps(image="ghcr.io/berriai/litellm:v1.108.18")
+        self.assertKeeps(files(), image="ghcr.io/berriai/litellm:v1.108.18@sha256:" + "2" * 64)
+        self.assertKeeps(files(), image="ghcr.io/berriai/litellm:v1.108.18")
 
     def test_each_neutral_setting(self):
         edits = {
             ("general_settings", "master_key"): ("os.environ/LITELLM_MASTER_KEY", "os.environ/OTHER_KEY"),
-            ("general_settings", "custom_auth"): ("litellm_caller_auth.caller_auth", "other.auth"),
+            ("general_settings", "custom_auth"): ("  custom_auth: litellm_caller_auth.caller_auth\n", ""),
             ("litellm_settings", "require_auth_for_metrics_endpoint"): ("endpoint: false", "endpoint: true"),
             ("router_settings", "fallbacks"): ('["model-default-low"]', '["model-default-lower"]'),
             ("router_settings", "timeout"): ("timeout: 600", "timeout: 30"),
@@ -289,29 +271,23 @@ class NeutralTest(unittest.TestCase):
 
     def test_each_neutral_callback(self):
         bare = CONFIG.replace('"otel", "prometheus", ', "")
-        self.assertKeeps(files(bare))
-        for name in K.NEUTRAL_CALLBACKS:
+        base = files(bare)
+        self.assertKeeps(base)
+        for name in ("prometheus", "otel", "llm_trace_logger.proxy_handler_instance"):
             with self.subTest(name=name):
-                self.assertKeeps(files(bare.replace("callbacks: [", f'callbacks: ["{name}", ')))
+                self.assertKeeps(files(bare.replace("callbacks: [", f'callbacks: ["{name}", ')), base=base)
 
     def test_each_neutral_file(self):
-        neutral = ("litellm_caller_auth.py", "llm_trace_logger.py", "trace-redaction.yaml")
-        self.assertEqual(set(K.NEUTRAL_FILES), set(neutral))
-        for name in neutral:
-            with self.subTest(name=name):
-                attr = name.replace(".", "__").replace("-", "_DASH_")
-                self.assertKeeps(files(**{attr: "# v2\n"}))
-                self.assertKeeps(files(**{attr: None}))
+        self.assertEqual(set(K.NEUTRAL_FILE_SHA256), {"litellm_caller_auth.py", "llm_trace_logger.py"})
+        self.assertEqual(set(K.NEUTRAL_DATA_FILES), {"trace-redaction.yaml"})
+        self.assertKeeps(files(litellm_caller_auth__py=None))
+        self.assertKeeps(files(llm_trace_logger__py=(CHART_FILES / "llm_trace_logger.py").read_bytes()))
+        base = traced()
+        self.assertKeeps(traced(trace_DASH_redaction__yaml=REDACTION_CONFIG.replace('"off"', "mask")), base=base)
+        self.assertKeeps(traced(trace_DASH_redaction__yaml=None, llm_trace_logger__py=None), base=base)
 
     def test_redaction_files_with_the_hook_off(self):
-        off = CONFIG.replace(', "litellm_redaction_callback.proxy_handler_instance"', "")
-        trace_only = files(off, litellm_redaction_callback__py=None, redaction__yaml=None)
-        self.assertEqual(key(files(off, litellm_redaction_callback__py=None, redaction__yaml=None,
-                                   redactor__py=b"# another redactor\n")), key(trace_only))
-
-    def test_a_redactor_change_for_a_request_it_does_not_change(self):
-        rewritten = files(redactor__py=files()["redactor.py"] + b"\n# a fix\n")
-        self.assertEqual(key(rewritten, redactor_bytes=rewritten["redactor.py"]), key())
+        self.assertKeeps(traced(redactor__py=b"# another redactor\n"), base=traced())
 
 
 class ImageTest(unittest.TestCase):
@@ -336,6 +312,27 @@ class ImageTest(unittest.TestCase):
         self.assertNotEqual(key(image=bare + "1" * 64), key(image=bare + "2" * 64))
 
 
+class ChecksumTest(unittest.TestCase):
+    """The files must be the ones the LiteLLM pods' checksum/config describes."""
+
+    def test_files_that_do_not_rebuild_the_checksum_fall_back(self):
+        live = files()
+        pods = files(edited("timeout: 600", "timeout: 30"))
+        self.assertEqual(classify(live, checksum=K.chart_checksum(pods)).fallback, K.FALLBACK_CHECKSUM_MISMATCH)
+        self.assertEqual(classify(live, checksum="").fallback, K.FALLBACK_NO_CHECKSUM)
+        self.assertTrue(classify(live, checksum=K.chart_checksum(live)).answer)
+
+    def test_a_yaml_file_without_its_block_newline_falls_back(self):
+        self.assertIsNone(K.chart_checksum(files(redaction__yaml=REDACTION_CONFIG.rstrip("\n"))))
+
+    def test_the_concatenation(self):
+        config_files = files()
+        expected = (CONFIG[:-1] + "# thinking replay v1\n# cache control strip v1\n").encode()
+        expected += config_files["litellm_caller_auth.py"] + REDACTION_CONFIG[:-1].encode()
+        expected += config_files["redactor.py"] + config_files["litellm_redaction_callback.py"]
+        self.assertEqual(K.chart_checksum(config_files), K.sha256_hex(expected))
+
+
 class ReaderTest(unittest.TestCase):
     """What the config.yaml reader refuses falls back to the full key."""
 
@@ -350,8 +347,9 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(read.redaction_position, 2)
 
     def test_refusals(self):
-        for name, config in (
+        refused = [
             ("tab", CONFIG.replace("  master_key", "\tmaster_key")),
+            ("tab in a value", edited("timeout: 600", "timeout:\t600")),
             ("duplicate key", CONFIG + "litellm_settings:\n  drop_params: true\n"),
             ("anchor in a neutral setting", edited("timeout: 600", "timeout: &t 600")),
             ("block scalar under a neutral key", edited("  timeout: 600\n", "  timeout: |\n    600\n")),
@@ -363,7 +361,14 @@ class ReaderTest(unittest.TestCase):
             ("document marker", "---\n" + CONFIG),
             ("complex key", CONFIG + "? general_settings\n: {}\n"),
             ("redaction twice", CONFIG.replace('["otel", ', '["litellm_redaction_callback.proxy_handler_instance", ')),
-        ):
+        ]
+        # Line breaks PyYAML honours and a "\n"-only reader would not: each
+        # hides a reroute behind a neutral line.
+        for name, char in (("carriage return", "\r"), ("next line", "\x85"), ("line separator", "\u2028"),
+                           ("paragraph separator", "\u2029"), ("vertical tab", "\x0b"), ("form feed", "\x0c"),
+                           ("NUL", "\x00"), ("DEL", "\x7f"), ("C1", "\x9b"), ("byte-order mark", "\ufeff")):
+            refused.append((name, edited("  timeout: 600\n", f"  timeout: 600{char}  model_group_alias: x\n")))
+        for name, config in refused:
             with self.subTest(name=name):
                 chosen = classify(files(config))
                 self.assertFalse(chosen.answer)
@@ -384,12 +389,12 @@ class ReaderTest(unittest.TestCase):
 
     def test_missing_or_broken_inputs_fall_back(self):
         self.assertEqual(classify(files(config__yaml=None)).fallback, K.FALLBACK_NO_CONFIG)
-        self.assertEqual(classify(files(config__yaml=b"\xff\xfe")).fallback, K.FALLBACK_CONFIG_UNPARSED)
+        self.assertEqual(classify(files(config__yaml=b"\xff\xfe\n")).fallback, K.FALLBACK_CONFIG_UNPARSED)
         self.assertEqual(classify(files(redactor__py=None)).fallback, K.FALLBACK_REDACTION_FILES_MISSING)
-        self.assertEqual(K.load("answer", "", IMAGE).fallback, K.FALLBACK_NO_CONFIG_DIR)
-        self.assertEqual(K.load("answer", "/nonexistent/litellm-config", IMAGE).fallback, K.FALLBACK_UNREADABLE)
+        self.assertEqual(K.load("answer", "", IMAGE, "c").fallback, K.FALLBACK_NO_CONFIG_DIR)
+        self.assertEqual(K.load("answer", "/nonexistent/litellm-config", IMAGE, "c").fallback, K.FALLBACK_UNREADABLE)
         with self.assertRaises(ValueError):
-            K.load("partial", "", IMAGE)
+            K.load("partial", "", IMAGE, "c")
 
 
 class KeyContextTest(unittest.TestCase):
@@ -429,12 +434,14 @@ class ProxyTest(unittest.TestCase):
             Path(path, file_name).write_bytes(data)
         return path
 
-    def proxy(self, config_dir, mode="shadow", checksum="checksum-a", image=IMAGE, key_mode="answer", build="r"):
+    def proxy(self, config_files, name="cm", mode="shadow", checksum=None, image=IMAGE, key_mode="answer", build="r"):
+        directory = self.config_dir(config_files, name) if config_files is not None else ""
         config = replay_proxy.Config(
             mode=mode, allow_serve=mode == "replay", cache_dir=self.cache_dir,
             store_dir=os.path.join(self.root, "store-" + build), log_dir=os.path.join(self.root, "logs-" + build),
-            redactor_path=REDACTOR, transcript_rules_path=RULES, litellm_config_checksum=checksum,
-            litellm_image=image, litellm_key_mode=key_mode, litellm_config_dir=config_dir, job_build=build)
+            redactor_path=REDACTOR, transcript_rules_path=RULES,
+            litellm_config_checksum=K.chart_checksum(config_files or {}) if checksum is None else checksum,
+            litellm_image=image, litellm_key_mode=key_mode, litellm_config_dir=directory, job_build=build)
         proxy = replay_proxy.ShadowProxy(config, out=io.StringIO())
         self.addCleanup(proxy.close)
         return proxy
@@ -447,24 +454,31 @@ class ProxyTest(unittest.TestCase):
                 "message": answer, "finish_reason": "stop"}
 
     def test_the_kill_switch_gives_the_old_key(self):
-        directory = self.config_dir(files())
-        full = self.proxy(directory, key_mode="full")
+        config_files = files()
+        checksum = K.chart_checksum(config_files)
+        full = self.proxy(config_files, key_mode="full")
         line = full.analyze(BODY, time.time(), self.upstream({"role": "assistant", "content": "3"}))
         old = normalizer.fingerprint(normalizer.normalize_request(BODY, time.time()),
-                                     normalizer.KeyContext("checksum-a", IMAGE))
+                                     normalizer.KeyContext(checksum, IMAGE))
         self.assertEqual(line["fingerprint"], old)
         self.assertIsNone(line["litellm_answer_config"])
         start = full.startup_line()
         self.assertEqual((start["litellm_key"], start["litellm_key_fallback"]), ("full", "mode_full"))
-        answer = self.proxy(directory, build="s")
+        answer = self.proxy(config_files, name="cm2", build="s")
+        self.assertEqual(answer.startup_line()["litellm_key"], "answer")
         self.assertNotEqual(answer.analyze(BODY, time.time(), self.upstream({"role": "assistant", "content": "3"}))
                             ["fingerprint"], old)
         self.assertEqual(replay_proxy.Config.from_env({"REPLAY_LITELLM_KEY": "full"}).litellm_key_mode, "full")
         self.assertEqual(replay_proxy.Config.from_env({}).litellm_key_mode, "answer")
 
+    def test_a_checksum_the_files_do_not_rebuild_gives_the_full_key(self):
+        proxy = self.proxy(files(), checksum="0" * 64)
+        start = proxy.startup_line()
+        self.assertEqual((start["litellm_key"], start["litellm_key_fallback"]), ("full", "config_checksum_mismatch"))
+
     def test_an_unknown_key_mode_refuses_to_start(self):
         with self.assertRaises(ValueError):
-            self.proxy("", key_mode="partial")
+            self.proxy(None, key_mode="partial")
 
     def test_nothing_from_the_configmap_is_logged(self):
         config = edited("  master_key: os.environ/LITELLM_MASTER_KEY\n", f"  master_key: {PLANTED}\n")
@@ -472,10 +486,11 @@ class ProxyTest(unittest.TestCase):
                         f"      api_key: {PLANTED}\n      thinking: {{\"type\": \"enabled\"}}\n  - model_name: hermes",
                         config)
         planted = files(config, litellm_thinking_replay_callback__py=f"TOKEN = '{PLANTED}'\n",
+                        litellm_caller_auth__py=f"TOKEN = '{PLANTED}'\n",
                         **{f"hook_{PLANTED}__py": f"# {PLANTED}\n"})
         for config_files, name in ((planted, "cm"), (files(config + "\tbroken: x\n"), "broken")):
             with self.subTest(name=name):
-                proxy = self.proxy(self.config_dir(config_files, name), build=name)
+                proxy = self.proxy(config_files, name=name, build=name)
                 proxy.log(proxy.startup_line())
                 proxy.submit(BODY, time.time(), self.upstream({"role": "assistant", "content": "3"}), 10)
                 proxy.close()
@@ -489,47 +504,24 @@ class ProxyTest(unittest.TestCase):
 
     def test_record_then_replay_across_a_neutral_change(self):
         answer = {"role": "assistant", "content": "Three pods are pending."}
-        recorder = self.proxy(self.config_dir(files()), mode="record", checksum="checksum-a", build="x")
+        recorder = self.proxy(files(), mode="record", build="x")
         line = recorder.analyze(BODY, time.time(), self.upstream(answer))
         self.assertTrue(line["recorded"])
-        self.assertEqual(line["litellm_redaction"], "none")
-        self.assertEqual(line["litellm_config_checksum"], "checksum-a")
-        neutral = files(edited("timeout: 600", "timeout: 30"), litellm_caller_auth__py="# v2\n")
-        replayer = self.proxy(self.config_dir(neutral, "cm2"), mode="replay", checksum="checksum-b",
+        self.assertEqual(line["litellm_redaction"], classify().redaction)
+        recorded_checksum = line["litellm_config_checksum"]
+        neutral = files(edited("timeout: 600", "timeout: 30"))
+        replayer = self.proxy(neutral, name="cm2", mode="replay",
                               image="ghcr.io/berriai/litellm:v1.108.18@sha256:" + "2" * 64)
+        self.assertNotEqual(replayer.config.litellm_config_checksum, recorded_checksum)
         hit, refused = replayer.lookup(BODY, time.time())
         self.assertIsNone(refused)
         self.assertEqual(hit[0]["content"], answer["content"])
         served = replayer.served_fields(hit[1])
         self.assertEqual((served["served_litellm_config_checksum"], served["served_litellm_image"]),
-                         ("checksum-a", IMAGE))
+                         (recorded_checksum, IMAGE))
         model = files(CONFIG.replace("gemini-3.8-flash", "gemini-3.9-pro"))
-        other = self.proxy(self.config_dir(model, "cm3"), mode="replay", build="y")
+        other = self.proxy(model, name="cm3", mode="replay", build="y")
         self.assertEqual(other.lookup(BODY, time.time()), (None, None))
-
-    def test_a_slot_recorded_before_redaction_had_anything_to_change(self):
-        """A conversation whose later message the redactor changes keys on the input from there on.
-
-        Record mode keys each request under its own redaction component, and so
-        does replay, for the request and for each earlier prefix it checks.
-        """
-        later = {"model": "model-default", "messages": BODY["messages"] + [
-            {"role": "assistant", "content": "Three."}, {"role": "user", "content": "mail ops@example.com"}]}
-        recorder = self.proxy(self.config_dir(files()), mode="record", build="x")
-        self.assertEqual(recorder.analyze(BODY, time.time(), self.upstream({"role": "assistant", "content": "Three."}))
-                         ["litellm_redaction"], "none")
-        recorded = recorder.analyze(later, time.time(), self.upstream({"role": "assistant", "content": "Sent."}))
-        self.assertNotEqual(recorded["litellm_redaction"], "none")
-        replayer = self.proxy(self.config_dir(files(), "cm2"), mode="replay")
-        hit, _ = replayer.lookup(later, time.time())
-        self.assertEqual(hit[0]["content"], "Sent.")
-        self.assertEqual(replayer.keyed(later, time.time())[2].litellm_redaction, recorded["litellm_redaction"])
-        # The earlier answer was recorded under its own request's context
-        # (`none`), and the slot check looks it up under that one too.
-        now = time.time()
-        digests, _ = replayer.diagnosis.first_seen_with_digests(later["messages"], now)
-        prefix_seen = replayer.prefix_first_seen(later, digests, now)
-        self.assertTrue(replayer.answers_recorded(later, later["messages"], digests, prefix_seen, now))
 
 
 if __name__ == "__main__":

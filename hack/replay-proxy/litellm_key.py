@@ -8,16 +8,18 @@ the chart mounts into the proxy pod (REPLAY_LITELLM_CONFIG_DIR):
 
 - the answer config: a hash of config.yaml with the neutral settings removed
   (NEUTRAL_CONFIG_PATHS, NEUTRAL_CALLBACKS) and of every ConfigMap file that is
-  not neutral (NEUTRAL_FILES) and not the redaction hook's;
+  not neutral (NEUTRAL_FILE_SHA256) and not a redaction file;
 - the image without its digest, so the LiteLLM version tag stays keyed;
-- per request, `none` when the redaction hook is off or would change nothing
-  in that request, and otherwise a hash of the hook, redactor.py and
-  redaction.yaml (RedactionKey).
+- the redaction component: `none` when the redaction hook is off, and
+  otherwise a hash of the hook, redactor.py, redaction.yaml and the hook's
+  place among the callbacks, for every request alike.
 
 Deny by default: a file, a config.yaml setting or a callback is keyed unless
-it is named neutral here, so a new hook, parameter or setting changes the key
-until someone classifies it. Anything this module cannot read with certainty
-(a YAML construct it does not follow, a duplicate key, a missing directory)
+it is named neutral here, and a neutral file is neutral only while its bytes
+are the ones it was classified as. A new hook, parameter or setting changes the
+key until someone classifies it. Anything this module cannot read with
+certainty (a YAML construct it does not follow, a duplicate key, a missing
+directory, files that are not the ones the LiteLLM pods' checksum describes)
 falls back to the full key, and REPLAY_LITELLM_KEY=full selects that key
 outright. tests/test_litellm_replay_key.py renders the chart and fails on any
 file, setting or callback this module has not classified.
@@ -33,17 +35,13 @@ for the normalizer.
 
 from __future__ import annotations
 
-import copy
 import hashlib
-import ipaddress
 import json
 import os
 import re
-import threading
-from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 # REPLAY_LITELLM_KEY: `answer` keys on what this module derives, `full` on the
 # whole config checksum and image, as before it existed.
@@ -71,16 +69,24 @@ REDACTION_HOOK_FILE = "litellm_redaction_callback.py"
 REDACTOR_FILE = "redactor.py"
 REDACTION_CONFIG_FILE = "redaction.yaml"
 REDACTION_FILES = (REDACTION_HOOK_FILE, REDACTOR_FILE, REDACTION_CONFIG_FILE)
-# ConfigMap files that cannot change what the model is asked or answers, so no
-# edit to one changes the key:
-NEUTRAL_FILES = (
+CALLER_AUTH_FILE = "litellm_caller_auth.py"
+TRACE_LOGGER_FILE = "llm_trace_logger.py"
+TRACE_REDACTION_CONFIG_FILE = "trace-redaction.yaml"
+# ConfigMap files that cannot change what the model is asked or answers, each
+# neutral only while its sha256 is the one it was classified at; any other
+# bytes are keyed. tests/test_litellm_replay_key.py fails when the chart's copy
+# drifts: re-classify the file before updating its pin.
+NEUTRAL_FILE_SHA256 = {
     # general_settings.custom_auth: decides who may call, and never edits a request.
-    "litellm_caller_auth.py",
+    CALLER_AUTH_FILE: "cd2e1fc88b8d003221de0bedc519b9fc02b2ffc4447d51983ea1f07492fec4f8",
     # A success/failure logger: writes a trace file after the call.
-    "llm_trace_logger.py",
-    # The trace logger's own rule file; the request hook reads redaction.yaml.
-    "trace-redaction.yaml",
-)
+    TRACE_LOGGER_FILE: "88cad7439301f959e9849dedb6960fccbc800bf39a3f11a048d3e2ce8dbf5e0f",
+}
+# Data, not code, rendered from values: the trace logger's rule file, read by
+# nothing else the chart ships. Neutral beside a pinned trace logger with no
+# unclassified file present, and keyed otherwise.
+NEUTRAL_DATA_FILES = (TRACE_REDACTION_CONFIG_FILE,)
+NEUTRAL_FILES = tuple(NEUTRAL_FILE_SHA256) + NEUTRAL_DATA_FILES
 # ConfigMap files known to be keyed, named only so the startup line can tell
 # them from a file this module has never seen (also keyed). Each edits the
 # request: thinking-replay drops Gemini thinking blocks, cache-control-strip
@@ -93,12 +99,32 @@ KEYED_FILES = (
     "litellm_oauth2_callback.py",
     "litellm_session_affinity_callback.py",
 )
+# The order charts/kube-agents/templates/litellm.yaml concatenates the
+# ConfigMap's sources in, as $checksumInput, whose sha256 is the LiteLLM pods'
+# checksum/config and REPLAY_LITELLM_CONFIG_CHECKSUM. An absent file is the
+# empty string there. The YAML files are rendered without a trailing newline
+# and the ConfigMap's block scalar adds one; the Python sources end in one.
+CHECKSUM_ORDER = (
+    CONFIG_FILE,
+    "litellm_thinking_replay_callback.py",
+    "litellm_cache_control_strip_callback.py",
+    CALLER_AUTH_FILE,
+    REDACTION_CONFIG_FILE,
+    TRACE_REDACTION_CONFIG_FILE,
+    REDACTOR_FILE,
+    REDACTION_HOOK_FILE,
+    "litellm_oauth2_callback.py",
+    TRACE_LOGGER_FILE,
+    "litellm_session_affinity_callback.py",
+)
+RENDERED_YAML_SUFFIX = ".yaml"
+BLOCK_SCALAR_NEWLINE = b"\n"
 # config.yaml settings that cannot change an answer, each a path of mapping
 # keys; a setting under one (a subtree) goes with it.
 NEUTRAL_CONFIG_PATHS = (
     # The gateway's own key, read from the environment: who may call.
     ("general_settings", "master_key"),
-    # The caller-auth hook's name (NEUTRAL_FILES).
+    # The caller-auth hook's name (NEUTRAL_CONFIG_VALUES).
     ("general_settings", "custom_auth"),
     # Whether /metrics needs a key.
     ("litellm_settings", "require_auth_for_metrics_endpoint"),
@@ -113,6 +139,11 @@ NEUTRAL_CONFIG_PATHS = (
     # A spend ceiling: past it the call fails, and a failure is never stored.
     ("router_settings", "provider_budget_config"),
 )
+# A neutral setting that is neutral only with this value, written as is: any
+# other custom_auth names a hook nobody classified, and is keyed.
+NEUTRAL_CONFIG_VALUES = {
+    ("general_settings", "custom_auth"): "litellm_caller_auth.caller_auth",
+}
 CALLBACKS_PATH = ("litellm_settings", "callbacks")
 # Callbacks that only observe: metrics, traces and the trace file.
 NEUTRAL_CALLBACKS = ("prometheus", "otel", "llm_trace_logger.proxy_handler_instance")
@@ -134,9 +165,13 @@ FLOW_SEQUENCE_CLOSE = "]"
 FLOW_SEPARATOR = ","
 ANCHOR_CHAR = "&"
 # What starts a line this reader refuses: a document marker, a directive, a
-# complex key, a tab.
+# complex key.
 REFUSED_LINE_PREFIXES = ("---", "...", "%", "? ")
 TAB = "\t"
+# Every C0 and C1 control but `\n`, DEL, the Unicode line and paragraph
+# separators and a byte-order mark. `\r`, `\x85`, U+2028 and U+2029 are line
+# breaks to PyYAML, which this reader splits on `\n` alone.
+REFUSED_CHARS_RE = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029\ufeff]")
 # A callback name written plain, and the labels a path step takes when it is
 # not a mapping key (a sequence item, a line this reader does not parse).
 PLAIN_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
@@ -149,46 +184,14 @@ CONFIG_LINE_SEPARATOR = "\n"
 FALLBACK_MODE_FULL = "mode_full"
 FALLBACK_NO_CONFIG_DIR = "config_dir_unset"
 FALLBACK_UNREADABLE = "config_dir_unreadable"
+FALLBACK_NO_CHECKSUM = "config_checksum_unset"
+FALLBACK_CHECKSUM_MISMATCH = "config_checksum_mismatch"
 FALLBACK_NO_CONFIG = "config_yaml_missing"
 FALLBACK_CONFIG_UNPARSED = "config_yaml_unparsed"
 FALLBACK_REDACTION_FILES_MISSING = "redaction_files_missing"
 
-# The request's redaction component when the model sees the request as sent.
+# The redaction component when the hook is off: the model sees each request as sent.
 REDACTION_NONE = "none"
-# Whether the proxy may decide per request that the redaction hook changes
-# nothing (the startup line's litellm_redaction_check).
-REDACTION_CHECK_OFF = "off"
-REDACTION_CHECK_TRUSTED = "checked"
-REDACTION_CHECK_REDACTOR_UNAVAILABLE = "redactor_unavailable"
-REDACTION_CHECK_REDACTOR_DIFFERS = "redactor_differs"
-REDACTION_CHECK_HOOK_UNPINNED = "hook_unpinned"
-REDACTION_CHECK_CONFIG_UNPARSED = "redaction_config_unparsed"
-REDACTION_CHECK_UNKNOWN_FILES = "unknown_files"
-# sha256 of charts/kube-agents/files/litellm_redaction_callback.py whose
-# behaviour RedactionKey.changes covers: it runs AuditRedactor (redactor.py)
-# with redaction.yaml's rules over the request's fields and the JSON documents
-# inside its strings, and edits nothing else. A hook with any other hash is not
-# trusted to change nothing, and its requests key on the redaction input.
-# tests/test_litellm_replay_key.py fails until this is updated, which is the
-# point to re-read the hook against changes().
-REDACTION_HOOK_SHA256 = "97c2f9cc94c04873e4487e1637268927967086b42ae0b8191f1773d1f1f72551"
-# redaction.yaml as the chart renders it with no operator rules: the IP rule's
-# action and allowlist. Any other shape (an operator rule above all) is not
-# parsed, and its requests key on the redaction input.
-REDACTION_CONFIG_RE = re.compile(
-    r'\Aip:\n  action: "?(?P<action>off|mask|pseudonym)"?\n'
-    r"  allowCidrs:(?P<cidrs> \[\]|(?:\n  - [0-9A-Fa-f:./]+)+)\n"
-    r"rules: \[\]\n?\Z"
-)
-REDACTION_CIDR_PREFIX = "\n  - "
-REDACTION_CONFIG_IP = "ip"
-REDACTION_CONFIG_ACTION = "action"
-REDACTION_CONFIG_ALLOW_CIDRS = "allowCidrs"
-REDACTION_CONFIG_RULES = "rules"
-MESSAGES_FIELD = "messages"
-# Request parts whose redaction outcome is remembered, by their digest: every
-# turn of a conversation repeats its system prompt, tools and history.
-REDACTION_MEMO_CAPACITY = 50_000
 
 
 def sha256_hex(data: bytes) -> str:
@@ -196,7 +199,6 @@ def sha256_hex(data: bytes) -> str:
 
 
 def stable_hash(value: Any) -> str:
-    # ASCII, so a lone surrogate in a request is hashed as its escape.
     return sha256_hex(json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode(FILE_ENCODING))
 
 
@@ -215,6 +217,19 @@ def image_without_digest(image: str) -> str:
     if not colon or not tag or not repository:
         return image
     return name
+
+
+def chart_checksum(files: Dict[str, bytes]) -> Optional[str]:
+    """sha256 of $checksumInput rebuilt from the ConfigMap's files; None if a YAML file lacks its block newline."""
+    parts = []
+    for name in CHECKSUM_ORDER:
+        data = files.get(name, b"")
+        if data and name.endswith(RENDERED_YAML_SUFFIX):
+            if not data.endswith(BLOCK_SCALAR_NEWLINE):
+                return None
+            data = data[:-len(BLOCK_SCALAR_NEWLINE)]
+        parts.append(data)
+    return sha256_hex(b"".join(parts))
 
 
 class Unparsed(ValueError):
@@ -304,11 +319,16 @@ def answer_config_yaml(text: str) -> AnswerConfigYaml:
 
     Every other line is kept as written, so any edit outside the neutral
     settings changes the result. Raises Unparsed for anything the reader does
-    not follow with certainty: a tab, an anchor in a neutral setting, a
+    not follow with certainty: a line break other than `\n` or any other
+    control character (a tab included), an anchor in a neutral setting, a
     duplicate key, a document marker, a quote or bracket left open at the end
     of a line, callbacks not written as one flow sequence of names, or a line
     continuing a neutral setting's value.
     """
+    if REFUSED_CHARS_RE.search(text):
+        # PyYAML also breaks lines at these, so a line split here would hide
+        # a setting behind a neutral one.
+        raise Unparsed("line break or control character")
     kept: List[str] = []
     stack: List[_Frame] = []
     root_children: set = set()
@@ -374,7 +394,8 @@ def answer_config_yaml(text: str) -> AnswerConfigYaml:
             raise Unparsed("duplicate key")
         siblings.add(key)
         full_path = path + (key,)
-        neutral = in_neutral or full_path in NEUTRAL_CONFIG_PATHS
+        neutral = in_neutral or (full_path in NEUTRAL_CONFIG_PATHS
+                                 and NEUTRAL_CONFIG_VALUES.get(full_path, value) == value)
         if neutral and ANCHOR_CHAR in code:
             raise Unparsed("anchor in a neutral setting")
         stack.append(_Frame(indent, key, not value, neutral=neutral))
@@ -405,101 +426,6 @@ def answer_config_yaml(text: str) -> AnswerConfigYaml:
     )
 
 
-def redaction_rules_config(text: str) -> Optional[Dict[str, Any]]:
-    """redaction.yaml as AuditRedactor.rules_from_config takes it, when it is the chart's rule-free shape; else None."""
-    match = REDACTION_CONFIG_RE.match(text)
-    if not match:
-        return None
-    cidrs_text = match.group("cidrs")
-    cidrs = [] if cidrs_text.strip() == "[]" else cidrs_text.split(REDACTION_CIDR_PREFIX)[1:]
-    try:
-        for cidr in cidrs:
-            ipaddress.ip_network(cidr, strict=False)
-    except ValueError:
-        return None
-    return {
-        REDACTION_CONFIG_IP: {REDACTION_CONFIG_ACTION: match.group("action"), REDACTION_CONFIG_ALLOW_CIDRS: cidrs},
-        REDACTION_CONFIG_RULES: [],
-    }
-
-
-def _expanded(value: Any) -> Any:
-    """`value` with every string that is a whole JSON object or array replaced by what it decodes to, recursively."""
-    if isinstance(value, dict):
-        return {k: _expanded(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_expanded(v) for v in value]
-    if isinstance(value, str):
-        text = value.strip()
-        if text[:1] in FLOW_OPEN:
-            try:
-                decoded = json.loads(text)
-            except ValueError:
-                return value
-            if isinstance(decoded, (dict, list)):
-                return _expanded(decoded)
-    return value
-
-
-class RedactionKey:
-    """A request's redaction component: REDACTION_NONE, or the hash of what the redaction hook is."""
-
-    def __init__(self, input_hash: str, redactor: Any = None, rules: Optional[Sequence[Any]] = None,
-                 check: str = REDACTION_CHECK_OFF):
-        self.input_hash = input_hash
-        self.redactor = redactor
-        self.rules = rules
-        self.check = check
-        self._memo: "OrderedDict[str, bool]" = OrderedDict()
-        self._lock = threading.Lock()
-
-    def component(self, body: Dict[str, Any]) -> str:
-        if self.check != REDACTION_CHECK_TRUSTED:
-            return self.input_hash
-        try:
-            changed = self.changes(body)
-        except Exception:  # whatever the redactor raises, the request keys on the input
-            changed = True
-        return self.input_hash if changed else REDACTION_NONE
-
-    def changes(self, body: Dict[str, Any]) -> bool:
-        """Whether running the redactor over the request could change any of it.
-
-        A superset of what the hook does: every field is walked, generation
-        settings too, and every string that is a whole JSON document is also
-        walked as that document, in place, where the hook decodes only tool
-        arguments and outputs. The hook's own key-aware rules look at a value's
-        key and its mapping's `kind` and `name` (redactor.py), so a request is
-        checked a part at a time: everything but the messages, then each
-        message under `messages` as the hook sees it.
-        """
-        parts: List[Any] = [{k: v for k, v in body.items() if k != MESSAGES_FIELD}]
-        messages = body.get(MESSAGES_FIELD)
-        if isinstance(messages, list):
-            parts.extend({MESSAGES_FIELD: [message]} for message in messages)
-        elif MESSAGES_FIELD in body:
-            parts.append({MESSAGES_FIELD: messages})
-        return any(self._part_changes(part) for part in parts)
-
-    def _part_changes(self, part: Any) -> bool:
-        digest = stable_hash(part)
-        with self._lock:
-            known = self._memo.get(digest)
-            if known is not None:
-                self._memo.move_to_end(digest)
-                return known
-        changed = False
-        for variant in (part, _expanded(copy.deepcopy(part))):
-            if self.redactor.redact(variant, self.rules) != variant:
-                changed = True
-                break
-        with self._lock:
-            self._memo[digest] = changed
-            while len(self._memo) > REDACTION_MEMO_CAPACITY:
-                self._memo.popitem(last=False)
-        return changed
-
-
 @dataclass
 class LitellmKey:
     """What KeyContext holds of LiteLLM, and what the startup line says about how it was chosen."""
@@ -508,21 +434,16 @@ class LitellmKey:
     fallback: Optional[str] = None
     answer_config: Optional[str] = None
     image_tag: Optional[str] = None
-    redaction: Optional[RedactionKey] = None
+    redaction: Optional[str] = None
     neutral: Tuple[str, ...] = ()
     keyed_files: Tuple[str, ...] = ()
+    # Neutral files keyed because their bytes are not the pinned ones.
+    unpinned: Tuple[str, ...] = ()
     unknown_files: int = 0
 
     @property
     def answer(self) -> bool:
         return self.mode == KEY_MODE_ANSWER
-
-    @property
-    def redaction_check(self) -> str:
-        return self.redaction.check if self.redaction is not None else REDACTION_CHECK_OFF
-
-    def redaction_component(self, body: Dict[str, Any]) -> str:
-        return self.redaction.component(body) if self.redaction is not None else REDACTION_NONE
 
 
 def _full(fallback: str) -> LitellmKey:
@@ -540,14 +461,17 @@ def read_config_dir(config_dir: str) -> Dict[str, bytes]:
     return files
 
 
-def classify(files: Dict[str, bytes], image: str, redactor: Any = None,
-             redactor_bytes: Optional[bytes] = None) -> LitellmKey:
+def classify(files: Dict[str, bytes], image: str, checksum: str) -> LitellmKey:
     """The answer key for these ConfigMap files and image, or the full key and why.
 
-    `redactor` is the proxy's own AuditRedactor class and `redactor_bytes` the
-    file it came from; the per-request redaction check is trusted only when
-    those bytes are the gateway's redactor.py.
+    `checksum` is REPLAY_LITELLM_CONFIG_CHECKSUM, what the LiteLLM pods run:
+    files that do not rebuild it are not the config they read (an edit made
+    since they rolled), and the key falls back to the full one.
     """
+    if not checksum:
+        return _full(FALLBACK_NO_CHECKSUM)
+    if chart_checksum(files) != checksum:
+        return _full(FALLBACK_CHECKSUM_MISMATCH)
     if CONFIG_FILE not in files:
         return _full(FALLBACK_NO_CONFIG)
     try:
@@ -555,66 +479,49 @@ def classify(files: Dict[str, bytes], image: str, redactor: Any = None,
     except (Unparsed, UnicodeDecodeError):
         return _full(FALLBACK_CONFIG_UNPARSED)
     unknown = sorted(n for n in files if n not in NEUTRAL_FILES + KEYED_FILES + REDACTION_FILES)
+    unpinned = tuple(n for n, pin in NEUTRAL_FILE_SHA256.items() if n in files and sha256_hex(files[n]) != pin)
     redaction_active = config.redaction_position is not None or REDACTION_HOOK_FILE in files
-    hashed = {n: sha256_hex(files[n]) for n in files
-              if n != CONFIG_FILE and n not in NEUTRAL_FILES and n not in REDACTION_FILES}
-    if unknown:
-        # A file never classified may read redactor.py or redaction.yaml, so
-        # with one present they are keyed as a whole too. Otherwise, with the
-        # hook off, they are read by nothing that edits a request (the trace
-        # logger reads redactor.py).
-        hashed.update({n: sha256_hex(files[n]) for n in REDACTION_FILES if n in files})
-    redaction = None
+    neutral_files = [n for n in NEUTRAL_FILE_SHA256 if n in files and n not in unpinned]
+    if not unknown and not unpinned and TRACE_LOGGER_FILE in neutral_files:
+        neutral_files += [n for n in NEUTRAL_DATA_FILES if n in files]
+    if not redaction_active and not unknown and not unpinned:
+        # With the hook off they are read by nothing that edits a request: the
+        # trace logger reads redactor.py and its own rule file.
+        neutral_files += [n for n in REDACTION_FILES if n in files]
+    # A file never classified, or a neutral one that changed, may read
+    # redactor.py or redaction.yaml, so with one present they are keyed whole.
+    hashed = {n: sha256_hex(files[n]) for n in files if n != CONFIG_FILE and n not in neutral_files}
+    redaction = REDACTION_NONE
     if redaction_active:
         if any(n not in files for n in REDACTION_FILES):
             return _full(FALLBACK_REDACTION_FILES_MISSING)
-        input_hash = stable_hash({
+        # Every request alike: what the hook changes in a given request is not
+        # something the proxy can predict safely.
+        redaction = stable_hash({
             "litellm_key_version": LITELLM_KEY_VERSION,
             "files": {n: sha256_hex(files[n]) for n in REDACTION_FILES},
             "position": config.redaction_position,
         })
-        redaction = _redaction_key(files, input_hash, redactor, redactor_bytes, bool(unknown))
+        for name in REDACTION_FILES:
+            hashed.pop(name, None)
     answer_config = stable_hash({
         "litellm_key_version": LITELLM_KEY_VERSION,
         CONFIG_FILE: config.text,
         "files": hashed,
     })
-    neutral = config.neutral + tuple(n for n in NEUTRAL_FILES if n in files)
-    if not redaction_active:
-        neutral += tuple(n for n in REDACTION_FILES if n in files and not unknown)
     return LitellmKey(
         KEY_MODE_ANSWER,
         answer_config=answer_config,
         image_tag=image_without_digest(image),
         redaction=redaction,
-        neutral=tuple(sorted(neutral)),
+        neutral=tuple(sorted(config.neutral + tuple(neutral_files))),
         keyed_files=tuple(n for n in KEYED_FILES if n in files),
+        unpinned=unpinned,
         unknown_files=len(unknown),
     )
 
 
-def _redaction_key(files: Dict[str, bytes], input_hash: str, redactor: Any, redactor_bytes: Optional[bytes],
-                   unknown: bool) -> RedactionKey:
-    if unknown:
-        return RedactionKey(input_hash, check=REDACTION_CHECK_UNKNOWN_FILES)
-    if redactor is None or redactor_bytes is None:
-        return RedactionKey(input_hash, check=REDACTION_CHECK_REDACTOR_UNAVAILABLE)
-    if redactor_bytes != files[REDACTOR_FILE]:
-        return RedactionKey(input_hash, check=REDACTION_CHECK_REDACTOR_DIFFERS)
-    if sha256_hex(files[REDACTION_HOOK_FILE]) != REDACTION_HOOK_SHA256:
-        return RedactionKey(input_hash, check=REDACTION_CHECK_HOOK_UNPINNED)
-    try:
-        rules_config = redaction_rules_config(files[REDACTION_CONFIG_FILE].decode(FILE_ENCODING))
-        rules = redactor.rules_from_config(rules_config) if rules_config is not None else None
-    except Exception:  # a config the redactor refuses is one the gateway refuses too
-        rules = None
-    if rules is None:
-        return RedactionKey(input_hash, check=REDACTION_CHECK_CONFIG_UNPARSED)
-    return RedactionKey(input_hash, redactor, rules, REDACTION_CHECK_TRUSTED)
-
-
-def load(mode: str, config_dir: str, image: str, redactor: Any = None,
-         redactor_path: Optional[str] = None) -> LitellmKey:
+def load(mode: str, config_dir: str, image: str, checksum: str) -> LitellmKey:
     """The key the proxy uses: `mode` from REPLAY_LITELLM_KEY, the ConfigMap at `config_dir`."""
     if mode not in KEY_MODES:
         raise ValueError(f"REPLAY_LITELLM_KEY must be one of {', '.join(KEY_MODES)}")
@@ -626,10 +533,4 @@ def load(mode: str, config_dir: str, image: str, redactor: Any = None,
         files = read_config_dir(config_dir)
     except OSError:
         return _full(FALLBACK_UNREADABLE)
-    redactor_bytes = None
-    if redactor is not None and redactor_path:
-        try:
-            redactor_bytes = Path(redactor_path).read_bytes()
-        except OSError:
-            redactor_bytes = None
-    return classify(files, image, redactor, redactor_bytes)
+    return classify(files, image, checksum)

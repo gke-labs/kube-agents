@@ -705,24 +705,30 @@ the `litellm-config` ConfigMap itself (`hack/replay-proxy/litellm_key.py`) and k
   saved, and a call that times out or runs over budget has no answer to save. Every other line stays
   in: the model and its route, `thinking`, `reasoning_effort`, `max_tokens`, `drop_params`,
   `modify_params`, the order of the hooks, and any parameter or setting nobody has classified;
-- the source of every ConfigMap file except the caller-auth hook, the trace logger and its rule
-  file, and the redaction files. The thinking-replay and cache-marker hooks rewrite requests; the
-  OAuth2 and session-affinity hooks write into them; a file nobody has classified is keyed too;
+- the source of every ConfigMap file except the caller-auth hook and the trace logger, each neutral
+  only while its bytes are the ones it was classified at, the trace logger's rule file, and the
+  redaction files. The thinking-replay and cache-marker hooks rewrite requests; the OAuth2 and
+  session-affinity hooks write into them; a file nobody has classified is keyed too, and so are
+  `redactor.py`, `redaction.yaml` and the trace rule file whenever one is present, since an
+  unclassified hook could read them. `custom_auth` is neutral only while it names the caller-auth
+  hook;
 - the image without its digest. The version tag stays in, since a LiteLLM release can translate a
   request to Gemini differently. A reference with a digest and no tag stays whole;
-- redaction, per request. When the redaction hook is off, or running the redactor over every string
-  of the request (and of the JSON documents inside them) changes nothing, the model sees the request
-  as sent, and the key says `none`. Otherwise it holds a hash of the hook, `redactor.py` and
-  `redaction.yaml`. The proxy trusts that check only when the gateway's `redactor.py` is byte for
-  byte the copy in its own image, the hook's source is the one the check was written against, and
-  `redaction.yaml` carries no operator rules; failing any of these, every request keys on the
-  redaction input.
+- redaction. While the redaction hook is off the key says `none`. While it is on, every request keys
+  on a hash of the hook, `redactor.py`, `redaction.yaml` and the hook's place among the callbacks,
+  whether or not the hook changes that request: what it rewrites or refuses in a given request is
+  not something the proxy predicts.
 
 A file, setting or callback is keyed unless the module names it neutral, and a config the module
-can't read with certainty falls back to the full key. `tests/test_litellm_replay_key.py` renders the
-chart's value variants and fails on anything not classified, so a new hook or setting needs a
-decision before it merges. `REPLAY_LITELLM_KEY=full` restores the old key exactly. Every log line
-still carries the full checksum and image, and a saved answer carries the ones it was recorded
+can't read with certainty falls back to the full key, as do files that don't rebuild the LiteLLM
+pods' `checksum/config` (an edit to the ConfigMap since the pods rolled).
+`tests/test_litellm_replay_key.py` renders the chart's value variants and fails on anything not
+classified, so a new hook or setting needs a decision before it merges. Settings LiteLLM takes from
+its environment rather than the ConfigMap (`VERTEXAI_PROJECT`, `VERTEXAI_LOCATION`, `SESSION_KV_SALT`,
+`KUBE_AGENTS_SESSION_AFFINITY_SLOTS`) are outside the key, as they were before.
+`REPLAY_LITELLM_KEY=full` restores the old key's shape, the checksum and full image; recordings made
+before this change still miss under it, because the normalizer's version moved with it. Every log
+line still carries the full checksum and image, and a saved answer carries the ones it was recorded
 under, so a served line shows when the full config differed.
 
 **Backup-model answers are never saved.** LiteLLM can be set up with a backup it uses when the main

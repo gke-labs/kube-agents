@@ -27,23 +27,23 @@ NORMALIZER_VERSION = "normalizer_version"
 LITELLM_CONFIG_CHECKSUM = "litellm_config_checksum"
 LITELLM_IMAGE = "litellm_image"
 # What the key holds of LiteLLM in their place under the answer key
-# (litellm_key.py); None under the full key. A request line's
-# litellm_redaction is `none` or the hash of the redaction hook's input.
+# (litellm_key.py); None under the full key. litellm_redaction is `none` while
+# the redaction hook is off, else the hash of its whole input.
 LITELLM_ANSWER_CONFIG = "litellm_answer_config"
 LITELLM_IMAGE_TAG = "litellm_image_tag"
 LITELLM_REDACTION = "litellm_redaction"
 # The start line's account of how the key was chosen: the mode in force
 # (`answer` or `full`), why it fell back to `full` (None when it did not), the
-# neutral settings and files found, the known keyed files found, how many
-# files were never classified, and whether the per-request redaction check is
-# trusted (litellm_key.REDACTION_CHECK_*). Names and counts only, never
-# anything read from the ConfigMap.
+# neutral settings and files found, the known keyed files found, the neutral
+# files keyed because their bytes are not the pinned ones, and how many files
+# were never classified. Names and counts only, never anything read from the
+# ConfigMap.
 LITELLM_KEY = "litellm_key"
 LITELLM_KEY_FALLBACK = "litellm_key_fallback"
 LITELLM_KEY_NEUTRAL = "litellm_key_neutral"
 LITELLM_KEY_FILES = "litellm_key_files"
+LITELLM_KEY_UNPINNED = "litellm_key_unpinned"
 LITELLM_KEY_UNKNOWN_FILES = "litellm_key_unknown_files"
-LITELLM_REDACTION_CHECK = "litellm_redaction_check"
 STATUS = "status"
 LATENCY_MS = "latency_ms"
 CLIENT_DISCONNECTED = "client_disconnected"

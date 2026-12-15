@@ -2552,9 +2552,9 @@ class KeyContext:
 
     The full key holds LiteLLM's whole config checksum and image. The answer
     key (litellm_key.py) holds instead the hash of the config that can change
-    an answer, the image without its digest, and the request's redaction
-    component, which differs per request, so the proxy sets it on a copy for
-    each one. The checksum and image stay on every log line either way.
+    an answer, the image without its digest, and the redaction component:
+    `none` while the redaction hook is off, else the hash of its whole input.
+    The checksum and image stay on every log line either way.
     """
 
     litellm_config_checksum: str
@@ -2573,8 +2573,8 @@ class KeyContext:
                 "normalizer_version": self.normalizer_version,
             }
         if self.litellm_image_tag is None or self.litellm_redaction is None:
-            # Never a key without the image or the request's redaction.
-            raise ValueError("an answer key needs its image tag and the request's redaction component")
+            # Never a key without the image or the redaction component.
+            raise ValueError("an answer key needs its image tag and its redaction component")
         return {
             "litellm_answer_config": self.litellm_answer_config,
             "litellm_image_tag": self.litellm_image_tag,

@@ -15,7 +15,6 @@ set, the rule tests/test_rendered_workloads_rollout_quota.py follows.
 """
 
 import hashlib
-import importlib.util
 import os
 import pathlib
 import re
@@ -33,10 +32,7 @@ import litellm_key  # noqa: E402
 
 _CHART = _ROOT / "charts" / "kube-agents"
 _TEMPLATE = _CHART / "templates" / "litellm.yaml"
-_REDACTION_HOOK = _CHART / "files" / "litellm_redaction_callback.py"
-# The redactor the proxy image ships (hack/replay-proxy/Dockerfile).
-_PROXY_REDACTOR = _ROOT / "agents" / "chat" / "defaults" / "plugins" / "common" / "redactor.py"
-_REDACTOR_MODULE = "test_litellm_replay_key_redactor"
+_CHART_FILES = _CHART / "files"
 _HELM_TIMEOUT_SECONDS = 120
 _REQUIRED = (
     "platformAgent.harness.clusterName=ci-cluster",
@@ -127,7 +123,14 @@ _KEYED_CALLBACKS = {
 }
 # A --set value that is a boolean, a whole number or a list, not a string.
 _TYPED_VALUE_RE = re.compile(r"=(true|false|[0-9]+|\{.*\})$")
-_CONFIGMAP_KEY_RE = re.compile(r"^  ([A-Za-z0-9_.\-]+): \|$", re.M)
+# The litellm-config ConfigMap's data block in the template: each line at two
+# spaces is a literal key opening a block scalar, or a template control; each
+# deeper line is one value's source. Anything else (a templated key, an inline
+# value, binaryData) fails the template test, since it could render a key no
+# render here shows.
+_CONFIGMAP_KEY_RE = re.compile(r"^  ([A-Za-z0-9_.\-]+): [|>][-+]?$")
+_CONFIGMAP_CONTROL_RE = re.compile(r"^  \{\{- (if|else|else if|end)\b[^}]*\}\}$")
+_CONFIGMAP_VALUE_RE = re.compile(r"^    \{\{- \$[A-Za-z]+ \| nindent 4 \}\}$")
 
 
 def _helm():
@@ -189,8 +192,13 @@ def _without_neutral(config):
 class RenderedConfigMapTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.rendered = {name: _find(_render(sets), "ConfigMap", "litellm-config")["data"]
-                        for name, sets in _VARIANTS.items()}
+        cls.rendered, cls.checksums = {}, {}
+        for name, sets in _VARIANTS.items():
+            docs = _render(_PROXY_ON + sets)
+            cls.rendered[name] = _find(docs, "ConfigMap", "litellm-config")["data"]
+            [container] = _find(docs, "Deployment", _PROXY)["spec"]["template"]["spec"]["containers"]
+            env = {e["name"]: e.get("value") for e in container["env"]}
+            cls.checksums[name] = env["REPLAY_LITELLM_CONFIG_CHECKSUM"]
 
     def test_every_file_is_classified(self):
         known = set(litellm_key.NEUTRAL_FILES) | set(litellm_key.KEYED_FILES) | set(litellm_key.REDACTION_FILES)
@@ -219,9 +227,25 @@ class RenderedConfigMapTest(unittest.TestCase):
         for name, data in self.rendered.items():
             with self.subTest(variant=name):
                 files = {k: v.encode() for k, v in data.items()}
-                chosen = litellm_key.classify(files, "ghcr.io/berriai/litellm:v1@sha256:" + "0" * 64)
+                chosen = litellm_key.classify(files, "ghcr.io/berriai/litellm:v1@sha256:" + "0" * 64,
+                                              self.checksums[name])
                 self.assertTrue(chosen.answer, chosen.fallback)
                 self.assertEqual(chosen.unknown_files, 0)
+                self.assertEqual(chosen.unpinned, ())
+
+    def test_the_mounted_files_rebuild_the_pods_checksum(self):
+        """The proxy compares them (litellm_key.chart_checksum); a change to $checksumInput must follow here."""
+        for name, data in self.rendered.items():
+            with self.subTest(variant=name):
+                files = {k: v.encode() for k, v in data.items()}
+                self.assertEqual(litellm_key.chart_checksum(files), self.checksums[name])
+
+    def test_custom_auth_names_the_neutral_hook(self):
+        for name, data in self.rendered.items():
+            with self.subTest(variant=name):
+                settings = yaml.safe_load(data["config.yaml"])["general_settings"]
+                for path, value in litellm_key.NEUTRAL_CONFIG_VALUES.items():
+                    self.assertEqual(settings[path[1]], value)
 
     def test_dropping_the_neutral_lines_means_the_same_to_yaml(self):
         for name, data in self.rendered.items():
@@ -229,35 +253,31 @@ class RenderedConfigMapTest(unittest.TestCase):
                 read = litellm_key.answer_config_yaml(data["config.yaml"])
                 self.assertEqual(yaml.safe_load(read.text), _without_neutral(yaml.safe_load(data["config.yaml"])))
 
-    def test_the_redaction_check_is_trusted_on_the_default_render(self):
-        """Not a safety check: an untrusted check keys every request on the redaction input."""
-        data = self.rendered["default"]
-        self.assertEqual(data["redactor.py"].encode(), _PROXY_REDACTOR.read_bytes())
-        spec = importlib.util.spec_from_file_location(_REDACTOR_MODULE, _PROXY_REDACTOR)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[_REDACTOR_MODULE] = module
-        spec.loader.exec_module(module)
-        chosen = litellm_key.classify({k: v.encode() for k, v in data.items()}, "litellm:v1",
-                                      module.AuditRedactor, _PROXY_REDACTOR.read_bytes())
-        self.assertEqual(chosen.redaction_check, litellm_key.REDACTION_CHECK_TRUSTED)
-        self.assertIsNotNone(litellm_key.redaction_rules_config(data["redaction.yaml"]))
-        self.assertIsNone(litellm_key.redaction_rules_config(
-            self.rendered["redaction with rules and an IP action"]["redaction.yaml"]))
-
-    def test_the_pinned_redaction_hook_is_the_charts(self):
-        self.assertEqual(
-            hashlib.sha256(_REDACTION_HOOK.read_bytes()).hexdigest(), litellm_key.REDACTION_HOOK_SHA256,
-            "litellm_redaction_callback.py changed: check RedactionKey.changes in hack/replay-proxy/litellm_key.py "
-            "still covers everything it edits, then update REDACTION_HOOK_SHA256",
-        )
-        self.assertEqual(self.rendered["default"]["litellm_redaction_callback.py"].encode(), _REDACTION_HOOK.read_bytes())
+    def test_each_neutral_file_is_pinned_at_the_charts_copy(self):
+        for name, pin in litellm_key.NEUTRAL_FILE_SHA256.items():
+            with self.subTest(name=name):
+                self.assertEqual(hashlib.sha256((_CHART_FILES / name).read_bytes()).hexdigest(), pin,
+                                 f"{name} changed: re-classify before updating the pin in "
+                                 "hack/replay-proxy/litellm_key.py (NEUTRAL_FILE_SHA256)")
 
 
 class TemplateTest(unittest.TestCase):
     def test_every_configmap_key_the_template_can_render_is_classified(self):
         text = _TEMPLATE.read_text()
-        block = text[text.index("  name: litellm-config\n"):text.index("{{- if $generateMasterKey }}")]
-        keys = set(_CONFIGMAP_KEY_RE.findall(block))
+        start = text.index("  name: litellm-config\n")
+        document = text[start:text.index("{{- if $generateMasterKey }}")]
+        self.assertNotIn("binaryData", document)
+        block = document[document.index("\ndata:\n") + len("\ndata:\n"):]
+        keys = set()
+        for line in block.splitlines():
+            if not line.strip():
+                continue
+            match = _CONFIGMAP_KEY_RE.match(line)
+            if match:
+                keys.add(match.group(1))
+                continue
+            self.assertTrue(_CONFIGMAP_CONTROL_RE.match(line) or _CONFIGMAP_VALUE_RE.match(line),
+                            f"a litellm-config line this test cannot classify: {line!r}")
         self.assertIn("config.yaml", keys)
         known = set(litellm_key.NEUTRAL_FILES) | set(litellm_key.KEYED_FILES) | set(litellm_key.REDACTION_FILES)
         self.assertEqual(keys - known, set())
