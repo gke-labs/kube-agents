@@ -17,6 +17,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 )
 
 // The task parameters that name a cluster target. A profile that declares all
@@ -1068,11 +1069,34 @@ func (g *Gateway) parentEnded(ctx context.Context, taskID string) bool {
 	return key == ""
 }
 
+// childResultScrubMargin is how far past lib.ChildResultTextCap a child's text
+// is scrubbed before the cut (#9807): enough to hold a credential that
+// straddles the cap, a private-key block or a JWT, whole, so the cut never
+// splits one the scrub didn't see. Past it nothing survives the cut, so it
+// isn't scrubbed.
+const childResultScrubMargin = 16 << 10
+
 // publishChildResult writes the childResult message on the parent's .in.
+//
+// The text goes through answerscrub.ScrubInline first, as defence in depth
+// behind the executor's own scrub (#9807): a credential an executor let
+// through is masked here before the parent's model reads it. The scrub runs
+// before the cut, over the part of the text that can survive it, and knows
+// nothing of sealed records: a sealed line it changes fails its digest at
+// the parent, which refuses the record (fail-closed). A changed text is
+// logged at Warn, naming the child and its profile, never the text.
 func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string) error {
 	text := reason
 	if state == lib.StateCompleted {
 		text = result
+	}
+	window := truncateBytes(text, lib.ChildResultTextCap+childResultScrubMargin)
+	if scrubbed := answerscrub.ScrubInline(window); scrubbed != window {
+		g.log.Warn("child result scrubbed at the gateway: the executor's own scrub let a credential shape through",
+			"child", child.ID, "profile", child.Addressee, "parent", parent.ID, "state", string(state))
+		text = scrubbed
+	} else {
+		text = window
 	}
 	if len(text) > lib.ChildResultTextCap {
 		text = truncateBytes(text, lib.ChildResultTextCap-len(childResultCutNote)) + childResultCutNote
