@@ -81,7 +81,9 @@ class Repo:
         self.git("init", "-q", "-b", "main")
 
     def git(self, *args, when=None):
-        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        # No GIT_* from the caller (a hook's GIT_DIR, a parent `git -c`, a date): -C names the fixture.
+        base = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k == "GIT_EXEC_PATH"}
+        env = {**base, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
         if when is not None:
@@ -121,7 +123,19 @@ class FakeForge:
         return self.states.get((kind, repo, number))
 
 
-MERGED_310 = {(ps.GATE_PR_MERGED, "acme/gitops", 310): "merged"}
+MERGED_310 = {(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310): "merged"}
+
+
+class TheFixtureRepository(unittest.TestCase):
+    def test_a_git_dir_the_caller_exports_gets_no_fixture_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp) / "scratch"
+            Repo(scratch)
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(scratch / ".git"), "GIT_CONFIG_PARAMETERS": "'commit.gpgsign=true'"}):
+                fixture = Repo(Path(tmp) / "records")
+                fixture.commit({PLAN_PATH: "x\n"}, NOW)
+            self.assertEqual(Repo(scratch).git("rev-list", "--all"), "")
+            self.assertNotEqual(fixture.git("rev-list", "--all"), "")
 
 
 class PlanCase(unittest.TestCase):
