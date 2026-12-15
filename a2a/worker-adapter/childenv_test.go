@@ -222,6 +222,21 @@ var toolChildWithheldOnPurpose = map[string]string{
 	"GO_LICENSES_BIN":     "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
 	"LICENSE_FILE":        "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
 	"NOTICES_FOR":         "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
+	// The findings nudge and the modules it imports (scripts/findings-nudge,
+	// #5622): run as a profile's script task, which gets the script runner's
+	// own environment, never a tool child's.
+	"KA_PARAM_DRY_RUN":         "the findings nudge's script-task parameter, which the worker's script runner sets; a tool child is not a script task",
+	"SESSION_KV_ENDPOINT":      "the findings nudge's queue endpoint on the platform agent; a profile pod is given no Session KV address",
+	"SESSION_KV_API_KEY":       "the findings nudge's queue key on the platform agent; a profile pod is given no Session KV key",
+	"SESSION_KV_DB_PATH":       "chat_notify.py's Session KV database on the platform agent, imported by the findings nudge; a profile pod has none",
+	"FINDINGS_NUDGE_HOME":      "the findings nudge's state-home override on the platform agent; a profile run keeps no state file there",
+	"A2A_NOTIFY_PLATFORM":      "chat_notify.py's home-channel routing on the platform agent, imported by the findings nudge; a profile pod posts no home message",
+	"A2A_NOTIFY_CONVERSATIONS": "chat_notify.py's home-channel routing on the platform agent, imported by the findings nudge; a profile pod posts no home message",
+	"NATS_URL":                 "chat_notify.py's bus connection on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
+	"NATS_USER":                "chat_notify.py's bus identity on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
+	"A2A_BUS_USER":             "chat_notify.py's bus identity on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
+	"NATS_CA_FILE":             "chat_notify.py's bus CA on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
+	"KAGE_SLACK_UX":            "the platform agent's Slack presentation switch, read by slack_presenter.py where the findings nudge imports it; unset means on",
 }
 
 var (
