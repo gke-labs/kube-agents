@@ -240,3 +240,105 @@ func TestOnlyTheGatewayHoldsTheCapSigningSeed(t *testing.T) {
 		}
 	}
 }
+
+// A Secret holding a second public key, written here by hand as a later
+// release's rotation will write it, puts both keys in the verifier's list,
+// at most two and in the rotation's order. Nothing in this release writes
+// those slots.
+func TestTheVerifierListsTheSecondKeyTheSecretHolds(t *testing.T) {
+	withDispatcher(t)
+	r, cl, agent := taskSigningTestReconciler(t)
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: agent.Name, Namespace: agent.Namespace}}
+	for i := 0; i < 2; i++ {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("Reconcile %d: %v", i+1, err)
+		}
+	}
+	letTheGatewayThrough(t, ctx, cl, r, req, agent)
+
+	key := types.NamespacedName{Name: a2aCapSigningKeyName(agent), Namespace: agent.Namespace}
+	secret := &corev1.Secret{}
+	if err := cl.Get(ctx, key, secret); err != nil {
+		t.Fatal(err)
+	}
+	active, ok := readA2AClusterKey(secret, a2aCapSigningKeySecret)
+	if !ok {
+		t.Fatal("the Secret does not read back")
+	}
+	pub := func() string {
+		kp, err := nkeys.CreateCluster()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := kp.PublicKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	previous, next := pub(), pub()
+	verifierList := func() string {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		dep := &appsv1.Deployment{}
+		if err := cl.Get(ctx, types.NamespacedName{Name: a2aVerifierName(agent), Namespace: agent.Namespace}, dep); err != nil {
+			t.Fatal(err)
+		}
+		var list string
+		for _, c := range dep.Spec.Template.Spec.Containers {
+			for _, e := range c.Env {
+				if c.Name == a2aVerifierContainerName && e.Name == a2aCapSigningKeysEnvVar {
+					list = e.Value
+				}
+			}
+		}
+		return list
+	}
+	write := func(data map[string]string) {
+		t.Helper()
+		if err := cl.Get(ctx, key, secret); err != nil {
+			t.Fatal(err)
+		}
+		delete(secret.Data, a2aCapSigningPreviousPubKey)
+		delete(secret.Data, a2aCapSigningNextPubKey)
+		for k, v := range data {
+			secret.Data[k] = []byte(v)
+		}
+		if err := cl.Update(ctx, secret); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		data map[string]string
+		want string
+	}{
+		{"a staged key", map[string]string{a2aCapSigningNextPubKey: next}, active.Public + "," + next},
+		{"a key being retired", map[string]string{a2aCapSigningPreviousPubKey: previous}, previous + "," + active.Public},
+		{"both slots, which nothing writes", map[string]string{a2aCapSigningPreviousPubKey: previous, a2aCapSigningNextPubKey: next}, previous + "," + active.Public},
+		{"a slot that is not a public cluster key", map[string]string{a2aCapSigningNextPubKey: "not-a-key"}, active.Public},
+		{"a slot repeating the active key", map[string]string{a2aCapSigningPreviousPubKey: active.Public}, active.Public},
+		{"no second key", nil, active.Public},
+	} {
+		write(tc.data)
+		if got := verifierList(); got != tc.want {
+			t.Errorf("%s: the verifier's list (%d key(s)) is not the one wanted (%d key(s), previous, active, next)", tc.name, strings.Count(got, ",")+1, strings.Count(tc.want, ",")+1)
+		}
+		if rv, k := secret.ResourceVersion, mustGetSecret(t, ctx, cl, key); k.ResourceVersion != rv {
+			t.Errorf("%s: the reconcile rewrote the Secret; this release must leave the slots as it finds them", tc.name)
+		}
+	}
+}
+
+func mustGetSecret(t *testing.T, ctx context.Context, cl client.Client, key types.NamespacedName) *corev1.Secret {
+	t.Helper()
+	s := &corev1.Secret{}
+	if err := cl.Get(ctx, key, s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}

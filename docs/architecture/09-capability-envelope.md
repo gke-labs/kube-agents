@@ -512,7 +512,15 @@ re-marshal, and checks them against each listed key.
   any other place or spelling, is refused with "the entry's signature is not valid".
 
 A verifier from before signatures decodes the stored value with `json.Unmarshal`, which ignores the
-member, and resolves the same entry. Rotation is by deleting the Secret: the operator generates a new
+member, and resolves the same entry.
+
+The verifier takes at most two keys, so a rotation can overlap the current key with the one it
+replaces. The operator lists a second key when the Secret holds one in its previous or next slot
+(`cap-signing-previous-public`, `cap-signing-next-public`), in the order previous, current, next.
+Nothing writes those slots yet; the rotation that does comes in a later release, so an operator
+rolled back from it still lists both keys.
+
+Rotation today is by deleting the Secret: the operator generates a new
 key on its next pass, the verifier rolls with the new public half, and the gateway's mounted file
 follows the Secret. Until both hold the new key, an entry signed with one key and checked against the
 other is refused, and so is an entry the old key signed once the verifier has rolled.

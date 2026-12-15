@@ -110,13 +110,23 @@ type EntryKeys struct {
 	keys []nkeys.KeyPair
 }
 
+// MaxEntryKeys is how many public keys the verifier accepts at once: the
+// current key and, while a rotation overlaps them, the one it replaces. The
+// operator renders at most two.
+const MaxEntryKeys = 2
+
 // ParseEntryKeys reads a list of cluster public keys, separated by commas or
-// whitespace, as the operator renders A2A_CAP_SIGNING_PUBLIC_KEYS.
+// whitespace, as the operator renders A2A_CAP_SIGNING_PUBLIC_KEYS. More than
+// MaxEntryKeys is an error.
 func ParseEntryKeys(list string) (*EntryKeys, error) {
 	ks := &EntryKeys{}
+	fields := strings.FieldsFunc(list, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\t' })
+	if len(fields) > MaxEntryKeys {
+		return nil, fmt.Errorf("%d capability signing keys in the list; at most %d (the current one and the one it replaces)", len(fields), MaxEntryKeys)
+	}
 	// An error names the entry's place in the list, never its text: a seed
 	// pasted in by mistake would otherwise reach the log.
-	for i, f := range strings.FieldsFunc(list, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\t' }) {
+	for i, f := range fields {
 		kp, err := nkeys.FromPublicKey(f)
 		if err != nil {
 			return nil, fmt.Errorf("capability signing key %d of the list is not a public nkey", i+1)

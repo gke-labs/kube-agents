@@ -19,7 +19,9 @@ package controller
 import (
 	"context"
 
+	"github.com/nats-io/nkeys"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -46,6 +48,12 @@ import (
 // Until both hold the new key, an entry signed with one key and checked
 // against the other is refused, and so is an entry the old key signed once
 // the verifier has rolled.
+//
+// The verifier also lists the public key in the Secret's previous or next
+// slot when it holds one (a2aCapSigningKeyList), so a rotation can overlap
+// two keys. Nothing writes those slots yet: a later release adds the
+// rotation that does, and an operator rolled back to this one from it still
+// lists both keys.
 const (
 	// a2aCapSigningSeedKey and a2aCapSigningPubKey are the Secret's data
 	// keys: the seed (SC...), and its public half (C...) for a human reading
@@ -53,6 +61,12 @@ const (
 	// derived from the seed (readA2AClusterKey).
 	a2aCapSigningSeedKey = "cap-signing-seed"
 	a2aCapSigningPubKey  = "cap-signing-public"
+
+	// a2aCapSigningPreviousPubKey and a2aCapSigningNextPubKey are the
+	// public halves of the key a rotation is retiring and the one it has
+	// staged. The verifier lists whichever is present beside the active key.
+	a2aCapSigningPreviousPubKey = "cap-signing-previous-public"
+	a2aCapSigningNextPubKey     = "cap-signing-next-public"
 
 	// a2aCapSigningSeedFileEnvVar is the seed's path on the gateway
 	// (gateway.EnvCapSigningSeedFile).
@@ -129,4 +143,35 @@ func withA2ACapSigningPublicKeys(spec *corev1.PodSpec, container, public string)
 			spec.Containers[i].Env = append(spec.Containers[i].Env, corev1.EnvVar{Name: a2aCapSigningKeysEnvVar, Value: public})
 		}
 	}
+}
+
+// a2aCapSigningKeyList is the verifier's key list: the previous slot's
+// public key, the active one, and the next slot's, each when the Secret
+// holds a valid one, in that order, so the list is the same string while a
+// key is staged and after it is promoted. At most two: with both slots
+// filled, which nothing writes, the previous one is kept, since what it
+// signed may still be read and the next key signs nothing yet.
+func a2aCapSigningKeyList(secret *corev1.Secret, active string) string {
+	previous := string(secret.Data[a2aCapSigningPreviousPubKey])
+	next := string(secret.Data[a2aCapSigningNextPubKey])
+	switch {
+	case nkeys.IsValidPublicClusterKey(previous) && previous != active:
+		return previous + "," + active
+	case nkeys.IsValidPublicClusterKey(next) && next != active:
+		return active + "," + next
+	}
+	return active
+}
+
+// a2aCapSigningVerifierKeys ensures the key and returns the verifier's list.
+func (r *PlatformAgentReconciler) a2aCapSigningVerifierKeys(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (string, error) {
+	active, err := r.ensureA2ACapSigningKeySecret(ctx, agent)
+	if err != nil {
+		return "", err
+	}
+	secret := &corev1.Secret{}
+	if err := r.a2aReader().Get(ctx, types.NamespacedName{Name: a2aCapSigningKeyName(agent), Namespace: agent.Namespace}, secret); err != nil {
+		return "", err
+	}
+	return a2aCapSigningKeyList(secret, active.Public), nil
 }
