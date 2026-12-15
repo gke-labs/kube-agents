@@ -1,7 +1,6 @@
 # PARKED: a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
-# roster. It needs the project-review-canary built-in row with its
-# schedule-table entry, which lands in a follow-up, and a project repository
-# beside each CI pool project's GitOps repository (#8490).
+# roster. It needs a project repository beside each CI pool project's GitOps
+# repository (#8490).
 #
 # Domain: the project planner (#8281). Journey: the weekly project review
 # finds an open issue that an active project record names, quiet past the
@@ -25,7 +24,7 @@
 # next run won't repeat it. It doesn't cite the issue no record names, and
 # every link in it is a page of a managed repository.
 #
-# Red: main, where there's no project-review-canary row, so the stack's fire
+# Red: a tree without the project-review-canary row, where the stack's fire
 # fails as "schedule not found". Green: the row, the persona's project-review
 # skill and planner_state.py.
 #
