@@ -585,6 +585,7 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		Click:        true,
 	}
 	if gatewayOwned {
+		turn.GatewayPressOn = p.Message.TS
 		// The gateway's to answer (#8959), by the button's mark or by the
 		// adapter's record of the message (so a press whose mark was
 		// stripped is the gateway's too): the presser's message alone. No
@@ -592,7 +593,6 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		// verdict, so the message is never drawn answered here. The action
 		// id and value are the payload's, so this is never authority: the
 		// gateway decides who may answer, and edits the message itself.
-		turn.GatewayPress = true
 		return turn, true
 	}
 	q := slackQuestion{channel: p.Channel.ID, thread: thread, ts: p.Message.TS, text: p.Message.Text,

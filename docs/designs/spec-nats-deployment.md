@@ -536,7 +536,7 @@ Job, which reaches the CR as `Degraded`/`A2AProvisionFailed`.
 
 W is TBD - see Open questions. It is not just a cost knob; see the audit section.
 
-Nine KV buckets ride the same JetStream deployment:
+Eleven KV buckets ride the same JetStream deployment:
 
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
@@ -669,6 +669,14 @@ Nine KV buckets ride the same JetStream deployment:
   no consumer verb: an entry is read by its key. A 1-hour max age (`--ttl=1h`) clears an entry
   after that, a 64KiB value cap and an 8MiB bucket cap. Provision and seed hold CREATE and
   INFO on it for the info-then-add guard.
+- `EVENT_REPORTS` - one record per finished run of an event trigger (every trigger source
+  but schedule), the same record `SCHEDULED_REPORTS` holds, keyed `<jobKey>.<taskID>`. It is
+  a separate bucket because both are discard=new: a burst of event runs fills this one and
+  refuses its own later records, never a schedule's; full, it keeps its oldest records until they
+  age out. The gateway is its only reader and
+  writer by grant, with STREAM.INFO and DIRECT.GET on `KV_EVENT_REPORTS` and no consumer
+  verb yet. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
+  Provision and seed hold CREATE and INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
 
@@ -1498,16 +1506,16 @@ ServiceAccount, so any container in that pod presenting a token for this audienc
 authenticates as `agent` - and `spec.deployment.sidecarVolumes` and `.extraVolumes` are
 copied into the pod verbatim. The operator therefore refuses and strips user-authored
 volumes by SOURCE as well as by name: a projection of this audience under any name, and a
-`secret` volume or projected `secret` source naming one of the seven Secrets the bus renders
+`secret` volume or projected `secret` source naming one of the eight Secrets the bus renders
 with a credential or key in it. (Those two source fields only - the ones that mount the
 Secret into the container. `csi.nodePublishSecretRef` and the storage drivers' `secretRef`
 hand it to a node plugin instead, and are not matched.) The first three are
 `<agent>-a2a-nats-creds`, which holds the static users' passwords;
 `<agent>-a2a-nats-config`, whose `nats.conf` interpolates every one of those passwords in
 clear text; and `<agent>-a2a-callout-keys`, which signs the bus's own tokens. The other
-four are `<agent>-a2a-nats-tls` and `<agent>-a2a-nats-ca`, the bus's serving key and the CA
+five are `<agent>-a2a-nats-tls` and `<agent>-a2a-nats-ca`, the bus's serving key and the CA
 key that can mint another, `<agent>-a2a-task-signing-key`, the dispatcher's task-signing
-seed (#3889), and `<agent>-a2a-session-signing-key`, the gateway's session-signing seed (#5624). The Secrets are cheaper than the projection, because reading one needs no
+seed (#3889), `<agent>-a2a-session-signing-key`, the gateway's session-signing seed (#5624), and `<agent>-a2a-cap-signing-key`, the gateway's capability-signing seed (#9150). The Secrets are cheaper than the projection, because reading one needs no
 token at all. All of them are closed together, because closing one narrows the expensive
 route, leaves the cheap ones, and names the class while doing it.
 
