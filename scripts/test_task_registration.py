@@ -1406,6 +1406,14 @@ class TestTheRulesReject(unittest.TestCase):
         bad = self._validate(**{**ok, "prompt": "[bench:seed-done-cards count=0]\nask"})
         self.assertTrue(any("from 1 to 2000" in p for p in bad), bad)
 
+    def test_a_seed_directive_after_the_first_line_is_refused(self):
+        # The harness takes off the first line alone; a later one, in any
+        # spelling, reaches the agent as text.
+        ok = {"seed_done_cards": 241, "writes_alone": True}
+        for later in ("[bench:seed-done-cards count=10]", "[bench: seed-done-cards count=10]"):
+            with self.subTest(later):
+                self._only("may appear once", prompt=f"[bench:seed-done-cards count=241]\nHow many?\n{later}", **ok)
+
     def test_the_prompt_after_a_seed_line_is_held_to_the_other_directives_rules(self):
         ok = {"seed_done_cards": 3, "writes_alone": True}
         good = "[bench:seed-done-cards count=3]\n[bench:profile name=cluster project=p1 location=us-east1 cluster=prod] ask"
@@ -1828,6 +1836,13 @@ class TestThePermitPairRule(unittest.TestCase):
         """The fields that name the case, the wrapping of the ask, and the names of the check entries."""
         renamed = [{**self.CHECKS[0], "name": "the-platform-agent-did-the-thing"}]
         self._case("alpha-a", prompt=self.SIDE_A.replace(". Do", ".\n  Do"), verification_spec=renamed, name="A", expected_output="A does it", owner="someone", domain="other")
+        self.assertEqual(self._problems(), [])
+
+    def test_a_seed_line_on_both_sides_is_taken_off_before_the_asks_are_compared(self):
+        # The harness takes the seed line off before it reads [bench:profile ...].
+        seed = "[bench:seed-done-cards count=3]\n"
+        self._case("alpha-a", prompt=seed + self.SIDE_A, seed_done_cards=3)
+        self._case("alpha-b", prompt=seed + self.SIDE_B, seed_done_cards=3)
         self.assertEqual(self._problems(), [])
 
     def test_a_side_b_with_no_parameters_has_no_target_sentence(self):

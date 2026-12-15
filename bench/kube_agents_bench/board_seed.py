@@ -117,6 +117,7 @@ __all__ = [
     "sweep",
     "teardown",
     "teardown_pending",
+    "without_directive",
 ]
 
 #: The task.yaml key a case declares the seed under: the card count, a bare integer.
@@ -369,6 +370,18 @@ def parse(prompt: str) -> SeedAsk | None:
     if is_seed_ask(ask):
         raise ValueError(f"{DIRECTIVE} may appear once")
     return SeedAsk(count=count, prompt=ask)
+
+
+def without_directive(prompt: str) -> str:
+    """``prompt`` as :meth:`harness.KubeAgentsHarness.run` hands it on: the ask
+    after a well-formed seed line, else ``prompt`` itself. Every reader of a raw
+    case prompt for a directive reads this (the validator through
+    ``without_seed_directive``), so it sees the directives the harness acts on."""
+    try:
+        ask = parse(prompt)
+    except ValueError:
+        return prompt
+    return prompt if ask is None else ask.prompt
 
 
 def new_tag(token: str | None = None) -> str:

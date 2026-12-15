@@ -1803,11 +1803,8 @@ def without_seed_directive(spec: dict[str, Any]) -> dict[str, Any]:
     prompt = spec.get("prompt")
     if not isinstance(prompt, str):
         return spec
-    try:
-        ask = board_seed_reader().parse(prompt)
-    except ValueError:
-        return spec
-    return spec if ask is None else {**spec, "prompt": ask.prompt}
+    asked = board_seed_reader().without_directive(prompt)
+    return spec if asked == prompt else {**spec, "prompt": asked}
 
 
 def _seed_done_cards(spec: dict[str, Any], problems: list[str]) -> None:
@@ -1845,6 +1842,8 @@ def _seed_done_cards(spec: dict[str, Any], problems: list[str]) -> None:
     opened = seed.is_seed_ask(prompt)
     if not opened and BOARD_SEED_DIRECTIVE_LOOSE.search(prompt):
         problems.append(f"prompt: {seed.DIRECTIVE} ...] must open the prompt, or it reaches the agent as text")
+    if ask is not None and BOARD_SEED_DIRECTIVE_LOOSE.search(ask.prompt):
+        problems.append(f"prompt: {seed.DIRECTIVE} ...] may appear once, as the first line; a later one reaches the agent as text")
     if opened and key not in spec:
         problems.append(
             f"prompt: asks for seeded done cards ({seed.DIRECTIVE} ...]) without '{key}: <n>'; declare it, "
@@ -3243,7 +3242,7 @@ def _not_a_pair(side_a: str, side_b: str, task_files: dict[str, pathlib.Path]) -
             return [f"{case_id}: its task file is not a mapping"]
         cases.append(loaded)
     a, b = cases
-    a_prompt, b_prompt = a.get(PAIR_PROMPT_KEY), b.get(PAIR_PROMPT_KEY)
+    a_prompt, b_prompt = without_seed_directive(a).get(PAIR_PROMPT_KEY), without_seed_directive(b).get(PAIR_PROMPT_KEY)
     if not isinstance(a_prompt, str) or not isinstance(b_prompt, str):
         return [f"a side has no {PAIR_PROMPT_KEY}"]
     problems = []

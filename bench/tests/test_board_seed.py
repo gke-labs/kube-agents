@@ -21,8 +21,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
-from kube_agents_bench import board, board_seed, card_wake, harness, worker_trajectory
+from kube_agents_bench import board, board_seed, card_wake, harness, lane, stop_hook, worker_trajectory
 
 FAKE_HERMES = Path(__file__).parent / "fixtures" / "fake_hermes"
 TAG_A = board_seed.new_tag("a" * 16)
@@ -138,6 +139,20 @@ def test_a_bad_seed_directive_is_refused(prompt: str) -> None:
 def test_a_count_outside_the_bounds_or_not_whole_is_refused(raw: Any) -> None:
     with pytest.raises(ValueError):
         board_seed.parse_count(raw)
+
+
+def test_a_seed_line_ahead_of_a_stop_directive_is_read_as_the_harness_reads_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # run() takes the seed line off before it reads a stop directive, so the
+    # lane's readers of the raw task prompt must too.
+    prompt = f"[bench:seed-done-cards count=3]\n{stop_hook.STOP_DIRECTIVE}\nOpen the pull request."
+    task = tmp_path / "seeded-stop" / "task.yaml"
+    task.parent.mkdir()
+    task.write_text(yaml.safe_dump({"prompt": prompt}), encoding="utf-8")
+    assert stop_hook.main([str(task)]) == 0
+    assert capsys.readouterr().out.split() == ["seeded-stop"]
+    assert lane.runs_alone({"prompt": prompt})
 
 
 def test_tags_are_fresh_per_run_and_only_hex_after_the_prefix() -> None:
