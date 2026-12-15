@@ -94,7 +94,9 @@ def _published_list(scratch: pathlib.Path, logs_root: str, runner) -> dict:
 
 def _graded(listed) -> tuple[str, list[str]]:
     """The graded release and cases of a list the publish periodic wrote; ValueError when it is not one."""
-    if not isinstance(listed, dict) or listed.get(vcl.OUT_SCHEMA) != vcl.SCHEMA_VERSION:
+    # bool is an int, and JSON true would equal schema 1.
+    schema = listed.get(vcl.OUT_SCHEMA) if isinstance(listed, dict) else None
+    if isinstance(schema, bool) or schema != vcl.SCHEMA_VERSION:
         raise ValueError(f"the published list is not a schema {vcl.SCHEMA_VERSION} list")
     release = listed.get(vcl.OUT_RELEASE)
     if not isinstance(release, str) or not vcl.RELEASE_RE.fullmatch(release) or listed.get(vcl.OUT_GRADED_RELEASE) != release:
@@ -102,6 +104,8 @@ def _graded(listed) -> tuple[str, list[str]]:
     cases = listed.get(vcl.OUT_CASES)
     if not isinstance(cases, list) or not all(isinstance(case, str) and case for case in cases):
         raise ValueError(f"the published list for {release} has no list of case ids")
+    if len(set(cases)) != len(cases):
+        raise ValueError(f"the published list for {release} names a case twice")
     return release, cases
 
 
