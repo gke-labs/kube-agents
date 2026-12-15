@@ -1,0 +1,113 @@
+# Why a GitHub Token Request Failed
+
+- **Author:** @Fuxiao-Gao
+- **Date:** 2026-12-15
+- **Status:** proposal for decision. Part of #7522 (epic #6342). No row of [§3](#3-the-proposal) is decided.
+- **Companions:** [`credential-isolation-design.md`](../credential-isolation-design.md#logging), "Logging", the rule for the output of the refresh helper; the site page [`token-minter.md`](../site/src/content/docs/deploy/token-minter.md), the setup of the token minter.
+
+## 1. Purpose and scope
+
+When the agent gets no GitHub token for a repository, a person cannot see the cause. The cause is in one log line of the credential broker. The answer that reaches the agent has the same text for each cause. The `PlatformAgent` has no condition for the two setup faults that an install made with Helm alone meets first: the token minter is off, and a repository has no minter policy.
+
+This design proposes three parts: a condition on the `PlatformAgent` for these two causes, a reason from a closed list in the broker's answer, and one part of a site page that lists each text of a failed pull request path. It builds nothing. The code, its tests and the site page follow after the review of this text. Each row of §3 is a proposal, and each one names the area of [`ownership.md`](../ownership.md) that owns the code.
+
+Beside one link from the credential isolation design, it edits no other text.
+
+Out of scope:
+
+- Repositories in more than one GitHub organization. The condition reports such a repository (row 3). Nothing here makes it work.
+- A change of the token minter itself.
+- A GitHub Enterprise Server host. Its write token has another credential strategy (`MintedWriteCredential`, which `agents/platform/scripts/providers/github/forge.py` picks for such a host), and this design does not change it.
+- Other forges. The minter issues GitHub App tokens only.
+
+## 2. What exists today
+
+Facts of `main` at `baa3396ff`. Each was read in the code or in the text that is named. Nothing was run.
+
+### The path of a token request
+
+- A version-control verb from the sandbox reaches the broker. `Binding.ensure` (`agents/platform/scripts/vcs_broker.py`) makes the credential current once for each request. On github.com the credential is a `BrokeredCredential`, and its `ensure` calls the broker's refresh.
+- `refresh_forge_credential` (`agents/platform/scripts/credential_proxy.py`) refuses a repository that the install does not manage before it starts a helper. For a managed repository it runs the helper `github_token_refresh.py` as a child process. The helper asks the token minter for a token.
+- A second door to the same refresh is the route `POST /v1/forge/refresh` (`_handle_forge_refresh`).
+
+### Where the cause is
+
+- A refresh that fails ends the helper with exit code 1 and one line of free text. Three of its texts: `Failed to connect to Minty at <URL>: <error>`, `Minty returned error (HTTP <code>): <body>`, and `Failed to retrieve Google OIDC token via gcloud after <seconds>s: <failures>`.
+- `_run_forge_helper` writes the broker's log line `github credential refresh exited 1: <detail>`. The detail is the last 1000 characters of the helper's stderr, redacted first. It then raises one text for each cause: `credential refresh failed`, or `credential refresh timed out` for a timeout.
+- So no layer above the helper holds the cause.
+
+### One cause, three texts
+
+| Caller                   | What it gets                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /v1/forge/refresh` | HTTP 502 with `"error": "credential refresh failed"` and `"code": "FORGE_TOKEN_REFRESH_FAILED"`.                                                                                                                                                                                                                                                                                                               |
+| A version-control verb   | `BrokeredCredential.ensure` (`providers/credentials.py`) logs the failure and does not raise: "The broker may already hold a valid token, in which case the verb about to run succeeds and a refusal would have been the only thing that failed." The verb then answers with what the forge or `git` says. With no answer that the broker recognises, the code is `FORGE_CALL_FAILED` (`providers/errors.py`). |
+| `gitops_preflight.py`    | Its probe is a version-control verb. The codes `FORGE_UNAUTHENTICATED`, `FORGE_FORBIDDEN` and `FORGE_NOT_FOUND` give the line `REPO_UNREACHABLE: <repo>: the broker could not read it (...)`. Each other code but `REPOSITORY_NOT_MANAGED` gives `BROKER_UNAVAILABLE: the broker, the forge or this sandbox could not answer for <repo> (...)`.                                                                |
+
+### The rule for the helper's output
+
+The comment in `_handle_forge_refresh`: "The helper's own stderr is the only place the refusal exists, and `refresh_forge_credential` has already logged it redacted. It must not travel in the response, which crosses back into the sandbox -- the reason code is what the caller acts on."
+
+Two unit tests in `agents/platform/scripts/test_credential_proxy_executor.py` hold it: `test_logs_broker_refusal_but_keeps_it_out_of_what_it_raises` and `test_a_failure_answers_a_reason_code_and_no_detail`. A search of `tests/conformance/` for `refresh`, `minter` and `minty` gives three lines, and none of them is on this rule.
+
+### The operator
+
+- The minter is a part of the chart: `githubMinter.enabled` in `charts/kube-agents/values.yaml`, with the default `false`. The operator learns of it from one read of the ConfigMap `github-token-minter-config`.
+- `syncGithubTokenMinterConfigMap` (`k8s-operator/internal/controller/platformagent_controller.go`) returns with no log line when that ConfigMap is absent, has no data or has no `default.yaml`.
+- For a repository in another organization, `minterBareRepos` writes one Info line, "skipping cross-org repository in minter policy sync; minter is scoped to primary org", and gives it no policy. `minterHeldEntries`, which the status uses, calls the same function with a logger that discards.
+- `Degraded` with the reason `MinterPruningHeld` reports entries of the lists that the sync cannot read. It names at most three, by list and index, "never by value: a hand-written clone URL can carry a credential, and the names reach the operator's log and the CR's status".
+- `ForgeConnected` (`usage_forge_connection.go`) comes from the broker's readings sweep. Its documented meaning gives the reason `Unauthorized` as "the forge refused the credential, or none could be had". It also says: "It names no repository, and the broker's log does." Its hint names the forge's credential and the GitHub App installation, and not the minter. It is removed while the sweep is off.
+
+### The docs
+
+- The site page for the minter says, for an install with Helm alone: "the minter is off by default", and "`helm install` without `--wait` shows no error: the minter does not become Ready, or each token request fails" ([Path 3](../site/src/content/docs/deploy/token-minter.md#path-3-helm-with-no-installer)).
+- A search of `docs/site` and `INSTALL.md` for `FORGE_CALL_FAILED`, `BROKER_UNAVAILABLE`, `FORGE_TOKEN_REFRESH_FAILED`, "credential refresh failed" and "Failed to connect to Minty" gives no line.
+- The nearest form of such a list is "Other answers" in the site page `install/gitlab.md`: three codes, each with its cause.
+
+## 3. The proposal
+
+Each row is open. "Area" is the row of `ownership.md` that owns the code.
+
+| #   | Point                                        | Proposal                                                                                                                                                                                                                                                                                                                                                                                                  | Other ways, and why they are not the proposal                                                                                                                                                                                                                            | Area                                               |
+| --- | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------- |
+| 1   | Where the two setup causes show              | A condition type of its own, `WriteTokenUnavailable`. It is `True` only in that state and removed otherwise, as `DataVolumeNotExpanded` is. Both status writers carry it. It does not change `Ready` or the phase.                                                                                                                                                                                        | A reason on `Degraded`: one reason shows at a time, by rank, so this one can hide another or hide behind it. More reasons on `ForgeConnected`: that condition comes from the broker's sweep and is removed with the sweep off; these two causes need no call to a forge. | Operator and install                               |
+| 2   | "The token minter is off"                    | The reason `MinterNotInstalled`, when the lists hold a github.com repository that the agent writes to, and the ConfigMap `github-token-minter-config` is absent or has no `default.yaml`. This is the test that the policy sync makes today. The message says what the operator read and names the site page.                                                                                             | A read of the minter Deployment: it is a new read for the operator. A minter that is installed and not ready shows through rows 4 and 5.                                                                                                                                 | Operator and install                               |
+| 3   | "The repository has no minter policy"        | The reason `RepositoryWithoutPolicy`, when the ConfigMap is there and a repository of `managed_repos` that the sync can read gets no policy. The message names the repository as `owner/repo` and the cause, such as "in another organization than `<primary>`". It names at most three and then a count, as `MinterPruningHeld` does. An entry that the sync cannot read stays with `MinterPruningHeld`. | Names by list and index for each entry: a person must then open the ConfigMap to find the repository. Question 1 of §6.                                                                                                                                                  | Operator and install                               |
+| 4   | How the broker learns the class of a failure | The helper ends with a different exit code for each class. The broker maps the exit code to one value of a closed list: `minter-unreachable`, `no-identity`, `minter-refused`, `unknown`. The broker reads no text of the helper for the answer. A timeout and each exit code with no entry are `unknown`.                                                                                                | A match on the helper's stderr in the broker: the body of the minter is a part of that text, so a body can read as another class, and the broker depends on the helper's words. One text for each cause, as today: line 2 of the issue stays open.                       | Credential proxy; Agent blueprints (the helper)    |
+| 5   | Where the reason shows                       | On the refresh route: a field `reason` beside `code`. On a version-control verb: `ensure` still does not raise. The binding keeps, for the request, that its refresh failed and the reason. When the verb then fails, its answer gets that fact and the reason beside the verb's own code. A verb that succeeds answers as today.                                                                         | The verb stops at the failed refresh: it then also stops a verb that works on the token that the broker holds, which is the reason that the code gives for "logged and not raised".                                                                                      | Credential proxy; Forge abstraction (`providers/`) |
+| 6   | The docs part                                | One part "Why the agent cannot open a pull request" in the site page `deploy/token-minter.md`: a table of each text, where it shows, and what it points to, in the form of "Other answers" in `install/gitlab.md`. It names the condition of rows 1 to 3 and the reasons of row 4.                                                                                                                        | A page of its own: the texts are few, and the minter page already owns the setup that most of them point to.                                                                                                                                                             | Documentation                                      |
+
+## 4. What crosses into the sandbox
+
+Today a code and a fixed text cross. With rows 4 and 5, one value of a closed list of four crosses too.
+
+These do not cross: the stderr and stdout of the helper, the status and the body of the minter, the URL of the minter, the text of an identity failure, and the text of an exception. They stay in the broker's log line, as today.
+
+The broker gives a reason only after its check that the install manages the repository. So a caller learns nothing about a repository that the install does not manage.
+
+The condition holds no URL, no token and no text of the helper. The operator computes it from the lists and from one ConfigMap.
+
+## 5. The orders of events
+
+1. An install with Helm alone, the minter off, one repository with the role `gitops`. The operator sets `WriteTokenUnavailable` with `MinterNotInstalled` in its first pass. A token request ends in the helper with no connection, and the reason is `minter-unreachable`.
+2. The minter is installed later. The condition goes at the next pass that reads the ConfigMap (question 3 of §6).
+3. The minter is on, and a repository of another organization is added. The condition has `RepositoryWithoutPolicy` and names the repository. For a verb on it, the refresh fails with `minter-refused`, and the verb runs on the token that the broker holds. Whatever code the forge gives, the answer also says that the refresh of this request failed, and why.
+4. The minter is installed and not ready, or it refuses for a cause that the operator cannot read. This design gives no condition for it. The reason of row 4 shows in the answer, and `ForgeConnected` reports as today.
+5. The refresh works and the forge refuses the write. The answer has no reason: the fault is with the repository itself. This is how a person tells the two apart.
+6. Two callers wait for one refresh. The broker hands a failure to a caller that queued before it (the failure memo in `_refresh_under_lock`), so the reason travels with that failure and both callers get the same value. The memo does not keep a timeout.
+7. A refresh fails and the verb succeeds on a token that the broker holds. The answer is as today, and the log line is as today.
+
+## 6. Open questions
+
+1. For a security approver (`OWNERS_ALIASES`): can the condition name a repository as `owner/repo`? The status is readable by each person who can read the `PlatformAgent`. The rule of today, by list and index, is for an entry that the sync cannot parse. Row 3 names only entries that it parsed.
+2. For a security approver: are the four values of row 4 acceptable in an answer that a model reads? They say which step of the token path failed for a managed repository.
+3. For the operator's owner: does a pass start when the minter ConfigMap appears or changes? This text did not read the watches of the controller.
+4. For the owners of the broker and of the forge layer: the name and the form of the fields of row 5, and whether the read mint and the sweep mint, which use the same helper, get the reason too.
+5. For a security approver: does the rule "nothing of the helper's output crosses" get a row in `tests/conformance/`? `AGENTS.md` puts security and permissions invariants there.
+6. Is the field of row 5 enough for line 2 of the issue, or do the line of `gitops_preflight.py` and the text of the version-control skill change too? Such a change is wording that a model reads, and the eval rule decides its case.
+
+## 7. Tests that the code step owes
+
+- The operator: a test for each reason of rows 2 and 3, and for the pass that removes the condition; a row in `condition_docs.go`, which `TestEveryWrittenConditionIsDocumented` asks for; the generated table of the CRD page.
+- The broker: for each exit code its value, and `unknown` for a code with no entry; a marker text in the helper's stderr that is in the log and in no answer, for the refresh route and for a failed verb. This extends the two tests of §2.
+- The helper: each class of failure ends with its exit code.

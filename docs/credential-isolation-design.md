@@ -1489,6 +1489,10 @@ passes the text through `redact_credentials` before bounding it, which blanks Gi
 JWT shapes. Extend that function rather than the exception if another credentialed subprocess
 needs the same treatment.
 
+A proposal for a reason from a closed list beside that reason code, and for a `PlatformAgent`
+condition for two setup causes of a failed token request, is
+[`designs/token-request-failure-reason.md`](designs/token-request-failure-reason.md).
+
 ## Verification
 
 CI and deployment tests should assert that:
