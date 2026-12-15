@@ -42,8 +42,8 @@
       "repository": "ghcr.io/gke-labs/kube-agents/k8s-operator",
       "tagPolicy": "release",
       "override": "OPERATOR_IMAGE",
-      "pulledBy": "The controller-manager Deployment.",
-      "description": "The Kubebuilder controller manager reconciling PlatformAgent resources."
+      "pulledBy": "The controller-manager Deployment. Where image volumes are unavailable, also the kube-agents-stager init container of the agent Pod with an AgentPlugin attached and of every profile worker pod that stages a persona or tools image.",
+      "description": "The Kubebuilder controller manager reconciling PlatformAgent resources, and stage, the static copier that stages plugin, persona and tools images into their pods."
     },
     {
       "name": "replay-proxy",
