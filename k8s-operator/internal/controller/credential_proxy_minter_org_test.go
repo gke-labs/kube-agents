@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -101,6 +102,33 @@ func TestARefusedGitHubScopeKeepsTheBrokersLiveGitHubOrg(t *testing.T) {
 		if got, _ := brokerEnvValue(env, "GITHUB_ORG"); got != "gke-labs" {
 			t.Errorf("%s: rendered GITHUB_ORG = %q, expected the held gke-labs", refused, got)
 		}
+	}
+
+	// Holding changes nothing in the template: the refused declaration's env
+	// names and the held value sit where the accepted declaration that
+	// rendered the live broker put them.
+	before := buildCredentialProxyEnvForPlugins(agentWith("https://github.com/gke-labs/infra"), nil, allBrokerCallersOwned, credentialProxyProfileConfig{})
+	after := buildCredentialProxyEnvForPlugins(refusedAgent, nil, allBrokerCallersOwned, credentialProxyProfileConfig{HeldGitHubOrg: "gke-labs"})
+	orgAt := func(env []corev1.EnvVar) int {
+		for i, e := range env {
+			if e.Name == "GITHUB_ORG" {
+				return i
+			}
+		}
+		return -1
+	}
+	if i, j := orgAt(before), orgAt(after); i < 0 || i != j || before[i] != after[j] {
+		t.Errorf("GITHUB_ORG at %d in the accepted render and %d while held, expected the same entry at the same place", i, j)
+	}
+	names := func(env []corev1.EnvVar) []string {
+		out := make([]string, 0, len(env))
+		for _, e := range env {
+			out = append(out, e.Name)
+		}
+		return out
+	}
+	if b, a := names(before), names(after); !reflect.DeepEqual(b, a) {
+		t.Errorf("the env names changed while held:\n accepted %v\n held     %v", b, a)
 	}
 
 	// A declaration that names the organization renders its own, whatever
