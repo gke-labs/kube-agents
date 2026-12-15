@@ -105,7 +105,8 @@ another resource whose name is one of the kinds' words counts as well.
 A help request passes, since kubectl then reads nothing. A raw read of their collections, which the
 broker's raw path rule admits for Config Connector groups, is parsed as JSON and redacted, and must
 name its kind. The JSON or YAML output of any other `get` or `wait` that names one of the kinds' API
-groups is redacted the same way, and a watch's JSON is read one object at a time. Output it can't
+groups is redacted the same way, and the JSON of a watch that only names a group (a watch on the kinds
+is refused) is read one object at a time. Output it can't
 read, or that was cut short, is withheld: the command's output is replaced by a note. For a read
 that only names a group, the note says so, since that output may hold none of the kinds.
 

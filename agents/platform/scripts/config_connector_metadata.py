@@ -841,16 +841,20 @@ def _yaml_loader() -> Any:
     Loader.add_constructor("tag:yaml.org,2002:merge", yaml.SafeLoader.construct_yaml_str)
 
     # A plain scalar shaped like a date that isn't one (`2001-99-99`) resolves
-    # to the timestamp tag, which SafeLoader can't build; it is the string
-    # kubectl printed. Only this tag can fail: the int and float tags resolve
-    # only on forms they build.
-    def timestamp(loader: Any, node: Any) -> Any:
-        try:
-            return yaml.SafeLoader.construct_yaml_timestamp(loader, node)
-        except ValueError:
-            return yaml.SafeLoader.construct_yaml_str(loader, node)
+    # to the timestamp tag, and `0b_` or `0x_` to the int tag, and SafeLoader
+    # can't build either. Each is the string kubectl printed. The float tag
+    # resolves only on forms it builds.
+    def or_string(construct: Any) -> Any:
+        def constructor(loader: Any, node: Any) -> Any:
+            try:
+                return construct(loader, node)
+            except ValueError:
+                return yaml.SafeLoader.construct_yaml_str(loader, node)
 
-    Loader.add_constructor("tag:yaml.org,2002:timestamp", timestamp)
+        return constructor
+
+    Loader.add_constructor("tag:yaml.org,2002:timestamp", or_string(yaml.SafeLoader.construct_yaml_timestamp))
+    Loader.add_constructor("tag:yaml.org,2002:int", or_string(yaml.SafeLoader.construct_yaml_int))
     return Loader
 
 
@@ -1449,7 +1453,8 @@ def _json_documents(output: str) -> list[str]:
     """The JSON documents in `output`, printed one after another.
 
     `kubectl wait -o json` prints each object it waited for on its own, with no
-    List around them, and `kubectl get --watch -o json` each object as it comes.
+    List around them, and `kubectl get --watch -o json` each object (or, with
+    `--output-watch-events`, each event) as it comes.
     """
     decoder = json.JSONDecoder()
     documents: list[str] = []
@@ -1538,6 +1543,7 @@ def kubectl_redact_output(
         # `wait` prints each object it waited for on its own, and a watch
         # (refused when the argv reaches the kinds) prints each object or event
         # as it comes: JSON documents one after another, each read on its own.
+        # An event (--output-watch-events) names no kind, so it is withheld.
         if output_format == "json" and (verb == KUBECTL_WAIT or flags.watch):
             documents = _json_documents(stdout)
             redacted_documents = [_redact_parsed(document, output_format, named=True) for document in documents]

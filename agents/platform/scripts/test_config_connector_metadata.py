@@ -1007,12 +1007,17 @@ class AllKindsTest(unittest.TestCase):
                 self.assertEqual(ccm.kubectl_redact_output(argv, json.dumps(CLUSTER), True), (note, "withheld"))
         self.assertNotEqual(ccm.WITHHELD_KUBECTL_OUTPUT, ccm.WITHHELD_KUBECTL_GROUP_OUTPUT)
 
-    def test_a_scalar_shaped_like_a_date_that_isnt_one_is_a_string(self):
+    def test_a_scalar_shaped_like_a_date_or_number_that_isnt_one_is_a_string(self):
         argv = kubectl("get", "ccx", "-o", "yaml")
         self.assertFalse(ccm.kubectl_reaches(argv))
-        kept = yaml.safe_dump(GROUP_CRD).replace("metadata:\n", "metadata:\n  note: 2001-99-99\n", 1)
-        self.assertIn("note: 2001-99-99\n", kept)
-        self.assertEqual(ccm.kubectl_redact_output(argv, kept, False), (kept, "kept"))
+        for scalar in ("2001-99-99", "0b_", "0x_", "-0b_"):
+            with self.subTest(scalar=scalar):
+                kept = yaml.safe_dump(GROUP_CRD).replace("metadata:\n", f"metadata:\n  note: {scalar}\n", 1)
+                self.assertIn(f"note: {scalar}\n", kept)
+                self.assertEqual(ccm.kubectl_redact_output(argv, kept, False), (kept, "kept"))
+        numbers = yaml.safe_dump(GROUP_CRD).replace("metadata:\n", "metadata:\n  a: 0x1f\n  b: 1_000\n", 1)
+        self.assertEqual(ccm.kubectl_redact_output(argv, numbers, False), (numbers, "kept"))
+        self.assertEqual(ccm._parsed_documents(numbers, "yaml")[0]["metadata"]["a"], 31)  # noqa: SLF001 - the reader under test
         planted = yaml.safe_dump(CLUSTER).replace("metadata:\n", "metadata:\n  note: 2001-99-99\n  day: 2001-02-03\n", 1)
         out, outcome = ccm.kubectl_redact_output(argv, planted, False)
         self.assertEqual(outcome, "redacted")
