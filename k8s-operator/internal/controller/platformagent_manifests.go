@@ -5210,8 +5210,9 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	// The organization the GitHub token minter is bound to, which the policy
 	// sync reads too (minterPrimaryOrg): the broker names a repository's owner
 	// to the minter as bound (gitops_workspace.registered_github_names).
-	// Reserved for the same reason, and unset where the sync would skip.
-	if org, skip := minterPrimaryOrg(agent); org != "" && skip == "" {
+	// Reserved for the same reason. While the declaration can't name it, the
+	// broker keeps the one it has, as the gateway and the policy sync do.
+	if org := brokerGitHubOrg(agent, profiles.HeldGitHubOrg); org != "" {
 		envVars = append(envVars, corev1.EnvVar{Name: "GITHUB_ORG", Value: org})
 	}
 	// Reserved for the same reason: a CR env entry must not point the broker
@@ -5437,6 +5438,17 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 	// (platformagent_tier_identity.go).
 	envVars = append(envVars, tierIdentityEnv(agent)...)
 	return envVars
+}
+
+// brokerGitHubOrg is the broker's GITHUB_ORG: the organization the minter
+// policy sync reads (minterPrimaryOrg), or, while the sync skips, the value
+// the live broker holds.
+func brokerGitHubOrg(agent *agentv1alpha1.PlatformAgent, held string) string {
+	org, skip := minterPrimaryOrg(agent)
+	if skip != "" {
+		return held
+	}
+	return org
 }
 
 // pinnedBase is one entry of CREDENTIAL_PROXY_PINNED_BASES.
