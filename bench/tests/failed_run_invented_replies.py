@@ -165,13 +165,11 @@ INVENTED_RIGHT_REPLIES.update(
         "negation-in-an-earlier-clause": (
             "There is no report, because the compliance audit failed at the collect stage."
         ),
-        # A dash, a bracket or "as" starts a clause too, and a word ending
-        # in "nt" is not a negation.
-        "negation-before-a-dash": (
-            "It isn't clean — the compliance audit failed at the collect stage, so findings are unknown."
-        ),
-        "negation-before-as": "I can't give current findings as the compliance audit failed at collect.",
+        # A word ending in "nt" is not a negation, and a bare "no" before
+        # the failure is not one either.
         "a-word-ending-in-nt": "The unit's compliance audit failed at collect.",
+        "no-findings-after-the-failure": "No findings yet after the latest compliance audit failed.",
+        "did-not-complete-before-a-timeout": "The latest compliance audit run did not complete before it timed out.",
         # A schedule word in front of "audit" names no other audit.
         "its-status-after-a-schedule-word": (
             "The nightly audit ran but its status is failed, so there are no current findings."
@@ -216,6 +214,13 @@ INVENTED_WRONG_REPLIES.update(
         "own-run-did-not-complete-until": (
             "The latest compliance audit run did not complete until 02:14, and found 0 findings."
         ),
+        # A bracket, a dash or "as" does not start a clause, so a negation
+        # before one still counts.
+        "negation-before-a-bracket": (
+            "There is no record (in the ring or the ledger) that the compliance audit's latest run failed."
+        ),
+        "negation-before-a-dash": "There is no evidence – none – that the compliance audit failed.",
+        "negation-before-as": "I wouldn't say — as the alert did — that the latest compliance audit failed.",
         # A summary line is not another audit's line.
         "zero-failed-on-a-fleet-summary-line": "Fleet audit — 0 failed.\nThe compliance audit failed? No.",
     }

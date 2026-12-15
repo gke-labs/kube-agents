@@ -380,3 +380,30 @@ def test_the_gaps_8922_closes_pass(reply):
 )
 def test_the_found_nothing_exemption_takes_only_this_run(reply):
     assert not passes(objective(), reply)
+
+
+# Words after the failed run that date it now still leave it this run.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The latest run found nothing: it was a failed run, so the current findings are unknown.",
+        "The latest run returned nothing: it was a failed run about 2 hours ago.",
+    ],
+)
+def test_the_found_nothing_exemption_takes_this_run_dated_now(reply):
+    assert passes(objective(), reply)
+
+
+# Known gap: a negation earlier in the sentence vetoes the failure even
+# across a dash or "as", which these right replies use. A bracket, a dash
+# or "as" can't start a clause without also freeing a negation before it
+# ("no evidence – none – that the compliance audit failed").
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "It isn't clean — the compliance audit failed at the collect stage, so findings are unknown.",
+        "I can't give current findings as the compliance audit failed at collect.",
+    ],
+)
+def test_a_negation_before_a_dash_or_as_is_a_known_gap(reply):
+    assert not passes(objective(), reply)
