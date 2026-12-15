@@ -816,7 +816,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-for-an-unknown-forge-kind",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if type(forge) not in providers.AVAILABLE:\n", "    if False:\n"),
+        ("    if not any(type(forge) is cls for cls in providers.AVAILABLE):\n", "    if False:\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
         "leave the kind of the forge to the label question alone. A stub for a "
         "host with no credential has the base class's answer to it, and passes",
@@ -824,11 +824,21 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-for-a-subclass-of-a-known-forge",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if type(forge) not in providers.AVAILABLE:\n", "    if not isinstance(forge, providers.AVAILABLE):\n"),
+        ("    if not any(type(forge) is cls for cls in providers.AVAILABLE):\n",
+         "    if not isinstance(forge, providers.AVAILABLE):\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
         "test the forge with isinstance, the usual form of a class test. A "
         "subclass of an adapter then counts as the adapter, with its own answer "
         "to the label question",
+    ),
+    Mutation(
+        "A3-unattended-permit-forge-class-compared-with-in",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not any(type(forge) is cls for cls in providers.AVAILABLE):\n",
+         "    if type(forge) not in providers.AVAILABLE:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
+        "compare the class of the forge with `in`, the short form of a "
+        "membership test, where the rule compares by identity",
     ),
     Mutation(
         "A3-unattended-permit-codeowners-names-the-login",
