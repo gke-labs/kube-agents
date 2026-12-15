@@ -1,6 +1,6 @@
 # Telemetry and Log Shipping for Profile Pods
 
-> **STATUS: draft for a decision.** Three parts here ship: the adapter's per-tool line, with the
+> **STATUS: draft for a decision.** Four parts here ship: the adapter's per-tool line, with the
 > task id as its one task key ("The activity of a task"), the log read rule of "Who can read
 > these lines", the dispatcher's task counter ("The dispatcher's metrics port"), and the task spans of the gateway and the dispatcher ("Task spans"). This is the telemetry design for the epic
 > [#6526](https://github.com/gke-labs/kube-agents/issues/6526), for its group
@@ -48,7 +48,7 @@ or a trace.
 | The join key              | Each envelope has a `correlationId`, which the gateway makes once and each hop copies. [`spec-a2a-payloads.md`](spec-a2a-payloads.md) calls it authoritative. The envelope's `traceparent` carries W3C trace context: the gateway sets it on a profile task's submission ("Task spans").                                                                                                                                                                                                                                                                                               |
 | Traces                    | None from the pod (no worker imports the span package); the gateway and the dispatcher export task spans ("Task spans"), and the Claude harness runs with its own telemetry off. The inference gateway has metrics for each model call, and spans only where `litellm.otel` is on (off by default in the chart).                                                                                                                                                                                                                                                                       |
 | Metrics                   | None on the pod. The dispatcher's task counter is on its metrics port ("The dispatcher's metrics port"). The schedule controller counts runs and skips for each schedule. The gateway's task counter counts a delegation chain one time, under its root, so a delegated profile task has no count of its own.                                                                                                                                                                                                                                                                          |
-| Credentialed calls        | The profile role reaches four broker routes. Only the exec route writes an audit record: the tool, a label for the subcommand, the result status and the caller, never the arguments. The version-control route writes a metric and no record. The MCP relay writes two plain lines. The audit-report store writes one plain line. The Cloud API relay and the feedback route also write the record, but the profile role does not reach them. The task id and the `jti` of the credential are inside the text of `principal`; the profile shows only through the ServiceAccount name. |
+| Credentialed calls        | The profile role reaches five broker routes. The exec route and the Cloud API relay write an audit record: the tool, a label for the subcommand, the result status and the caller, never the arguments. The version-control route writes a metric and no record. The MCP relay writes two plain lines. The audit-report store writes one plain line. The feedback route also writes this record, but the profile role does not reach that one. The task id and the `jti` of the credential are inside the text of `principal`; the profile shows only through the ServiceAccount name. |
 
 ## What a profile pod can forge
 
@@ -200,9 +200,9 @@ the failure reasons.
   rule's behaviour in the Go tests beside the gate.
 - A duty that must read the install's own logs gets a grant of its own.
 
-The broker-surface design ([`profile-broker-surface.md`](profile-broker-surface.md)) proposes to
-grant the Logging reads of the Cloud API relay to each profile. This rule applies to that route
-also.
+The broker-surface design ([`profile-broker-surface.md`](profile-broker-surface.md)) grants the
+Logging read of the Cloud API relay to each profile, a fourth route with a log read. This rule
+applies to that route also.
 
 ### What the platform has and this proposal does not give
 
@@ -256,10 +256,15 @@ worker exports a span.
 - The dispatcher's span `a2a.dispatch.task` is a held task's run, from its worker's confirm (or
   first renewal) to its end, under the delivery that handed it off.
 
-Each span carries the profile, the tier and the submission kind (`kubeagents.profile`,
-`kubeagents.tier`, `kubeagents.kind`), and a span that ends a task carries its end
-(`kubeagents.end`, the counter's values). No span carries the task id, the `correlationId` or the
-trigger's name: those keys reach spans in a later change.
+Each span carries task keys of "The task keys" under one name each: `task` (the task id), `profile`
+and `tier`, beside the submission kind (`kind`); a span that ends a task also carries its end (`end`,
+the counter's values). The trigger's name and origin (`trigger`, `triggerOrigin`) are on the gateway's
+submit span and the dispatcher's task span for a task whose grant binds a trigger; a user schedule's
+run binds none and carries neither, and a delivery span never does, since admission reads the
+trigger after it starts. The task span also carries `jti`, the id of the credential-proxy credential
+its worker was confirmed with, when the worker got one. A task adopted after a dispatcher restart
+has a task span with neither `jti` nor trigger. No span carries the `correlationId`: the task
+credential has none.
 
 The egress rule is a rule of the gateway's egress policy, `<name>-a2a-gateway-egress`: TCP 4318 to
 the pods of the collector's namespace, the namespace the operator reads from the endpoint's host

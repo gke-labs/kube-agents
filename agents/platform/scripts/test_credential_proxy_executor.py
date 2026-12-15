@@ -4344,6 +4344,12 @@ class ForgeRefreshExecutorTest(unittest.TestCase):
     """
 
     def setUp(self):
+        # Every mint names its repository as an entry registers it
+        # (credential_proxy.minter_repository_name); nothing is registered here, so
+        # each is named as it came.
+        registered = mock.patch("gitops_workspace.registered_github_names", return_value={})
+        registered.start()
+        self.addCleanup(registered.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         helpers = Path(self.temp_dir.name)

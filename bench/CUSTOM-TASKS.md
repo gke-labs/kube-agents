@@ -507,6 +507,18 @@ harness never completed an execution — they return `status: "error"`, which su
 so a `deployer: noop` task that relies on these must run without it — the noop deployer alone
 already skips provisioning.
 
+**Where the front door's own text sits in `final`.** Each delivered section opens with a
+header from `chat_shape.DELIVERED_HEADER`: `Result of delegated task <id>:`, `Question from
+delegated task <id>:`, `Artifact <name> produced by delegated task <id>:`, and `Acknowledgement
+from delegating task <id>:`. The delegating turn's own text leads, except on the inject door's
+platform route when the turn handed the ask to cards and a result was delivered. There it moves
+behind the delivered sections, under the acknowledgement header (`harness._lift_handoff_ack`).
+So a pattern that walks a section up to the next one stops at all four headers. A pattern about
+the front door's own text needs two forms in the same check: one anchored at `\A`, which walks the
+head up to the first header, and a twin anchored at `\nacknowledgement from delegating task
+\S+:\n`. `bench/tests/test_delivered_headers_in_case_patterns.py` fails a case that leaves a
+header out of a list or a head walk without its twin.
+
 ##### Grading a fleet audit
 
 Every fleet-audit SOP ends the run with **one line that deliberately restates nothing**; the
@@ -1272,5 +1284,5 @@ Everything above is in use in this directory: `kube_agents_bench/harness.py` and
 their stacks.
 
 That port-forward cannot reach an agent running under GKE Sandbox, so the harness needs either a
-standard-runtime install or a relay pre-opened on its local port ([README](README.md#sandboxed-installs)).
+standard-runtime install or a relay named by `AGENT_URL` ([README](README.md#sandboxed-installs)).
 If you model your own transport on it, `scripts/exec_tunnel.py` is the relay this repository uses.

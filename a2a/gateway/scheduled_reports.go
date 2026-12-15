@@ -201,6 +201,34 @@ type ScheduledReport struct {
 	// and cleared with its outcome: a record still posting with one older
 	// than scheduledPostStale lost its outcome, and is post_unknown.
 	PostStartedAt time.Time `json:"postStartedAt,omitzero"`
+	// Origin, Creator and Tier say whose run it was, for the readers that
+	// decide who may see it (#9345): Origin is the trigger's origin,
+	// lib.TriggerOriginBuiltin or lib.TriggerOriginUser, and a user
+	// schedule's run (TaskRef.ScheduledRun) carries its creator, the
+	// pseudonymous requester its turn ran as, and the creator's tier, both
+	// as pinned on its entry at mint. Empty on a record from before the
+	// fields, which the console's report read shows to no one: without its
+	// origin it can't be told from a user schedule's. A gateway from before
+	// the fields ignores them.
+	Origin  string         `json:"origin,omitempty"`
+	Creator *TaskRequester `json:"creator,omitempty"`
+	Tier    string         `json:"tier,omitempty"`
+}
+
+// setRunOwner fills the record's Origin, Creator and Tier from the run's
+// entry: a user schedule's run is user origin with its creator and tier;
+// any other trigger run takes its trigger's origin and names no creator.
+func (r *ScheduledReport) setRunOwner(ref TaskRef) {
+	if ref.ScheduledRun != "" {
+		r.Origin = lib.TriggerOriginUser
+		if ref.Requester != nil {
+			c := *ref.Requester
+			r.Creator = &c
+		}
+		r.Tier = ref.Tier
+		return
+	}
+	r.Origin = ref.TriggerOrigin
 }
 
 // truncateReport cuts text to scheduledTextMax bytes at a rune boundary and
@@ -405,6 +433,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		State: s.Status.State, Silent: silent, Text: truncateReport(text),
 	}
 	report.TriggerName = scheduledRunTriggerName(ref)
+	report.setRunOwner(ref)
 	// The run's own delivery, recorded on its entry at submit; the
 	// conversation's is the newest submission's, read only for an entry
 	// from before the field.
@@ -417,7 +446,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	// (scheduledRunStatus), so the reader finds this record.
 	report.JobKey = scheduledRunJobKey(rec, taskID)
 	key := scheduledReportKey(report.JobKey, taskID)
-	logArgs := []any{"jobKey", report.JobKey, "taskId", taskID, "conversation", rec.Key}
+	logArgs := []any{"jobKey", report.JobKey, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "conversation", rec.Key}
 	store := g.scheduledStore(ctx)
 
 	have, rev, err := store.get(key)
@@ -534,10 +563,10 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	var post homePost
 	var postErr error
 	if d.Mode == lib.ScheduleDeliveryThread {
-		post, postErr = g.postThreadDelivery(postCtx, route.reporter, route.channel, *d, report)
+		post, postErr = g.postThreadDelivery(postCtx, route.reporter, route.channel, *d, report, ref.CorrelationID)
 	} else {
 		canWait := try.redeliverable && report.Attempts+1 < scheduledPostAttempts && try.delivery < scheduledPostAttempts
-		post, postErr = g.postScheduledReport(postCtx, route, report, canWait)
+		post, postErr = g.postScheduledReport(postCtx, route, report, ref.CorrelationID, canWait)
 	}
 	cancel()
 	report.Attempts++
@@ -608,6 +637,9 @@ type scheduledStore struct {
 	g      *Gateway
 	ctx    context.Context
 	bucket string
+	// once makes each operation a single try: the event records' store,
+	// whose writes nothing waits on (eventStore).
+	once bool
 }
 
 func (g *Gateway) scheduledStore(ctx context.Context) scheduledStore {
@@ -616,7 +648,11 @@ func (g *Gateway) scheduledStore(ctx context.Context) scheduledStore {
 
 func (st scheduledStore) do(f func(ctx context.Context, kv jetstream.KeyValue) error) error {
 	var err error
-	for attempt := 0; attempt < kvRetryAttempts; attempt++ {
+	attempts := kvRetryAttempts
+	if st.once {
+		attempts = 1
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			// withRetry's linear backoff, cut short by the store's own
 			// deadline when it has one.
@@ -966,7 +1002,7 @@ func (g *Gateway) scopeHoldsNoCluster() bool {
 	if !idx.current || !freshWithin(doc.ResolvedAt, now, idx.bound) {
 		return false
 	}
-	listing, known := g.resolvedClusters(doc)
+	listing, known, _ := g.resolvedClusters(doc)
 	if !known {
 		return false
 	}

@@ -77,7 +77,7 @@ func TestACompletedRunWithNoStoredReportIsFailed(t *testing.T) {
 				t.Fatalf("status = %+v, want terminal, failed, reason %s, delivery %s", got, scheduledCauseNoStoredReport, scheduledStoredNoHome)
 			}
 			line := logs.String()
-			if !strings.Contains(line, "scheduled run ended without its report") || !strings.Contains(line, "cause="+scheduledCauseNoStoredReport) || !strings.Contains(line, "taskId="+taskID) {
+			if !strings.Contains(line, "scheduled run ended without its report") || !strings.Contains(line, "cause="+scheduledCauseNoStoredReport) || !strings.Contains(line, " task="+taskID) {
 				t.Fatalf("log = %s, want the no-report line naming the task and cause", line)
 			}
 		})

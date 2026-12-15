@@ -844,7 +844,7 @@ The lane loads only answers that a graded run of a night inside its 30-hour wind
 object that a later night only found already in the bucket never comes in on that night's record.
 The record also counts how many requests from graded runs got each answer, and the lane adds the
 counts of the nights in its window, except that a night that ran most of the anchor night's shards
-but lacks a conversation root the anchor night has (a prompt changed between them) gives, at a key the anchor produced, only the answers the
+but lacks a conversation root the anchor night's runs of the same shards have (a prompt changed between them) gives, at a key the anchor produced, only the answers the
 anchor produced too, unless none of those arrives ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#record-and-replay-the-replay-lane)).
 
 ### Prompts change often
@@ -1036,8 +1036,10 @@ before stage 3 of the rollout (turning replay on):
    into the same pool project as a running nightly can reach the nightly's proxy, or the LiteLLM
    behind it, with the Prow runner's `roles/container.admin`, and the nightly then publishes what
    they hold ("Who can write to the cache" names this). That doesn't matter while the lane only
-   measures. For presubmit replay (stage 3) it is accepted for the initial cases and tracked by
-   #9151; recording only on projects no presubmit can lease would close it. The periodic's Prow job, in `oss-test-infra`, runs daily
+   measures. For presubmit replay (stage 3) it is not settled:
+   [#9151](https://github.com/gke-labs/kube-agents/issues/9151) (presubmit jobs can reach every
+   eval pool project) tracks it, and until that is fixed the gap is accepted only for the initial
+   read-only cases. Recording only on projects no presubmit can lease would close it. The periodic's Prow job, in `oss-test-infra`, runs daily
    ([`docs/ci-pool-projects.md`](../../docs/ci-pool-projects.md), "The replay lane"). **Not
    built:** the merge copy job and a pull request's own saved answers. The estimate the decision rests on
    combines both: what replay saves per conversation (this lane) times how often pull request
