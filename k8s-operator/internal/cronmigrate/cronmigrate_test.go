@@ -21,9 +21,10 @@ import (
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
 )
 
-// The embedded ids are the two shipped rosters' ids.
-func TestBuiltinIDsMatchTheShippedRosters(t *testing.T) {
-	var want []string
+// The embedded entries are the two shipped rosters, as cron_job_template.py
+// compares a job: id, stripped prompt and script, skills.
+func TestBuiltinJobsMatchTheShippedRosters(t *testing.T) {
+	var want []builtinJob
 	for _, p := range []string{"agents/platform/cron/jobs.json", "agents/chat/defaults/cron/jobs.json"} {
 		data, err := os.ReadFile(filepath.Join("..", "..", "..", p))
 		if err != nil {
@@ -31,22 +32,33 @@ func TestBuiltinIDsMatchTheShippedRosters(t *testing.T) {
 		}
 		var roster struct {
 			Jobs []struct {
-				ID string `json:"id"`
+				ID     string   `json:"id"`
+				Prompt string   `json:"prompt"`
+				Skills []string `json:"skills"`
+				Skill  string   `json:"skill"`
+				Script string   `json:"script"`
 			} `json:"jobs"`
 		}
 		if err := json.Unmarshal(data, &roster); err != nil {
 			t.Fatal(err)
 		}
 		for _, j := range roster.Jobs {
-			want = append(want, j.ID)
+			skills := j.Skills
+			if skills == nil && j.Skill != "" {
+				skills = []string{j.Skill}
+			}
+			want = append(want, builtinJob{Roster: p, ID: j.ID, Prompt: strings.TrimSpace(j.Prompt), Skills: skills, Script: strings.TrimSpace(j.Script)})
 		}
 	}
-	var got []string
-	if err := json.Unmarshal(builtinJobIDsJSON, &got); err != nil {
+	var got []builtinJob
+	if err := json.Unmarshal(builtinJobsJSON, &got); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("builtin_job_ids.json is out of step with the shipped rosters: regenerate it from agents/platform/cron/jobs.json and agents/chat/defaults/cron/jobs.json\n got %v\nwant %v", got, want)
+	same := func(a, b builtinJob) bool {
+		return a.Roster == b.Roster && a.ID == b.ID && a.Prompt == b.Prompt && a.Script == b.Script && slices.Equal(a.Skills, b.Skills) && len(a.Skills) == len(b.Skills)
+	}
+	if !slices.EqualFunc(got, want, same) {
+		t.Fatalf("builtin_jobs.json is out of step with the shipped rosters: regenerate it from agents/platform/cron/jobs.json and agents/chat/defaults/cron/jobs.json (%d entries, want %d)", len(got), len(want))
 	}
 }
 
@@ -120,11 +132,13 @@ func withField(job, key, value string) string {
 
 func aBuiltinID(t *testing.T) string {
 	t.Helper()
-	var ids []string
-	if err := json.Unmarshal(builtinJobIDsJSON, &ids); err != nil || len(ids) == 0 {
-		t.Fatal("no built-in ids")
+	for id, entries := range builtinJobs() {
+		if len(entries) > 0 {
+			return id
+		}
 	}
-	return ids[0]
+	t.Fatal("no built-in ids")
+	return ""
 }
 
 // Each job the import must not create is skipped with its reason.
@@ -331,10 +345,10 @@ func TestRunningAgainCreatesNothing(t *testing.T) {
 	writeProfile(t, dir, "ops", string(jobsFileOf(userJob, withField(userJob, "id", `"second"`))))
 	cr := &fakeCreator{made: map[string]bool{}}
 	var first, second bytes.Buffer
-	if code := Run(context.Background(), dir, inputs(0), "", cr, &first); code != 0 {
+	if code, _ := Run(context.Background(), dir, inputs(0), "", cr, &first); code != 0 {
 		t.Fatalf("first run = %d:\n%s", code, first.String())
 	}
-	if code := Run(context.Background(), dir, inputs(0), "", cr, &second); code != 0 || !strings.Contains(second.String(), "0 created, 2 already there") {
+	if code, _ := Run(context.Background(), dir, inputs(0), "", cr, &second); code != 0 || !strings.Contains(second.String(), "0 created, 2 already there") {
 		t.Fatalf("second run = %d:\n%s", code, second.String())
 	}
 	if len(cr.made) != 2 {
@@ -350,7 +364,7 @@ func TestAFailedCreateFailsTheRun(t *testing.T) {
 	failing := scheduleName("ops", "nightly-drift")
 	cr := &fakeCreator{made: map[string]bool{}, fail: failing}
 	var out bytes.Buffer
-	if code := Run(context.Background(), dir, inputs(0), "", cr, &out); code != 1 || len(cr.made) != 1 || !strings.Contains(out.String(), "failed "+failing) {
+	if code, _ := Run(context.Background(), dir, inputs(0), "", cr, &out); code != 1 || len(cr.made) != 1 || !strings.Contains(out.String(), "failed "+failing) {
 		t.Fatalf("code %d, made %v:\n%s", code, cr.made, out.String())
 	}
 }
@@ -421,7 +435,7 @@ func TestAnObjectTheAPIServerRefusesIsSkippedNotRetried(t *testing.T) {
 	writeProfile(t, dir, "ops", string(jobsFileOf(userJob, withField(userJob, "id", `"second"`))))
 	cr := &fakeCreator{made: map[string]bool{}, invalid: scheduleName("ops", "nightly-drift")}
 	var out bytes.Buffer
-	if code := Run(context.Background(), dir, inputs(0), "", cr, &out); code != 0 || len(cr.made) != 1 || !strings.Contains(out.String(), "1 created, 0 already there, 1 skipped") {
+	if code, _ := Run(context.Background(), dir, inputs(0), "", cr, &out); code != 0 || len(cr.made) != 1 || !strings.Contains(out.String(), "1 created, 0 already there, 1 skipped") {
 		t.Fatalf("code %d, made %v:\n%s", code, cr.made, out.String())
 	}
 }
@@ -436,10 +450,71 @@ func TestAgentWrittenNamesCannotForgeLogLines(t *testing.T) {
 	// A profile directory name can hold a newline too.
 	writeProfile(t, dir, "p\ncreated user-from-dir", string(jobsFileOf(userJob)))
 	var out bytes.Buffer
-	Run(context.Background(), dir, inputs(0), "", &fakeCreator{made: map[string]bool{}}, &out)
+	_, _ = Run(context.Background(), dir, inputs(0), "", &fakeCreator{made: map[string]bool{}}, &out)
 	for _, line := range strings.Split(out.String(), "\n") {
 		if strings.HasPrefix(line, "created user-forged") || strings.HasPrefix(line, "fake") || strings.HasPrefix(line, "created user-from-dir") {
 			t.Fatalf("a forged log line:\n%s", out.String())
 		}
+	}
+}
+
+// A built-in is never imported, but one whose content is not this release's
+// template (an edit, or an older release's copy) is named in the result, so
+// an edit the person made is not lost unseen; the image's filled SOP pins
+// are not a difference.
+func TestADifferingBuiltinIsNamedInTheResult(t *testing.T) {
+	var pinned, plain builtinJob
+	for _, js := range builtinJobs() {
+		for _, j := range js {
+			switch {
+			case strings.Contains(j.Prompt, "{sop-line-count}"):
+				pinned = j
+			case j.Script == "" && plain.ID == "":
+				plain = j
+			}
+		}
+	}
+	job := func(b builtinJob, prompt string) string {
+		p, _ := json.Marshal(prompt)
+		sk, _ := json.Marshal(b.Skills)
+		return fmt.Sprintf(`{"id":%q,"schedule":{"kind":"cron","expr":"0 3 * * *"},"prompt":%s,"skills":%s}`, b.ID, p, sk)
+	}
+	reskilled := plain
+	reskilled.Skills = append(slices.Clone(plain.Skills), "my-own-skill")
+	jobs := []string{job(plain, plain.Prompt), job(plain, "My own version.")}
+	if pinned.ID != "" {
+		filled := strings.ReplaceAll(strings.ReplaceAll(pinned.Prompt, "{sop-line-count}", "412"), "{section-line-range}", "120-188")
+		jobs = append(jobs, job(pinned, filled))
+	}
+	dir := t.TempDir()
+	// Two profiles, so the same id appears once per file.
+	writeProfile(t, dir, "ops", string(jobsFileOf(jobs[0])))
+	// The same prompt and script with other skills differs too.
+	writeProfile(t, dir, "skills", string(jobsFileOf(job(reskilled, plain.Prompt))))
+	writeProfile(t, dir, "cluster", string(jobsFileOf(append([]string{jobs[1]}, jobs[2:]...)...)))
+	var out bytes.Buffer
+	code, res := Run(context.Background(), dir, inputs(0), "", &fakeCreator{made: map[string]bool{}}, &out)
+	if code != 0 || res.Created != 0 || !slices.Equal(res.DifferingBuiltins, []string{"cluster/" + plain.ID, "skills/" + plain.ID}) {
+		t.Fatalf("code %d, result %+v:\n%s", code, res, out.String())
+	}
+	if !strings.Contains(out.String(), "differs from this release's template") {
+		t.Errorf("the log does not name the differing built-in:\n%s", out.String())
+	}
+}
+
+// The result fits a pod's termination message, dropping names it must and
+// counting what it dropped.
+func TestTheResultFitsATerminationMessage(t *testing.T) {
+	r := Result{Created: 1}
+	for i := 0; i < 400; i++ {
+		r.DifferingBuiltins = append(r.DifferingBuiltins, fmt.Sprintf("profile-%03d/some-long-built-in-job-id", i))
+	}
+	b := r.JSON()
+	var back Result
+	if err := json.Unmarshal(b, &back); err != nil || len(b) > resultMaxBytes {
+		t.Fatalf("%d bytes: %v", len(b), err)
+	}
+	if back.Created != 1 || back.DifferingBuiltinsOmitted == 0 || len(back.DifferingBuiltins)+back.DifferingBuiltinsOmitted != 400 {
+		t.Errorf("result %d names, %d omitted", len(back.DifferingBuiltins), back.DifferingBuiltinsOmitted)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -70,28 +71,78 @@ var retiredBuiltinIDs = []string{
 	"github-issue-resolver", "first-run-quick-value-audit",
 }
 
-//go:embed builtin_job_ids.json
-var builtinJobIDsJSON []byte
+//go:embed builtin_jobs.json
+var builtinJobsJSON []byte
 
-// builtinJobIDs are the job ids the shipped rosters hold
-// (agents/platform/cron/jobs.json, agents/chat/defaults/cron/jobs.json).
-// A job with one is skipped by its id alone: the volume's copy tracks the
-// agent image of the pod's last start, which may be an older release than
-// this operator's, so its prompt may not match today's roster even when
-// nobody touched it, and importing it would duplicate a built-in.
-func builtinJobIDs() map[string]bool {
-	var ids []string
-	if err := json.Unmarshal(builtinJobIDsJSON, &ids); err != nil {
-		panic(fmt.Sprintf("cronmigrate: builtin_job_ids.json: %v", err))
+// builtinJob is a shipped roster entry (agents/platform/cron/jobs.json,
+// agents/chat/defaults/cron/jobs.json), with the prompt and script stripped.
+type builtinJob struct {
+	Roster string   `json:"roster"`
+	ID     string   `json:"id"`
+	Prompt string   `json:"prompt"`
+	Skills []string `json:"skills"`
+	Script string   `json:"script"`
+}
+
+// builtinJobs are the shipped roster entries by id, and the retired ids
+// with no entry. A job with one of these ids is skipped by its id alone:
+// the volume's copy tracks the agent image of the pod's last start, which
+// may be an older release than this operator's, so its prompt may differ
+// from today's roster even when nobody touched it, and importing it would
+// duplicate a built-in. The entry is kept to say when the job differs.
+func builtinJobs() map[string][]builtinJob {
+	var all []builtinJob
+	if err := json.Unmarshal(builtinJobsJSON, &all); err != nil {
+		panic(fmt.Sprintf("cronmigrate: builtin_jobs.json: %v", err))
 	}
-	set := map[string]bool{}
-	for _, id := range ids {
-		set[id] = true
+	byID := map[string][]builtinJob{}
+	for _, j := range all {
+		byID[j.ID] = append(byID[j.ID], j)
 	}
 	for _, id := range retiredBuiltinIDs {
-		set[id] = true
+		if _, ok := byID[id]; !ok {
+			byID[id] = nil
+		}
 	}
-	return set
+	return byID
+}
+
+// matchesTemplate is cron_job_template.py's rule: a shipped entry with
+// this id has the same stripped prompt and script and the same skills. The
+// SOP pins a prompt may hold are filled with numbers by the image build
+// (scripts/generate_sop_geography.py --fill), so each matches only the
+// shape the fill writes.
+func matchesTemplate(entries []builtinJob, j hermesJob, skills []string) bool {
+	for _, b := range entries {
+		bs, js := b.Skills, skills
+		if bs == nil {
+			bs = []string{}
+		}
+		if js == nil {
+			js = []string{}
+		}
+		if promptMatches(b.Prompt, strings.TrimSpace(j.Prompt)) && strings.TrimSpace(j.Script) == b.Script && slices.Equal(js, bs) {
+			return true
+		}
+	}
+	return false
+}
+
+var sopPins = map[string]string{
+	regexp.QuoteMeta("{sop-line-count}"):     `[0-9]+`,
+	regexp.QuoteMeta("{section-line-range}"): `[0-9]+-[0-9]+`,
+}
+
+func promptMatches(template, prompt string) bool {
+	if !strings.Contains(template, "{") {
+		return template == prompt
+	}
+	pattern := regexp.QuoteMeta(template)
+	for placeholder, shape := range sopPins {
+		pattern = strings.ReplaceAll(pattern, placeholder, shape)
+	}
+	re, err := regexp.Compile("^" + pattern + "$")
+	return err == nil && re.MatchString(prompt)
 }
 
 // Inputs is what the operator knows and the volume must not decide.
@@ -119,6 +170,10 @@ type Outcome struct {
 	Skipped string
 	// Notes are what the import changed or left out of an imported job.
 	Notes []string
+	// DifferingBuiltin is a skipped built-in whose content is not this
+	// release's template: an edit that is not migrated, so the result
+	// names it for the person (Result.DifferingBuiltins).
+	DifferingBuiltin bool
 }
 
 // File is one profile's cron/jobs.json, read whole.
@@ -133,7 +188,7 @@ type File struct {
 // order, applying the cap across the install. It never fails on a job or a
 // file: a bad file or job is an Outcome with a reason.
 func Plan(files []File, in Inputs) []Outcome {
-	builtins := builtinJobIDs()
+	builtins := builtinJobs()
 	profiles := map[string]bool{}
 	for _, p := range in.Profiles {
 		profiles[p] = true
@@ -205,7 +260,7 @@ func parseJobs(data []byte) ([]json.RawMessage, error) {
 	return bare, nil
 }
 
-func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles map[string]bool, builtins map[string]bool, seen map[string]bool) Outcome {
+func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles map[string]bool, builtins map[string][]builtinJob, seen map[string]bool) Outcome {
 	skip := func(id, why string) Outcome { return Outcome{Profile: profile, JobID: id, Skipped: why} }
 	var j hermesJob
 	if err := json.Unmarshal(raw, &j); err != nil {
@@ -223,8 +278,16 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 	if !skillsOK {
 		return skip(id, "its skills are not a list of names")
 	}
-	if builtins[id] {
-		return skip(id, "a built-in job's id (built-ins are the operator's; a person who edited one can create it again as their own)")
+	if entries, ok := builtins[id]; ok {
+		if entries != nil && !matchesTemplate(entries, j, skills) {
+			// Its content is not this release's template: edited, or from
+			// an older release. Either way it is not imported, and the
+			// result says so by name, so an edit is not lost unseen.
+			o := skip(id, "built-in "+strconv.Quote(id)+" differs from this release's template (edited, or from an older release) and was not migrated; create it again as your own schedule if you need the edit")
+			o.DifferingBuiltin = true
+			return o
+		}
+		return skip(id, "a built-in job (built-ins are the operator's)")
 	}
 	if j.NoAgent || strings.TrimSpace(j.Script) != "" {
 		return skip(id, "it runs a script, which a user schedule cannot")
