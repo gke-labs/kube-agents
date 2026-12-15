@@ -1016,6 +1016,7 @@ func TestBuildA2ANATSNetworkPolicy(t *testing.T) {
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "provision"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "kv-compact"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "bus-migration"},
+		{labelPartOf: a2aPartOf, a2aComponentLabel: "cap-raise"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "seed"},
 	}
 	// After the unconditional same-namespace pods, one namespace-crossing peer

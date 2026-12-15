@@ -7944,6 +7944,23 @@ spec:
                         ServiceAccountName is the Kubernetes Service Account
                         bound to the Deployment.
                       type: string
+                    tierIdentity:
+                      description: |-
+                        TierIdentity is the per-tier identity switch (#9489): with it Enabled,
+                        cluster commands run as each tier's own Kubernetes ServiceAccount on the
+                        target cluster, minted per command, instead of the broker's shared
+                        identity. Absent reads as Disabled.
+
+                        Enabled takes effect only once this release carries every piece it needs
+                        and the TierIdentityReady condition has been True once with it Enabled
+                        (the activation then holds across later generations);
+                        until then the condition says what is missing and nothing changes. Once
+                        active it stays on: a cluster or tier that stops passing has its commands
+                        refused, never sent on the shared identity.
+                      enum:
+                        - Disabled
+                        - Enabled
+                      type: string
                     workloadIdentityFederation:
                       description: |-
                         WorkloadIdentityFederation gives the credential proxy a GCP identity that
@@ -8654,6 +8671,33 @@ spec:
                         this cluster has no collector, so the agent runs with OTEL_SDK_DISABLED=true and
                         exports nothing; Default still means the GKE managed collector, and is what an
                         install gets when discovery is switched off or could not complete.
+                      type: string
+                  type: object
+                tierIdentity:
+                  description: |-
+                    TierIdentity is what the operator last observed of the per-tier
+                    identity switch (spec.security.tierIdentity). Absent while the switch is
+                    unset.
+                  properties:
+                    activatedGeneration:
+                      description: |-
+                        ActivatedGeneration is the generation at which the switch took effect:
+                        set the first time TierIdentityReady is True with tierIdentity Enabled,
+                        and cleared when it is Disabled or removed. While set, in a release that
+                        carries every piece tier identity needs, the components run with it on.
+                      format: int64
+                      type: integer
+                    brokerServiceAccountUniqueID:
+                      description: |-
+                        BrokerServiceAccountUniqueID is the numeric unique ID of the broker's
+                        Google service account, as the broker reports it. Target-cluster
+                        bindings name the account by this ID.
+                      type: string
+                    lastProbeTime:
+                      description: |-
+                        LastProbeTime is when the broker last ran its tier-identity probe, as
+                        it reports it.
+                      format: date-time
                       type: string
                   type: object
                 universeDomainSource:
