@@ -114,6 +114,12 @@ func main() {
 			os.Exit(code)
 		case "bus-hash":
 			os.Exit(busmigrate.HashMain(os.Args[2:], os.Stderr))
+		case "cap-raise":
+			// The cap bucket's age raise (#8958), a one-shot Job.
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			code := busmigrate.CapRaiseMain(ctx, os.Args[2:], os.Stderr)
+			stop()
+			os.Exit(code)
 		case cronmigrate.Subcommand:
 			// The one-time import of hand-made Hermes cron jobs (#5624).
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
