@@ -29,8 +29,8 @@ the module README, which links the upstream guide for doing it by hand).
 {{- fail (printf "githubMinter.enabled is set but platformAgent.integration declares no github forge (providers: %s); the GitHub token minter issues GitHub App tokens only" $providers) }}
 {{- end }}
 {{- $m := .Values.githubMinter }}
-{{- /* An image this project builds: the tag resolution of the web console, so an install pinned to an agent image of one commit gets the minter of that commit. A values file gives an integer tag as a float64, which toString would write with an exponent. */ -}}
-{{- $minterTagValue := $m.image.tag | default .Values.platformAgent.deployment.image.tag | default .Chart.AppVersion }}
+{{- /* An image this project builds, in an object the chart renders: its tag is the operator image's first, as for the cleanup hook, because a staged upgrade moves that tag with the chart and the agent's tag later, and a release older than this image has no minter at the agent's tag. Then the agent image's tag, so an install pinned to an agent image of one commit gets the minter of that commit. A values file gives an integer tag as a float64, which toString would write with an exponent. */ -}}
+{{- $minterTagValue := $m.image.tag | default .Values.operator.image.tag | default .Values.platformAgent.deployment.image.tag | default .Chart.AppVersion }}
 {{- $minterTag := ternary ($minterTagValue | int64 | toString) (toString $minterTagValue) (kindIs "float64" $minterTagValue) }}
 {{- $minterRepo := include "kube-agents.imageRepository" (dict "repository" $m.image.repository "registry" (include "kube-agents.imageRegistry" .)) }}
 {{- $org := required "githubMinter.org is required when githubMinter.enabled" $m.org }}

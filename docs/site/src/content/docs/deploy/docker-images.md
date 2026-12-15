@@ -107,7 +107,7 @@ Tagged with the release version; `:latest` is the newest release.
 | `a2a-dispatcher` | `ghcr.io/gke-labs/kube-agents/a2a-dispatcher` | release tag | `A2A_DISPATCHER_IMAGE` | The AgentProfile dispatcher Deployment the operator renders unless `operator.profileDispatcher.enabled` is `false`. |
 | `hermes-bridge` | `ghcr.io/gke-labs/kube-agents/hermes-bridge` | release tag | `A2A_BRIDGE_IMAGE` | The hermes-bridge sidecar the operator renders beside the agent container. The operator derives it from the agent image (registry and tag) when that image is the release platform-agent image by tag, else from the operator's release set, unless the override is set; a CR that declares its own hermes-bridge sidecar on spec.deployment.sidecars keeps it, and that sidecar's image is the CR's. |
 | `web-console` | `ghcr.io/gke-labs/kube-agents/web-console` | release tag | — | The web console Deployment the chart renders when webConsole.enabled is true, and nothing on a default install. The chart takes the tag from webConsole.image.tag, else the agent image's tag, else the chart's appVersion. |
-| `github-token-minter` | `ghcr.io/gke-labs/kube-agents/github-token-minter` | release tag | `GITHUB_MINTER_IMAGE` | The optional GitHub integration. The chart takes the tag from githubMinter.image.tag, else the agent image's tag, else the chart's appVersion. |
+| `github-token-minter` | `ghcr.io/gke-labs/kube-agents/github-token-minter` | release tag | `GITHUB_MINTER_IMAGE` | The optional GitHub integration. The chart takes the tag from githubMinter.image.tag, else the operator image's tag, else the agent image's tag, else the chart's appVersion. |
 
 ### Pulled by an install, built elsewhere
 

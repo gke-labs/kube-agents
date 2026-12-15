@@ -1101,11 +1101,11 @@ githubMinter:
   # minty compiled from the source of its upstream tag by this project
   # (deploy/github-token-minter/Dockerfile), so the image is one of the
   # project's own: global.imageRegistry rewrites it, and an empty tag is the
-  # agent image's tag, else the chart's appVersion. Keep the repository in
-  # step with images.json.
+  # operator image's tag, else the agent image's tag, else the chart's
+  # appVersion. Keep the repository in step with images.json.
   image:
     repository: ghcr.io/gke-labs/kube-agents/github-token-minter
-    tag: "" # defaults to platformAgent.deployment.image.tag, else Chart.appVersion
+    tag: "" # defaults to operator.image.tag, else platformAgent.deployment.image.tag, else Chart.appVersion
     pullPolicy: IfNotPresent
   replicaCount: 2
   # Sized from Cloud Monitoring history at 5-minute resolution: a week on the

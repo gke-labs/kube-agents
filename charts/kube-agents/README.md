@@ -722,7 +722,8 @@ see the [Token minter guide](https://gke-labs.github.io/kube-agents/deploy/token
 The image is `github-token-minter`, which this project builds: minty compiled
 from upstream's source with newer Go modules than upstream's own image. It
 renders like the other first-party images: `githubMinter.image.tag` empty
-takes the agent image's tag, else the chart's `appVersion`, and
+takes the operator image's tag, else the agent image's tag, else the chart's
+`appVersion`, and
 `global.imageRegistry` moves it to a mirror.
 
 When the GitHub forge in `platformAgent.integration.forges` is at a GitHub

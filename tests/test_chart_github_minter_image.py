@@ -6,8 +6,11 @@ of a release. So its reference follows the rules of those images and not the
 rules of an image the project does not build:
 
 - the repository is the `images.json` entry's, and the tag is
-  `githubMinter.image.tag`, else the agent image's tag, else the chart's
-  appVersion;
+  `githubMinter.image.tag`, else the operator image's tag, else the agent
+  image's tag, else the chart's appVersion. The operator image's tag is
+  first because a staged upgrade moves it with the chart, and the agent
+  image's tag later: a release older than this image has no minter at the
+  agent image's tag;
 - `global.imageRegistry` moves it to the mirror under the entry's name, which
   is where `make mirror-images` writes it, and
   `global.thirdPartyImageRegistry` does not move it;
@@ -53,6 +56,7 @@ _THIRD_PARTY_MIRROR = "registry.example.invalid/third-party"
 _OWN_REPOSITORY = "registry.example.invalid/own/minter"
 _AGENT_TAG = "v7.7.7"
 _OWN_TAG = "v9.9.9"
+_OPERATOR_TAG = "v8.8.8"
 _INTEGER_TAG = 20261201
 
 
@@ -101,6 +105,22 @@ class GithubMinterImageTest(unittest.TestCase):
     def test_the_tag_follows_the_agent_image(self):
         image = _minter_image("--set", f"platformAgent.deployment.image.tag={_AGENT_TAG}")
         self.assertEqual(image, f"{self.repository}:{_AGENT_TAG}")
+
+    def test_the_operator_tag_wins_over_the_agent_image(self):
+        """The state after `upgrade.sh --upgrade-mode=operator`: a new operator tag, the earlier agent tag."""
+        image = _minter_image(
+            "--set", f"operator.image.tag={_OPERATOR_TAG}",
+            "--set", f"platformAgent.deployment.image.tag={_AGENT_TAG}",
+        )
+        self.assertEqual(image, f"{self.repository}:{_OPERATOR_TAG}")
+
+    def test_its_own_tag_wins_over_the_operator_and_agent_images(self):
+        image = _minter_image(
+            "--set", f"operator.image.tag={_OPERATOR_TAG}",
+            "--set", f"platformAgent.deployment.image.tag={_AGENT_TAG}",
+            "--set", f"githubMinter.image.tag={_OWN_TAG}",
+        )
+        self.assertEqual(image, f"{self.repository}:{_OWN_TAG}")
 
     def test_its_own_tag_wins_over_the_agent_image(self):
         image = _minter_image(
