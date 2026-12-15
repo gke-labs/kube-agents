@@ -60,6 +60,10 @@ QUOTA_WINDOW_SECONDS = 3600.0
 # one where it has several.
 QUOTA_RESOURCE_CORE = "core"
 
+# The code of `ProposalStateUnread`: an adapter cannot read a state of a
+# proposal that the proposal rule of an unattended write asks for.
+PROPOSAL_STATE_UNREAD_CODE = "PROPOSAL_STATE_UNREAD"
+
 # The batch listing (`batch-list`): one question asked of several repositories
 # in one request. A request asks one shape.
 BATCH_ISSUES_UPDATED = "issues-updated"
@@ -125,6 +129,7 @@ __all__ = [
     "ForgeUnsupported",
     "IdentityUnknown",
     "LabelsUnsupported",
+    "ProposalStateUnread",
     "QuotaReading",
     "StubForge",
     "WorkspaceError",
@@ -300,6 +305,26 @@ class IdentityUnknown(WorkspaceError):
             "token that can read its own account.",
             status=502,
             code="FORGE_IDENTITY_UNKNOWN",
+        )
+
+
+class ProposalStateUnread(WorkspaceError):
+    """A forge adapter cannot read a state of a proposal that an unattended write depends on.
+
+    Raised by `Forge.branch_proposals` and `Forge.proposal_armed_states`: by
+    the base class for a forge that builds neither, and by an adapter for an
+    answer that it cannot read. Not `ForgeUnsupported`: the broker reads that
+    as "this forge has nowhere to ask" and then compares nothing, and a state
+    that is not read refuses the write. Its own code, apart from a forge call
+    that failed, which keeps the forge's own status. The broker's rule answers
+    it to the caller as its own refusal, `vcs_broker.ProposalStateRefused`.
+    """
+
+    def __init__(self, forge: str, what: str) -> None:
+        super().__init__(
+            f"{forge} cannot read {what}, so a write that depends on it is refused.",
+            status=403,
+            code=PROPOSAL_STATE_UNREAD_CODE,
         )
 
 
@@ -899,6 +924,45 @@ class Forge:
     def branch_protection(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         """Read branch protection, rulesets, and repository auto-merge setting for `payload["branch"]`."""
         return self._unsupported("branch-protection")
+
+    # -- the reads of the proposal rule of an unattended write -------------------
+    #
+    # Not verbs, and no reading of the sweep: no route serves them and no
+    # forge lists them in `verbs`. The broker's rule for an unattended
+    # `publish` or `proposal-update` asks them
+    # (docs/designs/unattended-write-permit.md, row 8). Each one raises
+    # `ProposalStateUnread` for a thing that it cannot read and never answers a
+    # default: an answer of the forge that has another form than the expected
+    # one is "not read". A forge that builds neither inherits the refusal, and
+    # so does a stub.
+
+    def branch_proposals(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """The proposals of `repo` whose head is `payload["branch"]`.
+
+        `proposals`: each open one, and each closed one that is not merged, as
+        `number` and `state` ("open" or "closed"). An empty list says that the
+        branch has none. It raises for an answer that is no list, for a row
+        whose head or whose merged state is not read, and for a list that is
+        full or cut.
+        """
+        raise ProposalStateUnread(self.name, "the proposals of a branch")
+
+    def proposal_armed_states(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """Four states of proposal `payload["number"]`, each read from the forge.
+
+        The answer has all four keys. `labels`: the names of its labels, as a
+        list. `approvingReview`: a review of the full list is submitted,
+        approves and is not dismissed; an approval of an older head counts.
+        `autoMerge`: the forge's own auto-merge. `mergeQueue`: the forge's
+        merge queue. Each of the three is exactly True or False.
+
+        It raises for each of the four that it cannot read. A part of an
+        answer is no answer: a list of reviews that is cut raises, and so do
+        labels that are absent or that are no list of names. A state whose
+        read the adapter does not build raises too, also when its forge has no
+        such feature: no state is a constant.
+        """
+        raise ProposalStateUnread(self.name, "the states of a proposal")
 
 
 class StubForge(Forge):
