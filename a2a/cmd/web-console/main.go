@@ -505,7 +505,10 @@ type server struct {
 	cfg config
 	// identity checks the ingress gateway's login token on a listed host;
 	// nil without webConsole.gateway.identityToken. See identitytoken.go.
-	identity      *tokenVerifier
+	identity *tokenVerifier
+	// door sends turns on the console door (consoledoor.go); nil keeps them
+	// on the agent API door.
+	door          *consoleDoor
 	client        *http.Client
 	createTimeout time.Duration
 
@@ -985,6 +988,10 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.release(sid)
+	if s.door != nil && !agentSession {
+		s.doorTurn(w, r, sid, msg)
+		return
+	}
 
 	created := false
 	beforeID, exists := s.latestMessageID(r.Context(), sid)
@@ -1601,6 +1608,10 @@ func main() {
 		}
 		go s.identity.warm(context.Background())
 	}
+	if s.door, err = newConsoleDoorFromEnv(); err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	defer s.door.close()
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.ListenPort,
