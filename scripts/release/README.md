@@ -425,7 +425,7 @@ not built by that workflow. Its runs on `main` go one at a time, the newest wait
 a burst of merges skips the commits between its first and last, which get no commit-tagged images
 there. Its `latest` job, which runs one at a time (`queue: max`), points the
 `latest` tag of `replay-proxy`, `pubsub-platform` and `gke-stockout-investigator` there at the head
-of `main`, whatever order the runs end in; the other four get `latest` from their Cloud Build
+of `main`, whatever order the runs end in; the other five get `latest` from their Cloud Build
 config, as a build cache.
 
 The repository variable `ADDITIONAL_RELEASE_REGISTRY_PREFIX` names a second registry the release

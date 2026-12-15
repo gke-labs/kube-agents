@@ -251,7 +251,7 @@ image_from_inventory = $(shell jq -r --arg n "$(1)" '.images[] | select(.name ==
 LITELLM_IMAGE ?= $(call image_from_inventory,litellm)
 # The GitHub token minter is an image this project builds, so its inventory
 # entry has a repository and no tag: the tag is VERSION, as for IMG.
-repository_from_inventory = $(shell jq -r --arg n "$(1)" '.images[] | select(.name == $$n) | .repository' "$(IMAGES_JSON)" 2>/dev/null)
+repository_from_inventory = $(shell jq -r --arg n "$(1)" '.images[] | select(.name == $$n) | .repository // empty' "$(IMAGES_JSON)" 2>/dev/null)
 GITHUB_MINTER_REPOSITORY := $(call repository_from_inventory,github-token-minter)
 GITHUB_MINTER_IMAGE ?= $(if $(GITHUB_MINTER_REPOSITORY),$(GITHUB_MINTER_REPOSITORY):$(VERSION))
 HINDSIGHT_API_IMAGE ?= $(call image_from_inventory,hindsight-api)
@@ -309,9 +309,26 @@ deploy-inference-replay: kustomize ## Deploy Inference Replay proxy integration.
 undeploy-inference-replay: kustomize ## Undeploy Inference Replay proxy integration.
 	$(KUSTOMIZE) build config/integrations/inference-replay/base | envsubst '$$NAMESPACE $$REPLAY_IMAGE' | kubectl delete --ignore-not-found=$(ignore-not-found) -n $${NAMESPACE:-kubeagents-system} -f -
 
-.PHONY: deploy-github
-deploy-github: kustomize ## Deploy GitHub integration.
+.PHONY: check-github-minter-image
+check-github-minter-image: ## Refuse a mutable image tag in GITHUB_MINTER_IMAGE for deploy-github (ALLOW_MUTABLE_IMG=1 overrides).
 	$(call require-var,GITHUB_MINTER_IMAGE,images.json)
+	@ref='$(GITHUB_MINTER_IMAGE)'; \
+	case "$$ref" in *@sha256:*) exit 0 ;; esac; \
+	tag="$${ref##*:}"; \
+	case "$$tag" in "$$ref"|*/*) tag="" ;; esac; \
+	mutable=""; \
+	if [ -z "$$tag" ]; then mutable="an untagged reference"; fi; \
+	for t in $(MUTABLE_IMAGE_TAGS); do [ "$$tag" = "$$t" ] && mutable="the floating tag ':$$t'"; done; \
+	if [ -n "$$mutable" ] && [ "$(ALLOW_MUTABLE_IMG)" != "1" ]; then \
+	  echo "ERROR: GITHUB_MINTER_IMAGE=$$ref is $$mutable. Its default is the images.json repository at" >&2; \
+	  echo "       VERSION, and VERSION is '$(VERSION)'. Name a release: VERSION=<release tag>, or" >&2; \
+	  echo "       GITHUB_MINTER_IMAGE=<registry>/github-token-minter:<release tag>. Or set" >&2; \
+	  echo "       ALLOW_MUTABLE_IMG=1 for a cluster you will throw away." >&2; \
+	  exit 1; \
+	fi
+
+.PHONY: deploy-github
+deploy-github: kustomize check-github-minter-image ## Deploy GitHub integration.
 	$(KUSTOMIZE) build config/integrations/github | envsubst '$$NAMESPACE $$PROJECT_ID $$REGION $$CLUSTER_NAME $$KMS_KEYRING $$KMS_KEY $$KMS_KEY_VERSION $$KMS_LOCATION $$GITHUB_ORG $$GITHUB_REPO $$GITHUB_MINTER_KSA_NAME $$GITHUB_MINTER_GSA_NAME $$PLATFORM_AGENT_GSA_NAME $$GITHUB_MINTER_IMAGE' | kubectl apply -n $${NAMESPACE:-kubeagents-system} -f -
 
 .PHONY: undeploy-github

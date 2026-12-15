@@ -46,6 +46,8 @@ _INSTALLER_CLONE = re.compile(
     r"git clone\b[^\n]*?--branch (\S+)(?: \\\n)?[^\n]*?\$\{?MINTY_CLI_REPO_URL\b"
 )
 _INSTALLER_CLONE_TAGS = ("${MINTY_CLI_GIT_TAG}", '"$MINTY_CLI_GIT_TAG"')
+# Directories the scan of the tree leaves out, by a part of the path below the root.
+_SKIPPED_DIRS = ("node_modules", ".git", ".claude", ".terraform")
 # The clones of install.sh: two it prints for a person, one it runs.
 _INSTALLER_CLONE_COUNT = 3
 
@@ -94,7 +96,7 @@ class MintyCliTagTest(unittest.TestCase):
         for pattern in ("*.md", "*.mdx", "*.sh", "*.tf"):
             for path in _REPO_ROOT.rglob(pattern):
                 rel = path.relative_to(_REPO_ROOT).as_posix()
-                if rel in known or any(part in ("node_modules", ".git", ".claude", ".terraform") for part in path.parts):
+                if rel in known or any(part in _SKIPPED_DIRS for part in path.relative_to(_REPO_ROOT).parts):
                     continue
                 if clone_tags(path.read_text(errors="replace")):
                     others.append(rel)

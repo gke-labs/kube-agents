@@ -1330,6 +1330,8 @@ export GITHUB_REPO="your-github-repo"
 export GITHUB_MINTER_KSA_NAME="kubeagents-github-minter"
 export GITHUB_MINTER_GSA_NAME="kubeagents-github-minter-gsa"
 export PLATFORM_AGENT_GSA_NAME="kubeagents-platform-gsa"
+# The minter image of the release you install; the target refuses a floating tag.
+export GITHUB_MINTER_IMAGE="ghcr.io/gke-labs/kube-agents/github-token-minter:<RELEASE_VERSION>"
 make deploy-github
 ```
 
