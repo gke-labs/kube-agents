@@ -1872,11 +1872,28 @@ func a2aTierMembershipEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	}
 	entries := make([]string, 0, len(agent.Spec.Tiers.Membership))
 	seen := map[string]bool{}
+	// The gateway has a console login check only when the operator renders
+	// one: a setting a2aConsoleIdentityEnv refuses (bad jwks, a port other
+	// than 443, a cluster-local host) is no check, so console entries are
+	// left out then too.
+	consoleEnv, _ := a2aConsoleIdentityEnv(agent)
+	consoleLoginChecked := consoleEnv != nil
 	for _, m := range agent.Spec.Tiers.Membership {
-		if key := tierMemberKey(m); !seen[key] {
-			seen[key] = true
-			entries = append(entries, m.Backend+":"+m.User+"="+m.Tier)
+		key := tierMemberKey(m)
+		if seen[key] {
+			continue
 		}
+		seen[key] = true
+		// A console person is the login token's subject, which the gateway
+		// keys under its login check's issuer (#9346). With no check, no
+		// console turn is verified as anyone, so the entry is left out.
+		if m.Backend == consoleMemberBackend && (!consoleLoginChecked || !consoleMemberUsable(m.User)) {
+			continue
+		}
+		entries = append(entries, m.Backend+":"+m.User+"="+m.Tier)
+	}
+	if len(entries) == 0 {
+		return nil
 	}
 	return []corev1.EnvVar{{Name: a2aTierMembershipEnvVar, Value: strings.Join(entries, ",")}}
 }

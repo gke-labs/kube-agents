@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/nats-io/nats.go"
 
@@ -194,6 +195,30 @@ type ConsoleInFrame struct {
 // consolePersonPrefix marks a console AuthorID that names a verified person,
 // apart from the shared consoleAuthor.
 const consolePersonPrefix = "console-person:"
+
+// consolePersonID is a verified console person's id: the token's issuer and
+// subject, which is unique only within its issuer, so the same subject from
+// another issuer is another person (#9346). An issuer holds no whitespace
+// (the CRD's https pattern), so one space separates the two.
+func consolePersonID(issuer, subject string) string {
+	return issuer + " " + subject
+}
+
+// consoleSubjectUsable reports whether a verified token's subject can name a
+// person: non-empty, with no whitespace or control characters, so no two
+// subjects read as one person and a membership entry, which can't hold
+// them, names it exactly.
+func consoleSubjectUsable(subject string) bool {
+	if subject == "" {
+		return false
+	}
+	for _, r := range subject {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
 
 // consoleIdentityTimeout bounds one token check, a key fetch included.
 const consoleIdentityTimeout = 15 * time.Second
@@ -617,14 +642,14 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), consoleIdentityTimeout)
 		subject, err := a.identity.Verify(ctx, f.Token)
 		cancel()
-		if err != nil || subject == "" {
+		if err != nil || !consoleSubjectUsable(subject) {
 			a.log.Warn("console frame dropped", "reason", "login token", "conversation", conversation, "messageId", f.MessageID, "err", err)
 			// msg, not an empty message: Run posts the notice to
 			// msg.Conversation, as the oversize refusal below does.
 			return msg, "⚠️ your login could not be checked, so this message was not sent; reload the page to sign in again", false
 		}
-		msg.ConsolePerson = subject
-		msg.AuthorID = consolePersonPrefix + subject
+		msg.ConsolePerson = consolePersonID(a.identity.Issuer(), subject)
+		msg.AuthorID = consolePersonPrefix + msg.ConsolePerson
 	}
 	if parts[3] == consoleConfirmSuffix {
 		msg.Intent = IntentConfirm

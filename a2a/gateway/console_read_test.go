@@ -35,6 +35,8 @@ var crPS = NewPseudonymizer([]byte("console-read-salt"))
 type crKeys struct {
 	key *rsa.PrivateKey
 	v   *identitytoken.Verifier
+	// cfg is the setting v was built from, for a rig's gateway.
+	cfg *ConsoleIdentityConfig
 }
 
 func newCRKeys(t *testing.T) *crKeys {
@@ -47,11 +49,12 @@ func newCRKeys(t *testing.T) *crKeys {
 	doc, _ := json.Marshal(map[string]any{"keys": []map[string]any{
 		{"kty": "RSA", "kid": crKid, "n": enc(k.N.Bytes()), "e": enc(big.NewInt(int64(k.E)).Bytes())},
 	}})
-	v, err := newConsoleIdentityVerifier(&ConsoleIdentityConfig{Config: identitytoken.Config{Issuer: crIssuer, Audiences: []string{crAudience}, JWKS: doc}}, slog.Default())
+	cfg := &ConsoleIdentityConfig{Config: identitytoken.Config{Issuer: crIssuer, Audiences: []string{crAudience}, JWKS: doc}}
+	v, err := newConsoleIdentityVerifier(cfg, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &crKeys{key: k, v: v}
+	return &crKeys{key: k, v: v, cfg: cfg}
 }
 
 func (k *crKeys) token(t *testing.T, sub string, claims map[string]any) string {
@@ -73,7 +76,7 @@ func (k *crKeys) token(t *testing.T, sub string, claims map[string]any) string {
 }
 
 func crPerson(sub string) *TaskRequester {
-	return &TaskRequester{Backend: consoleBackend, Subject: requesterSubject(crPS, consoleBackend, consolePersonPrefix+sub)}
+	return &TaskRequester{Backend: consoleBackend, Subject: requesterSubject(crPS, consoleBackend, consolePersonPrefix+consolePersonID(crIssuer, sub))}
 }
 
 type fakeConsoleReader struct {
@@ -220,7 +223,7 @@ func TestTheConsoleReadRefusesWithoutAGoodToken(t *testing.T) {
 func TestAConsoleConversationIsOwnedByItsFirstVerifiedTurnAlone(t *testing.T) {
 	g := &Gateway{ps: crPS, log: slog.Default()}
 	verified := func(sub string) InboundMessage {
-		return InboundMessage{Backend: consoleBackend, ConsolePerson: sub, AuthorID: consolePersonPrefix + sub}
+		return InboundMessage{Backend: consoleBackend, ConsolePerson: consolePersonID(crIssuer, sub), AuthorID: consolePersonPrefix + consolePersonID(crIssuer, sub)}
 	}
 	shared := InboundMessage{Backend: consoleBackend, AuthorID: consoleAuthor}
 
@@ -266,7 +269,7 @@ func TestTheConsoleAdapterAttributesAFrameOnlyToAVerifiedToken(t *testing.T) {
 	}
 	a.SetIdentityVerifier(keys.v)
 	msg, _, ok = a.inbound(frame(keys.token(t, "alice", nil)))
-	if !ok || msg.ConsolePerson != "alice" || msg.AuthorID != consolePersonPrefix+"alice" {
+	if !ok || msg.ConsolePerson != consolePersonID(crIssuer, "alice") || msg.AuthorID != consolePersonPrefix+consolePersonID(crIssuer, "alice") {
 		t.Fatalf("a good token: ok=%v person=%q author=%q", ok, msg.ConsolePerson, msg.AuthorID)
 	}
 	msg, notice, ok := a.inbound(frame(other.token(t, "alice", nil)))
@@ -292,10 +295,10 @@ func TestAVerifiedConsoleTurnOwnsItsConversationThroughTheTurnPath(t *testing.T)
 	conv := "console:" + crTokenA
 	turn := func(sub, id string) InboundMessage {
 		return InboundMessage{Conversation: conv, Backend: consoleBackend, Kind: "dm",
-			AuthorID: consolePersonPrefix + sub, ConsolePerson: sub, MessageID: id, Text: "hello from " + sub}
+			AuthorID: consolePersonPrefix + consolePersonID(crIssuer, sub), ConsolePerson: consolePersonID(crIssuer, sub), MessageID: id, Text: "hello from " + sub}
 	}
 	r.adapter.inbox <- turn("alice", "m1")
-	alice := TaskRequester{Backend: consoleBackend, Subject: requesterSubject(r.g.ps, consoleBackend, consolePersonPrefix+"alice")}
+	alice := TaskRequester{Backend: consoleBackend, Subject: requesterSubject(r.g.ps, consoleBackend, consolePersonPrefix+consolePersonID(crIssuer, "alice"))}
 	waitFor(t, "alice owns the conversation", func() bool {
 		rec, err := r.g.reg.Get(ctx, conv)
 		return err == nil && rec != nil && rec.Owner != nil && *rec.Owner == alice && len(rec.Tasks) == 1
@@ -453,7 +456,7 @@ func TestALaterMessageDoesNotClaimAConversationWhoseOpeningTurnWaitsAtTheCap(t *
 	g := &Gateway{ps: crPS, log: slog.Default()}
 	g.capQueue = []*capWaiter{{key: key}}
 	verified := func(sub string, retry uint64) InboundMessage {
-		return InboundMessage{Backend: consoleBackend, ConsolePerson: sub, AuthorID: consolePersonPrefix + sub, capRetry: retry}
+		return InboundMessage{Backend: consoleBackend, ConsolePerson: consolePersonID(crIssuer, sub), AuthorID: consolePersonPrefix + consolePersonID(crIssuer, sub), capRetry: retry}
 	}
 	rec := &SessionRecord{Key: key}
 	if _, ok := g.consoleOwnerCheck(rec, verified("bob", 0)); !ok || rec.Owner != nil {

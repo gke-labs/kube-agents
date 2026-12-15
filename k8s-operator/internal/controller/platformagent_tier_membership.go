@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -19,7 +20,25 @@ import (
 const (
 	gchatMemberBackend = "gchat"
 	entraMemberBackend = "a2a-entra"
+	// consoleMemberBackend names a person the gateway verified by the
+	// console's login token (#9346).
+	consoleMemberBackend = "console"
 )
+
+// consoleMemberUsable reports whether a console member's user can name a
+// person the gateway verifies: no control character, the one rune class the
+// CRD's user pattern lets through that the gateway's login check refuses
+// (consoleSubjectUsable). An entry that fails is left out of the render
+// rather than refused by the gateway at boot.
+func consoleMemberUsable(user string) bool {
+	for _, r := range user {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return user != ""
+}
+
 
 // ValidateTierMembership checks spec.tiers.membership at admission (#3659):
 //   - a member's tier mustn't be unattended, the built-in or a Tier of that
@@ -81,6 +100,13 @@ func ValidateTierMembership(ctx context.Context, c client.Reader, old, agent *ag
 			errs = append(errs, field.Duplicate(p, m.Backend+":"+m.User))
 		}
 		seen[key] = true
+		// A console user no verified token could carry: refused here so
+		// the person isn't silently left at read (the render leaves such
+		// an entry out on a cluster without this webhook).
+		if m.Backend == consoleMemberBackend && !consoleMemberUsable(m.User) {
+			errs = append(errs, field.Invalid(p.Child("user"), m.User,
+				"a console member's user is the login token's subject, which never holds a control character"))
+		}
 		switch {
 		case slices.Contains(legacyTierNames, m.Tier):
 			errs = append(errs, field.Invalid(p.Child("tier"), m.Tier,

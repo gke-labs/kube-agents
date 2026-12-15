@@ -34,11 +34,20 @@ const (
 )
 
 // tierMemberBackends are the backends membership can name: the ones whose
-// requester is one verified person. Not the console, whose principal
-// everyone on it shares (#5557); not inject, the eval transport; and not the
-// a2a door's eval class, whose caller names itself under a shared token. The
+// requester is one verified person. The console counts only for a turn whose
+// ingress login token the gateway verified (#9346): an entry names that
+// person by the token's subject, keyed under the one issuer the gateway's
+// check accepts (consolePersonID), and the console's shared
+// principal, which everyone on it without a verified token shares (#5557),
+// can never match one. Not inject, the eval transport; and not the a2a
+// door's eval class, whose caller names itself under a shared token. The
 // door's two sign-in classes count: each verifies one person.
-var tierMemberBackends = []string{gchatBackend, slackBackend, discordBackend, a2aGoogleBackend, a2aEntraBackend}
+var tierMemberBackends = append(slices.Clone(teamBindingBackends), consoleBackend)
+
+// teamBindingBackends are the backends a team binding's member can name:
+// tierMemberBackends less the console, which this change doesn't extend to
+// team bindings.
+var teamBindingBackends = []string{gchatBackend, slackBackend, discordBackend, a2aGoogleBackend, a2aEntraBackend}
 
 // parseTierMembership reads A2A_TIER_MEMBERSHIP. An entry that isn't
 // backend:user=tier, names an unknown backend or a tier that isn't a subject
@@ -63,6 +72,13 @@ func parseTierMembership(raw string) ([]TierMember, error) {
 		if !lib.ValidSubjectToken(tier) {
 			return nil, fmt.Errorf("%s: entry %q names tier %q, which isn't a subject token", EnvTierMembership, entry, tier)
 		}
+		// A console subject is held to the login check's own rule
+		// (consoleSubjectUsable), so an entry no verified token could
+		// match fails here, at boot, instead of leaving its person at
+		// read.
+		if backend == consoleBackend && !consoleSubjectUsable(user) {
+			return nil, fmt.Errorf("%s: entry %q names a console person as %q; want the login token's subject", EnvTierMembership, entry, user)
+		}
 		// The key a turn is matched on (requesterSubject): a Google Chat id
 		// is case-blind, and so is an Entra object id (a GUID), so two
 		// spellings of one person are a repeat.
@@ -79,9 +95,25 @@ func parseTierMembership(raw string) ([]TierMember, error) {
 	return out, nil
 }
 
+// countConsoleMembers is how many entries name a console person.
+func countConsoleMembers(members []TierMember) int {
+	n := 0
+	for _, m := range members {
+		if m.Backend == consoleBackend {
+			n++
+		}
+	}
+	return n
+}
+
 // buildTierMembers keys the membership by requester: the backend and the
 // HMAC'd subject a turn carries (requesterSubject).
-func buildTierMembers(members []TierMember, ps *Pseudonymizer) map[TaskRequester]capability.Tier {
+//
+// A console member is keyed under consoleIssuer, the issuer of the gateway's
+// console login check, as consolePersonID: a subject is unique only within
+// its issuer. With no check (consoleIssuer ""), no console turn is verified
+// as anyone, so console members are left out.
+func buildTierMembers(members []TierMember, ps *Pseudonymizer, consoleIssuer string) map[TaskRequester]capability.Tier {
 	out := make(map[TaskRequester]capability.Tier, len(members))
 	for _, m := range members {
 		id := m.User
@@ -92,6 +124,12 @@ func buildTierMembers(members []TierMember, ps *Pseudonymizer) map[TaskRequester
 		case a2aEntraBackend:
 			// The door's caller for a verified object id, as its turns carry it.
 			id = a2aEntraCaller(strings.TrimSpace(id))
+		case consoleBackend:
+			// The author a verified console turn carries (ConsoleAdapter).
+			if consoleIssuer == "" {
+				continue
+			}
+			id = consolePersonPrefix + consolePersonID(consoleIssuer, strings.TrimSpace(id))
 		}
 		if subject := requesterSubject(ps, m.Backend, id); subject != "" {
 			out[TaskRequester{Backend: m.Backend, Subject: subject}] = m.Tier
@@ -100,13 +138,11 @@ func buildTierMembers(members []TierMember, ps *Pseudonymizer) map[TaskRequester
 	return out
 }
 
-// tierOf is one requester's tier: the membership's, else read. The console's
-// shared principal is read whatever the membership says: it can't tell its
-// users apart (#5557).
+// tierOf is one requester's tier: the membership's, else read. On the console
+// only a verified person can be listed (consolePersonID): the shared
+// principal, which can't tell its users apart (#5557), is read whatever the
+// membership says, since no entry can name its id.
 func (g *Gateway) tierOf(r TaskRequester) capability.Tier {
-	if r.Backend == consoleBackend {
-		return capability.TierRead
-	}
 	if t, ok := g.tierMembers[r]; ok {
 		return t
 	}

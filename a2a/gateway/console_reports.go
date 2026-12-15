@@ -26,10 +26,10 @@ import (
 //   - a user schedule's run: its creator, and people whose tier, from an
 //     explicit membership entry, is the creator's tier. The default tier
 //     every unlisted person gets doesn't count, on either side: it would
-//     mean everyone, and an unlisted creator's run is recorded at it. No
-//     membership entry lists a console login yet, so until one can (#9346)
-//     only the creator, signed in as the identity that made the schedule,
-//     sees it;
+//     mean everyone, and an unlisted creator's run is recorded at it. A
+//     console login is listed by its token's subject (#9346), so a console
+//     person listed at a tier reads that tier's user schedules' reports,
+//     whoever made them and on whichever backend;
 //   - a record from before the origin field: no one. Without its origin it
 //     can't be told from a user schedule's, so it is never shown wider than
 //     its creator would see it, and it ages out with the bucket.

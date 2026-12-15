@@ -288,7 +288,7 @@ func TestTeamBindingMembersAreKeyedAsTierMembers(t *testing.T) {
 		a2aGoogleBackend: a2aGoogleCaller("alice@x.com"),
 		a2aEntraBackend:  a2aEntraCaller(entraTestObjectID),
 	}
-	for _, backend := range tierMemberBackends {
+	for _, backend := range teamBindingBackends {
 		user, ok := users[backend]
 		if !ok {
 			t.Fatalf("no test user for the member backend %s", backend)
@@ -304,7 +304,7 @@ func TestTeamBindingMembersAreKeyedAsTierMembers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", backend, err)
 		}
-		tier := buildTierMembers([]TierMember{{Backend: backend, User: user, Tier: "oncall"}}, ps)
+		tier := buildTierMembers([]TierMember{{Backend: backend, User: user, Tier: "oncall"}}, ps, "")
 		if len(tier) != 1 || len(binding.members) != 1 {
 			t.Fatalf("%s: %d tier keys and %d binding keys, want 1 and 1", backend, len(tier), len(binding.members))
 		}
