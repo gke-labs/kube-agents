@@ -3904,5 +3904,81 @@ class StoredIdsNoteTest(unittest.TestCase):
         self.assertIn('" (its document holds no finding)"', source)
 
 
+class StormFromHarnessTextTest(unittest.TestCase):
+    """#9554: in a graded reason, the report and ledger verifiers' expectation lists and the check names are not read for storm wording."""
+
+    P = "VerificationCorrectness=0.0 (floor 1.0) -- "
+    GITOPS = P + "triage-names-the-drifted-key: required phrases absent from the report: ['rate-limit-per-minute']"
+    LEASE = (
+        P + "the-ledger-names-the-storm: required phrases absent from no finding of check "
+        "'apiserver-429-rate-limit' in evals-36-infra#12: ['rate-limit-per-minute']"
+    )
+
+    def kind(self, reason):
+        return health.rep_kind({"result": "fail", "reason": reason})
+
+    def test_a_miss_on_a_case_that_expects_rate_limit_wording_is_a_fail(self):
+        for reason in (self.GITOPS, self.LEASE, self.P + "c: required phrases absent from the body of evals#1: ['http 429']"):
+            self.assertEqual(self.kind(reason), "fail", reason)
+
+    def test_an_echo_of_the_agents_own_reply_is_still_read(self):
+        """What the gateway would post is the agent's output, even when it holds a label-like phrase."""
+        for echo in (
+            "reply-gate: the gateway would post the reply: 'Model call failed: HTTP 429 RESOURCE_EXHAUSTED'",
+            "r: the gateway would post the reply: \"x (required phrases absent from the report: ['x']) HTTP 429\"",
+            "r: the gateway would post the reply: 'a; required phrases absent from the report: [\"rate limit hit\"]'",
+        ):
+            self.assertEqual(self.kind(self.P + echo), "storm", echo)
+
+    def test_an_expectation_a_trim_cut_off_is_dropped_to_the_end(self):
+        for cut in (128, len(self.GITOPS) - 3, len(self.LEASE) - 3):
+            reason = (self.GITOPS if cut < len(self.GITOPS) else self.LEASE)[:cut]
+            self.assertEqual(self.kind(reason), "fail", reason)
+
+    def test_a_list_element_with_an_apostrophe_is_read_as_python_writes_it(self):
+        mixed = self.P + "triage: required phrases absent from the report: [\"the agent's key\", 'rate-limit-per-minute']"
+        self.assertEqual(self.kind(mixed), "fail")
+
+    def test_prose_apostrophes_do_not_hide_unquoted_storm_wording(self):
+        prose = self.P + "a: the agent's reply was empty; b: the model call answered HTTP 429; c: it didn't name the key"
+        self.assertEqual(self.kind(prose), "storm")
+
+    def test_a_dropped_list_does_not_take_the_next_clause_with_it(self):
+        nested = self.P + "a: required phrases absent from the report: [\"result of check 'xx'\"]; b: HTTP 429 RESOURCE_EXHAUSTED"
+        self.assertEqual(self.kind(nested), "storm")
+
+    def test_a_check_name_is_what_the_case_wrote(self):
+        self.assertEqual(self.kind(self.P + "reply-names-the-rate-limit: required phrases absent from the report: ['x']"), "fail")
+
+    def test_a_known_label_whose_list_does_not_parse_stays_visible_and_is_counted(self):
+        for broken in ("[rate-limit]", "[{[]}]"):
+            before = health.EXPECTATION_PARSE_FAILURES["count"]
+            reason = self.P + "t: required phrases absent from the report: " + broken
+            self.assertEqual(self.kind(reason), "storm" if "rate" in broken else "fail", reason)
+            self.assertEqual(health.EXPECTATION_PARSE_FAILURES["count"], before + 1)
+
+    def test_a_prose_apostrophe_does_not_open_a_literal(self):
+        """A ledger surface's possessive, and an earlier clause's `agent's`, are prose."""
+        for reason in (
+            self.P + "l: required phrases absent from the 3 finding id(s) in evals#1's audit block: ['apiserver-429-rate-limit.seeded-a']",
+            self.P + "a: the agent's reply was empty; triage: required phrases absent from the report: ['rate-limit-per-minute']",
+        ):
+            self.assertEqual(self.kind(reason), "fail", reason)
+
+    def test_a_token_after_a_verifiers_own_join_is_not_a_check_name(self):
+        """Only a lowercase case-entry name is dropped; harness wording that looks like `TOKEN: ` stays."""
+        self.assertEqual(self.kind(self.P + "reply-gate: reply failed check; RESOURCE_EXHAUSTED: model quota exceeded"), "storm")
+
+    def test_a_check_name_a_trim_cut_before_its_colon_is_dropped(self):
+        whole = self.P + "c1: required phrases absent from the report: ['0123456789']; apiserver-429-rate-limit: required phrases absent from the report: ['x']"
+        self.assertEqual(self.kind(whole), "fail")
+        for cut in (128, 129, 130):
+            self.assertEqual(self.kind(whole[:cut]), "fail", whole[:cut][-30:])
+
+    def test_an_ungraded_reason_is_read_whole(self):
+        harness = "the agent's model call hit 'rate limit' (HTTP 429) before it answered"
+        self.assertEqual(self.kind(harness), "storm")
+
+
 if __name__ == "__main__":
     unittest.main()
