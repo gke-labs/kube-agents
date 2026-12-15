@@ -97,7 +97,7 @@ held by it only when it is False, not while it is Unknown (as without the export
 record naming a version no hop or running image has holds the bus unless every server runs it,
 when the walk takes the next step. A StatefulSet image newer than the record doesn't decide where
 the walk starts; the servers do. A server that answers with a version above the record raises
-the record, which the operator never lowers. Any change of the bus image waits for every server
+the record, which the operator lowers only to a version a server ran (amended 12/11, below). Any change of the bus image waits for every server
 to answer, except a roll back to the recorded version. That repair goes ahead unless an
 unanswering server started on an image above the record (or one with no version tag or a
 pre-release tag), its pod is missing or can't be read, or no server can be listed. The image must
@@ -150,6 +150,41 @@ on the new revision. A freeze that takes over a partition a person set records i
 written with its own field manager, never the operator's apply, so an operator from before this
 change, which applies the StatefulSet without an update strategy, leaves it as it stands after a
 rollback and doesn't release it either.
+
+**Amended 12/11 (#9227):** the record is raised from a tag before the roll, and was never
+lowered, so a version no server ran held the bus for good: a pin reverted before any pod moved, or
+a tag that doesn't name the binary it carries. The operator now also records, in
+`kubeagents.x-k8s.io/a2a-bus-server-version-ran`, the newest version any server has reported from
+`/varz`. It only ever raises it, from the servers, before anything reads it, so a value set down by
+hand can't fall below a server that runs now. It is stamped with the record this operator last wrote
+beside it: a record that doesn't match the stamp was changed by another writer (an older operator
+after a rollback raises the record from the servers but doesn't know the annotation, or a person),
+and that version counts as run. On a fresh install it is written as nothing run yet beside the
+first record, which comes from a tag before any server runs. When the record is above it, every server answers,
+and the operator no longer targets the recorded version, it lowers the record to it. It does so
+only where the StatefulSet is left on an image no newer than that. Mid-roll a server that is
+restarting doesn't answer, and one that came up on the new version has already raised the
+annotation, so a real roll is never undone. The record keeps its meaning, so an operator that
+doesn't know the annotation is guarded as before. With the annotation absent (state from before
+this release) it is seeded from the record, so a record stranded then is not lowered: it still
+needs the hand edit the upgrade notes give: the record set to the version every server's `/varz` shows.
+A writer that leaves the record's value as it stands goes unseen: if an older operator,
+after a rollback, rolls every server to the version already recorded and a person then sets the
+StatefulSet back to an older image by hand, the record is lowered after the roll forward, and the
+hold that would report that downgrade doesn't appear. A pinned image that won't pull leaves its
+pod's server unread, so the record isn't lowered and the bus stays held, as before. The fix-up by
+hand goes partition first: note the bus StatefulSet's `spec.updateStrategy.rollingUpdate.partition`,
+then set it to the replica count, so no pod is rolled onto another image. Then check that each
+stuck pod's server container never started (restart count 0, no running or terminated state); if
+one started, that version ran, so roll forward instead. Otherwise set the StatefulSet's server
+image back to one the bus ran and check again. Delete each stuck pod (an OrderedReady StatefulSet
+doesn't replace it on its own) only once the StatefulSet's `status.currentRevision` equals its
+`status.updateRevision`: a deleted pod comes back on the current revision, which after an
+unfinished roll can be older than the image set back. Once every server answers, the record lowers
+itself; then set the partition back to the value noted. The operator's roll freeze doesn't take
+over the partition here, since the image set back is safe for every server that answers; if the
+StatefulSet already carries `kubeagents.x-k8s.io/a2a-bus-roll-frozen`, the operator releases the
+partition itself.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
@@ -864,9 +899,9 @@ Layout:
   `web` user for the read-only web UI, one of the two bus credentials published to a
   browser by design (the other is `console`, below). Subscribe on `a2a.>` (less `a2a.cap.>`,
   so it cannot join the verifier's queue group; **amended 12/11:** with the memory curator
-  on, less `a2a.memory.project` too, since a project query crossing into APP reaches every
-  APP subscriber on that subject; `console` and `console-mcp` share the list, though CONSOLE
-  never receives the query) and its own inbox; publish only the JetStream read API - account-level `INFO`, and `STREAM.INFO`,
+  on, less `a2a.memory.>` too: the shared memory query, its replies and the project query;
+  and less the curator's outcome topic, `a2a.topics.agent.platform.curator-outcomes`;
+  `console` and `console-mcp` share the list) and its own inbox; publish only the JetStream read API - account-level `INFO`, and `STREAM.INFO`,
   `CONSUMER.CREATE`, `CONSUMER.INFO`, `CONSUMER.MSG.NEXT` **enumerated per stream** over
   the four message streams - plus its own inbox. It rides a websocket listener on 9222
   ~~rendered plain (`no_tls: true`)~~ **amended 10/21 (#3651):** on TLS (see "Transport
@@ -1105,9 +1140,12 @@ Layout:
   `web-console`, in `CONSOLE`, keyed on the console pod's ServiceAccount
   (`<agent>-web-console`) with a projected `a2a-bus` token: no password. It publishes
   `chat.console.*.in` and `a2a.console.read.>` (the gateway's console read route) and its own
-  inbox, and subscribes only to its inbox. The callout now mints into `CONSOLE` for
-  non-narrowed entries. Every principal that reads `a2a.>` is denied `a2a.console.read.>`,
-  because a read request carries the asking person's login token.
+  inbox, and subscribes to the route's answers (`a2a.console.reply.>`) and its inbox. CONSOLE
+  exports the asks to TRUSTED, where only the gateway subscribes them, and TRUSTED exports the
+  answers to CONSOLE, where only the web console reads them: no principal names another's
+  inbox. The callout now mints into `CONSOLE` for non-narrowed entries. Every principal that
+  reads `a2a.>` is denied `a2a.console.>`, because an ask carries the asking person's login
+  token and an answer that person's conversations.
 
 - **The notify route.** The agent's proactive posts to the chat home channel, and a
   kanban card's report back to the gateway conversation it was filed in
@@ -1762,9 +1800,11 @@ deployment's job is to keep the substrate intact and reachable:
 
 **Tracing.** Trace context and the correlation identifier travel in the message envelope,
 next to the capability identifier - the payload spec owns those fields. What this layer
-owes: the client library creates publish and consume spans carrying that context, so one
-trace spans chat ingress, every hop, and whatever the hop did. The server does not
-participate in traces and does not need to.
+carries: the A2A gateway sets the envelope's `traceparent` when it submits a profile task, and
+the dispatcher continues it, so one trace spans the submit, the dispatcher's take and a held
+task's run. The client library creates no spans of its own, and no span comes from inside a
+worker; [`profile-pod-telemetry.md`](profile-pod-telemetry.md) ("Task spans") owns the detail.
+The server does not participate in traces and does not need to.
 
 **Metrics.** Standard server metrics via the Prometheus exporter. Beyond that, per-consumer
 health is a first-class signal: `num_pending`, ack-pending depth, and delivery-binding
@@ -1825,7 +1865,11 @@ and the property is what conformance tests.
   thundering herd against the callout service and the API server behind its TokenReviews.
   Each dial the server refuses is a callout request too. So once a rebuild's dials have
   been refused for 25 seconds in a row, the cap rises from 5 to 30 seconds; a shorter refusal is
-  redialed as before (#8752). Test: force a reconnect storm across N clients; assert
+  redialed as before (#8752). The worker adapter's raw connection reconnects on the same curve
+  (`lib.RawRedial`), except while a profile worker holds a task. Then the pod connection keeps the
+  5-second cap until the task is released, after its final renewal is out, so the renewals resume
+  within the lease; and the task's own connection keeps it while the task runs, so its events and
+  terminal do too. Test: force a reconnect storm across N clients; assert
   attempt timestamps spread rather than align.
 
 ## Conformance

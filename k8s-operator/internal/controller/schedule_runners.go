@@ -103,15 +103,8 @@ func scheduleRunnersFor(ctx context.Context, reader client.Reader, namespace str
 	if err := reader.List(ctx, &agents, client.InNamespace(namespace)); err != nil {
 		return nil, nil, fmt.Errorf("list the PlatformAgents in namespace %s: %w", namespace, err)
 	}
-	var active *agentv1alpha1.PlatformAgent
-	for i := range agents.Items {
-		agent := &agents.Items[i]
-		if active == nil || runnersAgentIsOlder(agent, active) {
-			active = agent
-		}
-	}
 	usernames := []string{}
-	if active != nil && active.DeletionTimestamp.IsZero() {
+	if active := activeAgentOf(agents.Items); active != nil && active.DeletionTimestamp.IsZero() {
 		rendered, err := a2aGatewayRendered(ctx, reader, active)
 		if err != nil {
 			return nil, nil, err
@@ -121,17 +114,6 @@ func scheduleRunnersFor(ctx context.Context, reader client.Reader, namespace str
 		}
 	}
 	return usernames, agents.Items, nil
-}
-
-// runnersAgentIsOlder is whether a was created before b: the earlier
-// creationTimestamp, then the lower name. #9434 carries the same rule for the
-// operator's one-agent-per-namespace park under its own name; the two agree,
-// and either may be folded into the other once both are on main.
-func runnersAgentIsOlder(a, b *agentv1alpha1.PlatformAgent) bool {
-	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
-		return a.CreationTimestamp.Before(&b.CreationTimestamp)
-	}
-	return a.Name < b.Name
 }
 
 // reconcileScheduleRunners writes namespace's ScheduleRunners from the

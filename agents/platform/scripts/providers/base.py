@@ -40,14 +40,15 @@ and the controls would still look present in the file that no longer decides.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping
+from datetime import datetime, timezone
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import repo_ref
 from workspace_paths import WorkspaceError
 
 from .credentials import Credential, NoCredential
 from .errors import Override
-from .validate import repo_segments
+from .validate import repo_segments, validate_labels
 
 # The key a `proposal_tally` answer carries the forge's one count of every state
 # under, where the forge counts the states in separate queries.
@@ -59,12 +60,61 @@ QUOTA_WINDOW_SECONDS = 3600.0
 # one where it has several.
 QUOTA_RESOURCE_CORE = "core"
 
+# The batch listing (`batch-list`): one question asked of several repositories
+# in one request. A request asks one shape.
+BATCH_ISSUES_UPDATED = "issues-updated"
+BATCH_ISSUES_LABELLED = "issues-labelled"
+BATCH_PROPOSALS_OPEN = "proposals-open"
+BATCH_HEAD_REVISION = "head-revision"
+BATCH_SHAPES: tuple[str, ...] = (
+    BATCH_ISSUES_UPDATED,
+    BATCH_ISSUES_LABELLED,
+    BATCH_PROPOSALS_OPEN,
+    BATCH_HEAD_REVISION,
+)
+# The shapes that list issues, which a forge with no issue tracker refuses.
+BATCH_ISSUE_SHAPES = frozenset({BATCH_ISSUES_UPDATED, BATCH_ISSUES_LABELLED})
+# The key a repository's rows are under, by shape. `head-revision` has no rows.
+BATCH_ROWS_KEY = {
+    BATCH_ISSUES_UPDATED: "issues",
+    BATCH_ISSUES_LABELLED: "issues",
+    BATCH_PROPOSALS_OPEN: "proposals",
+}
+# The fields of a row. A subset of what the single-repository listings carry
+# under the same names, so that a combined request stays small.
+BATCH_ROW_FIELDS = {
+    "issues": ("number", "title", "state", "labels", "updated"),
+    "proposals": ("number", "source", "sourceRepo", "labels", "updated"),
+}
+# Rows asked of each repository: the default, and the most a request may ask.
+# A forge's `batch_sizes` are set for the most.
+BATCH_ROWS_DEFAULT = 5
+BATCH_ROWS_MAX = 20
+# How `since` is handed to a forge: UTC, to the second.
+BATCH_SINCE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+BATCH_VERB = "batch-list"
+
 # Re-exported so a forge package can refuse a request without importing outside
 # the shared contract. `WorkspaceError` is the broker's "the caller sent
 # something wrong" with an HTTP status attached; a forge raises it for anything
 # specific to its own request shapes that the shared validators cannot know.
 
 __all__ = [
+    "BATCH_HEAD_REVISION",
+    "BATCH_ISSUES_LABELLED",
+    "BATCH_ISSUES_UPDATED",
+    "BATCH_ISSUE_SHAPES",
+    "BATCH_PROPOSALS_OPEN",
+    "BATCH_ROWS_DEFAULT",
+    "BATCH_ROWS_KEY",
+    "BATCH_ROWS_MAX",
+    "BATCH_ROW_FIELDS",
+    "BATCH_SHAPES",
+    "BATCH_VERB",
+    "batch_answer",
+    "batch_query",
+    "newest_update_first",
+    "empty_repository",
     "BROKER_VERBS",
     "TALLY_TOTAL",
     "tally_with_open",
@@ -128,11 +178,13 @@ LABEL_FIELDS: tuple[str, ...] = ("labels", "labelsAdd", "labelsRemove", "exclude
 # `proposal-claim` is the broker's because the claim token it burns is the
 # broker's: no forge has one. `revision-contains` is git against a URL too.
 # `proposal-reviews` and `proposal-closer` are forge reads, kept here rather than in
-# COLLABORATION_VERBS because only a library caller runs them.
+# COLLABORATION_VERBS because only a library caller runs them. `batch-list` is
+# the broker's because it names several repositories, which no forge verb does.
 BROKER_VERBS: tuple[str, ...] = (
     "capabilities", "clone", "snapshot", "publish", "identity", "branch-view", "branch-delete",
     "branch-protection", "proposal-claim", "revision-contains", "proposal-practice-label",
     "proposal-classify-risk", "proposal-risk-label", "proposal-reviews", "proposal-closer",
+    BATCH_VERB,
 )
 # Served to library callers only (`vcs_client.snapshot`, the `pr_opened` hook's
 # claim, the post-merge check's ancestry and change-request reads, the fleet
@@ -151,6 +203,7 @@ LIBRARY_VERBS: frozenset[str] = frozenset(
         "proposal-risk-label",
         "proposal-reviews",
         "proposal-closer",
+        BATCH_VERB,
     }
 )
 
@@ -266,6 +319,98 @@ def listing(
     return {key: items, "count": len(items), "truncated": fetched >= limit}
 
 
+def batch_query(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """What a batch listing asks of each repository, validated. No call is made.
+
+    `shape` is one of `BATCH_SHAPES`. `rows` is how many rows each repository
+    answers at most, 1 to `BATCH_ROWS_MAX`. `issues-updated` needs `since`, a
+    time with its UTC offset, and `issues-labelled` needs `label`; a field of
+    another shape is refused, so a request cannot ask two shapes at once.
+    """
+    shape = payload.get("shape")
+    if not isinstance(shape, str) or shape not in BATCH_SHAPES:
+        raise WorkspaceError(f"shape must be one of {', '.join(BATCH_SHAPES)}")
+    query: dict[str, Any] = {"shape": shape}
+    rows = payload.get("rows")
+    if shape == BATCH_HEAD_REVISION:
+        if rows is not None:
+            raise WorkspaceError(f"rows is not a field of the {shape} shape")
+    else:
+        if rows is None:
+            rows = BATCH_ROWS_DEFAULT
+        if isinstance(rows, bool) or not isinstance(rows, int) or not 1 <= rows <= BATCH_ROWS_MAX:
+            raise WorkspaceError(f"rows must be a whole number from 1 to {BATCH_ROWS_MAX}")
+        query["rows"] = rows
+    since, label = payload.get("since"), payload.get("label")
+    if shape == BATCH_ISSUES_UPDATED:
+        query["since"] = _batch_since(since)
+    elif since is not None:
+        raise WorkspaceError(f"since is not a field of the {shape} shape")
+    if shape == BATCH_ISSUES_LABELLED:
+        if not isinstance(label, str):
+            raise WorkspaceError("label must be one label name")
+        query["label"] = validate_labels([label])[0]
+    elif label is not None:
+        raise WorkspaceError(f"label is not a field of the {shape} shape")
+    return query
+
+
+def _batch_since(value: Any) -> str:
+    """`since` as UTC to the second, or a refusal for anything that is not a time with an offset."""
+    if not isinstance(value, str) or not value.strip():
+        raise WorkspaceError("since must be a time with its UTC offset, such as 2026-01-31T12:00:00Z")
+    text = value.strip()
+    try:
+        # `Z` is spelled out for an interpreter whose `fromisoformat` does not read it.
+        moment = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text)
+    except ValueError as error:
+        raise WorkspaceError("since must be a time with its UTC offset, such as 2026-01-31T12:00:00Z") from error
+    if moment.tzinfo is None:
+        raise WorkspaceError("since must be a time with its UTC offset, such as 2026-01-31T12:00:00Z")
+    return moment.astimezone(timezone.utc).strftime(BATCH_SINCE_FORMAT)
+
+
+def empty_repository(error: WorkspaceError) -> bool:
+    """Whether a forge refused a commit listing because the repository has no commit.
+
+    For a forge that answers the listing of an empty repository with 409 and
+    "Git Repository is empty." instead of no row.
+    """
+    return error.status == 409 and "empty" in str(error.fields.get("detail") or "").casefold()
+
+
+def newest_update_first(items: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """`items` ordered by their `updated` time, the latest first.
+
+    For a forge whose listing cannot be asked in that order. A row whose time
+    cannot be read goes last. The order within a page says nothing of rows the
+    forge did not send.
+    """
+
+    def moment(item: Mapping[str, Any]) -> float:
+        text = str(item.get("updated") or "").strip()
+        try:
+            read = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text)
+        except ValueError:
+            return float("-inf")
+        return (read if read.tzinfo is not None else read.replace(tzinfo=timezone.utc)).timestamp()
+
+    return sorted(items, key=moment, reverse=True)
+
+
+def batch_answer(shape: str, items: Sequence[Mapping[str, Any]], rows: int, returned: int | None = None) -> dict[str, Any]:
+    """One repository's rows for a listing shape, and whether they are all of them.
+
+    `items` are the forge's rows in the neutral shape, most recently updated
+    first; the broker cuts each to `BATCH_ROW_FIELDS`. `returned` is how many
+    the forge sent before anything was dropped here, as in `listing`.
+    `complete` is true when the forge sent fewer than `rows`: with exactly
+    `rows` it may hold more.
+    """
+    fetched = len(items) if returned is None else returned
+    return {BATCH_ROWS_KEY[shape]: [dict(item) for item in items[:rows]], "complete": fetched < rows}
+
+
 class Forge:
     """The interface. See the module docstring for what is not on it."""
 
@@ -313,6 +458,17 @@ class Forge:
     # for a forge whose REST current-user route refuses its credential. Empty
     # means `whoami_route` is the route.
     whoami_graphql = ""
+    # The GraphQL endpoint on the forge's host that `batch_list` asks, for a
+    # forge that answers a batch listing with combined requests. Empty for a
+    # forge that has none.
+    graphql_url = ""
+    # How many repositories one combined request of `batch_list` names, by
+    # shape (`BATCH_SHAPES`), set under what the forge refuses at
+    # `BATCH_ROWS_MAX` rows. A shape that is absent has no combined request
+    # here, and the broker asks `batch_rows` of each repository in turn. A
+    # forge whose credential is per repository declares none: one token must
+    # be able to read every repository in a request.
+    batch_sizes: Mapping[str, int] = {}
     # PEM CA certificates this forge's own host is trusted under, beside the
     # system bundle: a self-managed instance whose certificate a private CA
     # signed. Empty for every public forge. The broker reads it for both of
@@ -350,8 +506,9 @@ class Forge:
     # Whether the broker can record SHA-bound commit statuses on this forge.
     # Broker-internal only: no caller route exposes commit-status writes.
     commit_statuses = False
-    # Whether text a caller writes -- a comment, a description -- can itself
-    # set a label on this forge (a `/label` quick action). Where it
+    # Whether text anyone writes on this forge -- a comment, a description --
+    # can set a label there (a `/label` quick action), whatever the broker
+    # does to the text it posts itself. Where it
     # can, no label is the broker's alone, so the broker applies none it
     # reserves (`vcs_broker.VcsBroker.proposal_practice_label`).
     text_sets_labels = False
@@ -675,6 +832,34 @@ class Forge:
         """
         return self._unsupported("proposal-list-by-author")
 
+    # -- the batch listing's calls ----------------------------------------------
+    #
+    # Not verbs either: the broker's `batch-list` calls them, after every
+    # repository named passed the declared-set check. `query` is what
+    # `batch_query` returned, with `author` (the install's login) added for
+    # `proposals-open`.
+
+    def batch_rows(self, api: Callable, repo: str, query: Mapping[str, Any]) -> dict[str, Any]:
+        """One repository's answer to a batch listing, in one call.
+
+        For a listing shape, `batch_answer`'s result: the rows, most recently
+        updated first, and `complete`. A `proposals-open` row carries `author`,
+        and the broker keeps the rows whose author is the install. For
+        `head-revision`, `{"revision": <commit id>}`, the head of the default
+        branch.
+        """
+        return self._unsupported(f"{BATCH_VERB} {query.get('shape')}")
+
+    def batch_list(self, graphql: Callable, repos: Sequence[str], query: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        """The same answer for each of `repos`, from one combined request.
+
+        Called only for a shape in `batch_sizes`, with at most that many
+        repositories. `graphql(query, variables)` is the transport's call to
+        `graphql_url`. The result is keyed by the names in `repos`, and holds
+        every one of them and nothing else.
+        """
+        return self._unsupported(f"{BATCH_VERB} {query.get('shape')}")
+
     def proposal_tally(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         """How many proposals `payload["author"]` has open, merged and closed.
 
@@ -784,3 +969,4 @@ class StubForge(Forge):
     issue_create = issue_list = issue_view = issue_comment = _refuse
     issue_update = issue_close = label_ensure = commit_status_set = _refuse
     proposal_list_by_author = proposal_tally = proposal_reviews = proposal_closer = _refuse
+    batch_rows = batch_list = _refuse

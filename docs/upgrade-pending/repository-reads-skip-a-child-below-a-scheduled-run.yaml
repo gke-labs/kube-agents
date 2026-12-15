@@ -1,0 +1,2 @@
+change: "a child task below a scheduled or event run no longer gets an AgentProfile's repository-read credential"
+meets: "Only installs with an AgentProfile that sets `spec.repositoryReads`. A read task that the profile runs as a child of a scheduled run (a built-in schedule's, a user schedule's, or an event's) no longer gets the repository-read credential, so its repository reads are refused. A user schedule's own run, and every task a person starts, keep it as before. Rolling back restores the credential to those children."

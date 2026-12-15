@@ -21,8 +21,9 @@ var refusalLine = regexp.MustCompile(`^` + regexp.QuoteMeta(coreagentwire.Refusa
 
 // refusalLines is a harness stderr writer that logs each refused-call line
 // the harness writes (coreagentwire.RefusalLogPrefix), with its tool and
-// reason as fields, and each model-call retry line
-// (coreagentwire.ModelCutRetryLogPrefix), and drops everything else.
+// reason as fields, each model-call retry line
+// (coreagentwire.ModelCutRetryLogPrefix) and each failed-stream line
+// (coreagentwire.ModelStreamErrorLogPrefix), and drops everything else.
 type refusalLines struct {
 	log  *slog.Logger
 	mu   sync.Mutex
@@ -64,8 +65,27 @@ func (r *refusalLines) Write(b []byte) (int, error) {
 // the prefix, a whole number of milliseconds, and the fixed tail.
 var cutRetryLine = regexp.MustCompile(`^` + regexp.QuoteMeta(coreagentwire.ModelCutRetryLogPrefix) + `([0-9]{1,9}) ms; retrying once$`)
 
+// streamErrorLine is the harness's line for a streamed model call attempt
+// that ended in an error (coreagentwire.ModelStreamErrorLogPrefix) exactly:
+// whole numbers and a boolean in the fixed shape, nothing else.
+var streamErrorLine = regexp.MustCompile(`^` + regexp.QuoteMeta(coreagentwire.ModelStreamErrorLogPrefix) +
+	`([0-9]{1,9}) ms; text ([0-9]{1,10}) B, thought ([0-9]{1,10}) B, function call (true|false), silent ([0-9]{1,9}) ms$`)
+
 func (r *refusalLines) emit(line []byte) {
 	if r.log == nil {
+		return
+	}
+	if m := streamErrorLine.FindSubmatch(line); m != nil {
+		var n [4]int
+		for i, idx := range []int{1, 2, 3, 5} {
+			v, err := strconv.Atoi(string(m[idx]))
+			if err != nil {
+				return
+			}
+			n[i] = v
+		}
+		r.log.Info("a model call's stream ended in an error", "afterMs", n[0], "textBytes", n[1],
+			"thoughtBytes", n[2], "functionCall", string(m[4]) == "true", "silentMs", n[3])
 		return
 	}
 	if m := cutRetryLine.FindSubmatch(line); m != nil {

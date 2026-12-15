@@ -27,6 +27,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/gateway"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/spans"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 )
@@ -76,6 +77,13 @@ func run() int {
 			return exitFailure
 		}
 		return 0
+	}
+	// Task spans (spans.Setup): off unless the operator named a collector. A
+	// failure to start the exporter leaves the binary running without them.
+	if shutdownSpans, err := spans.Setup(ctx); err != nil {
+		log.Warn("task spans: the exporter did not start; spans are off", "err", err)
+	} else {
+		defer spans.Flush(shutdownSpans, log)
 	}
 	if err := realMain(ctx, log); err != nil {
 		return exitFailure
@@ -322,6 +330,9 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		log.Error("gateway", "err", err)
 		return err
 	}
+	// The console adapter checks a frame's login token with the gateway's
+	// own verifier (#9208): one key cache, one start-up log line.
+	console.SetIdentityVerifier(gw.ConsoleIdentity())
 	armResolvedScope(cfg, gw, log)
 	armScheduleCheck(ctx, cfg, gw, log)
 	// lead is all of the gateway's work: the chat.notify routes and Run.

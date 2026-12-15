@@ -582,12 +582,12 @@ func TestAnOverrideNamingAShippedBuiltinIsNotReportedWhileSchedulesAreOff(t *tes
 		agentv1alpha1.AgentScheduleOverride{Name: "onboarding", Suspend: false},
 	)
 	shipped := []string{"compliance-audit-canary", "onboarding"}
-	if cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped); cond != nil {
+	if cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped, scheduleDestinationProblems{}); cond != nil {
 		t.Fatalf("condition for shipped names with schedules off = %+v", cond)
 	}
 	agent.Spec.Schedules.Overrides = append(agent.Spec.Schedules.Overrides,
 		agentv1alpha1.AgentScheduleOverride{Name: "onbording", Suspend: true})
-	cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped)
+	cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped, scheduleDestinationProblems{})
 	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideUnknown ||
 		!strings.Contains(cond.Message, "onbording") || strings.Contains(cond.Message, "onboarding") ||
 		strings.Contains(cond.Message, "compliance-audit-canary") {
@@ -631,15 +631,15 @@ func TestTheOtherReasonsOutrankAnOverrideNamingNothing(t *testing.T) {
 	)
 	rows := []builtinSchedule{row}
 	shipped := builtinScheduleNames(rows)
-	cond := builtinSchedulesCondition(agent, rows, nil, nil, shipped)
+	cond := builtinSchedulesCondition(agent, rows, nil, nil, shipped, scheduleDestinationProblems{})
 	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideRefused ||
 		!strings.Contains(cond.Message, "run-now-only schedule(s) onboarding") || !strings.Contains(cond.Message, "onbording") {
 		t.Fatalf("condition = %+v", cond)
 	}
-	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, nil, shipped); cond == nil || cond.Reason != builtinSchedulesReasonReplaced {
+	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, nil, shipped, scheduleDestinationProblems{}); cond == nil || cond.Reason != builtinSchedulesReasonReplaced {
 		t.Fatalf("condition with a replaced squatter = %+v", cond)
 	}
-	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, []string{"create onboarding (refused)"}, shipped); cond == nil || cond.Reason != builtinSchedulesReasonForbidden {
+	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, []string{"create onboarding (refused)"}, shipped, scheduleDestinationProblems{}); cond == nil || cond.Reason != builtinSchedulesReasonForbidden {
 		t.Fatalf("condition with a refused write = %+v", cond)
 	}
 }
@@ -855,7 +855,10 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 }
 
 // The retrospective canary's prompt names the three collector modes the split runs on, the
-// slice's and the record's prefixes, and a collector path the worker image carries.
+// slice's and the record's prefixes, and a collector path the worker image carries. It takes
+// both forms of the slices output: a task file per cluster, on a worker whose delegate tool
+// takes text_file (the collector decides, from A2A_DELEGATE_TASK_DIR, #9058), and the slice
+// line inline otherwise, so the prompt works with either worker image.
 func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
 	for _, part := range []string{"--slices", "--cluster-review", "--slice-file -", "--merge-reviews", "=<that child's saved path>", "UPGRADE_RETROSPECTIVE_SLICE", "UPGRADE_RETROSPECTIVE_REVIEW", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py",
 		// Forward-compatible with a worker whose collector writes each task to a file for the
@@ -865,6 +868,9 @@ func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
 		if !strings.Contains(upgradeRetroCanaryPrompt, part) {
 			t.Errorf("the retrospective canary's prompt doesn't name %q", part)
 		}
+	}
+	if strings.Contains(upgradeRetroCanaryPrompt, "--task-files") {
+		t.Errorf("the prompt passes a flag an older collector refuses; the collector chooses the form")
 	}
 	if len(upgradeRetroCanaryPrompt) > 16384 {
 		t.Errorf("the prompt is %d characters, over the AgentSchedule cap", len(upgradeRetroCanaryPrompt))
@@ -897,6 +903,14 @@ func TestTheRetrospectiveCanaryRunsItsFirstCommandBeforeAnyRead(t *testing.T) {
 	}
 }
 
+// The slices command ends its output with the parent's next step (SLICES_NEXT_STEP_PREFIX in
+// upgrade_retrospective.py, #8843), and the prompt tells the parent that line is its next step.
+func TestTheRetrospectiveCanaryPromptNamesTheSlicesNextStepLine(t *testing.T) {
+	if !strings.Contains(upgradeRetroCanaryPrompt, "a last line starting NEXT STEP:, which is your next step:") {
+		t.Errorf("the retrospective canary's prompt doesn't name the slices command's NEXT STEP: line")
+	}
+}
+
 // The drift canary's prompt names the two collector modes the split runs on, and a collector
 // path the worker image carries.
 func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
@@ -904,6 +918,20 @@ func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
 		if !strings.Contains(fleetDriftCanaryPrompt, part) {
 			t.Errorf("the drift canary's prompt doesn't name %q", part)
 		}
+	}
+}
+
+// With the schedule reconciler off (A2A_AGENT_SCHEDULES=false; it's on by default), the shipped
+// table renders nothing.
+func TestTheShippedTableRendersNothingWithSchedulesOff(t *testing.T) {
+	t.Setenv(AgentSchedulesEnvVar, "false")
+	r := &PlatformAgentReconciler{}
+	if rows := r.builtinScheduleRows(builtinTestAgent()); len(rows) != 0 {
+		t.Errorf("with schedules off, rows %v", builtinScheduleNames(rows))
+	}
+	t.Setenv(AgentSchedulesEnvVar, "true")
+	if names := builtinScheduleNames(r.builtinScheduleRows(builtinTestAgent())); !slices.Contains(names, "compliance-audit-canary") {
+		t.Errorf("with schedules on, rows %v, want compliance-audit-canary among them", names)
 	}
 }
 

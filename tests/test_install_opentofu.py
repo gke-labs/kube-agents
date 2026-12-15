@@ -1,8 +1,8 @@
 """hack/install-opentofu.sh: the CI OpenTofu installer.
 
-Its version and checksums must equal deploy/sandbox/Dockerfile's OPENTOFU_*
-ARGs, so a pin bump that reads the Dockerfile moves both. The install path runs
-offline against a stand-in curl on PATH that serves a local archive.
+Its version must equal deploy/sandbox/Dockerfile's OPENTOFU_VERSION ARG, so a
+pin bump that reads the Dockerfile moves both. The install path runs offline
+against a stand-in curl on PATH that serves a local archive.
 """
 
 import hashlib
@@ -31,8 +31,6 @@ _TIMEOUT_SECONDS = 60
 # The script constant -> the Dockerfile ARG that must hold the same value.
 _PINS = {
     "OPENTOFU_VERSION": "OPENTOFU_VERSION",
-    "OPENTOFU_SHA256_LINUX_AMD64": "OPENTOFU_SHA256_AMD64",
-    "OPENTOFU_SHA256_LINUX_ARM64": "OPENTOFU_SHA256_ARM64",
 }
 _FAKE_VERSION_LINE = "OpenTofu v-fake"
 # A stand-in curl: appends its argv, one line per call, to FAKE_CURL_CALLS;

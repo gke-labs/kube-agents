@@ -186,3 +186,114 @@ func TestEachModelCallLogsItsTiming(t *testing.T) {
 		}
 	}
 }
+
+// TestAnAnswerCutShortUpstreamLogsHowItEnded: an answer whose stream the
+// gateway ends mid-body, under the idle bound, logs the body error's class,
+// the time of its last byte and the gateway's call ID, so the run's log can
+// tell an upstream truncation from the idle cut and find the gateway's own
+// line for the call (#9504). An ID that isn't a plain token is dropped, and
+// nothing from the answer or the connection is logged.
+func TestAnAnswerCutShortUpstreamLogsHowItEnded(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		if strings.Contains(r.URL.Path, "oddid") {
+			w.Header().Set("X-Litellm-Call-Id", "not an id; answer-text")
+		} else {
+			w.Header().Set("X-Litellm-Call-Id", "3f2a9c1e-77b0-4d1a-9a52-0c6f0d1e2b3a")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Content-Length", "100000")
+		_, _ = io.WriteString(w, sseChunk)
+		w.(http.Flusher).Flush()
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	t.Cleanup(up.Close)
+	sink := &syncBuffer{}
+	p, err := StartGatewayProxyWith(up.URL, slog.New(slog.NewJSONHandler(sink, nil)), GatewayProxyOptions{StreamIdle: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	client := &http.Client{Timeout: 10 * time.Second}
+	for _, path := range []string{"/v1beta/models/truncated:streamGenerateContent", "/v1beta/models/oddid:streamGenerateContent"} {
+		resp, err := client.Post(p.URL+path, "application/json", strings.NewReader(`{"contents":"prompt-text"}`))
+		if err == nil {
+			_, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+	}
+	got := timingLines(t, sink, 2)
+	if len(got) != 2 {
+		t.Fatalf("logged %d model call lines, want 2: %v", len(got), got)
+	}
+	byPath := map[string]map[string]any{}
+	for _, rec := range got {
+		byPath[rec["path"].(string)] = rec
+	}
+	cut := byPath["/v1beta/models/truncated:streamGenerateContent"]
+	if cut == nil || cut["idleCut"] != false || cut["bodyError"] != "unexpected EOF" ||
+		cut["gatewayCallId"] != "3f2a9c1e-77b0-4d1a-9a52-0c6f0d1e2b3a" ||
+		cut["bytes"] != float64(len(sseChunk)) || cut["lastByteMs"].(float64) < 0 {
+		t.Errorf("the truncated call logged %v, want bodyError, gatewayCallId, lastByteMs and idleCut false", cut)
+	}
+	odd := byPath["/v1beta/models/oddid:streamGenerateContent"]
+	if odd == nil || odd["gatewayCallId"] != nil {
+		t.Errorf("a call ID that isn't a plain token was logged: %v", odd)
+	}
+	all := sink.String()
+	for _, leak := range []string{"prompt-text", "answer-text", "127.0.0.1"} {
+		if strings.Contains(all, leak) {
+			t.Errorf("the log carries %q: %s", leak, all)
+		}
+	}
+}
+
+// TestTheProxysOwnBreaksLogTheirClass: when the proxy itself breaks an answer
+// (one that ends without finishing, or carries an error event), the timing
+// line says which, so it can't read as a clean call (#9504).
+func TestTheProxysOwnBreaksLogTheirClass(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch {
+		case strings.Contains(r.URL.Path, "unfinished"):
+			_, _ = io.WriteString(w, sseChunk) // ends cleanly, with no finish reason
+		case strings.Contains(r.URL.Path, "erroring"):
+			_, _ = io.WriteString(w, "event: error\ndata: {\"error\":{\"code\":400,\"message\":\"answer-text\"}}\n\n")
+		default:
+			_, _ = io.WriteString(w, sseChunk+sseFinish)
+		}
+	}))
+	t.Cleanup(up.Close)
+	sink := &syncBuffer{}
+	p, err := StartGatewayProxyWith(up.URL, slog.New(slog.NewJSONHandler(sink, nil)), GatewayProxyOptions{StreamIdle: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	client := &http.Client{Timeout: 10 * time.Second}
+	for _, name := range []string{"unfinished", "erroring", "finished"} {
+		resp, err := client.Post(p.URL+"/v1beta/models/"+name+":streamGenerateContent", "application/json", strings.NewReader(`{}`))
+		if err == nil {
+			_, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+	}
+	got := timingLines(t, sink, 3)
+	byPath := map[string]map[string]any{}
+	for _, rec := range got {
+		byPath[rec["path"].(string)] = rec
+	}
+	for name, want := range map[string]any{"unfinished": "cut short", "erroring": "error event", "finished": nil} {
+		rec := byPath["/v1beta/models/"+name+":streamGenerateContent"]
+		if rec == nil || rec["bodyError"] != want || rec["idleCut"] != false {
+			t.Errorf("%s logged %v, want bodyError %v and idleCut false", name, rec, want)
+		}
+	}
+	if strings.Contains(sink.String(), "answer-text") {
+		t.Errorf("the log carries the answer's text: %s", sink.String())
+	}
+}

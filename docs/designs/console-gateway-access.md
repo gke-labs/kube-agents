@@ -1133,7 +1133,9 @@ What a reviewer should weigh, stated without softening:
    the platform gateway alone, over the TLS bus on its console read route and console turns,
    never logged or stored. The gateway checks it as the console does (signature, issuer,
    audience, expiry and the same `requiredClaims`) and prefers a gateway-audience token where
-   the issuer can mint one.
+   the issuer can mint one. It is stricter in two ways: a fetched key set past its lifetime
+   that can't be refetched checks nothing (the console keeps using it), and a token whose
+   issuer gave it a longer life than `maxLifetimeSeconds` is refused.
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod

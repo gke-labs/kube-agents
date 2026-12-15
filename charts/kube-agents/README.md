@@ -1024,6 +1024,14 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   repository registered only in the ConfigMap is not pinned. The
   [PlatformAgent CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/)
   describes what the broker does with it.
+- **External MCP servers** — `platformAgent.integration.mcpServers` lists the
+  external MCP servers that are on (`name`, `site`, and `credentialsRef` with
+  `name` and `key`). The operator mounts the one Secret key into the credential
+  broker only. In this tree, no code outside the operator, the chart, the tests
+  and the docs names the variable `EXTERNAL_MCP_SERVERS_CONFIG`, the list key
+  `external-mcp-servers.json` or the mount folder
+  `/var/run/kube-agents/external-mcp-credentials`, so an item has no effect for an agent. On a live install the render fails unless the installed
+  CRD has the field.
 
 Chat, Slack, and Teams each need a one-time manual registration that no install
 automation can perform (the Chat app on the Chat API console page pointed at
@@ -1680,6 +1688,18 @@ same entry. A `helm upgrade` applies no CRDs: on an install from before the
 kind, apply `crds/` first, or an upgrade with an entry fails on the unknown
 kind.
 
+Another, `kube-agents-tier-permissions`, is generated from
+`k8s-operator/config/admission/tier-permissions-policy.yaml`. It refuses a
+create or update that sets, changes or removes a `Tier`'s `spec.permissions`,
+or a delete of a tier that has them, unless the requester may `escalate`
+clusterroles. A delete in a namespace that is being deleted isn't checked, so
+the namespace controller can empty it. The limits on the rules themselves are in
+the `Tier` CRD and hold without it. With the preview
+`platformAgent.security.tierIdentity: Enabled`, the chart's own `read` and
+`unattended` tiers carry read rules, so whatever applies the chart needs
+`escalate` on clusterroles to install, roll back or uninstall it, or to upgrade
+it with changed rules.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's
@@ -1688,7 +1708,9 @@ ServiceAccount to its own annotations and `spec.integration.forges`,
 makes. Inside `forges`, the console may not move an existing forge's credential to
 another host or change the account it acts as, add a forge with a credential, add a GitHub forge at a new host, or
 change the install's GitHub host. While the `PlatformAgent` has a forge the operator
-refuses, the console may not add, remove or reorder forges until an administrator fixes it.
+refuses, the console may not add, remove or reorder forges until an administrator fixes it. The same
+holds while two forges of providers other than GitHub declare one host, and there the console
+may not change the repositories on those two either.
 
 The templates check `.Capabilities.KubeVersion` as well as this value, so on a
 cluster below Kubernetes 1.30 — where the policy API is not yet `v1` — it

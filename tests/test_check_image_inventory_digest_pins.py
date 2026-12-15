@@ -1,6 +1,6 @@
 """`check_digest_pins` in hack/check-image-inventory.sh fails when an entry of
-images.json whose origin is in DIGEST_PINNED_ORIGINS does not pin
-`tag@sha256:<digest>`.
+images.json whose origin is in DIGEST_PINNED_ORIGINS (third-party and
+build-time) does not pin `tag@sha256:<digest>`.
 
 CI only ever runs the script on a tree where the check passes, so the fail
 path would otherwise execute nowhere. The function is lifted from the script's
@@ -91,6 +91,17 @@ class CheckDigestPinsTest(unittest.TestCase):
         self.assertIn("is pinned at '1.2.3'", result.stderr)
         self.assertNotIn("'a'", result.stderr)
 
+    def test_a_tag_alone_fails_in_each_held_origin(self):
+        """A base or a builder with a tag alone fails as a third-party image
+        does: the rule is one list of origins, and each one on it is held."""
+        for origin in _held_origins():
+            with self.subTest(origin=origin):
+                result = _run_check([_entry("a", _PINNED, origin), _entry("b", "3.14-slim", origin)])
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"'b' ({origin})", result.stderr)
+                self.assertNotIn("'a'", result.stderr)
+                self.assertEqual(_run_check([_entry("a", _PINNED, origin)]).returncode, 0)
+
     def test_each_form_that_is_not_a_tag_and_a_whole_digest_fails(self):
         forms = {
             "a digest with no tag": f"@{_DIGEST}",
@@ -144,8 +155,8 @@ class CheckDigestPinsTest(unittest.TestCase):
 
 
 class InventoryTest(unittest.TestCase):
-    def test_the_script_holds_the_third_party_origin(self):
-        self.assertIn("third-party", _held_origins())
+    def test_the_script_holds_the_third_party_and_build_time_origins(self):
+        self.assertEqual(sorted(_held_origins()), ["build-time", "third-party"])
 
     def test_every_held_entry_of_the_inventory_names_a_tag_and_a_digest(self):
         """The same rule over the real file, entry by entry, for a failure
