@@ -149,7 +149,7 @@ func buildBackendAdapters(cfg *gateway.Config, metrics *gateway.Metrics, log *sl
 			chat.SetMetrics(metrics)
 			adapters[backend] = chat
 		case gateway.BackendSlack:
-			sl, err := gateway.NewSlackAdapter(cfg.SlackBotToken, cfg.SlackAppToken, log)
+			sl, err := gateway.NewSlackAdapterWithAPIURL(cfg.SlackBotToken, cfg.SlackAppToken, cfg.SlackAPIURL, log)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", backend, err)
 			}

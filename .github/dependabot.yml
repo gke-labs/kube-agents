@@ -41,6 +41,7 @@ updates:
       - "/kube-proxy"
       - "/hack/ghes-proxy"
       - "/hack/chart-release-size"
+      - "/tests/mocks/slack"
     schedule:
       interval: "weekly"
     cooldown:

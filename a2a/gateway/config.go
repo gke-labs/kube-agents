@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -144,6 +145,17 @@ const envSessionRuntimeClass = "A2A_SESSION_RUNTIME_CLASS"
 // the CR, so only an install whose operator was deployed with it (CI, eval)
 // has it.
 const EnvSlackTestUsers = "A2A_SLACK_TEST_USERS"
+
+// EnvSlackAPIURL carries Config.SlackAPIURL, an optional base URL override for
+// the Slack Web API (e.g. a local tests/mocks/slack server). The operator
+// renders it only from its own environment, never from the CR.
+const EnvSlackAPIURL = "A2A_SLACK_API_URL"
+
+const (
+	slackAPIURLSchemeHTTP  = "http"
+	slackAPIURLSchemeHTTPS = "https"
+	slackAPIURLPathSuffix  = "/"
+)
 
 // The learned-home contract (home_channel.go): the operator renders each
 // backend's policy from its homeChannelPolicy, the record ConfigMap's name, the
@@ -449,6 +461,10 @@ type Config struct {
 	// member it is read as theirs (SlackAdapter.SetTestUsers). Every other
 	// gate still applies, and the allowlist must still admit them.
 	SlackTestUsers []string
+	// SlackAPIURL overrides the Slack Web API base URL (EnvSlackAPIURL) so dev
+	// and test installs can target tests/mocks/slack instead of slack.com.
+	// Empty uses slack-go's default URL.
+	SlackAPIURL string
 	// RelayPrecreated binds the event relay to the durable the provision Job
 	// created rather than creating it (#4173): the operator sets
 	// A2A_GATEWAY_RELAY_PRECREATED=true beside a grant that denies this
@@ -1328,6 +1344,11 @@ func FromEnv() (*Config, error) {
 	}
 	cfg.SlackAllowAllUsers = os.Getenv("A2A_SLACK_ALLOW_ALL_USERS") == "true"
 	cfg.SlackTestUsers = splitList(os.Getenv(EnvSlackTestUsers))
+	slackAPIURL, err := parseSlackAPIURL(os.Getenv(EnvSlackAPIURL))
+	if err != nil {
+		return nil, err
+	}
+	cfg.SlackAPIURL = slackAPIURL
 	cfg.RelayPrecreated = os.Getenv("A2A_GATEWAY_RELAY_PRECREATED") == "true"
 	cfg.InjectListen = strings.TrimSpace(os.Getenv("A2A_INJECT_LISTEN"))
 	cfg.InjectToken = strings.TrimSpace(os.Getenv("A2A_INJECT_TOKEN"))
@@ -1918,4 +1939,35 @@ func clampDelegationRounds(n int, log *slog.Logger) int {
 		log.Warn(delegationRoundsEnv+": out of range; clamped", "set", set, "using", n, "max", lib.DelegateRoundsCeiling)
 	}
 	return n
+}
+
+// parseSlackAPIURL validates and normalizes EnvSlackAPIURL: empty means use
+// slack-go's default URL; otherwise require an http(s) URL with a host, no
+// embedded userinfo, no query/fragment, and a trailing slash so slack-go and
+// slackSessionsClient concatenate method names directly onto it.
+func parseSlackAPIURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%s %q: invalid URL: %w", EnvSlackAPIURL, trimmed, err)
+	}
+	if parsed.Scheme != slackAPIURLSchemeHTTP && parsed.Scheme != slackAPIURLSchemeHTTPS {
+		return "", fmt.Errorf("%s %q: scheme must be %s or %s", EnvSlackAPIURL, trimmed, slackAPIURLSchemeHTTP, slackAPIURLSchemeHTTPS)
+	}
+	if parsed.Host == "" {
+		return "", fmt.Errorf("%s %q: host is required", EnvSlackAPIURL, trimmed)
+	}
+	if parsed.User != nil {
+		return "", fmt.Errorf("%s %q: userinfo is not allowed", EnvSlackAPIURL, trimmed)
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("%s %q: query and fragment are not allowed", EnvSlackAPIURL, trimmed)
+	}
+	if !strings.HasSuffix(parsed.Path, slackAPIURLPathSuffix) {
+		parsed.Path += slackAPIURLPathSuffix
+	}
+	return parsed.String(), nil
 }

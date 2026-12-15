@@ -552,10 +552,34 @@ func (s *SlackAdapter) CancelPublished(string, string) {}
 // the Web API and the app token the outbound websocket — the two refs the
 // existing SlackSpec already carries, and everything Socket Mode needs.
 func NewSlackAdapter(botToken, appToken string, log *slog.Logger) (*SlackAdapter, error) {
+	return NewSlackAdapterWithAPIURL(botToken, appToken, "", log)
+}
+
+// NewSlackAdapterWithAPIURL is NewSlackAdapter with an optional Slack Web API
+// base URL override (Config.SlackAPIURL) for dev and test emulators such as
+// tests/mocks/slack. Empty apiURL uses slack.APIURL.
+func NewSlackAdapterWithAPIURL(botToken, appToken, apiURL string, log *slog.Logger) (*SlackAdapter, error) {
 	if !strings.HasPrefix(botToken, slackBotTokenPrefix) || !strings.HasPrefix(appToken, slackAppTokenPrefix) {
 		return nil, fmt.Errorf("slack tokens look wrong: bot tokens start %s, app tokens %s", slackBotTokenPrefix, slackAppTokenPrefix)
 	}
-	return newSlackAdapter(botToken, appToken, log), nil
+	var extra []slack.Option
+	if apiURL != "" {
+		if !strings.HasSuffix(apiURL, slackAPIURLPathSuffix) {
+			apiURL += slackAPIURLPathSuffix
+		}
+		extra = append(extra, slack.OptionAPIURL(apiURL))
+		if log != nil {
+			log.Warn("slack: using custom Slack API URL; this belongs on dev and test installs only", "apiURL", apiURL)
+		}
+	}
+	adapter := newSlackAdapter(botToken, appToken, log, extra...)
+	if apiURL != "" {
+		if sc, ok := adapter.sessionsAPI.(slackSessionsClient); ok {
+			sc.apiURL = apiURL
+			adapter.sessionsAPI = sc
+		}
+	}
+	return adapter, nil
 }
 
 // newSlackAdapter is NewSlackAdapter past the token check. The extra options
