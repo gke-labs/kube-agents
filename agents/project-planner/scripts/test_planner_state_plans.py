@@ -685,6 +685,11 @@ def given(plans=None, **over):
     return doc
 
 
+# An item line as today's review writes one, citing a plan's record id.
+CITING_LINE = ("- stalled: acme/gitops#41 (https://github.com/acme/gitops/issues/41), open, no activity since 2026-10-02;"
+               " PLN-2026-014 (2026-12-01) names it.")
+
+
 def digest(*lines):
     return "\n".join(["Project review, 2026-12-14: 1 item", *lines, "What I didn't check: anything else."]) + "\n"
 
@@ -900,14 +905,23 @@ class TheCommandLine(PlanCase):
                                  store=store, forge=FakeForge())
         self.assertEqual(code, 2, out)
         self.assertIsNone(store.saved)
-        # Without the repository, save reads no plans and checks no plan line, as before the plans
-        # check: today's review runs save without --repo and may cite a plan's record id.
-        store, forge = FakeStore(), FakeForge(BOTH_DONE)
+        # Without the repository, save reads no plans, so a plan line has nothing to stand on.
+        forge = FakeForge(BOTH_DONE)
+        code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), store=FakeStore(),
+                                 forge=forge)
+        self.assertEqual(code, 2, out)
+        # But today's review runs save without --repo, and its items may cite a plan's record id.
+        (tmp / "digest.md").write_text(digest(CITING_LINE))
+        store = FakeStore()
         code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), store=store,
                                  forge=forge)
         self.assertEqual(code, 0, out)
         self.assertEqual(store.saved[0]["plans"], {})
         self.assertEqual(forge.calls, [])
+        # With the repository, the same citation is refused: plan ids appear only in the plans check's lines.
+        code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), *repo,
+                                 store=FakeStore())
+        self.assertEqual(code, 2, out)
 
 
 if __name__ == "__main__":
