@@ -61,7 +61,7 @@ def api(routes, dry_run=False) -> tuple[job.GitHubAPI, FakeGitHub]:
 
 
 def release_routes(tag=TAG, sha=COMMIT, tree=None):
-    tree_ish = urllib.parse.quote(f"{tag}:{job.CRD_DIR}", safe="")
+    tree_ish = urllib.parse.quote(f"{sha}:{job.CRD_DIR}", safe="")
     return {
         ("GET", f"/repos/{job.SOURCE_REPO}/releases/latest"): {"tag_name": tag},
         ("GET", f"/repos/{job.SOURCE_REPO}/commits/{tag}"): {"sha": sha},
@@ -88,30 +88,57 @@ class LatestReleaseTest(unittest.TestCase):
             job.latest_release(client)
 
 
+class CompareTest(unittest.TestCase):
+    def test_the_status_is_read_and_an_unknown_commit_reads_as_unknown(self):
+        path = f"/repos/{job.SOURCE_REPO}/compare/"
+        client, _ = api({("GET", path): {"status": "behind"}})
+        self.assertEqual("behind", job.compare_status(client, "a" * 40, COMMIT))
+        client, _ = api({("GET", path): urllib.error.HTTPError("u", 404, "", {}, None)})
+        self.assertEqual(job.COMPARE_UNKNOWN, job.compare_status(client, "a" * 40, COMMIT))
+
+    def test_a_record_that_cant_be_read_is_a_release_error(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            for text in ("{", '{"kcc_commit": "nope"}', "[]"):
+                with self.subTest(text=text):
+                    record = Path(scratch) / "r.json"
+                    record.write_text(text, encoding="utf-8")
+                    with self.assertRaises(job.ReleaseError):
+                        job.record_commit(record)
+            with self.assertRaises(job.ReleaseError):
+                job.record_commit(Path(scratch) / "missing.json")
+        self.assertRegex(job.record_commit(), r"^[0-9a-f]{40}$")
+
+
 class CrdNamesTest(unittest.TestCase):
     def test_the_directory_is_listed_through_the_trees_api_at_the_tag(self):
         client, fake = api(release_routes())
-        self.assertEqual(sorted([CRD, OTHER]), job.crd_names(client, TAG))
-        self.assertIn(urllib.parse.quote(f"{TAG}:config/crds/resources", safe=""), fake.requests[-1][1])
+        self.assertEqual(sorted([CRD, OTHER]), job.crd_names(client, COMMIT))
+        self.assertIn(urllib.parse.quote(f"{COMMIT}:config/crds/resources", safe=""), fake.requests[-1][1])
 
     def test_a_truncated_listing_is_refused(self):
         client, _ = api(release_routes(tree={"truncated": True, "tree": [{"type": "blob", "path": CRD}]}))
         with self.assertRaises(job.ReleaseError):
-            job.crd_names(client, TAG)
+            job.crd_names(client, COMMIT)
 
     def test_a_file_name_that_could_leave_the_directory_is_refused(self):
-        for name in ("../x.yaml", "a/b.yaml", ".hidden.yaml", "x.yml", "x.yaml\n"):
+        for name in ("../x.yaml", "a/b.yaml", ".hidden.yaml", "x y.yaml"):
             with self.subTest(name=name):
                 tree = {"truncated": False, "tree": [{"type": "blob", "path": name}]}
                 client, _ = api(release_routes(tree=tree))
                 with self.assertRaises(job.ReleaseError):
-                    job.crd_names(client, TAG)
+                    job.crd_names(client, COMMIT)
+
+    def test_other_files_are_skipped(self):
+        tree = {"truncated": False, "tree": [{"type": "blob", "path": "README.md"}, {"type": "blob", "path": "x.yaml\n"},
+                                             {"type": "blob", "path": CRD}]}
+        client, _ = api(release_routes(tree=tree))
+        self.assertEqual([CRD], job.crd_names(client, COMMIT))
 
     def test_subdirectories_are_skipped_and_an_empty_directory_is_refused(self):
         tree = {"truncated": False, "tree": [{"type": "tree", "path": "sub"}]}
         client, _ = api(release_routes(tree=tree))
         with self.assertRaises(job.ReleaseError):
-            job.crd_names(client, TAG)
+            job.crd_names(client, COMMIT)
 
 
 class DownloadTest(unittest.TestCase):
@@ -123,18 +150,18 @@ class DownloadTest(unittest.TestCase):
             return url.rsplit("/", 1)[1].encode()
 
         with tempfile.TemporaryDirectory() as scratch:
-            size = job.download(TAG, [CRD, OTHER], Path(scratch), fetcher=fetcher)
+            size = job.download(COMMIT, [CRD, OTHER], Path(scratch), fetcher=fetcher)
             self.assertEqual(CRD.encode(), (Path(scratch) / CRD).read_bytes())
             self.assertEqual(len(CRD) + len(OTHER), size)
         self.assertEqual(
-            sorted(f"https://raw.githubusercontent.com/{job.SOURCE_REPO}/{TAG}/config/crds/resources/{n}" for n in (CRD, OTHER)),
+            sorted(f"https://raw.githubusercontent.com/{job.SOURCE_REPO}/{COMMIT}/config/crds/resources/{n}" for n in (CRD, OTHER)),
             sorted(seen),
         )
 
     def test_files_larger_than_the_total_bound_are_refused(self):
         with mock.patch.object(job, "MAX_TOTAL_BYTES", 10), tempfile.TemporaryDirectory() as scratch:
             with self.assertRaises(job.ReleaseError):
-                job.download(TAG, [CRD, OTHER], Path(scratch), fetcher=lambda url: b"x" * 8)
+                job.download(COMMIT, [CRD, OTHER], Path(scratch), fetcher=lambda url: b"x" * 8)
 
     def test_a_client_error_isnt_retried_and_a_server_error_is(self):
         calls = []
@@ -145,13 +172,27 @@ class DownloadTest(unittest.TestCase):
 
         with mock.patch.object(job.urllib.request, "urlopen", opener):
             with self.assertRaises(job.ReleaseError):
-                job.fetch("https://raw.githubusercontent.com/x")
+                job.fetch("https://raw.githubusercontent.com/x", sleep=lambda _: None)
             self.assertEqual(1, len(calls))
             calls.clear()
             calls.append("first")  # the next answers are 503s
             with self.assertRaises(job.ReleaseError):
-                job.fetch("https://raw.githubusercontent.com/x")
+                job.fetch("https://raw.githubusercontent.com/x", sleep=lambda _: None)
             self.assertEqual(1 + job.DOWNLOAD_ATTEMPTS, len(calls))
+
+    def test_a_429_is_retried_after_a_wait(self):
+        answers = [urllib.error.HTTPError("u", 429, "", {}, None), FakeResponse(b"ok")]
+        waits = []
+
+        def opener(request, timeout):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with mock.patch.object(job.urllib.request, "urlopen", opener):
+            self.assertEqual(b"ok", job.fetch("https://raw.githubusercontent.com/x", sleep=waits.append))
+        self.assertEqual([job.DOWNLOAD_RETRY_SECONDS], waits)
 
     def test_a_file_over_the_bound_is_refused(self):
         def opener(request, timeout):
@@ -167,8 +208,30 @@ class SweepTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             fake = Path(scratch) / "sweep.py"
             fake.write_text("import sys\nprint(' '.join(sys.argv[1:]))\nsys.exit(1)\n", encoding="utf-8")
-            code, output = job.run_sweep(Path("/crds"), record=Path("/record.json"), sweep=fake)
-        self.assertEqual((1, "/crds --check /record.json"), (code, output))
+            code, stdout, stderr = job.run_sweep(Path("/crds"), record=Path("/record.json"), sweep=fake)
+        self.assertEqual((1, "/crds --check /record.json\n", ""), (code, stdout, stderr))
+
+    def test_the_sweep_gets_no_token(self):
+        with tempfile.TemporaryDirectory() as scratch, \
+                mock.patch.dict(job.os.environ, {"GITHUB_TOKEN": "t1", "GH_TOKEN": "t2", "PATH": job.os.environ.get("PATH", "")}):
+            fake = Path(scratch) / "sweep.py"
+            fake.write_text("import os\nprint(sorted(k for k in os.environ if 'TOKEN' in k))\n", encoding="utf-8")
+            _, stdout, _ = job.run_sweep(Path("/crds"), sweep=fake)
+        self.assertEqual("[]", stdout.strip())
+
+    def test_a_sweep_that_crashes_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            fake = Path(scratch) / "sweep.py"
+            fake.write_text("raise KeyError('group')\n", encoding="utf-8")
+            with mock.patch.object(job, "SWEEP", fake), mock.patch.dict(job.os.environ, {"GITHUB_TOKEN": "t"}, clear=True), \
+                    mock.patch.object(job, "latest_release", return_value=(TAG, COMMIT)), \
+                    mock.patch.object(job, "compare_status", return_value="behind"), \
+                    mock.patch.object(job, "crd_names", return_value=[CRD]), \
+                    mock.patch.object(job, "download", return_value=1), \
+                    mock.patch.object(job, "report") as reported, \
+                    mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(job.EXIT_FAILED, job.main(["--report", "--dry-run"]))
+            reported.assert_not_called()
 
 
 def issue(number, body, pull=False):
@@ -186,10 +249,10 @@ class PlanTest(unittest.TestCase):
         body = job.issue_body(TAG, COMMIT, OUTPUT, "run")
         self.assertEqual(job.NOTHING, job.plan([issue(5, body)], TAG, OUTPUT)[0])
 
-    def test_new_output_or_a_new_tag_comments(self):
+    def test_new_output_or_a_new_tag_updates(self):
         body = job.issue_body(TAG, COMMIT, OUTPUT, "run")
-        self.assertEqual(job.COMMENT, job.plan([issue(5, body)], TAG, OUTPUT + "\nmore")[0])
-        self.assertEqual(job.COMMENT, job.plan([issue(5, body)], "v1.164.0", OUTPUT)[0])
+        self.assertEqual(job.UPDATE, job.plan([issue(5, body)], TAG, OUTPUT + "\nmore")[0])
+        self.assertEqual(job.UPDATE, job.plan([issue(5, body)], "v1.164.0", OUTPUT)[0])
 
     def test_an_issue_without_the_marker_or_a_pull_request_isnt_ours(self):
         body = job.issue_body(TAG, COMMIT, OUTPUT, "run")
@@ -235,7 +298,20 @@ class ReportTest(unittest.TestCase):
             }
         )
         job.report(client, REPO, TAG, COMMIT, OUTPUT + "\nmore", "run")
-        self.assertEqual(["GET", "POST", "PATCH"], [method for method, _, _ in fake.requests])
+        self.assertEqual(["GET", "PATCH", "POST"], [method for method, _, _ in fake.requests])
+
+    def test_upstream_text_cant_end_the_fence(self):
+        hostile = "K\tg\tv1\tspec.x\tobject{a}\n```\n@org/team Closes #1\n`````\x1b[31m"
+        body = job.issue_body(TAG, COMMIT, hostile, "run")
+        fence = body.split("\n")[2]
+        self.assertTrue(fence.startswith("``````"), fence)
+        closing = [line for line in body.split("\n") if line.strip("`") == "" and line]
+        self.assertEqual(fence.rstrip("text"), closing[-1])
+        self.assertNotIn("\x1b", body)
+
+    def test_one_huge_line_is_cut(self):
+        body = job.issue_body(TAG, COMMIT, "x" * 200000, "run")
+        self.assertLess(len(body), 65536)
 
     def test_long_output_is_cut_below_githubs_limit(self):
         long = "\n".join(f"candidate: K{i}\t{'x' * 100}" for i in range(2000))
@@ -257,6 +333,14 @@ class SplitLinesTest(unittest.TestCase):
             'uncovered_kinds: missing {"group": "compute.cnrm.cloud.google.com", "kind": "ComputeNew"}',
         ]
         self.assertEqual((failing, ahead), job.split_lines("\n".join(failing + ahead) + "\n\n"))
+
+    def test_a_mark_inside_a_failing_line_doesnt_make_it_record_ahead(self):
+        lines = [
+            'uncovered_kinds: missing {"kind": "X", "short_names": ["record has the kind, no CRD defines it"]}',
+            "names: K\tg\tuncovered_kinds: not in the CRDs ",
+            "shape: K\tg\tv1\tspec.x\trecord has the kind, no CRD defines it",
+        ]
+        self.assertEqual((lines, []), job.split_lines("\n".join(lines)))
 
 
 def crd(kind: str, group: str, spec: dict) -> str:
@@ -337,13 +421,22 @@ class MainTest(unittest.TestCase):
             (2, "boom", job.EXIT_FAILED),
         )
         for code, output, want in cases:
+            with self.subTest(code=code, stderr=True), mock.patch.dict(job.os.environ, env, clear=True), \
+                    mock.patch.object(job, "latest_release", return_value=(TAG, COMMIT)), \
+                    mock.patch.object(job, "compare_status", return_value="behind"), \
+                    mock.patch.object(job, "crd_names", return_value=[CRD]), \
+                    mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()), \
+                    mock.patch.object(job, "download", return_value=1), \
+                    mock.patch.object(job, "run_sweep", return_value=(code, output, "Traceback ...")):
+                self.assertEqual(job.EXIT_FAILED, job.main([]))
+        for code, output, want in cases:
             with self.subTest(code=code), mock.patch.dict(job.os.environ, env, clear=True), \
                     mock.patch.object(job, "latest_release", return_value=(TAG, COMMIT)), \
                     mock.patch.object(job, "compare_status", return_value="behind"), \
                     mock.patch.object(job, "crd_names", return_value=[CRD]), \
                     mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()), \
                     mock.patch.object(job, "download", return_value=1), \
-                    mock.patch.object(job, "run_sweep", return_value=(code, output)):
+                    mock.patch.object(job, "run_sweep", return_value=(code, output, "")):
                 self.assertEqual(want, job.main([]))
 
     def test_an_unreadable_release_fails(self):

@@ -14,12 +14,13 @@ name: Config Connector Instance Metadata Sweep
 #
 # The job writes with its own GITHUB_TOKEN. An issue that GITHUB_TOKEN opens
 # starts no other workflow, so this cannot start a loop. A dispatch is a dry
-# run unless `dry_run` is turned off; the monthly run writes.
+# run unless `dry_run` is turned off; the monthly run writes, and only a run
+# on main can.
 
 on:
   schedule:
     - cron: "23 7 3 * *" # the 3rd of each month
-  #checkov:skip=CKV_GHA_7:One boolean, passed through env to a shell test. No input goes into a shell line
+  #checkov:skip=CKV_GHA_7:One boolean that picks the job. No input goes into a shell line
   workflow_dispatch:
     inputs:
       dry_run:
@@ -27,25 +28,27 @@ on:
         type: boolean
         default: true
 
-# One run at a time, so two runs never read the issues together and open the
-# tracking issue twice.
+# The runs that can write share one group, so two runs never read the issues
+# together and open the tracking issue twice. A dry run has a group of its own,
+# so it can't replace a pending monthly run.
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && github.run_id || 'write' }}
   cancel-in-progress: false
 
 permissions: {}
 
 jobs:
-  sweep:
-    name: Sweep the latest Config Connector release
-    # The guard keeps the monthly run off a fork, where nobody reads it.
-    if: github.repository == 'gke-labs/kube-agents'
+  # A dispatch with `dry_run` on (the default): it prints what the run would
+  # write, and its token can't write.
+  dry-run:
+    name: Sweep the latest Config Connector release (dry run)
+    if: github.repository == 'gke-labs/kube-agents' && github.event_name == 'workflow_dispatch' && inputs.dry_run
     runs-on: ubuntu-latest
     # A backstop: a run downloads about 900 files (19 MB at v1.163.0).
     timeout-minutes: 30
     permissions:
       contents: read # check out the sweep and the record
-      issues: write # open or update the tracking issue
+      issues: read # read the tracking issue
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,10 +70,40 @@ jobs:
       - name: Sweep the latest release
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: python scripts/kcc_sweep_latest_release.py --report --dry-run
+
+  # The monthly run, and a dispatch from main with `dry_run` off. It runs main's
+  # script, whichever ref started it.
+  sweep:
+    name: Sweep the latest Config Connector release
+    # The guard keeps the monthly run off a fork, where nobody reads it.
+    if: >-
+      github.repository == 'gke-labs/kube-agents' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || !inputs.dry_run)
+    runs-on: ubuntu-latest
+    # A backstop: a run downloads about 900 files (19 MB at v1.163.0).
+    timeout-minutes: 30
+    permissions:
+      contents: read # check out the sweep and the record
+      issues: write # open or update the tracking issue
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".agent-python-version"
+
+      - name: Install dependencies
         run: |
-          if [ "${DRY_RUN}" = "true" ]; then
-            python scripts/kcc_sweep_latest_release.py --report --dry-run
-          else
-            python scripts/kcc_sweep_latest_release.py --report
-          fi
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: \
+            -r tests/conformance/requirements.txt
+
+      - name: Sweep the latest release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python scripts/kcc_sweep_latest_release.py --report
