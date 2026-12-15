@@ -24,6 +24,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
+import forge_budget
 import providers
 import vcs_broker
 from providers.transport import _ERROR_BODY_BYTES, HttpTransport, _RefuseRedirect
@@ -505,6 +506,69 @@ class WhoamiTest(unittest.TestCase):
             transport(opener, whoami_route=("user", "username")).whoami()
 
 
+GRAPHQL_URL = "https://forge.example.test/api/graphql"
+
+
+class GraphqlTest(unittest.TestCase):
+    """The combined request a batch listing sends: one POST to the forge's own endpoint."""
+
+    def test_the_document_and_its_variables_are_posted_to_the_declared_endpoint(self):
+        opener = Opener({"data": {"r0": {"id": 1}}})
+        built = transport(opener, graphql_url=GRAPHQL_URL)
+        self.assertEqual({"r0": {"id": 1}}, built.graphql("query($r0: ID!) { r0: project(fullPath: $r0) { id } }", {"r0": "acme/infra"}))
+        request = opener.requests[0]
+        self.assertEqual("POST", request.get_method())
+        self.assertEqual(GRAPHQL_URL, request.full_url)
+        self.assertEqual("t", request.get_header("Private-token"))
+        sent = json.loads(request.data)
+        self.assertEqual({"r0": "acme/infra"}, sent["variables"])
+        self.assertIn("project(fullPath: $r0)", sent["query"])
+        self.assertEqual(GRAPHQL_URL, built.graphql_path())
+
+    def test_an_answer_with_errors_is_a_refusal_even_with_status_200(self):
+        # How a forge answers a request it scores too costly to run.
+        for answer in (
+            {"errors": [{"message": "Query has complexity of 256, which exceeds max complexity of 250"}]},
+            {"data": {"r0": None}, "errors": [{"message": "partial"}]},
+            {"data": None},
+            [],
+        ):
+            with self.subTest(answer=answer):
+                with self.assertRaises(WorkspaceError) as caught:
+                    transport(Opener(answer), graphql_url=GRAPHQL_URL).graphql("query { x }")
+                self.assertEqual(502, caught.exception.status)
+                self.assertEqual("FORGE_CALL_FAILED", caught.exception.fields["code"])
+        with self.assertRaises(WorkspaceError) as caught:
+            transport(Opener({"errors": [{"message": "exceeds max complexity"}]}), graphql_url=GRAPHQL_URL).graphql("query { x }")
+        self.assertIn("exceeds max complexity", str(caught.exception))
+
+    def test_a_forge_refusal_passes_through_as_any_call_s_does(self):
+        opener = Opener(refusal(401, {"message": "401 Unauthorized"}))
+        with self.assertRaises(WorkspaceError) as caught:
+            transport(opener, graphql_url=GRAPHQL_URL).graphql("query { x }")
+        self.assertEqual(401, caught.exception.status)
+
+    def test_the_endpoint_must_be_on_the_forges_own_host_over_https(self):
+        # The credential's headers go with the call.
+        for url in ("https://elsewhere.example.test/api/graphql", "http://forge.example.test/api/graphql", "/api/graphql"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                transport(Opener(), graphql_url=url)
+
+    def test_a_transport_built_without_an_endpoint_sends_nothing(self):
+        opener = Opener()
+        with self.assertRaises(WorkspaceError):
+            transport(opener).graphql("query { x }")
+        self.assertEqual([], opener.requests)
+        self.assertEqual("", transport(opener).graphql_path())
+
+    def test_the_quota_an_answer_reports_is_read_as_on_any_call(self):
+        headers = {"RateLimit-Limit": "100", "RateLimit-Remaining": "97", "RateLimit-Reset": "1767225600"}
+        opener = Opener(_Response(json.dumps({"data": {}}).encode(), headers=headers))
+        built = transport(opener, graphql_url=GRAPHQL_URL, quota_from_headers=FORGES["gitlab"].quota_from_headers)
+        built.graphql("query { x }")
+        self.assertEqual((100, 97), (built.quota().limit, built.quota().remaining))
+
+
 FORGES = {cls.name: cls for cls in providers.AVAILABLE}
 GITHUB_CORE = {
     "X-RateLimit-Limit": "5000",
@@ -855,6 +919,18 @@ class BrokerBuildsItTest(unittest.TestCase):
         broker = self.broker(http_opener=opener)
         self.assertEqual((["acme/infra"], False), broker.credential_reach(_Reaches()))
         self.assertTrue(opener.requests[0].full_url.endswith("/projects"))
+
+    def test_the_brokers_transport_carries_the_forges_graphql_endpoint_and_counts_the_call(self):
+        opener = Opener({"data": {"ok": True}})
+        forge = _HttpForge()
+        forge.graphql_url = GRAPHQL_URL
+        broker = self.broker(http_opener=opener, budget=forge_budget.ForgeBudget())
+        built = broker._transport(forge, "acme/infra")
+        self.assertEqual({"ok": True}, built.graphql("query { ok }", {}))
+        self.assertEqual(GRAPHQL_URL, opener.requests[0].full_url)
+        # Through the budget's wrapper, so a combined request is one counted call.
+        self.assertIsInstance(built, forge_budget.MeteredTransport)
+        self.assertEqual({(1, "httpforge"): 1}, broker.forge_budget.calls())
 
     def test_an_http_forge_with_no_api_root_is_refused_by_name(self):
         with self.assertRaises(WorkspaceError) as caught:

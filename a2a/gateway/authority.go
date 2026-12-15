@@ -131,8 +131,19 @@ type Authority struct {
 	// value mintTaskCapability mints into the grant; it overwrites whatever
 	// the block it was handed carried, and Attribution leaves it out, so no
 	// later task, a script child's own child among them, inherits it.
-	ChildScript string          `json:"childScript,omitempty"`
-	Grants      json.RawMessage `json:"grants"`
+	ChildScript string `json:"childScript,omitempty"`
+	// Depth is a child submission's delegation depth (#9355): 1 for a
+	// top-level task's child, 2 for its grandchild. The dispatcher reads it
+	// back (capability.DepthFromAuthority) to let a scheduled chain's
+	// grandchildren take the last shared slot its children may not. Only
+	// startTaskWith sets it, from the gateway's own record of the parent
+	// (taskStart.Depth, the parent's recorded depth plus one), never from
+	// anything the submitting task sends; it overwrites whatever the block
+	// it was handed carried, and Attribution leaves it out, so no later
+	// task inherits it. Zero, rendered as no key, is anything but a profile
+	// child's.
+	Depth  int             `json:"depth,omitempty"`
+	Grants json.RawMessage `json:"grants"`
 }
 
 // AuthorityRunClaims is the authority block's runClaims object: the claims
@@ -235,7 +246,7 @@ func BuildAuthority(ps *Pseudonymizer, resolve func(string) string, principal, b
 // so the gateway holds exactly one grant on the capability path — publish under
 // `$KV.cap.root.*` — and no read of any kind.
 func (g *Gateway) mintCapability(ctx context.Context, taskID, delegate string) (*capability.Ref, error) {
-	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
+	ref, err := g.capMinter().Mint(ctx, taskID, capability.Entry{
 		Tier:     g.cfg.AuthorityTier,
 		Scope:    g.cfg.AuthorityScope,
 		Delegate: delegate,
@@ -244,4 +255,15 @@ func (g *Gateway) mintCapability(ctx context.Context, taskID, delegate string) (
 		return nil, err
 	}
 	return &ref, nil
+}
+
+// capMinter is the minter for the gateway's capability entries: signed with
+// the capability signing seed when the operator mounts one
+// (Config.CapSigningSeedFile), unsigned otherwise.
+func (g *Gateway) capMinter() *capability.Minter {
+	m := capability.NewMinter(g.client.JetStream())
+	if g.cfg.CapSigningSeedFile != "" {
+		m.WithSigner(capability.SeedFileSigner(g.cfg.CapSigningSeedFile))
+	}
+	return m
 }

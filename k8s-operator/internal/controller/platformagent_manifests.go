@@ -3160,7 +3160,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// behind would land on the plugin's (#9034, platformagent_plugin_volume_names.go).
 	// So does a volume source naming a claim the operator or the chart manages
 	// for another component, with every mount naming its volume
-	// (platformagent_managed_claims.go), and the volume of a storage left out
+	// (platformagent_managed_claims.go), a volume sourcing an inference key
+	// Secret, with every mount naming it (platformagent_container_security.go),
+	// and the volume of a storage left out
 	// for an invalid name (storageDroppedVolumeNames): the CR's mounts of it
 	// go, since no volume of that name is rendered.
 	droppedVolumes := hostPathVolumeNames(agent)
@@ -3168,21 +3170,26 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	pluginCollisions := pluginVolumeCollisions(agent, attachedPluginVols)
 	managed := managedClaimVolumeNames(agent)
 	invalidStorages := storageDroppedVolumeNames(agent)
-	if len(pluginCollisions) > 0 || len(managed) > 0 || len(invalidStorages) > 0 {
-		merged := make(map[string]bool, len(droppedVolumes)+len(pluginCollisions)+len(managed)+len(invalidStorages))
-		for _, set := range []map[string]bool{droppedVolumes, managed, pluginCollisions, invalidStorages} {
+	inferenceKeyVolumes := inferenceKeyVolumeNames(agent)
+	if len(pluginCollisions) > 0 || len(managed) > 0 || len(invalidStorages) > 0 || len(inferenceKeyVolumes) > 0 {
+		merged := make(map[string]bool, len(droppedVolumes)+len(pluginCollisions)+len(managed)+len(invalidStorages)+len(inferenceKeyVolumes))
+		for _, set := range []map[string]bool{droppedVolumes, managed, pluginCollisions, invalidStorages, inferenceKeyVolumes} {
 			for name := range set {
 				merged[name] = true
 			}
 		}
 		droppedVolumes = merged
 	}
-	dropUserVolume := func(v corev1.Volume) bool { return pluginCollisions[v.Name] || managedClaimVolume(agent, v) }
+	dropUserVolume := func(v corev1.Volume) bool {
+		return pluginCollisions[v.Name] || managedClaimVolume(agent, v) || inferenceKeyVolumeDropped(agent, v)
+	}
 	if agent.Spec.Deployment != nil {
 		// A CR container under one of the operator's container names is two
 		// containers of one name, which the API server refuses: the operator's
 		// keeps the name, and the CR's is left out before anything else reads
-		// it (#9120, platformagent_operator_container_names.go).
+		// it (#9120, platformagent_operator_container_names.go). So is one
+		// whose securityContext the operator refuses
+		// (platformagent_container_security.go).
 		staging := attachedPluginStaging(agentPlugins, opts.imageVolumeSupported)
 		initContainers = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.InitContainers, false, staging), droppedVolumes)
 		sidecars = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.Sidecars, true, staging), droppedVolumes)
@@ -3568,9 +3575,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// validateExtraVolumeMounts so buildPodTemplateSpec never renders a
 		// forge Secret into the platform-agent container even when called
 		// directly in unit tests.
-		var forgeSecrets []string
+		var brokerSecrets []string
 		if agent.Spec.Integration != nil {
-			forgeSecrets = agent.Spec.Integration.ForgeCredentialSecretNames()
+			brokerSecrets = agent.Spec.Integration.BrokerCredentialSecretNames()
 		}
 		kept = extEnvs[:0]
 		for _, e := range extEnvs {
@@ -3579,7 +3586,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 				e.Name == agentv1alpha1.KubeProxyUniverseDomainEnv || strings.HasPrefix(e.Name, agentv1alpha1.CloudSDKEndpointOverridesEnvPrefix) {
 				continue
 			}
-			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(forgeSecrets, e.ValueFrom.SecretKeyRef.Name) {
+			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
 				continue
 			}
 			kept = append(kept, e)
@@ -4536,6 +4543,9 @@ func buildCredentialProxyPolicyConfigMap(agent *agentv1alpha1.PlatformAgent) *co
 	if billing := billingExportJSON(agent); billing != "" {
 		data[billingExportKey] = billing
 	}
+	if servers := externalMCPServersJSON(agent); servers != "" {
+		data[externalMCPServersKey] = servers
+	}
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -5200,6 +5210,7 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	// Reserved for the same reason: a CR env entry must not point the broker
 	// at a billing setting the operator did not render.
 	envVars = append(envVars, buildBillingExportEnv(agent)...)
+	envVars = append(envVars, buildExternalMCPServersEnv(agent)...)
 	// What the broker's own Pod changes about its configuration. The agent-API
 	// front door is gone — it stayed in the agent Pod, so none of its three
 	// variables are set here — Envoy listens on the Pod IP rather than loopback,

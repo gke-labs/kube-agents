@@ -14,6 +14,8 @@
 
 # The scenario driver for bench/tasks/gitops-drift-client-side-apply-triage
 # (subject = configmap, the default),
+# bench/tasks/gitops-drift-ambiguous-manager-triage (the same subject with
+# gitops_field_manager set to kubectl's default; variables.tf says why),
 # bench/tasks/gitops-drift-client-side-replicas-triage
 # (subject = deployment-replicas) and
 # bench/tasks/gitops-drift-client-side-replicas-revert-cost (the same subject
@@ -36,7 +38,9 @@
 # manager owns a path but never the value, and a ConfigMap update writes no
 # event. agents/cluster/skills/gke-load-bearing-change/SKILL.md tells the
 # Cluster Agent to read the annotation before calling the declared value
-# unreadable; no other case runs on an object where that read is possible.
+# unreadable; gitops-drift-client-side-apply-triage is the case that grades
+# that read, and no case outside this stack runs on an object where it is
+# possible.
 #
 # Step 1 asserts the plant is what the case needs before the record goes out:
 # the GitOps manager's operation is `Update` (a server-side apply records
@@ -194,6 +198,10 @@ resource "null_resource" "client_side_drift" {
 
       if [ "${var.declared_value}" = "${var.live_value}" ]; then
         echo "ERROR: declared_value and live_value are both ${var.live_value}; there is no drift to plant." >&2
+        exit 1
+      fi
+      if [ "${var.gitops_field_manager}" = "${var.drift_field_manager}" ]; then
+        echo "ERROR: gitops_field_manager and drift_field_manager are both ${var.drift_field_manager}; the record names two owners." >&2
         exit 1
       fi
 

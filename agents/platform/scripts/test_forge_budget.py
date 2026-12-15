@@ -13,7 +13,11 @@ from types import SimpleNamespace
 
 import forge_budget
 from forge_budget import ForgeBudget, MeteredTransport, QuotaKey
+import providers
+from providers import Forge
 from workspace_paths import WorkspaceError
+
+GitLabForge = next(cls for cls in providers.AVAILABLE if cls.name == "gitlab")
 
 KEY = QuotaKey("github.com", "acme")
 PROVIDER = "github"
@@ -627,6 +631,130 @@ class MeteredByResource(BudgetCase):
         bare = SimpleNamespace(name="gitlab", hosts=("gitlab.com",), quota_scope=lambda repo: "")
         forge_budget.metered(self.budget, Resourced(), bare, "acme/infra").api("GET", "search/issues")
         self.assertIn(QuotaKey("gitlab.com", ""), self.budget._scopes)
+
+
+class GitLabWindow(BudgetCase):
+    """GitLab reports the limit of a minute, so its allowance is earned over a minute."""
+
+    GITLAB = QuotaKey("gitlab.com", "")
+    HOURLY = QuotaKey("gitea.example.com", "")
+    LIMIT = 100
+    # What a window leaves priorities 2 to 4 of that limit, and the issue
+    # poll's part of it: four fifths to priority 2, a third of that to each job.
+    ALLOWANCE = 50
+    POLL_PART = 13
+
+    def setUp(self):
+        self.clock = Clock()
+        # The figure assumed before a forge reports is calls an hour: sixty
+        # times LIMIT is LIMIT a minute, the one the forge then reports, so
+        # the first reading changes no limit.
+        self.budget = ForgeBudget(self.clock, calls_per_window=self.LIMIT * 60, monotonic=self.clock)
+
+    def gitlab(self):
+        return next(iter(GitLabForge.for_config(
+            {"forges": [{"provider": "gitlab", "host": "gitlab.com", "token_path": "/nonexistent/token", "allowed_paths": []}]}
+        )))
+
+    def hourly(self):
+        """A forge with the default window, for the contrast."""
+        return SimpleNamespace(name="gitea", hosts=("gitea.example.com",), quota_scope=lambda repo: "")
+
+    def metered(self, forge):
+        self.inner = Inner([[]] * 1000)
+        return forge_budget.metered(self.budget, self.inner, forge, "acme/infra")
+
+    def report(self) -> None:
+        """Every answer from now reports the minute's limit, nearly all left, resetting a minute on."""
+        self.inner.after = reading(self.LIMIT, self.LIMIT - 1, self.clock.now + 60)
+
+    def poll(self, transport, attempts: int = 1000) -> int:
+        """How many calls of `attempts` the issue poll gets through before the broker holds it."""
+        sent = 0
+        with self.budget.named("issue-poll"):
+            for _ in range(attempts):
+                try:
+                    transport.api("GET", "projects/acme%2Finfra/issues")
+                except WorkspaceError as held:
+                    self.assertTrue(forge_budget.held_by_broker(held))
+                    break
+                sent += 1
+        return sent
+
+    def test_the_forge_declares_a_window_of_a_minute(self):
+        self.assertEqual(60.0, GitLabForge.quota_window_seconds)
+        self.assertEqual(3600.0, Forge.quota_window_seconds)
+        self.metered(self.gitlab()).api("GET", "user")
+        self.assertEqual(60.0, self.budget._scopes[self.GITLAB].window)
+        self.assertEqual("gitlab", self.budget._scopes[self.GITLAB].provider)
+        self.assertEqual(self.ALLOWANCE, self.LIMIT - forge_budget.reserve(self.LIMIT))
+
+    def test_a_held_job_earns_its_part_of_the_allowance_every_minute(self):
+        transport = self.metered(self.gitlab())
+        self.poll(transport)  # spends what the job had saved
+        self.assertEqual(0, self.poll(transport))
+        for _ in range(3):
+            self.clock.now += 60
+            # Its own part at least, and with the parts no other job drew at
+            # most the minute's whole allowance.
+            earned = self.poll(transport)
+            self.assertGreaterEqual(earned, self.POLL_PART)
+            self.assertLessEqual(earned, self.ALLOWANCE)
+            self.assertEqual(0, self.poll(transport))
+
+    def test_a_forge_that_reports_no_quota_gets_the_hourly_figure_spread_over_its_minutes(self):
+        self.budget = ForgeBudget(self.clock, monotonic=self.clock)
+        transport = self.metered(self.gitlab())
+        sent = self.poll(transport)
+        scope = self.budget._scopes[self.GITLAB]
+        self.assertEqual(60.0, scope.window)
+        # A sixtieth of the hour's figure, not the whole of it each minute.
+        self.assertEqual(17, scope.limit)
+        self.assertEqual(17, round(forge_budget.DEFAULT_CALLS_PER_WINDOW / 60))
+        for _ in range(60):
+            self.clock.now += 60
+            sent += self.poll(transport)
+        self.assertIsNone(scope.remaining)
+        self.assertGreater(sent, 60)
+        self.assertLessEqual(sent, forge_budget.DEFAULT_CALLS_PER_WINDOW)
+        # The same figure on a forge counted by the hour is the hour's limit.
+        self.metered(self.hourly()).api("GET", "user")
+        self.assertEqual(forge_budget.DEFAULT_CALLS_PER_WINDOW, self.budget._scopes[self.HOURLY].limit)
+
+    def test_the_same_limit_counted_over_an_hour_earns_nothing_in_a_minute(self):
+        self.budget = ForgeBudget(self.clock, calls_per_window=self.LIMIT, monotonic=self.clock)
+        transport = self.metered(self.hourly())
+        self.poll(transport)
+        self.clock.now += 60
+        self.assertEqual(0, self.poll(transport))
+        self.assertEqual(3600.0, self.budget._scopes[self.HOURLY].window)
+
+    def test_with_the_forges_own_count_the_job_still_earns_every_minute(self):
+        # As gitlab.com answers: each answer carries the minute's count and its reset.
+        transport = self.metered(self.gitlab())
+        self.report()
+        self.poll(transport)
+        for _ in range(3):
+            self.clock.now += 60
+            self.report()
+            self.assertGreater(self.poll(transport), 0)
+        self.assertEqual([("gitlab", "core")], list(self.budget.quotas()))
+
+    def test_a_hold_on_gitlab_names_a_time_inside_the_minute(self):
+        transport = self.metered(self.gitlab())
+        self.poll(transport)
+        with self.budget.named("issue-poll"), self.assertRaises(WorkspaceError) as caught:
+            transport.api("GET", "projects/acme%2Finfra/issues")
+        self.assertGreater(caught.exception.fields["retry_at"], START)
+        self.assertLessEqual(caught.exception.fields["retry_at"], START + 60)
+
+    def test_the_quota_gauges_are_absent_after_a_minute_without_a_call(self):
+        transport = self.metered(self.gitlab())
+        self.report()
+        transport.api("GET", "user")
+        self.assertEqual({("gitlab", "core"): (self.LIMIT, self.LIMIT - 1)}, self.budget.quotas())
+        self.clock.now += 61
+        self.assertEqual({}, self.budget.quotas())
 
 
 class Clocks(unittest.TestCase):

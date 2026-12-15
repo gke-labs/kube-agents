@@ -1,9 +1,10 @@
 """The chart renders `spec.schedules` from `platformAgent.schedules`, as written.
 
 Unset renders nothing, so every built-in schedule follows its shipped default.
-Both the block and `suspendAll` sit behind the shared CRD guard, because an
-installed CRD that predates either would prune it while the release record keeps
-it, and a pruned `suspendAll` leaves every job running. `lookup` is empty under
+The block, `suspendAll` and `destinations` sit behind the shared CRD guard,
+because an installed CRD that predates one would prune it while the release
+record keeps it: a pruned `suspendAll` leaves every job running, and a pruned
+`destinations` leaves every report in the home channel. `lookup` is empty under
 `helm template`, so the guards are pinned as text; the render tests need a helm
 binary.
 
@@ -30,7 +31,13 @@ _BLOCK_GUARD = ('include "kube-agents.crdFieldGuard" (dict "value" "platformAgen
                 '"path" (list) "field" "schedules")')
 _SUSPEND_ALL_GUARD = ('include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.suspendAll" '
                       '"path" (list "schedules") "field" "suspendAll")')
-_SCHEDULES = {"suspendAll": True, "overrides": [{"name": "compliance-audit", "suspend": False}]}
+_DESTINATIONS_GUARD = ('include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.destinations" '
+                       '"path" (list "schedules") "field" "destinations")')
+_SCHEDULES = {
+    "suspendAll": True,
+    "overrides": [{"name": "compliance-audit", "suspend": False}],
+    "destinations": [{"name": "compliance-audit", "slack": "C0123ABCD", "googleChat": "spaces/AAAAexample"}],
+}
 
 
 class SchedulesGuardTest(unittest.TestCase):
@@ -38,6 +45,9 @@ class SchedulesGuardTest(unittest.TestCase):
         template = _TEMPLATE.read_text(encoding="utf-8")
         self.assertIn(_BLOCK_GUARD, template)
         self.assertIn(_SUSPEND_ALL_GUARD, template)
+
+    def test_destinations_is_guarded_by_the_shared_crd_guard(self):
+        self.assertIn(_DESTINATIONS_GUARD, _TEMPLATE.read_text(encoding="utf-8"))
 
     def test_the_chart_default_sets_nothing(self):
         values = yaml.safe_load((_CHART / "values.yaml").read_text())

@@ -137,6 +137,13 @@ const (
 	// wrote (storedReportFor's miss).
 	// It fits the AgentSchedule's run reason pattern.
 	scheduledCauseNoStoredReport = "no-stored-report"
+	// scheduledCauseNoClusterInScope is the Cause in scheduledCauseNoStoredReport's
+	// place when the install's scope, as the gateway resolves it for the run's
+	// parent, holds no cluster at all (scopeHoldsNoCluster): there was nothing
+	// to audit, and the findings document refuses an empty cluster scope, so
+	// the run could store nothing (#9372). Decided from the scope, never from
+	// what the run said. It fits the same run reason pattern.
+	scheduledCauseNoClusterInScope = "no-cluster-in-scope"
 	// scheduledOutcomeLostNote is the LastError of a record left saying a
 	// post started (lib.ScheduleReportOutcomeLost): the earlier attempt's
 	// error, if any, is not why this one's outcome is unknown.
@@ -161,7 +168,8 @@ type ScheduledReport struct {
 	// run's result.
 	Source string `json:"source,omitempty"`
 	// Cause is why a run that completed is failed all the same:
-	// scheduledCauseNoStoredReport, or empty. The task's own terminal stays
+	// scheduledCauseNoStoredReport, scheduledCauseNoClusterInScope when the
+	// install's scope holds no cluster, or empty. The task's own terminal stays
 	// completed; the trigger status reply answers failed with Cause as its
 	// reason (handleTriggerStatus). A gateway from before the field ignores
 	// it.
@@ -183,6 +191,33 @@ type ScheduledReport struct {
 	// and cleared with its outcome: a record still posting with one older
 	// than scheduledPostStale lost its outcome, and is post_unknown.
 	PostStartedAt time.Time `json:"postStartedAt,omitzero"`
+	// Origin, Creator and Tier say whose run it was, for the readers that
+	// decide who may see it (#9345): Origin is the trigger's origin,
+	// lib.TriggerOriginBuiltin or lib.TriggerOriginUser, and a user
+	// schedule's run (TaskRef.ScheduledRun) carries its creator, the
+	// pseudonymous requester its turn ran as, and the creator's tier, both
+	// as pinned on its entry at mint. Empty on a record from before the
+	// fields, which a reader treats as creator-unknown and never shows wider
+	// than a built-in run's. A gateway from before the fields ignores them.
+	Origin  string         `json:"origin,omitempty"`
+	Creator *TaskRequester `json:"creator,omitempty"`
+	Tier    string         `json:"tier,omitempty"`
+}
+
+// setRunOwner fills the record's Origin, Creator and Tier from the run's
+// entry: a user schedule's run is user origin with its creator and tier;
+// any other trigger run takes its trigger's origin and names no creator.
+func (r *ScheduledReport) setRunOwner(ref TaskRef) {
+	if ref.ScheduledRun != "" {
+		r.Origin = lib.TriggerOriginUser
+		if ref.Requester != nil {
+			c := *ref.Requester
+			r.Creator = &c
+		}
+		r.Tier = ref.Tier
+		return
+	}
+	r.Origin = ref.TriggerOrigin
 }
 
 // truncateReport cuts text to scheduledTextMax bytes at a rune boundary and
@@ -387,6 +422,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		State: s.Status.State, Silent: silent, Text: truncateReport(text),
 	}
 	report.TriggerName = scheduledRunTriggerName(ref)
+	report.setRunOwner(ref)
 	// The run's own delivery, recorded on its entry at submit; the
 	// conversation's is the newest submission's, read only for an entry
 	// from before the field.
@@ -451,6 +487,9 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			report.Status = scheduledStatusFor(d, stored.Silent)
 		case miss != "" && g.expectsStoredReport(rec, ref):
 			report.Cause = scheduledCauseNoStoredReport
+			if g.scopeHoldsNoCluster() {
+				report.Cause = scheduledCauseNoClusterInScope
+			}
 			g.log.Warn("scheduled run ended without its report", append(logArgs, "cause", report.Cause, "why", miss)...)
 		}
 	}
@@ -583,6 +622,9 @@ type scheduledStore struct {
 	g      *Gateway
 	ctx    context.Context
 	bucket string
+	// once makes each operation a single try: the event records' store,
+	// whose writes nothing waits on (eventStore).
+	once bool
 }
 
 func (g *Gateway) scheduledStore(ctx context.Context) scheduledStore {
@@ -591,7 +633,11 @@ func (g *Gateway) scheduledStore(ctx context.Context) scheduledStore {
 
 func (st scheduledStore) do(f func(ctx context.Context, kv jetstream.KeyValue) error) error {
 	var err error
-	for attempt := 0; attempt < kvRetryAttempts; attempt++ {
+	attempts := kvRetryAttempts
+	if st.once {
+		attempts = 1
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			// withRetry's linear backoff, cut short by the store's own
 			// deadline when it has one.
@@ -727,9 +773,10 @@ func (g *Gateway) scheduledReportStatus(ctx context.Context, jobKey, taskID stri
 // Cause.
 type scheduledRunView struct {
 	Status, Reason, Cause string
-	// Undecided is a record a try wrote before it read the store: posting,
-	// no attempt made and no post started, as a try that went back for
-	// want of time leaves it. Its Cause is not yet the run's.
+	// Undecided is a record a try that went back for want of time left:
+	// posting, no attempt made and no post started. That try read the
+	// store, and its Cause may already be set, but the next try reads the
+	// store again and may change it, so the Cause is not yet the run's.
 	Undecided bool
 }
 
@@ -901,6 +948,102 @@ func (g *Gateway) expectsStoredReport(rec *SessionRecord, ref TaskRef) bool {
 	}
 	sched, ok := g.schedules.get(name)
 	return ok && sched.Builtin && sched.StoredReportRequired
+}
+
+// scopeHoldsNoCluster reports whether the install's scope definitely holds
+// no cluster (#9372): the scope names projects only, every one has been
+// listed, and none holds a cluster. A scope naming a folder, organization,
+// Shared VPC host or Metrics Scope never does: the publisher can leave a
+// selector's members out (a container over the cap is skipped whole) or fail
+// to resolve one source while another answers, and its document says neither,
+// so an empty listing there isn't an empty scope. It asks what the scope holds, not what a delegation would accept
+// (profileScopeClusters' page, which leaves a refused project out unseen), so
+// the run's own scope plays no part. Anything less than certain is false and
+// keeps scheduledCauseNoStoredReport: a scope file that doesn't read or
+// declares no boundary; a resolved document that is missing, not ok, not
+// current for the declaration or older than its bound; a member row whose
+// outcome isn't ok or whose confirmation is stale; a carried member that is
+// not otherwise a project in scope (a Metrics Scope number no run named); a
+// count of projects that reaches the cap, where the publisher may have left
+// over-cap members out; no cluster listing; a project in scope the listing
+// doesn't carry or carries from a listing older than the bound; or any
+// listed cluster in a project in scope that exclude.clusters doesn't name.
+// The management project is in scope whatever exclude.projects says
+// (checkTargetScope), so an exclusion never skips it.
+func (g *Gateway) scopeHoldsNoCluster() bool {
+	decl, err := loadScope(g.cfg.ScopeFile)
+	if err != nil || decl == nil || !decl.Present {
+		return false
+	}
+	if len(decl.Folders)+len(decl.Organizations)+len(decl.SharedVpcHosts)+len(decl.MetricsScopes) > 0 {
+		return false
+	}
+	doc, err := g.loadResolvedScope()
+	if err != nil || doc == nil || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
+		return false
+	}
+	now := time.Now()
+	idx := newResolvedIndex(doc, decl)
+	if !idx.current || !freshWithin(doc.ResolvedAt, now, idx.bound) {
+		return false
+	}
+	listing, known := g.resolvedClusters(doc)
+	if !known {
+		return false
+	}
+	candidates := slices.Clone(decl.Projects)
+	if g.cfg.ManagementProject != "" {
+		candidates = append(candidates, g.cfg.ManagementProject)
+	}
+	for _, r := range doc.Projects {
+		if r.Outcome != resolvedOutcomeOK || !freshWithin(r.ConfirmedAt, now, idx.bound) {
+			return false
+		}
+		candidates = append(candidates, r.ID)
+	}
+	slices.Sort(candidates)
+	candidates = slices.Compact(candidates)
+	if len(doc.Carried) > 0 {
+		var carried []struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(doc.Carried, &carried) != nil {
+			return false
+		}
+		for _, c := range carried {
+			if _, found := slices.BinarySearch(candidates, c.ID); !found {
+				return false
+			}
+		}
+	}
+	// Explicit projects past the cap are dropped without a trace too; with no
+	// management project named its slot is still reserved.
+	counted := len(candidates)
+	if g.cfg.ManagementProject == "" {
+		counted++
+	}
+	if counted >= scopeMaxProjects(decl) {
+		return false
+	}
+	for _, project := range candidates {
+		excluded, err := projectExcluded(project, decl.Exclude.Projects)
+		if err != nil {
+			return false
+		}
+		if project != g.cfg.ManagementProject && (excluded || idx.excluded[project]) {
+			continue
+		}
+		entry, listed := listing[project]
+		if !listed || !freshWithin(entry.At, now, idx.bound) {
+			return false
+		}
+		for _, pair := range entry.Clusters {
+			if len(pair) != 2 || !clusterExcluded(decl, clusterTarget{Project: project, Location: pair[0], Cluster: pair[1]}) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // scheduleNameOfConversation is the AgentSchedule a schedule trigger's

@@ -384,13 +384,13 @@ func (p Policy) Evaluate(r *http.Request, info *request.RequestInfo) *PolicyErro
 		}
 	}
 
-	// A write to a Config Connector GKE cluster or node pool answers with the stored object, and
-	// a JSON patch can copy a node metadata value to a field the redaction keeps
-	// (nodemetadata.go), so, as for Secrets, update and patch are refused on it and its
+	// A write to one of the Config Connector kinds in kccMetadataKinds answers with the stored
+	// object, and a JSON patch can copy a metadata value to a field the redaction keeps
+	// (nodemetadata.go), so, as for Secrets, update and patch are refused on them and their
 	// subresources.
 	if p.RedactSecrets && isKCCNodeMetadataResource(info) && (info.Verb == verbUpdate || info.Verb == verbPatch) {
 		return forbidden(ReasonNodeMetadataWriteBlocked, p.refusal(fmt.Sprintf(
-			"%sverb %q on %s: this proxy redacts node metadata values, and changing the object through it could reveal them.",
+			"%sverb %q on %s: this proxy redacts VM metadata values, and changing the object through it could reveal them.",
 			policyPrefix, info.Verb, info.Resource), info))
 	}
 

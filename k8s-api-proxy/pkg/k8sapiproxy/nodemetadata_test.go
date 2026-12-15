@@ -38,8 +38,8 @@ func assertNoNodeMetadata(t *testing.T, body []byte) {
 
 func nodeMetadataOf(t *testing.T, obj map[string]any) map[string]any {
 	t.Helper()
-	spec, _ := obj[fieldSpec].(map[string]any)
-	nodeConfig, _ := spec[fieldNodeConfig].(map[string]any)
+	spec, _ := obj["spec"].(map[string]any)
+	nodeConfig, _ := spec["nodeConfig"].(map[string]any)
 	metadata, ok := nodeConfig[fieldMetadata].(map[string]any)
 	if !ok {
 		t.Fatalf("no spec.nodeConfig.metadata in %v", obj)
@@ -82,8 +82,8 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 			t.Errorf("annotations = %v", annotations)
 		}
 		// Everything else is as it came.
-		spec := obj[fieldSpec].(map[string]any)
-		if spec["location"] != "us-central1" || spec[fieldNodeConfig].(map[string]any)["machineType"] != "e2-medium" {
+		spec := obj["spec"].(map[string]any)
+		if spec["location"] != "us-central1" || spec["nodeConfig"].(map[string]any)["machineType"] != "e2-medium" {
 			t.Errorf("spec = %v", spec)
 		}
 	})
@@ -126,7 +126,7 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 	})
 
 	t.Run("a table row's embedded object", func(t *testing.T) {
-		table := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[],"rows":[
+		table := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[{"name":"Name"}],"rows":[
 			{"cells":["c"],"object":` + containerClusterJSON + `},{"cells":["d"]}]}`
 		if _, err := redactedNodeMetadataJSON(t, table); err != nil {
 			t.Fatal(err)
@@ -169,6 +169,14 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 	t.Run("partial metadata loses its annotation values", func(t *testing.T) {
 		partial := `{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadataList","items":[{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
 			"metadata":{"name":"c","annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{\"spec\":{\"nodeConfig\":{\"metadata\":{\"k\":\"planted-node-metadata-value\"}}}}"}}}]}`
+		if _, err := redactedNodeMetadataJSON(t, partial); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("a single partial metadata object loses its annotation values", func(t *testing.T) {
+		partial := `{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
+			"metadata":{"name":"c","annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{\"spec\":{\"metadataStartupScript\":\"planted-node-metadata-value\"}}"}}}`
 		if _, err := redactedNodeMetadataJSON(t, partial); err != nil {
 			t.Fatal(err)
 		}
@@ -300,7 +308,8 @@ func TestRedactNodeMetadataResponse(t *testing.T) {
 
 	t.Run("a later event's column definitions are judged again", func(t *testing.T) {
 		good := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[{"name":"Name"}],"rows":[{"cells":["c"]}]}`
-		bad := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[{"name":"Name"},{"name":"Startup"}],"rows":[{"cells":["c","planted-node-metadata-value"]}]}`
+		// One column, one cell: only the column rule can refuse it, not the cell count.
+		bad := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[{"name":"Startup"}],"rows":[{"cells":["planted-node-metadata-value"]}]}`
 		resp := jsonResponse([]byte(`{"type":"ADDED","object":`+good+"}\n"+`{"type":"MODIFIED","object":`+bad+"}\n"), nil)
 		var refused error
 		redactNodeMetadataResponse(resp, &nodeMetadataRedaction{verb: verbWatch}, func(err error) { refused = err })
@@ -344,6 +353,14 @@ func TestRewriteNodeMetadataRequest(t *testing.T) {
 		}
 		if h.Get(headerAcceptEncoding) != "" {
 			t.Error("Accept-Encoding was kept")
+		}
+	} // A list, or a deletecollection's answer, in the metadata-only view asks for the list form.
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		collection := mustRequestInfo(t, method, "/apis/compute.cnrm.cloud.google.com/v1beta1/namespaces/infra/computeinstances")
+		h := http.Header{headerAccept: {acceptPartial}}
+		rewriteNodeMetadataRequest(h, collection)
+		if got := h.Get(headerAccept); got != acceptPartialLst {
+			t.Errorf("%s %s: Accept became %q, want %q", method, collection.Verb, got, acceptPartialLst)
 		}
 	}
 }
