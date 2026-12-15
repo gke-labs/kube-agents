@@ -301,7 +301,8 @@ func deliversRunReport(rec *SessionRecord, ref TaskRef) bool {
 // the ingress recorded it on the run's entry, is alert-webhook/<sender>, and
 // whose delivery mode is chat. The run of another event kind with a chat
 // delivery is recorded and posts nothing, as before. The post is the text
-// of the result, in one thread for the job key (deliverScheduledReport).
+// of the result, in one thread for the job key (deliverScheduledReport),
+// and the delivery's record is kept in EVENT_REPORTS (deliveryStore).
 func alertChatRun(rec *SessionRecord, ref TaskRef) bool {
 	if !isEventConversation(rec.Key) || !strings.HasPrefix(scheduledRunTriggerName(ref), alertTriggerPrefix) {
 		return false
@@ -459,7 +460,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	report.JobKey = scheduledRunJobKey(rec, taskID)
 	key := scheduledReportKey(report.JobKey, taskID)
 	logArgs := []any{"jobKey", report.JobKey, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "conversation", rec.Key}
-	store := g.scheduledStore(ctx)
+	store := g.deliveryStore(ctx, rec, ref)
 
 	have, rev, err := store.get(key)
 	if err != nil {
@@ -658,6 +659,19 @@ type scheduledStore struct {
 
 func (g *Gateway) scheduledStore(ctx context.Context) scheduledStore {
 	return scheduledStore{g: g, ctx: context.WithoutCancel(ctx), bucket: lib.ScheduledReportsBucket}
+}
+
+// deliveryStore is the store of a run's delivery record: SCHEDULED_REPORTS,
+// or, for an alert route's chat delivery (alertChatRun), EVENT_REPORTS with
+// the same retries. An alert run so takes no room in the schedules' bucket
+// and no place in the scan of the console's #scheduled page, and its
+// delivery record is its event record (recordsEventRun).
+func (g *Gateway) deliveryStore(ctx context.Context, rec *SessionRecord, ref TaskRef) scheduledStore {
+	store := g.scheduledStore(ctx)
+	if alertChatRun(rec, ref) {
+		store.bucket = lib.EventReportsBucket
+	}
+	return store
 }
 
 func (st scheduledStore) do(f func(ctx context.Context, kv jetstream.KeyValue) error) error {

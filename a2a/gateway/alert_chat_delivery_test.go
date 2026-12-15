@@ -82,7 +82,9 @@ func alertRig(t *testing.T) (*rig, *alertReporter, *testClock, *incidentRecorder
 }
 
 // deliverAlert delivers one alert chat run that ended in state with result
-// on r, failing the test if it is handed back, and returns its record.
+// on r, failing the test if it is handed back, and returns its record. The
+// record of an alert chat run is in EVENT_REPORTS, and SCHEDULED_REPORTS
+// holds none of it.
 func deliverAlert(t *testing.T, r *rig, taskID, result string, state lib.TaskState) *ScheduledReport {
 	t.Helper()
 	rec, ref, s := alertRun(taskID, lib.ScheduleDeliveryChat)
@@ -90,7 +92,10 @@ func deliverAlert(t *testing.T, r *rig, taskID, result string, state lib.TaskSta
 	if r.g.deliverScheduledReport(context.Background(), rec, ref, taskID, s, result, terminalTry{redeliverable: true, delivery: 1}) {
 		t.Fatalf("%s was handed back", taskID)
 	}
-	return readScheduledReport(t, r, alertJobKey, taskID)
+	if got := readScheduledReport(t, r, alertJobKey, taskID); got != nil {
+		t.Fatalf("an alert chat run reached SCHEDULED_REPORTS: %+v", got)
+	}
+	return readEventReport(t, r, alertJobKey, taskID)
 }
 
 // scheduleThreadAt is the thread recorded under key, nil for none.
@@ -154,6 +159,23 @@ func TestAnAlertChatRunThatFailedPostsTheFailureLine(t *testing.T) {
 	}
 }
 
+// A redelivered terminal of an alert run that posted reads the run's record
+// in EVENT_REPORTS and posts nothing again.
+func TestARedeliveredTerminalOfAPostedAlertRunPostsNothing(t *testing.T) {
+	t.Parallel()
+	r, home, _, _ := alertRig(t)
+	const taskID = "task-00000000000000b2"
+	if rep := deliverAlert(t, r, taskID, alertReportText, lib.StateCompleted); rep == nil || rep.Status != scheduledPosted || rep.Attempts != 1 {
+		t.Fatalf("record = %+v, want posted after one attempt", rep)
+	}
+	if rep := deliverAlert(t, r, taskID, alertReportText, lib.StateCompleted); rep == nil || rep.Status != scheduledPosted || rep.Attempts != 1 {
+		t.Fatalf("record after the redelivery = %+v, want it as it was", rep)
+	}
+	if posts := home.all(); len(posts) != 1 {
+		t.Fatalf("posts = %+v, want the one post of the first delivery", posts)
+	}
+}
+
 // With no home channel the alert run posts nothing, and its report is kept
 // in the store as stored_no_home.
 func TestAnAlertChatRunWithNoHomeChannelIsStored(t *testing.T) {
@@ -182,16 +204,20 @@ func TestOnlyAnAlertRouteDeliversAnEventRunWithAChatDelivery(t *testing.T) {
 	for _, c := range []struct {
 		name, conversation, trigger, mode string
 		delivers, alert                   bool
+		// eventRecord is whether recordEventReport writes the run: each run on
+		// an event conversation but the alert chat run, whose delivery record
+		// is its event record.
+		eventRecord bool
 	}{
-		{"a schedule's run", scheduleConversation, "schedule/compliance-audit", lib.ScheduleDeliveryChat, true, false},
-		{"an alert run, chat", alertConversation, alertTrigger, lib.ScheduleDeliveryChat, true, true},
-		{"an alert run, local", alertConversation, alertTrigger, lib.ScheduleDeliveryLocal, false, false},
-		{"an alert run, thread", alertConversation, alertTrigger, lib.ScheduleDeliveryThread, true, false},
-		{"another event kind, chat", "trigger:event-watcher/k8s-event/evt-1", "event-watcher/k8s-event", lib.ScheduleDeliveryChat, false, false},
-		{"another event kind, thread", "trigger:event-watcher/k8s-event/evt-1", "event-watcher/k8s-event", lib.ScheduleDeliveryThread, true, false},
-		{"a source whose name only starts like the alert source", "trigger:alert-webhooks/k8s/evt-1", "alert-webhooks/k8s", lib.ScheduleDeliveryChat, false, false},
-		{"a schedule named like the alert source", "trigger:schedule/kubeagents-system/alert-webhook", "schedule/alert-webhook", lib.ScheduleDeliveryChat, true, false},
-		{"a chat conversation", "slack:C0HOME:1763100000.000100", alertTrigger, lib.ScheduleDeliveryChat, false, false},
+		{"a schedule's run", scheduleConversation, "schedule/compliance-audit", lib.ScheduleDeliveryChat, true, false, false},
+		{"an alert run, chat", alertConversation, alertTrigger, lib.ScheduleDeliveryChat, true, true, false},
+		{"an alert run, local", alertConversation, alertTrigger, lib.ScheduleDeliveryLocal, false, false, true},
+		{"an alert run, thread", alertConversation, alertTrigger, lib.ScheduleDeliveryThread, true, false, true},
+		{"another event kind, chat", "trigger:event-watcher/k8s-event/evt-1", "event-watcher/k8s-event", lib.ScheduleDeliveryChat, false, false, true},
+		{"another event kind, thread", "trigger:event-watcher/k8s-event/evt-1", "event-watcher/k8s-event", lib.ScheduleDeliveryThread, true, false, true},
+		{"a source whose name only starts like the alert source", "trigger:alert-webhooks/k8s/evt-1", "alert-webhooks/k8s", lib.ScheduleDeliveryChat, false, false, true},
+		{"a schedule named like the alert source", "trigger:schedule/kubeagents-system/alert-webhook", "schedule/alert-webhook", lib.ScheduleDeliveryChat, true, false, false},
+		{"a chat conversation", "slack:C0HOME:1763100000.000100", alertTrigger, lib.ScheduleDeliveryChat, false, false, false},
 	} {
 		rec, ref := &SessionRecord{Key: c.conversation}, entry(c.trigger, c.mode)
 		if got := deliversRunReport(rec, ref); got != c.delivers {
@@ -199,6 +225,16 @@ func TestOnlyAnAlertRouteDeliversAnEventRunWithAChatDelivery(t *testing.T) {
 		}
 		if got := alertChatRun(rec, ref); got != c.alert {
 			t.Errorf("%s: alertChatRun = %v, want %v", c.name, got, c.alert)
+		}
+		if got := recordsEventRun(rec, ref, false); got != c.eventRecord {
+			t.Errorf("%s: recordsEventRun = %v, want %v", c.name, got, c.eventRecord)
+		}
+		bucket := lib.ScheduledReportsBucket
+		if c.alert {
+			bucket = lib.EventReportsBucket
+		}
+		if got := (&Gateway{}).deliveryStore(context.Background(), rec, ref).bucket; got != bucket {
+			t.Errorf("%s: the delivery record goes to %s, want %s", c.name, got, bucket)
 		}
 	}
 	// A run with no delivery on its entry reads the conversation's.
@@ -258,10 +294,11 @@ func TestAThreadDeliveryOfAnEventRunRecordsNoThreadUnderItsJobKey(t *testing.T) 
 }
 
 // Through the ingress and the relay: the run of an admitted alert route
-// posts the text of its result to the home channel, and it is on record in
-// SCHEDULED_REPORTS, with its event record pointing there. The chat message
-// that a worker's result carries does not post: the post has the text and
-// no card. The run of another event kind with a chat delivery posts nothing.
+// posts the text of its result to the home channel. Its one record, with the
+// outcome of the post, is in EVENT_REPORTS, and SCHEDULED_REPORTS holds none
+// of it. The chat message that a worker's result carries does not post: the
+// post has the text and no card. The run of another event kind with a chat
+// delivery posts nothing.
 func TestAnAlertRunsResultReachesTheHomeChannelThroughTheRelay(t *testing.T) {
 	tr := startTriggerRig(t, func(c *Config) {
 		c.TriggerEventKinds = []string{alertTrigger, "event-watcher/k8s-event"}
@@ -310,7 +347,11 @@ func TestAnAlertRunsResultReachesTheHomeChannelThroughTheRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rep := waitForScheduledReport(t, tr.rig, alertJobKey, reply.TaskID, "the posted record", func(r *ScheduledReport) bool { return r.Status == scheduledPosted })
+	var rep *ScheduledReport
+	waitFor(t, "the posted record in EVENT_REPORTS", func() bool {
+		rep = readEventReport(t, tr.rig, alertJobKey, reply.TaskID)
+		return rep != nil && rep.Status == scheduledPosted
+	})
 	if rep.TriggerName != alertTrigger || rep.Text != alertReportText || rep.ThreadID != "t1" || len(rep.Chat) != 0 {
 		t.Fatalf("record = %+v, want the text of the result posted in t1 with no card", rep)
 	}
@@ -321,13 +362,14 @@ func TestAnAlertRunsResultReachesTheHomeChannelThroughTheRelay(t *testing.T) {
 	if got := scheduleThreadAt(t, tr.g, alertJobKey); got == nil || got.ThreadID != "t1" {
 		t.Fatalf("thread under the job key alone = %+v, want t1", got)
 	}
-	var event *ScheduledReport
-	waitFor(t, "the event record", func() bool {
-		event = readEventReport(t, tr.rig, alertJobKey, reply.TaskID)
-		return event != nil
-	})
-	if event.Status != eventRecordedElsewhere {
-		t.Fatalf("event record status = %q, want %q", event.Status, eventRecordedElsewhere)
+	// The terminal has ended: the record is still the delivery's, with no
+	// second write over it, and the schedules' bucket has no record of the run.
+	waitForRecord(t, tr.rig, alertConversation, "the run's terminal", func(rec *SessionRecord) bool { return rec.ActiveTask == nil })
+	if after := readEventReport(t, tr.rig, alertJobKey, reply.TaskID); after == nil || after.Status != scheduledPosted || after.Attempts != 1 {
+		t.Fatalf("event record after the terminal = %+v, want the posted delivery record", after)
+	}
+	if got := readScheduledReport(t, tr.rig, alertJobKey, reply.TaskID); got != nil {
+		t.Fatalf("an alert chat run reached SCHEDULED_REPORTS: %+v", got)
 	}
 
 	// Another event kind with a chat delivery: recorded, and nothing posts.
