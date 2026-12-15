@@ -5,8 +5,9 @@ The operator spreads the per-repository policies over shard 0
 (`github-token-minter-config-<n>`), N being `minterPolicyShardCount` in
 k8s-operator/internal/controller/platformagent_minter_shards.go. The minter
 Deployment's `config-volume` must project all of them, shard 0 first. Shard 0
-is required as before, and each hashed shard is optional, because the operator
-creates a hashed shard only once it holds a policy. The chart and the Kustomize
+is required as before, and each hashed shard is optional: the chart renders the
+hashed shards empty and the operator only fills them, never creating one, so a
+pod scheduled while a shard is absent still starts. The chart and the Kustomize
 template must list the same sources, and the operator counts the minter as
 reading the shards only when the volume names every one, so a source the
 chart drops shows up as withheld policies, not as a 403 nobody can explain.
