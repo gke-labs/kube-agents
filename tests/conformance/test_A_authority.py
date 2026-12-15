@@ -1746,13 +1746,16 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # answers every verb with SCHEDULE_NOT_AVAILABLE and reads nothing
         # (schedule_tool, scheduling-on-profiles.md §6). The Cloud API relay
         # holds a profile caller to PROFILE_API_RELAY_RULES on the project of
-        # its task (the relay rows below).
+        # its task (the relay rows below). The sa-role-watch reads (#5622)
+        # answer only a report credential its own gate admits (the
+        # sa_role_watch row).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
         reached = sorted(prefix for prefix, roles in h.credential_proxy.ROUTE_ROLES if profile in roles)
         self.assertEqual(
             sorted([
                 "/v1/exec", h.mcp_policy.MCP_RELAY_PREFIX + "schedule", h.mcp_policy.MCP_RELAY_PREFIX, "/v1/vcs/",
                 h.credential_proxy.AUDIT_REPORTS_PREFIX, h.credential_proxy.API_RELAY_PREFIX,
+                h.credential_proxy.SA_ROLE_WATCH_PREFIX,
             ]),
             reached,
         )
@@ -3306,6 +3309,124 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual(cp.RULE_PROJECT_VERB, cp.project_read_refusal(role, "project-planner", "project-planner", "issue-list"))
         self.assertEqual(cp.RULE_PROJECT_NOT_PLANNER, cp.project_read_refusal(role, "fleet-audit", "project-planner", "clone"))
         self.assertEqual(cp.RULE_PROJECT_NO_PLANNER, cp.project_read_refusal(role, "project-planner", "", "clone"))
+
+    def test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
+        # #5622: a report credential also reaches the broker's three
+        # sa-role-watch reads, but only for a built-in run whose script claim
+        # is sa-role-watch, on the helpers profile, by GET on a route matched
+        # whole. Driven through _admit_task with a gate that admits a stand-in,
+        # and through the route itself, which refuses every other caller.
+        cp = h.credential_proxy
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+
+        def tick(**over):
+            trigger = dict(name="schedule/sa-role-watch", origin="builtin", stream="sa-role-watch", script="sa-role-watch")
+            changes = over.pop("trigger", {})
+            trigger.update(changes or {})
+            fields = dict(
+                report_only=True, repo_read_only=False, claims_only=False, profile="helpers",
+                trigger=None if changes is None else types.SimpleNamespace(**trigger), permits=frozenset(),
+            )
+            fields.update(over)
+            return types.SimpleNamespace(**fields)
+
+        def admit(task, method: str, path: str) -> tuple[bool, list]:
+            class Admits:
+                def admit(self, principal, token):
+                    return dataclasses.replace(principal, task=task, task_target=None)
+
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-report-credential"
+            handler.command, handler.path = method, path
+            handler.profile_gate = Admits()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        reads = [
+            ("GET", cp.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE),
+            ("GET", cp.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE),
+            ("GET", cp.SA_ROLE_WATCH_IAM_POLICY_ROUTE + "?project=mgmt-proj"),
+        ]
+        for method, path in reads:
+            with self.subTest(admitted=path):
+                admitted, replies = admit(tick(), method, path)
+                self.assertTrue(admitted, replies)
+        refused_paths = [
+            ("POST", cp.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE),
+            ("GET", cp.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE + "/"),
+            ("GET", cp.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE + "/x"),
+            ("GET", cp.SA_ROLE_WATCH_IAM_POLICY_ROUTE),
+            ("GET", cp.SA_ROLE_WATCH_IAM_POLICY_ROUTE + "?project=mgmt-proj&x=1"),
+            ("POST", "/v1/exec"),
+        ]
+        for method, path in refused_paths:
+            with self.subTest(refused_path=(method, path)):
+                admitted, replies = admit(tick(), method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        others = (
+            ("another script", tick(trigger=dict(script="stall-watch"))),
+            ("an empty script claim", tick(trigger=dict(script=""))),
+            ("another profile", tick(profile="helpers-cluster")),
+            ("not a built-in", tick(trigger=dict(origin="user"))),
+            ("no trigger", tick(trigger=None)),
+        )
+        for name, task in others:
+            with self.subTest(refused=name):
+                admitted, replies = admit(task, "GET", cp.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+
+        # The route itself, behind the gate: a caller with no task, or a task
+        # with a target, is refused, and only a project the broker derives
+        # from the PlatformAgent is read, cut to the derived accounts.
+        agent_gsa = "agent@mgmt-proj.iam.gserviceaccount.com"
+        listed = {
+            "platformagents.kubeagents.x-k8s.io": {"items": [{"metadata": {"name": "pa"}, "spec": {
+                "harness": {"projectId": "mgmt-proj"}, "security": {"serviceAccountName": "agent"}}}]},
+            "kubeagents-system": {"items": [{"metadata": {"name": "agent", "annotations": {"iam.gke.io/gcp-service-account": agent_gsa}}}]},
+            "kubeagents-system-profiles": {"items": []},
+        }
+        policy = {"etag": "e", "bindings": [{"role": "roles/owner", "members": [f"serviceAccount:{agent_gsa}", "user:someone@example.com"]}]}
+        ran: list = []
+
+        class Executor:
+            def execute_helper_read(self, argv, bound):
+                ran.append(argv)
+                if argv[2] == "serviceaccount":
+                    body = listed["kubeagents-system"]["items"][0]
+                elif argv[0] == "gcloud":
+                    body = policy
+                else:
+                    body = listed[argv[2] if argv[2].startswith("platformagents") else argv[4]]
+                return cp.ExecutionResult(exit_code=0, stdout=json.dumps(body), stderr="", duration_ms=1, truncated=False, timed_out=False)
+
+        def serve(task, path: str) -> tuple[int, dict]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal = dataclasses.replace(principal, task=task)
+            handler.command, handler.path = "GET", path
+            handler.executor = Executor()
+            handler._request_slot = lambda klass=None, charge=None: contextlib.nullcontext()
+            handler.metrics = types.SimpleNamespace(record_failure=lambda *a, **k: None)
+            replies: list = []
+            handler._json = lambda status, body: replies.append((int(status), body))
+            with mock.patch.dict("os.environ", {cp.PLATFORM_NAMESPACE_ENV: "kubeagents-system"}):
+                handler._handle_sa_role_watch()
+            return replies[0]
+
+        for name, task in (("no task", None), ("a task with a target", tick(report_only=False)), *others):
+            with self.subTest(route_refused=name):
+                status, body = serve(task, cp.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE)
+                self.assertEqual(403, status)
+        self.assertEqual([], ran)
+        status, body = serve(tick(), cp.SA_ROLE_WATCH_IAM_POLICY_ROUTE + "?project=other-proj")
+        self.assertEqual((403, cp.RULE_SA_ROLE_WATCH_PROJECT), (status, body.get("rule")))
+        self.assertFalse(any(argv[0] == "gcloud" for argv in ran), "a project outside the derived set was read")
+        status, body = serve(tick(), cp.SA_ROLE_WATCH_IAM_POLICY_ROUTE + "?project=mgmt-proj")
+        self.assertEqual(200, status, body)
+        self.assertEqual({"bindings": [{"role": "roles/owner", "members": [f"serviceAccount:{agent_gsa}"]}]}, body)
 
     def test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger(self) -> None:
         # docs/designs/unattended-write-permit.md, row 10: the broker refuses

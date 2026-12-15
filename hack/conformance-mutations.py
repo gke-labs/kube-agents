@@ -1081,12 +1081,50 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-credential-any-route",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path):\n",
+        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path):\n",
          "        if False:\n"),
         "test_A3_a_report_credential_reaches_the_audit_report_routes_alone",
         "let a report credential reach every route, since a fleet audit only "
         "ever calls the store -- until its model output calls /v1/exec with "
         "no target to confine it",
+    ),
+    Mutation(
+        "A3-sa-role-watch-any-script",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if getattr(trigger, "script", "") != SA_ROLE_WATCH_SCRIPT:\n',
+         '    if False:\n'),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "let any built-in helper run on the profile use the reads, since every "
+        "helper there is the install's own -- until another script entry on "
+        "the profile reads every IAM policy with the broker's credential",
+    ),
+    Mutation(
+        "A3-sa-role-watch-any-profile",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if (getattr(task, "profile", None) or "") != SA_ROLE_WATCH_PROFILE:\n        return False\n    return method == "GET"',
+         '    if False:\n        return False\n    return method == "GET"'),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "key the reads on the script name alone, since names are unique -- "
+        "until a profile an admin wrote carries a script of that name",
+    ),
+    Mutation(
+        "A3-sa-role-watch-any-project",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if project not in projects:\n            raise SaRoleWatchProjectRefused(project)\n",
+         "        if False:\n            raise SaRoleWatchProjectRefused(project)\n"),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "serve any project the script names, since it only reads -- until the "
+        "route reads the policy of every project the broker's identity can see",
+    ),
+    Mutation(
+        "A3-sa-role-watch-uncut-policy",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return sa_role_watch_policy_view(policy, emails)\n",
+         "        return policy\n"),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "hand the script the whole policy, since it filters by account itself "
+        "-- until every member and condition title of the project reaches a "
+        "task that only needed the install's own accounts",
     ),
     Mutation(
         "A3-report-vcs-read-any-schedule",

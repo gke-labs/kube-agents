@@ -3,12 +3,14 @@
 are faked at the sandbox hop, the scope at fleet_scope_targets, and the ledger
 is a real file."""
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -832,6 +834,269 @@ class TheBrokerAllowsWhatTheWatchRuns(unittest.TestCase):
     def test_the_policy_write_beside_the_read_stays_refused(self):
         decision = command_policy.evaluate(["gcloud", "projects", "set-iam-policy", MANAGEMENT, "policy.json"])
         self.assertFalse(decision.allowed)
+
+
+
+# Script mode reads its run state with the fleet-audit store client, which
+# the worker image ships beside it.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "fleet-audit" / "scripts"))
+import report_status  # noqa: E402
+
+STREAM = "sa-role-watch"
+REPO = "acme/gitops"
+DRIFT_POLICY = {"bindings": [*read_only_policy()["bindings"], binding("roles/container.admin", AGENT_GSA)]}
+
+
+class FakeStore:
+    """The audit-report store as BrokerReportStore answers it, in memory: a
+    state record is written once (the same bytes again is a retry, other bytes
+    a 409), and the broker stamps each ring entry and `latest` with the run."""
+
+    def __init__(self):
+        self.records: dict[str, bytes] = {}
+        self.ring: dict[str, bytes] = {}
+        self.writers: dict[str, str] = {}
+        self.latest: bytes | None = None
+        self.latest_by: str | None = None
+        self.task = ""
+        self.writes: list[tuple] = []
+
+    def stamp(self, audit_id):
+        return f"{report_status.REPORT_WRITER_BUILTIN}:{audit_id}:{self.task}"
+
+    def latest_writer(self, audit_id, repo):
+        return self.latest_by
+
+    def list_runs(self, audit_id, repo):
+        return sorted(self.ring)
+
+    def run_writer(self, audit_id, repo, name):
+        return self.writers.get(name)
+
+    def read_run_record(self, prefix, audit_id, repo, run):
+        return self.records.get(prefix + run)
+
+    def write_run_record(self, prefix, audit_id, repo, run, data):
+        key = prefix + run
+        self.writes.append(("record", audit_id, repo, key))
+        if key in self.records and self.records[key] != data:
+            raise report_status.ReportStoreError("this run's state record is written already", 409)
+        self.records[key] = data
+
+    def write_run(self, audit_id, repo, name, data):
+        self.writes.append(("run", audit_id, repo, name))
+        self.ring[name] = data
+        self.writers[name] = self.stamp(audit_id)
+
+    def write_latest(self, audit_id, repo, data):
+        self.writes.append(("latest", audit_id, repo))
+        assert data in self.ring.values(), "latest is not a copy of a ring entry"
+        self.latest, self.latest_by = data, self.stamp(audit_id)
+
+
+class ScriptMode(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = patch.dict(os.environ, {
+            sa_role_watch.SCRIPT_MODE_ENV: str(Path(self.tmp.name) / "task-token"),
+            sa_role_watch.BROKER_URL_ENV: "http://broker.invalid:8080",
+            sa_role_watch.PARAM_MANAGEMENT_PROJECT_ENV: MANAGEMENT,
+        }, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = FakeStore()
+        self.task = "task-1"
+        self.sandbox = FakeSandbox()
+        for target, name, value in (
+            (report_status, "BrokerReportStore", lambda url, log=None: self.store),
+            (report_status, "task_trigger_stream", lambda: STREAM),
+            (report_status, "task_id_from_credential", lambda: self.task),
+            (sa_role_watch, "publish_repo", lambda: REPO),
+            (sa_role_watch, "BrokerReads", lambda url: (lambda argv, *, timeout: sa_role_watch.read_json(argv, timeout=timeout))),
+            (sa_role_watch, "run_sandbox", lambda argv, *, timeout: self.sandbox(argv, timeout=timeout)),
+            (fleet_scope_targets, "declared_scope_targets", mock_scope_never_read),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.clock = datetime(2026, 10, 20, 9, 25, tzinfo=timezone.utc)
+        clock = patch.object(sa_role_watch, "utc_now", side_effect=lambda: self.clock)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def run_once(self, task=None):
+        self.task = self.store.task = task or self.task
+        out, err = io.StringIO(), io.StringIO()
+        code = sa_role_watch.run_script(out=out, err=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_quiet_run_prints_silent_after_claiming_the_run(self):
+        code, out, _ = self.run_once()
+        self.assertEqual((0, "[SILENT]\n"), (code, out))
+        self.assertEqual(["record", "run", "latest"], [w[0] for w in self.store.writes])
+        self.assertEqual(("record", STREAM, REPO, "state-task-1"), self.store.writes[0])
+        record = json.loads(self.store.records["state-task-1"])
+        self.assertEqual("task-1", record["run_id"])
+        self.assertEqual(sa_role_watch.STATE_SCHEMA_VERSION, record["version"])
+        envelope = json.loads(self.store.latest)
+        self.assertEqual({"audit_id": STREAM, "repo": REPO, "outcome": "ok", "silent_ok": True}, {
+            k: envelope[k] for k in ("audit_id", "repo", "outcome", "silent_ok")})
+        name = next(iter(self.store.ring))
+        self.assertRegex(name, report_status.RUN_NAME_RE)
+
+    def test_the_next_run_starts_from_the_last_runs_state(self):
+        self.sandbox.policies = {MANAGEMENT: DRIFT_POLICY}
+        code, out, _ = self.run_once("task-1")
+        self.assertEqual(0, code)
+        self.assertIn("roles/container.admin", out)
+        code, out, _ = self.run_once("task-2")
+        self.assertEqual((0, "[SILENT]\n"), (code, out))
+        self.sandbox.policies = {MANAGEMENT: read_only_policy()}
+        code, out, _ = self.run_once("task-3")
+        self.assertIn("no longer holds", out)
+
+    def test_the_seed_is_the_first_runs_state_in_the_ledgers_format(self):
+        seeded = sa_role_watch.empty_state()
+        seeded["roles"] = {sa_role_watch.ledger_key(AGENT_GSA, MANAGEMENT): ["roles/container.admin"]}
+        seeded["said_on"] = {sa_role_watch.ledger_key(AGENT_GSA, MANAGEMENT): "2026-10-20"}
+        self.store.records["state-seed"] = (json.dumps({**seeded, "run_id": "seed"}) + "\n").encode()
+        self.sandbox.policies = {MANAGEMENT: DRIFT_POLICY}
+        code, out, _ = self.run_once("task-1")
+        self.assertEqual((0, "[SILENT]\n"), (code, out), "a role the seed already held is said again")
+        # Once a run has published, the seed is no longer read.
+        self.store.records["state-seed"] = (json.dumps({**sa_role_watch.empty_state(), "run_id": "seed"}) + "\n").encode()
+        code, out, _ = self.run_once("task-2")
+        self.assertEqual((0, "[SILENT]\n"), (code, out))
+
+    def test_a_retried_run_whose_record_differs_says_nothing(self):
+        self.sandbox.policies = {MANAGEMENT: DRIFT_POLICY}
+        self.store.records["state-task-1"] = b'{"run_id":"task-1","version":1}\n'
+        code, out, _ = self.run_once("task-1")
+        self.assertEqual((0, "[SILENT]\n"), (code, out))
+        self.assertEqual(["record"], [w[0] for w in self.store.writes])
+        self.assertIsNone(self.store.latest)
+
+    def test_a_dry_run_writes_nothing_and_prints_what_it_found(self):
+        os.environ[sa_role_watch.PARAM_DRY_RUN_ENV] = "true"
+        self.sandbox.policies = {MANAGEMENT: DRIFT_POLICY}
+        code, out, _ = self.run_once()
+        self.assertEqual(0, code)
+        self.assertIn("roles/container.admin", out)
+        self.assertEqual([], self.store.writes)
+
+    def test_a_malformed_parameter_starts_no_run(self):
+        for name, value in (
+            (sa_role_watch.PARAM_MANAGEMENT_PROJECT_ENV, ""),
+            (sa_role_watch.PARAM_MANAGEMENT_PROJECT_ENV, "Mgmt Proj"),
+            (sa_role_watch.PARAM_MANAGEMENT_PROJECT_ENV, "proj;rm"),
+            (sa_role_watch.PARAM_DRY_RUN_ENV, "maybe"),
+            (sa_role_watch.PARAM_NAMESPACE_ENV, "Not_A_Namespace"),
+        ):
+            with self.subTest(name=name, value=value), patch.dict(os.environ, {name: value}):
+                code, out, err = self.run_once()
+                self.assertEqual((2, ""), (code, out))
+                self.assertIn(name, err)
+        self.assertEqual([], self.store.writes)
+        self.assertEqual([], self.sandbox.calls)
+
+    def test_a_store_that_cant_be_read_runs_no_check(self):
+        def unavailable(*args, **kwargs):
+            raise report_status.ReportStoreUnavailable("the report store is unavailable: HTTP 503", 503)
+
+        with patch.object(self.store, "latest_writer", unavailable):
+            code, out, err = self.run_once()
+        self.assertEqual((1, ""), (code, out))
+        self.assertIn("could not be read", err)
+        self.assertEqual([], self.sandbox.calls)
+
+    def test_a_failed_check_is_stored_as_a_failed_run(self):
+        self.sandbox.agents = []
+        code, out, _ = self.run_once()
+        self.assertEqual(0, code)
+        self.assertIn(sa_role_watch.CHECK_FAILED_PREFIX, out)
+        envelope = json.loads(self.store.latest)
+        self.assertEqual("failed", envelope["outcome"])
+        self.assertEqual("check", envelope["failure"]["stage"])
+
+    def test_only_the_management_project_is_checked(self):
+        self.sandbox.policies = {MANAGEMENT: read_only_policy(), "fleet-proj": DRIFT_POLICY}
+        self.run_once()
+        self.assertEqual([MANAGEMENT], [c[3] for c in self.sandbox.calls if c[:3] == ["gcloud", "projects", "get-iam-policy"]])
+        self.assertIn("no fleet scope", sa_role_watch.__doc__)
+
+    def test_main_with_no_arguments_runs_script_mode(self):
+        with patch.object(sa_role_watch, "run_script", return_value=0) as run, patch.object(sys, "argv", ["sa_role_watch.py"]):
+            self.assertEqual(0, sa_role_watch.main())
+        run.assert_called_once()
+        os.environ.pop(sa_role_watch.SCRIPT_MODE_ENV)
+        with patch.object(sa_role_watch, "run_script") as run, patch.object(sys, "argv", ["sa_role_watch.py", "--dry-run", "--state", str(Path(self.tmp.name) / "s.json")]), \
+                patch.object(sa_role_watch, "tick", return_value=[]):
+            self.assertEqual(0, sa_role_watch.main())
+        run.assert_not_called()
+
+
+def mock_scope_never_read():
+    raise AssertionError("script mode read the fleet scope")
+
+
+class BrokerReadsAnswerFromTheRoutes(unittest.TestCase):
+    """BrokerReads turns each of the watch's argvs into one of the three routes."""
+
+    def setUp(self):
+        import credential_proxy_client as client
+
+        self.client = client
+        self.asked: list[str] = []
+        self.answers = {
+            client.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE: {"items": [platform_agent()]},
+            client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE: {"namespaces": {
+                NAMESPACE: {"items": [{"metadata": {"name": KSA, "annotations": {sa_role_watch.WORKLOAD_IDENTITY_ANNOTATION: AGENT_GSA}}}]},
+                NAMESPACE + "-profiles": {"items": []},
+            }},
+            f"{client.SA_ROLE_WATCH_IAM_POLICY_ROUTE}?project={MANAGEMENT}": read_only_policy(),
+        }
+        self.reads = sa_role_watch.BrokerReads("http://broker.invalid:8080/")
+
+        def get(path):
+            self.asked.append(path)
+            return self.answers[path]
+
+        patcher = patch.object(self.reads, "_get", side_effect=get)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_each_read_is_one_route(self):
+        agent = sa_role_watch.read_platform_agent(NAMESPACE, self.reads)
+        identities, account, *_ = sa_role_watch.read_identities(NAMESPACE, agent, self.reads)
+        self.assertEqual({AGENT_GSA: ["agent pod", "credential broker"]}, identities)
+        sa_role_watch.read_other_identities(NAMESPACE, agent, account, MANAGEMENT, self.reads)
+        self.assertEqual({}, sa_role_watch.read_project(MANAGEMENT, {AGENT_GSA}, read=self.reads))
+        self.assertEqual([
+            self.client.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE,
+            self.client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE,
+            f"{self.client.SA_ROLE_WATCH_IAM_POLICY_ROUTE}?project={MANAGEMENT}",
+        ], self.asked, "the ServiceAccount list is read once and serves the single read too")
+
+    def test_a_namespace_or_account_the_broker_doesnt_list_is_a_failed_read(self):
+        with self.assertRaisesRegex(RuntimeError, "no ServiceAccounts in namespace other"):
+            self.reads(["kubectl", "get", sa_role_watch.SERVICE_ACCOUNTS_RESOURCE, "-n", "other", "-o", "json"], timeout=1)
+        with self.assertRaisesRegex(RuntimeError, "no ServiceAccount"):
+            self.reads(["kubectl", "get", sa_role_watch.SERVICE_ACCOUNT_RESOURCE, "missing", "-n", NAMESPACE, "-o", "json"], timeout=1)
+        with self.assertRaisesRegex(RuntimeError, "no broker route"):
+            self.reads(list(sa_role_watch.CONFIG_PROJECT_ARGV), timeout=1)
+
+    def test_a_refusal_is_a_short_line(self):
+        reads = sa_role_watch.BrokerReads("http://broker.invalid:8080")
+        error = urllib.error.HTTPError(
+            "http://broker.invalid:8080/x", 403, "Forbidden", {},
+            io.BytesIO(json.dumps({"rule": "sa-role-watch.project", "message": "the project is not one the watch checks"}).encode()),
+        )
+        with patch.object(self.client, "open_broker_request", side_effect=error), \
+                patch.object(self.client, "authorization_headers", return_value={}), \
+                patch.object(self.client, "task_credential_headers", return_value={}):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 403 for /v1/helpers/sa-role-watch/iam-policy: the project is not one"):
+                reads(["gcloud", "projects", "get-iam-policy", "other", "--format=json"], timeout=1)
 
 
 if __name__ == "__main__":

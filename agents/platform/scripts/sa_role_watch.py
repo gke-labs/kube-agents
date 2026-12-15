@@ -69,6 +69,26 @@ own Workload Identity principal (``principal://.../subject/ns/<ns>/sa/<ksa>``)
 is in the answer but not checked: only Google service accounts are (#3450). A ``custom`` permission set chosen
 on purpose is reported like any other grant beyond ``read-only``: nothing at
 runtime knows which roles the installer was given.
+
+Script mode (#5622). Run as the ``sa-role-watch`` script of the ``helpers``
+AgentProfile, the worker starts it with no arguments and a cleared
+environment: the broker hand-off (``CREDENTIAL_PROXY_URL`` and the two token
+files) and the task's parameters as ``KA_PARAM_<NAME>``. There it has no shell
+sandbox, and its task's report credential names no target, so it reads through
+three broker routes made for it (``credential_proxy_client.SA_ROLE_WATCH_*``):
+the PlatformAgent and the two namespaces' ServiceAccounts, each cut to the
+fields this script reads, and one project's policy, cut to the bindings of the
+accounts the broker derives itself with this module's own functions. The
+broker serves only the projects that derivation names. It checks the
+management project (``KA_PARAM_MANAGEMENT_PROJECT``) alone, with no fleet scope.
+``KA_PARAM_NAMESPACE`` names the namespace and ``KA_PARAM_DRY_RUN`` keeps the
+ledger unwritten. The ledger is the audit-report store's state record of the
+run (``state-<task id>``, written once), found through the stream's ``latest``
+as the fleet-audit scripts find theirs (``report_status.current_run_record``),
+or the one-time seed (``state-seed``) in this file's ledger format before any
+run has written one. The run writes its state record, then its ring entry and
+``latest``, and only then prints, so a retried run that finds its record
+already written posts nothing. A run with nothing to say prints ``[SILENT]``.
 """
 
 from __future__ import annotations
@@ -79,16 +99,20 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Callable
 
 # Siblings in `$HERMES_HOME/scripts`, this script's own directory and therefore
-# already on `sys.path` when the scheduler runs it as a plain subprocess.
+# already on `sys.path` when the scheduler runs it as a plain subprocess. Each
+# is imported where it is used: script mode ships without the shell sandbox's
+# and the fleet scope's modules, and the broker imports this module for its
+# derivation functions alone.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import fleet_scope_targets  # noqa: E402
-import gitops_workspace  # noqa: E402
-import sandbox_exec  # noqa: E402
 
 # --------------------------------------------------------------------------
 # constants
@@ -261,7 +285,15 @@ SCOPE_ERROR_KEY = "spec.scope"
 
 def run_sandbox(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess:
     """One hop into the shell sandbox; nothing from this environment crosses."""
+    import sandbox_exec
+
     return sandbox_exec.run(argv, timeout=timeout, check=False)
+
+
+def sandbox_unavailable(exc: BaseException | None) -> bool:
+    """Whether `exc` is the shell sandbox being gone, which no read can get past."""
+    sandbox_exec = sys.modules.get("sandbox_exec")
+    return sandbox_exec is not None and isinstance(exc, sandbox_exec.SandboxUnavailable)
 
 
 def stderr_excerpt(text: str | None) -> str:
@@ -276,6 +308,14 @@ def failure_text(exc: BaseException) -> str:
     if isinstance(exc, RuntimeError):
         return stderr_excerpt(str(exc))
     return stderr_excerpt(f"{type(exc).__name__}: {exc}")
+
+
+#: A reader: one of this module's read argvs in, its parsed JSON answer out,
+#: raising on any failure. ``read_json`` runs the argv in the shell sandbox;
+#: script mode answers it from the broker's routes (``BrokerReads``), and the
+#: broker from its own commands. Each reading function below takes one, so the
+#: three share the derivation and differ only in where the answer comes from.
+Read = Callable[..., Any]
 
 
 def read_json(argv: list[str], *, timeout: float):
@@ -302,10 +342,10 @@ def management_project() -> str | None:
     return r.stdout.strip() or None
 
 
-def read_platform_agent(ns: str) -> dict:
+def read_platform_agent(ns: str, read: Read | None = None) -> dict:
     """The install's PlatformAgent, read once per tick. Raises when the
     management cluster cannot answer or holds none."""
-    listed = read_json(
+    listed = (read or read_json)(
         ["kubectl", "get", PLATFORM_AGENT_RESOURCE, "-n", ns, "-o", "json"], timeout=KUBECTL_TIMEOUT_SECONDS
     )
     items = (listed or {}).get("items") or []
@@ -315,7 +355,9 @@ def read_platform_agent(ns: str) -> dict:
     return items[0]
 
 
-def read_identities(ns: str, agent: dict) -> tuple[dict[str, list[str]], str, str | None, str | None, bool]:
+def read_identities(
+    ns: str, agent: dict, read: Read | None = None
+) -> tuple[dict[str, list[str]], str, str | None, str | None, bool]:
     """The accounts to check, each with where it comes from, plus the agent's
     ServiceAccount, the annotation it carries (None when absent or not an
     email), the account the PlatformAgent declares (None when it declares
@@ -326,7 +368,7 @@ def read_identities(ns: str, agent: dict) -> tuple[dict[str, list[str]], str, st
     account = security.get("serviceAccountName") or (agent.get("metadata") or {}).get("name") or ""
     if not account:
         raise RuntimeError(f"the PlatformAgent in namespace {ns} names no ServiceAccount")
-    sa = read_json(
+    sa = (read or read_json)(
         ["kubectl", "get", SERVICE_ACCOUNT_RESOURCE, account, "-n", ns, "-o", "json"], timeout=KUBECTL_TIMEOUT_SECONDS
     )
     annotated = (((sa or {}).get("metadata") or {}).get("annotations") or {}).get(WORKLOAD_IDENTITY_ANNOTATION, "").strip() or None
@@ -416,7 +458,9 @@ def chat_account(agent: dict) -> tuple[str, str]:
     return email, str(chat.get("projectId") or "").strip()
 
 
-def read_other_identities(ns: str, agent: dict, agent_account: str, management: str) -> dict[str, Watched]:
+def read_other_identities(
+    ns: str, agent: dict, agent_account: str, management: str, read: Read | None = None
+) -> dict[str, Watched]:
     """The accounts beyond the agent's own two that the install names.
 
     From the PlatformAgent, which a namespace admin cannot edit away: each
@@ -463,7 +507,7 @@ def read_other_identities(ns: str, agent: dict, agent_account: str, management: 
         add(chat_email, Watched([CHAT_SOURCE], READ_ONLY_ROLES))
 
     for where in (ns, ns + PROFILES_NAMESPACE_SUFFIX):
-        accounts = read_json(
+        accounts = (read or read_json)(
             ["kubectl", "get", SERVICE_ACCOUNTS_RESOURCE, "-n", where, "-o", "json"], timeout=KUBECTL_TIMEOUT_SECONDS
         )
         for sa in (accounts or {}).get("items") or []:
@@ -476,6 +520,32 @@ def read_other_identities(ns: str, agent: dict, agent_account: str, management: 
             baseline = HELPER_BASELINES.get(helper, ()) if where == ns else ()
             add(email, Watched([f"ServiceAccount {where}/{name}"], (*READ_ONLY_ROLES, *baseline)))
     return found
+
+
+def merge_watch(identities: dict[str, list[str]], others: dict[str, Watched]) -> dict[str, Watched]:
+    """Every account the tick checks: the agent's own (``read_identities``),
+    held to the read-only set, and the install's others
+    (``read_other_identities``), an account named by both merged."""
+    watch = {email: Watched(sources, READ_ONLY_ROLES) for email, sources in identities.items()}
+    for email, watched in others.items():
+        if email in watch:
+            watch[email].merge(watched)
+        else:
+            watch[email] = watched
+    return watch
+
+
+def management_watch(ns: str, management: str, read: Read) -> tuple[set[str], set[str]]:
+    """The accounts and the projects a watch of the management project alone
+    checks, with no fleet scope: what script mode reads, derived as a tick
+    derives it. The projects are the management project and the project each
+    scoped pool account is mapped to. The broker runs this with its own reader
+    to decide which policies the script may read and which members of them it
+    is shown. Raises as the reads do, and when no account is named."""
+    agent = read_platform_agent(ns, read)
+    identities, account, *_ = read_identities(ns, agent, read)
+    watch = merge_watch(identities, read_other_identities(ns, agent, account, management, read))
+    return set(watch), {management, *(project for w in watch.values() for project in w.extras)}
 
 
 def read_billing_job_project(agent: dict) -> str | None:
@@ -494,7 +564,7 @@ def billing_jobs_role_expected(role: str, project: str, job_project: str | None)
     )
 
 
-def projects_to_check(management: str) -> tuple[list[str], str | None, bool, set[str]]:
+def projects_to_check(management: str, fleet_scope: bool = True) -> tuple[list[str], str | None, bool, set[str]]:
     """The management project and the declared scope's projects, and a note
     naming what the scope leaves unchecked (the management project is always
     checked).
@@ -512,7 +582,14 @@ def projects_to_check(management: str) -> tuple[list[str], str | None, bool, set
     The flag says whether the list is the whole scope. A scope that could not
     be read, or that the reconcile has not resolved in full, is not: a project
     missing from it this tick may be back next tick, so its recorded rows are
-    held rather than said to be no longer checked."""
+    held rather than said to be no longer checked.
+
+    Without ``fleet_scope`` (script mode, which has no scope snapshot) the
+    list is the management project alone, and whole."""
+    if not fleet_scope:
+        return [management], None, True, set()
+    import fleet_scope_targets
+
     try:
         targets = fleet_scope_targets.declared_scope_targets()
     except fleet_scope_targets.ScopeRenderUnreadable as exc:
@@ -594,8 +671,9 @@ def read_project(
     billing_job_project: str | None = None,
     allowed_by_email: dict[str, frozenset] | None = None,
     billing_emails: set[str] | None = None,
+    read: Read | None = None,
 ) -> dict[str, set[str]]:
-    policy = read_json(
+    policy = (read or read_json)(
         ["gcloud", "projects", "get-iam-policy", project, "--format=json"], timeout=POLICY_TIMEOUT_SECONDS
     )
     return roles_beyond_read_only(
@@ -633,6 +711,12 @@ def load_state(path: Path) -> dict:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
         return empty_state()
+    return state_from(data)
+
+
+def state_from(data: object) -> dict:
+    """The ledger a parsed document holds: its known keys, or an empty
+    ledger for one of another schema version or no object at all."""
     if not isinstance(data, dict) or data.get("version") != STATE_SCHEMA_VERSION:
         return empty_state()
     state = empty_state()
@@ -665,11 +749,30 @@ def utc_now() -> datetime:
 
 
 def tick(state_path: Path, *, dry_run: bool) -> list[str]:
+    """One tick on the Hermes path: the ledger file in, the lines to say out."""
+    state = load_state(state_path)
+    lines = evaluate(state)
+    if not dry_run:
+        save_state(state_path, state)
+    return lines
+
+
+def evaluate(
+    state: dict,
+    *,
+    read: Read | None = None,
+    management: str | None = None,
+    ns: str | None = None,
+    fleet_scope: bool = True,
+) -> list[str]:
+    """Check once against the ledger ``state``, which it updates in place, and
+    return the lines to say. ``read`` answers the reads (``read_json`` when
+    None); ``management`` and ``ns`` default to the environment's; without
+    ``fleet_scope`` only the management project is checked."""
     clock = utc_now()
     now = clock.isoformat(timespec="seconds")
     today = clock.date().isoformat()
     remind = clock.hour >= REMIND_HOUR_UTC
-    state = load_state(state_path)
     lines: list[str] = []
 
     def check_failed(exc: BaseException) -> list[str]:
@@ -679,28 +782,22 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
             lines.append(f"{CHECK_FAILED_PREFIX} `{text}`")
         state["check_error"] = text
         state["updated_at"] = now
-        if not dry_run:
-            save_state(state_path, state)
         return lines
 
     try:
-        management = management_project()
+        management = management or management_project()
         if not management:
             raise RuntimeError(f"no GCP project: set {PROJECT_ENVS[0]} or configure gcloud in the sandbox")
-        agent = read_platform_agent(namespace())
-        identities, account, annotated, declared, invalid_live = read_identities(namespace(), agent)
-        others = read_other_identities(namespace(), agent, account, management)
+        ns = ns or namespace()
+        agent = read_platform_agent(ns, read)
+        identities, account, annotated, declared, invalid_live = read_identities(ns, agent, read)
+        others = read_other_identities(ns, agent, account, management, read)
         billing_job_project = read_billing_job_project(agent)
-        projects, scope_note, scope_complete, over_cap = projects_to_check(management)
+        projects, scope_note, scope_complete, over_cap = projects_to_check(management, fleet_scope)
     except Exception as exc:  # noqa: BLE001 - a failed check is reported once, not raised every tick
         return check_failed(exc)
 
-    watch = {email: Watched(sources, READ_ONLY_ROLES) for email, sources in identities.items()}
-    for email, watched in others.items():
-        if email in watch:
-            watch[email].merge(watched)
-        else:
-            watch[email] = watched
+    watch = merge_watch(identities, others)
     emails = set(watch)
     allowed_by_email = {email: w.allowed for email, w in watch.items()}
     # Every account is checked in the management project and the scope; a
@@ -717,13 +814,15 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
 
     with ThreadPoolExecutor(max_workers=POLICY_WORKERS) as pool:
         futures = {
-            project: pool.submit(read_project, project, emails_for(project), billing_job_project, allowed_by_email, agent_emails)
+            project: pool.submit(
+                read_project, project, emails_for(project), billing_job_project, allowed_by_email, agent_emails, read
+            )
             for project in projects
         }
     # With the sandbox gone no project can be read, and one cause is one line,
     # not one per project (stall_watch.py's READ_FAILURES makes the same call).
     for future in futures.values():
-        if isinstance(future.exception(), sandbox_exec.SandboxUnavailable):
+        if sandbox_unavailable(future.exception()):
             return check_failed(future.exception())
 
     if state.get("check_error"):
@@ -857,12 +956,238 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
     state["said_on"] = {key: day for key, day in said_on.items() if key in roles}
     state["project_errors"] = errors
     state["updated_at"] = now
-    if not dry_run:
-        save_state(state_path, state)
     return lines
 
 
+# --------------------------------------------------------------------------
+# script mode
+# --------------------------------------------------------------------------
+
+#: Set by the worker on a script run's environment, and on no Hermes process:
+#: its presence is script mode.
+SCRIPT_MODE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
+BROKER_URL_ENV = "CREDENTIAL_PROXY_URL"
+PARAM_MANAGEMENT_PROJECT_ENV = "KA_PARAM_MANAGEMENT_PROJECT"
+PARAM_NAMESPACE_ENV = "KA_PARAM_NAMESPACE"
+PARAM_DRY_RUN_ENV = "KA_PARAM_DRY_RUN"
+#: What a run with nothing to say prints: the gateway posts an empty result,
+#: and leaves this one unposted (a2a/gateway/scheduled_reports.go).
+SILENT_MARKER = "[SILENT]"
+#: A project id, plain, domain-scoped or a number: what the broker's policy
+#: route takes (credential_proxy.SA_ROLE_WATCH_PROJECT_RE).
+PROJECT_ID_PATTERN = re.compile(r"^(?:[a-z0-9][a-z0-9.-]{0,62}:)?[a-z0-9][a-z0-9-]{0,62}\Z")
+NAMESPACE_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+DRY_RUN_TRUE = frozenset({"true", "1", "yes"})
+DRY_RUN_FALSE = frozenset({"", "false", "0", "no"})
+#: How much of a refused read's answer is read for its plain text.
+BROKER_ANSWER_MAX_BYTES = 4096
+#: The run's ring entry's name (report_status.RUN_NAME_RE).
+RUN_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
+#: The store key an install that registers no repository writes under
+#: (audit_report.NO_FORGE_REPO).
+NO_FORGE_REPO = "no_forge/local"
+CHECK_STAGE = "check"
+
+
+def script_mode() -> bool:
+    return bool(os.environ.get(SCRIPT_MODE_ENV, "").strip())
+
+
+def script_parameters() -> tuple[str, str, bool]:
+    """(management project, namespace, dry run) from the task's parameters;
+    ValueError naming the first that is missing or malformed."""
+    management = os.environ.get(PARAM_MANAGEMENT_PROJECT_ENV, "").strip()
+    if not PROJECT_ID_PATTERN.match(management):
+        raise ValueError(f"{PARAM_MANAGEMENT_PROJECT_ENV} must name the management project's id")
+    ns = os.environ.get(PARAM_NAMESPACE_ENV, "").strip() or DEFAULT_NAMESPACE
+    if not NAMESPACE_PATTERN.match(ns):
+        raise ValueError(f"{PARAM_NAMESPACE_ENV} is not a namespace name")
+    dry_run = os.environ.get(PARAM_DRY_RUN_ENV, "").strip().lower()
+    if dry_run not in DRY_RUN_TRUE | DRY_RUN_FALSE:
+        raise ValueError(f"{PARAM_DRY_RUN_ENV} must be true or false")
+    return management, ns, dry_run in DRY_RUN_TRUE
+
+
+class BrokerReads:
+    """A reader (``Read``) that answers this module's reads from the broker's
+    sa-role-watch routes, for script mode: the PlatformAgent route for the
+    PlatformAgent, the ServiceAccount route (read once) for both namespaces'
+    lists and for the agent's own ServiceAccount, and the policy route for a
+    project's policy. Any other read, and any failure, raises RuntimeError
+    with a short text."""
+
+    def __init__(self, url: str):
+        self.url = url.rstrip("/")
+        self._accounts: dict | None = None
+
+    def __call__(self, argv: list[str], *, timeout: float):  # noqa: ARG002 - the broker bounds each read
+        import credential_proxy_client as client
+
+        if argv[:3] == ["kubectl", "get", PLATFORM_AGENT_RESOURCE]:
+            return self._get(client.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE)
+        if argv[:3] == ["kubectl", "get", SERVICE_ACCOUNTS_RESOURCE]:
+            return self._namespace(argv[argv.index("-n") + 1])
+        if argv[:3] == ["kubectl", "get", SERVICE_ACCOUNT_RESOURCE]:
+            name, where = argv[3], argv[argv.index("-n") + 1]
+            for sa in self._namespace(where).get("items") or []:
+                if ((sa or {}).get("metadata") or {}).get("name") == name:
+                    return sa
+            raise RuntimeError(f"no ServiceAccount {where}/{name}")
+        if argv[:3] == ["gcloud", "projects", "get-iam-policy"]:
+            query = urllib.parse.urlencode({client.SA_ROLE_WATCH_PROJECT_QUERY: argv[3]})
+            return self._get(f"{client.SA_ROLE_WATCH_IAM_POLICY_ROUTE}?{query}")
+        raise RuntimeError(f"no broker route answers {' '.join(argv[:3])}")
+
+    def _namespace(self, where: str) -> dict:
+        import credential_proxy_client as client
+
+        if self._accounts is None:
+            answer = self._get(client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE)
+            self._accounts = (answer or {}).get("namespaces") or {} if isinstance(answer, dict) else {}
+        listed = self._accounts.get(where)
+        if not isinstance(listed, dict):
+            raise RuntimeError(f"the broker lists no ServiceAccounts in namespace {where}")
+        return listed
+
+    def _get(self, path: str):
+        import credential_proxy_client as client
+
+        route = path.partition("?")[0]
+        try:
+            headers = {**client.authorization_headers(), **client.task_credential_headers(path)}
+            request = urllib.request.Request(self.url + path, headers=headers, method="GET")
+            with client.open_broker_request(request) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                answer = json.loads(exc.read(BROKER_ANSWER_MAX_BYTES).decode("utf-8"))
+                detail = str(answer.get("message") or answer.get("error") or "") if isinstance(answer, dict) else ""
+            except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+                pass
+            finally:
+                exc.close()
+            raise RuntimeError(f"the broker answered HTTP {exc.code} for {route}" + (f": {detail}" if detail else "")) from None
+        except (urllib.error.URLError, OSError, UnicodeDecodeError, ValueError, RecursionError, client.TokenUnavailable) as exc:
+            raise RuntimeError(f"the broker could not be read for {route} ({type(exc).__name__})") from None
+
+
+def publish_repo() -> str:
+    """The repository the install's report store key is made of, as the broker
+    reads it for a profile task's write (credential_proxy.
+    report_publish_repository_for): none registered is no_forge, one is that
+    one, several are the gitops_repo key's when it names one of them, else
+    no_forge. Read from the gitops-state copy the worker pod mounts."""
+    import gitops_workspace
+
+    managed = gitops_workspace.get_managed_repos()
+    if not managed:
+        return NO_FORGE_REPO
+    if len(managed) == 1:
+        return managed[0]
+    return gitops_workspace.get_gitops_repo(managed) or NO_FORGE_REPO
+
+
+def state_record(run: str, state: dict) -> bytes:
+    """The run's state record: the ledger, as the Hermes file holds it, naming its run."""
+    import report_status
+
+    data = (json.dumps({**state, "run_id": run}, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(data) > report_status.STATE_MAX_BYTES:
+        raise ValueError(f"the state record is {len(data)} bytes, over the store's {report_status.STATE_MAX_BYTES}")
+    return data
+
+
+def run_envelope(stream: str, repo: str, run: str, state: dict, lines: list[str]) -> bytes:
+    """The run's ring entry and ``latest``: a failed check is a failed run
+    (report_status.FAILED_OUTCOME), anything else a good one."""
+    import report_status
+
+    envelope: dict = {
+        "audit_id": stream,
+        "repo": repo,
+        "run_id": run,
+        "finished_at": utc_now().isoformat(timespec="seconds"),
+        "silent_ok": not lines,
+    }
+    if state.get("check_error"):
+        envelope[report_status.OUTCOME_KEY] = report_status.FAILED_OUTCOME
+        envelope["failure"] = {"stage": CHECK_STAGE, "detail": str(state["check_error"])}
+    else:
+        envelope[report_status.OUTCOME_KEY] = report_status.OK_OUTCOME
+    return (json.dumps(envelope, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def save_run(store, stream: str, repo: str, run: str, state: dict, lines: list[str]) -> bool:
+    """Claim the run, then publish it: the state record (written once), the
+    ring entry, then ``latest``. False when an earlier attempt of this run
+    already wrote a different state record, so this one must say nothing."""
+    import report_status
+
+    try:
+        store.write_run_record(report_status.STATE_RECORD_PREFIX, stream, repo, run, state_record(run, state))
+    except report_status.ReportStoreError as exc:
+        if exc.status == 409:
+            return False
+        raise
+    envelope = run_envelope(stream, repo, run, state, lines)
+    store.write_run(stream, repo, utc_now().strftime(RUN_STAMP_FORMAT) + ".json", envelope)
+    store.write_latest(stream, repo, envelope)
+    return True
+
+
+def run_script(out=None, err=None) -> int:
+    """Script mode's one run (the module docstring). Exit 2 for a run that
+    can't start, 1 for a store that can't be read or written; nothing is
+    printed to ``out`` then."""
+    out = out or sys.stdout
+    err = err or sys.stderr
+    try:
+        management, ns, dry_run = script_parameters()
+    except ValueError as exc:
+        print(f"sa_role_watch: {exc}", file=err)
+        return 2
+    url = os.environ.get(BROKER_URL_ENV, "").strip()
+    if not url:
+        print(f"sa_role_watch: {BROKER_URL_ENV} is unset", file=err)
+        return 2
+    import report_status
+
+    stream = report_status.task_trigger_stream()
+    run = report_status.task_id_from_credential()
+    if not stream or not run:
+        print("sa_role_watch: the task credential names no built-in schedule run to keep state under", file=err)
+        return 2
+    store = report_status.BrokerReportStore(url, log=lambda line: print(line, file=err))
+    try:
+        repo = publish_repo()
+        current = report_status.current_run_record(store, report_status.STATE_RECORD_PREFIX, stream, repo)
+    except Exception as exc:  # noqa: BLE001 - no state, no run: one line on stderr
+        print(f"sa_role_watch: the run state could not be read: {failure_text(exc)}", file=err)
+        return 1
+    state = empty_state()
+    if current is not None:
+        try:
+            state = state_from(json.loads(current[1].decode("utf-8")))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            state = empty_state()
+    lines = evaluate(state, read=BrokerReads(url), management=management, ns=ns, fleet_scope=False)
+    if not dry_run:
+        try:
+            claimed = save_run(store, stream, repo, run, state, lines)
+        except Exception as exc:  # noqa: BLE001 - unsaved, so unsaid
+            print(f"sa_role_watch: the run state could not be written: {failure_text(exc)}", file=err)
+            return 1
+        if not claimed:
+            print(SILENT_MARKER, file=out)
+            return 0
+    print("\n".join(lines) if lines else SILENT_MARKER, file=out)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is None and len(sys.argv) <= 1 and script_mode():
+        return run_script()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true", help="check and print; write no ledger")
     parser.add_argument(
@@ -871,6 +1196,8 @@ def main(argv: list[str] | None = None) -> int:
         help=f"ledger path (default: <home>/{PROFILES_DIR}/{PLATFORM_PROFILE}/{CRON_DIR}/{STATE_FILE_NAME}, or ${STATE_PATH_ENV})",
     )
     args = parser.parse_args(argv)
+    import gitops_workspace
+
     agent_home = Path(gitops_workspace.agent_home())
     state_path = args.state or Path(
         os.environ.get(STATE_PATH_ENV) or agent_home / PROFILES_DIR / PLATFORM_PROFILE / CRON_DIR / STATE_FILE_NAME

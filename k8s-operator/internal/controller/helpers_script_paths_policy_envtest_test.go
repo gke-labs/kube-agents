@@ -1,0 +1,300 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// The chart's helpers profile admission policy, rendered under three sets of
+// values. tests/test_chart_helpers_script_paths_policy.py holds each file equal
+// to `helm template` of charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml
+// and rewrites them when asked; the chart template is the source.
+var helpersScriptPathsPolicyFiles = []string{
+	filepath.Join("testdata", "helpers-script-paths-policy-default.yaml"),
+	filepath.Join("testdata", "helpers-script-paths-policy-registry.yaml"),
+	filepath.Join("testdata", "helpers-script-paths-policy-custom.yaml"),
+}
+
+const (
+	helpersScriptPathsNamespace = "kubeagents-system"
+	// Parts of the policy's messages that no other refusal of the API server has.
+	helpersScriptPathRefusal     = "must have the path the worker image puts it at"
+	helpersScriptsOnlyRefusal    = "must keep spec.scriptsOnly true"
+	helpersToolsRefusal          = "must have no spec.tools"
+	helpersHarnessImageRefusal   = "harness image must be in the worker image repository"
+	helpersPersonaImageRefusal   = "persona image must be in the persona image repository"
+	helpersSaRoleWatchPath       = "/opt/kube-agents/scripts/helpers/sa_role_watch.py"
+	helpersScriptPathsActivation = 30 * time.Second
+	helpersScriptPathsPoll       = 250 * time.Millisecond
+	helpersTestDigest            = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+)
+
+// helpersPolicyRepositories reads the two repositories a rendered policy pins.
+func helpersPolicyRepositories(t *testing.T, path string) (harness, persona string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), len(raw))
+	for {
+		u := &unstructured.Unstructured{}
+		if err := decoder.Decode(&u.Object); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			t.Fatal(err)
+		}
+		if u.GetKind() != "ValidatingAdmissionPolicy" {
+			continue
+		}
+		vars, _, _ := unstructured.NestedSlice(u.Object, "spec", "variables")
+		for _, v := range vars {
+			m, _ := v.(map[string]any)
+			expr, _ := m["expression"].(string)
+			var literal string
+			switch m["name"] {
+			case "harnessRepository":
+				if err := json.Unmarshal([]byte(expr), &literal); err != nil {
+					t.Fatalf("harnessRepository %q: %v", expr, err)
+				}
+				harness = literal
+			case "personaRepository":
+				if err := json.Unmarshal([]byte(expr), &literal); err != nil {
+					t.Fatalf("personaRepository %q: %v", expr, err)
+				}
+				persona = literal
+			}
+		}
+	}
+	if harness == "" || persona == "" {
+		t.Fatalf("%s pins no repositories", path)
+	}
+	return harness, persona
+}
+
+func pinnedHelpersProfile(name, harness, persona string, scripts ...agentv1alpha1.AgentProfileScript) *agentv1alpha1.AgentProfile {
+	p := testAgentProfile(helpersScriptPathsNamespace, name, func(p *agentv1alpha1.AgentProfile) {
+		p.UID, p.Generation = "", 0
+		p.Spec.Harness.Image = harness
+		p.Spec.Persona.Image = persona
+		p.Spec.ScriptsOnly = true
+		p.Spec.Scripts = scripts
+	})
+	return &p
+}
+
+func saRoleWatchAt(path string) agentv1alpha1.AgentProfileScript {
+	return agentv1alpha1.AgentProfileScript{Name: "sa-role-watch", Path: path, TimeoutSeconds: 600}
+}
+
+// TestTheHelpersProfileKeepsItsPinnedScriptPathsModeAndImages runs the chart's
+// rendered policy in a real API server (#5622), once per set of values. An
+// AgentProfile named helpers keeps its sa-role-watch entry at the image's
+// path, spec.scriptsOnly true, no spec.tools, and its harness and persona images in the
+// repositories the chart renders, followed by a tag, a digest or both, on
+// create or on update, for anyone: it pins content, not a writer. A change
+// of the tag or the digest alone passes either way, and another profile passes.
+func TestTheHelpersProfileKeepsItsPinnedScriptPathsModeAndImages(t *testing.T) {
+	for _, file := range helpersScriptPathsPolicyFiles {
+		t.Run(filepath.Base(file), func(t *testing.T) {
+			helpersPolicyCases(t, file)
+		})
+	}
+}
+
+func helpersPolicyCases(t *testing.T, file string) {
+	harnessRepo, personaRepo := helpersPolicyRepositories(t, file)
+	cfg, scheme := startEnvtestConfig(t)
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: helpersScriptPathsNamespace}})
+	applyAdmissionPolicyFile(ctx, t, admin, file)
+
+	worker, persona := harnessRepo+":1.2.3", personaRepo+":1.2.3"
+	pinned := saRoleWatchAt(helpersSaRoleWatchPath)
+	repointed := "/opt/kube-agents/scripts/fleet-audit/collect.py"
+	deadline := time.Now().Add(helpersScriptPathsActivation)
+	for {
+		err := admin.Create(ctx, pinnedHelpersProfile("helpers", worker, persona, saRoleWatchAt(repointed)))
+		if err != nil && strings.Contains(err.Error(), helpersScriptPathRefusal) {
+			break
+		}
+		if err == nil {
+			_ = admin.Delete(ctx, pinnedHelpersProfile("helpers", worker, persona))
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the policy was not enforced within %s (last create: %v)", helpersScriptPathsActivation, err)
+		}
+		time.Sleep(helpersScriptPathsPoll)
+	}
+
+	refused := func(err error, want, what string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want the refusal %q", what, err, want)
+		}
+	}
+	// A create the policy should refuse but that went through is removed, so
+	// one hole doesn't turn the cases after it into "already exists".
+	refusedCreate := func(p *agentv1alpha1.AgentProfile, want, what string) {
+		t.Helper()
+		err := admin.Create(ctx, p)
+		if err == nil {
+			_ = admin.Delete(ctx, p)
+		}
+		refused(err, want, what)
+	}
+	allowed := func(err error, what string) {
+		t.Helper()
+		if err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	// Images in another repository, or with nothing or something else after it.
+	badImages := func(repo string) []string {
+		return []string{
+			repo,
+			repo + "-evil:1.2.3",
+			repo + "/sub:1.2.3",
+			repo + "evil:1.2.3",
+			repo + ":1.2.3/x",
+			repo + "@sha256:short",
+			"registry.example/elsewhere:1.2.3",
+			"x" + repo + ":1.2.3",
+		}
+	}
+
+	// Create.
+	for _, path := range []string{
+		repointed,
+		"/opt/kube-agents/scripts/sa_role_watch.py",
+		helpersSaRoleWatchPath + ".bak",
+		"/opt/kube-agents/scripts/helpers/sa_role_watch",
+	} {
+		refusedCreate(pinnedHelpersProfile("helpers", worker, persona, saRoleWatchAt(path)), helpersScriptPathRefusal, "sa-role-watch at "+path)
+	}
+	notScriptsOnly := pinnedHelpersProfile("helpers", worker, persona, pinned)
+	notScriptsOnly.Spec.ScriptsOnly = false
+	refusedCreate(notScriptsOnly, helpersScriptsOnlyRefusal, "a helpers profile without scriptsOnly")
+	withTool := pinnedHelpersProfile("helpers", worker, persona, pinned)
+	withTool.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "py", Image: "registry.example/tools:1"}}
+	refusedCreate(withTool, helpersToolsRefusal, "a helpers profile with a tools image")
+	for _, image := range badImages(harnessRepo) {
+		refusedCreate(pinnedHelpersProfile("helpers", image, persona, pinned), helpersHarnessImageRefusal, "harness image "+image)
+	}
+	for _, image := range badImages(personaRepo) {
+		refusedCreate(pinnedHelpersProfile("helpers", worker, image, pinned), helpersPersonaImageRefusal, "persona image "+image)
+	}
+	allowed(admin.Create(ctx, pinnedHelpersProfile("other", "registry.example/elsewhere:1", "registry.example/elsewhere:1", saRoleWatchAt(repointed))),
+		"another profile at any path and image")
+	allowed(admin.Create(ctx, pinnedHelpersProfile("helpers", worker, persona,
+		agentv1alpha1.AgentProfileScript{Name: "stall-watch", Path: repointed, TimeoutSeconds: 60}, pinned)),
+		"the chart's shape, beside another entry name at any path")
+
+	// Update.
+	key := client.ObjectKey{Namespace: helpersScriptPathsNamespace, Name: "helpers"}
+	update := func(mutate func(*agentv1alpha1.AgentProfile)) error {
+		var stored agentv1alpha1.AgentProfile
+		if err := admin.Get(ctx, key, &stored); err != nil {
+			t.Fatal(err)
+		}
+		changed := stored.DeepCopy()
+		mutate(changed)
+		return admin.Update(ctx, changed)
+	}
+	patch := func(body string) error {
+		var stored agentv1alpha1.AgentProfile
+		if err := admin.Get(ctx, key, &stored); err != nil {
+			t.Fatal(err)
+		}
+		return admin.Patch(ctx, &stored, client.RawPatch(types.MergePatchType, []byte(body)))
+	}
+	refused(update(func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{
+			{Name: "stall-watch", Path: repointed, TimeoutSeconds: 60}, saRoleWatchAt(repointed)}
+	}), helpersScriptPathRefusal, "repointing sa-role-watch")
+	if err := patch(`{"spec":{"scriptsOnly":false}}`); err == nil {
+		_ = patch(`{"spec":{"scriptsOnly":true}}`)
+		refused(err, helpersScriptsOnlyRefusal, "scriptsOnly set false")
+	} else {
+		refused(err, helpersScriptsOnlyRefusal, "scriptsOnly set false")
+	}
+	if err := patch(`{"spec":{"scriptsOnly":null}}`); err == nil {
+		_ = patch(`{"spec":{"scriptsOnly":true}}`)
+		refused(err, helpersScriptsOnlyRefusal, "scriptsOnly removed")
+	} else {
+		refused(err, helpersScriptsOnlyRefusal, "scriptsOnly removed")
+	}
+	refused(update(func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "py", Image: "registry.example/tools:1"}}
+	}), helpersToolsRefusal, "adding a tools image")
+	for _, image := range badImages(harnessRepo) {
+		refused(update(func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Image = image }), helpersHarnessImageRefusal, "harness image to "+image)
+	}
+	for _, image := range badImages(personaRepo) {
+		refused(update(func(p *agentv1alpha1.AgentProfile) { p.Spec.Persona.Image = image }), helpersPersonaImageRefusal, "persona image to "+image)
+	}
+	// A release moves the tag, the digest or both, forward or back (N to N+1
+	// and N+1 to N): each passes.
+	for _, step := range []struct{ harness, persona string }{
+		{harnessRepo + ":1.2.4", personaRepo + ":1.2.4"},
+		{harnessRepo + ":1.2.4@" + helpersTestDigest, personaRepo + ":1.2.4@" + helpersTestDigest},
+		{harnessRepo + "@" + helpersTestDigest, personaRepo + "@" + helpersTestDigest},
+		{harnessRepo + ":1.2.3", personaRepo + ":1.2.3"},
+	} {
+		allowed(update(func(p *agentv1alpha1.AgentProfile) {
+			p.Spec.Harness.Image, p.Spec.Persona.Image = step.harness, step.persona
+		}), "the images to "+step.harness+" and "+step.persona)
+	}
+	allowed(update(func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{pinned} }), "dropping the other entry")
+	allowed(update(func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts = nil }), "clearing the scripts")
+	refused(update(func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{saRoleWatchAt(repointed)}
+	}),
+		helpersScriptPathRefusal, "adding sa-role-watch at another path")
+	var other agentv1alpha1.AgentProfile
+	if err := admin.Get(ctx, client.ObjectKey{Namespace: helpersScriptPathsNamespace, Name: "other"}, &other); err != nil {
+		t.Fatal(err)
+	}
+	other.Spec.Scripts[0].Path = "/opt/kube-agents/scripts/helpers/elsewhere.py"
+	other.Spec.ScriptsOnly = false
+	other.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "py", Image: "registry.example/tools:1"}}
+	allowed(admin.Update(ctx, &other), "another profile's update")
+}

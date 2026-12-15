@@ -72,3 +72,8 @@ bench/tasks/*/evidence/*/*.json
 # Measured results the scale runner writes compact (bench/kube_agents_bench/scale/records.py); a
 # local prettier pass would pretty-print about a million bytes back into the file.
 bench/scale/harness-limits.json
+
+# Rendered copies of a chart template for the envtest. `helm template` owns them byte for byte and
+# tests/test_chart_helpers_script_paths_policy.py compares the render against what is on disk, so a
+# prettier pass would make that test fail. CI's prettier job reads this file.
+k8s-operator/internal/controller/testdata/helpers-script-paths-policy-*.yaml

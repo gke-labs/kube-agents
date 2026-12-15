@@ -731,9 +731,12 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertEqual(spec["harness"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/a2a-worker:v2026.12.04")
         # Unattended alone: a read tier would make it a chat session's delegate target.
         self.assertEqual(spec["allowedTiers"], ["unattended"])
-        # It ships with an empty allowlist, so a script run has nothing to run;
-        # each helper adds its entry with the schedule that runs it.
-        self.assertNotIn("scripts", spec)
+        # Each ported helper's entry, at the path the worker image puts it
+        # (tests/test_worker_helper_scripts.py) and the admission policy pins.
+        self.assertEqual(spec["scripts"], [
+            {"name": "sa-role-watch", "path": "/opt/kube-agents/scripts/helpers/sa_role_watch.py", "timeoutSeconds": 600},
+        ])
+        self.assertLessEqual(max(s["timeoutSeconds"] for s in spec["scripts"]), spec["lifecycle"]["activeDeadlineSeconds"])
         # No target, and the persona's non-target parameters, all optional, in
         # its order: the gateway refuses a parameter the card doesn't declare.
         persona = yaml.safe_load(_HELPERS_PERSONA.read_text(encoding="utf-8"))

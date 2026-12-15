@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+"""The broker's sa-role-watch routes (#5622): who reaches them, what they run, and what they answer.
+
+The broker's commands are faked at CommandExecutor.execute_helper_read with the
+same argv table the script's own tests use (test_sa_role_watch.FakeSandbox), so
+the derivation the broker runs is sa_role_watch's own, on the same fixtures.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import copy
+import dataclasses
+import email.message
+import json
+import os
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import credential_proxy as cp
+import credential_proxy_client as client
+import sa_role_watch
+from test_sa_role_watch import (
+    AGENT_GSA,
+    FEDERATED_GSA,
+    KSA,
+    MANAGEMENT,
+    NAMESPACE,
+    SCOPED,
+    FakeSandbox,
+    binding,
+    platform_agent,
+    read_only_policy,
+)
+
+PROFILES_NAMESPACE = NAMESPACE + "-profiles"
+POOL_GSA = "pool-a@team-proj.iam.gserviceaccount.com"
+HELPER_GSA = "litellm@mgmt-proj.iam.gserviceaccount.com"
+PROFILE_GSA = "profile-worker@mgmt-proj.iam.gserviceaccount.com"
+PERSON = "user:someone@example.com"
+OUTSIDER_GSA = "serviceAccount:outsider@other.iam.gserviceaccount.com"
+
+PLATFORM_AGENT = cp.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE
+SERVICE_ACCOUNTS = cp.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE
+IAM_POLICY = cp.SA_ROLE_WATCH_IAM_POLICY_ROUTE
+
+
+def agent_with_harness(project=MANAGEMENT, **kwargs) -> dict:
+    agent = platform_agent(**kwargs)
+    agent["spec"]["harness"] = {"projectId": project, "location": "us-central1", "clusterName": "mgmt"}
+    return agent
+
+
+def tick(**over) -> types.SimpleNamespace:
+    """A stand-in for a verified report credential of the sa-role-watch script's built-in run."""
+    trigger = dict(name="schedule/sa-role-watch", origin="builtin", stream="sa-role-watch", script="sa-role-watch")
+    changes = over.pop("trigger", {})
+    trigger.update(changes or {})
+    fields = dict(
+        report_only=True, repo_read_only=False, claims_only=False, profile="helpers",
+        trigger=None if changes is None else types.SimpleNamespace(**trigger), permits=frozenset(),
+    )
+    fields.update(over)
+    return types.SimpleNamespace(**fields)
+
+
+class FakeExecutor:
+    """execute_helper_read on a FakeSandbox: records each argv and bound."""
+
+    def __init__(self, sandbox: FakeSandbox, *, stderr: str = "", timed_out: bool = False, truncated: bool = False):
+        self.sandbox = sandbox
+        self.calls: list[tuple[list[str], int]] = []
+        self.stderr = stderr
+        self.timed_out = timed_out
+        self.truncated = truncated
+
+    def execute_helper_read(self, argv, bound):
+        self.calls.append((list(argv), bound))
+        r = self.sandbox(argv, timeout=bound)
+        return cp.ExecutionResult(
+            exit_code=r.returncode, stdout=r.stdout, stderr=r.stderr + self.stderr, duration_ms=1,
+            truncated=self.truncated, timed_out=self.timed_out,
+        )
+
+
+def handler_for(task, method: str, path: str, executor=None):
+    principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+    handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+    handler.principal = dataclasses.replace(principal, task=task)
+    handler.command, handler.path = method, path
+    handler.executor = executor
+    handler._request_slot = lambda klass=None, charge=None: contextlib.nullcontext()
+    handler.metrics = types.SimpleNamespace(record_failure=lambda *a, **k: None)
+    replies: list = []
+    handler._json = lambda status, body: replies.append((int(status), body))
+    return handler, replies
+
+
+def serve(task, method: str, path: str, executor) -> tuple[int, dict]:
+    handler, replies = handler_for(task, method, path, executor)
+    with mock.patch.dict(os.environ, {cp.PLATFORM_NAMESPACE_ENV: NAMESPACE}):
+        handler._handle_sa_role_watch()
+    assert len(replies) == 1, replies
+    return replies[0]
+
+
+def admit(task, method: str, path: str) -> tuple[bool, list]:
+    """The handler's task gate (_admit_task) with a gate that admits ``task``."""
+    principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+
+    class Admits:
+        def admit(self, principal, token):
+            return dataclasses.replace(principal, task=task, task_target=None)
+
+    handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+    handler.headers = email.message.Message()
+    handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-report-credential"
+    handler.command, handler.path = method, path
+    handler.profile_gate = Admits()
+    replies: list = []
+    handler._json = lambda status, body: replies.append((status, body))
+    return handler._admit_task(principal), replies
+
+
+class RoutesAndGate(unittest.TestCase):
+    ROUTES = (PLATFORM_AGENT, SERVICE_ACCOUNTS, f"{IAM_POLICY}?project={MANAGEMENT}")
+    PATH_VARIANTS = (
+        PLATFORM_AGENT + "/",
+        PLATFORM_AGENT + "/x",
+        PLATFORM_AGENT + "?x=1",
+        SERVICE_ACCOUNTS + "?project=mgmt-proj",
+        IAM_POLICY,
+        IAM_POLICY + "?",
+        IAM_POLICY + "/?project=mgmt-proj",
+        IAM_POLICY + "?project=",
+        IAM_POLICY + "?project=mgmt-proj&project=other",
+        IAM_POLICY + "?project=mgmt-proj&x=1",
+        IAM_POLICY + "?x=1&project=mgmt-proj",
+        IAM_POLICY + "?project=Mgmt-Proj",
+        IAM_POLICY + "?project=mgmt%2Dproj",
+        IAM_POLICY + "?project=mgmt-proj#frag",
+        IAM_POLICY + "?Project=mgmt-proj",
+        cp.SA_ROLE_WATCH_PREFIX,
+        cp.SA_ROLE_WATCH_PREFIX + "other",
+        "/v1/helpers/other-script/platform-agent",
+        "/v1/helpers/sa-role-watch/%70latform-agent",
+    )
+
+    def test_the_route_constants_are_the_clients(self):
+        self.assertEqual("/v1/helpers/sa-role-watch/", cp.SA_ROLE_WATCH_PREFIX)
+        self.assertEqual(
+            {PLATFORM_AGENT, SERVICE_ACCOUNTS, IAM_POLICY}, set(client.SA_ROLE_WATCH_ROUTES),
+        )
+        self.assertEqual((cp.CALLER_ROLE_PROFILE,), cp.required_roles(PLATFORM_AGENT))
+        self.assertEqual((cp.CALLER_ROLE_PROFILE,), cp.required_roles(f"{IAM_POLICY}?project={MANAGEMENT}"))
+
+    def test_the_routes_match_whole(self):
+        self.assertEqual((PLATFORM_AGENT, None), cp.sa_role_watch_route(PLATFORM_AGENT))
+        self.assertEqual((SERVICE_ACCOUNTS, None), cp.sa_role_watch_route(SERVICE_ACCOUNTS))
+        self.assertEqual((IAM_POLICY, MANAGEMENT), cp.sa_role_watch_route(f"{IAM_POLICY}?project={MANAGEMENT}"))
+        self.assertEqual((IAM_POLICY, "123456789"), cp.sa_role_watch_route(f"{IAM_POLICY}?project=123456789"))
+        self.assertEqual((IAM_POLICY, "example.com:proj"), cp.sa_role_watch_route(f"{IAM_POLICY}?project=example.com:proj"))
+        for path in self.PATH_VARIANTS:
+            with self.subTest(path=path):
+                self.assertIsNone(cp.sa_role_watch_route(path))
+
+    def test_the_permit_needs_the_script_the_profile_and_a_builtin_run(self):
+        for path in self.ROUTES:
+            with self.subTest(admitted=path):
+                self.assertTrue(cp.report_sa_role_watch_permits(tick(), "GET", path))
+        for name, task in (
+            ("another script name", tick(trigger=dict(script="stall-watch"))),
+            ("a script name with a suffix", tick(trigger=dict(script="sa-role-watch-x"))),
+            ("an empty script claim", tick(trigger=dict(script=""))),
+            ("no script claim", types.SimpleNamespace(
+                report_only=True, profile="helpers",
+                trigger=types.SimpleNamespace(name="schedule/sa-role-watch", origin="builtin", stream="sa-role-watch"),
+            )),
+            ("another profile", tick(profile="helpers-cluster")),
+            ("a padded profile", tick(profile=" helpers")),
+            ("no profile", tick(profile=None)),
+            ("a user origin", tick(trigger=dict(origin="user"))),
+            ("an empty origin", tick(trigger=dict(origin=""))),
+            ("no trigger", tick(trigger=None)),
+        ):
+            with self.subTest(refused=name):
+                self.assertFalse(cp.report_sa_role_watch_permits(task, "GET", PLATFORM_AGENT))
+        for method in ("POST", "PUT", "DELETE", "PATCH", "HEAD", "get"):
+            with self.subTest(method=method):
+                self.assertFalse(cp.report_sa_role_watch_permits(tick(), method, PLATFORM_AGENT))
+        for path in self.PATH_VARIANTS:
+            with self.subTest(path=path):
+                self.assertFalse(cp.report_sa_role_watch_permits(tick(), "GET", path))
+
+    def test_the_task_gate_admits_the_report_credential_on_the_three_routes_alone(self):
+        for path in self.ROUTES:
+            with self.subTest(admitted=path):
+                admitted, replies = admit(tick(), "GET", path)
+                self.assertTrue(admitted, replies)
+        refused = [
+            ("POST", "/v1/exec"),
+            ("GET", "/v1/a-route-added-later"),
+            ("POST", "/v1/vcs/clone"),
+            ("POST", PLATFORM_AGENT),
+            ("PUT", PLATFORM_AGENT),
+            ("DELETE", SERVICE_ACCOUNTS),
+        ] + [("GET", path) for path in self.PATH_VARIANTS]
+        for method, path in refused:
+            with self.subTest(refused=(method, path)):
+                admitted, replies = admit(tick(), method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        for name, task in (
+            ("another script name", tick(trigger=dict(script="leeway-watch"))),
+            ("another profile", tick(profile="fleet-audit")),
+            ("an empty script claim", tick(trigger=dict(script=""))),
+            ("not a built-in", tick(trigger=dict(origin="user"))),
+        ):
+            with self.subTest(refused=name):
+                admitted, replies = admit(task, "GET", PLATFORM_AGENT)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+
+    def test_the_route_refuses_every_caller_but_the_scripts_report_credential(self):
+        executor = FakeExecutor(FakeSandbox(agents=[agent_with_harness()]))
+        for name, task in (
+            ("no task credential", None),
+            ("a profile task with a target", tick(report_only=False)),
+            ("a repository-read credential", tick(report_only=False, repo_read_only=True)),
+            ("another script's report credential", tick(trigger=dict(script="stall-watch"))),
+            ("another profile's report credential", tick(profile="fleet-audit")),
+            ("a non-builtin report credential", tick(trigger=dict(origin="user"))),
+            ("no trigger", tick(trigger=None)),
+        ):
+            for path in self.ROUTES:
+                with self.subTest(refused=name, path=path):
+                    status, body = serve(task, "GET", path, executor)
+                    self.assertEqual(403, status)
+                    self.assertEqual(cp.RULE_SA_ROLE_WATCH_ROUTE, body["rule"])
+        self.assertEqual([], executor.calls, "a refused caller ran a read")
+        for method in ("POST", "PUT"):
+            with self.subTest(method=method):
+                status, body = serve(tick(), method, PLATFORM_AGENT, executor)
+                self.assertEqual(403, status)
+        self.assertEqual([], executor.calls)
+
+    def test_the_client_sends_a_report_credential_on_the_three_routes(self):
+        def segment(value: dict) -> str:
+            return base64.urlsafe_b64encode(json.dumps(value).encode("utf-8")).rstrip(b"=").decode("ascii")
+
+        nats = {
+            "type": "task", "tier": "unattended",
+            "trigger": {"name": "schedule/sa-role-watch", "origin": "builtin", "stream": "sa-role-watch", "script": "sa-role-watch"},
+        }
+        token = f"{segment({'typ': 'JWT'})}.{segment({'jti': 'J', 'nats': nats})}.c2ln"
+        with tempfile.TemporaryDirectory() as directory:
+            token_file = Path(directory) / "task-token"
+            token_file.write_text(token, encoding="utf-8")
+            with mock.patch.dict(os.environ, {client.TASK_TOKEN_FILE_ENV: str(token_file)}):
+                for path in self.ROUTES:
+                    with self.subTest(path=path):
+                        self.assertEqual({client.TASK_CREDENTIAL_HEADER: token}, client.task_credential_headers(path))
+                for path in (cp.SA_ROLE_WATCH_PREFIX, PLATFORM_AGENT + "/", "/v1/exec", "/v1/helpers/other/platform-agent"):
+                    with self.subTest(path=path):
+                        self.assertEqual({}, client.task_credential_headers(path))
+
+
+class Answers(unittest.TestCase):
+    def test_the_platform_agent_field_allowlist(self):
+        wi = "iam.gke.io/gcp-service-account"
+        self.assertEqual(
+            {
+                "metadata": {"name": True},
+                "spec": {
+                    "security": {
+                        "serviceAccountName": True,
+                        "serviceAccountAnnotations": {wi: True},
+                        "workloadIdentityFederation": {"audience": True, "serviceAccountEmail": True},
+                        "scopedServiceAccountPool": {"serviceAccounts": [{"projectId": True, "serviceAccountEmail": True}]},
+                    },
+                    "integration": {
+                        "googleChat": {"enabled": True, "projectId": True, "serviceAccountEmail": True},
+                        "billingExport": {"jobProject": True},
+                    },
+                },
+            },
+            dict(cp.SA_ROLE_WATCH_PLATFORM_AGENT_FIELDS),
+        )
+        self.assertEqual(sa_role_watch.WORKLOAD_IDENTITY_ANNOTATION, wi)
+
+    def test_the_service_account_field_allowlist(self):
+        self.assertEqual(
+            {
+                "metadata": {
+                    "name": True,
+                    "namespace": True,
+                    "annotations": {"iam.gke.io/gcp-service-account": True},
+                    "labels": {"app.kubernetes.io/name": True},
+                },
+            },
+            dict(cp.SA_ROLE_WATCH_SERVICE_ACCOUNT_FIELDS),
+        )
+        self.assertEqual(sa_role_watch.HELPER_LABEL, "app.kubernetes.io/name")
+        self.assertEqual(sa_role_watch.PUBLIC_MEMBERS, cp.SA_ROLE_WATCH_PUBLIC_MEMBERS)
+        self.assertEqual(sa_role_watch.SERVICE_ACCOUNT_MEMBER_PREFIX, cp.SA_ROLE_WATCH_SERVICE_ACCOUNT_MEMBER_PREFIX)
+
+    def test_the_platform_agent_answer_drops_every_other_field(self):
+        agent = agent_with_harness(
+            wif={"audience": "aud", "serviceAccountEmail": FEDERATED_GSA, "providerSecret": "drop-me"},
+            declared=AGENT_GSA, pool=[(SCOPED, POOL_GSA)],
+            chat={"enabled": True, "serviceAccountEmail": "chat@chat-proj.iam.gserviceaccount.com", "projectId": "chat-proj", "topicName": "drop-me"},
+        )
+        agent["spec"]["security"]["serviceAccountAnnotations"]["other.example/annotation"] = "drop-me"
+        agent["spec"]["security"]["scopedServiceAccountPool"]["serviceAccounts"][0]["note"] = "drop-me"
+        agent["spec"]["integration"]["billingExport"] = {"jobProject": "billing-proj", "dataset": "drop-me"}
+        agent["spec"]["integration"]["slack"] = {"botToken": "drop-me"}
+        agent["spec"]["security"]["serviceAccountName"] = {"nested": "drop-me"}
+        agent["metadata"].update({"uid": "drop-me", "annotations": {"a": "drop-me"}})
+        agent["status"] = {"phase": "drop-me"}
+        executor = FakeExecutor(FakeSandbox(agents=[agent]))
+        status, body = serve(tick(), "GET", PLATFORM_AGENT, executor)
+        self.assertEqual(200, status, body)
+        self.assertNotIn("drop-me", json.dumps(body))
+        self.assertNotIn("harness", json.dumps(body))
+        kept = body["items"][0]
+        self.assertEqual({"name": "platformagent"}, kept["metadata"])
+        security = kept["spec"]["security"]
+        self.assertNotIn("serviceAccountName", security, "a value of the wrong type is dropped")
+        self.assertEqual({"iam.gke.io/gcp-service-account": AGENT_GSA}, security["serviceAccountAnnotations"])
+        self.assertEqual({"audience": "aud", "serviceAccountEmail": FEDERATED_GSA}, security["workloadIdentityFederation"])
+        self.assertEqual([{"projectId": SCOPED, "serviceAccountEmail": POOL_GSA}], security["scopedServiceAccountPool"]["serviceAccounts"])
+        self.assertEqual({"jobProject": "billing-proj"}, kept["spec"]["integration"]["billingExport"])
+        self.assertEqual(
+            [(["kubectl", "get", "platformagents.kubeagents.x-k8s.io", "-n", NAMESPACE, "-o", "json"], cp.SA_ROLE_WATCH_READ_TIMEOUT_SECONDS)],
+            executor.calls,
+        )
+
+    def test_the_service_account_answer_lists_both_namespaces_cut(self):
+        sandbox = FakeSandbox(
+            agents=[agent_with_harness()],
+            service_accounts={
+                NAMESPACE: {"renamed-litellm": (HELPER_GSA, {"app.kubernetes.io/name": "litellm", "team": "drop-me"})},
+                PROFILES_NAMESPACE: {"worker": PROFILE_GSA},
+            },
+        )
+        executor = FakeExecutor(sandbox)
+        status, body = serve(tick(), "GET", SERVICE_ACCOUNTS, executor)
+        self.assertEqual(200, status, body)
+        self.assertEqual({NAMESPACE, PROFILES_NAMESPACE}, set(body["namespaces"]))
+        self.assertNotIn("drop-me", json.dumps(body))
+        names = {sa["metadata"]["name"]: sa["metadata"] for sa in body["namespaces"][NAMESPACE]["items"]}
+        self.assertEqual({"app.kubernetes.io/name": "litellm"}, names["renamed-litellm"]["labels"])
+        self.assertEqual({"iam.gke.io/gcp-service-account": AGENT_GSA}, names[KSA]["annotations"])
+        self.assertEqual(
+            [["kubectl", "get", "serviceaccounts", "-n", NAMESPACE, "-o", "json"],
+             ["kubectl", "get", "serviceaccounts", "-n", PROFILES_NAMESPACE, "-o", "json"]],
+            [argv for argv, _ in executor.calls],
+        )
+
+    def test_a_project_outside_the_derived_set_is_refused_before_its_policy_is_read(self):
+        sandbox = FakeSandbox(agents=[agent_with_harness(pool=[(SCOPED, POOL_GSA)])], policies={"other-proj": read_only_policy()})
+        executor = FakeExecutor(sandbox)
+        for project in ("other-proj", "123456789", "fleet-proj"):
+            with self.subTest(project=project):
+                status, body = serve(tick(), "GET", f"{IAM_POLICY}?project={project}", executor)
+                self.assertEqual(403, status)
+                self.assertEqual(cp.RULE_SA_ROLE_WATCH_PROJECT, body["rule"])
+        self.assertFalse(any(argv[0] == "gcloud" for argv, _ in executor.calls), "a refused project's policy was read")
+        # The management project and the scoped pool's own project are served.
+        sandbox.policies.update({MANAGEMENT: read_only_policy(), SCOPED: {"bindings": []}})
+        for project in (MANAGEMENT, SCOPED):
+            with self.subTest(served=project):
+                status, body = serve(tick(), "GET", f"{IAM_POLICY}?project={project}", executor)
+                self.assertEqual(200, status, body)
+
+    def test_the_management_project_is_the_platform_agents_own(self):
+        # A PlatformAgent naming no management project serves no policy.
+        agent = platform_agent()
+        executor = FakeExecutor(FakeSandbox(agents=[agent]))
+        status, body = serve(tick(), "GET", f"{IAM_POLICY}?project={MANAGEMENT}", executor)
+        self.assertEqual(502, status)
+        self.assertEqual({"error": cp.SA_ROLE_WATCH_READ_FAILED}, body)
+
+    def test_the_policy_answer_carries_no_member_outside_the_derived_set(self):
+        policy = {
+            "version": 3,
+            "etag": "BwX-drop-me",
+            "auditConfigs": [{"service": "allServices"}],
+            "bindings": [
+                binding("roles/viewer", AGENT_GSA),
+                {"role": "roles/owner", "members": [PERSON, OUTSIDER_GSA, "group:ops@example.com", f"deleted:serviceAccount:{AGENT_GSA}"]},
+                {"role": "roles/editor", "members": [f"serviceAccount:{AGENT_GSA.upper()}", PERSON]},
+                binding("roles/container.admin", POOL_GSA, condition="title-drop-me"),
+                binding("roles/aiplatform.user", HELPER_GSA),
+                {"role": "roles/storage.admin", "members": [f"serviceAccount:{PROFILE_GSA}"]},
+            ],
+        }
+        sandbox = FakeSandbox(
+            agents=[agent_with_harness(pool=[(SCOPED, POOL_GSA)])],
+            policies={MANAGEMENT: policy},
+            service_accounts={NAMESPACE: {"kubeagents-litellm": HELPER_GSA}, PROFILES_NAMESPACE: {"worker": PROFILE_GSA}},
+        )
+        status, body = serve(tick(), "GET", f"{IAM_POLICY}?project={MANAGEMENT}", FakeExecutor(sandbox))
+        self.assertEqual(200, status, body)
+        self.assertEqual(["bindings"], list(body))
+        derived = {f"serviceaccount:{e}" for e in (AGENT_GSA, POOL_GSA, HELPER_GSA, PROFILE_GSA)}
+        for kept in body["bindings"]:
+            for member in kept["members"]:
+                self.assertIn(member.lower(), derived | cp.SA_ROLE_WATCH_PUBLIC_MEMBERS)
+        text = json.dumps(body)
+        for absent in ("drop-me", "someone@example.com", "outsider", "ops@example.com", "deleted:", "roles/owner"):
+            self.assertNotIn(absent, text)
+        roles = {b["role"]: b for b in body["bindings"]}
+        self.assertEqual([f"serviceAccount:{AGENT_GSA.upper()}"], roles["roles/editor"]["members"])
+        self.assertEqual({"present": True}, roles["roles/container.admin"]["condition"])
+
+    def test_a_public_member_stays_and_a_person_beside_it_drops(self):
+        policy = {"bindings": [{"role": "roles/storage.objectViewer", "members": [PERSON, "allUsers"]},
+                               {"role": "roles/compute.admin", "members": ["allAuthenticatedUsers", "user:other@example.com"]}]}
+        sandbox = FakeSandbox(agents=[agent_with_harness()], policies={MANAGEMENT: policy})
+        status, body = serve(tick(), "GET", f"{IAM_POLICY}?project={MANAGEMENT}", FakeExecutor(sandbox))
+        self.assertEqual(200, status, body)
+        self.assertEqual(
+            {"bindings": [
+                {"role": "roles/storage.objectViewer", "members": ["allUsers"]},
+                {"role": "roles/compute.admin", "members": ["allAuthenticatedUsers"]},
+            ]},
+            body,
+        )
+
+    def test_a_failed_read_is_a_plain_error(self):
+        leak = "token ya29.leaked-from-stderr"
+        for name, executor, want in (
+            ("non-zero exit", FakeExecutor(FakeSandbox(agents=[agent_with_harness()], policies={}), stderr=leak), cp.SA_ROLE_WATCH_READ_FAILED),
+            ("timed out", FakeExecutor(FakeSandbox(agents=[agent_with_harness()]), stderr=leak, timed_out=True), cp.SA_ROLE_WATCH_READ_TIMED_OUT),
+            ("cut short", FakeExecutor(FakeSandbox(agents=[agent_with_harness()]), stderr=leak, truncated=True), cp.SA_ROLE_WATCH_READ_FAILED),
+        ):
+            for path in (PLATFORM_AGENT, f"{IAM_POLICY}?project={MANAGEMENT}"):
+                if name == "non-zero exit" and path == PLATFORM_AGENT:
+                    continue
+                with self.subTest(failure=name, path=path):
+                    status, body = serve(tick(), "GET", path, executor)
+                    self.assertEqual(502, status)
+                    self.assertEqual({"error": want}, body)
+                    self.assertNotIn("ya29", json.dumps(body))
+
+        class Raises:
+            calls: list = []
+
+            def execute_helper_read(self, argv, bound):
+                raise RuntimeError("kubectl said: " + leak)
+
+        status, body = serve(tick(), "GET", PLATFORM_AGENT, Raises())
+        self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_FAILED}), (status, body))
+
+    def test_the_reader_runs_only_the_fixed_argvs(self):
+        calls = []
+        read = cp.sa_role_watch_reader(lambda argv, bound: calls.append(argv), NAMESPACE)
+        for argv in (
+            ["kubectl", "get", "secrets", "-n", NAMESPACE, "-o", "json"],
+            ["kubectl", "get", "serviceaccounts", "-n", "kube-system", "-o", "json"],
+            ["kubectl", "get", "serviceaccount", "x", "-n", PROFILES_NAMESPACE, "-o", "json"],
+            ["kubectl", "get", "platformagents.kubeagents.x-k8s.io", "-A", "-o", "json"],
+            ["gcloud", "projects", "list", "--format=json"],
+            ["gcloud", "projects", "get-iam-policy", "p", "--format=json", "--impersonate-service-account=x"],
+            ["kubectl", "get", "serviceaccounts", "-n", NAMESPACE, "-o", "yaml"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(cp.SaRoleWatchReadFailed):
+                    read(argv, timeout=1)
+        self.assertEqual([], calls)
+
+    def test_no_namespace_answers_unavailable(self):
+        handler, replies = handler_for(tick(), "GET", PLATFORM_AGENT, FakeExecutor(FakeSandbox()))
+        with mock.patch.dict(os.environ, {cp.PLATFORM_NAMESPACE_ENV: ""}):
+            handler._handle_sa_role_watch()
+        self.assertEqual([(503, {"error": cp.SA_ROLE_WATCH_NO_NAMESPACE})], replies)
+
+
+class FilteredPolicyHoldsTheVerdict(unittest.TestCase):
+    """roles_beyond_read_only reads the same on a policy and on the broker's cut of it."""
+
+    def fixtures(self):
+        yield "conditional bindings", agent_with_harness(), {}, {MANAGEMENT: {"bindings": [
+            binding("roles/container.admin", AGENT_GSA, condition="weekdays"),
+            binding("roles/viewer", AGENT_GSA, condition="always"),
+            {"role": "roles/owner", "members": [PERSON], "condition": {"title": "x", "expression": "true"}},
+        ]}}
+        yield "public bindings", agent_with_harness(), {}, {MANAGEMENT: {"bindings": [
+            {"role": "roles/storage.admin", "members": ["allUsers", PERSON]},
+            {"role": "roles/container.viewer", "members": ["allAuthenticatedUsers"]},
+            {"role": "roles/compute.admin", "members": ["allAuthenticatedUsers"], "condition": {"title": "t"}},
+            *read_only_policy()["bindings"],
+        ]}}
+        billing = agent_with_harness()
+        billing["spec"]["integration"] = {"billingExport": {"jobProject": MANAGEMENT}}
+        yield "billing job role", billing, {}, {MANAGEMENT: {"bindings": [
+            binding(f"projects/{MANAGEMENT}/roles/kubeAgentsBillingExportJobs", AGENT_GSA),
+            binding("organizations/123/roles/kubeAgentsBillingExportJobs", AGENT_GSA, condition="c"),
+            {"role": f"projects/{MANAGEMENT}/roles/kubeAgentsBillingExportJobs", "members": ["allUsers", f"serviceAccount:{AGENT_GSA}"]},
+        ]}}
+        yield "scoped pool", agent_with_harness(pool=[(SCOPED, POOL_GSA)]), {}, {
+            MANAGEMENT: {"bindings": [binding("roles/viewer", POOL_GSA), *read_only_policy()["bindings"]]},
+            SCOPED: {"bindings": [binding("roles/container.clusterViewer", POOL_GSA), binding("roles/owner", "x@y.iam.gserviceaccount.com")]},
+        }
+        yield "helper baselines", agent_with_harness(), {
+            NAMESPACE: {"renamed": (HELPER_GSA, {"app.kubernetes.io/name": "litellm"}), "kubeagents-litellm": "litellm2@mgmt-proj.iam.gserviceaccount.com"},
+            PROFILES_NAMESPACE: {"kubeagents-litellm": PROFILE_GSA},
+        }, {MANAGEMENT: {"bindings": [
+            binding("roles/aiplatform.user", HELPER_GSA, "litellm2@mgmt-proj.iam.gserviceaccount.com", PROFILE_GSA),
+            binding("roles/aiplatform.admin", HELPER_GSA),
+            *read_only_policy()["bindings"],
+        ]}}
+        yield "federated and declared accounts", agent_with_harness(
+            wif={"audience": "aud", "serviceAccountEmail": FEDERATED_GSA}, declared="declared@mgmt-proj.iam.gserviceaccount.com",
+        ), {}, {MANAGEMENT: {"etag": "e", "bindings": [
+            binding("roles/iam.serviceAccountTokenCreator", FEDERATED_GSA),
+            binding("roles/editor", "declared@mgmt-proj.iam.gserviceaccount.com", "other@mgmt-proj.iam.gserviceaccount.com"),
+            {"role": "roles/owner", "members": [f"serviceAccount:{AGENT_GSA.upper()}"]},
+        ]}}
+
+    def test_the_verdict_is_the_same_on_the_full_and_the_cut_policy(self):
+        for name, agent, accounts, policies in self.fixtures():
+            with self.subTest(fixture=name):
+                sandbox = FakeSandbox(agents=[agent], service_accounts=accounts, policies=policies)
+
+                def full(argv, *, timeout):
+                    return sa_role_watch.read_json(argv, timeout=timeout)
+
+                with mock.patch.object(sa_role_watch, "run_sandbox", sandbox):
+                    emails, projects = sa_role_watch.management_watch(NAMESPACE, MANAGEMENT, full)
+                    agent_live = sa_role_watch.read_platform_agent(NAMESPACE, full)
+                    identities, account, *_ = sa_role_watch.read_identities(NAMESPACE, agent_live, full)
+                    watch = sa_role_watch.merge_watch(
+                        identities, sa_role_watch.read_other_identities(NAMESPACE, agent_live, account, MANAGEMENT, full)
+                    )
+                self.assertEqual(set(watch), emails)
+                allowed = {e: w.allowed for e, w in watch.items()}
+                job = sa_role_watch.read_billing_job_project(agent)
+                for project in sorted(projects):
+                    policy = policies.get(project, {"bindings": []})
+                    cut = cp.sa_role_watch_policy_view(copy.deepcopy(policy), emails)
+                    checked = {e for e, w in watch.items() if w.checked_in(project, {MANAGEMENT})}
+                    for subset in (checked, emails):
+                        verdict = sa_role_watch.roles_beyond_read_only(
+                            policy, subset, project=project, billing_job_project=job,
+                            allowed_by_email=allowed, billing_emails=set(identities),
+                        )
+                        self.assertEqual(
+                            verdict,
+                            sa_role_watch.roles_beyond_read_only(
+                                cut, subset, project=project, billing_job_project=job,
+                                allowed_by_email=allowed, billing_emails=set(identities),
+                            ),
+                            f"{name}: {project}",
+                        )
+
+    def test_a_whole_tick_reads_the_same_through_the_broker(self):
+        # The script's own tick, once on the full answers and once with every
+        # read answered as the broker's routes answer it: the same lines.
+        for name, agent, accounts, policies in self.fixtures():
+            with self.subTest(fixture=name):
+                full = FakeSandbox(agents=[agent], service_accounts=accounts, policies=policies)
+                with mock.patch.object(sa_role_watch, "run_sandbox", full):
+                    want = sa_role_watch.evaluate(sa_role_watch.empty_state(), management=MANAGEMENT, ns=NAMESPACE, fleet_scope=False)
+                executor = FakeExecutor(FakeSandbox(agents=[agent], service_accounts=accounts, policies=policies))
+
+                def through_broker(argv, *, timeout):
+                    if argv[:3] == ["kubectl", "get", sa_role_watch.PLATFORM_AGENT_RESOURCE]:
+                        status, body = serve(tick(), "GET", PLATFORM_AGENT, executor)
+                    elif argv[:3] == ["kubectl", "get", sa_role_watch.SERVICE_ACCOUNTS_RESOURCE]:
+                        status, body = serve(tick(), "GET", SERVICE_ACCOUNTS, executor)
+                        body = body["namespaces"][argv[4]]
+                    elif argv[:3] == ["kubectl", "get", sa_role_watch.SERVICE_ACCOUNT_RESOURCE]:
+                        status, listed = serve(tick(), "GET", SERVICE_ACCOUNTS, executor)
+                        body = next(sa for sa in listed["namespaces"][argv[5]]["items"] if sa["metadata"]["name"] == argv[3])
+                    else:
+                        status, body = serve(tick(), "GET", f"{IAM_POLICY}?project={argv[3]}", executor)
+                    if status != 200:
+                        raise RuntimeError(f"HTTP {status}")
+                    return body
+
+                got = sa_role_watch.evaluate(
+                    sa_role_watch.empty_state(), read=through_broker, management=MANAGEMENT, ns=NAMESPACE, fleet_scope=False,
+                )
+                self.assertEqual(want, got)
+                self.assertTrue(got, "a fixture that says nothing tests nothing")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -200,9 +200,9 @@ spec:
 The helpers profile (#5622): runs the install's deterministic helper scripts
 as script-run tasks, one script from spec.scripts per task, with no model turn.
 Its persona is agents/helpers/persona, published as the persona-helpers image,
-which grants no tools. It ships with no scripts, so a task on it has nothing
-to run: each helper's port adds its script to the worker image and its entry
-here, with the schedule that runs it. scriptsOnly is always set, so the gateway
+which grants no tools. Each helper's port adds its script to the worker image
+and its entry to spec.scripts below; the schedule that runs it comes with a
+later change. scriptsOnly is always set, so the gateway
 refuses a prompt task (a chat turn, a delegation, a schedule's prompt run). It
 takes no target; its parameters are the persona's non-target set. Off by
 default.
@@ -234,6 +234,25 @@ resources:
   limits:
     cpu: 500m
     memory: 512Mi
+{{- end }}
+{{- /* The helpers profile's values: values.yaml's profiles.helpers block over
+the defaults above, as the profile below merges them. The admission policy
+on the profile (helpers-script-paths-admission-policy.yaml) reads them through
+kube-agents.helpersProfileImageRepositories, so both follow one set of values. */}}
+{{- define "kube-agents.helpersProfileValues" -}}
+{{- $set := (.Values.profiles | default dict).helpers | default dict -}}
+{{- mergeOverwrite (include "kube-agents.helpersProfileDefaults" . | fromYaml) (deepCopy $set) | toJson -}}
+{{- end }}
+{{- /* The repositories of the helpers profile's harness and persona images,
+as kube-agents.profileImage renders them for the profile (global.imageRegistry
+included), with no tag or digest. JSON: {"harness": ..., "persona": ...}. */}}
+{{- define "kube-agents.helpersProfileImageRepositories" -}}
+{{- $hp := include "kube-agents.helpersProfileValues" . | fromJson -}}
+{{- $registry := include "kube-agents.imageRegistry" . -}}
+{{- dict
+  "harness" (include "kube-agents.imageRepository" (dict "repository" $hp.harness.image.repository "registry" $registry))
+  "persona" (include "kube-agents.imageRepository" (dict "repository" $hp.persona.image.repository "registry" $registry))
+  | toJson -}}
 {{- end }}
 {{- define "kube-agents.helpersProfileHead" -}}
 {{- $p := .p -}}
@@ -305,6 +324,15 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
       required: false
     - name: min_excess_over_floor
       required: false
+  {{- /* The helper scripts, each where a2a/Dockerfile.worker puts it. Not a
+  value: the credential broker gives a run of sa-role-watch on this profile
+  reads of its own, and the kube-agents-helpers-script-paths admission policy
+  refuses that entry at any other path, scriptsOnly other than true, and an
+  image outside the repositories rendered here. */}}
+  scripts:
+    - name: sa-role-watch
+      path: /opt/kube-agents/scripts/helpers/sa_role_watch.py
+      timeoutSeconds: 600
   {{- include "kube-agents.helpersProfileTail" $hp }}
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpersCluster .Values.profiles.helpersCluster.enabled }}

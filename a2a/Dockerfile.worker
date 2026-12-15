@@ -303,6 +303,35 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 fleet_drift.py --help | grep -q -- --vote-records \
     && PYTHONDONTWRITEBYTECODE=1 python3 upgrade_retrospective.py --help | grep -q -- --merge-reviews \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
+# The helpers AgentProfile's scripts (#5622): each helper a script-run task
+# execs by the path its spec.scripts entry names, with no arguments, so the
+# script itself is 0755 and starts with its interpreter line, and the modules
+# it imports sit flat beside it, as the fleet-audit scripts' do. sa_role_watch.py
+# reads through the broker's sa-role-watch routes (credential_proxy_client) and
+# keeps its run state in the audit-report store (report_status), under the
+# install's store key (gitops_workspace, repo_ref, from the gitops-state copy
+# the worker pod mounts). The kube-agents-helpers-script-paths admission policy
+# pins the helpers profile's entry to this path. Root-owned and not
+# worker-writable, as script mode requires;
+# tests/test_worker_helper_scripts.py holds the lists to their sources.
+# The image's copy names its interpreter by absolute path, not through env:
+# the worker execs the script with its own PATH, which an AgentProfile's
+# spec.tools puts tools images' bin/ directories ahead of, so `env python3`
+# would run the first python3 there. The source keeps its env line for the
+# platform agent's cron.
+RUN mkdir -p /opt/kube-agents/scripts/helpers
+COPY --chmod=0755 agents/platform/scripts/sa_role_watch.py /opt/kube-agents/scripts/helpers/sa_role_watch.py
+COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/report_status.py \
+     agents/platform/scripts/credential_proxy_client.py \
+     agents/platform/scripts/gitops_workspace.py \
+     agents/platform/scripts/repo_ref.py \
+     /opt/kube-agents/scripts/helpers/
+RUN cd /opt/kube-agents/scripts/helpers \
+    && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' sa_role_watch.py \
+    && test "$(head -n 1 sa_role_watch.py)" = '#!/usr/bin/python3 -sE' \
+    && test "$(stat -c '%U %a' sa_role_watch.py)" = 'root 755' \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref" \
+    && PYTHONDONTWRITEBYTECODE=1 ./sa_role_watch.py --help | grep -q -- --dry-run
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile
 # namespace's NetworkPolicy bounds the pod's egress. deploy/shared/worker-gitconfig,

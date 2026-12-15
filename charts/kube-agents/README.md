@@ -1700,6 +1700,22 @@ the `Tier` CRD and hold without it. With the preview
 `escalate` on clusterroles to install, roll back or uninstall it, or to upgrade
 it with changed rules.
 
+Another, `kube-agents-helpers-script-paths`, is written in the chart itself
+(`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
+comes from the chart's values; it has no copy under `k8s-operator/config`. On a
+create or update of an `AgentProfile` named `helpers`, it refuses a
+`spec.scripts` entry named `sa-role-watch` whose path isn't the one the worker
+image puts that script at, a `spec.scriptsOnly` that isn't `true`, any
+`spec.tools` entry (a tools image's `bin/` goes ahead on the script's `PATH`), and a
+`spec.harness.image` or `spec.persona.image` outside the repository the chart
+renders for the profile (`profiles.helpers.harness.image.repository` and
+`profiles.helpers.persona.image.repository`, through `global.imageRegistry`).
+Any tag, digest, or both after the repository passes, so an upgrade or a
+rollback is admitted. The credential broker gives a run of that script reads no
+other task gets, so what runs under the name can't be changed. It checks the
+content, not who writes it, since Helm applies the chart's profiles. Other
+entries and other profiles pass.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's
@@ -2006,8 +2022,9 @@ which must list `unattended` for a scheduled run's children.
 `profiles.helpers.enabled` (default `false`) renders `AgentProfile/helpers`, which
 runs the install's deterministic helper scripts as script-run tasks: each task
 runs one script from the profile's `spec.scripts` allowlist, with no model turn.
-It ships with an empty allowlist, so it has nothing to run yet; each helper adds
-its script with the schedule that runs it. Its persona is the `persona-helpers`
+Its allowlist holds `sa-role-watch`, at the path the worker image puts that
+script (the `kube-agents-helpers-script-paths` admission policy pins it); no
+schedule runs it yet. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,

@@ -35,6 +35,11 @@
 # And templates/tier-permissions-admission-policy.yaml: setting, changing or removing a
 # Tier's spec.permissions, or deleting a Tier that has them, needs the escalate verb on
 # clusterroles.
+# And templates/helpers-script-paths-admission-policy.yaml, written in the chart: the helpers
+# AgentProfile must keep its sa-role-watch script entry at the path the worker image puts the
+# script at, spec.scriptsOnly true, no spec.tools, and its harness and persona images in the
+# repositories this chart renders for it from profiles.helpers and global.imageRegistry (any tag
+# or digest).
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:

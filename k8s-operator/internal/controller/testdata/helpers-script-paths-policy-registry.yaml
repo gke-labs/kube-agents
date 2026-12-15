@@ -1,0 +1,70 @@
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-helpers-script-paths
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["agentprofiles"]
+  matchConditions:
+    - name: is-the-helpers-profile
+      expression: "object.metadata.name == 'helpers'"
+  variables:
+    - name: pinned
+      expression: >-
+        {'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py'}
+    - name: harnessRepository
+      expression: "\"registry.example.com:5000/mirror/a2a-worker\""
+    - name: personaRepository
+      expression: "\"registry.example.com:5000/mirror/persona-helpers\""
+    # What may follow the repository: a tag, a sha256 digest, or a tag and then a digest.
+    - name: imageSuffix
+      expression: >-
+        '^(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$'
+    - name: harnessImage
+      expression: "has(object.spec.harness) && has(object.spec.harness.image) ? object.spec.harness.image : ''"
+    - name: personaImage
+      expression: "has(object.spec.persona) && has(object.spec.persona.image) ? object.spec.persona.image : ''"
+  validations:
+    - expression: >-
+        !has(object.spec.scripts) ||
+        object.spec.scripts.all(s, !(s.name in variables.pinned) || s.path == variables.pinned[s.name])
+      message: "the helpers AgentProfile's sa-role-watch script must have the path the worker image puts it at"
+      reason: Forbidden
+    - expression: "has(object.spec.scriptsOnly) && object.spec.scriptsOnly == true"
+      message: "the helpers AgentProfile must keep spec.scriptsOnly true"
+      reason: Forbidden
+    - expression: "!has(object.spec.tools) || size(object.spec.tools) == 0"
+      message: "the helpers AgentProfile must have no spec.tools"
+      reason: Forbidden
+    - expression: >-
+        size(variables.harnessImage) > size(variables.harnessRepository) &&
+        variables.harnessImage.startsWith(variables.harnessRepository) &&
+        variables.harnessImage.substring(size(variables.harnessRepository)).matches(variables.imageSuffix)
+      message: "the helpers AgentProfile's harness image must be in the worker image repository the chart renders for it"
+      reason: Forbidden
+    - expression: >-
+        size(variables.personaImage) > size(variables.personaRepository) &&
+        variables.personaImage.startsWith(variables.personaRepository) &&
+        variables.personaImage.substring(size(variables.personaRepository)).matches(variables.imageSuffix)
+      message: "the helpers AgentProfile's persona image must be in the persona image repository the chart renders for it"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-helpers-script-paths
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-helpers-script-paths
+  validationActions: ["Deny"]

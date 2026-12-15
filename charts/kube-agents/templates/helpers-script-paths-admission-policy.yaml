@@ -1,0 +1,109 @@
+{{- /*
+Admission control on the helpers AgentProfile (#5622): one ValidatingAdmissionPolicy and its
+binding. Chart-native, with no source under k8s-operator/config/admission: what it pins comes
+from the chart's values, so a copy outside the chart could not know it.
+
+WHY. A script-run task on the helpers profile execs the path its spec.scripts entry names, in
+the profile's worker image (a2a/worker-adapter/script.go), and the credential broker grants a
+run of some scripts reads that no other task gets: a built-in run of `sa-role-watch` on the
+`helpers` profile reaches the broker's sa-role-watch routes
+(credential_proxy.report_sa_role_watch_permits), which read the PlatformAgent, the install's
+ServiceAccounts and IAM policies on the broker's own credential. The broker trusts the script
+name and the profile name in the run's credential, and those names are only as good as what
+the profile runs under them: an entry repointed at another file, another image, or a profile
+that takes prompt tasks would carry the grant to something else. Helm, not the operator,
+applies the chart's profiles, so no identity check could tell the chart's write from anyone
+else's. This is a content pin instead.
+
+WHAT IT CHECKS, for a CREATE or UPDATE of an AgentProfile named `helpers` by anyone:
+  1. every spec.scripts entry whose name is a key of `pinned` has exactly that key's path,
+     which is where a2a/Dockerfile.worker puts the script;
+  2. spec.scriptsOnly is true;
+  3. spec.tools is absent or empty: each tools image's bin/ goes on the worker's PATH ahead of
+     the image's own, which the script's run gets, so a tool could stand in for a command;
+  4. spec.harness.image and spec.persona.image are in the repositories the chart renders for
+     the helpers profile (profiles.helpers.{harness,persona}.image.repository over the helpers
+     defaults, through global.imageRegistry, as kube-agents.profileImage renders them),
+     followed by a tag, a sha256 digest, or both. Any tag or digest passes, so an upgrade or a
+     rollback that moves only the tag or the digest is admitted.
+Another profile, and another script entry name, pass.
+
+helpers_script_paths_policy_envtest_test.go runs rendered copies of this template
+(testdata/helpers-script-paths-policy-*.yaml) in a real API server, and
+tests/test_chart_helpers_script_paths_policy.py holds those copies equal to the render and
+the policy to the chart's helpers profile.
+
+Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
+*/}}
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+{{- $images := include "kube-agents.helpersProfileImageRepositories" . | fromJson }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-helpers-script-paths
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["agentprofiles"]
+  matchConditions:
+    - name: is-the-helpers-profile
+      expression: "object.metadata.name == 'helpers'"
+  variables:
+    - name: pinned
+      expression: >-
+        {'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py'}
+    - name: harnessRepository
+      expression: {{ $images.harness | toJson | quote }}
+    - name: personaRepository
+      expression: {{ $images.persona | toJson | quote }}
+    # What may follow the repository: a tag, a sha256 digest, or a tag and then a digest.
+    - name: imageSuffix
+      expression: >-
+        '^(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$'
+    - name: harnessImage
+      expression: "has(object.spec.harness) && has(object.spec.harness.image) ? object.spec.harness.image : ''"
+    - name: personaImage
+      expression: "has(object.spec.persona) && has(object.spec.persona.image) ? object.spec.persona.image : ''"
+  validations:
+    - expression: >-
+        !has(object.spec.scripts) ||
+        object.spec.scripts.all(s, !(s.name in variables.pinned) || s.path == variables.pinned[s.name])
+      message: "the helpers AgentProfile's sa-role-watch script must have the path the worker image puts it at"
+      reason: Forbidden
+    - expression: "has(object.spec.scriptsOnly) && object.spec.scriptsOnly == true"
+      message: "the helpers AgentProfile must keep spec.scriptsOnly true"
+      reason: Forbidden
+    - expression: "!has(object.spec.tools) || size(object.spec.tools) == 0"
+      message: "the helpers AgentProfile must have no spec.tools"
+      reason: Forbidden
+    - expression: >-
+        size(variables.harnessImage) > size(variables.harnessRepository) &&
+        variables.harnessImage.startsWith(variables.harnessRepository) &&
+        variables.harnessImage.substring(size(variables.harnessRepository)).matches(variables.imageSuffix)
+      message: "the helpers AgentProfile's harness image must be in the worker image repository the chart renders for it"
+      reason: Forbidden
+    - expression: >-
+        size(variables.personaImage) > size(variables.personaRepository) &&
+        variables.personaImage.startsWith(variables.personaRepository) &&
+        variables.personaImage.substring(size(variables.personaRepository)).matches(variables.imageSuffix)
+      message: "the helpers AgentProfile's persona image must be in the persona image repository the chart renders for it"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-helpers-script-paths
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-helpers-script-paths
+  validationActions: ["Deny"]
+{{- end }}
