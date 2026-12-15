@@ -545,6 +545,10 @@ type Gateway struct {
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
+	// clustersOmittedWarned is the resolvedAt of the last resolved scope
+	// warnClustersOmitted warned about, so it warns once per document.
+	clustersOmittedMu     sync.Mutex
+	clustersOmittedWarned string
 	// projectQueryFn, managedReposFn and projectReposFn stand in for the
 	// curator round trip and the two repository lists in tests
 	// (project_recall.go); nil uses the bus, /etc/gitops/managed_repos and
