@@ -197,7 +197,8 @@ type tierIdentityResults struct {
 	// ServiceAccountUniqueID is the broker Google service account's numeric
 	// unique ID, "" when the broker couldn't read it.
 	ServiceAccountUniqueID string
-	// Note is set when the broker couldn't read its cluster list.
+	// Note is set when the broker's run probed nothing: it couldn't read its
+	// cluster list, or no tier sets permissions.
 	Note string
 	// Clusters is every in-scope cluster the run reached.
 	Clusters []tierIdentityClusterResult
@@ -449,7 +450,7 @@ func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tie
 			fmt.Sprintf("the broker's last tier-identity run was at %s, %s ago", results.ProbedAt.UTC().Format(time.RFC3339), age.Round(time.Minute)))
 	}
 	if results.Note != "" {
-		return notReady(reasonTierIdentityNoClusters, "the broker couldn't read its cluster list: "+results.Note)
+		return notReady(reasonTierIdentityNoClusters, "the broker's last tier-identity run probed nothing: "+results.Note)
 	}
 	if len(results.Clusters) == 0 {
 		return notReady(reasonTierIdentityNoClusters, "the broker's last tier-identity run reached no in-scope cluster")

@@ -136,6 +136,8 @@ func TestEvaluateTierIdentity(t *testing.T) {
 			metav1.ConditionFalse, reasonTierIdentityProbeStale, []string{"25m0s ago"}, nil},
 		{"no clusters", tierIdentityEnabled, false, both, passingResults(now), "",
 			metav1.ConditionFalse, reasonTierIdentityNoClusters, nil, nil},
+		{"a run that probed nothing says why", tierIdentityEnabled, false, both, &tierIdentityResults{ProbedAt: now, Note: "no tier sets permissions"}, "",
+			metav1.ConditionFalse, reasonTierIdentityNoClusters, []string{"probed nothing: no tier sets permissions"}, nil},
 		{"failures name the cluster, the tier and why", tierIdentityEnabled, false, both, failing, "",
 			metav1.ConditionFalse, reasonTierIdentityClustersNotReady,
 			[]string{"1 of 2 clusters", "p/l/c2 tier read: mint: forbidden", "p/l/c2 tier unattended: read: role hash differs"}, []string{"p/l/c1", "stays on"}},
