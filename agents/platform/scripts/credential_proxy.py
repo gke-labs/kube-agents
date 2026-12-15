@@ -3662,14 +3662,32 @@ UNATTENDED_WRITE_LABEL_TEXT_REFUSAL = (
     "on this forge a comment or a description can set a label, so no label is the broker's "
     "alone, and a repository there never takes a write under the unattended write permit"
 )
+# The forge kinds whose repositories can take a write under the unattended
+# write permit, each by the name of its adapter class. The list is a rule
+# beside the two forge rules of row 13 of
+# docs/designs/unattended-write-permit.md, from the security approver's
+# answers on which kinds get the permit: a kind that is not here is refused,
+# also one that has an adapter in this image and where no text sets a label.
+# It holds GitHub only. Row 13 says of the merge label "This holds on GitHub
+# and Gitea". Gitea is off the list all the same, by the security approver's
+# answer: row 8 asks the broker to read if a proposal "is armed by the
+# forge's own auto-merge", and Gitea stays off until a Gitea release has a
+# field for that state. Another kind joins the list when the rules of rows 8
+# and 13 of the design are shown to hold there.
+UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github"})
+UNATTENDED_WRITE_FORGE_KIND_REFUSAL = (
+    "the unattended write permit is only for a repository on a kind of forge that is on the "
+    "broker's list for the permit, and the forge of this repository is of another kind"
+)
 
 
 def unattended_write_forge_refusal(forge: Any) -> str | None:
     """Why a repository on ``forge`` takes no write under the unattended write permit, or None.
 
-    The forge half of row 13 of docs/designs/unattended-write-permit.md, two
-    rules that read the forge of the repository and nothing else: no table, no
-    opt-in, no trigger.
+    Three rules that read the forge of the repository and nothing else: no
+    table, no opt-in, no trigger. The first two are the forge half of row 13
+    of docs/designs/unattended-write-permit.md. The third is the broker's
+    list of forge kinds for the permit.
 
     The broker refuses a forge kind that it does not know. A kind that it
     knows is one of the adapter classes this image ships
@@ -3677,15 +3695,25 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
     provider to. So the class of ``forge`` must be one of them, exactly: a
     stub for a host that the install has no credential for, a stand-in, a
     subclass and no forge at all are refused. The class is compared by
-    identity. The rule is necessary because a
-    stub has the base class's answer to the next one. It comes first so that
-    an object with no such attribute gets a refusal and not an AttributeError.
+    identity. The rule is necessary because a subclass of an adapter of the
+    list has its parent's name and can give its own answer to the label
+    question, so the two later rules can pass it. It is also the rule that
+    answers for a stub. It comes first so that an object with no such
+    attribute gets a refusal and not an AttributeError.
 
     The broker refuses a forge where text can set a label
     (``text_sets_labels``, the attribute that the label rules of
     ``vcs_broker`` read). There a line in a proposal's body sets a label
     under the install's credential, so no label is the broker's alone. Only
     the answer ``False`` passes; an answer that is no plain "no" refuses.
+
+    The broker refuses a forge kind that is not on its list for the permit
+    (``UNATTENDED_WRITE_FORGE_KINDS``). The kind is the ``name`` of the class
+    of ``forge``, which the first rule holds to an adapter class: a name that
+    an object gives itself does not count. An adapter of the image whose kind
+    is not on the list gets a refusal for each answer to the label question:
+    this one for a plain "no", and the one of the label rule for each other
+    answer.
 
     Row 13 also names the command bots of a repository. That is a rule on the
     repository, not on its forge, and it is not decided here.
@@ -3699,6 +3727,8 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
         return UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL
     if forge.text_sets_labels is not False:
         return UNATTENDED_WRITE_LABEL_TEXT_REFUSAL
+    if type(forge).name not in UNATTENDED_WRITE_FORGE_KINDS:
+        return UNATTENDED_WRITE_FORGE_KIND_REFUSAL
     return None
 
 
