@@ -355,7 +355,7 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		if v.inEffect && st.OffSinceGeneration == 0 {
 			st.OffSinceGeneration = agent.Generation
 		}
-		st.Yielded = int32(len(v.yield)) //nolint:gosec // the roster is a few dozen ids
+		st.Yielded = int32(len(v.yield)) // #nosec G115 -- the yield list holds roster ids, a few dozen at most
 		yield = v.yield
 		prior := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
 		if v.reason == reasonHermesCronReplacementLost && (prior == nil || prior.Reason != v.reason || prior.Message != v.message) {
