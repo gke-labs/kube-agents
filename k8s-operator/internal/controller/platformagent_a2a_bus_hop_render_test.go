@@ -331,3 +331,16 @@ func TestAValidHopListStillReplacesAForeignStepImage(t *testing.T) {
 		t.Fatalf("guard = %+v, want the step's entry rendered over the foreign %s", g, foreign)
 	}
 }
+
+// The operator's registry path keeps only images directly under it, as the
+// chart and make mirror-images lay out hop images: one nested deeper is
+// someone else's, and is replaced while the list is ignored.
+func TestAnIgnoredHopListDoesntKeepAnImageNestedUnderTheRegistryPath(t *testing.T) {
+	nested := "mirror.example/x/other/nats:2.12.15-alpine"
+	rig := newWalkRig(t, 3, "2.12.15", nested, recJSON("2.12.15"))
+	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	if g := rig.reconcile(); g.image == nested {
+		t.Fatalf("guard = %+v, want the nested %s replaced", g, nested)
+	}
+}

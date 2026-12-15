@@ -149,8 +149,8 @@ func a2aBusHopImage(hop a2aBusServerVersion, live, target string, hops []a2aBusH
 // a2aBusIgnoredListMayKeep reports whether live, the StatefulSet's image,
 // comes from a repository the ignored A2A_NATS_HOP_IMAGES names (read as
 // version=image pairs, whatever made the list fail), or from the operator's
-// own registry path (want's repository without its last segment, which a
-// mirror's hop images share).
+// own registry path (directly under want's repository without its last
+// segment, where a mirror's hop images sit).
 func a2aBusIgnoredListMayKeep(live, want string) bool {
 	repo := a2aBusImageRepository(live)
 	for _, entry := range strings.Split(os.Getenv(a2aNATSHopImagesEnvVar), ",") {
@@ -160,7 +160,9 @@ func a2aBusIgnoredListMayKeep(live, want string) bool {
 	}
 	own := a2aBusImageRepository(want)
 	dir := own[:strings.LastIndex(own, "/")+1]
-	return strings.HasPrefix(repo, dir)
+	// Directly under that path only, as hop images are mirrored there; a
+	// repository nested deeper isn't the operator's.
+	return strings.HasPrefix(repo, dir) && !strings.Contains(strings.TrimPrefix(repo, dir), "/")
 }
 
 // a2aBusHopEntry is the hop table's image for hop, below target; "" for the
