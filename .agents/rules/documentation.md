@@ -101,7 +101,8 @@ on is touched, and a review pass raises it on that line, not on the backlog arou
 
 ## Marking a Preview feature
 
-A feature that is off by default and can still change or be removed is a Preview. The site's
+A feature that is off by default and can still change or be removed is a Preview, unless its switch
+sits under `spec.harness.experimental`, a bucket of its own. The site's
 [Preview features](../../docs/site/src/content/docs/reference/preview-features.md) page defines the
 term for readers and lists each one; a new Preview adds its row there in the same change. A page
 about one sets `sidebar.badge` to `{ text: Preview, variant: caution }` in its frontmatter (or `badge`

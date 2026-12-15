@@ -2,15 +2,15 @@
 title: Preview features
 description: What a Preview feature is, how the docs mark one, and the features that are Preview today.
 sidebar:
-  order: 5
+  order: 15
 ---
 
 A Preview feature is one you can try before it is finished. It is off unless your install turns it
-on, and an install that leaves it off renders and behaves as if the feature did not exist.
+on, and its settings change nothing until you do.
 
 While it is a Preview, its settings and behaviour can change in any release, and it can be removed.
-Each such change is a row in the [upgrade table](/kube-agents/install/upgrade/), marked
-"(preview)". Re-read those rows before you upgrade an install that turns one on. A Preview stops
+A release that changes one says so in a row of the [upgrade table](/kube-agents/install/upgrade/)
+whose title ends "(preview)". Re-read those rows before you upgrade an install that turns one on. A Preview stops
 being one when its page drops the label, in a release that says so in the same table.
 
 ## How the docs mark one
@@ -27,10 +27,10 @@ A passing mention of a Preview switch on another page links the word "preview" t
 
 ## Preview today
 
-| Feature                                  | Turned on by                                   | Page                                                                                         |
-| ---------------------------------------- | ---------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| Per-tier identity for the built-in tiers | `platformAgent.security.tierIdentity: Enabled` | [The built-in tiers](/kube-agents/operator/tier-crd/#the-built-in-tiers)                     |
-| Microsoft Teams without a public address | `integration.teams.inbound.delivery: socket`   | [Without a public address](/kube-agents/install/teams-app/#without-a-public-address-preview) |
+| Feature                                  | Turned on by                                                                             | Page                                                                                         |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Per-tier identity                        | `platformAgent.security.tierIdentity: Enabled`                                           | [Per-tier identity](/kube-agents/operator/platformagent-crd/#per-tier-identity-preview)      |
+| Microsoft Teams without a public address | `platformAgent.integration.teams.inbound.delivery: socket`, with `inbound.enabled: true` | [Without a public address](/kube-agents/install/teams-app/#without-a-public-address-preview) |
 
 ## Preview and experimental
 
