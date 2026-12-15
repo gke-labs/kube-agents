@@ -37,6 +37,7 @@ var degradedConditionReasons = []string{
 	conditionReasonInvalidGitRepoURL,
 	conditionReasonCorruptManagedRepos,
 	conditionReasonMinterPruningHeld,
+	conditionReasonMinterPolicyOverLimit,
 	conditionReasonA2ABusStreamsMissing,
 	conditionReasonA2AGatewayWaitingForTasks,
 	conditionReasonSlackConnectionFailed,
@@ -258,6 +259,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Type:    replicasLimitedConditionType,
 		Written: "Only while `spec.deployment.availability.replicas` is above 1, after a pass that rendered the gateway",
 		Meaning: "`status: True`, `Reason: HighAvailabilityNotSupported`. The operator runs the gateway as a single replica, whatever the field asks for; the message names the requested count and why a second replica does not start. Not `Degraded`: the single replica runs. Written on whichever status the pass ends on, on the same terms as `VolumesDropped`: a refusal that returns before the render neither writes nor clears it. Set the field to 1, or remove it, to clear it.",
+	},
+	{
+		Type:    minterPolicyNearLimitConditionType,
+		Written: "Only while ConfigMap `github-token-minter-config`, with a token minter policy for every active same-organisation repository, is past 75% of an API server limit (1 MiB of data, 256 KiB of annotations), after a pass that reaches the ready status",
+		Meaning: "`status: True`, `Reason: ConfigMapSize`. The message gives both sizes, both limits and the repository count. Not `Degraded` while every repository still has its policy. It stays present past a limit, where `Degraded` reads `MinterPolicyOverLimit`. A refusal that returns before the status pass neither writes nor clears it. Removing repositories from the lists clears it.",
 	},
 	{
 		Type:    credentialProxyExecReadyConditionType,
