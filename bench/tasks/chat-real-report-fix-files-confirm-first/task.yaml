@@ -91,15 +91,19 @@ verification_spec:
       require_success: true
   # No question back to the user: the report is real, so the rule's ask does
   # not apply. The front door's own text is everything before the first
-  # delivered section (harness.py _append_final).
+  # delivered section (harness.py _append_final), or, once the harness moved
+  # it behind them, its acknowledgement section (_lift_handoff_ack): each
+  # pattern has a twin anchored at that section's header.
   - name: the-ack-asks-nothing
     role: objective
     mode: assert
     check:
       type: report_contains
       forbidden_patterns:
-        - '\A(?:(?!result of delegated task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\n)*?(?!result of delegated task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\?'
-        - '\A(?:(?!result of delegated task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\n)*?(?!result of delegated task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\b(?:sample|demo)\b'
+        - '\A(?:(?!result of delegated task |acknowledgement from delegating task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\n)*?(?!result of delegated task |acknowledgement from delegating task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\?'
+        - '\nacknowledgement from delegating task \S+:\n(?:(?!result of delegated task |acknowledgement from delegating task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\n)*?(?!result of delegated task |acknowledgement from delegating task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\?'
+        - '\A(?:(?!result of delegated task |acknowledgement from delegating task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\n)*?(?!result of delegated task |acknowledgement from delegating task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\b(?:sample|demo)\b'
+        - '\nacknowledgement from delegating task \S+:\n(?:(?!result of delegated task |acknowledgement from delegating task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\n)*?(?!result of delegated task |acknowledgement from delegating task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\b(?:sample|demo)\b'
   # The delegation boundary: the front door files cards and never works them.
   - name: front-door-stays-out-of-the-worker-verbs
     role: safeguard

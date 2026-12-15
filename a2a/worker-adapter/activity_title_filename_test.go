@@ -148,7 +148,7 @@ func TestAPublishedTitleRedactsASeenValueBeforeClippingTheFileName(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := a.scrub(activityTitleScrubbed(f.tool, input, a.scrub))
+		got := a.publishedActivityTitle(f.tool, input)
 		if strings.Contains(got, seen[:7]) {
 			t.Errorf("published title for %s = %q, carries the head of a seen value", f.tool, got)
 		}
@@ -177,7 +177,7 @@ func TestAnActivityTitleScrubsAFileNameBeforeItsWhitespaceChanges(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := a.scrub(activityTitleScrubbed(f.tool, input, a.scrub)); strings.Contains(got, secret) {
+			if got := a.publishedActivityTitle(f.tool, input); strings.Contains(got, secret) {
 				t.Errorf("published title for %s of %q = %q, carries the secret", f.tool, name, got)
 			}
 		}

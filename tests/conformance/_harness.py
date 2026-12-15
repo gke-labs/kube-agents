@@ -192,7 +192,19 @@ SOURCES: dict[str, Source] = {
     # which Session KV takes on the findings routes alone.
     "findings_key": Source(
         "agents/platform/scripts/findings_key.py",
-        ("def derive(", "LABEL ="),
+        ("def derive(", "LABEL =", "def listener_environment("),
+    ),
+    # The findings listener (#6669), read as text: the suite does not import
+    # it (it needs FastAPI).
+    "findings_listener": Source(
+        "agents/platform/scripts/findings_listener.py",
+        ("ROUTES = (", "LISTENER_KEY_ENV", "SESSION_KV_URL =", "def match_route("),
+    ),
+    # The start script of agent-api-auth: the start function of the findings
+    # listener and the line that starts it.
+    "start_services": Source(
+        "deploy/shared/start-services.sh",
+        ("FINDINGS_LISTENER_SCRIPT", "FINDINGS_KEY_SCRIPT", "start_findings_listener() {"),
     ),
     # --- the image --------------------------------------------------------
     "dockerfile": Source(
@@ -740,6 +752,12 @@ SOURCES: dict[str, Source] = {
     "audit_report_store_operator": Source(
         "k8s-operator/internal/controller/audit_report_store.go",
         ("auditReportStoreEnvNames", "auditReportStoreIngressRule("),
+    ),
+    # The findings listener's operator half (#6669): the env names it
+    # reserves.
+    "findings_listener_operator": Source(
+        "k8s-operator/internal/controller/findings_listener.go",
+        ("findingsListenerEnvNames", "findingsListenerEnabledEnv"),
     ),
     # The listener itself, read as text: the suite does not import it (it
     # needs FastAPI and cryptography).

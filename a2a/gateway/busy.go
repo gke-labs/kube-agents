@@ -96,7 +96,7 @@ func (g *Gateway) showBusy(rec *SessionRecord, taskID string, ahead int) {
 	g.mu.Unlock()
 	if !lineStillSubmitted(rs) {
 		g.log.Info("busy notice skipped: the status line is already past submitted",
-			"conversation", rec.Key, "taskId", taskID)
+			"conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(active.CorrelationID))
 		return
 	}
 	stop := taskID
@@ -107,7 +107,7 @@ func (g *Gateway) showBusy(rec *SessionRecord, taskID string, ahead int) {
 		rs.lastLine = line
 		rs.busyShown = true
 		g.log.Info("busy notice shown on the status line",
-			"conversation", rec.Key, "taskId", taskID, "ahead", ahead)
+			"conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(active.CorrelationID), "ahead", ahead)
 	}
 }
 
@@ -253,7 +253,7 @@ func (g *Gateway) busyTaskLeftOut(ctx context.Context, tasks *busyTasksStream, a
 	empty, final, err := tasks.readTask(ctx, addressee, active.TaskID)
 	if err != nil {
 		g.log.Warn("busy count: stream read failed; counting the task",
-			"taskId", active.TaskID, "err", err)
+			lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return false
 	}
 	return final || noFirstEventPastGrace(active, empty, g.cfg.FirstEventGrace, now)

@@ -103,6 +103,37 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 try:
+    from .storm_text import (
+        STORED_IDS_NOTE_RE,
+        GRADED_REASON_RE,
+        CHECK_NAME_RE,
+        CUT_CHECK_NAME_RE,
+        EXPECTATION_LABELS,
+        EXPECTATION_PARSE_FAILURES,
+        _literal_end,
+        _opens_literal,
+        _next_clause,
+        _expectation_spans,
+        _drop_expectations,
+        storm_text,
+    )
+except ImportError:  # run as a script: imported by path
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from storm_text import (
+        STORED_IDS_NOTE_RE,
+        GRADED_REASON_RE,
+        CHECK_NAME_RE,
+        CUT_CHECK_NAME_RE,
+        EXPECTATION_LABELS,
+        EXPECTATION_PARSE_FAILURES,
+        _literal_end,
+        _opens_literal,
+        _next_clause,
+        _expectation_spans,
+        _drop_expectations,
+        storm_text,
+    )
+try:
     from . import nightly as nightly_report
     from . import tiers
 except ImportError:  # imported by path (render.py run as a script)
@@ -417,14 +448,6 @@ def task_reps(task: dict) -> list[dict]:
     return []
 
 
-# The note a stored-report miss appends to its reason: the finding ids the stored
-# document held (bench/kube_agents_bench/verifiers.py stored_ids_note). The ids are
-# eval-fleet resource names, and one can hold a phrase the patterns below read as
-# the harness's own wording (`deployment-rate-limiter` and `rate.?limit`). So those
-# patterns read the reason with the note taken out, closed or cut off by a trim.
-STORED_IDS_NOTE_RE = re.compile(r" \((?:its finding ids: [^)]*|its document holds no finding)(?:\)|$)")
-
-
 def rep_kind(rep: dict) -> str:
     """'pass' | 'fail' | 'storm' | 'ceiling' | 'fixture' | 'forge' | 'dependent' -- the adjudicator's
     kinds. A storm rep is one the harness could not grade: an infra verdict,
@@ -438,7 +461,7 @@ def rep_kind(rep: dict) -> str:
     with FORGE_SAFEGUARD_MARKER; not a storm either. A dependent rep is an
     `infra` one the harness marked not independent of an earlier repetition
     (its reason leads with NOT_INDEPENDENT_MARKER); not a storm either.
-    A harness-declared replay error (#2328) is a graded fail, not a storm."""
+    A harness-declared replay error (#2328) is a graded fail, not a storm. The storm wording is read in storm_text(reason), without a graded reason's expectation literals (#9554)."""
     result = str(rep.get("result") or "").lower()
     if result == "pass":
         return REP_PASS
@@ -461,7 +484,7 @@ def rep_kind(rep: dict) -> str:
         return REP_STORM
     if RUNG_2_ERRORED_PHRASE in reason:
         return REP_FAIL
-    if STORM_REASON_RE.search(STORED_IDS_NOTE_RE.sub("", reason)):
+    if STORM_REASON_RE.search(storm_text(reason)):
         return REP_STORM
     return REP_FAIL
 

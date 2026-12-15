@@ -1,6 +1,6 @@
 // Package isolation removes the Antigravity CLI's (agy's) configuration
 // entries from the writable directories it reads configuration from: the
-// workspace and its per-conversation directories under HOME (#6710). The
+// workspace and its per-conversation directories under HOME. The
 // rest of agy's HOME configuration is not scrubbed here; it is meant to be
 // on a read-only layout baked into the image. Claude Code needs none of
 // this: the adapter's argv limits its setting sources instead.

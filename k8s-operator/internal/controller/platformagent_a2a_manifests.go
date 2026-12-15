@@ -2688,9 +2688,10 @@ func a2aAgentJetStreamGrants() []string {
 //   - KV_SCHEDULED_REPORTS, a schedule trigger's finished runs
 //     (a2a/gateway/scheduled_reports.go): STREAM.INFO to bind it and
 //     DIRECT.GET for the run's record, read back before each write so a
-//     redelivered terminal never posts twice. No consumer verb: the gateway
-//     lists no keys. Create and Update are publishes on
-//     $KV.SCHEDULED_REPORTS.>.
+//     redelivered terminal never posts twice; and the watcher's
+//     CONSUMER.CREATE and CONSUMER.DELETE for the console's #scheduled read
+//     (a2a/gateway/console_reports.go), which lists the keys by their
+//     headers. Create and Update are publishes on $KV.SCHEDULED_REPORTS.>.
 //
 //   - KV_SCHEDULE_THREADS, each schedule's home-channel thread for a UTC
 //     day (a2a/gateway/schedule_threads.go): the same two verbs, STREAM.INFO
@@ -2712,7 +2713,9 @@ func a2aAgentJetStreamGrants() []string {
 //   - KV_EVENT_REPORTS, an event trigger's finished runs
 //     (a2a/gateway/event_reports.go): the same two verbs, STREAM.INFO to
 //     bind it and DIRECT.GET for the read-back of a create that met an
-//     existing key. Its creates are publishes on $KV.EVENT_REPORTS.>.
+//     existing key and the console's page, and the watcher's
+//     CONSUMER.CREATE and CONSUMER.DELETE for the console's #alerts read.
+//     Its creates are publishes on $KV.EVENT_REPORTS.>.
 //
 // Reads go through DIRECT.GET and not STREAM.MSG.GET because every stream the
 // provision script creates has allow_direct set: the script says
@@ -2823,6 +2826,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.CONSUMER.DELETE." + kvPeople + ".*",
 		"$JS.API.STREAM.INFO." + kvScheduledReports,
 		"$JS.API.DIRECT.GET." + kvScheduledReports + ".>",
+		"$JS.API.CONSUMER.CREATE." + kvScheduledReports + ".>",
+		"$JS.API.CONSUMER.DELETE." + kvScheduledReports + ".*",
 		"$JS.API.STREAM.INFO." + kvScheduleThreads,
 		"$JS.API.DIRECT.GET." + kvScheduleThreads + ".>",
 		"$JS.API.STREAM.INFO." + kvNotifyThreads,
@@ -2831,6 +2836,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvScheduleProposals + ".>",
 		"$JS.API.STREAM.INFO." + kvEventReports,
 		"$JS.API.DIRECT.GET." + kvEventReports + ".>",
+		"$JS.API.CONSUMER.CREATE." + kvEventReports + ".>",
+		"$JS.API.CONSUMER.DELETE." + kvEventReports + ".*",
 	}
 }
 
@@ -7387,15 +7394,17 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			Verbs:     []string{"get", "list", "watch"},
 		})
 	}
-	// The resolved scope under mode next, one named ConfigMap, read only:
-	// the scope publisher writes it, for the gateway's admission check to
-	// read under the name in A2A_RESOLVED_SCOPE_CONFIGMAP. Rendered with the
-	// ConfigMap, so the grant never outlives the object it names.
+	// The resolved scope and its cluster listings under mode next, two
+	// named ConfigMaps, read only: the scope publisher writes both, the
+	// first for the gateway's admission check (A2A_RESOLVED_SCOPE_CONFIGMAP),
+	// the second for its scopeClusters page (A2A_SCOPE_CLUSTERS_CONFIGMAP,
+	// #9662). Rendered with the ConfigMaps, so the grant never outlives the
+	// objects it names.
 	if scopePublisherRendered(agent) {
 		role.Rules = append(role.Rules, rbacv1.PolicyRule{
 			APIGroups:     []string{""},
 			Resources:     []string{"configmaps"},
-			ResourceNames: []string{scopeResolvedConfigMapName(agent)},
+			ResourceNames: []string{scopeResolvedConfigMapName(agent), scopeClustersConfigMapName(agent)},
 			Verbs:         []string{"get"},
 		})
 	}
@@ -8308,7 +8317,8 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	env = append(env, a2aTargetAllowlistEnv(agent)...)
 	env = append(env, a2aTierMembershipEnv(agent)...)
 	if scopePublisherRendered(agent) {
-		env = append(env, corev1.EnvVar{Name: a2aResolvedScopeConfigMapEnvVar, Value: scopeResolvedConfigMapName(agent)})
+		env = append(env, corev1.EnvVar{Name: a2aResolvedScopeConfigMapEnvVar, Value: scopeResolvedConfigMapName(agent)},
+			corev1.EnvVar{Name: a2aScopeClustersConfigMapEnvVar, Value: scopeClustersConfigMapName(agent)})
 	}
 	// The schedule check (a2a/gateway/schedule_check.go), with the
 	// AgentSchedules read its Role carries under the same switch: the trigger
