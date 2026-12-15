@@ -713,6 +713,32 @@ def finishes_within(seconds, call, *args):
     return child.exitcode == 0
 
 
+def scales_linearly(call, text, *args, deadline=60.0, max_ratio=8.0, repetitions=3):
+    """Whether `call(*args, text)` takes time linear in `text`: the full text against a
+    quarter of it, in the same process, each timed best of `repetitions`.
+
+    A ratio, not a wall-clock bound, so a loaded runner slows both runs alike
+    and the answer stays the same (#9809). Linear is about 4 and quadratic
+    about 16; `max_ratio` sits between them. A call that doesn't finish within
+    `deadline` fails first, in a child process (`finishes_within`), so a
+    quadratic regression on the full text fails by name rather than running on.
+    `text` must be a run of one repeated unit, so its prefix is the same text,
+    shorter.
+    """
+    if not finishes_within(deadline, call, *args, text):
+        return False
+
+    def best(sample):
+        timings = []
+        for _ in range(repetitions):
+            started = time.perf_counter()
+            call(*args, sample)
+            timings.append(time.perf_counter() - started)
+        return min(timings)
+
+    return best(text) / best(text[: len(text) // 4]) < max_ratio
+
+
 # Text that takes many starts of the JWT shape, near the broker's 4 MiB output
 # cap: a run of prefixes with no `.`, prefixes each with a short first segment
 # and a `.`, prefixes glued to a letter (whose boundary fails), and a JSON
@@ -772,7 +798,7 @@ class LinearJwtShapeTest(unittest.TestCase):
         text = JWT_ADVERSARIAL_RUNS[0]
         for name, redact in (("log", cs.redact_counted), ("tool output", cs.redact_tool_output_counted)):
             with self.subTest(form=name):
-                self.assertTrue(finishes_within(8.0, redact, text), "not linear")
+                self.assertTrue(scales_linearly(redact, text), "not linear")
 
 
 class JwtOverlapTest(unittest.TestCase):
