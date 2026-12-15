@@ -1060,7 +1060,7 @@ SOURCES: dict[str, Source] = {
     "a2a_lib_scriptdelegate": Source(
         "a2a/lib/scriptdelegate.go",
         ('const ScriptDelegateKindWait = ', "type ScriptDelegateReply struct {", "type ScriptChildResult struct {",
-         'EnvScriptDelegateTargetsFile = "KA_DELEGATE_TARGETS_FILE"'),
+         'const EnvScriptDelegateTargetsFile = '),
     ),
     "a2a_worker_adapter_scriptdelegate": Source(
         "a2a/worker-adapter/scriptdelegate.go",

@@ -711,6 +711,11 @@ func TestAScriptHoldsToOneLiveRoundAndTheAdvertisedRounds(t *testing.T) {
 		if out := waitOutcome(t, done, 45*time.Second); out.err != nil || out.res.State != lib.StateCompleted {
 			t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
 		}
+		// A refused round is given back, not closed: the retry reuses its
+		// number, and a closed part for it would close the retry's wait.
+		if w := waitClosedParts(t, r.url, r.addressee, r.taskID); len(w) != 0 {
+			t.Errorf("wait-closed parts = %+v, want none for a refused round", w)
+		}
 	})
 }
 

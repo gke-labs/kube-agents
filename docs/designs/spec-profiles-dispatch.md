@@ -541,8 +541,8 @@ leave open:
   name can't be a `KA_PARAM_<NAME>` (upper case, at most 32 characters, where a task parameter may have
   63), and a confirm with no `script` whose credential or submission's trigger names one, or whose
   submission's authority block can't be read: a script task never runs as a model turn. A cancel on the task's `.in` kills the script and ends it `canceled`. A delegating script's
-  children's `childResult` and `delegationRefused` messages there go to its wait, and other messages
-  there are refused. An abandon kills it and publishes nothing, since the dispatcher writes that terminal. A
+  children's `childResult` and `delegationRefused` messages there go to its open wait. A child's end
+  with no open wait for it is dropped and logged, and other messages there are refused. An abandon kills it and publishes nothing, since the dispatcher writes that terminal. A
   SIGTERM ends it as `worker-evicted`.
 
 - **Write refusals.** A model-turn task's worker stops at the first write refusal the broker

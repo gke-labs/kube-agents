@@ -552,8 +552,9 @@ func execScript(ctx context.Context, sr *scriptRun, sig scriptSignals) scriptRes
 }
 
 // runScript is a script-run task's turn: the task's .in read (a cancel is
-// the executor's to act on, and a script takes no other message), working,
-// the script, and its terminal. The capability check has already passed.
+// the executor's to act on, a delegating script's child ends go to its wait,
+// and a script takes no other message), working, the script, and its
+// terminal. The capability check has already passed.
 func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq uint64, sr *scriptRun) turnOutcome {
 	done := func(res Result, err error) turnOutcome { return turnOutcome{res: res, err: err} }
 	steerCh := make(chan string, steerQueueDepth)

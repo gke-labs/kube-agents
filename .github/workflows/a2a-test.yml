@@ -54,9 +54,10 @@ on:
       # from this file across the module line, so an operator-only edit of the
       # directory or the key has to run it.
       - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
-      # worker-adapter's scriptdelegate_test.go reads the operator's scripts-only
-      # env entry from this file and runs the helper scripts' delegate client
-      # against the real worker, so an edit to either alone has to run it.
+      # worker-adapter's scriptdelegate_test.go, childenv_test.go and
+      # profile_restart_test.go read the worker pod's env from the operator's
+      # pool file, and scriptdelegate_test.go runs the helper scripts' delegate
+      # client against the real worker, so an edit to either alone has to run it.
       - "k8s-operator/internal/controller/agentprofile_pool.go"
       - "agents/platform/scripts/delegate_client.py"
       # cmd/session-persona's tests read these from outside the module: the
