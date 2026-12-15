@@ -2802,10 +2802,42 @@ def announce_failure_once(detail: str, key: str | None = None) -> bool:
     return True
 
 
+# What a scheduled run prints when it has nothing to say: the gateway posts a
+# script run's result unless its trim is exactly this marker
+# (a2a/gateway/scheduled_reports.go), and Hermes' chat relay drops it too.
+SILENT_MARKER = "[SILENT]"
+# The script-run parameter that makes a run a dry run. A script run gets no
+# arguments, only KA_PARAM_<NAME> (a2a/worker-adapter/script.go).
+DRY_RUN_PARAMETER = "KA_PARAM_DRY_RUN"
+DRY_RUN_PARAMETER_TRUE = ("1", "true", "yes")
+
+
+def dry_run_parameter() -> bool:
+    """Whether the script-run parameter asks for a dry run."""
+    return os.environ.get(DRY_RUN_PARAMETER, "").strip().lower() in DRY_RUN_PARAMETER_TRUE
+
+
+def emit(lines: list[str], separator: str, quiet_out: bool) -> None:
+    """Print a run's chat text, or the silence marker when it has none.
+
+    With ``quiet_out`` (a dry run asked for by parameter, a canary beside the
+    Hermes job), the text goes to stderr and stdout carries only the marker,
+    so the run posts nothing."""
+    text = separator.join(lines)
+    if quiet_out:
+        if text:
+            print(text, file=sys.stderr)
+        print(SILENT_MARKER)
+    else:
+        print(text if text else SILENT_MARKER)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Produce the upgrade readiness report when a new GKE version is pending.")
     parser.add_argument("--dry-run", action="store_true", help="Read the versions and the ledger, print what would be reported, change nothing.")
     args = parser.parse_args(argv)
+    quiet_out = dry_run_parameter()
+    args.dry_run = args.dry_run or quiet_out
     try:
         lines, log = tick(dry_run=args.dry_run)
     except Exception as exc:  # noqa: BLE001 - one line to chat, never a traceback
@@ -2826,13 +2858,14 @@ def main(argv: list[str] | None = None) -> int:
         if not args.dry_run:
             script_log.append(WATCH_LOG_FILE, [failed_line])
         if args.dry_run or announce_failure_once(detail, key):
-            print((FAILED_WRITE_LINE if write else FAILED_TICK_LINE).format(reason=reason, next=next_attempt(needs_admin(exc))))
+            emit([(FAILED_WRITE_LINE if write else FAILED_TICK_LINE).format(reason=reason, next=next_attempt(needs_admin(exc)))], CHAT_ITEM_SEPARATOR, quiet_out)
             print(failed_line, file=sys.stderr)
+        else:
+            print(SILENT_MARKER)
         return 0
     # The chat lines are one post, the technical lines its record (a dry run has none).
     script_log.append(WATCH_LOG_FILE, log)
-    if lines:
-        print((DRY_RUN_LINE_SEPARATOR if args.dry_run else CHAT_ITEM_SEPARATOR).join(lines))
+    emit(lines, DRY_RUN_LINE_SEPARATOR if args.dry_run else CHAT_ITEM_SEPARATOR, quiet_out)
     for line in log:
         print(line, file=sys.stderr)
     return 0

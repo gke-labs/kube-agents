@@ -20,6 +20,8 @@ import findings_queue as fq  # noqa: E402
 import upgrade_readiness_review as review  # noqa: E402
 import upgrade_readiness_watch as watch  # noqa: E402
 
+SILENT = "[SILENT]"  # the wire marker the gateway relay swallows; pinned literally, not read from the script
+QUIET = SILENT + "\n"
 ROSTER = Path(__file__).resolve().parents[1] / "cron" / "jobs.json"
 SOP = Path(__file__).resolve().parents[1] / "governance" / "upgrade_readiness_brief_sop.md"
 NOW = datetime(2026, 10, 18, 6, 0, tzinfo=timezone.utc)
@@ -944,7 +946,7 @@ class TheTick(unittest.TestCase):
 
     def test_a_clean_run_registers_writes_copies_and_says_nothing(self):
         code, out = self.run_main()
-        self.assertEqual((code, out), (0, ""))
+        self.assertEqual((code, out), (0, QUIET))
         self.assertEqual(self.asked[0], [PROJECT])
         self.assertTrue(self.asked[1])
         self.assertEqual(len(self.registered), 2)  # seeded-b's findings, and seeded-c's complete empty batch
@@ -966,6 +968,29 @@ class TheTick(unittest.TestCase):
         self.assertEqual(self.copies, [])
         self.assertFalse(review.weekly_home().exists())
 
+    def test_the_script_parameter_is_a_dry_run_whose_preview_goes_to_stderr(self):
+        with mock.patch.dict(os.environ, {"KA_PARAM_DRY_RUN": "yes"}):
+            code, out, err = self.run_main_split()
+        self.assertEqual((code, out), (0, QUIET), "a parameter dry run under script mode posts nothing")
+        self.assertIn(review.DRY_RUN_HEADER, err)
+        self.assertEqual(self.registered, [])
+        self.assertEqual(self.copies, [])
+        self.assertFalse(review.weekly_home().exists())
+
+    def test_a_hand_dry_run_previews_on_stdout_without_the_marker(self):
+        code, out, _ = self.run_main_split("--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn(review.DRY_RUN_HEADER, out)
+        self.assertNotIn(SILENT, out)
+
+    def test_a_parameter_dry_run_that_fails_logs_the_line_and_posts_nothing(self):
+        with mock.patch.dict(os.environ, {"KA_PARAM_DRY_RUN": "1"}), mock.patch.object(
+            watch, "run_report", side_effect=RuntimeError("sandbox exited 255 without a report")
+        ):
+            code, out, err = self.run_main_split()
+        self.assertEqual((code, out), (0, QUIET))
+        self.assertIn("didn't run.", err)
+
     def test_a_failure_is_said_once_then_the_recovery(self):
         with mock.patch.object(watch, "run_report", side_effect=RuntimeError("sandbox exited 255 without a report")):
             code, chat, log = self.run_main_split()
@@ -973,7 +998,7 @@ class TheTick(unittest.TestCase):
             self.assertEqual(chat, "**The weekly upgrade readiness review didn't run.** It couldn't read any project. It will try again at its next scheduled run.\n")
             self.assertIn("failed: acme-prod: sandbox exited 255", log)
             code, out = self.run_main()
-            self.assertEqual(out, "")
+            self.assertEqual(out, QUIET)
         self.assertEqual(len(self.log().splitlines()), 2, "every failed run is logged, posted or not")
         code, chat, log = self.run_main_split()
         self.assertEqual(chat, "**The weekly upgrade readiness review is running again.**\n")
@@ -985,7 +1010,7 @@ class TheTick(unittest.TestCase):
             self.assertIn("failed:", out)
         with mock.patch.object(watch, "run_report", side_effect=RuntimeError("the sandbox run timed out after 1203s")):
             code, out = self.run_main()
-            self.assertEqual(out, "")
+            self.assertEqual(out, QUIET)
         self.assertEqual(review.failure_signature("a: after 1187s; b: after 12s"), "a: after #s; b: after #s")
 
     def test_findings_the_queue_refused_are_said_in_chat_not_on_stderr(self):
@@ -1157,7 +1182,7 @@ class TheTick(unittest.TestCase):
         with mock.patch.object(watch, "projects", return_value=[numbered, PROJECT]), mock.patch.object(watch, "run_report", side_effect=run_report):
             code, out = self.run_main()
         self.assertEqual(code, 0)
-        self.assertEqual(out, "")
+        self.assertEqual(out, QUIET)
         self.assertEqual(len(self.registered), 2)  # seeded-b's batch and seeded-c's claim, once
         latest = json.loads((review.weekly_home() / review.LATEST_JSON_NAME).read_text())
         self.assertEqual(len(latest["clusters"]["reviewed"]), 2)
@@ -1180,7 +1205,7 @@ class TheTick(unittest.TestCase):
 
         with mock.patch.object(watch, "projects", return_value=[numbered, PROJECT]), mock.patch.object(watch, "run_report", side_effect=run_report):
             code, out = self.run_main()
-        self.assertEqual((code, out), (0, ""))
+        self.assertEqual((code, out), (0, QUIET))
         self.assertEqual(calls, [PROJECT])
         latest = json.loads((review.weekly_home() / review.LATEST_JSON_NAME).read_text())
         self.assertEqual(latest["projects"], [PROJECT])
@@ -1199,7 +1224,7 @@ class TheTick(unittest.TestCase):
 
         with mock.patch.object(review, "ordered_names", side_effect=lambda names, previous: [numbered, PROJECT]), mock.patch.object(watch, "projects", return_value=[numbered, PROJECT]), mock.patch.object(watch, "run_report", side_effect=run_report):
             code, out = self.run_main()
-        self.assertEqual((code, out), (0, ""))
+        self.assertEqual((code, out), (0, QUIET))
         self.assertEqual(calls, [PROJECT])  # the number's run, by its learned id; the id spelling is not run again
         report = (review.weekly_home() / review.LATEST_MD_NAME).read_text()
         self.assertIn("### acme-prod", report)  # the id the rows carry heads the table
@@ -1248,7 +1273,7 @@ class TheTick(unittest.TestCase):
 
         with mock.patch.object(watch, "declared_scope", return_value=SCOPE), mock.patch.object(watch, "projects", return_value=[numbered]), mock.patch.object(watch, "run_report", side_effect=run_report):
             code, out = self.run_main()
-        self.assertEqual((code, out), (0, ""))
+        self.assertEqual((code, out), (0, QUIET))
         self.assertEqual(calls, [PROJECT])
         latest = json.loads((review.weekly_home() / review.LATEST_JSON_NAME).read_text())
         self.assertEqual(latest["projects"], [PROJECT])
@@ -1269,7 +1294,7 @@ class TheTick(unittest.TestCase):
 
         with mock.patch.object(watch, "projects", return_value=[numbered]), mock.patch.object(watch, "run_report", side_effect=run_report):
             code, out = self.run_main()
-        self.assertEqual((code, out), (0, ""))
+        self.assertEqual((code, out), (0, QUIET))
         self.assertEqual(calls, [PROJECT])
         latest = json.loads((review.weekly_home() / review.LATEST_JSON_NAME).read_text())
         self.assertEqual(latest["project_failures"], {})
@@ -1322,7 +1347,7 @@ class TheTick(unittest.TestCase):
             with mock.patch.object(watch, "projects", return_value=roster), mock.patch.object(watch, "run_report", side_effect=refused):
                 outs.append(self.run_main()[1])
         self.assertIn("123456789012", outs[0])
-        self.assertEqual(outs[1], "", "the same project failing the same way posts once")
+        self.assertEqual(outs[1], QUIET, "the same project failing the same way posts once")
         self.assertIn("987654321098", outs[2], "another project failing the same way is a new line")
 
     def test_a_numbered_project_the_report_resolved_whose_listing_failed_is_not_read(self):

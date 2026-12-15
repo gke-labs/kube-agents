@@ -1614,6 +1614,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the weekly upgrade readiness review: grade every cluster, register the findings, write the report.")
     parser.add_argument("--dry-run", action="store_true", help="Run the reports and print what would be registered and written; change nothing.")
     args = parser.parse_args(argv)
+    quiet_out = watch.dry_run_parameter()
+    args.dry_run = args.dry_run or quiet_out
     try:
         lines, log = review(dry_run=args.dry_run)
     except Exception as exc:  # noqa: BLE001 - one line per distinct failure, then exit 0 so the schedule holds
@@ -1624,12 +1626,13 @@ def main(argv: list[str] | None = None) -> int:
             script_log.append(REVIEW_LOG_FILE, [failed])
         if args.dry_run or announce_failure_once(detail, exc.failures if isinstance(exc, ProjectsFailed) else None):
             admin = exc.needs_admin if isinstance(exc, ProjectsFailed) else watch.needs_admin(exc)
-            print(FAILED_LINE.format(reason=failure_reason(exc), next=watch.FAILED_NEEDS_ADMIN if admin else watch.FAILED_NEXT_UNKNOWN))
+            watch.emit([FAILED_LINE.format(reason=failure_reason(exc), next=watch.FAILED_NEEDS_ADMIN if admin else watch.FAILED_NEXT_UNKNOWN)], watch.CHAT_ITEM_SEPARATOR, quiet_out)
             print(failed, file=sys.stderr)
+        else:
+            print(watch.SILENT_MARKER)
         return 0
     script_log.append(REVIEW_LOG_FILE, log)
-    if lines:
-        print((watch.DRY_RUN_LINE_SEPARATOR if args.dry_run else watch.CHAT_ITEM_SEPARATOR).join(lines))
+    watch.emit(lines, watch.DRY_RUN_LINE_SEPARATOR if args.dry_run else watch.CHAT_ITEM_SEPARATOR, quiet_out)
     for line in log:
         print(line, file=sys.stderr)
     return 0

@@ -22,6 +22,8 @@ import fleet_scope_args  # noqa: E402
 import fleet_scope_targets  # noqa: E402
 import upgrade_readiness_watch as watch  # noqa: E402
 
+SILENT = "[SILENT]"  # the wire marker the gateway relay swallows; pinned literally, not read from the script
+QUIET = SILENT + "\n"
 ROSTER = Path(__file__).resolve().parents[1] / "cron" / "jobs.json"
 NOW = datetime(2026, 10, 8, 7, 10, tzinfo=timezone.utc)
 TARGET = "1.35.8-gke.1225000"
@@ -309,7 +311,7 @@ class NewVersion(Base):
         sandbox = FakeSandbox(envelope([member("a", "current"), member("b", "ahead"), member("c", "unknown"), member("d", "lagging", target=None)]))
         code, out = self.run_tick(sandbox)
         self.assertEqual(code, 0)
-        self.assertEqual(out, "")
+        self.assertEqual(out, QUIET)
         self.assertEqual(sandbox.kinds(), ["versions"])
         self.assertEqual(self.ledger()["targets"], {})
 
@@ -382,7 +384,7 @@ class Refresh(Base):
         sandbox = FakeSandbox(envelope([member("a", "lagging")]))
         code, out = self.run_tick(sandbox)
         self.assertEqual(code, 0)
-        self.assertEqual(out, "")
+        self.assertEqual(out, QUIET)
         self.assertEqual(sandbox.kinds(), ["versions"])
         self.assertEqual(self.ledger()["targets"][TARGET]["last_report_at"], (NOW - timedelta(days=3)).isoformat())
         self.assertEqual(self.ledger()["last_tick"], NOW.isoformat())
@@ -463,7 +465,7 @@ class Retired(Base):
         code, out1 = self.run_tick(FakeSandbox(partial))
         code, out2 = self.run_tick(FakeSandbox(partial))
         self.assertIn("the version table was partial", out1)
-        self.assertEqual(out2, "")
+        self.assertEqual(out2, QUIET)
         code, out3 = self.run_tick(FakeSandbox(envelope([member("b", "current", target=OLDER_TARGET)])))
         self.assertIn("the version table reads every project again", out3)
         self.assertIn(f"{OLDER_TARGET} is no longer pending", out3)
@@ -473,7 +475,7 @@ class Retired(Base):
         code, out1 = self.run_tick(FakeSandbox(envelope([member("a", "lagging")]), readiness))
         code, out2 = self.run_tick(FakeSandbox(envelope([member("a", "lagging")]), readiness))
         self.assertIn("none graded", out1)
-        self.assertEqual(out2, "")
+        self.assertEqual(out2, QUIET)
         code, out3 = self.run_tick(FakeSandbox(envelope([member("a", "lagging")]), envelope([member("a", "lagging", readiness="ready")])))
         self.assertIn("1 ready;", out3)
 
@@ -486,7 +488,7 @@ class Retired(Base):
             self.assertEqual(code, 0)
             outs.append(out)
         self.assertIn("none graded (readiness run for p1 failed: sandbox exited 255 without a report: kex_exchange_identification: read: Connection reset by peer)", outs[0])
-        self.assertEqual(outs[1], "", "the same project failing the same way, reworded, is the condition already announced")
+        self.assertEqual(outs[1], QUIET, "the same project failing the same way, reworded, is the condition already announced")
         record = self.ledger()["announced"]["ungraded"][TARGET]
         self.assertEqual(record["signature"], [["p1", "readiness run failed"]])
         self.assertEqual(record["attempts"], 2)
@@ -510,7 +512,7 @@ class Retired(Base):
         sandbox = FakeSandbox(envelope([member("a", "lagging")]), readiness_error=RuntimeError("sandbox exited 255 without a report: lost connection"))
         code, out = self.run_tick(sandbox)
         self.assertEqual(code, 0)
-        self.assertEqual(out, "", "the same detail an earlier release recorded is the condition already announced")
+        self.assertEqual(out, QUIET, "the same detail an earlier release recorded is the condition already announced")
         self.assertEqual(self.ledger()["announced"]["ungraded"][TARGET]["signature"], [["p1", "readiness run failed"]])
 
     def test_a_blocked_verdict_stands_when_the_kubectl_read_failed(self) -> None:
@@ -531,12 +533,12 @@ class Retired(Base):
             code, out = self.run_tick(FakeSandbox(envelope([member("a", "lagging")]), readiness))
             outs.append(out)
         self.assertIn("none graded", outs[0])
-        self.assertEqual(outs[1], "")
+        self.assertEqual(outs[1], QUIET)
         self.assertIn("not graded on 3 consecutive attempt(s)", outs[2])
         self.assertIn("next attempt at the weekly refresh", outs[2])
         self.assertNotIn("retrying tomorrow", outs[2])
         self.assertEqual(self.ledger()["targets"][TARGET]["last_report_at"], NOW.isoformat())
-        self.assertEqual(outs[3], "")
+        self.assertEqual(outs[3], QUIET)
         # A week later the version is still unreadable: parked again at once, no new daily ladder.
         with mock.patch.object(watch, "now_utc", return_value=NOW + timedelta(days=7)):
             code, out = self.run_tick(FakeSandbox(envelope([member("a", "lagging")]), readiness))
@@ -637,7 +639,7 @@ class Retired(Base):
             sandbox = FakeSandbox(envelope([member("a", "lagging")]))
             code, out = self.run_tick(sandbox)
         self.assertEqual(code, 0)
-        self.assertEqual(out, "")
+        self.assertEqual(out, QUIET)
         self.assertEqual(self.ledger()["last_tick"], NOW.isoformat())
 
     def test_a_failed_project_listing_keeps_its_clusters_pending_as_not_read(self) -> None:
@@ -770,7 +772,7 @@ class Budget(Base):
         with mock.patch.dict(os.environ, {watch.PROJECTS_ENV: "p1,p2"}):
             sandbox = FakeSandbox(versions, readiness, table_failing_projects={"p2"})
             code, out = self.run_tick(sandbox)
-        self.assertEqual(out, "", "the partial table is announced once; a readable p2 readiness run grades b under the carried-forward pending set on a day it is due")
+        self.assertEqual(out, QUIET, "the partial table is announced once; a readable p2 readiness run grades b under the carried-forward pending set on a day it is due")
 
     def test_a_run_the_budget_cut_short_is_not_an_attempt_and_the_next_sweep_starts_there(self) -> None:
         versions, readiness = self.two_projects()
@@ -894,8 +896,8 @@ class Budget(Base):
                 code, out = self.run_tick(FakeSandbox(versions, table_timeout_projects=cut))
             outs.append(out)
         self.assertIn("the version table was partial", outs[0])
-        self.assertEqual(outs[1], "", "a day the budget merely stopped short posts nothing new")
-        self.assertEqual(outs[2], "", "a day a run was cut short posts nothing new either")
+        self.assertEqual(outs[1], QUIET, "a day the budget merely stopped short posts nothing new")
+        self.assertEqual(outs[2], QUIET, "a day a run was cut short posts nothing new either")
 
     def test_a_project_given_by_number_is_keyed_by_the_id_the_report_resolves(self) -> None:
         versions = envelope([member("a", "lagging", project="my-proj"), member("b", "lagging", project="other")])
@@ -1088,8 +1090,8 @@ class Budget(Base):
                 watch.FAILED_REASON_UNRESOLVED,
             ),
         )
-        self.assertEqual(outs[1], "", "a standing failure is announced once")
-        self.assertEqual(outs[2], "")
+        self.assertEqual(outs[1], QUIET, "a standing failure is announced once")
+        self.assertEqual(outs[2], QUIET)
         self.assertFalse((self.home / watch.LEDGER_FILE_NAME).exists(), "a failed tick writes nothing")
         self.assertFalse((self.home / "reports").exists())
         self.assertEqual(self.marker().read_text(), watch.FAILED_REASON_UNRESOLVED, "the standing failure is kept beside the ledger, by its kind")
@@ -1254,6 +1256,33 @@ class DryRun(Base):
         self.assertEqual(code, 0)
         self.assertIn("dry run: nothing due; pending versions: none", out)
 
+    def test_a_hand_dry_run_previews_on_stdout_without_the_marker(self) -> None:
+        code, out, _ = run_main_split(FakeSandbox(envelope([member("a", "lagging")])), ["--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn(f"dry run: would report {TARGET} (new target version) for a", out)
+        self.assertNotIn(SILENT, out)
+
+    def test_the_script_parameter_is_a_dry_run_whose_preview_goes_to_stderr(self) -> None:
+        sandbox = FakeSandbox(envelope([member("a", "lagging")]))
+        with mock.patch.dict(os.environ, {"KA_PARAM_DRY_RUN": "1"}):
+            code, out, err = run_main_split(sandbox)
+        self.assertEqual((code, out), (0, QUIET), "a parameter dry run under script mode posts nothing")
+        self.assertIn(f"dry run: would report {TARGET} (new target version) for a", err)
+        self.assertEqual(sandbox.kinds(), ["versions"])
+        self.assertFalse((self.home / watch.LEDGER_FILE_NAME).exists())
+
+    def test_the_script_parameter_reads_its_truthy_spellings_and_nothing_else(self) -> None:
+        for value, dry in (("1", True), ("true", True), (" YES ", True), ("0", False), ("false", False), ("", False), ("on", False)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"KA_PARAM_DRY_RUN": value}):
+                self.assertEqual(watch.dry_run_parameter(), dry)
+
+    def test_a_parameter_dry_run_that_fails_logs_the_line_and_posts_nothing(self) -> None:
+        with mock.patch.dict(os.environ, {"KA_PARAM_DRY_RUN": "true"}), mock.patch.object(watch, "decide", side_effect=RuntimeError("boom")):
+            code, out, err = run_main_split(FakeSandbox(envelope([member("a", "lagging")])))
+        self.assertEqual((code, out), (0, QUIET))
+        self.assertIn("didn't run today", err)
+        self.assertFalse(self.marker().exists(), "a dry run writes no failure marker")
+
 
 class Failures(Base):
     def test_a_sandbox_run_without_an_envelope_is_one_line_and_exit_zero(self) -> None:
@@ -1410,11 +1439,11 @@ class Failures(Base):
         self.assertTrue(outs[0].startswith(watch.FAILED_TICK_LINE.format(reason=watch.FAILED_REASON_ERROR, next=watch.FAILED_NEXT_UNKNOWN)))
         log = Path(self.tmp.name) / "logs" / watch.WATCH_LOG_FILE
         self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 4, "every failed run is logged, posted or not")
-        self.assertEqual(outs[1], "")
+        self.assertEqual(outs[1], QUIET)
         # A changed error of the same kind is the same failure to the channel: the
         # plain line would read the same, so it is not posted again.
-        self.assertEqual(outs[2], "")
-        self.assertEqual(outs[3], "")
+        self.assertEqual(outs[2], QUIET)
+        self.assertEqual(outs[3], QUIET)
         self.assertFalse((self.home / watch.LEDGER_FILE_NAME).exists())
         self.assertTrue(self.marker().exists())
         dry = FakeSandbox(envelope([member("a", "lagging")]))
@@ -1427,7 +1456,7 @@ class Failures(Base):
         self.assertIn("new target version", out)
         self.assertFalse(self.marker().exists())
         code, out = self.run_tick(FakeSandbox(envelope([member("a", "lagging")])))
-        self.assertEqual(out, "")
+        self.assertEqual(out, QUIET)
 
     def test_a_ledger_key_that_is_not_a_version_is_refused_not_overwritten(self) -> None:
         for key in ("../../scratch/x", "latest", "1.35", "1.35.8-gke.1225000/..", "1.35.8-gke.1225000\n"):
@@ -1527,7 +1556,7 @@ class Failures(Base):
         self.assertEqual(sorted(self.ledger()["targets"]), [TARGET])
         self.assertTrue((self.home / "reports" / TARGET / "latest.md").exists())
         code, out = self.run_tick(FakeSandbox(versions, readiness))
-        self.assertEqual(out, "", "the ledger the job wrote loads again")
+        self.assertEqual(out, QUIET, "the ledger the job wrote loads again")
 
     def test_a_version_whose_clusters_upgraded_is_retired_even_while_another_project_s_listing_fails(self) -> None:
         self.seed(OLDER_TARGET, NOW, ["p2/us-central1-a/b"])
@@ -1726,7 +1755,7 @@ class DeclaredScope(Base):
             self.assertIn(f"new target version {TARGET}, 1 cluster(s) pending (a)", out)
             self.assertEqual([e["kind"] for e in self.ledger()["table_errors"]], ["refused by the report script: outside the resolved scope"])
             code, out = self.run_tick(FakeSandbox(versions, readiness))
-            self.assertEqual((code, out.strip()), (0, ""))
+            self.assertEqual((code, out.strip()), (0, SILENT))
             code, out = self.run_tick(FakeSandbox(versions, readiness, table_failing_projects={"p1"}))
             self.assertEqual(code, 0)
             self.assertIn("the version table was partial (2 read error(s)", out)
@@ -1756,7 +1785,7 @@ class DeclaredScope(Base):
             self.assertEqual(self.ledger()["announced"]["ungraded"][OLDER_TARGET]["signature"], [["p2", "readiness run refused: outside the resolved scope"]])
             self.assertEqual(self.ledger()["targets"][OLDER_TARGET]["pending"], ["p2/us-central1-a/c"])
             code, out = self.run_tick(FakeSandbox(versions))
-            self.assertEqual((code, out.strip()), (0, ""))
+            self.assertEqual((code, out.strip()), (0, SILENT))
             code, out = self.run_tick(FakeSandbox(versions))
             self.assertIn("none graded (readiness run for p2 refused by the report script: the install's declared scope does not list p2; it lists p1;", out)
             self.assertIn("not graded on 3 consecutive attempt(s)", out)
@@ -1824,7 +1853,7 @@ class DeclaredScope(Base):
             sandbox = FakeSandbox(versions, aliases={"123456": "legacy-proj"}, describe_down={"123456"})
             code, second = self.run_tick(sandbox)
         self.assertEqual(code, 0)
-        self.assertEqual(second, "", "the same refusal under the same cause posts nothing")
+        self.assertEqual(second, QUIET, "the same refusal under the same cause posts nothing")
         self.assertIn(["--project", "legacy-proj", "--scope-projects", "mgmt"], [argv for kind, argv, _ in sandbox.calls if kind == "versions"])
         self.assertIn("legacy-proj", self.ledger()["standing_outside"])
 
@@ -1858,7 +1887,7 @@ class DeclaredScope(Base):
             outs.append(out)
         self.assertIn("does not list legacy-proj", outs[0])
         self.assertIn("(1 read error(s),", outs[0], "one refused project is one read error, whichever spellings ran")
-        self.assertEqual(outs[1], "", "the same refusal, keyed once, posts nothing the next day")
+        self.assertEqual(outs[1], QUIET, "the same refusal, keyed once, posts nothing the next day")
 
     def test_an_all_refused_tick_names_a_project_once_when_both_its_spellings_ran(self) -> None:
         """The id spelling, never run, goes first; the number, stamped by an earlier tick that did
@@ -1898,7 +1927,7 @@ class DeclaredScope(Base):
             self.assertEqual(json.loads(self.marker().read_text()), [watch.FAILURE_KEY_REFUSED, [["p2", watch.REFUSAL_OUTSIDE]]])
             self.declare_scope(["p1", "p3"])
             code, second = self.run_tick(FakeSandbox(envelope([])))
-            self.assertEqual((code, second), (0, ""), "the same refusal with a longer resolved set is not a new line")
+            self.assertEqual((code, second), (0, QUIET), "the same refusal with a longer resolved set is not a new line")
             self.declare_scope(["p1"], unread=["p2"])
             code, third = self.run_tick(FakeSandbox(envelope([])))
             self.assertEqual(code, 0)
@@ -1931,7 +1960,7 @@ class DeclaredScope(Base):
                 "the remedy is on the install, not this job: name the project in spec.scope",
                 outs[0],
             )
-            self.assertEqual(outs[1:], ["", ""], "one failure line, not three")
+            self.assertEqual(outs[1:], [QUIET, QUIET], "one failure line, not three")
             self.assertEqual(json.loads(self.marker().read_text()), [watch.FAILURE_KEY_REFUSED, [["p2", watch.REFUSAL_OUTSIDE]]])
             self.declare_scope(["p1", "p2"], containers=[resolved])
             code, out = self.run_tick(FakeSandbox(envelope([])))
@@ -1956,7 +1985,7 @@ class DeclaredScope(Base):
                 self.assertEqual(self.ledger()["project_ids"], {"123456": "legacy-proj"})
                 self.assertEqual(self.ledger()["standing_outside"], {"legacy-proj": ["folders/123456789012"]})
         self.assertIn("does not list legacy-proj", outs[0])
-        self.assertEqual(outs[1], "", "the hold holds through the failed lookup: no second line")
+        self.assertEqual(outs[1], QUIET, "the hold holds through the failed lookup: no second line")
 
     def test_an_all_failed_tick_keeps_the_record_of_the_project_it_refused_beside_the_failure_it_names(self) -> None:
         """p1's sandbox run fails beside p2's refusal: the tick fails with the
@@ -2031,7 +2060,7 @@ class DeclaredScope(Base):
                     self.assertEqual([e["kind"] for e in self.ledger()["table_errors"]], ["refused by the report script: outside the resolved scope"])
                     self.declare_scope(["p1"], containers=[resolved])
                     code, out = self.run_tick(FakeSandbox(versions, readiness))
-                    self.assertEqual((code, out.strip()), (0, ""))
+                    self.assertEqual((code, out.strip()), (0, SILENT))
 
     def test_a_ledger_the_failed_tick_cannot_reread_does_not_replace_its_failure(self) -> None:
         """The report write fails after the table filed p2 as outside; the ledger the
@@ -2256,7 +2285,7 @@ class DeclaredScope(Base):
             )
             self.assertNotIn("name the project in spec.scope", out)
             code, out = self.run_tick(FakeSandbox(versions))
-            self.assertEqual((code, out.strip()), (0, ""))
+            self.assertEqual((code, out.strip()), (0, SILENT))
 
     def test_a_declared_project_the_reconcile_cannot_list_is_announced_once_per_outcome(self) -> None:
         """The reconcile's listing of p2 times out every run, so the snapshot
@@ -2281,12 +2310,12 @@ class DeclaredScope(Base):
             self.assertEqual([e["kind"] for e in self.ledger()["table_errors"]], ["refused by the report script: listed but unread (unreachable)"])
             for _ in range(3):
                 code, out = self.run_tick(FakeSandbox(versions))
-                self.assertEqual((code, out.strip()), (0, ""))
+                self.assertEqual((code, out.strip()), (0, SILENT))
             self.declare_scope(["p1"], unread=["p2=unresolved"])
             code, out = self.run_tick(FakeSandbox(versions))
             self.assertIn("could not read it (unresolved); " + watch.REMEDY_UNRESOLVED, out)
             code, out = self.run_tick(FakeSandbox(versions))
-            self.assertEqual((code, out.strip()), (0, ""))
+            self.assertEqual((code, out.strip()), (0, SILENT))
             self.declare_scope(["p1"], unread=["p2"])
             code, out = self.run_tick(FakeSandbox(versions))
             self.assertIn("could not read it (denied); the remedy is on the install, not this job: give the install read access to the project", out)
@@ -2330,7 +2359,7 @@ class DeclaredScope(Base):
             # An unclean run holds the row at retiring and leaves the scope unresolved: the reconcile's verdict stands.
             self.declare_scope(["p1"], containers=[dict(resolved, outcome="unreachable")], retiring=["p2"])
             code, out = self.run_tick(FakeSandbox(versions))
-            self.assertEqual((code, out.strip()), (0, ""))
+            self.assertEqual((code, out.strip()), (0, SILENT))
             self.assertEqual([e["kind"] for e in self.ledger()["table_errors"]], ["refused by the report script: retiring from the declaration"])
         # The prune lands: the profile is gone, the roster is p1 again, and the table is complete.
         self.declare_scope(["p1"], containers=[resolved])
@@ -2395,7 +2424,7 @@ class DeclaredScope(Base):
             self.assertIn("the version table was partial (2 read error(s)", out)
             self.assertIn("p4: version table for p4 refused", out)
             code, out = self.run_tick(FakeSandbox(versions))
-            self.assertEqual((code, out.strip()), (0, ""))
+            self.assertEqual((code, out.strip()), (0, SILENT))
 
     def test_a_standing_outside_refusal_is_not_re_posted_when_a_container_lookup_fails_for_a_tick(self) -> None:
         """A folder-scoped install whose roster holds p2, in no part of the
@@ -2419,7 +2448,7 @@ class DeclaredScope(Base):
             for containers in ([failed], [resolved]):
                 self.declare_scope(["p1"], containers=containers)
                 code, out = self.run_tick(FakeSandbox(versions))
-                self.assertEqual((code, out.strip()), (0, ""))
+                self.assertEqual((code, out.strip()), (0, SILENT))
                 self.assertEqual([e["kind"] for e in self.ledger()["table_errors"]], ["refused by the report script: outside the resolved scope"])
 
     def test_the_readiness_hop_keeps_a_standing_outside_refusal_s_signature_across_a_failed_lookup(self) -> None:
@@ -2433,7 +2462,7 @@ class DeclaredScope(Base):
             self.assertEqual(self.ledger()["announced"]["ungraded"][OLDER_TARGET]["signature"], [["p2", "readiness run refused: outside the resolved scope"]])
             self.declare_scope(["p1"], containers=[dict(resolved, outcome="unreachable")])
             code, out = self.run_tick(FakeSandbox(versions))
-            self.assertEqual((code, out.strip()), (0, ""))
+            self.assertEqual((code, out.strip()), (0, SILENT))
             self.assertEqual(self.ledger()["announced"]["ungraded"][OLDER_TARGET]["signature"], [["p2", "readiness run refused: outside the resolved scope"]])
 
     def test_a_container_the_declaration_gains_releases_the_hold_so_its_failed_lookup_is_named(self) -> None:
@@ -2462,14 +2491,14 @@ class DeclaredScope(Base):
             self.assertEqual([e["kind"] for e in self.ledger()["table_errors"]], ["refused by the report script: outside a scope not yet resolved"])
             self.assertEqual(self.ledger()["standing_outside"], {})
             code, out = self.run_tick(FakeSandbox(versions))
-            self.assertEqual((code, out.strip()), (0, ""))
+            self.assertEqual((code, out.strip()), (0, SILENT))
             self.declare_scope(["p1"], containers=[first, dict(gained, outcome="ok")])
             code, out = self.run_tick(FakeSandbox(versions))
             self.assertIn("the remedy is on the install, not this job: name the project in spec.scope", out)
             self.assertEqual(self.ledger()["standing_outside"], {"p2": ["folders/111111111111", "folders/222222222222"]})
             self.declare_scope(["p1"], containers=[dict(first, outcome="unreachable"), dict(gained, outcome="ok")])
             code, out = self.run_tick(FakeSandbox(versions))
-            self.assertEqual((code, out.strip()), (0, ""))
+            self.assertEqual((code, out.strip()), (0, SILENT))
             self.assertEqual([e["kind"] for e in self.ledger()["table_errors"]], ["refused by the report script: outside the resolved scope"])
 
     def test_a_day_the_project_s_run_failed_or_was_left_unrun_does_not_forget_the_standing_cause(self) -> None:
@@ -2508,7 +2537,7 @@ class DeclaredScope(Base):
                 self.assertEqual([e["kind"] for e in self.ledger()["table_errors"]], ["refused by the report script: outside the resolved scope"])
                 self.declare_scope(["p1"], containers=[resolved])
                 code, out = self.run_tick(FakeSandbox(versions))
-                self.assertEqual((code, out.strip()), (0, ""))
+                self.assertEqual((code, out.strip()), (0, SILENT))
 
     def test_the_standing_outside_record_is_kept_by_both_hops(self) -> None:
         """The table hop files p2 and the readiness hop p5, each with the
@@ -3124,7 +3153,7 @@ class PlainFailureLine(unittest.TestCase):
         first, _ = self.run_main(RuntimeError("ControlSocket /tmp/.sandbox-ssh/cm-1 already exists"))
         second, _ = self.run_main(RuntimeError("ControlSocket /tmp/.sandbox-ssh/cm-2 already exists"))
         self.assertTrue(first)
-        self.assertEqual(second, "")
+        self.assertEqual(second, QUIET)
 
     def test_each_kind_has_its_reason(self) -> None:
         cases = (
@@ -3202,7 +3231,7 @@ class SaveFailure(unittest.TestCase):
         first = self.run_tick()
         second = self.run_tick()
         self.assertIn("didn't finish today", first)
-        self.assertEqual(second, "")
+        self.assertEqual(second, QUIET)
 
 
 def blocked_member(cluster: str, **readiness) -> dict:
@@ -3364,13 +3393,13 @@ class ChatWording(Base):
             chats,
             [
                 f"**The upgrade readiness check couldn't read the cluster due for GKE {TARGET}.** It will try again at its next scheduled run. The details are in the agent's log.\n",
-                "",
+                QUIET,
                 f"**The upgrade readiness check couldn't read the cluster due for GKE {TARGET}.** It has failed 3 times in a row, so it waits until "
                 "October 15 to try again. The details are in the agent's log.\n",
             ],
         )
         for chat in chats:
-            if chat:
+            if chat != QUIET:
                 self.assert_plain(chat)
 
     def test_a_refusal_no_retry_clears_asks_for_an_admin_then_at_the_weekly_attempt(self) -> None:
@@ -3387,7 +3416,7 @@ class ChatWording(Base):
             )
             self.assert_plain(chat)
             self.assertIn("the remedy is on the install, not this job: name the project in spec.scope", log)
-            self.assertEqual(run_main_split(FakeSandbox(envelope([member("a", "current")])))[1], "")
+            self.assertEqual(run_main_split(FakeSandbox(envelope([member("a", "current")])))[1], QUIET)
             self.assertEqual(run_main_split(FakeSandbox(envelope([member("a", "current")])))[1], admin, "parked, the weekly line still asks for an admin")
 
     def test_a_refusal_that_clears_on_its_own_promises_the_retry(self) -> None:
