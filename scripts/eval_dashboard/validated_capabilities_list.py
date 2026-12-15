@@ -65,7 +65,8 @@ reads it yet (report-only).
                             builds name only G's commit; when G is R it must
                             match the builds' commit. It writes nothing, and
                             exits 1, when no lane build names G, its builds name
-                            two commits, C is missing or does not match, the
+                            two commits, R is not a release tag (X.Y.Z or
+                            X.Y.Z-rc.N), C is missing or does not match, the
                             commit to write (C, or the builds') is not a full
                             40-character lowercase commit id, or any build's
                             release or case file is unreadable or malformed.
@@ -150,6 +151,9 @@ OUTPUT_INDENT = 2
 # The written commit is a full git commit id, whether --commit or the builds supplied it, so a
 # typo, a short form or a missing one never reaches a published file.
 FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+# The written release is a kube-agents release tag (0.60.0) or a release candidate's (1.0.0-rc.1): with
+# --graded-release, no lane build has to name it, so a blank, padded or v-prefixed one is refused here.
+RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?")
 
 # The lane's jobs, one per suite part.
 LANE_JOBS = tuple(periodics.VALIDATED_CAPABILITIES_SLICE_JOBS.values())
@@ -548,6 +552,9 @@ def main(argv=None, runner=subprocess.run) -> int:
         doc = validated_list(builds, args.release, graded, args.commit)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not RELEASE_RE.fullmatch(doc[OUT_RELEASE]):
+        print(f"error: release {doc[OUT_RELEASE]!r} is not a release tag (X.Y.Z or X.Y.Z-rc.N); nothing written", file=sys.stderr)
         return 1
     if not FULL_COMMIT_RE.fullmatch(doc[OUT_COMMIT]):
         print(f"error: commit {doc[OUT_COMMIT]!r} of release {args.release} is not a full 40-character lowercase commit id; nothing written", file=sys.stderr)
