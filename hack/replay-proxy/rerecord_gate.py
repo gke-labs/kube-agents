@@ -37,9 +37,12 @@ presubmit's base is main's head when the job is created, and every recording
 runs a checkout of main made before its first record, so such a run's base
 descends from the newest recording's commit: a root it shows that no recording
 has is main's change, or the pull request's own. Only lines of the front door
-(eval_agent profile `default`) and the platform agent (`platform`) count; a
-line's root is `<diag_settings_hash>-<diag_message_hashes[0]>`, the root the
-recorder counts. A run shows a root when MIN_LINES_PER_RUN of its lines carry
+(eval_agent profile `default`) and the platform agent (`platform`) whose eval
+run tag names a listed case count: replay serves only those, and the recorder
+publishes no untagged request's answer, so an untagged conversation's root (a
+platform session no card or run started) is in no recording however often it
+runs. A line's root is `<diag_settings_hash>-<diag_message_hashes[0]>`, the
+root the recorder counts. A run shows a root when MIN_LINES_PER_RUN of its lines carry
 it. A root triggers when runs of MIN_PRS different pull requests show it: a
 pull request's own prompt change shows in its own runs alone. The newest
 builds are read first, at most MAX_BUILDS of them and MAX_BYTES_PER_BUILD of
@@ -120,6 +123,10 @@ MIN_LINES_PER_RUN = 3
 # the front door, which runs as Hermes' default profile, and the platform agent.
 AGENTS = ("default", "platform")
 AGENT_SEPARATOR = ";"
+# eval_run: `<run>/<case>/<rep>` (replay_proxy.EVAL_RUN_RE); the case is the middle part.
+TAG_SEPARATOR = "/"
+TAG_PARTS = 3
+TAG_CASE_INDEX = 1
 # How much of the presubmit traffic a tick reads.
 MAX_BUILDS = 30
 MAX_BYTES_PER_BUILD = 8 * 1024 * 1024
@@ -270,11 +277,20 @@ def line_agent(entry: Dict[str, object]) -> str:
     return profile if profile in AGENTS else ""
 
 
-def run_roots(text: str, build: str) -> Tuple[str, Dict[Tuple[str, str], int]]:
-    """A presubmit build's pull request and its front-door and platform lines per (agent, root).
+def line_case(entry: Dict[str, object]) -> str:
+    """The case a line's eval run tag names, or empty for a line with no tag or one out of shape."""
+    value = entry.get(F.EVAL_RUN)
+    parts = value.split(TAG_SEPARATOR) if isinstance(value, str) else []
+    case = parts[TAG_CASE_INDEX] if len(parts) == TAG_PARTS else ""
+    return case if FC.CASE_ID_RE.match(case) else ""
 
-    Only request lines tagged as this build's presubmit count; the pull request
-    is the one most of them name (empty when none does).
+
+def run_roots(text: str, build: str, cases: Set[str]) -> Tuple[str, Dict[Tuple[str, str], int]]:
+    """A presubmit build's pull request and its front-door and platform lines of `cases` per (agent, root).
+
+    Only request lines tagged as this build's presubmit count, and of those
+    only the ones whose eval run tag names one of `cases`; the pull request is
+    the one most of them name (empty when none does).
     """
     counts: Dict[Tuple[str, str], int] = {}
     prs: Dict[str, int] = {}
@@ -292,7 +308,7 @@ def run_roots(text: str, build: str) -> Tuple[str, Dict[Tuple[str, str], int]]:
         if not (isinstance(pr, str) and PR_RE.match(pr)):
             continue
         agent, root = line_agent(entry), line_root(entry)
-        if not agent or not root:
+        if not agent or not root or line_case(entry) not in cases:
             continue
         prs[pr] = prs.get(pr, 0) + 1
         counts[(agent, root)] = counts.get((agent, root), 0) + 1
@@ -471,6 +487,24 @@ class Gate:
             urls.append(prefix + name)
         return urls
 
+    def read_segments(self, urls: Sequence[str]) -> str:
+        """The segments' lines, copied in one parallel `cp -I` into a private directory; GateError if any fails.
+
+        segments() took each name from the collector's layout (SEGMENT_RE), so
+        its base name is a safe file name, and one build's names are unique.
+        """
+        with tempfile.TemporaryDirectory(prefix=STAGING_PREFIX) as stage:
+            self._gcloud("read_segments", ["cp", "-I", stage + os.sep], input=("\n".join(urls) + "\n").encode())
+            parts = []
+            for url in urls:
+                try:
+                    with open(os.path.join(stage, url.rsplit("/", 1)[1]), encoding=TEXT_ENCODING,
+                              errors="replace") as handle:
+                        parts.append(handle.read())
+                except OSError:
+                    raise GateError("read_segments_failed_missing")
+        return "".join(parts)
+
     def evidence(self, recordings: Recordings) -> Evidence:
         """Front-door and platform roots absent from the recordings, by the pull requests whose runs showed them."""
         out = Evidence()
@@ -478,9 +512,9 @@ class Gate:
             urls = self.segments(day, build, out)
             if not urls:
                 continue
-            text = self._gcloud("read_segments", ["cat", *urls]).stdout.decode(TEXT_ENCODING, "replace")
+            text = self.read_segments(urls)
             out.builds_read += 1
-            pr, counts = run_roots(text, build)
+            pr, counts = run_roots(text, build, set(self.cases))
             if not pr:
                 continue
             for pair, count in counts.items():

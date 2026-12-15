@@ -91,13 +91,6 @@ class FakeBuckets:
             if long:
                 lines.append(f"TOTAL: {len(lines)} objects")
             return subprocess.CompletedProcess(cmd, 0, ("\n".join(lines) + "\n").encode(), b"")
-        if args[0] == "cat":
-            out = b""
-            for url in args[1:]:
-                bucket, key = self._split(url)
-                with open(os.path.join(self.root, bucket, key), "rb") as handle:
-                    out += handle.read()
-            return subprocess.CompletedProcess(cmd, 0, out, b"")
         if args[0] == "cp" and "-I" in args:
             dest = args[-1]
             os.makedirs(dest, exist_ok=True)
@@ -144,14 +137,16 @@ class GateTest(unittest.TestCase):
         """A trusted night that graded a listed case and counted the front door's and the platform's roots."""
         self.record(build, 1, created, roots or {FRONT: 60, PLATFORM: 80})
 
-    def presubmit(self, started, pr, lines, build=None, pod="inference-replay-shadow-abc", seq=1, start_ms=1000):
-        """A presubmit build's segment: `lines` are (agent profile, root, count)."""
+    def presubmit(self, started, pr, lines, build=None, pod="inference-replay-shadow-abc", seq=1, start_ms=1000,
+                  tag="run-1/probe-a/1"):
+        """A presubmit build's segment: `lines` are (agent profile, root, count), each tagged `tag`."""
         build = build or snowflake(started)
         out = []
         for agent, root, count in lines:
             settings, _, first = root.partition("-")
             for _ in range(count):
                 out.append(json.dumps({"event": "replay_shadow_request", "eval_agent": f"{agent};card",
+                                       **({"eval_run": tag} if tag is not None else {}),
                                        "diag_settings_hash": settings, "diag_message_hashes": [first, "f" * 16],
                                        "job": {"kind": "presubmit", "build": build, "pr": str(pr),
                                                "project": "p"}}))
@@ -315,6 +310,21 @@ class GateTest(unittest.TestCase):
         self.two_prs(root=CLUSTER_ROOT, agent="cluster-kube-agents-evals-13-seeded-d-us-central1-a")
         self.assertEqual(self.decide()[1]["reason"], G.NO_EVIDENCE)
 
+    def test_only_lines_tagged_with_a_listed_case_count(self):
+        # An untagged platform session (no card, no run) runs on every install and is never published.
+        for tag in (None, "run-1/other-case/1", "malformed", "run-1/probe a/1"):
+            with self.subTest(tag=tag):
+                self.setUp()
+                self.nightly()
+                self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, 5)], tag=tag)
+                self.presubmit(NOON - 2 * HOUR + 60, 102, [("platform", NEW_PLATFORM, 5)], tag=tag)
+                self.assertEqual(self.decide()[1]["reason"], G.NO_EVIDENCE)
+        self.setUp()
+        self.nightly()
+        self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, 5)], tag="run-1/probe-b/2")
+        self.presubmit(NOON - 2 * HOUR + 60, 102, [("platform", NEW_PLATFORM, 5)], tag="run-9/probe-a/3")
+        self.assertEqual(self.decide()[1]["reason"], G.NEW_ROOT)
+
     def test_runs_that_started_before_the_newest_recording_are_not_read(self):
         self.nightly(created=NOON - 3 * HOUR)
         self.two_prs(start=NOON - 3 * HOUR - 120)
@@ -334,7 +344,7 @@ class GateTest(unittest.TestCase):
     def test_lines_of_another_build_or_kind_or_without_a_pull_request_are_skipped(self):
         self.nightly()
         build = self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, 5)])
-        line = {"event": "replay_shadow_request", "eval_agent": "platform;card",
+        line = {"event": "replay_shadow_request", "eval_agent": "platform;card", "eval_run": "r/probe-a/1",
                 "diag_settings_hash": NEW_PLATFORM[:64], "diag_message_hashes": [NEW_PLATFORM[65:]]}
         planted = []
         for job in ({"kind": "presubmit", "build": "1" * 19, "pr": "102"},
@@ -405,6 +415,18 @@ class GateTest(unittest.TestCase):
                 self.assertEqual((status, summary["trigger"], summary["reason"], summary["error"]),
                                  (1, False, G.ERROR, expected))
                 self.assertEqual(self.claims(), [])
+
+    def test_a_segment_the_copy_did_not_bring_is_an_error(self):
+        self.nightly()
+        self.two_prs()
+
+        def copy_nothing(kind, cmd, timeout, input=None, env=None):
+            if kind == "read_segments":
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            return self.buckets(kind, cmd, timeout, input=input, env=env)
+
+        status, summary = self.decide(run=copy_nothing)
+        self.assertEqual((status, summary["trigger"], summary["error"]), (1, False, "read_segments_failed_missing"))
 
     def test_a_timed_out_call_is_an_error(self):
         self.buckets.fail["list_claims"] = None
