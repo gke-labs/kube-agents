@@ -174,7 +174,9 @@ The adapter's per-tool line is the one line for a tool call. The hooks design
 (`profile-worker-hooks.md`) owns its source and its fields; the telemetry design
 ([`profile-pod-telemetry.md`](profile-pod-telemetry.md)) owns its task keys and how it ships.
 This line is the trail of the telemetry design, and the adapter copies no activity entry to
-stderr.
+stderr. Beside the fields of rows 2 and 3, the start line and the end line each carry the task keys
+of the task's logger and the key `reportedBy` with the value `worker`, which labels the line as
+the worker's own word.
 
 What the drivers get. The core-agent driver and the adapter have it; the
 Antigravity driver, an experimental and internal-only path, does not have it:

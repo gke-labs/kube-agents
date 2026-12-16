@@ -3371,7 +3371,9 @@ def executable_refusal_message(role: str, executable: str) -> str:
 #     change up for review, each further gated in `_dispatch_vcs_post` on the
 #     task credential's permit (PROFILE_PERMIT_GATED_VCS_VERBS).
 #
-# Left out: `snapshot` (reads repositories this install does not manage),
+# Left out: `snapshot` (not granted: `_dispatch_vcs_post` would hold it to a
+# managed repository for this role, or to a project repository for the
+# planner's profile, vcs_snapshot_is_managed_only and project_read_refusal),
 # `capabilities` (not granted: `_dispatch_vcs_post` would hold it to the managed
 # list for this role, vcs_verb_asks_managed_list), and every other write --
 # comments, closes, labels, issues, acknowledgements and `branch-delete`. None
@@ -3446,6 +3448,35 @@ def vcs_verb_asks_managed_list(role: str, verb: str) -> bool:
     the profile role's set; that set holds none.
     """
     return role == CALLER_ROLE_PROFILE or verb not in vcs_broker.UNGATED_VERBS
+
+
+# The one role-selected verb that `_dispatch_vcs_post` holds to a managed
+# repository for some roles, and what each of those roles is told when the
+# source of the snapshot is outside the host table. The curator's text is the
+# one it had.
+SNAPSHOT_VERB = "snapshot"
+SNAPSHOT_MANAGED_ONLY_REFUSALS: Mapping[str, str] = types.MappingProxyType({
+    CALLER_ROLE_CURATOR: "the curator caller may snapshot only managed repositories",
+    CALLER_ROLE_PROFILE: "a profile caller may snapshot only managed repositories",
+})
+
+
+def vcs_snapshot_is_managed_only(role: str, verb: str) -> bool:
+    """Whether ``_dispatch_vcs_post`` holds ``verb`` to a managed repository for ``role``.
+
+    ``snapshot`` is role-selected (``vcs_broker.ROLE_SELECTED_VERBS``): for the
+    shell it reads a repository that nobody registered. The dispatch holds it
+    for two roles: it refuses a ``snapshot`` whose source is outside the host
+    table, and it sends the rest on the resolve path, where the project gate
+    answers for a project repository (``project_read_refusal``) and the
+    managed list for each other one. The two roles are the curator, whose
+    rule this is, and the profile role. The answer is no for each other role,
+    and for each other verb whatever the role, so a role-selected verb that is
+    added later is not held by this answer. ``_validate_role_vcs_verbs`` asks
+    this at import for each role-selected verb in the profile role's set; that
+    set holds none.
+    """
+    return verb == SNAPSHOT_VERB and role in SNAPSHOT_MANAGED_ONLY_REFUSALS
 
 
 # The entries of the Cloud API relay that the profile check passes
@@ -3681,14 +3712,32 @@ UNATTENDED_WRITE_LABEL_TEXT_REFUSAL = (
     "on this forge a comment or a description can set a label, so no label is the broker's "
     "alone, and a repository there never takes a write under the unattended write permit"
 )
+# The forge kinds whose repositories can take a write under the unattended
+# write permit, each by the name of its adapter class. The list is a rule
+# beside the two forge rules of row 13 of
+# docs/designs/unattended-write-permit.md, from the security approver's
+# answers on which kinds get the permit: a kind that is not here is refused,
+# also one that has an adapter in this image and where no text sets a label.
+# It holds GitHub only. Row 13 says of the merge label "This holds on GitHub
+# and Gitea". Gitea is off the list all the same, by the security approver's
+# answer: row 8 asks the broker to read if a proposal "is armed by the
+# forge's own auto-merge", and Gitea stays off until a Gitea release has a
+# field for that state. Another kind joins the list when the rules of rows 8
+# and 13 of the design are shown to hold there.
+UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github"})
+UNATTENDED_WRITE_FORGE_KIND_REFUSAL = (
+    "the unattended write permit is only for a repository on a kind of forge that is on the "
+    "broker's list for the permit, and the forge of this repository is of another kind"
+)
 
 
 def unattended_write_forge_refusal(forge: Any) -> str | None:
     """Why a repository on ``forge`` takes no write under the unattended write permit, or None.
 
-    The forge half of row 13 of docs/designs/unattended-write-permit.md, two
-    rules that read the forge of the repository and nothing else: no table, no
-    opt-in, no trigger.
+    Three rules that read the forge of the repository and nothing else: no
+    table, no opt-in, no trigger. The first two are the forge half of row 13
+    of docs/designs/unattended-write-permit.md. The third is the broker's
+    list of forge kinds for the permit.
 
     The broker refuses a forge kind that it does not know. A kind that it
     knows is one of the adapter classes this image ships
@@ -3696,15 +3745,25 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
     provider to. So the class of ``forge`` must be one of them, exactly: a
     stub for a host that the install has no credential for, a stand-in, a
     subclass and no forge at all are refused. The class is compared by
-    identity. The rule is necessary because a
-    stub has the base class's answer to the next one. It comes first so that
-    an object with no such attribute gets a refusal and not an AttributeError.
+    identity. The rule is necessary because a subclass of an adapter of the
+    list has its parent's name and can give its own answer to the label
+    question, so the two later rules can pass it. It is also the rule that
+    answers for a stub. It comes first so that an object with no such
+    attribute gets a refusal and not an AttributeError.
 
     The broker refuses a forge where text can set a label
     (``text_sets_labels``, the attribute that the label rules of
     ``vcs_broker`` read). There a line in a proposal's body sets a label
     under the install's credential, so no label is the broker's alone. Only
     the answer ``False`` passes; an answer that is no plain "no" refuses.
+
+    The broker refuses a forge kind that is not on its list for the permit
+    (``UNATTENDED_WRITE_FORGE_KINDS``). The kind is the ``name`` of the class
+    of ``forge``, which the first rule holds to an adapter class: a name that
+    an object gives itself does not count. An adapter of the image whose kind
+    is not on the list gets a refusal for each answer to the label question:
+    this one for a plain "no", and the one of the label rule for each other
+    answer.
 
     Row 13 also names the command bots of a repository. That is a rule on the
     repository, not on its forge, and it is not decided here.
@@ -3718,6 +3777,8 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
         return UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL
     if forge.text_sets_labels is not False:
         return UNATTENDED_WRITE_LABEL_TEXT_REFUSAL
+    if type(forge).name not in UNATTENDED_WRITE_FORGE_KINDS:
+        return UNATTENDED_WRITE_FORGE_KIND_REFUSAL
     return None
 
 
@@ -4050,6 +4111,7 @@ def _validate_role_vcs_verbs(
     gated: frozenset[str] = PROFILE_PERMIT_GATED_VCS_VERBS,
     owned: frozenset[str] = PROFILE_OWNERSHIP_GATED_VCS_VERBS,
     asks_managed_list: Callable[[str, str], bool] = vcs_verb_asks_managed_list,
+    managed_only: Callable[[str, str], bool] = vcs_snapshot_is_managed_only,
 ) -> None:
     """Refuse a ``ROLE_VCS_VERBS`` entry that is not what it appears to be.
 
@@ -4062,8 +4124,11 @@ def _validate_role_vcs_verbs(
     profile entry may hold a verb that the managed list does not gate
     (``vcs_broker.UNGATED_VERBS``) only while ``asks_managed_list``, the
     question ``_dispatch_vcs_post`` asks before it resolves a repository, says
-    yes for that role and verb. Raised at import, as `_validate_route_roles`
-    is, so a mis-edit is a red test.
+    yes for that role and verb. It may hold a role-selected verb
+    (``vcs_broker.ROLE_SELECTED_VERBS``) only while ``managed_only``, the
+    question the dispatch asks before it reads a snapshot's source, says yes
+    for that role and verb. Raised at import, as `_validate_route_roles` is,
+    so a mis-edit is a red test.
     """
     for role, verbs in table.items():
         if role not in CALLER_ROLES:
@@ -4108,10 +4173,10 @@ def _validate_role_vcs_verbs(
     # A role-selected verb reads repositories nobody registered and clones into
     # the broker on the caller's say-so, which is wider than a read of a managed
     # repository. An ungated verb skips the managed list altogether for the MCP
-    # role; the check after this one holds the profile role's.
+    # role. The two checks after this one hold the profile role's verbs of
+    # these two kinds.
     for role, wider in (
         (CALLER_ROLE_MCP, vcs_broker.ROLE_SELECTED_VERBS | vcs_broker.UNGATED_VERBS),
-        (CALLER_ROLE_PROFILE, vcs_broker.ROLE_SELECTED_VERBS),
     ):
         unlisted = table.get(role, frozenset()) & wider
         if unlisted:
@@ -4133,6 +4198,20 @@ def _validate_role_vcs_verbs(
         raise ValueError(
             f"ROLE_VCS_VERBS[{CALLER_ROLE_PROFILE!r}]: {', '.join(unheld)} is not held to the "
             "managed list for the profile role (vcs_verb_asks_managed_list)"
+        )
+    # A role-selected verb in the profile role's set, in the same form: it may
+    # be there only while `managed_only`, the question `_dispatch_vcs_post` asks
+    # before it reads a snapshot's source, says yes for the role and verb. The
+    # conformance row of that hold is the guard of the call site in the dispatch.
+    unheld_selected = sorted(
+        verb
+        for verb in table.get(CALLER_ROLE_PROFILE, frozenset()) & vcs_broker.ROLE_SELECTED_VERBS
+        if not managed_only(CALLER_ROLE_PROFILE, verb)
+    )
+    if unheld_selected:
+        raise ValueError(
+            f"ROLE_VCS_VERBS[{CALLER_ROLE_PROFILE!r}]: {', '.join(unheld_selected)} is not held to a "
+            "managed repository for the profile role (vcs_snapshot_is_managed_only)"
         )
 
 
@@ -25268,17 +25347,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     batch_refusal = self._batch_repositories_answer(verb, role, payload)
                     if batch_refusal is not None:
                         return batch_refusal
-                role_selected = verb in vcs_broker.ROLE_SELECTED_VERBS and role != CALLER_ROLE_CURATOR
+                managed_only = vcs_snapshot_is_managed_only(role, verb)
+                role_selected = (
+                    verb in vcs_broker.ROLE_SELECTED_VERBS and role != CALLER_ROLE_CURATOR and not managed_only
+                )
                 named, outside = payload.get("repository"), None
                 if role_selected:
                     named, outside = self.vcs.snapshot_source(named)
-                elif verb == "snapshot" and role == CALLER_ROLE_CURATOR:
+                elif managed_only:
                     named, outside = self.vcs.snapshot_source(named)
                     if outside is not None:
                         self._json(
                             HTTPStatus.FORBIDDEN,
                             {
-                                "error": "the curator caller may snapshot only managed repositories",
+                                "error": SNAPSHOT_MANAGED_ONLY_REFUSALS[role],
                                 "code": "REPOSITORY_NOT_MANAGED",
                             },
                         )

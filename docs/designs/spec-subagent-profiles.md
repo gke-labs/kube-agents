@@ -318,7 +318,9 @@ client library under it (envelopes, dedup, resilience contract) is stage 1's.
 **Discovery.** The operator publishes an agent card to `a2a.agents.{profile}` when a
 profile lands and a tombstone when it is deleted, rendered from `description`. Deletion
 is finalizer-ordered: the tombstone publish precedes finalizer removal, and reconcile
-republishes the card whenever a live CR's directory entry is missing or tombstoned -
+republishes the card whenever a live CR's directory entry is missing or tombstoned,
+or is not the card the profile renders, including a card with a key the operator
+doesn't render (a newer operator's, left by a rollback; #9485) -
 level-triggered, so a crash on either side of a delete converges instead of leaving a
 stale card routing traffic to a profile that no longer exists. The chat
 front door's roster becomes a read of the directory stream instead of a listing of
@@ -476,9 +478,8 @@ What the operator renders per profile, as built (amended 10/6):
     name: `refs/heads/...` and `heads/...` are refused, because `publish` pushes the name as
     given. A credential that cannot name its login is refused where a login is compared: on
     `proposal-update`, and on a `publish` onto a branch that carries open proposals.
-    The shell keeps its own, weaker `advance` bar. Every other verb is refused: `snapshot`,
-    which reads repositories that the install does not manage, `capabilities`, which is not in
-    the profile's set, and every other write, `branch-delete`
+    The shell keeps its own, weaker `advance` bar. Every other verb is refused: `snapshot` and
+    `capabilities`, which are not in the profile's set, and every other write, `branch-delete`
     among them. The shim sends the credential on these calls as it does on an exec. Known
     limits: a task that names no cluster gets no targeted `proxyToken` (at most a report
     credential, which the broker refuses here unless its table lists the run's schedule on its
