@@ -709,9 +709,8 @@ test-python: ## Run every Python unit-test file in PYTHON_TEST_FILES, the operat
 # which is what lets one run serve as both the verdict and the meter. CI's
 # shard jobs set it, and the required job sets it again on coverage-merge over
 # the shards' joined lists, so the verdict and the number come from one execution
-# rather than a measured run beside an unmeasured one on the same interpreter;
-# the one other run of the sweep in CI is on the agent image's Python, which is
-# a different question, not a second meter. The default stays 0 because
+# rather than a measured run beside an unmeasured one on the same interpreter.
+# The default stays 0 because
 # a local run against a tree with known-red files should still print a
 # total. The failing list travels through a file because each recipe line is its
 # own shell: the sweep leaves `$$failed` set in the shell that called it, and

@@ -29,16 +29,14 @@ misplaced test look fine.
 
 Some of those rows carry a footnote that matters more than the row.
 
-**`make test-python` runs in CI on two interpreters.** `python-tests.yml` runs it under
-coverage on `.python-version`, CI's Python, as five shard jobs whose results the required job
-joins (`PYTHON_TEST_SHARD`, `make coverage-merge`), and a second, non-required job runs it plain on
+**`make test-python` runs in CI on the Python of the platform agent image.** `python-tests.yml` runs
+it under coverage on `.python-version`, as five shard jobs whose results the required job joins
+(`PYTHON_TEST_SHARD`, `make coverage-merge`). `.python-version` holds the same version as
 `.agent-python-version`, the Python inside the platform agent image, where `agents/platform/scripts`,
-`deploy/shared` and the agent plugins execute. The credential broker is the exception: it runs the
-same scripts in the `credential-proxy` image, on that image's own Python and pinned packages
-(`deploy/docker/credential-proxy-requirements.txt`), and neither job runs on that interpreter. A suite that passes on one and not the other is the
-second job's whole purpose; it replaced two workflows that ran only `tests/` and the plugin suites
-on that interpreter. It is not a required check, so it holds no merge, but a red on `main` fails the
-workflow run and files a main-broken issue like any other job in it. `python-tests-pool.yml` runs
+`deploy/shared` and the agent plugins execute; `tests/test_python_versions_agree.py` fails when the
+two files differ. The credential broker is the exception: it runs the same scripts in the
+`credential-proxy` image, on that image's own Python and pinned packages
+(`deploy/docker/credential-proxy-requirements.txt`), and no sweep runs on that interpreter. `python-tests-pool.yml` runs
 the five shards once more on the self-hosted runner pool, on CI's Python and for pull requests
 only; that copy gates nothing and measures the pool.
 
