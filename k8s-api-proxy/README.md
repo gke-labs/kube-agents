@@ -811,7 +811,7 @@ The proxy stops at startup, naming the flag, when:
 - `--partition-by-caller` is `partition` or `username` in a combination the paragraph above
   refuses.
 
-[`examples/`](examples/) holds two reference deployments for a sandbox runtime outside
+[`examples/`](examples/) holds three reference deployments for a sandbox runtime outside
 kube-agents. In [`examples/egress-gateway/`](examples/egress-gateway/), one Deployment serves every
 tenant: the runtime's egress gateway injects a signed token per sandbox, the proxy verifies it with
 `--auth-mode=jwt` and separates tenants in its cache with `--partition-by-caller=partition`, and
@@ -820,10 +820,16 @@ the gateway rule share, and the NetworkPolicy that admits the gateway's pods; it
 `requestheader` flags for a gateway that authenticates with its own certificate instead. In
 [`examples/local-bridge/`](examples/local-bridge/), one process per sandbox listens on loopback
 with `--auth-mode=none` and forwards to a local `--upstream-url`.
-`pkg/proxyserver/examples_test.go` builds the binary's handler from the container `args` in the
-manifests, from the fenced flag blocks in the two example READMEs and from the two command
-blocks above, so an unknown flag or a refused combination there fails the module's tests; flags
-named in prose are not checked.
+[`examples/agent-substrate/`](examples/agent-substrate/) is the egress gateway deployment for one
+runtime, Agent Substrate (and AX on it): the `--jwt-*` flags that match its actor token and the
+egress rule that injects it. `pkg/proxyserver/agent_substrate_test.go` checks it: it sends the
+handler built from that manifest's `args` the tokens Substrate documents, and holds the README's
+argument list, the AX Gateway's atespace and the manifest's RBAC, ServiceAccount, ports, probes,
+selectors and issuer trust bundle to what the example states.
+`pkg/proxyserver/examples_test.go` builds the binary's handler from the container `args` in every
+manifest under `examples/`, from the fenced flag blocks in `examples/egress-gateway/README.md` and
+`examples/local-bridge/README.md` and from the two command blocks above, so an unknown flag or a
+refused combination there fails the module's tests; flags named in prose are not checked.
 
 It is a self-contained Go module. Run its checks from this directory:
 

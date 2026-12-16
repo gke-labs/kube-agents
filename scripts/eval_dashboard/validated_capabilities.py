@@ -216,12 +216,12 @@ def read_field(newest: dict, now: datetime.datetime, repo_root: pathlib.Path, ru
         vcl.fetch(lane_dir, release, not_before, runner=runner)
         builds = vcl.read_lane(lane_dir)
     listed = vcl.validated_list(builds, release)
-    of_release = [b for b in builds if b.release == release]
+    of_release = vcl.builds_of(builds, release)
     cases = sorted({case for b in of_release for case in b.cases})
     return {
         FIELD_RELEASE: release,
         FIELD_COMMIT: listed[vcl.OUT_COMMIT],
-        FIELD_BUILDS: listed[vcl.OUT_BUILDS],
+        FIELD_BUILDS: [b.build for b in of_release],
         FIELD_NEWEST_BUILDS: newest,
         FIELD_PARTS: {job: found[0] if found else None for job, found in named.items()},
         FIELD_READ_AT: _iso_utc(now),

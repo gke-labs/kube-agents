@@ -318,7 +318,7 @@ func TestABatchThatFailsPartwayLeavesNoChain(t *testing.T) {
 		t.Fatalf("the withdrawn child is still indexed: %q %v", key, err)
 	}
 	// It wrote an ingress line, so it gets a terminal line too.
-	waitFor(t, "the withdrawn child's terminal line", loggedContaining(r, "task terminal", "taskId="+first.TaskID, "state=canceled", "reason="+reasonBatchWithdrawn))
+	waitFor(t, "the withdrawn child's terminal line", loggedContaining(r, "task terminal", " task="+first.TaskID, "state=canceled", "reason="+reasonBatchWithdrawn))
 	// The child that did reach the bus is told to stop, so nothing runs
 	// for a request the record no longer holds.
 	waitFor(t, "a cancel for the first child", func() bool {

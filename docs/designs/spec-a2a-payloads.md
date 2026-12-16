@@ -1136,7 +1136,11 @@ can't be read, gets an empty page with a known `count` of 0.
   reports it as `ScopeClustersListed=False/TooLarge`, and the gateway logs it once per document. The
   map's entries are read one by one, as the publisher reads a previous document's: an entry that
   isn't whole (an `at` not in the publisher's time format, a pair that isn't two strings) is left
-  out, and its project reads as one no probe has listed.
+  out, and its project reads as one no probe has listed. Since #9662 the map is read from the
+  cluster listings' own ConfigMap (`A2A_SCOPE_CLUSTERS_CONFIGMAP`) when the document's `clustersRef`
+  names it for this run and the gzip bytes' sha256 matches. A listing the gateway can't read, can't
+  trust or isn't allowed to read falls back to the document's own map, and is logged once per
+  document.
 - `unlistedProjects` names the projects in scope whose clusters no map entry carries, "listed
   elsewhere": a member no probe has listed yet, and, from a publisher that predates #7107, an
   explicitly declared project and the management project, which it never probes (from #7107 the
@@ -1188,13 +1192,18 @@ pod, where every opening typed turn carries the newest; a report the gateway sto
 bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). A click on a choice button that
 opens a turn in a chat thread carries the report kept as the message the click was made on, or no
-part, whatever the thread's newest is, on either route; the gateway reads its memory alone for a
-click, since a stored report names no message. With no report kept as that message, a click whose
+part, whatever the thread's newest is, on either route; the gateway reads its memory alone for
+such a click, since a stored report names no message. A click through the inject door names a
+root (`replyTo`, which the door sets from the clicked planted report) and carries the report
+kept on that root. With no report kept as that message, a click whose
 text is a fixed option reply opens a turn on the platform route alone: the turn carries no part, and
 the bridge looks the report up; with none stored for the thread the turn carries the fixed option
 reply alone. On the session route the gateway opens no turn for that click and says so in the thread
 (`spec-chatops-gateway.md`, "Proactive posts"): it opens the turn of an option click there only
-when it finds the report of the clicked message kept as the click arrives. The hermes-bridge (the platform route, the install's default) frames
+when it finds the report of the clicked message kept as the click arrives. A click through the
+inject door on a plant that the plant route no longer keeps has a fixed option reply as its text
+and no report kept on its root: its turn opens on the platform route with no part, and on the
+session route the gateway opens no turn for it. The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
 (`a2a/docs/hermes-bridge.md`); the a2a-worker (the session route) frames it the same way
 (`lib.FrameReport`) on the task's opening prompt. `text` is at most 64 KiB
