@@ -386,3 +386,29 @@ func TestSARoleWatchRendersOnlyInTheReleaseNamespace(t *testing.T) {
 		t.Fatal("another row that sets the gate rendered")
 	}
 }
+
+// The renderer deletes a withheld sa-role-watch row before its other reads and writes, so a
+// failing schedule list or a failing update of another row doesn't leave it.
+func TestTheRendererDeletesAWithheldRowBeforeItsOtherWrites(t *testing.T) {
+	for name, fail := range map[string]func(string, client.Object) error{
+		"the list fails":               stageBoom("", "list"),
+		"a fleet-audit update fails":   stageBoom(complianceAuditCanaryName, "update"),
+		"the fleet-audit profile read": stageBoom(fleetAuditProfileName, "get"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			agent := brokerPodAgent()
+			drifted := ownedSARoleWatchSchedule(t, agent)
+			drifted.Name = complianceAuditCanaryName
+			drifted.Spec.Script = ""
+			drifted.Spec.Prompt = "drifted"
+			fleet := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: fleetAuditProfileName, Namespace: agent.Namespace}}
+			r, cl := withdrawRig(t, agent, fail, failingHelpersProfile(agent.Namespace), drifted, fleet)
+			if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err == nil {
+				t.Fatal("the renderer didn't fail, so this didn't test a failing pass")
+			}
+			if scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName) != nil {
+				t.Fatalf("the withheld row survived a renderer pass where %s", name)
+			}
+		})
+	}
+}
