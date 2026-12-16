@@ -38,6 +38,7 @@ const (
 	migratedJobIDAnno                 = "kubeagents.x-k8s.io/migrated-job-id"
 	agentScheduleMigratedPausedAnno   = "kubeagents.x-k8s.io/migrated-paused"
 	agentScheduleMigratedTimezoneAnno = "kubeagents.x-k8s.io/migrated-timezone"
+	agentScheduleMigratedDeliverAnno  = "kubeagents.x-k8s.io/migrated-deliver"
 	provenanceImportSA                = "kube-agents-cron-migrate"
 	provenanceCreateRefuse            = "only the operator may create an AgentSchedule carrying kubeagents.x-k8s.io/migrated-from"
 	provenanceUpdateRefuse            = "are fixed when it is created"
@@ -249,8 +250,8 @@ func TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed(t *testing.T) {
 	// zone): only the operator sets them, on create, and no update, the
 	// operator's included, adds, removes or changes them. A migrated schedule
 	// carrying one runs only once adopted, so stripping it must be refused.
-	const waitRefuse = "migrated-paused and migrated-timezone are set only by the operator"
-	for _, k := range []string{agentScheduleMigratedPausedAnno, agentScheduleMigratedTimezoneAnno} {
+	const waitRefuse = "migrated-paused, migrated-timezone and migrated-deliver are set only by the operator"
+	for _, k := range []string{agentScheduleMigratedPausedAnno, agentScheduleMigratedTimezoneAnno, agentScheduleMigratedDeliverAnno} {
 		refused(writer.Create(ctx, schedule("w-wait", nil, map[string]string{k: "x"}, true)), waitRefuse, "another writer's create with "+k)
 		refused(importJob.Create(ctx, schedule("j-wait", nil, map[string]string{k: "x"}, true)), waitRefuse, "a ServiceAccount named like the import's creating with "+k)
 		l, a := both()
@@ -261,8 +262,8 @@ func TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed(t *testing.T) {
 		who    string
 		client client.Client
 	}{{"the operator", operator}, {"the import-named SA", importJob}, {"another writer", writer}, {"an admin", admin}} {
-		for _, name := range []string{"o-wait-paused", "o-wait-timezone"} {
-			k := map[string]string{"o-wait-paused": agentScheduleMigratedPausedAnno, "o-wait-timezone": agentScheduleMigratedTimezoneAnno}[name]
+		for _, name := range []string{"o-wait-paused", "o-wait-timezone", "o-wait-deliver"} {
+			k := map[string]string{"o-wait-paused": agentScheduleMigratedPausedAnno, "o-wait-timezone": agentScheduleMigratedTimezoneAnno, "o-wait-deliver": agentScheduleMigratedDeliverAnno}[name]
 			s := get(c.client, name)
 			delete(s.Annotations, k)
 			refused(c.client.Update(ctx, s), waitRefuse, c.who+" removing "+k)

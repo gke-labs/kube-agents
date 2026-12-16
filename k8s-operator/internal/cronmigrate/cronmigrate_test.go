@@ -256,6 +256,8 @@ func TestAPausedOrOtherTimeZoneJobIsSuspended(t *testing.T) {
 		{"state paused", withField(userJob, "state", `"paused"`), "", true},
 		{"paused_at set", withField(userJob, "paused_at", `"2026-12-01T00:00:00Z"`), "", true},
 		{"another time zone", userJob, "America/Toronto", true},
+		{"a delivery the CRD can't carry", withField(userJob, "deliver", `"telegram:12345"`), "", true},
+		{"delivery to the home channel", withField(userJob, "deliver", `"chat"`), "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := inputs(0)

@@ -353,6 +353,7 @@ func TestAMigratedJobThatWaitsForAdoptionIsNotAdmittedWhenResumed(t *testing.T) 
 	}{
 		{"paused in Hermes", MigratedPausedAnnotation, "true", "paused in Hermes"},
 		{"another time zone", MigratedTimezoneAnnotation, "America/Toronto", MigratedNonUTCReason},
+		{"a delivery that can't be carried over", MigratedDeliverAnnotation, "telegram:12345", `it delivered to "telegram:12345"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {

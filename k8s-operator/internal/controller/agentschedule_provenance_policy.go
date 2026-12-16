@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,21 +26,31 @@ const (
 )
 
 // The import's annotations for a job that waits for a person: one paused in
-// Hermes, and one whose schedule was read in a time zone other than UTC
-// (AgentSchedule has none, #10035). Neither runs until adopted
+// Hermes, one whose schedule was read in a time zone other than UTC
+// (AgentSchedule has none, #10035), and one whose delivery the CRD's chat and
+// local modes can't carry faithfully (its value is the original target). Neither runs until adopted
 // (migratedWaitsForAdoption), whatever its spec.suspend says; the provenance
 // policy lets only the operator set them, on create, and nobody change them.
 const (
 	MigratedPausedAnnotation   = "kubeagents.x-k8s.io/migrated-paused"
 	MigratedTimezoneAnnotation = "kubeagents.x-k8s.io/migrated-timezone"
+	MigratedDeliverAnnotation  = "kubeagents.x-k8s.io/migrated-deliver"
 )
 
 // MigratedNonUTCReason is the one-line reason a migrated job whose Hermes
 // time zone isn't UTC waits, for wherever it is shown.
 const MigratedNonUTCReason = "its Hermes time zone isn't UTC; adopt it to run it"
 
+// MigratedDeliveryReason is the same for a job whose delivery can't be
+// carried over; the message adds the original target.
+const MigratedDeliveryReason = "its Hermes delivery target can't be carried over; adopt it to choose where it reports"
+
 // migratedPausedReason is the same for a job paused in Hermes.
 const migratedPausedReason = "it was paused in Hermes; adopt it to run it"
+
+// migratedDeliverShown bounds the original delivery target quoted in a
+// condition message: the value is the agent's to write.
+const migratedDeliverShown = 120
 
 // provenancePolicyEnforcementLag is how long after the provenance policy and
 // its binding are created that a schedule must have been created to count as
@@ -75,7 +86,7 @@ var agentScheduleProvenancePolicyVariables = [][2]string{
 	{"oldAnnotations", "request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"},
 	{"fromLabel", "'" + MigratedFromLabel + "'"},
 	{"jobAnnotation", "'" + MigratedJobIDAnnotation + "'"},
-	{"waitAnnotations", "['" + MigratedPausedAnnotation + "', '" + MigratedTimezoneAnnotation + "']"},
+	{"waitAnnotations", "['" + MigratedPausedAnnotation + "', '" + MigratedTimezoneAnnotation + "', '" + MigratedDeliverAnnotation + "']"},
 	{"marked", "variables.fromLabel in variables.newLabels || variables.jobAnnotation in variables.newAnnotations"},
 	{"wasMarked", "variables.fromLabel in variables.oldLabels || variables.jobAnnotation in variables.oldAnnotations"},
 	{"specChanged", "request.operation == 'UPDATE' && !(object.spec.all(k, k == 'suspend' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) && oldObject.spec.all(k, k == 'suspend' || k in object.spec))"},
@@ -181,6 +192,8 @@ func migratedWaitsForAdoption(sched *agentv1alpha1.AgentSchedule) string {
 	switch {
 	case sched.Annotations[MigratedTimezoneAnnotation] != "":
 		return MigratedNonUTCReason
+	case sched.Annotations[MigratedDeliverAnnotation] != "":
+		return MigratedDeliveryReason + " (it delivered to " + strconv.Quote(truncateForCondition(sched.Annotations[MigratedDeliverAnnotation], migratedDeliverShown)) + ")"
 	case sched.Annotations[MigratedPausedAnnotation] != "":
 		return migratedPausedReason
 	}

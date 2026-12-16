@@ -50,7 +50,7 @@ const (
 	JobIDAnnotation      = controller.MigratedJobIDAnnotation
 	JobNameAnnotation    = "kubeagents.x-k8s.io/migrated-job-name"
 	TimezoneAnnotation   = controller.MigratedTimezoneAnnotation
-	DeliverAnnotation    = "kubeagents.x-k8s.io/migrated-deliver"
+	DeliverAnnotation    = controller.MigratedDeliverAnnotation
 	PausedAnnotation     = controller.MigratedPausedAnnotation
 	DroppedAnnotation    = "kubeagents.x-k8s.io/migrated-dropped"
 	namePrefix           = "user-"
@@ -346,7 +346,8 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 	mode, deliverNote, original := deliveryMode(j.Deliver)
 	if deliverNote != "" {
 		annotations[DeliverAnnotation] = original
-		notes = append(notes, deliverNote)
+		notes = append(notes, deliverNote+", so it is suspended and runs only once adopted, choosing where it reports")
+		suspend = true
 	}
 	if paused(j) {
 		annotations[PausedAnnotation] = "true"
