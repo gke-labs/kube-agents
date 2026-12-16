@@ -607,10 +607,12 @@ Each release's packaging carries the newest passed build's list into its assets
 (`publish_validated_list.py carry`). It is red, and writes nothing, until every lane job's newest build
 that names a release names that one (the error names each job behind and the release it names, or none:
 wait for the next weekend's builds, or Rerun all six, since a weekday Rerun grades the newest GA release). It is
-also red when a lane build of that release began
-grading and did not finish (including one still running), a read failed, or a validated case id is one
-the carry would refuse (outside `[a-z0-9][a-z0-9-]*`); a Rerun after the build ends publishes, and a bad
-case id keeps it red until the lane grades a release in which the case is renamed. It fetches the tags first, so a release cut on a release line resolves. Until it runs green, releases carry the last list published. CI health watches it
+also red while a lane build of that release is running, when a read failed, when a job's newest build of
+that release evaluated no case (suite verdict `not_evaluated`; a newer build of it that grades clears it),
+or when a validated case id is one the carry would refuse (outside `[a-z0-9][a-z0-9-]*`), which keeps it red
+until the lane grades a release in which the case is renamed. A release with a lane build that began grading
+and did not finish (cut, stopped or partial) gets no list: grade a new release string instead by tagging the
+same commit, pointing the jobs' release input (`NEWEST_GA_TAG`) at it, and Rerunning all six on a weekday. It fetches the tags first, so a release cut on a release line resolves. Until it runs green, releases carry the last list published. CI health watches it
 like the lane's jobs.
 
 When the note fires, read the build in Deck first. The reds that are the lane's own: a rung 1 to 3

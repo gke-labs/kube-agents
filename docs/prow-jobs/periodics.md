@@ -749,10 +749,14 @@ build's artifacts. Each release's packaging (release-publish.yml, through
 package_release_bundle.sh) carries the newest passed build's list into its
 signed assets. It goes red, and writes nothing, until every lane job's
 newest build names that release (the error names the jobs behind), on
-anything the fetch or the write refuses, and on a validated case id the
-carry would refuse; a Rerun once the lane has caught up publishes then.
-A weekday lane Rerun grades the newest GA, so catching up takes the next
-weekend's builds or a Rerun of all six jobs. The reads are the ones
+anything the fetch or the write refuses, while a job's newest build of
+that release evaluated no case (not_evaluated), and on a validated case
+id the carry would refuse; a Rerun once the lane has caught up publishes
+then. A weekday lane Rerun grades the newest GA, so catching up takes the
+next weekend's builds or a Rerun of all six jobs. A release with a lane
+build that began grading and did not finish gets no list: tag the same
+commit as a new release, point NEWEST_GA_TAG at it, and Rerun all six on
+a weekday. The reads are the ones
 the lane jobs already make of the same bucket, and the only write is
 this build's own artifacts upload.
 ```

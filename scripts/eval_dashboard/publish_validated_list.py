@@ -8,9 +8,12 @@
         it (validated_capabilities_list write) to PATH, the job's artifacts directory. It writes
         nothing, and exits 1, until every lane job's newest build that names a release names that
         one, since a job yet to grade it would drop its cases from the list; on everything fetch or
-        write refuses: a lane build of the release that began grading and did not finish, a failed
-        read, a malformed release or commit; and on a validated case id the carry would refuse. A
-        rerun after the build ends publishes then.
+        write refuses: a lane build of the release still running or that began grading and did not
+        finish, a failed read, a malformed release or commit; while a job's newest build of the release
+        evaluated no case (its suite verdict is not_evaluated) until a newer build of it grades; and on
+        a validated case id the carry would refuse. A release with a lane build that began grading and
+        did not finish gets no list: grade a new release string instead (tag the same commit, point the
+        lane jobs' release input at it, and Rerun all six on a weekday).
 
     carry --release R --commit C --out PATH
         The release-publish workflow runs this before it signs a release's assets. A release's signed
@@ -54,6 +57,10 @@ LIST_FILE = "validated-capabilities.json"
 CASE_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 # The publish build a carry reads: one Prow recorded as passed.
 PUBLISHED_RESULT = "SUCCESS"
+# The suite verdict's outcome when the run graded no case, as hack/validated_capabilities_release.py names it
+# (hack/ is not importable from here; scripts/test_eval_dashboard_publish_validated_list.py pins the copy).
+VERDICT_KEY_OUTCOME = "outcome"
+VERDICT_NOT_EVALUATED = "not_evaluated"
 # A release tag's parts, for ordering: X.Y.Z, then a release candidate before its GA.
 RELEASE_PARTS_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-rc\.([0-9]+))?")
 
@@ -75,6 +82,7 @@ def publish(out: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT, runner=subpr
         staged = pathlib.Path(scratch) / LIST_FILE
         try:
             vcl.fetch(lane_dir, release, not_before, runner=runner)
+            _require_newest_builds_evaluated(lane_dir, release)
         except vcl.FetchError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
@@ -102,6 +110,21 @@ def _require_every_job_graded(release: str, named: dict[str, tuple[str, str] | N
     behind = [f"{job} (names {found[0] if found else 'none'})" for job, found in named.items() if not found or found[0] != release]
     if behind:
         raise vcl.FetchError(f"release {release} is not graded by every lane job yet; wait for or Rerun: {', '.join(behind)}")
+
+
+def _require_newest_builds_evaluated(lane_dir: pathlib.Path, release: str) -> None:
+    """FetchError when a lane job's newest build of the release graded no case.
+
+    Its cases would count only that job's older runs, so the list would be short while it looks
+    complete. A newer build of the release that grades them clears it.
+    """
+    for job_dir in sorted(p for p in lane_dir.iterdir() if p.is_dir()):
+        newest = max((p for p in job_dir.iterdir() if p.is_dir()), key=lambda p: int(p.name), default=None)
+        if newest is None:
+            continue
+        verdict = vcl._read_json(newest / vcl.VERDICT_FILE)
+        if isinstance(verdict, dict) and verdict.get(VERDICT_KEY_OUTCOME) == VERDICT_NOT_EVALUATED:
+            raise vcl.FetchError(f"build {newest.name} of {job_dir.name}, its newest of release {release}, evaluated no case; a newer build of {release} that grades its cases clears it")
 
 
 def _release_order(release: str) -> tuple[int, int, int, int, int]:

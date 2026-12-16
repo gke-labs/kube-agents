@@ -1,6 +1,7 @@
 """publish_validated_list: the validated list for the release the lane graded last, or nothing."""
 
 import contextlib
+import importlib.util
 import io
 import json
 import pathlib
@@ -32,6 +33,9 @@ OLDER_RELEASE = "0.9.0"
 # A release the lane is moving onto and the one it leaves, as a Rerun across a cut leaves them.
 NEWER_GA = "0.48.0"
 OLDER_GA = "0.47.0"
+# A suite verdict whose run graded no case (hack/ci-eval-pr.sh writes it when every case is infrastructure).
+VERDICT_NOT_EVALUATED = "not evaluated"
+REPO = pathlib.Path(__file__).resolve().parents[1]
 
 
 class FakeGit:
@@ -67,6 +71,7 @@ class PublishTest(unittest.TestCase):
             mock.patch.object(vcl, "LANE_JOBS", (JOB, OTHER_JOB)),
             mock.patch.object(vcl, "LOGS_ROOT", LOGS),
             mock.patch.object(tempfile, "tempdir", str(self.scratch)),
+            mock.patch.dict(lane.VERDICT_BODIES, {VERDICT_NOT_EVALUATED: json.dumps({"outcome": "not_evaluated"})}),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -216,12 +221,47 @@ class PublishTest(unittest.TestCase):
         self.assertIn("Bad_Case", self.stderr.getvalue())
         self.assertEqual(list(self.scratch.iterdir()), [])
 
+    def test_a_newest_build_of_the_release_that_evaluated_nothing_writes_nothing_and_the_last_list_stays_carried(self):
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        self.bucket.add(OTHER_JOB, 22, RELEASE, {"b": passes(10)}, verdict=VERDICT_NOT_EVALUATED)
+        self.assertEqual(self.publish(), 1)
+        self.assertNothingWritten()
+        message = self.stderr.getvalue()
+        self.assertIn(f"build 22 of {OTHER_JOB}", message)
+        self.assertNotIn(f"of {JOB}", message)
+        published = FakePublishBucket()
+        published.add(5, {**PUBLISHED, "release": OLDER_RELEASE, "graded_release": OLDER_RELEASE})
+        published.add(6, None, result="FAILURE")
+        carried = self.out.parent / "carried.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = pvl.main(["carry", "--release", CUT_RELEASE, "--commit", CUT_COMMIT, "--out", str(carried)], runner=published)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(carried.read_text())["graded_release"], OLDER_RELEASE)
+
+    def test_an_older_build_that_evaluated_nothing_is_cleared_by_a_newer_graded_build_of_the_release(self):
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        self.bucket.add(OTHER_JOB, 23, RELEASE, {"b": passes(10)})
+        self.bucket.add(OTHER_JOB, 22, RELEASE, verdict=VERDICT_NOT_EVALUATED)
+        self.assertEqual(self.publish(), 0)
+        self.assertEqual(json.loads(self.out.read_text())["cases"], ["a", "b"])
+
     def test_a_failed_listing_writes_nothing(self):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
         self.bucket.fail_ls.add(f"{LOGS}/{OTHER_JOB}/")
         self.assertEqual(self.publish(), 1)
         self.assertNothingWritten()
 
+
+
+class VerdictContractTest(unittest.TestCase):
+    """publish keeps its own copy of the release decider's not-evaluated verdict; it must match."""
+
+    def test_the_not_evaluated_verdict_matches_the_release_decider(self):
+        spec = importlib.util.spec_from_file_location("validated_capabilities_release", REPO / "hack" / "validated_capabilities_release.py")
+        decider = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(decider)
+        self.assertEqual(decider.VERDICT_ARTIFACT, f"{vcl.periodics.ARTIFACTS_DIR}/{vcl.VERDICT_FILE}")
+        self.assertEqual((pvl.VERDICT_KEY_OUTCOME, pvl.VERDICT_NOT_EVALUATED), (decider.VERDICT_KEY_OUTCOME, decider.VERDICT_NOT_EVALUATED))
 
 
 PUBLISH_JOB = "ci-kube-agents-validated-capabilities-publish"
