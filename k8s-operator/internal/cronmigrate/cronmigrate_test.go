@@ -565,3 +565,46 @@ func TestTheResultFitsATerminationMessage(t *testing.T) {
 		t.Errorf("result %d names, %d omitted", len(back.DifferingBuiltins), back.DifferingBuiltinsOmitted)
 	}
 }
+
+// A job created suspended for its time zone is named in the result, so the
+// operator can show it as waiting for adoption; one paused in UTC, or one
+// that was already there, is not.
+func TestTheResultNamesJobsSuspendedForTheirTimeZone(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(userJob, withField(withField(userJob, "id", `"paused-one"`), "enabled", `false`))))
+	cr := &fakeCreator{made: map[string]bool{}}
+	var out bytes.Buffer
+	code, res := Run(context.Background(), dir, inputs(0), "America/Toronto", cr, &out)
+	if code != 0 || res.Created != 2 {
+		t.Fatalf("code %d, result %+v:\n%s", code, res, out.String())
+	}
+	if len(res.SuspendedNonUTC) != 2 || res.SuspendedNonUTC[0] != "ops/nightly-drift" {
+		t.Fatalf("suspendedNonUTC = %v, want both jobs read in America/Toronto", res.SuspendedNonUTC)
+	}
+	if _, res = Run(context.Background(), dir, inputs(0), "America/Toronto", cr, &out); res.Existed != 2 || len(res.SuspendedNonUTC) != 0 {
+		t.Fatalf("a second run: %+v; nothing was created, so nothing is named", res)
+	}
+	utc := t.TempDir()
+	writeProfile(t, utc, "ops", string(jobsFileOf(withField(userJob, "enabled", `false`))))
+	if _, res = Run(context.Background(), utc, inputs(0), "", &fakeCreator{made: map[string]bool{}}, &out); res.Created != 1 || len(res.SuspendedNonUTC) != 0 {
+		t.Fatalf("a job paused in UTC: %+v", res)
+	}
+}
+
+// Both name lists shrink to fit, the longer first, and count what they drop.
+func TestTheResultFitsWithBothLists(t *testing.T) {
+	r := Result{Created: 1}
+	for i := 0; i < 300; i++ {
+		r.DifferingBuiltins = append(r.DifferingBuiltins, fmt.Sprintf("profile-%03d/some-long-built-in-job-id", i))
+		r.SuspendedNonUTC = append(r.SuspendedNonUTC, fmt.Sprintf("profile-%03d/some-long-local-job-id", i))
+	}
+	b := r.JSON()
+	var back Result
+	if err := json.Unmarshal(b, &back); err != nil || len(b) > resultMaxBytes {
+		t.Fatalf("%d bytes: %v", len(b), err)
+	}
+	if len(back.DifferingBuiltins)+back.DifferingBuiltinsOmitted != 300 || len(back.SuspendedNonUTC)+back.SuspendedNonUTCOmitted != 300 ||
+		len(back.SuspendedNonUTC) == 0 || len(back.DifferingBuiltins) == 0 {
+		t.Errorf("result: %d+%d differing, %d+%d suspended", len(back.DifferingBuiltins), back.DifferingBuiltinsOmitted, len(back.SuspendedNonUTC), back.SuspendedNonUTCOmitted)
+	}
+}

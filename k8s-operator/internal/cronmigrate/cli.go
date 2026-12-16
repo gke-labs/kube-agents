@@ -101,18 +101,34 @@ type Result struct {
 	DifferingBuiltins []string `json:"differingBuiltins,omitempty"`
 	// DifferingBuiltinsOmitted is how many names did not fit.
 	DifferingBuiltinsOmitted int `json:"differingBuiltinsOmitted,omitempty"`
+	// SuspendedNonUTC are the schedules created suspended because their
+	// Hermes time zone isn't UTC, as profile/job id: each waits for a person
+	// to adopt it (AgentSchedule has no time zone, #10035), so the operator
+	// names them where an admin looks for what still holds Hermes cron.
+	SuspendedNonUTC []string `json:"suspendedNonUTC,omitempty"`
+	// SuspendedNonUTCOmitted is how many names did not fit.
+	SuspendedNonUTCOmitted int `json:"suspendedNonUTCOmitted,omitempty"`
 }
 
+// SuspendedNonUTCReason is the one-line reason the operator shows beside
+// each SuspendedNonUTC name.
+const SuspendedNonUTCReason = "its Hermes time zone isn't UTC; adopt it to run it"
+
 // JSON is the Result within resultMaxBytes: names are dropped from the end
-// of the list, and counted, until it fits.
+// of the longer list, and counted, until it fits.
 func (r Result) JSON() []byte {
 	for {
 		b, _ := json.Marshal(r)
-		if len(b) <= resultMaxBytes || len(r.DifferingBuiltins) == 0 {
+		switch {
+		case len(b) <= resultMaxBytes || len(r.DifferingBuiltins)+len(r.SuspendedNonUTC) == 0:
 			return b
+		case len(r.SuspendedNonUTC) > len(r.DifferingBuiltins):
+			r.SuspendedNonUTC = r.SuspendedNonUTC[:len(r.SuspendedNonUTC)-1]
+			r.SuspendedNonUTCOmitted++
+		default:
+			r.DifferingBuiltins = r.DifferingBuiltins[:len(r.DifferingBuiltins)-1]
+			r.DifferingBuiltinsOmitted++
 		}
-		r.DifferingBuiltins = r.DifferingBuiltins[:len(r.DifferingBuiltins)-1]
-		r.DifferingBuiltinsOmitted++
 	}
 }
 
@@ -160,6 +176,9 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		case err == nil:
 			room--
 			res.Created++
+			if o.Schedule.Spec.Suspend && o.Schedule.Annotations[TimezoneAnnotation] != "" {
+				res.SuspendedNonUTC = append(res.SuspendedNonUTC, o.Profile+"/"+o.JobID)
+			}
 			state := "runs at its profile's unattended tier"
 			if o.Schedule.Spec.Suspend {
 				state = "suspended: see its notes"
