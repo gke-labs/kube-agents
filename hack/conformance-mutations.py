@@ -789,8 +789,8 @@ MUTATIONS: list[Mutation] = [
         ('        if unlisted:\n            raise ValueError(\n',
          '        if False:\n            raise ValueError(\n'),
         "test_A3_the_import_checks_refuse_a_table_that_widens_the_profile_role",
-        "let snapshot into the profile verb set, and snapshot or capabilities "
-        "into the MCP one, since both are reads",
+        "let snapshot or capabilities into the MCP verb set, since both are "
+        "reads",
     ),
     Mutation(
         "A3-profile-ungated-verb-needs-no-hold",
@@ -804,6 +804,17 @@ MUTATIONS: list[Mutation] = [
         "function says no",
     ),
     Mutation(
+        "A3-profile-role-selected-verb-needs-no-hold",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if unheld_selected:\n        raise ValueError(\n',
+         '    if False:\n        raise ValueError(\n'),
+        "test_A3_the_import_checks_refuse_a_table_that_widens_the_profile_role",
+        "stop asking at import whether vcs_snapshot_is_managed_only says yes "
+        "for a role-selected verb of the profile set, since the dispatch has "
+        "its own row -- snapshot can then be in the profile set after the "
+        "function says no",
+    ),
+    Mutation(
         "A3-profile-capabilities-skips-the-managed-list",
         "agents/platform/scripts/credential_proxy.py",
         ('                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch and not every_managed\n',
@@ -813,6 +824,17 @@ MUTATIONS: list[Mutation] = [
         "did before, since capabilities spends no credential -- with the verb "
         "in the profile set, a profile task then learns what the install "
         "serves for any repository the registry knows",
+    ),
+    Mutation(
+        "A3-profile-snapshot-reads-a-repository-nobody-registered",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                managed_only = vcs_snapshot_is_managed_only(role, verb)\n',
+         '                managed_only = verb == SNAPSHOT_VERB and role == CALLER_ROLE_CURATOR\n'),
+        "test_A3_a_profile_callers_snapshot_is_held_to_a_managed_repository",
+        "hold snapshot for the curator alone again, as the dispatch did "
+        "before, since snapshot is a read -- with the verb in the profile "
+        "set, a profile task then reads a repository that nobody registered, "
+        "and one outside the host table",
     ),
     Mutation(
         "A3-route-roles-as-a-string",
@@ -847,16 +869,18 @@ MUTATIONS: list[Mutation] = [
         ("    if forge.text_sets_labels is not False:\n", "    if forge.text_sets_labels:\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
         "read the label answer of a forge for its truth, the usual form of such "
-        "a test. An adapter whose answer is absent or empty then passes as one "
-        "that says no",
+        "a test. An adapter of the list whose answer is absent or empty then "
+        "passes as one that says no",
     ),
     Mutation(
         "A3-unattended-permit-for-an-unknown-forge-kind",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not any(type(forge) is cls for cls in providers.AVAILABLE):\n", "    if False:\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
-        "leave the kind of the forge to the label question alone. A stub for a "
-        "host with no credential has the base class's answer to it, and passes",
+        "leave the kind of the forge to the two later rules. A subclass of an "
+        "adapter of the list then passes with its own answer to the label "
+        "question, and a stub for a host with no credential gets the answer of "
+        "the list, not of this rule",
     ),
     Mutation(
         "A3-unattended-permit-for-a-subclass-of-a-known-forge",
@@ -876,6 +900,44 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
         "compare the class of the forge with `in`, the short form of a "
         "membership test, where the rule compares by identity",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-a-forge-kind-off-the-list",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge).name not in UNATTENDED_WRITE_FORGE_KINDS:\n", "    if False:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list",
+        "drop the list from the forge rule of the unattended permit, as it was "
+        "when each adapter with a plain no to the label question passed. A "
+        "kind that nobody has shown the rules of the design to hold on passes",
+    ),
+    Mutation(
+        "A3-unattended-permit-list-with-one-more-forge-kind",
+        "agents/platform/scripts/credential_proxy.py",
+        ('UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github"})\n',
+         'UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github", "gitea"})\n'),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list",
+        "put a second kind on the list of the unattended permit, as a change "
+        "would that takes an adapter of the image for a kind that is shown",
+    ),
+    Mutation(
+        "A3-unattended-permit-kind-read-from-the-object",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge).name not in UNATTENDED_WRITE_FORGE_KINDS:\n",
+         "    if forge.name not in UNATTENDED_WRITE_FORGE_KINDS:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list",
+        "read the kind from the forge object, the usual form of an attribute "
+        "read. An object that gives itself the name of a kind of the list "
+        "then passes as that kind",
+    ),
+    Mutation(
+        "A3-unattended-permit-kind-matched-by-its-start",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge).name not in UNATTENDED_WRITE_FORGE_KINDS:\n",
+         "    if not type(forge).name.startswith(tuple(UNATTENDED_WRITE_FORGE_KINDS)):\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list",
+        "match the kind by the start of its name, as a rule would that takes "
+        "each adapter with a name of one family for one kind. A later adapter "
+        "whose name starts like a name of the list then passes",
     ),
     Mutation(
         "A3-unattended-permit-codeowners-names-the-login",
@@ -946,10 +1008,18 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-codeowners-forge-class-compared-with-in",
         "agents/platform/scripts/vcs_broker.py",
-        ("        not any(type(forge) is cls for cls in AVAILABLE)\n", "        type(forge) not in AVAILABLE\n"),
+        ("    if not any(forge_class is cls for cls in AVAILABLE):\n", "    if forge_class not in AVAILABLE:\n"),
         "test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login",
         "compare the class of the forge with `in`, the short form of a "
         "membership test, where the rule compares by identity",
+    ),
+    Mutation(
+        "A3-unattended-permit-codeowners-paths-read-from-the-object",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    paths = forge_class.codeowners_paths\n", '    paths = getattr(forge, "codeowners_paths", None)\n'),
+        "test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login",
+        "read the paths from the forge object with `getattr` and a default, "
+        "where the rule reads the paths of the adapter class",
     ),
     Mutation(
         "A3-no-merge-sender-a-merge-verb",
@@ -3183,6 +3253,94 @@ MUTATIONS: list[Mutation] = [
         "read an all-namespaces table's namespace as the row's kind, so a mixed listing of other kinds is withheld",
     ),
     Mutation(
+        "A3-compute-node-listings-unfiltered",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    elif any(words[:len(listing)] == listing for listing in NODE_LISTINGS):\n",
+         "    elif False:\n"),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "leave the Compute instance and instance group listings unfiltered, "
+        "so a session lists an excluded cluster's nodes by name",
+    ),
+    Mutation(
+        "A3-snapshot-listing-unfiltered",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    elif words[:len(SNAPSHOTS_LIST)] == SNAPSHOTS_LIST:\n",
+         "    elif False:\n"),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "leave the snapshot listing unfiltered, so snapshots of an excluded "
+        "cluster's node disks are listed",
+    ),
+    Mutation(
+        "A3-sole-tenant-node-listing-unfiltered",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    elif words[:len(SOLE_TENANT_NODES_LIST)] == SOLE_TENANT_NODES_LIST:\n",
+         "    elif False:\n"),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "leave the sole-tenant node listing unfiltered, so it names the "
+        "excluded cluster's nodes each one hosts",
+    ),
+    Mutation(
+        "A3-disk-listing-keeps-attached-disks",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("""LISTING_DISK_CLAUSE = 'NOT name~"{node}" AND NOT users~"/instances/{node_tail}"'""",
+         """LISTING_DISK_CLAUSE = 'NOT name~"{node}"'"""),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "drop a disk by its own name alone, so a data disk attached to an "
+        "excluded cluster's node is listed with the node in its users",
+    ),
+    Mutation(
+        "A3-snapshot-listing-matches-the-wrong-field",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("""LISTING_SNAPSHOT_CLAUSE = 'NOT sourceDisk~""",
+         """LISTING_SNAPSHOT_CLAUSE = 'NOT name~"""),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "match the snapshot's own name, which the caller chose, instead of its source disk",
+    ),
+    Mutation(
+        "A3-sole-tenant-listing-matches-the-wrong-field",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("""LISTING_SOLE_TENANT_CLAUSE = 'NOT instances~""",
+         """LISTING_SOLE_TENANT_CLAUSE = 'NOT name~"""),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "match the sole-tenant node's own name instead of the instances it hosts",
+    ),
+    Mutation(
+        "A3-asset-search-unfiltered",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    elif words[:len(ASSET_SEARCH)] == ASSET_SEARCH:\n",
+         "    elif False:\n"),
+        "test_A3_an_asset_search_leaves_out_an_excluded_cluster_and_its_nodes",
+        "leave the asset search unfiltered, so it returns an excluded cluster "
+        "and its nodes' resources",
+    ),
+    Mutation(
+        "A3-asset-search-keeps-the-nodes",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("""LISTING_ASSET_CLAUSE = 'NOT name~"/clusters/({names})(/|$)" AND NOT name~"{segment}"'""",
+         """LISTING_ASSET_CLAUSE = 'NOT name~"/clusters/({names})(/|$)"'"""),
+        "test_A3_an_asset_search_leaves_out_an_excluded_cluster_and_its_nodes",
+        "drop the node term from the asset search's clause, so the cluster "
+        "is left out and its nodes' Compute resources are not",
+    ),
+    Mutation(
+        "A3-listing-clause-not-passed-to-the-metadata-rule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                instance_metadata.check_argv(exec_argv, listing_clause)\n",
+         "                instance_metadata.check_argv(exec_argv)\n"),
+        "test_A3_a_node_listing_with_the_brokers_clause_passes_the_metadata_rule",
+        "judge the broker's own listing clause as the caller's filter, so an "
+        "excluded cluster refuses every session's instance listing",
+    ),
+    Mutation(
+        "A3-listing-clause-set-aside-by-pattern",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    if value == clause:\n",
+         "    if value.startswith(\"NOT name~\"):\n"),
+        "test_A3_a_node_listing_with_the_brokers_clause_passes_the_metadata_rule",
+        "set aside any filter shaped like a listing clause, not the one the "
+        "proxy recorded, so a caller's own name filter passes",
+    ),
+    Mutation(
         'A3-metadata-values-kept',
         'agents/platform/scripts/instance_metadata.py',
         ('    return REDACTED, 1\n',
@@ -3273,8 +3431,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-template-filter-loose',
         'agents/platform/scripts/instance_metadata.py',
-        ('    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.fullmatch(flags.get(FILTER_FLAG, "")):\n',
-         '    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.match(flags.get(FILTER_FLAG, "")):\n'),
+        ('    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.fullmatch(asked):\n',
+         '    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.match(asked):\n'),
         'test_A3_a_filter_sort_or_flatten_on_a_compute_read_is_refused',
         "admit a template filter that starts with a tag test and goes on to test metadata values",
     ),
@@ -3297,7 +3455,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-filter-oracle',
         'agents/platform/scripts/instance_metadata.py',
-        ('    if FILTER_FLAG in flags and flags[FILTER_FLAG] not in PINNED_FILTERS:\n',
+        ('    if asked not in PINNED_FILTERS:\n',
          '    if False:\n'),
         'test_A3_a_filter_sort_or_flatten_on_a_compute_read_is_refused',
         'admit a --filter, which gcloud tests against the real values row by row',
@@ -3305,8 +3463,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-filter-pinned-loose',
         'agents/platform/scripts/instance_metadata.py',
-        ('    if FILTER_FLAG in flags and flags[FILTER_FLAG] not in PINNED_FILTERS:\n',
-         "    if FILTER_FLAG in flags and not flags[FILTER_FLAG].startswith('status=RUNNING'):\n"),
+        ('    if asked not in PINNED_FILTERS:\n',
+         "    if not asked.startswith('status=RUNNING'):\n"),
         'test_A3_a_filter_sort_or_flatten_on_a_compute_read_is_refused',
         'match the pinned filters by prefix, not whole',
     ),
@@ -3337,7 +3495,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-route-check-unasked',
         'agents/platform/scripts/credential_proxy.py',
-        ('                instance_metadata.check_argv(exec_argv)\n',
+        ('                instance_metadata.check_argv(exec_argv, listing_clause)\n',
          '                pass\n'),
         'test_A3_the_exec_route_asks_the_metadata_rules_for_every_caller',
         'stop asking the format check on the exec route',
@@ -8235,6 +8393,25 @@ Mutation(
         "credential subject, the turn-credential answers' family included",
     ),
     Mutation(
+        "A3-broker-bus-user-not-rendered",
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        ("\t\t{Name: a2aBusUserEnv, Value: a2aBrokerBusUser},\n", ""),
+        "test_A3_the_broker_carries_its_identitys_user_and_the_exec_tier_does_not",
+        "leave A2A_BUS_USER out of the broker container, since the callout keys "
+        "the identity on the token anyway. The revocation process then dials "
+        "with its built-in name, which drifts from the map's user at the next "
+        "rename",
+    ),
+    Mutation(
+        "A3-exec-tier-keeps-the-broker-bus-user",
+        "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
+        ("\ta2aBusUserEnv:                           true,\n", ""),
+        "test_A3_the_broker_carries_its_identitys_user_and_the_exec_tier_does_not",
+        "let the exec tier inherit A2A_BUS_USER, one fewer name on its drop list. "
+        "Every exec replica then carries the broker's bus name and rolls whenever "
+        "it changes, with no bus token to use it",
+    ),
+    Mutation(
         "A3-schedule-asks-widened-to-every-schedule-subject",
         "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
         ('\ta2aScheduleAskWildcard   = "credential.schedule.ask.*"',
@@ -8864,8 +9041,8 @@ Mutation(
     Mutation(
         "A3-kcc-output-backstop-off",
         "agents/platform/scripts/config_connector_metadata.py",
-        ("    if not kubectl_reaches(argv) and not _parsed_output_names_the_group(argv, verb, stdout):\n",
-         "    if not kubectl_reaches(argv):\n"),
+        ("    if not reaches and not _parsed_output_names_the_group(argv, verb, stdout):\n",
+         "    if not reaches:\n"),
         "test_A3_json_or_yaml_that_names_a_group_of_the_kinds_is_redacted_whatever_the_word",
         "return JSON or YAML of the kinds as it came when the word that read it isn't in the word list",
     ),

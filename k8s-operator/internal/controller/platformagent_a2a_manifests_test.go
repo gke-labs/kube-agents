@@ -268,7 +268,7 @@ func TestSystemUsersAckGrantsAreScopedPerStream(t *testing.T) {
 		"verifier": nil,
 		// The broker's revocation process: one core subscription and no
 		// JetStream at all.
-		a2aSessionRevocationsUser: nil,
+		a2aBrokerBusUser: nil,
 		// The web console server: core publishes and its own inbox, no
 		// JetStream at all (#9208).
 		a2aWebConsoleBusUser: nil,
@@ -4829,7 +4829,7 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 			callout: true,
 			streams: map[string][]string{kvCap: {"STREAM.INFO", "DIRECT.GET", "STREAM.MSG.GET"}},
 		},
-		a2aSessionRevocationsUser: {
+		a2aBrokerBusUser: {
 			// The broker's one identity: core subscriptions (the turn-end
 			// subject, the schedule answers) and one core publish (the
 			// schedule asks) beside its own inbox, no inbox subscription, no

@@ -42,6 +42,7 @@ func TestTheGatewayAnswersAScheduleAskOnlyInItsReplyNamespace(t *testing.T) {
 		"a2a.tasks.t.c.supervisor",
 		"chat.console.tok.out",
 		"_INBOX.session-revocations.x",
+		"_INBOX.broker.x",
 		"_INBOX.gateway.x",
 		"credential.schedule.ask.pod-a",
 	} {
