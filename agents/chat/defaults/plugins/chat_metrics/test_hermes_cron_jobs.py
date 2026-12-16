@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 import tempfile
 import unittest
-from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -22,18 +22,13 @@ from chat_metrics.hermes_cron_jobs import (  # noqa: E402
     HermesCronJobsGauge,
 )
 
-
-@dataclass(frozen=True)
-class Listed:
-    """Stands in for tools/cron_off_gate.YieldList."""
-
-    state: str
-    yield_ids: frozenset = field(default_factory=frozenset)
-    mark_ids: frozenset = field(default_factory=frozenset)
-
-    @property
-    def active(self) -> bool:
-        return self.state == "ok"
+# The image's tools/cron_off_gate.py: its YieldList is what the gauge's reader returns.
+_GATE_PATH = Path(__file__).resolve().parents[5] / "deploy" / "docker" / "patches" / "cron_off_gate.py"
+_spec = importlib.util.spec_from_file_location("cron_off_gate_for_the_gauge", _GATE_PATH)
+gate = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = gate  # its dataclass looks its module up while it is defined
+_spec.loader.exec_module(gate)
+Listed = gate.YieldList
 
 
 class HermesCronJobsGaugeTest(unittest.TestCase):
@@ -154,6 +149,33 @@ class HermesCronJobsGaugeTest(unittest.TestCase):
         self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 1, STATE_YIELDED: 1, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
         self.listed = gate.parse_yield_document(b"{not json")
         self.assertEqual(self.gauge().counts()[STATE_YIELD_UNREADABLE], 1)
+
+    def test_a_profile_scoped_yield_counts_as_yielded_only_in_its_profile(self):
+        self.listed = gate.parse_yield_document(json.dumps({
+            "version": 2, "yield": ["compliance-audit"], "mark": [],
+            "profiles": {"alice": {"yield": ["report"], "mark": ["report"]}, "bob": {"yield": []}},
+        }).encode())
+        marked = {"enabled": False, "disabled_by": "kube-agents-hermes-cron"}
+        self.store(self.root, [{"id": "report"}, {"id": "oobe"}])
+        self.store(self.root / "profiles" / "platform", [{"id": "compliance-audit"}])
+        self.store(self.root / "profiles" / "alice", [{"id": "report", **marked}, {"id": "compliance-audit"}])
+        self.store(self.root / "profiles" / "bob", [{"id": "report"}, {"id": "other", **marked}])
+        # yielded: platform's and alice's compliance-audit, alice's report. running:
+        # the front door's report and oobe, bob's report, and bob's "other", whose
+        # mark no list holds in bob's store.
+        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 4, STATE_YIELDED: 3, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
+
+    def test_the_profile_homes_are_where_the_gate_finds_profiles(self):
+        from common import audit_sink
+
+        self.assertEqual(audit_sink.PROFILES_DIR_NAME, gate.PROFILES_DIR)
+
+    def test_a_mark_held_in_one_profile_counts_as_running_in_another(self):
+        self.listed = gate.parse_yield_document(json.dumps({
+            "version": 2, "profiles": {"alice": {"yield": ["report"], "mark": ["report"]}}}).encode())
+        marked = {"id": "report", "enabled": False, "disabled_by": "kube-agents-hermes-cron"}
+        self.store(self.root / "profiles" / "bob", [marked])
+        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 1, STATE_YIELDED: 0, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
 
     def test_the_exposition_has_the_three_states_and_no_job_names(self):
         self.store(self.root / "profiles" / "alice", [{"id": "my-nightly-report"}, {"id": "compliance-audit"}])

@@ -99,6 +99,14 @@ class TheMarkIsOneValueTest(unittest.TestCase):
                 self.assertEqual((module.YIELD_MARK_FIELD, module.YIELD_MARK_VALUE), (gate.MARK_FIELD, gate.MARK_VALUE))
         self.assertEqual(profile_scaffold.DEFAULT_YIELD_GATE, "/opt/hermes/tools/cron_off_gate.py")
 
+    def test_the_store_layout_is_the_gates(self):
+        # The step names a store's profile by its directory; the gate by its path.
+        self.assertEqual(mark_step.PROFILES_DIR, gate.PROFILES_DIR)
+        self.assertEqual(profile_scaffold.profiles_base(Path("/h")).name, gate.PROFILES_DIR)
+        home = Path("/h")
+        self.assertEqual(gate.profile_for_store(home / mark_step.PROFILES_DIR / "alice" / mark_step.JOBS_RELATIVE), "alice")
+        self.assertIsNone(gate.profile_for_store(home / mark_step.JOBS_RELATIVE))
+
 
 class HonourTest(ListFixture):
     """This release's syncs keep a marked job off while the list marks it; the image's enabled: false still wins."""
@@ -307,6 +315,119 @@ class RollbackTest(ListFixture):
         # before deletes the row, so Hermes runs the job, and there is one runner.
         plain = {"jobs": [{"id": "compliance-audit", "enabled": True}]}
         self.assertIs(self.platform_start(n_scaffold, plain)["jobs"][0]["enabled"], True)
+
+
+class ProfileScopeTest(ListFixture):
+    """Version 2: a profile's marks apply to that profile's store only, through the real step, syncs and tick."""
+
+    DOC = {"version": 2, "yield": ["compliance-audit"], "mark": ["compliance-audit"],
+           "profiles": {"alice": {"yield": ["report"], "mark": ["report"]}, "bob": {"yield": ["digest"], "mark": []}}}
+
+    def store(self, relative: str, jobs) -> Path:
+        path = self.home / relative / "cron" / "jobs.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        return path
+
+    def jobs(self, path: Path) -> dict:
+        return {j["id"]: j for j in json.loads(path.read_text(encoding="utf-8"))["jobs"]}
+
+    def run_step(self, phase=mark_step.PHASE_ALL) -> int:
+        gate._reset_for_tests()
+        return mark_step.run(self.home, GATE, phase)
+
+    def test_the_step_marks_a_profiles_job_in_its_own_store_only(self):
+        front = self.store(".", [{"id": "report", "enabled": True}])
+        alice = self.store("profiles/alice", [{"id": "report", "enabled": True}, {"id": "compliance-audit", "enabled": True}])
+        bob = self.store("profiles/bob", [{"id": "report", "enabled": True}, {"id": "digest", "enabled": True}])
+        self.list(self.DOC)
+        self.assertEqual(self.run_step(), 0)
+        self.assertEqual({k: self.jobs(alice)["report"][k] for k in MARK}, MARK)
+        self.assertEqual({k: self.jobs(alice)["compliance-audit"][k] for k in MARK}, MARK)  # top level: every store
+        self.assertNotIn("disabled_by", self.jobs(front)["report"])
+        self.assertNotIn("disabled_by", self.jobs(bob)["report"])
+        self.assertNotIn("disabled_by", self.jobs(bob)["digest"])  # yielded in bob's store, not marked
+
+    def test_a_mark_on_the_same_id_in_another_store_is_lifted(self):
+        front = self.store(".", [{"id": "report", **MARK}])
+        alice = self.store("profiles/alice", [{"id": "report", **MARK}])
+        bob = self.store("profiles/bob", [{"id": "report", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: True}])
+        self.list(self.DOC)
+        self.run_step(mark_step.PHASE_LIFT)
+        self.assertEqual({k: self.jobs(alice)["report"][k] for k in MARK}, MARK)
+        for path in (front, bob):
+            self.assertNotIn("disabled_by", self.jobs(path)["report"])
+        self.assertIs(self.jobs(bob)["report"]["enabled"], True)
+
+    def test_a_profile_dropping_its_mark_lifts_it_and_the_sync_gives_it_back(self):
+        alice = self.store("profiles/alice", [{"id": "report", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: True}])
+        self.list({**self.DOC, "profiles": {"alice": {"yield": ["report"], "mark": []}}})
+        self.run_step(mark_step.PHASE_LIFT)
+        job = self.jobs(alice)["report"]
+        self.assertNotIn("disabled_by", job)
+        self.assertIs(job["enabled"], True)
+
+    def test_the_syncs_hold_a_profiles_mark_only_in_its_store(self):
+        self.list(self.DOC)
+        image = {"jobs": [{"id": "report", "enabled": True}]}
+        live = {"jobs": [{"id": "report", **MARK}]}
+        for profile, held in (("alice", False), ("bob", True), (None, True), ("carol", True)):
+            with self.subTest(profile=profile):
+                merged = profile_scaffold.merge_cron_store(image, live, profile=profile)
+                suspended = profile_scaffold.suspend_cron_jobs(merged, image, NO_SUSPEND, profile)
+                self.assertIs(suspended["jobs"][0]["enabled"], held)
+                self.assertIs(cron_jobs_sync.merge_job({"id": "report", "enabled": True}, {"id": "report", **MARK}, profile)["enabled"], held)
+        self.assertTrue(profile_scaffold.yield_mark_holds("report", "alice"))
+        self.assertFalse(profile_scaffold.yield_mark_holds("report", "bob"))
+        self.assertFalse(profile_scaffold.yield_mark_holds("report"))
+        self.assertTrue(profile_scaffold.yield_mark_holds("compliance-audit", "bob"))  # top level: every store
+
+    def test_the_sync_scripts_take_the_profile_from_the_store_they_write(self):
+        self.list(self.DOC)
+        image_jobs = self.home / "image-jobs.json"
+        image_jobs.write_text(json.dumps({"jobs": [{"id": "report", "enabled": True}]}), encoding="utf-8")
+        results = {}
+        for relative in (".", "profiles/alice", "profiles/bob"):
+            runtime = self.store(relative, [{"id": "report", **MARK}])
+            gate._reset_for_tests()
+            self.assertEqual(cron_jobs_sync.sync(image_jobs, runtime, runtime.parent / "ledger.json"), 0)
+            results[relative] = self.jobs(runtime)["report"]["enabled"]
+        self.assertEqual(results, {".": True, "profiles/alice": False, "profiles/bob": True})
+
+    def test_the_scaffold_overlay_takes_the_profile_from_its_home(self):
+        self.list(self.DOC)
+        template = self.home / "template"
+        (template / "cron").mkdir(parents=True)
+        (template / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{"id": "report", "enabled": True}]}), encoding="utf-8")
+        results = {}
+        for relative in ("front", "profiles/alice", "profiles/bob"):
+            store = self.store(relative, [{"id": "report", **MARK}])
+            gate._reset_for_tests()
+            profile_scaffold.overlay_template(store.parent.parent, template, None, ("cron",), None, (), NO_SUSPEND)
+            results[relative] = self.jobs(store)["report"]["enabled"]
+        self.assertEqual(results, {"front": True, "profiles/alice": False, "profiles/bob": True})
+
+    def test_the_tick_spawns_for_a_lift_only_where_the_profile_no_longer_marks(self):
+        from datetime import datetime, timezone
+
+        import profile_cron_tick
+
+        self.list(self.DOC)
+        held = {"id": "report", **MARK, "next_run_at": "2099-01-01T00:00:00+00:00"}
+        due = {}
+        for relative in (".", "profiles/alice", "profiles/bob"):
+            gate._reset_for_tests()
+            due[relative] = profile_cron_tick.due_job_ids(self.store(relative, [held]), datetime(2026, 12, 16, tzinfo=timezone.utc))
+        self.assertEqual(due, {".": ["report"], "profiles/alice": [], "profiles/bob": ["report"]})
+
+    def test_the_store_profile_is_the_gates(self):
+        self.assertEqual(profile_scaffold.yield_profile_for_home(self.home / "profiles" / "alice"), "alice")
+        self.assertIsNone(profile_scaffold.yield_profile_for_home(self.home))
+        self.assertIsNone(profile_scaffold.yield_profile_for_home(self.home / "profiles" / "Not_A_Profile"))
+        self.assertEqual(profile_scaffold.yield_profile_for_store(self.home / "profiles" / "alice" / "cron" / "jobs.json"), "alice")
+        self.assertIsNone(profile_scaffold.yield_profile_for_store(self.home / "cron" / "jobs.json"))
+        os.environ[profile_scaffold.YIELD_GATE_ENV] = str(self.home / "no-gate.py")
+        self.assertIsNone(profile_scaffold.yield_profile_for_home(self.home / "profiles" / "alice"))
 
 
 class EntrypointTest(unittest.TestCase):

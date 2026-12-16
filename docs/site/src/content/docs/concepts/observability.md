@@ -247,7 +247,7 @@ A user-defined [log-based metric](https://cloud.google.com/logging/docs/logs-bas
 `kubeagents_hermes_cron_jobs` counts the jobs still on Hermes cron, read at scrape time from the job store of the front door, the Platform Agent and every profile. It carries no job names.
 
 - `running`: enabled jobs that the operator's yield list doesn't name. `profile-cron-tick` isn't counted, since it carries no work of its own.
-- `yielded`: jobs the yield list names. Their built-in AgentSchedule runs them.
+- `yielded`: jobs the yield list names. Their built-in AgentSchedule runs them. A job the list names for one profile counts as `yielded` only in that profile's store; a job with the same name elsewhere counts as `running`.
 - `paused`: jobs a person turned off. Jobs the image ships turned off, and finished one-off jobs, aren't counted.
 - `yield_unreadable`: `1` while the operator's yield list is mounted but can't be read, so no job yields. Otherwise `0`.
 

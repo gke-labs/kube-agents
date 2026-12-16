@@ -119,7 +119,7 @@ from pathlib import Path
 
 # Beside this script in /opt/defaults/scripts (deploy/docker/Dockerfile copies
 # both directories there); the lock and its timeout have one owner.
-from profile_scaffold import cron_jobs_lock, yield_mark_holds
+from profile_scaffold import cron_jobs_lock, yield_mark_holds, yield_profile_for_store
 
 # The one key the image ships whose value the *deployment* nevertheless owns.
 #
@@ -192,7 +192,7 @@ def load_ledger(path: Path) -> set[str]:
     return set()
 
 
-def merge_job(image_job: dict, runtime_job: dict) -> dict:
+def merge_job(image_job: dict, runtime_job: dict, profile: str | None = None) -> dict:
     """Refresh one job from the image, key by key.
 
     **The image wins every key it ships, and every key it does not ship is left
@@ -221,20 +221,26 @@ def merge_job(image_job: dict, runtime_job: dict) -> dict:
     The Hermes cron off-switch's mark is the other exception, and it can only
     hold a job off: a job carrying it that the operator's list still marks
     keeps ``enabled: false`` whatever the image ships (YIELD_MARK_FIELD).
+    ``profile`` is the store's profile, whose ids the list applies there (None,
+    the front door's store, takes the top-level ids alone).
     """
     merged = {**image_job, **{k: v for k, v in runtime_job.items() if k not in image_job}}
     for field in RUNTIME_WINS:
         if field in runtime_job:
             merged[field] = runtime_job[field]
-    if runtime_job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE and yield_mark_holds(str(runtime_job.get("id", ""))):
+    if runtime_job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE and yield_mark_holds(
+        str(runtime_job.get("id", "")), profile
+    ):
         merged["enabled"] = False
     return merged
 
 
 def reconcile(
-    image_jobs: list[dict], runtime_jobs: list[dict], ledger: set[str]
+    image_jobs: list[dict], runtime_jobs: list[dict], ledger: set[str], profile: str | None = None
 ) -> tuple[list[dict], set[str], dict[str, list[str]]]:
     """Merge image declarations into the runtime job list.
+
+    ``profile`` is the runtime store's profile, for ``merge_job``'s mark.
 
     Returns the new job list, the new ledger, and a summary of what changed.
 
@@ -258,7 +264,7 @@ def reconcile(
         seen.add(job_id)
         existing = by_id.get(job_id)
         if existing is not None:
-            merged = merge_job(image_job, existing)
+            merged = merge_job(image_job, existing, profile)
             result.append(merged)
             if merged != existing:
                 summary["refreshed"].append(job_id)
@@ -402,7 +408,9 @@ def sync(
             return 1
 
         ledger = load_ledger(ledger_path) | (assume_retired or set())
-        merged, new_ledger, summary = reconcile(image_jobs, runtime_jobs, ledger)
+        merged, new_ledger, summary = reconcile(
+            image_jobs, runtime_jobs, ledger, yield_profile_for_store(runtime_path)
+        )
 
         for label, ids in summary.items():
             if ids:
