@@ -135,7 +135,9 @@ const (
 	// reason, when the run's schedule stores its report (expectsStoredReport),
 	// the run completed, and the report store holds no envelope that run
 	// wrote (storedReportFor's miss).
-	// It fits the AgentSchedule's run reason pattern.
+	// It fits the AgentSchedule's run reason pattern. The operator warns on
+	// both causes by name (#9934), so they are held, as its constants are, to
+	// a2a/lib/testdata/schedule-run-causes.json.
 	scheduledCauseNoStoredReport = "no-stored-report"
 	// scheduledCauseNoClusterInScope is the Cause in scheduledCauseNoStoredReport's
 	// place when the install's scope, as the gateway resolves it for the run's
@@ -988,7 +990,7 @@ func (g *Gateway) scopeHoldsNoCluster() bool {
 	if !idx.current || !freshWithin(doc.ResolvedAt, now, idx.bound) {
 		return false
 	}
-	listing, known := g.resolvedClusters(doc)
+	listing, known, _ := g.resolvedClusters(doc)
 	if !known {
 		return false
 	}

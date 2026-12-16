@@ -11,9 +11,9 @@ read one cluster) is refused too, so is a serial port read of one of its nodes
 or a describe of one's node, boot disk or node group by name,
 and a logging read leaves out its entries, its nodes' own entries matched by
 the node's name (cluster_metadata_scope). The project-wide reads (`clusters list`, the
-operations list, the relay's existence check) stay allowed for every caller but
-sessions and profile tasks, whose `clusters list` and `operations list` leave
-excluded clusters out.
+operations list, the Compute node listings, the asset search, the relay's
+existence check) stay allowed for every caller but sessions and profile tasks,
+whose listings leave excluded clusters and their nodes out.
 
 Matching is exact, field by field. A cluster's location is the one GKE gives it,
 a zone or a region, so a zonal name never matches a regional entry. A project

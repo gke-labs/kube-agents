@@ -856,6 +856,26 @@ class ScheduleBranchRefused(ProposalNotOurs):
         )
 
 
+class ProposalStateRefused(ProposalNotOurs):
+    """An unattended write names a proposal that a person holds, or whose state was not read.
+
+    The proposal rule of an unattended `publish` or `proposal-update`
+    (docs/designs/unattended-write-permit.md, row 8): a proposal that has an
+    approving review, carries a reserved auto-merge label, or is armed by the
+    forge's own auto-merge or merge queue, and a state that the forge did not
+    give. Its own code, so the caller can tell it from the ownership refusal.
+    A forge call that failed is no such refusal: it keeps the forge's own
+    status. Its message says which state refused the write.
+
+    Nothing raises this yet. The rule that reads the states is a later change.
+    It raises this class also for an adapter's `ProposalStateUnread`, so the
+    caller gets one class for a proposal that a person holds and for a state
+    that was not read.
+    """
+
+    code = "PROPOSAL_STATE_REFUSED"
+
+
 def schedule_branch_reserved(ref: str) -> bool:
     """Whether a ref names `SCHEDULE_BRANCH_NAMESPACE` or a branch below it.
 
@@ -985,9 +1005,11 @@ def unattended_write_codeowners_refusal(
     the adapters of this image (`providers.AVAILABLE`), as
     `credential_proxy.unattended_write_forge_refusal` asks: a stub of the
     registry, a subclass and a stand-in are refused. This function compares
-    the class by identity. Its `codeowners_paths` are the paths that this
-    reads: a tuple of texts that is not empty. `login` is the login that the
-    install's credential acts as.
+    the class by identity, and that test comes first: this reads no
+    attribute of an object of another class. The paths that this reads are
+    the `codeowners_paths` of that class, not of the object: a tuple of
+    texts that is not empty. `login` is the login that the install's
+    credential acts as.
 
     `read_file` reads one path of the repository. It returns the text of the
     file, decoded as strict UTF-8. It returns None only where it has shown
@@ -1041,10 +1063,12 @@ def unattended_write_codeowners_refusal(
     under it; the change that makes the gate read the permit asks this for
     the repository that the write names, with a reader for that ref.
     """
-    paths = getattr(forge, "codeowners_paths", None)
+    forge_class = type(forge)
+    if not any(forge_class is cls for cls in AVAILABLE):
+        return UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL
+    paths = forge_class.codeowners_paths
     if (
-        not any(type(forge) is cls for cls in AVAILABLE)
-        or not isinstance(paths, tuple)
+        not isinstance(paths, tuple)
         or not paths
         or not all(isinstance(path, str) and path for path in paths)
     ):
@@ -4195,7 +4219,7 @@ class VcsBroker:
                         updated["risk"] = _risk_summary_payload(risk_res)
                         if isinstance(risk_res.get("applied_labels"), list):
                             prop["labels"] = list(risk_res["applied_labels"])
-                elif getattr(bound.forge, "labels", False) and not bound.forge.text_sets_labels:
+                elif getattr(bound.forge, "labels", False) and not type(bound.forge).text_sets_labels:
                     carried = _reserved_labels_on(prop) + _risk_labels_on(prop)
                     if carried and prop.get("state") == OPEN_PROPOSAL_STATE:
                         try:
@@ -4449,7 +4473,7 @@ class VcsBroker:
                 reason is not None
                 and not is_recipe_pr
                 and getattr(bound.forge, "labels", False)
-                and not bound.forge.text_sets_labels
+                and not type(bound.forge).text_sets_labels
                 and proposal.get("state") == OPEN_PROPOSAL_STATE
                 and viewer
                 and _login_key(str(proposal.get("author") or "")) == _login_key(viewer)
@@ -4545,7 +4569,7 @@ class VcsBroker:
         the safety checks once they ran."""
         if not getattr(bound.forge, "labels", False):
             return "this forge has no labels"
-        if bound.forge.text_sets_labels:
+        if type(bound.forge).text_sets_labels:
             return "on this forge a comment or a description can set a label, so no label is the broker's alone"
         if proposal.get("state") != OPEN_PROPOSAL_STATE:
             return "the proposal is not open"
@@ -4933,7 +4957,7 @@ class VcsBroker:
         left on a forge that cannot be asked, rather than failing a publish
         that has already landed."""
         has_labels = bool(getattr(bound.forge, "labels", False))
-        can_strip_labels = has_labels and not bound.forge.text_sets_labels
+        can_strip_labels = has_labels and not type(bound.forge).text_sets_labels
         wants_open_for_status = (
             self._auto_label_risk
             and bool(getattr(bound.forge, "commit_statuses", False))
@@ -5925,7 +5949,7 @@ class VcsBroker:
         """Check whether this forge supports broker-exclusive proposal labels."""
         if not getattr(bound.forge, "labels", False):
             return False, "this forge has no labels"
-        if bound.forge.text_sets_labels:
+        if type(bound.forge).text_sets_labels:
             return False, "on this forge a comment or a description can set a label, so no label is the broker's alone"
         return True, ""
 
@@ -6318,7 +6342,7 @@ class VcsBroker:
                     want_auto = None
                     keep_auto.clear()
 
-        can_manage_labels = bool(getattr(bound.forge, "labels", False)) and not bound.forge.text_sets_labels
+        can_manage_labels = bool(getattr(bound.forge, "labels", False)) and not type(bound.forge).text_sets_labels
         should_reconcile_stale = can_manage_labels and (
             gate_ok or bool(added) or proposal.get("state") == OPEN_PROPOSAL_STATE
         )
@@ -7009,6 +7033,7 @@ __all__ = [
     "ProposalOpenedNotDraft",
     "ProfileLabelsRefused",
     "ScheduleBranchRefused",
+    "ProposalStateRefused",
     "ROLE_CONTEXT",
     "ROLE_MANAGED",
     "ROLE_SELECTED_VERBS",

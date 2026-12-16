@@ -10,8 +10,8 @@
 # config/default's kustomization, so the manual install path (INSTALL.md Method 2) applies it by
 # hand.
 #
-# WHY. A Tier's spec.permissions is a set of RBAC rules the operator renders into the tier's
-# ClusterRole (#9329, #9366). Kubernetes refuses a role write that grants more than the writer
+# WHY. A Tier's spec.permissions is a set of RBAC rules the operator renders into a ClusterRole
+# manifest in <agent>-tier-rbac (#9329, #9366). Kubernetes refuses a role write that grants more than the writer
 # holds, unless the writer has the escalate verb on roles. A Tier is a role by another name,
 # written by one principal and rendered by another, so without the same check a Tier writer
 # could have rules rendered that they couldn't grant themselves. This policy asks for the same

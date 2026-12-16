@@ -7,7 +7,20 @@ Every skill is a `SKILL.md` bundle. The Platform Agent's live in [`agents/platfo
 
 For how skills are structured and invoked, see [Concepts → Skills](/kube-agents/concepts/skills/).
 
-## The catalogue
+## Capabilities at a glance
+
+The GKE skills below map to six customer operational areas, tested against hands-on failure scenarios in `devops-bench`:
+
+| Operational area | What kube-agents handles | Live demo |
+| :--- | :--- | :--- |
+| **Reliability** | Diagnoses `CrashLoopBackOff`, `ImagePullBackOff`, OOMKills, stalled controllers, and PDB node-drain blockers, then drafts manifest fix PRs. | [Reliability demo](/kube-agents/#demo-reliability) |
+| **Security** | Audits default-deny NetworkPolicies, RBAC over-grants, privileged containers, Workload Identity bindings, and expired webhook CA certificates. | [Security demo](/kube-agents/#demo-security) |
+| **Upgrades** | Runs upgrade-readiness checks across release channels, deprecated APIs, PDB blockers, and post-upgrade recaps. | [Upgrades demo](/kube-agents/#demo-upgrades) |
+| **Capacity** | Investigates pending pods, ComputeClass misconfigurations, GPU/TPU obtainability, and cluster autoscaler stockouts. | [Capacity demo](/kube-agents/#demo-capacity) |
+| **Cost** | Compares live node CPU/memory utilization against pod requests, flags orphaned disks and idle IPs, and drafts right-sizing PRs. | [Cost demo](/kube-agents/#demo-cost) |
+| **Fleet audits & rollback** | Checks Argo CD / GitOps sync drift, degraded canaries, peer-cluster kubelet consistency, and cross-project posture. | [Rollback demo](/kube-agents/#demo-rollback) |
+
+## All skills
 
 Generated from the `name` and `description` frontmatter of every `SKILL.md` under `agents/platform/skills/`, `agents/cluster/skills/` and `agents/tse/skills/`.
 

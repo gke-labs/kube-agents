@@ -164,7 +164,7 @@ published chart, drop them and let `appVersion` pick the release.
 `global.imageRegistry` rewrites each image onto the prefix keeping the trailing
 name only, matching the flat layout `mirror-images` writes. Set
 `global.thirdPartyImageRegistry` to mirror third-party images (LiteLLM,
-fluent-bit, the NATS bus's four, the GitHub token minter, Hindsight); empty leaves them on their
+fluent-bit, the NATS bus's four, Hindsight); empty leaves them on their
 upstream registries.
 
 > **Breaking:** `global.thirdPartyImageRegistry` previously fell back to
@@ -307,7 +307,7 @@ operator as `A2A_NATS_HOP_IMAGES`, comma-separated `version=image` pairs, each
 image rendered like the four above but under the mirror as
 `<prefix>/<name>:<tag>`, the copy `make mirror-images` writes. An unset or empty
 list takes the chart's pins (`kube-agents.a2aBusHopImageDefaults`), which
-`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list that leaves out or adds a version, or whose tag says another, isn't used, and the operator's own hops are: an `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
+`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list that leaves out or adds a version, or whose tag says another, isn't used: a step whose image the StatefulSet already names keeps it when the list or the operator's registry path names its repository, and any other step takes the operator's own hop. An `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
 
 ### LiteLLM gateway
 
@@ -718,6 +718,13 @@ private key must be imported into that key (see the module README) before the
 Deployment passes its readiness probe. The chart never imports it;
 `install.sh --github-pem-path` does, or you import it yourself Ahead-Of-Time —
 see the [Token minter guide](https://gke-labs.github.io/kube-agents/deploy/token-minter/).
+
+The image is `github-token-minter`, which this project builds: minty compiled
+from upstream's source with newer Go modules than upstream's own image. It
+renders like the other first-party images: `githubMinter.image.tag` empty
+takes the operator image's tag, else the agent image's tag, else the chart's
+`appVersion`, and
+`global.imageRegistry` moves it to a mirror.
 
 When the GitHub forge in `platformAgent.integration.forges` is at a GitHub
 Enterprise Server host, the minter mints there, from the forge declaration
@@ -1608,6 +1615,17 @@ while either is missing, loosened or exempts anyone but the operator itself, so 
 Kubernetes 1.29 every user schedule reads `Accepted=False`
 (`CreatorPolicyMissing`).
 
+Another, `kube-agents-agentschedule-provenance`, is generated from
+`k8s-operator/config/admission/agentschedule-provenance-policy.yaml`. It lets
+only the operator's ServiceAccount create an `AgentSchedule` carrying the
+`kubeagents.x-k8s.io/migrated-from` label or the
+`kubeagents.x-k8s.io/migrated-job-id` annotation, and no update, the operator's
+included, may add, remove or change either. On a schedule carrying them, anyone
+but the operator may change nothing in its spec but `spec.suspend`, and only the
+operator or an admin may add or change `run-now`. A schedule without them is
+untouched. The marks name the Hermes cron job a migrated schedule came from; the
+import that writes them hasn't shipped yet.
+
 Another, `kube-agents-operator-rbac`, is generated from
 `k8s-operator/config/admission/operator-rbac-policy.yaml`. It holds the
 operator's own RBAC writes to the objects it manages. The operator's
@@ -1977,8 +1995,8 @@ generic cluster agent: one profile for every cluster in scope, with the
 target named per task by the `project`, `cluster` and `location` parameters.
 Its persona is the `persona-cluster` image, built from `agents/cluster/persona`,
 and its harness is `a2a-worker`. `profiles.cluster.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
-control its spec. The parameters are fixed, in the persona's order, because
-the design has the worker refuse a task when they differ from the persona's.
+control its spec. The parameters are fixed to the persona's own, in its order.
+Nothing compares the two lists at run time, so the chart holds them equal.
 Enabled, it gets its ServiceAccounts, bus identity and agent card, and the
 profile dispatcher, on by default, runs its warm worker pool and its
 unattended Jobs. A cluster that needs its own
@@ -2006,13 +2024,16 @@ which must list `unattended` for a scheduled run's children.
 `profiles.helpers.enabled` (default `false`) renders `AgentProfile/helpers`, which
 runs the install's deterministic helper scripts as script-run tasks: each task
 runs one script from the profile's `spec.scripts` allowlist, with no model turn.
-It ships with an empty allowlist, so it has nothing to run yet; each helper adds
-its script with the schedule that runs it. Its persona is the `persona-helpers`
+Its allowlist is the chart's, not a value: each entry is a ported Hermes job's
+script, which a built-in schedule runs. The first is `feedback-prompt`, run by
+the `feedback-prompt-canary` built-in at 13:00 UTC daily, a shadow run of the
+feedback request that records its decision in the report store and posts
+nothing. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
-`management_project`, `min_age_minutes` and leeway-watch's thresholds), all
-optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+`management_project`, `min_age_minutes`, leeway-watch's thresholds, and
+feedback-prompt's `installed_at`, `enabled` and `delay`), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
 prompt task on it (a chat turn, a model child, a schedule's prompt run).
@@ -2078,9 +2099,8 @@ profiles:
 repository is refused), and is used as written: `global.imageRegistry` does not rewrite it, since a mirror
 holds the chart's images and not yours. `harness.image` is the chart's worker,
 as `{repository, tag}`, and follows the mirror and the chart's tag.
-`parameters` repeats the list the persona image declares, in its order. The
-design has the worker refuse a task when the profile's list and the persona's
-differ; nothing checks a custom profile's list for you.
+`parameters` repeats the list the persona image declares, in its order.
+Nothing compares the profile's list with the persona's, so keep them the same.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
 `tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `platform` or `session`. An entry takes no

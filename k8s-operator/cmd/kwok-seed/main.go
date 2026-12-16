@@ -14,7 +14,7 @@
 
 // Command kwok-seed fills a KWOK cluster with Namespaces, Nodes, Pods,
 // Services and Events of the shapes the fake API server generator produces
-// (internal/testing/fakeapiserver), at the counts a profile asks for, so the
+// (pkg/fakeapiserver), at the counts a profile asks for, so the
 // scale lane (tests/scale/kwok) measures the stock readers against a cluster
 // of a real one's shape. Pods carry the Node they run on, so the cluster
 // needs no scheduler; kwok-controller marks them Running. A second run over
@@ -46,7 +46,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
-	"github.com/gke-labs/kube-agents/k8s-operator/internal/testing/fakeapiserver"
+	"github.com/gke-labs/kube-agents/k8s-operator/pkg/fakeapiserver"
 )
 
 const (
