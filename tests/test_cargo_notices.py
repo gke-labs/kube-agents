@@ -539,23 +539,92 @@ checksum = "{bench_sha}"
             self.assertEqual((out_ok / "workspace" / "a" / "LICENSE").read_bytes(), a_bytes)
             self.assertEqual((out_ok / "workspace" / "b" / "LICENSE").read_bytes(), b_bytes)
 
-            # First entry bad, second entry valid: must fail (never swallowed) and leave out_bad absent.
-            bad_mf = base / "ws_bad.txt"
-            bad_mf.write_text(f"{'0' * 64} crates/a/LICENSE a/LICENSE\n{b_sha} crates/b/LICENSE b/LICENSE\n", encoding="utf-8")
-            out_bad = base / "out_bad"
-            with self.assertRaisesRegex(cargo_notices.NoticesError, "SHA-256 mismatch"):
-                cargo_notices.save_notices(
-                    lock,
-                    out_bad,
-                    root_package=None,
-                    exceptions_path=None,
-                    strict=False,
-                    reciprocal_src_dir=None,
-                    url_template=url_template,
-                    workspace_licenses_path=bad_mf,
-                    workspace_base_url=f"file://{upstream}",
+            # First entry bad, second valid (and vice versa): must fail without writing out_dir.
+            for label, first_sha, second_sha in (
+                ("first entry bad", "0" * 64, b_sha),
+                ("last entry bad", a_sha, "0" * 64),
+            ):
+                bad_mf = base / f"ws_{label.replace(' ', '_')}.txt"
+                bad_mf.write_text(
+                    f"{first_sha} crates/a/LICENSE a/LICENSE\n{second_sha} crates/b/LICENSE b/LICENSE\n",
+                    encoding="utf-8",
                 )
-            self.assertFalse(out_bad.exists())
+                out_bad = base / f"out_{label.replace(' ', '_')}"
+                with (
+                    self.subTest(case=label),
+                    self.assertRaisesRegex(cargo_notices.NoticesError, "SHA-256 mismatch"),
+                ):
+                    cargo_notices.save_notices(
+                        lock,
+                        out_bad,
+                        root_package=None,
+                        exceptions_path=None,
+                        strict=False,
+                        reciprocal_src_dir=None,
+                        url_template=url_template,
+                        workspace_licenses_path=bad_mf,
+                        workspace_base_url=f"file://{upstream}",
+                    )
+                self.assertFalse(out_bad.exists())
+
+            # Negative cases for every load_workspace_licenses guard, plus empty upstream file
+            # and mismatched --workspace-licenses / --workspace-base-url flags.
+            empty_bytes = b"   \n\t\n"
+            empty_file = upstream / "crates" / "empty" / "LICENSE"
+            empty_file.parent.mkdir(parents=True)
+            empty_file.write_bytes(empty_bytes)
+            empty_sha = hashlib.sha256(empty_bytes).hexdigest()
+            for label, content, err_re in (
+                ("two-field line", f"{a_sha} crates/a/LICENSE\n", "expected"),
+                ("four-field line", f"{a_sha} crates/a/LICENSE a/LICENSE extra\n", "expected"),
+                ("short digest", "abc123 crates/a/LICENSE a/LICENSE\n", "invalid sha256"),
+                ("repo-path traversal", f"{a_sha} a/../../x a/LICENSE\n", "unsafe repo-path"),
+                ("repo-path absolute", f"{a_sha} /abs a/LICENSE\n", "unsafe repo-path"),
+                ("dest-path traversal", f"{a_sha} crates/a/LICENSE a/../../x\n", "unsafe dest-path"),
+                ("dest-path absolute", f"{a_sha} crates/a/LICENSE /abs\n", "unsafe dest-path"),
+                (
+                    "duplicate dest-path",
+                    f"{a_sha} crates/a/LICENSE dup/LICENSE\n{b_sha} crates/b/LICENSE dup/LICENSE\n",
+                    "duplicate dest-path",
+                ),
+                ("no entries", "# comment only\n\n", "no workspace license entries"),
+                ("empty upstream file", f"{empty_sha} crates/empty/LICENSE empty/LICENSE\n", "is empty"),
+            ):
+                mf = base / f"neg_{label.replace(' ', '_')}.txt"
+                mf.write_text(content, encoding="utf-8")
+                out_neg = base / f"out_neg_{label.replace(' ', '_')}"
+                with self.subTest(case=label), self.assertRaisesRegex(cargo_notices.NoticesError, err_re):
+                    cargo_notices.save_notices(
+                        lock,
+                        out_neg,
+                        root_package=None,
+                        exceptions_path=None,
+                        strict=False,
+                        reciprocal_src_dir=None,
+                        url_template=url_template,
+                        workspace_licenses_path=mf,
+                        workspace_base_url=f"file://{upstream}",
+                    )
+                self.assertFalse(out_neg.exists())
+
+            for label, ws_path, ws_url in (
+                ("manifest without base url", good_mf, None),
+                ("base url without manifest", None, f"file://{upstream}"),
+            ):
+                out_pair = base / f"out_pair_{label.replace(' ', '_')}"
+                with self.subTest(case=label), self.assertRaisesRegex(cargo_notices.NoticesError, "passed together"):
+                    cargo_notices.save_notices(
+                        lock,
+                        out_pair,
+                        root_package=None,
+                        exceptions_path=None,
+                        strict=False,
+                        reciprocal_src_dir=None,
+                        url_template=url_template,
+                        workspace_licenses_path=ws_path,
+                        workspace_base_url=ws_url,
+                    )
+                self.assertFalse(out_pair.exists())
 
 
 if __name__ == "__main__":
