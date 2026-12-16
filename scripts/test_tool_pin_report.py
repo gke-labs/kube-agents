@@ -1728,23 +1728,28 @@ class GoRowTest(ReportCase):
         self.assertEqual(sorted(self.changed_lines()), sorted([*GO_MODS, *GO_PIN_FILES]))
 
     def test_the_bump_keeps_the_suffix_of_the_builder_tag(self):
-        # The tag of the tree has another suffix than `-alpine`: the script reads the tag of
-        # the new Go with that suffix, and the new pin text keeps it.
-        old_pin_text = f"{GO_PIN}-alpine3.21@{GO_OLD_DIGEST}"
-        for path, text in go_files(pin_text=old_pin_text).items():
-            (self.root / path).write_text(text, encoding="utf-8")
+        # The tag of the tree has another suffix than `-alpine`, a suffix of two parts, or no
+        # suffix: the script reads the tag of the new Go with that suffix (with none, the tag
+        # is the Go itself), and the new pin text keeps it.
         self.write_go_page((GO_PIN, GO_OLD_DAY), ("1.27.5", "2026-11-20"))
-        tag_url = report.GO_TAG_URL.format(tag="1.27.5-alpine3.21")
-        self.fetch.table[tag_url] = json.dumps({"name": "1.27.5-alpine3.21", "digest": GO_NEW_DIGEST}).encode("utf-8")
-        self.fetch.table[report.GO_MIRROR_URL.format(digest=GO_NEW_DIGEST)] = GO_MANIFEST
-        code, text = self.run_report()
-        self.assertEqual(code, 0)
-        self.assertEqual(self.rows(text)["`go`"], ["`1.27.4`", "**`1.27.5`**", "—", "—", "—"])
-        self.assertEqual(self.tool_fetches()[0], tag_url)
-        self.assertEqual(
-            self.changed_lines()[GO_BUILDER_DOCKERFILE],
-            [f"-ARG GOLANG_VERSION={old_pin_text}", f"+ARG GOLANG_VERSION=1.27.5-alpine3.21@{GO_NEW_DIGEST}"],
-        )
+        mirror_url = report.GO_MIRROR_URL.format(digest=GO_NEW_DIGEST)
+        self.fetch.table[mirror_url] = GO_MANIFEST
+        for suffix in ("-alpine3.21", "-bookworm-slim", ""):
+            with self.subTest(suffix):
+                old_pin_text = f"{GO_PIN}{suffix}@{GO_OLD_DIGEST}"
+                for path, text in go_files(pin_text=old_pin_text).items():
+                    (self.root / path).write_text(text, encoding="utf-8")
+                tag_url = report.GO_TAG_URL.format(tag=f"1.27.5{suffix}")
+                self.fetch.table[tag_url] = json.dumps({"name": f"1.27.5{suffix}", "digest": GO_NEW_DIGEST}).encode("utf-8")
+                self.fetch.calls.clear()
+                code, text = self.run_report()
+                self.assertEqual(code, 0)
+                self.assertEqual(self.rows(text)["`go`"], ["`1.27.4`", "**`1.27.5`**", "—", "—", "—"])
+                self.assertEqual(self.tool_fetches(), [tag_url, mirror_url])
+                self.assertEqual(
+                    self.changed_lines()[GO_BUILDER_DOCKERFILE],
+                    [f"-ARG GOLANG_VERSION={old_pin_text}", f"+ARG GOLANG_VERSION=1.27.5{suffix}@{GO_NEW_DIGEST}"],
+                )
 
     def test_a_newer_line_of_go_is_for_a_person_and_is_never_in_the_patch(self):
         self.write_go_page((GO_PIN, GO_OLD_DAY), ("1.28.0", "2026-11-01"), ("1.28.1", "2026-11-15"))
@@ -1837,6 +1842,9 @@ class GoRowTest(ReportCase):
             "a tag of another Go": (go_files(pin_text=f"1.27.3-alpine@{GO_OLD_DIGEST}", version=GO_PIN), "is not `1.27.4<suffix>@<digest>`"),
             "a tag with no digest": ({GO_INVENTORY: go_files(pin_text="1.27.4-alpine")[GO_INVENTORY]}, "is not `1.27.4<suffix>@<digest>`"),
             "a tag that names a minor": ({GO_INVENTORY: go_files(pin_text=f"1.27-alpine@{GO_OLD_DIGEST}")[GO_INVENTORY]}, "is not `1.27.4<suffix>@<digest>`"),
+            # Each file holds the pin text of these two: only the form of the suffix is the fault.
+            "a suffix with no letter": (go_files(pin_text=f"1.27.4-..@{GO_OLD_DIGEST}"), "is not `1.27.4<suffix>@<digest>`"),
+            "a suffix that starts with a number": (go_files(pin_text=f"1.27.4-3@{GO_OLD_DIGEST}"), "is not `1.27.4<suffix>@<digest>`"),
             "an inventory of another form": ({GO_INVENTORY: "[]\n"}, f"{GO_INVENTORY} is not the inventory of the images"),
             "no entry of the builder image": ({GO_INVENTORY: '{"images": []}\n'}, "is not `1.27.4<suffix>@<digest>`"),
             "a file without the pin text": (

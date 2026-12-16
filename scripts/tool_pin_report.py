@@ -408,9 +408,11 @@ GO_PIN_FILES = (
 # The digest of an image as a registry names it.
 DIGEST_PREFIX = "sha256:"
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
-# The pin text of the Go builder image: a Go patch, the suffix of the tag (`-alpine`), and
-# the digest of the tag. The suffix stays in a bump.
-GO_PIN_RE = re.compile(rf"({NUMBER}(?:\.{NUMBER}){{2}})(-[a-z0-9.]+)@({DIGEST_RE.pattern})")
+# The pin text of the Go builder image: a Go patch, the suffix of the tag, and the digest of
+# the tag. The suffix has no part, one (`-alpine`) or more (`-bookworm-slim`); each part
+# starts with a letter, as in a version tag of scripts/image_pin_report.py. The suffix stays
+# in a bump.
+GO_PIN_RE = re.compile(rf"({NUMBER}(?:\.{NUMBER}){{2}})((?:-[A-Za-z][A-Za-z0-9.]*)*)@({DIGEST_RE.pattern})")
 GO_PIN_TEXT = "{version}{suffix}@{digest}"
 # The release history of Go, a page of go.dev. Each release has an anchor with its name,
 # then its name again and the day of the release (UTC has no part in it: the page gives a day).
