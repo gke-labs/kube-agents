@@ -1674,6 +1674,35 @@ class FindingsReadTest(unittest.TestCase):
                     self.read(route, opener=opener)
         opener.assert_not_called()
 
+    def test_an_endpoint_with_a_path_a_query_or_a_fragment_sends_nothing(self):
+        # The credentials are picked for the route, so the request line is the
+        # route and its query, or nothing is sent.
+        self.task_token.write_text(self.jwt_shaped(self.REPORT_NATS), encoding="utf-8")
+        opener = Mock()
+        with patch.dict("os.environ", self.environ, clear=False), patch.object(credential_proxy_client, "open_broker_request", opener):
+            for endpoint in (
+                "http://127.0.0.1:8765/v1/audit-reports", "http://127.0.0.1:8765/x/", "http://127.0.0.1:8765/..",
+                "http://127.0.0.1:8765/%2e%2e", "http://127.0.0.1:8765#", "http://127.0.0.1:8765#x",
+                "http://127.0.0.1:8765?x=1", "http://127.0.0.1:8765/?", "127.0.0.1:8765", "",
+            ):
+                for route, query in (("/v1/findings/ranked", None), ("/v1/findings", {"state": "open"})):
+                    with self.subTest(endpoint=endpoint, route=route):
+                        with self.assertRaises(ValueError):
+                            credential_proxy_client.findings_read(endpoint, route, query)
+        opener.assert_not_called()
+        # An address with last slashes is the same address.
+        for endpoint in (self.endpoint, self.endpoint + "/", self.endpoint + "//"):
+            with self.subTest(endpoint=endpoint):
+                sent = []
+
+                def fake_open(request, *args, **kwargs):
+                    sent.append(request)
+                    return RecordingResponse(b"{}")
+
+                with patch.dict("os.environ", self.environ, clear=False), patch.object(credential_proxy_client, "open_broker_request", fake_open):
+                    credential_proxy_client.findings_read(endpoint, "/v1/findings", {"state": "open"})
+                self.assertEqual(self.endpoint + "/v1/findings?state=open", sent[0].full_url)
+
     def _refusal(self, status, stream):
         error = urllib.error.HTTPError(self.endpoint + "/v1/findings/ranked", status, "refused", {}, stream)
         self.addCleanup(error.close)

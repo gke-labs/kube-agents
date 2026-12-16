@@ -848,6 +848,7 @@ _QUERY_SEPARATOR = "?"
 _URL_PATH_SEPARATOR = "/"
 _BROKEN_CONNECTION_TEXT = "{kind}: {fault}"
 _NOT_A_FINDINGS_READ_ROUTE_TEXT = "the route is not one of the findings read routes, or it has a query"
+_FINDINGS_ENDPOINT_HAS_A_PATH_TEXT = "the broker address has a path, a query or a fragment of its own"
 _FINDINGS_REFUSAL_DROPPED_TEXT = "HTTP {status}: the connection closed while the refusal was read"
 
 
@@ -3188,17 +3189,22 @@ def findings_read(endpoint: str, route: str, query: dict[str, str] | None = None
     """One read of the findings queue through the broker: a `GET` of `route`, and the JSON object of the answer.
 
     `route` is one of FINDINGS_READ_ROUTES, with no query. `query` holds the
-    parameters of the route by name; the broker admits the names of the route,
-    each one time. Another route is a ValueError, and nothing is sent: the
-    write routes of the queue are on the same prefix, and this function only
-    reads.
+    parameters of the route by name; by the design the broker admits the names
+    of the route, each one time. Another route is a ValueError, and nothing is
+    sent: the write routes of the queue are on the same prefix, and this
+    function only reads.
+
+    `endpoint` is the broker's address, with no path, query or fragment of its
+    own. The credentials are picked for `route`, so the request line must be
+    `route` and its query and nothing else: another endpoint is a ValueError,
+    and nothing is sent.
 
     The caller's token and the task credential go as on each broker call
     (`authorization_headers`, `task_credential_headers`). One attempt, with no
-    retry. A status that is no 2xx is FindingsReadRefused. A send that never landed is
-    a URLError, and a connection that broke after it is BrokerDisconnected, as
-    for `vcs_call`. A 2xx body that is not a JSON object, or that nests over
-    MAX_VCS_BODY_DEPTH, is a ValueError.
+    retry. A status that is no 2xx is FindingsReadRefused. A send that never
+    landed is a URLError, and a connection that broke after it is
+    BrokerDisconnected, as for `vcs_call`. A 2xx body that is not a JSON
+    object, or that nests over MAX_VCS_BODY_DEPTH, is a ValueError.
     """
     if _QUERY_SEPARATOR in route or not _findings_read_path(route):
         raise ValueError(_NOT_A_FINDINGS_READ_ROUTE_TEXT)
@@ -3207,6 +3213,8 @@ def findings_read(endpoint: str, route: str, query: dict[str, str] | None = None
     request = urllib.request.Request(
         endpoint.rstrip(_URL_PATH_SEPARATOR) + target, headers=headers, method=FINDINGS_READ_METHOD
     )
+    if request.selector != target:
+        raise ValueError(_FINDINGS_ENDPOINT_HAS_A_PATH_TEXT)
     try:
         with open_broker_request(request) as response:
             answer = json.load(response)
