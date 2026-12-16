@@ -366,7 +366,10 @@ The answer of 2026-12-15 is recorded in rows 5, 8, 13, 15 and 16, and in step 2 
 The "Where" cell of row 8 names the folder of the GitHub adapter, and not the conformance row that
 pins the query text of its GraphQL read. The [Proof](#proof) list does not yet name that read. The
 "Where" cell of row 16 and the [Proof](#proof) list do not yet name the forge of an entry of
-row 16.
+row 16. The statements of row 8 and of "Not checked" on what each forge adapter reads, and that no
+rule of the broker calls the read, are from a read of `agents/platform/scripts/providers/base.py`
+and `agents/platform/scripts/providers/github/forge.py`, and from a search for each call of
+`proposal_armed_states`, in the code on `main` at `d62f5540b`.
 
 Rows 3, 15 and 16 give the names of the opt-in list and of its keys; the names are a choice of this
 design.
