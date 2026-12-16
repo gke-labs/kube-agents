@@ -97,7 +97,7 @@ const (
 	agentProfileListLimit          = 200
 	agentProfileMaxPages           = 10
 	agentProfileMaxDescRunes       = 240
-	agentProfileTierUnattended     = "unattended"
+	agentProfileTierRead           = "read"
 	agentProfileCardCondition      = "CardPublished"
 	conditionStatusTrue            = "True"
 	unavailableKubernetesKey       = "kubernetes"
@@ -588,26 +588,28 @@ func (s *server) readEnvironment(ctx context.Context) environmentResponse {
 	return out
 }
 
-// hasInteractiveTier reports whether allowedTiers permits an interactive turn.
-// An omitted or empty list defaults to the read tier on AgentProfile; a list
-// naming only "unattended" (such as fleet-audit) refuses interactive turns.
-func hasInteractiveTier(allowedTiers []string) bool {
+// allowsReadTier reports whether allowedTiers permits the read tier, which the
+// console's shared principal always runs at. An omitted or empty list defaults
+// to read on AgentProfile; a non-empty list that omits read (unattended-only
+// profiles, custom unattended Tier resources, or custom interactive tiers the
+// console principal never receives) is unreachable from a console turn.
+func allowsReadTier(allowedTiers []string) bool {
 	if len(allowedTiers) == 0 {
 		return true
 	}
 	for _, tier := range allowedTiers {
-		if t := strings.TrimSpace(tier); t != "" && t != agentProfileTierUnattended {
+		if strings.TrimSpace(tier) == agentProfileTierRead {
 			return true
 		}
 	}
 	return false
 }
 
-// readAgentProfiles lists interactive, prompt-accepting AgentProfile objects
-// in ns across up to agentProfileMaxPages pages, sorted by name and bounded to
-// agentProfileListLimit entries. Terminating profiles, script-only runners
-// (spec.scriptsOnly), and unattended-only profiles are skipped because they
-// refuse interactive turns.
+// readAgentProfiles lists prompt-accepting AgentProfile objects reachable at
+// the console's read tier in ns across up to agentProfileMaxPages pages, sorted
+// by name and bounded to agentProfileListLimit entries. Terminating profiles,
+// script-only runners (spec.scriptsOnly), and profiles whose allowedTiers omits
+// read (including unattended-only profiles) are skipped.
 func readAgentProfiles(ctx context.Context, k *kubeClient, ns string) ([]environmentAgentProfile, error) {
 	profiles := []environmentAgentProfile{}
 	cont := ""
@@ -647,7 +649,7 @@ func readAgentProfiles(ctx context.Context, k *kubeClient, ns string) ([]environ
 		}
 		for _, item := range raw.Items {
 			name := strings.TrimSpace(item.Metadata.Name)
-			if name == "" || strings.TrimSpace(item.Metadata.DeletionTimestamp) != "" || item.Spec.ScriptsOnly || !hasInteractiveTier(item.Spec.AllowedTiers) {
+			if name == "" || strings.TrimSpace(item.Metadata.DeletionTimestamp) != "" || item.Spec.ScriptsOnly || !allowsReadTier(item.Spec.AllowedTiers) {
 				continue
 			}
 			var cluster string

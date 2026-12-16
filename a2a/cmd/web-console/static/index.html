@@ -6458,6 +6458,45 @@
             prompt: `${handle} Ask ${rawName} to investigate`,
           });
         });
+        const hostProj = String(
+          (lastInsights &&
+            lastInsights.cluster &&
+            lastInsights.cluster.project) ||
+            "",
+        )
+          .trim()
+          .toLowerCase();
+        const hostLoc = String(
+          (lastInsights &&
+            lastInsights.cluster &&
+            lastInsights.cluster.location) ||
+            "",
+        )
+          .trim()
+          .toLowerCase();
+        const isClusterProfile = (a) =>
+          Boolean(a.fromProfile && /^@cluster-/i.test(a.handle));
+        const shortenClusterProfileHandle = (h) => {
+          let rest = h.replace(/^@cluster-/, "");
+          if (!rest) return h;
+          if (
+            hostProj &&
+            rest.startsWith(`${hostProj}-`) &&
+            rest.length > hostProj.length + 1
+          ) {
+            rest = rest.slice(hostProj.length + 1);
+          }
+          if (hostLoc) {
+            const suffix = `-${hostLoc}`;
+            if (rest.endsWith(suffix) && rest.length > suffix.length) {
+              rest = rest.slice(0, -suffix.length);
+            }
+          } else {
+            const m = rest.match(/^(.+)-[a-z]{2,}-[a-z]+[0-9](?:-[a-z])?$/);
+            if (m && m[1]) rest = m[1];
+          }
+          return `@cluster-${rest}`;
+        };
         seenSpecialists.forEach((info, name) => {
           const clusterLabelMatch = String(name || "").match(
             /^cluster\s+agent\s*(?:·\s*([^\s()]+)|\(([^()]+)\))\s*$/i,
@@ -6475,20 +6514,48 @@
           const key = normAgent(name);
           const handleKey = normAgent(handle);
           let existing = null;
+          let ambiguous = false;
           if (targetCluster) {
-            existing =
-              list.find(
-                (a) =>
-                  a.fromProfile &&
-                  ((a.cluster && a.cluster.toLowerCase() === targetCluster) ||
-                    a.handle.toLowerCase() === handle ||
-                    normAgent(a.handle) === handleKey),
-              ) ||
-              list.find(
+            existing = list.find(
+              (a) =>
+                a.fromProfile &&
+                (a.handle.toLowerCase() === handle ||
+                  normAgent(a.handle) === handleKey),
+            );
+            if (!existing) {
+              const clusterProfiles = list.filter(isClusterProfile);
+              const byCluster = clusterProfiles.filter(
+                (a) => a.cluster && a.cluster.toLowerCase() === targetCluster,
+              );
+              if (byCluster.length === 1) {
+                existing = byCluster[0];
+              } else if (byCluster.length > 1) {
+                ambiguous = true;
+              } else {
+                const byShortened = clusterProfiles.filter((a) => {
+                  const h = a.handle.toLowerCase();
+                  if (shortenClusterProfileHandle(h) === handle) return true;
+                  return Boolean(
+                    !hostProj &&
+                      a.cluster &&
+                      targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
+                      h.endsWith(`-${targetCluster}`),
+                  );
+                });
+                if (byShortened.length === 1) {
+                  existing = byShortened[0];
+                } else if (byShortened.length > 1) {
+                  ambiguous = true;
+                }
+              }
+            }
+            if (!existing && !ambiguous) {
+              existing = list.find(
                 (a) =>
                   a.handle.toLowerCase() === handle ||
                   normAgent(a.handle) === handleKey,
               );
+            }
           } else {
             existing = list.find(
               (a) =>
@@ -6499,6 +6566,9 @@
                 normAgent(a.handle) === key ||
                 normAgent(a.handle) === handleKey,
             );
+          }
+          if (ambiguous) {
+            return;
           }
           if (existing) {
             if (existing.fromProfile) {

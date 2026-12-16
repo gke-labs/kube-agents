@@ -155,7 +155,7 @@ If the Planning Agent delegates work to specialist kanban cards, the console wai
 
 To run a specific runbook, type `$` in the message box for autocomplete or open **Skills** in the header to browse the platform skill catalog and insert `$skill-name`. Type `@` for agent mention suggestions or open **Agents** in the header to inspect `@platform` turn status, the install cluster, built-in components, deployed `AgentProfile` entries, and specialists seen in opened threads.
 
-Interactive `AgentProfile` resources in the install namespace appear in `@` suggestions and **Agents** when `webConsole.environment.enabled` is true; script-only and unattended-only profiles are omitted. Console threads post turns to the Hermes Planning Agent gateway rather than the A2A bus, so the Planning Agent can delegate only to specialists on its Hermes roster (`tse` and registered `cluster-*` profiles).
+`AgentProfile` resources in the install namespace that allow the `read` tier appear in `@` suggestions and **Agents** when `webConsole.environment.enabled` is true; script-only profiles and profiles whose `allowedTiers` omits `read` (including unattended-only profiles) are omitted. Console threads post turns to the Hermes Planning Agent gateway rather than the A2A bus, so the Planning Agent can delegate only to specialists on its Hermes roster (`tse` and registered `cluster-*` profiles).
 
 That drawer also lists the **Scoped Projects & Clusters** connectivity roster (`ok`, `denied`, `unreachable`, `api-disabled`, `over-cap`), per-cluster profile readiness, and per-cluster Event Watcher activity; `@cluster-<name>` turn activity itself is not tracked. Use **Export** to save or copy a conversation transcript.
 

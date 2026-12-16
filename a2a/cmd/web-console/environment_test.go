@@ -399,9 +399,11 @@ func TestEnvironmentDiscoversAndFiltersAgentProfiles(t *testing.T) {
 			fmt.Fprintf(w, `{"items":[
 				{"metadata":{"name":"tse"},"spec":{"description":"GKE Support\n  specialist\tfor runtime diagnostics","allowedTiers":["read","unattended"]},"status":{"conditions":[{"type":"IdentityReady","status":"True"},{"type":"CardPublished","status":"True"}]}},
 				{"metadata":{"name":"fleet-audit"},"spec":{"description":"Fleet-wide unattended audit runner","allowedTiers":["unattended"]},"status":{"conditions":[{"type":"CardPublished","status":"True"}]}},
+				{"metadata":{"name":"nightly-audit"},"spec":{"description":"Custom unattended tier runner","allowedTiers":["nightly"]},"status":{"conditions":[{"type":"CardPublished","status":"True"}]}},
+				{"metadata":{"name":"sre-only"},"spec":{"description":"Custom interactive tier unreachable from console read principal","allowedTiers":["sre"]},"status":{"conditions":[{"type":"CardPublished","status":"True"}]}},
 				{"metadata":{"name":"helpers"},"spec":{"description":"Deterministic helper-script runner","scriptsOnly":true,"allowedTiers":["read","unattended"]},"status":{"conditions":[{"type":"CardPublished","status":"True"}]}},
 				{"metadata":{"name":"terminating-profile","deletionTimestamp":"2026-10-09T10:00:00Z"},"spec":{"description":"Going away"},"status":{"conditions":[{"type":"CardPublished","status":"True"}]}},
-				{"metadata":{"name":"cluster-prod-b"},"spec":{"description":"Pinned cluster specialist","allowedTiers":["sre"],"clusterRef":{"projectId":"secret-customer-proj","cluster":"prod-b","location":"us-central1"}},"status":{"conditions":[{"type":"CardPublished","status":"False"}]}},
+				{"metadata":{"name":"cluster-prod-b"},"spec":{"description":"Pinned cluster specialist","allowedTiers":["read","sre"],"clusterRef":{"projectId":"secret-customer-proj","cluster":"prod-b","location":"us-central1"}},"status":{"conditions":[{"type":"CardPublished","status":"False"}]}},
 				{"metadata":{"name":"auditor-long"},"spec":{"description":%s},"status":{}}
 			]}`, strconv.Quote(longDesc))
 		case fmt.Sprintf(platformAgentsAPIPath, "kubeagents-system", "platform-agent"):
@@ -423,8 +425,10 @@ func TestEnvironmentDiscoversAndFiltersAgentProfiles(t *testing.T) {
 	if strings.Contains(body, "secret-customer-proj") {
 		t.Errorf("environment response leaked clusterRef.projectId: %s", body)
 	}
-	if strings.Contains(body, "fleet-audit") || strings.Contains(body, "helpers") || strings.Contains(body, "terminating-profile") {
-		t.Errorf("environment response included non-interactive or terminating profile: %s", body)
+	for _, omitted := range []string{"fleet-audit", "nightly-audit", "sre-only", "helpers", "terminating-profile"} {
+		if strings.Contains(body, omitted) {
+			t.Errorf("environment response included non-read-tier, script-only, or terminating profile %q: %s", omitted, body)
+		}
 	}
 	if gotLimit != strconv.Itoa(agentProfileListLimit) {
 		t.Errorf("agentprofiles query limit = %q, want %d", gotLimit, agentProfileListLimit)

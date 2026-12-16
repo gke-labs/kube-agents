@@ -2977,6 +2977,9 @@ func TestPageAgentDefinitionsMergesProfilesAndSeenSpecialists(t *testing.T) {
 	srv := newServer(config{ProjectID: "proj-b", Location: "us-central1", ClusterName: "prod-a"})
 	shortenedProdA := srv.shortenAssignee("cluster-prod-a", "")
 	shortenedProdC := srv.shortenAssignee("cluster-proj-b-prod-c-us-central1", "")
+	shortenedProdD := srv.shortenAssignee("cluster-proj-payments-prod-d-us-central1", "Investigate OOMKilled pods")
+	shortenedProdE := srv.shortenAssignee("cluster-proj-b-prod-e-europe-west1", "Check node readiness")
+	shortenedDup := srv.shortenAssignee("cluster-proj-a-dup-us-central1", "Triage ns/Pod/p on dup")
 
 	script := `const makeInput = id => {
   const listeners = {};
@@ -3052,13 +3055,19 @@ const fetch = async url => {
   // by activity.go:shortenAssignee) while keeping AgentProfile descriptions.
   envPayload = {
     agent_profiles: [
+      { name: "auditor", description: "Pinned prod-c security auditor", cluster: "prod-c", ready: true },
+      { name: "auditor-install", description: "Pinned prod-a security auditor", cluster: "prod-a", ready: true },
       { name: "platform", description: "duplicate hardcoded default", ready: true },
       { name: "cluster-prod-a", description: "duplicate install cluster", ready: true },
       { name: "event-watcher", description: "duplicate watcher", ready: true },
       { name: "scheduler", description: "duplicate scheduler", ready: true },
       { name: "cluster", description: "Generic cluster diagnostics", ready: true },
       { name: "cluster-prod-b", description: "Pinned cluster diagnostics", cluster: "prod-b", ready: false },
+      { name: "cluster-proj-a-dup-us-central1", description: "Pinned dup specialist A", cluster: "dup", ready: true },
+      { name: "cluster-proj-b-dup-us-central1", description: "Pinned dup specialist B", cluster: "dup", ready: true },
       { name: "cluster-proj-b-prod-c-us-central1", description: "Pinned prod-c specialist", cluster: "prod-c", ready: true },
+      { name: "cluster-proj-b-prod-e-europe-west1", description: "Pinned prod-e specialist", cluster: "prod-e", ready: true },
+      { name: "cluster-proj-payments-prod-d-us-central1", description: "Cross-project prod-d specialist", cluster: "prod-d", ready: true },
       { name: "security-auditor", description: "Audits RBAC and NetworkPolicies", ready: true },
       { name: "security-auditor", description: "duplicate profile entry", ready: true },
       { name: "tse", description: "GKE Support diagnostics", ready: true },
@@ -3066,6 +3075,9 @@ const fetch = async url => {
   };
   recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdA) + `, task_id: "task-a", status: "completed" });
   recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdC) + `, task_id: "task-c", status: "in_progress" });
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdD) + `, task_id: "task-d", status: "in_progress" });
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdE) + `, task_id: "task-e", status: "completed" });
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedDup) + `, task_id: "task-dup", status: "in_progress" });
   recordSpecialistFromCard({ assignee: "security-auditor", task_id: "task-7", status: "in_progress" });
   recordSpecialistFromCard({ assignee: "db-triage", task_id: "task-9", status: "completed" });
 
@@ -3103,12 +3115,23 @@ const fetch = async url => {
     zeroHandles,
     handles: defs.map(a => a.handle),
     fetchCalls,
+    auditorBusy: byHandle["@auditor"].busy,
+    auditorSeen: byHandle["@auditor"].seenInKanban,
+    auditorStatus: byHandle["@auditor"].statusText,
+    auditorInstallBusy: byHandle["@auditor-install"].busy,
+    auditorInstallSeen: byHandle["@auditor-install"].seenInKanban,
     secRole: byHandle["@security-auditor"].role,
     secBusy: byHandle["@security-auditor"].busy,
     secStatus: byHandle["@security-auditor"].statusText,
     prodCRole: byHandle["@cluster-proj-b-prod-c-us-central1"].role,
     prodCBusy: byHandle["@cluster-proj-b-prod-c-us-central1"].busy,
     prodCStatus: byHandle["@cluster-proj-b-prod-c-us-central1"].statusText,
+    prodDRole: byHandle["@cluster-proj-payments-prod-d-us-central1"].role,
+    prodDBusy: byHandle["@cluster-proj-payments-prod-d-us-central1"].busy,
+    prodDStatus: byHandle["@cluster-proj-payments-prod-d-us-central1"].statusText,
+    prodEStatus: byHandle["@cluster-proj-b-prod-e-europe-west1"].statusText,
+    dupASeen: byHandle["@cluster-proj-a-dup-us-central1"].seenInKanban,
+    dupBSeen: byHandle["@cluster-proj-b-dup-us-central1"].seenInKanban,
     pinnedName: byHandle["@cluster-prod-b"].name,
     pinnedReady: byHandle["@cluster-prod-b"].ready,
     pinnedStatus: byHandle["@cluster-prod-b"].statusText,
@@ -3130,12 +3153,23 @@ const fetch = async url => {
 		ZeroHandles                      []string          `json:"zeroHandles"`
 		Handles                          []string          `json:"handles"`
 		FetchCalls                       int               `json:"fetchCalls"`
+		AuditorBusy                      bool              `json:"auditorBusy"`
+		AuditorSeen                      bool              `json:"auditorSeen"`
+		AuditorStatus                    string            `json:"auditorStatus"`
+		AuditorInstallBusy               bool              `json:"auditorInstallBusy"`
+		AuditorInstallSeen               bool              `json:"auditorInstallSeen"`
 		SecRole                          string            `json:"secRole"`
 		SecBusy                          bool              `json:"secBusy"`
 		SecStatus                        string            `json:"secStatus"`
 		ProdCRole                        string            `json:"prodCRole"`
 		ProdCBusy                        bool              `json:"prodCBusy"`
 		ProdCStatus                      string            `json:"prodCStatus"`
+		ProdDRole                        string            `json:"prodDRole"`
+		ProdDBusy                        bool              `json:"prodDBusy"`
+		ProdDStatus                      string            `json:"prodDStatus"`
+		ProdEStatus                      string            `json:"prodEStatus"`
+		DupASeen                         bool              `json:"dupASeen"`
+		DupBSeen                         bool              `json:"dupBSeen"`
 		PinnedName                       string            `json:"pinnedName"`
 		PinnedReady                      bool              `json:"pinnedReady"`
 		PinnedStatus                     string            `json:"pinnedStatus"`
@@ -3160,7 +3194,11 @@ const fetch = async url => {
 	}
 	wantHandles := []string{
 		"@platform", "@cluster-prod-a", "@event-watcher", "@scheduler",
-		"@cluster", "@cluster-prod-b", "@cluster-proj-b-prod-c-us-central1", "@security-auditor", "@tse", "@db-triage",
+		"@auditor", "@auditor-install", "@cluster", "@cluster-prod-b",
+		"@cluster-proj-a-dup-us-central1", "@cluster-proj-b-dup-us-central1",
+		"@cluster-proj-b-prod-c-us-central1", "@cluster-proj-b-prod-e-europe-west1",
+		"@cluster-proj-payments-prod-d-us-central1",
+		"@security-auditor", "@tse", "@db-triage",
 	}
 	if !slices.Equal(got.Handles, wantHandles) {
 		t.Errorf("merged handles = %v, want %v", got.Handles, wantHandles)
@@ -3168,11 +3206,26 @@ const fetch = async url => {
 	if got.PollMs != 60000 || got.FetchCalls != 1 {
 		t.Errorf("pollMs=%d fetchCalls=%d, want 60000 and 1", got.PollMs, got.FetchCalls)
 	}
+	if got.AuditorBusy || got.AuditorSeen || got.AuditorStatus != "AgentProfile · pinned to prod-c · card published · routed via Planning Agent" {
+		t.Errorf("non-cluster-* auditor misattributed from Cluster agent · prod-c: busy=%v seen=%v status=%q", got.AuditorBusy, got.AuditorSeen, got.AuditorStatus)
+	}
+	if got.AuditorInstallBusy || got.AuditorInstallSeen {
+		t.Errorf("non-cluster-* auditor-install misattributed from Cluster agent · prod-a: busy=%v seen=%v", got.AuditorInstallBusy, got.AuditorInstallSeen)
+	}
 	if got.SecRole != "Audits RBAC and NetworkPolicies" || !got.SecBusy || got.SecStatus != "Last task task-7 (in_progress)" {
 		t.Errorf("security-auditor merged = role=%q busy=%v status=%q", got.SecRole, got.SecBusy, got.SecStatus)
 	}
 	if got.ProdCRole != "Pinned prod-c specialist" || !got.ProdCBusy || got.ProdCStatus != "Last task task-c (in_progress)" {
 		t.Errorf("shortenAssignee cluster-* merged = role=%q busy=%v status=%q", got.ProdCRole, got.ProdCBusy, got.ProdCStatus)
+	}
+	if got.ProdDRole != "Cross-project prod-d specialist" || !got.ProdDBusy || got.ProdDStatus != "Last task task-d (in_progress)" {
+		t.Errorf("cross-project cluster-* merged = role=%q busy=%v status=%q", got.ProdDRole, got.ProdDBusy, got.ProdDStatus)
+	}
+	if got.ProdEStatus != "Last task task-e (completed)" {
+		t.Errorf("cross-region same-project cluster-* status = %q", got.ProdEStatus)
+	}
+	if got.DupASeen || got.DupBSeen {
+		t.Errorf("ambiguous duplicate-named cluster-* profiles falsely matched: dupA=%v dupB=%v", got.DupASeen, got.DupBSeen)
 	}
 	if got.PinnedName != "cluster-prod-b (prod-b)" || got.PinnedReady || got.PinnedStatus != "AgentProfile · pinned to prod-b · card pending · routed via Planning Agent" {
 		t.Errorf("pinned profile = name=%q ready=%v status=%q", got.PinnedName, got.PinnedReady, got.PinnedStatus)
@@ -3187,6 +3240,8 @@ const fetch = async url => {
 		t.Errorf("roster/autocomplete flags = %+v", got)
 	}
 	if got.PaletteAgents["@security-auditor — security-auditor"] != "Working" ||
+		got.PaletteAgents["@auditor — auditor (prod-c)"] != "Card published · Message agent" ||
+		got.PaletteAgents["@cluster-proj-payments-prod-d-us-central1 — cluster-proj-payments-prod-d-us-central1 (prod-d)"] != "Working" ||
 		got.PaletteAgents["@cluster-prod-b — cluster-prod-b (prod-b)"] != "Card pending · Message agent" ||
 		got.PaletteAgents["@tse — tse"] != "Card published · Message agent" ||
 		!slices.Equal(got.PaletteProdBQuery, []string{"@cluster-prod-b — cluster-prod-b (prod-b)"}) {
