@@ -3,10 +3,16 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -63,9 +69,11 @@ func linesOf(t *testing.T, log, msg string) []map[string]any {
 	return out
 }
 
-// In a pod that starts with a task, the lines that main writes before Run
-// carry that task's id. The Config's logger is the pod's and has no task
-// key: each task's logger is made from it and adds the key itself.
+// In a pod that starts with a task, the lines that configFromEnv writes
+// carry that task's id (the run reaches one of them, "harness selected";
+// TestTheLinesOfMainOnThePodsLoggerAreAClosedList holds the other sites).
+// The Config's logger is the pod's and has no task key: each task's logger
+// is made from it and adds the key itself.
 func TestTheLinesOfMainBeforeRunCarryTheTaskThatThePodStartedWith(t *testing.T) {
 	useTestHarness(t)
 	for _, key := range []string{"A2A_ALLOWED_TOOLS", "A2A_HARNESS_CMD", "A2A_HARNESS_EXTRA_ARGS", "A2A_DELEGATE_TOOL", lib.EnvClusterView, lib.EnvPrimerFile} {
@@ -110,6 +118,62 @@ func TestTheLinesOfMainBeforeRunCarryTheTaskThatThePodStartedWith(t *testing.T) 
 	pod := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	if startLogger(pod, "") != pod {
 		t.Error("startLogger made a new logger for a pod that starts with no task")
+	}
+}
+
+// run and configFromEnv have two loggers in hand: log, the pod's, and the
+// start logger, which carries the id of the task that the pod started with.
+// A line that they write themselves belongs on the start logger. The lines
+// on the pod's logger are a closed list, by function and message: a new line
+// of run or of configFromEnv on log fails this test.
+func TestTheLinesOfMainOnThePodsLoggerAreAClosedList(t *testing.T) {
+	want := []string{
+		// The run of a session pod failed: the line passes the id that the
+		// pod started with itself (the closed list of the adapter's source
+		// test has it).
+		"run: adapter run failed",
+		// A profile worker starts with no task.
+		"run: profile worker failed",
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	seen := map[string]bool{}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || (fn.Name.Name != "run" && fn.Name.Name != "configFromEnv") {
+			continue
+		}
+		seen[fn.Name.Name] = true
+		ast.Inspect(fn, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || !slices.Contains([]string{"Debug", "Info", "Warn", "Error", "Log"}, sel.Sel.Name) {
+				return true
+			}
+			if recv, ok := sel.X.(*ast.Ident); !ok || recv.Name != "log" {
+				return true
+			}
+			msg := "a message that is no string literal"
+			if len(call.Args) > 0 {
+				if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					msg, _ = strconv.Unquote(lit.Value)
+				}
+			}
+			got[fn.Name.Name+": "+msg] = true
+			return true
+		})
+	}
+	if !seen["run"] || !seen["configFromEnv"] {
+		t.Fatalf("main.go has the functions %v, want run and configFromEnv", seen)
+	}
+	if lines := slices.Sorted(maps.Keys(got)); !slices.Equal(lines, want) {
+		t.Errorf("the lines of run and configFromEnv on the pod's logger:\n got %q\nwant %q", lines, want)
 	}
 }
 

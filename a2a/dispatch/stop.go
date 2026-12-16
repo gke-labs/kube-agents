@@ -115,14 +115,18 @@ func (d *Dispatcher) syncStops() {
 // subscription was being made) still ends the task, within a refresh.
 func (d *Dispatcher) recheckStops(ctx context.Context) {
 	type task struct{ profile, taskID string }
+	// heldKeys is what one holding of a task gives its logger: the fields
+	// of a holding that the lock guards. The trigger is not one of them.
+	type heldKeys struct{ tier, correlation string }
 	var tasks []task
-	// tiers is the tier of one holding of each task, for its logger.
-	tiers := map[task]string{}
+	// held is the keys of one holding of each task. The read is one for a
+	// profile and a task id, across the holdings of that id.
+	held := map[task]heldKeys{}
 	d.mu.Lock()
 	for k, h := range d.active {
 		t := task{k.profile, k.taskID}
-		if _, seen := tiers[t]; !h.stopRequested && !seen {
-			tiers[t] = k.tier
+		if _, seen := held[t]; !h.stopRequested && !seen {
+			held[t] = heldKeys{k.tier, h.correlation}
 			tasks = append(tasks, t)
 		}
 	}
@@ -131,9 +135,14 @@ func (d *Dispatcher) recheckStops(ctx context.Context) {
 		if ctx.Err() != nil {
 			continue
 		}
-		// The read is for one task, so its lines carry the task keys. A
-		// holding has no envelope: no correlationId.
-		log := d.log.With(lib.LogKeyTask, t.taskID, lib.LogKeyProfile, t.profile, lib.LogKeyTier, tiers[t])
+		// The read is for one task, so its lines carry the task keys that
+		// the holding keeps under the lock. A holding that the dispatcher
+		// adopted after a restart keeps no correlationId.
+		keys := held[t]
+		log := d.log.With(lib.LogKeyTask, t.taskID, lib.LogKeyProfile, t.profile, lib.LogKeyTier, keys.tier)
+		if keys.correlation != "" {
+			log = log.With(lib.LogKeyCorrelationID, keys.correlation)
+		}
 		if !d.stopRequested(ctx, log, t.profile, t.taskID) {
 			continue
 		}

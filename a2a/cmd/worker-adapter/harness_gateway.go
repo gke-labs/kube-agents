@@ -126,10 +126,12 @@ func applyHarnessGateway(cfg *workeradapter.Config, getenv func(string) string, 
 }
 
 // proxyLogger is the logger of the gateway proxy, which lives as long as the
-// pod and holds no id of the running task. In a pod that takes one task and
-// no second one (no session reuse) each of its lines is that task's, so it
-// gets start, the logger with the task id that the pod started with
-// (startLogger); in a pod that takes more than one task it gets pod.
+// pod and holds no id of the running task. In a pod that the gateway started
+// for one task, with no session reuse, each of its lines is that task's, so
+// it gets start, the logger with the task id that the pod started with
+// (startLogger); in a pod with session reuse it gets pod. A profile worker
+// has no session reuse and takes more than one task: it starts with no
+// TASK_ID, so start is the pod's logger there.
 func proxyLogger(pod, start *slog.Logger, reuse bool) *slog.Logger {
 	if reuse {
 		return pod
