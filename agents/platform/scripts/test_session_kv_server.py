@@ -8,6 +8,8 @@ import sys
 import tempfile
 import threading
 import time
+import subprocess
+import uuid
 from datetime import datetime, timedelta, timezone
 import unittest
 from unittest.mock import MagicMock, patch
@@ -16633,3 +16635,360 @@ if __name__ == "__main__":
     finally:
         if os.path.exists(temp_db_path):
             os.remove(temp_db_path)
+
+
+class TestTriageGate(unittest.TestCase):
+    """`POST /v1/triage-gate` and its row routes (#6572).
+
+    The gate runs the inject path's gates, posts the alert of an admitted event
+    and answers; it starts no triage. Each test uses a workload of its own, so
+    the fold anchors one leaves do not reach the next.
+    """
+
+    ANSWER_KEYS = {"decision", "reason", "duplicate_of", "pull_request", "ledger_row_id", "session_id"}
+    ALERT_KEYS = {"status", "gateway_held", "thread_id"}
+    HEADERS = {"X-Watcher-Features": "policy-filtered,submit-triage"}
+
+    def setUp(self):
+        from fastapi.testclient import TestClient
+        os.environ["SESSION_KV_API_KEY"] = API_KEY
+        self.addCleanup(os.environ.pop, "SESSION_KV_API_KEY", None)
+        self.client = TestClient(session_kv_server.app, headers=AUTH_HEADERS)
+        self.pool = park_triage_starts()
+        self.posts = []
+        self.thread = "spaces/G/threads/T1"
+        self.routed = {"google_chat"}
+
+        def post(platform, message, session_id, **kwargs):
+            self.posts.append((platform, message, session_id, kwargs))
+            return self.thread
+
+        self.watchdogs = []
+        self.expiries = []
+        for target, kwargs in (
+            ("enabled_chat_platforms", {"return_value": ["google_chat"]}),
+            ("_post_initial_alert", {"side_effect": post}),
+            ("_register_session_routing", {}),
+            ("_record_alert_title", {}),
+            ("_open_fix_pull_request", {"return_value": None}),
+            # The module's database is shared, and other suites spend the day's
+            # budgets; a test of the ceiling patches this itself.
+            ("_claim_alert_quota", {"return_value": (True, 0)}),
+            ("_schedule_triage_watchdog", {"side_effect": lambda *a: self.watchdogs.append(a)}),
+            ("_schedule_gate_expiry", {"side_effect": lambda *a: self.expiries.append(a)}),
+            ("_lookup_session_routing", {"return_value": ("google_chat", "spaces/G", "spaces/G/threads/T1")}),
+        ):
+            p = patch.object(session_kv_server, target, **kwargs)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(chat_notify, "routes", side_effect=lambda platform: platform in self.routed)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _event(self, name=None, **extra):
+        payload = {
+            "kind": "k8s-event", "reason": "ProgressDeadlineExceeded", "namespace": "prod",
+            "kind_of_object": "Deployment", "name": name or f"api-{uuid.uuid4().hex[:8]}",
+            "uid": uuid.uuid4().hex, "message": "rollout stalled", "type": "Warning", "cluster": "c1",
+        }
+        payload.update(extra)
+        return payload
+
+    def _drift(self, **extra):
+        payload = {
+            "kind": "gitops-drift", "cluster": "c1", "insert_id": uuid.uuid4().hex,
+            "resource": {"resource": "deployments", "namespace": "prod", "name": "checkout"},
+            "principal": "someone@example.com", "method": "update",
+        }
+        payload.update(extra)
+        return payload
+
+    def _gate(self, payload, session_id=None, headers=None):
+        return self.client.post(
+            "/v1/triage-gate",
+            json={"session_id": session_id or f"k8s-evt-{uuid.uuid4().hex[:8]}", "message": json.dumps(payload)},
+            headers=self.HEADERS if headers is None else headers,
+        )
+
+    def _row(self, row_id):
+        with closing_db() as conn:
+            return conn.execute(
+                "SELECT triage_route, triage_state, triage_task_id, fold_key, notified FROM intercepted_events WHERE id = ?",
+                (int(row_id),),
+            ).fetchone()
+
+    # -- the answers ---------------------------------------------------------
+
+    def test_an_admitted_event_is_allowed_with_its_alert_posted_and_no_triage_started(self):
+        resp = self._gate(self._event())
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["decision"], "allow")
+        self.assertEqual(body["alert"], {"status": "posted", "gateway_held": True, "thread_id": self.thread})
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.pool.starts, [])
+        self.assertEqual(self.watchdogs, [])
+        route, state, task_id, fold_key, notified = self._row(body["ledger_row_id"])
+        self.assertEqual((route, state, task_id, notified), ("watcher", "gate-allowed", "", 1))
+        self.assertTrue(fold_key)
+        self.assertEqual(self.expiries, [(int(body["ledger_row_id"]), session_kv_server.TRIAGE_GATE_EXPIRY_SECONDS)])
+
+    def test_the_answer_carries_nothing_the_task_is_built_from(self):
+        body = self._gate(self._event()).json()
+        self.assertEqual(set(body), self.ANSWER_KEYS | {"alert"})
+        self.assertEqual(set(body["alert"]), self.ALERT_KEYS)
+        refused = self._gate(self._event(type="Normal")).json()
+        self.assertEqual(set(refused), self.ANSWER_KEYS)
+
+    def test_the_routed_send_is_bounded_by_the_budget(self):
+        self._gate(self._event())
+        wait = self.posts[0][3]["wait_seconds"]
+        self.assertLessEqual(wait, session_kv_server.TRIAGE_GATE_BUDGET_S)
+        self.assertGreaterEqual(wait, session_kv_server.TRIAGE_GATE_MIN_SEND_S)
+
+    def test_an_info_event_is_filtered(self):
+        body = self._gate(self._event(type="Normal", reason="BackOff")).json()
+        self.assertEqual((body["decision"], body["reason"]), ("filtered", "info"))
+        self.assertEqual(self.posts, [])
+
+    def test_an_event_over_the_daily_limit_is_suppressed(self):
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 4)):
+            body = self._gate(self._event()).json()
+        self.assertEqual((body["decision"], body["reason"]), ("suppressed", "daily_limit"))
+        self.assertEqual(self.posts, [])
+
+    def test_a_second_event_on_a_started_workload_is_folded(self):
+        name = f"api-{uuid.uuid4().hex[:8]}"
+        first = self._gate(self._event(name=name)).json()
+        self.client.post(f"/v1/triage-gate/{first['ledger_row_id']}/started", json={"task_id": "run-1"})
+        second = self._gate(self._event(name=name)).json()
+        self.assertEqual((second["decision"], second["reason"]), ("folded", "workload_fold"))
+        self.assertEqual(second["duplicate_of"], first["ledger_row_id"])
+        self.assertEqual(len(self.posts), 1)
+
+    def test_an_event_held_for_an_open_fix_is_folded_with_the_pull_request(self):
+        anchor = self._gate(self._event()).json()["ledger_row_id"]
+        fix = session_kv_server.FixPullRequest(int(anchor), "k8s-evt-fix", "https://example.invalid/pull/9")
+        with patch.object(session_kv_server, "_open_fix_pull_request", return_value=fix), \
+                patch.object(session_kv_server, "_remind_fix_pull_request"):
+            body = self._gate(self._event()).json()
+        self.assertEqual((body["decision"], body["reason"]), ("folded", "open_fix_pull_request"))
+        self.assertEqual(body["pull_request"], "https://example.invalid/pull/9")
+
+    def test_a_drift_record_is_allowed_and_suppressed_like_an_event(self):
+        body = self._gate(self._drift()).json()
+        self.assertEqual(body["decision"], "allow")
+        self.assertEqual(body["alert"]["status"], "posted")
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 2)):
+            body = self._gate(self._drift()).json()
+        self.assertEqual(body["decision"], "suppressed")
+        self.assertEqual(self.pool.starts, [])
+
+    # -- where the alert went --------------------------------------------------
+
+    def test_a_send_without_a_thread_is_allowed_without_one(self):
+        self.thread = session_kv_server.ALERT_SENT_WITHOUT_THREAD
+        body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"], {"status": "sent_without_thread", "gateway_held": False, "thread_id": ""})
+
+    def test_a_kept_alert_is_allowed_as_kept(self):
+        self.thread = session_kv_server.ALERT_KEPT_FOR_DIGEST
+        body = self._gate(self._event()).json()
+        self.assertEqual(body["decision"], "allow")
+        self.assertEqual(body["alert"]["status"], "kept_for_digest")
+
+    def test_a_failed_post_is_allowed_as_failed(self):
+        self.thread = None
+        body = self._gate(self._event()).json()
+        self.assertEqual(body["decision"], "allow")
+        self.assertEqual(body["alert"], {"status": "failed", "gateway_held": False, "thread_id": ""})
+        self.assertEqual(self._row(body["ledger_row_id"])[4], 0)
+
+    def test_a_headless_install_is_allowed_as_headless(self):
+        with patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True):
+            body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"], {"status": "headless", "gateway_held": False, "thread_id": ""})
+        self.assertEqual(self.posts, [])
+
+    def test_an_unrouted_platform_is_queued_and_posted_after_the_answer(self):
+        self.routed = set()
+        body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"], {"status": "queued", "gateway_held": False, "thread_id": ""})
+        # TestClient runs the background post after the answer: one post, unbounded.
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn("wait_seconds", self.posts[0][3])
+        self.assertEqual(self.pool.starts, [])
+
+    def test_a_failed_routed_walk_queues_the_platforms_it_left_out(self):
+        with patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat", "slack"]):
+            replies = iter([None, "1700000000.000100"])
+            self.thread = None
+            with patch.object(session_kv_server, "_post_initial_alert", side_effect=lambda p, m, s, **k: (self.posts.append((p, k)), next(replies))[1]):
+                body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"]["status"], "queued")
+        self.assertEqual([p for p, _ in self.posts], ["google_chat", "slack"])
+        self.assertIn("wait_seconds", self.posts[0][1])
+        self.assertNotIn("wait_seconds", self.posts[1][1])
+
+    # -- a retry ---------------------------------------------------------------
+
+    def test_a_retry_of_an_allowed_event_replays_the_answer(self):
+        payload = self._event()
+        first = self._gate(payload).json()
+        second = self._gate(payload, session_id="k8s-evt-other").json()
+        self.assertEqual(first, second)
+        self.assertEqual(len(self.posts), 1)
+        with closing_db() as conn:
+            rows = conn.execute(
+                "SELECT COUNT(*) FROM intercepted_events WHERE workload = ?", (payload["name"],)
+            ).fetchone()[0]
+        self.assertEqual(rows, 1)
+
+    def test_a_retry_of_a_drift_record_replays_on_its_insert_id(self):
+        payload = self._drift()
+        first = self._gate(payload).json()
+        self.assertEqual(self._gate(payload).json(), first)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_a_budget_overrun_answers_503_and_releases_the_row(self):
+        with patch.object(session_kv_server, "TRIAGE_GATE_BUDGET_S", 0.0):
+            resp = self._gate(self._event(name="budget-svc"))
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(self.posts, [])
+        with closing_db() as conn:
+            row_id = conn.execute(
+                "SELECT MAX(id) FROM intercepted_events WHERE workload = 'budget-svc'"
+            ).fetchone()[0]
+        self.assertEqual(self._row(row_id)[3], "")
+        retry = self._gate(self._event(name="budget-svc")).json()
+        self.assertEqual(retry["decision"], "allow")
+
+    def test_a_post_that_raises_answers_503_and_releases_the_row(self):
+        with patch.object(session_kv_server, "_post_alert_for_row", side_effect=RuntimeError("boom")):
+            resp = self._gate(self._event(name="raise-svc"))
+        self.assertEqual(resp.status_code, 503)
+        retry = self._gate(self._event(name="raise-svc")).json()
+        self.assertEqual(retry["decision"], "allow")
+
+    def test_a_gate_that_raises_answers_503(self):
+        with patch.object(session_kv_server, "record_intercepted_event", side_effect=RuntimeError("db")):
+            resp = self._gate(self._event())
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(self.posts, [])
+
+    def test_a_queued_post_is_never_a_503(self):
+        self.routed = set()
+        with patch.object(session_kv_server, "TRIAGE_GATE_BUDGET_S", 0.0):
+            resp = self._gate(self._event())
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["alert"]["status"], "queued")
+
+    # -- what the gate refuses ---------------------------------------------------
+
+    def test_a_request_without_the_feature_is_refused(self):
+        self.assertEqual(self._gate(self._event(), headers={}).status_code, 400)
+        self.assertEqual(self._gate(self._event(), headers={"X-Watcher-Features": "policy-filtered"}).status_code, 400)
+
+    def test_kinds_the_gate_does_not_serve_are_refused(self):
+        for kind in ("k8s-event-followup", "controller-stall", "controller-stall-update", "", None):
+            payload = self._event(kind=kind)
+            self.assertEqual(self._gate(payload).status_code, 400, kind)
+        self.assertEqual(self.posts, [])
+
+    def test_a_request_without_a_session_is_refused(self):
+        resp = self.client.post("/v1/triage-gate", json={"message": json.dumps(self._event())}, headers=self.HEADERS)
+        self.assertEqual(resp.status_code, 400)
+
+    # -- /started and /legacy -----------------------------------------------------
+
+    def test_started_records_the_task_once(self):
+        row = self._gate(self._event()).json()["ledger_row_id"]
+        resp = self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "run-7"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._row(row)[:3], ("watcher", "started", "run-7"))
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "run-8"}).status_code, 409)
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/legacy").status_code, 409)
+        self.assertEqual(self.client.post("/v1/triage-gate/987654321/started", json={"task_id": "x"}).status_code, 404)
+        self.assertEqual(self.pool.starts, [])
+
+    def test_legacy_starts_the_triage_once_without_posting_again(self):
+        row = self._gate(self._event()).json()["ledger_row_id"]
+        posts = len(self.posts)
+        resp = self.client.post(f"/v1/triage-gate/{row}/legacy")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(self.pool.starts), 1)
+        self.assertEqual(len(self.posts), posts)
+        self.assertEqual(len(self.watchdogs), 1)
+        self.assertEqual(self._row(row)[0], "legacy")
+        start = self.pool.starts[0][1][0]
+        self.assertEqual(start.notice, session_kv_server._TriageNotice("google_chat", self.thread, ""))
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/legacy").status_code, 409)
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "x"}).status_code, 409)
+        self.assertEqual(len(self.pool.starts), 1)
+        self.assertEqual(self.client.post("/v1/triage-gate/987654321/legacy").status_code, 404)
+
+    def test_a_row_handed_to_legacy_is_no_longer_replayed(self):
+        payload = self._event()
+        row = self._gate(payload).json()["ledger_row_id"]
+        self.client.post(f"/v1/triage-gate/{row}/legacy")
+        self.assertEqual(self._gate(payload).json()["decision"], "folded")
+
+    # -- the expiry ---------------------------------------------------------------
+
+    def test_an_expired_row_is_started_here_once(self):
+        row = int(self._gate(self._event()).json()["ledger_row_id"])
+        session_kv_server._expire_gate_row(row)
+        session_kv_server._expire_gate_row(row)
+        self.assertEqual(len(self.pool.starts), 1)
+        self.assertEqual(self._row(row)[0], "legacy")
+
+    def test_the_expiry_leaves_a_started_row_alone(self):
+        row = self._gate(self._event()).json()["ledger_row_id"]
+        self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "run-1"})
+        session_kv_server._expire_gate_row(int(row))
+        self.assertEqual(self.pool.starts, [])
+
+    def test_a_restart_rearms_the_expiry_of_waiting_rows(self):
+        row = int(self._gate(self._event()).json()["ledger_row_id"])
+        with closing_db() as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE intercepted_events SET created_at = datetime('now', '-20 minutes') WHERE id = ?", (row,)
+                )
+        self.expiries.clear()
+        session_kv_server._recover_gate_rows()
+        delays = {r: d for r, d in self.expiries}
+        self.assertIn(row, delays)
+        self.assertLessEqual(delays[row], 0)
+
+    # -- skew ---------------------------------------------------------------------
+
+    def test_healthz_advertises_the_gate(self):
+        self.assertIn("triage-gate", self.client.get("/healthz").json()["features"])
+
+    def test_inject_still_starts_the_triage_whatever_the_watcher_claims(self):
+        for features in ("", "policy-filtered,submit-triage"):
+            self.pool.starts.clear()
+            resp = self.client.post(
+                f"/sessions/k8s-evt-{uuid.uuid4().hex[:8]}/inject",
+                json={"message": json.dumps(self._event())},
+                headers={"X-Watcher-Features": features},
+            )
+            self.assertEqual(resp.json()["status"], "injected", features)
+            self.assertEqual(len(self.pool.starts), 1, features)
+
+
+class TestTheGatesBoundedSend(unittest.TestCase):
+    """`_run_alert_send` with the gate's deadline: one try, killed at the deadline."""
+
+    def test_a_routed_send_with_a_deadline_is_not_retried(self):
+        unavailable = subprocess.CalledProcessError(chat_notify.NOTIFY_ROUTE_UNAVAILABLE, ["a2a"])
+        with patch.object(chat_notify, "routes", return_value=True), \
+                patch.object(session_kv_server.subprocess, "run", side_effect=unavailable) as run, \
+                patch.object(session_kv_server.time, "sleep") as sleep:
+            with self.assertRaises(subprocess.CalledProcessError):
+                session_kv_server._run_alert_send("google_chat", "m", "s", wait_seconds=5.0)
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
+        self.assertEqual(run.call_args.kwargs["timeout"], 5.0)
+        self.assertIn("--timeout", run.call_args.args[0])
