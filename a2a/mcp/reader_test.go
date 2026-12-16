@@ -28,8 +28,6 @@ const (
 	natsExceedsMaxBytesDesc     = "Exceeds MaxBytes"
 
 	pullMaxBytesField = "max_bytes"
-
-	subjectDrainTimeout = time.Second
 )
 
 // A drain whose messages go away under it (here a purge after the first
@@ -192,18 +190,22 @@ func TestADirectoryReadStopsAtItsByteBudget(t *testing.T) {
 	}
 }
 
-// subjectWatch records messages routed to subject on a synchronous
-// subscription flushed both on setup and before draining, so the server holds
-// interest before the read under test starts and every message routed during
-// it is queued on sub before drain inspects it.
+// subjectWatch records messages routed to subject on a channel subscription
+// flushed both on setup and before draining, so the server holds interest
+// before the read under test starts and every message routed during it is
+// queued on ch before drain inspects it. ChanSubscribe avoids NextMsg's
+// conversion of empty-payload 503 replies into ErrNoResponders while still
+// queuing messages synchronously on nc's socket reader ahead of Flush's PONG.
 type subjectWatch struct {
 	nc  *nats.Conn
 	sub *nats.Subscription
+	ch  chan *nats.Msg
 }
 
 func watchSubject(t *testing.T, nc *nats.Conn, subject string) *subjectWatch {
 	t.Helper()
-	sub, err := nc.SubscribeSync(subject)
+	ch := make(chan *nats.Msg, nc.Opts.SubChanLen)
+	sub, err := nc.ChanSubscribe(subject, ch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +213,7 @@ func watchSubject(t *testing.T, nc *nats.Conn, subject string) *subjectWatch {
 	if err := nc.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	return &subjectWatch{nc: nc, sub: sub}
+	return &subjectWatch{nc: nc, sub: sub, ch: ch}
 }
 
 func (w *subjectWatch) drain(t *testing.T) []*nats.Msg {
@@ -219,20 +221,21 @@ func (w *subjectWatch) drain(t *testing.T) []*nats.Msg {
 	if err := w.nc.Flush(); err != nil {
 		t.Fatal(err)
 	}
+	dropped, err := w.sub.Dropped()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dropped != 0 {
+		t.Fatalf("subscription on %q dropped %d messages", w.sub.Subject, dropped)
+	}
 	var msgs []*nats.Msg
 	for {
-		pending, _, err := w.sub.Pending()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pending == 0 {
+		select {
+		case m := <-w.ch:
+			msgs = append(msgs, m)
+		default:
 			return msgs
 		}
-		m, err := w.sub.NextMsg(subjectDrainTimeout)
-		if err != nil {
-			t.Fatal(err)
-		}
-		msgs = append(msgs, m)
 	}
 }
 
@@ -256,9 +259,10 @@ func TestTheServerCapsEveryPull(t *testing.T) {
 	var pulls []map[string]any
 	for _, m := range pullWatch.drain(t) {
 		var req map[string]any
-		if json.Unmarshal(m.Data, &req) == nil {
-			pulls = append(pulls, req)
+		if err := json.Unmarshal(m.Data, &req); err != nil {
+			t.Fatalf("pull request %q is not a JSON object: %v", m.Data, err)
 		}
+		pulls = append(pulls, req)
 	}
 	capped := 0
 	for _, m := range inboxWatch.drain(t) {
@@ -306,6 +310,9 @@ func TestADrainStopsAtAMessageOverThePullCap(t *testing.T) {
 	}
 	// The first pull the server refuses ends the read: no storm of pulls
 	// against the shared bus, and no wait for the stall timer.
+	if pulls == 0 {
+		t.Fatal("saw no pull requests")
+	}
 	if pulls > 3 {
 		t.Errorf("sent %d pull requests; want the read to stop on the first refused one", pulls)
 	}
@@ -345,7 +352,11 @@ func TestATaskWatchSizesEachPullFromWhatIsPending(t *testing.T) {
 	if w.seen != n {
 		t.Fatalf("read %d of %d events", w.seen, n)
 	}
-	if got := len(pullWatch.drain(t)); got > 5 {
+	got := len(pullWatch.drain(t))
+	if got == 0 {
+		t.Fatal("saw no pull requests")
+	}
+	if got > 5 {
 		t.Errorf("sent %d pulls for %d events; want each pull sized from what is pending", got, n)
 	}
 }
