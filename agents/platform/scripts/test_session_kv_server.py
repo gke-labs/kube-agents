@@ -6509,6 +6509,18 @@ class TestAuditChatReport(unittest.TestCase):
         self.assertEqual((run, report_run), ("20261016T062000.000000Z", "20261016T062000.000000Z"))
         self.assertEqual(report_posted_at, posted_at)
 
+    def test_a_failure_notice_on_a_row_from_before_the_report_columns_marks_no_report_post(self):
+        # The notice replaces the row's last post, so NULL (that post may be a report) no longer holds.
+        import sqlite3
+
+        self.leave([self.REPORT])
+        self.post()
+        with sqlite3.connect(temp_db_path) as conn, conn:
+            conn.execute("UPDATE audit_report_runs SET report_run = NULL, report_posted_at = NULL")
+        self.leave([self.REPORT], run="20261016T062000.000000Z")
+        self.post(report=self.FAILURE, failure=True)
+        self.assertEqual(self.relay_row()[2:], ("", None))
+
     def test_init_db_adds_the_report_post_columns_to_an_existing_relay_table(self):
         # A database from before the columns: init_db adds them and keeps the
         # row, whose post it cannot tell a report from a failure notice, so

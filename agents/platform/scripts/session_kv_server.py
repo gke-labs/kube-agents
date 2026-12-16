@@ -6600,8 +6600,9 @@ def _last_posted_run(profile: str, job_id: str) -> str:
 def _mark_run_posted(profile: str, job_id: str, run: str, report: bool) -> None:
     """Record that `run`'s record is posted: by its report when `report`, else by a failure notice.
 
-    A failure notice updates `run` and `posted_at` alone, keeping the last report post's columns; a row
-    it creates has `report_run` '' (no report posted), which NULL (a row from before the columns) is not.
+    A failure notice updates `run` and `posted_at`, keeping the last report post's columns; it writes
+    `report_run` '' (no report posted) on a row it creates or one from before the columns (NULL), whose
+    last post it has just replaced, so NULL is only ever a row whose last post may be a report.
     """
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=AUDIT_RUNS_DB_TIMEOUT_S)) as conn:
@@ -6620,7 +6621,7 @@ def _mark_run_posted(profile: str, job_id: str, run: str, report: bool) -> None:
                         "INSERT INTO audit_report_runs (profile, job_id, run, posted_at, report_run) "
                         "VALUES (?, ?, ?, CURRENT_TIMESTAMP, '') "
                         "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, "
-                        "posted_at = excluded.posted_at",
+                        "posted_at = excluded.posted_at, report_run = COALESCE(audit_report_runs.report_run, '')",
                         (profile, job_id, run),
                     )
     except Exception as exc:

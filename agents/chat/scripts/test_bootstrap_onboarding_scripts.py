@@ -3933,7 +3933,8 @@ class FirstRunAuditsTest(unittest.TestCase):
             conn.execute(self.RELAY_TABLE)
             conn.execute("INSERT INTO audit_report_runs (profile, job_id, run, posted_at, report_run) "
                          "VALUES ('platform', ?, ?, ?, ?) "
-                         "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, posted_at = excluded.posted_at",
+                         "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, posted_at = excluded.posted_at, "
+                         "report_run = COALESCE(audit_report_runs.report_run, excluded.report_run)",
                          (audit, run, at, None if legacy else ""))
             if report:
                 conn.execute("UPDATE audit_report_runs SET report_run = ?, report_posted_at = ? "
@@ -4118,6 +4119,16 @@ class FirstRunAuditsTest(unittest.TestCase):
         self._relay("compliance-audit", now - 1930, report=False, legacy=True)
         self._skipped(oobe.SKIP_NOT_NEW)
         self.assertNotIn("not posted to the chat", self._note())
+
+    def test_a_notice_on_a_row_from_before_the_report_columns_does_not_hide_a_lost_summary(self):
+        # The notice replaced the row's last post, so that post is no longer one that may be a report.
+        now = time.time()
+        self._filed(now - 7200)
+        self._run("compliance-audit", now - 3000, bootstrap_delivery.DELIVERY_FAILED)
+        self._relay("compliance-audit", now - 4000, report=False, legacy=True)
+        self._relay("compliance-audit", now - 20, report=False)
+        self._skipped(oobe.SKIP_NOT_NEW)
+        self.assertEqual(self._lost(self._note()), " `compliance-audit`")
 
     def test_a_notice_from_a_crash_still_delivering_does_not_hide_a_lost_summary(self):
         # The crash still reads `running`, so nothing in the walk takes its notice; the row has no report post.

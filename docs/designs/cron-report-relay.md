@@ -330,8 +330,9 @@ overwrite. The onboarding report's audits note reads both times
 (`bootstrap_delivery._relay_posts`): a report post at or after a run's claim
 settles that run and every earlier one, and a newer failure notice settles the
 newest crashed run it follows. A row from before the report columns has
-`report_run` NULL (a failure notice writes it empty), and its last post settles
-a run that did not crash, since that post may be the run's report. A run
+`report_run` NULL until a failure notice replaces its last post and writes it
+empty, and until then its last post settles a run that did not crash, since that
+post may be the run's report. A run
 that failed is delivered as the scheduler's failure line, which the relay
 plugin recognises by its exact opening and the job's name
 (`adapter.SCHEDULER_FAILURE_PREFIXES`, pinned against the scheduler at image
