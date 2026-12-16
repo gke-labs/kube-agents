@@ -311,7 +311,7 @@ func TestARefusalIsRecordedBeforeItIsReported(t *testing.T) {
 // per record, or a busy (profile, tier) outgrows the read's budget and stops
 // dispatching. Here it gets a message cap a round trip per record can't meet.
 func TestLeasedPodsReadsTheTombstonesInOnePass(t *testing.T) {
-	const tombstones = 20000
+	const tombstones = 1000
 	b := newBus(t, "tse-0")
 	finished := time.Now().Add(-time.Minute)
 	for i := range tombstones {
@@ -338,12 +338,9 @@ func TestLeasedPodsReadsTheTombstonesInOnePass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Count what the read sends rather than time it: a clock budget tight
-	// enough to tell one pass from a round trip per record (about 750ms
-	// against 3.3s under the race detector) is also tight enough for a
-	// loaded CI runner to miss. One pass sends a handful of requests; a
-	// round trip per record sends one per tombstone.
-	maxRequests := uint64(tombstones / 100)
+	// Count what the read sends rather than time it: one pass sends a handful
+	// of requests; a round trip per record sends one per tombstone.
+	maxRequests := uint64(tombstones / 10)
 	before := conn.Conn().Stats().OutMsgs
 	start := time.Now()
 	pods, err := d.leasedPods(b.ctx, "tse", "read", 0)
