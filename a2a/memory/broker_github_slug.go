@@ -193,8 +193,10 @@ func configuredGitHubHost() string {
 		return githubCanonicalHost
 	}
 	// Non-ASCII is github.com, as Python's lower-casing leaves it a host
-	// the broker's hostname check refuses (Go's folds U+0130 to i).
-	text := pythonStrip(string(raw))
+	// the broker's hostname check refuses (Go's folds U+0130 to i). The one
+	// exception is the Kelvin sign (U+212A), which Python lower-cases to k,
+	// so the broker reads a host spelled with it as that ASCII host.
+	text := strings.ReplaceAll(pythonStrip(string(raw)), "\u212a", "k")
 	host := strings.ToLower(text)
 	if !isASCII(text) || !brokerHostnameRE.MatchString(host) || githubHostSpellings[host] {
 		return githubCanonicalHost

@@ -376,7 +376,10 @@ func TestConfiguredProjectReposCountsWhatTheBrokerKeysForGitHub(t *testing.T) {
 	if got, err := ConfiguredProjectRepos(); err != nil || !slices.Equal(got, []string{"acme/plans"}) {
 		t.Errorf("github_host gİe.example.com: read as %v %v, want acme/plans", got, err)
 	}
-	for _, host := range []string{"ghe.example.com\n", "ghe.example.com\x1c", "\x1fghe.example.com"} {
+	// The Kelvin sign (U+212A) is the one non-ASCII letter Python lower-cases
+	// to ASCII (k), so the broker reads ghe.\u212a8s.example.com as an
+	// enterprise host, and so must the gateway.
+	for _, host := range []string{"ghe.example.com\n", "ghe.example.com\x1c", "\x1fghe.example.com", "ghe.\u212a8s.example.com", "GHE.\u212a8S.example.com"} {
 		write(githubHostStateKey, host)
 		if got, err := ConfiguredProjectRepos(); err != nil || len(got) != 0 {
 			t.Errorf("an enterprise install (%q): read as %v %v, want nothing", host, got, err)
