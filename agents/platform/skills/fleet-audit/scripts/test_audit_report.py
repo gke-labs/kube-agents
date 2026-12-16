@@ -28930,6 +28930,92 @@ class TestNotedSetSpeaksOnceOnALedger(HarnessTestCase):
         self.assertFalse(out["silent_ok"])
 
 
+# The note the compliance collector writes when a broad group grant sets
+# §2.14 aside on a cluster, and the key it writes beside it.
+SET_ASIDE_NOTE = (
+    "§2.14 (unbound-sa-automount) was set aside: ClusterRoleBinding/browse-all grants a role "
+    "to every ServiceAccount by group; it hid 1 workload: Pod/shop/app."
+)
+SET_ASIDE_SLUG = "unbound-sa-automount"
+
+
+class TestSetAsideSpeaksOnce(HarnessTestCase):
+    """A check the collector set aside on a target (`set_aside`) wakes one
+    scheduled run when it appears and one when it clears, like a noted
+    object, but holds no finding open: an open 2.14 finding on a cluster
+    where a broad grant set 2.14 aside still resolves."""
+
+    def setUp(self):
+        super().setUp()
+        self.harness.replies = {"issue-list": issues_view([])}
+
+    def manifest_path(self, set_aside):
+        manifest = _full_manifest()
+        if set_aside:
+            manifest["clusters"][0]["notes"] = SET_ASIDE_NOTE
+            manifest["clusters"][0][audit_report.SET_ASIDE_KEY] = list(set_aside)
+        path = self.tmp_path / "manifest.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return str(path)
+
+    def finish(self, set_aside=(), doc=None):
+        rc = self.run_finish(
+            doc or make_doc(findings=[]), ["--manifest-file", self.manifest_path(set_aside)], scheduled=True
+        )
+        self.assertEqual(rc, 0, self.err)
+        return self.stdout_json()
+
+    def chat_text(self):
+        record = json.loads(Path(audit_report.chat_report_path_for(AUDIT)).read_text(encoding="utf-8"))
+        return "\n".join(str(part.get("text") or "") for part in record["parts"])
+
+    def test_a_set_aside_speaks_once_when_it_appears_and_once_when_it_clears(self):
+        self.assertTrue(self.finish()["silent_ok"])
+        gained = self.finish([SET_ASIDE_SLUG])
+        self.assertEqual(gained["status"], "CLEAN")
+        self.assertIs(gained[audit_report.NOTED_CHANGED_KEY], True)
+        self.assertFalse(gained["silent_ok"])
+        self.assertEqual(gained["notes"], [{"target": "prod-us-east", "note": SET_ASIDE_NOTE}])
+        unchanged = self.finish([SET_ASIDE_SLUG])
+        self.assertTrue(unchanged["silent_ok"])
+        self.assertNotIn(audit_report.NOTED_CHANGED_KEY, unchanged)
+        cleared = self.finish()
+        self.assertIs(cleared[audit_report.NOTED_CHANGED_KEY], True)
+        self.assertFalse(cleared["silent_ok"])
+        # A set-aside key is not an object that became visible: the run
+        # names no such object.
+        self.assertEqual(cleared.get(audit_report.NOTED_CLEARED_KEY) or [], [])
+        self.assertNotIn(audit_report.VISIBLE_AGAIN_LEAD, self.chat_text())
+        self.assertTrue(self.finish()["silent_ok"])
+
+    def test_a_set_aside_moving_to_another_namespace_speaks(self):
+        self.finish([f"{SET_ASIDE_SLUG}:storefront"])
+        self.assertTrue(self.finish([f"{SET_ASIDE_SLUG}:storefront"])["silent_ok"])
+        moved = self.finish([f"{SET_ASIDE_SLUG}:catalog"])
+        self.assertIs(moved[audit_report.NOTED_CHANGED_KEY], True)
+        self.assertFalse(moved["silent_ok"])
+
+    def test_an_open_finding_of_the_set_aside_check_still_resolves(self):
+        previous = make_finding(
+            fid="api", check=SET_ASIDE_SLUG, namespace="shop", obj="Pod/shop/app", title="Token mounted"
+        )
+        previous_body = published_body(make_doc(findings=[previous]), generated_at=NOW)
+        self.harness.replies = {
+            "issue-list": self.issue_list(),
+            "issue-view !comments": issue_view({"body": previous_body}),
+        }
+        doc = make_doc(findings=[])
+        doc["resolved_because"] = resolved_for(previous_body)
+        out = self.finish([SET_ASIDE_SLUG], doc=doc)
+        self.assertEqual(out["status"], "CLEAN")
+        self.assertEqual(out["resolved"], 1)
+
+    def test_set_aside_keys_are_not_noted_objects(self):
+        manifest = json.loads(Path(self.manifest_path([SET_ASIDE_SLUG])).read_text(encoding="utf-8"))
+        self.assertEqual(audit_report.noted_ids(manifest), set())
+        self.assertEqual(len(audit_report.speak_once_ids(manifest)), 1)
+
+
 class TestFinishManifestFlag(HarnessTestCase):
     """The `--manifest-file` / `--no-collector-manifest` wiring in `handle_finish`.
 
@@ -37412,13 +37498,17 @@ class TestShadowRun(BaseTestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("shadow run", self.err)
 
-    def noted_finish(self, doc, noted=(), live=False):
+    def noted_finish(self, doc, noted=(), live=False, set_aside=()):
         """One scheduled `finish` with a manifest whose first target notes `noted`.
 
-        `noted` is the `fid` of each object the collector could not see.
+        `noted` is the `fid` of each object the collector could not see;
+        `set_aside` the keys of the checks it set aside there.
         `live` runs it as a live task; otherwise it is a shadow run.
         """
         manifest = _full_manifest()
+        if set_aside:
+            manifest["clusters"][0]["notes"] = SET_ASIDE_NOTE
+            manifest["clusters"][0][audit_report.SET_ASIDE_KEY] = list(set_aside)
         if noted:
             manifest["clusters"][0]["notes"] = ROTATED_NOTE
             manifest["clusters"][0][audit_report.NOTED_OBJECTS_KEY] = [
@@ -37497,6 +37587,27 @@ class TestShadowRun(BaseTestCase):
         self.assertEqual(self.noted_finish(only_b, noted=["a"]), 2, self.err)
         self.assertIn("could not see the result", self.err)
         self.assertEqual((self.shadow_store() / "latest.json").read_bytes(), before)
+
+    def test_a_set_aside_speaks_once_on_a_run_without_a_forge(self):
+        clean = make_doc(findings=[])
+        with patch("gitops_workspace.get_managed_repos", return_value=[]), patch(
+            "gitops_workspace._read_state_text", lambda key: ""
+        ):
+            def run(set_aside=()):
+                self.assertEqual(self.noted_finish(clean, live=True, set_aside=set_aside), 0, self.err)
+                return self.stdout_json()
+
+            self.assertTrue(run()["silent_ok"])
+            gained = run([SET_ASIDE_SLUG])
+            self.assertIs(gained[audit_report.NOTED_CHANGED_KEY], True)
+            self.assertFalse(gained["silent_ok"])
+            self.assertTrue(run([SET_ASIDE_SLUG])["silent_ok"])
+            cleared = run()
+            self.assertIs(cleared[audit_report.NOTED_CHANGED_KEY], True)
+            self.assertFalse(cleared["silent_ok"])
+            self.assertEqual(cleared.get(audit_report.NOTED_CLEARED_KEY) or [], [])
+            self.assertNotIn(audit_report.VISIBLE_AGAIN_LEAD, cleared["summary"])
+            self.assertTrue(run()["silent_ok"])
 
     def test_a_shadow_run_leaves_the_live_noted_baseline(self):
         """The two streams are under one store key here, which is the nearest
@@ -39151,6 +39262,37 @@ class TestStoreLedger(HarnessTestCase):
         )
         self.assertIn(audit_report.VISIBLE_AGAIN_LEAD, cleared["summary"])
         self.assertTrue(run(noted=False)["silent_ok"])
+
+    def test_a_store_ledger_run_speaks_once_when_a_set_aside_changes(self):
+        def run(set_aside):
+            manifest = _full_manifest()
+            if set_aside:
+                manifest["clusters"][0]["notes"] = SET_ASIDE_NOTE
+                manifest["clusters"][0][audit_report.SET_ASIDE_KEY] = [SET_ASIDE_SLUG]
+            manifest_path = self.tmp_path / "manifest.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.start()
+            path = audit_report.findings_path_for(AUDIT)
+            Path(path).write_text(json.dumps(make_doc(findings=[])), encoding="utf-8")
+            self.new_process()
+            rc = self.run_main(
+                ["finish", "--audit", AUDIT, "--findings-file", path,
+                 "--manifest-file", str(manifest_path), "--scheduled"]
+            )
+            self.assertEqual(rc, 0, self.err)
+            return self.stdout_json()
+
+        self.assertTrue(run(set_aside=False)["silent_ok"])
+        gained = run(set_aside=True)
+        self.assertEqual(gained["status"], audit_report.STORE_LEDGER_STATUS)
+        self.assertIs(gained[audit_report.NOTED_CHANGED_KEY], True)
+        self.assertFalse(gained["silent_ok"])
+        self.assertTrue(run(set_aside=True)["silent_ok"])
+        cleared = run(set_aside=False)
+        self.assertIs(cleared[audit_report.NOTED_CHANGED_KEY], True)
+        self.assertFalse(cleared["silent_ok"])
+        self.assertNotIn(audit_report.VISIBLE_AGAIN_LEAD, cleared["summary"])
+        self.assertTrue(run(set_aside=False)["silent_ok"])
 
     def test_a_store_ledger_run_speaks_on_a_change_an_on_demand_run_saw_first(self):
         """An on-demand run resolves the finding. The next scheduled run

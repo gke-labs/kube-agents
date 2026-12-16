@@ -1521,6 +1521,14 @@ _READ_ONLY_VERBS = frozenset({"get", "list", "watch"})
 # How many bindings, and how many hidden workloads, a §2.14 set-aside note
 # names before it gives a count for the rest, so the line stays readable.
 _SET_ASIDE_NAMES_SHOWN = 5
+# The manifest key beside `notes` naming each check and scope a check set
+# aside (`audit_report.SET_ASIDE_KEY`): `finish` wakes one scheduled run when
+# the list changes, and resolves nothing by it.
+_SET_ASIDE_KEY = "set_aside"
+# §2.14's slug as a set-aside key, and the separator before a namespace when
+# the set-aside covers one namespace only.
+_UNBOUND_SA_SLUG = "unbound-sa-automount"
+_SET_ASIDE_SCOPE_SEPARATOR = ":"
 # The same finding on a cluster where a group binding grants every
 # ServiceAccount a read of its own fleet membership and the check treated that
 # read as no grant (`_is_fleet_membership_reader`). It says what it set aside.
@@ -10836,8 +10844,10 @@ def _name_hidden(workloads: list[dict]) -> str:
     return f"it hid {len(workloads)} {noun}: {_name_first(refs)}"
 
 
-def _unbound_sa_set_aside(context: dict) -> str:
-    """The manifest `notes` sentence for what §2.14 set aside on this cluster.
+def _unbound_sa_set_aside(context: dict) -> tuple[str, list[str]]:
+    """The manifest `notes` sentence for what §2.14 set aside on this cluster,
+    and the `set_aside` keys for it: `unbound-sa-automount` for the cluster,
+    `unbound-sa-automount:<ns>` for each namespace. Both empty together.
 
     Without it a cluster where a broad group grant silenced the check and a
     clean cluster read the same: no candidate, and a command recorded as run.
@@ -10859,29 +10869,31 @@ def _unbound_sa_set_aside(context: dict) -> str:
     shielded = [wl for wl, _ in _unbound_sa_workloads(context, granted_namespaces={})]
     if universal:
         if not shielded:
-            return ""
+            return "", []
         verb = "grants" if len(universal) == 1 else "grant"
-        return (
+        note = (
             f"§2.14 (unbound-sa-automount) was set aside: {_name_first(universal)} {verb} a role "
             "to every ServiceAccount by group, so the check's claim that nothing has granted a "
             f"ServiceAccount anything is false on this cluster; {_name_hidden(shielded)}. The "
             "note goes when the grant does, or once each of these workloads turns its token "
             "off or gets a binding of its own."
         )
+        return note, [_UNBOUND_SA_SLUG]
     by_ns: dict[str, list[dict]] = {}
     for wl in shielded:
         if wl["ns"] in granted_namespaces:
             by_ns.setdefault(wl["ns"], []).append(wl)
     if not by_ns:
-        return ""
+        return "", []
     named = "; ".join(
         f"namespace {ns} by {_name_first(granted_namespaces[ns])} ({_name_hidden(by_ns[ns])})"
         for ns in sorted(by_ns)
     )
-    return (
+    note = (
         "§2.14 (unbound-sa-automount) was set aside where a binding grants a role to every "
         f"ServiceAccount in the namespace by group: {named}. Those workloads were not checked."
     )
+    return note, [f"{_UNBOUND_SA_SLUG}{_SET_ASIDE_SCOPE_SEPARATOR}{ns}" for ns in sorted(by_ns)]
 
 
 def _unbound_sa_workloads(context: dict, granted_namespaces: dict[str, list[str]]) -> list[tuple[dict, str]]:
@@ -15592,9 +15604,10 @@ def _collect_compliance(
     sa_record = _record(paged_text(SERVICEACCOUNT_DUMP_KINDS), sa_result)
     commands["default-sa-automount"] = sa_record
     commands["unbound-sa-automount"] = sa_record
-    sa_note = _unbound_sa_set_aside(context)
+    sa_note, sa_set_aside = _unbound_sa_set_aside(context)
     if sa_note:
         context["notes"] = sa_note
+        context[_SET_ASIDE_KEY] = sa_set_aside
 
     describe_argv = [
         "gcloud", "container", "clusters", "describe", name, "--location", location, "--project", project,
@@ -16859,6 +16872,8 @@ def collect_cluster(
         result["checks_not_applicable"] = checks_not_applicable
     if collected.context.get("notes"):
         result["notes"] = collected.context["notes"]
+    if collected.context.get(_SET_ASIDE_KEY):
+        result[_SET_ASIDE_KEY] = collected.context[_SET_ASIDE_KEY]
     # Only the compliance context builder reads `gcp`, so only its entries
     # carry these keys.
     result.update(collected.context.get("kcc_health") or {})

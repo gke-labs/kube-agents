@@ -14295,6 +14295,27 @@ class TestUnboundSaSetAsideIsRecorded(unittest.TestCase):
         self.assertFalse(result.get("notes"))
         self.assertEqual(self.flagged_namespaces(result), {"shop"})
 
+    def test_a_broad_binding_sets_the_check_aside_for_the_cluster_by_key(self):
+        # `finish` stores the key in the speak-once set, so the note's
+        # arrival and its clearing each wake one scheduled run.
+        result = self.run_cluster(["shop"], [self.broad("browse-all")])
+        self.assertEqual(result.get(audit_report.SET_ASIDE_KEY), [self.SLUG])
+
+    def test_a_namespace_group_grant_sets_the_check_aside_for_that_namespace_by_key(self):
+        result = self.run_cluster(
+            ["storefront", "billing", "catalog"],
+            [self.namespace_grant("storefront", "s-readers"), self.namespace_grant("catalog", "c-readers")],
+        )
+        self.assertEqual(
+            result.get(audit_report.SET_ASIDE_KEY),
+            [f"{self.SLUG}:catalog", f"{self.SLUG}:storefront"],
+        )
+
+    def test_no_note_writes_no_set_aside_key(self):
+        self.assertNotIn(audit_report.SET_ASIDE_KEY, self.run_cluster(["shop"]))
+        result = self.run_cluster(["billing"], [self.namespace_grant("storefront", "catalog-readers")])
+        self.assertNotIn(audit_report.SET_ASIDE_KEY, result)
+
 
 class TestWorkloadDeclarations(unittest.TestCase):
     """The index that decides whether a finding can travel in a pull request.
