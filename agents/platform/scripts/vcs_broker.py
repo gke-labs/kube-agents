@@ -108,6 +108,7 @@ from providers import (
     NoCredential,
     ProposalStateUnread,
     Registry,
+    RepositoryNameDiffers,
     STATUS_PENDING,
     STATUS_SUCCESS,
     Transport,
@@ -3741,7 +3742,7 @@ class VcsBroker:
     def _require_open_proposal(self, bound: Binding, branch: str) -> None:
         """Refuse unless `branch` already carries an open proposal.
 
-        One extra read on the `advance` path only, which is the second and
+        One extra list on the `advance` path only, which is the second and
         later rounds of a proposal the caller already opened -- not the first
         publish of anything. What it establishes is that such a proposal is
         open on the forge and that this install is the one who opened it, the
@@ -5203,7 +5204,9 @@ class VcsBroker:
         `branch`, after a push to it: the broker judged the diff before the
         push, not this one. Returns the open proposal numbers found. Logged and
         left on a forge that cannot be asked, rather than failing a publish
-        that has already landed."""
+        that has already landed. One refusal is passed on: the adapter's
+        `RepositoryNameDiffers`, for a forge that answers for a repository
+        with another name."""
         has_labels = bool(getattr(bound.forge, "labels", False))
         can_strip_labels = has_labels and not type(bound.forge).text_sets_labels
         wants_open_for_status = (
@@ -5238,6 +5241,8 @@ class VcsBroker:
                             "practice label not dropped after a push repo=%s branch=%s number=%s: %s",
                             bound.repo, branch, num, exc,
                         )
+        except RepositoryNameDiffers:
+            raise
         except Exception as exc:  # noqa: BLE001 -- the push stands either way
             LOGGER.warning("practice label not dropped after a push repo=%s branch=%s: %s", bound.repo, branch, exc)
         return open_numbers
