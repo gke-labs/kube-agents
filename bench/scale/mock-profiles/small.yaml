@@ -1,5 +1,5 @@
 name: small
-description: PR-fast mock fleet profile matching the operator small sizing tier.
+description: 10 clusters of 20 nodes and 200 pods, with 10 repositories. The smallest profile, for a local run.
 fleet:
   clusters: 10
   nodes_per_cluster: 20

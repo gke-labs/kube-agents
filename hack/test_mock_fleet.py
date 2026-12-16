@@ -4,19 +4,32 @@
 from __future__ import annotations
 
 import http.server
+import io
 import json
 import re
 import sys
+import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_fleet  # noqa: E402
 
 
+def _fleet_config_keys() -> set[str]:
+    """The JSON keys of FleetConfig, which the real admin API decodes strictly."""
+    config_go = (mock_fleet.REPO_ROOT / "mocks" / "fleet" / "config.go").read_text(encoding="utf-8")
+    return set(re.findall(r'`json:"([^",]+)', config_go))
+
+
 class _FakeAdminHandler(http.server.BaseHTTPRequestHandler):
+    """Refuses what the real admin API refuses: an unknown config key, and an
+    inject body without a positive per_cluster."""
+
     state: dict = {}
+    config_keys = _fleet_config_keys()
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         return
@@ -42,7 +55,12 @@ class _FakeAdminHandler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
         if self.path == "/admin/config":
+            unknown = sorted(set(body) - self.config_keys)
+            if unknown:
+                self._send(400, {"error": f'json: unknown field "{unknown[0]}"'})
+                return
             self.state["config"] = body
+            self.state["applies"] = self.state.get("applies", 0) + 1
             self._send(200, body)
             return
         if self.path == "/admin/expire":
@@ -50,6 +68,10 @@ class _FakeAdminHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, {"expired_clusters": 1})
             return
         if self.path == "/admin/inject-events":
+            per_cluster = body.get("per_cluster")
+            if not isinstance(per_cluster, int) or per_cluster < 1:
+                self._send(400, {"error": "per_cluster must be a positive integer"})
+                return
             self.state["injected"] = body
             self._send(200, {"events_injected": body.get("per_cluster", 1)})
             return
@@ -183,9 +205,6 @@ class MockFleetRunnerTest(unittest.TestCase):
             srv.server_close()
 
     def test_main_does_not_seed_unmocked_egress_from_pre_run_stats(self) -> None:
-        import io
-        from contextlib import redirect_stdout
-
         _FakeAdminHandler.state = {"config": {"clusters": 1}, "unmocked_refusals": 7}
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAdminHandler)
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -203,6 +222,182 @@ class MockFleetRunnerTest(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+GOOD_MEASUREMENTS = {
+    "restarts": 0,
+    "unmocked_egress": 0,
+    "watcher_rss_mib": 120.0,
+    "kube_proxy_rss_mib": 90.0,
+    "watcher_sync_seconds": 4.0,
+    "paged_pod_walk_seconds": 1.2,
+}
+MINIMAL_PROFILE = {"name": "t", "fleet": {"clusters": 1}}
+
+
+class ProfileValidationTest(unittest.TestCase):
+    def _load(self, profile: dict) -> mock_fleet.ScaleProfile:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "p.yaml"
+            path.write_text(json.dumps(profile), encoding="utf-8")
+            return mock_fleet.load_profile(str(path))
+
+    def test_a_key_the_runner_does_not_read_is_refused(self) -> None:
+        cases = {
+            "a misspelled limit": {"thresholds": {"tier1_stability": {"max_restart": 0}}},
+            "a limit in the wrong tier": {"thresholds": {"tier2_latency": {"max_restarts": 0}}},
+            "an unknown tier": {"thresholds": {"tier3": {}}},
+            "an unknown chaos key": {"chaos": {"throttle_every": 5}},
+            "an unknown top-level key": {"threshold": {}},
+        }
+        for name, extra in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError) as ctx:
+                self._load({**MINIMAL_PROFILE, **extra})
+            self.assertIn("unknown key", str(ctx.exception))
+
+    def test_a_block_or_limit_of_the_wrong_type_is_refused(self) -> None:
+        cases = {
+            "thresholds is a list": {"thresholds": []},
+            "a tier is a number": {"thresholds": {"tier1_stability": 3}},
+            "fleet is a list": {"fleet": [1]},
+            "a negative limit": {"thresholds": {"tier1_stability": {"max_restarts": -1}}},
+            "a text limit": {"thresholds": {"tier1_stability": {"max_restarts": "0"}}},
+            "a boolean limit": {"thresholds": {"tier2_latency": {"max_watcher_sync_seconds": True}}},
+            "a null limit": {"thresholds": {"tier1_stability": {"max_restarts": None}}},
+            "a negative throttle": {"chaos": {"throttle_every_n": -2}},
+        }
+        for name, extra in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self._load({**MINIMAL_PROFILE, **extra})
+
+    def test_a_limit_the_profile_does_not_set_is_not_checked(self) -> None:
+        prof = self._load({**MINIMAL_PROFILE, "thresholds": {"tier1_stability": {"max_restarts": 0}}})
+        verdict = mock_fleet.evaluate_verdict(prof, {"restarts": 0})
+        self.assertEqual(verdict["overall"], mock_fleet.VERDICT_PASS)
+        self.assertEqual(verdict["tier1_stability"]["unmeasured"], [])
+        self.assertEqual(verdict["tier2_latency"]["status"], mock_fleet.VERDICT_PASS)
+        # A value over a limit that is not set breaks nothing.
+        verdict = mock_fleet.evaluate_verdict(prof, {"restarts": 0, "unmocked_egress": 9})
+        self.assertEqual(verdict["overall"], mock_fleet.VERDICT_PASS)
+
+    def test_a_value_that_is_not_a_measurement_breaks_its_limit(self) -> None:
+        prof = mock_fleet.load_profile("small")
+        tier1_cases = {
+            "a negative count": ("restarts", -1),
+            "a count with a fraction": ("restarts", 0.5),
+            "text": ("unmocked_egress", "0"),
+            "a boolean": ("restarts", False),
+            "infinity": ("watcher_rss_mib", float("inf")),
+            "a list": ("kube_proxy_rss_mib", [1]),
+        }
+        for name, (metric, value) in tier1_cases.items():
+            with self.subTest(name):
+                verdict = mock_fleet.evaluate_verdict(prof, {**GOOD_MEASUREMENTS, metric: value})
+                self.assertEqual(verdict["overall"], mock_fleet.VERDICT_FAIL)
+                self.assertEqual(len(verdict["tier1_stability"]["failures"]), 1)
+                self.assertIn(metric, verdict["tier1_stability"]["failures"][0])
+                # The verdict is JSON also when the value has no JSON form.
+                json.dumps(verdict, allow_nan=False)
+        verdict = mock_fleet.evaluate_verdict(prof, {**GOOD_MEASUREMENTS, "watcher_sync_seconds": -4})
+        self.assertEqual(verdict["overall"], mock_fleet.VERDICT_PASS)
+        self.assertEqual(verdict["tier2_latency"]["status"], mock_fleet.VERDICT_WARN)
+
+    def test_a_value_at_the_limit_passes(self) -> None:
+        prof = mock_fleet.load_profile("small")
+        tier1 = prof.thresholds["tier1_stability"]
+        at_limit = {
+            **GOOD_MEASUREMENTS,
+            "watcher_rss_mib": tier1["max_watcher_rss_mib"],
+            "kube_proxy_rss_mib": tier1["max_kube_proxy_rss_mib"],
+        }
+        self.assertEqual(mock_fleet.evaluate_verdict(prof, at_limit)["overall"], mock_fleet.VERDICT_PASS)
+
+
+class MainExitCodeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        _FakeAdminHandler.state = {"config": {"clusters": 1}}
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAdminHandler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+
+    def _main(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = mock_fleet.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def _write(self, name: str, text: str) -> str:
+        path = Path(self.tmp.name) / name
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def test_a_broken_limit_exits_1_and_writes_the_verdict(self) -> None:
+        measurements = self._write("m.json", json.dumps({**GOOD_MEASUREMENTS, "restarts": 2}))
+        verdict_path = str(Path(self.tmp.name) / "verdict.json")
+        code, out, _ = self._main(
+            "--profile", "small", "--admin-url", self.url,
+            "--measurements", measurements, "--verdict-out", verdict_path,
+        )
+        self.assertEqual(code, mock_fleet.EXIT_VERDICT_FAIL)
+        written = json.loads(Path(verdict_path).read_text(encoding="utf-8"))
+        self.assertEqual(written, json.loads(out))
+        self.assertEqual(written["overall"], mock_fleet.VERDICT_FAIL)
+
+    def test_full_measurements_inside_the_limits_exit_0(self) -> None:
+        measurements = self._write("m.json", json.dumps(GOOD_MEASUREMENTS))
+        code, out, _ = self._main("--profile", "small", "--admin-url", self.url, "--measurements", measurements)
+        self.assertEqual(code, mock_fleet.EXIT_VERDICT_PASS)
+        self.assertEqual(json.loads(out)["overall"], mock_fleet.VERDICT_PASS)
+
+    def test_a_bad_measurements_file_exits_2_before_the_apply(self) -> None:
+        cases = {
+            "missing": str(Path(self.tmp.name) / "absent.json"),
+            "not JSON": self._write("bad.json", "{not json"),
+            "not an object": self._write("list.json", "[1, 2]"),
+        }
+        for name, path in cases.items():
+            with self.subTest(name):
+                code, out, err = self._main("--profile", "small", "--admin-url", self.url, "--measurements", path)
+                self.assertEqual(code, mock_fleet.EXIT_USAGE)
+                self.assertEqual(out, "")
+                self.assertTrue(err.startswith(mock_fleet.ERROR_PREFIX))
+                self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertNotIn("applies", _FakeAdminHandler.state)
+
+    def test_a_refused_config_exits_2_with_the_reason_of_the_server(self) -> None:
+        profile = self._write("p.yaml", json.dumps({"fleet": {"clusters": 1, "clustres": 2}}))
+        code, _, err = self._main("--profile", profile, "--admin-url", self.url)
+        self.assertEqual(code, mock_fleet.EXIT_USAGE)
+        self.assertIn("HTTP 400", err)
+        self.assertIn("unknown field", err)
+        self.assertIn("clustres", err)
+
+    def test_an_admin_endpoint_that_does_not_answer_exits_2(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        for argv in (["--profile", "small"], ["--trigger-chaos"]):
+            with self.subTest(argv):
+                code, _, err = self._main(*argv, "--admin-url", self.url)
+                self.assertEqual(code, mock_fleet.EXIT_USAGE)
+                self.assertTrue(err.startswith(mock_fleet.ERROR_PREFIX))
+
+    def test_a_profile_that_does_not_load_exits_2(self) -> None:
+        bad = self._write("p.yaml", json.dumps({**MINIMAL_PROFILE, "thresholds": {"tier1_stability": {"max_restart": 0}}}))
+        for profile in ("no-such-profile", bad):
+            with self.subTest(profile):
+                code, _, err = self._main("--profile", profile, "--dry-run")
+                self.assertEqual(code, mock_fleet.EXIT_USAGE)
+                self.assertTrue(err.startswith(mock_fleet.ERROR_PREFIX))
+
+    def test_a_dry_run_does_not_reach_the_admin_endpoint(self) -> None:
+        code, out, _ = self._main("--profile", "small", "--dry-run", "--admin-url", self.url)
+        self.assertEqual(code, mock_fleet.EXIT_VERDICT_PASS)
+        self.assertEqual(json.loads(out)["config"]["clusters"], 10)
+        self.assertNotIn("applies", _FakeAdminHandler.state)
 
 
 if __name__ == "__main__":

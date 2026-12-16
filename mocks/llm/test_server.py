@@ -2,14 +2,181 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import os
+import signal
+import socket
+import subprocess
+import sys
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
-from mocks.llm.server import MockLLMState, make_handler
+from mocks.llm.server import (
+    COMPLETIONS_PATH,
+    HEALTH_PATH,
+    MAX_REQUEST_BODY_BYTES,
+    SHELL_TOOL_NAME,
+    MockLLMState,
+    decide_response,
+    make_handler,
+    validate_payload,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+START_DEADLINE_S = 20
+STOP_DEADLINE_S = 10
+POLL_INTERVAL_S = 0.1
+
+
+def _tool(name: str) -> dict:
+    return {"type": "function", "function": {"name": name}}
+
+
+class TestScript(unittest.TestCase):
+    def test_the_terminal_tool_is_called_wherever_it_is_in_the_list(self) -> None:
+        payload = {
+            "messages": [{"role": "user", "content": "Investigate incident"}],
+            "tools": [_tool("read_file"), {"type": "other"}, _tool(SHELL_TOOL_NAME)],
+        }
+        text, calls = decide_response(payload)
+        self.assertEqual(text, "")
+        self.assertEqual(calls[0]["function"]["name"], SHELL_TOOL_NAME)
+        self.assertIn("get events", json.loads(calls[0]["function"]["arguments"])["command"])
+
+    def test_a_request_without_the_terminal_tool_gets_text(self) -> None:
+        for tools in ([_tool("read_file")], [{"type": "function"}], [{"function": "terminal"}], []):
+            with self.subTest(tools):
+                text, calls = decide_response(
+                    {"messages": [{"role": "user", "content": "Run fleet-audit"}], "tools": tools}
+                )
+                self.assertIsNone(calls)
+                self.assertIn("Audit sweep completed", text)
+
+    def test_a_tool_result_ends_the_tool_calls(self) -> None:
+        text, calls = decide_response(
+            {
+                "messages": [{"role": "user", "content": "hello"}, {"role": "tool", "content": "ok"}],
+                "tools": [_tool(SHELL_TOOL_NAME)],
+            }
+        )
+        self.assertIsNone(calls)
+        self.assertIn("Mock fleet status verified", text)
+
+    def test_messages_and_tools_must_be_lists_of_objects(self) -> None:
+        self.assertIsNone(validate_payload({}))
+        self.assertIsNone(validate_payload({"messages": None, "tools": None}))
+        self.assertIsNone(validate_payload({"messages": [{"role": "user"}], "tools": [_tool("x")]}))
+        for bad in (
+            {"messages": "hello"},
+            {"messages": {"role": "user"}},
+            {"messages": ["hello"]},
+            {"messages": [None]},
+            {"tools": "terminal"},
+            {"tools": [["terminal"]]},
+            {"tools": 3},
+        ):
+            with self.subTest(bad):
+                self.assertIsNotNone(validate_payload(bad))
+
+
+class TestRequestHandling(unittest.TestCase):
+    def setUp(self) -> None:
+        self.state = MockLLMState(sse_delay_ms=0)
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.state))
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+
+    def _post(self, conn: http.client.HTTPConnection, path: str, body: bytes) -> http.client.HTTPResponse:
+        conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+        return conn.getresponse()
+
+    def test_a_malformed_completion_gets_400_and_is_not_counted(self) -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        for bad in ({"messages": "hello"}, {"messages": [1]}, {"tools": {"a": 1}}, {"tools": ["x"]}):
+            with self.subTest(bad):
+                resp = self._post(conn, COMPLETIONS_PATH, json.dumps(bad).encode())
+                body = json.loads(resp.read())
+                self.assertEqual(resp.status, 400)
+                self.assertIn("must be", body["error"])
+        self.assertEqual(self.state.snapshot()["requests"], 0)
+        # The body was read, so the same connection takes the next request.
+        resp = self._post(conn, COMPLETIONS_PATH, json.dumps({"messages": []}).encode())
+        self.assertEqual(resp.status, 200)
+        resp.read()
+
+    def test_a_refusal_that_leaves_the_body_unread_ends_the_connection(self) -> None:
+        cases = {
+            "an unknown path": ("/v1/embeddings", {}, 404),
+            "a length that is not a number": (COMPLETIONS_PATH, {"Content-Length": "abc"}, 400),
+            "a negative length": (COMPLETIONS_PATH, {"Content-Length": "-5"}, 400),
+            "a body over the limit": (
+                COMPLETIONS_PATH,
+                {"Content-Length": str(MAX_REQUEST_BODY_BYTES + 1)},
+                413,
+            ),
+        }
+        for name, (path, headers, want) in cases.items():
+            with self.subTest(name):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                conn.putrequest("POST", path)
+                for key, value in headers.items():
+                    conn.putheader(key, value)
+                if "Content-Length" not in headers:
+                    conn.putheader("Content-Length", "2")
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, want)
+                self.assertEqual(resp.getheader("Connection"), "close")
+                conn.close()
+
+    def test_a_stream_ends_with_the_connection(self) -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        resp = self._post(conn, COMPLETIONS_PATH, json.dumps({"stream": True, "messages": []}).encode())
+        raw = resp.read().decode()
+        self.assertEqual(resp.getheader("Connection"), "close")
+        self.assertTrue(raw.rstrip().endswith("data: [DONE]"))
+        frames = [json.loads(line[len("data: ") :]) for line in raw.splitlines() if line.startswith("data: {")]
+        self.assertEqual(frames[-1]["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(
+            "".join(frame["choices"][0]["delta"]["content"] for frame in frames),
+            "Mock fleet status verified: all virtual clusters reachable and healthy.",
+        )
+
+
+class TestProcess(unittest.TestCase):
+    def test_sigterm_stops_the_server_with_exit_0(self) -> None:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "mocks.llm.server", f"--port={port}"],
+            cwd=REPO_ROOT,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        )
+        self.addCleanup(proc.kill)
+        deadline = time.monotonic() + START_DEADLINE_S
+        while True:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{HEALTH_PATH}", timeout=1) as resp:
+                    self.assertEqual(resp.status, 200)
+                break
+            except OSError:
+                if time.monotonic() > deadline or proc.poll() is not None:
+                    self.fail("the server did not start")
+                time.sleep(POLL_INTERVAL_S)
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=STOP_DEADLINE_S), 0)
 
 
 class TestMockLLMServer(unittest.TestCase):

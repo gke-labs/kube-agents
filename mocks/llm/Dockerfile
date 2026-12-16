@@ -1,8 +1,8 @@
 # Build from repository root:
 #   docker build -f mocks/llm/Dockerfile -t mock-llm:local .
 #
-# The base comes from images.json, matching hack/replay-proxy/Dockerfile so
-# `make images-check` covers it.
+# The base is the `python` entry of images.json; `make images-check` holds
+# the two in step.
 ARG PYTHON_IMAGE=python
 ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 FROM ${PYTHON_IMAGE}:${PYTHON_VERSION}
@@ -21,3 +21,6 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/app
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["python3", "-m", "mocks.llm.server"]
+# The server listens on loopback unless told otherwise; a container must
+# listen on every interface to be reached.
+CMD ["--host=0.0.0.0", "--port=8080"]

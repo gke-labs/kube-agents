@@ -1,5 +1,5 @@
 name: large-2500
-description: Hyperscale stress profile exercising 2,500 clusters, 100k nodes, and 500 repositories.
+description: 2,500 clusters of 40 nodes and 2,000 pods (100,000 nodes), with 500 repositories. The largest profile.
 fleet:
   clusters: 2500
   nodes_per_cluster: 40

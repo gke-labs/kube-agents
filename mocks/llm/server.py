@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Deterministic OpenAI-compatible mock LLM for zero-cost fleet scale testing.
 
-Routes LiteLLM ``openaiCompatible`` completions to repeatable tool-call and
-streaming SSE responses so real kube-agents pods (sandbox, credential-proxy,
-Envoy, NATS, SQLite ledger) execute production workloads at $0 model spend.
+Answers LiteLLM ``openaiCompatible`` completions with repeatable tool-call and
+streaming SSE responses, so a kube-agents install can run its request path with
+no model spend. mocks/llm/README.md has the script and its limits.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import signal
 import threading
 import time
 from http import HTTPStatus
@@ -17,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8000
+DEFAULT_PORT = 8080
 DEFAULT_MODEL_ID = "mock-fleet-scripted-v1"
 DEFAULT_SSE_CHUNKS = 4
 DEFAULT_SSE_DELAY_MS = 25
@@ -26,6 +27,14 @@ CHARS_PER_TOKEN_ESTIMATE = 4
 MIN_TOTAL_TOKENS = 2
 MS_PER_SECOND = 1000.0
 MOCK_TOOL_CALL_ID = "call_mock_001"
+# The one tool the script calls: its arguments are a shell command, which is
+# the shape of the agent's terminal tool and of no other.
+SHELL_TOOL_NAME = "terminal"
+# A client that sends no request, or stops in the middle of one, holds a
+# handler thread no longer than this.
+REQUEST_SOCKET_TIMEOUT_S = 30
+ROLE_TOOL = "tool"
+PROMPT_ROLES = ("system", "user")
 HEALTH_PATH = "/healthz"
 MODELS_PATH = "/v1/models"
 COMPLETIONS_PATH = "/v1/chat/completions"
@@ -69,40 +78,56 @@ class MockLLMState:
             }
 
 
+def validate_payload(payload: dict[str, Any]) -> str | None:
+    """Return why the request is not a chat completion, or None when it is one."""
+    for key in ("messages", "tools"):
+        value = payload.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, list):
+            return f"{key} must be a list"
+        if not all(isinstance(entry, dict) for entry in value):
+            return f"each entry of {key} must be an object"
+    return None
+
+
+def _offers_shell_tool(tools: list[dict[str, Any]]) -> bool:
+    for entry in tools:
+        function = entry.get("function")
+        if isinstance(function, dict) and function.get("name") == SHELL_TOOL_NAME:
+            return True
+    return False
+
+
 def decide_response(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]] | None]:
-    """Choose a deterministic assistant reply or tool call from message history."""
+    """Choose a deterministic assistant reply or tool call from message history.
+
+    The payload has passed validate_payload. The script calls the terminal
+    tool one time, before any tool result; a request that does not offer that
+    tool gets the text reply, because the script knows the arguments of no
+    other tool.
+    """
     messages = payload.get("messages") or []
     tools = payload.get("tools") or []
-    has_tool_result = any(m.get("role") == "tool" for m in messages if isinstance(m, dict))
+    has_tool_result = any(m.get("role") == ROLE_TOOL for m in messages)
     joined = "\n".join(
-        str(m.get("content") or "")
-        for m in messages
-        if isinstance(m, dict) and m.get("role") in ("system", "user")
+        str(m.get("content") or "") for m in messages if m.get("role") in PROMPT_ROLES
     ).lower()
 
-    if tools and not has_tool_result:
-        tool_name = None
-        for entry in tools:
-            fn = (entry.get("function") or {}) if isinstance(entry, dict) else {}
-            if fn.get("name"):
-                tool_name = str(fn["name"])
-                break
-        if tool_name:
-            cmd = (
-                AUDIT_TOOL_COMMAND
-                if AUDIT_SKILL_MARKER in joined
-                else (INCIDENT_TOOL_COMMAND if INCIDENT_MARKER in joined else AUDIT_TOOL_COMMAND)
-            )
-            return "", [
-                {
-                    "id": MOCK_TOOL_CALL_ID,
-                    "type": "function",
-                    "function": {
-                        "name": tool_name,
-                        "arguments": json.dumps({"command": cmd}),
-                    },
-                }
-            ]
+    if not has_tool_result and _offers_shell_tool(tools):
+        # A prompt with both markers, or with neither, gets the audit command.
+        incident_only = INCIDENT_MARKER in joined and AUDIT_SKILL_MARKER not in joined
+        cmd = INCIDENT_TOOL_COMMAND if incident_only else AUDIT_TOOL_COMMAND
+        return "", [
+            {
+                "id": MOCK_TOOL_CALL_ID,
+                "type": "function",
+                "function": {
+                    "name": SHELL_TOOL_NAME,
+                    "arguments": json.dumps({"command": cmd}),
+                },
+            }
+        ]
 
     if AUDIT_SKILL_MARKER in joined:
         return (
@@ -122,6 +147,7 @@ def decide_response(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]] 
 def make_handler(state: MockLLMState) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = REQUEST_SOCKET_TIMEOUT_S
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
@@ -131,8 +157,19 @@ def make_handler(state: MockLLMState) -> type[BaseHTTPRequestHandler]:
             self.send_response(code)
             self.send_header("Content-Type", CONTENT_TYPE_JSON)
             self.send_header("Content-Length", str(len(raw)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
+
+        def _refuse_unread(self, code: int, reason: str) -> None:
+            """Answer a request whose body was not read, then end the connection.
+
+            On a kept-alive connection the unread body would be parsed as the
+            next request.
+            """
+            self.close_connection = True
+            self._send_json(code, {"error": reason})
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path == HEALTH_PATH:
@@ -152,20 +189,20 @@ def make_handler(state: MockLLMState) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802
             if self.path != COMPLETIONS_PATH:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                self._refuse_unread(HTTPStatus.NOT_FOUND, "not found")
                 return
             raw_len = self.headers.get("Content-Length") or "0"
             try:
                 length = int(raw_len)
             except ValueError:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+                self._refuse_unread(HTTPStatus.BAD_REQUEST, "invalid Content-Length")
                 return
             if length < 0 or length > MAX_REQUEST_BODY_BYTES:
-                self._send_json(
+                self._refuse_unread(
                     HTTPStatus.REQUEST_ENTITY_TOO_LARGE
                     if length > MAX_REQUEST_BODY_BYTES
                     else HTTPStatus.BAD_REQUEST,
-                    {"error": "request body length out of bounds"},
+                    "request body length out of bounds",
                 )
                 return
             body = self.rfile.read(length) if length > 0 else b"{}"
@@ -176,6 +213,10 @@ def make_handler(state: MockLLMState) -> type[BaseHTTPRequestHandler]:
                 return
             if not isinstance(payload, dict):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "request body must be a JSON object"})
+                return
+            problem = validate_payload(payload)
+            if problem:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": problem})
                 return
 
             model = str(payload.get("model") or DEFAULT_MODEL_ID)
@@ -219,6 +260,8 @@ def make_handler(state: MockLLMState) -> type[BaseHTTPRequestHandler]:
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.end_headers()
+            # The stream has no length, so the end of the connection ends it.
+            self.close_connection = True
             delay_s = max(0, state.sse_delay_ms) / MS_PER_SECOND
             if tool_calls:
                 indexed_calls = [{"index": idx, **call} for idx, call in enumerate(tool_calls)]
@@ -265,6 +308,11 @@ def make_handler(state: MockLLMState) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+def _stop_on_sigterm(signum: int, frame: object) -> None:
+    """End serve_forever on SIGTERM, which is how a pod is stopped."""
+    raise KeyboardInterrupt
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Scripted mock OpenAI Chat Completions server")
     parser.add_argument("--host", default=DEFAULT_HOST)
@@ -274,6 +322,7 @@ def main() -> None:
 
     state = MockLLMState(sse_delay_ms=args.sse_delay_ms)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    signal.signal(signal.SIGTERM, _stop_on_sigterm)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

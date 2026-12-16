@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Runner for the kube-agents Mock Fleet Scale Twin.
+"""Runner for the kube-agents mock fleet scale twin.
 
-Loads declarative scale profiles from bench/scale/mock-profiles/, optionally
-enables chaos configuration (HTTP 429 throttling and oversize Pub/Sub batches)
-or triggers live watch 410 rollovers and Warning event injection against active
-virtual clusters on a running mock-fleet admin endpoint, and computes the
-two-tier verdict:
+Loads a scale profile from bench/scale/mock-profiles/ and does one of:
 
-  Tier 1 (Harness Stability): hard gate on unmocked egress, crashes/restarts,
-    and RSS ceilings.
-  Tier 2 (Latency & Shape): reported sync/walk timings against profile targets.
+  --dry-run        print the config the profile resolves to;
+  --trigger-chaos  end every open watch with 410 and inject Warning events on
+                   a running mock fleet, with no change to its config;
+  (default)        replace the config of a running mock fleet with the profile
+                   (--chaos adds 429 throttling and oversize Pub/Sub batches),
+                   then grade the --measurements file against its limits.
+
+The verdict has two tiers. Tier 1 (tier1_stability: restarts, unmocked egress,
+RSS) decides `overall` and the exit code: 1 when a measurement breaks a limit,
+0 otherwise, also when a measurement is missing (`overall` is then
+UNMEASURED). Tier 2 (tier2_latency) reports only. A profile, file or admin
+error is exit code 2. docs/designs/mock-fleet-scale-twin.md has the detail.
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ import json
 import math
 import sys
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,9 +49,11 @@ CHAOS_PUBSUB_BATCH_BYTES = 10 * 1024 * 1024
 CHAOS_INJECT_EVENTS_PER_CLUSTER = 5
 
 CONTENT_TYPE_JSON = "application/json"
-HTTP_OK = 200
 EXIT_VERDICT_PASS = 0
 EXIT_VERDICT_FAIL = 1
+EXIT_USAGE = 2
+ERROR_PREFIX = "mock_fleet: "
+ERROR_BODY_MAX_CHARS = 500
 
 KEY_FLEET = "fleet"
 KEY_CHAOS = "chaos"
@@ -55,6 +63,26 @@ KEY_TIER2 = "tier2_latency"
 KEY_THROTTLE_EVERY_N = "throttle_every_n"
 KEY_RETRY_AFTER_SECONDS = "retry_after_seconds"
 KEY_PUBSUB_BATCH_BYTES = "pubsub_batch_bytes"
+
+KEY_NAME = "name"
+KEY_DESCRIPTION = "description"
+PROFILE_KEYS = frozenset({KEY_NAME, KEY_DESCRIPTION, KEY_FLEET, KEY_CHAOS, KEY_THRESHOLDS})
+CHAOS_KEYS = frozenset({KEY_THROTTLE_EVERY_N})
+
+# Each limit a profile may set, the measurement it bounds, and whether that
+# measurement is a count. A limit a profile does not set is not checked; a
+# limit it sets is checked, and a missing measurement is then UNMEASURED.
+TIER1_LIMITS = {
+    "max_restarts": ("restarts", True),
+    "max_unmocked_egress": ("unmocked_egress", True),
+    "max_watcher_rss_mib": ("watcher_rss_mib", False),
+    "max_kube_proxy_rss_mib": ("kube_proxy_rss_mib", False),
+}
+TIER2_LIMITS = {
+    "max_watcher_sync_seconds": ("watcher_sync_seconds", False),
+    "max_paged_pod_walk_seconds": ("paged_pod_walk_seconds", False),
+}
+TIER_LIMITS = {KEY_TIER1: TIER1_LIMITS, KEY_TIER2: TIER2_LIMITS}
 
 VERDICT_PASS = "PASS"
 VERDICT_FAIL = "FAIL"
@@ -84,20 +112,55 @@ def resolve_profile_path(name_or_path: str, profiles_dir: Path = PROFILES_DIR) -
     raise FileNotFoundError(f"mock-fleet profile not found: {name_or_path} (checked {named})")
 
 
+def _mapping(path: Path, what: str, value: Any) -> dict[str, Any]:
+    """Return value as a dict; an absent block is empty, any other type is an error."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"profile {path}: '{what}' must be a mapping")
+    return dict(value)
+
+
+def _require_known_keys(path: Path, what: str, block: dict[str, Any], known: frozenset[str]) -> None:
+    """Refuse a key the runner does not read: a misspelled limit would otherwise check nothing."""
+    unknown = sorted(str(key) for key in block if key not in known)
+    if unknown:
+        raise ValueError(
+            f"profile {path}: unknown key(s) in '{what}': {', '.join(unknown)} (known: {', '.join(sorted(known))})"
+        )
+
+
+def _require_limit(path: Path, what: str, value: Any) -> None:
+    """A limit is a finite number that is not negative."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"profile {path}: '{what}' must be a number that is not negative, got {value!r}")
+
+
 def load_profile(name_or_path: str, profiles_dir: Path = PROFILES_DIR) -> ScaleProfile:
     """Parse a YAML scale profile into a ScaleProfile."""
     path = resolve_profile_path(name_or_path, profiles_dir)
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"profile {path} must decode to a mapping")
-    fleet = dict(raw.get(KEY_FLEET) or {})
-    chaos = dict(raw.get(KEY_CHAOS) or {})
-    thresholds = dict(raw.get(KEY_THRESHOLDS) or {})
+    _require_known_keys(path, "profile", raw, PROFILE_KEYS)
+    fleet = _mapping(path, KEY_FLEET, raw.get(KEY_FLEET))
+    chaos = _mapping(path, KEY_CHAOS, raw.get(KEY_CHAOS))
+    thresholds = _mapping(path, KEY_THRESHOLDS, raw.get(KEY_THRESHOLDS))
     if not fleet:
         raise ValueError(f"profile {path} is missing a non-empty '{KEY_FLEET}' block")
+    _require_known_keys(path, KEY_CHAOS, chaos, CHAOS_KEYS)
+    _require_known_keys(path, KEY_THRESHOLDS, thresholds, frozenset(TIER_LIMITS))
+    for tier, limits in TIER_LIMITS.items():
+        tier_block = _mapping(path, tier, thresholds.get(tier))
+        _require_known_keys(path, tier, tier_block, frozenset(limits))
+        for key, value in tier_block.items():
+            _require_limit(path, f"{tier}.{key}", value)
+        thresholds[tier] = tier_block
+    for key, value in chaos.items():
+        _require_limit(path, f"{KEY_CHAOS}.{key}", value)
     return ScaleProfile(
-        name=str(raw.get("name") or path.stem),
-        description=str(raw.get("description") or ""),
+        name=str(raw.get(KEY_NAME) or path.stem),
+        description=str(raw.get(KEY_DESCRIPTION) or ""),
         fleet=fleet,
         chaos=chaos,
         thresholds=thresholds,
@@ -107,7 +170,7 @@ def load_profile(name_or_path: str, profiles_dir: Path = PROFILES_DIR) -> ScaleP
 def build_runtime_config(profile: ScaleProfile, *, chaos: bool = False) -> dict[str, Any]:
     """Build the POST /admin/config payload for mock-fleet."""
     cfg = dict(profile.fleet)
-    throttle = int(profile.chaos.get(KEY_THROTTLE_EVERY_N, 0))
+    throttle = int(profile.chaos.get(KEY_THROTTLE_EVERY_N) or 0)
     if chaos:
         throttle = throttle if throttle > 0 else CHAOS_THROTTLE_EVERY_N
         cfg[KEY_RETRY_AFTER_SECONDS] = CHAOS_RETRY_AFTER_SECONDS
@@ -119,113 +182,71 @@ def build_runtime_config(profile: ScaleProfile, *, chaos: bool = False) -> dict[
     return cfg
 
 
-def _parse_int_metric(measurements: dict[str, Any], key: str) -> int | None:
-    val = measurements.get(key)
-    if val is None:
-        return None
-    if isinstance(val, bool):
-        raise ValueError(f"metric {key} must be an integer, got bool")
-    if isinstance(val, float) and not math.isfinite(val):
-        raise ValueError(f"metric {key} is not finite: {val}")
-    return int(val)
+def _check_metric(key: str, value: Any, limit: float, is_count: bool) -> str | None:
+    """Return why a measurement breaks its limit, or None when it is inside it.
+
+    A value that is not a measurement (not a number, not finite, negative, or a
+    count with a fraction) breaks the limit: it does not pass a comparison and
+    it does not stop the run.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return f"{key}={value!r} is not a number"
+    if not math.isfinite(value):
+        return f"{key}={value} is not finite"
+    if value < 0:
+        return f"{key}={value} is negative"
+    if is_count and value != int(value):
+        return f"{key}={value} is not a whole number"
+    if value > limit:
+        return f"{key}={value:g} exceeded the limit {limit:g}"
+    return None
 
 
-def _parse_float_metric(measurements: dict[str, Any], key: str) -> float | None:
-    val = measurements.get(key)
-    if val is None:
-        return None
-    if isinstance(val, bool):
-        raise ValueError(f"metric {key} must be numeric, got bool")
-    return float(val)
+def _grade_tier(
+    limits: dict[str, Any],
+    known: dict[str, tuple[str, bool]],
+    measurements: dict[str, Any],
+) -> tuple[list[str], list[str]]:
+    """Return the limits a tier breaks and the measurements it lacks."""
+    broken: list[str] = []
+    unmeasured: list[str] = []
+    for limit_key, (metric, is_count) in known.items():
+        if limit_key not in limits:
+            continue
+        value = measurements.get(metric)
+        if value is None:
+            unmeasured.append(metric)
+            continue
+        reason = _check_metric(metric, value, float(limits[limit_key]), is_count)
+        if reason:
+            broken.append(f"{reason} ({limit_key})")
+    return broken, unmeasured
+
+
+def _json_safe(value: Any) -> Any:
+    """A non-finite float has no JSON form; the verdict records it as text."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
 
 
 def evaluate_verdict(
     profile: ScaleProfile,
     measurements: dict[str, Any],
 ) -> dict[str, Any]:
-    """Compute the two-tier verdict from live measurements and profile thresholds.
+    """Compute the two-tier verdict from measurements and the profile's limits.
 
-    Metrics omitted from ``measurements`` (or set to ``null``) are recorded under
-    ``unmeasured`` rather than silently passing as zero. Non-finite floats
-    (``NaN`` / ``Inf``) fail their tier rather than passing comparisons.
+    A limit the profile sets is checked. A measurement that is missing (or
+    ``null``) for such a limit is recorded under ``unmeasured``; it does not
+    pass as zero. A value that is not a valid measurement fails tier 1 and
+    warns in tier 2. ``overall`` is the tier 1 status: tier 2 reports only.
     """
-    t1_limits = dict(profile.thresholds.get(KEY_TIER1) or {})
-    t2_limits = dict(profile.thresholds.get(KEY_TIER2) or {})
-
-    tier1_failures: list[str] = []
-    tier1_unmeasured: list[str] = []
-    tier2_warnings: list[str] = []
-    tier2_unmeasured: list[str] = []
-
-    restarts = _parse_int_metric(measurements, "restarts")
-    if restarts is not None:
-        max_restarts = int(t1_limits.get("max_restarts", 0))
-        if restarts > max_restarts:
-            tier1_failures.append(f"restarts={restarts} exceeded max_restarts={max_restarts}")
-    elif "max_restarts" in t1_limits:
-        tier1_unmeasured.append("restarts")
-
-    unmocked = _parse_int_metric(measurements, "unmocked_egress")
-    if unmocked is not None:
-        max_unmocked = int(t1_limits.get("max_unmocked_egress", 0))
-        if unmocked > max_unmocked:
-            tier1_failures.append(
-                f"unmocked_egress={unmocked} exceeded max_unmocked_egress={max_unmocked}"
-            )
-    elif "max_unmocked_egress" in t1_limits:
-        tier1_unmeasured.append("unmocked_egress")
-
-    max_watcher_rss = float(t1_limits.get("max_watcher_rss_mib", 0.0))
-    if max_watcher_rss > 0:
-        watcher_rss = _parse_float_metric(measurements, "watcher_rss_mib")
-        if watcher_rss is not None:
-            if not math.isfinite(watcher_rss):
-                tier1_failures.append(f"watcher_rss_mib={watcher_rss} is not finite")
-            elif watcher_rss > max_watcher_rss:
-                tier1_failures.append(
-                    f"watcher_rss_mib={watcher_rss:.1f} exceeded max_watcher_rss_mib={max_watcher_rss:.1f}"
-                )
-        else:
-            tier1_unmeasured.append("watcher_rss_mib")
-
-    max_kp_rss = float(t1_limits.get("max_kube_proxy_rss_mib", 0.0))
-    if max_kp_rss > 0:
-        kp_rss = _parse_float_metric(measurements, "kube_proxy_rss_mib")
-        if kp_rss is not None:
-            if not math.isfinite(kp_rss):
-                tier1_failures.append(f"kube_proxy_rss_mib={kp_rss} is not finite")
-            elif kp_rss > max_kp_rss:
-                tier1_failures.append(
-                    f"kube_proxy_rss_mib={kp_rss:.1f} exceeded max_kube_proxy_rss_mib={max_kp_rss:.1f}"
-                )
-        else:
-            tier1_unmeasured.append("kube_proxy_rss_mib")
-
-    max_sync_s = float(t2_limits.get("max_watcher_sync_seconds", 0.0))
-    if max_sync_s > 0:
-        sync_s = _parse_float_metric(measurements, "watcher_sync_seconds")
-        if sync_s is not None:
-            if not math.isfinite(sync_s):
-                tier2_warnings.append(f"watcher_sync_seconds={sync_s} is not finite")
-            elif sync_s > max_sync_s:
-                tier2_warnings.append(
-                    f"watcher_sync_seconds={sync_s:.2f} exceeded max_watcher_sync_seconds={max_sync_s:.2f}"
-                )
-        else:
-            tier2_unmeasured.append("watcher_sync_seconds")
-
-    max_walk_s = float(t2_limits.get("max_paged_pod_walk_seconds", 0.0))
-    if max_walk_s > 0:
-        walk_s = _parse_float_metric(measurements, "paged_pod_walk_seconds")
-        if walk_s is not None:
-            if not math.isfinite(walk_s):
-                tier2_warnings.append(f"paged_pod_walk_seconds={walk_s} is not finite")
-            elif walk_s > max_walk_s:
-                tier2_warnings.append(
-                    f"paged_pod_walk_seconds={walk_s:.2f} exceeded max_paged_pod_walk_seconds={max_walk_s:.2f}"
-                )
-        else:
-            tier2_unmeasured.append("paged_pod_walk_seconds")
+    tier1_failures, tier1_unmeasured = _grade_tier(
+        dict(profile.thresholds.get(KEY_TIER1) or {}), TIER1_LIMITS, measurements
+    )
+    tier2_warnings, tier2_unmeasured = _grade_tier(
+        dict(profile.thresholds.get(KEY_TIER2) or {}), TIER2_LIMITS, measurements
+    )
 
     if tier1_failures:
         tier1_status = VERDICT_FAIL
@@ -243,19 +264,23 @@ def evaluate_verdict(
 
     return {
         "profile": profile.name,
-        "tier1_stability": {
+        KEY_TIER1: {
             "status": tier1_status,
             "failures": tier1_failures,
             "unmeasured": tier1_unmeasured,
         },
-        "tier2_latency": {
+        KEY_TIER2: {
             "status": tier2_status,
             "warnings": tier2_warnings,
             "unmeasured": tier2_unmeasured,
         },
         "overall": tier1_status,
-        "measurements": measurements,
+        "measurements": {key: _json_safe(value) for key, value in measurements.items()},
     }
+
+
+class AdminError(RuntimeError):
+    """The mock-fleet admin endpoint refused a call or could not be reached."""
 
 
 def _direct_opener() -> urllib.request.OpenerDirector:
@@ -274,11 +299,17 @@ def _admin_request(
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": CONTENT_TYPE_JSON} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with _direct_opener().open(req, timeout=timeout) as resp:
-        if resp.status != HTTP_OK:
-            raise RuntimeError(f"mock-fleet admin {method} {path} returned HTTP {resp.status}")
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw.strip() else {}
+    try:
+        with _direct_opener().open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as err:
+        # The body is the server's reason (an unknown key, a value out of
+        # range); the status line alone does not say what to change.
+        reason = err.read().decode("utf-8", errors="replace").strip()[:ERROR_BODY_MAX_CHARS]
+        raise AdminError(f"{method} {url} returned HTTP {err.code}: {reason}") from err
+    except (urllib.error.URLError, OSError) as err:
+        raise AdminError(f"{method} {url} failed: {err}") from err
+    return json.loads(raw) if raw.strip() else {}
 
 
 def apply_profile_to_admin(
@@ -377,7 +408,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the command; a profile, file or admin error is one line and exit 2."""
     args = parse_args(argv)
+    try:
+        return _run(args)
+    except (AdminError, ValueError, OSError) as err:
+        print(f"{ERROR_PREFIX}{err}", file=sys.stderr)
+        return EXIT_USAGE
+
+
+def _load_measurements(path: str) -> dict[str, Any]:
+    if not path:
+        return {}
+    loaded = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError(f"measurements file {path} must decode to a JSON object")
+    return loaded
+
+
+def _run(args: argparse.Namespace) -> int:
     profile = load_profile(args.profile)
     runtime_cfg = build_runtime_config(profile, chaos=args.chaos)
     if args.dry_run:
@@ -389,19 +438,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, indent=2))
         return EXIT_VERDICT_PASS
 
+    # Read the measurements first: a file that is missing or not JSON stops
+    # the run before the live config is replaced.
+    measurements = _load_measurements(args.measurements)
     started = time.monotonic()
     apply_profile_to_admin(args.admin_url, profile, chaos=args.chaos)
-    elapsed = round(time.monotonic() - started, 3)
-    measurements: dict[str, Any] = {}
-    if args.measurements:
-        loaded = json.loads(Path(args.measurements).read_text(encoding="utf-8"))
-        if not isinstance(loaded, dict):
-            raise ValueError(f"measurements file {args.measurements} must decode to a JSON object")
-        measurements.update(loaded)
-    measurements["apply_seconds"] = elapsed
+    measurements["apply_seconds"] = round(time.monotonic() - started, 3)
 
     verdict = evaluate_verdict(profile, measurements)
-    output = json.dumps(verdict, indent=2)
+    output = json.dumps(verdict, indent=2, allow_nan=False)
     if args.verdict_out:
         Path(args.verdict_out).write_text(output + "\n", encoding="utf-8")
     print(output)
