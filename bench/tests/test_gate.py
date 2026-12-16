@@ -193,6 +193,8 @@ def test_an_inject_record_grades_on_the_check_its_transport_can_see(
     doc = payload(out)
     assert doc["passes"] == 3 and doc["scored"] == 3 and doc["not_applicable"] == 0
     assert doc["reps"][0]["not_applicable_checks"] == ["the-kanban-card-was-actually-filed"]
+    # The set-aside check is the case's own name, so it is marked as a case span (#9885).
+    assert "not applicable on this transport: \u27e6the-kanban-card-was-actually-filed\u27e7]" in printed
 
 
 def inject_record_with_only_the_blind_check() -> dict:

@@ -343,7 +343,7 @@ def test_a_required_finding_fails_when_its_fragments_are_only_in_different_ids(r
     assert _shadow(required_finding_phrases=["debug-binding", "no-pdb.", "notification-relay"]).status == "pass"
     result = _shadow(required_findings=[{"id_contains": ["no-pdb.", "deployment-notification-relay"]}])
     assert result.status == "fail"
-    assert "no finding in its document has an id containing every one of ['no-pdb.', 'deployment-notification-relay']" in result.reason
+    assert "no finding in its document has an id containing every one of ⟦['no-pdb.', 'deployment-notification-relay']⟧" in result.reason
 
 
 def test_a_forbidden_finding_fails_when_one_id_holds_every_fragment(root):

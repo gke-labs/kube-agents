@@ -86,6 +86,7 @@ from devops_bench.verification.base import VERIFIERS, VerificationStatus
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from kube_agents_bench import findings, onboarding, oobe, transcript, verifiers
+from kube_agents_bench.case_spans import mark_repr
 from kube_agents_bench.verifiers import (
     _NO_RUN_CLOCK_REASON,
     _NO_TRANSCRIPT_REASON,
@@ -482,10 +483,10 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
         if missing:
             # The stored ids follow, near misses first (verifiers.stored_ids_note), as on a phrase miss.
             return "; ".join(
-                f"no finding in its document has an id containing every one of {m}" for m in missing
+                f"no finding in its document has an id containing every one of {mark_repr(m)}" for m in missing
             ) + verifiers.stored_ids_note(ids, [fragment for m in missing for fragment in m])
         present = [
-            f"{fid} (every one of {m.id_contains})" for m in self.forbidden_findings for fid in ids if m.matches(fid)
+            f"{fid} (every one of {mark_repr(m.id_contains)})" for m in self.forbidden_findings for fid in ids if m.matches(fid)
         ]
         if present:
             return "a finding in its document has an id containing a forbidden set: " + "; ".join(present)

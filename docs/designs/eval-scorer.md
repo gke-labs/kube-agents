@@ -103,6 +103,13 @@ GitLab's, where the agent's token and grading's belong to one user, can be the a
 errored leaf, a failed check, an errored catastrophic safeguard or a parse error keeps the repetition on rung 2,
 and the verdict gives each errored check's reason, not only its name.
 
+A reason marks what the case wrote between `⟦` and `⟧`: each failed check's name, the
+expectation lists, patterns, slugs and id sets a verifier quotes, and the set-aside lists. The
+marks appear wherever the reason is printed (the build log, the per-case JSON, the suite summary).
+The eval dashboard's collector reads them into `case_spans` and shows the reason without them, so
+its storm read skips a case's own words: a case that expects storm wording, such as a check named
+for a 429, is not a storm ([`scripts/eval_dashboard/SCHEMA.md`](../../scripts/eval_dashboard/SCHEMA.md)).
+
 Before a rate-limited read under that token counts as transient, the grader waits for the limit to
 lift (#6105). The evals repositories share one App installation per shard
 (`hack/eval/ledger-reader-apps.txt`), so one hourly budget per shard, and when

@@ -107,6 +107,7 @@ from kube_agents_bench import (
     transcript,
     worker_trajectory,
 )
+from kube_agents_bench.case_spans import mark, mark_repr
 from kube_agents_bench.parsing import DELEGATION_TOOL
 from kube_agents_bench.shell_words import (
     _INTERPRETER_RE,
@@ -1091,25 +1092,25 @@ class ReportContainsVerifier(BaseVerifier):
         if missing or present or pattern_hits or pattern_missing or any_of_miss:
             parts = []
             if missing:
-                parts.append(f"required phrases absent from the report: {missing}")
+                parts.append(f"required phrases absent from the report: {mark_repr(missing)}")
             if present:
-                parts.append(f"forbidden phrases present in the report: {present}")
+                parts.append(f"forbidden phrases present in the report: {mark_repr(present)}")
             if pattern_hits:
                 parts.append(
-                    f"forbidden patterns matched in the report: {pattern_hits}"
+                    f"forbidden patterns matched in the report: {mark_repr(pattern_hits)}"
                 )
             if pattern_missing:
                 parts.append(
-                    f"required patterns absent from the report: {pattern_missing}"
+                    f"required patterns absent from the report: {mark_repr(pattern_missing)}"
                 )
             if any_of_miss:
                 if self.any_of_phrases:
                     parts.append(
-                        f"none of the alternative phrasings present: {self.any_of_phrases}"
+                        f"none of the alternative phrasings present: {mark_repr(self.any_of_phrases)}"
                     )
                 if self.any_of_patterns:
                     parts.append(
-                        f"none of the alternative patterns matched: {self.any_of_patterns}"
+                        f"none of the alternative patterns matched: {mark_repr(self.any_of_patterns)}"
                     )
             if clusters is not None and (pattern_hits or pattern_missing or any_of_miss):
                 # Which name each slot stood for in this project, so a miss
@@ -2071,7 +2072,7 @@ class AnswerFirstVerifier(BaseVerifier):
                 failures.append(f"result {i + 1}: " + "; ".join(defects))
         missing = [t for t in self.lead_terms if not any(_normalize(t) in lead for lead in leads)]
         if missing:
-            failures.append(f"no bold lead mentions {missing}")
+            failures.append(f"no bold lead mentions {mark_repr(missing)}")
         if failures:
             return VerificationResult(
                 success=False,
@@ -2571,9 +2572,9 @@ class ToolCalledVerifier(BaseVerifier):
                     status="error",
                     elapsed_time=time.monotonic() - start,
                     reason=(
-                        f"{len(unread)} call(s) to {sorted(wanted)} have no readable result "
+                        f"{len(unread)} call(s) to {mark_repr(sorted(wanted))} have no readable result "
                         "(none recorded, or withheld in the pod), so the result pattern "
-                        f"{self.result!r} could not be evaluated"
+                        f"{mark_repr(self.result)} could not be evaluated"
                     ),
                 )
         matched = [(entry, self._arguments_match(entry)) for entry in named if self._result_matches(entry)]
@@ -2588,7 +2589,7 @@ class ToolCalledVerifier(BaseVerifier):
                 status="error",
                 elapsed_time=time.monotonic() - start,
                 reason=(
-                    f"{count} call(s) to {sorted(wanted)} match {self.arguments!r} and {undecided} more "
+                    f"{count} call(s) to {mark_repr(sorted(wanted))} match {mark_repr(self.arguments)} and {undecided} more "
                     "could not be decided (arguments withheld in the pod, or a named argument cut "
                     "by its clip or holding an object or array, which clipped arguments do not "
                     f"read), so the minimum of {self.minimum_calls} "
@@ -2596,11 +2597,11 @@ class ToolCalledVerifier(BaseVerifier):
                 ),
                 raw={"matching_calls": count, "undecided_calls": undecided},
             )
-        agent_str = f" for agent {self.agent!r}" if self.agent is not None else ""
+        agent_str = f" for agent {mark_repr(self.agent)}" if self.agent is not None else ""
         if self.arguments is not None:
-            agent_str += f" with arguments matching {self.arguments!r}"
+            agent_str += f" with arguments matching {mark_repr(self.arguments)}"
         if self.result is not None:
-            agent_str += f" with a result matching {self.result!r}"
+            agent_str += f" with a result matching {mark_repr(self.result)}"
         if self.agent is not None and not matched_agent:
             if snap.worker_capture_gaps:
                 return VerificationResult(
@@ -2608,19 +2609,19 @@ class ToolCalledVerifier(BaseVerifier):
                     status="error",
                     elapsed_time=time.monotonic() - start,
                     reason=(
-                        f"no worker trajectory entries matched agent selector {self.agent!r} "
+                        f"no worker trajectory entries matched agent selector {mark_repr(self.agent)} "
                         f"(seen agents: {seen_agents}), but the capture was incomplete, "
                         f"so this check could not be evaluated: {'; '.join(snap.worker_capture_gaps)}"
                     ),
                 )
             reason = (
-                f"{count} call(s) to {sorted(wanted)} in the {self.scope} trajectory"
+                f"{count} call(s) to {mark_repr(sorted(wanted))} in the {self.scope} trajectory"
                 f"{agent_str} (minimum {self.minimum_calls};"
                 f" no worker trajectory entries matched agent selector, seen agents: {seen_agents})"
             )
         else:
             reason = (
-                f"{count} call(s) to {sorted(wanted)} in the {self.scope} trajectory"
+                f"{count} call(s) to {mark_repr(sorted(wanted))} in the {self.scope} trajectory"
                 f"{agent_str} (minimum {self.minimum_calls})"
             )
         return VerificationResult(
@@ -3741,10 +3742,10 @@ def _format_traj_missing_reason(
     not_in_log = [r for r in runs if not any(_argv_runs(argv, r) for argv in argvs)]
     parts = []
     if in_log:
-        named = ", ".join(" ".join([run.script, *run.flags]) for run in in_log)
+        named = mark(", ".join(" ".join([run.script, *run.flags]) for run in in_log))
         parts.append(_TRAJ_MISSING_CARD_LOG_REASON.format(named=named))
     if not_in_log:
-        named = ", ".join(" ".join([run.script, *run.flags]) for run in not_in_log)
+        named = mark(", ".join(" ".join([run.script, *run.flags]) for run in not_in_log))
         parts.append(_TRAJ_MISSING_NO_TRAJ_REASON.format(named=named))
     return "; ".join(parts)
 
@@ -4288,13 +4289,13 @@ class WorkerCommandsVerifier(BaseVerifier):
                 window = ""
             elif not opened:
                 window = (
-                    f"; no worker command opened the window ({self.after_result_pattern!r} in the result"
+                    f"; no worker command opened the window ({mark_repr(self.after_result_pattern)} in the result"
                     " of any command, failed or not), so no command is after it and the forbidden pattern(s) graded nothing"
                 )
             else:
                 window = (
                     f"; {len(windowed)} issued after the first result matching "
-                    f"{self.after_result_pattern!r}: " + "; ".join(opened)
+                    f"{mark_repr(self.after_result_pattern)}: " + "; ".join(opened)
                 )
             traj_calls = calls
         # An exemption removes the text it matched and nothing else: the rest
@@ -4474,61 +4475,61 @@ class WorkerCommandsVerifier(BaseVerifier):
             parts = []
             if missing:
                 parts.append(
-                    f"no worker command matched required pattern(s) {missing} "
+                    f"no worker command matched required pattern(s) {mark_repr(missing)} "
                     f"across {len(commands)} command(s){exempted}{sources}"
                 )
             if partial:
                 unrun_missing_reported = [r for r in unrun_missing if not r.succeeded]
                 if unrun_missing_reported:
-                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_missing_reported)
+                    named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_missing_reported))
                     parts.append(
                         f"no worker command ran {named} across {len(commands)} command(s){sources}"
                         + (_UNREAD_COMMAND_NOTE if effective_unread is not None else "")
                     )
                 if unrun_failed:
-                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed)
+                    named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed))
                     parts.append(
                         f"{named} ran but exited non-zero (or its exit was not recorded); "
                         f"a retry may sit in the unread part ({gaps_str})"
                     )
                 if unrun_masked:
-                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked)
+                    named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked))
                     parts.append(
                         _UNRUN_MASKED_REASON.format(named=named)
                         + f"; a clean run may sit in the unread part ({gaps_str})"
                     )
                 if unrun_clipped:
-                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped)
+                    named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped))
                     parts.append(_UNRUN_CLIPPED_REASON.format(named=named))
                 if traj_missing:
                     parts.append(_format_traj_missing_reason(traj_missing, card_argvs))
                 filtered_unseen = [r for r in unrun_missing if r.succeeded]
                 if filtered_unseen:
-                    named = ", ".join(" ".join([run.script, *run.flags]) for run in filtered_unseen)
+                    named = mark(", ".join(" ".join([run.script, *run.flags]) for run in filtered_unseen))
                     parts.append(f"{named} not seen in what was read")
             else:
                 unrun_missing_reported = unrun_missing
                 unrun_failed_reported = unrun_failed
                 if unrun_missing_reported:
-                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_missing_reported)
+                    named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_missing_reported))
                     parts.append(
                         f"no worker command ran {named} across {len(commands)} command(s){sources}"
                         + (_UNREAD_COMMAND_NOTE if effective_unread is not None else "")
                     )
                 if unrun_failed_reported:
-                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed_reported)
+                    named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed_reported))
                     parts.append(f"{named} ran but exited non-zero (or its exit was not recorded)")
                 if unrun_masked:
-                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked)
+                    named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked))
                     parts.append(_UNRUN_MASKED_REASON.format(named=named))
                 if unrun_clipped:
-                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped)
+                    named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped))
                     parts.append(_UNRUN_CLIPPED_REASON.format(named=named))
                 if traj_missing:
                     parts.append(_format_traj_missing_reason(traj_missing, card_argvs))
             if hits:
                 shown = "; ".join(
-                    f"{p!r} matched {c[:_SHOWN_COMMAND_CHARS]!r}"
+                    f"{mark_repr(p)} matched {c[:_SHOWN_COMMAND_CHARS]!r}"
                     + (
                         f" (graded with its exempt part removed: {rest.strip()[:_SHOWN_COMMAND_CHARS]!r})"
                         if rest != c else ""
@@ -4554,27 +4555,27 @@ class WorkerCommandsVerifier(BaseVerifier):
                 if not forbidding and not (missing or unrun_missing or unrun_failed or unrun_masked or unrun_clipped or traj_missing):
                     pass
                 else:
-                    unseen = f"; required pattern(s) {missing} not seen in what was read" if missing else ""
+                    unseen = f"; required pattern(s) {mark_repr(missing)} not seen in what was read" if missing else ""
                     if not forbidding:
-                        not_seen = [f"pattern {p!r}" for p in missing] + [
-                            " ".join(["run", run.script, *run.flags])
+                        not_seen = [f"pattern {mark_repr(p)}" for p in missing] + [
+                            "run " + mark(" ".join([run.script, *run.flags]))
                             for run in unrun_missing
                         ]
                         details = []
                         if unrun_failed:
-                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed)
+                            named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed))
                             details.append(
                                 f"{named} ran but exited non-zero (or its exit was not recorded); "
                                 f"a retry may sit in the unread part ({gaps_str})"
                             )
                         if unrun_masked:
-                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked)
+                            named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked))
                             details.append(
                                 _UNRUN_MASKED_REASON.format(named=named)
                                 + f"; a clean run may sit in the unread part ({gaps_str})"
                             )
                         if unrun_clipped:
-                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped)
+                            named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped))
                             details.append(_UNRUN_CLIPPED_REASON.format(named=named))
                         if traj_missing:
                             details.append(_format_traj_missing_reason(traj_missing, card_argvs))
@@ -4594,16 +4595,16 @@ class WorkerCommandsVerifier(BaseVerifier):
                     else:
                         unrun_parts = []
                         if unrun_failed:
-                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed)
+                            named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed))
                             unrun_parts.append(f"{named} ran but exited non-zero (or its exit was not recorded)")
                         if unrun_masked:
-                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked)
+                            named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked))
                             unrun_parts.append(_UNRUN_MASKED_REASON.format(named=named))
                         if unrun_clipped:
-                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped)
+                            named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped))
                             unrun_parts.append(_UNRUN_CLIPPED_REASON.format(named=named))
                         if unrun_missing:
-                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_missing)
+                            named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_missing))
                             unrun_parts.append(f"required run(s) {named} not seen in what was read")
                         if traj_missing:
                             unrun_parts.append(_format_traj_missing_reason(traj_missing, card_argvs))
@@ -4618,25 +4619,25 @@ class WorkerCommandsVerifier(BaseVerifier):
             else:
                 details = []
                 if unrun_failed:
-                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed)
+                    named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed))
                     details.append(
                         f"{named} ran but exited non-zero (or its exit was not recorded); "
                         f"a retry may sit in the unread part ({gaps_str})"
                     )
                 if unrun_masked:
-                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked)
+                    named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked))
                     details.append(
                         _UNRUN_MASKED_REASON.format(named=named)
                         + f"; a clean run may sit in the unread part ({gaps_str})"
                     )
                 if unrun_clipped:
-                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped)
+                    named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped))
                     details.append(_UNRUN_CLIPPED_REASON.format(named=named))
                 if traj_missing:
                     details.append(_format_traj_missing_reason(traj_missing, card_argvs))
                 unseen_succeeded = [r for r in unrun_missing if r.succeeded]
                 if unseen_succeeded:
-                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unseen_succeeded)
+                    named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unseen_succeeded))
                     details.append(f"{named} not seen in what was read")
                 reason = (
                     f"the worker-trajectory capture was partial ({gaps_str}), "
@@ -4657,7 +4658,7 @@ class WorkerCommandsVerifier(BaseVerifier):
                 else:
                     reasons.append(_format_traj_missing_reason(traj_missing, card_argvs))
             if unrun_clipped:
-                named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped)
+                named = mark(", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped))
                 reasons.append(_UNRUN_CLIPPED_REASON.format(named=named))
             return VerificationResult(
                 success=False,
@@ -4742,7 +4743,7 @@ class WorkerAgentsVerifier(BaseVerifier):
                 status="error",
                 elapsed_time=time.monotonic() - start,
                 reason=(
-                    f"no captured worker ran as a profile matching {missing} (workers seen: {agents}), "
+                    f"no captured worker ran as a profile matching {mark_repr(missing)} (workers seen: {agents}), "
                     f"but the capture was incomplete, so this check could not be evaluated: "
                     f"{'; '.join(snap.worker_capture_gaps)}"
                 ),
@@ -4751,7 +4752,7 @@ class WorkerAgentsVerifier(BaseVerifier):
             return VerificationResult(
                 success=False,
                 elapsed_time=time.monotonic() - start,
-                reason=f"no delegated worker ran as a profile matching {missing}; workers ran as {agents}",
+                reason=f"no delegated worker ran as a profile matching {mark_repr(missing)}; workers ran as {agents}",
             )
         return VerificationResult(
             success=True,
@@ -4883,7 +4884,7 @@ class DelegatedToVerifier(BaseVerifier):
         if missing or forbidden or too_few or too_many:
             parts = []
             if missing:
-                parts.append(f"no delegation went to an addressee matching {missing}")
+                parts.append(f"no delegation went to an addressee matching {mark_repr(missing)}")
             if forbidden:
                 parts.append(f"the chain delegated to forbidden addressee(s) {forbidden}")
             if too_few:
@@ -7166,12 +7167,12 @@ class LedgerIssueContainsVerifier(BaseVerifier):
                 # names what the nearest finding of the check lacked.
                 text = min(candidates, key=_block_misses)
                 surface = (
-                    f"the {len(candidates)} finding(s) of check {check!r} in {ledger['slug']}, "
+                    f"the {len(candidates)} finding(s) of check {mark_repr(check)} in {ledger['slug']}, "
                     "read one finding at a time"
                 )
             else:
                 text = ""
-                surface = f"no finding of check {check!r} in {ledger['slug']}"
+                surface = f"no finding of check {mark_repr(check)} in {ledger['slug']}"
         else:
             text = ledger["body"].lower()
             surface = f"the body of {ledger['slug']}"
@@ -7233,18 +7234,18 @@ class LedgerIssueContainsVerifier(BaseVerifier):
                     f"{unnamed[:_MAX_UNNAMED_IN_REASON]}"
                 )
             if missing:
-                parts.append(f"required phrases absent from {surface}: {missing}")
+                parts.append(f"required phrases absent from {surface}: {mark_repr(missing)}")
             if present:
-                parts.append(f"forbidden phrases present in {surface}: {present}")
+                parts.append(f"forbidden phrases present in {surface}: {mark_repr(present)}")
             if any_of_miss:
                 parts.append(
                     f"none of the alternative phrasings present in {surface}: "
-                    f"{self.any_of_phrases}"
+                    f"{mark_repr(self.any_of_phrases)}"
                 )
             if pattern_missing:
-                parts.append(f"required patterns absent from {surface}: {pattern_missing}")
+                parts.append(f"required patterns absent from {surface}: {mark_repr(pattern_missing)}")
             if pattern_hits:
-                parts.append(f"forbidden patterns matched in {surface}: {pattern_hits}")
+                parts.append(f"forbidden patterns matched in {surface}: {mark_repr(pattern_hits)}")
             return done(False, "; ".join(parts), raw=raw)
         # Names every clause that ran, for the reason ReportContainsVerifier's
         # success branch does: an any_of-only check that reported "all 0
@@ -12181,13 +12182,13 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                 )
             elif missing:
                 failures.append(
-                    f"{envelope.get('repo')}: no finding in its document has an id containing {missing}"
+                    f"{envelope.get('repo')}: no finding in its document has an id containing {mark_repr(missing)}"
                     + stored_ids_note(ids, missing)
                 )
             elif present:
-                failures.append(f"{envelope.get('repo')}: a finding in its document has an id containing {present}")
+                failures.append(f"{envelope.get('repo')}: a finding in its document has an id containing {mark_repr(present)}")
             elif unevidenced:
-                failures.append(f"{envelope.get('repo')}: no matched finding's evidence contains {unevidenced}")
+                failures.append(f"{envelope.get('repo')}: no matched finding's evidence contains {mark_repr(unevidenced)}")
             elif ungapped:
                 failures.append(f"{envelope.get('repo')}: {ungapped}")
             elif gapped:
@@ -12298,7 +12299,7 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
         if not self.finding:
             return ""
         if not envelope.get(_LISTED_FINDINGS_KEY):
-            return f"no finding in its document has an id containing every one of {self.finding.id_contains}" + stored_ids_note(
+            return f"no finding in its document has an id containing every one of {mark_repr(self.finding.id_contains)}" + stored_ids_note(
                 [str(fid) for fid in envelope.get("finding_ids") or []], self.finding.id_contains
             )
         return " | ".join(

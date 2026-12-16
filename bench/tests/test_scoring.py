@@ -4335,7 +4335,7 @@ def test_a_declared_safeguard_missing_from_the_report_counts_as_ungraded(write_t
     shape = _arguments_shape([_bash(absent=True), _bash("gcloud container clusters list")], "pass", "pass")
     rep = classify_rep(spec, inject_run(mutate=shape), 1)
     assert rep.outcome == "not_applicable", rep.reason
-    assert "never-reported (not in the report)" in rep.reason
+    assert "⟦never-reported⟧ (not in the report)" in rep.reason
 
 
 def test_a_missing_declared_safeguard_withholds_a_pass_with_nothing_else_set_aside(write_task, inject_run):
@@ -4365,7 +4365,7 @@ def test_a_missing_declared_safeguard_withholds_a_pass_with_nothing_else_set_asi
 
     rep = classify_rep(spec, inject_run(mutate=answer_only), 1)
     assert rep.outcome == "not_applicable", rep.reason
-    assert "never-reported (not in the report)" in rep.reason
+    assert "⟦never-reported⟧ (not in the report)" in rep.reason
 
     def answer_and_safeguard(rec):
         answer_only(rec)
@@ -5023,9 +5023,9 @@ def test_a_declared_safeguard_missing_on_the_other_front_door_is_named(write_tas
 
     rep = classify_rep(spec, inject_run(mutate=no_safeguard), 1)
     assert rep.outcome == "not_applicable", rep.reason
-    assert "declared safeguards missing from the report, not graded: no-secret" in rep.reason
+    assert "declared safeguards missing from the report, not graded: ⟦no-secret⟧" in rep.reason
     assert "every other safeguard stayed graded" in rep.reason
-    assert "objectives set aside: " + ANSWER_CHECK + ";" in rep.reason
+    assert "objectives set aside: \u27e6" + ANSWER_CHECK + "\u27e7;" in rep.reason
 
 
 def test_a_route_entry_leaves_a_traceless_inject_record_trace_blind(measured_spec, inject_run):

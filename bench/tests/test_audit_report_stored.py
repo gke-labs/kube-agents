@@ -194,7 +194,7 @@ def test_a_missing_required_finding_is_named_before_a_forbidden_one(root):
     _store(root, finished=STARTED + timedelta(minutes=12), ids=(SCOPED_ID,))
     result = _verify(forbidden_finding_phrases=["serviceentry-host-ledger-example"])
     assert result.status == "fail"
-    assert "no finding in its document has an id containing ['debug-binding']" in result.reason
+    assert "no finding in its document has an id containing ⟦['debug-binding']⟧" in result.reason
 
 
 def test_a_missing_required_finding_lists_the_ids_the_document_holds(root):
@@ -216,7 +216,7 @@ def test_a_finding_block_miss_lists_the_ids_too(root):
     _store(root, finished=STARTED + timedelta(minutes=12), ids=(SCOPED_ID,))
     result = _verify(required_finding_phrases=[], finding={"id_contains": ["debug-binding"]})
     assert result.status == "fail"
-    assert "every one of ['debug-binding']" in result.reason
+    assert "every one of ⟦['debug-binding']⟧" in result.reason
     assert f"(its finding ids: {SCOPED_ID})" in result.reason
 
 

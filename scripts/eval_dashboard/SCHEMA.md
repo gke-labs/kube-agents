@@ -234,7 +234,15 @@ from the report: […]`, `… absent from <surface>: […]`), with the quoted
       to 300 chars. `null` for passing reps and when nothing remains.
     - `case_spans` — **optional, additive**: `[[start, end], …]`, half-open
       character offsets into `reason` of the parts the case wrote, which the
-      bench marks between `⟦` and `⟧` in the build-log line. A mark with no
+      bench marks between `⟦` and `⟧` in the build-log line. Marked: the
+      report and ledger verifiers' expectation lists and the ledger surface's
+      check slugs; the stored-report and shadow-report id and evidence sets;
+      `worker_commands`' required and forbidden patterns, required runs and
+      `after_result_pattern`; `tool_called`'s tool names, arguments, result and
+      agent; `worker_agents`' profile patterns and `delegated_to`'s addressee
+      patterns; `answer_first`'s lead terms; and the scorer's check names,
+      catastrophic safeguard names and set-aside lists. Other text a case wrote
+      into a reason is not marked yet. A mark with no
       close (a trim cut it) runs to the end; a mark that encloses nothing stays
       in `reason` as it is; spans past the 300-char cut are clipped or dropped.
       Absent when no span remains: every rep recorded before the marks, a pass,
