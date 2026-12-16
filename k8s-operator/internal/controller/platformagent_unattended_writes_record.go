@@ -416,8 +416,9 @@ func (r *PlatformAgentReconciler) unattendedWritesOfThisPass(ctx context.Context
 	}
 	writes, problems = unattendedWrites(use, shipped)
 	problems.unused, problems.policy = unused, read.why()
-	if len(unused) > 0 && !read.inForce() {
-		// Nothing watches the admission policy: look again for it.
+	if (len(unused) > 0 || (record != nil && record.Policy != nil && !record.Settled)) && !read.inForce() {
+		// Nothing watches the admission policy: look again for it, also with
+		// an empty list when a failed read kept a record that is not settled.
 		requeue = unattendedWritesPolicyRetry
 	}
 	if inForce && record.Policy != nil && !record.Settled {

@@ -28,6 +28,7 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
@@ -137,9 +138,10 @@ var shippedUnattendedWritesSpecs = sync.OnceValues(func() (map[string]map[string
 
 // readUnattendedWritesPolicy reads the policy and then its binding by name,
 // with no cache, and says whether the two are in force. An object that is not
-// in the cluster and a spec that differs from the shipped one mean that the
-// two are not in force. A read that the API server refuses and a read that
-// fails in another way are failed reads: the pass knows nothing of the two.
+// in the cluster, a kind that the API server does not serve and a spec that
+// differs from the shipped one mean that the two are not in force. A read
+// that the API server refuses and a read that fails in another way are failed
+// reads: the pass knows nothing of the two.
 func (r *PlatformAgentReconciler) readUnattendedWritesPolicy(ctx context.Context) unattendedWritesPolicyRead {
 	shipped, err := shippedUnattendedWritesSpecs()
 	if err != nil {
@@ -159,7 +161,9 @@ func (r *PlatformAgentReconciler) readUnattendedWritesPolicy(ctx context.Context
 		err := r.a2aReader().Get(ctx, types.NamespacedName{Name: unattendedWritesPolicyName}, stored)
 		switch {
 		case err == nil:
-		case apierrors.IsNotFound(err):
+		case apierrors.IsNotFound(err), apimeta.IsNoMatchError(err):
+			// An API server that does not serve the kind (Kubernetes 1.29,
+			// where the chart installs no policy) has no such object.
 			return unattendedWritesPolicyRead{notInForce: fmt.Sprintf(unattendedWritesNotInClusterFormat, object.kind, unattendedWritesPolicyName)}
 		case apierrors.IsForbidden(err):
 			return unattendedWritesPolicyRead{failed: fmt.Sprintf(unattendedWritesNoGetGrantFormat, object.kind, unattendedWritesPolicyName)}

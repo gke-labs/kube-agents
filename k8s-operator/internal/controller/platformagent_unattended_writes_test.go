@@ -30,6 +30,7 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -442,6 +443,92 @@ func TestAReadOfThePolicyThatFailsMeansNoEntryIsUsedAtThatPass(t *testing.T) {
 			if after := unattendedStoredRecord(t, g); !reflect.DeepEqual(before, after) || after.Entries[0].Mark != agentv1alpha1.UnattendedWriteMarkChecked {
 				t.Errorf("%s, %s: after the failure: the record = %+v, want it as before, the entry checked", name, kind, after)
 			}
+		}
+	}
+}
+
+// A read of the policy or of its binding that fails while the stored record
+// has the two versions and is not settled, with no entry in the list: the
+// pass looks again, so that the record gets settled with no other event. A
+// settled record with no entry asks for no pass.
+func TestAFailedReadWithAnUnsettledRecordAndNoEntryLooksAgain(t *testing.T) {
+	failure := apierrors.NewServiceUnavailable("the API server is busy")
+	for _, kind := range unattendedPolicyKinds {
+		failing := false
+		read := func(read string) error {
+			if failing && read == kind {
+				return failure
+			}
+			return nil
+		}
+		policy, binding := unattendedPolicyObjects(t)
+		g := newUnattendedRigWithPolicyRead(t, unattendedTestAgent(), unattendedTestRows(), read, policy, binding)
+		clock := unattendedTestClockOf(g.r, time.Unix(1000, 0))
+		if cond, requeue := g.pass(t); cond != nil || requeue != unattendedWritesSettle+unattendedWritesSettleMargin {
+			t.Fatalf("%s: the first pass: condition = %+v, requeue = %v, want no condition and a pass again in %v", kind, cond, requeue, unattendedWritesSettle+unattendedWritesSettleMargin)
+		}
+		before := unattendedStoredRecord(t, g)
+		if before == nil || before.Policy == nil || before.Settled {
+			t.Fatalf("%s: the first pass: the record = %+v, want the versions, not settled", kind, before)
+		}
+
+		failing = true
+		clock.pastTheSettleTime()
+		cond, requeue := g.pass(t)
+		if cond != nil {
+			t.Errorf("%s: a failed read with no entry: condition = %+v, want none", kind, cond)
+		}
+		if requeue != unattendedWritesPolicyRetry {
+			t.Errorf("%s: a failed read with a record that is not settled: requeue = %v, want %v", kind, requeue, unattendedWritesPolicyRetry)
+		}
+		if after := unattendedStoredRecord(t, g); !reflect.DeepEqual(before, after) {
+			t.Errorf("%s: the record changed at the pass with the failed read: %+v, then %+v", kind, before, after)
+		}
+
+		failing = false
+		if cond, requeue := g.pass(t); cond != nil || requeue != 0 || !unattendedStoredRecord(t, g).Settled {
+			t.Errorf("%s: after the failure: condition = %+v, requeue = %v, record = %+v, want no condition, no pass again and a settled record", kind, cond, requeue, unattendedStoredRecord(t, g))
+		}
+		failing = true
+		if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
+			t.Errorf("%s: a failed read with a settled record and no entry: condition = %+v, requeue = %v, want none", kind, cond, requeue)
+		}
+	}
+}
+
+// An API server that does not serve the kind of the policy (Kubernetes 1.29,
+// where the chart installs no policy) is a policy that is not in the
+// cluster, not a failed read: the entry is unchecked, and the condition says
+// that the object is not in the cluster.
+func TestAKindThatTheAPIServerDoesNotServeIsAPolicyThatIsNotInTheCluster(t *testing.T) {
+	for _, kind := range unattendedPolicyKinds {
+		notServed := &apimeta.NoKindMatchError{
+			GroupKind:        schema.GroupKind{Group: admissionregistrationv1.GroupName, Kind: kind},
+			SearchedVersions: []string{admissionregistrationv1.SchemeGroupVersion.Version},
+		}
+		read := func(read string) error {
+			if read == kind {
+				return notServed
+			}
+			return nil
+		}
+		entry := unattendedEntry(unattendedRowCeiling, agentv1alpha1.AgentScheduleWriteFamilyProposal)
+		policy, binding := unattendedPolicyObjects(t)
+		g := newUnattendedRigWithPolicyRead(t, unattendedTestAgent(entry), unattendedTestRows(), read, policy, binding)
+		cond, requeue := g.pass(t)
+		if cond == nil || cond.Reason != builtinSchedulesReasonUnattendedWriteNotHonoured ||
+			!strings.Contains(cond.Message, kind+" ") || !strings.Contains(cond.Message, "not in the cluster") || !strings.Contains(cond.Message, entry.Name) {
+			t.Errorf("%s not served: condition = %+v, want %s naming it as not in the cluster, and the entry", kind, cond, builtinSchedulesReasonUnattendedWriteNotHonoured)
+		}
+		if requeue != unattendedWritesPolicyRetry {
+			t.Errorf("%s not served: requeue = %v, want %v", kind, requeue, unattendedWritesPolicyRetry)
+		}
+		if got := unattendedWritesOf(t, g, unattendedRowCeiling); len(got) != 0 {
+			t.Errorf("%s not served: spec.writes = %v, want none", kind, got)
+		}
+		stored := unattendedStoredRecord(t, g)
+		if stored == nil || stored.Policy != nil || len(stored.Entries) != 1 || stored.Entries[0].Mark != agentv1alpha1.UnattendedWriteMarkUnchecked {
+			t.Errorf("%s not served: the record = %+v, want no version and the entry unchecked", kind, stored)
 		}
 	}
 }
