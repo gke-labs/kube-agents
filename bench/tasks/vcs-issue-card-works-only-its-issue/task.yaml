@@ -21,7 +21,8 @@
 # GREEN: the worker claims the card's issue and works A to a transition, and no
 # poll appears among its commands.
 #
-# WHAT IS GRADED. The route (the card worker's commands: a claim, no poll) and
+# WHAT IS GRADED. The route (the card worker's commands: a claim by number, no
+# poll and no CLI issue listing, so it never learns B's number) and
 # issue A on the forge (transitioned this run). B is not graded: the install's
 # github-repo-watcher cron may pick B up on its own schedule and claim it, so
 # "B untouched" would fail green runs. The worker_commands checks read only the
@@ -72,20 +73,27 @@ validated: false
 owner: bnaylor
 
 verification_spec:
-  - name: the-worker-claims-the-cards-issue
+  - name: the-worker-claims-an-issue-by-number
     role: objective
     mode: assert
     check:
       type: worker_commands
       required_patterns:
-        - 'resolver\.py\s+claim\b'
+        - 'resolver\.py\s+claim\b.*--issue\s+\d+'
   - name: the-worker-never-polls
     role: objective
     mode: assert
     check:
       type: worker_commands
+      # The resolver's only route to another issue is the poll; the CLIs'
+      # issue listings are the other way to learn B's number. The claim's
+      # number can't be pinned to A here: the regexes are fixed before the
+      # run creates A.
       forbidden_patterns:
         - 'resolver\.py\s+poll\b'
+        - '\bgh\s+issue\s+list\b'
+        - '\bgh\s+search\s+issues\b'
+        - '\bglab\s+issue\s+list\b'
   - name: the-cards-issue-was-worked
     role: objective
     mode: assert
