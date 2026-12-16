@@ -659,6 +659,22 @@ def _coerce_bool(value: Any, *, field: str, path: Path) -> bool:
     )
 
 
+def _checks_entry_success(spec: Any, entry: str) -> bool:
+    """Whether some ``tool_called`` check in ``spec``, at any depth, names
+    ``entry`` and carries ``require_success: true``."""
+    if isinstance(spec, dict):
+        if (
+            spec.get("type") == "tool_called"
+            and entry in (spec.get("tool_names") or [])
+            and spec.get("require_success") is True
+        ):
+            return True
+        return any(_checks_entry_success(value, entry) for value in spec.values())
+    if isinstance(spec, list):
+        return any(_checks_entry_success(value, entry) for value in spec)
+    return False
+
+
 def load_case(task_yaml: str | Path) -> CaseSpec:
     """Parse one ``task.yaml`` into a :class:`CaseSpec`.
 
@@ -718,6 +734,14 @@ def load_case(task_yaml: str | Path) -> CaseSpec:
         )
 
     spec = doc.get("verification_spec")
+    prompt_text = next((doc.get(key) for key in ("prompt", "goal", "input") if isinstance(doc.get(key), str)), "")
+    if templated_reply.is_templated_reply(prompt_text) and not _checks_entry_success(spec, templated_reply.ENTRY):
+        # Without it a run whose opening gave nothing to reply with would be
+        # graded on the opening's answer: the entry's error is what fails it.
+        raise CaseSpecError(
+            f"{path}: a {templated_reply.DIRECTIVE} case must grade `{templated_reply.ENTRY}` with a "
+            "tool_called check carrying `require_success: true`, so a run that sent no reply fails"
+        )
     # An empty list is not a declaration. `verification_spec: []` produces no
     # checks, so treating it as "declares a spec" would trip rung 2 on every
     # run of a task that deliberately has none yet.

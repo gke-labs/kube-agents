@@ -6867,45 +6867,72 @@ class KubeAgentsHarness(AgentHarness):
         exchange: inject.Exchange,
         replay: templated_reply.Replay,
         *,
+        delegation_timeout: float = _NO_DELEGATION_WAIT,
+        poll_interval: float = _NO_DELEGATION_WAIT,
         retry_seconds: float = _PUSHED_REPLY_RETRY_SECONDS,
     ) -> AgentResult:
         """Send the replay's reply, built from the opening turn's transcript, on its conversation.
 
         Runs after the opening turn has ended and been classified into
-        ``opening``, with the same gates as a pushed-report reply
-        (:meth:`_reply_under_pushed_report`): an opening an executor ended
-        other than ``completed`` is the run as it stands, and a completed
-        opening the harness read only off the stream, or at its budget, is
-        infrastructure. The transcript searched is every post the
-        conversation showed for the opening (a gateway's card among them),
-        then the opening's answer. No match sends nothing and fails the run
-        (:mod:`templated_reply`).
+        ``opening``. A completed opening the harness read only off the stream,
+        or at its budget, is infrastructure, as for a pushed-report reply
+        (:meth:`_reply_under_pushed_report`). An opening an executor ended
+        other than ``completed``, or one whose transcript gives nothing to
+        send (:func:`templated_reply.render`), sends no reply and FAILS the
+        run: the opening is returned with :data:`templated_reply.ENTRY` in
+        ``error``, which the case's required ``tool_called`` check on it
+        grades as a failure, whatever the case's other objectives say.
+
+        After the reply, delegated work is waited on off the board as
+        :meth:`_reply_under_pushed_report` waits, when ``delegation_timeout``
+        is set: the wait reads the cards of the conversation's session, the
+        opening turn's with them.
         """
         if exchange.fold.terminal != inject.STATE_COMPLETED:
-            opening.errors.append(
-                f"{templated_reply.DIRECTIVE}: the opening turn ended "
-                f"{exchange.fold.terminal or exchange.outcome}, so no reply was sent"
-            )
-            return opening
+            reason = f"the opening turn ended {exchange.fold.terminal or exchange.outcome}"
+            return self._templated_reply_failed(opening, exchange, replay, reason)
         if exchange.outcome != inject.OUTCOME_TERMINAL:
             return _infra_failure(
                 f"{templated_reply.DIRECTIVE}: the opening turn on {exchange.conversation} completed but its "
                 f"exchange ended {exchange.outcome}, so the reply could not be sent on its record"
             )
-        texts = [str(post.get("text") or "") for post in exchange.fold.posts]
-        texts.append(str(opening.metadata.get("final_message") or opening.output or ""))
-        text = templated_reply.render(replay, "\n".join(texts))
-        step = templated_reply.entry(exchange.conversation, replay, text)
+        answer = str(opening.metadata.get("final_message") or opening.output or "")
+        text, reason = templated_reply.render(replay, templated_reply.transcript(exchange.fold, answer, replay.source))
         if text is None:
-            opening.trajectory.append(step)
-            opening.errors.append(f"{templated_reply.DIRECTIVE}: {step['result']['reason']}, so no reply was sent")
-            return opening
+            return self._templated_reply_failed(opening, exchange, replay, reason)
+        session_id = ""
+        if delegation_timeout > _NO_DELEGATION_WAIT:
+            context_id = exchange.probe.context_id if exchange.probe else ""
+            session_id = board.api_session_id(context_id) if context_id else ""
+            if not session_id:
+                return _infra_failure(
+                    f"{templated_reply.DIRECTIVE}: the door reported no usable contextId for "
+                    f"{exchange.conversation}, so the delegated cards can't be waited on"
+                )
         reply, failure = self._send_reply_turn(
             opening, exchange, text, templated_reply.DIRECTIVE, templated_reply.REPLY_SUFFIX, retry_seconds
         )
         if failure is not None:
             return failure
-        return templated_reply.merge(opening, reply, step)
+        covered_session = False
+        if session_id:
+            try:
+                covered_session = self._await_delegated_cards(
+                    reply, session_id, delegation_timeout=delegation_timeout, poll_interval=poll_interval
+                )
+            except _DelegationTransportExhausted as exc:
+                return _infra_failure(str(exc))
+        step = templated_reply.entry(exchange.conversation, replay, text)
+        return templated_reply.merge(opening, reply, step, reply_wait_covered_session=covered_session)
+
+    @staticmethod
+    def _templated_reply_failed(
+        opening: AgentResult, exchange: inject.Exchange, replay: templated_reply.Replay, reason: str
+    ) -> AgentResult:
+        """The opening as the run, failed: :data:`templated_reply.ENTRY` in ``error``, and the reason on ``errors``."""
+        opening.trajectory.append(templated_reply.failure_entry(exchange.conversation, replay, reason))
+        opening.errors.append(f"{templated_reply.DIRECTIVE}: {reason}, so no reply was sent")
+        return opening
 
     def _execute_card_wake(self, replay: card_wake.Replay, workspace_path: Path | None) -> AgentResult:
         """Send a planted card's wake and the user's answer, or only the wake for a block replay.
@@ -7557,7 +7584,9 @@ class KubeAgentsHarness(AgentHarness):
         if idle is not None:
             return self._reply_after_idle(result, exchange, idle)
         if templated is not None:
-            return self._templated_reply(result, exchange, templated)
+            return self._templated_reply(
+                result, exchange, templated, delegation_timeout=delegation_timeout, poll_interval=poll_interval
+            )
 
         if delegation_timeout > 0:
             # The seam for delegated work, and it is the case runner's rather
