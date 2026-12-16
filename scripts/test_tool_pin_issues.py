@@ -65,6 +65,7 @@ ARG GH_LICENSE_SHA256={OLD_LICENSE}
 ARG NODE_VERSION=26.15.0
 ARG NPM_VERSION=11.21.3
 ARG UV_VERSION=0.13.13
+ARG GCLOUD_VERSION=595.0.0
 """
 # The whole text of the issue of gh, written out here and not made from the texts of the script.
 GH_BODY = f"""<!-- tool-pin-issue tool=gh version=2.106.1 -->
@@ -731,6 +732,9 @@ class GuardTest(IssuesCase):
         data = self.data(self.gh)
         (self.root / DOCKER).write_text(DOCKER_TEXT.replace(f"ARG GH_LICENSE_SHA256={OLD_LICENSE}\n", ""), encoding="utf-8")
         self.assert_nothing_written(data, "deploy/docker/Dockerfile has 0 lines `ARG GH_LICENSE_SHA256=<value>`")
+        # The line of a tool by hand: the report script reads it for the sum over the pins.
+        (self.root / DOCKER).write_text(DOCKER_TEXT.replace("ARG GCLOUD_VERSION=595.0.0\n", ""), encoding="utf-8")
+        self.assert_nothing_written(data, "deploy/docker/Dockerfile has 0 lines `ARG GCLOUD_VERSION=<value>`")
         (self.root / DOCKER).unlink()
         self.assert_nothing_written(data, "[Errno 2] No such file or directory")
 
@@ -844,6 +848,7 @@ class GuardTest(IssuesCase):
             "a not-checked tool by hand": (top(not_checked=["kubectl"]), no_tools),
             "a not-checked npm": (top(not_checked=["npm"]), no_tools),
             "a not-checked uv": (top(not_checked=["uv"]), no_tools),
+            "a not-checked tool by hand with no repository": (top(not_checked=["gcloud"]), no_tools),
             "a not-checked value that is a list": (top(not_checked=[["gh"]]), no_tools),
             "a tool that moves and is not checked": (top(not_checked=["gh"]), two_times),
             "the same tool two times": (top(tools=[record, record]), two_times),
@@ -855,6 +860,7 @@ class GuardTest(IssuesCase):
             "a tool by hand": (changed(tool="node"), no_tool),
             "npm, a tool by hand": (changed(tool="npm"), no_tool),
             "uv, a tool by hand": (changed(tool="uv"), no_tool),
+            "a tool by hand with no repository": (changed(tool="gcloud"), no_tool),
             "the name of another tool": (changed(tool="helm"), "helm: the Dockerfile of the data is not the Dockerfile of the tool"),
             "another Dockerfile": (changed(dockerfile=SANDBOX), "gh: the Dockerfile of the data is not the Dockerfile of the tool"),
             "ARG lines that are no list": (changed(args="GH_VERSION"), arg_keys),

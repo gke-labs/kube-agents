@@ -509,6 +509,11 @@ under the same chat-role-only guard, and the broker deterministically stamps (or
 request bodies on the forge. Below Auto-merge proven fixes the broker also withholds the `kube-agents/auto-merge` commit status and refuses any write that
 adds the `kube-agents:auto-merge` label, with the code `DIAL_AUTOMERGE_OFF`. `session-kv` reports the stored level (defaulting to Propose fixes) on startup and every minute while `KUBEAGENTS_DIAL` is `on`, and the Slack Home tab raises or lowers it.
 
+At Propose fixes, a green `kube-agents/auto-merge` status already on a pull request is set back to
+pending when the broker next judges it. At Explain the broker refuses the judgement too, as it does
+with `KUBEAGENTS_WRITE_MODE` set to `none`, so an existing status stays as it is until the dial is at
+Propose fixes and the pull request is judged again.
+
 ### Draft mode
 
 Set `KUBEAGENTS_PROPOSAL_DRAFT` to `on` to have every pull request the agent opens start as a draft

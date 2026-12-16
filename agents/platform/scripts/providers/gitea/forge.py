@@ -40,6 +40,12 @@ from ..base import (
     empty_repository,
     listing,
     newest_update_first,
+    STATUS_FAILURE,
+    STATUS_PENDING,
+    STATUS_SUCCESS,
+    combined_status_rows,
+    commit_status_answer,
+    commit_status_unread,
 )
 from ..credentials import Credential, StaticFileCredential
 from ..validate import (
@@ -96,6 +102,16 @@ LIST_CAP_ROWS = FORGE_PAGE_SIZE * MAX_LIST_PAGES
 PROPOSALS_FIELD = "proposals"
 COUNT_FIELD = "count"
 TRUNCATED_FIELD = "truncated"
+
+# Gitea's commit-status states as the broker's: `error` and `warning` are not green.
+STATUS_STATES = {
+    STATUS_SUCCESS: STATUS_SUCCESS,
+    STATUS_PENDING: STATUS_PENDING,
+    STATUS_FAILURE: STATUS_FAILURE,
+}
+# The key Gitea's API carries a commit status's state under.
+STATUS_STATE_KEY = "status"
+
 # How many of a pull request's commits `proposal_commits` reads -- the same
 # ceiling GitHub and GitLab serve, so the verb answers the same depth.
 COMMIT_CAP = 250
@@ -971,3 +987,25 @@ class GiteaForge(Forge):
                 "description": description,
             }
         }
+
+    def commit_status_get(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """From the combined status, which holds each context's newest status once."""
+        revision = validate_revision(payload.get("revision"), "revision")
+        context = validate_status_context(payload.get("context"))
+        # Only an empty page proves the end: see `_window`.
+        for page in range(1, MAX_LIST_PAGES + 1):
+            answer = api(
+                "GET",
+                f"repos/{repo}/commits/{revision}/status",
+                params={"page": page, "limit": FORGE_PAGE_SIZE},
+            )
+            rows = combined_status_rows(self.name, revision, answer)
+            # Counted as the forge sent them: a page of rows dropped here is not the empty page.
+            if not rows:
+                return {"status": None}
+            for node in rows:
+                if isinstance(node, dict) and node.get("context") == context:
+                    return commit_status_answer(
+                        revision, context, node.get(STATUS_STATE_KEY), STATUS_STATES, node.get("description")
+                    )
+        raise commit_status_unread(self.name, revision)

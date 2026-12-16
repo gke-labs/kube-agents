@@ -1,9 +1,11 @@
 # Telemetry and Log Shipping for Profile Pods
 
-> **STATUS: draft for a decision.** Five parts here ship: the adapter's per-tool line, with the
+> **STATUS: draft for a decision.** Six parts here ship: the adapter's per-tool line, with the
 > task keys and its label ("The activity of a task"), the task keys in the log lines of the
 > adapter, the dispatcher and the gateway ("The task keys"), the log read rule of "Who can read
-> these lines", the dispatcher's task counter ("The dispatcher's metrics port"), and the task spans of the gateway and the dispatcher ("Task spans"). This is the telemetry design for the epic
+> these lines", the dispatcher's task counter ("The dispatcher's metrics port"), the task spans of the gateway and the dispatcher ("Task spans"), and the broker's
+> audit record with the task keys on five of the six broker routes that the profile role reaches
+> (the row "Credentialed calls"; the record of the Cloud API relay has no task keys). This is the telemetry design for the epic
 > [#6526](https://github.com/gke-labs/kube-agents/issues/6526), for its group
 > [#6674](https://github.com/gke-labs/kube-agents/issues/6674). Each network rule, port and record
 > below needs the decision of the security approver before any code, and the approver confirms
@@ -18,7 +20,9 @@ has one row for each signal, says what profile work has today, and proposes the 
 ## What was checked
 
 Checked in the code on `main` at `be60d590d`, by the author and by a second read in a clean
-context: each statement about today's code in this document. Not checked: a running install,
+context: each statement about today's code in this document. The row "Credentialed calls" of
+"What profile work ships today" was checked again, in the code of the change that writes the
+broker's record on those routes. Not checked: a running install,
 apart from the reads of "The open fact"; the code of the `hermes_otel` plugin, which is not in
 this repository; the collector that GKE manages; whether the harness can write to the stderr of
 its container. The rows "Log lines of the worker" and "Log lines of other parts", and what "The
@@ -50,7 +54,7 @@ or a trace.
 | The join key              | Each envelope has a `correlationId`, which the gateway makes once and each hop copies. [`spec-a2a-payloads.md`](spec-a2a-payloads.md) calls it authoritative. The envelope's `traceparent` carries W3C trace context: the gateway sets it on a profile task's submission ("Task spans").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Traces                    | None from the pod (no worker imports the span package); the gateway and the dispatcher export task spans ("Task spans"), and the Claude harness runs with its own telemetry off. The inference gateway has metrics for each model call, and spans only where `litellm.otel` is on (off by default in the chart).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | Metrics                   | None on the pod. The dispatcher's task counter is on its metrics port ("The dispatcher's metrics port"). The schedule controller counts runs and skips for each schedule. The gateway's task counter counts a delegation chain one time, under its root, so a delegated profile task has no count of its own.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Credentialed calls        | The profile role reaches five broker routes. The exec route and the Cloud API relay write an audit record: the tool, a label for the subcommand, the result status and the caller, never the arguments. The version-control route writes a metric and no record. The MCP relay writes two plain lines. The audit-report store writes one plain line. The feedback route also writes this record, but the profile role does not reach that one. The task id and the `jti` of the credential are inside the text of `principal`; the profile shows only through the ServiceAccount name.                                                                                                                                                                                                                                                                                                                                                      |
+| Credentialed calls        | The profile role reaches six broker routes: the exec route, the version-control route, the MCP relay, the audit-report store, the schedule tool's route and the Cloud API relay. Each writes an audit record: the tool, a subcommand label, the status and the caller, never the arguments. On the first five, the record has keys for the task id, the `jti`, the profile and the tier, and the trigger's name and origin for a task with a trigger. A claims-only credential or no credential gives no such keys. The record of the Cloud API relay has none of these keys: the task id and the `jti` of the credential are inside the text of `principal`. The version-control route also writes a metric, and a line for each task write that succeeds. The feedback route also writes the record; the profile role does not reach it.                                                                                                  |
 
 ## What a profile pod can forge
 
@@ -135,6 +139,9 @@ profile, the tier and the trigger's origin and name. A metric carries only the l
 closed or small set of values: profile, tier, kind, the end and the trigger's origin (one value
 today, `builtin`, or none). The broker takes each key from the verified task credential, never
 from a value that the pod sends.
+
+The names of the keys in the broker's record are `task` (the task id), `jti` (the id of the task
+credential), `profile`, `tier`, `trigger` (the trigger's name) and `triggerOrigin`.
 
 The task credential carries the task, the profile, the tier and the trigger today, not the
 `correlationId`. So the broker record carries the task id and the `jti`, and a reader joins

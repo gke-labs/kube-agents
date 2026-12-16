@@ -68,6 +68,18 @@ UNREAD_LABELS = "the labels of a proposal"
 UNREAD_AUTO_MERGE = "the auto-merge state of a proposal"
 UNREAD_REVIEW = "a review of a proposal"
 UNREAD_REVIEW_STATE = "the state of a review of a proposal"
+UNREAD_MERGE_QUEUE = "the merge queue state of a proposal"
+#: The keys of the GraphQL answer to the merge-queue query, from the outside
+#: in, and the key that a GraphQL answer has when the forge did not run the
+#: whole request.
+GRAPHQL_DATA_KEY = "data"
+GRAPHQL_ERRORS_KEY = "errors"
+GRAPHQL_REPOSITORY_KEY = "repository"
+GRAPHQL_PULL_REQUEST_KEY = "pullRequest"
+GRAPHQL_NUMBER_KEY = "number"
+#: The field that says if a pull request is in the merge queue: `Boolean!` in
+#: GitHub's GraphQL schema, a boolean that is never `null`.
+IN_MERGE_QUEUE_FIELD = "isInMergeQueue"
 
 
 def _text(value: Any) -> str:
@@ -421,3 +433,30 @@ def strict_review_approves(node: Any) -> bool:
     if not isinstance(state, str) or state not in STRICT_REVIEW_APPROVES:
         raise ProposalStateUnread(FORGE_NAME, UNREAD_REVIEW_STATE)
     return STRICT_REVIEW_APPROVES[state]
+
+
+def strict_merge_queue(answer: Any, number: int) -> bool:
+    """Whether pull request `number` is in the merge queue, from the GraphQL answer.
+
+    The answer is the whole body that GitHub returns: `data`, then `repository`,
+    then `pullRequest`, with the number that was asked and the field
+    `isInMergeQueue`. It raises for each other form: a body or a level that is
+    no object, a key `errors` (GitHub did not run the whole request), a pull
+    request that is `null`, another number, and a field that is absent or is
+    no boolean. A boolean is an `int` to Python, so the number and the field
+    are compared by their exact type.
+    """
+    if not isinstance(answer, dict) or GRAPHQL_ERRORS_KEY in answer:
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_MERGE_QUEUE)
+    node = answer.get(GRAPHQL_DATA_KEY)
+    for key in (GRAPHQL_REPOSITORY_KEY, GRAPHQL_PULL_REQUEST_KEY):
+        node = node.get(key) if isinstance(node, dict) else None
+    if not isinstance(node, dict):
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_MERGE_QUEUE)
+    found = node.get(GRAPHQL_NUMBER_KEY)
+    if type(found) is not int or found != number:
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_MERGE_QUEUE)
+    queued = node.get(IN_MERGE_QUEUE_FIELD)
+    if type(queued) is not bool:
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_MERGE_QUEUE)
+    return queued

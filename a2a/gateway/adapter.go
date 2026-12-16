@@ -89,7 +89,8 @@ type InboundMessage struct {
 	// ReplyTo, when set, is the task whose stored report this message
 	// answers, carried on the submission as a replyTo part
 	// (lib.ReplyToPart). The console door sets it from its frame's replyTo,
-	// the inject door from its request's.
+	// the inject door from its request's, or from its record of the plant
+	// for a click (Click).
 	ReplyTo string
 
 	// Intent, when set, is a control action the backend expressed directly
@@ -117,7 +118,9 @@ type InboundMessage struct {
 	// join), not a message anything can be drawn on. A chain a click starts
 	// carries its mark on the conversation's previous ask instead (mark.go).
 	// False for a typed message, and for every backend but Slack, Google
-	// Chat and Teams.
+	// Chat, Teams and the inject door. The inject door sets it for a request
+	// that names a clicked planted report (injectRequest.Clicked), and sets
+	// ReplyTo to the root of that report.
 	Click bool
 	// GatewayPressOn is the message a press of a gateway-owned choice
 	// (chatmsg.Choice.Gateway) was made on, as the backend names it (the

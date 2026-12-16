@@ -55,12 +55,22 @@ PINS = {
     "node": "26.15.0",
     "npm": "11.21.3",
     "uv": "0.13.13",
+    "gcloud": "595.0.0",
     "kubectl": "1.36.7",
 }
 # The tools that are a bump by hand: in the report, never in the patch. One version line each.
-BY_HAND_TOOLS = ("node", "npm", "uv", "kubectl")
-# The tools whose release tags are the version alone. Each other tool has `v` and the version.
+BY_HAND_TOOLS = ("node", "npm", "uv", "gcloud", "kubectl")
+# The tools whose release tags are the version alone. Each other tool with a release list
+# of GitHub has `v` and the version.
 BARE_TAG_TOOLS = ("uv",)
+# The tool whose release list is the package index of an apt source and not a list of
+# GitHub, and the package of that index that the image build installs.
+APT_TOOL = "gcloud"
+APT_PACKAGE = "google-cloud-cli"
+# A second package of the same apt source. Its name starts with the name of the first.
+APT_PLUGIN_PACKAGE = "google-cloud-cli-gke-gcloud-auth-plugin"
+# The apt source of the Dockerfile that installs the package: the address, the suite, the component.
+APT_SOURCE = "https://packages.cloud.google.com/apt cloud-sdk main"
 # The tools that the image build compiles from a Go module: one sum, of that module.
 MODULE_TOOLS = ("helm", "yq", "tofu")
 # The sum of the module in the Dockerfiles of the test, in the form of a go.sum line.
@@ -110,6 +120,7 @@ ARG NPM_VERSION=11.21.3
 ARG UV_VERSION=0.13.13
 ARG UV_SHA256_AMD64={"7" * 64}
 ARG UV_SHA256_ARM64={"8" * 64}
+ARG GCLOUD_VERSION=595.0.0
 """
 # The tools with a pin of their license text, in the order of the report.
 LICENSE_TOOLS = ["gh"]
@@ -135,6 +146,14 @@ read_releases() {
   fi
 }
 """
+# The whole text of the step that reads the package index of gcloud, which gets no token.
+# An index that the host did not give is removed, and the step goes on.
+APT_STEP_RUN = """if ! curl -fsSL --proto '=https' --retry 3 --retry-all-errors --max-time 60 -o "$RUNNER_TEMP/tool-releases/gcloud.packages" \\
+  "https://packages.cloud.google.com/apt/dists/cloud-sdk/main/binary-amd64/Packages"; then
+  rm -f "$RUNNER_TEMP/tool-releases/gcloud.packages"
+  echo "::warning::No apt index of gcloud. The report shows it as not checked."
+fi
+"""
 
 
 def release(tag, published=OLD, draft=False, prerelease=False):
@@ -149,6 +168,29 @@ def release_tag(name, version):
 
 def before_now(**delta):
     return (NOW - datetime.timedelta(**delta)).strftime(PUBLISHED_FORMAT)
+
+
+def apt_stanza(package, version):
+    """One stanza of a package index, with the two fields that the script reads and some that it does not."""
+    return (
+        f"Package: {package}\n"
+        f"Version: {version}\n"
+        "Installed-Size: 572692\n"
+        "Architecture: amd64\n"
+        "Replaces: google-cloud-sdk (<< 467.0.0-0)\n"
+        "Description: Utilities for the Google Cloud Platform\n"
+        f"Filename: pool/cloud-sdk/{package}_{version}_amd64.deb\n"
+        "Size: 142391180\n"
+    )
+
+
+def apt_index(*versions):
+    """The text of a package index with these versions of the package of gcloud, each at the
+    revision of the install line (`595.0.0` gives `595.0.0-0`). The index also holds a newer
+    version of two other packages, which must not count."""
+    stanzas = [apt_stanza(APT_PLUGIN_PACKAGE, "999.0.0-0"), apt_stanza("kubectl", "1:1.99.0-0")]
+    stanzas += [apt_stanza(APT_PACKAGE, f"{version}-0") for version in versions]
+    return "\n".join(stanzas)
 
 
 def module_addresses(name, version):
@@ -322,6 +364,14 @@ class LoadReleasesTest(unittest.TestCase):
         )
         self.assertEqual(releases, [{"version": "3.22.2", "key": (3, 22, 2), "published_at": "2026-11-01T10:00:00Z"}])
 
+    def test_a_release_that_counts_and_has_no_publish_time_raises(self):
+        # Only the list of an apt package has no publish time. Here it would switch the cooldown off.
+        with self.assertRaisesRegex(ValueError, "the release v3.22.2 of the list has no publish time"):
+            self.load(json.dumps([release("v3.22.1"), release("v3.22.2", published=None)]))
+        # A draft has no publish time on GitHub, and a draft does not count.
+        releases = self.load(json.dumps([release("v3.22.1"), release("v3.22.2", published=None, draft=True)]))
+        self.assertEqual([r["version"] for r in releases], ["3.22.1"])
+
     def test_a_tag_of_another_form_does_not_count(self):
         # A suffix, no `v`, another first character, another prefix, one number, a line end, an empty tag.
         tags = ["v3.22.2-rc.1", "3.22.2", "13.22.2", "x3.22.2", "helm-v3.22.2", "v3", "v3.22.2\n", "v3.22.", "", "v3.22.2"]
@@ -360,13 +410,151 @@ class LoadReleasesTest(unittest.TestCase):
                 self.load(text)
 
 
+class LoadAptVersionsTest(unittest.TestCase):
+    def load(self, text, package=APT_PACKAGE):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gcloud.packages"
+            if text is not None:
+                path.write_text(text, encoding="utf-8")
+            return report.load_apt_versions(path, package)
+
+    def test_each_version_of_the_package_counts_and_has_no_publish_time(self):
+        self.assertEqual(
+            self.load(apt_index("594.0.1", "595.0.0", "596.0.0")),
+            [
+                {"version": "594.0.1", "key": (594, 0, 1), "published_at": None},
+                {"version": "595.0.0", "key": (595, 0, 0), "published_at": None},
+                {"version": "596.0.0", "key": (596, 0, 0), "published_at": None},
+            ],
+        )
+
+    def test_a_stanza_ends_at_a_blank_line_of_each_form_and_at_the_next_package_line(self):
+        # CRLF line ends, a blank line that holds a space, and no blank line at all: the
+        # version of the stanza behind the one of the package must not count.
+        plugin = apt_stanza(APT_PLUGIN_PACKAGE, "999.0.0-0")
+        ours = apt_stanza(APT_PACKAGE, "596.0.0-0")
+        for text in ((ours + "\n" + plugin).replace("\n", "\r\n"), ours + " \n" + plugin, ours + plugin, plugin + ours):
+            self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"], repr(text[:40]))
+        # A version line behind the blank line, with no package line of its own.
+        self.assertEqual([r["version"] for r in self.load(ours + "\nVersion: 999.0.0-0\n" + plugin)], ["596.0.0"])
+        # Only a line feed ends a line, as for apt: a form feed in a field of another package starts none.
+        field = f"Package: other\nDescription: a\x0cPackage: {APT_PACKAGE}\x0cVersion: 999.0.0-0\x0c\n"
+        self.assertEqual([r["version"] for r in self.load(field + "\n" + ours)], ["596.0.0"])
+
+    def test_the_version_field_can_stand_in_front_of_the_package_field(self):
+        text = f"Version: 596.0.0-0\nArchitecture: amd64\nPackage: {APT_PACKAGE}\nSize: 142391180\n"
+        self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+
+    def test_tabs_and_spaces_behind_the_colon_are_not_part_of_the_value(self):
+        # A tab, two spaces, a tab and a space, and nothing behind the colon.
+        for gap in ("\t", "  ", "\t ", ""):
+            with self.subTest(gap=gap):
+                text = f"Package:{gap}{APT_PACKAGE}\nVersion:{gap}596.0.0-0\n"
+                self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+
+    def test_spaces_and_tabs_at_the_end_of_a_value_are_not_part_of_it(self):
+        # At the end of the package, at the end of the version, and at the end of the two.
+        for package_end, version_end in ((" ", ""), ("", " "), ("\t", "\t"), (" \t ", " \t ")):
+            with self.subTest(package_end=package_end, version_end=version_end):
+                text = f"Package: {APT_PACKAGE}{package_end}\nVersion: 596.0.0-0{version_end}\n"
+                self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+
+    def test_the_name_of_a_field_has_no_case(self):
+        for package_field, version_field in (("package", "version"), ("PACKAGE", "VERSION"), ("package", "Version"), ("Package", "version")):
+            with self.subTest(package_field=package_field, version_field=version_field):
+                text = f"{package_field}: {APT_PACKAGE}\n{version_field}: 596.0.0-0\n"
+                self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+
+    def test_a_version_in_front_of_the_package_line_of_another_package_does_not_count(self):
+        # The stanza of the other package holds its version in front of its package. It
+        # stands behind the stanza of the package with no blank line, and with one.
+        ours = apt_stanza(APT_PACKAGE, "596.0.0-0")
+        plugin = f"Version: 999.0.0-0\nPackage: {APT_PLUGIN_PACKAGE}\nArchitecture: amd64\n"
+        for text in (ours + plugin, ours + "\n" + plugin):
+            with self.subTest(text=text):
+                self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+                # The version counts for its own package.
+                self.assertEqual([r["version"] for r in self.load(text, APT_PLUGIN_PACKAGE)], ["999.0.0"])
+
+    def test_a_line_that_continues_a_field_is_no_field(self):
+        # A line that starts with a space or a tab continues the field in front of it: its
+        # text is no version and no package of the stanza.
+        for start in (" ", "\t"):
+            with self.subTest(start=start):
+                text = (
+                    f"Package: {APT_PACKAGE}\n"
+                    "Description: Utilities for the Google Cloud Platform\n"
+                    f"{start}Version: 999.0.0-0\n"
+                    f"{start}Package: {APT_PLUGIN_PACKAGE}\n"
+                    "Version: 596.0.0-0\n"
+                )
+                self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+                self.assertEqual(self.load(text, APT_PLUGIN_PACKAGE), [])
+
+    def test_only_a_line_of_spaces_and_tabs_ends_a_stanza_as_a_blank_line_does(self):
+        # A line that continues a field with a form feed, and a line that holds only a form
+        # feed, are not blank: the version behind them is the one of the stanza.
+        for line in (" \x0c", "\x0c"):
+            with self.subTest(line=line):
+                text = f"Package: {APT_PACKAGE}\nDescription: a\n{line}\nVersion: 596.0.0-0\n"
+                self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+        # A line of spaces and tabs is blank: the version behind it has no package.
+        text = f"Package: {APT_PACKAGE}\n \t \nVersion: 596.0.0-0\n"
+        self.assertEqual(self.load(text), [])
+
+    def test_a_stanza_also_ends_at_a_field_that_it_holds_already(self):
+        # No blank line between stanzas that hold the version in front of the package: the
+        # next version line starts the next stanza.
+        stanzas = [
+            f"Version: {version}\nPackage: {package}\nArchitecture: amd64\n"
+            for package, version in ((APT_PACKAGE, "595.0.0-0"), (APT_PLUGIN_PACKAGE, "999.0.0-0"), (APT_PACKAGE, "596.0.0-0"))
+        ]
+        text = "".join(stanzas)
+        self.assertEqual([r["version"] for r in self.load(text)], ["595.0.0", "596.0.0"])
+        self.assertEqual([r["version"] for r in self.load(text, APT_PLUGIN_PACKAGE)], ["999.0.0"])
+
+    def test_a_stanza_of_another_package_does_not_count(self):
+        # A name that starts with the name of the package, a name that ends with it, a
+        # package that names it in another field, and a package of another name.
+        named_in_a_field = apt_stanza("kubectl", "1.36.8-0") + f"Depends: {APT_PACKAGE}\nSource: {APT_PACKAGE}\n"
+        text = "\n".join(
+            [
+                apt_stanza(APT_PLUGIN_PACKAGE, "597.0.0-0"),
+                apt_stanza(f"lib{APT_PACKAGE}", "598.0.0-0"),
+                named_in_a_field,
+                apt_stanza("google-cloud-sdk", "467.0.0-0"),
+                apt_stanza(APT_PACKAGE, "595.0.0-0"),
+            ]
+        )
+        self.assertEqual([r["version"] for r in self.load(text)], ["595.0.0"])
+        # The other package is read by its own whole name.
+        self.assertEqual([r["version"] for r in self.load(text, APT_PLUGIN_PACKAGE)], ["597.0.0"])
+        self.assertEqual(self.load(text, "google-cloud"), [])
+
+    def test_a_version_with_another_revision_or_of_another_form_does_not_count(self):
+        # Another revision, no revision, an epoch, a suffix, one number, a leading zero,
+        # and two revisions that only end as the revision does.
+        versions = ["596.0.0-1", "596.0.0", "1:596.0.0-0", "596.0.0~rc1-0", "596-0", "596.0.00-0", "596.0.0-10", "596.0.0-0-0"]
+        text = "\n".join(apt_stanza(APT_PACKAGE, version) for version in [*versions, "595.0.0-0"])
+        self.assertEqual([r["version"] for r in self.load(text)], ["595.0.0"])
+        # The revision is the one of the install line of the Dockerfile.
+        self.assertEqual(report.APT_REVISION, "-0")
+
+    def test_a_text_that_is_no_index_gives_no_version_and_a_missing_file_raises(self):
+        # An error page, an empty answer, an error answer in JSON, and an index without the package.
+        for text in ("<html><body>503 Service Unavailable</body></html>\n", "", '{"message": "Server Error"}', apt_stanza("kubectl", "1.36.8-0")):
+            self.assertEqual(self.load(text), [], text)
+        with self.assertRaises(FileNotFoundError):
+            self.load(None)
+
+
 class ChooseTest(unittest.TestCase):
-    def choose(self, pin, tags, skip_cooldown=False, **kwargs):
+    def choose(self, pin, tags, skip_cooldown=False, now=NOW, **kwargs):
         releases = [{"version": v, "key": report.version_key(v), "published_at": p} for v, p in tags.items()]
-        return report.choose(pin, releases, NOW, skip_cooldown, **kwargs)
+        return report.choose(pin, releases, now, skip_cooldown, **kwargs)
 
     def test_a_line_of_one_number_takes_a_newer_second_number_and_not_a_newer_first_number(self):
-        # The line of node: its major. The other tools would show 26.16.1 as a newer line.
+        # The line of node and of npm: its major. A tool with the default line would show 26.16.1 as a newer line.
         tags = {v: OLD for v in ("26.15.0", "26.15.1", "26.16.1", "26.9.9", "27.1.0", "27.0.0", "24.99.0")}
         self.assertEqual(self.choose("26.15.0", tags, line_numbers=1), ("26.16.1", None, "27.1.0"))
         self.assertEqual(self.choose("26.15.0", tags), ("26.15.1", None, "27.1.0"))
@@ -384,6 +572,34 @@ class ChooseTest(unittest.TestCase):
         self.assertEqual(self.choose("11.21.3", tags, line_numbers=tool("npm").get(report.LINE_KEY)), ("11.22.0", None, "12.0.0"))
         tags = {v: OLD for v in ("0.13.13", "0.13.15", "0.13.16", "0.14.0", "0.12.9")}
         self.assertEqual(self.choose("0.13.13", tags, line_numbers=tool("uv").get(report.LINE_KEY)), ("0.13.16", None, "0.14.0"))
+
+    def test_a_line_of_no_number_takes_each_newer_version_and_has_no_newer_line(self):
+        # The line of gcloud: its first number moves with each release.
+        self.assertEqual(self.choose("595.0.0", {"595.0.0": OLD, "596.0.0": OLD}, line_numbers=0), ("596.0.0", None, None))
+        self.assertEqual(self.choose("595.0.0", {"595.0.0": OLD, "595.0.1": OLD}, line_numbers=0), ("595.0.1", None, None))
+        # The newest wins. An older version and a version with another count of numbers are not compared.
+        tags = {v: OLD for v in ("595.0.0", "595.0.1", "596.0.0", "597.1.0", "597.0.2", "594.9.9", "598.0", "599.0.0.0")}
+        self.assertEqual(self.choose("595.0.0", tags, line_numbers=0), ("597.1.0", None, None))
+        self.assertEqual(self.choose("595.0.0", tags, line_numbers=tool("gcloud")[report.LINE_KEY]), ("597.1.0", None, None))
+        # No count is still each number but the last: 0 does not read as "not set".
+        self.assertEqual(self.choose("595.0.0", tags, line_numbers=None), ("595.0.1", None, "597.1.0"))
+        # The cooldown is the same on such a line, for a list that has a publish time.
+        tags["597.2.0"] = before_now(days=1)
+        move, cooling, newer = self.choose("595.0.0", tags, line_numbers=0)
+        self.assertEqual((move, cooling[0], newer), ("597.1.0", "597.2.0", None))
+
+    def test_a_release_with_no_publish_time_has_no_cooldown_and_moves_at_once(self):
+        # The list of gcloud: a package index has no publish time. `now` is the time of the
+        # test, and then a time before each cooldown of a release of this file could end.
+        tags = {"595.0.0": None, "595.0.1": None, "595.0.2": None}
+        for now in (NOW, datetime.datetime(1970, 1, 1, tzinfo=UTC)):
+            for skip_cooldown in (False, True):
+                with self.subTest(now=now, skip_cooldown=skip_cooldown):
+                    self.assertEqual(self.choose("595.0.0", tags, skip_cooldown, now=now), ("595.0.2", None, None))
+        # A release with a publish time beside it keeps its cooldown.
+        tags["595.0.3"] = before_now(days=1)
+        move, cooling, _ = self.choose("595.0.0", tags)
+        self.assertEqual((move, cooling), ("595.0.2", ("595.0.3", NOW + datetime.timedelta(days=report.COOLDOWN_DAYS - 1))))
 
     def test_the_pin_moves_to_the_newest_patch_release_on_its_line(self):
         tags = {v: OLD for v in ("3.22.1", "3.22.2", "3.22.10", "3.22.9", "3.22.0", "3.21.7")}
@@ -449,7 +665,8 @@ class ChooseTest(unittest.TestCase):
         for pin in ("v3.22.1", "3", "3.22.1-rc1", "", "3.22.1\n", "3.22.١", "3.2٢.1", "3.22.01", "03.22.1"):
             with self.assertRaisesRegex(ValueError, "is no version", msg=repr(pin)):
                 self.choose(pin, {"3.22.1": OLD})
-        for published in ("yesterday", "2026-12-01", None):
+        # None is not in this list: it is a release with no publish time, which has no cooldown.
+        for published in ("yesterday", "2026-12-01", "", 0):
             with self.assertRaises((ValueError, TypeError), msg=repr(published)):
                 self.choose("3.22.1", {"3.22.1": OLD, "3.22.2": published})
 
@@ -738,12 +955,19 @@ class ReportCase(unittest.TestCase):
         self.releases.mkdir()
         # Each list holds the release of the pin only, so no pin moves until a test adds a release.
         for name, pin in PINS.items():
-            self.write_releases(name, release(release_tag(name, pin)))
+            if name == APT_TOOL:
+                self.write_apt_index(pin)
+            else:
+                self.write_releases(name, release(release_tag(name, pin)))
         self.patch = Path(tmp.name) / "tool-pins.patch"
         self.fetch = FakeFetch()
 
     def write_releases(self, name, *entries):
         (self.releases / f"{name}.json").write_text(json.dumps(list(entries)), encoding="utf-8")
+
+    def write_apt_index(self, *versions):
+        """The release list of gcloud: a package index with these versions of its package."""
+        (self.releases / "gcloud.packages").write_text(apt_index(*versions), encoding="utf-8")
 
     def add_release(self, name, version, published=OLD, wrong_sum_for=None):
         """A newer release in the list of a tool, with its downloads. Gives the sha256 of each download."""
@@ -789,12 +1013,13 @@ class ReportTest(ReportCase):
                 "`node`": ["`26.15.0`", "—", "—", "—", "—"],
                 "`npm`": ["`11.21.3`", "—", "—", "—", "—"],
                 "`uv`": ["`0.13.13`", "—", "—", "—", "—"],
+                "`gcloud`": ["`595.0.0`", "—", "—", "—", "—"],
                 "`kubectl`": ["`1.36.7`", "—", "—", "—", "—"],
             },
         )
-        self.assertIn("8 tool pins of the image Dockerfiles: 0 can move now, 0 to bump by hand, ", text)
+        self.assertIn("9 tool pins of the image Dockerfiles: 0 can move now, 0 to bump by hand, ", text)
         self.assertIn(
-            'These tools are never in the patch: `node`, `npm`, `uv`, `kubectl`. A newer release on the line of such a pin shows with "by hand"',
+            'These tools are never in the patch: `node`, `npm`, `uv`, `gcloud`, `kubectl`. A newer release on the line of such a pin shows with "by hand"',
             text,
         )
         self.assertIn("In the patch: none. The run wrote no patch file.", text)
@@ -1181,6 +1406,77 @@ class ReportTest(ReportCase):
         self.assertTrue(rows["`kubectl`"][4].startswith("releases: FileNotFoundError"), rows["`kubectl`"][4])
         self.assertEqual(rows["`node`"][4], "releases: ValueError: the release list does not hold the pin 26.15.0")
 
+    def test_a_newer_version_of_gcloud_shows_by_hand_at_once_and_is_never_in_the_patch(self):
+        # The index has no publish time, so no cooldown holds the version. The line of the pin
+        # holds no number: a newer first number is on that line, and is not a newer line.
+        self.write_apt_index("594.0.1", "595.0.0", "595.0.1", "596.0.0")
+        for argv in ((), ("--skip-cooldown",)):
+            with self.subTest(argv=argv):
+                with tempfile.TemporaryDirectory() as tmp:
+                    output = Path(tmp) / "output.txt"
+                    code, text = self.run_report("--github-output", str(output), *argv)
+                    self.assertEqual(output.read_text(encoding="utf-8"), "has_patch=false\n")
+                self.assertEqual(code, 0)
+                self.assertEqual(self.rows(text)["`gcloud`"], ["`595.0.0`", "`596.0.0` by hand", "—", "—", "—"])
+                self.assertIn(
+                    "9 tool pins of the image Dockerfiles: 0 can move now, 1 to bump by hand, "
+                    "0 with a release in the cooldown, 0 with a newer line, 0 not checked.",
+                    text,
+                )
+                self.assertIn(
+                    "a person bumps it. The cooldown does not apply to `gcloud`: its list has no publish time. The steps are in",
+                    text,
+                )
+                self.assertIn("In the patch: none. The run wrote no patch file.", text)
+                self.assertFalse(self.patch.exists())
+                # The report downloads nothing for gcloud.
+                self.assertEqual(self.fetch.calls, [])
+        # Beside a tool of the patch that moves, the patch and the downloads are of that tool alone.
+        self.add_release("helm", "3.22.2")
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        self.assertIn("In the patch: `helm`.", text)
+        self.assertIn("1 can move now, 1 to bump by hand, ", text)
+        patch = self.patch.read_text(encoding="utf-8")
+        self.assertNotIn("GCLOUD", patch)
+        self.assertNotIn(DOCKER, patch)
+        self.assertEqual(sorted(self.fetch.calls), sorted(module_addresses("helm", "3.22.2")))
+        self.assertEqual((self.root / DOCKER).read_text(encoding="utf-8"), DOCKER_TEXT)
+
+    def test_a_missing_apt_index_or_an_error_page_shows_gcloud_as_not_checked_and_does_not_fail_the_run(self):
+        helm = self.add_release("helm", "3.22.2")
+        self.write_releases("node", release("v26.16.0"), release("v26.15.0"))
+        before = self.rows(self.run_report()[1])
+        self.assertEqual(before.pop("`gcloud`"), ["`595.0.0`", "—", "—", "—", "—"])
+        index = self.releases / "gcloud.packages"
+        no_pin = "releases: ValueError: the release list does not hold the pin 595.0.0"
+        # An error page in place of the index, an index that does not reach the version of the
+        # pin, and no file: the step of the workflow removes the file of a failed read.
+        for content, reason in (
+            ("<html><body>503 Service Unavailable</body></html>\n", no_pin),
+            (apt_index("596.0.0"), no_pin),
+            (None, "releases: FileNotFoundError: "),
+        ):
+            with self.subTest(content=content):
+                if content is None:
+                    index.unlink()
+                    # A list in the form of the other tools is not the list of gcloud.
+                    self.write_releases("gcloud", release("v596.0.0"), release("v595.0.0"))
+                else:
+                    index.write_text(content, encoding="utf-8")
+                code, text = self.run_report()
+                self.assertEqual((code, self.stderr), (0, ""))
+                rows = self.rows(text)
+                gcloud = rows.pop("`gcloud`")
+                self.assertEqual(gcloud[:4], ["`595.0.0`", "—", "—", "—"])
+                self.assertTrue(gcloud[4].startswith(reason), gcloud[4])
+                self.assertIn("1 can move now, 1 to bump by hand, 0 with a release in the cooldown, 0 with a newer line, 1 not checked.", text)
+                # Each other row is as it was with a good index, and helm still moves.
+                self.assertEqual(rows, before)
+                self.assertEqual(rows["`helm`"], ["`3.22.1`", "**`3.22.2`**", "—", "—", "—"])
+                self.assertEqual(rows["`node`"], ["`26.15.0`", "`26.16.0` by hand", "—", "—", "—"])
+                self.assertIn(f"+ARG HELM_MODULE_SUM={helm['module']}\n", self.patch.read_text(encoding="utf-8"))
+
     def test_a_missing_version_line_of_a_tool_by_hand_ends_the_run_and_its_sha256_lines_are_not_read(self):
         # The sha256 lines of such a tool are not the script's: without them the report is the same.
         (self.root / DOCKER).write_text(re.sub(r"ARG NODE_SHA256_\w+=\w+\n", "", DOCKER_TEXT), encoding="utf-8")
@@ -1243,7 +1539,12 @@ class IssueDataTest(ReportCase):
             },
         )
         # The sum is over each ARG line that the report reads: another value of one line gives another sum.
-        for old, new in (("KUBECTL_VERSION=1.36.7", "KUBECTL_VERSION=1.36.8"), ("4" * 64, "7" * 64), (OLD_MODULE_SUM, "h1:" + "C" * 43 + "=")):
+        for old, new in (
+            ("KUBECTL_VERSION=1.36.7", "KUBECTL_VERSION=1.36.8"),
+            ("GCLOUD_VERSION=595.0.0", "GCLOUD_VERSION=596.0.0"),
+            ("4" * 64, "7" * 64),
+            (OLD_MODULE_SUM, "h1:" + "C" * 43 + "="),
+        ):
             moved = {path: text.replace(old, new) for path, text in texts.items()}
             self.assertNotEqual(report.pins_sha256(report.load_pin_values(moved)), data["pins_sha256"], old)
 
@@ -1316,24 +1617,34 @@ class IssueDataTest(ReportCase):
         self.add_release("helm", "3.22.2", wrong_sum_for="module")
         (self.releases / "gh.json").unlink()
         for name in BY_HAND_TOOLS:
-            (self.releases / f"{name}.json").unlink()
+            if name != APT_TOOL:
+                (self.releases / f"{name}.json").unlink()
+        # gcloud: first a newer version that a person can bump to, then a failed read.
+        self.write_apt_index("595.0.0", "596.0.0")
         yq = self.add_release("yq", "4.54.4")
         data, text = self.issue_data()
         self.assertIn("6 not checked", text)
+        self.assertEqual(self.rows(text)["`gcloud`"][1], "`596.0.0` by hand")
         # A tool by hand is never in the data, also with a failed read.
         self.assertEqual(data["not_checked"], ["helm", "gh"])
         self.assertEqual([record["tool"] for record in data["tools"]], ["yq"])
         self.assertEqual(data["tools"][0]["args"][1]["new"], yq["module"])
         self.assertIn("FileNotFoundError", text)
         self.assertNotIn("FileNotFoundError", json.dumps(data))
+        self.assertNotIn("gcloud", json.dumps(data).lower())
+        (self.releases / "gcloud.packages").unlink()
+        again, text = self.issue_data()
+        self.assertTrue(self.rows(text)["`gcloud`"][4].startswith("releases: FileNotFoundError"), text)
+        self.assertEqual(again, data)
 
     def test_a_newer_release_of_a_tool_by_hand_is_never_in_the_data(self):
         self.write_releases("node", release("v26.16.0"), release("v26.15.0"))
         self.write_releases("npm", release("v11.22.0"), release("v11.21.3"))
         self.write_releases("uv", release("0.13.16"), release("0.13.13"))
         self.write_releases("kubectl", release("v1.36.8"), release("v1.36.7"))
+        self.write_apt_index("595.0.0", "596.0.0")
         data, text = self.issue_data()
-        self.assertIn("0 can move now, 4 to bump by hand, ", text)
+        self.assertIn("0 can move now, 5 to bump by hand, ", text)
         self.assertEqual((data["tools"], data["not_checked"]), ([], []))
 
     def test_the_data_says_that_the_cooldown_was_off(self):
@@ -1362,23 +1673,56 @@ class RealTreeTest(unittest.TestCase):
             path: (REPO_ROOT / path).read_text(encoding="utf-8") for path in {t["dockerfile"] for t in report.TOOLS}
         }
 
-    def test_the_report_has_the_four_tools_of_the_patch_and_the_four_by_hand(self):
-        self.assertEqual([t["name"] for t in report.TOOLS], ["helm", "yq", "tofu", "gh", "node", "npm", "uv", "kubectl"])
+    def test_the_report_has_the_four_tools_of_the_patch_and_the_five_by_hand(self):
+        self.assertEqual(
+            [t["name"] for t in report.TOOLS], ["helm", "yq", "tofu", "gh", "node", "npm", "uv", "gcloud", "kubectl"]
+        )
         self.assertEqual(tuple(t["name"] for t in report.TOOLS if not report.in_patch(t)), BY_HAND_TOOLS)
         self.assertEqual(report.ARCHES, ("amd64", "arm64"))
         # A tool by hand has no key of a download: nothing of the script can put it into the patch.
-        more_keys = {"node": {"line"}, "npm": {"line"}, "uv": {"tag_prefix"}, "kubectl": set()}
+        # gcloud has the name of its apt package where the other four have a repository.
+        keys = {
+            "node": ["arg", "dockerfile", "line", "name", "repo"],
+            "npm": ["arg", "dockerfile", "line", "name", "repo"],
+            "uv": ["arg", "dockerfile", "name", "repo", "tag_prefix"],
+            "gcloud": ["apt_package", "arg", "dockerfile", "line", "name"],
+            "kubectl": ["arg", "dockerfile", "name", "repo"],
+        }
+        self.assertEqual(tuple(keys), BY_HAND_TOOLS)
         for name in BY_HAND_TOOLS:
-            self.assertEqual(sorted(tool(name)), sorted({"name", "dockerfile", "arg", "repo"} | more_keys[name]))
+            self.assertEqual(sorted(tool(name)), keys[name], name)
             self.assertEqual(report.arg_names(tool(name)), (f"{tool(name)['arg']}_VERSION", []))
-        # node and npm move on their major; uv and kubectl, as the tools of the patch, on each number but the last.
+        # node and npm move on their major and gcloud on a line of no number; uv and kubectl,
+        # as the tools of the patch, on each number but the last.
         self.assertEqual(
-            [(t["name"], t.get(report.LINE_KEY)) for t in report.TOOLS if report.LINE_KEY in t], [("node", 1), ("npm", 1)]
+            [(t["name"], t.get(report.LINE_KEY)) for t in report.TOOLS if report.LINE_KEY in t],
+            [("node", 1), ("npm", 1), ("gcloud", 0)],
         )
-        # The tags of uv are the version alone; each other tool has the prefix of the script.
+        # The tags of uv are the version alone; each other tool with a release list of GitHub
+        # has the prefix of the script. gcloud has no tag: its list is the apt index.
         self.assertEqual((report.TAG_PREFIX_KEY, report.TAG_PREFIX), ("tag_prefix", "v"))
         self.assertEqual([(t["name"], t[report.TAG_PREFIX_KEY]) for t in report.TOOLS if report.TAG_PREFIX_KEY in t], [("uv", "")])
         self.assertEqual([t["name"] for t in report.TOOLS if t.get(report.TAG_PREFIX_KEY, report.TAG_PREFIX) != "v"], list(BARE_TAG_TOOLS))
+        # Each tool has one release list: of a repository of GitHub, or of an apt package.
+        self.assertEqual([t["name"] for t in report.TOOLS if report.APT_PACKAGE_KEY in t], [APT_TOOL])
+        for t in report.TOOLS:
+            self.assertNotEqual("repo" in t, report.APT_PACKAGE_KEY in t, t["name"])
+
+    def test_the_list_of_gcloud_is_of_the_package_the_revision_and_the_apt_source_of_the_install_line(self):
+        gcloud = tool("gcloud")
+        self.assertEqual((gcloud["dockerfile"], gcloud["apt_package"], gcloud["line"]), (DOCKER, "google-cloud-cli", 0))
+        self.assertNotIn("repo", gcloud)
+        text = self.texts[DOCKER]
+        self.assertEqual(len(re.findall(r"(?m)^ARG GCLOUD_VERSION=\d+\.\d+\.\d+$", text)), 1)
+        # One install line names the package, at the version of the pin and one revision: the
+        # revision of the versions that the script compares.
+        self.assertIn('      "google-cloud-cli=${GCLOUD_VERSION}-0" \\\n', text)
+        self.assertEqual(text.count('"google-cloud-cli='), 1)
+        self.assertEqual(f'"{gcloud["apt_package"]}=${{GCLOUD_VERSION}}{report.APT_REVISION}"', '"google-cloud-cli=${GCLOUD_VERSION}-0"')
+        # The apt source of that install: the host, the suite and the component of the index
+        # that the workflow reads.
+        self.assertIn(f'echo "deb [signed-by=/usr/share/keyrings/cloud.google.asc] {APT_SOURCE}" > /etc/apt/sources.list.d/google-cloud-sdk.list', text)
+        self.assertEqual(APT_SOURCE.split(), ["https://packages.cloud.google.com/apt", "cloud-sdk", "main"])
 
     def test_the_release_list_of_a_tool_by_hand_is_of_the_repository_of_its_download(self):
         # The Dockerfile reads node from nodejs.org and kubectl from dl.k8s.io; the release
@@ -1520,10 +1864,16 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn("defaults", self.job)
         self.assertNotIn("defaults", self.document)
 
-    def test_the_steps_are_the_four_of_the_job(self):
+    def test_the_steps_are_the_five_of_the_job(self):
         self.assertEqual(
             list(self.steps),
-            ["Checkout", "Read the release lists", "Write the tool report to the job summary", "Keep the patch file"],
+            [
+                "Checkout",
+                "Read the release lists",
+                "Read the apt index of gcloud",
+                "Write the tool report to the job summary",
+                "Keep the patch file",
+            ],
         )
         for step in self.job["steps"]:
             self.assertNotIn("continue-on-error", step)
@@ -1544,7 +1894,9 @@ class WorkflowTest(unittest.TestCase):
     def test_the_token_goes_to_one_gh_api_read_for_each_tool_and_to_no_script(self):
         step = self.steps["Read the release lists"]
         lines = [line.strip() for line in step["run"].splitlines()]
-        # One `gh` command, a read, in the function; one call of the function for each tool of the script.
+        # One `gh` command, a read, in the function; one call of the function for each tool of the
+        # script with a repository. gcloud has none: its list is no list of GitHub.
+        with_repo = [t for t in report.TOOLS if "repo" in t]
         self.assertEqual(
             [line for line in lines if re.search(r"\bgh\b", line) and not line.startswith("read_releases ")],
             ['if ! gh api graphql -f query="$RELEASES_QUERY" -f owner="${2%%/*}" -f name="${2##*/}" \\'],
@@ -1556,12 +1908,51 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn(f"{name}: .", step["env"]["RELEASES_FILTER"])
         self.assertEqual(
             [line for line in lines if line.startswith("read_releases ")],
-            [f"read_releases {t['name']} {t['repo']}" for t in report.TOOLS],
+            [f"read_releases {t['name']} {t['repo']}" for t in with_repo],
         )
         # The whole text of the step: one more line could send the token to another place,
         # and an `exit` after the `rm` line would make a failed read end the job.
-        self.assertEqual(step["run"], READ_STEP_RUN + "".join(f"read_releases {t['name']} {t['repo']}\n" for t in report.TOOLS))
+        self.assertEqual(step["run"], READ_STEP_RUN + "".join(f"read_releases {t['name']} {t['repo']}\n" for t in with_repo))
         self.assertEqual(sorted(step), ["env", "name", "run"])
+
+    def test_the_apt_index_of_gcloud_is_one_read_with_no_token_between_the_token_step_and_the_script_step(self):
+        step = self.steps["Read the apt index of gcloud"]
+        # No `env`, no `if`, no `with`: the step gets no token and no value of another step.
+        self.assertEqual(sorted(step), ["name", "run"])
+        self.assertNotIn("env", step)
+        # The whole text of the step: one `curl` read of the exact address into the file that
+        # the script reads, and a failed read removes the file and does not end the job.
+        self.assertEqual(step["run"], APT_STEP_RUN)
+        lines = [line.strip() for line in step["run"].splitlines()]
+        self.assertEqual(
+            [line for line in lines if "curl" in line],
+            [APT_STEP_RUN.splitlines()[0]],
+        )
+        # The read is over https only, also behind a redirect, and a reset of the connection is tried again.
+        self.assertEqual(
+            lines[0].split(" -o ")[0],
+            "if ! curl -fsSL --proto '=https' --retry 3 --retry-all-errors --max-time 60",
+        )
+        self.assertEqual(lines[1], '"https://packages.cloud.google.com/apt/dists/cloud-sdk/main/binary-amd64/Packages"; then')
+        # The address is the package index, for amd64, of the apt source that the Dockerfile installs from.
+        address, suite, component = APT_SOURCE.split()
+        self.assertEqual(lines[1], f'"{address}/dists/{suite}/{component}/binary-amd64/Packages"; then')
+        # The file is the one that the script reads for gcloud, in the folder of the other lists.
+        self.assertEqual(report.APT_INDEX_FILE.format(tool=APT_TOOL), "gcloud.packages")
+        self.assertIn('--releases-dir "$RUNNER_TEMP/tool-releases"', self.steps["Write the tool report to the job summary"]["run"])
+        # After the step with the token, which makes the folder, and before the script.
+        names = list(self.steps)
+        at = names.index("Read the apt index of gcloud")
+        self.assertEqual(names[at - 1 : at + 2], ["Read the release lists", "Read the apt index of gcloud", "Write the tool report to the job summary"])
+        self.assertIn('mkdir -p "$RUNNER_TEMP/tool-releases"\n', self.steps["Read the release lists"]["run"])
+        # The step with the token still has one line for each tool with a repository, and none for gcloud.
+        token_step = self.steps["Read the release lists"]["run"]
+        self.assertEqual(
+            [line.split()[1] for line in token_step.splitlines() if line.startswith("read_releases ")],
+            [t["name"] for t in report.TOOLS if "repo" in t],
+        )
+        self.assertNotIn("gcloud", token_step)
+        self.assertNotIn("packages.cloud.google.com", token_step)
 
     def test_the_script_step_reads_the_lists_and_writes_the_patch_and_the_step_output(self):
         step = self.steps["Write the tool report to the job summary"]
