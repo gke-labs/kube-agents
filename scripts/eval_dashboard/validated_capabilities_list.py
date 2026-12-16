@@ -47,8 +47,8 @@ reads it yet (report-only).
                             release, or a finished build of R that ended before
                             grading began (no grading-started.json, no case file
                             and no eval-verdict.json, from a release commit whose
-                            hack/ci-eval-pr.sh writes the marker, read in
-                            --repo-root), is skipped, never a stop,
+                            hack/ci-eval-pr.sh stops a build whose marker write
+                            failed, read in --repo-root), is skipped, never a stop,
                             so a build of R behind it is still read. It fails on
                             any failed read, on any other build of R that did not
                             run to its end (no finished.json, a result other
@@ -141,10 +141,11 @@ VERDICT_FILE = "eval-verdict.json"
 # graded nothing, provided the release's own copy of the script writes it. The lane runs the
 # release's tree, and releases cut before the writer have none.
 GRADING_STARTED_FILE = "grading-started.json"
-# The script the lane runs from the release's tree, and the name only its marker writer uses: a
-# release commit whose copy of the script holds it writes the marker.
+# The script the lane runs from the release's tree, and the name only its fatal marker write uses: a
+# release commit whose copy of the script holds it stops any build whose marker write failed. A
+# release with the earlier, best-effort write graded on after a failed write, so it does not count.
 EVAL_SCRIPT = "hack/ci-eval-pr.sh"
-MARKER_WRITER = "EVAL_GRADING_STARTED_FILE"
+MARKER_WRITER = "EVAL_GRADING_STARTED_WRITE_FAILED_EXIT"
 # git grep -q: 0 found, 1 not found; anything else (an unknown commit, a shallow clone) is a failed read.
 GIT_GREP_NOT_FOUND = 1
 # The checkout whose history holds the release commits: this one.
@@ -381,7 +382,7 @@ def _started_at(job: str, build: str, build_names: list[str], dest: pathlib.Path
 
 
 def _writes_marker(commit: str, repo_root: pathlib.Path, git_runner) -> bool:
-    """Whether the release commit's own hack/ci-eval-pr.sh writes the grading marker; FetchError when git cannot say."""
+    """Whether the release commit's own hack/ci-eval-pr.sh stops a build whose marker write failed; FetchError when git cannot say."""
     try:
         proc = git_runner(
             ["git", "-C", str(repo_root), "grep", "-q", "-F", MARKER_WRITER, commit, "--", EVAL_SCRIPT],
@@ -457,7 +458,7 @@ def _copy_build(
         if not _writes_marker(commit, repo_root, git_runner):
             raise FetchError(
                 f"build {build} of {job} ended with no grading marker, no case file and no verdict, and release {release}'s "
-                f"{EVAL_SCRIPT} writes no marker, so it may have been cut mid-grading"
+                f"{EVAL_SCRIPT} does not stop a build whose marker write failed, so it may have been cut mid-grading"
             )
         # It ended before grading began, so it holds no repetition, and no veto, to miss.
         return False

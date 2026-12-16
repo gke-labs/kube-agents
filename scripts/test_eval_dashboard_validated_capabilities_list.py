@@ -824,15 +824,15 @@ class FetchTest(unittest.TestCase):
         self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
         self.bucket.add(JOB, 12, RELEASE, finished="ABORTED", verdict=None, graded=False)
         self.fetch()
-        self.assertEqual(self.git.calls, [["git", "-C", str(REPO), "grep", "-q", "-F", "EVAL_GRADING_STARTED_FILE", COMMIT, "--", "hack/ci-eval-pr.sh"]])
+        self.assertEqual(self.git.calls, [["git", "-C", str(REPO), "grep", "-q", "-F", "EVAL_GRADING_STARTED_WRITE_FAILED_EXIT", COMMIT, "--", "hack/ci-eval-pr.sh"]])
 
-    def test_a_build_with_no_marker_from_a_release_whose_script_writes_none_is_an_error(self):
-        # A release cut before the writer: a build cut inside its first case has no marker, no case
-        # file and no verdict, yet a repetition it ran may have been the veto.
+    def test_a_build_with_no_marker_from_a_release_whose_script_does_not_stop_on_it_is_an_error(self):
+        # A release cut before the writer, or with the best-effort one: a build cut inside its first
+        # case has no marker, no case file and no verdict, yet a repetition it ran may have been the veto.
         self.git = FakeGit(writes_marker=False)
         self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
         self.bucket.add(JOB, 12, RELEASE, finished="ABORTED", verdict=None, graded=False)
-        with self.assertRaisesRegex(vcl.FetchError, "writes no marker"):
+        with self.assertRaisesRegex(vcl.FetchError, "does not stop a build whose marker write failed"):
             self.fetch()
         self.assertUntouched()
 

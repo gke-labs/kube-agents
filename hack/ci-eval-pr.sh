@@ -293,6 +293,10 @@ readonly EVAL_VERDICT_MARKDOWN_FILE="eval-verdict.md"
 # before grading (a lease, a deploy) rather than being cut mid-grading. The
 # Validated Capabilities page's reader tells the two apart by it.
 readonly EVAL_GRADING_STARTED_FILE="grading-started.json"
+# The status a failed marker write stops the eval with. The validated list's fetch reads a
+# release's copy of this script for this name: only a release where the write is fatal lets it
+# read a build with no marker as one that never began grading.
+readonly EVAL_GRADING_STARTED_WRITE_FAILED_EXIT=1
 
 # Every matrix runs through the gateway's inject door
 # (docs/designs/eval-next-transport.md): the harness's transport switch, and
@@ -7433,7 +7437,7 @@ write_grading_started() {
     "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "${#TASK_NAMES[@]}" \
     "$(awk -v r="${EVAL_REPETITIONS}" 'BEGIN { printf "%d", r }')" \
     > "${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" \
-    || { echo "ERROR: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}; stopping before grading, since a build that grades without it can read as one that never began" >&2; exit 1; }
+    || { echo "ERROR: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}; stopping before grading, since a build that grades without it can read as one that never began" >&2; exit "${EVAL_GRADING_STARTED_WRITE_FAILED_EXIT}"; }
 }
 
 profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL + DEFERRED_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}${DEFERRED_CASES:+, deferred until the first-run stage of the install is done: ${DEFERRED_CASES}}"

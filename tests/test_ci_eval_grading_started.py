@@ -23,15 +23,20 @@ import pathlib
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 
 from _lift_shell import lift_constant, lift_function
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
+from eval_dashboard import validated_capabilities_list as vcl  # noqa: E402
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "hack" / "ci-eval-pr.sh"
 CONSTANT = "EVAL_GRADING_STARTED_FILE"
+EXIT_CONSTANT = "EVAL_GRADING_STARTED_WRITE_FAILED_EXIT"
 FUNCTION = "write_grading_started"
 CLOCK_SKEW = timedelta(minutes=1)
 
@@ -59,6 +64,7 @@ class GradingStartedTest(unittest.TestCase):
             [
                 "set -euo pipefail",
                 lift_constant(CONSTANT, text, SCRIPT),
+                lift_constant(EXIT_CONSTANT, text, SCRIPT),
                 lift_function(FUNCTION, text, SCRIPT),
                 "TASK_NAMES=(" + " ".join(cases) + ")",
                 f"EVAL_REPETITIONS={shlex.quote(str(repetitions))}",
@@ -126,6 +132,8 @@ class GradingStartedTest(unittest.TestCase):
             program = "\n".join(
                 [
                     lift_constant(CONSTANT, text, SCRIPT),
+                    lift_constant(EXIT_CONSTANT, text, SCRIPT),
+                lift_constant(EXIT_CONSTANT, text, SCRIPT),
                     lift_function(FUNCTION, text, SCRIPT),
                     "TASK_NAMES=(a)",
                     "EVAL_REPETITIONS=2",
@@ -137,6 +145,14 @@ class GradingStartedTest(unittest.TestCase):
             result = subprocess.run(["bash", "-c", program], env=env, cwd=tmp, capture_output=True, text=True, check=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("after-the-marker", result.stdout)
+
+    def test_the_failed_write_exits_with_the_name_the_validated_list_fetch_reads(self):
+        # fetch skips a markerless build only for a release whose script holds this name, so the
+        # fatal write must use it and the probe must look for it.
+        text = source()
+        self.assertEqual(vcl.MARKER_WRITER, EXIT_CONSTANT)
+        self.assertEqual(lift_constant(EXIT_CONSTANT, text, SCRIPT).strip(), f"readonly {EXIT_CONSTANT}=1")
+        self.assertIn(f'exit "${{{EXIT_CONSTANT}}}"', lift_function(FUNCTION, text, SCRIPT))
 
     def test_the_call_comes_as_the_fanout_begins_and_before_any_unit_launches(self):
         text = source()
