@@ -23789,9 +23789,13 @@ RECORD_PREFIX = "FLEET_AUDIT_RECORD "
 # end, so it is refused with how to split it, never cut.
 RECORD_ITEM_MAX_BYTES = 8 * 1024
 # A sealed record travels in the child's result, which the child types as
-# its reply and the worker cuts at lib.ChildResultTextCap (64 KiB). Held well
-# under it, so the reply stays a short call.
-RECORD_MAX_BYTES = 24 * 1024
+# its reply and the worker cuts at lib.ChildResultTextCap (64 KiB). Held
+# under it with room for the reply's other lines. A real CI cluster (30-39
+# candidates, about 550 bytes a finding after compaction, an 8 KiB scope
+# entry) needs about 27 KiB; a busier one fills by severity and counts the
+# rest. Carrying records through the store, not the reply, is the fix that
+# scales (#9572).
+RECORD_MAX_BYTES = 48 * 1024
 # The document parts a record carries, in the order the document lists them.
 RECORD_PARTS = ("clusters", "skipped", "findings", "declared", "resolved_because", "declared_intent_searched")
 RECORD_KEYS = frozenset({"kind", "version", "audit", *RECORD_PARTS})
@@ -23806,7 +23810,7 @@ RECORD_ITEM_PARTS = {
 }
 # The scope-entry lists a second `record --scope` for the same cluster extends.
 RECORD_SCOPE_LISTS = ("checks_run", "checks_not_applicable")
-# The parts whose entries name a cluster, which validation holds to the
+# The parts whose entries name a cluster, which validate_record holds to the
 # record's scope entry.
 RECORD_BOUND_PARTS = ("findings", "declared", "resolved_because")
 # Beside the assembled document: its sha256, which `fill` keeps current and
@@ -23821,8 +23825,36 @@ RECORD_REASON_CHARS = 300
 # A delegated cluster no usable record covered. Which result was meant for it
 # isn't known when its record is refused, so the refusals are logged apart.
 RECORD_MISSING_REASON = "no usable findings record came back from its child task"
-# A cluster more than one child's record named: neither is used.
-RECORD_CONTESTED_TEXT = "more than one child's record named {cluster!r}, so neither was used"
+# A cluster `--record-file` names twice: neither result is used.
+RECORD_CONTESTED_TEXT = "--record-file names {cluster!r} more than once, so neither result was used"
+# A project in scope whose clusters the delegate tool's page didn't list: the
+# page names it among the projects listed elsewhere, as it names every project
+# when the resolved scope has no cluster map (its count unknown: #9649). None
+# of its clusters was delegated. `assemble --listing-unavailable` gives it a
+# `project/<id>` scope entry with this as its limitation, which `finish`
+# publishes as a coverage gap, so the report names why rather than carrying a
+# generic limitation.
+CLUSTER_LISTING_UNAVAILABLE = (
+    "cluster listing unavailable: the delegate tool listed none of this project's clusters, "
+    "so none was delegated or audited"
+)
+# A project id, domain-scoped ones (`example.com:proj`) included.
+_PROJECT_ID = re.compile(r"\A(?:[a-z0-9][a-z0-9.-]*[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\Z")
+# `--record-file`'s cluster, spelled as the child's scope entry names it
+# (`<project>/<location>/<cluster>`, the delegate call's parameters), as
+# fleet_drift.py's --vote-records and upgrade_retrospective.py's
+# --merge-reviews take theirs.
+_RECORD_FILE_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+RECORD_FILE_TARGET = re.compile(rf"\A{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}\Z")
+# A busy cluster's candidates past the sealed record's cap: `record
+# --from-manifest` leaves the least severe out and names how many, by check,
+# in the cluster's limitations; the reserve keeps room for that line.
+RECORD_LEFT_OUT_TEXT = (
+    "{by_severity} findings were left out of this cluster's findings record, over its size cap (by check: {checks})"
+)
+RECORD_LEFT_OUT_RESERVE = 2 * 1024
+# Marks an excerpt or impact `record --from-manifest` cut to fit one item.
+RECORD_CUT_MARK = " [cut to fit the findings record]"
 RECORD_SPLIT_HINT = (
     "Split it: give a long scope entry's checks_run over more `record --scope` calls for the same "
     "cluster (each extends the last), and keep each finding's excerpt to what shows the problem."
@@ -23870,11 +23902,62 @@ def load_record_file(path: str, audit_id: str) -> dict:
     return body
 
 
+def _record_commands(clusters: list) -> dict[str, dict[str, str]]:
+    """Each scope entry's command per check, by cluster name."""
+    return {
+        str(e.get("name")): {str(c.get("check")): str(c.get("command") or "") for c in e.get("checks_run") or [] if isinstance(c, dict)}
+        for e in clusters if isinstance(e, dict)
+    }
+
+
+def _draft_finding_id(finding: dict) -> str:
+    return f"{finding.get('check')}.{finding.get('cluster')}.{finding.get('namespace') or '_'}.{finding.get('object')}"
+
+
+def compact_record_finding(finding: dict, commands: dict[str, dict[str, str]]) -> dict:
+    """`finding` without what `expand_record_finding` restores exactly: the
+    draft's id and title, an evidence command equal to its cluster's scope
+    command for the check, and the empty recommendation and remediation the
+    parent fills. A record carries more findings in its cap this way, and the
+    document `assemble` writes is the same as from the full findings."""
+    out = copy.deepcopy(finding)
+    if out.get("id") == _draft_finding_id(out):
+        out.pop("id")
+    if out.get("title") == f"{out.get('check')} on {out.get('object')}":
+        out.pop("title")
+    evidence = out.get("evidence")
+    if isinstance(evidence, dict) and evidence.get("command") and evidence.get("command") == commands.get(str(out.get("cluster")), {}).get(str(out.get("check"))):
+        evidence.pop("command")
+    if out.get("recommendation") == DRAFT_RECOMMENDATION:
+        out.pop("recommendation")
+    if out.get("remediation") == DRAFT_REMEDIATION:
+        out.pop("remediation")
+    return out
+
+
+def expand_record_finding(finding: dict, commands: dict[str, dict[str, str]]) -> dict:
+    """A compacted finding whole again (`compact_record_finding`); a whole one unchanged."""
+    if not isinstance(finding, dict):
+        return finding
+    out = copy.deepcopy(finding)
+    if "title" not in out:
+        out["title"] = f"{out.get('check')} on {out.get('object')}"
+    evidence = out.get("evidence")
+    if isinstance(evidence, dict) and "command" not in evidence:
+        evidence["command"] = commands.get(str(out.get("cluster")), {}).get(str(out.get("check")), "")
+    if "id" not in out:
+        out["id"] = _draft_finding_id(out)
+    out.setdefault("recommendation", dict(DRAFT_RECOMMENDATION))
+    out.setdefault("remediation", dict(DRAFT_REMEDIATION))
+    return out
+
+
 def _record_as_document(record: dict) -> dict:
+    commands = _record_commands(record["clusters"])
     return {
         "audit": record["audit"],
         "scope": {"clusters": record["clusters"], "skipped": record["skipped"]},
-        "findings": record["findings"],
+        "findings": [expand_record_finding(f, commands) for f in record["findings"]],
         "declared": record["declared"],
         "resolved_because": record["resolved_because"],
         "declared_intent_searched": record["declared_intent_searched"],
@@ -23920,6 +24003,25 @@ def validate_record(record: dict, audit_id: str) -> None:
             raise ValidationError(f"skipped[{i}]: {entry['cluster']!r} is already in this record; a cluster is listed once")
         named.add(entry["cluster"])
     if record["clusters"]:
+        # Each finding, declared and resolved entry names a cluster the record
+        # covers: a child's record speaks for its own cluster, never a sibling's.
+        # A finding's id, when it carries one, is the one its fields derive:
+        # the parent restores a left-out id from them, so a supplied id that
+        # differs could stand for another finding than its fields describe.
+        for i, finding in enumerate(record["findings"]):
+            if isinstance(finding, dict) and "id" in finding and finding["id"] != _draft_finding_id(finding):
+                raise ValidationError(
+                    f"findings[{i}]: id {str(finding['id'])[:120]!r} is not the one its check, cluster, namespace and "
+                    "object derive; leave the id out, or give that one"
+                )
+        for part in RECORD_BOUND_PARTS:
+            for i, entry in enumerate(record[part]):
+                cluster = entry.get("cluster") if isinstance(entry, dict) else None
+                if cluster not in in_scope:
+                    raise ValidationError(
+                        f"{part}[{i}]: names cluster {str(cluster)[:80]!r}, which has no scope entry in this record; "
+                        "a record's entries are for the cluster it covers"
+                    )
         validate_findings(_with_pending_recommendations(_record_as_document(record)), audit_id)
     elif record["findings"]:
         raise ValidationError("a finding needs its cluster's scope entry first: record it with --scope")
@@ -24007,24 +24109,43 @@ def _record_clusters(record: dict) -> list[str]:
     return names + [str(e.get("cluster")) for e in record["skipped"] if isinstance(e, dict)]
 
 
+def parse_record_file_pairs(pairs: list[str]) -> list[tuple[str, str]]:
+    """`--record-file`'s `<project>/<location>/<cluster>=<path>` pairs, as
+    (cluster, path). An empty path is a delegated cluster whose child saved
+    no result (it never started), listed as skipped."""
+    out = []
+    for pair in pairs:
+        target, sep, path = pair.partition("=")
+        if not sep or not RECORD_FILE_TARGET.match(target):
+            raise ValidationError(f"--record-file takes PROJECT/LOCATION/CLUSTER=PATH, not {pair[:200]!r}")
+        out.append((target, path))
+    return out
+
+
 def assemble_document(
-    results: list[tuple[str, str]], own: dict | None, audit_id: str, expected: list[str]
+    results: list[tuple[str, str, str]], own: dict | None, audit_id: str
 ) -> tuple[dict, list[str]]:
     """The findings document merged from the children's saved results
-    (`(path, text)` pairs) and the parent's own record, plus one line per
-    record refused or entry dropped.
+    (`(cluster, path, text)`, one per delegated cluster) and the parent's own
+    record, plus one line per record refused or entry dropped.
 
-    Each record covers the one cluster its child was delegated, and only a
-    cluster in `expected`. A record is bound to no path, since the parent
-    can't tell the worker's files apart by cluster, so a cluster two records
-    name is taken from neither: a child that names a sibling's cluster can
-    leave it uninspected, which the report says, but can't stand in for it.
-    A refused record adds nothing, and every expected cluster no record
-    covers goes to `scope.skipped` with the reason."""
+    Each result is bound to the cluster the parent delegated it: its record
+    must cover exactly that cluster, so a child can't stand in for a sibling.
+    A cluster named twice is taken from neither result. A refused record adds
+    nothing, and every delegated cluster no record covers goes to
+    `scope.skipped` with the reason."""
     merged = empty_record(audit_id)
     refused: list[str] = []
     accepted: list[tuple[str, str, dict]] = []
-    for path, text in results:
+    expected = list(dict.fromkeys(target for target, _, _ in results))
+    claims: dict[str, int] = {}
+    for target, _, _ in results:
+        claims[target] = claims.get(target, 0) + 1
+    contested = {target for target, n in claims.items() if n > 1}
+    for target, path, text in results:
+        if target in contested:
+            refused.append(f"{path}: {RECORD_CONTESTED_TEXT.format(cluster=target[:80])}")
+            continue
         record, reason = parse_record(text, audit_id)
         if record is not None:
             try:
@@ -24039,24 +24160,16 @@ def assemble_document(
                 # Validation binds these to the record's scope entry; a record
                 # with none could name any cluster in them.
                 record, reason = None, "the record skips its cluster but carries findings, declared or resolved entries"
-            elif names[0] not in expected:
-                record, reason = None, f"the record names {names[0][:80]!r}, which was not delegated"
+            elif names[0] != target:
+                record, reason = None, f"the record names {names[0][:80]!r}, not {target!r}, the cluster this result was delegated"
         if record is None:
             refused.append(f"{path}: {reason[:RECORD_REASON_CHARS]}")
             continue
         accepted.append((path, names[0], record))
-    claims: dict[str, int] = {}
-    for _, name, _ in accepted:
-        claims[name] = claims.get(name, 0) + 1
-    contested: set[str] = set()
-    for path, name, record in accepted:
-        if claims[name] > 1:
-            refused.append(f"{path}: {RECORD_CONTESTED_TEXT.format(cluster=name[:80])}")
-            contested.add(name)
-            continue
+    for _, _, record in accepted:
         for part in RECORD_PARTS:
             merged[part].extend(record[part])
-    covered = {name for _, name, _ in accepted if name not in contested}
+    covered = {name for _, name, _ in accepted}
     own_skipped = {e["cluster"] for e in own["skipped"]} if own is not None else set()
     for name in expected:
         if name in contested:
@@ -24070,6 +24183,29 @@ def assemble_document(
     if own is not None:
         refused += merge_own_record(document, own)
     return document, refused
+
+
+def add_listing_unavailable(document: dict, projects: list[str], more: str | None = None) -> None:
+    """Give each project the delegate tool's page didn't list its clusters for
+    a `project/<id>` scope entry carrying CLUSTER_LISTING_UNAVAILABLE, in place.
+    `more` is the count the page folded into ", and N more" (or "unknown"),
+    named once, on the first entry, so those projects' gap isn't silent."""
+    first = True
+    scope = document.setdefault("scope", {})
+    clusters = scope.setdefault("clusters", [])
+    named = {str(e.get("name")) for e in clusters if isinstance(e, dict)}
+    for project in projects:
+        name = f"project/{project}"
+        if name in named:
+            continue
+        limitation = CLUSTER_LISTING_UNAVAILABLE
+        if first and more is not None:
+            count = "an unknown number of" if more == "unknown" else more
+            limitation += f"; plus {count} more projects not listed by name, whose clusters were not delegated either"
+        first = False
+        clusters.append({"name": name, "project": project, "location": "global", "checks_run": [],
+                         "limitations": limitation})
+        named.add(name)
 
 
 def merge_own_record(document: dict, own: dict) -> list[str]:
@@ -24179,9 +24315,151 @@ def _read_stdin_item(flag: str) -> object:
         raise ValidationError(f"--{flag}: the item on stdin is not JSON: {exc}") from exc
 
 
+def _sealed_size(record: dict) -> int:
+    """The bytes `seal_record` would print for `record`, without refusing."""
+    body = {**record, "digest": _record_digest(record)}
+    return len((RECORD_PREFIX + _record_canonical(body)).encode("utf-8"))
+
+
+def _item_size(item: dict) -> int:
+    return len(json.dumps(item).encode("utf-8"))
+
+
+def _cut_text(text: str, over: int) -> str:
+    """`text` shortened by at least `over` encoded bytes, with RECORD_CUT_MARK."""
+    data = text.encode("utf-8")
+    keep = max(0, len(data) - over - len(RECORD_CUT_MARK.encode("utf-8")) - 8)
+    return data[:keep].decode("utf-8", errors="ignore") + RECORD_CUT_MARK
+
+
+def _redacted_candidate(finding: dict) -> dict:
+    """`finding` with its evidence excerpt and impact redacted, as `finish`
+    publishes them. Done before the seal, so the record the worker returns
+    verbatim carries no secret the child's scrub would then change, which
+    would break the seal's digest and lose the cluster."""
+    out = copy.deepcopy(finding)
+    if isinstance(out.get("evidence"), dict) and isinstance(out["evidence"].get("excerpt"), str):
+        out["evidence"]["excerpt"] = publishable_text(out["evidence"]["excerpt"])
+    if isinstance(out.get("impact"), str):
+        out["impact"] = publishable_text(out["impact"])
+    return out
+
+
+def _fit_item(finding: dict) -> dict | None:
+    """`finding`, or a copy with its evidence excerpt and then its impact cut
+    to fit the one-item cap, marked as cut. Its id, check, object and
+    severity are kept, so a long excerpt can't take a finding out of the
+    record. None only when it can't fit with both cut to nothing."""
+    over = _item_size(finding) - RECORD_ITEM_MAX_BYTES
+    if over <= 0:
+        return finding
+    out = copy.deepcopy(finding)
+    # Redact before cutting, as trim_excerpt does: a cut through a secret's
+    # block would leave a fragment the redactor no longer recognises.
+    if isinstance(out.get("evidence"), dict) and isinstance(out["evidence"].get("excerpt"), str):
+        out["evidence"]["excerpt"] = publishable_text(out["evidence"]["excerpt"])
+    if isinstance(out.get("impact"), str):
+        out["impact"] = publishable_text(out["impact"])
+    over = _item_size(out) - RECORD_ITEM_MAX_BYTES
+    if over <= 0:
+        return out
+    for path in (("evidence", "excerpt"), ("impact",)):
+        holder = out.get(path[0]) if len(path) == 2 else out
+        key = path[-1]
+        if isinstance(holder, dict) and isinstance(holder.get(key), str) and holder[key]:
+            holder[key] = _cut_text(holder[key], over)
+            over = _item_size(out) - RECORD_ITEM_MAX_BYTES
+            if over <= 0:
+                return out
+    return None
+
+
+def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: str) -> dict:
+    """A copy of `record` with what the collector found on `cluster`, drafted
+    as `draft` drafts it: its scope entry and one finding per candidate, each
+    recommendation left for the parent's `fill`, or the cluster as skipped
+    with the collector's error. The manifest's other entries (a one-cluster
+    collection lists its project's other clusters as not read) are left out,
+    since a child's record covers the one cluster it was delegated.
+
+    A busy cluster's candidates can outgrow the sealed record's cap. Then the
+    findings go in by severity until the next would pass it. A candidate over
+    the one-item cap keeps its id, check, object and severity, with its
+    excerpt, then its impact, cut and marked (`_fit_item`); every finding left out
+    is counted, by check, in the scope entry's limitations, which `finish`
+    publishes as a coverage gap. So the record always seals, and no candidate
+    is lost without a count."""
+    entries = [e for e in _manifest_clusters(manifest) if str(e.get("name") or "") == cluster]
+    if not entries:
+        # A project listing that failed leaves only the project's own entry,
+        # with the error that kept the cluster from being read.
+        project = cluster.split("/", 1)[0]
+        failed = [e for e in _manifest_clusters(manifest)
+                  if str(e.get("name") or "") == f"project/{project}" and e.get("outcome") != MANIFEST_OUTCOME_COLLECTED]
+        if len(failed) == 1:
+            reason = str(failed[0].get("error") or failed[0].get("outcome") or "not collected")
+            return add_record_item(record, "skipped", {"cluster": cluster, "reason": f"its project's listing failed: {reason}"[:RECORD_REASON_CHARS]})
+    if len(entries) != 1:
+        names = [str(e.get("name") or "")[:80] for e in _manifest_clusters(manifest)][:5]
+        raise ValidationError(
+            f"--from-manifest: the manifest holds {'no' if not entries else len(entries)} entries for {cluster[:80]!r}, "
+            f"not one (it names {names}). Pass the manifest of the collector run that read your cluster, and "
+            "--cluster spelled <project>/<location>/<cluster> as the collector names it."
+        )
+    document = draft_findings({**manifest, "clusters": entries}, audit_id)
+    out = record
+    for part, items in (("clusters", document["scope"]["clusters"]), ("skipped", document["scope"]["skipped"])):
+        for item in items:
+            out = add_record_item(out, part, item)
+    if _sealed_size(out) > RECORD_MAX_BYTES:
+        raise ValidationError(
+            f"--from-manifest: {cluster[:80]!r}'s scope entry alone is over the {RECORD_MAX_BYTES}-byte sealed record cap"
+        )
+    findings = sorted(document["findings"], key=lambda f: SEVERITY_RANK.get(str(f.get("severity")), len(SEVERITIES)))
+    left_out: dict[str, int] = {}
+    left_out_severity: dict[str, int] = {}
+    # Room for the limitation that counts what is left out.
+    budget = RECORD_MAX_BYTES - RECORD_LEFT_OUT_RESERVE
+    commands = _record_commands(out["clusters"])
+    for drafted in findings:
+        finding = _fit_item(compact_record_finding(_redacted_candidate(drafted), commands))
+        if finding is None:
+            left_out[drafted["check"]] = left_out.get(drafted["check"], 0) + 1
+            severity = str(drafted.get("severity") or "unrated")
+            left_out_severity[severity] = left_out_severity.get(severity, 0) + 1
+            continue
+        trial = add_record_item(out, "findings", finding)
+        if _sealed_size(trial) > budget:
+            left_out[finding["check"]] = left_out.get(finding["check"], 0) + 1
+            severity = str(finding.get("severity") or "unrated")
+            left_out_severity[severity] = left_out_severity.get(severity, 0) + 1
+            continue
+        out = trial
+    if left_out and out["clusters"]:
+        entry = out["clusters"][-1]
+        parts = [f"{n} {sev}" for sev, n in sorted(left_out_severity.items(),
+                                                     key=lambda kv: SEVERITY_RANK.get(kv[0], len(SEVERITIES)))]
+        note = RECORD_LEFT_OUT_TEXT.format(
+            by_severity=parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1],
+            checks=", ".join(f"{check} {n}" for check, n in sorted(left_out.items(), key=lambda kv: (-kv[1], kv[0]))),
+        )
+        entry["limitations"] = "; ".join(part for part in (str(entry.get("limitations") or "").strip(), note) if part)
+    return out
+
+
 def handle_record(args: argparse.Namespace) -> None:
     """Add one item to a working findings record, or print it sealed."""
     audit_id = validate_audit_id(args.audit)
+    if bool(args.from_manifest) != bool(args.cluster):
+        raise ValidationError("--from-manifest and --cluster go together: the manifest, and the cluster you were delegated")
+    items = [flag for flag in RECORD_ITEM_PARTS if getattr(args, flag)]
+    if args.seal and items:
+        raise ValidationError(f"--seal prints the record: give it alone, or with --from-manifest, not with --{items[0]}")
+    if not (args.seal or items or args.from_manifest):
+        raise ValidationError("record: give one item flag, --from-manifest, or --seal")
+    if args.seal and args.from_manifest:
+        _record_and_seal_from_manifest(args, audit_id)
+        return
     record = load_record_file(args.file, audit_id)
     if args.seal:
         validate_record(record, audit_id)
@@ -24192,8 +24470,12 @@ def handle_record(args: argparse.Namespace) -> None:
             )
         sys.stdout.write(seal_record(record) + "\n")
         return
-    flag = next(flag for flag in RECORD_ITEM_PARTS if getattr(args, flag))
-    updated = add_record_item(record, RECORD_ITEM_PARTS[flag], _read_stdin_item(flag))
+    if args.from_manifest:
+        manifest = load_manifest(args.from_manifest, audit_id, command="record")
+        updated = record_from_manifest(record, manifest, args.cluster, audit_id)
+    else:
+        flag = next(flag for flag in RECORD_ITEM_PARTS if getattr(args, flag))
+        updated = add_record_item(record, RECORD_ITEM_PARTS[flag], _read_stdin_item(flag))
     validate_record(updated, audit_id)
     target = Path(args.file)
     tmp = target.with_name(target.name + ".tmp")
@@ -24203,6 +24485,26 @@ def handle_record(args: argparse.Namespace) -> None:
     log(f"record: {args.file} holds {counts}.")
 
 
+def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> None:
+    """`record --from-manifest ... --seal`: a cluster child's one command,
+    which the worker returns verbatim (verbatim-results.json). It drafts the
+    record from the manifest, creates `--file` itself and prints the record
+    sealed. The file is created exclusively (O_CREAT|O_EXCL|O_NOFOLLOW): a
+    path that already exists, a symlink included, is refused, so no earlier
+    call can place the record or point it elsewhere."""
+    manifest = load_manifest(args.from_manifest, audit_id, command="record")
+    record = record_from_manifest(empty_record(audit_id), manifest, args.cluster, audit_id)
+    validate_record(record, audit_id)
+    line = seal_record(record)
+    try:
+        fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError as exc:
+        raise ValidationError(f"--file: {args.file} already exists; the sealed record is created by this command alone") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, indent=2) + "\n")
+    sys.stdout.write(line + "\n")
+
+
 def handle_assemble(args: argparse.Namespace) -> None:
     """Write the findings document from the children's sealed records, or
     from a collector manifest, and its digest beside it."""
@@ -24210,10 +24512,18 @@ def handle_assemble(args: argparse.Namespace) -> None:
     own = load_record_file(args.own_records, audit_id) if args.own_records else None
     if own is not None and (own["clusters"] or own["findings"]):
         raise ValidationError("--own-records: the parent's own record must carry no scope entry or finding; those come from the children's records")
-    if args.manifest_file and args.expect_cluster:
-        raise ValidationError("--expect-cluster: only with --record-file; a manifest names its own clusters")
-    if args.record_file and not args.expect_cluster:
-        raise ValidationError("--expect-cluster: required with --record-file, once per cluster a child was delegated")
+    pairs = parse_record_file_pairs(args.record_file) if args.record_file else []
+    unlisted = list(dict.fromkeys(args.listing_unavailable or []))
+    for project in unlisted:
+        if not _PROJECT_ID.match(project):
+            raise ValidationError(f"--listing-unavailable takes a project id, not {project[:100]!r}")
+    more = args.listing_unavailable_more
+    if more is not None and not unlisted:
+        raise ValidationError("--listing-unavailable-more: only beside --listing-unavailable, for the projects the page folded")
+    if more is not None and more != "unknown" and not (more.isdigit() and int(more) > 0):
+        raise ValidationError(f"--listing-unavailable-more takes a positive count or `unknown`, not {more[:40]!r}")
+    if not (pairs or args.manifest_file or unlisted):
+        raise ValidationError("assemble: give --record-file pairs, --manifest-file, or --listing-unavailable")
     out = Path(args.out or findings_path_for(audit_id))
     if not args.overwrite and _assembled_has_fills(out):
         raise SystemExit(
@@ -24225,12 +24535,16 @@ def handle_assemble(args: argparse.Namespace) -> None:
         refused = merge_own_record(document, own) if own is not None else []
     else:
         results = []
-        for path in args.record_file or []:
+        for target, path in pairs:
+            if not path:
+                results.append((target, f"{target} (no saved result)", ""))
+                continue
             try:
-                results.append((path, Path(path).read_text(encoding="utf-8")))
+                results.append((target, path, Path(path).read_text(encoding="utf-8")))
             except (OSError, UnicodeDecodeError) as exc:
-                results.append((path, f"(unreadable: {exc})"))
-        document, refused = assemble_document(results, own, audit_id, list(args.expect_cluster or []))
+                results.append((target, path, f"(unreadable: {exc})"))
+        document, refused = assemble_document(results, own, audit_id)
+    add_listing_unavailable(document, unlisted, more)
     for line in refused:
         log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
     validate_findings(_with_pending_recommendations(document), audit_id)
@@ -29863,14 +30177,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     record_parser.add_argument("--audit", required=True, help="Audit id.")
     record_parser.add_argument("--file", required=True, help="The working record, created on the first item.")
-    record_item = record_parser.add_mutually_exclusive_group(required=True)
+    record_item = record_parser.add_mutually_exclusive_group()
     record_item.add_argument("--scope", action="store_true", help="One cluster's scope entry; a second for the same cluster adds checks.")
     record_item.add_argument("--finding", action="store_true", help="One finding, after its cluster's scope entry.")
     record_item.add_argument("--skipped", action="store_true", help='A cluster not inspected: {"cluster": ..., "reason": ...}.')
     record_item.add_argument("--declared", action="store_true", help="One declared posture.")
     record_item.add_argument("--resolved", action="store_true", help="One resolved_because entry.")
     record_item.add_argument("--searched", action="store_true", help="One declared_intent_searched repository, as a JSON string.")
-    record_item.add_argument("--seal", action="store_true", help="Print the record as one sealed line, the task's result.")
+    record_parser.add_argument(
+        "--seal",
+        action="store_true",
+        help="Print the record as one sealed line, the task's result. With --from-manifest, a cluster child's one "
+        "command: draft the record, create --file (refused if it exists) and print it sealed.",
+    )
+    record_item.add_argument(
+        "--from-manifest",
+        metavar="PATH",
+        help="Add what the collector found on --cluster, from the manifest it wrote: the scope entry and one finding "
+        "per candidate, drafted as `draft` does, each recommendation left for the parent's `fill`.",
+    )
+    record_parser.add_argument("--cluster", metavar="PROJECT/LOCATION/CLUSTER", help="With --from-manifest: the cluster you were delegated.")
 
     assemble_parser = subparsers.add_parser(
         "assemble",
@@ -29879,10 +30205,23 @@ def build_parser() -> argparse.ArgumentParser:
         "it with its digest beside it for `fill` and `finish --assembled`.",
     )
     assemble_parser.add_argument("--audit", required=True, help="Audit id.")
-    assemble_source = assemble_parser.add_mutually_exclusive_group(required=True)
-    assemble_source.add_argument("--record-file", action="append", metavar="PATH", help="A child's saved result (the delivery's `Saved verbatim to` path). Repeat per child.")
+    assemble_source = assemble_parser.add_mutually_exclusive_group()
+    assemble_source.add_argument("--record-file", action="append", metavar="PROJECT/LOCATION/CLUSTER=PATH", help="A cluster the parent delegated and its child's saved result (the delivery's `Saved verbatim to` path); the record must cover that cluster, and a delegated cluster with no usable record is listed as skipped. Repeat per delegated cluster, a failed child's included.")
     assemble_source.add_argument("--manifest-file", metavar="PATH", help="A collector manifest, drafted as `draft` does.")
-    assemble_parser.add_argument("--expect-cluster", action="append", metavar="NAME", help="A cluster a child was delegated, spelled exactly as its scope entry names it; one no usable record covers is listed as skipped. Repeat per cluster. Required with --record-file.")
+    assemble_parser.add_argument(
+        "--listing-unavailable",
+        action="append",
+        metavar="PROJECT",
+        help="A project in scope whose clusters the delegate tool's page didn't list: one it names among the projects "
+        "listed elsewhere. Each gets a scope entry naming the gap, `cluster listing unavailable`. Repeat per project; with "
+        "--record-file or --manifest-file, or alone when no cluster was listed.",
+    )
+    assemble_parser.add_argument(
+        "--listing-unavailable-more",
+        metavar="N",
+        help="The count the delegate tool's page folded into \", and N more\" projects listed elsewhere, or `unknown`: "
+        "named in the gap beside the --listing-unavailable projects.",
+    )
     assemble_parser.add_argument("--own-records", metavar="PATH", help="The parent's own working record (skipped, declared, resolved, searched), built with `record`.")
     assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
     assemble_parser.add_argument("--overwrite", action="store_true", help="Replace an assembled document whose recommendations `fill` already wrote.")

@@ -36998,6 +36998,21 @@ class TestShadowRun(BaseTestCase):
         self.assertFalse((self.reports_dir / AUDIT).exists())
         self.assertFalse(self.shadow_store().exists())
 
+    def test_a_run_whose_cluster_listing_was_unavailable_stores_the_named_gap(self):
+        # #9649: the delegate tool's page was unknown or truncated, so the parent
+        # delegated nothing and its document scope is project entries alone. The
+        # stored report names the gap rather than a generic limitation. A code-path
+        # risk the record route closes, not a failure seen on a run.
+        self.start(audit_report.STORE_ONLY_FLAG)
+        path = audit_report.findings_path_for(AUDIT)
+        self.assertEqual(self.run_main(["assemble", "--audit", AUDIT, "--out", path, "--listing-unavailable", "acme-prod"]), 0, self.err)
+        code = self.run_main(["finish", "--audit", AUDIT, "--findings-file", path, "--assembled", "--scheduled",
+                              "--no-collector-manifest", "no cluster was listed to collect", audit_report.STORE_ONLY_FLAG])
+        self.assertEqual(code, 0, self.err)
+        stored = (self.shadow_store() / "latest.json").read_text()
+        self.assertIn(audit_report.CLUSTER_LISTING_UNAVAILABLE, stored)
+        self.assertIn("project/acme-prod", stored)
+
     def test_a_dry_run_preview_passes_in_a_shadow_task(self):
         self.start(audit_report.STORE_ONLY_FLAG)
         path = audit_report.findings_path_for(AUDIT)
