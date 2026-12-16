@@ -189,10 +189,12 @@ const ModelCutRetryLogPrefix = "model stream cut before any content after "
 // ModelStreamErrorLogPrefix starts the one line the harness writes to its
 // stderr when an attempt at a streamed model call ends in an error (#9504):
 // the prefix, the milliseconds the attempt ran, then "; text <n> B, thought
-// <n> B, function call <true|false>, silent <n> ms". The counts are bytes of
-// visible text and of thought the attempt yielded before the error, whether
-// a function-call part had begun, and how long it had been since the last
-// piece arrived. It carries no request or answer text. The worker forwards
+// <n> B, function call <true|false>, silent <n> ms, finish <reason>". The
+// counts are bytes of visible text and of thought the attempt yielded before
+// the error, whether a function-call part had begun, and how long it had been
+// since the last piece arrived; the reason is the last finish reason a chunk
+// carried (Gemini's enum, such as STOP), "none" for none, or "other". It
+// carries no request or answer text. The worker forwards
 // such lines to its own log, so a failed stream says what it had emitted.
 const ModelStreamErrorLogPrefix = "model stream ended in an error after "
 

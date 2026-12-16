@@ -23,9 +23,16 @@ Reported:
 - lost requests: replay lines whose analysis was dropped or failed, so they
   carry no hashes and join no conversation. They are counted, served or not;
   a conversation that lost a request not served may show its first miss late.
-- not served by case: lines whose case REPLAY_SERVE_CASES leaves out (miss role
-  `case_not_served`) went live by design, so they are counted apart and left
-  out of every rate and first-miss table above.
+- not served by case: a line REPLAY_SERVE_CASES sent live (miss role
+  `case_not_served`) whose `eval_run` tag is well formed names an unlisted
+  case, so it is counted apart before grouping and left out of every rate and
+  first-miss table above. An untagged or malformed one (a listed case's
+  request that went out untagged, perhaps) is grouped: a conversation made
+  only of such lines is counted apart too, and in one with listed lines it
+  stays in and can be the first miss.
+- undated requests: replay lines whose `ts` is missing or not a finite number
+  (`dated`). Conversations are grouped in `ts` order, so these join none and
+  are counted apart, in no rate above.
 
 Usage: python3 analyze_replay.py LOG [LOG ...] [--verdicts VERDICTS.json] [--top N] [--json]
 VERDICTS.json maps a build ID to "pass" or "fail".
@@ -35,12 +42,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import replay_cache
 import schema as F
+from run_attribution import EVAL_RUN_RE
 
 DEFAULT_TOP = 20
 PERCENT = 100.0
@@ -76,6 +85,8 @@ class Line:
     lost: bool = False
     # Whether the request holds an assistant message: a conversation already under way.
     continues: bool = False
+    # The proxy's `eval_run` tag (`<run>/<case>/<rep>`); empty when untagged.
+    eval_run: str = ""
 
     @classmethod
     def from_entry(cls, entry: Dict[str, Any]) -> "Line":
@@ -101,6 +112,7 @@ class Line:
             served_alternate=str(entry.get(F.SERVED_ALTERNATE) or ""),
             lost=not entry.get(F.FINGERPRINT),
             continues=ASSISTANT_ROLE in (entry.get(F.ROLES) or []),
+            eval_run=str(entry.get(F.EVAL_RUN) or ""),
         )
 
 
@@ -128,8 +140,25 @@ class Conversation:
         return next((line.served_from_build for line in self.lines if line.served_from_build), None)
 
 
+def dated(entry: Dict[str, Any]) -> bool:
+    """Whether a proxy line's `ts` is a finite number, which the conversation grouping orders by."""
+    ts = entry.get(F.TS)
+    if isinstance(ts, bool):
+        return False
+    try:
+        return math.isfinite(float(ts))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def load(paths: Iterable[str]) -> List[Line]:
+    return load_counted(paths)[0]
+
+
+def load_counted(paths: Iterable[str]) -> Tuple[List[Line], int]:
+    """The replay-mode request lines in `ts` order, and how many were left out for want of a numeric `ts`."""
     lines = []
+    undated = 0
     for path in paths:
         with open(path, encoding="utf-8") as handle:
             for raw in handle:
@@ -140,9 +169,12 @@ def load(paths: Iterable[str]) -> List[Line]:
                 # Lost lines too: they carry `mode` and `served`, and are counted apart.
                 if (isinstance(entry, dict) and entry.get(F.EVENT) == F.REQUEST_EVENT
                         and entry.get(F.MODE) == F.MODE_REPLAY):
+                    if not dated(entry):
+                        undated += 1
+                        continue
                     lines.append(Line.from_entry(entry))
     lines.sort(key=lambda line: line.ts)
-    return lines
+    return lines, undated
 
 
 def conversations(lines: List[Line]) -> List[Conversation]:
@@ -217,11 +249,29 @@ def outside_serve_cases(line: Line) -> bool:
     return line.miss.get(F.MISS_ROLE) == F.MISS_ROLE_CASE_NOT_SERVED
 
 
-def summarize(lines: List[Line], verdicts: Optional[Dict[str, str]] = None, top: int = DEFAULT_TOP) -> Dict[str, Any]:
+def unlisted_case(line: Line) -> bool:
+    """Whether REPLAY_SERVE_CASES sent `line` live under a well-formed tag: an unlisted case's request."""
+    return outside_serve_cases(line) and EVAL_RUN_RE.fullmatch(line.eval_run) is not None
+
+
+def summarize(lines: List[Line], verdicts: Optional[Dict[str, str]] = None, top: int = DEFAULT_TOP,
+              undated: int = 0) -> Dict[str, Any]:
+    """The report over `lines`; `undated` is load_counted's count of lines it left out."""
     lost_lines = [line for line in lines if line.lost]
-    not_served_by_case = [line for line in lines if not line.lost and outside_serve_cases(line)]
-    lines = [line for line in lines if not line.lost and not outside_serve_cases(line)]
-    convs = conversations(lines)
+    # A well-tagged case_not_served line is an unlisted case's, counted apart
+    # before grouping: parallel workers of two cases in one build open alike
+    # and could otherwise swap continuations. An untagged or malformed one is
+    # grouped; a conversation made only of those is counted apart, and in one
+    # with listed lines it can be the first miss.
+    kept = [line for line in lines if not line.lost]
+    not_served_by_case = [line for line in kept if unlisted_case(line)]
+    convs = []
+    for conv in conversations([line for line in kept if not unlisted_case(line)]):
+        if all(outside_serve_cases(line) for line in conv.lines):
+            not_served_by_case += conv.lines
+        else:
+            convs.append(conv)
+    lines = [line for conv in convs for line in conv.lines]
     total = sum(line.prompt_tokens for line in lines)
     served = sum(line.prompt_tokens for line in lines if line.served)
     via_slots = sum(line.prompt_tokens for line in lines if line.served and line.served_via == F.VIA_ANSWER_SLOTS)
@@ -263,6 +313,7 @@ def summarize(lines: List[Line], verdicts: Optional[Dict[str, str]] = None, top:
         "lost_requests_not_served": sum(1 for line in lost_lines if not line.served),
         "case_not_served_requests": len(not_served_by_case),
         "case_not_served_prompt_tokens": sum(line.prompt_tokens for line in not_served_by_case),
+        "undated_requests": undated,
         "prompt_tokens": total,
         "served_token_percent": percent(served, total),
         "served_via_answer_slots_token_percent": percent(via_slots, total),
@@ -297,6 +348,7 @@ def render(report: Dict[str, Any]) -> str:
         f" ({report['lost_requests_served']} served, {report['lost_requests_not_served']} not served)",
         f"left out by REPLAY_SERVE_CASES (unlisted cases, sent live; in no rate above):"
         f" {report['case_not_served_requests']} requests, {report['case_not_served_prompt_tokens']} prompt tokens",
+        f"undated requests (no finite ts; in no conversation): {report['undated_requests']}",
         f"first-miss tokens lost by role: {report['first_miss_tokens_lost_by_role']}",
         "first-miss signatures (tokens lost, role, signature):",
     ]
@@ -322,7 +374,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.verdicts:
         with open(args.verdicts, encoding="utf-8") as handle:
             verdicts = {str(k): str(v) for k, v in json.load(handle).items()}
-    report = summarize(load(args.logs), verdicts, args.top)
+    lines, undated = load_counted(args.logs)
+    report = summarize(lines, verdicts, args.top, undated)
     print(json.dumps(report, indent=2, sort_keys=True) if args.json else render(report))
     return 0
 
