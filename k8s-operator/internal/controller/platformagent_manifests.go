@@ -954,8 +954,10 @@ func renderManagedEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agentPlugins
 	// may write and the publisher's ConfigMap exists only under next.
 	if scopePublisherRendered(agent) {
 		add(resolvedScopeFileEnvKey, resolvedScopeDir+"/"+scopeResolvedDataKey)
+		add(scopeClustersFileEnvKey, scopeClustersDir+"/"+scopeClustersDataKey)
 	} else {
 		add(resolvedScopeFileEnvKey, "")
+		add(scopeClustersFileEnvKey, "")
 	}
 
 	// RECONCILE_PROJECT, pinned empty. The reconcile reads it as the management project
@@ -3662,6 +3664,11 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		resolvedScopeFile = resolvedScopeDir + "/" + scopeResolvedDataKey
 	}
 	envVars = append(envVars, corev1.EnvVar{Name: resolvedScopeFileEnvKey, Value: resolvedScopeFile})
+	scopeClustersFile := ""
+	if scopePublisherRendered(agent) {
+		scopeClustersFile = scopeClustersDir + "/" + scopeClustersDataKey
+	}
+	envVars = append(envVars, corev1.EnvVar{Name: scopeClustersFileEnvKey, Value: scopeClustersFile})
 	// The managed .env pins RECONCILE_PROJECT empty (renderManagedEnv says why), and the
 	// two renders must agree, so the container env carries the same empty value.
 	envVars = append(envVars, corev1.EnvVar{Name: reconcileProjectEnvKey, Value: ""})
@@ -5245,6 +5252,14 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	// the name: a CR env entry must not point the broker at a configuration
 	// the operator did not render.
 	envVars = append(envVars, buildVCSForgesEnv(agent)...)
+	// The organization the GitHub token minter is bound to, which the policy
+	// sync reads too (minterPrimaryOrg): the broker names a repository's owner
+	// to the minter as bound (gitops_workspace.registered_github_names).
+	// Reserved for the same reason. While the declaration can't name it, the
+	// broker keeps the one it has, as the gateway and the policy sync do.
+	if org := brokerGitHubOrg(agent, profiles.HeldGitHubOrg); org != "" {
+		envVars = append(envVars, corev1.EnvVar{Name: "GITHUB_ORG", Value: org})
+	}
 	// Reserved for the same reason: a CR env entry must not point the broker
 	// at a billing setting the operator did not render.
 	envVars = append(envVars, buildBillingExportEnv(agent)...)
@@ -5470,6 +5485,17 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 	return envVars
 }
 
+// brokerGitHubOrg is the broker's GITHUB_ORG: the organization the minter
+// policy sync reads (minterPrimaryOrg), or, while the sync skips, the value
+// the live broker holds.
+func brokerGitHubOrg(agent *agentv1alpha1.PlatformAgent, held string) string {
+	org, skip := minterPrimaryOrg(agent)
+	if skip != "" {
+		return held
+	}
+	return org
+}
+
 // pinnedBase is one entry of CREDENTIAL_PROXY_PINNED_BASES.
 type pinnedBase struct {
 	Repository string `json:"repository"`
@@ -5570,6 +5596,10 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// Teams routes to the a2a-chat role on an install whose Teams stays
 		// on Hermes, which is the reach the word exists to close.
 		credentialProxyTeamsA2ACallerEnvVar,
+		// The organization the token minter is bound to: one that could set
+		// it would choose the owner the broker names to the minter. Rendered
+		// only with a GitHub integration, so reserved by name.
+		"GITHUB_ORG",
 		// And one that could set CREDENTIAL_PROXY_SESSION_AUDIENCE to the
 		// shell's audience would hand the session the shell's role.
 		"CREDENTIAL_PROXY_SESSION_AUDIENCE",
@@ -6296,12 +6326,14 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	}
 	volumeMounts := append(dropTmpScratchIfClaimed(buildDefaultVolumeMounts(homeDir), userVolumeMounts), userVolumeMounts...)
 	if scopePublisherRendered(agent) {
-		volumeMounts = append(volumeMounts, corev1.VolumeMount{Name: resolvedScopeVolumeName, MountPath: resolvedScopeDir, ReadOnly: true})
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{Name: resolvedScopeVolumeName, MountPath: resolvedScopeDir, ReadOnly: true},
+			corev1.VolumeMount{Name: scopeClustersVolumeName, MountPath: scopeClustersDir, ReadOnly: true})
 	}
 	// The staged SSH key, read-only. Only the emptyDir the init container wrote —
 	// the container that opens the connection has no reason to see the Secret mount
 	// the init container read from.
 	volumeMounts = append(volumeMounts, buildShellSandboxClientKeyMount())
+	volumeMounts = append(volumeMounts, hermesCronMounts(agent)...)
 	if a2aHomeChannelProjected(agent) {
 		volumeMounts = append(volumeMounts, homeChannelProjectionMount(agentChatHomeDir))
 	}
@@ -6428,6 +6460,9 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	// had and nothing in the Deployment to show why. Collapse here, once, at the only
 	// point every append has already run, rather than at each of them; last-wins is the
 	// semantics they were all written for, so this changes no rendered value.
+	// The agent image's Hermes cron off-switch, only while Off is in effect
+	// (platformagent_hermes_cron.go).
+	gatewayEnvVars = append(gatewayEnvVars, hermesCronEnv(agent)...)
 	gatewayEnvVars = lastWinsEnv(gatewayEnvVars)
 
 	containers := []corev1.Container{
@@ -6857,8 +6892,23 @@ func buildDefaultVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
 					DefaultMode:          ptr.To(int32(0444)),
 				},
 			},
+		}, corev1.Volume{
+			// The cluster listings' ConfigMap (#9662), optional too: a pod
+			// never waits for it, before the publisher's first write or under
+			// an operator that never applies it.
+			Name: scopeClustersVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: scopeClustersConfigMapName(agent)},
+					Items:                []corev1.KeyToPath{{Key: scopeClustersDataKey, Path: scopeClustersDataKey}},
+					Optional:             ptr.To(true),
+					DefaultMode:          ptr.To(int32(0444)),
+				},
+			},
 		})
 	}
+	// The Hermes cron yield list, only while Off is in effect.
+	vols = append(vols, hermesCronVolumes(agent)...)
 	return vols
 }
 

@@ -463,7 +463,9 @@ func TestExpire_EndsOpenWatchesWith410(t *testing.T) {
 	if c := s.Counts(); c.Expired != 2 || c.Watches != 3 || c.WatchLists != 1 {
 		t.Errorf("counts = %+v; want 2 expired, 3 watches, 1 watch-list", c)
 	}
-	if s.ResourceVersion() != strconv.Itoa(small.Nodes+small.Pods+small.Events+1) {
+	// The Namespaces the Pods and Events live in are objects too, so they
+	// count toward the version beside the three sized kinds.
+	if s.ResourceVersion() != strconv.Itoa(small.Nodes+small.Pods+small.Events+namespaceCount+1) {
 		t.Errorf("version after Expire = %s", s.ResourceVersion())
 	}
 }
@@ -604,9 +606,9 @@ func TestUnknownPathIs404(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = client.Get().AbsPath("/api/v1/namespaces/team-0/events").Do(context.Background()).Error()
+	err = client.Get().AbsPath("/api/v1/namespaces/team-0/widgets").Do(context.Background()).Error()
 	if !apierrors.IsNotFound(err) {
-		t.Fatalf("namespaced path: %v, want 404", err)
+		t.Fatalf("unknown resource path: %v, want 404", err)
 	}
 }
 
@@ -675,8 +677,8 @@ func TestRefusalsAreStatuses(t *testing.T) {
 		t.Errorf("counts after the refusals: %+v, want no 410 and no list served", s.Counts())
 	}
 	_, err := client.CoreV1().Events("team-0").Create(ctx, &corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "x"}}, metav1.CreateOptions{})
-	if !apierrors.IsNotFound(err) {
-		t.Errorf("create on a namespaced path: %v, want 404", err)
+	if !apierrors.IsMethodNotSupported(err) {
+		t.Errorf("create on a namespaced path: %v, want 405", err)
 	}
 	for name, req := range map[string]*http.Request{
 		"POST on a resource":          mustRequest(t, http.MethodPost, s.URL+eventsPath, "{}"),

@@ -97,6 +97,14 @@ each entry of `spec.egress` is a Substrate `EgressRule`, that a header can take 
 that a task binds one `Gateway` through `spec.gateway` ([AX manifests][ax-gateway]); for the fields
 under `actorJwt` it points to Substrate's guide, which is where the ones here come from.
 
+The rule injects a token; the proxy admits it only for an actor of a listed atespace. The
+`Gateway`'s `metadata.atespace` must therefore be one of `--jwt-allowed-partitions`: AX's guide
+says the bound `Gateway` must exist in the task's atespace ([binding a gateway][ax-binding]), so a
+task that binds this one is an actor of that atespace, and the proxy answers an actor of an
+unlisted one `401`. The example uses `team-a`: it is the `Gateway`'s atespace in `ax-gateway.yaml`
+and one of the two listed in `proxy.yaml`. Substrate's form of the rule carries no atespace or
+namespace; there it is the atespace of the actor whose policy holds the rule that must be listed.
+
 The Service listens on port 443, the port an `https` rule matches when it lists none. The hostname
 is the Service's `.svc.cluster.local` name, the form AX's guide uses for a service inside the
 cluster. Use that one name in the rule, in the kubeconfig and in the proxy's certificate.
@@ -106,7 +114,7 @@ cluster. Use that one name in the rule, in the kubeconfig and in the proxy's cer
 `token: placeholder` gives `kubectl` an `Authorization` header for the gateway to replace: the
 gateway discards the value the actor sent. `certificate-authority` is the egress trust bundle,
 because the actor's TLS connection ends at the gateway ([egress trust bundle][egress-trust]); the
-path in the file is where AX's sandbox contract mounts it.
+path in the file is where an AX sandbox has it ([outbound TLS and credentials][ax-sandbox]).
 
 A request to a host no rule allows is refused by the gateway and never reaches the proxy. The
 placeholder reaches the proxy only when a rule allows the proxy's host without the
@@ -125,7 +133,8 @@ fails the request itself, so the proxy never sees it.
 - the NetworkPolicy's selectors, when the egress gateway does not run in `ate-system` with the
   pod label `app: atenet-egress`;
 - the `shared-readonly` namespace and the RoleBinding in it, to grant what actors may read;
-- the `atespace` in `ax-gateway.yaml`.
+- the `atespace` in `ax-gateway.yaml`, with the atespace of the tasks that bind the `Gateway`. It
+  must be one of the atespaces in `--jwt-allowed-partitions`.
 
 The two projected volumes need Kubernetes features that are off by default before 1.37
 ([feature gates](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/)):
@@ -190,8 +199,10 @@ stand-in issuer. It has not been run against a Substrate or AX installation.
   gateway does when it cannot inject, origins signed by a private CA.
 - Agent Substrate, [egress trust bundle][egress-trust]: the CA an actor trusts for connections
   through the gateway.
-- AX, [writing manifests][ax-gateway]: the `Gateway`, `spec.egress`, `actorJwt`, the trust
-  bundle's path, hostnames inside the cluster.
+- AX, [writing manifests][ax-gateway]: the `Gateway`, `metadata.atespace`, `spec.egress`,
+  `actorJwt`, that a bound `Gateway` is in the task's atespace, hostnames inside the cluster.
+- AX, [inside the sandbox][ax-sandbox]: the trust bundle's path, in the table "Outbound TLS and
+  credentials".
 - AX, [networking][ax-networking]: a task's actor is named after the task.
 - Agent Substrate, [ate-controller.yaml][ate-controller]: the selector the issuer's trust bundle
   is mounted with.
@@ -205,5 +216,7 @@ stand-in issuer. It has not been run against a Substrate or AX installation.
 [egress-injection-ca]: https://github.com/agent-substrate/substrate/blob/v1.1.0/docs/guides/egress-credential-injection.md#origins-signed-by-a-private-ca
 [egress-trust]: https://github.com/agent-substrate/substrate/blob/v1.1.0/docs/guides/egress-trust-bundle.md
 [ax-gateway]: https://github.com/google/ax/blob/v0.4.0/docs/manifests.md#gateway
+[ax-binding]: https://github.com/google/ax/blob/v0.4.0/docs/manifests.md#binding-a-gateway
+[ax-sandbox]: https://github.com/google/ax/blob/v0.4.0/docs/sandbox.md#outbound-tls-and-credentials
 [ax-networking]: https://github.com/google/ax/blob/v0.4.0/docs/networking.md
 [ate-controller]: https://github.com/agent-substrate/substrate/blob/v1.1.0/manifests/ate-install/ate-controller.yaml

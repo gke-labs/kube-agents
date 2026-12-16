@@ -1030,7 +1030,7 @@ func (g *Gateway) scopeHoldsNoCluster() bool {
 	if !idx.current || !freshWithin(doc.ResolvedAt, now, idx.bound) {
 		return false
 	}
-	listing, known := g.resolvedClusters(doc)
+	listing, known, _ := g.resolvedClusters(doc)
 	if !known {
 		return false
 	}
