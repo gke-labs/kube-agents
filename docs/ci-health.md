@@ -556,8 +556,8 @@ not pool jobs but the validated-capabilities lane's weekly jobs, each grading th
 their record is their logs bucket and nothing else reads a failed build of them. The lane's publish job,
 `ci-kube-agents-validated-capabilities-publish`, writes the lane's list; its only reader is the next
 release's packaging, which warns and ships without it. It is red, and writes nothing, until all six jobs'
-newest builds name the release it would publish; its error names each job behind, which a Rerun of that job
-or its next weekly build clears. Another,
+newest builds name the release it would publish; its error names each job behind. The next weekend's builds clear it; a weekday Rerun grades
+the newest GA release, so Rerun all six rather than only the jobs behind. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
 and publishes no dashboard data, so nothing else reads a failed build of it either. The Slack lane's nightly,
 `ci-kube-agents-eval-nightly-slack`, is not watched here: its own Prow job is advisory (its cases never red it), and `staging-promotion-pipeline.yml` (`step-3c-check-slack-canary`) gates staging promotion on its last 3 distinct UTC nights being green. `scripts/eval_dashboard/periodics.py` lists them in `WATCHED`, one entry
