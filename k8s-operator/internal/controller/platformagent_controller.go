@@ -1403,7 +1403,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// (schedule_runners.go), before any step that can fail or park the pass:
 	// a schedule reconcile reads it, and must not find a list that left out a
 	// gateway, or kept one whose agent is gone.
-	if err := r.reconcileScheduleRunners(ctx, instance.Namespace); err != nil {
+	if err := r.syncScheduleRunners(ctx, instance); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -1678,6 +1678,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
+	// The agent image's Hermes cron off-switch, before the render copy: the
+	// agent container's builder reads what it records
+	// (platformagent_hermes_cron.go).
+	if err := r.reconcileHermesCron(ctx, instance, resolveAgentImage(instance.Spec.Deployment, defaultPlatformAgentImage())); err != nil {
+		return ctrl.Result{}, err
+	}
 	// The per-tier identity switch, before the render copy: the gateway, broker
 	// and kube-proxy builders read the activation it records
 	// (platformagent_tier_identity.go).
@@ -2260,13 +2266,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // usageStatusRequeue is how soon the steady-state requeue has to fire for the
 // pruned-status probe: the interval while a record is held for this CR, the
 // whole usage block's, status.busReplicas', status.inference's,
-// status.observedVersion's, status.universeDomain's, status.sizing's, or, on
-// the session route, status.effectiveSessionCap's (sessionCapStatusPruned) or
+// status.observedVersion's, status.universeDomain's, status.sizing's,
+// status.hermesCron's (hermesCronPruned), or, on the session route,
+// status.effectiveSessionCap's (sessionCapStatusPruned) or
 // status.effectiveWarmSessions' (sessionWarmStatusPruned). With no record it
 // returns the secret re-read's interval, the ceiling the caller already
 // applies, so the min it feeds leaves the caller's value alone.
 func (r *PlatformAgentReconciler) usageStatusRequeue(agent *agentv1alpha1.PlatformAgent) time.Duration {
-	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) {
+	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) {
 		return usageStatusReprobeInterval
 	}
 	return secretEnvReprobeInterval
@@ -2300,7 +2307,13 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		// first (its deletion timestamp leaves it out), so no run-now
 		// exemption outlives the agent; the last agent's pass deletes it.
 		if err := r.reconcileScheduleRunners(ctx, agent.Namespace); err != nil {
-			return ctrl.Result{}, err
+			// The CRD unserved or the grant missing never holds a deletion:
+			// there is no list to keep in place.
+			var blocked *scheduleRunnersBlockedError
+			if !goerrors.As(err, &blocked) {
+				return ctrl.Result{}, err
+			}
+			logf.FromContext(ctx).Error(err, "the ScheduleRunners list can't be written; deletion carries on")
 		}
 		// The self-check stops probing this agent's namespace and its profile
 		// namespace: once the agent is gone their RoleBindings may go too, and
@@ -5824,6 +5837,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 		a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap) &&
 		scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
 		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition) &&
+		tierPermissionsConditionCurrent(agent, a2a.tierPermissions) &&
 		builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
 		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
 		gatewayElectedConditionCurrent(agent, gatewayElectedImage(agent, a2a.gatewayElected)) {
@@ -5847,6 +5861,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			a2aIdentityMapAppliedConditionCurrent(live, a2a.calloutMap) &&
 			scopeResolvedConditionCurrent(live, a2a.scopeCondition) &&
 			scopeClustersListedConditionCurrent(live, a2a.scopeClustersCondition) &&
+			tierPermissionsConditionCurrent(live, a2a.tierPermissions) &&
 			builtinSchedulesConditionCurrent(live, a2a.builtinSchedulesCondition) &&
 			(r.busReplicasStatusPruned(agent) || live.Status.BusReplicas == agent.Status.BusReplicas) &&
 			gatewayElectedConditionCurrent(live, gatewayElectedImage(live, a2a.gatewayElected))
@@ -5872,6 +5887,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
+	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
 	setGatewayElectedCondition(agent, gatewayElectedImage(agent, a2a.gatewayElected), now)
 	writtenBusReplicas, wroteBusMigration := agent.Status.BusReplicas, agent.Status.BusMigration != nil
@@ -6433,6 +6449,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	identityMapAppliedUnchanged := a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap)
 	scopeResolvedUnchanged := scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
 		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition)
+	tierPermissionsUnchanged := tierPermissionsConditionCurrent(agent, a2a.tierPermissions)
 	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition)
 	gatewayElected := gatewayElectedImage(agent, a2a.gatewayElected)
 	gatewayElectedUnchanged := gatewayElectedConditionCurrent(agent, gatewayElected)
@@ -6526,7 +6543,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		a2aGatewayUnchanged &&
 		busProvisionedUnchanged && profileSupervisorFormUnchanged &&
 		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
-		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aBusImageHeldUnchanged && a2aBusVersionUnchanged && a2aProvisionRetryingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && builtinSchedulesUnchanged &&
+		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aBusImageHeldUnchanged && a2aBusVersionUnchanged && a2aProvisionRetryingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && tierPermissionsUnchanged && builtinSchedulesUnchanged &&
 		gatewayElectedUnchanged &&
 		dataVolumeExpansionUnchanged &&
 		existingCond != nil && existingCond.Status == condStatus && existingCond.Reason == condReason && existingCond.Message == condMsg &&
@@ -6631,6 +6648,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
+	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
 	setGatewayElectedCondition(agent, gatewayElected, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)

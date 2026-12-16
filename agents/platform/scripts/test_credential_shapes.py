@@ -713,6 +713,36 @@ def finishes_within(seconds, call, *args):
     return child.exitcode == 0
 
 
+def scales_linearly(call, text, *args, deadline=30.0, max_ratio=8.0, repetitions=3):
+    """Whether `call(*args, text)` takes time linear in `text`: the full text against a
+    quarter of it, in the same process, each timed best of `repetitions`.
+
+    A ratio, not a wall-clock bound, so a loaded runner slows both runs alike
+    and the answer stays the same (#9809). The two sizes are timed in turn,
+    not in two blocks, so a burst of load lands on both. Linear is about 4
+    and quadratic about 16; `max_ratio` sits between them. A call that doesn't
+    finish within `deadline` fails first, in a child process
+    (`finishes_within`), so a quadratic regression on the full text fails by
+    name rather than running on. `text` must be four copies of its quarter, a
+    run of one repeated unit, so the quarter is the same text, shorter.
+    """
+    quarter = text[: len(text) // 4]
+    assert quarter * 4 == text, "scales_linearly needs a text that is four copies of its quarter"
+    if not finishes_within(deadline, call, *args, text):
+        return False
+
+    def timed(sample):
+        started = time.perf_counter()
+        call(*args, sample)
+        return time.perf_counter() - started
+
+    full, part = [], []
+    for _ in range(repetitions):
+        full.append(timed(text))
+        part.append(timed(quarter))
+    return min(full) / min(part) < max_ratio
+
+
 # Text that takes many starts of the JWT shape, near the broker's 4 MiB output
 # cap: a run of prefixes with no `.`, prefixes each with a short first segment
 # and a `.`, prefixes glued to a letter (whose boundary fails), and a JSON
@@ -772,7 +802,26 @@ class LinearJwtShapeTest(unittest.TestCase):
         text = JWT_ADVERSARIAL_RUNS[0]
         for name, redact in (("log", cs.redact_counted), ("tool output", cs.redact_tool_output_counted)):
             with self.subTest(form=name):
-                self.assertTrue(finishes_within(8.0, redact, text), "not linear")
+                self.assertTrue(scales_linearly(redact, text), "not linear")
+
+
+class ScalesLinearlyTest(unittest.TestCase):
+    """`scales_linearly` tells a quadratic call from a linear one by the ratio alone,
+    well inside its deadline (#9809)."""
+
+    @staticmethod
+    def linear(text):
+        return sum(1 for _ in text)
+
+    @staticmethod
+    def quadratic(text):
+        return sum(text.count(text[i]) for i in range(len(text)))
+
+    def test_a_linear_call_passes_and_a_quadratic_one_fails(self) -> None:
+        # Big enough that each timing is a tenth of a second or more, so
+        # scheduler noise on a loaded runner doesn't decide the ratio.
+        self.assertTrue(scales_linearly(self.linear, "ab" * 2_000_000))
+        self.assertFalse(scales_linearly(self.quadratic, "ab" * 2_000))
 
 
 class JwtOverlapTest(unittest.TestCase):

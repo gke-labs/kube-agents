@@ -1162,6 +1162,9 @@ spec:
   {{- if hasKey . "unattendedWrites" }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.unattendedWrites" "path" (list "schedules") "field" "unattendedWrites") }}
   {{- end }}
+  {{- if hasKey . "hermesCron" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.hermesCron" "path" (list "schedules") "field" "hermesCron") }}
+  {{- end }}
   schedules:
     {{- toYaml . | nindent 4 }}
   {{- end }}

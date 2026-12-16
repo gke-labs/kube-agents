@@ -5483,6 +5483,14 @@ class RouteTableTest(unittest.TestCase):
             sorted({*BROKER_VERBS, *COLLABORATION_VERBS}),
         )
 
+    def test_the_reads_of_a_proposals_states_have_no_route(self):
+        # Reads of an adapter for the rule of an unattended write, not verbs.
+        for read in ("branch_proposals", "proposal_armed_states"):
+            verb = read.replace("_", "-")
+            with self.subTest(read=read):
+                self.assertNotIn(verb, route_table(self.broker))
+                self.assertNotIn(verb, vcs_broker.VCS_VERBS)
+
     def test_every_route_is_bound_to_the_broker(self):
         for verb, handler in route_table(self.broker).items():
             with self.subTest(verb=verb):
@@ -6521,6 +6529,35 @@ class DeclaredIntentRecordTest(unittest.TestCase):
             with self.assertRaises(declared_intent_search.UnsafeArchive):
                 broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
         self.assertEqual([], list(self.scratch.iterdir()))
+
+
+class ProposalStateRefusedTest(unittest.TestCase):
+    """The class of a refusal of the proposal rule of an unattended write."""
+
+    def test_it_is_a_refusal_of_the_broker_with_a_code_of_its_own(self):
+        reason = "proposal 7 has an approving review"
+        refusal = vcs_broker.ProposalStateRefused(reason)
+        # The HTTP layer answers `ProposalNotOurs` 403 under its own rule.
+        self.assertIsInstance(refusal, vcs_broker.ProposalNotOurs)
+        # Not the class that a caller reads as "this forge has nowhere to ask".
+        self.assertNotIsInstance(refusal, providers.ForgeUnsupported)
+        self.assertEqual(403, refusal.status)
+        self.assertEqual("PROPOSAL_STATE_REFUSED", refusal.fields["code"])
+        self.assertIn(reason, str(refusal))
+
+    def test_each_refusal_of_the_broker_has_another_code(self):
+        classes, queue = [], [vcs_broker.ProposalNotOurs]
+        while queue:
+            cls = queue.pop()
+            classes.append(cls)
+            queue.extend(cls.__subclasses__())
+        self.assertIn(vcs_broker.ProposalStateRefused, classes)
+        codes = [cls.code for cls in classes]
+        self.assertEqual(len(codes), len(set(codes)), codes)
+        # An adapter that cannot read a state raises with a code that no
+        # refusal of the broker has.
+        self.assertNotIn(providers.base.PROPOSAL_STATE_UNREAD_CODE, codes)
+
 
 if __name__ == "__main__":
     unittest.main()

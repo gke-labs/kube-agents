@@ -147,6 +147,9 @@ const (
 	// uses for generated name suffixes; decimalBase renders one as a number.
 	hashBase          = 36
 	decimalBase       = 10
+	nodeHexBase       = 16
+	nodeSuffixBits    = 16
+	podSuffixBits     = 64
 	imageDigestPrefix = "@sha256:"
 	containerIDPrefix = "containerd://"
 	// digestFormat renders four hashes as a 64-hex-digit SHA-256 digest.
@@ -219,11 +222,28 @@ var eventShapes = []eventShape{
 	{reason: "SuccessfulCreate", eventType: corev1.EventTypeNormal, component: "replicaset-controller", involvesOwner: true, message: "Created pod: %s", args: argsPod},
 }
 
-// Sizes is how many of each kind a fake cluster holds.
+// Sizes is how many of each kind a fake cluster holds. Zero values for
+// NodePools and Namespaces keep the original defaults (4 pools, 25 namespaces)
+// so callers that only set Nodes, Pods and Events generate byte-identical
+// objects. A zero Namespaces still serves the 25 default Namespace objects
+// when any namespaced kind is non-zero, and they count toward the server's
+// resource version.
 type Sizes struct {
-	Nodes  int
-	Pods   int
-	Events int
+	Nodes          int
+	Pods           int
+	Events         int
+	NodePools      int
+	Namespaces     int
+	Services       int
+	Deployments    int
+	ReplicaSets    int
+	StatefulSets   int
+	DaemonSets     int
+	Jobs           int
+	CronJobs       int
+	HPAs           int
+	PDBs           int
+	ResourceQuotas int
 }
 
 // Generator derives a cluster's objects from a seed and an index, so a fake
@@ -304,8 +324,22 @@ func (g *Generator) zone(i int) string {
 	return fmt.Sprintf(zoneFormat, zoneFirstSuffix+rune(i%zoneCount))
 }
 
+func (g *Generator) effectiveNodePoolCount() int {
+	if g.sizes.NodePools > 0 {
+		return g.sizes.NodePools
+	}
+	return nodePoolCount
+}
+
+func (g *Generator) effectiveNamespaceCount() int {
+	if g.sizes.Namespaces > 0 {
+		return g.sizes.Namespaces
+	}
+	return namespaceCount
+}
+
 func (g *Generator) nodePool(i int) string {
-	return fmt.Sprintf(nodePoolFormat, i%nodePoolCount)
+	return fmt.Sprintf(nodePoolFormat, i%g.effectiveNodePoolCount())
 }
 
 // salt is a per-cluster constant for kind, folded into the per-object part
@@ -317,19 +351,39 @@ func (g *Generator) salt(kind string) uint64 { return g.hash(kind, 0, hashFieldS
 // hash, and the index folded with the cluster's salt, distinct for every
 // Node of a cluster under 65,536.
 func (g *Generator) NodeName(i int) string {
-	return fmt.Sprintf(nodeNameFormat, g.nodePool(i), low32(g.hash(hashKindNode, i%nodePoolCount, hashFieldName)), low16(index(i))^low16(g.salt(hashKindNode)))
+	pools := g.effectiveNodePoolCount()
+	return fmt.Sprintf(nodeNameFormat, g.nodePool(i), low32(g.hash(hashKindNode, i%pools, hashFieldName)), low16(index(i))^low16(g.salt(hashKindNode)))
+}
+
+// NodeIndex decodes a generated Node name back to its index.
+func (g *Generator) NodeIndex(name string) (int, bool) {
+	dash := strings.LastIndex(name, nameIndexSeparator)
+	if dash < 0 || dash == len(name)-1 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(name[dash+1:], nodeHexBase, nodeSuffixBits)
+	if err != nil {
+		return 0, false
+	}
+	idx := int(uint16(v) ^ low16(g.salt(hashKindNode)))
+	if idx < 0 || idx >= g.sizes.Nodes || g.NodeName(idx) != name {
+		return 0, false
+	}
+	return idx, true
 }
 
 func (g *Generator) namespace(i int) string {
-	return fmt.Sprintf(namespaceFormat, i%namespaceCount)
+	return fmt.Sprintf(namespaceFormat, i%g.effectiveNamespaceCount())
 }
 
 func (g *Generator) workload(i int) string {
-	return fmt.Sprintf(workloadFormat, workloadPrefix, (i/namespaceCount)%workloadsPerNamespace)
+	nsCount := g.effectiveNamespaceCount()
+	return fmt.Sprintf(workloadFormat, workloadPrefix, (i/nsCount)%workloadsPerNamespace)
 }
 
 func (g *Generator) replicaSet(i int) (name string, uid types.UID) {
-	index := i % (namespaceCount * workloadsPerNamespace)
+	nsCount := g.effectiveNamespaceCount()
+	index := i % (nsCount * workloadsPerNamespace)
 	hash := strconv.FormatUint(g.hash(hashKindReplicaSet, index, hashFieldTemplate), hashBase)
 	if len(hash) > podTemplateHashLength {
 		hash = hash[:podTemplateHashLength]
@@ -345,6 +399,27 @@ func (g *Generator) PodName(i int) (name, namespace string) {
 	suffix := strconv.FormatUint((index(i)^g.salt(hashKindPod))&podSuffixMask, hashBase)
 	suffix = strings.Repeat(podSuffixPad, podSuffixLength-len(suffix)) + suffix
 	return fmt.Sprintf(podNameFormat, rs, suffix), g.namespace(i)
+}
+
+// PodIndex decodes a generated Pod name back to its index.
+func (g *Generator) PodIndex(name string) (int, bool) {
+	dash := strings.LastIndex(name, nameIndexSeparator)
+	if dash < 0 || dash == len(name)-1 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(name[dash+1:], hashBase, podSuffixBits)
+	if err != nil || v > podSuffixMask {
+		return 0, false
+	}
+	idx := int((v ^ g.salt(hashKindPod)) & podSuffixMask)
+	if idx < 0 || idx >= g.sizes.Pods {
+		return 0, false
+	}
+	podName, _ := g.PodName(idx)
+	if podName != name {
+		return 0, false
+	}
+	return idx, true
 }
 
 func (g *Generator) podIP(i int) string {

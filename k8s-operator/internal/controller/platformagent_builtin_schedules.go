@@ -166,7 +166,7 @@ const (
 )
 
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
-func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
+func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 	return []builtinSchedule{{
 		Name:         complianceAuditCanaryName,
 		Canary:       true,
@@ -207,7 +207,7 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Prompt:                upgradeRetroCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
-	}}
+	}, feedbackPromptRow(agent)}
 }
 
 func ptrInt64(v int64) *int64 { return &v }

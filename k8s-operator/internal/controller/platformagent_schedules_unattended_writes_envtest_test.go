@@ -652,10 +652,14 @@ func TestAnOverrideEntryRequiresSuspend(t *testing.T) {
 			t.Errorf("version %d: an override entry has the keys %v, want [name suspend]: a new key needs the rollback tests of this file", i, properties)
 		}
 		// The keys of spec.schedules: a new one needs the rollback tests of
-		// this file too.
+		// this file too. hermesCron (#5625) is a scalar switch, not a list of
+		// this kind: it acts only on the agent image's Hermes cron and suspends
+		// or resumes no AgentSchedule, and its rollback tests are
+		// TestAnOlderCRDPrunesHermesCronEnvtest and the cases in
+		// platformagent_hermes_cron_test.go.
 		schedules := slices.Sorted(maps.Keys(spec["properties"].(map[string]any)["schedules"].(map[string]any)["properties"].(map[string]any)))
-		if !slices.Equal(schedules, []string{"destinations", "overrides", "suspendAll", unattendedListField}) {
-			t.Errorf("version %d: spec.schedules has the keys %v, want [destinations overrides suspendAll %s]: a new key needs the rollback tests of this file", i, schedules, unattendedListField)
+		if !slices.Equal(schedules, []string{"destinations", "hermesCron", "overrides", "suspendAll", unattendedListField}) {
+			t.Errorf("version %d: spec.schedules has the keys %v, want [destinations hermesCron overrides suspendAll %s]: a new key needs the rollback tests of this file", i, schedules, unattendedListField)
 		}
 	}
 }
