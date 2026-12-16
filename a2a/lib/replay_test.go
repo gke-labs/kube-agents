@@ -78,6 +78,7 @@ func deleteLastMsg(t *testing.T, url, stream, subject string) {
 // TasksGet must terminate when messages behind the snapshotted horizon are
 // gone, folding what remains instead of blocking forever.
 func TestTasksGet_HorizonDeleted(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	c := replayFixture(t, clientURL(s), "task-hd", []TaskState{StateSubmitted, StateWorking, StateInputRequired})
@@ -111,6 +112,7 @@ func TestTasksGet_HorizonDeleted(t *testing.T) {
 
 // TasksGet must honor the caller's context even while the iterator is blocked.
 func TestTasksGet_ContextCanceled(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	c := replayFixture(t, clientURL(s), "task-cc", []TaskState{StateSubmitted})
@@ -144,6 +146,7 @@ func TestTasksGet_ContextCanceled(t *testing.T) {
 // reaching the fold, and a post-creation read failure cannot be staged
 // deterministically against an embedded server.
 func TestTasksGetOpened_ReportsWhetherTheReadOpenedAConsumer(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	c := replayFixture(t, clientURL(s), "task-fo", []TaskState{StateSubmitted})
@@ -168,6 +171,7 @@ func TestTasksGetOpened_ReportsWhetherTheReadOpenedAConsumer(t *testing.T) {
 // for the task: unparseable bytes and non-event kinds are skipped in replay,
 // the same way the live path terms poison instead of dying.
 func TestTasksGet_SkipsPoisonEvents(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	c := replayFixture(t, clientURL(s), "task-po", []TaskState{StateSubmitted, StateWorking})
@@ -233,6 +237,7 @@ func TestTasksGet_SkipsPoisonEvents(t *testing.T) {
 // A task with no events in the retention window is TaskNotFound, not an empty
 // shell indistinguishable from a broken task.
 func TestTasksGet_UnknownTask(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	ctx := testCtx(t)
@@ -252,6 +257,7 @@ func TestTasksGet_UnknownTask(t *testing.T) {
 // An event whose payload names a different task than its envelope must not
 // fold silently into this task.
 func TestFoldTask_PayloadTaskIDMismatch(t *testing.T) {
+	t.Parallel()
 	origin, err := NewMessageEnvelope(Party{Session: "chatops"}, "task-mm", "ctx-mm", "corr-mm",
 		validMessagePayload())
 	if err != nil {
@@ -278,6 +284,7 @@ func TestFoldTask_PayloadTaskIDMismatch(t *testing.T) {
 // gateway's read route, after a lost record write) needs the executor's
 // reason and needs to know whether the executor or the supervisor ended it.
 func TestTasksGet_CarriesTheTerminalsMessageAndSubject(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	const taskID = "task-final-msg"
@@ -342,6 +349,7 @@ func TestTasksGet_CarriesTheTerminalsMessageAndSubject(t *testing.T) {
 // server's timestamp on the terminal's message, not the envelope's own ts,
 // which the publisher wrote and can set to anything.
 func TestTasksGetTerminal_TimesTheTerminalByTheServer(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	const taskID = "task-final-at"

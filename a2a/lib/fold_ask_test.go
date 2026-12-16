@@ -11,6 +11,7 @@ import (
 // update that moves the task on clears it, so a resumed or finished task
 // never reports a question it is no longer waiting on.
 func TestTheFoldKeepsTheAskOfAPausedTaskUntilItMovesOn(t *testing.T) {
+	t.Parallel()
 	const taskID = "task-ask"
 	status := func(state TaskState, text string, final bool) *Envelope {
 		t.Helper()

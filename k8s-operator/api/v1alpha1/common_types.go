@@ -3347,6 +3347,11 @@ type AgentStatus struct {
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
+	// HermesCron is what the operator last observed of the agent image's
+	// Hermes cron (spec.schedules.hermesCron, #5625).
+	// +optional
+	HermesCron *HermesCronStatus `json:"hermesCron,omitempty"`
+
 	// TierIdentity is what the operator last observed of the per-tier
 	// identity switch (spec.security.tierIdentity). Absent while the switch is
 	// unset.
@@ -3633,11 +3638,10 @@ type BusMigrationStatus struct {
 	// +optional
 	Message string `json:"message,omitempty"`
 
-	// SettleTime is how long the one to three restore waited, from raising
-	// the last restored stream to three replicas, for every stream's replicas
-	// to be current and every restored durable consumer to answer from its
-	// leader, as a Go duration ("1.2s"). Set when a restore that succeeded
-	// reports it.
+	// SettleTime is the total post-raise wait across the one to three restore
+	// for each stream's replicas to be current at or above its snapshot's last
+	// sequence and its restored durable consumers to answer from their leaders,
+	// as a Go duration ("1.2s"). Set when a restore that succeeded reports it.
 	// +optional
 	SettleTime string `json:"settleTime,omitempty"`
 
@@ -4503,6 +4507,24 @@ type SessionWorkerSpec struct {
 	// +kubebuilder:validation:Enum=core-agent;claude-code
 	// +optional
 	Type string `json:"type,omitempty"`
+}
+
+// HermesCronStatus is the agent image's Hermes cron, as the operator last saw it.
+type HermesCronStatus struct {
+	// LastImage is the platform agent image the operator last rendered for
+	// this agent while that image carried Hermes cron. The release that removes Hermes cron holds the agent on it
+	// while jobs still run there.
+	// +optional
+	LastImage string `json:"lastImage,omitempty"`
+
+	// OffSinceGeneration is the generation at which spec.schedules.hermesCron
+	// Disabled took effect, cleared when it is Enabled or removed.
+	// +optional
+	OffSinceGeneration int64 `json:"offSinceGeneration,omitempty"`
+
+	// Yielded is how many Hermes cron jobs yield to a built-in AgentSchedule.
+	// +optional
+	Yielded int32 `json:"yielded,omitempty"`
 }
 
 // TierIdentityStatus is the per-tier identity switch's observed state.

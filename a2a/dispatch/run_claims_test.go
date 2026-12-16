@@ -45,7 +45,7 @@ func claimedEnv(t *testing.T, profile, taskID, capKey, claims string, params map
 func TestAdmissionForwardsTheRunClaimsToTheVerifier(t *testing.T) {
 	d, v, snap, prof, hk := triggerAdmission(t)
 	del := &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-a", interactiveClaims+`,"scheduledRun":`+scheduledRunJSON, clusterParams)}
-	adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+	adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 	if err != nil || ref != nil {
 		t.Fatalf("admit: refusal %+v, err %v", ref, err)
 	}
@@ -61,7 +61,7 @@ func TestAdmissionForwardsTheRunClaimsToTheVerifier(t *testing.T) {
 
 	// None in the block: the verifier is asked with none and none is handed on.
 	d2, v2, snap2, prof2, hk2 := triggerAdmission(t)
-	adm2, ref2, err := d2.admit(context.Background(), &envDelivery{env: submissionEnv(t, "tse", "task-1", "cap-a", clusterParams)}, snap2, prof2, hk2, time.Now())
+	adm2, ref2, err := d2.admit(context.Background(), quietLog(), &envDelivery{env: submissionEnv(t, "tse", "task-1", "cap-a", clusterParams)}, snap2, prof2, hk2, time.Now())
 	if err != nil || ref2 != nil {
 		t.Fatalf("admit without claims: refusal %+v, err %v", ref2, err)
 	}
@@ -77,6 +77,7 @@ func TestAdmissionForwardsTheRunClaimsToTheVerifier(t *testing.T) {
 // is admitted, and nothing of the claims is handed on. A missing or
 // unchecked claim never turns into interactive or a requester.
 func TestUncheckedRunClaimsAreNeverHandedOn(t *testing.T) {
+	t.Parallel()
 	for name, claims := range map[string]string{
 		"interactive human":  interactiveClaims,
 		"requester alone":    `"requester":` + requesterJSON,
@@ -88,7 +89,7 @@ func TestUncheckedRunClaimsAreNeverHandedOn(t *testing.T) {
 	} {
 		d, v, snap, prof, hk := triggerAdmission(t)
 		v.uncheckedClaims = true
-		adm, ref, err := d.admit(context.Background(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-a", claims, clusterParams)}, snap, prof, hk, time.Now())
+		adm, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-a", claims, clusterParams)}, snap, prof, hk, time.Now())
 		if err != nil || ref != nil {
 			t.Fatalf("%s: an older verifier's permit refused the task: refusal %+v, err %v", name, ref, err)
 		}
@@ -99,7 +100,7 @@ func TestUncheckedRunClaimsAreNeverHandedOn(t *testing.T) {
 	// Checked, a claim the block lacks stays absent: scheduledRun alone
 	// never brings a requester or interactive with it.
 	d, _, snap, prof, hk := triggerAdmission(t)
-	adm, ref, err := d.admit(context.Background(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-a", `"scheduledRun":`+scheduledRunJSON, clusterParams)}, snap, prof, hk, time.Now())
+	adm, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-a", `"scheduledRun":`+scheduledRunJSON, clusterParams)}, snap, prof, hk, time.Now())
 	if err != nil || ref != nil {
 		t.Fatalf("admit: refusal %+v, err %v", ref, err)
 	}
@@ -111,6 +112,7 @@ func TestUncheckedRunClaimsAreNeverHandedOn(t *testing.T) {
 // Malformed run claims are refused at admission, never read as none, and
 // the verifier is never asked.
 func TestMalformedRunClaimsAreRefusedAtAdmission(t *testing.T) {
+	t.Parallel()
 	for name, claims := range map[string]string{
 		"a bad requester":        `"requester":{"backend":"slack","subject":"alice"}`,
 		"interactive a string":   `"interactive":"true"`,
@@ -122,7 +124,7 @@ func TestMalformedRunClaimsAreRefusedAtAdmission(t *testing.T) {
 		"requester not a object": `"requester":"slack"`,
 	} {
 		d, v, snap, prof, hk := triggerAdmission(t)
-		_, ref, err := d.admit(context.Background(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-a", claims, clusterParams)}, snap, prof, hk, time.Now())
+		_, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-a", claims, clusterParams)}, snap, prof, hk, time.Now())
 		if err != nil || ref == nil || ref.reason != ReasonVerifierRefused || ref.detail != "the authority block's run claims are not well-formed" {
 			t.Errorf("%s: refusal %+v, err %v; want the run-claims refusal", name, ref, err)
 		}
@@ -136,11 +138,12 @@ func TestMalformedRunClaimsAreRefusedAtAdmission(t *testing.T) {
 // again: a permit for one set of claims is never stretched over another.
 // A reused permit hands on the claims only if the verifier checked them.
 func TestARetryClaimingOtherRunClaimsIsCheckedAgain(t *testing.T) {
+	t.Parallel()
 	d, v, snap, prof, hk := triggerAdmission(t)
 	now := time.Now()
 	admit := func(claims string) admitted {
 		t.Helper()
-		adm, ref, err := d.admit(context.Background(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-a", claims, clusterParams)}, snap, prof, hk, now)
+		adm, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-a", claims, clusterParams)}, snap, prof, hk, now)
 		if err != nil || ref != nil {
 			t.Fatalf("admit: refusal %+v, err %v", ref, err)
 		}
@@ -171,7 +174,7 @@ func TestARetryClaimingOtherRunClaimsIsCheckedAgain(t *testing.T) {
 	d2, v2, snap2, prof2, hk2 := triggerAdmission(t)
 	v2.uncheckedClaims = true
 	for range 2 {
-		adm, ref, err := d2.admit(context.Background(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-a", interactiveClaims, clusterParams)}, snap2, prof2, hk2, now)
+		adm, ref, err := d2.admit(context.Background(), quietLog(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-a", interactiveClaims, clusterParams)}, snap2, prof2, hk2, now)
 		if err != nil || ref != nil || adm.claims.any() {
 			t.Fatalf("unchecked: claims %+v, refusal %+v, err %v; want admitted with none", adm.claims, ref, err)
 		}
@@ -207,6 +210,7 @@ func claimsRun(t *testing.T, v Verifier, tier, kind, claims string, params map[s
 // Checked claims go on the credential-proxy token, and only there: the bus
 // credential carries none.
 func TestTheProxyTokenCarriesCheckedRunClaims(t *testing.T) {
+	t.Parallel()
 	w, pub, _, b := claimsRun(t, &fakeVerifier{}, "read", lib.SubmitKindTop, interactiveClaims, clusterParams)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v", ts)
@@ -229,6 +233,7 @@ func TestTheProxyTokenCarriesCheckedRunClaims(t *testing.T) {
 // claims: its proxy token carries none, and nothing reads it as interactive
 // or as a known requester.
 func TestAnOlderVerifiersPermitRunsWithoutTheClaims(t *testing.T) {
+	t.Parallel()
 	w, pub, _, b := claimsRun(t, &fakeVerifier{uncheckedClaims: true}, "read", lib.SubmitKindTop, interactiveClaims, clusterParams)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v; want the task run without the claims", ts)
@@ -247,6 +252,7 @@ func TestAnOlderVerifiersPermitRunsWithoutTheClaims(t *testing.T) {
 // credential, not interactive so not a claims-only one) drops its checked
 // claims, and says so by field name alone, never the requester's subject.
 func TestDroppedRunClaimsAreLoggedByName(t *testing.T) {
+	t.Parallel()
 	w, _, logs, b := claimsRun(t, &fakeVerifier{}, "read", lib.SubmitKindTop, `"requester":`+requesterJSON+`,"scheduledRun":`+scheduledRunJSON, nil)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v", ts)
@@ -283,7 +289,7 @@ func TestAChildClaimingInteractiveIsRefused(t *testing.T) {
 	v := &fakeVerifier{grantClaims: childGrant}
 	d.verifier = v
 	child := holdKey{"tse", "read", lib.SubmitKindChild, "task-1"}
-	adm, ref, err := d.admit(context.Background(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-ok", interactiveClaims, clusterParams)}, snap, prof, child, time.Now())
+	adm, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-ok", interactiveClaims, clusterParams)}, snap, prof, child, time.Now())
 	if err != nil || ref == nil || ref.reason != ReasonVerifierRefused || !strings.Contains(ref.detail, "interactive") {
 		t.Fatalf("refusal %+v, err %v; want the interactive claim refused", ref, err)
 	}
@@ -295,14 +301,14 @@ func TestAChildClaimingInteractiveIsRefused(t *testing.T) {
 	}
 	// A child claiming only its requester is asked about and admitted with it.
 	d.verifier = &fakeVerifier{grantClaims: map[string]capability.RunClaims{"cap-ok": {Requester: &testRequester}}}
-	adm, ref, err = d.admit(context.Background(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-ok", `"requester":`+requesterJSON, clusterParams)}, snap, prof, child, time.Now())
+	adm, ref, err = d.admit(context.Background(), quietLog(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-ok", `"requester":`+requesterJSON, clusterParams)}, snap, prof, child, time.Now())
 	if err != nil || ref != nil || adm.claims.interactive || adm.claims.requester == nil {
 		t.Fatalf("requester-only child: claims %+v, refusal %+v, err %v", adm.claims, ref, err)
 	}
 	// The interactive claims on a top task go to the verifier, which permits them.
 	d.verifier = v
 	top := holdKey{"tse", "read", lib.SubmitKindTop, "task-1"}
-	adm, ref, err = d.admit(context.Background(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-ok", interactiveClaims, clusterParams)}, snap, prof, top, time.Now())
+	adm, ref, err = d.admit(context.Background(), quietLog(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-ok", interactiveClaims, clusterParams)}, snap, prof, top, time.Now())
 	if err != nil || ref != nil || !adm.claims.interactive {
 		t.Fatalf("top task: claims %+v, refusal %+v, err %v", adm.claims, ref, err)
 	}

@@ -1,8 +1,11 @@
 # Telemetry and Log Shipping for Profile Pods
 
-> **STATUS: draft for a decision.** Four parts here ship: the adapter's per-tool line, with the
-> task id as its one task key ("The activity of a task"), the log read rule of "Who can read
-> these lines", the dispatcher's task counter ("The dispatcher's metrics port"), and the task spans of the gateway and the dispatcher ("Task spans"). This is the telemetry design for the epic
+> **STATUS: draft for a decision.** Six parts here ship: the adapter's per-tool line, with the
+> task keys and its label ("The activity of a task"), the task keys in the log lines of the
+> adapter, the dispatcher and the gateway ("The task keys"), the log read rule of "Who can read
+> these lines", the dispatcher's task counter ("The dispatcher's metrics port"), the task spans of the gateway and the dispatcher ("Task spans"), and the broker's
+> audit record with the task keys on each broker route that the profile role reaches (the row
+> "Credentialed calls"). This is the telemetry design for the epic
 > [#6526](https://github.com/gke-labs/kube-agents/issues/6526), for its group
 > [#6674](https://github.com/gke-labs/kube-agents/issues/6674). Each network rule, port and record
 > below needs the decision of the security approver before any code, and the approver confirms
@@ -17,10 +20,13 @@ has one row for each signal, says what profile work has today, and proposes the 
 ## What was checked
 
 Checked in the code on `main` at `be60d590d`, by the author and by a second read in a clean
-context: each statement about today's code in this document. Not checked: a running install,
+context: each statement about today's code in this document. The row "Credentialed calls" of
+"What profile work ships today" was checked again, in the code of the change that writes the
+broker's record on those routes. Not checked: a running install,
 apart from the reads of "The open fact"; the code of the `hermes_otel` plugin, which is not in
 this repository; the collector that GKE manages; whether the harness can write to the stderr of
-its container.
+its container. The rows "Log lines of the worker" and "Log lines of other parts", and what "The
+task keys" says is built, were checked again in the code on `main` at `adbfd8cfc`.
 
 ## What the platform agent's pod ships today
 
@@ -37,18 +43,18 @@ or a trace.
 
 ## What profile work ships today
 
-| Signal                    | What exists                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The pod                   | One container, `worker`, and init containers on some installs, in the namespace `<agent namespace>-profiles`. No sidecar. Its one port serves `/readyz` and `/healthz`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| The network               | The NetworkPolicy of the namespace permits no ingress. It permits egress only to DNS, the bus, the inference gateway and the broker, and to `kube-proxy` once it admits profile workers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| Log lines of the worker   | The worker adapter writes JSON lines on stderr. Most lines for a task have the key `task`. A script run writes one line with the script, the exit code and the time. Of the harness's stderr, the adapter keeps the last 2048 bytes, for a failure reason, and logs only three fixed-shape lines: a refused tool call, a model call sent again after a cut, and a model stream that ended in an error, with counts of what it had yielded and the last finish reason a chunk carried. Of the harness's stdout, the adapter logs the first 200 characters of each line that it cannot decode, under the key `line`.                                                                |
-| Log lines of other parts  | The dispatcher writes a line for each task with `profile`, `tier`, `kind` and `task`. The A2A gateway (below: the gateway) writes an ingress line and a task-end line with `taskId`. The key for the bus task has two names today: `task` (the adapter, the dispatcher) and `taskId` (the gateway, and two lines of the adapter). The `task_id` of the platform's tool records is the id of Hermes, not the bus task. The inference gateway writes a started and a finished line for each model call, keyed by LiteLLM's call ID, which a worker's model-call line logs as `gatewayCallId` ([the call log](../site/src/content/docs/concepts/inference-gateway.md#the-call-log)). |
-| Tool calls                | The adapter publishes the tool and its input as an `activity` artifact on the bus, at the start of a call, best effort. The bus gets no end event, no result and no duration. A script run publishes none. The gateway, the relay and the swarm tools read it.                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| How long the bus keeps it | The stream `TASKS` keeps at most 72 hours, 8 GiB and 4096 messages for each subject.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| The join key              | Each envelope has a `correlationId`, which the gateway makes once and each hop copies. [`spec-a2a-payloads.md`](spec-a2a-payloads.md) calls it authoritative. The envelope's `traceparent` carries W3C trace context: the gateway sets it on a profile task's submission ("Task spans").                                                                                                                                                                                                                                                                                                                                                                                          |
-| Traces                    | None from the pod (no worker imports the span package); the gateway and the dispatcher export task spans ("Task spans"), and the Claude harness runs with its own telemetry off. The inference gateway has metrics for each model call, and spans only where `litellm.otel` is on (off by default in the chart).                                                                                                                                                                                                                                                                                                                                                                  |
-| Metrics                   | None on the pod. The dispatcher's task counter is on its metrics port ("The dispatcher's metrics port"). The schedule controller counts runs and skips for each schedule. The gateway's task counter counts a delegation chain one time, under its root, so a delegated profile task has no count of its own.                                                                                                                                                                                                                                                                                                                                                                     |
-| Credentialed calls        | The profile role reaches five broker routes. The exec route and the Cloud API relay write an audit record: the tool, a label for the subcommand, the result status and the caller, never the arguments. The version-control route writes a metric and no record. The MCP relay writes two plain lines. The audit-report store writes one plain line. The feedback route also writes this record, but the profile role does not reach that one. The task id and the `jti` of the credential are inside the text of `principal`; the profile shows only through the ServiceAccount name.                                                                                            |
+| Signal                    | What exists                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The pod                   | One container, `worker`, and init containers on some installs, in the namespace `<agent namespace>-profiles`. No sidecar. Its one port serves `/readyz` and `/healthz`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| The network               | The NetworkPolicy of the namespace permits no ingress. It permits egress only to DNS, the bus, the inference gateway and the broker, and to `kube-proxy` once it admits profile workers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Log lines of the worker   | The worker adapter writes JSON lines on stderr. A profile worker makes a logger for each task that it holds, with `task`, `correlationId`, `profile` and `tier`, and with `trigger` and `triggerOrigin` for a task whose grant binds a trigger; "The task keys" lists the lines with `task` and no `correlationId`. A script run writes one line with the script, the exit code and the time. Of the harness's stderr, the adapter keeps the last 2048 bytes, for a failure reason, and logs only three fixed-shape lines: a refused tool call, a model call sent again after a cut, and a model stream that ended in an error, with counts of what it had yielded and the last finish reason a chunk carried. Of the harness's stdout, the adapter logs the first 200 characters of each line that it cannot decode, under the key `line`.                                                                                                 |
+| Log lines of other parts  | The dispatcher makes one logger for a task's submission, with `profile`, `tier`, `kind`, `task` and `correlationId`, and it adds `trigger` and `triggerOrigin` at the admission of a task whose grant binds a trigger. The A2A gateway (below: the gateway) writes an ingress line and a task-end line with `task`, with the `correlationId` that it holds for the task, and with `profile` and `tier` for a task that goes to a profile. The key for the task of a line has one name, `task`, in the adapter, the dispatcher and the gateway; the id of another task has a key of its own. The `task_id` of the platform's tool records is the id of Hermes, not the bus task. The inference gateway writes a started and a finished line for each model call, keyed by LiteLLM's call ID, which a worker's model-call line logs as `gatewayCallId` ([the call log](../site/src/content/docs/concepts/inference-gateway.md#the-call-log)). |
+| Tool calls                | The adapter publishes the tool and its input as an `activity` artifact on the bus, at the start of a call, best effort. The bus gets no end event, no result and no duration. A script run publishes none. The gateway, the relay and the swarm tools read it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| How long the bus keeps it | The stream `TASKS` keeps at most 72 hours, 8 GiB and 4096 messages for each subject.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| The join key              | Each envelope has a `correlationId`, which the gateway makes once and each hop copies. [`spec-a2a-payloads.md`](spec-a2a-payloads.md) calls it authoritative. The envelope's `traceparent` carries W3C trace context: the gateway sets it on a profile task's submission ("Task spans").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Traces                    | None from the pod (no worker imports the span package); the gateway and the dispatcher export task spans ("Task spans"), and the Claude harness runs with its own telemetry off. The inference gateway has metrics for each model call, and spans only where `litellm.otel` is on (off by default in the chart).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Metrics                   | None on the pod. The dispatcher's task counter is on its metrics port ("The dispatcher's metrics port"). The schedule controller counts runs and skips for each schedule. The gateway's task counter counts a delegation chain one time, under its root, so a delegated profile task has no count of its own.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Credentialed calls        | The profile role reaches six broker routes: the exec route, the version-control route, the MCP relay, the audit-report store, the schedule tool's route and the Cloud API relay. Each writes an audit record: the tool, a subcommand label, the status and the caller, never the arguments. On each of the six, the record has keys for the task id, the `jti`, the profile and the tier, and the trigger's name and origin for a task with a trigger. A claims-only credential or no credential gives no such keys. The version-control route also writes a metric, and a line for each task write that succeeds. The feedback route also writes the record; the profile role does not reach it.                                                                                                                                                                                                                                           |
 
 ## What a profile pod can forge
 
@@ -134,10 +140,70 @@ closed or small set of values: profile, tier, kind, the end and the trigger's or
 today, `builtin`, or none). The broker takes each key from the verified task credential, never
 from a value that the pod sends.
 
+The names of the keys in the broker's record are `task` (the task id), `jti` (the id of the task
+credential), `profile`, `tier`, `trigger` (the trigger's name) and `triggerOrigin`.
+
 The task credential carries the task, the profile, the tier and the trigger today, not the
 `correlationId`. So the broker record carries the task id and the `jti`, and a reader joins
 through the mint line of the dispatcher, which has the `jti`. A `correlationId` claim is a change
 of `a2a/taskcred` and of both verifiers, and the credential gets none now (question 7).
+
+As built, the log lines of the adapter, the dispatcher and the gateway name the task id `task` and
+the correlation id `correlationId`, and the other keys `profile`, `tier`, `trigger` (the trigger's
+name) and `triggerOrigin`. The names are the constants of `a2a/lib/taskkeys.go`. Two more keys
+keep `task` for the task of the line: `otherTask` is the id of a task that is not the task of the
+line, and `post` is the id of a rated post of the agent, which is no task.
+
+Not each line carries the `correlationId`. The places in the code that write `task` and no
+`correlationId` are a closed list, by part and by reason. The counts are of `main` at `adbfd8cfc`:
+
+- The adapter, 6 lines and the lines of 4 functions. One line is a confirm that the worker does
+  not wait for; it is on the pod's logger, with the id of the confirm. 4 lines of a session pod's
+  loop name the task that ended, and the loop has the pod's logger. One line is the failed run of
+  a pod in `main`, which has the pod's logger and the id that the pod started with. The 4
+  functions make a logger with the task id and no key of an envelope: `loop`, for an offer that
+  the worker declines; `Run`, for a one-task pod and the first task of a session pod, before the
+  fetch of the envelope; `subjectLog`, for a message that the task watcher of a session pod
+  skips, with the id of the task that the subject names (the line of a submission for another
+  session adds the keys of its envelope); and `startLogger`, for a pod that starts with a task:
+  the lines that `main` writes before `Run`. The count of this part is of `main` at `581568654`
+  and the change that added `subjectLog` and `startLogger`.
+- The dispatcher, 13 lines outside a submission, where it has a subject, a payload, a lease key
+  or a holding, and no envelope: an accept that no live offer waits on, a renewal for a task that
+  is not confirmed to this pod, 4 lines of the lease sweep, the 5 lines of a renewal for a task
+  that this process does not hold, and the 2 lines of a read of the stop stream for a task that
+  this process holds. Each carries the task id, the profile and the tier. The 2 lines of the stop
+  read also carry the `correlationId` that the holding keeps; a new holding has none for the
+  moment between its reservation and the write of its id, and a read in that moment gives lines
+  with none. That read is one for a profile and a task id, and its lines carry the tier of one
+  holding of that id. The count of this part is of `main` at `581568654` and the change that
+  added the 2 lines of the stop read.
+- The gateway, 28 lines. On 5 lines the read or the lookup of the conversation's record failed, or
+  the record is retired. 3 lines of the relay hold one inbound event and no record; the
+  correlation id of an inbound envelope is the sender's word and is never logged as the task's.
+  The line of a kept note on a rating and the line of a recorded proposal are from sites that read
+  no session record. 4 lines of a trigger run's mint loop come before the run's correlation id is
+  minted. 4 lines are on the doors' own loggers: an adapter reads the gateway's records only
+  through the calls that the gateway hands it, and none returns the id. 10 lines are rating lines
+  of the chat adapters: a rating comes from a button that carries the rated id alone, and the
+  adapter holds no record. At run time, each other line of the gateway that carries `task` has the
+  `correlationId` only when the gateway holds an id for the task: a lookup that misses, an entry
+  from before the id was recorded or a pod with no annotation gives a line with no `correlationId`.
+
+The source test of each part (`taskkeys_test.go` in `a2a/worker-adapter`, `a2a/dispatch` and
+`a2a/gateway`) holds these lines as closed lists, and it is the home of the single lines.
+
+A line of the adapter for a dispatch message that it cannot decode or refuses as malformed, and a
+line of the dispatcher for a delivery off a non-submission subject, or for an accept, a renewal or
+a stop record that it cannot parse, is not for a task and has no `task`. The adapter's model
+gateway proxy lives as
+long as the pod. It writes the lines of a model call (the call, a call that failed, an answer
+that sent nothing for too long, and the line of its HTTP library for a read of the answer that
+failed) on the logger of the task that runs when the call starts, in each kind of pod: a pod of
+one task, a session pod with reuse, a warm pod and a profile worker. So these lines carry `task`
+and the `correlationId`, also when the call ends after its task. A model call that starts while
+no task runs is not for a task and has no `task`. The proxy's stop line and the lines of its HTTP
+server, which holds no call of a task, are lines of the pod and have no `task`.
 
 The write-permit design ([`unattended-write-permit.md`](unattended-write-permit.md)) has a row for
 the broker's line of an admitted unattended write. That line and the record of this document must
@@ -158,9 +224,10 @@ owns its task keys and how it ships. This line is the trail of this design, and 
 no activity entry to stderr.
 
 Rows 2 and 3 of the hooks design give the line, which that design calls the per-tool record. The
-adapter writes it at the start of a tool call and at its result, with the task id, a call id, the
-tool's name, the status, the duration that the adapter measures, and the skill's name when the tool
-is the harness's skill tool. The line holds no result, and no tool input apart from that skill's
+adapter writes it at the start of a tool call and at its result, with the task keys of the task's
+logger, a call id, the tool's name, the status, the duration that the adapter measures (on the end
+line), the label `reportedBy` with the value `worker`, and the skill's name when the tool is the
+harness's skill tool. The line holds no result, and no tool input apart from that skill's
 name and, for a failed `read_file`, the path it asked for when it lies under the persona or the workspace (`other` elsewhere) and the failure's class. It ships as each adapter line does: stderr and the node log agent, with the keys of "The task
 keys".
 
@@ -363,9 +430,9 @@ For #6674:
 
 - Each signal of the platform agent's pod has a decision in this document: a profile
   counterpart, or "not needed" with a reason.
-- Each log line of the adapter, the dispatcher and the gateway for a task carries the task id
-  and the `correlationId`, each under one name, and each broker record carries the task id, with
-  a test for each part.
+- Each log line of the adapter, the dispatcher and the gateway for a task carries the task id,
+  and the `correlationId` on each line but the ones that this design lists with their reason,
+  each under one name, and each broker record carries the task id, with a test for each part.
 - A call of a profile task on each broker route that the profile role reaches has a broker audit
   record with keys for the profile and the task, with a test.
 - The adapter writes the per-tool line of the hooks design with the task keys, and copies no
@@ -379,7 +446,12 @@ For #6674:
 - A log read by the profile role does not return the container logs of the profile namespace or
   of the platform namespace, with a conformance row.
 
+Decided by bnaylor on 2026-12-15, on the wording of the second line
+([the answer of 2026-12-15](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7742652468)):
+"R1, P2, R4, R7, R3: yes." Row R3 of the question asked if this wording of the line is right. "The
+task keys" has the list that the line names.
+
 What these lines need from other work: the broker lines and the log-read line change
 `credential_proxy.py`. The per-tool line
 of the hooks design ([`profile-worker-hooks.md`](profile-worker-hooks.md)) is in the adapter with
-the task id; its other task keys follow "The task keys" (question 7).
+the task keys of "The task keys" (question 7).

@@ -15,6 +15,7 @@ import (
 // six-token terminal of another profile and of a session, so the six-token
 // grant names each profile and holds no wildcard over the profile token.
 func TestOneProfilesDispatcherGrantCantWriteAnothersSupervisorSubject(t *testing.T) {
+	t.Parallel()
 	g := DispatcherGrants([]DispatcherGrantProfile{{Name: "cluster", Tiers: []string{"read"}}})
 	s, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, Users: []*natsserver.User{{
 		Username: "dispatcher", Password: "p",
