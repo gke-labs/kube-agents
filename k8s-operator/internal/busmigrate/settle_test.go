@@ -875,12 +875,12 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 
 	t.Run("re-restore runs under ctx and is excluded from SettleSeconds and restoreSettleTimeout", func(t *testing.T) {
 		oldSettleTimeout := restoreSettleTimeout
-		restoreSettleTimeout = 80 * time.Millisecond
+		restoreSettleTimeout = time.Second
 		t.Cleanup(func() { restoreSettleTimeout = oldSettleTimeout })
 
 		_, settled, err, restores, raises, _, _ := runAgainstFakeCluster(t, context.Background(), fakeOpts{
 			wipeRaises:      1,
-			retryRestoreLag: 150 * time.Millisecond,
+			retryRestoreLag: 1200 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatalf("restoreAllDirected with slow re-restore = %v, want nil (re-restore runs under ctx, not restoreSettleTimeout)", err)
@@ -889,7 +889,7 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 			t.Errorf("restores=%d raises=%d, want 2 and 2", restores, raises)
 		}
 		if settled >= restoreSettleTimeout {
-			t.Errorf("settled = %s, want < %s (excluding 150ms re-restore lag)", settled, restoreSettleTimeout)
+			t.Errorf("settled = %s, want < %s (excluding 1200ms re-restore lag)", settled, restoreSettleTimeout)
 		}
 	})
 
@@ -911,10 +911,10 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 		}
 	})
 
-	t.Run("surfaces persistent delete error when restoreRaiseTimeout expires", func(t *testing.T) {
-		oldRaiseTimeout := restoreRaiseTimeout
-		restoreRaiseTimeout = 40 * time.Millisecond
-		t.Cleanup(func() { restoreRaiseTimeout = oldRaiseTimeout })
+	t.Run("surfaces persistent delete error when restoreDeleteTimeout expires", func(t *testing.T) {
+		oldDeleteTimeout := restoreDeleteTimeout
+		restoreDeleteTimeout = 500 * time.Millisecond
+		t.Cleanup(func() { restoreDeleteTimeout = oldDeleteTimeout })
 
 		_, _, err, restores, _, _, _ := runAgainstFakeCluster(t, context.Background(), fakeOpts{
 			wipeRaises:  1,

@@ -35,6 +35,10 @@ const (
 	restoreWindowLogFmt     = "restore-window: %s R%d current and %d durables up after %s\n"
 )
 
+// restoreDeleteTimeout bounds, per retry, deleting a stream that settled with
+// ErrLostRestoredState (deleteWipedStream). A var so tests can shorten it.
+var restoreDeleteTimeout = time.Minute
+
 // connFlags are the bus connection the run's pod is given, the way the
 // provision Job connects: its principal's name, its projected bus token as
 // the password, TLS verified against the bus CA, and the principal's own
@@ -416,11 +420,11 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 }
 
 // deleteWipedStream removes a stream that settled with ErrLostRestoredState,
-// retrying across transient API or timeout errors up to restoreRaiseTimeout so
-// a single meta-leader hiccup neither triggers a doomed restore attempt nor
+// retrying across transient API or timeout errors up to restoreDeleteTimeout
+// so a single meta-leader hiccup neither triggers a doomed restore attempt nor
 // arms abandonedRestoreWait.
 func deleteWipedStream(ctx context.Context, nc *nats.Conn, name string) error {
-	dctx, cancel := context.WithTimeout(ctx, restoreRaiseTimeout)
+	dctx, cancel := context.WithTimeout(ctx, restoreDeleteTimeout)
 	defer cancel()
 	var lastErr error
 	for {
