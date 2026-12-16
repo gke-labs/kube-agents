@@ -210,9 +210,49 @@ def instructions(text: str) -> list[str]:
 
 
 def stops_the_run(run: str, command: str) -> bool:
-    """`command` is in the RUN, and each time what follows it is `&&` or the end of the RUN, so its failure fails the build."""
+    """`command` is in the RUN, and its failure fails the build each time.
+
+    What follows it must be `&&` or the end of the RUN, and nothing later in the RUN may decide its status instead
+    (later_takes_the_status): `proof && … && echo later || true` is `(proof && … && echo later) || true` to the shell.
+    """
     ends = [match.end() for match in re.finditer(re.escape(command), run)]
-    return bool(ends) and all(THEN_OR_END.match(run, end) for end in ends)
+    return bool(ends) and all(THEN_OR_END.match(run, end) and not later_takes_the_status(run[end:]) for end in ends)
+
+
+#: The shell's operators and grouping, and a word: a quoted string, an escaped character, or a redirection's `&` stays
+#: inside the word it belongs to (`2>&1`, `&>/dev/null`), so only an operator of the shell is a token of its own.
+SHELL_TOKEN = re.compile(r"""&&|\|\||&>|[;&|()]|(?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[<>]&|&>|[^\s;&|()'"\\])+""")
+
+
+def later_takes_the_status(rest: str) -> bool:
+    """Something in the rest of a RUN, after a proof and the `&&` that follows it, sets the RUN's status in its place.
+
+    The rest is read at the outermost level reached so far: the proof's own level, then each level around it as a
+    group around the proof closes, never inside a group opened later (`&& (a || b)` is one command of the list).
+    There, `||` runs on when the list fails; `;` with a command after it makes that command's status the RUN's; a
+    background `&` returns at once, whatever follows; and after a group around the proof closes, `|` makes the next
+    command's status the group's. A `;` just before the `}` or `)` that closes a group is the group's syntax, and a
+    `|` at the proof's own level binds two later commands (`proof && a | b`), so neither of those hides the proof.
+    Shell keywords (`if`, `case`), backticks and comments are not read; no notices RUN uses them.
+    """
+    tokens = SHELL_TOKEN.findall(rest)
+    depth = floor = 0
+    for index, token in enumerate(tokens):
+        after = tokens[index + 1] if index + 1 < len(tokens) else None
+        if token in ("(", "{"):
+            depth += 1
+        elif token in (")", "}"):
+            depth -= 1
+            floor = min(floor, depth)
+        elif depth > floor:
+            continue
+        elif token in ("||", "&"):
+            return True
+        elif token == ";" and after not in (None, ")", "}"):
+            return True
+        elif token == "|" and depth < 0:
+            return True
+    return False
 
 
 def tree_chmods(lines: list[str]) -> list[tuple[str, list[str]]]:
@@ -424,6 +464,8 @@ class ImageToolNoticesTest(unittest.TestCase):
                         "a digest check whose failure passes": text.replace(check, check + " || true"),
                         "a digest check in a group whose failure passes": text.replace(check, "{ " + check + " || true; }"),
                         "a digest check that the RUN does not wait for": text.replace(check, check + " ; true"),
+                        "a later command whose failure passes": text.replace(check, check + " && echo later || true"),
+                        "a later command that sets the status": text.replace(check, check + " && echo later ; true"),
                         "a branch, not the release": text.replace(download.url, VERSION_IN_URL.sub("master", download.url)),
                         "no digest check": text.replace(f'echo "${{{download.digest_arg}}}  {download.file}" | sha256sum -c -', "true"),
                         "no pinned digest": re.sub(rf"(?m)^ARG {download.digest_arg}=.*$", f"ARG {download.digest_arg}", text),
@@ -440,6 +482,24 @@ class ImageToolNoticesTest(unittest.TestCase):
         for refused in ("a || true", "a ; true", "a | cat", "a & b", "a &>/dev/null"):
             with self.subTest(refused):
                 self.assertIsNotNone(NOT_THEN.search(refused))
+
+    def test_a_later_end_that_sets_the_status_of_the_run(self):
+        """What follows a proof later in the RUN, by the shell's reading of it (#9992)."""
+        for kept in (
+            "proof", "proof && a", "proof && a;", "proof && a | b", "proof && (a || b)", "proof && { a || b; }",
+            "proof && x $(a || b)", "proof && echo 'a || b'", 'proof && echo "x; y"', "proof && a 2>&1 && b",
+            "proof && a >&2", "proof && a &>/dev/null", "{ proof && x; }", "{ proof && x; } && { a || b; }",
+            "( cd d && proof && x ) && ( a ; b )",
+        ):
+            with self.subTest(kept):
+                self.assertTrue(stops_the_run(kept, "proof"))
+        for refused in (
+            "proof && echo later || true", "proof && echo later ; true", "proof && a & b", "proof && a 2>&1 & b",
+            "proof && a >&2 ; b", "proof && a &>/dev/null || true", "{ proof && x; } || true", "{ proof && x; } | cat",
+            "( proof && x ) ; true", "proof || true", "proof ; true", "proof | cat", "proof && a &", "{ proof && x; } &",
+        ):
+            with self.subTest(refused):
+                self.assertFalse(stops_the_run(refused, "proof"))
 
     def test_no_step_changes_the_mode_of_the_whole_notices_directory(self):
         # A recursive chmod of the root rewrites the notices of every earlier layer into its own layer.
@@ -500,6 +560,8 @@ class ImageToolNoticesTest(unittest.TestCase):
                     "a copy from a builder stage": text.replace(NOTICES_COPY, NOTICES_COPY.replace(f"--from={NOTICES_STAGE}", f"--from={tool}-builder")),
                     "no proof of the module's license": text.replace(proof, "true"),
                     "a proof whose failure passes": text.replace(proof, f"{{ {proof} || true; }}"),
+                    "a later command whose failure passes": text.replace(proof, f"{proof} && echo later || true"),
+                    "a later command that sets the status": text.replace(proof, f"{proof} && echo later ; true"),
                     "no proof of the README": text.replace(f"test -s {LICENSES_ROOT}/{tool}/README", "true"),
                     "a script that the stage does not take": text.replace("hack/licenses/binary_notices.sh ", ""),
                     "a later chmod of the directory": text + f"RUN chmod -R go=rX {LICENSES_ROOT}/{tool}\n",
@@ -565,6 +627,8 @@ class ImageToolNoticesTest(unittest.TestCase):
                     "an archive in another builder stage": text.replace(archive_step, ") && \\\n").replace("/cmd/leeway\") && \\\n", f"/cmd/leeway\" && \\\n        {BUILD_MODULE_ARCHIVE}) && \\\n"),
                     "no proof": text.replace(proof, "true"),
                     "a proof whose failure passes": text.replace(proof, f"{{ {proof} || true; }}"),
+                    "a later command whose failure passes": text.replace(proof, f"{proof} && echo later || true"),
+                    "a later command that sets the status": text.replace(proof, f"{proof} && echo later ; true"),
                     "no proof of the archive": text.replace(f"    {archive_proof} && \\\n", ""),
                     "a proof of the archive whose failure passes": text.replace(f"{archive_proof} &&", f"{archive_proof} || true &&"),
                     "a proof before the copy": text.replace(f"    {archive_proof} && \\\n", "").replace(NOTICES_COPY, f"RUN {archive_proof}\n{NOTICES_COPY}"),
@@ -689,9 +753,17 @@ class ImageToolNoticesTest(unittest.TestCase):
                 self.assertEqual(text.count(check), 2 if path == NODE_LICENSE else 1)
                 # The last one of the file: the one of the notices RUN.
                 before, _, after = text.rpartition(check)
-                for name, changed in {"no check": before + "true" + after, "a check whose failure passes": before + check + " || true" + after}.items():
+                run = next(line for line in instructions(text) if "/usr/share/licenses/uv/" in line)
+                # A `|| true` after a check is `(… && check) || true` to the shell: it passes every check before it too.
+                up_to = [p for p in STAY_IN_PLACE if run.index(f"test -s {p}") <= run.index(check)]
+                for name, changed, want in (
+                    ("no check", before + "true" + after, [path]),
+                    ("a check whose failure passes", before + check + " || true" + after, up_to),
+                    ("a later command whose failure passes", before + check + " && echo later || true" + after, up_to),
+                    ("a later command that sets the status", before + check + " && echo later ; true" + after, up_to),
+                ):
                     with self.subTest(name):
-                        self.assertEqual(unproved(changed), [path])
+                        self.assertEqual(unproved(changed), want)
 
     def test_the_docs_name_each_directory(self):
         docs = DOCS_PAGE.read_text()
