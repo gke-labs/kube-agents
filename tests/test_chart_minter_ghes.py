@@ -105,6 +105,17 @@ class MinterOnGitHubEnterpriseServerTest(unittest.TestCase):
                 self.assertNotIn("SSL_CERT_DIR", env)
                 self.assertNotIn("ghes-ca", [v["name"] for v in pod["volumes"]])
 
+    def test_the_minter_reads_no_repository_or_organization_policy_file(self):
+        # minty reads a repository's own policy file, and its organization's,
+        # at REF when the mounted ConfigMap has none for the repository. Git
+        # refuses a ref name with `..`, so no repository holds one.
+        for pod in (_minter(_render()), _minter(_render(*_ghes()))):
+            with self.subTest(enterprise="SOURCE_SYSTEM_API_BASE_URL" in _env(pod)):
+                ref = _env(pod)["REF"]
+                self.assertIn("..", ref)
+                for name in ("REPO_CONFIG_PATH", "ORG_CONFIG_PATH", "ORG_CONFIG_REPO"):
+                    self.assertNotIn(name, _env(pod))
+
     def test_a_values_file_can_replace_the_github_alias_with_the_enterprise_forge(self):
         """The documented Terraform path: the composition writes the github alias,
         and an extra values document sets it to null and declares the forge. Helm

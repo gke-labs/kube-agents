@@ -46,6 +46,69 @@ const (
 	stagePrefix       = "stage-"
 )
 
+// The stager (#9327): the static copier the staging containers run in place of
+// /bin/sh, so a staged image needs no shell. It ships in the operator's image
+// at StagerSource. A first init container, run from that image, installs it
+// into the StagerName emptyDir, and each staging container mounts that
+// read-only at StagerMountPath and runs StagerBinary. The gateway pod's
+// AgentPlugin staging uses the same container, volume and paths.
+const (
+	// StagerName names both the installing init container and its volume. It
+	// can't be a staging container's name, which starts with stage-.
+	StagerName = "kube-agents-stager"
+	// StagerSource is the copier's path in the operator image.
+	StagerSource = "/stage"
+	// StagerMountPath is where the staging containers mount the stager's
+	// volume: under /opt, which the AgentPlugin mode never copies from, and
+	// beside no persona or tools mount.
+	StagerMountPath = "/opt/kube-agents-stager"
+	// StagerBinary is the installed copier, as the staging containers run it.
+	StagerBinary = StagerMountPath + "/stage"
+	// StagerSizeLimit bounds the stager's volume. The copier is a static
+	// binary of about 2 MiB; the rest is headroom for a larger build.
+	StagerSizeLimit = "16Mi"
+)
+
+// StagerVolume is the emptyDir the stager installs the copier into.
+func StagerVolume() corev1.Volume {
+	return corev1.Volume{
+		Name:         StagerName,
+		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse(StagerSizeLimit))}},
+	}
+}
+
+// StagerMount is a staging container's read-only mount of the copier.
+func StagerMount() corev1.VolumeMount {
+	return corev1.VolumeMount{Name: StagerName, MountPath: StagerMountPath, ReadOnly: true}
+}
+
+// StagerInitContainer installs the copier from image, the operator's own
+// image by digest, so the copier is always the running operator's. It takes
+// the securityContext and resources of the staging containers it runs ahead
+// of; its ephemeral storage is the volume's limit plus logsAllowance.
+func StagerInitContainer(image string, securityContext *corev1.SecurityContext, resources corev1.ResourceRequirements, logsAllowance string) corev1.Container {
+	resources = *resources.DeepCopy()
+	ephemeral := resource.MustParse(StagerSizeLimit)
+	ephemeral.Add(resource.MustParse(logsAllowance))
+	if resources.Requests == nil {
+		resources.Requests = corev1.ResourceList{}
+	}
+	if resources.Limits == nil {
+		resources.Limits = corev1.ResourceList{}
+	}
+	resources.Requests[corev1.ResourceEphemeralStorage] = ephemeral
+	resources.Limits[corev1.ResourceEphemeralStorage] = ephemeral.DeepCopy()
+	return corev1.Container{
+		Name:            StagerName,
+		Image:           image,
+		ImagePullPolicy: corev1.PullIfNotPresent,
+		Command:         []string{StagerSource, "install", StagerBinary},
+		Resources:       resources,
+		SecurityContext: securityContext.DeepCopy(),
+		VolumeMounts:    []corev1.VolumeMount{{Name: StagerName, MountPath: StagerMountPath}},
+	}
+}
+
 // The staged emptyDirs' sizeLimits. A staging container writes its volume once,
 // before the harness starts, and the mount is read-only after, so an image whose
 // payload is over the limit fails at the pod's first start, never mid-task. A
@@ -93,6 +156,8 @@ type Rendered struct {
 	// for the caller to put in front of the container's PATH. Empty when the
 	// profile has no tools.
 	PathPrefix string
+
+	stagerImage string
 }
 
 // ToolMountPath is where the named tools image is mounted.
@@ -106,9 +171,12 @@ func ToolMountPath(name string) string {
 // mounts read-only, with PayloadDir as the mount's subPath. Without it (GKE
 // Autopilot, or Kubernetes below 1.35) each image gets an emptyDir and an init
 // container that copies PayloadDir into it, the way AgentPlugin images are
-// staged; such an image must then ship /bin/sh.
-func RenderPersonaAndTools(profile *agentv1alpha1.AgentProfile, imageVolumesSupported bool) Rendered {
-	var r Rendered
+// staged. With stagerImage (the operator's own image by digest) the copy is
+// the stager's copier, so the image needs no shell; without it (the operator
+// could not read its own image) it is a /bin/sh script, and the image must
+// ship a shell.
+func RenderPersonaAndTools(profile *agentv1alpha1.AgentProfile, imageVolumesSupported bool, stagerImage string) Rendered {
+	r := Rendered{stagerImage: stagerImage}
 	r.add(personaVolumeName, profile.Spec.Persona.Image, nil, PersonaMountPath, personaStagingSizeLimit, imageVolumesSupported)
 
 	bins := make([]string, 0, len(profile.Spec.Tools))
@@ -138,7 +206,11 @@ func (r *Rendered) add(volume, image string, policy *corev1.PullPolicy, mountPat
 			Name:         volume,
 			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse(sizeLimit))}},
 		})
-		r.InitContainers = append(r.InitContainers, stagingContainer(volume, image, pullPolicy, mountPath, sizeLimit))
+		if r.stagerImage != "" && len(r.InitContainers) == 0 {
+			r.Volumes = append(r.Volumes, StagerVolume())
+			r.InitContainers = append(r.InitContainers, StagerInitContainer(r.stagerImage, stagingSecurityContext(), stagingResources, stagingLogsAllowance))
+		}
+		r.InitContainers = append(r.InitContainers, stagingContainer(volume, image, pullPolicy, mountPath, sizeLimit, r.stagerImage != ""))
 	}
 	mount := corev1.VolumeMount{Name: volume, MountPath: mountPath, ReadOnly: true}
 	if imageVolumesSupported {
@@ -156,7 +228,10 @@ func (r *Rendered) add(volume, image string, policy *corev1.PullPolicy, mountPat
 // nothing else from the image: unlike AgentPlugin's staging there is no
 // top-level fallback, which would also have copied the mount into itself for
 // /persona.
-func stagingContainer(volume, image string, pullPolicy corev1.PullPolicy, mountPath, sizeLimit string) corev1.Container {
+//
+// With useStager it runs the stager's copier in payload mode, which does the
+// same, instead of the script.
+func stagingContainer(volume, image string, pullPolicy corev1.PullPolicy, mountPath, sizeLimit string, useStager bool) corev1.Container {
 	resources := *stagingResources.DeepCopy()
 	ephemeral := resource.MustParse(sizeLimit)
 	ephemeral.Add(resource.MustParse(stagingLogsAllowance))
@@ -171,18 +246,30 @@ for item in "$src"/* "$src"/.[!.]* "$src"/..?*; do
   cp -a "$item" "$dst"/
 done
 [ -n "$(ls -A "$dst")" ] || { echo "$src is empty" >&2; exit 1; }`, PayloadDir, mountPath)
+	command := []string{"/bin/sh", "-c", script}
+	mounts := []corev1.VolumeMount{{Name: volume, MountPath: mountPath}}
+	if useStager {
+		command = []string{StagerBinary, "payload", "/" + PayloadDir, mountPath}
+		mounts = append(mounts, StagerMount())
+	}
 	return corev1.Container{
 		Name:            stagePrefix + volume,
 		Image:           image,
 		ImagePullPolicy: pullPolicy,
-		Command:         []string{"/bin/sh", "-c", script},
+		Command:         command,
 		Resources:       resources,
-		SecurityContext: &corev1.SecurityContext{
-			AllowPrivilegeEscalation: ptr.To(false),
-			ReadOnlyRootFilesystem:   ptr.To(true),
-			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-		},
-		VolumeMounts: []corev1.VolumeMount{{Name: volume, MountPath: mountPath}},
+		SecurityContext: stagingSecurityContext(),
+		VolumeMounts:    mounts,
+	}
+}
+
+// stagingSecurityContext is the staging containers' securityContext, the
+// stager's too.
+func stagingSecurityContext() *corev1.SecurityContext {
+	return &corev1.SecurityContext{
+		AllowPrivilegeEscalation: ptr.To(false),
+		ReadOnlyRootFilesystem:   ptr.To(true),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
 	}
 }
 

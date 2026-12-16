@@ -24,7 +24,7 @@ in silence — no error, no warning. The fields it reads are `id`, `name`, `prom
 means no coercion: `critical: yes` is a string, not a boolean, and fails validation.
 
 **This repository's lints** read the same file for fields devops-bench discards: `domain`,
-`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `requires_route`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `delegating_profile`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
+`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `requires_route`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `delegating_profile`, `seed_done_cards`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
 exactly why `scripts/validate_bench_cases.py` exists.
 
 ## The id key
@@ -292,8 +292,8 @@ safeguard's window exclusive, so any write in the window is charged to it
 the GitOps repository uses it too, so that no other unit sees the file and the repository reset
 runs before each of its units. A case that rolls a shared component of the eval install, such as
 the gateway (`restart: gateway` on the planted-report directive), uses it too, so that no other unit
-runs while it does. A bare YAML boolean, `false` by default; devops-bench ignores
-the key.
+runs while it does, and so does a case that seeds board cards (`seed_done_cards`). A bare YAML boolean,
+`false` by default; devops-bench ignores the key.
 
 `requested_pull_requests` is for a case that opens more pull requests by design than its checks
 grade: the case's total, a bare decimal integer above the count of its `pull_request_opened` and
@@ -399,6 +399,22 @@ yet, so it is a manual step until the lease preflight calls it. The
 validator refuses the placeholder without the key, the key without the placeholder as the
 directive's name, a literal throwaway name, and a case on the Slack lane, which can't address a
 profile. devops-bench ignores the key (`bench/kube_agents_bench/delegating_profile.py`).
+
+`seed_done_cards: <n>` is for a case that needs a busier board than a pool install's, such as a
+done count over one `kanban_list` page (#9417). The prompt's first line is then
+`[bench:seed-done-cards count=<n>]`, with the same n, from 1 to `MAX_COUNT`, and the ask follows on the
+next lines; it may open with another directive. Before the ask, the harness files n cards straight
+into `done` on the install's `kanban.db`, through Hermes' own `create_task` in the agent container,
+with no assignee, parent or session, dated an hour before the seed, and each with an
+`idempotency_key` under a tag minted for the run. The cards stay through the grading, since a check
+such as `board_count_in_reply` counts the board then, and the harness deletes the cards under that
+tag, and nothing else, at the start of its next run, at exit, or on SIGTERM. Each seed first deletes
+seeded cards left from a killed run once they are older than `STALE_SECONDS`, and
+`python -m kube_agents_bench.board_seed sweep` does the same by hand. A seed that fails is
+infrastructure and sends nothing. The case also declares `writes_alone: true`, so no other unit runs
+while the cards are on the board. The validator refuses the key without the line, the line without
+the key or anywhere but first, counts that differ, and the key without `writes_alone: true`.
+devops-bench ignores the key (`bench/kube_agents_bench/board_seed.py`).
 
 The runner pauses most of the Platform Agent's clock-started audits at lease time and again
 right before the fan-out (`scheduled_audits`, #3020), so their scheduled runs can't write to the GitOps

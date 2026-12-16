@@ -964,6 +964,56 @@ class ProfileRouteTest(unittest.TestCase):
             status, body = self.post({"argv": ["gcloud", "compute", "instances", "list"]}, token=project)
             self.assertEqual(200, status, body)
 
+    def test_a_compute_node_listing_runs_with_the_brokers_clause_and_no_other_filter(self):
+        # The listing clause for an excluded cluster lands on the same
+        # listings whose filters the compute metadata rule pins: the broker's
+        # own clause passes it, alone or after a pinned filter, and the same
+        # words from the caller, with nothing excluded, are the caller's filter.
+        import scope_exclude
+        import tempfile
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        scope_file = Path(directory.name) / "scope.json"
+        excluded = {"projectId": "proj-a", "location": "us-east1", "clusterName": "scratch"}
+
+        def write(document):
+            text = json.dumps(document)
+            scope_file.write_text(text, encoding="utf-8")
+            stamp = scope_file.stat().st_mtime_ns + 1_000_000 * (1 + len(text))
+            os.utime(scope_file, ns=(stamp, stamp))
+
+        write({"exclude": {"projects": [], "clusters": [excluded]}})
+        self.addCleanup(self._restore, "exclusions", "exclusions" in CredentialProxyHandler.__dict__,
+                        CredentialProxyHandler.__dict__.get("exclusions"))
+        CredentialProxyHandler.exclusions = scope_exclude.Exclusions(
+            path=lambda: str(scope_file), holds=scope_exclude.Holds(path=lambda: ""),
+        )
+        pinned = sorted(instance_metadata.PINNED_FILTERS)[0]
+        clauses = {}
+        for token in (VALID["token"], CASES["a project target"]["token"]):
+            for words in (("instances", "list"), ("instance-groups", "managed", "list")):
+                for caller in ([], [f"--filter={pinned}"]):
+                    with self.subTest(words=words, caller=caller, project_task=token != VALID["token"]):
+                        self.executor.calls.clear()
+                        status, body = self.post({"argv": ["gcloud", "compute", *words, *caller]}, token=token)
+                        self.assertEqual(200, status, body)
+                        ran = [arg for arg in self.executor.calls[-1][0] if arg.startswith("--filter=")]
+                        self.assertEqual(1, len(ran), self.executor.calls[-1][0])
+                        self.assertIn("scratch", ran[0])
+                        if caller:
+                            self.assertTrue(ran[0].startswith(f"--filter=({pinned}) AND "), ran[0])
+                        else:
+                            clauses[words] = ran[0].removeprefix("--filter=")
+
+        write({"exclude": {"projects": [], "clusters": []}})
+        for words, clause in clauses.items():
+            for value in (clause, f"({pinned}) AND {clause}"):
+                with self.subTest(written_by_the_caller=value, words=words):
+                    self.executor.calls.clear()
+                    status, body = self.post({"argv": ["gcloud", "compute", *words, f"--filter={value}"]})
+                    self.assert_refused(status, body, instance_metadata.RULE_METADATA_FORMAT)
+
     def test_a_kubeconfig_context_outside_the_target_is_refused(self):
         status, body = self.post({"argv": ["kubectl", "get", "pods"], "kubeconfigContext": OTHER_CONTEXT})
         self.assert_refused(status, body, task_confinement.RULE_TASK_TARGET)
@@ -1967,7 +2017,21 @@ class ProfileRouteTableTest(unittest.TestCase):
                 )
         with self.assertRaisesRegex(ValueError, "does not manage"):
             credential_proxy._validate_role_vcs_verbs(
-                {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", "snapshot"})}
+                {credential_proxy.CALLER_ROLE_MCP: frozenset({"proposal-view", "snapshot"})}
+            )
+        # `snapshot` passes for the profile role only while
+        # vcs_snapshot_is_managed_only, the question that the dispatch asks
+        # before it reads a snapshot's source, says yes for the role and the
+        # verb: with an answer of no, it is refused.
+        selected = {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", "snapshot"})}
+        credential_proxy._validate_role_vcs_verbs(selected)
+        with self.assertRaisesRegex(ValueError, "not held to a managed repository"):
+            credential_proxy._validate_role_vcs_verbs(selected, managed_only=lambda role, verb: False)
+        # The check asks for the profile role: an answer of yes for each other
+        # role is no hold of this one.
+        with self.assertRaisesRegex(ValueError, "not held to a managed repository"):
+            credential_proxy._validate_role_vcs_verbs(
+                selected, managed_only=lambda role, verb: role != credential_proxy.CALLER_ROLE_PROFILE
             )
         # `capabilities` passes only while vcs_verb_asks_managed_list, the
         # question that the dispatch asks, says yes for the profile role and the
@@ -1976,6 +2040,42 @@ class ProfileRouteTableTest(unittest.TestCase):
         credential_proxy._validate_role_vcs_verbs(ungated)
         with self.assertRaisesRegex(ValueError, "not held to the managed list"):
             credential_proxy._validate_role_vcs_verbs(ungated, asks_managed_list=lambda role, verb: False)
+        credential_proxy._validate_role_vcs_verbs(credential_proxy.ROLE_VCS_VERBS)
+
+    def test_the_snapshot_hold_names_one_verb_and_two_roles(self):
+        # vcs_snapshot_is_managed_only says yes for `snapshot` and for the
+        # curator and the profile role, and for no other pair of a role and a
+        # verb. The shipped profile set holds no role-selected verb.
+        held = {
+            (role, verb)
+            for role in (*sorted(credential_proxy.CALLER_ROLES), "")
+            for verb in sorted(vcs_broker.VCS_VERBS)
+            if credential_proxy.vcs_snapshot_is_managed_only(role, verb)
+        }
+        self.assertEqual(
+            {(credential_proxy.CALLER_ROLE_CURATOR, "snapshot"), (credential_proxy.CALLER_ROLE_PROFILE, "snapshot")},
+            held,
+        )
+        self.assertEqual(frozenset({"snapshot"}), vcs_broker.ROLE_SELECTED_VERBS)
+        self.assertEqual(
+            frozenset(),
+            credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE] & vcs_broker.ROLE_SELECTED_VERBS,
+        )
+        self.assertEqual(
+            {credential_proxy.CALLER_ROLE_CURATOR, credential_proxy.CALLER_ROLE_PROFILE},
+            set(credential_proxy.SNAPSHOT_MANAGED_ONLY_REFUSALS),
+        )
+
+    def test_a_role_selected_verb_that_is_added_later_is_refused_for_the_profile_role_at_import(self):
+        # The hold names `snapshot`. A verb that becomes role-selected later is
+        # not held by it, so the import check refuses the verb in the profile
+        # role's set until the dispatch holds it too. `clone` stands in for
+        # such a verb: it is in the shipped profile set.
+        self.assertIn("clone", credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE])
+        later = vcs_broker.ROLE_SELECTED_VERBS | {"clone"}
+        with mock.patch.object(vcs_broker, "ROLE_SELECTED_VERBS", later):
+            with self.assertRaisesRegex(ValueError, "clone is not held to a managed repository"):
+                credential_proxy._validate_role_vcs_verbs(credential_proxy.ROLE_VCS_VERBS)
         credential_proxy._validate_role_vcs_verbs(credential_proxy.ROLE_VCS_VERBS)
 
     def test_a_profile_write_outside_the_ownership_check_is_refused_at_import(self):
@@ -3919,39 +4019,97 @@ class NamespaceCredentialTest(unittest.TestCase):
 
 
 class UnattendedWriteForgeRulesTest(unittest.TestCase):
-    """The forge half of row 13 of docs/designs/unattended-write-permit.md.
+    """The forge rules of the unattended write permit: the forge half of row 13
+    of docs/designs/unattended-write-permit.md, and the broker's list of forge
+    kinds for the permit.
 
     ``unattended_write_forge_refusal`` reads the forge of a repository and
     nothing else. A forge here is an object of an adapter class with no
-    ``__init__`` run: the rule reads the class of the object and one attribute.
+    ``__init__`` run: the rule reads the class of the object, the name of that
+    class and one attribute.
     """
 
     refusal = staticmethod(credential_proxy.unattended_write_forge_refusal)
     providers = credential_proxy.providers
     unknown = credential_proxy.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL
     label_text = credential_proxy.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL
+    off_the_list = credential_proxy.UNATTENDED_WRITE_FORGE_KIND_REFUSAL
+    kinds = credential_proxy.UNATTENDED_WRITE_FORGE_KINDS
 
     def adapters(self):
         return [(cls, cls.__new__(cls)) for cls in self.providers.AVAILABLE]
 
-    def test_an_adapter_kind_passes_unless_text_sets_a_label_there(self):
-        refused = []
+    def test_each_adapter_kind_of_the_image_gets_its_answer(self):
+        # The five kinds, each by name. An adapter that joins the image is in
+        # no line here, so it changes this test on purpose.
+        answers = {
+            "github": None,
+            "gitea": self.off_the_list,
+            "gitlab": self.label_text,
+            "bitbucket": self.off_the_list,
+            "bitbucket-datacenter": self.off_the_list,
+        }
+        self.assertEqual(sorted(answers), sorted(cls.name for cls in self.providers.AVAILABLE))
         for cls, forge in self.adapters():
             with self.subTest(kind=cls.name):
-                want = self.label_text if cls.text_sets_labels else None
-                self.assertEqual(want, self.refusal(forge))
-                if want is not None:
-                    refused.append(cls.name)
-        # Today one adapter says that text sets a label there. A second one
-        # changes this line on purpose.
-        self.assertEqual(["gitlab"], refused)
-        self.assertNotEqual(self.unknown, self.label_text)
+                self.assertEqual(answers[cls.name], self.refusal(forge))
+        self.assertEqual(3, len({self.unknown, self.label_text, self.off_the_list}))
+
+    def test_the_list_is_github_only(self):
+        self.assertEqual(frozenset({"github"}), self.kinds)
+        # Each name of the list is the name of one adapter class of the image.
+        names = [cls.name for cls in self.providers.AVAILABLE]
+        for kind in sorted(self.kinds):
+            with self.subTest(kind=kind):
+                self.assertEqual(1, names.count(kind))
+
+    def test_an_adapter_kind_off_the_list_is_refused_with_a_plain_no_to_the_label_question(self):
+        refused = []
+        for cls, forge in self.adapters():
+            if cls.name in self.kinds:
+                continue
+            with self.subTest(kind=cls.name):
+                forge.text_sets_labels = False
+                self.assertEqual(self.off_the_list, self.refusal(forge))
+                refused.append(cls.name)
+        self.assertEqual(["gitlab", "gitea", "bitbucket", "bitbucket-datacenter"], refused)
+
+    def test_the_kind_is_the_name_of_the_class_and_not_of_the_object(self):
+        # An object can give itself a name; the stub of the registry does.
+        # The rule reads the class.
+        asked = []
+        for cls, forge in self.adapters():
+            if cls.name in self.kinds or cls.text_sets_labels is not False:
+                continue
+            asked.append(cls.name)
+            for kind in sorted(self.kinds):
+                with self.subTest(kind=cls.name, named=kind):
+                    forge.name = kind
+                    self.assertEqual(self.off_the_list, self.refusal(forge))
+        self.assertEqual(["gitea", "bitbucket", "bitbucket-datacenter"], asked)
+
+    def test_a_name_of_the_list_is_matched_whole(self):
+        # A kind whose name only starts like a name of the list, is a part of
+        # one, or differs in case, is another kind. The class of an adapter of
+        # the list gets such a name here for the time of one call.
+        asked = []
+        for cls, forge in self.adapters():
+            if cls.name not in self.kinds:
+                continue
+            asked.append(cls.name)
+            self.assertIsNone(self.refusal(forge))
+            for name in (f"{cls.name}-enterprise", cls.name[:3], cls.name.upper(), ""):
+                with self.subTest(kind=cls.name, named=name), mock.patch.object(cls, "name", name):
+                    self.assertEqual(self.off_the_list, self.refusal(forge))
+            self.assertIsNone(self.refusal(forge))
+        self.assertEqual(["github"], asked)
 
     def test_a_stub_is_a_forge_kind_that_the_broker_does_not_know(self):
         # The registry gives a stub for a host that it has a name for and no
         # credential. The stub has the base class's answer to the label
-        # question, so the label question alone would pass it.
-        for name in sorted(cls.name for cls in self.providers.AVAILABLE):
+        # question, so the label question alone would pass it. A name that
+        # no adapter has is the same case.
+        for name in [*sorted(cls.name for cls in self.providers.AVAILABLE), "sourcehut"]:
             with self.subTest(name=name):
                 stub = self.providers.StubForge(name, (f"{name}.example",), "pull request", ["a credential"])
                 self.assertIs(False, stub.text_sets_labels)
@@ -4009,20 +4167,23 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
         for cls, forge in self.adapters():
             if cls.text_sets_labels is not False:
                 continue
-            self.assertIsNone(self.refusal(forge))
+            # With a plain "no", a kind of the list passes and each other
+            # kind gets the answer of the list.
+            want = None if cls.name in self.kinds else self.off_the_list
+            self.assertEqual(want, self.refusal(forge))
             for answer in (True, None, 0, "", "no", mock.Mock()):
                 with self.subTest(kind=cls.name, answer=repr(answer)):
                     forge.text_sets_labels = answer
                     self.assertEqual(self.label_text, self.refusal(forge))
             forge.text_sets_labels = False
-            self.assertIsNone(self.refusal(forge))
+            self.assertEqual(want, self.refusal(forge))
 
     def test_nothing_calls_the_rule_yet(self):
         # A count of the call text in these two modules: a comment with that
         # text counts too. The change that makes the gate read the permit adds
         # the first call. It removes this test, and it changes the words "no
-        # route calls the rule yet" of the two conformance rows and of their
-        # README cells.
+        # route calls the rule yet" of each conformance row of the forge rule
+        # and of its README cell.
         call = "unattended_write_forge_refusal("
         self.assertEqual(1, inspect.getsource(credential_proxy).count(call))
         self.assertEqual(0, inspect.getsource(vcs_broker).count(call))
