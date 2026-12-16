@@ -104,8 +104,8 @@ class ScheduleToolReplyTest(unittest.TestCase):
         for tool in tools:
             # The model is told what the tool does now: the actions it serves,
             # that create and update go through the person's confirm, and that
-            # running a schedule now isn't available yet.
-            for word in ("list", "pause", "resume", "delete", "create", "confirm", "isn't available yet"):
+            # run asks for one run now.
+            for word in ("list", "pause", "resume", "delete", "create", "confirm", "run", "still going"):
                 self.assertIn(word, tool["description"])
             self.assertNotIn(schedule_tool.SCHEDULE_NOT_AVAILABLE, tool["description"])
 
