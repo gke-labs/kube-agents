@@ -216,6 +216,55 @@ class LeftAlone(unittest.TestCase):
                 self.assertFalse(m.is_manifest_path(path))
 
 
+class IdentityFields(unittest.TestCase):
+    """Identity fields are read as YAML reads them, not in the narrower forms
+    the value editor writes; one that is not a string makes the file unknown."""
+
+    ROLE = "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: {}\nrules: []\n"
+
+    def test_names_yaml_reads_as_strings_identify_the_object(self):
+        for name, read in (("system:monitoring-reader", "system:monitoring-reader"), ("2026-01", "2026-01"), ('"a:b"', "a:b"), ("'08'", "08")):
+            with self.subTest(name):
+                text = self.ROLE.format(name)
+                self.assertEqual(list(m.objects_in(text)), [("rbac.authorization.k8s.io", "ClusterRole", "", read)])
+                self.assertEqual(added(text, m.stamp(text, {})), [(0, *LABEL, "kube-agents")])
+
+    def test_quoting_an_existing_name_is_an_edit_not_a_creation(self):
+        before = self.ROLE.format("system:foo")
+        after = self.ROLE.format('"system:foo"').replace("rules: []", "rules:\n  - verbs: [get]")
+        self.assertEqual(added(after, m.stamp(after, m.objects_in(before))), [(0, *ANNOTATION, "kube-agents")])
+
+    def test_an_identity_field_that_is_not_a_string_makes_the_file_unknown(self):
+        for name, text in {
+            "name YAML reads as a float": self.ROLE.format("08"),
+            "name YAML reads as an int": self.ROLE.format("1_000"),
+            "name with an escape the reader does not decode": self.ROLE.format('"a\\tb"'),
+            "namespace YAML reads as a bool": PDB.replace("namespace: shop", "namespace: no"),
+            "kind with no value": PDB.replace("kind: PodDisruptionBudget", "kind:"),
+        }.items():
+            with self.subTest(name):
+                self.assertTrue(m.refuses(text))
+                self.assertEqual(m.objects_in(text), {})
+                self.assertEqual(m.stamp(text, {}), text)
+
+
+class KustomizePatches(unittest.TestCase):
+    def test_every_patch_field_names_its_files(self):
+        text = (
+            "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: [../../base]\n"
+            "patches:\n  - path: checkout-patch.yaml\n  - patch: |-\n      - op: remove\n        path: /spec\n"
+            "patchesStrategicMerge:\n  - replicas.yaml\n  - |-\n    apiVersion: v1\n    kind: ConfigMap\n"
+            "patchesJson6902:\n  - path: ops/json.yaml\n    target: {kind: Deployment, name: web}\n"
+        )
+        self.assertEqual(m.kustomize_patch_paths(text), {"checkout-patch.yaml", "replicas.yaml", "ops/json.yaml"})
+
+    def test_a_kustomization_that_does_not_read_is_unknown(self):
+        self.assertEqual(m.kustomize_patch_paths(""), set())
+        self.assertIsNone(m.kustomize_patch_paths("patches: [\n"))
+        self.assertIsNone(m.kustomize_patch_paths("- a\n"))
+        self.assertIsNone(m.kustomize_patch_paths("patches: x.yaml\n"))
+
+
 class OneSpelling(unittest.TestCase):
     """The keys are written in three modules; a rename in one alone would make
     attributed edits medium risk or the broker refuse the no-pdb fix."""

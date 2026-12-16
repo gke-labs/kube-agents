@@ -17,8 +17,10 @@ Only top-level `metadata` is written, never a selector, a pod template or a
 every other byte of the file stays as it was, and a file that module refuses
 (Helm template markers, anchors, aliases, tags, flow-style metadata) is left
 alone. So are documents that are not Kubernetes objects (no `apiVersion`,
-`kind` and `metadata.name`), List objects, and kustomization files. Nothing
-here removes or rewrites a key that is already there.
+`kind` and `metadata.name`), List objects, kustomization files, and the patch
+files a kustomization file lists. A file whose identity fields (`apiVersion`,
+`kind`, `metadata.name`, `metadata.namespace`) do not read as strings is
+refused too. Nothing here removes or rewrites a key that is already there.
 
 `KUBEAGENTS_GITOPS_ATTRIBUTION=false`, set in the PlatformAgent's
 spec.deployment.env and forwarded to the shell sandbox, turns it off.
@@ -27,7 +29,10 @@ spec.deployment.env and forwarded to the shell sandbox, turns it off.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import PurePosixPath
+
+import yaml
 
 from fix_recipes import yaml_edit
 
@@ -51,6 +56,22 @@ PATH_MISSING = "path-missing"
 # A mapping nested one level under `metadata` is indented by the same step as
 # `metadata`'s own keys.
 NESTED_INDENT_FACTOR = 2
+# The kustomization fields that list patch files: a patch carries its target's
+# identity, and a key in it lands on the target object, new or not. Entries are
+# a path string (`patchesStrategicMerge`) or a mapping holding `path`.
+KUSTOMIZE_PATCH_FIELDS = ("patches", "patchesStrategicMerge", "patchesJson6902")
+KUSTOMIZE_PATCH_PATH_KEY = "path"
+# A plain scalar go-yaml v2 reads as a float (`08`, `1.`), beyond the YAML 1.1
+# forms yaml_edit._NONSTRING_PLAIN names; go-yaml also drops `_` from numbers.
+GO_YAML_FLOAT_PLAIN = re.compile(r"[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?")
+NUMBER_SEPARATOR = "_"
+# An identity field that is not there, and one that is there but does not read
+# as a string: the first makes a document something other than an object, the
+# second makes its identity unknown.
+MISSING = object()
+UNREADABLE = object()
+IDENTITY_FIELDS = (["apiVersion"], ["kind"], ["metadata", "name"])
+NAMESPACE_FIELD = ["metadata", "namespace"]
 
 
 def enabled() -> bool:
@@ -71,32 +92,90 @@ def _scalar(text: str, index: int, path: list[str]) -> object:
         return None
 
 
-def _identity(text: str, index: int) -> tuple[str, str, str, str] | None:
-    """`(group, kind, namespace, name)` of document `index`, or None for a document this module leaves alone."""
-    api_version, kind, name = (_scalar(text, index, p) for p in (["apiVersion"], ["kind"], ["metadata", "name"]))
-    if not all(isinstance(v, str) and v for v in (api_version, kind, name)):
+def _string_at(root: yaml_edit.Node, lines: list[str], path: list[str]) -> object:
+    """The string at `path`, MISSING when it is not there, or UNREADABLE when it is
+    there and does not read as one string in every YAML reader."""
+    try:
+        node, _ = yaml_edit._walk(root, path)
+    except yaml_edit.RefusedEdit as refused:
+        return MISSING if refused.reason == PATH_MISSING else UNREADABLE
+    if node is None:
+        return MISSING
+    if not isinstance(node, yaml_edit.Scalar):
+        return UNREADABLE
+    raw = lines[node.line][node.start : node.end]
+    if node.style == "single":
+        return raw[1:-1].replace("''", "'")
+    if node.style == "double":
+        body = raw[1:-1]
+        return re.sub(r"\\(.)", r"\1", body) if yaml_edit._DOUBLE_READABLE.fullmatch(body) else UNREADABLE
+    plain_numbers = (raw, raw.replace(NUMBER_SEPARATOR, ""))
+    if any(yaml_edit._NONSTRING_PLAIN.match(v) for v in plain_numbers) or GO_YAML_FLOAT_PLAIN.fullmatch(raw):
+        return UNREADABLE
+    return raw
+
+
+def _identity(root: yaml_edit.Node, lines: list[str]) -> object:
+    """`(group, kind, namespace, name)` of the document `root`, None for a document
+    this module leaves alone, or UNREADABLE when its identity cannot be read."""
+    api_version, kind, name = (_string_at(root, lines, p) for p in IDENTITY_FIELDS)
+    if MISSING in (api_version, kind, name):
+        return None
+    if UNREADABLE in (api_version, kind, name):
+        return UNREADABLE
+    if not (api_version and kind and name):
         return None
     group = api_version.rpartition("/")[0]
     if kind.endswith(LIST_KIND_SUFFIX) or group == KUSTOMIZE_GROUP:
         return None
-    namespace = _scalar(text, index, ["metadata", "namespace"])
-    return group, kind, namespace if isinstance(namespace, str) else "", name
+    namespace = _string_at(root, lines, NAMESPACE_FIELD)
+    if namespace is UNREADABLE:
+        return UNREADABLE
+    return group, kind, "" if namespace is MISSING else namespace, name
 
 
 def _documents(text: str) -> list[tuple[tuple[str, str, str, str] | None, str]] | None:
-    """`(identity, document text)` for each document, or None for a file yaml_edit refuses."""
+    """`(identity, document text)` for each document, or None for a file yaml_edit
+    refuses or one holding a document whose identity cannot be read."""
     lines = text.split("\n")
     try:
         spans = yaml_edit.document_spans(text)
-        if spans:
-            # Parses every document, not only the first: a file is edited only
-            # when yaml_edit understands all of it.
-            yaml_edit._parse_target(lines, 0)
+        # Parses every document, not only the first: a file is edited only
+        # when yaml_edit understands all of it.
+        roots = [yaml_edit._Parser(lines, start, end).parse_document() for start, end in spans]
     except yaml_edit.RefusedEdit:
+        return None
+    identities = [_identity(root, lines) for root in roots]
+    if UNREADABLE in identities:
         return None
     # Trailing blank lines are the file's, not the object's: an object moved to
     # the end of another file is the same object.
-    return [(_identity(text, i), "\n".join(lines[start:end]).rstrip()) for i, (start, end) in enumerate(spans)]
+    return [(identity, "\n".join(lines[start:end]).rstrip()) for identity, (start, end) in zip(identities, spans)]
+
+
+def kustomize_patch_paths(text: str) -> set[str] | None:
+    """The file paths, as written, that the kustomization file `text` lists as
+    patches; None for one that does not read as a kustomization."""
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if document is None:
+        return set()
+    if not isinstance(document, dict):
+        return None
+    paths = set()
+    for field in KUSTOMIZE_PATCH_FIELDS:
+        entries = document.get(field) or []
+        if not isinstance(entries, list):
+            return None
+        for entry in entries:
+            if isinstance(entry, dict):
+                entry = entry.get(KUSTOMIZE_PATCH_PATH_KEY)
+            # A string holding a line break is an inline patch, not a path.
+            if isinstance(entry, str) and "\n" not in entry:
+                paths.add(entry)
+    return paths
 
 
 def _has_key(text: str, index: int, field: str, key: str) -> bool:

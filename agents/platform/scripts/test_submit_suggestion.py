@@ -1612,6 +1612,76 @@ class SubmitSuggestionTestCase(unittest.TestCase):
             self.assertEqual(published.count("attribution.kubeagents.x-k8s.io/assisted-by"), 1, published)
             self.assertNotIn("created-by", published)
 
+    def stage(self, *paths: str) -> None:
+        vcs_client.local(vcs_client.resolve_session("acme/infra"), ["add", "-A", "--", *paths], "add")
+
+    def test_a_move_is_matched_only_inside_its_own_cluster_s_directory(self):
+        """Each cluster moves its own copy, with its own text, to a new file;
+        neither copy is edited, so neither gets a key."""
+        for cluster, replicas in (("a", "2"), ("b", "5")):
+            (self.origin / "clusters" / cluster).mkdir(parents=True)
+            text = ATTRIBUTION_DEPLOYMENT.replace("replicas: 2", f"replicas: {replicas}")
+            (self.origin / "clusters" / cluster / "workloads.yaml").write_text(text)
+        git(self.origin, "add", "clusters")
+        git(self.origin, "commit", "--quiet", "-m", "two clusters")
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"])
+        for cluster in ("a", "b"):
+            (workspace / "clusters" / cluster / "workloads.yaml").rename(workspace / "clusters" / cluster / "web.yaml")
+        self.stage("clusters")
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        for cluster in ("a", "b"):
+            published = self.published(f"clusters/{cluster}/web.yaml")
+            self.assertNotIn("assisted-by", published)
+            self.assertNotIn("created-by", published)
+
+    def test_an_object_removed_in_one_cluster_and_added_in_another_is_new_there(self):
+        (self.origin / "clusters" / "a").mkdir(parents=True)
+        (self.origin / "clusters" / "a" / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT)
+        git(self.origin, "add", "clusters")
+        git(self.origin, "commit", "--quiet", "-m", "cluster a")
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"])
+        (workspace / "clusters" / "a" / "web.yaml").unlink()
+        (workspace / "clusters" / "b").mkdir()
+        (workspace / "clusters" / "b" / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT)
+        self.stage("clusters")
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        published = self.published("clusters/b/web.yaml")
+        self.assertIn("app.kubernetes.io/created-by: kube-agents", published)
+        self.assertNotIn("assisted-by", published)
+
+    def test_a_patch_file_a_kustomization_lists_gets_no_key(self):
+        """A key in a strategic-merge patch lands on the base object, which the
+        change does not create."""
+        (self.origin / "base").mkdir()
+        (self.origin / "base" / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT)
+        (self.origin / "base" / "kustomization.yaml").write_text("resources:\n  - web.yaml\n")
+        git(self.origin, "add", "base")
+        git(self.origin, "commit", "--quiet", "-m", "base")
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"])
+        overlay = workspace / "overlays" / "prod"
+        (overlay / "patches").mkdir(parents=True)
+        (overlay / "kustomization.yaml").write_text("resources:\n  - ../../base\npatches:\n  - path: patches/web.yaml\n")
+        patch = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: shop\nspec:\n  replicas: 4\n"
+        (overlay / "patches" / "web.yaml").write_text(patch)
+        (overlay / "pdb.yaml").write_text(ATTRIBUTION_PDB)
+        self.stage("overlays")
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertEqual(self.published("overlays/prod/patches/web.yaml"), patch)
+        self.assertIn("app.kubernetes.io/created-by: kube-agents", self.published("overlays/prod/pdb.yaml"))
+
+    def test_a_file_under_a_kustomization_it_cannot_read_gets_no_key(self):
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"])
+        (workspace / "overlay").mkdir()
+        (workspace / "overlay" / "kustomization.yaml").write_text("patches: [\n")
+        (workspace / "overlay" / "pdb.yaml").write_text(ATTRIBUTION_PDB)
+        self.stage("overlay")
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertEqual(self.published("overlay/pdb.yaml"), ATTRIBUTION_PDB)
+
     def test_submit_goes_on_past_a_manifest_it_cannot_read(self):
         prepared = self.prepare()
         workspace = Path(prepared["workspace"])
