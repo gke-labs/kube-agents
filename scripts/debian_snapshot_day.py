@@ -158,9 +158,13 @@ def archive_without_later_import(day, fetch):
         listed = json.loads(fetch(TIMESTAMPS_URL))[TIMESTAMPS_KEY]
         for archive in ARCHIVES:
             stamps = listed[archive]
-            if not all(DAY_RE.fullmatch(stamp) for stamp in stamps):
-                raise ValueError(f"an import time of `{archive}` is not a day")
-            if not any(stamp > day for stamp in stamps):
+            if not isinstance(stamps, list) or not all(isinstance(stamp, str) and DAY_RE.fullmatch(stamp) for stamp in stamps):
+                raise ValueError(f"the import times of `{archive}` are not a list of days")
+            later = [stamp for stamp in stamps if stamp > day]
+            for stamp in later:
+                # The form alone also admits a text that is no day of the calendar.
+                datetime.datetime.strptime(stamp, DAY_FORMAT)
+            if not later:
                 return archive
     except (KeyError, TypeError, ValueError) as err:
         raise SnapshotFault(f"the list of import times does not have the expected form: {err!r}") from err
@@ -186,7 +190,7 @@ def _fields(stanza, field):
 
 def index_packages(archive, suite, day, arch, sha256, fetch):
     """The binary packages of the index of the suite on `day`, which must have the sum `sha256`:
-    for each package, its source package and the set of its versions."""
+    for each package, each of its versions with the source package of that version."""
     data = fetch(INDEX_URL.format(archive=archive, day=day, suite=suite, arch=arch))
     if hashlib.sha256(data).hexdigest() != sha256:
         raise SnapshotFault(f"the package index of {suite} for {arch} on {day} does not have the sum that its `InRelease` states")
@@ -209,24 +213,28 @@ def index_packages(archive, suite, day, arch, sha256, fetch):
         # A stanza names its source package when the name or the version of the source differs
         # from its own; the version is then in brackets behind the name.
         name = source[0].split(SOURCE_VERSION_SEPARATOR)[0] if source else package[0]
-        packages.setdefault(package[0], (name, set()))[1].add(version[0])
+        # An index can hold two versions of one binary package, each from another source package.
+        packages.setdefault(package[0], {})[version[0]] = name
     return packages
 
 
 def changed_sources(old, new):
     """The source packages with a binary package whose versions differ between two indexes:
-    {source: (the old versions, the new versions, the names of those binary packages)}."""
+    {source: (the old versions, the new versions, the names of those binary packages)}.
+    A changed binary package is with the source of each version that came; when no version came,
+    with the source of each version that went."""
     sources = {}
     for package in set(old) | set(new):
-        old_versions = old[package][1] if package in old else set()
-        new_versions = new[package][1] if package in new else set()
-        if old_versions == new_versions:
+        old_versions, new_versions = old.get(package, {}), new.get(package, {})
+        if set(old_versions) == set(new_versions):
             continue
-        source = (new.get(package) or old[package])[0]
-        entry = sources.setdefault(source, (set(), set(), set()))
-        entry[0].update(old_versions)
-        entry[1].update(new_versions)
-        entry[2].add(package)
+        came = {new_versions[version] for version in new_versions if version not in old_versions}
+        went = {old_versions[version] for version in old_versions if version not in new_versions}
+        for source in came or went:
+            entry = sources.setdefault(source, (set(), set(), set()))
+            entry[0].update(old_versions)
+            entry[1].update(new_versions)
+            entry[2].add(package)
     return sources
 
 

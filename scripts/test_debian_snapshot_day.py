@@ -189,6 +189,13 @@ class FinalCheckTest(SnapshotDayTest):
         result, _ = self.assess({PIN: PINNED, NEW_DAY: PINNED}, imports=imports)
         self.assertEqual(result["result"], "not-final")
 
+    def test_an_empty_list_of_one_archive_is_not_final(self):
+        # A list with no import is a list: no import after the new day.
+        result, fetch = self.assess({PIN: PINNED, NEW_DAY: PINNED}, imports={**IMPORTS, "debian-security": []})
+        self.assertEqual(result["result"], "not-final")
+        self.assertIn("`debian-security`", result["reason"])
+        self.assertEqual(fetch.calls, [TIMESTAMPS])
+
     def test_a_list_with_another_form_is_not_checked(self):
         later = '["20261216T000000Z"]'
         for body in (
@@ -199,6 +206,15 @@ class FinalCheckTest(SnapshotDayTest):
             ('{"result": {"debian": ["tomorrow"], "debian-security": %s}}' % later).encode(),
             ('{"result": {"debian": [20261216], "debian-security": %s}}' % later).encode(),
             ('{"result": {"debian": "20261216T000000Z", "debian-security": %s}}' % later).encode(),
+            # A value that is no list: an empty text, an empty object, and an object with days as its keys.
+            ('{"result": {"debian": "", "debian-security": %s}}' % later).encode(),
+            ('{"result": {"debian": {}, "debian-security": %s}}' % later).encode(),
+            ('{"result": {"debian": {"20261216T000000Z": 1}, "debian-security": %s}}' % later).encode(),
+            ('{"result": {"debian": null, "debian-security": %s}}' % later).encode(),
+            # A later time with the form of a day that is no day of the calendar.
+            ('{"result": {"debian": ["20261232T000000Z"], "debian-security": %s}}' % later).encode(),
+            ('{"result": {"debian": ["20261209T083744Z", "99999999T999999Z"], "debian-security": %s}}' % later).encode(),
+            ('{"result": {"debian": %s, "debian-security": ["20261216T250000Z"]}}' % later).encode(),
             b'{"other": {}}',
             b"[]",
         ):
@@ -305,6 +321,23 @@ class ChangeCheckTest(SnapshotDayTest):
         new = same([("libfoo1", "1.1-1", "bar")])
         result, _ = self.assess({PIN: {**PINNED, "trixie-security": old}, NEW_DAY: {**PINNED, "trixie-security": new}})
         self.assertEqual(result["suites"][0]["sources"], [{"source": "bar", "old": "1.0-1", "new": "1.1-1", "packages": 1, "arches": ["amd64", "arm64"]}])
+
+    def test_a_new_version_from_another_source_is_in_the_row_of_that_source_in_each_stanza_order(self):
+        # The new index keeps the old version of the old source and adds a version of another source.
+        old = same([("libfoo1", "1.0-1", "foo")])
+        stanzas = [("libfoo1", "1.0-1", "foo"), ("libfoo1", "2.0-1", "qux")]
+        for order in (stanzas, stanzas[::-1]):
+            with self.subTest(first=order[0][2]):
+                result, _ = self.assess({PIN: {**PINNED, "trixie-security": old}, NEW_DAY: {**PINNED, "trixie-security": same(order)}})
+                self.assertEqual(result["suites"][0]["sources"], [{"source": "qux", "old": "1.0-1", "new": "1.0-1, 2.0-1", "packages": 1, "arches": ["amd64", "arm64"]}])
+
+    def test_a_version_that_goes_with_no_new_version_is_in_the_row_of_its_own_source(self):
+        stanzas = [("libfoo1", "1.0-1", "foo"), ("libfoo1", "2.0-1", "qux")]
+        for order in (stanzas, stanzas[::-1]):
+            with self.subTest(first=order[0][2]):
+                new = same([("libfoo1", "2.0-1", "qux")])
+                result, _ = self.assess({PIN: {**PINNED, "trixie-security": same(order)}, NEW_DAY: {**PINNED, "trixie-security": new}})
+                self.assertEqual(result["suites"][0]["sources"], [{"source": "foo", "old": "1.0-1, 2.0-1", "new": "2.0-1", "packages": 1, "arches": ["amd64", "arm64"]}])
 
     def test_the_count_of_a_row_is_of_the_binary_packages_of_each_of_its_arches(self):
         # The two arches show the same change of the source, with other binary packages.
