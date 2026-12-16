@@ -49,7 +49,7 @@ const (
 	// that container a principal apart from its neighbours. Reserved like A2ABusTokenAudience
 	// (BusCredentialRoutes below) so no CR volume projects it into another
 	// container. Nothing projects or maps it yet.
-	A2AAgentAPIAuthBusTokenAudience = "a2a-bus-agent-api-auth"
+	A2AAgentAPIAuthBusTokenAudience = "a2a-bus-agent-api-auth" // #nosec G101 -- Token audience name, not a credential
 
 	// WatcherTokenAudience is the audience the gateway's watchers present to
 	// the credential proxy for the watcher role.
@@ -491,7 +491,7 @@ const (
 	// serviceAccountToken source whose audience is
 	// A2AAgentAPIAuthBusTokenAudience: a bus token for the principal the
 	// callout maps to the agent-api-auth container alone.
-	BusCredentialRouteAgentAPIAuthAudience BusCredentialRouteKind = "agent-api-auth-audience"
+	BusCredentialRouteAgentAPIAuthAudience BusCredentialRouteKind = "agent-api-auth-audience" // #nosec G101 -- route kind name, not a credential
 	// BusCredentialRouteSecret is a volume that mounts a Secret with the name of
 	// one that the operator writes for its own workloads
 	// (IsOperatorCredentialSecretName: the bus credentials and the inference
