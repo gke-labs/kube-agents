@@ -56,7 +56,7 @@ func TestTheOperatorsTriageWatchersMapParses(t *testing.T) {
 	if !ok {
 		t.Fatal("the operator's map has no agent-api-auth audience entry")
 	}
-	if id.User != "triage-watchers" || id.Account != AccountApp || id.Narrowing != "" ||
+	if id.User != "triage-watchers" || id.Account != AccountControl || id.Narrowing != "" ||
 		!slices.Equal(id.Grants.Publish, triageWatchersPublish) || !slices.Equal(id.Grants.Subscribe, triageWatchersSubscribe) ||
 		len(id.Grants.DenyPublish) > 0 || len(id.Grants.DenySubscribe) > 0 {
 		t.Errorf("agent-api-auth audience entry = %+v", id)

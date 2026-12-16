@@ -143,7 +143,7 @@ func TestTheTriageWatchersEntryHoldsTheSubmitGrantsAlone(t *testing.T) {
 		ServiceAccount: a2aServiceAccountName(agent.Namespace, gatewayServiceAccountName(agent)),
 		Audience:       agentv1alpha1.A2AAgentAPIAuthBusTokenAudience,
 		User:           "triage-watchers",
-		Account:        a2aAccountApp,
+		Account:        a2aAccountControl,
 		Grants: a2aAuthMapGrants{
 			Publish:   []string{"a2a.trigger.event-watcher.submit", "a2a.trigger.drift-detector.submit"},
 			Subscribe: []string{"a2a.trigger.reply.event-watcher.>", "a2a.trigger.reply.drift-detector.>"},
@@ -352,4 +352,40 @@ func TestRenderedTriageWatchersFixture(t *testing.T) {
 	withTriageWatcherSubmit(agent, true)
 	_, _, rendered := triageMapEntries(t, agent)
 	checkFixture(t, triageWatchersFixturePath, rendered)
+}
+
+// A trigger submitter only reaches the ingress from the account the gateway
+// serves it in: nats.conf exports no a2a.trigger subject between accounts.
+// Every principal that holds a trigger grant is in the gateway's account.
+func TestEveryTriggerPrincipalIsInTheGatewaysAccount(t *testing.T) {
+	agent := a2aTestAgent()
+	withTriageWatcherSubmit(agent, true)
+	ids := a2aIdentities(agent)
+	gateway := ""
+	for _, id := range ids {
+		if id.user == a2aGatewayUser {
+			gateway = id.account
+		}
+	}
+	if gateway == "" {
+		t.Fatal("no gateway principal rendered")
+	}
+	seen := false
+	for _, id := range ids {
+		if id.user == a2aGatewayUser {
+			continue
+		}
+		for _, subj := range append(slices.Clone(id.publish), id.subscribe...) {
+			if strings.HasPrefix(subj, "a2a.trigger.") {
+				seen = seen || id.user == a2aTriageWatchersUser
+				if id.account != gateway {
+					t.Errorf("%s holds %s in account %s, but the gateway serves the trigger ingress in %s", id.user, subj, id.account, gateway)
+				}
+				break
+			}
+		}
+	}
+	if !seen {
+		t.Errorf("%s holds no trigger grant", a2aTriageWatchersUser)
+	}
 }

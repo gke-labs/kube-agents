@@ -93,8 +93,13 @@ func triageWatchersIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aId
 		subscribe = append(subscribe, "a2a.trigger.reply."+src+".>")
 	}
 	return a2aIdentity{
-		user:    a2aTriageWatchersUser,
-		account: a2aAccountApp,
+		user: a2aTriageWatchersUser,
+		// TRUSTED, the account the gateway serves the trigger ingress in,
+		// as the operator's schedule source is: nats.conf exports no
+		// a2a.trigger subject between accounts, so a submitter in APP would
+		// publish where nothing subscribes. The grants below, not the
+		// account, are what bound it.
+		account: a2aAccountControl,
 		auth:    a2aAuthCallout,
 		// The gateway pod's ServiceAccount, as agentIdentity's, under the
 		// audience only agent-api-auth mounts.
