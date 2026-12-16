@@ -1,0 +1,143 @@
+# Dev/test deployment manifests for mock-slack alongside platform-agent-a2a-gateway.
+#
+# Render with envsubst before applying:
+#   MOCK_SLACK_IMAGE=<registry>/mock-slack:latest envsubst < tests/mocks/slack/manifests/k8s.yaml.template | kubectl apply -f -
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mock-slack-data
+  namespace: kubeagents-system
+  labels:
+    app: mock-slack
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-slack
+  namespace: kubeagents-system
+  labels:
+    app: mock-slack
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mock-slack
+  template:
+    metadata:
+      labels:
+        app: mock-slack
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mock-slack
+          image: ${MOCK_SLACK_IMAGE}
+          imagePullPolicy: Always
+          env:
+            - name: MOCK_SLACK_DB_PATH
+              value: /data/mock-slack.db
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: mock-slack-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-slack
+  namespace: kubeagents-system
+  labels:
+    app: mock-slack
+spec:
+  selector:
+    app: mock-slack
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mock-slack-gateway-egress
+  namespace: kubeagents-system
+spec:
+  podSelector:
+    matchLabels:
+      app: platform-agent-a2a-gateway
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: mock-slack
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mock-slack-ingress
+  namespace: kubeagents-system
+spec:
+  podSelector:
+    matchLabels:
+      app: mock-slack
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: platform-agent-a2a-gateway
+      ports:
+        - protocol: TCP
+          port: 8080

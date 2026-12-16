@@ -698,6 +698,35 @@ func TestSlackTestUsersComeFromTheOperatorsEnvironmentOnly(t *testing.T) {
 	}
 }
 
+// TestSlackAPIURLComesFromTheOperatorsEnvironmentOnly: the operator renders
+// A2A_SLACK_API_URL onto the gateway only when set in its own environment and
+// Slack is armed, so production installs without it see no diff.
+func TestSlackAPIURLComesFromTheOperatorsEnvironmentOnly(t *testing.T) {
+	t.Setenv(a2aInjectBackendEnvVar, "")
+	for _, tc := range []struct {
+		name, operatorEnv, want string
+		present                 bool
+	}{
+		{"unset", "", "", false},
+		{"blank", "  ", "", false},
+		{"set", " http://mock-slack:8080/api/ ", "http://mock-slack:8080/api/", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(a2aSlackAPIURLEnvVar, tc.operatorEnv)
+			env := envMapOf(buildA2AGatewayDeployment(slackTestAgent("next", true)).Spec.Template.Spec.Containers[0].Env)
+			got, ok := env[a2aSlackAPIURLEnvVar]
+			if ok != tc.present || got.Value != tc.want {
+				t.Errorf("%s = %q (rendered %v), want %q (rendered %v)", a2aSlackAPIURLEnvVar, got.Value, ok, tc.want, tc.present)
+			}
+		})
+	}
+	t.Setenv(a2aSlackAPIURLEnvVar, "http://mock-slack:8080/api/")
+	env := envMapOf(buildA2AGatewayDeployment(slackTestAgent("next", false)).Spec.Template.Spec.Containers[0].Env)
+	if _, ok := env[a2aSlackAPIURLEnvVar]; ok {
+		t.Errorf("%s rendered on a gateway without Slack armed", a2aSlackAPIURLEnvVar)
+	}
+}
+
 // TestPeopleSeenOffIsTheOnlyRenderedState: telemetry.peopleSeen=false
 // reaches the gateway as its off switch on a gateway with Slack not armed,
 // so the env does not hang off a backend; unset or true renders nothing.

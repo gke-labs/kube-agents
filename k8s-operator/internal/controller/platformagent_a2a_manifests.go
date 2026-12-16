@@ -716,6 +716,10 @@ const (
 	// the gateway under the same name; a2a/gateway/config.go's
 	// EnvSlackTestUsers.
 	a2aSlackTestUsersEnvVar = "A2A_SLACK_TEST_USERS"
+	// a2aSlackAPIURLEnvVar overrides the Slack Web API base URL on the gateway
+	// so dev and test clusters can point at tests/mocks/slack. Read only from
+	// the operator's own environment, never from the CR.
+	a2aSlackAPIURLEnvVar = "A2A_SLACK_API_URL"
 	// The principal map the gateway resolves Discord and Slack senders
 	// through: one path (A2A_PRINCIPAL_MAP, the gateway's default spelled
 	// out), one volume, and one source in it, the armed backend's table
@@ -8007,6 +8011,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		// renders it; unset, the gateway's env and pod are as they were.
 		if users := strings.TrimSpace(os.Getenv(a2aSlackTestUsersEnvVar)); users != "" {
 			backendEnv = append(backendEnv, corev1.EnvVar{Name: a2aSlackTestUsersEnvVar, Value: users})
+		}
+		if apiURL := strings.TrimSpace(os.Getenv(a2aSlackAPIURLEnvVar)); apiURL != "" {
+			backendEnv = append(backendEnv, corev1.EnvVar{Name: a2aSlackAPIURLEnvVar, Value: apiURL})
 		}
 		// The learned-home contract (platformagent_home_channel_record.go):
 		// whether the gateway may learn a home channel from the first

@@ -1,0 +1,2646 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Slack — kube-agents Mock Workspace</title>
+  <meta name="description" content="Local Slack Web API and Socket Mode emulator UI for testing kube-agents." />
+  <style>
+    :root {
+      --bg-chrome: #111722;
+      --bg-rail: #121824;
+      --bg-sidebar: #17202e;
+      --bg-sidebar-hover: rgba(255, 255, 255, 0.06);
+      --bg-sidebar-active: #1d5f9e;
+      --bg-main: #1a1d21;
+      --bg-surface: #222529;
+      --bg-hover: #22262b;
+      --bg-elevated: #272b31;
+      --border-chrome: #242d3c;
+      --border-pane: #2c2f35;
+      --border-subtle: #35383e;
+      --border-input: #42454b;
+      --text-primary: #e8eaed;
+      --text-body: #d1d2d3;
+      --text-muted: #9a9da3;
+      --text-dim: #73777e;
+      --link: #5eb5f7;
+      --green: #2bac76;
+      --green-dark: #007a5a;
+      --red: #e01e5a;
+      --yellow: #ecb22e;
+      --blue-pill: #1d63b8;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --radius-sm: 4px;
+      --radius-md: 6px;
+      --radius-lg: 8px;
+      --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      background: var(--bg-chrome);
+      color: var(--text-body);
+      font-family: var(--font-sans);
+      font-size: 14.5px;
+      line-height: 1.46;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* App frame: top search chrome + below workspace row */
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    /* Top Chrome Bar (matching Slack desktop top strip) */
+    .top-chrome {
+      height: 40px;
+      background: var(--bg-chrome);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px 0 74px;
+      gap: 12px;
+      flex-shrink: 0;
+      user-select: none;
+    }
+
+    .search-wrap {
+      flex: 1;
+      max-width: 640px;
+      margin: 0 auto;
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .search-icon {
+      position: absolute;
+      left: 10px;
+      color: var(--text-muted);
+      pointer-events: none;
+      display: flex;
+      align-items: center;
+    }
+
+    .search-input {
+      width: 100%;
+      height: 28px;
+      background: rgba(255, 255, 255, 0.09);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 6px;
+      color: var(--text-primary);
+      padding: 0 28px 0 30px;
+      font-size: 13px;
+      font-family: inherit;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .search-input::placeholder { color: #aeb6c2; }
+    .search-input:focus {
+      outline: none;
+      background: rgba(255, 255, 255, 0.13);
+      border-color: rgba(94, 181, 247, 0.5);
+    }
+
+    .search-clear {
+      position: absolute;
+      right: 6px;
+      background: none;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      font-size: 14px;
+      padding: 2px 4px;
+      display: none;
+    }
+    .search-clear.visible { display: inline-flex; }
+    .search-clear:hover { color: #fff; }
+
+    .chrome-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .gw-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: #c5ccd6;
+      background: rgba(255, 255, 255, 0.07);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 999px;
+      padding: 3px 10px;
+      white-space: nowrap;
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--red);
+      flex-shrink: 0;
+    }
+    .status-dot.connected { background: var(--green); }
+
+    /* Body row: far-left icon rail + workspace container */
+    .workspace-row {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      padding: 0 4px 4px 0;
+    }
+
+    /* Far-left Icon Rail */
+    .icon-rail {
+      width: 68px;
+      background: var(--bg-rail);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 4px 0 10px;
+      gap: 6px;
+      flex-shrink: 0;
+      position: relative;
+      user-select: none;
+    }
+
+    .ws-emblem {
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+      background: #225ea8;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 8px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+      cursor: default;
+    }
+
+    .rail-btn {
+      width: 52px;
+      padding: 6px 4px;
+      border-radius: 8px;
+      background: transparent;
+      border: none;
+      color: #9fb0c7;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      position: relative;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .rail-btn:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+    }
+
+    .rail-btn.active {
+      color: #fff;
+    }
+
+    .rail-btn.active .rail-icon-box {
+      background: rgba(255, 255, 255, 0.16);
+    }
+
+    .rail-icon-box {
+      width: 36px;
+      height: 36px;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.12s ease;
+    }
+
+    .rail-badge {
+      position: absolute;
+      top: 4px;
+      right: 6px;
+      min-width: 17px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: #3879c4;
+      color: #fff;
+      font-size: 10px;
+      font-weight: 700;
+      display: none;
+      align-items: center;
+      justify-content: center;
+    }
+    .rail-badge.visible { display: inline-flex; }
+
+    .rail-bottom {
+      margin-top: auto;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      position: relative;
+    }
+
+    .rail-plus-btn {
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.1);
+      border: none;
+      color: #d3dde9;
+      font-size: 20px;
+      line-height: 1;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.12s ease, transform 0.1s ease;
+    }
+    .rail-plus-btn:hover {
+      background: rgba(255, 255, 255, 0.18);
+      color: #fff;
+    }
+
+    .rail-user-btn {
+      width: 38px;
+      height: 38px;
+      border-radius: 9px;
+      border: 2px solid transparent;
+      padding: 0;
+      background: transparent;
+      cursor: pointer;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: border-color 0.12s ease, transform 0.1s ease;
+    }
+
+    .rail-user-btn:hover,
+    .rail-user-btn.open {
+      border-color: rgba(255, 255, 255, 0.45);
+    }
+
+    .rail-user-avatar {
+      width: 34px;
+      height: 34px;
+      border-radius: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 13px;
+      color: #fff;
+    }
+
+    .presence-dot {
+      position: absolute;
+      bottom: -2px;
+      right: -2px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--green);
+      border: 2.5px solid var(--bg-rail);
+    }
+
+    /* User Switcher Popover (anchored to bottom-left user avatar) */
+    .user-popover {
+      position: fixed;
+      left: 72px;
+      bottom: 12px;
+      width: 276px;
+      background: #222529;
+      border-radius: 10px;
+      box-shadow: var(--shadow-popover);
+      z-index: 100;
+      display: none;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .user-popover.open { display: flex; }
+
+    .popover-header {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border-pane);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .popover-header-meta { min-width: 0; }
+    .popover-header-name { font-weight: 700; color: #fff; font-size: 14px; }
+    .popover-header-sub { font-size: 12px; color: var(--text-muted); }
+
+    .popover-section-label {
+      padding: 8px 14px 4px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+    }
+
+    .popover-user-list {
+      padding: 4px 6px 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      max-height: 240px;
+      overflow-y: auto;
+    }
+
+    .popover-user-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 7px 8px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--text-primary);
+      cursor: pointer;
+      width: 100%;
+      text-align: left;
+      font-family: inherit;
+      font-size: 13.5px;
+    }
+    .popover-user-item:hover { background: rgba(255, 255, 255, 0.08); }
+    .popover-user-item.active { background: rgba(29, 95, 158, 0.35); }
+    .popover-user-id { font-size: 11.5px; color: var(--text-muted); font-family: var(--font-mono); }
+    .popover-check { margin-left: auto; color: var(--link); font-weight: 700; }
+
+    .popover-footer {
+      border-top: 1px solid var(--border-pane);
+      padding: 6px;
+    }
+    .popover-action-btn {
+      width: 100%;
+      background: transparent;
+      border: none;
+      color: var(--text-body);
+      padding: 7px 8px;
+      border-radius: 6px;
+      text-align: left;
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 13px;
+    }
+    .popover-action-btn:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
+
+    /* Inner Workspace Frame (rounded card holding Sidebar + Main + optional Thread) */
+    .workspace-frame {
+      flex: 1;
+      display: flex;
+      min-width: 0;
+      min-height: 0;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--border-chrome);
+      background: var(--bg-main);
+    }
+
+    /* Pane 1: Left Channel Sidebar */
+    .sidebar {
+      width: 248px;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border-chrome);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+      user-select: none;
+    }
+
+    .sidebar-header {
+      height: 49px;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      flex-shrink: 0;
+    }
+
+    .sidebar-ws-name {
+      font-size: 16px;
+      font-weight: 800;
+      color: #fff;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      background: transparent;
+      border: none;
+      color: #aeb8c7;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.1s ease, color 0.1s ease;
+    }
+    .icon-btn:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+
+    .sidebar-filter {
+      padding: 10px 10px 6px;
+      position: relative;
+    }
+
+    .sidebar-filter input {
+      width: 100%;
+      height: 30px;
+      background: rgba(0, 0, 0, 0.24);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 6px;
+      color: var(--text-primary);
+      padding: 0 26px 0 10px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    .sidebar-filter input::placeholder { color: #8c99ad; }
+    .sidebar-filter input:focus {
+      outline: none;
+      border-color: rgba(94, 181, 247, 0.6);
+    }
+
+    .filter-clear {
+      position: absolute;
+      right: 16px;
+      top: 15px;
+      background: none;
+      border: none;
+      color: #8c99ad;
+      cursor: pointer;
+      font-size: 14px;
+      display: none;
+    }
+    .filter-clear.visible { display: inline-block; }
+
+    .sidebar-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px 0 12px;
+    }
+
+    .section-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 12px 4px 10px;
+      color: #9ba8bc;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .section-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: none;
+      border: none;
+      color: inherit;
+      font: inherit;
+      cursor: pointer;
+      padding: 2px 4px;
+      border-radius: 4px;
+    }
+    .section-toggle:hover { color: #fff; background: var(--bg-sidebar-hover); }
+
+    .nav-list { display: flex; flex-direction: column; gap: 1px; padding: 0 8px; }
+
+    .nav-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      color: #c2ccd9;
+      cursor: pointer;
+      font-size: 14px;
+      border: none;
+      background: transparent;
+      width: 100%;
+      text-align: left;
+      font-family: inherit;
+      transition: background 0.1s ease, color 0.1s ease;
+    }
+
+    .nav-item:hover { background: var(--bg-sidebar-hover); color: #fff; }
+    .nav-item.active {
+      background: var(--bg-sidebar-active);
+      color: #fff;
+      font-weight: 600;
+    }
+
+    .nav-prefix {
+      width: 18px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #92a1b5;
+      font-size: 15px;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+    .nav-item.active .nav-prefix { color: #d6e9ff; }
+
+    .nav-name {
+      flex: 1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .nav-tag {
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: rgba(255, 255, 255, 0.12);
+      color: #d0d7e2;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+
+    .nav-count {
+      font-size: 11px;
+      padding: 0 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.12);
+      color: #d8e1ec;
+      font-weight: 600;
+    }
+    .nav-item.active .nav-count { background: rgba(255, 255, 255, 0.22); color: #fff; }
+
+    .mini-avatar {
+      width: 20px;
+      height: 20px;
+      border-radius: 4px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      font-weight: 700;
+      color: #fff;
+      flex-shrink: 0;
+    }
+
+    /* Pane 2: Main Channel / DM Pane */
+    .main-pane {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      background: var(--bg-main);
+    }
+
+    .channel-header {
+      height: 49px;
+      padding: 0 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid var(--border-pane);
+      flex-shrink: 0;
+    }
+
+    .channel-title-group {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .channel-title {
+      font-size: 17px;
+      font-weight: 800;
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+
+    .channel-topic {
+      font-size: 12.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .header-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .members-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: transparent;
+      color: var(--text-body);
+      font-size: 12.5px;
+      font-family: inherit;
+      cursor: default;
+    }
+
+    .channel-tabs {
+      height: 34px;
+      padding: 0 18px;
+      border-bottom: 1px solid var(--border-pane);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+
+    .tab-row { display: flex; align-items: center; gap: 16px; height: 100%; }
+
+    .tab-item {
+      height: 100%;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+      border-bottom: 2px solid transparent;
+      padding: 0 2px;
+    }
+    .tab-item.active {
+      color: #fff;
+      border-bottom-color: var(--link);
+    }
+
+    .channel-id-badge {
+      font-size: 11.5px;
+      font-family: var(--font-mono);
+      color: var(--text-dim);
+    }
+
+    /* Message Feed */
+    .message-stream {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 0 18px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .empty-state {
+      margin: auto;
+      text-align: center;
+      max-width: 420px;
+      padding: 32px 20px;
+      color: var(--text-muted);
+    }
+    .empty-state h3 { color: var(--text-primary); font-size: 16px; margin-bottom: 6px; }
+    .empty-state p { font-size: 13.5px; line-height: 1.5; }
+    .empty-state code {
+      background: var(--bg-surface);
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      color: var(--text-primary);
+    }
+
+    /* Slack Date Divider Pill (matching slack.png) */
+    .date-divider {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 14px 0 10px;
+    }
+
+    .date-divider::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 50%;
+      height: 1px;
+      background: var(--border-pane);
+    }
+
+    .date-pill {
+      position: relative;
+      background: var(--bg-main);
+      border: 1px solid var(--border-subtle);
+      border-radius: 999px;
+      padding: 3px 14px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
+    }
+
+    /* Message Row */
+    .msg-row {
+      position: relative;
+      display: flex;
+      gap: 10px;
+      padding: 7px 20px;
+      transition: background 0.08s ease;
+    }
+    .msg-row:hover { background: var(--bg-hover); }
+    .msg-row.selected-root { background: rgba(29, 95, 158, 0.14); }
+
+    .msg-hover-bar {
+      position: absolute;
+      top: -12px;
+      right: 18px;
+      display: none;
+      align-items: center;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 2px;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+      z-index: 5;
+    }
+    .msg-row:hover .msg-hover-bar { display: inline-flex; }
+
+    .hover-action-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-body);
+      padding: 4px 8px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-family: inherit;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+    }
+    .hover-action-btn:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+
+    .avatar {
+      width: 36px;
+      height: 36px;
+      border-radius: 6px;
+      color: #fff;
+      font-weight: 700;
+      font-size: 13.5px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    .msg-content { flex: 1; min-width: 0; }
+
+    .msg-meta {
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 2px;
+    }
+
+    .msg-author {
+      font-weight: 800;
+      color: var(--text-primary);
+      font-size: 14.5px;
+    }
+
+    .app-badge {
+      font-size: 10px;
+      font-weight: 700;
+      background: #2f333a;
+      color: #c5c9cf;
+      padding: 1px 5px;
+      border-radius: 3px;
+      letter-spacing: 0.03em;
+      vertical-align: 1px;
+    }
+
+    .msg-time {
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .broadcast-note {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-bottom: 2px;
+    }
+
+    .ephemeral-note {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin-top: 3px;
+    }
+
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(236, 178, 46, 0.16);
+      color: var(--yellow);
+      padding: 1px 8px;
+      border-radius: 999px;
+    }
+
+    .msg-text {
+      color: var(--text-body);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .msg-text a { color: var(--link); text-decoration: none; }
+    .msg-text a:hover { text-decoration: underline; }
+
+    .msg-text code,
+    .rich-list code {
+      background: #282b30;
+      border: 1px solid #35383e;
+      color: #e8912d;
+      padding: 1px 4px;
+      border-radius: 3px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+    }
+
+    .msg-text pre,
+    .blocks pre {
+      background: #141619;
+      border: 1px solid var(--border-pane);
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin: 6px 0;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: #dce0e5;
+    }
+
+    .mention-chip {
+      background: rgba(29, 99, 184, 0.28);
+      color: #79c0ff;
+      padding: 0 3px;
+      border-radius: 3px;
+      font-weight: 500;
+    }
+
+    /* Block Kit */
+    .blocks { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+    .block-header { font-weight: 800; font-size: 15px; color: #fff; }
+    .block-context { font-size: 12px; color: var(--text-muted); }
+    .block-divider { border: none; border-top: 1px solid var(--border-pane); margin: 4px 0; }
+    .block-fields {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px 14px;
+      margin-top: 4px;
+    }
+
+    .block-attachment {
+      border-left: 3px solid #4d5159;
+      padding: 2px 0 2px 12px;
+      margin-top: 5px;
+    }
+
+    .rich-list { margin: 3px 0 3px 20px; }
+    .rich-list li { margin: 2px 0; }
+    .rich-quote {
+      border-left: 3px solid var(--border-input);
+      padding-left: 10px;
+      color: var(--text-muted);
+      margin: 4px 0;
+    }
+
+    .task-card {
+      background: #212429;
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 9px 12px;
+      margin: 4px 0;
+    }
+    .task-card-header {
+      display: flex;
+      align-items: baseline;
+      gap: 7px;
+      font-weight: 700;
+      font-size: 13.5px;
+      color: var(--text-primary);
+    }
+    .task-icon { font-weight: 700; flex-shrink: 0; }
+    .task-icon.complete { color: var(--green); }
+    .task-icon.error { color: var(--red); }
+    .task-icon.running { color: var(--yellow); }
+    .task-card-details {
+      margin-top: 5px;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    .actions-row { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 5px; }
+    .action-btn {
+      background: #26292e;
+      color: var(--text-primary);
+      border: 1px solid var(--border-input);
+      border-radius: 6px;
+      padding: 5px 11px;
+      font-size: 13px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .action-btn:hover { background: #31353c; }
+    .action-btn.primary { background: var(--green-dark); border-color: var(--green-dark); color: #fff; }
+    .action-btn.primary:hover { filter: brightness(1.1); }
+    .action-btn.danger { background: var(--red); border-color: var(--red); color: #fff; }
+
+    .feedback-row { display: flex; gap: 6px; margin-top: 4px; }
+    .feedback-btn {
+      background: transparent;
+      color: var(--text-muted);
+      border: 1px solid var(--border-pane);
+      border-radius: 5px;
+      padding: 2px 8px;
+      font-size: 12px;
+      font-family: inherit;
+      cursor: pointer;
+    }
+    .feedback-btn:hover { background: var(--bg-elevated); color: #fff; }
+    .feedback-btn.voted { border-color: var(--link); color: var(--link); background: rgba(94, 181, 247, 0.1); }
+
+    .reactions-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+    .reaction-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12px;
+      background: #24282e;
+      border: 1px solid var(--border-subtle);
+      border-radius: 999px;
+      padding: 1px 8px;
+      color: var(--text-primary);
+    }
+
+    /* Slack-style Thread Reply Bar (matching slack.png) */
+    .thread-bar {
+      margin-top: 6px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 8px 4px 5px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      max-width: 100%;
+    }
+    .thread-bar:hover {
+      background: var(--bg-surface);
+      border-color: var(--border-subtle);
+    }
+
+    .thread-avatars { display: inline-flex; align-items: center; gap: 3px; }
+    .thread-count-link { font-size: 13px; font-weight: 700; color: var(--link); }
+    .thread-last-time { font-size: 12px; color: var(--text-muted); }
+
+    /* Composer (matching slack.png rounded editor box) */
+    .composer-wrap {
+      padding: 4px 18px 14px;
+      flex-shrink: 0;
+    }
+
+    .composer-box {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-input);
+      border-radius: 8px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      transition: border-color 0.12s ease;
+    }
+    .composer-box:focus-within { border-color: #6f747d; }
+
+    .composer-toolbar {
+      padding: 5px 8px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .fmt-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      border-radius: 4px;
+      padding: 3px 7px;
+      font-size: 12.5px;
+      font-weight: 700;
+      font-family: inherit;
+      cursor: pointer;
+    }
+    .fmt-btn:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
+
+    .toolbar-sep {
+      width: 1px;
+      height: 14px;
+      background: var(--border-subtle);
+      margin: 0 4px;
+    }
+
+    .mention-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--text-muted);
+      cursor: pointer;
+      margin-left: auto;
+    }
+    .mention-toggle code {
+      font-family: var(--font-mono);
+      color: var(--link);
+      font-size: 11.5px;
+    }
+
+    .composer-textarea {
+      width: 100%;
+      background: transparent;
+      border: none;
+      color: var(--text-primary);
+      padding: 9px 12px;
+      font-family: inherit;
+      font-size: 14.5px;
+      line-height: 1.45;
+      resize: none;
+      min-height: 44px;
+      max-height: 160px;
+    }
+    .composer-textarea:focus { outline: none; }
+    .composer-textarea::placeholder { color: var(--text-dim); }
+
+    .composer-footer {
+      padding: 5px 8px 6px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .composer-hint {
+      font-size: 12px;
+      color: var(--text-dim);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .composer-as-btn {
+      background: none;
+      border: none;
+      color: var(--text-muted);
+      font: inherit;
+      cursor: pointer;
+      padding: 2px 5px;
+      border-radius: 4px;
+    }
+    .composer-as-btn:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
+
+    .broadcast-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+      padding: 2px 12px 6px;
+      cursor: pointer;
+    }
+
+    .send-btn {
+      width: 32px;
+      height: 28px;
+      border-radius: 5px;
+      border: none;
+      background: var(--green-dark);
+      color: #fff;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.12s ease, opacity 0.12s ease;
+    }
+    .send-btn:hover { background: var(--green); }
+    .send-btn:disabled { background: #2c3035; color: #63676e; cursor: default; }
+
+    /* Pane 3: Collapsible Right Thread Pane (matching slack.png) */
+    .thread-pane {
+      width: 420px;
+      background: var(--bg-main);
+      border-left: 1px solid var(--border-pane);
+      display: none;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+    .thread-pane.open { display: flex; }
+
+    .thread-header {
+      height: 49px;
+      padding: 0 14px 0 16px;
+      border-bottom: 1px solid var(--border-pane);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .thread-title-wrap {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      min-width: 0;
+    }
+    .thread-title-wrap h2 {
+      font-size: 16px;
+      font-weight: 800;
+      color: #fff;
+      white-space: nowrap;
+    }
+    .thread-chan-sub {
+      font-size: 12.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .thread-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .stop-btn {
+      background: rgba(224, 30, 90, 0.14);
+      border: 1px solid rgba(224, 30, 90, 0.45);
+      color: #ff6b93;
+      border-radius: 5px;
+      padding: 4px 9px;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+    }
+    .stop-btn:hover { background: var(--red); border-color: var(--red); color: #fff; }
+    .stop-btn.active-run { background: var(--red); border-color: var(--red); color: #fff; }
+
+    .thread-replies-divider {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 20px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .thread-replies-divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--border-pane);
+    }
+
+    .thread-status-banner {
+      margin: 0 18px 8px;
+      padding: 6px 10px;
+      border-radius: 6px;
+      background: rgba(236, 178, 46, 0.12);
+      border: 1px solid rgba(236, 178, 46, 0.25);
+      color: var(--yellow);
+      font-size: 12.5px;
+      display: none;
+      align-items: center;
+      gap: 6px;
+    }
+    .thread-status-banner.visible { display: flex; }
+
+    /* Activity Pane (when Activity rail tab is active) */
+    .activity-item {
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--border-pane);
+      cursor: pointer;
+    }
+    .activity-item:hover { background: var(--bg-hover); }
+    .activity-chan { font-size: 12px; color: var(--text-muted); margin-bottom: 3px; }
+    .activity-snippet { font-size: 13.5px; color: var(--text-body); }
+
+    /* Modal Dialog */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.6);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 200;
+    }
+    .modal-backdrop.open { display: flex; }
+
+    .modal-card {
+      width: 420px;
+      max-width: calc(100vw - 32px);
+      background: #222529;
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 20px;
+      box-shadow: var(--shadow-popover);
+    }
+    .modal-card h3 { font-size: 17px; color: #fff; margin-bottom: 14px; }
+    .modal-field { margin-bottom: 12px; }
+    .modal-field label {
+      display: block;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-body);
+      margin-bottom: 5px;
+    }
+    .modal-field input {
+      width: 100%;
+      background: #1a1d21;
+      border: 1px solid var(--border-input);
+      border-radius: 6px;
+      color: #fff;
+      padding: 8px 10px;
+      font-size: 14px;
+      font-family: inherit;
+    }
+    .modal-field input:focus { outline: none; border-color: var(--link); }
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 16px;
+    }
+
+    @media (max-width: 960px) {
+      .sidebar { width: 210px; }
+      .thread-pane { width: 340px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Chrome Search Bar -->
+    <header class="top-chrome">
+      <div class="search-wrap">
+        <span class="search-icon" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="9" cy="9" r="6"></circle>
+            <path d="M13.5 13.5L18 18" stroke-linecap="round"></path>
+          </svg>
+        </span>
+        <input id="globalSearch" class="search-input" type="text" placeholder="Search messages in current channel..." aria-label="Search messages" />
+        <button id="globalSearchClear" class="search-clear" type="button" title="Clear search">✕</button>
+      </div>
+      <div class="chrome-right">
+        <div class="gw-status" id="gwStatus" title="Socket Mode WebSocket connection from a2a-gateway">
+          <span class="status-dot" id="gwDot"></span>
+          <span id="gwText">Gateway offline</span>
+        </div>
+      </div>
+    </header>
+
+    <div class="workspace-row">
+      <!-- Far-left Navigation Rail + Bottom-left User Switcher -->
+      <nav class="icon-rail" aria-label="Workspace navigation">
+        <div class="ws-emblem" id="wsEmblem" title="Mock Slack Workspace">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+            <circle cx="12" cy="12" r="3"></circle>
+          </svg>
+        </div>
+
+        <button class="rail-btn active" id="railHome" type="button" title="Home (Channels &amp; DMs)">
+          <span class="rail-icon-box">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M3 10.5L12 3l9 7.5"></path>
+              <path d="M5 9.5V20h14V9.5"></path>
+            </svg>
+          </span>
+          <span>Home</span>
+        </button>
+
+        <button class="rail-btn" id="railDMs" type="button" title="Direct Messages">
+          <span class="rail-icon-box">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path>
+            </svg>
+          </span>
+          <span class="rail-badge" id="dmBadge">0</span>
+          <span>DMs</span>
+        </button>
+
+        <button class="rail-btn" id="railActivity" type="button" title="Recent Bot Activity">
+          <span class="rail-icon-box">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+              <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+            </svg>
+          </span>
+          <span class="rail-badge" id="activityBadge">0</span>
+          <span>Activity</span>
+        </button>
+
+        <div class="rail-bottom">
+          <button class="rail-plus-btn" id="railCreateBtn" type="button" title="Create channel">+</button>
+          <button class="rail-user-btn" id="userSwitcherBtn" type="button" title="Switch mock user">
+            <span class="rail-user-avatar" id="railUserAvatar">JU</span>
+            <span class="presence-dot" aria-hidden="true"></span>
+          </button>
+        </div>
+      </nav>
+
+      <!-- Bottom-left User Switcher Popover -->
+      <div class="user-popover" id="userPopover" role="menu" aria-label="Switch active mock user">
+        <div class="popover-header">
+          <span class="avatar" id="popoverCurrentAvatar">JU</span>
+          <div class="popover-header-meta">
+            <div class="popover-header-name" id="popoverCurrentName">Justin</div>
+            <div class="popover-header-sub" id="popoverCurrentSub">UJUSTIN · Active</div>
+          </div>
+        </div>
+        <div class="popover-section-label">Switch posting identity</div>
+        <div class="popover-user-list" id="popoverUserList"></div>
+        <div class="popover-footer">
+          <button class="popover-action-btn" id="addUserBtn" type="button">+ Add mock user…</button>
+        </div>
+      </div>
+
+      <!-- Inner Workspace Frame: Sidebar + Main + Optional Thread -->
+      <div class="workspace-frame">
+        <!-- Left Sidebar Tier -->
+        <aside class="sidebar" aria-label="Channels and direct messages">
+          <div class="sidebar-header">
+            <h1 class="sidebar-ws-name" id="wsName">kube-agents-dev</h1>
+            <button class="icon-btn" id="sidebarNewChanBtn" type="button" title="New channel">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
+                <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
+              </svg>
+            </button>
+          </div>
+
+          <div class="sidebar-filter">
+            <input id="channelFilter" type="text" placeholder="Filter channels…" aria-label="Filter channels" />
+            <button id="channelFilterClear" class="filter-clear" type="button" title="Clear filter">✕</button>
+          </div>
+
+          <div class="sidebar-scroll">
+            <div id="channelsSection">
+              <div class="section-row">
+                <button class="section-toggle" id="toggleChannels" type="button">
+                  <span id="channelsCaret">▾</span>
+                  <span>Channels</span>
+                </button>
+                <button class="icon-btn" id="inlineAddChanBtn" type="button" title="Create channel">+</button>
+              </div>
+              <div class="nav-list" id="chanList"></div>
+            </div>
+
+            <div id="dmsSection" style="margin-top: 10px">
+              <div class="section-row">
+                <button class="section-toggle" id="toggleDMs" type="button">
+                  <span id="dmsCaret">▾</span>
+                  <span>Direct messages</span>
+                </button>
+              </div>
+              <div class="nav-list" id="dmList"></div>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Main Content Pane -->
+        <main class="main-pane">
+          <div class="channel-header">
+            <div class="channel-title-group">
+              <div class="channel-title" id="chanTitle"># ops</div>
+              <div class="channel-topic" id="chanTopic"></div>
+            </div>
+            <div class="header-meta">
+              <div class="members-pill" id="membersPill" title="Channel members">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+                  <circle cx="9" cy="7" r="4"></circle>
+                  <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+                  <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+                </svg>
+                <span id="memberCount">4</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="channel-tabs">
+            <div class="tab-row">
+              <span class="tab-item active" id="primaryTabLabel">Messages</span>
+            </div>
+            <span class="channel-id-badge" id="chanIdBadge">C01OPS001</span>
+          </div>
+
+          <div class="message-stream" id="mainMessages"></div>
+
+          <div class="composer-wrap" id="mainComposerWrap">
+            <div class="composer-box">
+              <div class="composer-toolbar">
+                <button class="fmt-btn" type="button" data-wrap="*" title="Bold">B</button>
+                <button class="fmt-btn" type="button" data-wrap="_" title="Italic"><em>I</em></button>
+                <button class="fmt-btn" type="button" data-wrap="`" title="Inline code">&lt;/&gt;</button>
+                <span class="toolbar-sep" id="channelToolsSep"></span>
+                <button class="fmt-btn" type="button" id="insertMentionBtn" title="Mention @kube-agents">@kube-agents</button>
+                <label class="mention-toggle" id="autoMentionWrap">
+                  <input type="checkbox" id="autoMention" checked />
+                  Auto-prefix <code>@kube-agents</code>
+                </label>
+              </div>
+              <textarea id="mainInput" class="composer-textarea" rows="1" placeholder="Message #ops"></textarea>
+              <div class="composer-footer">
+                <div class="composer-hint">
+                  <button class="composer-as-btn" id="composerAsBtn" type="button">Posting as Justin (UJUSTIN)</button>
+                </div>
+                <button class="send-btn" id="mainSend" type="button" title="Send message (Enter)" disabled>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"></path>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </main>
+
+        <!-- Third Pane: Thread Drawer (opens when a thread is selected) -->
+        <section class="thread-pane" id="threadPane" aria-label="Thread">
+          <div class="thread-header">
+            <div class="thread-title-wrap">
+              <h2 id="threadHeading">Thread</h2>
+              <span class="thread-chan-sub" id="threadChanSub">#ops</span>
+            </div>
+            <div class="thread-header-actions">
+              <button class="stop-btn" id="stopBtn" type="button" title="Send agent_session_stopped to gateway">Stop</button>
+              <button class="icon-btn" id="closeThreadBtn" type="button" title="Close thread">✕</button>
+            </div>
+          </div>
+
+          <div class="message-stream" id="threadMessages"></div>
+
+          <div class="thread-status-banner" id="threadStatusBanner"></div>
+
+          <div class="composer-wrap">
+            <div class="composer-box">
+              <textarea id="threadInput" class="composer-textarea" rows="1" placeholder="Reply…"></textarea>
+              <label class="broadcast-label" id="broadcastWrap">
+                <input type="checkbox" id="broadcastCheck" />
+                <span id="broadcastLabelText">Also send to #ops</span>
+              </label>
+              <div class="composer-footer">
+                <div class="composer-hint" id="threadPostingHint">Replying as Justin</div>
+                <button class="send-btn" id="threadSend" type="button" title="Send reply (Enter)" disabled>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"></path>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Create Channel -->
+  <div class="modal-backdrop" id="channelModal" role="dialog" aria-modal="true" aria-labelledby="channelModalTitle">
+    <div class="modal-card">
+      <h3 id="channelModalTitle">Create a channel</h3>
+      <div class="modal-field">
+        <label for="newChannelName">Name</label>
+        <input id="newChannelName" type="text" placeholder="e.g. kops-dev" autocomplete="off" />
+      </div>
+      <div class="modal-field">
+        <label for="newChannelTopic">Topic (optional)</label>
+        <input id="newChannelTopic" type="text" placeholder="What is this channel about?" autocomplete="off" />
+      </div>
+      <div class="modal-actions">
+        <button class="action-btn" id="cancelChannelModal" type="button">Cancel</button>
+        <button class="action-btn primary" id="confirmChannelModal" type="button">Create</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Add Mock User -->
+  <div class="modal-backdrop" id="userModal" role="dialog" aria-modal="true" aria-labelledby="userModalTitle">
+    <div class="modal-card">
+      <h3 id="userModalTitle">Add a mock user</h3>
+      <div class="modal-field">
+        <label for="newUserName">Display name</label>
+        <input id="newUserName" type="text" placeholder="e.g. Carol" autocomplete="off" />
+      </div>
+      <div class="modal-actions">
+        <button class="action-btn" id="cancelUserModal" type="button">Cancel</button>
+        <button class="action-btn primary" id="confirmUserModal" type="button">Add user</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const EMOJI_MAP = {
+      eyes: "👀", white_check_mark: "✅", rocket: "🚀", warning: "⚠️",
+      x: "❌", thumbsup: "👍", thumbsdown: "👎", "+1": "👍", "-1": "👎",
+      hourglass_flowing_sand: "⏳", octagonal_sign: "🛑", speech_balloon: "💬",
+      thinking_face: "🤔", check: "✓", twisted_rightwards_arrows: "🔀", seedling: "🌱"
+    };
+
+    const AVATAR_PALETTE = [
+      "#2b6cb0", "#2f855a", "#b7791f", "#9b2c2c", "#2c7a7b", "#4c51bf", "#975a16"
+    ];
+
+    // Live data fetched straight from Slack Web API JSON endpoints (/api/*).
+    let mockStatus = null;       // GET /api/mock.status
+    let users = [];              // GET /api/users.list -> .members
+    let channels = [];           // GET /api/conversations.list?types=public_channel,im -> .channels
+    let channelHistory = {};     // channelID -> GET /api/conversations.history -> .messages
+    let threadMessages = [];     // GET /api/conversations.replies -> .messages
+
+    let activeRailTab = "home"; // "home" | "dms" | "activity"
+    let activeChannel = "C01OPS001";
+    let activeUser = "UJUSTIN";
+    let activeThread = null; // { channel, ts }
+    let channelsOpen = true;
+    let dmsOpen = true;
+    let channelFilterText = "";
+    let searchText = "";
+    let refreshInFlight = false;
+    let refreshQueued = false;
+    const votedFeedback = new Set(); // `${ts}:${value}`
+
+    const globalSearch = document.getElementById("globalSearch");
+    const globalSearchClear = document.getElementById("globalSearchClear");
+    const channelFilter = document.getElementById("channelFilter");
+    const channelFilterClear = document.getElementById("channelFilterClear");
+    const mainInput = document.getElementById("mainInput");
+    const mainSend = document.getElementById("mainSend");
+    const threadInput = document.getElementById("threadInput");
+    const threadSend = document.getElementById("threadSend");
+    const userSwitcherBtn = document.getElementById("userSwitcherBtn");
+    const userPopover = document.getElementById("userPopover");
+
+    function userBearerHeaders() {
+      return {
+        "Authorization": `Bearer xoxp-${activeUser}`,
+        "Content-Type": "application/json"
+      };
+    }
+
+    async function slackGet(method, params = {}) {
+      const qs = new URLSearchParams(params).toString();
+      const url = `/api/${method}${qs ? "?" + qs : ""}`;
+      const resp = await fetch(url, {
+        headers: { "Authorization": `Bearer xoxp-${activeUser}` }
+      });
+      return resp.json();
+    }
+
+    async function slackPost(method, body = {}) {
+      const resp = await fetch(`/api/${method}`, {
+        method: "POST",
+        headers: userBearerHeaders(),
+        body: JSON.stringify(body)
+      });
+      return resp.json();
+    }
+
+    async function refreshFromSlackAPI() {
+      if (refreshInFlight) {
+        refreshQueued = true;
+        return;
+      }
+      refreshInFlight = true;
+      try {
+        const [stRes, usersRes, chansRes] = await Promise.all([
+          slackGet("mock.status"),
+          slackGet("users.list"),
+          slackGet("conversations.list", { types: "public_channel,im" })
+        ]);
+        if (stRes.ok) mockStatus = stRes;
+        if (usersRes.ok) users = usersRes.members || [];
+        if (chansRes.ok) channels = chansRes.channels || [];
+
+        const histPromises = channels.map(async ch => {
+          const h = await slackGet("conversations.history", { channel: ch.id, limit: "200" });
+          if (h.ok) channelHistory[ch.id] = h.messages || [];
+        });
+
+        const threadPromise = activeThread
+          ? slackGet("conversations.replies", {
+              channel: activeThread.channel,
+              ts: activeThread.ts,
+              limit: "200"
+            }).then(res => {
+              threadMessages = res.ok ? (res.messages || []) : [];
+            })
+          : Promise.resolve().then(() => { threadMessages = []; });
+
+        await Promise.all([...histPromises, threadPromise]);
+        render();
+      } catch (err) {
+        console.error("Slack API refresh failed", err);
+      } finally {
+        refreshInFlight = false;
+        if (refreshQueued) {
+          refreshQueued = false;
+          refreshFromSlackAPI();
+        }
+      }
+    }
+
+    function escapeHtml(s) {
+      return (s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    }
+
+    function avatarColor(uid, isBot) {
+      if (isBot) return "#1d4e89";
+      let h = 0;
+      for (let i = 0; i < (uid || "").length; i++) h = (h * 31 + uid.charCodeAt(i)) >>> 0;
+      return AVATAR_PALETTE[h % AVATAR_PALETTE.length];
+    }
+
+    function displayNameOf(u) {
+      return u?.profile?.display_name || u?.real_name || u?.name || u?.id || "?";
+    }
+
+    function initialsFor(name) {
+      const parts = (name || "?").trim().split(/\s+/);
+      if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+      return (parts[0] || "?").slice(0, 2).toUpperCase();
+    }
+
+    function findUser(id) {
+      return users.find(u => u.id === id);
+    }
+
+    function findChannel(id) {
+      return channels.find(c => c.id === id);
+    }
+
+    function findUserDM(uid) {
+      return channels.find(c => c.is_im && c.user === uid);
+    }
+
+    function parseTSDate(ts) {
+      const sec = parseFloat(ts || "0");
+      return Number.isFinite(sec) && sec > 0 ? new Date(sec * 1000) : new Date();
+    }
+
+    function compareByTS(a, b) {
+      const da = parseFloat(a.ts || "0");
+      const db = parseFloat(b.ts || "0");
+      if (da !== db) return da - db;
+      return (a.ts || "").localeCompare(b.ts || "");
+    }
+
+    function dateKey(d) {
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    }
+
+    function ordinalSuffix(day) {
+      if (day >= 11 && day <= 13) return "th";
+      const mod = day % 10;
+      return mod === 1 ? "st" : (mod === 2 ? "nd" : (mod === 3 ? "rd" : "th"));
+    }
+
+    function formatDateDivider(d) {
+      const now = new Date();
+      const todayKey = dateKey(now);
+      const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+      const key = dateKey(d);
+      if (key === todayKey) return "Today";
+      if (key === dateKey(yest)) return "Yesterday";
+      const weekday = d.toLocaleDateString([], { weekday: "long" });
+      const month = d.toLocaleDateString([], { month: "long" });
+      return `${weekday}, ${month} ${d.getDate()}${ordinalSuffix(d.getDate())}`;
+    }
+
+    function fmtTimeFromTS(ts) {
+      return parseTSDate(ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    }
+
+    function fmtShortDateTimeFromTS(ts) {
+      const d = parseTSDate(ts);
+      const now = new Date();
+      if (dateKey(d) === dateKey(now)) {
+        return `Today at ${fmtTimeFromTS(ts)}`;
+      }
+      const mon = d.toLocaleDateString([], { month: "short", day: "numeric" });
+      return `${mon} at ${fmtTimeFromTS(ts)}`;
+    }
+
+    function renderMrkdwn(raw) {
+      if (!raw) return "";
+      let s = escapeHtml(raw);
+      s = s.replace(/&lt;@([A-Z0-9]+)(?:\|[^&]+)?&gt;/g, (_, uid) => {
+        const u = findUser(uid);
+        return `<span class="mention-chip">@${escapeHtml(u ? u.name : uid)}</span>`;
+      });
+      s = s.replace(/&lt;#([A-Z0-9]+)(?:\|([^&]+))?&gt;/g, (_, cid, label) => {
+        const ch = findChannel(cid);
+        return `<span class="mention-chip">#${escapeHtml(label || (ch ? ch.name : cid))}</span>`;
+      });
+      s = s.replace(/&lt;(https?:\/\/[^|&]+)\|([^&]+)&gt;/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$2</a>');
+      s = s.replace(/&lt;(https?:\/\/[^&]+)&gt;/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+      s = s.replace(/```([\s\S]*?)```/g, "<pre>$1</pre>");
+      s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+      s = s.replace(/\*([^*\n]+)\*/g, "<strong>$1</strong>");
+      s = s.replace(/(^|[\s(])_([^_\n]+)_(?=$|[\s).,!?:])/g, "$1<em>$2</em>");
+      return s;
+    }
+
+    function renderRichInline(el) {
+      if (!el || !el.type) return "";
+      if (el.type === "text") {
+        let h = escapeHtml(el.text || "");
+        const st = el.style || {};
+        if (st.code) h = `<code>${h}</code>`;
+        if (st.bold) h = `<strong>${h}</strong>`;
+        if (st.italic) h = `<em>${h}</em>`;
+        if (st.strike) h = `<del>${h}</del>`;
+        return h;
+      }
+      if (el.type === "link") {
+        const label = escapeHtml(el.text || el.url || "");
+        return `<a href="${escapeHtml(el.url || "#")}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      }
+      if (el.type === "user") {
+        const u = findUser(el.user_id);
+        return `<span class="mention-chip">@${escapeHtml(u ? u.name : (el.user_id || ""))}</span>`;
+      }
+      if (el.type === "channel") {
+        const c = findChannel(el.channel_id);
+        return `<span class="mention-chip">#${escapeHtml(c ? c.name : (el.channel_id || ""))}</span>`;
+      }
+      if (el.type === "emoji") {
+        return escapeHtml(EMOJI_MAP[el.name] || `:${el.name}:`);
+      }
+      return escapeHtml(el.text || "");
+    }
+
+    function renderRichText(block) {
+      if (!block || !Array.isArray(block.elements)) return "";
+      let html = "";
+      for (const el of block.elements) {
+        if (!el || !el.type) continue;
+        if (el.type === "rich_text_section") {
+          const inner = (el.elements || []).map(renderRichInline).join("");
+          html += `<div class="msg-text">${inner}</div>`;
+        } else if (el.type === "rich_text_list") {
+          const tag = el.style === "ordered" ? "ol" : "ul";
+          const items = (el.elements || []).map(sec => {
+            const inner = (sec.elements || []).map(renderRichInline).join("");
+            return `<li>${inner}</li>`;
+          }).join("");
+          html += `<${tag} class="rich-list">${items}</${tag}>`;
+        } else if (el.type === "rich_text_preformatted") {
+          const inner = (el.elements || []).map(e => escapeHtml(e.text || "")).join("");
+          html += `<pre>${inner}</pre>`;
+        } else if (el.type === "rich_text_quote") {
+          const inner = (el.elements || []).map(renderRichInline).join("");
+          html += `<div class="rich-quote">${inner}</div>`;
+        }
+      }
+      return html;
+    }
+
+    function renderTaskCard(card) {
+      const st = card.status || "in_progress";
+      const icon = st === "complete" ? "✓" : (st === "error" ? "✕" : "◌");
+      const iconCls = st === "complete" ? "complete" : (st === "error" ? "error" : "running");
+      let html = `<div class="task-card">`;
+      html += `<div class="task-card-header"><span class="task-icon ${iconCls}">${icon}</span><span>${escapeHtml(card.title || card.task_id || "Task")}</span></div>`;
+      if (card.details) html += `<div class="task-card-details">${renderRichText(card.details)}</div>`;
+      if (card.output) html += `<div class="task-card-details">${renderRichText(card.output)}</div>`;
+      html += `</div>`;
+      return html;
+    }
+
+    function renderBlocks(blocks, msg) {
+      if (!Array.isArray(blocks) || blocks.length === 0) return "";
+      let inner = "";
+      for (const b of blocks) {
+        if (!b || !b.type) continue;
+        if (b.type === "header" && b.text?.text) {
+          inner += `<div class="block-header">${escapeHtml(b.text.text)}</div>`;
+        } else if (b.type === "rich_text") {
+          inner += renderRichText(b);
+        } else if (b.type === "task_card") {
+          inner += renderTaskCard(b);
+        } else if (b.type === "plan") {
+          if (b.title) inner += `<div class="block-header">${escapeHtml(b.title)}</div>`;
+          for (const t of (b.tasks || [])) inner += renderTaskCard(t);
+        } else if (b.type === "section") {
+          if (b.text?.text) inner += `<div class="msg-text">${renderMrkdwn(b.text.text)}</div>`;
+          if (Array.isArray(b.fields)) {
+            inner += '<div class="block-fields">';
+            for (const f of b.fields) inner += `<div class="msg-text">${renderMrkdwn(f.text || "")}</div>`;
+            inner += "</div>";
+          }
+        } else if (b.type === "context" && Array.isArray(b.elements)) {
+          const parts = b.elements.map(e => renderMrkdwn(e.text || "")).filter(Boolean);
+          if (parts.length) inner += `<div class="block-context">${parts.join(" · ")}</div>`;
+        } else if (b.type === "divider") {
+          inner += '<hr class="block-divider" />';
+        } else if (b.type === "actions" && Array.isArray(b.elements)) {
+          inner += '<div class="actions-row">';
+          for (const el of b.elements) {
+            if (el.type === "button") {
+              const cls = el.style === "primary" ? "action-btn primary" : (el.style === "danger" ? "action-btn danger" : "action-btn");
+              const label = el.text?.text || el.action_id || "Action";
+              if (el.url) {
+                inner += `<a class="${cls}" href="${escapeHtml(el.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)} ↗</a>`;
+              } else {
+                inner += `<button class="${cls}" type="button" data-action-type="button" data-action="${escapeHtml(el.action_id || "")}" data-block="${escapeHtml(b.block_id || "")}" data-value="${escapeHtml(el.value || "")}" data-text="${escapeHtml(label)}" data-ts="${escapeHtml(msg.ts)}" data-thread="${escapeHtml(msg.thread_ts || "")}">${escapeHtml(label)}</button>`;
+              }
+            }
+          }
+          inner += "</div>";
+        } else if (b.type === "context_actions" && Array.isArray(b.elements)) {
+          inner += '<div class="feedback-row">';
+          for (const el of b.elements) {
+            if (el.type === "feedback_buttons") {
+              if (el.positive_button) {
+                const val = el.positive_button.value || "up";
+                const label = el.positive_button.text?.text || "Good";
+                const voted = votedFeedback.has(`${msg.ts}:${val}`) ? " voted" : "";
+                inner += `<button class="feedback-btn${voted}" type="button" data-action-type="feedback_buttons" data-action="${escapeHtml(el.action_id || "")}" data-block="${escapeHtml(b.block_id || "")}" data-value="${escapeHtml(val)}" data-text="${escapeHtml(label)}" data-ts="${escapeHtml(msg.ts)}" data-thread="${escapeHtml(msg.thread_ts || "")}">👍 ${escapeHtml(label)}</button>`;
+              }
+              if (el.negative_button) {
+                const val = el.negative_button.value || "down";
+                const label = el.negative_button.text?.text || "Bad";
+                const voted = votedFeedback.has(`${msg.ts}:${val}`) ? " voted" : "";
+                inner += `<button class="feedback-btn${voted}" type="button" data-action-type="feedback_buttons" data-action="${escapeHtml(el.action_id || "")}" data-block="${escapeHtml(b.block_id || "")}" data-value="${escapeHtml(val)}" data-text="${escapeHtml(label)}" data-ts="${escapeHtml(msg.ts)}" data-thread="${escapeHtml(msg.thread_ts || "")}">👎 ${escapeHtml(label)}</button>`;
+              }
+            }
+          }
+          inner += "</div>";
+        }
+      }
+      return inner ? `<div class="blocks">${inner}</div>` : "";
+    }
+
+    async function openThread(channelID, rootTS) {
+      activeThread = { channel: channelID, ts: rootTS };
+      await refreshFromSlackAPI();
+      const el = document.getElementById("threadMessages");
+      el.scrollTop = el.scrollHeight;
+      threadInput.focus();
+    }
+
+    function renderMessageRow(channelID, msg, allowThreadTrigger) {
+      const botUID = mockStatus?.bot_user_id || "";
+      const u = findUser(msg.user) || { id: msg.user, name: msg.user, real_name: msg.user, is_bot: msg.user === botUID };
+      const uName = displayNameOf(u);
+      const div = document.createElement("div");
+      const isSelectedRoot = allowThreadTrigger && activeThread && activeThread.channel === channelID && activeThread.ts === msg.ts;
+      div.className = "msg-row" + (isSelectedRoot ? " selected-root" : "");
+
+      const color = avatarColor(u.id, u.is_bot);
+      const status = mockStatus?.thread_status?.[`${channelID}/${msg.ts}`];
+      const editedTag = msg.edited ? ' <span class="msg-time">(edited)</span>' : "";
+      const statusTag = status ? `<span class="status-chip">⏳ ${escapeHtml(status)}</span>` : "";
+
+      let bodyHtml = "";
+      if (Array.isArray(msg.blocks) && msg.blocks.length > 0) {
+        bodyHtml += renderBlocks(msg.blocks, msg);
+      }
+      if (!bodyHtml && msg.text) {
+        bodyHtml += `<div class="msg-text">${renderMrkdwn(msg.text)}</div>`;
+      }
+      if (Array.isArray(msg.attachments)) {
+        for (const att of msg.attachments) {
+          const borderColor = att.color || "#4d5159";
+          let attInner = "";
+          if (Array.isArray(att.blocks) && att.blocks.length > 0) {
+            attInner += renderBlocks(att.blocks, msg);
+          }
+          if (!attInner && (att.text || att.fallback)) {
+            attInner += `<div class="msg-text">${renderMrkdwn(att.text || att.fallback)}</div>`;
+          }
+          if (attInner) {
+            bodyHtml += `<div class="block-attachment" style="border-left-color:${escapeHtml(borderColor)}">${attInner}</div>`;
+          }
+        }
+      }
+
+      let reactHtml = "";
+      if (Array.isArray(msg.reactions) && msg.reactions.length > 0) {
+        reactHtml = '<div class="reactions-row">' + msg.reactions.map(r => {
+          const glyph = EMOJI_MAP[r.name] || `:${r.name}:`;
+          const cnt = r.count || (r.users || []).length;
+          return `<span class="reaction-pill">${escapeHtml(glyph)} ${cnt}</span>`;
+        }).join("") + "</div>";
+      }
+
+      // Slack's conversations.history returns reply_count, reply_users, latest_reply directly on root messages.
+      let threadBarHtml = "";
+      if (allowThreadTrigger && msg.reply_count > 0) {
+        const participantIds = (msg.reply_users || []).slice(0, 3);
+        const avatarChips = participantIds.map(pid => {
+          const pu = findUser(pid) || { id: pid, real_name: pid, is_bot: pid === botUID };
+          return `<span class="mini-avatar" style="background:${avatarColor(pu.id, pu.is_bot)}">${escapeHtml(initialsFor(displayNameOf(pu)))}</span>`;
+        }).join("");
+        const countLabel = `${msg.reply_count} ${msg.reply_count === 1 ? "reply" : "replies"}`;
+        const lastLabel = msg.latest_reply ? `Last reply ${fmtShortDateTimeFromTS(msg.latest_reply)}` : "";
+        threadBarHtml = `
+          <div class="thread-bar" data-open-thread="${escapeHtml(msg.ts)}">
+            <span class="thread-avatars">${avatarChips}</span>
+            <span class="thread-count-link">${countLabel}</span>
+            <span class="thread-last-time">${escapeHtml(lastLabel)}</span>
+          </div>
+        `;
+      }
+
+      const hoverBarHtml = allowThreadTrigger
+        ? `<div class="msg-hover-bar">
+             <button class="hover-action-btn" type="button" data-open-thread="${escapeHtml(msg.ts)}">💬 Reply in thread</button>
+           </div>`
+        : "";
+
+      const isBroadcast = msg.subtype === "thread_broadcast";
+      const broadcastHtml = (allowThreadTrigger && isBroadcast && msg.thread_ts)
+        ? `<div class="broadcast-note">Replied to a thread</div>`
+        : "";
+
+      const ephemeralHtml = msg.ephemeral_to
+        ? `<div class="ephemeral-note">👁 Only visible to ${escapeHtml(displayNameOf(findUser(msg.ephemeral_to)) || msg.ephemeral_to)}</div>`
+        : "";
+
+      div.innerHTML = `
+        ${hoverBarHtml}
+        <div class="avatar" style="background:${color}">${escapeHtml(initialsFor(uName))}</div>
+        <div class="msg-content">
+          ${broadcastHtml}
+          <div class="msg-meta">
+            <span class="msg-author">${escapeHtml(uName)}</span>
+            ${u.is_bot ? '<span class="app-badge">APP</span>' : ""}
+            <span class="msg-time">${escapeHtml(fmtTimeFromTS(msg.ts))}</span>${editedTag}${statusTag}
+          </div>
+          ${bodyHtml}
+          ${ephemeralHtml}
+          ${reactHtml}
+          ${threadBarHtml}
+        </div>
+      `;
+
+      div.querySelectorAll("[data-open-thread]").forEach(el => {
+        el.addEventListener("click", () => {
+          const targetTS = (isBroadcast && msg.thread_ts) ? msg.thread_ts : el.dataset.openThread;
+          openThread(channelID, targetTS);
+        });
+      });
+
+      div.querySelectorAll("button[data-action]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          const actionType = btn.dataset.actionType || "button";
+          if (actionType === "feedback_buttons") {
+            votedFeedback.add(`${btn.dataset.ts}:${btn.dataset.value}`);
+            render();
+          }
+          await slackPost("mock.blockAction", {
+            channel: channelID,
+            message_ts: btn.dataset.ts,
+            thread_ts: btn.dataset.thread,
+            action_type: actionType,
+            action_id: btn.dataset.action,
+            block_id: btn.dataset.block,
+            value: btn.dataset.value,
+            text: btn.dataset.text
+          });
+        });
+      });
+
+      return div;
+    }
+
+    function updateSendButtons() {
+      mainSend.disabled = !mainInput.value.trim();
+      threadSend.disabled = !threadInput.value.trim();
+    }
+
+    function renderRailAndUser() {
+      const me = findUser(activeUser) || { id: activeUser, real_name: activeUser, is_bot: false };
+      const myName = displayNameOf(me);
+      const myColor = avatarColor(me.id, false);
+      const myInit = initialsFor(myName);
+
+      const railAvatar = document.getElementById("railUserAvatar");
+      railAvatar.textContent = myInit;
+      railAvatar.style.background = myColor;
+      userSwitcherBtn.title = `Posting as ${myName} (${me.id}) — click to switch`;
+
+      const popAvatar = document.getElementById("popoverCurrentAvatar");
+      popAvatar.textContent = myInit;
+      popAvatar.style.background = myColor;
+      document.getElementById("popoverCurrentName").textContent = myName;
+      document.getElementById("popoverCurrentSub").textContent = `${me.id} · Active`;
+
+      document.getElementById("composerAsBtn").textContent = `Posting as ${myName} (${me.id})`;
+      document.getElementById("threadPostingHint").textContent = `Replying as ${myName} (${me.id})`;
+
+      const list = document.getElementById("popoverUserList");
+      list.innerHTML = "";
+      const humans = users.filter(u => !u.is_bot);
+      for (const u of humans) {
+        const uName = displayNameOf(u);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "popover-user-item" + (u.id === activeUser ? " active" : "");
+        btn.innerHTML = `
+          <span class="mini-avatar" style="background:${avatarColor(u.id, false)}">${escapeHtml(initialsFor(uName))}</span>
+          <span>
+            <div>${escapeHtml(uName)}</div>
+            <div class="popover-user-id">${escapeHtml(u.id)}</div>
+          </span>
+          ${u.id === activeUser ? '<span class="popover-check">✓</span>' : ""}
+        `;
+        btn.addEventListener("click", async () => {
+          const prevChannel = findChannel(activeChannel);
+          const prevPeer = prevChannel?.is_im ? prevChannel.user : null;
+          activeUser = u.id;
+          userPopover.classList.remove("open");
+          userSwitcherBtn.classList.remove("open");
+          await refreshFromSlackAPI();
+          if (prevChannel && prevChannel.is_im) {
+            const targetDM = (prevPeer && prevPeer !== activeUser)
+              ? findUserDM(prevPeer)
+              : findUserDM(mockStatus?.bot_user_id || "UBOT001");
+            if (targetDM) {
+              activeChannel = targetDM.id;
+              activeThread = null;
+              threadMessages = [];
+              render();
+            }
+          }
+        });
+        list.appendChild(btn);
+      }
+
+      document.getElementById("railHome").classList.toggle("active", activeRailTab === "home");
+      document.getElementById("railDMs").classList.toggle("active", activeRailTab === "dms");
+      document.getElementById("railActivity").classList.toggle("active", activeRailTab === "activity");
+
+      const botDM = findUserDM(mockStatus?.bot_user_id || "UBOT001");
+      const dmCount = botDM ? (channelHistory[botDM.id] || []).length : 0;
+      const dmBadge = document.getElementById("dmBadge");
+      dmBadge.textContent = String(dmCount);
+      dmBadge.classList.toggle("visible", dmCount > 0);
+
+      const botUID = mockStatus?.bot_user_id || "";
+      let botMsgCount = 0;
+      for (const listMsgs of Object.values(channelHistory)) {
+        for (const m of listMsgs) {
+          if (m.user === botUID) botMsgCount++;
+        }
+      }
+      const actBadge = document.getElementById("activityBadge");
+      actBadge.textContent = String(botMsgCount > 99 ? "99+" : botMsgCount);
+      actBadge.classList.toggle("visible", botMsgCount > 0);
+    }
+
+    function renderSidebar() {
+      document.getElementById("wsName").textContent = mockStatus?.workspace_name || "kube-agents-dev";
+      const filterLower = channelFilterText.trim().toLowerCase();
+
+      const channelsSection = document.getElementById("channelsSection");
+      const dmsSection = document.getElementById("dmsSection");
+      channelsSection.style.display = activeRailTab === "dms" ? "none" : "block";
+      dmsSection.style.display = "block";
+
+      document.getElementById("channelsCaret").textContent = channelsOpen ? "▾" : "▸";
+      document.getElementById("dmsCaret").textContent = dmsOpen ? "▾" : "▸";
+
+      const chanList = document.getElementById("chanList");
+      const dmList = document.getElementById("dmList");
+      chanList.innerHTML = "";
+      dmList.innerHTML = "";
+
+      if (channelsOpen) {
+        for (const ch of channels.filter(c => !c.is_im)) {
+          if (filterLower && !ch.name.toLowerCase().includes(filterLower) && !ch.id.toLowerCase().includes(filterLower)) {
+            continue;
+          }
+          const count = (channelHistory[ch.id] || []).length;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "nav-item" + (activeRailTab !== "activity" && ch.id === activeChannel ? " active" : "");
+          const isHome = ch.id === mockStatus?.home_channel_id;
+          btn.innerHTML = `
+            <span class="nav-prefix">#</span>
+            <span class="nav-name">${escapeHtml(ch.name)}</span>
+            ${isHome ? '<span class="nav-tag" title="Home channel for alerts &amp; reports">home</span>' : ""}
+            ${count > 0 ? `<span class="nav-count">${count}</span>` : ""}
+          `;
+          btn.addEventListener("click", () => {
+            if (activeRailTab === "activity") activeRailTab = "home";
+            activeChannel = ch.id;
+            activeThread = null;
+            threadMessages = [];
+            render();
+            scrollMainToBottom();
+          });
+          chanList.appendChild(btn);
+        }
+      }
+
+      if (dmsOpen) {
+        const botUID = mockStatus?.bot_user_id || "";
+        const dms = channels.filter(c => c.is_im);
+        // Put the kube-agents app DM first, then teammates alphabetically.
+        dms.sort((a, b) => {
+          if (a.user === botUID && b.user !== botUID) return -1;
+          if (b.user === botUID && a.user !== botUID) return 1;
+          const na = displayNameOf(findUser(a.user) || { id: a.user });
+          const nb = displayNameOf(findUser(b.user) || { id: b.user });
+          return na.localeCompare(nb);
+        });
+        for (const ch of dms) {
+          const peer = findUser(ch.user) || { id: ch.user, real_name: ch.user, is_bot: ch.user === botUID };
+          const label = displayNameOf(peer);
+          if (filterLower && !label.toLowerCase().includes(filterLower) && !ch.id.toLowerCase().includes(filterLower)) {
+            continue;
+          }
+          const count = (channelHistory[ch.id] || []).length;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "nav-item" + (activeRailTab !== "activity" && ch.id === activeChannel ? " active" : "");
+          btn.innerHTML = `
+            <span class="mini-avatar" style="background:${avatarColor(peer.id, peer.is_bot)}">${escapeHtml(initialsFor(label))}</span>
+            <span class="nav-name">${escapeHtml(label)}</span>
+            ${peer.is_bot ? '<span class="nav-tag">APP</span>' : ""}
+            ${count > 0 ? `<span class="nav-count">${count}</span>` : ""}
+          `;
+          btn.addEventListener("click", () => {
+            if (activeRailTab === "activity") activeRailTab = "dms";
+            activeChannel = ch.id;
+            activeThread = null;
+            threadMessages = [];
+            render();
+            scrollMainToBottom();
+          });
+          dmList.appendChild(btn);
+        }
+      }
+    }
+
+    function renderActivityView() {
+      document.getElementById("chanTitle").textContent = "Activity";
+      document.getElementById("chanTopic").textContent = "Recent bot posts, alerts, and reports across all channels";
+      document.getElementById("memberCount").textContent = String(users.length);
+      document.getElementById("chanIdBadge").textContent = "All channels";
+      document.getElementById("primaryTabLabel").textContent = "All activity";
+      document.getElementById("mainComposerWrap").style.display = "none";
+
+      const container = document.getElementById("mainMessages");
+      container.innerHTML = "";
+      const botUID = mockStatus?.bot_user_id || "";
+      const items = [];
+      for (const ch of channels) {
+        for (const m of (channelHistory[ch.id] || [])) {
+          if (m.user === botUID || m.reply_count > 0) items.push({ ch, msg: m });
+        }
+      }
+      items.sort((a, b) => compareByTS(b.msg, a.msg));
+      if (items.length === 0) {
+        container.innerHTML = `<div class="empty-state"><h3>No bot activity yet</h3><p>Send a message in <code>#ops</code> or a DM with <code>kube-agents</code> to see activity here.</p></div>`;
+        return;
+      }
+      for (const { ch, msg } of items) {
+        const row = document.createElement("div");
+        row.className = "activity-item";
+        const where = ch.is_im
+          ? `DM with ${displayNameOf(findUser(ch.user)) || ch.user}`
+          : `#${ch.name}`;
+        row.innerHTML = `
+          <div class="activity-chan"><strong>${escapeHtml(where)}</strong> · ${escapeHtml(fmtShortDateTimeFromTS(msg.ts))}</div>
+          <div class="activity-snippet">${renderMrkdwn((msg.text || "(Block Kit message)").slice(0, 220))}</div>
+        `;
+        row.addEventListener("click", () => {
+          activeRailTab = ch.is_im ? "dms" : "home";
+          activeChannel = ch.id;
+          openThread(ch.id, msg.thread_ts || msg.ts);
+        });
+        container.appendChild(row);
+      }
+    }
+
+    function renderMainPane() {
+      if (activeRailTab === "activity") {
+        renderActivityView();
+        return;
+      }
+      document.getElementById("mainComposerWrap").style.display = "block";
+      document.getElementById("primaryTabLabel").textContent = "Messages";
+
+      const ch = findChannel(activeChannel) || channels[0];
+      if (!ch) return;
+      activeChannel = ch.id;
+
+      const isDM = Boolean(ch.is_im);
+      const dmPeer = isDM ? findUser(ch.user) : null;
+      const dmPeerName = dmPeer ? displayNameOf(dmPeer) : ch.user;
+      document.getElementById("chanTitle").textContent = isDM ? dmPeerName : `# ${ch.name}`;
+      document.getElementById("chanTopic").textContent = isDM ? `Direct message with ${dmPeerName}` : (ch.topic?.value || "");
+      document.getElementById("memberCount").textContent = String(ch.num_members || 2);
+      document.getElementById("chanIdBadge").textContent = ch.id;
+
+      document.getElementById("channelToolsSep").style.display = isDM ? "none" : "inline-block";
+      document.getElementById("insertMentionBtn").style.display = isDM ? "none" : "inline-block";
+      document.getElementById("autoMentionWrap").style.display = isDM ? "none" : "inline-flex";
+      mainInput.placeholder = isDM ? `Message ${dmPeerName}` : `Message #${ch.name}`;
+
+      const mainEl = document.getElementById("mainMessages");
+      const wasAtBottom = mainEl.scrollHeight - mainEl.scrollTop - mainEl.clientHeight < 60;
+      mainEl.innerHTML = "";
+
+      // Sort chronologically by date (Slack conversations.history returns newest-first).
+      const query = searchText.trim().toLowerCase();
+      const timelineMsgs = [...(channelHistory[ch.id] || [])]
+        .sort(compareByTS)
+        .filter(m => {
+          if (!query) return true;
+          const hay = `${m.text || ""} ${JSON.stringify(m.blocks || "")}`.toLowerCase();
+          return hay.includes(query);
+        });
+
+      if (timelineMsgs.length === 0) {
+        const emptyHint = isDM
+          ? `This is the start of your direct message history with <strong>${escapeHtml(dmPeerName)}</strong>.`
+          : `Mention <code>@kube-agents</code> below to start a session thread in <code>#${escapeHtml(ch.name)}</code>.`;
+        mainEl.innerHTML = `
+          <div class="empty-state">
+            <h3>${query ? "No matching messages" : (isDM ? `Direct message with ${escapeHtml(dmPeerName)}` : `Welcome to #${escapeHtml(ch.name)}`)}</h3>
+            <p>${query ? "Try a different search query." : emptyHint}</p>
+          </div>
+        `;
+      } else {
+        let lastDateKey = "";
+        for (const msg of timelineMsgs) {
+          const d = parseTSDate(msg.ts);
+          const dk = dateKey(d);
+          if (dk !== lastDateKey) {
+            lastDateKey = dk;
+            const sep = document.createElement("div");
+            sep.className = "date-divider";
+            sep.innerHTML = `<span class="date-pill">${escapeHtml(formatDateDivider(d))}</span>`;
+            mainEl.appendChild(sep);
+          }
+          mainEl.appendChild(renderMessageRow(ch.id, msg, true));
+        }
+      }
+
+      if (wasAtBottom) {
+        mainEl.scrollTop = mainEl.scrollHeight;
+      }
+    }
+
+    function renderThreadPane() {
+      const pane = document.getElementById("threadPane");
+      if (!activeThread || threadMessages.length === 0) {
+        pane.classList.remove("open");
+        return;
+      }
+      const ch = findChannel(activeThread.channel);
+      if (!ch) {
+        pane.classList.remove("open");
+        return;
+      }
+      pane.classList.add("open");
+
+      const root = threadMessages[0];
+      const replies = threadMessages.slice(1);
+      const statusKey = `${activeThread.channel}/${activeThread.ts}`;
+      const title = mockStatus?.thread_titles?.[statusKey];
+      const status = mockStatus?.thread_status?.[statusKey];
+
+      document.getElementById("threadHeading").textContent = title || "Thread";
+      document.getElementById("threadChanSub").textContent = ch.is_im ? "kube-agents" : `#${ch.name}`;
+
+      const stopBtn = document.getElementById("stopBtn");
+      stopBtn.classList.toggle("active-run", Boolean(status));
+
+      const statusBanner = document.getElementById("threadStatusBanner");
+      if (status) {
+        statusBanner.textContent = `⏳ Agent status: ${status}`;
+        statusBanner.classList.add("visible");
+      } else {
+        statusBanner.classList.remove("visible");
+      }
+
+      const broadcastWrap = document.getElementById("broadcastWrap");
+      broadcastWrap.style.display = ch.is_im ? "none" : "inline-flex";
+      document.getElementById("broadcastLabelText").textContent = `Also send to #${ch.name}`;
+
+      const threadEl = document.getElementById("threadMessages");
+      const wasAtBottom = threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 60;
+      threadEl.innerHTML = "";
+
+      threadEl.appendChild(renderMessageRow(activeThread.channel, root, false));
+
+      const divRow = document.createElement("div");
+      divRow.className = "thread-replies-divider";
+      divRow.textContent = `${replies.length} ${replies.length === 1 ? "reply" : "replies"}`;
+      threadEl.appendChild(divRow);
+
+      for (const r of replies) {
+        threadEl.appendChild(renderMessageRow(activeThread.channel, r, false));
+      }
+
+      if (wasAtBottom) {
+        threadEl.scrollTop = threadEl.scrollHeight;
+      }
+    }
+
+    function scrollMainToBottom() {
+      const el = document.getElementById("mainMessages");
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function render() {
+      if (!mockStatus) return;
+      const dot = document.getElementById("gwDot");
+      const gwText = document.getElementById("gwText");
+      dot.className = "status-dot" + (mockStatus.gateway_connected ? " connected" : "");
+      gwText.textContent = mockStatus.gateway_connected
+        ? `Gateway connected (${mockStatus.gateway_conns})`
+        : "Gateway offline";
+
+      renderRailAndUser();
+      renderSidebar();
+      renderMainPane();
+      renderThreadPane();
+      updateSendButtons();
+    }
+
+    async function sendMain() {
+      let text = mainInput.value.trim();
+      if (!text) return;
+      const ch = findChannel(activeChannel);
+      const botUID = mockStatus?.bot_user_id || "";
+      if (ch && !ch.is_im && document.getElementById("autoMention").checked) {
+        if (!text.includes("@kube-agents") && !text.includes("@kage") && !text.includes(`<@${botUID}>`)) {
+          text = `@kube-agents ${text}`;
+        }
+      }
+      mainInput.value = "";
+      autoResize(mainInput);
+      updateSendButtons();
+      const data = await slackPost("chat.postMessage", {
+        channel: activeChannel,
+        text
+      });
+      if (data.ok) {
+        if (data.ts && ch && ch.is_im && ch.user === botUID) {
+          activeThread = { channel: activeChannel, ts: data.ts };
+        }
+        await refreshFromSlackAPI();
+        scrollMainToBottom();
+      }
+    }
+
+    async function sendThread() {
+      if (!activeThread) return;
+      const text = threadInput.value.trim();
+      if (!text) return;
+      const replyBroadcast = document.getElementById("broadcastCheck").checked;
+      threadInput.value = "";
+      document.getElementById("broadcastCheck").checked = false;
+      autoResize(threadInput);
+      updateSendButtons();
+      await slackPost("chat.postMessage", {
+        channel: activeThread.channel,
+        thread_ts: activeThread.ts,
+        text,
+        reply_broadcast: replyBroadcast
+      });
+      await refreshFromSlackAPI();
+    }
+
+    function autoResize(el) {
+      el.style.height = "auto";
+      el.style.height = Math.min(el.scrollHeight, 160) + "px";
+    }
+
+    function wrapSelection(textarea, marker) {
+      const start = textarea.selectionStart;
+      const end = textarea.selectionEnd;
+      const val = textarea.value;
+      const sel = val.slice(start, end) || "text";
+      textarea.value = val.slice(0, start) + marker + sel + marker + val.slice(end);
+      textarea.focus();
+      textarea.setSelectionRange(start + marker.length, start + marker.length + sel.length);
+      updateSendButtons();
+    }
+
+    // Composer events
+    mainInput.addEventListener("input", () => { autoResize(mainInput); updateSendButtons(); });
+    threadInput.addEventListener("input", () => { autoResize(threadInput); updateSendButtons(); });
+    mainSend.addEventListener("click", sendMain);
+    threadSend.addEventListener("click", sendThread);
+
+    mainInput.addEventListener("keydown", e => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMain(); }
+    });
+    threadInput.addEventListener("keydown", e => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendThread(); }
+    });
+
+    document.querySelectorAll(".fmt-btn[data-wrap]").forEach(btn => {
+      btn.addEventListener("click", () => wrapSelection(mainInput, btn.dataset.wrap));
+    });
+
+    document.getElementById("insertMentionBtn").addEventListener("click", () => {
+      const prefix = mainInput.value && !mainInput.value.endsWith(" ") ? " " : "";
+      mainInput.value += `${prefix}@kube-agents `;
+      mainInput.focus();
+      updateSendButtons();
+    });
+
+    // Rail & sidebar interactions
+    document.getElementById("railHome").addEventListener("click", () => { activeRailTab = "home"; render(); });
+    document.getElementById("railDMs").addEventListener("click", () => {
+      activeRailTab = "dms";
+      const botDM = findUserDM(mockStatus?.bot_user_id || "UBOT001");
+      if (botDM) activeChannel = botDM.id;
+      render();
+    });
+    document.getElementById("railActivity").addEventListener("click", () => { activeRailTab = "activity"; render(); });
+    document.getElementById("toggleChannels").addEventListener("click", () => { channelsOpen = !channelsOpen; renderSidebar(); });
+    document.getElementById("toggleDMs").addEventListener("click", () => { dmsOpen = !dmsOpen; renderSidebar(); });
+
+    // Search & channel filter
+    globalSearch.addEventListener("input", () => {
+      searchText = globalSearch.value;
+      globalSearchClear.classList.toggle("visible", Boolean(searchText));
+      renderMainPane();
+    });
+    globalSearchClear.addEventListener("click", () => {
+      globalSearch.value = "";
+      searchText = "";
+      globalSearchClear.classList.remove("visible");
+      renderMainPane();
+    });
+
+    channelFilter.addEventListener("input", () => {
+      channelFilterText = channelFilter.value;
+      channelFilterClear.classList.toggle("visible", Boolean(channelFilterText));
+      renderSidebar();
+    });
+    channelFilterClear.addEventListener("click", () => {
+      channelFilter.value = "";
+      channelFilterText = "";
+      channelFilterClear.classList.remove("visible");
+      renderSidebar();
+    });
+
+    // Bottom-left User Switcher Popover
+    function toggleUserPopover(e) {
+      e.stopPropagation();
+      const open = !userPopover.classList.contains("open");
+      userPopover.classList.toggle("open", open);
+      userSwitcherBtn.classList.toggle("open", open);
+    }
+    userSwitcherBtn.addEventListener("click", toggleUserPopover);
+    document.getElementById("composerAsBtn").addEventListener("click", toggleUserPopover);
+    document.addEventListener("click", e => {
+      if (!userPopover.contains(e.target) && e.target !== userSwitcherBtn) {
+        userPopover.classList.remove("open");
+        userSwitcherBtn.classList.remove("open");
+      }
+    });
+
+    // Thread drawer controls
+    document.getElementById("closeThreadBtn").addEventListener("click", () => {
+      activeThread = null;
+      threadMessages = [];
+      render();
+    });
+    document.getElementById("stopBtn").addEventListener("click", async () => {
+      if (!activeThread) return;
+      await slackPost("mock.stopSession", {
+        channel: activeThread.channel,
+        thread_ts: activeThread.ts
+      });
+    });
+
+    // Channel modal (uses standard Slack conversations.create)
+    const channelModal = document.getElementById("channelModal");
+    function openChannelModal() {
+      document.getElementById("newChannelName").value = "";
+      document.getElementById("newChannelTopic").value = "";
+      channelModal.classList.add("open");
+      document.getElementById("newChannelName").focus();
+    }
+    document.getElementById("railCreateBtn").addEventListener("click", openChannelModal);
+    document.getElementById("sidebarNewChanBtn").addEventListener("click", openChannelModal);
+    document.getElementById("inlineAddChanBtn").addEventListener("click", openChannelModal);
+    document.getElementById("cancelChannelModal").addEventListener("click", () => channelModal.classList.remove("open"));
+    document.getElementById("confirmChannelModal").addEventListener("click", async () => {
+      const name = document.getElementById("newChannelName").value.trim();
+      const topic = document.getElementById("newChannelTopic").value.trim();
+      if (!name) return;
+      const data = await slackPost("conversations.create", { name, topic });
+      if (data.ok && data.channel?.id) {
+        activeRailTab = "home";
+        activeChannel = data.channel.id;
+        activeThread = null;
+        threadMessages = [];
+        await refreshFromSlackAPI();
+      }
+      channelModal.classList.remove("open");
+    });
+
+    // User modal
+    const userModal = document.getElementById("userModal");
+    document.getElementById("addUserBtn").addEventListener("click", () => {
+      userPopover.classList.remove("open");
+      userSwitcherBtn.classList.remove("open");
+      document.getElementById("newUserName").value = "";
+      userModal.classList.add("open");
+      document.getElementById("newUserName").focus();
+    });
+    document.getElementById("cancelUserModal").addEventListener("click", () => userModal.classList.remove("open"));
+    document.getElementById("confirmUserModal").addEventListener("click", async () => {
+      const display_name = document.getElementById("newUserName").value.trim();
+      if (!display_name) return;
+      const data = await slackPost("mock.createUser", { display_name });
+      if (data.ok && data.user?.id) {
+        activeUser = data.user.id;
+        await refreshFromSlackAPI();
+      }
+      userModal.classList.remove("open");
+    });
+
+    // Close modals with Escape
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape") {
+        channelModal.classList.remove("open");
+        userModal.classList.remove("open");
+        userPopover.classList.remove("open");
+        userSwitcherBtn.classList.remove("open");
+      }
+    });
+
+    // Subscribe to lightweight change ticks and re-render from Slack API JSON.
+    function connectSSE() {
+      const es = new EventSource("/api/mock.events");
+      es.onmessage = () => { refreshFromSlackAPI(); };
+      es.onerror = () => {
+        es.close();
+        setTimeout(connectSSE, 2000);
+      };
+    }
+
+    refreshFromSlackAPI();
+    connectSSE();
+  </script>
+</body>
+</html>
