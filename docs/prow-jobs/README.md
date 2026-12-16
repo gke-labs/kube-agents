@@ -15,13 +15,13 @@ the matching section here in the follow-up doc PR.
 
 ## Job files
 
-| File | Doc | Jobs |
-| --- | --- | --- |
-| `kube-agents-periodics.yaml` | [periodics.md](periodics.md) | 36 |
-| `kube-agents-presubmits.yaml` | [presubmits.md](presubmits.md) | 7 |
-| `kube-agents-postsubmits.yaml` | [postsubmits.md](postsubmits.md) | 2 |
+| File                           | Doc                              | Jobs |
+| ------------------------------ | -------------------------------- | ---- |
+| `kube-agents-periodics.yaml`   | [periodics.md](periodics.md)     | 36   |
+| `kube-agents-presubmits.yaml`  | [presubmits.md](presubmits.md)   | 7    |
+| `kube-agents-postsubmits.yaml` | [postsubmits.md](postsubmits.md) | 2    |
 
-## Shared notes (83)
+## Shared notes
 
 Comment blocks that appeared identically two or more times across the job files
 are stored once below and linked from each job that used them.
