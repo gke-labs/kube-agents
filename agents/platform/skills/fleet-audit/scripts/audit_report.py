@@ -761,6 +761,7 @@ SEVERITY_RANK = {severity: i for i, severity in enumerate(SEVERITIES)}
 REMEDIATION_KINDS = ("manifest", "gcloud", "manual")
 MANIFEST_REMEDIATION_KIND = "manifest"
 MANUAL_REMEDIATION_KIND = "manual"
+GCLOUD_REMEDIATION_KIND = "gcloud"
 # The fields `carry_unchanged_findings` always copies from the previous run.
 # Severity is not in the list: the collector calculates it, so it is not
 # wording. `recommendation` and `remediation` carry together when
@@ -770,11 +771,12 @@ CARRIED_FINDING_FIELDS = ("title", "impact")
 CARRIED_REMEDIATION_FIELDS = ("recommendation", "remediation")
 # The checks whose remediation gives a flag a value that only the cluster's
 # owner can supply, and those flags. The drift SOP forbids a copied range for
-# authorized networks, so a literal one in a carried command is one a run
-# copied. The compliance SOP also leaves `public-control-plane`'s list to a
-# human; that check has no row, so its carried range is not judged.
+# authorized networks, and the compliance SOP (§2.10) leaves
+# `public-control-plane`'s list to a human, so a literal range in either
+# command is one the run invented or copied.
 OWNER_SUPPLIED_FLAGS: dict[str, tuple[str, ...]] = {
     "authorized-networks": ("--master-authorized-networks",),
+    "public-control-plane": ("--master-authorized-networks",),
 }
 # What marks a command argument that is not one part of a cluster target: a
 # placeholder or a shell variable that the reader fills in, or a resource path
@@ -784,6 +786,25 @@ COMMAND_UNCOMPARED_MARKS = ("<", "$", "{", "…", "/")
 CARRY_RULE_OTHER_CLUSTER = "a command for another cluster"
 CARRY_RULE_OWNER_VALUE = "a literal value where the SOP leaves the value to the owner"
 CARRY_RULE_SERVICE_OWNED_RULE = "a delete or update of a firewall rule GKE wrote for a Service"
+# What `withhold_rule_failing_remediations` publishes in place of a text that
+# holds a command failing a carry rule, by rule. Words only, with no command
+# and no placeholder, so the replacement passes every rule.
+RULE_FAILED_NOTES = {
+    CARRY_RULE_OTHER_CLUSTER: (
+        "The audit does not publish the proposed command, because it names a cluster "
+        "other than this finding's. Make the change on this finding's cluster by hand."
+    ),
+    CARRY_RULE_OWNER_VALUE: (
+        "Choose which address ranges should reach this control plane, then add them "
+        "as authorized networks on the cluster."
+    ),
+    CARRY_RULE_SERVICE_OWNED_RULE: (
+        "GKE wrote this firewall rule for a Service and writes it back when it is "
+        "changed. Set the source ranges on the Service instead."
+    ),
+}
+# What the guard puts in a `recommendation.risk` that held a failing command.
+RULE_FAILED_RISK = "No command is published for this finding, so nothing runs until a person writes the change."
 # The networking collector's excerpt clause for a finding whose own rule GKE
 # wrote for a Service (networking_audit.py `SERVICE_CLAUSE` with
 # `SERVICE_SUBJECT_RULE`; test_networking_audit.py holds the two in step).
@@ -1032,6 +1053,7 @@ _WORD_APOSTROPHE_RE = re.compile(r"(?<=\w)'(?=\w)")
 # The `recommendation` fields that carry a command a reader pastes. `rationale`
 # is argument, never a command, so it is not rewritten.
 COMMAND_BEARING_RECOMMENDATION_FIELDS = ("action", "risk")
+RECOMMENDATION_ACTION_FIELD = "action"
 
 # The `#` line `add_dns_access_command` writes above the command it adds, so a
 # reader who pastes the note sees what the second invocation costs before it
@@ -9125,6 +9147,45 @@ def _carry_rule_failed(finding: dict, source: dict) -> str:
     return ""
 
 
+def withhold_rule_failing_remediations(findings: list[dict]) -> list[tuple[str, str]]:
+    """Replace every published text that holds a command failing a
+    `CARRY_RULES` rule with that rule's `RULE_FAILED_NOTES` entry.
+
+    `carry_unchanged_findings` already refuses to keep a previous run's
+    command that fails a rule when this run's passes. This holds the same
+    rules to the text `finish` is about to publish, whichever run wrote it:
+    this run's own command, and a kept one when this run's failed too. A
+    `gcloud` remediation becomes `manual`, because its note is no longer a
+    command; a `manual` or file-backed one keeps its kind and path. The
+    note before the route-note cut is dropped, so it cannot come back. A
+    failing `recommendation.action` takes the note and a failing `risk`
+    takes `RULE_FAILED_RISK`. A rule gives no verdict on a command it cannot
+    read, so such a command is published as written.
+
+    Returns `(id, rule)` for each finding changed, for the caller to log.
+    """
+    changed: list[tuple[str, str]] = []
+    for finding in findings:
+        failed = _carry_rule_failed(finding, finding)
+        if not failed:
+            continue
+        note = RULE_FAILED_NOTES[failed]
+        remediation = finding.get("remediation")
+        if isinstance(remediation, dict):
+            if _carry_rule_failed(finding, {"remediation": remediation}):
+                remediation.pop(ROUTE_UNCUT_NOTE_FIELD, None)
+                remediation["note"] = note
+                if remediation.get("kind") == GCLOUD_REMEDIATION_KIND:
+                    remediation["kind"] = MANUAL_REMEDIATION_KIND
+        recommendation = finding.get("recommendation")
+        if isinstance(recommendation, dict):
+            for field in COMMAND_BEARING_RECOMMENDATION_FIELDS:
+                if _carry_rule_failed(finding, {"recommendation": {field: recommendation.get(field)}}):
+                    recommendation[field] = note if field == RECOMMENDATION_ACTION_FIELD else RULE_FAILED_RISK
+        changed.append((str(finding.get("id") or ""), failed))
+    return changed
+
+
 def _evidence_for_carry_comparison(evidence: object) -> object:
     """Return a redacted copy of `evidence` with volatile `corroboration.monthly_saving` stripped."""
     redacted = _redact_document(evidence)
@@ -9182,8 +9243,9 @@ def carry_unchanged_findings(findings: list[dict], previous: dict | None) -> lis
     Evidence says nothing about the remediation, so a wrong one would stay
     for as long as the evidence does. The previous `recommendation` and
     `remediation` are not kept when they fail a `CARRY_RULES` rule and this
-    run's pass it. When this run's fail too, the previous ones stay: new words
-    that are also wrong are no reason to change the text.
+    run's pass it. When this run's fail too, the previous ones stay here, and
+    `withhold_rule_failing_remediations`, which runs next, replaces the
+    failing text with the rule's note.
 
     The copied text did not go through `validate_findings` in this run, so
     `normalise_finding_commands` runs on it again.
@@ -27719,6 +27781,10 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     )
     for fid in carry_unchanged_findings(data["findings"], previous_document):
         log(f"{fid}: unchanged since the previous run; its wording is carried forward.")
+    # After the carry, so a kept command is judged too; before the passes that
+    # write notes, so they write on what the run publishes.
+    for fid, rule in withhold_rule_failing_remediations(data["findings"]):
+        log(f"{fid}: its remediation is not published as written ({rule}).")
     # After the carry: an impact sentence that tells which arm of a check
     # fired is an observation, not wording, so a corrected one must replace
     # a carried one.

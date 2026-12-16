@@ -19585,16 +19585,22 @@ class TestCarryRules(unittest.TestCase):
             with self.subTest(value=value):
                 note = self.RIGHT.replace("=<ranges>", value)
                 self.assert_replaced(note, audit_report.CARRY_RULE_OWNER_VALUE)
+        # The compliance SOP (§2.10) leaves this check's list to a human too.
+        check = audit_report.PUBLIC_CONTROL_PLANE_CHECK
+        literal = self.RIGHT.replace("<ranges>", "203.0.113.0/24")
+        _, out, err = self.carry(self.finding(literal, check=check), self.finding(self.REWORDED, check=check))
+        self.assertNotIn("203.0.113.0/24", out["remediation"]["note"])
+        self.assertIn(f"not carried forward ({audit_report.CARRY_RULE_OWNER_VALUE})", err)
 
     def test_a_range_the_owner_rule_does_not_cover_is_kept(self):
         literal = self.RIGHT.replace("<ranges>", "203.0.113.0/24")
         self.assert_kept(literal, check="release-channel")
-        # `public-control-plane` has no row; its carried command still gets its repair.
-        before = self.finding(literal, check=audit_report.PUBLIC_CONTROL_PLANE_CHECK)
+        # A carried `public-control-plane` command with no literal still gets its repair.
+        before = self.finding(self.RIGHT, check=audit_report.PUBLIC_CONTROL_PLANE_CHECK)
         now = self.finding(self.REWORDED, check=audit_report.PUBLIC_CONTROL_PLANE_CHECK)
         _, out, _ = self.carry(before, now)
         self.assertEqual(
-            out["remediation"]["note"], f"{literal} {audit_report.GOOGLE_CLOUD_ACCESS_FLAG}"
+            out["remediation"]["note"], f"{self.RIGHT} {audit_report.GOOGLE_CLOUD_ACCESS_FLAG}"
         )
         self.assert_kept(self.RIGHT.replace("<ranges>", "<CIDR/len>,<X>/32"))
         self.assert_kept(f"{self.RIGHT}  # not 203.0.113.0/24, which is a peer's")
@@ -19619,6 +19625,140 @@ class TestCarryRules(unittest.TestCase):
         before = self.finding("x", remediation={"kind": "manual"})
         _, out, _ = self.carry(before, self.finding("Ask the owner.", kind="manual"))
         self.assertEqual(out["remediation"], {"kind": "manual", "note": ""})
+
+
+
+class TestWithholdRuleFailingRemediations(unittest.TestCase):
+    """A published command that fails a `CARRY_RULES` rule gives way to the
+    rule's note, whether this run wrote it or the carry kept it. `run` mirrors
+    `finish`: the carry first, then the guard."""
+
+    CLUSTER = TestCarryRules.CLUSTER
+    RIGHT = TestCarryRules.RIGHT
+    REWORDED = TestCarryRules.REWORDED
+    LITERAL = RIGHT.replace("<ranges>", "203.0.113.0/24")
+    OTHER = RIGHT.replace("seeded-c", "seeded-a")
+
+    def finding(self, note, **kwargs):
+        return TestCarryRules.finding(TestCarryRules(), note, **kwargs)
+
+    def run_guard(self, now, before=None):
+        with contextlib.redirect_stderr(io.StringIO()):
+            if before is not None:
+                audit_report.carry_unchanged_findings([now], {"findings": [before]})
+            return audit_report.withhold_rule_failing_remediations([now])
+
+    def assert_noted(self, out, rule, kind="manual"):
+        note = audit_report.RULE_FAILED_NOTES[rule]
+        self.assertEqual(out["remediation"]["kind"], kind)
+        self.assertEqual(out["remediation"]["note"], note)
+        self.assertEqual(audit_report._carry_rule_failed(out, out), "")
+
+    def test_a_fresh_command_that_passes_is_published_as_written(self):
+        now = self.finding(self.RIGHT)
+        self.assertEqual(self.run_guard(now), [])
+        self.assertEqual(now["remediation"], {"kind": "gcloud", "note": self.RIGHT})
+        self.assertEqual(now["recommendation"]["action"], "Enable authorized networks.")
+
+    def test_a_fresh_literal_range_gives_way_to_the_owner_note(self):
+        for check in ("authorized-networks", audit_report.PUBLIC_CONTROL_PLANE_CHECK):
+            with self.subTest(check=check):
+                now = self.finding(self.LITERAL, check=check)
+                self.assertEqual(
+                    self.run_guard(now), [(now["id"], audit_report.CARRY_RULE_OWNER_VALUE)]
+                )
+                self.assert_noted(now, audit_report.CARRY_RULE_OWNER_VALUE)
+                self.assertNotIn("203.0.113.0/24", json.dumps(now))
+
+    def test_a_fresh_command_for_another_cluster_gives_way_to_its_note(self):
+        now = self.finding(self.OTHER, check="release-channel")
+        self.assertEqual(self.run_guard(now), [(now["id"], audit_report.CARRY_RULE_OTHER_CLUSTER)])
+        self.assert_noted(now, audit_report.CARRY_RULE_OTHER_CLUSTER)
+
+    def test_a_fresh_delete_of_a_service_owned_rule_gives_way_to_its_note(self):
+        service = TestServiceOwnedRuleCarry()
+        now = service.finding(service.DELETE, kind="gcloud")
+        self.assertEqual(
+            self.run_guard(now), [(now["id"], audit_report.CARRY_RULE_SERVICE_OWNED_RULE)]
+        )
+        self.assert_noted(now, audit_report.CARRY_RULE_SERVICE_OWNED_RULE)
+
+    def test_a_kept_command_that_passes_stays_over_a_fresh_one_that_fails(self):
+        now = self.finding(self.LITERAL)
+        self.assertEqual(self.run_guard(now, before=self.finding(self.RIGHT)), [])
+        self.assertEqual(now["remediation"]["note"], self.RIGHT)
+
+    def test_a_kept_command_that_fails_gives_way_to_a_fresh_one_that_passes(self):
+        now = self.finding(self.REWORDED)
+        self.assertEqual(self.run_guard(now, before=self.finding(self.LITERAL)), [])
+        self.assertEqual(now["remediation"]["note"], self.REWORDED)
+
+    def test_when_the_kept_and_fresh_commands_both_fail_the_note_is_published(self):
+        now = self.finding(self.RIGHT.replace("<ranges>", "198.51.100.0/24"))
+        self.assertEqual(
+            self.run_guard(now, before=self.finding(self.LITERAL)),
+            [(now["id"], audit_report.CARRY_RULE_OWNER_VALUE)],
+        )
+        self.assert_noted(now, audit_report.CARRY_RULE_OWNER_VALUE)
+
+    def test_a_failing_command_in_the_recommendation_is_replaced(self):
+        for field in audit_report.COMMAND_BEARING_RECOMMENDATION_FIELDS:
+            with self.subTest(field=field):
+                now = self.finding(self.RIGHT, check="release-channel")
+                now["recommendation"][field] = f"Run `{self.OTHER}`."
+                self.assertEqual(
+                    self.run_guard(now), [(now["id"], audit_report.CARRY_RULE_OTHER_CLUSTER)]
+                )
+                self.assertNotIn("seeded-a", json.dumps(now["recommendation"]))
+                self.assertEqual(audit_report._carry_rule_failed(now, now), "")
+
+    def test_a_manual_or_manifest_remediation_keeps_its_kind(self):
+        manual = self.finding(f"Run `{self.OTHER}` in a change window.", kind="manual", check="release-channel")
+        self.run_guard(manual)
+        self.assert_noted(manual, audit_report.CARRY_RULE_OTHER_CLUSTER)
+        manifest = self.finding(self.OTHER, kind="manifest", check="release-channel")
+        manifest["remediation"]["path"] = "clusters/seeded-c.yaml"
+        self.run_guard(manifest)
+        self.assert_noted(manifest, audit_report.CARRY_RULE_OTHER_CLUSTER, kind="manifest")
+        self.assertEqual(manifest["remediation"]["path"], "clusters/seeded-c.yaml")
+
+    def test_the_note_before_the_route_cut_is_cleared(self):
+        now = self.finding("See the route note.", check="release-channel")
+        now["remediation"][audit_report.ROUTE_UNCUT_NOTE_FIELD] = self.OTHER
+        self.run_guard(now)
+        self.assertNotIn(audit_report.ROUTE_UNCUT_NOTE_FIELD, now["remediation"])
+        self.assert_noted(now, audit_report.CARRY_RULE_OTHER_CLUSTER)
+
+    def test_what_no_rule_judges_passes_through(self):
+        update = "gcloud container clusters update"
+        for label, finding in (
+            ("another check's range", self.finding(self.LITERAL, check="release-channel")),
+            ("a placeholder target", self.finding(f"{update} <C> --location=<L> --project=<P>", check="release-channel")),
+            ("unreadable", self.finding(f"{self.LITERAL} 'unclosed")),
+            ("prose", self.finding("Add the ranges the owner approves.", kind="manual")),
+            ("no remediation", {k: v for k, v in self.finding(self.RIGHT).items() if k != "remediation"}),
+            ("not a dict", {**self.finding(self.RIGHT), "remediation": "x", "recommendation": "y"}),
+        ):
+            with self.subTest(case=label):
+                before = json.dumps(finding, sort_keys=True)
+                self.assertEqual(self.run_guard(finding), [])
+                self.assertEqual(json.dumps(finding, sort_keys=True), before)
+
+    def test_the_guard_passes_its_own_output(self):
+        now = self.finding(self.LITERAL)
+        self.run_guard(now)
+        once = json.dumps(now, sort_keys=True)
+        self.assertEqual(self.run_guard(now), [])
+        self.assertEqual(json.dumps(now, sort_keys=True), once)
+
+    def test_every_rule_has_a_note_and_no_note_holds_a_command(self):
+        self.assertEqual(
+            set(audit_report.RULE_FAILED_NOTES), {name for name, _rule in audit_report.CARRY_RULES}
+        )
+        for note in (*audit_report.RULE_FAILED_NOTES.values(), audit_report.RULE_FAILED_RISK):
+            with self.subTest(note=note):
+                self.assertEqual(audit_report._gcloud_commands(note), [])
+                self.assertNotIn("<", note)
 
 
 class TestCarryUnchangedFindingsInFinish(HarnessTestCase):

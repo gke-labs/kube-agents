@@ -298,11 +298,13 @@ and written again. The previous pair is also not kept when it would not pass val
 `kind`, a `note` that is not a string), or when one of its commands fails a rule in `CARRY_RULES`
 and this run's commands pass: a `gcloud container clusters update` for another cluster than the
 finding's, or a literal range for a flag whose value the SOP leaves to the cluster's owner
-(`OWNER_SUPPLIED_FLAGS`). A rule gives no verdict on a command it cannot read, and when this run's
-pair fails too the previous pair stays. The rules read what a finding publishes, and nothing else
-judges whether a carried remediation is right. On a scheduled close that replays the stored
-document (§3.7), this run's pair is the stored pair, so a stored remediation stays until the next
-full run. A carried note loses the route notes of the previous run, which `finish` writes
+(`OWNER_SUPPLIED_FLAGS`). A rule gives no verdict on a command it cannot read. After the carry,
+`withhold_rule_failing_remediations` holds the same rules to whatever the finding is about to
+publish, this run's pair or a kept one: each text with a failing command is replaced by the rule's
+note in words (`RULE_FAILED_NOTES`), and a `gcloud` remediation becomes `manual`. When this run's
+pair fails too, the note is published, not the previous pair. On a scheduled close that replays the
+stored document (§3.7), this run's pair is the stored pair, so a stored remediation that no rule
+judges wrong stays until the next full run. A carried note loses the route notes of the previous run, which `finish` writes
 again from this run's manifest (the issue-ledger design, §6). When the previous run cut the worker's
 note to give the route notes room, the stored `uncut_note` comes back as the note. So the check for
 text that `finish` wrote reads `uncut_note` as well as the note.
