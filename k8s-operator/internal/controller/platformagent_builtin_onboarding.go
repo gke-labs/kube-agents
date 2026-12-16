@@ -1,7 +1,14 @@
 package controller
 
 import (
+	"context"
+	"fmt"
 	"time"
+
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -82,6 +89,11 @@ func onboardingRunNow(agent *agentv1alpha1.PlatformAgent, row builtinSchedule, s
 	if builtinRunNowSuspended(agent, row) {
 		return false, onboardingNoteOverride
 	}
+	// status.onboarding is set once the first-boot run-now is: a schedule deleted and created
+	// again doesn't onboard the PlatformAgent a second time.
+	if agent.Status.Onboarding != nil {
+		return false, onboardingNoteHadRunNow
+	}
 	if sched != nil && (sched.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] != "" || sched.Status.LastHandledRunNow != "") {
 		return false, onboardingNoteHadRunNow
 	}
@@ -131,4 +143,111 @@ func (r *PlatformAgentReconciler) builtinNow() time.Time {
 		return r.builtinClock()
 	}
 	return time.Now()
+}
+
+// The status.onboarding phases.
+const (
+	onboardingPhaseRequested = "Requested"
+	onboardingPhaseRunning   = "Running"
+	onboardingPhaseSucceeded = "Succeeded"
+	onboardingPhaseFailed    = "Failed"
+)
+
+// onboardingStatus is the status.onboarding this pass writes, from the operator's onboarding
+// schedule, or nil to leave the field as it is: no first-boot row rendered, no schedule of the
+// operator's on its name, or nothing new to say.
+func (r *PlatformAgentReconciler) onboardingStatus(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*agentv1alpha1.PlatformAgentOnboardingStatus, error) {
+	if r.schedulesUnreadable {
+		return nil, nil
+	}
+	for _, row := range r.builtinScheduleRows(agent) {
+		if !row.FirstBootRunNow {
+			continue
+		}
+		var sched agentv1alpha1.AgentSchedule
+		err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: row.Name}, &sched)
+		switch {
+		case apierrors.IsNotFound(err):
+			return nil, nil
+		case err != nil:
+			return nil, fmt.Errorf("read the onboarding schedule %s: %w", row.Name, err)
+		case !ownedBuiltinSchedule(&sched, agent):
+			return nil, nil
+		}
+		return onboardingStatusFor(agent.Status.Onboarding, &sched, r.builtinNow()), nil
+	}
+	return nil, nil
+}
+
+// onboardingStatusFor is status.onboarding after reading sched, the operator's onboarding
+// schedule, given have, what the PlatformAgent carries. It follows the first-boot run only, and
+// an ended run's record never changes again. nil when no first-boot run-now has been set.
+func onboardingStatusFor(have *agentv1alpha1.PlatformAgentOnboardingStatus, sched *agentv1alpha1.AgentSchedule, now time.Time) *agentv1alpha1.PlatformAgentOnboardingStatus {
+	if have != nil && (have.Phase == onboardingPhaseSucceeded || have.Phase == onboardingPhaseFailed) {
+		return have
+	}
+	st := sched.Status
+	handled := st.LastHandledRunNow == onboardingFirstBootToken
+	if !handled && sched.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] != onboardingFirstBootToken {
+		return have
+	}
+	out := &agentv1alpha1.PlatformAgentOnboardingStatus{Phase: onboardingPhaseRequested, RequestedAt: metav1.NewTime(now)}
+	if have != nil {
+		out = have.DeepCopy()
+	}
+	switch {
+	case !handled:
+		out.Phase = onboardingPhaseRequested
+	case st.ActiveTaskID != "":
+		out.Phase, out.TaskID = onboardingPhaseRunning, st.ActiveTaskID
+	case st.LastOutcome != "" && st.LastCompletionTime != nil && st.PendingSlot == nil:
+		// The row never runs on its slot and the first-boot run-now is its first, so the last
+		// run is that one.
+		out.TaskID, out.CompletedAt = st.LastTaskID, st.LastCompletionTime.DeepCopy()
+		if st.LastOutcome == agentv1alpha1.AgentScheduleOutcomeSucceeded {
+			out.Phase = onboardingPhaseSucceeded
+		} else {
+			out.Phase, out.Reason = onboardingPhaseFailed, st.LastOutcome
+			if st.LastReason != "" {
+				out.Reason = st.LastReason
+			}
+		}
+	}
+	return out
+}
+
+// onboardingStatusCurrent reports whether status.onboarding needs no write: want is nil, the
+// PlatformAgent carries it already, or the served CRD was seen to prune the field recently.
+func (r *PlatformAgentReconciler) onboardingStatusCurrent(agent *agentv1alpha1.PlatformAgent, want *agentv1alpha1.PlatformAgentOnboardingStatus) bool {
+	return want == nil || r.onboardingStatusPruned(agent) || equality.Semantic.DeepEqual(agent.Status.Onboarding, want)
+}
+
+// setOnboardingStatus writes want onto agent, never clearing the field, and reports whether
+// the write carries one.
+func setOnboardingStatus(agent *agentv1alpha1.PlatformAgent, want *agentv1alpha1.PlatformAgentOnboardingStatus) bool {
+	if want != nil {
+		agent.Status.Onboarding = want.DeepCopy()
+	}
+	return agent.Status.Onboarding != nil
+}
+
+// onboardingStatusPruned reports a fresh record that the served CRD drops status.onboarding
+// (noteOnboardingEcho), reprobed on the status.usage cadence.
+func (r *PlatformAgentReconciler) onboardingStatusPruned(agent *agentv1alpha1.PlatformAgent) bool {
+	recorded, pruned := r.prunedOnboardingStatus.Load(client.ObjectKeyFromObject(agent))
+	return pruned && time.Since(recorded.(time.Time)) < usageStatusReprobeInterval
+}
+
+// noteOnboardingEcho reads status.onboarding back after a status write that carried it: an echo
+// without it is the served CRD pruning it.
+func (r *PlatformAgentReconciler) noteOnboardingEcho(agent *agentv1alpha1.PlatformAgent, written bool) {
+	if !written {
+		return
+	}
+	key := client.ObjectKeyFromObject(agent)
+	if agent.Status.Onboarding != nil {
+		r.prunedOnboardingStatus.Delete(key)
+		return
+	}
+	r.prunedOnboardingStatus.Store(key, time.Now())
 }

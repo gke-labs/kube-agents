@@ -8534,6 +8534,51 @@ spec:
                     workload's platform-agent container (for example, "v0.12.3", "sha-abc1234",
                     or "sha256:..."), stripped of any registry host and repository path.
                   type: string
+                onboarding:
+                  description: |-
+                    Onboarding is the onboarding built-in's first-boot run (#5623): set once
+                    the operator sets the onboarding-canary schedule's first-boot run-now,
+                    and kept after it ends, so a schedule deleted and created again on this
+                    PlatformAgent doesn't onboard it a second time. It follows that run
+                    only; a run-now someone sets by hand isn't onboarding. Unset on an
+                    install that hasn't onboarded through the operator.
+                  properties:
+                    completedAt:
+                      description: CompletedAt is when the run ended.
+                      format: date-time
+                      type: string
+                    phase:
+                      description: |-
+                        Phase is where the run is: Requested (the run-now is set and the
+                        schedule hasn't started it), Running, Succeeded or Failed. A run that
+                        was cancelled or lost reads Failed, with Reason saying which.
+                      enum:
+                        - Requested
+                        - Running
+                        - Succeeded
+                        - Failed
+                      type: string
+                    reason:
+                      description: |-
+                        Reason is how the run ended when it didn't succeed: the schedule's
+                        lastOutcome (Cancelled, Lost) or lastReason.
+                      pattern: ^[A-Za-z0-9._-]{0,64}$
+                      type: string
+                    requestedAt:
+                      description:
+                        RequestedAt is when the operator set the first-boot
+                        run-now.
+                      format: date-time
+                      type: string
+                    taskID:
+                      description:
+                        TaskID is the run's task, once the schedule has started
+                        it.
+                      type: string
+                  required:
+                    - phase
+                    - requestedAt
+                  type: object
                 phase:
                   description: |-
                     Phase is the overall state (Pending, Provisioning, Ready, Paused, Degraded, Failed).

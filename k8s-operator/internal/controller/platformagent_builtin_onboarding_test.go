@@ -265,3 +265,123 @@ func TestOnlyTheFirstBootRowCarriesANote(t *testing.T) {
 		t.Fatalf("a cron row carries an onboarding note: %v", s.Annotations)
 	}
 }
+
+func onboardingSchedule(annotation string, st agentv1alpha1.AgentScheduleStatus) *agentv1alpha1.AgentSchedule {
+	s := &agentv1alpha1.AgentSchedule{ObjectMeta: metav1.ObjectMeta{Name: onboardingCanaryName, Namespace: builtinTestNS}, Status: st}
+	if annotation != "" {
+		s.Annotations = map[string]string{agentv1alpha1.AgentScheduleRunNowAnnotation: annotation}
+	}
+	return s
+}
+
+// status.onboarding follows the first-boot run from the run-now to its end, and the ended
+// record never changes again.
+func TestOnboardingStatusFollowsTheFirstBootRun(t *testing.T) {
+	now := onboardingTestNow
+	later := metav1.NewTime(now.Add(10 * time.Minute))
+	if got := onboardingStatusFor(nil, onboardingSchedule("", agentv1alpha1.AgentScheduleStatus{}), now); got != nil {
+		t.Fatalf("no run-now: %+v", got)
+	}
+	if got := onboardingStatusFor(nil, onboardingSchedule("by-hand", agentv1alpha1.AgentScheduleStatus{LastHandledRunNow: "by-hand", ActiveTaskID: "t1"}), now); got != nil {
+		t.Fatalf("a run-now set by hand read as onboarding: %+v", got)
+	}
+	req := onboardingStatusFor(nil, onboardingSchedule(onboardingFirstBootToken, agentv1alpha1.AgentScheduleStatus{}), now)
+	if req == nil || req.Phase != onboardingPhaseRequested || !req.RequestedAt.Time.Equal(now) {
+		t.Fatalf("requested: %+v", req)
+	}
+	// Claimed and not yet accepted is still requested, and keeps its first time.
+	claimed := onboardingStatusFor(req, onboardingSchedule(onboardingFirstBootToken, agentv1alpha1.AgentScheduleStatus{
+		LastHandledRunNow: onboardingFirstBootToken, PendingSlot: &agentv1alpha1.AgentSchedulePendingSlot{RunNow: onboardingFirstBootToken}}), now.Add(time.Minute))
+	if claimed.Phase != onboardingPhaseRequested || !claimed.RequestedAt.Time.Equal(now) {
+		t.Fatalf("claimed: %+v", claimed)
+	}
+	running := onboardingStatusFor(claimed, onboardingSchedule(onboardingFirstBootToken, agentv1alpha1.AgentScheduleStatus{
+		LastHandledRunNow: onboardingFirstBootToken, ActiveTaskID: "t1"}), now)
+	if running.Phase != onboardingPhaseRunning || running.TaskID != "t1" {
+		t.Fatalf("running: %+v", running)
+	}
+	failed := onboardingStatusFor(running, onboardingSchedule("", agentv1alpha1.AgentScheduleStatus{
+		LastHandledRunNow: onboardingFirstBootToken, LastTaskID: "t1", LastOutcome: agentv1alpha1.AgentScheduleOutcomeFailed,
+		LastReason: "no-stored-report", LastCompletionTime: &later}), now)
+	if failed.Phase != onboardingPhaseFailed || failed.Reason != "no-stored-report" || failed.CompletedAt == nil || !failed.CompletedAt.Equal(&later) {
+		t.Fatalf("failed: %+v", failed)
+	}
+	// A later run changes nothing once it has ended, whatever the schedule reads.
+	for _, st := range []agentv1alpha1.AgentScheduleStatus{
+		{LastHandledRunNow: "by-hand", ActiveTaskID: "t2"},
+		{LastHandledRunNow: onboardingFirstBootToken, ActiveTaskID: "t2"},
+	} {
+		if again := onboardingStatusFor(failed, onboardingSchedule("", st), now); again != failed {
+			t.Fatalf("an ended record changed on %+v: %+v", st, again)
+		}
+	}
+	ok := onboardingStatusFor(running, onboardingSchedule("", agentv1alpha1.AgentScheduleStatus{
+		LastHandledRunNow: onboardingFirstBootToken, LastTaskID: "t1", LastOutcome: agentv1alpha1.AgentScheduleOutcomeSucceeded, LastCompletionTime: &later}), now)
+	if ok.Phase != onboardingPhaseSucceeded || ok.Reason != "" {
+		t.Fatalf("succeeded: %+v", ok)
+	}
+}
+
+// A PlatformAgent that has onboarded doesn't onboard again when its schedule is deleted and
+// created again, inside its first day too.
+func TestARecordedOnboardingStopsAnotherFirstBootRun(t *testing.T) {
+	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession)
+	agent.Status.Onboarding = &agentv1alpha1.PlatformAgentOnboardingStatus{Phase: onboardingPhaseSucceeded}
+	g := newOnboardingRig(t, agent)
+	g.pass(t)
+	if got := g.runNow(t); got != "" {
+		t.Fatalf("run-now on a PlatformAgent that has onboarded: %q", got)
+	}
+	if got, _ := g.note(t); got != onboardingNoteHadRunNow {
+		t.Fatalf("note = %q", got)
+	}
+}
+
+// The pass reads the operator's own onboarding schedule only.
+func TestOnboardingStatusReadsOnlyTheOperatorsSchedule(t *testing.T) {
+	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession)
+	g := newOnboardingRig(t, agent)
+	if got, err := g.r.onboardingStatus(context.Background(), agent); err != nil || got != nil {
+		t.Fatalf("no schedule: %+v, %v", got, err)
+	}
+	g.pass(t) // creates it with the first-boot run-now
+	got, err := g.r.onboardingStatus(context.Background(), agent)
+	if err != nil || got == nil || got.Phase != onboardingPhaseRequested {
+		t.Fatalf("operator's schedule: %+v, %v", got, err)
+	}
+	squat := onboardingSchedule(onboardingFirstBootToken, agentv1alpha1.AgentScheduleStatus{LastHandledRunNow: onboardingFirstBootToken, ActiveTaskID: "x"})
+	g2 := newBuiltinRig(t, agent, []builtinSchedule{onboardingRow()}, squat)
+	if got, err := g2.r.onboardingStatus(context.Background(), agent); err != nil || got != nil {
+		t.Fatalf("a squatter's schedule read as onboarding: %+v, %v", got, err)
+	}
+}
+
+// A CRD that prunes status.onboarding is noted from the echo, and no write is wanted while the
+// note is fresh; an echo that carries the field clears it.
+func TestAPrunedOnboardingStatusIsNotWrittenAgain(t *testing.T) {
+	r := &PlatformAgentReconciler{}
+	agent := builtinTestAgent()
+	want := &agentv1alpha1.PlatformAgentOnboardingStatus{Phase: onboardingPhaseRequested}
+	if r.onboardingStatusCurrent(agent, want) {
+		t.Fatal("a new record read as current")
+	}
+	if !r.onboardingStatusCurrent(agent, nil) {
+		t.Fatal("nothing to write read as stale")
+	}
+	if !setOnboardingStatus(agent, want) {
+		t.Fatal("the write didn't carry the record")
+	}
+	agent.Status.Onboarding = nil // the server's echo, pruned
+	r.noteOnboardingEcho(agent, true)
+	if !r.onboardingStatusCurrent(agent, want) {
+		t.Fatal("a pruned field is written again")
+	}
+	agent.Status.Onboarding = want.DeepCopy()
+	r.noteOnboardingEcho(agent, true)
+	if r.onboardingStatusPruned(agent) {
+		t.Fatal("an echo carrying the field didn't clear the record")
+	}
+	if setOnboardingStatus(agent, nil); agent.Status.Onboarding == nil {
+		t.Fatal("nil cleared the record")
+	}
+}

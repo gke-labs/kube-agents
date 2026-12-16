@@ -8594,6 +8594,9 @@ type a2aProvisionState struct {
 	// for no need.
 	builtinSchedulesCondition *metav1.Condition
 	builtinSchedulesRequeue   time.Duration
+	// onboarding is the status.onboarding the pass writes
+	// (onboardingStatusFor), nil to leave it as it is.
+	onboarding *agentv1alpha1.PlatformAgentOnboardingStatus
 	// leaseRequeue is how long until a held-back recreate of the gateway's
 	// Lease is due (ensureA2AGatewayLease); zero when none is held.
 	leaseRequeue time.Duration
@@ -9206,6 +9209,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	}
 	state.builtinSchedulesCondition = builtinCondition
 	state.builtinSchedulesRequeue = builtinRequeue
+	onboarding, err := r.onboardingStatus(ctx, agent)
+	if err != nil {
+		return state, err
+	}
+	state.onboarding = onboarding
 
 	// The session-pod quota, the enforcement half of the bound whose
 	// usability half is the gateway's own cap (see buildA2ASessionQuota for
