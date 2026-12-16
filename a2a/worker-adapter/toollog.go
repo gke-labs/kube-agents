@@ -162,11 +162,12 @@ func (l *toolLog) started(ev Event) {
 			Command string `json:"command"`
 		}
 		if json.Unmarshal(ev.Input, &in) == nil && strings.Contains(in.Command, "/opt/kube-agents/scripts/fleet-audit/") {
-			cmd, _, _ := strings.Cut(in.Command, "\n")
-			cmd = truncate(cmd, 600)
-			// A line the scrubber would touch, or logSafe would change, is not
-			// logged at all, so what is written is exactly what was checked.
-			if l.scrub == nil || l.scrub(cmd) != cmd || logSafe(cmd) != cmd {
+			full, _, _ := strings.Cut(in.Command, "\n")
+			cmd := truncate(full, 600)
+			// The whole first line and the cut written from it must both pass
+			// the scrubber and logSafe unchanged, or nothing of it is logged.
+			clean := func(t string) bool { return l.scrub(t) == t && logSafe(t) == t }
+			if l.scrub == nil || !clean(full) || !clean(cmd) {
 				cmd = "(withheld)"
 			}
 			attrs = append(attrs, "twinScript", cmd)
