@@ -382,7 +382,7 @@ func (a *adapter) startScriptDelegate(ctx context.Context, origin *lib.Envelope,
 	if err != nil {
 		return nil, nil, err
 	}
-	a.log.Info("script's delegate socket opened", "task", a.taskID)
+	a.log.Info("script's delegate socket opened")
 	var targets lib.DelegateTargets
 	if t := scriptDelegateTargetsOf(origin).DelegateTargets; t != nil {
 		targets = *t
@@ -401,10 +401,10 @@ func (a *adapter) startScriptDelegate(ctx context.Context, origin *lib.Envelope,
 			close(stop)
 			<-stopped
 			if err := d.close(); err != nil {
-				a.log.Warn("script's delegate directory not removed", "task", a.taskID, "err", err)
+				a.log.Warn("script's delegate directory not removed", "err", err)
 				return
 			}
-			a.log.Info("script's delegate socket closed and its directory removed", "task", a.taskID)
+			a.log.Info("script's delegate socket closed and its directory removed")
 		})
 	}
 	return &run, end, nil
@@ -471,7 +471,7 @@ func (s *scriptDelegator) delegate(req lib.DelegateRequest) lib.ScriptDelegateRe
 		return refuse(why)
 	}
 	if err := s.a.publishDelegate(s.ctx, req); err != nil {
-		s.a.log.Warn("script delegate artifact publish failed", "task", s.a.taskID, "err", err)
+		s.a.log.Warn("script delegate artifact publish failed", "err", err)
 		return refuse(refuseScriptPublishFailed)
 	}
 	s.roundsUsed++
@@ -479,7 +479,7 @@ func (s *scriptDelegator) delegate(req lib.DelegateRequest) lib.ScriptDelegateRe
 	s.reserve = time.NewTimer(max(time.Until(s.reserveAt), 0))
 	s.reserveC = s.reserve.C
 	line := delegatedTo(req)
-	s.a.log.Info("script delegation published; the script may wait on its children", "task", s.a.taskID, "tasks", len(s.wait.asked), "delegated", line)
+	s.a.log.Info("script delegation published; the script may wait on its children", "tasks", len(s.wait.asked), "delegated", line)
 	return lib.ScriptDelegateReply{OK: true, Message: line}
 }
 
@@ -488,13 +488,13 @@ func (s *scriptDelegator) delegate(req lib.DelegateRequest) lib.ScriptDelegateRe
 // is counted, and the last one settles the round.
 func (s *scriptDelegator) end(end childEnd) {
 	if s.wait == nil || s.wait.delivered {
-		s.a.log.Warn("child result with no open wait dropped", "task", s.a.taskID)
+		s.a.log.Warn("child result with no open wait dropped")
 		return
 	}
 	if end.refusal != nil {
 		if !s.wait.refusalEnds(*end.refusal) {
 			s.a.log.Info("delegation refusal for another round dropped; the wait goes on",
-				"task", s.a.taskID, "round", roundOf(end.refusal.Round), "waitRound", s.wait.round)
+				"round", roundOf(end.refusal.Round), "waitRound", s.wait.round)
 			return
 		}
 		s.wait.refusal = end.refusal
@@ -528,7 +528,7 @@ func (s *scriptDelegator) deliver(why string) {
 		s.a.publishWaitClosed(s.wait.round)
 	}
 	s.results = s.wait.scriptResults(s.a.scrub)
-	s.a.log.Info("script's delegated round settled", "task", s.a.taskID, "why", why,
+	s.a.log.Info("script's delegated round settled", "why", why,
 		"results", len(s.wait.got), "asked", len(s.wait.asked), "refused", s.wait.refusal != nil)
 	for _, w := range s.waiters {
 		w <- lib.ScriptDelegateReply{OK: true, Message: why, Results: s.results}
