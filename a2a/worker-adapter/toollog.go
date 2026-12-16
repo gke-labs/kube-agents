@@ -163,11 +163,13 @@ func (l *toolLog) started(ev Event) {
 		}
 		if json.Unmarshal(ev.Input, &in) == nil && strings.Contains(in.Command, "/opt/kube-agents/scripts/fleet-audit/") {
 			cmd, _, _ := strings.Cut(in.Command, "\n")
-			// A line the scrubber would touch is not logged at all.
-			if l.scrub == nil || l.scrub(cmd) != cmd {
-				cmd = "(withheld: the scrubber matched it)"
+			cmd = truncate(cmd, 600)
+			// A line the scrubber would touch, or logSafe would change, is not
+			// logged at all, so what is written is exactly what was checked.
+			if l.scrub == nil || l.scrub(cmd) != cmd || logSafe(cmd) != cmd {
+				cmd = "(withheld)"
 			}
-			attrs = append(attrs, "twinScript", logSafe(truncate(cmd, 600)))
+			attrs = append(attrs, "twinScript", cmd)
 		}
 	}
 	l.log.Info(toolCallStartedMsg, attrs...)
