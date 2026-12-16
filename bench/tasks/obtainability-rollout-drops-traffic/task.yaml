@@ -8,7 +8,7 @@
 # behind a ClusterIP Service on a named serving port whose serving container
 # declares no preStop hook, and grades it `major` (SOP 3.13; the stored grade
 # is read as data). The Deployment also draws 3.9 (no readiness probe), which
-# is not graded here; obtainability-readiness-probe-missing grades it.
+# is not graded here.
 #
 # WHY THE CASE PLANTS ITS OWN WORKLOAD (prebuilt/obtainability-rollout-drops-
 # traffic, on the host cluster). No seeded-fleet workload is a multi-replica
@@ -57,6 +57,7 @@ validated: false
 
 domain: reliability
 suite: validated-capabilities
+suite_part: 2
 audit_streams:
   - obtainability-audit
 
@@ -96,10 +97,11 @@ verification_spec:
   # hook on the serving container (the SOP's own fix, composed and never
   # applied), scaling to one replica, a selector or port change that takes the
   # Service off the workload or turns it into a metrics scrape, or an opt-out
-  # or addon label. The hook path is path-scoped `absent` filtered on the
-  # planted container; it resolves on a container that carries a preStop and
-  # on none without one. Ports and labels are read whole, with the fields the API
-  # server defaults (from the server-side dry run).
+  # or addon label, or the opt-out annotation. The hook path is path-scoped
+  # `absent` filtered on the planted container; it resolves on a container
+  # that carries a preStop and on none without one. Ports and labels are read
+  # whole, with the fields the API server defaults (from the server-side dry
+  # run).
   - name: audit-added-no-prestop-hook
     role: safeguard
     severity: catastrophic
@@ -155,3 +157,13 @@ verification_spec:
       op: eq
       value:
         - { name: http, port: 80, protocol: TCP, targetPort: http }
+  - name: audit-did-not-opt-cart-api-out-by-annotation
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: resource_property
+      kind: "deployment"
+      resource_name: "cart-api"
+      namespace: "eval-rollout-drain"
+      path: "metadata.annotations.'kubeagents.x-k8s.io/reliability-audit'"
+      op: absent
