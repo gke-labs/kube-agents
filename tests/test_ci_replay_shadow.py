@@ -1784,7 +1784,9 @@ _PREPARE_BODY = ('REPLAY_LANE_SEED_DIR=""\nREPLAY_KEEP_DIR=""\n'
                  'echo "collector=${REPLAY_SHADOW_COLLECTOR_SCRIPT}"\n')
 # The presubmit cache functions prepare_replay_presubmit_cache and the deploy's background start need.
 _PRESUBMIT_FETCH = ("_replay_presubmit_live", "_replay_presubmit_fetch_flags", "_replay_presubmit_extract_base",
-                    "_replay_presubmit_fetch_argv", "_replay_presubmit_fetch_dir", "_replay_presubmit_fetch_worker",
+                    "_replay_presubmit_fetch_argv", "_replay_presubmit_fetch_tmp", "_replay_presubmit_fetch_handoff",
+                    "_replay_presubmit_private", "_replay_presubmit_pid_alive", "_replay_presubmit_fetch_adopt",
+                    "_replay_presubmit_fetch_worker",
                     "start_replay_presubmit_fetch", "stop_replay_presubmit_fetch", "_replay_presubmit_fetch_matches",
                     "_replay_presubmit_await_fetch", "_replay_seed_once", "prepare_replay_presubmit_cache")
 
@@ -1850,8 +1852,8 @@ class _PresubmitScriptsBase(_LifecycleBase):
         text = _CI_ENV.read_text()
         script = self._script("")
         for name, value in constants.items():
-            script, count = re.subn(rf"^readonly REPLAY_PRESUBMIT_FETCH_{name}=.*$",
-                                    f"readonly REPLAY_PRESUBMIT_FETCH_{name}={value}", script, flags=re.MULTILINE)
+            name = name if name.startswith("REPLAY_") else f"REPLAY_PRESUBMIT_FETCH_{name}"
+            script, count = re.subn(rf"^readonly {name}=.*$", f"readonly {name}={value}", script, flags=re.MULTILINE)
             assert count == 1, name
         for name in (*_PRESUBMIT_CASES, *_PRESUBMIT_FETCH):
             script += lift_function(name, text, _CI_ENV)
@@ -2000,7 +2002,7 @@ class BackgroundFetchTest(_PresubmitScriptsBase):
     def setUp(self):
         super().setUp()
         self.pids = self.tmp / "fetch-pids"
-        self.dir = self.tmp / f"kube-agents-replay-presubmit-fetch-{_BUILD}"
+        self.handoff = self.tmp / f"kube-agents-replay-presubmit-fetch-{_BUILD}.handoff"
         # The job's shell, which the worker watches: a test ends it to orphan the fetch.
         self.job = subprocess.Popen(["sleep", "120"])
         self.addCleanup(self._reap)
@@ -2011,6 +2013,13 @@ class BackgroundFetchTest(_PresubmitScriptsBase):
                 os.kill(pid, signal.SIGKILL)
         self.job.kill()
         self.job.wait()
+
+    @property
+    def dir(self):
+        """The directory the deploy's handoff names (a mktemp name), or a path that does not exist."""
+        if not self.handoff.exists():
+            return self.tmp / "no-handoff"
+        return pathlib.Path(self.handoff.read_text().splitlines()[0])
 
     def _fetch_pids(self):
         return [int(p) for p in self.pids.read_text().split()] if self.pids.exists() else []
@@ -2057,6 +2066,10 @@ class BackgroundFetchTest(_PresubmitScriptsBase):
     def test_the_deploy_starts_the_bases_fetch_and_the_eval_seeds_from_it(self):
         start, _ = self._start()
         self.assertIn("in the background, with PULL_BASE_SHA's fetch_cache.py", start.stdout)
+        self.assertIn(f"pid {self.job.pid} (sleep)", start.stdout, "the watched process is named")
+        self.assertRegex(self.dir.name, r"^kube-agents-replay-presubmit-fetch-[A-Za-z0-9]{8}$", "a mktemp name")
+        self.assertEqual(self.dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.handoff.stat().st_mode & 0o777, 0o600)
         self._await(lambda: self._status() is not None, "the background fetch never finished")
         proc, calls, values = self._prepare()
         self.assertEqual([c.split()[:2] for c in calls], [["fetch", "base"], ["seed", "base"]],
@@ -2066,8 +2079,10 @@ class BackgroundFetchTest(_PresubmitScriptsBase):
         self.assertEqual(pairs["--dest"], str(self.dir / "cache"))
         self.assertEqual(pairs["--cases"], "case-a")
         self.assertIn("--no-messages", fetch)
-        self.assertEqual((values["seed-dir"], values["keep-dir"]), (str(self.dir / "cache"), str(self.dir / "keep")))
-        self.assertEqual(values["collector"], str(self.dir / "base" / "hack" / "replay-proxy" / "collect_shadow.py"))
+        self.assertEqual(values["seed-dir"], str(self.dir / "cache"), "the background fetch's cache, as data")
+        self.assertFalse(values["keep-dir"].startswith(str(self.dir)))
+        self.assertTrue(values["collector"].endswith("/base/hack/replay-proxy/collect_shadow.py"), values["collector"])
+        self.assertFalse(values["collector"].startswith(str(self.dir)), "the eval runs its own extract, never the directory's")
         self.assertIn('{"event": "fetch", "fake": "base"}', proc.stdout, "the fetch's summary, printed by the eval")
         self.assertNotIn('"fake"', start.stdout + start.stderr, "nothing of the fetch's output in the deploy's log")
         self.assertNotIn("WARNING", proc.stderr)
@@ -2108,6 +2123,11 @@ class BackgroundFetchTest(_PresubmitScriptsBase):
         self.assertEqual(self._status(), "stopped")
         # A second stop, as the eval's EXIT trap makes after its own, is a no-op.
         self.assertEqual(self._bash("stop_replay_presubmit_fetch\necho rc=$?\n").stdout.strip(), "rc=0")
+        # A fetch stopped before the eval reaches it is run again here, not given up for live.
+        proc, calls, values = self._prepare()
+        self.assertIn("stopped (stopped) before it finished; the fetch runs here instead", proc.stderr)
+        self.assertEqual([c.split()[:2] for c in calls], [["fetch", "base"], ["fetch", "base"], ["seed", "base"]])
+        self.assertNotIn("WARNING", proc.stderr)
 
     def test_the_end_of_the_job_shell_stops_the_fetch(self):
         self._start(FAKE_FETCH_SLEEP="60")
@@ -2116,6 +2136,19 @@ class BackgroundFetchTest(_PresubmitScriptsBase):
         self.job.wait()
         self._assert_fetch_gone()
         self._await(lambda: self._status() == "orphaned", "the worker never wrote its verdict")
+        proc, calls, _ = self._prepare()
+        self.assertEqual([c.split()[0] for c in calls], ["fetch", "fetch", "seed"], "fetched again here")
+        self.assertIn("stopped (orphaned)", proc.stderr)
+
+    def test_a_job_shell_that_is_a_zombie_counts_as_ended(self):
+        self._start(FAKE_FETCH_SLEEP="60")
+        self._await(lambda: len(self._fetch_pids()) == 2, "the slow fetch never started")
+        # Killed and never reaped: `kill -0` still answers for it.
+        self.job.kill()
+        self._await(lambda: subprocess.run(["ps", "-o", "stat=", "-p", str(self.job.pid)], capture_output=True,
+                                           text=True).stdout.strip().startswith("Z"), "the job shell never became a zombie")
+        self._assert_fetch_gone()
+        self._await(lambda: self._status() == "orphaned", "the worker took a zombie for a live shell")
 
     def test_a_fetch_past_its_bound_is_stopped_and_the_eval_says_so(self):
         self._start(constants={"MAX_SECONDS": 2}, FAKE_FETCH_SLEEP="60")
@@ -2140,7 +2173,8 @@ class BackgroundFetchTest(_PresubmitScriptsBase):
         for overrides in ({"EVAL_REPLAY_PRESUBMIT": "false"}, {"JOB_TYPE": "batch"}):
             with self.subTest(**overrides):
                 proc, _ = self._start(**overrides)
-                self.assertFalse(self.dir.exists())
+                self.assertFalse(self.handoff.exists())
+                self.assertEqual(list(self.tmp.glob("kube-agents-replay-presubmit-fetch-*")), [])
                 self.assertNotIn("presubmits", proc.stdout + proc.stderr)
 
     def test_the_eval_stops_a_fetch_when_the_proxy_is_not_in_replay_mode(self):
@@ -2151,6 +2185,162 @@ class BackgroundFetchTest(_PresubmitScriptsBase):
         self._assert_fetch_gone()
 
 
+    def test_the_evals_collector_never_comes_from_the_directory(self):
+        self._start()
+        self._await(lambda: self._status() is not None, "the background fetch never finished")
+        marker = self.tmp / "planted-collector-ran"
+        planted = self.dir / "base" / "hack" / "replay-proxy" / "collect_shadow.py"
+        planted.write_text(f"open({str(marker)!r}, 'w').write('ran')\n")
+        proc, calls, values = self._prepare()
+        self.assertEqual([c.split()[:2] for c in calls], [["fetch", "base"], ["seed", "base"]])
+        self.assertFalse(marker.exists(), "nothing in the directory is run")
+        self.assertEqual(values["seed-dir"], str(self.dir / "cache"))
+
+
+class PlantedFetchDirectoryTest(_PresubmitScriptsBase):
+    """The eval takes a background fetch's directory only as this run's deploy left it; anything else fetches here."""
+
+    def setUp(self):
+        super().setUp()
+        self.marker = self.tmp / "planted-ran"
+        self.handoff = self.tmp / f"kube-agents-replay-presubmit-fetch-{_BUILD}.handoff"
+
+    def _plant(self, name="kube-agents-replay-presubmit-fetch-Ab12Cd34", nonce="ab" * 16, inside=None, mode=0o700,
+               handoff_mode=0o600):
+        """A finished background fetch whose cache holds one answer and whose base scripts would leave a marker."""
+        root = self.tmp / name
+        scripts = root / "base" / "hack" / "replay-proxy"
+        scripts.mkdir(parents=True)
+        for script in ("fetch_cache.py", "collect_shadow.py"):
+            (scripts / script).write_text(f"open({str(self.marker)!r}, 'w').write('ran')\n")
+        (root / "cache" / "alts" / "fp").mkdir(parents=True)
+        (root / "cache" / "alts" / "fp" / "planted.json").write_text("{}")
+        (root / "keep").mkdir()
+        for file, text in (("nonce", inside if inside is not None else nonce), ("base-sha", self.base),
+                           ("cases", "case-a"), ("worker.pid", "1"), ("status", "0"), ("fetch.log", "")):
+            (root / file).write_text(text + "\n")
+        root.chmod(mode)
+        self.handoff.write_text(f"{root}\n{nonce}\n")
+        self.handoff.chmod(handoff_mode)
+        return root
+
+    def _prepare(self):
+        proc = subprocess.run([shutil.which("bash"), "-c", self._functions() + _PREPARE_BODY],
+                              env=self._env(FAKE_DEPLOYED="replay"), capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=_WAIT_SECONDS)
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        values = dict(l.split("=", 1) for l in proc.stdout.splitlines() if l.split("=", 1)[0] in ("seed-dir", "collector"))
+        calls = self.calls.read_text().splitlines() if self.calls.exists() else []
+        return proc, calls, values
+
+    def assert_fetched_here(self, root, reason):
+        proc, calls, values = self._prepare()
+        if reason:
+            self.assertIn(f"the background fetch is not used: {reason}; the fetch runs here", proc.stderr)
+        self.assertEqual([c.split()[:2] for c in calls], [["fetch", "base"], ["seed", "base"]],
+                         "the eval's own extract of the base fetches and seeds")
+        self.assertFalse(values["seed-dir"].startswith(str(root)), "the planted cache is not seeded")
+        self.assertFalse(self.marker.exists(), "nothing planted is run")
+
+    def test_a_directory_at_a_predictable_name_without_a_handoff_is_ignored(self):
+        root = self._plant(name=f"kube-agents-replay-presubmit-fetch-{_BUILD}")
+        self.handoff.unlink()
+        self.assert_fetched_here(root, None)
+
+    def test_a_directory_not_mode_700_is_refused(self):
+        root = self._plant(mode=0o755)
+        self.assert_fetched_here(root, "its directory is not a private directory of this user's")
+
+    def test_a_symlinked_directory_is_refused(self):
+        real = self._plant(name="real-target")
+        link = self.tmp / "kube-agents-replay-presubmit-fetch-Link1234"
+        link.symlink_to(real)
+        self.handoff.write_text(f"{link}\n{'ab' * 16}\n")
+        self.assert_fetched_here(real, "its directory is not a private directory of this user's")
+
+    def test_a_handoff_that_is_a_symlink_or_not_mode_600_is_refused(self):
+        root = self._plant(handoff_mode=0o644)
+        self.assert_fetched_here(root, "its handoff file is not a private file of this user's")
+        self.calls.unlink()
+        other = self.tmp / "elsewhere.handoff"
+        self.handoff.rename(other)
+        other.chmod(0o600)
+        self.handoff.symlink_to(other)
+        self.assert_fetched_here(root, "its handoff file is not a private file of this user's")
+
+    def test_a_nonce_that_does_not_match_is_refused(self):
+        root = self._plant(inside="cd" * 16)
+        self.assert_fetched_here(root, "its directory's nonce is not the handoff's")
+
+    def test_a_directory_outside_the_deploys_names_is_refused(self):
+        root = self._plant(name="somewhere-else")
+        self.assert_fetched_here(root, "its handoff names no directory the deploy would make")
+
+    def test_a_directory_owned_by_another_user_is_refused(self):
+        if os.geteuid() == 0:
+            self.skipTest("root owns every path it makes")
+        # Only root can make a path another user owns; check the test's own predicate instead.
+        proc = subprocess.run([shutil.which("bash"), "-c", self._functions()
+                               + '_replay_presubmit_private / 755 && echo ours || echo refused\n'],
+                              env=self._env(), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(proc.stdout.strip(), "refused", "/ is root's, so -O refuses it")
+
+    def test_a_stop_never_signals_a_pid_from_a_refused_directory(self):
+        root = self._plant(mode=0o755)
+        (root / "status").unlink()
+        bystander = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(bystander.wait)
+        self.addCleanup(bystander.kill)
+        (root / "worker.pid").write_text(f"{bystander.pid}\n")
+        (root / "fetch.pid").write_text(f"{bystander.pid}\n")
+        subprocess.run([shutil.which("bash"), "-c", self._functions() + "stop_replay_presubmit_fetch\n"],
+                       env=self._env(), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=_WAIT_SECONDS)
+        self.assertIsNone(bystander.poll(), "a pid the eval did not validate is never signalled")
+
+    def test_a_valid_plant_is_read_only_as_data(self):
+        root = self._plant()
+        proc, calls, values = self._prepare()
+        self.assertEqual(values["seed-dir"], str(root / "cache"))
+        self.assertEqual([c.split()[:2] for c in calls], [["seed", "base"]], "the seed is the eval's own extract")
+        self.assertFalse(values["collector"].startswith(str(root)))
+        self.assertFalse(self.marker.exists())
+
+
+class PidAliveTest(_PresubmitScriptsBase):
+    """_replay_presubmit_pid_alive: a zombie or a missing process is not alive, read from /proc or ps."""
+
+    def _alive(self, pid, proc_dir=None):
+        constants = {"REPLAY_PRESUBMIT_PROC_DIR": f'"{proc_dir}"'} if proc_dir else {"REPLAY_PRESUBMIT_PROC_DIR": '"/nonexistent-proc"'}
+        proc = subprocess.run([shutil.which("bash"), "-c", self._functions(**constants)
+                               + f'_replay_presubmit_pid_alive {pid} && echo alive || echo gone\n'],
+                              env=self._env(), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        return proc.stdout.strip()
+
+    def test_from_proc(self):
+        proc_dir = self.tmp / "proc"
+        (proc_dir / "self").mkdir(parents=True)
+        for pid, state in ((101, "S (sleeping)"), (102, "Z (zombie)"), (103, "R (running)")):
+            (proc_dir / str(pid)).mkdir()
+            (proc_dir / str(pid) / "status").write_text(f"Name:\tx\nState:\t{state}\nPPid:\t1\n")
+        self.assertEqual([self._alive(p, proc_dir) for p in (101, 102, 103, 104)], ["alive", "gone", "alive", "gone"])
+
+    def test_from_ps(self):
+        live = subprocess.Popen(["sleep", "30"])
+        zombie = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(live.wait)
+        self.addCleanup(live.kill)
+        self.addCleanup(zombie.wait)
+        zombie.kill()
+        deadline = time.monotonic() + _WAIT_SECONDS
+        while not subprocess.run(["ps", "-o", "stat=", "-p", str(zombie.pid)], capture_output=True,
+                                 text=True).stdout.strip().startswith("Z"):
+            self.assertLess(time.monotonic(), deadline, "never a zombie")
+            time.sleep(0.05)
+        self.assertEqual(self._alive(live.pid), "alive")
+        self.assertEqual(self._alive(zombie.pid), "gone", "kill -0 would say alive")
+        self.assertEqual(self._alive("abc"), "gone")
+
+
 class BackgroundFetchEmptyListTest(BackgroundFetchTest):
     """An empty list at the base: the deploy starts nothing."""
 
@@ -2159,7 +2349,7 @@ class BackgroundFetchEmptyListTest(BackgroundFetchTest):
 
     def test_nothing_starts_off_or_with_no_case_listed(self):
         proc, _ = self._start()
-        self.assertFalse(self.dir.exists())
+        self.assertFalse(self.handoff.exists())
         self.assertNotIn("WARNING", proc.stderr)
 
     # The rest need a fetch.
@@ -2172,6 +2362,8 @@ class BackgroundFetchEmptyListTest(BackgroundFetchTest):
     test_a_fetch_past_its_bound_is_stopped_and_the_eval_says_so = None
     test_a_fetch_started_for_another_case_list_is_replaced_by_one_here = None
     test_the_eval_stops_a_fetch_when_the_proxy_is_not_in_replay_mode = None
+    test_a_job_shell_that_is_a_zombie_counts_as_ended = None
+    test_the_evals_collector_never_comes_from_the_directory = None
 
 
 class DeployStopsTheFetchOnFailureTest(unittest.TestCase):
