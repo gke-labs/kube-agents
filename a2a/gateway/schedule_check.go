@@ -51,8 +51,18 @@ const (
 	// schedule, so it is not a user-facing knob.
 	agentScheduleStoredReportAnnotation = "kubeagents.x-k8s.io/stored-report"
 	agentScheduleStoredReportRequired   = "required"
-	agentScheduleOwnerKind              = "PlatformAgent"
-	agentScheduleOwnerAPIGroup          = "kubeagents.x-k8s.io"
+	// The provenance marks of a schedule migrated from a Hermes cron job
+	// (#5624): the job it came from. The admission policy
+	// kube-agents-agentschedule-provenance (#9910) lets only the operator
+	// set them, on create, and nobody change them after. A creatorless user
+	// schedule runs at its profile's unattended tier only with both (#9880).
+	agentScheduleMigratedFromLabel       = "kubeagents.x-k8s.io/migrated-from"
+	agentScheduleMigratedJobIDAnnotation = "kubeagents.x-k8s.io/migrated-job-id"
+	// agentScheduleAcceptedCondition is the operator's verdict on a schedule;
+	// a migrated one is True only while the provenance policy is in place.
+	agentScheduleAcceptedCondition = "Accepted"
+	agentScheduleOwnerKind         = "PlatformAgent"
+	agentScheduleOwnerAPIGroup     = "kubeagents.x-k8s.io"
 	// scheduleRunNowKeyPrefix begins a run-now's idempotency key
 	// (run-now/<ns>/<name>/<token>); a slot's begins schedule/.
 	scheduleRunNowKeyPrefix = "run-now/"
@@ -100,6 +110,14 @@ type scheduleView struct {
 	// CreatedByBackend and CreatedBySubject are the creator annotations.
 	CreatedByBackend string
 	CreatedBySubject string
+	// Migrated says the schedule carries both provenance marks: it came
+	// from a Hermes cron job by the operator's import.
+	Migrated bool
+	// Accepted says the schedule's Accepted condition is True. The gateway
+	// reads it only as a second check: the status subresource can be
+	// written by anyone allowed to, so the trust root stays the operator's
+	// bound submission (#9880).
+	Accepted bool
 	// RunNowTokens are the run-now tokens a run-now of this schedule may
 	// answer: the annotation's, and the pending slot's while one is in
 	// flight (the annotation may have moved on since it was claimed).
@@ -217,12 +235,26 @@ func scheduleMismatch(sched scheduleView, s lib.TriggerSubmit) string {
 		return fmt.Sprintf("maxTurns %d, not %d", s.MaxTurns, maxTurns)
 	}
 	if s.Trigger.Origin == lib.TriggerOriginUser {
+		if migratedUnattended(sched, s) {
+			return ""
+		}
 		want := lib.TriggerCreator{Backend: sched.CreatedByBackend, Subject: sched.CreatedBySubject}
 		if s.Creator == nil || *s.Creator != want || want.Backend == "" || want.Subject == "" {
 			return "another creator than the schedule's"
 		}
 	}
 	return ""
+}
+
+// migratedUnattended says a user submission names no creator for a schedule
+// that names none either, carries both provenance marks and is accepted:
+// the one user run that takes its profile's unattended tier (#9880). A
+// creator on either side keeps the creator rule, so an adopted migrated
+// schedule runs at its adopter's tier. Every unknown answer is no.
+func migratedUnattended(sched scheduleView, s lib.TriggerSubmit) bool {
+	return s.Trigger.Origin == lib.TriggerOriginUser && s.Creator == nil &&
+		sched.CreatedByBackend == "" && sched.CreatedBySubject == "" &&
+		sched.Migrated && sched.Accepted
 }
 
 func sortedCopy(v []string) []string {
@@ -377,6 +409,10 @@ type agentScheduleObject struct {
 		PendingSlot *struct {
 			RunNow string `json:"runNow"`
 		} `json:"pendingSlot"`
+		Conditions []struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
+		} `json:"conditions"`
 	} `json:"status"`
 }
 
@@ -405,6 +441,12 @@ func scheduleViewOf(u *unstructured.Unstructured) (scheduleView, bool) {
 		CreatedBySubject: u.GetAnnotations()[agentScheduleCreatedBySubjectAnnotation],
 	}
 	v.StoredReportRequired = v.Builtin && u.GetAnnotations()[agentScheduleStoredReportAnnotation] == agentScheduleStoredReportRequired
+	v.Migrated = u.GetLabels()[agentScheduleMigratedFromLabel] != "" && u.GetAnnotations()[agentScheduleMigratedJobIDAnnotation] != ""
+	for _, c := range o.Status.Conditions {
+		if c.Type == agentScheduleAcceptedCondition {
+			v.Accepted = c.Status == string(metav1.ConditionTrue)
+		}
+	}
 	if d := o.Spec.ActiveDeadlineSeconds; d != nil {
 		v.ActiveDeadlineSeconds = *d
 	}
