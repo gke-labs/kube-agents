@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import select
+import socket
 import threading
 import unittest
 import urllib.error
@@ -31,12 +32,26 @@ from unittest import mock
 import command_policy
 import credential_proxy
 import instance_metadata
+import no_live_kubectl
 import task_confinement
 import task_credential
 import vcs_broker
 from credential_proxy import CredentialProxyHandler, Policy
 from credential_proxy_client import ClusterTarget
 from task_confinement import ConfinementRefusal, confine
+
+
+def setUpModule():
+    # No test here reaches a cluster: a read of the state ConfigMap that a test
+    # leaves unstubbed is unreadable, and any other kubectl found on PATH fails
+    # the module.
+    global _NO_KUBECTL
+    _NO_KUBECTL = no_live_kubectl.install()
+
+
+def tearDownModule():
+    _NO_KUBECTL.uninstall()
+
 
 FIXTURES = Path(__file__).resolve().parents[3] / "a2a" / "taskcred" / "testdata" / "credential_proxy_fixtures.json"
 DOC = json.loads(FIXTURES.read_text(encoding="utf-8"))
@@ -3238,11 +3253,243 @@ class ProfileVcsRouteTest(unittest.TestCase):
         self.assertEqual(credential_proxy.RULE_CALLER_VCS_VERB, body["rule"])
         self.routes[credential_proxy.PROPOSAL_CLAIM_VERB].assert_not_called()
 
+    # -- the audit record of each request (#6674) ---------------------------------
+
+    def vcs_audits(self, audits, verdicts=1):
+        return audits.of(credential_proxy.VCS_AUDIT_TOOL, verdicts)
+
+    def test_a_request_writes_one_audit_record_with_the_task_keys_of_its_credential(self):
+        audits = audit_records(self)
+        status, body = self.vcs_post("proposal-list", SCHEDULED["token"])
+        self.assert_ran("proposal-list", status, body)
+        (message, audit), = self.vcs_audits(audits)
+        self.assertEqual(
+            {
+                "task": "task-1", "jti": _token_jti(SCHEDULED["token"]), "profile": "auditor", "tier": "read",
+                "trigger": "schedule/compliance-audit", "triggerOrigin": "builtin",
+            },
+            task_keys_of(audit),
+        )
+        self.assertEqual(expected_task_keys(SCHEDULED), task_keys_of(audit))
+        self.assertTrue(audit["jti"])
+        self.assertEqual(
+            ("tool_execution_audit", "vcs", "proposal-list", "completed"),
+            (audit["event_type"], audit["tool"], audit["subcommand"], audit["status"]),
+        )
+        self.assertEqual(f"vcs request_id={audit['request_id']} verb=proposal-list outcome=success", message)
+        self.assertEqual(POD, audit["pod"])
+        self.assertEqual(credential_proxy.CLASS_BACKGROUND, audit["class"])
+        self.assertIn("jti FIXTUREJTI", audit["principal"])
+
+    def test_a_credential_with_no_trigger_gives_no_trigger_key_on_the_audit_record(self):
+        audits = audit_records(self)
+        status, body = self.vcs_post("proposal-list", VALID["token"])
+        self.assert_ran("proposal-list", status, body)
+        (_, audit), = self.vcs_audits(audits)
+        self.assertEqual(
+            {"task": "task-1", "jti": _token_jti(VALID["token"]), "profile": "auditor", "tier": "read"},
+            task_keys_of(audit),
+        )
+
+    def test_a_caller_with_no_task_credential_gets_the_audit_record_with_no_task_key(self):
+        audits = audit_records(self)
+        self.as_the_shell()
+        status, body = self.vcs_post("proposal-list", None)
+        self.assertEqual(200, status, body)
+        (_, audit), = self.vcs_audits(audits)
+        self.assertEqual({}, task_keys_of(audit))
+        self.assertEqual(("vcs", "proposal-list", "completed"), (audit["tool"], audit["subcommand"], audit["status"]))
+        self.assertEqual(credential_proxy.CLASS_INTERACTIVE, audit["class"])
+
+    def test_the_task_keys_of_the_audit_record_never_come_from_the_request(self):
+        audits = audit_records(self)
+        status = forged_request(
+            self.server.server_port, "POST", "/v1/vcs/proposal-list", SCHEDULED["token"], self.payload_for("proposal-list"),
+        )
+        self.assertEqual(200, status)
+        (message, audit), = self.vcs_audits(audits)
+        self.assertEqual(expected_task_keys(SCHEDULED), task_keys_of(audit))
+        self.assertNotIn("forged", (message + json.dumps(audit)).lower())
+        # A verb outside the route table is caller text: the record has the fixed word.
+        forged_request(self.server.server_port, "POST", "/v1/vcs/forged-verb", SCHEDULED["token"], {})
+        _, (message, audit) = self.vcs_audits(audits, verdicts=2)
+        self.assertEqual((credential_proxy.LABEL_OTHER, "blocked"), (audit["subcommand"], audit["status"]))
+        self.assertEqual(expected_task_keys(SCHEDULED), task_keys_of(audit))
+        self.assertNotIn("forged", (message + json.dumps(audit)).lower())
+
+    def test_a_refused_write_writes_a_blocked_audit_record_with_the_task_keys(self):
+        audits = audit_records(self)
+        status, body = self.vcs_post("publish", VALID["token"])
+        self.assert_permit_refused("publish", status, body)
+        (message, audit), = self.vcs_audits(audits)
+        self.assertEqual(("publish", "blocked"), (audit["subcommand"], audit["status"]))
+        self.assertEqual(f"vcs request_id={audit['request_id']} verb=publish outcome=blocked", message)
+        self.assertEqual(expected_task_keys(VALID), task_keys_of(audit))
+
+    def test_a_write_that_succeeds_keeps_its_write_line_beside_the_audit_record(self):
+        lines, audits = self.write_lines(), audit_records(self)
+        self.answer_writes()
+        status, body = self.vcs_post("proposal-create", PERMIT["token"])
+        self.assertEqual(200, status, body)
+        (_, audit), = self.vcs_audits(audits)
+        self.assertEqual(("proposal-create", "completed"), (audit["subcommand"], audit["status"]))
+        self.assertEqual(expected_task_keys(PERMIT), task_keys_of(audit))
+        # The write line is as it was: its own event, and none of the record's keys.
+        (_, write), = lines
+        self.assertEqual({"event_type", "verb", "task", "jti", "repository", "number", "url"}, set(write))
+
+    def test_each_outcome_label_of_the_dispatch_has_an_audit_status(self):
+        self.assertEqual(credential_proxy.VCS_STATUSES, set(credential_proxy.VCS_AUDIT_STATUSES))
+        # Each label that the dispatch, or a function whose label it returns,
+        # names in its source.
+        named = set()
+        for function in (
+            CredentialProxyHandler._dispatch_vcs_post,
+            CredentialProxyHandler._answer_managed_repositories,
+            CredentialProxyHandler._project_repository_answer,
+        ):
+            named |= set(re.findall(r"\bTOOL_STATUS_[A-Z]+\b", inspect.getsource(function)))
+        labels = {getattr(credential_proxy, name) for name in named}
+        self.assertEqual(credential_proxy.VCS_STATUSES, labels)
+        for label in labels:
+            self.assertIn(label, credential_proxy.VCS_AUDIT_STATUSES)
+        self.assertEqual(
+            {"success": "completed", "error": "failed", "blocked": "blocked", "busy": "busy", "abandoned": "abandoned"},
+            credential_proxy.VCS_AUDIT_STATUSES,
+        )
+
+    def test_a_handler_with_no_principal_writes_the_audit_record_with_no_task_key(self):
+        # The route tests build such handlers: no principal and no connection.
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.vcs = None
+        handler.max_request_bytes = 1 << 20
+        handler.path = "/v1/vcs/capabilities"
+        answers = []
+        handler._json = lambda status, payload: answers.append(status)
+        audits = audit_records(self)
+        handler._handle_vcs_post()
+        (_, audit), = self.vcs_audits(audits)
+        self.assertEqual([404], answers)
+        self.assertEqual(("", "capabilities", "failed"), (audit["principal"], audit["subcommand"], audit["status"]))
+        self.assertEqual({}, task_keys_of(audit))
+        self.assertNotIn("pod", audit)
+
+
+SCHEDULED = CASES["a builtin schedule trigger"]
+# Credentials that fail a check of the verifier: the signature, the key, the time.
+TAMPERED = CASES["tampered after signing"]
+UNTRUSTED = CASES["signed by an untrusted key, naming the trusted one"]
+EXPIRED = CASES["expired a minute ago"]
+# The task keys of the broker's audit record: the one name of each (#6674).
+AUDIT_TASK_KEYS = ("task", "jti", "profile", "tier", "trigger", "triggerOrigin")
+# What a request carries, in its body and in its headers, under the names of
+# the task keys: none of it reaches a record.
+FORGED_BODY_KEYS = {
+    "task": "forged-task", "jti": "FORGEDJTI", "profile": "forged-profile", "tier": "forged-tier",
+    "trigger": "forged-trigger", "triggerOrigin": "forged-origin", "requestId": "forged-request",
+}
+FORGED_HEADERS = {
+    "task": "forged-task", "jti": "FORGEDJTI", "profile": "forged-profile", "X-Kube-Agents-Task": "forged-task",
+}
+# A far backstop for the wait on a record that the broker writes after its
+# answer (the version-control route's). The wait ends on the record.
+AUDIT_RECORD_BACKSTOP_SECONDS = 120
+
 
 def _token_jti(token):
     """The jti a fixture credential carries, read from its payload segment."""
     payload = token.split(".")[1]
     return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["jti"]
+
+
+def expected_task_keys(case):
+    """The task keys of a fixture credential: its claims and its jti, and no other key."""
+    claims = case["claims"]
+    keys = {"task": claims["task"], "jti": _token_jti(case["token"]), "profile": claims["profile"], "tier": claims["tier"]}
+    trigger = claims.get("trigger")
+    if trigger:
+        keys["trigger"], keys["triggerOrigin"] = trigger["name"], trigger["origin"]
+    return keys
+
+
+def task_keys_of(audit):
+    """The task keys an audit mapping carries."""
+    return {key: audit[key] for key in AUDIT_TASK_KEYS if key in audit}
+
+
+class _AuditRecords(logging.Handler):
+    """The message and the mapping of each tool-execution audit record the broker logs."""
+
+    def __init__(self):
+        super().__init__()
+        self.pairs = []
+        self._changed = threading.Condition()
+
+    def emit(self, record):
+        audit = getattr(record, credential_proxy.AUDIT_EXTRA_KEY, None)
+        if isinstance(audit, dict) and audit.get("event_type") == credential_proxy.TOOL_EXECUTION_AUDIT_EVENT:
+            with self._changed:
+                self.pairs.append((record.getMessage(), audit))
+                self._changed.notify_all()
+
+    def of(self, tool, verdicts=1, since=0):
+        """Each (message, mapping) of ``tool`` after the first ``since`` records, once ``verdicts`` of them are no `started` record."""
+
+        def found():
+            return [pair for pair in self.pairs[since:] if pair[1]["tool"] == tool]
+
+        def enough():
+            return sum(1 for _, audit in found() if audit["status"] != "started") >= verdicts
+
+        with self._changed:
+            if not self._changed.wait_for(enough, timeout=AUDIT_RECORD_BACKSTOP_SECONDS):
+                raise AssertionError(f"{verdicts} verdict record(s) of {tool} did not arrive: {self.pairs}")
+            return found()
+
+
+def audit_records(test):
+    """Collect the tool-execution audit records the broker logs from now on."""
+    handler = _AuditRecords()
+    credential_proxy.LOGGER.addHandler(handler)
+    test.addCleanup(credential_proxy.LOGGER.removeHandler, handler)
+    return handler
+
+
+def forged_request(port, method, path, token, payload):
+    """Send ``payload`` with FORGED_BODY_KEYS in its body and FORGED_HEADERS beside the credential; the status."""
+    headers = {"Content-Type": "application/json", **FORGED_HEADERS}
+    if token is not None:
+        headers[credential_proxy.TASK_CREDENTIAL_HEADER] = token
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request(method, path, body=json.dumps({**payload, **FORGED_BODY_KEYS}).encode("utf-8"), headers=headers)
+        response = connection.getresponse()
+        response.read()
+        return response.status
+    finally:
+        connection.close()
+
+
+def request_until_the_close(port, method, path, token, payload):
+    """Send one request with FORGED_HEADERS and `Connection: close`; its status and body, once the broker closed.
+
+    The broker closes the connection after its handler left the request, so
+    each line that the request writes is in the log when this returns.
+    """
+    body = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Host": "broker", "Connection": "close", "Content-Type": "application/json", "Content-Length": str(len(body)),
+        credential_proxy.TASK_CREDENTIAL_HEADER: token, **FORGED_HEADERS,
+    }
+    head = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+    with socket.create_connection(("127.0.0.1", port), timeout=AUDIT_RECORD_BACKSTOP_SECONDS) as sock:
+        sock.sendall(f"{method} {path} HTTP/1.1\r\n{head}\r\n".encode("ascii") + body)
+        response = http.client.HTTPResponse(sock, method=method)
+        response.begin()
+        answer = response.read()
+        if sock.recv(1) != b"":
+            raise AssertionError("the broker sent more than one response")
+        return response.status, answer
 
 
 class ProfileWriteRecordTest(unittest.TestCase):
@@ -3325,6 +3572,83 @@ class ProfileWriteRecordTest(unittest.TestCase):
         record = credential_proxy.profile_write_record(caller, "proposal-create", {"proposal": {"number": 1, "url": url}}, "r" * 600)
         self.assertLessEqual(len(record["url"]), credential_proxy.PROFILE_WRITE_VALUE_LOG_LENGTH)
         self.assertLessEqual(len(record["repository"]), credential_proxy.PROFILE_WRITE_VALUE_LOG_LENGTH)
+
+
+class TaskAuditKeysTest(unittest.TestCase):
+    """`task_audit_keys`: the task keys of the broker's audit record, with no HTTP."""
+
+    @staticmethod
+    def claims(**changes):
+        base = {
+            "task": "task-1", "profile": "auditor", "tier": "read", "pod": POD, "pod_uid": POD_UID, "expires": 0,
+            "issued_at": 0, "jti": "JTI1", "issuer": "i", "target": None,
+        }
+        return task_credential.TaskClaims(**{**base, **changes})
+
+    @staticmethod
+    def principal(task=None, role=credential_proxy.CALLER_ROLE_PROFILE):
+        return credential_proxy.Principal(workload=PROFILE_SA, uid="sa-uid", role=role, pod=POD, pod_uid=POD_UID, task=task)
+
+    def test_the_key_names_are_the_contract(self):
+        self.assertEqual(
+            AUDIT_TASK_KEYS,
+            (
+                credential_proxy.TASK_AUDIT_TASK_KEY, credential_proxy.TASK_AUDIT_CREDENTIAL_ID_KEY,
+                credential_proxy.TASK_AUDIT_PROFILE_KEY, credential_proxy.TASK_AUDIT_TIER_KEY,
+                credential_proxy.TASK_AUDIT_TRIGGER_KEY, credential_proxy.TASK_AUDIT_TRIGGER_ORIGIN_KEY,
+            ),
+        )
+
+    def test_no_principal_and_no_task_give_no_key(self):
+        self.assertEqual({}, credential_proxy.task_audit_keys(None))
+        for role in ("",) + tuple(credential_proxy.CALLER_ROLES):
+            with self.subTest(role=role):
+                self.assertEqual({}, credential_proxy.task_audit_keys(self.principal(role=role)))
+
+    def test_a_task_with_no_trigger_gives_four_keys(self):
+        self.assertEqual(
+            {"task": "task-1", "jti": "JTI1", "profile": "auditor", "tier": "read"},
+            credential_proxy.task_audit_keys(self.principal(self.claims())),
+        )
+
+    def test_a_task_with_a_trigger_gives_its_name_and_its_origin_too(self):
+        trigger = task_credential.TaskTrigger(name="schedule/compliance-audit", origin="builtin", stream="compliance-audit")
+        self.assertEqual(
+            {
+                "task": "task-1", "jti": "JTI1", "profile": "auditor", "tier": "unattended",
+                "trigger": "schedule/compliance-audit", "triggerOrigin": "builtin",
+            },
+            credential_proxy.task_audit_keys(self.principal(self.claims(tier="unattended", trigger=trigger))),
+        )
+
+    def test_the_keys_come_from_the_task_alone(self):
+        # The caller text of the principal names another task: it is not read.
+        caller = dataclasses.replace(self.principal(self.claims()), caller="task forged-task jti FORGEDJTI")
+        self.assertEqual(
+            {"task": "task-1", "jti": "JTI1", "profile": "auditor", "tier": "read"},
+            credential_proxy.task_audit_keys(caller),
+        )
+
+    def test_a_value_is_cleaned_and_capped_for_a_log_line(self):
+        # A line break or a space could forge a line or add a word to one;
+        # neither stays, and no control or format character does either.
+        zero_width_space = chr(0x200B)
+        trigger = task_credential.TaskTrigger(name="schedule/a\nforged line\x1b" + zero_width_space, origin="built\tin")
+        claims = self.claims(task="task-1\ntask=other x", jti="JTI 1", profile="aud\ritor", tier="re ad", trigger=trigger)
+        self.assertEqual(
+            {
+                "task": "task-1task=otherx", "jti": "JTI1", "profile": "auditor", "tier": "read",
+                "trigger": "schedule/aforgedline", "triggerOrigin": "builtin",
+            },
+            credential_proxy.task_audit_keys(self.principal(claims)),
+        )
+        keys = credential_proxy.task_audit_keys(self.principal(self.claims(task="t" * 600, jti="j" * 600)))
+        self.assertLessEqual(len(keys["task"]), credential_proxy.PROFILE_WRITE_VALUE_LOG_LENGTH)
+        self.assertLessEqual(len(keys["jti"]), credential_proxy.PROFILE_WRITE_VALUE_LOG_LENGTH)
+
+    def test_a_value_that_is_no_text_is_empty(self):
+        keys = credential_proxy.task_audit_keys(self.principal(self.claims(task=7, jti=None, profile=["auditor"], tier=b"read")))
+        self.assertEqual({"task": "", "jti": "", "profile": "", "tier": ""}, keys)
 
 
 class ProfileAuthenticatorTest(unittest.TestCase):
@@ -3636,6 +3960,20 @@ class ReportCredentialTest(unittest.TestCase):
         })
         self.assertFalse(decision.allowed)
         self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, decision.rule_id)
+
+    def test_a_report_credentials_store_request_writes_the_audit_record_with_its_task_keys(self):
+        audits = audit_records(self)
+        self.request("GET", "/v1/audit-reports")
+        (message, audit), = audits.of(credential_proxy.AUDIT_REPORT_AUDIT_TOOL)
+        self.assertEqual(
+            {
+                "task": "task-1", "jti": _token_jti(REPORT["token"]), "profile": "auditor", "tier": "unattended",
+                "trigger": "schedule/compliance-audit", "triggerOrigin": "builtin",
+            },
+            task_keys_of(audit),
+        )
+        self.assertEqual(("tool_execution_audit", "get"), (audit["event_type"], audit["subcommand"]))
+        self.assertTrue(message.startswith("audit-report GET path=/v1/audit-reports principal="), message)
 
     def test_a_targeted_credential_is_not_held_to_the_report_routes(self):
         self.identities = {PROFILE_SA: task_credential.ProfileIdentity("auditor", "read")}
@@ -4226,6 +4564,180 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
         call = "unattended_write_forge_refusal("
         self.assertEqual(1, inspect.getsource(credential_proxy).count(call))
         self.assertEqual(0, inspect.getsource(vcs_broker).count(call))
+
+
+class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
+    """The task keys on the audit record of five broker routes that the profile role reaches (#6674).
+
+    The sixth route of the role, the Cloud API relay, writes no task keys.
+    Real fixture credentials through the real gate, end to end over HTTP. Each
+    record of a request is read: the one before the decision, where the route
+    writes one, and the verdict. This server has no version control and the
+    schedule tool is off, so those two routes answer a fault and a refusal;
+    ProfileVcsRouteTest and test_schedule_tool.py hold their other answers.
+    """
+
+    _restore = staticmethod(ProfileRouteTest._restore)
+    set_gate = ProfileRouteTest.set_gate
+
+    # The route's request, and the `tool` its record names.
+    ROUTES = {
+        "exec": ("POST", "/v1/exec", {"argv": ["kubectl", "get", "pods"]}, "kubectl"),
+        "vcs": ("POST", "/v1/vcs/proposal-list", {"repository": "https://github.com/acme/infra"}, "vcs"),
+        "mcp": (
+            "POST", DOCUMENTATION_RELAY,
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "search_documents", "arguments": {"query": "x"}}},
+            "mcp",
+        ),
+        "store": ("PUT", f"{REPORT_STREAM}/latest", {}, "audit-report"),
+        "schedule": (
+            "POST", credential_proxy.schedule_tool.SCHEDULE_ROUTE,
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "schedule", "arguments": {"action": "list"}}},
+            "schedule",
+        ),
+    }
+
+    def setUp(self):
+        ProfileRouteTest.setUp(self)
+        self.audits = audit_records(self)
+
+    def send(self, route, token, forged=False):
+        """Send the route's request; each audit mapping of the route's tool that it left."""
+        method, path, payload, tool = self.ROUTES[route]
+        before = len(self.audits.pairs)
+        if forged:
+            forged_request(self.server.server_port, method, path, token, payload)
+        else:
+            headers = {"Content-Type": "application/json"}
+            if token is not None:
+                headers[credential_proxy.TASK_CREDENTIAL_HEADER] = token
+            connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+            self.addCleanup(connection.close)
+            connection.request(method, path, body=json.dumps(payload).encode("utf-8"), headers=headers)
+            connection.getresponse().read()
+        audits = [audit for _, audit in self.audits.of(tool, since=before)]
+        self.assertEqual({tool}, {audit["tool"] for audit in audits})
+        return audits
+
+    def test_a_credential_with_a_builtin_schedule_trigger_gives_the_six_keys(self):
+        for route in self.ROUTES:
+            with self.subTest(route=route):
+                audits = self.send(route, SCHEDULED["token"])
+                for audit in audits:
+                    self.assertEqual(
+                        {
+                            "task": "task-1", "jti": _token_jti(SCHEDULED["token"]), "profile": "auditor",
+                            "tier": "read", "trigger": "schedule/compliance-audit", "triggerOrigin": "builtin",
+                        },
+                        task_keys_of(audit),
+                    )
+                    self.assertTrue(audit["jti"])
+                    self.assertEqual("tool_execution_audit", audit["event_type"])
+                    self.assertEqual(POD, audit["pod"])
+
+    def test_each_record_of_a_request_has_the_keys(self):
+        # The exec route and the MCP relay write one record before the
+        # decision and one verdict; each other route writes its one line.
+        expected = {
+            "exec": ["started", "completed"], "vcs": ["failed"], "mcp": ["started", "failed"], "store": 1,
+            "schedule": ["blocked"],
+        }
+        self.assertEqual(set(self.ROUTES), set(expected))
+        for route, statuses in expected.items():
+            with self.subTest(route=route):
+                audits = self.send(route, SCHEDULED["token"])
+                if isinstance(statuses, int):
+                    self.assertEqual(statuses, len(audits), audits)
+                else:
+                    self.assertEqual(statuses, [audit["status"] for audit in audits])
+                self.assertEqual(1, len({audit["request_id"] for audit in audits}))
+
+    def test_a_credential_with_no_trigger_gives_no_trigger_key(self):
+        for route in self.ROUTES:
+            with self.subTest(route=route):
+                for audit in self.send(route, VALID["token"]):
+                    self.assertEqual(
+                        {"task": "task-1", "jti": _token_jti(VALID["token"]), "profile": "auditor", "tier": "read"},
+                        task_keys_of(audit),
+                    )
+
+    def test_a_profile_caller_with_no_task_credential_gets_the_record_with_no_task_key(self):
+        for route in self.ROUTES:
+            with self.subTest(route=route):
+                audits = self.send(route, None)
+                for audit in audits:
+                    self.assertEqual({}, task_keys_of(audit))
+                    self.assertEqual(POD, audit["pod"])
+                self.assertEqual("blocked", audits[-1]["status"])
+
+    def test_the_shell_gets_the_record_with_no_task_key(self):
+        # The role table gives the shell neither the MCP relay nor the schedule
+        # tool's route, so it leaves no record there.
+        CredentialProxyHandler.authenticator = _StubAuthenticator(
+            credential_proxy.Principal(workload="system:serviceaccount:ns:agent", uid="u", role=credential_proxy.CALLER_ROLE_SHELL)
+        )
+        for route in ("exec", "vcs", "store"):
+            with self.subTest(route=route):
+                for audit in self.send(route, None):
+                    self.assertEqual({}, task_keys_of(audit))
+                    self.assertNotIn("pod", audit)
+
+    def test_the_task_keys_never_come_from_the_request(self):
+        for route in self.ROUTES:
+            with self.subTest(route=route):
+                audits = self.send(route, SCHEDULED["token"], forged=True)
+                for audit in audits:
+                    self.assertEqual(expected_task_keys(SCHEDULED), task_keys_of(audit))
+                    self.assertNotIn("forged", json.dumps(task_keys_of(audit)).lower())
+        with self.subTest("a caller with no task credential"):
+            for route in self.ROUTES:
+                for audit in self.send(route, None, forged=True):
+                    self.assertEqual({}, task_keys_of(audit))
+
+    def test_a_claims_only_credential_gives_no_task_key(self):
+        # The gate admits it as no task (ClaimsOnlyCredentialTest), so the
+        # record is the one of a caller with no credential.
+        for route in self.ROUTES:
+            with self.subTest(route=route):
+                audits = self.send(route, CLAIMS_ONLY["token"])
+                for audit in audits:
+                    self.assertEqual({}, task_keys_of(audit))
+                    self.assertNotIn("jti", audit["principal"])
+
+    def test_a_credential_that_fails_its_checks_leaves_no_record_with_a_task_key(self):
+        # The broker refuses such a request before the route. What it leaves is
+        # the refusal line, which has no mapping; no line has a task key, and
+        # nothing of the request or of the token is in a line.
+        other_pod = dataclasses.replace(self.principal, pod="auditor-read-zzzzz")
+        for name, case, principal in (
+            ("a bad signature", TAMPERED, self.principal),
+            ("signed by an untrusted key", UNTRUSTED, self.principal),
+            ("expired", EXPIRED, self.principal),
+            ("bound to another pod", SCHEDULED, other_pod),
+        ):
+            self.now = case["now"]
+            CredentialProxyHandler.authenticator = _StubAuthenticator(principal)
+            for route, (method, path, payload, _) in self.ROUTES.items():
+                with self.subTest(name, route=route):
+                    del self.records[:]
+                    status, body = request_until_the_close(
+                        self.server.server_port, method, path, case["token"], {**payload, **FORGED_BODY_KEYS},
+                    )
+                    self.assertEqual(403, status, body)
+                    self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, json.loads(body).get("rule"), body)
+                    refusals = [record for record in self.records if record.startswith("refused a task credential ")]
+                    self.assertEqual(1, len(refusals), self.records)
+                    # Each line of ProfileRouteTest's capture ends with its mapping: none has one.
+                    self.assertTrue(all(record.endswith(" {}") for record in self.records), self.records)
+                    text = "\n".join(self.records)
+                    for key in AUDIT_TASK_KEYS:
+                        self.assertNotIn(f'"{key}"', text)
+                    self.assertNotIn("forged", text.lower())
+                    self.assertNotIn(case["token"], text)
+        self.assertEqual([], self.audits.pairs)
+        self.assertEqual([], self.executor.calls)
 
 
 UNATTENDED = CASES["the unattended permit, a builtin schedule trigger with a stream"]
