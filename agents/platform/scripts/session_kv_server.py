@@ -1645,8 +1645,10 @@ DRIFT_BACKLOG_MAX_WAIT_TEXT = "30 minutes"
 # audit time each record carries, because Pub/Sub delivers in no order. With
 # no end seen it runs DRIFT_UPGRADE_WINDOW_SECONDS, above the ten minutes the
 # installer gives Helm. Outside a window a live `release` row is carded
-# whatever its principal's count. A `crd` row needs no window: the installer
-# applies the CRDs before Helm starts, by a gap with no bound.
+# whatever its principal's count. A `crd` row needs no window to be digested:
+# the installer applies the CRDs before Helm starts, by a gap with no bound. It
+# stays out of chat only when an upgrade of its principal is seen that had not
+# ended when the CRD was written.
 DRIFT_OWN_RELEASE_KEY = "own_release"
 DRIFT_OWN_RELEASE_CRD = "crd"
 DRIFT_OWN_RELEASE_OBJECT = "release"
@@ -1705,10 +1707,11 @@ DRIFT_BACKLOG_CAUSE_TEXT = {
         "touched only kube-agents' own objects while a Helm upgrade by the same principal was under way",
     ),
 }
-# The causes a chat digest leaves out: writes to kube-agents' own CRDs, with or
-# without an upgrade seen (a principal with fewer than three in the digest is
-# still carded), and writes to its own objects inside the principal's Helm
-# upgrade. Their rows are still marked digested, listed by the feed, and kept in
+# The causes a chat digest leaves out when the row rests on an upgrade of its
+# principal (DRIFT_UPGRADE_FIELD): writes to kube-agents' own objects inside the
+# principal's Helm upgrade, and writes to its own CRDs before or during one. A
+# CRD row with no upgrade seen is posted, as a person's hand write would be.
+# The rows left out are still marked digested, listed by the feed, and kept in
 # the board card that an install with no chat route files.
 DRIFT_BACKLOG_CHAT_QUIET_CAUSES = frozenset({DRIFT_CAUSE_CRD, DRIFT_CAUSE_UPGRADE})
 # The order the causes are listed in when a digest holds more than one: the
@@ -7760,7 +7763,9 @@ def _drift_upgrades(rows: Sequence[Dict[str, Any]]) -> Dict[str, list[DriftUpgra
     did between the two upgrades.
     """
     waiting = {
-        row["principal"] for row in rows if _drift_row_payload(row).get(DRIFT_OWN_RELEASE_KEY) == DRIFT_OWN_RELEASE_OBJECT
+        row["principal"]
+        for row in rows
+        if _drift_row_payload(row).get(DRIFT_OWN_RELEASE_KEY) in (DRIFT_OWN_RELEASE_OBJECT, DRIFT_OWN_RELEASE_CRD)
     }
     if not waiting:
         return {}
@@ -7825,8 +7830,24 @@ def _drift_upgrade_of(row: Dict[str, Any], upgrades: Dict[str, list[DriftUpgrade
     return None
 
 
+def _drift_crd_upgrade_of(row: Dict[str, Any], upgrades: Dict[str, list[DriftUpgrade]]) -> Optional[DriftUpgrade]:
+    """The newest upgrade of the row's own principal that had not ended when the row's CRD write was made.
+
+    The installer applies the CRDs before Helm starts, so the upgrade may start after the row.
+    """
+    made = _drift_row_time(row)
+    if made is None:
+        return None
+    skew = timedelta(seconds=DRIFT_UPGRADE_SKEW_SECONDS)
+    for upgrade in upgrades.get(row["principal"], []):
+        if made <= upgrade.until + skew:
+            return upgrade
+    return None
+
+
 def _mark_drift_backlog_causes(rows: Sequence[Dict[str, Any]]) -> None:
-    """Write on each claimed row why it is in the digest route (DRIFT_CAUSE_FIELD)."""
+    """Write on each claimed row why it is in the digest route (DRIFT_CAUSE_FIELD),
+    and the upgrade it rests on (DRIFT_UPGRADE_FIELD) when one is seen."""
     upgrades = _drift_upgrades(rows)
     for row in rows:
         payload = _drift_row_payload(row)
@@ -7834,6 +7855,9 @@ def _mark_drift_backlog_causes(rows: Sequence[Dict[str, Any]]) -> None:
         upgrade = _drift_upgrade_of(row, upgrades) if kind == DRIFT_OWN_RELEASE_OBJECT else None
         if kind == DRIFT_OWN_RELEASE_CRD:
             row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_CRD
+            crd_upgrade = _drift_crd_upgrade_of(row, upgrades)
+            if crd_upgrade is not None:
+                row[DRIFT_UPGRADE_FIELD] = crd_upgrade
         elif upgrade is not None:
             row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_UPGRADE
             row[DRIFT_UPGRADE_FIELD] = upgrade
@@ -7884,8 +7908,13 @@ def _drift_backlog_summary(rows: Sequence[Dict[str, Any]], with_outcome: bool, r
 
 
 def _drift_backlog_chat_rows(rows: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:
-    """The rows a chat digest posts: all but those of DRIFT_BACKLOG_CHAT_QUIET_CAUSES."""
-    return [row for row in rows if row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE) not in DRIFT_BACKLOG_CHAT_QUIET_CAUSES]
+    """The rows a chat digest posts: all but those of DRIFT_BACKLOG_CHAT_QUIET_CAUSES that rest on an upgrade."""
+    return [
+        row
+        for row in rows
+        if row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE) not in DRIFT_BACKLOG_CHAT_QUIET_CAUSES
+        or row.get(DRIFT_UPGRADE_FIELD) is None
+    ]
 
 
 def _drift_review_rows(rows: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:

@@ -14305,11 +14305,66 @@ class TestDriftBacklog(unittest.TestCase):
             self._own(f"own-{i}")
         self._assert_kept_off_chat()
 
-    def test_a_digest_of_crd_rows_alone_stays_out_of_chat(self):
+    def test_a_crd_burst_before_its_principals_upgrade_stays_out_of_chat(self):
+        """The installer applies the CRDs, then Helm starts: the upgrade explains the CRD rows before it."""
         self._chat()
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd", timestamp="2026-09-20T11:00:00Z")
+        self._upgrade_start(timestamp="2026-09-20T11:30:00Z")
+        self._assert_kept_off_chat()
+
+    def test_a_crd_burst_inside_an_upgrade_seen_earlier_stays_out_of_chat(self):
+        """The upgrade's start was digested before the CRD rows came; it is read from the ledger."""
+        self._chat()
+        self._upgrade_start()
+        self.assertIsNone(self._digest())
         for i in range(3):
             self._own(f"crd-{i}", kind="crd")
         self._assert_kept_off_chat()
+
+    def test_a_hand_crd_burst_with_no_upgrade_seen_is_posted_to_chat(self):
+        """Three CRD writes by a person with no kube-agents upgrade behind them are drift, and post as before."""
+        self._chat()
+        for i in range(3):
+            self._own(f"crd-{i}", principal="ada@example.com", kind="crd")
+        message = self._digest()
+        self.assertIsNotNone(message)
+        self.assertIn(
+            "3 changes were made to kube-agents' own CRDs, as its installer makes them before an upgrade, so they are",
+            message,
+        )
+        self.assertIn("By principal: ada@example.com (3)\n", message)
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+
+    def test_a_crd_burst_beside_another_principals_upgrade_is_posted_to_chat(self):
+        self._chat()
+        self._upgrade_start()
+        for i in range(3):
+            self._own(f"crd-{i}", principal="ada@example.com", kind="crd")
+        message = self._digest()
+        self.assertIn("3 changes were made to kube-agents' own CRDs", message)
+        self.assertIn("By principal: ada@example.com (3)\n", message)
+        self.assertNotIn("installer@example.com", message)
+
+    def test_a_crd_burst_after_its_principals_upgrade_ended_is_posted_to_chat(self):
+        """A CRD written by hand once the upgrade is over is not the upgrade's."""
+        self._chat()
+        self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
+        self._upgrade_end(timestamp="2026-09-20T11:05:00Z")
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd", timestamp="2026-09-20T11:20:00Z")
+        self.assertIn("3 changes were made to kube-agents' own CRDs", self._digest())
+
+    def test_a_refused_minority_hand_crd_row_is_posted_to_chat(self):
+        """A lone CRD write the drift ceiling will not card falls back to the digest, and the digest names it."""
+        self._chat()
+        self._own("ada-crd", principal="ada@example.com", kind="crd")
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 1)):
+            message = self._digest()
+        self.assertIsNotNone(message)
+        self.assertIn("1 change was made to kube-agents' own CRDs", message)
+        self.assertIn("By principal: ada@example.com (1)\n", message)
+        self.assertEqual(self._marks(), {"ada-crd": session_kv_server.DRIFT_BACKLOG_DIGESTED})
 
     def test_a_digest_of_upgrade_and_crd_rows_stays_out_of_chat(self):
         """The installer's CRD writes and the Helm upgrade that follows them post no message between them."""
