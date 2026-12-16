@@ -351,9 +351,10 @@ def management_project_id(agent_home: str | os.PathLike | None = None) -> str | 
 
 
 def _require_scope_in_script_mode() -> None:
-    """Raise ScopeRequired in a profile worker's task that names no render.
-    Elsewhere (the agent pod, a checkout) an unset render keeps its meaning."""
-    if (os.environ.get(SCRIPT_MODE_ENV) or "").strip() and not os.environ.get(SCOPE_FILE_ENV):
+    """Raise ScopeRequired in a profile worker's task that names no render: the
+    variable unset, empty or only whitespace. Elsewhere (the agent pod, a
+    checkout) an unset render keeps its meaning."""
+    if (os.environ.get(SCRIPT_MODE_ENV) or "").strip() and not (os.environ.get(SCOPE_FILE_ENV) or "").strip():
         raise ScopeRequired(f"a profile worker's task needs {SCOPE_FILE_ENV}; it names no scope render")
 
 
@@ -363,9 +364,9 @@ def _read_render() -> dict | None:
     read or parsed raises: answering "no scope" there would send the SOPs'
     manual path to the listing on an install that may well declare one. A
     profile worker's task that names none raises ScopeRequired."""
+    _require_scope_in_script_mode()
     render = os.environ.get(SCOPE_FILE_ENV)
     if not render:
-        _require_scope_in_script_mode()
         return None
     try:
         parsed = json.loads(Path(render).read_text(encoding="utf-8"))

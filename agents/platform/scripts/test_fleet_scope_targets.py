@@ -528,6 +528,27 @@ class ScriptTaskScopeTest(unittest.TestCase):
         os.environ.pop(fst.SCRIPT_MODE_ENV)
         self.assertIsNone(fst._read_render())
 
+    def test_a_whitespace_render_name_is_no_render_on_a_profile_worker(self):
+        # Every entry point refuses it, the snapshot path and the cluster list
+        # included, not only the reads that reach the render itself.
+        (self.home / fst.SNAPSHOT_FILE).write_text(json.dumps(_snapshot(["proj-a"])), encoding="utf-8")
+        self.script_task()
+        for value in ("", " ", "\t\n"):
+            with self.subTest(value=value):
+                os.environ[fst.SCOPE_FILE_ENV] = value
+                with self.assertRaises(fst.ScopeRequired):
+                    fst.declared_scope_targets(self.home)
+                with self.assertRaises(fst.ScopeRequired):
+                    fst.list_scope_clusters(self.home, management_project="mgmt")
+                with self.assertRaises(fst.ScopeRequired):
+                    fst._read_render()
+
+    def test_outside_a_profile_worker_a_whitespace_render_name_is_still_unreadable(self):
+        os.environ[fst.SCOPE_FILE_ENV] = "   "
+        with self.assertRaises(fst.ScopeRenderUnreadable) as caught:
+            fst._read_render()
+        self.assertNotIsInstance(caught.exception, fst.ScopeRequired)
+
     def test_a_blank_task_token_variable_is_not_a_script_task(self):
         os.environ[fst.SCRIPT_MODE_ENV] = "  "
         self.assertIsNone(fst.declared_scope_targets(self.home))
