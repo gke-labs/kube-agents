@@ -4107,8 +4107,20 @@ class FirstRunAuditsTest(unittest.TestCase):
         note = self._note()
         self.assertNotIn("not posted to the chat", note)
 
+    def test_a_row_without_a_report_post_settles_a_run_that_did_not_crash_by_its_last_post(self):
+        # A row from before the report columns: its post may be the delivered run's report, as the note read
+        # it before, so the summary lost ahead of it is not named.
+        now = time.time()
+        self._filed(now - 7200)
+        self._run("compliance-audit", now - 3000, bootstrap_delivery.DELIVERY_FAILED)
+        self._run("compliance-audit", now - 2000, "delivered")
+        self._relay("compliance-audit", now - 1930, report=False)
+        self._skipped(oobe.SKIP_NOT_NEW)
+        self.assertNotIn("not posted to the chat", self._note())
+
     def test_a_failure_notice_after_a_report_post_still_names_an_unposted_crash_before_it(self):
         # One notice settles only the newest crash it follows; an older crash whose notice was lost is named.
+        # A guard: the reader before the report columns read this row the same way.
         now = time.time()
         self._filed(now - 7200)
         self._run("compliance-audit", now - 3000, "delivered")
@@ -4123,8 +4135,10 @@ class FirstRunAuditsTest(unittest.TestCase):
         self.assertNotIn("summaries were not posted", note)
 
     def test_a_report_post_from_a_run_still_delivering_settles_the_earlier_loss(self):
-        # The newest run's row still reads `running` while the relay posts its report.
+        # The newest run's row still reads `running` while the relay posts its report; the ended run before
+        # it crashed, and the relay's newest post is that report, not the crash's notice.
         state = self._finished_chain(bootstrap_delivery.DELIVERY_FAILED)
+        self._run("compliance-audit", time.time() - 90, "delivered", status="failed")
         cron = self.d / oobe.PROFILES_DIR / oobe.PLATFORM_PROFILE / oobe.CRON_DIR
         with sqlite3.connect(cron / oobe.EXECUTIONS_DB) as conn:
             conn.execute("INSERT INTO executions VALUES ('compliance-audit', 'running', ?, NULL, NULL)",

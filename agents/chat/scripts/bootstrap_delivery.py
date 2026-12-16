@@ -391,7 +391,7 @@ DELIVERY_OUTCOME_CLASS: dict[str | None, str] = {
 }
 
 # What the chat relay posted, per audit job: session_kv_server.py's audit_report_runs, written when it posts
-# a fleet-audit job's report. `delivered` alone is not proof, because the relay plugin answers success for a
+# a fleet-audit job's report or failure notice. `delivered` alone is not proof, because the relay plugin answers success for a
 # run whose last message is a silence marker the scheduler let through, and `failed` alone is not either,
 # because the plugin answers an error for a post that reached one platform and missed another.
 SESSION_KV_DB_ENV = "SESSION_KV_DB_PATH"
@@ -1576,14 +1576,16 @@ def _lost_audits(audits: tuple[str, ...], runs: dict[str, list[AuditRun]], windo
     A run that ends before anyone has opened the chat finds no home channel, the relay refuses
     it, and nothing posts it later; this delivery is the first message that user reads. Runs are
     judged newest first. A silent one is passed over, so it does not stand in for a lost one. A relay
-    post at or after a run's claim settles it as posted, whatever its outcome says. Lost otherwise
+    report post at or after a run's claim settles it as posted, whatever its outcome says. Lost otherwise
     means a ``failed`` outcome or one the table does not know. A run the scheduler counts as delivered
     that the relay has no post for posted nothing, and is passed over too; with no relay record to ask,
     its outcome stands. A run that crashed wrote no report, so it does not stand in for an earlier run
     whose report is in the store: the audit is named for both. Only a report post settles a run and
     every run before it; the relay keeps its time apart from a later failure notice's. The relay's
     newest post, when it is a failure notice at or after a crashed run's claim, settles that crash's
-    notice as posted, and the walk goes on to judge the earlier runs by the report post.
+    notice as posted, and the walk goes on to judge the earlier runs by the report post. A row with no
+    report post (one from before the relay kept it, or only notices since) settles a run that did not
+    crash by its newest post, as the relay's record was read before it kept the two apart.
     """
     lost = []
     for audit in audits:
@@ -1601,10 +1603,15 @@ def _lost_audits(audits: tuple[str, ...], runs: dict[str, list[AuditRun]], windo
                 continue
             if report is not None and report >= claimed:
                 break
-            if status == RUN_FAILED_STATUS and notice is not None and notice >= claimed:
-                # One notice, so it settles the newest crash it follows and no earlier one.
-                notice = None
-                continue
+            if notice is not None and notice >= claimed:
+                if status == RUN_FAILED_STATUS:
+                    # One notice, so it settles the newest crash it follows and no earlier one.
+                    notice = None
+                    continue
+                if report is None:
+                    # No report post on record: a row from before the report columns, whose post may be
+                    # this run's report.
+                    break
             if kind == OUTCOME_LOST and status == RUN_FAILED_STATUS:
                 if not crashed:
                     lost.append(LostRun(audit, True, claimed))
