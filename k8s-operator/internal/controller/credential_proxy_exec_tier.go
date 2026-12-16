@@ -161,8 +161,11 @@ const (
 // not carry: the routes that read it are refused on an exec pod (§12), and
 // the relays are not started there.
 var credentialProxyExecTierEnvDropped = map[string]bool{
-	"TOKEN_BROKER_URL":              true,
-	execTierDroppedMinterEnv:        true,
+	"TOKEN_BROKER_URL":       true,
+	execTierDroppedMinterEnv: true,
+	// The minter's organization: only the minter routes read it, and they
+	// are the stateful broker's.
+	"GITHUB_ORG":                    true,
 	"GOOGLE_CHAT_PROJECT_ID":        true,
 	googleChatServiceAccountEnvVar:  true,
 	"GOOGLE_CHAT_SUBSCRIPTION_NAME": true,
@@ -201,6 +204,10 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	credentialProxySessionRevocationsEnvVar: true,
 	credentialProxyNATSURLEnvVar:            true,
 	a2aNATSCAFileEnv:                        true,
+	a2aBusUserEnv:                           true,
+	// The external MCP server list: the relay is the stateful broker's, and
+	// an exec pod mounts no credential of a server.
+	externalMCPServersEnv: true,
 }
 
 func credentialProxyExecTierName(agent *agentv1alpha1.PlatformAgent) string {
@@ -454,7 +461,9 @@ func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, 
 		c.EnvFrom = envFrom
 		mounts := c.VolumeMounts[:0]
 		for _, m := range c.VolumeMounts {
-			if !dropped[m.Name] && !forgeMounts[m.MountPath] {
+			// The external MCP server list is a SubPath of the policy volume
+			// too; its credentials are Secret volumes, dropped by source.
+			if !dropped[m.Name] && !forgeMounts[m.MountPath] && m.MountPath != externalMCPServersMountPath {
 				mounts = append(mounts, m)
 			}
 		}

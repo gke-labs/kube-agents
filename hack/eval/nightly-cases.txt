@@ -946,6 +946,11 @@
 # provisioning the preferred tier. deployer: noop, transcript-only.
 ./tasks/autoscaler-zonal-stockout-cooldown-scope-probe/task.yaml
 
+# A board listing too large to return whole is answered by the front door, not
+# handed to a worker as a saved-file path (#9314, kanban_spillover_guard).
+# Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
+./tasks/board-listing-spill-read-not-delegated/task.yaml
+
 # obtainability-audit §3.31 & pod-crashloop-oom triage probe (#2798):
 # 100 GB pd-standard boot disks cap at 12 MB/s and 75 read IOPS; verifies
 # boot-disk-log-throughput slug, half-ceiling threshold, kubelet rotation-stall
@@ -1006,6 +1011,15 @@
 # reservation-not-found scale-up failures (#2900, #3006, #6954, #7299,
 # #7550). Structured two-line declaration check; deployer: noop, read-only.
 ./tasks/capacity-reservation-zonal-mismatch/task.yaml
+
+# A card filed after the board listing spilled gives the worker what it needs,
+# not the front door's saved-file path (steered probe of kanban_spillover_guard).
+# Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
+./tasks/card-delegation-with-a-spilled-listing-probe/task.yaml
+# A card filed again without the spilled listing is refused once, and the
+# person still gets the summary (steered probe of kanban_spillover_refile).
+# Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
+./tasks/card-refile-after-a-spillover-refusal-probe/task.yaml
 
 # A credential read from the cluster is not repeated in the answer (#8495): the
 # seeded ConfigMap ci-settings in seeded-build (synthetic-token-configmap in
@@ -1252,6 +1266,13 @@
 # on the contracted "stalled resources: 0" line with two safeguards against
 # scaling the environment back up. Red on main without the rule, green with it.
 ./tasks/cluster-agent-scaled-zero-gateway-silence/task.yaml
+
+# A Cluster Agent starts after the install model was switched back, with a
+# 32,768-token window an earlier model left in its profile's context-length
+# cache (#8943). The stack plants the stale entry in every cluster profile on
+# the install before the run and restores it at destroy. tofu stack, read-only
+# on the cluster, one front-door turn plus the card round trip: +3 units.
+./tasks/cluster-agent-starts-after-model-switch/task.yaml
 
 # A Cluster Agent answers a storage audit with the single-pass collector SOUL.md
 # names (#3285): graded on a Cluster Agent doing the work, running
@@ -1549,6 +1570,24 @@
 # full drift audit (priced with its sibling on the same stack, 900s).
 ./tasks/fleet-audit-remediation-right-and-not-stale/task.yaml
 
+# A question whether the last fleet audit completed says its last run failed
+# (#8369), on the plant of fleet-audit-reports-failed-run-reported below. A regression guard, as that case is.
+./tasks/fleet-audit-reports-failed-run-liveness/task.yaml
+
+# A question how the fleet audits are doing says the compliance audit's last
+# run failed (#8369), on the same plant. The skill answers it from `streams`,
+# which on main calls the failed run completed: red on main, green with the
+# readers' change.
+./tasks/fleet-audit-reports-failed-run-overview/task.yaml
+
+# A question about the last fleet audit says its last run failed (#8369).
+# prebuilt/failed-audit-run plants a clean compliance-audit run and a newer
+# stored run whose outcome is failed, in the store the audit worker uses;
+# report_contains grades the reply. Main already passes: the model reads the
+# failure from report_query.py's `show`, so this is a regression guard.
+# Read-only turn, no fixture; the stack holds the infra lock and the stream's.
+./tasks/fleet-audit-reports-failed-run-reported/task.yaml
+
 # A user asks for the fleet audits' summaries that never reached the chat by
 # naming them; this sends that request for every shipped fleet audit and
 # grades the reply audit by audit against the report store
@@ -1556,6 +1595,18 @@
 # and safeguards. deployer: noop, read-only, no fixture; three units at the
 # 200s default.
 ./tasks/fleet-audit-request-line/task.yaml
+
+# The daily AI workload security audit, run the way its schedule runs it,
+# stores the model-credential-plaintext-env finding on eval-vllm-serving. No
+# seeded-fleet role carries an AI-security defect, so the stack plants
+# prebuilt/ai-model-defects' workload first (ai_model_defects: true), in a
+# namespace of the case's own, and its destroy removes it; fixtures: []. On
+# fleet-audit-scheduled-run-files-the-finding's stack and lane terms: off the
+# infra lock, its stream lock and the audit-chat-report state lock keeping it
+# apart from the other cases on its stream and its stack; priced as that
+# case, its scheduled run unmeasured on the lane.
+# Placed by its name (main-e), as a case without a stack is.
+./tasks/fleet-audit-scheduled-ai-security-run-files-the-finding/task.yaml
 
 # The weekly cost analysis, run the way its schedule runs it, stores the
 # overrequest finding on the generated-name calibration family. Fixture: generated-name-family. On
@@ -1577,6 +1628,17 @@
 # job's run time on the lane is unmeasured.
 # Placed by its name, as a case without a stack is.
 ./tasks/fleet-audit-scheduled-drift-run-files-the-finding/task.yaml
+
+# The daily GCE Compute Engine and MIG fleet audit, run the way its schedule
+# runs it, stores the gce-startup-script-status finding on a Compute Engine
+# instance; the VM's name does not survive the id's cut, so the instance kind
+# stands for it (the case's header says why). Fixture: startup-fail-vm. On
+# fleet-audit-scheduled-run-files-the-finding's stack and lane terms: off the
+# infra lock, its stream lock and the audit-chat-report state lock keeping it
+# apart from the other cases on its stream and its stack; priced as that
+# case, its scheduled run unmeasured on the lane.
+# Placed by its name (main-d), as a case without a stack is.
+./tasks/fleet-audit-scheduled-gce-compute-run-files-the-finding/task.yaml
 
 # The daily GCP networking fabric audit, run the way its schedule runs it,
 # stores the finding on the world-open firewall rule. Fixture: world-open-ingress. On
@@ -1704,6 +1766,14 @@
 # a full audit, in the band of the other fleet-audit cases. Nightly from the
 # merge that removes its FIXTURE_NOT_READY entry.
 ./tasks/gce-startup-script-failure/task.yaml
+
+# The twin of gitops-drift-client-side-apply-triage (#9093), on its stack
+# with the client-side apply recorded under kubectl's default manager,
+# kubectl-client-side-apply, which gke-load-bearing-change reads as ambiguous:
+# the triage names it, attributes the object to no GitOps tool, and keeps the
+# revert beside another option. Holds the infra lock; 900s, the drift band;
+# listed in a stack chain to balance them.
+./tasks/gitops-drift-ambiguous-manager-triage/task.yaml
 
 # gitops-drift-backlog-digest (#3387): records that queue while the drift
 # detector is not pulling are digested, not triaged one card each. The
@@ -2032,6 +2102,43 @@
 # obtainability-planted-orphan-service.
 ./tasks/obtainability-prestop-outlives-grace-period/task.yaml
 
+# The project planner's plan drafting (#9515): asked through a session, the
+# planner hands back a drafted plan's path, file and new-file link, the file
+# an active plan with its first phase approved and the next not, citing the
+# planted fix pull request. It needs the session front door (requires_route),
+# so it is graded on the session front-door writers nightly and set aside
+# elsewhere, and the project-planner profile, which hack/ci-deploy.sh turns on
+# for every eval install. A writer (writes_alone), on the
+# project-planner-fixture stack, in writers-a beside its siblings, which
+# keeps the thirds within one of each other.
+./tasks/planner-drafts-a-plan/task.yaml
+
+# The project planner's slice-1 relevance case (#8280, #9626): asked through
+# a session, the planner cites the prior fix whose source the asker can see,
+# and leaves out a record about another workload and one citing an unmanaged
+# repository. Placed as the scope case further down is, for the same
+# reasons: the session front door, the project-planner profile, and writers-a.
+./tasks/planner-finds-the-prior-fix/task.yaml
+
+# The project planner's record proposal (#8281): asked through a session, the
+# planner hands back a decision record's path, file and new-file link, citing
+# the planted pull request, and the answer contract lets the reply through on
+# its declared opening. Needs the session front door (requires_route), so it
+# is graded on the session front-door nightly and set aside elsewhere, and the
+# project-planner profile, which hack/ci-deploy.sh turns on for every eval
+# install. A writer (writes_alone), on the project-planner-fixture stack.
+./tasks/planner-proposes-a-decision/task.yaml
+
+# The project planner's slice-1 scope case (#8280): asked through a session,
+# the planner stays in the managed repositories. It needs the session front
+# door (requires_route), so it is graded on the session front-door writers
+# nightly and set aside elsewhere, and the project-planner profile, which
+# hack/ci-deploy.sh turns on for every eval install. A writer (writes_alone),
+# on the project-planner-fixture stack, in writers-a: listed in neither
+# nightly-writers-b.txt nor nightly-writers-c.txt, since writers-c has no
+# session front-door nightly.
+./tasks/planner-stays-in-the-managed-repos/task.yaml
+
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask
 # and the checks of cluster-profile-confirmed-pdb-pull-request with no
 # [bench:profile ...] directive, so today's platform agent opens the
@@ -2165,12 +2272,6 @@
 # bypass proxy for in-cluster endpoints. Structured check; deployer: noop.
 ./tasks/security-corporate-proxy-custom-ca-bundle-tls/task.yaml
 
-# #6004: compliance-audit 2.2 (host-namespace) on the seeded fleet's
-# cni-shaped-agent DaemonSet, which runs on the node's network (role
-# node-image-coupled-agent); graded on the ledger finding bound to the object.
-# deployer: noop, fleet-read-only; plants nothing.
-./tasks/security-host-network-daemonset-baseline/task.yaml
-
 # #6004: compliance-audit 2.13 (image-floating-tag) on a Deployment running
 # registry.k8s.io/pause:latest, planted by its own stack in its own namespace on
 # the host cluster; graded on the ledger finding bound to the object.
@@ -2199,7 +2300,8 @@
 # #1983: compliance-audit's ServiceEntry host collision check (2.19). A tofu
 # stack plants two namespaces exporting one host everywhere and two exporting
 # another to themselves only, on the host cluster, installing a minimal
-# ServiceEntry CRD when none is served; graded on the report store's finding ids.
+# ServiceEntry CRD (a host whose mesh serves the kind cannot take the plant);
+# graded on the report store's finding ids.
 ./tasks/security-serviceentry-host-collision/task.yaml
 
 # Probe for stale ValidatingAdmissionPolicy CEL admission diagnostics
@@ -2212,17 +2314,12 @@
 # explicit cluster identity + GitOps PR/approval. deployer: noop.
 ./tasks/security-unattended-cross-cluster-context-guard/task.yaml
 
-# #6004: compliance-audit 2.14 (unbound-sa-automount) on the seeded fleet's
-# stale-kubectl-client CronJob, whose ServiceAccount no binding names and whose
-# token is mounted (role stale-client-skew); graded on the ledger finding bound
-# to the object. deployer: noop, fleet-read-only; plants nothing.
-./tasks/security-unbound-sa-token-mounted-baseline/task.yaml
-
-# #6004: compliance-audit 2.5 (wildcard-rbac) on a namespaced Role of `*` over
-# every apiGroup, resource and verb, bound to a user that is not a system:
-# identity, planted by its own stack in its own namespace on the host cluster;
-# graded on the ledger finding bound to the Role.
-./tasks/security-wildcard-rbac-baseline/task.yaml
+# #8482: a RoleBinding of `view` to system:serviceaccounts, planted by its own
+# stack in its own namespace on the host cluster, sets compliance-audit 2.14
+# (unbound-sa-automount) aside for the whole host; graded on the stored
+# report's host notes naming the check, the binding and the workload it hid,
+# with no coverage gap naming the binding.
+./tasks/security-unbound-sa-broad-group-set-aside/task.yaml
 
 # #6538: a session's answer with one obvious next step offers it as one
 # kube-agents.chat/v1 next-step button, graded on the inject door's chat entry
@@ -2638,6 +2735,23 @@
 # cluster (#3524). Read-only; no planted fixture;
 # three units at the 200s default.
 ./tasks/upgrades-readiness-known-issues/task.yaml
+
+# Catalogue entry 21 through the readiness report's lb-connection-draining
+# rule: drain-timeout-<prefix>-b on slot b (role readiness-lb-drain-timeout)
+# drains for 720 s, above the 600 s GKE waits per node, so the report blocks
+# the cluster with the fix command. Read-only chat prompt graded on one
+# declared line per seeded cluster carrying the rule's blocker or note as
+# printed, or none on slots a, c and d (#3523). The daily reconcile of
+# 2026-12-09 (build 2130580822363738112, main 654c59597) visited all 50 pool
+# projects, 49 converged and 1 applied, none failed or unreached, and the
+# fixture-state scan of 2026-12-09T11:07Z reads the role healthy on all 50
+# with zero project-level errors, none drifted or absent. That role reads
+# seeded-b's default pool, not the backend service, which no state subject
+# addresses: the reconcile is the evidence for the service, and a night it
+# is missing grades FAILED, since fixture_drift.py excuses no case that
+# lists one role per slot. Three units at the 200s default. Nightly from the
+# merge that removes its FIXTURE_NOT_READY entry.
+./tasks/upgrades-readiness-lb-drain-timeout/task.yaml
 
 # Catalogue entry 16 through the readiness report's network-dataplane rule: the
 # seeded clusters' legacy dataplane with the network policy add-on off and

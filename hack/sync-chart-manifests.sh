@@ -28,6 +28,8 @@
 #   - templates/teambinding-admission-policy.yaml is config/admission/teambinding-policy.yaml
 #     under the admission values gate, with the install's list of principals
 #     (admissionPolicy.teamBindingPrincipals) in place of the source's empty list.
+#   - templates/tier-permissions-admission-policy.yaml is config/admission/tier-permissions-policy.yaml
+#     under the admission values gate, with no substitution.
 #   - templates/operator-webhooks.yaml is hand-maintained (the chart adds values gates and
 #     the cert-manager objects), so it is compared rather than rewritten:
 #     hack/check_chart_webhooks.py renders it and diffs the webhooks and Service
@@ -63,8 +65,11 @@ readonly OPERATOR_RBAC_VAP_SRC=k8s-operator/config/admission/operator-rbac-polic
 readonly OPERATOR_RBAC_VAP_TPL=charts/kube-agents/templates/operator-rbac-admission-policy.yaml
 readonly SCHEDULE_CREATOR_VAP_SRC=k8s-operator/config/admission/agentschedule-creator-policy.yaml
 readonly SCHEDULE_CREATOR_VAP_TPL=charts/kube-agents/templates/agentschedule-creator-admission-policy.yaml
+readonly SCHEDULE_CREATOR_VAP_FALLBACK=k8s-operator/config/admission/fallback/agentschedule-creator-policy-paramless.yaml
 readonly TEAMBINDING_VAP_SRC=k8s-operator/config/admission/teambinding-policy.yaml
 readonly TEAMBINDING_VAP_TPL=charts/kube-agents/templates/teambinding-admission-policy.yaml
+readonly TIER_PERMISSIONS_VAP_SRC=k8s-operator/config/admission/tier-permissions-policy.yaml
+readonly TIER_PERMISSIONS_VAP_TPL=charts/kube-agents/templates/tier-permissions-admission-policy.yaml
 # The first line of the chart's copy: the admission values gate, on Kubernetes >= 1.30.
 readonly TEAMBINDING_VAP_GATE='{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
 # The line of the source that holds its empty list of principals, and the line the chart's copy
@@ -258,18 +263,47 @@ else
   mv "$tmp" "$OPERATOR_RBAC_VAP_TPL"
 fi
 
+# The tier permissions policy: the operator RBAC policy's gate, with no substitution.
+[[ -f "$TIER_PERMISSIONS_VAP_SRC" ]] || fail "admission policy source missing: $TIER_PERMISSIONS_VAP_SRC"
+tmp=$(mktemp)
+{
+  echo '{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
+  echo "# GENERATED from $TIER_PERMISSIONS_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
+  echo '# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,'
+  echo '# where ValidatingAdmissionPolicy is not v1 yet, installable; NOTES.txt says when it is skipped.'
+  cat "$TIER_PERMISSIONS_VAP_SRC"
+  echo '{{- end }}'
+} >"$tmp"
+
+if $check; then
+  diff -u "$TIER_PERMISSIONS_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $TIER_PERMISSIONS_VAP_SRC"; }
+  rm -f "$tmp"
+else
+  mv "$tmp" "$TIER_PERMISSIONS_VAP_TPL"
+fi
+
 # The AgentSchedule creator policy: under its helper, because the operator Deployment's
 # A2A_AGENTSCHEDULE_CREATOR_POLICY is rendered from that helper too, and with one substitution:
-# the release's operator in place of the kustomize path's, the one identity it exempts.
+# the release's operator in place of the kustomize path's, the one identity it exempts. Its param
+# shape (ScheduleRunners, #9233) renders only while the API server serves that kind; otherwise the
+# paramless fallback, policy and binding together, since either one naming an unserved param kind
+# fails to configure and refuses every AgentSchedule write.
 [[ -f "$SCHEDULE_CREATOR_VAP_SRC" ]] || fail "admission policy source missing: $SCHEDULE_CREATOR_VAP_SRC"
+[[ -f "$SCHEDULE_CREATOR_VAP_FALLBACK" ]] || fail "admission policy fallback missing: $SCHEDULE_CREATOR_VAP_FALLBACK"
+operator_sub="s|'system:serviceaccount:kubeagents-system:kubeagents-controller'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|"
 tmp=$(mktemp)
 {
   echo '{{- if include "kube-agents.agentScheduleCreatorPolicyEnabled" . }}'
-  echo "# GENERATED from $SCHEDULE_CREATOR_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
+  echo "# GENERATED from $SCHEDULE_CREATOR_VAP_SRC and $SCHEDULE_CREATOR_VAP_FALLBACK — do not edit by hand; run \`make chart-sync\`."
   echo '# Rendered where kube-agents.agentScheduleCreatorPolicyEnabled (_helpers.tpl) holds: the'
   echo '# admissionPolicy values gate, on Kubernetes >= 1.30. The operator'"'"'s A2A_AGENTSCHEDULE_CREATOR_POLICY'
-  echo '# is set from the same helper.'
-  sed "s|'system:serviceaccount:kubeagents-system:kubeagents-controller'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$SCHEDULE_CREATOR_VAP_SRC"
+  echo '# is set from the same helper. The ScheduleRunners param shape renders only where the API server'
+  echo '# serves that kind (its CRD applied; Helm never upgrades crds/), else the paramless fallback.'
+  echo '{{- if .Capabilities.APIVersions.Has "kubeagents.x-k8s.io/v1alpha1/ScheduleRunners" }}'
+  sed "$operator_sub" "$SCHEDULE_CREATOR_VAP_SRC"
+  echo '{{- else }}'
+  sed "$operator_sub" "$SCHEDULE_CREATOR_VAP_FALLBACK"
+  echo '{{- end }}'
   echo '{{- end }}'
 } >"$tmp"
 

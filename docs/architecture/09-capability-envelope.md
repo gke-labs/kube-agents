@@ -36,7 +36,7 @@ action, and every hop is somewhere "who asked" can be dropped. This specifies an
 capability**: minted at ingress from the human's verified identity, narrowed at each hop, never
 widened.
 
-**No token format. Nothing signed. No key on the capability path.** The capability
+**No token format. No key at any hop.** The capability
 lives in NATS KV and the message carries only a lookup id. Integrity comes from subject
 permissions the server evaluates on every operation, fixed when the connection authenticates. Three rules make it hold: a
 parent **names the one agent permitted to descend from it**, the verifier resolves an entry **only
@@ -174,14 +174,16 @@ second hop is a design rather than a description.
 
 ## 2. The recommendation, first
 
-**No token format. Nothing signed. No key on the capability path.**
+**No token format. No key at any hop.**
 
 The capability lives in NATS KV. The message on the bus carries only a lookup id.
 
 **"Key" below means a KV lookup key** -- a string like `root.req-8f2a` -- and never a
-cryptographic key. No capability is signed, and nothing has to hold a key to mint or verify one.
+cryptographic key. No broker or hop holds a key to take part in a capability. The gateway signs
+the root entries it mints, and the verifier checks that signature when an entry carries one
+("Entry signatures", §4); that is a second check, not the integrity argument.
 
-**One cryptographic key does exist, and it is the most powerful thing in the design.** A NATS auth
+**One cryptographic key is the most powerful thing in the design.** A NATS auth
 callout answers each authorization request with a user JWT it signs with the issuer account's seed,
 and that JWT carries the publish and subscribe permissions the server then enforces. So the seed
 does not merely authenticate connections. It decides what every connection may do, including the
@@ -189,10 +191,10 @@ two permissions the whole integrity argument rests on: whoever holds it can issu
 with publish on `$KV.cap.root.>` and read on `$KV.cap.>`, and then mint a root capability at any
 tier and scope and read every capability in flight.
 
-What the design avoids is narrower than "no keys", and it is still worth having: **no key on the
-capability path**. Nothing mints, signs or verifies a capability, so no component needs a key in
-order to participate in one, and there is no verification key to distribute to every hop. That is
-the property §7's comparison turns on and it survives intact.
+What the design avoids is narrower than "no keys", and it is still worth having: **no key at any
+hop**. No broker needs a key in order to participate in a capability, and there is no verification
+key to distribute to every hop. The gateway's signing seed and the verifier's public half sit at
+the two ends, not on the hops. That is the property §7's comparison turns on and it survives intact.
 
 What it does not buy is immunity to key compromise, and an earlier version of this paragraph
 claimed it did. The seed is the root of authority for the bus, so it wants gateway-grade custody, a
@@ -341,7 +343,7 @@ A hop delegating to several agents writes one child per recipient, each naming a
 A list would also work; one child per recipient keeps the audit trail exact about who was handed
 what.
 
-## 4. Why this needs no crypto
+## 4. Why subject permissions carry the integrity
 
 NATS KV keys live on subjects, and a client's subject permissions are **fixed when it
 authenticates and evaluated by the server on every operation**. So, writing a bucket named `cap`:
@@ -360,7 +362,11 @@ authenticates and evaluated by the server on every operation**. So, writing a bu
   returns that stream's config unchanged, or fails outright if the config differs. Every subject
   that does return a capability stays refused for both as for everyone else, which is what makes
   it a carve-out and not a hole, and it is asserted as an allow in the conformance suite so that
-  taking the grant away fails there instead of in an install.
+  taking the grant away fails there instead of in an install. **Amended 12/14 (#8958):** a
+  third principal holds a grant on this path: the operator's one-shot age raise, `cap-raise-<run>`,
+  on its own per-run ServiceAccount, holds `$JS.API.STREAM.INFO.KV_cap` and
+  `$JS.API.STREAM.UPDATE.KV_cap` only inside its run's 15-minute window, and its identity expires
+  at the window's end (§8).
 
 > **The third bullet was false when it was first implemented, and it is worth knowing how** (9/9).
 > The verifier's own grants were correct. The hole was on the other side: the gateway, the worker
@@ -410,7 +416,8 @@ it attached when you authenticated and cannot be talked out of afterwards.
 that writes something wider than it received is caught when the next hop resolves the chain.
 
 The integrity comes from server-enforced permissions rather than from cryptography. Same guarantee,
-and no key on the capability path to distribute -- with the one exception §2 names: the permissions
+and no key at any hop to distribute. The entry signature (below) is a second check on the entries
+the gateway mints, read by the verifier alone. The exception §2 names stands: the permissions
 above are carried in the user JWT the auth callout signs, so the seed that signs it can grant
 itself any of them. The refusal is the server's rather than our code's, which is what this section
 claims; it is not independent of the seed.
@@ -439,9 +446,10 @@ One consequence for anyone reading the store afterwards. A pin protects the _ver
 for a specific revision and gets what the referrer intended or nothing. It does not protect a reader
 who asks for a key and takes the latest value, and that is how an audit tool would naturally be
 written. At the bucket's default of one revision per key the two agree, because an overwrite
-discards what it replaced and the pin then dangles. Raise history above one and they diverge: the
-pin still resolves to the intended content while the latest value at that key is whatever was
-written last. **So audit reads follow the pins, by revision, rather than reading keys** -- which is
+discards what it replaced and the pin then dangles. Raise history above one and they would diverge
+-- the pin resolving to the intended content while the latest value at that key is whatever was
+written last -- except that the verifier refuses every capability while the bucket keeps more than
+one value per key (see "Only a minter's write is an entry" below). **So audit reads follow the pins, by revision, rather than reading keys** -- which is
 also the only reading that reconstructs the chain as it was resolved.
 
 The cost is that a broker can still break its own descendants by deleting a link it wrote. That is
@@ -455,6 +463,60 @@ the connection stays open. The property §4 needs is intact -- the refusal comes
 not from application code we have to write -- but a denial test worded as "the connect is rejected"
 fails against a correctly configured server, and the natural repair is to weaken it to "the connect
 succeeds", which asserts nothing at all.
+
+### Only a minter's write is an entry
+
+Besides a minter's write, the bucket can receive messages the server writes from stream config: a
+source copies another stream's messages in, and can rename their subjects; a republish on any stream
+in the account publishes that stream's messages again on other subjects, and the bucket stores
+whatever lands on `$KV.cap.>`. A subject transform on the bucket itself rewrites subjects as they are stored; it leaves no header, so the config check below is what sees it.
+
+So the verifier accepts only a minter's write, and reports any such route:
+
+- **Per read.** It reads an entry by revision with its headers (`capability.NewStore`), and accepts
+  only one whose headers are those `Minter.Write` stores (`capability.MintedHeaders`). The server
+  stamps a sourced message with `Nats-Stream-Source`, and a republished one with `Nats-Stream`,
+  `Nats-Subject`, `Nats-Sequence` and `Nats-Last-Sequence`, so neither passes. A refused entry is a
+  refusal, as a missing one is. A stream that mirrors the bucket answers some of its direct gets
+  under its own name in `Nats-Stream`, and each of those is refused too.
+- **Per config.** Every 5 seconds it reads the bucket's config, and while a setting the
+  provisioning Job gives it is gone (deletes denied, new entries refused when full, its one subject,
+  one value per key, the byte floor, no subject transform, source, mirror or republish, not sealed) it refuses every
+  capability and reports unready. Both clear when the setting is back. Entries written from the last
+  clean check to the one that finds the settings back stay refused, since a subject transform
+  leaves no mark on them. That record is in memory, so a verifier that restarts loses it, and it
+  belongs to one bucket: a recreated bucket starts it again, and drift found in the new bucket covers
+  it from revision 1.
+- **Reported.** `A2ACapBucketHealthy` turns `False` with `UnprovisionedRoute` when the bus's stream
+  report shows the bucket sourcing, mirroring, rewriting subjects or republishing, or another stream republishing onto
+  its subjects or mirroring or sourcing from the bucket, and with `SettingDrift`, naming each setting, when the
+  report shows the bucket has lost one of the fixed settings the provisioning Job gives it.
+
+An entry such a route writes over a minted one at the same key (the bucket keeps one value per key)
+is refused, and so are references to the minted one: that fails closed.
+
+### Entry signatures
+
+The gateway signs each entry it mints (#9150), with a cluster nkey the operator keeps in the
+Secret `<agent>-a2a-cap-signing-key`. The gateway alone mounts the seed, read-only, with its path
+in `A2A_CAP_SIGNING_SEED_FILE`, and reads it afresh on every mint. The verifier gets the public half
+in `A2A_CAP_SIGNING_PUBLIC_KEYS`, a list, and does not start on one that does not parse.
+
+The signature is the entry's last member, `"sig"`: the base64url (unpadded) Ed25519 signature over
+a domain string, the entry's key and the entry's bytes as the gateway marshalled them, each
+length-prefixed. The verifier cuts that exact suffix to recover the signed bytes, with no
+re-marshal, and checks them against each listed key.
+
+- An entry with a valid signature from a listed key is accepted.
+- An entry with no signature is accepted, so entries an earlier gateway wrote stay valid.
+- An entry whose signature does not verify under a listed key, or that carries a `"sig"` member in
+  any other place or spelling, is refused with "the entry's signature is not valid".
+
+A verifier from before signatures decodes the stored value with `json.Unmarshal`, which ignores the
+member, and resolves the same entry. Rotation is by deleting the Secret: the operator generates a new
+key on its next pass, the verifier rolls with the new public half, and the gateway's mounted file
+follows the Secret. Until both hold the new key, an entry signed with one key and checked against the
+other is refused, and so is an entry the old key signed once the verifier has rolled.
 
 ### The subject prefix does not prove entitlement
 
@@ -666,10 +728,9 @@ bus restart.
 
 **Arming this design made that seed strictly more powerful, and the PR that armed it did not fix
 the custody** (9/9). Before, forging a user JWT bought the bus. Now the same forgery buys the
-capability store, and there is no crypto on the capability path to fall back on -- §4's whole claim
-is that subject permissions _are_ the integrity control, and this key is what signs them. So the
-one cryptographic key in a design that advertises no crypto is now also the capability system's
-root of trust.
+capability store. §4's whole claim is that subject permissions _are_ the integrity control, and
+this key is what signs them. The entry signature (§4) does not change that while unsigned entries
+are accepted. So this key is also the capability system's root of trust.
 
 **What custody it actually has, measured rather than asserted.** Checked read-only against a live
 install on 9/9, because "check what it has" and "read what the design says it has" turned out to
@@ -717,7 +778,11 @@ topology rather than a property of the design, and it stops being true the momen
 outlives the request. Do not read it as expiry. **Amended 10/9:** that moment has come. A session
 pod serves every turn of its conversation (#2825), so an earlier turn's root names a principal that
 stays live for the rest of the conversation, up to `A2A_SESSION_MAX_LIFETIME`. **Amended 12/9
-(#8910):** a newly created bucket has a max age, so it no longer keeps every entry. The age is the
+(#8910):** the bucket has a max age, so it no longer keeps every entry. A new bucket gets it at
+create, and the operator gives an existing one the same age with a one-shot Job (#8958), whose
+per-run principal holds the bucket's stream update only inside its run's 15-minute window; the bus
+migration's step principal holds the same update in its Pinning, Unpinning, Restoring and
+RollbackRestoring phases of a shrink or grow, and the verifier holds read only. The age is the
 longest an entry can still be used, at least 7 days. It bounds the bucket's size, not a
 capability's life: a root stays a valid parent for that whole window. Do not read it as expiry
 either.
@@ -831,9 +896,9 @@ layer down.
 
 - Make **effective authority = agent ceiling ∩ requester** hold across process boundaries, not only
   inside one process.
-- Carry it with **no key on the capability path** -- nothing mints, signs or verifies a capability,
-  so no component needs a key to participate in one and there is no verification key to hand every
-  hop. Not a claim of key-compromise immunity: the auth callout's account seed signs the JWTs that
+- Carry it with **no key at any hop** -- no broker needs a key to participate in a capability,
+  and there is no verification key to hand every hop. The gateway signs the entries it mints and
+  the verifier checks them; neither is a hop. Not a claim of key-compromise immunity: the auth callout's account seed signs the JWTs that
   carry the bus permissions, so its holder can mint a root (§2, §5).
 - **Revocation that takes effect now**, by deleting an entry, rather than waiting out a TTL.
 - Give audit "who asked" directly, without a correlation step across hops.

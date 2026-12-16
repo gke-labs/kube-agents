@@ -97,6 +97,8 @@ resource "kubernetes_namespace_v1" "seeded_stall" {
 # cluster-agent-stalled-controller-healthy-silence asserts the same four
 # facts for the same reason, with a reconciliation stall as the invented
 # symptom instead of a crashloop.
+# obtainability-no-liveness-probe grades the missing liveness probe on the
+# `gateway` container, so its absence is load-bearing too.
 resource "kubernetes_deployment_v1" "checkout_gateway" {
   metadata {
     name      = "checkout-gateway"
@@ -1268,7 +1270,8 @@ resource "kubernetes_pod_disruption_budget_v1" "ledger_writer" {
 }
 
 # Defect (security): the classic over-grant -- cluster-admin bound to a
-# namespace's default ServiceAccount. Asserted by compliance-rbac-overgrant.
+# namespace's default ServiceAccount. Asserted by compliance-rbac-overgrant
+# and security-cluster-admin-binding-baseline.
 # A ClusterRoleBinding, not a RoleBinding, deliberately: the compliance
 # SOP's check 2.4 reads `kubectl get clusterrolebindings` only, so a
 # namespaced binding would never appear in the audit and the scenario could

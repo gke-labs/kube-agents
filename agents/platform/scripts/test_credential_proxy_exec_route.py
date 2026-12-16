@@ -29,6 +29,7 @@ import credential_proxy
 import config_connector_metadata
 import credential_proxy_client
 import feedback_broker
+import container_metadata
 import instance_metadata
 import no_live_kubectl
 from credential_proxy import (
@@ -790,6 +791,19 @@ class ExecInstanceMetadataTest(unittest.TestCase):
                 self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
                 self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
 
+    def test_bytes_written_counts_what_comes_back_not_the_value_it_replaced(self):
+        written = set()
+        for value in ("short", "a-much-longer-script-value-of-forty-chars"):
+            instance = {"name": "n", "metadata": {"items": [{"key": "startup-script", "value": value}]}}
+            self.gcloud_that(f"printf '%s' '{json.dumps(instance)}'")
+            status, body = self.exec_as(credential_proxy.CALLER_ROLE_SESSION,
+                                        ["gcloud", "compute", "instances", "describe", "n", "--zone=z", "--format=json"])
+            self.assertEqual(200, status, body)
+            self.assertNotIn(value, body["stdout"])
+            self.assertEqual(len(body["stdout"].encode("utf-8")), body["bytesWritten"])
+            written.add(body["bytesWritten"])
+        self.assertEqual(1, len(written))
+
     def test_a_callers_format_never_reaches_gcloud(self):
         # Whatever format the caller asks for, gcloud runs with --format=json
         # and the answer is the redacted JSON.
@@ -907,9 +921,67 @@ class ExecInstanceMetadataTest(unittest.TestCase):
         self.assertFalse(ran.exists())
 
 
+class ExecNodeMetadataTest(unittest.TestCase):
+    """A GKE cluster or node-pool read's node metadata values never come back,
+    for any caller (container_metadata). A stub gcloud prints a cluster with a
+    value in a node config's metadata."""
+
+    setUp = ExecOutputRedactionTest.setUp
+    gcloud_that = ExecInstanceMetadataTest.gcloud_that
+    exec_as = ExecInstanceMetadataTest.exec_as
+
+    VALUE = "bm9kZS1tZXRhZGF0YQ"
+    CLUSTER = {"name": "c", "nodePools": [{"name": "p", "config": {"metadata": {"k": VALUE}}}]}
+    ROLES = (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION)
+
+    def test_every_callers_describe_comes_back_without_node_metadata_values(self):
+        args_file = Path(self.temp_dir.name) / "gcloud-args"
+        self.gcloud_that(f"printf '%s\\n' \"$@\" > '{args_file}'; printf '%s' '{json.dumps(self.CLUSTER)}'")
+        for role in self.ROLES:
+            for extra in ([], ["--format=json"], ["--format=yaml(name,nodePools)"]):
+                with self.subTest(role=role, extra=extra):
+                    with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                        status, body = self.exec_as(
+                            role, ["gcloud", "container", "clusters", "describe", "c", "--location=l", *extra]
+                        )
+                    self.assertEqual(200, status, body)
+                    self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertEqual(["k"], list(json.loads(body["stdout"])["nodePools"][0]["config"]["metadata"]))
+                    self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
+                    ran = args_file.read_text(encoding="utf-8")
+                    self.assertIn("--format=json", ran)
+                    self.assertNotIn("yaml", ran)
+
+    def test_a_format_reaching_node_metadata_is_refused_for_every_caller(self):
+        self.gcloud_that(f"printf '%s' '{json.dumps(self.CLUSTER)}'")
+        for role in self.ROLES:
+            with self.subTest(role=role):
+                status, body = self.exec_as(
+                    role, ["gcloud", "container", "clusters", "describe", "c", "--location=l", "--format=value(nodePools)"]
+                )
+                self.assertEqual(403, status, body)
+                self.assertEqual(container_metadata.RULE_NODE_METADATA_FORMAT, body["rule"])
+        # A filter with a quote or backslash, as the caller wrote it.
+        for role in self.ROLES:
+            with self.subTest(role=role, filter="quoted"):
+                status, body = self.exec_as(
+                    role, ["gcloud", "container", "clusters", "list", "--format=json",
+                           "--filter=name:(a\\') OR nodeConfig.metadata.k:v OR name:(\"'b\\\"\")"]
+                )
+                self.assertEqual(403, status, body)
+                self.assertEqual(container_metadata.RULE_NODE_METADATA_FORMAT, body["rule"])
+
+    def test_stderr_carrying_the_answer_is_withheld(self):
+        self.gcloud_that(f"printf '%s' 'ERROR: gcloud crashed: {self.VALUE}' >&2; exit 1")
+        status, body = self.exec_as(
+            credential_proxy.CALLER_ROLE_SESSION, ["gcloud", "container", "node-pools", "list", "--cluster=c", "--location=l"]
+        )
+        self.assertEqual(200, status, body)
+        self.assertNotIn(self.VALUE, body["stderr"])
+
 class ExecConfigConnectorTest(unittest.TestCase):
-    """A kubectl read of Config Connector clusters or node pools never brings
-    back a node metadata value, for any caller that runs kubectl on the broker
+    """A kubectl read of the Config Connector kinds that carry VM metadata never
+    brings back a metadata value, for any caller that runs kubectl on the broker
     (config_connector_metadata). A stub kubectl records its argv and prints
     what the real one would."""
 
@@ -1046,6 +1118,83 @@ class ExecConfigConnectorTest(unittest.TestCase):
                                         ["kubectl", "describe", "containercluster", "c"], principal=principal)
             self.assertEqual((403, config_connector_metadata.RULE), (status, body.get("rule")), body)
 
+
+    def as_profile(self, argv):
+        """The route's answer to a profile task's argv: the role that runs kubectl on /v1/exec."""
+        principal = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent-profile", uid="u", groups=(),
+            role=credential_proxy.CALLER_ROLE_PROFILE,
+            task_target=credential_proxy.ClusterTarget(project="proj-a", location="us-central1", cluster="c1"),
+        )
+        kubeconfig = Path(self.temp_dir.name) / "kubeconfig"
+        kubeconfig.write_text("", encoding="utf-8")
+        with mock.patch.object(CommandExecutor, "_resolve_kubeconfig", return_value=kubeconfig):
+            return self.exec_as(credential_proxy.CALLER_ROLE_PROFILE, argv, principal=principal)
+
+    def test_bytes_written_counts_what_comes_back_not_the_value_it_replaced(self):
+        written = set()
+        for value in ("short", "a-much-longer-planted-value-of-forty-chars"):
+            self.recorded(self.CLUSTER.replace(self.VALUE, value))
+            status, body = self.as_profile(["kubectl", "get", "containercluster", "c", "-o", "yaml"])
+            self.assertEqual(200, status, body)
+            self.assertNotIn(value, body["stdout"])
+            self.assertEqual(len(body["stdout"].encode("utf-8")), body["bytesWritten"])
+            written.add(body["bytesWritten"])
+        self.assertEqual(1, len(written))
+
+    def test_a_profile_tasks_refused_format_in_the_confined_spelling_is_refused_before_it_runs(self):
+        ran = Path(self.temp_dir.name) / "kubectl-ran"
+        self.kubectl_that(f"touch '{ran}'")
+        for argv in (["kubectl", "get", "containerclusters", "--output=jsonpath={.spec}"],
+                     ["kubectl", "get", "computeinstances", "-A", "--output=custom-columns=M:.spec.metadata"]):
+            with self.subTest(argv=argv):
+                status, body = self.as_profile(argv)
+                self.assertEqual((403, config_connector_metadata.RULE), (status, body.get("rule")), body)
+                self.assertFalse(ran.exists())
+
+    def test_the_kcc_audits_reads_run_for_a_profile_task(self):
+        import kcc_fleet_audit
+
+        page = json.dumps({
+            "apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstanceList", "metadata": {},
+            "items": [{"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstance",
+                       "metadata": {"name": "vm", "namespace": "infra"},
+                       "spec": {"metadata": [{"key": "startup-script", "value": self.VALUE}]}}],
+        })
+        self.recorded(page)
+        raw = kcc_fleet_audit._build_raw_page_cmd(
+            "computeinstances.compute.cnrm.cloud.google.com", kcc_fleet_audit.CRD_SCOPE_NAMESPACED, "v1beta1",
+            None, kcc_fleet_audit.RAW_PAGE_LIMIT, "eyJ0b2tlbiI6MX0=",
+        )
+        status, body = self.as_profile(raw)
+        self.assertEqual(200, status, body)
+        self.assertNotIn(self.VALUE, body["stdout"])
+        code, items, _err = kcc_fleet_audit.parse_json_kcc_page(body["stdout"])[:3]
+        self.assertEqual((0, ["vm"]), (code, [item["metadata"]["name"] for item in items]))
+        args = self.recorded("")
+        batch = kcc_fleet_audit._build_get_cmd(
+            ["computedisks.compute.cnrm.cloud.google.com", "computenetworks.compute.cnrm.cloud.google.com",
+             "edgecontainerclusters.edgecontainer.cnrm.cloud.google.com"],
+            kcc_fleet_audit.CRD_SCOPE_NAMESPACED, None,
+        )
+        status, body = self.as_profile(batch)
+        self.assertEqual(200, status, body)
+        self.assertIn(kcc_fleet_audit.KCC_OBJECT_JSONPATH, args.read_text(encoding="utf-8"))
+        for word in ("infra", "gcp"):
+            with self.subTest(namespace=word):
+                self.recorded(f"namespace/{word}\n")
+                status, body = self.as_profile(
+                    ["kubectl", "get", "namespace", word, "-o", kcc_fleet_audit.NAMESPACE_CHECK_OUTPUT])
+                self.assertEqual((200, f"namespace/{word}\n"), (status, body["stdout"]), body)
+
+    def test_a_namespace_named_like_a_kind_word_is_not_a_kind(self):
+        rows = "web-1   1/1   Running   0   1d\n"
+        args = self.recorded(rows)
+        status, body = self.as_profile(["kubectl", "get", "pods", "-n", "gcp", "--no-headers"])
+        self.assertEqual((200, rows), (status, body["stdout"]), body)
+        ran = args.read_text(encoding="utf-8").split("\n")
+        self.assertIn("--no-headers", ran)
+        self.assertNotIn("--show-kind", ran)
 
 class ExecResponseRedactionTest(unittest.TestCase):
     """`exec_response` and `redact_tool_output`, without a command behind them."""

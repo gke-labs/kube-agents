@@ -68,6 +68,38 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 try:
+    from .storm_text import (
+        STORED_IDS_NOTE_RE,
+        GRADED_REASON_RE,
+        CHECK_NAME_RE,
+        CUT_CHECK_NAME_RE,
+        EXPECTATION_LABELS,
+        EXPECTATION_PARSE_FAILURES,
+        _literal_end,
+        _opens_literal,
+        _next_clause,
+        _expectation_spans,
+        _drop_expectations,
+        storm_text,
+    )
+except ImportError:  # run as a script: imported by path
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from storm_text import (
+        STORED_IDS_NOTE_RE,
+        GRADED_REASON_RE,
+        CHECK_NAME_RE,
+        CUT_CHECK_NAME_RE,
+        EXPECTATION_LABELS,
+        EXPECTATION_PARSE_FAILURES,
+        _literal_end,
+        _opens_literal,
+        _next_clause,
+        _expectation_spans,
+        _drop_expectations,
+        storm_text,
+    )
+
+try:
     from . import collect, fixture_state, ghcli, periodics, pool_state, tiers
 except ImportError:  # run as a script: python3 scripts/eval_dashboard/health.py
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -803,6 +835,12 @@ ADVICE_POOL_DRIFT_SILENT = (
 ADVICE_POOL_DRIFT_SILENT_TAIL = (
     " {findings} reds no run: an install passes its lease with that gap, so a red on a project with only that finding is yours to read."
 )
+# Appended when a lease-silent finding is one that still reds a nightly drift
+# case (pool_state.reds_nightly_drift_case): no pull request's run reds on it,
+# but the nightly does.
+ADVICE_POOL_DRIFT_NIGHTLY_TAIL = (
+    " A nightly drift case on a project with {findings} does red: it publishes to the drift topic and reads its subscription itself."
+)
 ADVICE_CEILING = (
     "Retest once workers are finishing again; those runs read NOT EVALUATED, not red."
     " platform-agent-gateway.log in a run's artifacts says whether the dispatcher stalled (#1879) or 429s starved the workers."
@@ -840,6 +878,8 @@ GZIP_SUFFIX = ".gz"
 # How many characters of a repetition's reason the fixture trimmer keeps:
 # every phrase STORM_REASON_RE and REPLAY_ERROR_RE matches sits inside the
 # first 128 characters of the harness's phrasings, and the dashboard keeps 300.
+# A graded reason's expectation list that this trim cuts off is dropped to the end
+# by storm_text, so a cut list still reads as what the case wrote.
 TRIM_REASON_CHARS = 128
 # The optional run fields (SCHEMA.md) the trimmer carries when the source has
 # them; absent stays absent: how the build ended, and the eval's own verdict,
@@ -903,7 +943,7 @@ def rep_kind(rep: dict) -> str:
     before #1184, classified `infra` after it -- the text is the same).
     The other kinds are the markers above, read before the storm's
     fallthrough, as classify.py reads them.
-    A harness-declared replay error (#2328) is a graded fail, not a storm.
+    A harness-declared replay error (#2328) is a graded fail, not a storm. The storm wording is read in storm_text(reason), without a graded reason's expectation literals (#9554).
     """
     result = rep.get("result")
     if result == REP_RESULT_PASS:
@@ -920,13 +960,13 @@ def rep_kind(rep: dict) -> str:
         return REP_FORGE
     if result != REP_RESULT_INFRA and reason.startswith(FORGE_SAFEGUARD_MARKER):
         return REP_FORGE
-    if result != REP_RESULT_INFRA and "KUBE_AGENTS_INFRA_FAILURE" not in reason and REPLAY_ERROR_RE.search(reason):
+    if result != REP_RESULT_INFRA and "KUBE_AGENTS_INFRA_FAILURE" not in reason and REPLAY_ERROR_RE.search(STORED_IDS_NOTE_RE.sub("", reason)):
         return REP_FAIL
     if result == REP_RESULT_INFRA:
         return REP_STORM
     if RUNG_2_ERRORED_PHRASE in reason:
         return REP_FAIL
-    if STORM_REASON_RE.search(reason):
+    if STORM_REASON_RE.search(storm_text(reason)):
         return REP_STORM
     return REP_FAIL
 
@@ -2560,18 +2600,20 @@ def _pool_drift_advice(incident: dict) -> str:
     projects they are on; a finding a leased run passes with gets the
     opposite advice, on its own or as a tail after the others."""
     loud, silent, loud_projects = pool_drift_split(incident)
+    nightly = [finding for finding in silent if pool_state.reds_nightly_drift_case(finding)]
+    nightly_tail = ADVICE_POOL_DRIFT_NIGHTLY_TAIL.format(findings=", ".join(nightly)) if nightly else ""
     if silent and not loud:
         return ADVICE_POOL_DRIFT_SILENT.format(
             findings=", ".join(silent),
             projects=_project_list(list(incident.get("projects") or [])) or "the drifted projects",
-        )
+        ) + nightly_tail
     text = ADVICE_POOL_DRIFT.format(
         findings=", ".join(loud) or "the findings",
         projects=_project_list(loud_projects) or "the drifted projects",
     )
     if silent:
         text += ADVICE_POOL_DRIFT_SILENT_TAIL.format(findings=", ".join(silent))
-    return text
+    return text + nightly_tail
 
 
 # --------------------------------------------------------------------------- #

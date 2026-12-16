@@ -103,7 +103,7 @@ TEST_DESTRUCTIVE_CRD: bool = (
     or "--test-destructive-crd" in sys.argv
 )
 
-OPERATOR_BASE_IMAGE: str = "gcr.io/distroless/static:nonroot"
+OPERATOR_BASE_IMAGE: str = "gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5"
 OPERATOR_USER: str = "65532:65532"
 
 # Mirrors tests/e2e/operator/templates/plugin_src/Dockerfile.
@@ -318,11 +318,23 @@ def build_and_push_operator_image(image: str, operator_dir: Path) -> None:
             env={"CGO_ENABLED": "0", "GOOS": goos, "GOARCH": goarch},
         )
 
+        # The copier the staging init containers run, which k8s-operator/Dockerfile
+        # ships at /stage: without it step 9's staged pod cannot start.
+        stager = tmp_dir / "stage"
+        run_cmd(
+            ["go", "build", "-o", str(stager), "./cmd/stage"],
+            cwd=operator_dir,
+            env={"CGO_ENABLED": "0", "GOOS": goos, "GOARCH": goarch},
+        )
+
         layer = tmp_dir / "manager-layer.tar"
         _tar_file(binary, "manager", layer, mode=0o755)
+        stager_layer = tmp_dir / "stage-layer.tar"
+        _tar_file(stager, "stage", stager_layer, mode=0o755)
         _crane([
             "mutate", OPERATOR_BASE_IMAGE,
             "--append", str(layer),
+            "--append", str(stager_layer),
             "--entrypoint", "/manager",
             "--user", OPERATOR_USER,
             "--workdir", "/",

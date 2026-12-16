@@ -466,17 +466,19 @@ class ProjectTargetTest(unittest.TestCase):
     def test_the_release_before_refuses_a_project_target(self):
         # Row 19: the readers know the shape one release before anything mints
         # it, and a reader that doesn't know it refuses the whole credential.
-        # The release before read a target with every key of TARGET_CLAIMS
-        # required, each through _target_field; that reading is replayed here
-        # on each accepted project-target fixture's claim.
-        for name in PROJECT_TARGET_ACCEPTED:
-            with self.subTest(case=name):
-                payload = self.cases[name]["token"].split(".")[1]
-                claim = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["nats"]["target"]
-                with self.assertRaisesRegex(TaskCredentialError, "has no '(cluster|location)'"):
-                    task_credential._exact_keys(
-                        claim, task_credential.TARGET_CLAIMS, task_credential.TARGET_CLAIMS, "nats.target"
-                    )
+        # The release before required every key of TARGET_CLAIMS; with that
+        # requirement back, each accepted project-target fixture is refused
+        # by the whole verifier.
+        original = task_credential.TARGET_REQUIRED
+        task_credential.TARGET_REQUIRED = tuple(sorted(task_credential.TARGET_CLAIMS))
+        try:
+            for name in PROJECT_TARGET_ACCEPTED:
+                with self.subTest(case=name):
+                    self.assertTrue(self.cases[name]["proxy_ok"])
+                    with self.assertRaisesRegex(TaskCredentialError, "has no '(cluster|location)'"):
+                        self.verify(name)
+        finally:
+            task_credential.TARGET_REQUIRED = original
 
 
 # The fixtures of a namespace target (#3009,
@@ -722,6 +724,19 @@ class KeyDecodingTest(unittest.TestCase):
             with self.subTest(bad=bad[:30]):
                 with self.assertRaises(TaskCredentialError):
                     task_credential.parse_trusted_keys(bad)
+
+    def test_a_trusted_key_is_an_ed25519_cluster_key_only(self):
+        # Go (nkeys v0.5) also takes an ML-DSA cluster key: `CPQ2`, `CPQ3` or `CPQ5`, then
+        # 2108, 3132 or 4156 characters in all. This verifier refuses the key and a list with it.
+        one = load_fixtures()["trusted"][0]
+        for prefix, length in (("CPQ2", 2108), ("CPQ3", 3132), ("CPQ5", 4156)):
+            long_key = prefix + "A" * (length - len(prefix))
+            with self.subTest(prefix=prefix):
+                with self.assertRaisesRegex(TaskCredentialError, "wrong length"):
+                    task_credential.decode_cluster_public_key(long_key)
+                for keys in (long_key, f"{one},{long_key}"):
+                    with self.assertRaises(TaskCredentialError):
+                        task_credential.parse_trusted_keys(keys)
 
 
 class LifetimeTest(unittest.TestCase):

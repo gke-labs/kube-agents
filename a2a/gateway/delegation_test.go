@@ -862,7 +862,7 @@ func TestAChildThatCannotReachTheBusLeavesNoChain(t *testing.T) {
 	for _, line := range strings.Split(r.logs.String(), "\n") {
 		if strings.Contains(line, "task publish failed") {
 			for _, f := range strings.Fields(line) {
-				if v, ok := strings.CutPrefix(f, "taskId="); ok {
+				if v, ok := strings.CutPrefix(f, "task="); ok {
 					childID = v
 				}
 			}

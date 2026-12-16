@@ -54,7 +54,7 @@ spec:
               description: |-
                 TierSpec is what a tier lets the tasks that run at it do
                 (docs/designs/spec-profiles-dispatch.md, "Tiers and identity"). A tier's
-                verb set follows from its mode, so a tier can't name a verb of its own and
+                capability verb set follows from its mode, so a tier can't name a capability verb of its own and
                 the vocabulary stays closed.
 
                 The operator renders the Tiers in the install's namespace into a file the
@@ -79,6 +79,115 @@ spec:
                         "mode can't change: grants already minted at this tier
                         would gain or lose verbs; create a new tier instead"
                       rule: self == oldSelf
+                permissions:
+                  description: |-
+                    Permissions is what the tier's tasks may do on a cluster, as rules the
+                    operator renders into a ClusterRole bundle and into a tier table (#9329).
+                    Absent, the tier keeps the install's default read policy. Phase one holds
+                    read rules only, which only ever narrow that policy once enforced.
+                  properties:
+                    kubernetes:
+                      description: |-
+                        Kubernetes is the tier's Kubernetes permission set. Required: an empty
+                        permissions block would mean something other than an absent one.
+                      properties:
+                        rules:
+                          description: |-
+                            Rules are the tier's RBAC rules, each read-only. A Secret can't be
+                            read through them, no rule may use a wildcard, and none may name a
+                            proxy, exec, attach or portforward subresource, or any subresource of
+                            a node.
+                          items:
+                            description:
+                              TierRule is one read rule, the read-only subset
+                              of an RBAC PolicyRule.
+                            properties:
+                              apiGroups:
+                                description:
+                                  APIGroups are the API groups the rule covers;
+                                  "" is the core group.
+                                items:
+                                  maxLength: 253
+                                  type: string
+                                maxItems: 16
+                                minItems: 1
+                                type: array
+                                x-kubernetes-list-type: set
+                              resourceNames:
+                                description:
+                                  ResourceNames, when set, holds the rule
+                                  to the named objects.
+                                items:
+                                  maxLength: 253
+                                  type: string
+                                maxItems: 32
+                                type: array
+                                x-kubernetes-list-type: set
+                              resources:
+                                description: |-
+                                  Resources are the resources the rule covers, with a subresource as
+                                  resource/subresource (pods/log).
+                                items:
+                                  maxLength: 253
+                                  type: string
+                                maxItems: 32
+                                minItems: 1
+                                type: array
+                                x-kubernetes-list-type: set
+                              verbs:
+                                description: |-
+                                  Verbs are the read verbs the rule allows. A tier has no write verb in
+                                  phase one: a task proposes a change, it doesn't make it.
+                                items:
+                                  enum:
+                                    - get
+                                    - list
+                                    - watch
+                                  type: string
+                                maxItems: 3
+                                minItems: 1
+                                type: array
+                                x-kubernetes-list-type: set
+                            required:
+                              - apiGroups
+                              - resources
+                              - verbs
+                            type: object
+                            x-kubernetes-validations:
+                              - message:
+                                  "a tier rule may not use * in apiGroups or resources
+                                  (RBAC reads */log as every resource's log): name each
+                                  group and resource"
+                                rule:
+                                  "!self.apiGroups.exists(g, g.contains('*')) &&
+                                  !self.resources.exists(r, r.contains('*'))"
+                              - message:
+                                  "a tier rule may not name a proxy, exec, attach
+                                  or portforward subresource: a read verb on one reaches
+                                  past the API"
+                                rule:
+                                  "!self.resources.exists(r, r.endsWith('/proxy')
+                                  || r.endsWith('/exec') || r.endsWith('/attach')
+                                  || r.endsWith('/portforward'))"
+                              - message:
+                                  "a tier rule may not name a node subresource
+                                  (nodes/log, nodes/stats and the rest): the kubelet serves
+                                  them, from the node itself"
+                                rule: "!self.resources.exists(r, r.startsWith('nodes/'))"
+                              - message: a tier rule may not read Secrets
+                                rule:
+                                  "!(self.apiGroups.exists(g, size(g) == 0) && self.resources.exists(r,
+                                  r == 'secrets' || r.startsWith('secrets/')))"
+                          maxItems: 64
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                        - rules
+                      type: object
+                  required:
+                    - kubernetes
+                  type: object
                 writeMode:
                   default: propose
                   description: |-
@@ -100,50 +209,29 @@ spec:
                     Conditions represent the latest available observations
                     of the tier.
                   items:
-                    description:
-                      Condition contains details for one aspect of the current
-                      state of this API Resource.
                     properties:
                       lastTransitionTime:
-                        description: |-
-                          lastTransitionTime is the last time the condition transitioned from one status to another.
-                          This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
                         format: date-time
                         type: string
                       message:
-                        description: |-
-                          message is a human readable message indicating details about the transition.
-                          This may be an empty string.
                         maxLength: 32768
                         type: string
                       observedGeneration:
-                        description: |-
-                          observedGeneration represents the .metadata.generation that the condition was set based upon.
-                          For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
-                          with respect to the current state of the instance.
                         format: int64
                         minimum: 0
                         type: integer
                       reason:
-                        description: |-
-                          reason contains a programmatic identifier indicating the reason for the condition's last transition.
-                          Producers of specific condition types may define expected values and meanings for this field,
-                          and whether the values are considered a guaranteed API.
-                          The value should be a CamelCase string.
-                          This field may not be empty.
                         maxLength: 1024
                         minLength: 1
                         pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
                         type: string
                       status:
-                        description: status of the condition, one of True, False, Unknown.
                         enum:
                           - "True"
                           - "False"
                           - Unknown
                         type: string
                       type:
-                        description: type of condition in CamelCase or in foo.example.com/CamelCase.
                         maxLength: 316
                         pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
                         type: string

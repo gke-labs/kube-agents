@@ -168,7 +168,7 @@ func WithMaxTurns(d Driver, n int) Driver {
 // budget, which is logged. Any driver but core-agent's is returned as it
 // is. The copy carries the budget into every envelope of the task: each
 // turn's process, a respawn's and a held steer's, is encoded by it.
-func taskTurnBudget(d Driver, asked int32, log *slog.Logger, task string) Driver {
+func taskTurnBudget(d Driver, asked int32, log *slog.Logger) Driver {
 	c, ok := d.(coreAgentDriver)
 	if !ok || asked <= 0 {
 		return d
@@ -179,7 +179,7 @@ func taskTurnBudget(d Driver, asked int32, log *slog.Logger, task string) Driver
 	case n > c.MaxTurns:
 		if log != nil {
 			log.Info("the task asked for more model turns than the worker's budget; the budget stands",
-				"task", task, "asked", n, "budget", c.MaxTurns)
+				"asked", n, "budget", c.MaxTurns)
 		}
 	}
 	return c
@@ -309,8 +309,10 @@ func (d *coreAgentDecoder) Decode(line []byte) ([]Event, error) {
 		// The harness streams the model's text as it arrives, a piece per
 		// line (core-agent-harness observe, a partial event), so a line can
 		// stop partway into the next: Delta lets the adapter hold a step line
-		// still open at its end (chatanswer.HeldStepTail).
-		return []Event{{Kind: EventProgress, Text: ln.Text, Delta: true}}, nil
+		// still open at its end (chatanswer.HeldStepTail). A line marked
+		// Whole is a whole block, sent when no piece carried it, and nothing
+		// follows it to finish a step line.
+		return []Event{{Kind: EventProgress, Text: ln.Text, Delta: !ln.Whole}}, nil
 	case coreagentwire.TypeToolCall:
 		ev := Event{Kind: EventActivity, Tool: ln.Tool, Input: ln.Input, CallID: ln.ID}
 		switch ln.Tool {

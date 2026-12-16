@@ -531,6 +531,22 @@ type Config struct {
 	// consumes nothing and competes for nothing.
 	ConsoleDoor bool
 
+	// ConsoleRead (A2A_CONSOLE_READ=true) serves the console read route
+	// (#9208): the web console server's asks for one person's
+	// conversations, a conversation and its transcript. It needs
+	// ConsoleIdentity; without it every ask is refused.
+	ConsoleRead bool
+
+	// ConsoleIdentity (A2A_CONSOLE_IDENTITY_TOKEN, the identityToken setting
+	// less its header, as JSON, plus maxLifetimeSeconds) is how the gateway
+	// checks the ingress login token the web console forwards on a read ask
+	// and a console turn. Nil checks none: reads are refused and console
+	// turns stay the shared principal's.
+	ConsoleIdentity *ConsoleIdentityConfig
+	// ConsoleIdentityErr is why A2A_CONSOLE_IDENTITY_TOKEN was refused, when
+	// it was: the gateway then checks no console login.
+	ConsoleIdentityErr error
+
 	// A2ADoorToken is the bearer token the door requires on every RPC
 	// request (A2A_DOOR_TOKEN); the agent card is the one unauthenticated
 	// route. No unauthenticated mode for the RPCs, for the inject door's
@@ -799,6 +815,15 @@ type Config struct {
 	// earlier and in one place.
 	SessionServiceAccount string
 
+	// TierIdentity is the tier-identity switch (A2A_TIER_IDENTITY, #9489):
+	// on, each tier gets its own ServiceAccount, selected from the tier a
+	// credential carries, and a session thread runs at one tier, as a
+	// profile task's does (sessionTierRefusal). "true" is on; anything else,
+	// unset included, is off: the parsing the broker and kube-proxy will use
+	// for the same name, which the operator will render from the
+	// PlatformAgent's tier-identity setting. No operator renders it yet.
+	TierIdentity bool
+
 	// SessionClusterView gives spawned session pods the temporary read-only
 	// cluster view: a projected token for the credential broker's session
 	// audience, the broker's URL, and Bash in the worker. Rendered by the
@@ -905,6 +930,12 @@ type Config struct {
 	// mint, never kept, because the kubelet rewrites the mounted file in
 	// place when the Secret rotates. Empty mints none.
 	SessionSigningSeedFile string
+	// CapSigningSeedFile (A2A_CAP_SIGNING_SEED_FILE) is the path of the
+	// capability signing seed (#9150) the operator mounts on the gateway
+	// alone. Each capability entry the gateway mints is signed with it, read
+	// afresh on every mint (capability.SeedFileSigner). Empty mints unsigned
+	// entries, which the verifier still accepts.
+	CapSigningSeedFile string
 	// TaskCredentialMaxLifetime (A2A_TASK_CREDENTIAL_MAX_LIFETIME) caps a
 	// session turn credential's expiry from the time it is minted: the
 	// lifetime ceiling the credential broker holds it to, so the gateway
@@ -1026,6 +1057,10 @@ type Config struct {
 	// Gateway.checkScope reads for a target a folder, organization or selector
 	// reaches. Empty leaves such a target unconfirmed.
 	ResolvedScopeConfigMap string
+	// ScopeClustersConfigMap names the cluster listings' own ConfigMap
+	// (#9662, A2A_SCOPE_CLUSTERS_CONFIGMAP), read for the scopeClusters page
+	// when the resolved scope points to it; empty under an older operator.
+	ScopeClustersConfigMap string
 
 	// ProjectPlannerProfile is the profile the project memory recall serves
 	// (A2A_PROJECT_PLANNER_PROFILE, stripped): a task the gateway submits to
@@ -1144,6 +1179,10 @@ const EnvMintRunClaims = "A2A_MINT_RUN_CLAIMS"
 // (Config.SessionSigningSeedFile), as the operator renders it.
 const EnvSessionSigningSeedFile = "A2A_SESSION_SIGNING_SEED_FILE"
 
+// EnvCapSigningSeedFile names the capability signing seed's path
+// (Config.CapSigningSeedFile), as the operator renders it.
+const EnvCapSigningSeedFile = "A2A_CAP_SIGNING_SEED_FILE"
+
 // maxTaskCredentialMaxLifetime is the most A2A_TASK_CREDENTIAL_MAX_LIFETIME
 // may be, the callout's ceiling on it.
 const maxTaskCredentialMaxLifetime = 7 * 24 * time.Hour
@@ -1205,6 +1244,7 @@ func FromEnv() (*Config, error) {
 		SessionServiceAccount:  os.Getenv("A2A_SESSION_SERVICE_ACCOUNT"),
 		StrictEventsWriter:     os.Getenv("A2A_STRICT_EVENTS_WRITER") == "true",
 		SessionClusterView:     os.Getenv("A2A_SESSION_CLUSTER_VIEW") == "true",
+		TierIdentity:           os.Getenv("A2A_TIER_IDENTITY") == "true",
 		CredentialProxyURL:     os.Getenv("A2A_CREDENTIAL_PROXY_URL"),
 		CredentialProxyExecURL: os.Getenv("A2A_CREDENTIAL_PROXY_EXEC_URL"),
 		ReportStoreURL:         os.Getenv("A2A_REPORT_STORE_URL"),
@@ -1221,6 +1261,7 @@ func FromEnv() (*Config, error) {
 		ScopeFile:              envOr("A2A_SCOPE_FILE", defaultScopeFile),
 		ManagementProject:      os.Getenv("A2A_MANAGEMENT_PROJECT"),
 		ResolvedScopeConfigMap: os.Getenv("A2A_RESOLVED_SCOPE_CONFIGMAP"),
+		ScopeClustersConfigMap: os.Getenv("A2A_SCOPE_CLUSTERS_CONFIGMAP"),
 		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
 	cfg.ProjectPlannerProfile = strings.TrimSpace(os.Getenv("A2A_PROJECT_PLANNER_PROFILE"))
@@ -1319,12 +1360,20 @@ func FromEnv() (*Config, error) {
 	cfg.InjectConfirm = os.Getenv("A2A_INJECT_CONFIRM") == "true"
 	cfg.MintRunClaims = os.Getenv(EnvMintRunClaims) == envTrue
 	cfg.SessionSigningSeedFile = strings.TrimSpace(os.Getenv(EnvSessionSigningSeedFile))
+	cfg.CapSigningSeedFile = strings.TrimSpace(os.Getenv(EnvCapSigningSeedFile))
 	cfg.TaskCredentialMaxLifetime, cfg.TaskCredentialMaxLifetimeInvalid = parseTaskCredentialMaxLifetime(os.Getenv(EnvTaskCredentialMaxLifetime))
 	if cfg.InjectConfirm && cfg.InjectListen == "" {
 		return nil, fmt.Errorf("A2A_INJECT_CONFIRM is set but the inject door is not armed (A2A_INJECT_LISTEN)")
 	}
 	cfg.A2ADoorListen = strings.TrimSpace(os.Getenv("A2A_DOOR_LISTEN"))
 	cfg.ConsoleDoor = os.Getenv("A2A_CONSOLE_DOOR") == "true"
+	cfg.ConsoleRead = os.Getenv("A2A_CONSOLE_READ") == "true"
+	if raw := strings.TrimSpace(os.Getenv("A2A_CONSOLE_IDENTITY_TOKEN")); raw != "" {
+		// A setting the gateway can't use fails closed and doesn't stop the
+		// gateway: every chat backend rides on it, the console's login is
+		// one feature (ConsoleIdentityErr is logged at start).
+		cfg.ConsoleIdentity, cfg.ConsoleIdentityErr = parseConsoleIdentity(raw)
+	}
 	cfg.A2ADoorToken = strings.TrimSpace(os.Getenv("A2A_DOOR_TOKEN"))
 	cfg.A2ADoorPrincipalMapPath = envOr("A2A_DOOR_PRINCIPAL_MAP", defaultA2ADoorPrincipalMapPath)
 	cfg.A2ADoorPublicURL = strings.TrimSpace(os.Getenv("A2A_DOOR_PUBLIC_URL"))
@@ -1874,7 +1923,7 @@ func (c *Config) sessionResources() corev1.ResourceRequirements {
 const envSessionHarness = "A2A_SESSION_HARNESS"
 
 // sessionHarnesses are the harnesses the gateway spawns session pods for.
-// Antigravity joins when its worker isolation lands.
+// Antigravity is experimental and internal only, and is not a session harness.
 var sessionHarnesses = map[string]bool{string(persona.CoreAgent): true}
 
 // clampDelegationRounds is the DelegationRoundsMax New keeps: unset is one, a

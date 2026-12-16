@@ -1078,6 +1078,41 @@ class SmokeTriggerWiringTest(unittest.TestCase):
         self.assertEqual(kwargs["smoke_poster"].token, "smoke-tok")
         self.assertNotEqual(kwargs["smoke_poster"].token, sweep_mock.call_args.args[2].token)
 
+    def test_main_smoke_trigger_test_posts_with_the_smoke_token_only(self):
+        argv = ["--repo", REPO, gate.SMOKE_TRIGGER_TEST_COMMAND, "--number=7", "--actor=octocat"]
+        env = {"GITHUB_TOKEN": "gh-tok", gate.SMOKE_TRIGGER_TOKEN_ENV: " smoke-tok ", "ENQUEUE_TOKEN": "enq-tok"}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(smoke_trigger, "post_test_comment", return_value=("#7: posted", True)) as post_mock,
+            mock.patch.object(gate, "sweep", side_effect=AssertionError("swept")),
+        ):
+            self.assertEqual(gate.main(argv), 0)
+        api, poster, number, actor = post_mock.call_args.args
+        self.assertEqual((api.token, poster.token, number, actor), ("gh-tok", "smoke-tok", "7", "octocat"))
+        self.assertFalse(post_mock.call_args.kwargs["dry_run"])
+
+    def test_main_smoke_trigger_test_dry_run_and_missing_token_pass_no_poster(self):
+        for dry_run, result, expected_rc in ((True, ("#7: would post", True), 0), (False, ("#7: refused", False), 1)):
+            with self.subTest(dry_run=dry_run):
+                argv = ["--repo", REPO, *(["--dry-run"] if dry_run else []), gate.SMOKE_TRIGGER_TEST_COMMAND]
+                argv += ["--number=7", "--actor=octocat"]
+                with (
+                    mock.patch.dict(os.environ, {"GITHUB_TOKEN": "gh-tok"}, clear=True),
+                    mock.patch.object(smoke_trigger, "post_test_comment", return_value=result) as post_mock,
+                ):
+                    self.assertEqual(gate.main(argv), expected_rc)
+                self.assertIsNone(post_mock.call_args.args[1])
+                self.assertEqual(post_mock.call_args.kwargs["dry_run"], dry_run)
+
+    def test_main_smoke_trigger_test_refusal_exits_one_end_to_end(self):
+        argv = ["--repo", REPO, gate.SMOKE_TRIGGER_TEST_COMMAND, "--number=-5", "--actor=octocat"]
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_TOKEN": "gh-tok", gate.SMOKE_TRIGGER_TOKEN_ENV: "smoke-tok"}, clear=True),
+            mock.patch.object(gate, "log") as log_mock,
+        ):
+            self.assertEqual(gate.main(argv), 1)
+        self.assertIn("must be a positive integer", log_mock.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()

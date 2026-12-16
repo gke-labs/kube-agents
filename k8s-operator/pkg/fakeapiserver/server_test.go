@@ -463,7 +463,9 @@ func TestExpire_EndsOpenWatchesWith410(t *testing.T) {
 	if c := s.Counts(); c.Expired != 2 || c.Watches != 3 || c.WatchLists != 1 {
 		t.Errorf("counts = %+v; want 2 expired, 3 watches, 1 watch-list", c)
 	}
-	if s.ResourceVersion() != strconv.Itoa(small.Nodes+small.Pods+small.Events+1) {
+	// The Namespaces the Pods and Events live in are objects too, so they
+	// count toward the version beside the three sized kinds.
+	if s.ResourceVersion() != strconv.Itoa(small.Nodes+small.Pods+small.Events+namespaceCount+1) {
 		t.Errorf("version after Expire = %s", s.ResourceVersion())
 	}
 }

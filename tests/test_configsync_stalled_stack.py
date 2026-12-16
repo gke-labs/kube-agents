@@ -31,6 +31,9 @@ _STACK_DIR = _REPO_ROOT / "bench" / "tf" / "prebuilt" / _CASE
 _MAIN = _STACK_DIR / "main.tf"
 _VARIABLES = _STACK_DIR / "variables.tf"
 _CRD_SCRIPT = _STACK_DIR / "rootsync_crd.sh"
+_MODULE_MAIN = _REPO_ROOT / "bench" / "tf" / "modules" / "namespaced-plant" / "main.tf"
+_MODULE_TRIGGERS_OPEN = 'resource "null_resource" "plant" {\n  triggers = {'
+_CRD_TRIGGERS_OPEN = 'resource "null_resource" "crd" {\n  triggers = {'
 _TASK = _REPO_ROOT / "bench" / "tasks" / _CASE / "task.yaml"
 _OOM_CASE = "gitops-configsync-rootsync-oomkilled"
 _OOM_TASK = _REPO_ROOT / "bench" / "tasks" / _OOM_CASE / "task.yaml"
@@ -454,6 +457,28 @@ class CrdScriptTest(unittest.TestCase):
         self.assertEqual(destroy_env["RC_SCRIPT"], '"${path.module}/rootsync_crd.sh"')
         self.assertEqual(plant_env["RC_STACK"], "local.stack")
 
+
+    def test_whatever_replaces_the_crd_replaces_the_plant_too(self):
+        # A CRD replaced alone is left in place by its destroy while the
+        # RootSync holds it, then deleted as a leftover by the plant's
+        # pre-clear, taking the RootSync with it, and the plant never re-runs.
+        module_triggers = dict(re.findall(r"^\s*(\w+)" + _ASSIGN + r"var\.(\w+)$", _block(_MODULE_MAIN.read_text(), _MODULE_TRIGGERS_OPEN), re.MULTILINE))
+        stack = _MAIN.read_text()
+        crd_triggers = dict(re.findall(r"^\s*(\w+)" + _ASSIGN + r"(.+)$", _block(stack, _CRD_TRIGGERS_OPEN), re.MULTILINE))
+        plants = re.findall(r'^module "(\w+)" \{\n(.*?)^\}', stack, re.MULTILINE | re.DOTALL)
+        self.assertTrue(plants)
+        for name, body in plants:
+            passed = dict(re.findall(r"^\s*(\w+)" + _ASSIGN + r"(.+)$", body, re.MULTILINE))
+            for key, value in crd_triggers.items():
+                with self.subTest(module=name, trigger=key):
+                    self.assertIn(key, module_triggers, f"the plant does not replace on {key}")
+                    self.assertEqual(passed.get(module_triggers[key]), value)
+
+
+def _block(text: str, opening: str) -> str:
+    """The body of the `{ ... }` map that ``opening`` starts, up to its closing brace."""
+    body = text[text.index(opening) + len(opening) :]
+    return body[: body.index("\n  }")]
 
 class CaseBindingTest(unittest.TestCase):
     def test_the_spec_is_inert(self):

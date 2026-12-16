@@ -86,3 +86,31 @@ a67b6328cb914d7729c2b19f90850430071ca78b a session turn that delegates no longer
 4559da25e93f33c520c58d4a14d26fcbdc05f312 a tier member's `user` with Unicode white space is refused
 40813aa9d269eeae2aac08d35c54bd102a35936c a PlatformAgent volume source may not name a claim the operator or the chart manages for another component
 2bd1823e33f8a3c573e365b4f05181ce31ffd194 a PlatformAgent volume named like an attached AgentPlugin's volume is left out of the agent Pod
+9ce798a226e152a7f4e9768f2b3993a127b9df2a the ai-security-audit canary runs daily where the fleet-audit profile is enabled
+3bce6add66c2835b0a8453339aede8eb5af4d140 Broker kubectl reads of Config Connector clusters and node pools leave out node metadata values
+a26ff8b9865324e6b51bfb85d5b44a0008bfe150 the browser credentials' read grant leaves out every memory subject
+742e4dfb7e4e2d96c24e8e8232001df5694cdb4e the browser credentials' read grant leaves out the curator's outcome topic
+725dfbf424c0fc710980b0abb8fe0327f9208f30 the gateway attaches project memory to the project planner's tasks
+3913ccb33d6f4523690e83fb2620a3f1597491be a release chart pins the shipped profiles' persona and worker images by the digests the release records
+29b1eb27507623b1007c3cdc6d02a95a72ed533e the gateway's shutdown diagnostic log lists process names, not command lines
+d5903a7d234215d73915da098da96deb9aa61658 the upgrade retrospective canary runs weekly where the fleet-audit profile is enabled
+5936c920a96976f0344b35e914bfa57f63975127 the web console runs as `<agent>-web-console`
+63c77fb529169e7c775163ce46fab08d118e1e7b the A2A bus version record goes back to what the servers ran when no server ever ran the recorded version
+0a082753642b84d05c7fb7c37a3da8fd6cd03b62 the A2A capability verifier accepts only minted entries
+a08fd3cf973a37062502fea3343959f6b4736649 The `envoy`, `golang`, `python` and `distroless-static` base images are pinned by tag and digest
+70a967d649cc94443252d8938ea52455c1706f5f `exclude.clusters` refuses describes of an excluded cluster's nodes by name
+7e2feaf60e2c8b7aad741ef5d17d9aef98ecbc57 the A2A gateway checks the web console's login token
+e025a2be22e179401ec4d2b57433050dc0d93d66 text the broker posts to GitLab can no longer trigger quick actions
+adfdd5cba81b1159894d9d78a1a8fcca8d3d699f GKE cluster and node-pool reads leave out node metadata values
+fbab7f04586bf5cfbf199b7e00793ac6772c8e87 helper script runs get a script share of their own, outside the profile ceiling, and the helpers profile runs two at a time
+95bbc588f9d7641047208f8513d7218d71810ff8 hindsight-api bumps from 0.10.3 to 1.3.2
+6858804310b688f5cef61238be83c20f63e28bad the install creates one log-based metric of the skill calls of profile tasks
+4ad77e8859394d489220458b3ef15cd85d0960de kube-proxy reads of the Config Connector kinds that hold VM instance metadata leave out its values
+275b3e75e8716a0e5c39688616dae6b1f20a498b The PlatformAgent gains `spec.integration.mcpServers`
+07f03bb505768f6962ead6f58aabecc0fd8d4db5 a profile ceiling of 7, 10, 13 and every third one after keeps one interactive slot fewer and one shared slot more
+dfaef77e29242af19374abe65bb9be58c1290917 a Pub/Sub platform plugin route that names no sender gets a warning at startup
+8dff00d4504195f45eb9ae71c67f2e11911688c1 an init container or sidecar whose `securityContext` the webhook refuses, and a volume whose source is an inference key Secret, are left out of the agent Pod
+2530053f05f837e381d78c6b55631ef95f8f1e78 a child task below a scheduled or event run no longer gets an AgentProfile's repository-read credential
+63bfbd9bcb4d320a2b2b3a284c73717c12d58fe3 a PlatformAgent whose `spec.security.serviceAccountName` names `cluster-admin` or `system:admin` parks Degraded under `RestrictedServiceAccountName`
+6a0e71f9353ac6145197c5fb52cf010cd162430f the MCP servers' stderr log and the session store's log are written masked
+c0fecfa33e9b87734cf80e7bc2debe071469eb08 the upgrade retrospective files its ledger issue in the `role: gitops` repository

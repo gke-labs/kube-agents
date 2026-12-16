@@ -594,7 +594,9 @@ kubectl get platformagent platform-agent -n kubeagents-system -o jsonpath='{.spe
 
 ## Auto-merge pipeline
 
-kube-agents never merges a merge request itself. On GitLab, a `/label` quick action in a comment or description can set any label, so kube-agents never applies `kube-agents:auto-merge`, `kube-agents:would-auto-merge`, or `risk:*` labels there. Earned fix recipes such as `no-pdb` rely on the `kube-agents:auto-merge` label and therefore stay human-reviewed on GitLab.
+kube-agents never merges a merge request itself. On GitLab, a `/label` quick action in a comment or description anyone writes can set any label, so kube-agents never applies `kube-agents:auto-merge`, `kube-agents:would-auto-merge`, or `risk:*` labels there. Earned fix recipes such as `no-pdb` rely on the `kube-agents:auto-merge` label and therefore stay human-reviewed on GitLab.
+
+Text kube-agents writes to GitLab, in merge request and issue descriptions and comments, has every line that starts with `/` moved one space in. GitLab shows such a line as text and doesn't run it as a quick action. Inside a code block the extra space shows.
 
 For risk-gated `max_risk` rules under `KUBEAGENTS_AUTOMERGE=on` and `KUBEAGENTS_AUTOMERGE_MAX_RISK` (`low` or `medium`), the credential broker posts a SHA-bound `kube-agents/auto-merge` commit status alongside `kube-agents/risk` on the merge request head commit. Your GitLab CI pipeline can merge on that commit status in a dedicated zero-approval `dev` or `test` project.
 

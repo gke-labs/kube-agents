@@ -2,12 +2,15 @@ package gateway
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
@@ -27,6 +30,14 @@ const (
 	resolvedScopeVersion = 1
 	// resolvedScopeDataKey is the ConfigMap key that holds the document.
 	resolvedScopeDataKey = "resolved-scope.json"
+	// scopeClustersDataKey is the cluster listings' one binaryData key in
+	// their own ConfigMap (#9662): the gzip JSON map clustersRef points to.
+	scopeClustersDataKey = "scope-clusters.json.gz"
+	// scopeClustersMaxBytes bounds what the gateway inflates from that key.
+	// The publisher writes no listing whose JSON passes it
+	// (scope_publisher.LISTING_MAX_JSON_BYTES, held equal by its tests): it
+	// marks clustersListingOverflow instead.
+	scopeClustersMaxBytes = 16 << 20
 	// resolvedScopeStateOK is the only document state that admits a target.
 	resolvedScopeStateOK = "ok"
 	// resolvedOutcomeOK is the only row outcome that admits a target.
@@ -69,6 +80,23 @@ type resolvedScope struct {
 	// page (resolvedClustersOf), so a malformed listing costs the page, never
 	// the admissions the rows decide.
 	Clusters json.RawMessage `json:"clusters,omitempty"`
+	// ClustersRef points to the cluster listings' own ConfigMap (#9662):
+	// its name, the run's resolvedAt and a sha256 of the gzip bytes. Kept
+	// raw: only the scopeClusters page reads it, through clustersOf, which
+	// falls back to the document's own map on anything it can't trust.
+	ClustersRef json.RawMessage `json:"clustersRef,omitempty"`
+	// ClustersOmitted is set only on a document the publisher wrote without
+	// its clusters map for size (scope_publisher.py encode_document): how
+	// many projects' listings it dropped (#9649). Kept raw, as Clusters is,
+	// so a malformed mark costs only the warning (clustersOmittedCount),
+	// never the read of the rows the admissions decide.
+	ClustersOmitted json.RawMessage `json:"clustersOmitted,omitempty"`
+	// Carried is the publisher's carry-forward of members it counts against
+	// the cap but gives no row (a Metrics Scope member no run could name, a
+	// member also declared explicitly or the management project), kept raw:
+	// admissions never read it, and only scopeHoldsNoCluster does, failing
+	// closed on any entry it can't account for.
+	Carried json.RawMessage `json:"carried,omitempty"`
 }
 
 // resolvedClusters is one member project's entry in the document's
@@ -315,6 +343,10 @@ func freshWithin(stamp string, now time.Time, bound time.Duration) bool {
 // doesn't re-parse up to the publisher's 900 KiB budget on every submission.
 type resolvedListingCache interface {
 	clustersOf(doc *resolvedScope) (map[string]resolvedClusters, bool)
+	// listedFromConfigMap is whether the listing clustersOf last served
+	// for doc came from the listings' own ConfigMap (#9662), not the
+	// document's own map.
+	listedFromConfigMap(doc *resolvedScope) bool
 }
 
 // resolvedScopeSource reads the resolved scope document.
@@ -342,9 +374,23 @@ type configMapResolvedScope struct {
 
 	// The parsed `clusters` map of listingDoc, the document load served:
 	// a fresh read is a new pointer, so the cache follows the document.
-	listingDoc   *resolvedScope
-	listing      map[string]resolvedClusters
-	listingKnown bool
+	listingDoc    *resolvedScope
+	listing       map[string]resolvedClusters
+	listingKnown  bool
+	listingServed bool
+
+	// clustersName is the cluster listings' ConfigMap (#9662,
+	// A2A_SCOPE_CLUSTERS_CONFIGMAP), "" when none is named; log says once per
+	// document when its listing couldn't be used and the document's own map
+	// served instead.
+	clustersName string
+	log          *slog.Logger
+	warnedFor    string
+	// The last listing read and verified, by its digest: the document is
+	// re-read every resolvedScopeCacheTTL, but its listing changes only when
+	// a publisher run does, so the same digest is not fetched again.
+	verifiedSHA string
+	verified    json.RawMessage
 }
 
 // clustersOf is resolvedClustersOf(doc), parsed once per document read.
@@ -352,13 +398,93 @@ func (s *configMapResolvedScope) clustersOf(doc *resolvedScope) (map[string]reso
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if doc == nil || doc != s.listingDoc {
-		listing, known := resolvedClustersOf(doc)
+		listing, known, served := s.listingFor(doc)
 		if doc == nil {
 			return listing, known
 		}
-		s.listingDoc, s.listing, s.listingKnown = doc, listing, known
+		s.listingDoc, s.listing, s.listingKnown, s.listingServed = doc, listing, known, served
 	}
 	return s.listing, s.listingKnown
+}
+
+func (s *configMapResolvedScope) listedFromConfigMap(doc *resolvedScope) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return doc != nil && doc == s.listingDoc && s.listingServed
+}
+
+// listingFor is doc's cluster listings: from their own ConfigMap when doc
+// points there and the bytes match the pointer, else the document's own map
+// (resolvedClustersOf). A listing that can't be read, is refused, is missing
+// or doesn't match never errors: the fallback serves, and a failed read is
+// logged here. served says whether the ConfigMap's listing was used; when it
+// wasn't, warnClustersOmitted still reports a document that dropped its map.
+func (s *configMapResolvedScope) listingFor(doc *resolvedScope) (listing map[string]resolvedClusters, known, served bool) {
+	if doc == nil || s.clustersName == "" || len(doc.ClustersRef) == 0 || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
+		listing, known = resolvedClustersOf(doc)
+		return listing, known, false
+	}
+	var ref struct {
+		Name       string `json:"name"`
+		ResolvedAt string `json:"resolvedAt"`
+		SHA256     string `json:"sha256"`
+	}
+	if json.Unmarshal(doc.ClustersRef, &ref) != nil || ref.Name != s.clustersName || ref.ResolvedAt != doc.ResolvedAt || ref.SHA256 == "" {
+		listing, known = resolvedClustersOf(doc)
+		return listing, known, false
+	}
+	if ref.SHA256 == s.verifiedSHA && s.verified != nil {
+		listed := *doc
+		listed.Clusters = s.verified
+		listing, known = resolvedClustersOf(&listed)
+		return listing, known, true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), resolvedScopeReadTimeout)
+	defer cancel()
+	raw, err := s.readListing(ctx, ref.SHA256)
+	if err != nil {
+		if s.log != nil && s.warnedFor != doc.ResolvedAt {
+			s.warnedFor = doc.ResolvedAt
+			s.log.Warn("scope cluster listings unreadable; using the resolved scope's own map", "configmap", s.clustersName, "resolvedAt", doc.ResolvedAt, "err", err)
+		}
+		listing, known = resolvedClustersOf(doc)
+		return listing, known, false
+	}
+	s.verifiedSHA, s.verified = ref.SHA256, raw
+	listed := *doc
+	listed.Clusters = raw
+	listing, known = resolvedClustersOf(&listed)
+	return listing, known, true
+}
+
+// readListing is the listing ConfigMap's map as JSON, when its gzip bytes'
+// sha256 is want: the digest covers exactly the bytes inflated.
+func (s *configMapResolvedScope) readListing(ctx context.Context, want string) (json.RawMessage, error) {
+	cm, err := s.client.CoreV1().ConfigMaps(s.namespace).Get(ctx, s.clustersName, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	data, ok := cm.BinaryData[scopeClustersDataKey]
+	if !ok || len(data) == 0 {
+		return nil, errors.New("no cluster listing in the ConfigMap")
+	}
+	sum := sha256.Sum256(data)
+	if hex.EncodeToString(sum[:]) != want {
+		return nil, errors.New("the cluster listing is not the resolved scope's (digest mismatch)")
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	out, err := io.ReadAll(io.LimitReader(zr, scopeClustersMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > scopeClustersMaxBytes {
+		return nil, errors.New("the cluster listing inflates past its bound")
+	}
+	return out, nil
 }
 
 func newConfigMapResolvedScope(client kubernetes.Interface, namespace, name string) *configMapResolvedScope {
@@ -397,6 +523,18 @@ func (s *configMapResolvedScope) read(ctx context.Context) (*resolvedScope, erro
 // a resolution can confirm is refused as unconfirmed.
 func (g *Gateway) SetResolvedScope(client kubernetes.Interface, namespace, name string) {
 	g.resolvedScope = newConfigMapResolvedScope(client, namespace, name)
+}
+
+// SetScopeClusters names the cluster listings' ConfigMap (#9662,
+// A2A_SCOPE_CLUSTERS_CONFIGMAP) to the armed resolved scope, whose
+// scopeClusters page then reads the listings there when the document points
+// to them. A no-op before SetResolvedScope or with no name.
+func (g *Gateway) SetScopeClusters(name string) {
+	if s, ok := g.resolvedScope.(*configMapResolvedScope); ok && name != "" {
+		s.mu.Lock()
+		s.clustersName, s.log = name, g.log
+		s.mu.Unlock()
+	}
 }
 
 // checkScope checks t against decl and, for a target only the resolved scope
@@ -446,10 +584,26 @@ func (g *Gateway) scopeVerdict(decl *scopeDeclaration, idx *resolvedIndex, armed
 }
 
 // resolvedClusters is the document's parsed `clusters` map, from the
-// source's cache when it keeps one.
-func (g *Gateway) resolvedClusters(doc *resolvedScope) (map[string]resolvedClusters, bool) {
+// source's cache when it keeps one, and whether the listings' own ConfigMap
+// served it (#9662).
+func (g *Gateway) resolvedClusters(doc *resolvedScope) (map[string]resolvedClusters, bool, bool) {
 	if c, ok := g.resolvedScope.(resolvedListingCache); ok {
-		return c.clustersOf(doc)
+		listing, known := c.clustersOf(doc)
+		return listing, known, c.listedFromConfigMap(doc)
 	}
-	return resolvedClustersOf(doc)
+	listing, known := resolvedClustersOf(doc)
+	return listing, known, false
+}
+
+// clustersOmittedCount is doc's clustersOmitted mark as a count, and false
+// when there is none or it isn't a non-negative whole number.
+func clustersOmittedCount(doc *resolvedScope) (int, bool) {
+	if doc == nil || len(doc.ClustersOmitted) == 0 || string(doc.ClustersOmitted) == "null" {
+		return 0, false
+	}
+	var n int
+	if json.Unmarshal(doc.ClustersOmitted, &n) != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }

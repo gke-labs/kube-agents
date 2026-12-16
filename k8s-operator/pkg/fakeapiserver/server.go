@@ -23,18 +23,24 @@
 // answers in JSON or protobuf as the Accept header asks, keeps a compaction
 // floor below which a resource version is 410 Gone, and injects the faults a
 // reflector has to live through: 429s with Retry-After on the first requests
-// (or every N-th request), and the expiry of every open watch.
+// (or every N-th resource read), and the expiry of every open watch.
 //
 // The event watcher reads Events and looks up named Pods (including as
-// PartialObjectMetadata) to resolve ReplicaSet→Deployment owners; Nodes, Pods,
-// and extended workload resources are served at both cluster and namespaced
-// paths (list, watch, and single-object get) at the sizes the issue of fleet
-// scale names, for the collectors and multi-cluster scale twins (mocks/fleet)
-// that page through them. The generator has one more consumer: cmd/kwok-seed
+// PartialObjectMetadata) to resolve ReplicaSet→Deployment owners. Every kind
+// serves list, watch, and single-object get at the sizes the issue of fleet
+// scale names, for the collectors and multi-cluster routers that page through
+// them: a namespaced kind at its cluster-wide and namespaced paths, with a
+// named get at the namespaced path only, and a cluster-scoped kind (Nodes,
+// Namespaces) at its cluster path only. The generator has one more consumer: cmd/kwok-seed
 // creates its Nodes, Pods and Events on a real API server for the scale lane
 // under tests/scale/kwok.
 //
-// What it does not do: selectors beyond `reason=<value>` on Events (every other
+// What it does not do: a watch as PartialObjectMetadata (a list or a get
+// honours it; a watch sends full objects, which a metadata client refuses), a
+// get of a generated Event by name (only an Event AddEvent appended is found),
+// edges between the kinds (a Pod's owner ReplicaSet is not among the served
+// ReplicaSets, and no Service or PodDisruptionBudget selector matches a Pod),
+// selectors beyond `reason=<value>` on Events (every other
 // request sees every object in scope), writes (AddEvent is the one way an
 // object appears after start), and any resource outside the registered kinds,
 // discovery endpoints, and the SelfSubjectAccessReview the event watcher's
@@ -211,7 +217,7 @@ type Counts struct {
 }
 
 // Handler is a socketless fake Kubernetes API server implementing http.Handler,
-// so a multi-cluster router (such as mocks/fleet) can serve thousands of
+// so a multi-cluster router can serve thousands of
 // virtual clusters over one listener without opening a socket per cluster.
 type Handler struct {
 	gen       *Generator
@@ -233,8 +239,11 @@ type Handler struct {
 	// Retry-After they carry.
 	throttleLeft      int
 	throttleEveryN    int64
-	throttleSeq       atomic.Int64
+	throttleSeq       int64
 	retryAfterSeconds int
+	// everyNRetryAfterSeconds is ThrottleEveryN's Retry-After, kept apart
+	// from ThrottleFirst's so arming one leaves the other's value alone.
+	everyNRetryAfterSeconds int
 
 	requests, lists, watches, watchLists, throttled, expired atomic.Int64
 	watchListsRefused, connections                           atomic.Int64
@@ -268,7 +277,7 @@ type kind struct {
 }
 
 // stream is one open watch: the live objects waiting to be written to it and
-// whether Expire has ended it, both guarded by Server.mu; wake is signalled
+// whether Expire has ended it, both guarded by Handler.mu; wake is signalled
 // after either changes.
 type stream struct {
 	kind      *kind
@@ -448,16 +457,19 @@ func (s *Handler) ThrottleFirst(k int, retryAfter time.Duration) {
 	}
 }
 
-// ThrottleEveryN answers every N-th request (when N > 0) with 429 and
-// Retry-After, for steady chaos fault injection. Pass 0 to disable.
+// ThrottleEveryN answers every N-th resource read (when N > 0) with 429 and
+// Retry-After, for steady chaos fault injection. It counts a GET on a
+// registered kind that ThrottleFirst did not take: discovery, the access
+// review, a not-found path and any other method are in Counts.Requests and
+// not in this sequence. Pass 0 to disable; the sequence is not reset.
 func (s *Handler) ThrottleEveryN(n int64, retryAfter time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.throttleEveryN = n
 	if n > 0 {
-		s.retryAfterSeconds = int(math.Ceil(retryAfter.Seconds()))
-		if s.retryAfterSeconds < 1 {
-			s.retryAfterSeconds = 1
+		s.everyNRetryAfterSeconds = int(math.Ceil(retryAfter.Seconds()))
+		if s.everyNRetryAfterSeconds < 1 {
+			s.everyNRetryAfterSeconds = 1
 		}
 	}
 }
@@ -545,7 +557,8 @@ func parseResourcePath(path string) (parsedRoute, bool) {
 			objectName:     tail[1],
 		}, true
 	case tailNamespacedListParts:
-		if tail[0] != pathSegmentNamespaces {
+		// An empty namespace segment is no namespace, not every namespace.
+		if tail[0] != pathSegmentNamespaces || tail[1] == "" {
 			return parsedRoute{}, false
 		}
 		return parsedRoute{
@@ -555,7 +568,8 @@ func parseResourcePath(path string) (parsedRoute, bool) {
 			resourceName:   tail[2],
 		}, true
 	case tailNamespacedGetParts:
-		if tail[0] != pathSegmentNamespaces {
+		// An empty namespace segment is no namespace, not every namespace.
+		if tail[0] != pathSegmentNamespaces || tail[1] == "" {
 			return parsedRoute{}, false
 		}
 		return parsedRoute{
@@ -654,13 +668,17 @@ func (s *Handler) serveGet(res *kind, ns, resourceName, objName string, format w
 func (s *Handler) takeThrottle(w http.ResponseWriter, format wireFormat, isLive bool) bool {
 	s.mu.Lock()
 	var fire bool
+	seconds := s.retryAfterSeconds
 	if isLive && s.throttleLeft > 0 {
 		s.throttleLeft--
 		fire = true
-	} else if s.throttleEveryN > 0 && s.throttleSeq.Add(1)%s.throttleEveryN == 0 {
-		fire = true
+	} else if s.throttleEveryN > 0 {
+		s.throttleSeq++
+		if s.throttleSeq%s.throttleEveryN == 0 {
+			fire = true
+			seconds = s.everyNRetryAfterSeconds
+		}
 	}
-	seconds := s.retryAfterSeconds
 	s.mu.Unlock()
 	if !fire {
 		return false

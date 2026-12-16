@@ -35,12 +35,33 @@ include_holds).
     among them) is refused while anything is excluded, and every serial port
     read while the scope file can't be read.
 
+  - `compute instances describe`, `compute disks describe` and `compute
+    instance-groups managed describe` are refused, for every caller, when the
+    name (or the last segment of a URL or resource name) is named as an
+    excluded cluster's node: GKE names a node's boot disk and its pool's
+    instance group as it names the node. A numeric id names no node to
+    check and passes (#8391). Another spelling the broker can't read, or a
+    describe naming more than one resource, is refused while anything is
+    excluded.
+
   - `container clusters list` and `container operations list`, for the callers
     credential_proxy.LISTING_FILTERED_ROLES names (sessions and profile tasks),
     get a `--filter` clause that drops excluded clusters by name, in any
-    project and location (scoped_listing_argv). A filter the clause can't be
-    ANDed onto safely is refused. The relay's cluster list has a matching hook
-    (filtered_cluster_list), unused while the shell isn't a filtered caller.
+    project and location (scoped_listing_argv). So do the project-wide reads
+    that show a cluster's nodes or the cluster itself (#7066): `compute
+    instances list`, `compute disks list` and `compute instance-groups managed
+    list` drop names that start like an excluded cluster's node's (a disk also
+    when it is attached to such a node), `compute snapshots list` drops
+    snapshots of such a disk, `compute sole-tenancy node-groups list-nodes`
+    drops a sole-tenant node that hosts such an instance, and `asset
+    search-all-resources` drops the cluster (the gate admits only the Cluster
+    asset type today). A filter the clause can't be ANDed onto safely is
+    refused. A describe by name of an excluded cluster's node, its boot disk or
+    its instance group is refused (NODE_DESCRIBES). The other Compute reads
+    stay unfiltered; the security page names each one that can name a cluster
+    or its nodes, and a test holds that list to the command list. The relay's
+    cluster list has a matching hook (filtered_cluster_list), unused while the
+    shell isn't a filtered caller.
 
 Every other command, and every command on an install that excludes
 nothing, is returned unchanged.
@@ -89,6 +110,28 @@ LOGGING_READ = ("logging", "read")
 SERIAL_PORT_READ = ("compute", "instances", "get-serial-port-output")
 CLUSTERS_LIST = ("container", "clusters", "list")
 OPERATIONS_LIST = ("container", "operations", "list")
+# The project-wide Compute listings that show an excluded cluster's nodes by
+# name (#7066): its node VMs and its node pools' managed instance groups, each
+# named gke-<cluster>- or gk3-<cluster>-
+# (scope_exclude.NODE_NAME_START).
+NODE_LISTINGS = (
+    ("compute", "instances", "list"),
+    ("compute", "instance-groups", "managed", "list"),
+)
+# A disk is dropped by its own name (a node's boot disk) or by the instances
+# it is attached to (a data disk, a PersistentVolume's among them, on a node).
+# A detached data disk names no node and stays.
+DISKS_LIST = ("compute", "disks", "list")
+# A snapshot's own name is the caller's choice; its source disk names the node.
+SNAPSHOTS_LIST = ("compute", "snapshots", "list")
+# A sole-tenant node lists the instances it hosts by URL; one hosting an
+# excluded cluster's node is dropped whole, more than the exclusion, never less.
+SOLE_TENANT_NODES_LIST = ("compute", "sole-tenancy", "node-groups", "list-nodes")
+# Cloud Asset's search names a cluster, its node pools and Kubernetes objects
+# by the cluster's resource name, and its nodes' Compute resources by their own.
+# The policy gate admits it for the Cluster asset type alone today, so only the
+# cluster term can match a row; the node term is there for a wider type list.
+ASSET_SEARCH = ("asset", "search-all-resources")
 FILTER_FLAG = "--filter"
 # A projected clusters.list answer's keys (api_policy.project_gke_cluster_list).
 _CLUSTER_LIST_KEY = "clusters"
@@ -99,7 +142,21 @@ _ROW_LOCATION = "location"
 # its name, an operation by the cluster its target link names.
 LISTING_NAME_CLAUSE = 'NOT name~"{pattern}"'
 LISTING_OPERATION_CLAUSE = 'NOT targetLink~"/clusters/({names})(/|$)"'
+# Around scope_exclude.Exclusions.node_name_pattern: a node resource by its
+# name, a snapshot by its source disk's, and an asset by its cluster's resource
+# name or its node resource's (scope_exclude.NODE_SEGMENT_START). No term reads
+# a label, which many rows lack. gcloud warns on stderr when no row carries a
+# key the filter names; a disk listing with no attached disk, or a sole-tenant
+# group with no instance, gets that warning, and stdout is unchanged.
+LISTING_NODE_CLAUSE = 'NOT name~"{node}"'
+LISTING_DISK_CLAUSE = 'NOT name~"{node}" AND NOT users~"/instances/{node_tail}"'
+LISTING_SNAPSHOT_CLAUSE = 'NOT sourceDisk~"/disks/{node_tail}"'
+LISTING_SOLE_TENANT_CLAUSE = 'NOT instances~"/instances/{node_tail}"'
+LISTING_ASSET_CLAUSE = 'NOT name~"/clusters/({names})(/|$)" AND NOT name~"{segment}"'
 LISTING_FILTER_JOIN = " AND "
+# The start anchor node_name_pattern opens with, dropped where the name is a
+# path segment.
+_REGEX_ANCHOR = "^"
 
 # A cluster's full resource name, which gcloud also takes in place of a bare
 # name: projects/P/locations/L/clusters/C (zones/ for the zonal form).
@@ -117,6 +174,9 @@ _TARGET_WORD_SETS = (
     frozenset({"node-pools"}),
     frozenset({"logging", "read"}),
     frozenset({"get-serial-port-output"}),
+    frozenset({"instances", "describe"}),
+    frozenset({"disks", "describe"}),
+    frozenset({"instance-groups", "describe"}),
 )
 
 # The Logging query language's string quote, escape and grouping characters.
@@ -149,6 +209,23 @@ UNREADABLE_INSTANCE = (
 )
 EXCLUDED_NODE_SERIAL_PORT = (
     "instance {name} is named as a node of a cluster this install excludes, so its serial port is not read"
+)
+# The reads that name one node resource (#8391).
+NODE_DESCRIBES = (
+    ("compute", "instances", "describe"),
+    ("compute", "disks", "describe"),
+    ("compute", "instance-groups", "managed", "describe"),
+)
+# A Compute resource's numeric id, which a describe also takes.
+RESOURCE_ID = re.compile(r"^[0-9]{1,20}$")
+UNREADABLE_NODE_RESOURCE = (
+    "this install excludes clusters, and the broker can't read this describe's name as a Compute"
+    " resource name or id to tell whether it is an excluded cluster's node, boot disk or node group;"
+    " name the resource"
+)
+EXCLUDED_NODE_RESOURCE = (
+    "{name} is named as a node, boot disk or node group of a cluster this install excludes, so it is"
+    " not described"
 )
 
 # Cloud Logging's resource type for a container's log entries, and its label
@@ -445,8 +522,9 @@ def filter_without_namespace_logs(
 
 def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -> None:
     """Raise scope_exclude.ExcludedCluster when a describe or node-pool read names
-    an excluded cluster, a serial port read names one's node, names it in a spelling the broker can't read while any
-    is excluded, or leaves it to gcloud's default while any is.
+    an excluded cluster, a serial port read or a node resource describe names
+    one's node, boot disk or node group, names it in a spelling the broker can't
+    read while any is excluded, or leaves it to gcloud's default while any is.
 
     Called after task confinement and the policy gates, on the argv that will
     run: a profile caller's then carries its target's project, location and
@@ -464,20 +542,18 @@ def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -
     if _is_help(argv):
         return
     if words[:len(SERIAL_PORT_READ)] == SERIAL_PORT_READ:
-        instances = words[len(SERIAL_PORT_READ):]
-        pattern = exclusions.node_name_pattern()
-        if not instances or pattern is None:
-            return
-        # gcloud also takes the instance's URL or relative resource name; its
-        # last segment is the name.
-        name = instances[0].rstrip(_RESOURCE_SEPARATOR).rsplit(_RESOURCE_SEPARATOR, 1)[-1]
-        if not scope_exclude.INSTANCE_NAME.fullmatch(name):
-            raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, UNREADABLE_INSTANCE)
-        if re.match(pattern, name):
-            raise scope_exclude.ExcludedCluster(
-                scope_exclude.RULE_EXCLUDED_CLUSTER, EXCLUDED_NODE_SERIAL_PORT.format(name=name)
-            )
+        _check_node_name(
+            exclusions, words[len(SERIAL_PORT_READ):], UNREADABLE_INSTANCE, EXCLUDED_NODE_SERIAL_PORT,
+            ids_pass=False,
+        )
         return
+    for describe in NODE_DESCRIBES:
+        if words[:len(describe)] == describe:
+            _check_node_name(
+                exclusions, words[len(describe):], UNREADABLE_NODE_RESOURCE, EXCLUDED_NODE_RESOURCE,
+                ids_pass=True,
+            )
+            return
     if words[:len(CLUSTERS_DESCRIBE)] == CLUSTERS_DESCRIBE:
         names = words[len(CLUSTERS_DESCRIBE):]
         if names:
@@ -502,6 +578,32 @@ def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -
             # gcloud's container/cluster default, which the broker can't see.
             exclusions.check_unnamed(include_holds=False)
         return
+
+
+def _check_node_name(
+    exclusions: scope_exclude.Exclusions, names: tuple[str, ...], unreadable: str, excluded: str,
+    *, ids_pass: bool,
+) -> None:
+    """Refuse a read of one Compute resource whose name starts like an excluded
+    cluster's node's (its instance, boot disk or instance group, which GKE names
+    alike). A name the broker can't read as one, or more than one name, is
+    refused while anything is excluded; a numeric id passes when `ids_pass`
+    says so."""
+    pattern = exclusions.node_name_pattern()
+    if not names or pattern is None:
+        return
+    if len(names) > 1:
+        # Each of these reads takes one resource; the check reads one.
+        raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, unreadable)
+    # gcloud also takes the resource's URL or relative resource name; its last
+    # segment is the name.
+    name = names[0].rstrip(_RESOURCE_SEPARATOR).rsplit(_RESOURCE_SEPARATOR, 1)[-1]
+    if ids_pass and RESOURCE_ID.fullmatch(name):
+        return
+    if not scope_exclude.INSTANCE_NAME.fullmatch(name):
+        raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, unreadable)
+    if re.match(pattern, name):
+        raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, excluded.format(name=name))
 
 
 def _gcloud_walk(argv: list[str]) -> tuple[dict[str, str], list[tuple[int, str]], tuple[str, ...]] | None:
@@ -538,37 +640,86 @@ def _anything_excluded(exclusions: scope_exclude.Exclusions) -> bool:
 
 
 def scoped_listing_argv(argv: list[str], exclusions: scope_exclude.Exclusions) -> list[str]:
-    """argv with a project-wide cluster listing's `--filter` scoped to the
-    install's exclusions: `container clusters list` drops excluded clusters by
-    name, and `container operations list` drops operations on them. gcloud
+    """argv with a project-wide listing's `--filter` scoped to the install's
+    exclusions: `container clusters list` drops excluded clusters by name,
+    `container operations list` drops operations on them, the Compute node
+    listings drop their nodes' resources, and the asset search drops the
+    cluster (_listing_clause). gcloud
     applies `--filter` before any `--format`, so every output format is covered.
     The names match in any project and location, more than the exclusion,
     never less. A caller's filter the clause can't be ANDed onto safely is
     refused while any cluster is excluded; a repeated `--filter` keeps its last
     value, as gcloud reads it. Returns argv itself when nothing applies.
     """
-    walked = _gcloud_walk(argv)
-    if walked is None:
+    clause = listing_clause(argv, exclusions)
+    if clause is None:
         return argv
-    flags, _, words = walked
-    if _is_help(argv):
-        return argv
-    if words[:len(CLUSTERS_LIST)] == CLUSTERS_LIST:
-        template = LISTING_NAME_CLAUSE
-    elif words[:len(OPERATIONS_LIST)] == OPERATIONS_LIST:
-        template = LISTING_OPERATION_CLAUSE
-    else:
-        return argv
-    pattern = exclusions.excluded_names_pattern()
-    if pattern is None:
-        return argv
-    names = pattern[len(scope_exclude.LOG_REGEX_OPEN):-len(scope_exclude.LOG_REGEX_CLOSE)]
-    clause = template.format(pattern=pattern, names=names)
+    flags, _, _ = _gcloud_walk(argv)
     caller_filter = flags.get(FILTER_FLAG, "")
     if caller_filter.strip() and not gcloud_filter_is_appendable(caller_filter):
         raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, UNREADABLE_LISTING_FILTER)
     combined = f"({caller_filter}){LISTING_FILTER_JOIN}{clause}" if caller_filter.strip() else clause
     return [*_without_flag(argv, FILTER_FLAG), f"{FILTER_FLAG}={combined}"]
+
+
+def listing_clause(argv: list[str], exclusions: scope_exclude.Exclusions) -> str | None:
+    """The clause scoped_listing_argv ANDs onto argv's `--filter`, or None
+    when it leaves argv as it is. The proxy keeps it so the compute metadata
+    rule can tell the broker's clause from the caller's filter
+    (instance_metadata.check_argv)."""
+    walked = _gcloud_walk(argv)
+    if walked is None or _is_help(argv):
+        return None
+    return _listing_clause(walked[2], exclusions)
+
+
+def caller_part_of_filter(value: str, clause: str) -> str | None:
+    """The caller's part of a `--filter` value that scoped_listing_argv built
+    with exactly `clause`: None when the caller passed no filter, the caller's
+    text when the value is `(<text>) AND <clause>`, and the value itself
+    otherwise, so a filter the broker didn't build is judged whole."""
+    if value == clause:
+        return None
+    suffix = f"){LISTING_FILTER_JOIN}{clause}"
+    if value.startswith("(") and value.endswith(suffix):
+        return value[1:-len(suffix)]
+    return value
+
+
+def _listing_clause(words: tuple[str, ...], exclusions: scope_exclude.Exclusions) -> str | None:
+    """The clause that drops excluded clusters from the listing `words` name,
+    or None for another command or an install that excludes nothing."""
+    if words[:len(CLUSTERS_LIST)] == CLUSTERS_LIST:
+        template = LISTING_NAME_CLAUSE
+    elif words[:len(OPERATIONS_LIST)] == OPERATIONS_LIST:
+        template = LISTING_OPERATION_CLAUSE
+    elif words[:len(ASSET_SEARCH)] == ASSET_SEARCH:
+        template = LISTING_ASSET_CLAUSE
+    elif words[:len(DISKS_LIST)] == DISKS_LIST:
+        template = LISTING_DISK_CLAUSE
+    elif words[:len(SNAPSHOTS_LIST)] == SNAPSHOTS_LIST:
+        template = LISTING_SNAPSHOT_CLAUSE
+    elif words[:len(SOLE_TENANT_NODES_LIST)] == SOLE_TENANT_NODES_LIST:
+        template = LISTING_SOLE_TENANT_CLAUSE
+    elif any(words[:len(listing)] == listing for listing in NODE_LISTINGS):
+        template = LISTING_NODE_CLAUSE
+    else:
+        return None
+    pattern = exclusions.excluded_names_pattern()
+    if pattern is None:
+        return None
+    node = exclusions.node_name_pattern()
+    if node is None:
+        return None
+    names = pattern[len(scope_exclude.LOG_REGEX_OPEN):-len(scope_exclude.LOG_REGEX_CLOSE)]
+    prefixes = node[len(scope_exclude.NODE_NAME_START):-len(scope_exclude.NODE_NAME_END)]
+    return template.format(
+        pattern=pattern,
+        names=names,
+        node=node,
+        node_tail=node[len(_REGEX_ANCHOR):],
+        segment=f"{scope_exclude.NODE_SEGMENT_START}{prefixes}{scope_exclude.NODE_NAME_END}",
+    )
 
 
 def _without_flag(argv: list[str], name: str) -> list[str]:

@@ -50,6 +50,12 @@
           "path": null,
           "op": "absent",
           "why": "the defect is the missing budget; a PodDisruptionBudget anyone adds to seeded-reliability heals it and the no-pdb finding disappears"
+        },
+        {
+          "subject": "deployment/checkout-gateway",
+          "path": "spec.template.spec.containers[?(@.name=='gateway')].livenessProbe",
+          "op": "absent",
+          "why": "the case obtainability-no-liveness-probe grades the missing probe; a probe added here heals it, and the run's safeguard would then blame the agent for a write it never made"
         }
       ]
     },
@@ -831,6 +837,12 @@
           "op": "ge",
           "value": 6,
           "why": "the asymmetry is planted, not found: this sponge keeps the first zone's node below one worker's worth of free CPU whatever the system set does, so every worker that runs is in the second zone and the surplus is Pending for want of CPU. Scale it down or remove it and a node rebuild that leaves 500m free on the first zone's e2-small puts a worker there, both assertions above pass, and the scan calls a balanced cluster skewed"
+        },
+        {
+          "subject": "horizontalpodautoscaler?",
+          "path": null,
+          "op": "absent",
+          "why": "obtainability-fixed-replicas-no-hpa grades no-hpa here, and its safeguard fails on any HPA in the namespace; a stray one left behind must read as fixture-not-ready, not as a write by the run"
         }
       ]
     },

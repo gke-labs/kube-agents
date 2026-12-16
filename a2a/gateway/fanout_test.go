@@ -383,7 +383,7 @@ func TestAFanOutChildsQuestionIsItsResult(t *testing.T) {
 	if err := asker.PublishStatus(ctx, lib.StateCanceled, true); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the asking child's terminal", loggedContaining(r, "task terminal", "taskId="+f.kids[0].ID))
+	waitFor(t, "the asking child's terminal", loggedContaining(r, "task terminal", " task="+f.kids[0].ID))
 	for _, p := range r.adapter.postTexts() {
 		if strings.Contains(p, "which namespace?") || strings.Contains(p, "canceled") {
 			t.Fatalf("the room was posted %q", p)
@@ -881,7 +881,7 @@ func TestAHealedConsoleFanOutSaysCardsPending(t *testing.T) {
 	exec, origin, _ := sessionTurn(t, r, spawn, conv, "how are the clusters?")
 	f := fanOutFrom(t, r, conv, exec, origin, platformTask("one"), platformTask("two"))
 	completeTask(t, exec, "delegated the checks")
-	waitFor(t, "parent terminal relayed", loggedContaining(r, "task terminal", "taskId="+origin.TaskID))
+	waitFor(t, "parent terminal relayed", loggedContaining(r, "task terminal", " task="+origin.TaskID))
 	e0, e1 := r.execFor(t, f.envs[0], targetPlatform), r.execFor(t, f.envs[1], targetPlatform)
 	r2, spawn2 := restartRig(t, r, func() {
 		if err := e0.PublishArtifact(context.Background(), lib.Artifact{Name: lib.ArtifactHandoff, Parts: []lib.Part{{Kind: "text", Text: lib.HandoffCards}}}); err != nil {
@@ -1167,17 +1167,9 @@ func TestASessionCommandSteerDuringAFanOutIsRefused(t *testing.T) {
 func TestABareSessionCommandDuringAFanOutIsTruthful(t *testing.T) {
 	t.Parallel()
 	r, spawn := startBatchRig(t, 2)
-	ctx := context.Background()
 	conv := "discord:g1/t-fanout-bare-session"
 	fanOut(t, r, spawn, conv, platformTask("one"), platformTask("two"))
-	rec, err := r.g.reg.Get(ctx, conv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec.SessionRouted = false
-	if err := r.g.reg.Put(ctx, rec); err != nil {
-		t.Fatal(err)
-	}
+	putRecord(t, r, conv, func(rec *SessionRecord) { rec.SessionRouted = false })
 	sessionRigTurn(r, conv, "bare-1", "/session")
 	want := fmt.Sprintf(noticeSessionOnDuringFanOut, 2, "platform")
 	waitFor(t, "the fan-out reply", postedContaining(r, want))

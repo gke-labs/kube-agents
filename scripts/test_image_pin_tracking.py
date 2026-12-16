@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import http.client
 import io
 import json
 import os
@@ -37,21 +38,24 @@ REFRESH_DOC = REPO_ROOT / "docs" / "pull-request-workflow.md"
 REPO = "example-org/widget"
 NOW = datetime.datetime(2026, 12, 7, 6, 40, tzinfo=datetime.timezone.utc)
 CADENCE = 30
+DIGEST = "sha256:" + "a" * 64
 OWNERSHIP = (
     "| Area | Paths | Primary | Backup |\n| --- | --- | --- | --- |\n"
     "| Container images and runtime assets | `deploy/`, `images.json` | octo-owner | other |\n"
 )
 
 
-def image(name, tag):
-    return {"name": name, "origin": "third-party", "repository": f"reg.example/{name}", "tag": tag}
+def image(name, tag, origin="third-party"):
+    return {"name": name, "origin": origin, "repository": f"reg.example/{name}", "tag": tag}
 
 
-def row(name, pin, age=100, patch=None, line=None, moved=None, failed=False):
+def row(name, pin, age=100, patch=None, line=None, moved=None, failed=False, origin="third-party", digest_pinned=False):
     """One row of the report, as `image_pin_report.assess` gives it."""
     return {
         "name": name,
+        "origin": origin,
         "pin": pin,
+        "digest_pinned": digest_pinned,
         "age_days": age,
         "over_cadence": age is not None and age > CADENCE,
         "newer_patch": patch,
@@ -66,10 +70,13 @@ def http_error(code):
 
 
 class Answer:
-    def __init__(self, value):
+    def __init__(self, value, read_error=None):
         self.raw = json.dumps(value).encode()
+        self.read_error = read_error
 
     def read(self):
+        if self.read_error is not None:
+            raise self.read_error
         return self.raw
 
     def __enter__(self):
@@ -81,10 +88,11 @@ class Answer:
 
 class FakeGitHub:
     """The issues of one repository in memory. `calls` holds each request; `fail` holds the
-    errors that a request gets before it is done, by (method, path)."""
+    errors that a request gets before it is done, by (method, path); `fail_read` holds the
+    errors that `response.read()` raises after the request is done."""
 
     def __init__(self):
-        self.issues, self.calls, self.fail = [], [], {}
+        self.issues, self.calls, self.fail, self.fail_read = [], [], {}, {}
         self.comments, self.labels = {}, []
 
     def add(self, number, state="open", body="<!-- image-pin-tracking due=a -->\n", labels=(tracking.LABEL,), pull=False):
@@ -114,7 +122,8 @@ class FakeGitHub:
         if method == "POST" and url.path == f"{prefix}/issues":
             issue = self.add(len(self.issues) + 100, body=payload["body"], labels=payload["labels"])
             issue.update(title=payload["title"], assignees=payload.get("assignees", []))
-            return Answer(issue)
+            read_errors = self.fail_read.get((method, url.path))
+            return Answer(issue, read_error=read_errors.pop(0) if read_errors else None)
         number = int(url.path.removeprefix(f"{prefix}/issues/").split("/")[0])
         issue = next(i for i in self.issues if i["number"] == number)
         if method == "POST" and url.path.endswith("/comments"):
@@ -135,7 +144,13 @@ class TrackingCase(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        images = [image("alpha", "1.0.0"), image("beta", "2.0.0"), image("gamma", "stable")]
+        images = [
+            image("alpha", "1.0.0"),
+            image("beta", "2.0.0"),
+            image("gamma", "stable"),
+            image("base", f"3.0.0@{DIGEST}", origin="build-time"),
+            image("slim", f"3.14-slim@{DIGEST}", origin="build-time"),
+        ]
         (self.root / "images.json").write_text(json.dumps({"images": images}, indent=2), encoding="utf-8")
         (self.root / "docs").mkdir()
         (self.root / "docs" / "ownership.md").write_text(OWNERSHIP, encoding="utf-8")
@@ -175,10 +190,15 @@ class ActionTest(TrackingCase):
     def test_the_text_of_the_issue(self):
         self.run_tracking(self.data(self.alpha, self.beta, self.gamma_failed))
         body = self.github.issues[0]["body"]
-        self.assertIn("older than 30 days, with a newer version or digest upstream", body)
+        self.assertIn(
+            "older than 30 days, with a newer version or digest upstream, "
+            "or at any age a `build-time` pin whose tag has a new digest.",
+            body,
+        )
         self.assertIn("| `alpha` | `1.0.0` | 100 | `1.0.4` | `1.1.0` | — |", body)
         self.assertIn("| `beta` | `2.0.0` | 45 | — | — | **new digest** |", body)
-        self.assertIn("Not checked in this run: `gamma`. For each, a registry read failed on a pin that is older than 30 days", body)
+        self.assertIn("Not checked in this run: `gamma`. For each, the pin is older than 30 days and a registry read failed or the pin is a "
+            "platform digest, the report could not compare the digest of a `build-time` pin, or git gave no age.", body)
         self.assertIn(f"[`docs/pull-request-workflow.md`](https://github.com/{REPO}/blob/main/docs/pull-request-workflow.md)", body)
         self.assertIn(f"(https://github.com/{REPO}/actions/workflows/image-pin-report.yml)", body)
         self.assertIn("This text is the state of 2026-12-07.", body)
@@ -232,7 +252,7 @@ class ActionTest(TrackingCase):
         self.assertIn("Not checked in this run: `gamma`", issue["body"])
         # The text says why the issue is open with no due pin, and when it closes.
         self.assertIn("so the issue stays open while one is in this line", issue["body"])
-        self.assertIn("closes it when the report could check each old pin and finds none that is due", issue["body"])
+        self.assertIn("closes it when the report finds no pin that is due and none that is not checked", issue["body"])
         self.assertEqual(self.github.comments, {})
         # With no issue, a pin that is only not checked opens none.
         self.github.issues.clear()
@@ -264,6 +284,78 @@ class ActionTest(TrackingCase):
         self.assertIn("Not checked in this run: `alpha`.", issue["body"])
         # A pin with no age and nothing newer upstream is current: it is not in the data.
         self.assertEqual(json.loads(self.data(row("alpha", "1.0.0", age=None)))["pins"], [])
+
+    def base(self, **fields):
+        """The build-time pin of the checkout, by digest and inside the cadence."""
+        return row("base", "3.0.0", **{"age": 10, "origin": "build-time", "digest_pinned": True, **fields})
+
+    def test_a_build_time_pin_with_a_new_digest_inside_the_cadence_opens_the_issue(self):
+        code, out, _ = self.run_tracking(self.data(self.base(moved=True)))
+        self.assertEqual(code, 0)
+        self.assertIn("open     the tracking issue (1 due, 0 not checked, assignee octo-owner)", out)
+        body = self.github.issues[0]["body"]
+        self.assertIn("| `base` | `3.0.0` | 10 | — | — | **new digest** |", body)
+        self.assertEqual(tracking.marker_names(body), ["base"])
+
+    def test_the_issue_names_a_release_tag_with_a_new_digest(self):
+        # `beta` (2.0.0) and `base` (3.0.0) are release tags with a new digest; `alpha` has a newer version only.
+        self.run_tracking(self.data(self.alpha, self.beta, self.base(moved=True)))
+        body = self.github.issues[0]["body"]
+        line = report.RELEASE_TAG_MOVED.format(names="`base`, `beta`")
+        # A blank line on each side: with none above, the line is one more row of the table.
+        self.assertIn(f"| `beta` | `2.0.0` | 45 | — | — | **new digest** |\n\n{line}\n\n## Steps", body)
+
+    def test_the_release_tag_line_is_above_the_pins_that_are_not_checked(self):
+        self.run_tracking(self.data(self.beta, self.gamma_failed))
+        body = self.github.issues[0]["body"]
+        line = report.RELEASE_TAG_MOVED.format(names="`beta`")
+        self.assertIn(f"|\n\n{line}\n\nNot checked in this run: `gamma`.", body)
+        self.assertIn("in this line.\n\n## Steps", body)
+
+    def test_the_issue_has_no_release_tag_line_with_no_new_digest_and_for_a_tag_that_names_no_release(self):
+        # `slim` (3.14-slim) is a tag that upstream builds again: its new digest is a usual refresh.
+        slim = row("slim", "3.14-slim", age=10, origin="build-time", digest_pinned=True, moved=True)
+        self.run_tracking(self.data(self.alpha, slim))
+        body = self.github.issues[0]["body"]
+        self.assertIn("| `slim` | `3.14-slim` | 10 | — | — | **new digest** |", body)
+        self.assertNotIn("A release tag has a new digest", body)
+
+    def test_a_build_time_pin_with_a_new_digest_on_the_day_of_its_pin_is_due(self):
+        code, out, _ = self.run_tracking(self.data(self.base(moved=True, age=0)))
+        self.assertEqual(code, 0)
+        self.assertIn("open     the tracking issue (1 due, 0 not checked", out)
+        self.assertIn("| `base` | `3.0.0` | 0 | — | — | **new digest** |", self.github.issues[0]["body"])
+
+    def test_a_build_time_pin_with_a_new_digest_and_no_age_is_due(self):
+        self.run_tracking(self.data(self.base(moved=True, age=None)))
+        self.assertIn("| `base` | `3.0.0` | not known | — | — | **new digest** |", self.github.issues[0]["body"])
+
+    def test_a_build_time_pin_whose_digest_read_failed_inside_the_cadence_is_not_checked(self):
+        issue = self.github.add(7)
+        code, out, _ = self.run_tracking(self.data(self.base(failed=True)))
+        self.assertEqual((code, issue["state"]), (0, "open"))
+        self.assertIn("update   #7 (0 due, 1 not checked)", out)
+        self.assertIn("Not checked in this run: `base`.", issue["body"])
+
+    def test_a_pin_inside_the_cadence_is_in_the_data_only_for_the_digest_of_a_build_time_pin(self):
+        # The report leaves these out; data that holds one is of another form.
+        self.assertEqual(json.loads(self.data(row("beta", "2.0.0", age=10, moved=True)))["pins"], [])
+        self.assertEqual(json.loads(self.data(self.base(patch="3.0.1", moved=False)))["pins"], [])
+        self.assertEqual(json.loads(self.data(self.base(moved=False)))["pins"], [])
+        good = json.loads(self.data(self.base(moved=True)))
+        (pin,) = good["pins"]
+        cases = {
+            "a third-party pin with a new digest": {"name": "beta", "pin": "2.0.0"},
+            "a build-time pin with a newer version only": {"digest_moved": False, "newer_patch": "3.0.1"},
+            "a build-time pin with the same digest": {"digest_moved": False},
+            "a not-checked build-time pin with the same digest": {"digest_moved": False, "not_checked": True},
+            "a not-checked build-time pin with a new digest": {"not_checked": True},
+        }
+        for name, fields in cases.items():
+            code, _, err = self.run_tracking(json.dumps({**good, "pins": [{**pin, **fields}]}))
+            self.assertEqual(code, 1, name)
+            self.assertIn("the run stopped, nothing written", err, name)
+        self.assertEqual(self.github.calls, [])
 
     def test_the_last_marker_of_a_text_is_the_one_that_counts(self):
         body = "a person pasted this:\n<!-- image-pin-tracking due=old -->\ntext\n<!-- image-pin-tracking due=alpha,beta -->\n"
@@ -451,7 +543,12 @@ class GuardTest(TrackingCase):
     def test_the_request_that_opens_the_issue_is_sent_one_time_only(self):
         # After a server error or a lost answer GitHub possibly made the issue: no second request.
         path = f"/repos/{REPO}/issues"
-        for error in (http_error(502), urllib.error.URLError("the answer is lost")):
+        for error in (
+            http_error(502),
+            urllib.error.URLError("the answer is lost"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            http.client.IncompleteRead(b"partial"),
+        ):
             self.github.calls.clear()
             self.github.fail[("POST", path)] = [error]
             code, _, err = self.run_tracking(self.data(self.alpha))
@@ -460,6 +557,20 @@ class GuardTest(TrackingCase):
             self.assertEqual([call[:2] for call in self.github.calls if call[0] == "POST"],
                              [("POST", f"/repos/{REPO}/labels"), ("POST", path)])
         self.assertEqual(self.github.issues, [])
+
+        for read_error in (
+            http.client.IncompleteRead(b"partial"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            ConnectionResetError("Connection reset by peer"),
+        ):
+            self.github = FakeGitHub()
+            self.github.fail_read[("POST", path)] = [read_error]
+            code, _, err = self.run_tracking(self.data(self.alpha))
+            self.assertEqual(code, 1)
+            self.assertIn("the run stopped", err)
+            self.assertEqual(len(self.github.issues), 1)
+            self.assertEqual([call[:2] for call in self.github.calls if call[0] == "POST"],
+                             [("POST", f"/repos/{REPO}/labels"), ("POST", path)])
 
     def test_an_assignee_that_github_refuses_gives_an_issue_with_no_assignee(self):
         self.github.fail[("POST", f"/repos/{REPO}/issues")] = [http_error(422)]
@@ -548,7 +659,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.jobs["dry-run"]["permissions"], {"contents": "read", "issues": "read"})
         self.assertEqual(self.jobs["track"]["permissions"], {"contents": "read", "issues": "write"})
 
-    def test_only_the_two_tracking_jobs_hold_the_token_and_they_run_the_tracking_script_only(self):
+    def test_the_report_job_holds_no_token_and_the_two_tracking_jobs_run_the_tracking_script_only(self):
         # The job that installs `crane` and reads the registries has no token; the jobs with
         # the token run one line each, and it is not the report.
         self.assertNotIn("secrets.", json.dumps(self.jobs["report"]))
@@ -588,11 +699,13 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn("ref", checkout("report"))
 
     def test_the_runs_that_write_share_one_group_and_a_dry_run_has_its_own(self):
+        # A dispatch that writes for the tool pin issues is in the group of the runs that
+        # write, also with `dry_run` on: test_tool_pin_issues.py holds that part.
         concurrency = self.document["concurrency"]
         self.assertEqual(
             concurrency["group"],
             "${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run "
-            "&& github.run_id || 'write' }}",
+            "&& inputs.tool_pin_issues != 'write' && github.run_id || 'write' }}",
         )
         self.assertIs(concurrency["cancel-in-progress"], False)
 

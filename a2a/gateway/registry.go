@@ -180,6 +180,13 @@ type SessionRecord struct {
 	// session-routed addressees rotate per incarnation. Bounded; the
 	// stream's retention is the real horizon.
 	Tasks []TaskRef `json:"tasks,omitempty"`
+	// Owner is the person a console conversation belongs to (#9208): the
+	// verified requester of its first turn, written once and never changed.
+	// Only the owner's turns are taken on it, and only the owner reads it
+	// through the console read route. Nil on every other conversation and
+	// on a console conversation opened without a verified login, which the
+	// read route lists to nobody.
+	Owner *TaskRequester `json:"owner,omitempty"`
 	// SessionAuthors is everyone whose text was published to the
 	// incarnation SessionAuthorsFor names: each turn's requester and each
 	// steer author, stored as TaskRequester (hashed, never the id),
@@ -197,6 +204,18 @@ type SessionRecord struct {
 	SessionAuthorsFor     string          `json:"sessionAuthorsFor,omitempty"`
 	SessionAuthorsUnknown bool            `json:"sessionAuthorsUnknown,omitempty"`
 	SessionAuthorsSince   time.Time       `json:"sessionAuthorsSince,omitzero"`
+	// SessionTier is what the incarnation named by SessionTierFor holds
+	// working state from, stamped while the tier-identity switch is on
+	// (Config.TierIdentity, #9693): a person's turn stamps its tier, or
+	// sessionTierUncredentialed for a turn without a session turn
+	// credential, and a wake keeps its parent's (startWake carries it to a
+	// fresh incarnation). A pod keeps its working state from one turn to
+	// the next, so a turn that would stamp anything else, or one on an
+	// unstamped incarnation, starts a fresh pod rather than reuse it
+	// (sessionPodTierFits). A turn while the switch is off clears it.
+	// Older gateways ignore both fields.
+	SessionTier    string `json:"sessionTier,omitempty"`
+	SessionTierFor string `json:"sessionTierFor,omitempty"`
 	// CardStop is the card-stop control in flight on this conversation, nil
 	// when there is none (cardstop.go). Not ActiveTask and not in Tasks: the
 	// control is the gateway's own errand for a stop, not a turn, so it
@@ -721,13 +740,16 @@ type TaskRef struct {
 	// what bounds an older ask's hold on the Agent Session (sessionMark).
 	NotifyKeys []string  `json:"notifyKeys,omitempty"`
 	MarkedAt   time.Time `json:"markedAt,omitzero"`
-	// CardsPending, on a console chain's root entry, records that a task of
-	// the chain handed work to kanban cards (lib.ArtifactHandoff) and the
-	// chain's end has not been framed yet: the end's terminal frame tells the
-	// console client to wait for the cards' reports (consoleFrame), and
-	// takes the mark. On the record, beside CardsAnswer, so several children
-	// can set it, the chain's end takes it once, and a gateway restarted in
-	// between still frames the end with it. False otherwise.
+	// CardsPending, on the root entry of a console chain or of one whose
+	// backend takes the mark (HandOffObserver, the inject door), records
+	// that a task of the chain handed work to kanban cards
+	// (lib.ArtifactHandoff) and the chain's end has not been told yet: the
+	// console's terminal frame tells its client to wait for the cards'
+	// reports (consoleFrame), the inject door marks the terminal entry
+	// (observeTaskTerminal), and either takes the mark. On the record,
+	// beside CardsAnswer, so several children can set it, the chain's end
+	// takes it once, and a gateway restarted in between still tells the end
+	// with it. False otherwise.
 	CardsPending bool `json:"cardsPending,omitempty"`
 	// BatchSize, on a turn whose delegate request was a batch of two or
 	// more, is how many children the batch asked for. It is written in one
@@ -982,7 +1004,8 @@ func (ref *TaskRef) clearBatchText() {
 	ref.BatchEnd = &end
 }
 
-// markCardsPending marks a console chain's root (CardsPending).
+// markCardsPending marks a chain's root (CardsPending): a console chain's,
+// or one whose backend takes the mark (Gateway.observesHandOffs).
 func (rec *SessionRecord) markCardsPending(rootID string) {
 	for i := range rec.Tasks {
 		if rec.Tasks[i].ID == rootID {
@@ -1243,6 +1266,31 @@ func (rec *SessionRecord) TaskRefFor(taskID string) (TaskRef, bool) {
 		}
 	}
 	return TaskRef{}, false
+}
+
+// correlationFor is the correlation id the record holds for taskID, for a
+// log line: the card-stop control's, the active task's or the history
+// entry's. It is "" for a task the record does not hold, and for an entry
+// written before the id was recorded. The value is the gateway's own, never
+// one an inbound envelope carried.
+func (rec *SessionRecord) correlationFor(taskID string) string {
+	if run := rec.CardStop; run != nil && run.TaskID == taskID {
+		return run.CorrelationID
+	}
+	if active := rec.ActiveTask; active != nil && active.TaskID == taskID {
+		return active.CorrelationID
+	}
+	return correlationIn(rec.Tasks, taskID)
+}
+
+// correlationIn is the correlation id entries holds for taskID, or "".
+func correlationIn(entries []TaskRef, taskID string) string {
+	for _, ref := range entries {
+		if ref.ID == taskID {
+			return ref.CorrelationID
+		}
+	}
+	return ""
 }
 
 // observedAs is the task id the adapter's observers know taskID by, and
@@ -2139,6 +2187,45 @@ func (r *Registry) DropWarmClaim(ctx context.Context, pod string) error {
 // Returning false halts the scan early without error.
 type SessionCallback func(rec *SessionRecord) (bool, error)
 
+// listSessionKeys reads every session record's key (listKeysDrained).
+func listSessionKeys(ctx context.Context, kv jetstream.KeyValue) ([]string, error) {
+	return listKeysDrained(ctx, func(lctx context.Context) (jetstream.KeyLister, error) {
+		return kv.ListKeysFiltered(lctx, sessionRecordKeys)
+	})
+}
+
+// listKeysDrained reads every key list starts listing. The listing runs under
+// a child context, cancelled when the read stops, and the channel is drained
+// to its close. The bucket's key lister checks the context before each send on
+// its buffered channel (256), but not during the send, so a read that stopped
+// with more keys to come than the channel holds would leave that goroutine
+// blocked on the send for the life of the process (#8810). Stop only
+// unsubscribes the watcher, so it does not free it. listReportKeys does the
+// same for the report prune's capped read.
+func listKeysDrained(ctx context.Context, list func(context.Context) (jetstream.KeyLister, error)) ([]string, error) {
+	lctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	lister, err := list(lctx)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for key := range lister.Keys() {
+		if ctx.Err() != nil {
+			break
+		}
+		keys = append(keys, key)
+	}
+	cancel()
+	_ = lister.Stop()
+	for range lister.Keys() {
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
 // ScanSessions streams session records via a callback, starting from the given cursor.
 // It supports cursor resumption across passes: keys are sorted lexicographically,
 // and when cursor is non-empty, records with keys <= cursor are skipped.
@@ -2150,20 +2237,12 @@ func (r *Registry) ScanSessions(ctx context.Context, cursor string, cb SessionCa
 	if err != nil {
 		return "", false, err
 	}
-	lister, err := kv.ListKeysFiltered(ctx, "sessions.>")
+	keys, err := listSessionKeys(ctx, kv)
 	if err != nil {
-		return "", false, err
-	}
-	defer func() {
-		_ = lister.Stop()
-	}()
-
-	var keys []string
-	for key := range lister.Keys() {
 		if ctx.Err() != nil {
 			return cursor, false, ctx.Err()
 		}
-		keys = append(keys, key)
+		return "", false, err
 	}
 	sort.Strings(keys)
 

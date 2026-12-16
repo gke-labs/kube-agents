@@ -13,9 +13,10 @@ BAD_SKILLS := $(wildcard agents/*/defaults/skills/*)
 # GOLANG_VERSION is the one tag among them: a mirrored golang copy is frozen at
 # one patch, and the builder stages run with GOTOOLCHAIN=local, so when a `go`
 # directive moves past that patch, a rebuild needs a tag that names a newer one.
-# The default tag names a patch, so a mirror needs a fresh
-# `make mirror-images INCLUDE=build-time` after a Go bump, and a build with an
-# older GOLANG_VERSION does not have the fixes of that patch.
+# The default names a patch and the digest of its image, so a mirror needs a
+# fresh `make mirror-images INCLUDE=build-time` after a Go bump or a refresh of
+# the digest, and a build with an older GOLANG_VERSION does not have the fixes
+# of that patch. A value passed here can be a tag alone.
 # Each list holds it where its Dockerfile declares the arg. It counts from the
 # make command line only: the golang image exports an environment variable of
 # the same name (a bare version, no `-alpine`), and a build inside such a

@@ -49,10 +49,11 @@ const projectRecallMaxRecords = 10
 
 // The identity rule's refusals (projectRecallRefusal).
 const (
-	projectRecallNoPlanner    = "no-planner-configured"
-	projectRecallNoProfile    = "no-profile"
-	projectRecallNotPlanner   = "not-the-planner"
-	projectRecallNoCredential = "no-task-credential" // #nosec G101 -- a refusal reason's name, not a credential
+	projectRecallNoPlanner     = "no-planner-configured"
+	projectRecallNoProfile     = "no-profile"
+	projectRecallNotPlanner    = "not-the-planner"
+	projectRecallNoCredential  = "no-task-credential" // #nosec G101 -- a refusal reason's name, not a credential
+	projectRecallBelowSchedule = "child-below-a-schedule"
 )
 
 // The source check's refusals beyond the ones a source's own grammar names
@@ -69,8 +70,12 @@ const (
 // does. The recall runs only for a task the gateway itself dispatched to the
 // configured planner, exactly (planner is A2A_PROJECT_PLANNER_PROFILE,
 // stripped; profile is the route the gateway resolved), carrying the grant
-// the gateway minted for it. Every other case refuses, the default included.
-func projectRecallRefusal(planner, profile string, credential bool) string {
+// the gateway minted for it, and never for a child delegated below a
+// schedule (scheduledChild, taskStart.scheduledChild): a scheduled parent
+// gets no records through a planner child. The planner's own scheduled run
+// is the root of its chain, not a child, and recalls. Every other case
+// refuses, the default included.
+func projectRecallRefusal(planner, profile string, credential, scheduledChild bool) string {
 	planner = strings.TrimSpace(planner)
 	switch {
 	case planner == "":
@@ -81,6 +86,8 @@ func projectRecallRefusal(planner, profile string, credential bool) string {
 		return projectRecallNotPlanner
 	case !credential:
 		return projectRecallNoCredential
+	case scheduledChild:
+		return projectRecallBelowSchedule
 	}
 	return ""
 }
@@ -246,12 +253,12 @@ func (g *Gateway) projectRecallQuery(ctx context.Context, req memory.ProjectQuer
 // profile at taskScope and tier with the question text, or nothing. credential says
 // the gateway minted the task's grant. It never fails the task: every refusal, error
 // and empty answer returns no part, logged by name and count alone.
-func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string, taskScope capability.Scope, tier capability.Tier, text string, credential bool) []lib.Part {
-	if why := projectRecallRefusal(g.cfg.ProjectPlannerProfile, profile, credential); why != "" {
+func (g *Gateway) projectRecallParts(ctx context.Context, taskID, correlationID, profile string, taskScope capability.Scope, tier capability.Tier, text string, credential, scheduledChild bool) []lib.Part {
+	if why := projectRecallRefusal(g.cfg.ProjectPlannerProfile, profile, credential, scheduledChild); why != "" {
 		// The common case, every task to any other profile, logs nothing;
 		// only a planner task refused for another reason is worth a line.
 		if why != projectRecallNoPlanner && why != projectRecallNotPlanner {
-			g.log.Info("project recall refused", "taskId", taskID, "reason", why)
+			g.log.Info("project recall refused", lib.LogKeyTask, taskID, correlationAttr(correlationID), "reason", why)
 		}
 		return nil
 	}
@@ -260,7 +267,7 @@ func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string
 		return nil
 	}
 	if until := g.projectRecallPausedUntil.Load(); until != 0 && time.Now().UnixNano() < until {
-		g.log.Info("project recall skipped; the curator missed its last deadline", "taskId", taskID)
+		g.log.Info("project recall skipped; the curator missed its last deadline", lib.LogKeyTask, taskID, correlationAttr(correlationID))
 		return nil
 	}
 	query = fitProjectQuery(query)
@@ -275,10 +282,10 @@ func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string
 		if reason == "timeout" || reason == "no-responders" {
 			g.projectRecallPausedUntil.Store(time.Now().Add(projectRecallCooldown).UnixNano())
 		}
-		g.log.Warn("project recall failed; the task starts without it", "taskId", taskID, "reason", reason)
+		g.log.Warn("project recall failed; the task starts without it", lib.LogKeyTask, taskID, correlationAttr(correlationID), "reason", reason)
 		return nil
 	case resp.Error != "":
-		g.log.Warn("project recall failed; the task starts without it", "taskId", taskID, "reason", "error-reply")
+		g.log.Warn("project recall failed; the task starts without it", lib.LogKeyTask, taskID, correlationAttr(correlationID), "reason", "error-reply")
 		return nil
 	case resp.Backend != "hindsight":
 		return nil
@@ -300,7 +307,7 @@ func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string
 	// managed and project are the lists' lengths, so an install whose lists
 	// are missing or unmounted reads as zero, not as every repository refused
 	// at random.
-	logArgs := []any{"taskId", taskID, "results", len(resp.Results), "kept", len(kept), "managed", len(asker.managed), "project", len(asker.project)}
+	logArgs := []any{lib.LogKeyTask, taskID, correlationAttr(correlationID), "results", len(resp.Results), "kept", len(kept), "managed", len(asker.managed), "project", len(asker.project)}
 	for _, name := range slices.Sorted(maps.Keys(refused)) {
 		logArgs = append(logArgs, "refused."+name, refused[name])
 	}

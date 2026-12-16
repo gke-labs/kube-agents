@@ -346,6 +346,8 @@ spec:
       - ServerSideApply=true
 ```
 
+With the [preview](/kube-agents/reference/preview-features/) `platformAgent.security.tierIdentity: Enabled`, the built-in `Tier` resources carry read rules, and the `kube-agents-tier-permissions` admission policy checks every write or delete of them. The identity that applies the chart (the Argo CD application controller, or Config Sync's reconciler) then needs `escalate` on clusterroles. An offline render can't look up the installed `Tier` CRD, so apply `crds/` before turning the switch on.
+
 ### Rotating the sandbox SSH keypair
 
 Neither `<name>-shell` nor `<name>-gateway` reloads the sandbox SSH keypair from its mounted Secret volume while running. In `<name>-shell`, `entrypoint.sh` copies `/etc/ssh-authorized/authorized_keys` into `/home/agent/.ssh/authorized_keys` and `/home/hermes/.ssh/authorized_keys` once before starting `sshd`. In `<name>-gateway`, the `sandbox-ssh-key` init container copies `SANDBOX_SSH_PRIVATE_KEY` to `/etc/sandbox-ssh/id_ed25519` once at pod startup.

@@ -15,7 +15,7 @@ the build id (the test that keeps the loop from being simplified back into a
 stream); FAILURE prints the log and exits non-zero; a `describe` call that
 errors is polled again rather than failing the run; the region the worker
 pool needs reaches every call; a build that ended failed on BuildKit's
-"flightcontrol: exceeded retry timeout" (#3911) is submitted once more; one
+"flightcontrol: exceeded retry timeout" (#3911) is submitted up to three more times, each after a longer backoff; one
 that ended failed on a registry "429 Too Many Requests" (#7033) is submitted up
 to twice more, each after a backoff; the two budgets are counted apart; and no
 other failure is resubmitted.
@@ -23,6 +23,7 @@ other failure is resubmitted.
 
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import time
@@ -49,6 +50,13 @@ _RATE_LIMIT_LOG_LINE = (
     "429 Too Many Requests"
 )
 _RATE_LIMIT_WARNING = "#7033"
+# The platform image's verify step prints this whenever it runs
+# (deploy/docker/plugins/verify_scheduler_failure_line.py): the phrase, on a
+# line that is not an error (#9211).
+_SCHEDULER_OK_LINE = (
+    "Step #2 - \"platform\":   ok   the scheduler's line for 'HTTP 429 Too Many Requests' "
+    "still says 'failed: provider rate limit'"
+)
 
 # Answers `builds submit` with the id and URL the real --format prints, one
 # tab between (the Nth submit gets _BUILD_ID + N - 1, so the second is
@@ -74,7 +82,7 @@ case "$1 $2" in
     n="$(grep -c '^builds log' "${{GCLOUD_CALLS}}")"
     IFS='|' read -r -a lines <<< "${{GCLOUD_LOG_LINE:-{_LOG_LINE}}}"
     [ "${{n}}" -gt "${{#lines[@]}}" ] && n="${{#lines[@]}}"
-    echo "${{lines[$((n - 1))]}}"; exit 0 ;;
+    printf '%b\\n' "${{lines[$((n - 1))]}}"; exit 0 ;;
 esac
 exit 0
 """
@@ -117,7 +125,8 @@ class CiDeployImageBuildTest(unittest.TestCase):
     # A test that reaches a terminal status never waits on the cap, so the
     # default only has to outlast a slow runner: at 2 s, a loaded runner hit it
     # after two ERR polls and failed "ERR ERR SUCCESS". The cap test passes 1.
-    def _run(self, describe_sequence, cap_seconds=60, region_args="", max_errors=20, log_line=_LOG_LINE, backoff_seconds=0):
+    def _run(self, describe_sequence, cap_seconds=60, region_args="", max_errors=20, log_line=_LOG_LINE, backoff_seconds=0,
+             flightcontrol_backoff_seconds=0):
         script = "\n".join(
             [
                 "set -euo pipefail",
@@ -151,6 +160,8 @@ class CiDeployImageBuildTest(unittest.TestCase):
             "CI_BUILD_DESCRIBE_MAX_CONSECUTIVE_ERRORS": str(max_errors),
             # The real backoff is 300 s; the tests do not wait on it.
             "CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS": str(backoff_seconds),
+            # The real flightcontrol backoff is 60 s times the resubmit's number.
+            "CI_BUILD_FLIGHTCONTROL_BACKOFF_SECONDS": str(flightcontrol_backoff_seconds),
         }
         return subprocess.run(
             ["bash", "-c", script], capture_output=True, text=True, env=env, timeout=120,
@@ -235,26 +246,69 @@ class CiDeployImageBuildTest(unittest.TestCase):
         warning = [ln for ln in result.stderr.splitlines() if ln.startswith("WARNING:") and _RETRY_WARNING in ln]
         self.assertEqual(len(warning), 1, result.stderr)
         self.assertIn(_BUILD_ID, warning[0], "the warning names the build that failed")
-        self.assertIn("resubmit 1 of 1", warning[0])
+        self.assertIn("resubmit 1 of 3", warning[0])
+        self.assertIn("in 0s", warning[0], "the warning says how long it waits")
         # The second build is the one polled to SUCCESS.
         self.assertIn(_RETRY_BUILD_ID, result.stdout)
         self.assertIn(_RETRY_BUILD_ID, self._calls("builds describe")[-1])
         self.assertEqual(self._calls("builds cancel"), [], "a build that ended needs no cancel")
 
-    def test_a_second_flightcontrol_failure_fails_the_run(self):
+    def test_a_flightcontrol_failure_that_repeats_twice_still_builds_on_the_third_resubmit(self):
+        # #3911, 12-14: four builds died on flightcontrol and so did each one's
+        # single resubmit. Up to three resubmits now, each after a longer wait.
+        result = self._run("FAILURE FAILURE FAILURE SUCCESS", log_line=_FLIGHTCONTROL_LOG_LINE)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("REACHED SECTION 5", result.stdout)
+        self.assertEqual(len(self._calls("builds submit")), 4, self.calls.read_text())
+        warnings = [ln for ln in result.stderr.splitlines() if ln.startswith("WARNING:") and _RETRY_WARNING in ln]
+        self.assertEqual([("resubmit %d of 3" % n) in w for n, w in enumerate(warnings, 1)], [True] * 3, result.stderr)
+
+    def test_each_flightcontrol_resubmit_waits_longer(self):
+        start = time.monotonic()
+        result = self._run("FAILURE FAILURE SUCCESS", log_line=_FLIGHTCONTROL_LOG_LINE, flightcontrol_backoff_seconds=1)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # 1 s before the first resubmit, 2 s before the second.
+        self.assertGreaterEqual(time.monotonic() - start, 3, "the resubmits waited 1 s, then 2 s")
+        warnings = [ln for ln in result.stderr.splitlines() if ln.startswith("WARNING:") and _RETRY_WARNING in ln]
+        self.assertIn("in 1s", warnings[0])
+        self.assertIn("in 2s", warnings[1])
+
+    def test_the_default_flightcontrol_backoff_is_a_minute_per_resubmit(self):
+        self.assertIn(
+            'readonly BUILD_FLIGHTCONTROL_BACKOFF_SECONDS="${CI_BUILD_FLIGHTCONTROL_BACKOFF_SECONDS:-60}"',
+            _constants_block(),
+        )
+
+    def test_a_fourth_flightcontrol_failure_fails_the_run(self):
         result = self._run("FAILURE", log_line=_FLIGHTCONTROL_LOG_LINE)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertNotIn("REACHED SECTION 5", result.stdout)
+        self.assertEqual(len(self._calls("builds submit")), 4, self.calls.read_text())
+        self.assertEqual(len(self._calls("builds log")), 4, self.calls.read_text())
+        self.assertIn(str(int(_BUILD_ID) + 3), result.stderr, "the error names the fourth build")
+        self.assertIn("again, after its 3 resubmit(s) (#3911)", result.stderr)
+
+    def test_a_wrapped_flightcontrol_error_is_submitted_again(self):
+        # buildx wraps BuildKit's error: the phrase can sit after other text on
+        # the ERROR: line, as the 429 can.
+        wrapped = "Step #1: ERROR: failed to solve: DeadlineExceeded: flightcontrol: exceeded retry timeout"
+        result = self._run("FAILURE SUCCESS", log_line=wrapped)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(self._calls("builds submit")), 2, self.calls.read_text())
-        self.assertEqual(len(self._calls("builds log")), 2, self.calls.read_text())
-        self.assertIn(_RETRY_BUILD_ID, result.stderr, "the error names the second build")
-        self.assertIn("again, after its 1 resubmit(s) (#3911)", result.stderr)
+        self.assertIn(_RETRY_WARNING, result.stderr)
+
+    def test_the_phrase_off_an_error_line_is_not_submitted_again(self):
+        # Matched on BuildKit's error line only, as the 429 is (#9211).
+        result = self._run("FAILURE", log_line=f"Step #2: ok   flightcontrol: exceeded retry timeout is retried\\n{_LOG_LINE}")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(self._calls("builds submit")), 1, self.calls.read_text())
+        self.assertNotIn(_RETRY_WARNING, result.stderr)
 
     def test_the_resubmit_repeats_the_first_submit_exactly(self):
         self._run("FAILURE", log_line=_FLIGHTCONTROL_LOG_LINE)
         submits = self._calls("builds submit")
-        self.assertEqual(len(submits), 2, self.calls.read_text())
-        self.assertEqual(submits[0], submits[1])
+        self.assertEqual(len(submits), 4, self.calls.read_text())
+        self.assertEqual(len(set(submits)), 1)
 
     def test_a_rate_limited_build_is_submitted_once_more_and_can_succeed(self):
         result = self._run("WORKING FAILURE SUCCESS", log_line=_RATE_LIMIT_LOG_LINE)
@@ -283,6 +337,30 @@ class CiDeployImageBuildTest(unittest.TestCase):
         self.assertEqual(len(warning), 2, result.stderr)
         self.assertIn("resubmit 2 of 2", warning[1])
         self.assertIn(_THIRD_BUILD_ID, self._calls("builds describe")[-1])
+
+    def test_an_ok_line_naming_429_does_not_make_a_failure_a_rate_limit(self):
+        # #9211: the verify step's ok line is in the log whenever it runs; a compile
+        # error after it is not resubmitted, and not blamed on the registry.
+        result = self._run("FAILURE", log_line=f"{_SCHEDULER_OK_LINE}\\n{_LOG_LINE}")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(self._calls("builds submit")), 1, self.calls.read_text())
+        self.assertNotIn(_RATE_LIMIT_WARNING, result.stderr)
+
+    def test_an_ok_line_naming_429_does_not_stop_a_real_rate_limit_resubmit(self):
+        result = self._run("FAILURE SUCCESS", log_line=f"{_SCHEDULER_OK_LINE}\\n{_RATE_LIMIT_LOG_LINE}")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self._calls("builds submit")), 2, self.calls.read_text())
+        self.assertIn(_RATE_LIMIT_WARNING, result.stderr)
+
+    def test_the_rate_limit_pattern_is_the_publish_workflows(self):
+        # #9211 took .github/scripts/cloud_build_submit.sh's match (#7666); the
+        # presubmit smoke and main's publish must agree on which builds to retry.
+        submit = (_REPO_ROOT / ".github" / "scripts" / "cloud_build_submit.sh").read_text()
+        published = re.search(r"^readonly RATE_LIMIT_PATTERN='([^']*)'$", submit, re.M).group(1)
+        deploy = _CI_DEPLOY.read_text()
+        phrase = re.search(r'^readonly BUILD_RATE_LIMIT_ERROR="([^"]*)"$', deploy, re.M).group(1)
+        pattern = re.search(r'^readonly BUILD_RATE_LIMIT_PATTERN="([^"]*)"$', deploy, re.M).group(1)
+        self.assertEqual(pattern.replace("${BUILD_RATE_LIMIT_ERROR}", phrase), published)
 
     def test_a_third_rate_limited_build_fails_the_run(self):
         result = self._run("FAILURE", log_line=_RATE_LIMIT_LOG_LINE)
@@ -335,18 +413,19 @@ class CiDeployImageBuildTest(unittest.TestCase):
         self.assertEqual(len(warnings), 3, result.stderr)
         self.assertIn("resubmit 1 of 2", warnings[0])
         self.assertIn("resubmit 2 of 2", warnings[1])
-        self.assertIn("resubmit 1 of 1", warnings[2])
+        self.assertIn("resubmit 1 of 3", warnings[2])
         self.assertIn(_RETRY_WARNING, warnings[2])
 
-    def test_a_second_flightcontrol_after_a_rate_limit_fails_the_run(self):
+    def test_a_fourth_flightcontrol_after_a_rate_limit_fails_the_run(self):
         result = self._run(
             "FAILURE",
-            log_line=f"{_RATE_LIMIT_LOG_LINE}|{_FLIGHTCONTROL_LOG_LINE}|{_FLIGHTCONTROL_LOG_LINE}",
+            log_line=f"{_RATE_LIMIT_LOG_LINE}|{_FLIGHTCONTROL_LOG_LINE}",
         )
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(len(self._calls("builds submit")), 3, self.calls.read_text())
-        self.assertIn(_THIRD_BUILD_ID, result.stderr)
-        self.assertIn("after its 1 resubmit(s) (#3911)", result.stderr)
+        # One rate-limit resubmit, then three flightcontrol ones.
+        self.assertEqual(len(self._calls("builds submit")), 5, self.calls.read_text())
+        self.assertIn(str(int(_BUILD_ID) + 4), result.stderr)
+        self.assertIn("after its 3 resubmit(s) (#3911)", result.stderr)
 
     def test_the_default_rate_limit_backoff_outlasts_the_limit_window(self):
         self.assertIn(

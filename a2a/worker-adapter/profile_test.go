@@ -1069,7 +1069,7 @@ func TestNoFinalRenewalWithoutATerminal(t *testing.T) {
 	stop := func() {}
 	renewDone := make(chan struct{})
 	close(renewDone)
-	h := &held{offer: lib.DispatchMessage{TaskID: task}, stopRenew: stop, renewDone: renewDone}
+	h := &held{offer: lib.DispatchMessage{TaskID: task}, log: withTaskKey(cfg.Logger, task), stopRenew: stop, renewDone: renewDone}
 
 	w.finish(h, turnOutcome{res: Result{State: lib.StateFailed}, err: errors.New("publish working: connection closed")})
 	if _, final := drainLeases(d, task, time.Second); final {
@@ -1533,5 +1533,103 @@ sleep 30
 	d.offerAccepted("task-next", profileSubmission(t, "task-next", "next", nil), 2)
 	if got := artifactText(foldTask(t, c, pwProfile, task), lib.ArtifactProgress); strings.Contains(got, "[ne") {
 		t.Errorf("progress %q carries an abandoned task's held tail", got)
+	}
+}
+
+// While the worker holds a task, the raw connection's redial is held to
+// today's delay, and the hold ends with the renewals.
+func TestHoldingATaskHoldsTheRawRedialToTodaysDelay(t *testing.T) {
+	url := startServer(t)
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	redial := lib.NewRawRedial()
+	w := &profileWorker{cfg: Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Profile: "p", PodName: "pod"},
+		pw: ProfileWorkerConfig{Tier: pwTier}, b: &busConns{nc: nc, redial: redial}}
+	h := w.hold(context.Background(), lib.DispatchMessage{TaskID: "t", RenewSeconds: 1}, profileSubmission(t, "t", "x", nil))
+	if redial.Held() != 1 {
+		t.Fatalf("holding a task: %d holds on the redial, want 1", redial.Held())
+	}
+	// finish stops the renewals and sends the final one: the hold stays
+	// through it, and through any flush after it, until the loop releases
+	// the task.
+	if err := w.finish(h, turnOutcome{res: Result{State: lib.StateCompleted}}); err != nil {
+		t.Fatal(err)
+	}
+	if redial.Held() != 1 {
+		t.Fatalf("after the final renewal: %d holds, want 1 until the task is released", redial.Held())
+	}
+	h.endRedialHold()
+	h.endRedialHold()
+	if redial.Held() != 0 {
+		t.Fatalf("after the task was released: %d holds, want 0", redial.Held())
+	}
+}
+
+// While a task runs, its task connection, which carries the task's events
+// and terminal, redials on today's delay too (NR-6); the hold ends with the
+// connection. The pod connection's hold lasts until the loop releases the
+// task.
+func TestARunningTaskHoldsItsTaskConnectionsRedial(t *testing.T) {
+	var mu sync.Mutex
+	var made []*lib.RawRedial
+	old := newRawRedial
+	newRawRedial = func() *lib.RawRedial {
+		r := old()
+		mu.Lock()
+		made = append(made, r)
+		mu.Unlock()
+		return r
+	}
+	t.Cleanup(func() { newRawRedial = old })
+	redials := func() []*lib.RawRedial {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(made)
+	}
+
+	url := startServer(t)
+	d := newFakeDispatcher(t, url)
+	harness := stub(t, `
+read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
+sleep 1.5
+echo '{"type":"result","text":"done"}'
+`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := profileWorkerConfig(t, url, harness)
+	ln, addr := readyListener(t)
+	go func() {
+		_ = RunProfileWorker(ctx, cfg, ProfileWorkerConfig{Tier: pwTier, ReadyAddr: addr, readyListener: ln, deadlineMargin: time.Second})
+	}()
+	waitReady(t, addr)
+
+	const task = "task-held-conn"
+	d.offer(task, profileSubmission(t, task, "hold on", nil), 5)
+	d.nextAccept(5 * time.Second)
+	d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task})
+	waitState(t, testClient(t, url), pwProfile, task, lib.StateWorking)
+
+	r := redials()
+	if len(r) != 2 {
+		t.Fatalf("%d raw redials made, want the pod connection's and the task connection's", len(r))
+	}
+	pod, taskConn := r[0], r[1]
+	if pod.Held() != 1 || taskConn.Held() != 1 {
+		t.Fatalf("while the task runs: pod connection %d holds, task connection %d, want 1 each", pod.Held(), taskConn.Held())
+	}
+	if _, final := drainLeases(d, task, 20*time.Second); !final {
+		t.Fatal("no final renewal")
+	}
+	waitState(t, testClient(t, url), pwProfile, task, lib.StateCompleted)
+	deadline := time.Now().Add(10 * time.Second)
+	for (taskConn.Held() != 0 || pod.Held() != 0) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if taskConn.Held() != 0 || pod.Held() != 0 {
+		t.Fatalf("after the task: pod connection %d holds, task connection %d, want 0 each", pod.Held(), taskConn.Held())
 	}
 }

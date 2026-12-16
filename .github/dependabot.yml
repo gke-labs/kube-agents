@@ -56,6 +56,13 @@ updates:
       gomod:
         patterns:
           - "*"
+    # Each entry is a hold that a comment beside the pin in a2a/go.mod explains,
+    # with what ends it. Remove the entry in the change that ends the hold.
+    ignore:
+      - dependency-name: "github.com/nats-io/jwt/v2"
+        versions: [">= 2.9.0"]
+      - dependency-name: "google.golang.org/adk/v2"
+        versions: [">= 2.9.0"]
 
   # "/" covers requirements-test.txt and, through its `-r` include,
   # admin_console/requirements.txt -- naming /admin_console as well is what

@@ -700,33 +700,13 @@ func (c *Client) ask(ctx context.Context, timeout time.Duration, reply string, s
 	if !c.nc.IsConnected() {
 		return Response{}, errUnreachable
 	}
-	reconnects := c.nc.Stats().Reconnects
 	askCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := c.nc.PublishRequest(c.subject, reply, body); err != nil {
 		return Response{}, errUnreachable
 	}
-	watched := make(chan struct{})
-	go func() {
-		defer close(watched)
-		tick := time.NewTicker(askConnPoll)
-		defer tick.Stop()
-		for {
-			select {
-			case <-askCtx.Done():
-				return
-			case <-tick.C:
-				if !c.nc.IsConnected() || c.nc.Stats().Reconnects != reconnects {
-					cancel()
-					return
-				}
-			}
-		}
-	}()
-	defer func() {
-		cancel()
-		<-watched
-	}()
+	stopWatch, _ := watchConnDrop(askCtx, c.nc, cancel)
+	defer stopWatch()
 	for {
 		// No responders arrives here as nats.ErrNoResponders, within a
 		// millisecond: the server answers a request on a subject nobody is

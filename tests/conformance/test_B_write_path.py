@@ -837,7 +837,9 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         `SMOKE_TRIGGER_MODE` is enabled, `auto-enqueue.yml` also mints a
         separate `smoke-trigger-token` step pinned below to
         `permission-pull-requests: write` only, for posting `/test
-        pull-kube-agents-smoke-test`. Its key is read nowhere else, so no
+        pull-kube-agents-smoke-test`; its `smoke-trigger-test` job mints the
+        same grant under the same step id on a manual run, for one test
+        comment that is not a command. Its key is read nowhere else, so no
         other workflow can mint the same token. `ci-health.yml` mints Issues
         write for the bots' issue repository (`KUBE_AGENTS_ISSUES_REPO`, a
         different App and key, `ISSUES_APP_PRIVATE_KEY`), scoped to that one

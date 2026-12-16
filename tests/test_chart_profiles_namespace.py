@@ -10,6 +10,7 @@ Run: python3 -m unittest discover -s tests -p 'test_chart_profiles_namespace.py'
 """
 
 import pathlib
+import re
 import shutil
 import subprocess
 import unittest
@@ -101,13 +102,16 @@ class ProfilesNamespaceRenderTest(unittest.TestCase):
     def test_profile_tuning_reaches_the_cr(self):
         cr = _docs(_CR_TEMPLATE,
                    "platformAgent.harness.tuning.profiles.ceiling=5",
-                   "platformAgent.harness.tuning.profiles.warmReplicas=0")[0]
-        self.assertEqual(cr["spec"]["harness"]["tuning"]["profiles"], {"ceiling": 5, "warmReplicas": 0})
+                   "platformAgent.harness.tuning.profiles.warmReplicas=0",
+                   "platformAgent.harness.tuning.profiles.scriptReserve=0")[0]
+        self.assertEqual(cr["spec"]["harness"]["tuning"]["profiles"], {"ceiling": 5, "warmReplicas": 0, "scriptReserve": 0})
 
     def test_the_values_schema_holds_profile_tuning_to_the_crd_bounds(self):
         for override in ("platformAgent.harness.tuning.profiles.ceiling=0",
                          "platformAgent.harness.tuning.profiles.ceiling=1001",
                          "platformAgent.harness.tuning.profiles.warmReplicas=101",
+                         "platformAgent.harness.tuning.profiles.scriptReserve=-1",
+                         "platformAgent.harness.tuning.profiles.scriptReserve=101",
                          "platformAgent.harness.tuning.profiles.other=1"):
             result = _helm(_CR_TEMPLATE, override)
             self.assertNotEqual(result.returncode, 0, f"{override} rendered")
@@ -116,3 +120,23 @@ class ProfilesNamespaceRenderTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScriptReserveCrdGuardTest(unittest.TestCase):
+    """A plain `helm upgrade` doesn't apply crds/, and an API server with the
+    CRD from before `scriptReserve` prunes it: an install that set
+    `scriptReserve: 0` to opt out would get the default share of 2 instead
+    (#9351). The CR template calls kube-agents.crdFieldGuard when the key is
+    set. `lookup` is empty under `helm template`, so the call is pinned as
+    text; test_profile_tuning_reaches_the_cr shows the block still renders."""
+
+    def test_a_set_script_reserve_is_guarded_against_an_older_crd(self):
+        template = (_CHART / _CR_TEMPLATE).read_text()
+        block = re.search(r"\{\{- with \$tuning\.profiles \}\}\n(.*?)\n\s*profiles:\n", template, re.DOTALL)
+        self.assertIsNotNone(block, "the CR template no longer renders tuning.profiles where this test looks")
+        self.assertIn('{{- if hasKey . "scriptReserve" }}', block.group(1))
+        self.assertIn(
+            '{{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.harness.tuning.profiles.scriptReserve" '
+            '"path" (list "harness" "tuning" "profiles") "field" "scriptReserve") }}',
+            block.group(1),
+        )

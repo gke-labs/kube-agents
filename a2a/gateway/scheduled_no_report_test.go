@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -74,7 +75,7 @@ func TestACompletedRunWithNoStoredReportIsFailed(t *testing.T) {
 				t.Fatalf("status = %+v, want terminal, failed, reason %s, delivery %s", got, scheduledCauseNoStoredReport, scheduledStoredNoHome)
 			}
 			line := logs.String()
-			if !strings.Contains(line, "scheduled run ended without its report") || !strings.Contains(line, "cause="+scheduledCauseNoStoredReport) || !strings.Contains(line, "taskId="+taskID) {
+			if !strings.Contains(line, "scheduled run ended without its report") || !strings.Contains(line, "cause="+scheduledCauseNoStoredReport) || !strings.Contains(line, " task="+taskID) {
 				t.Fatalf("log = %s, want the no-report line naming the task and cause", line)
 			}
 		})
@@ -360,8 +361,10 @@ func TestTheNoStoredReportCauseFitsTheOperatorsReasonPattern(t *testing.T) {
 	if m == nil {
 		t.Fatal("AgentScheduleRun.Reason's kubebuilder pattern was not found in agentschedule_types.go")
 	}
-	if !regexp.MustCompile(string(m[1])).MatchString(scheduledCauseNoStoredReport) {
-		t.Fatalf("%q does not match the operator's reason pattern %s", scheduledCauseNoStoredReport, m[1])
+	for _, cause := range []string{scheduledCauseNoStoredReport, scheduledCauseNoClusterInScope} {
+		if !regexp.MustCompile(string(m[1])).MatchString(cause) {
+			t.Fatalf("%q does not match the operator's reason pattern %s", cause, m[1])
+		}
 	}
 	op, err := os.ReadFile(filepath.Join("..", "..", "k8s-operator", "internal", "controller", "platformagent_builtin_schedules.go"))
 	if err != nil {
@@ -374,10 +377,11 @@ func TestTheNoStoredReportCauseFitsTheOperatorsReasonPattern(t *testing.T) {
 	}
 }
 
-// TestTheStatusHoldsAnUndecidedRecord: a record a try wrote before it read
-// the store (it went back for want of time: posting, no attempt, no post
-// started) has not decided the run, so the status holds as for no record;
-// once a later try decides, the status answers from it.
+// TestTheStatusHoldsAnUndecidedRecord: a record a try that went back for
+// want of time left (posting, no attempt, no post started) has not decided
+// the run: that try read the store, but the next try reads it again and may
+// change the cause. So the status holds as for no record; once a later try
+// decides, the status answers from it.
 func TestTheStatusHoldsAnUndecidedRecord(t *testing.T) {
 	t.Parallel()
 	tr := startTriggerRig(t, nil)
@@ -527,5 +531,63 @@ func TestAStoreOnlyCanaryRunThatStoredItsEnvelopeIsNotFailed(t *testing.T) {
 	})
 	if !got.Terminal || got.State != lib.StateCompleted || got.Reason != "" {
 		t.Fatalf("status = %+v, want terminal and completed", got)
+	}
+}
+
+// TestAStoppedRunThatCompletesIsNotHeldNorFailed (#9145): a run of a built-in
+// that stores its report, which the operator stopped and whose executor
+// completed anyway, writes no record (its stop is its record). Its status
+// answers terminal at once, not after the hold, and reads completed: a
+// user's stop never turns into Failed/no-stored-report. A run that wasn't
+// stopped, with no record, is still held.
+func TestAStoppedRunThatCompletesIsNotHeldNorFailed(t *testing.T) {
+	t.Parallel()
+	tr := startTriggerRig(t, nil)
+	tr.g.schedules = settledSource(storedReportSchedule())
+	tr.g.reportStore = &fakeReportStore{answer: func(string) (*reportEnvelope, error) { return nil, errReportStoreMissing }}
+	s := goodScheduleSubmit()
+	reply := tr.submit(t, "schedule", s)
+	if reply.Refused != nil {
+		t.Fatalf("refused: %+v", reply.Refused)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	var origin lib.Envelope
+	if err := json.Unmarshal(tr.submissions()[0].Data, &origin); err != nil {
+		t.Fatal(err)
+	}
+	if got := tr.stop(t, s, reply.TaskID); got.Result != lib.TriggerStopStopped {
+		t.Fatalf("stop = %+v, want stopped", got)
+	}
+	completeTask(t, tr.execFor(t, &origin, s.Profile), "Done anyway.")
+	waitForRunEnded(t, tr)
+
+	got := tr.status(t, s, reply.TaskID)
+	if !got.Terminal || got.State != lib.StateCompleted || got.Reason != "" {
+		t.Fatalf("status of a stopped run that completed = %+v, want terminal and completed at once", got)
+	}
+	if rep := readScheduledReport(t, tr.rig, "compliance-audit", reply.TaskID); rep != nil {
+		t.Fatalf("a stopped run wrote a record: %+v", rep)
+	}
+}
+
+// TestAnUnstoppedRunWithNoRecordIsStillHeld pins the other side of #9145's
+// skip: only a stopped run answers at once.
+func TestAnUnstoppedRunWithNoRecordIsStillHeld(t *testing.T) {
+	t.Parallel()
+	tr := startTriggerRig(t, nil)
+	tr.g.schedules = settledSource(storedReportSchedule())
+	tr.g.reportStore = &fakeReportStore{answer: func(string) (*reportEnvelope, error) { return nil, errReportStoreMissing }}
+	s := goodScheduleSubmit()
+	taskID := runScheduled(t, tr, s, "Two findings.", nil)
+	waitForScheduledReport(t, tr.rig, "compliance-audit", taskID, "the record", func(*ScheduledReport) bool { return true })
+	kv, err := tr.client.KV(context.Background(), lib.ScheduledReportsBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := kv.Delete(context.Background(), scheduledReportKey("compliance-audit", taskID)); err != nil {
+		t.Fatal(err)
+	}
+	if got := tr.status(t, s, taskID); got.Terminal || got.State != lib.StateWorking {
+		t.Fatalf("status of an unstopped run with no record = %+v, want held", got)
 	}
 }

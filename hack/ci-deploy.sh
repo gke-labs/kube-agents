@@ -908,21 +908,36 @@ readonly BUILD_FAILED_STATUSES="FAILURE INTERNAL_ERROR TIMEOUT CANCELLED EXPIRED
 readonly BUILD_ID_RE='^[0-9a-fA-F-]+$'
 # A build that ended failed on BuildKit's "flightcontrol: exceeded retry
 # timeout" is a Cloud Build builder flake, not the source: the same commit
-# builds on a second submit (#3911). That fixed string earns one resubmit;
+# builds on a later submit (#3911). One immediate resubmit was not enough: on
+# 12-14 four builds died on it and so did each one's resubmit. A line carrying
+# both `ERROR:` and the phrase (BUILD_FLIGHTCONTROL_PATTERN, the 429's shape,
+# so BuildKit's wrapped `ERROR: failed to solve: ...: flightcontrol: ...`
+# counts too) earns up to three resubmits, the Nth after N times
+# BUILD_FLIGHTCONTROL_BACKOFF_SECONDS, so the builder has time to recover. A
+# flake dies partway into the build, so three of them add about two builds'
+# time and six minutes of waiting to the smoke.
 # .github/scripts/cloud_build_submit.sh does the flightcontrol half for main's
-# publish and says why.
+# publish, with its own bare-phrase match and one resubmit, and says why.
 readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
-readonly BUILD_FLIGHTCONTROL_MAX_RESUBMITS=1
+readonly BUILD_FLIGHTCONTROL_PATTERN="ERROR:.*${BUILD_FLIGHTCONTROL_ERROR}"
+readonly BUILD_FLIGHTCONTROL_MAX_RESUBMITS=3
+readonly BUILD_FLIGHTCONTROL_BACKOFF_SECONDS="${CI_BUILD_FLIGHTCONTROL_BACKOFF_SECONDS:-60}"
 # A base-image pull that mirror.gcr.io answered with "429 Too Many Requests"
 # is a registry rate limit, not the source (#7033). It earns up to two
 # resubmits, each after a pause long enough to outlast the limit's window: a
 # 120 s pause with one resubmit lost three smokes on 12-02/03, two to a second
 # 429 and one to a flightcontrol flake on the resubmit. The two budgets are
 # counted apart, so a rate-limited build whose resubmit meets flightcontrol
-# still gets that flake's own resubmit. Nothing else is resubmitted. The worst
-# case is four submits, each under its own BUILD_WAIT_CAP_SECONDS, plus two
+# still gets that flake's own resubmits. Nothing else is resubmitted. The worst
+# case is six submits, each under its own BUILD_WAIT_CAP_SECONDS, plus five
 # backoffs; the Prow job's timeout ends a run that long before section 4 does.
 readonly BUILD_RATE_LIMIT_ERROR="429 Too Many Requests"
+# Matched only on an error line: the platform image's verify step prints the
+# phrase in an ok line whenever it runs (verify_scheduler_failure_line.py), so
+# a bare match read every such failed build as rate limited (#9211). The same
+# pattern as .github/scripts/cloud_build_submit.sh's (#7666);
+# tests/test_ci_deploy_image_build.py holds the two equal.
+readonly BUILD_RATE_LIMIT_PATTERN="ERROR:.*${BUILD_RATE_LIMIT_ERROR}"
 readonly BUILD_RATE_LIMIT_BACKOFF_SECONDS="${CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS:-300}"
 readonly BUILD_RATE_LIMIT_MAX_RESUBMITS=2
 
@@ -2310,8 +2325,10 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[10].value=${A2A_DISPATCHER_URI}"
   # The profiles' images. Unset, the chart takes each from ghcr at the agent
   # image's tag, which on this lane is a CI tag ghcr never has, and the
-  # profile's worker never pulls. The cluster and tse profiles run this
-  # build's personas and worker.
+  # profile's worker never pulls. The cluster, tse and project-planner
+  # profiles run this build's personas and worker. The project planner is on
+  # in every eval install (the helm install below) for its record-proposal
+  # and plan cases (#8281, #9515); it renders no schedule of its own.
   --set-string "profiles.cluster.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_CLUSTER_IMAGE_NAME}"
   --set-string "profiles.cluster.persona.image.tag=${TAG}"
   --set-string "profiles.cluster.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
@@ -2538,23 +2555,25 @@ else
           # The 429 is asked first: a log carrying both lines (a rate-limited pull
           # that BuildKit then reports as flightcontrol) gets the backoff, and a
           # spent budget on one line still leaves the other's to try.
-          if [ "${CLOUD_BUILD_RATE_LIMIT_RESUBMITS}" -lt "${BUILD_RATE_LIMIT_MAX_RESUBMITS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+          if [ "${CLOUD_BUILD_RATE_LIMIT_RESUBMITS}" -lt "${BUILD_RATE_LIMIT_MAX_RESUBMITS}" ] && grep -qE "${BUILD_RATE_LIMIT_PATTERN}" "${CLOUD_BUILD_LOG}"; then
             CLOUD_BUILD_RATE_LIMIT_RESUBMITS=$((CLOUD_BUILD_RATE_LIMIT_RESUBMITS + 1))
             echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' (#7033) (resubmit ${CLOUD_BUILD_RATE_LIMIT_RESUBMITS} of ${BUILD_RATE_LIMIT_MAX_RESUBMITS}); submitting it again in ${BUILD_RATE_LIMIT_BACKOFF_SECONDS}s" >&2
             rm -f "${CLOUD_BUILD_LOG}"
             sleep "${BUILD_RATE_LIMIT_BACKOFF_SECONDS}"
             continue
           fi
-          if [ "${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS}" -lt "${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+          if [ "${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS}" -lt "${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}" ] && grep -qE "${BUILD_FLIGHTCONTROL_PATTERN}" "${CLOUD_BUILD_LOG}"; then
             CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS=$((CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS + 1))
-            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}', a builder flake (#3911) (resubmit ${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS} of ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}); submitting it again" >&2
+            flightcontrol_wait=$((BUILD_FLIGHTCONTROL_BACKOFF_SECONDS * CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS))
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}', a builder flake (#3911) (resubmit ${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS} of ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}); submitting it again in ${flightcontrol_wait}s" >&2
             rm -f "${CLOUD_BUILD_LOG}"
+            sleep "${flightcontrol_wait}"
             continue
           fi
-          if grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+          if grep -qE "${BUILD_RATE_LIMIT_PATTERN}" "${CLOUD_BUILD_LOG}"; then
             echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' again, after its ${BUILD_RATE_LIMIT_MAX_RESUBMITS} resubmits (#7033)" >&2
           fi
-          if grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+          if grep -qE "${BUILD_FLIGHTCONTROL_PATTERN}" "${CLOUD_BUILD_LOG}"; then
             echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}' again, after its ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS} resubmit(s) (#3911)" >&2
           fi ;;
       esac
@@ -2894,6 +2913,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "platformAgent.deployment.env[6].name=POST_MERGE_READS_PER_TICK" \
     --set-string "platformAgent.deployment.env[6].value=5" \
     --set "profiles.cluster.enabled=true" \
+    --set "profiles.projectPlanner.enabled=true" \
     --set "profiles.tse.enabled=true" \
     ${FLEET_AUDIT_LANE_HELM_SETS[@]+"${FLEET_AUDIT_LANE_HELM_SETS[@]}"} \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[0].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_NAMESPACE}" \
@@ -3046,8 +3066,8 @@ fi
 # Deliberately not a check that records are arriving. A project without the
 # ingress reaches the marker and then fails its pulls, and failing the deploy
 # for that would red the whole matrix over a gap only a drift case cares
-# about. Section 3 of docs/ci-pool-projects.md says which projects those are;
-# it is not every older one, and the set is not re-checked between leases.
+# about. The verifier's drift_audit_ingress check, in the hourly pool-state
+# scan, names those projects (docs/ci-pool-projects.md, section 3).
 # The CR's phase and Ready condition on one log line; its full status in the
 # artifacts under platformagent-status-<label>.yaml (see DEPLOY_ARTIFACT_DIR).
 report_cr_status() {

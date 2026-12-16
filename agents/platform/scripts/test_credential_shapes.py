@@ -713,6 +713,36 @@ def finishes_within(seconds, call, *args):
     return child.exitcode == 0
 
 
+def scales_linearly(call, text, *args, deadline=30.0, max_ratio=8.0, repetitions=3):
+    """Whether `call(*args, text)` takes time linear in `text`: the full text against a
+    quarter of it, in the same process, each timed best of `repetitions`.
+
+    A ratio, not a wall-clock bound, so a loaded runner slows both runs alike
+    and the answer stays the same (#9809). The two sizes are timed in turn,
+    not in two blocks, so a burst of load lands on both. Linear is about 4
+    and quadratic about 16; `max_ratio` sits between them. A call that doesn't
+    finish within `deadline` fails first, in a child process
+    (`finishes_within`), so a quadratic regression on the full text fails by
+    name rather than running on. `text` must be four copies of its quarter, a
+    run of one repeated unit, so the quarter is the same text, shorter.
+    """
+    quarter = text[: len(text) // 4]
+    assert quarter * 4 == text, "scales_linearly needs a text that is four copies of its quarter"
+    if not finishes_within(deadline, call, *args, text):
+        return False
+
+    def timed(sample):
+        started = time.perf_counter()
+        call(*args, sample)
+        return time.perf_counter() - started
+
+    full, part = [], []
+    for _ in range(repetitions):
+        full.append(timed(text))
+        part.append(timed(quarter))
+    return min(full) / min(part) < max_ratio
+
+
 # Text that takes many starts of the JWT shape, near the broker's 4 MiB output
 # cap: a run of prefixes with no `.`, prefixes each with a short first segment
 # and a `.`, prefixes glued to a letter (whose boundary fails), and a JSON
@@ -731,7 +761,6 @@ JWT_LAYOUTS = (
     "xeyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
     "xeyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
     "eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
-    "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
     '{"token":"\\neyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q"}',
     "eyJhbGciOiJIUzI1.eyJzdWIi.SflKxwRJSMeKKF2Q",
     "eyJ-" * 50 + ".eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
@@ -773,7 +802,129 @@ class LinearJwtShapeTest(unittest.TestCase):
         text = JWT_ADVERSARIAL_RUNS[0]
         for name, redact in (("log", cs.redact_counted), ("tool output", cs.redact_tool_output_counted)):
             with self.subTest(form=name):
-                self.assertTrue(finishes_within(8.0, redact, text), "not linear")
+                self.assertTrue(scales_linearly(redact, text), "not linear")
+
+
+class ScalesLinearlyTest(unittest.TestCase):
+    """`scales_linearly` tells a quadratic call from a linear one by the ratio alone,
+    well inside its deadline (#9809)."""
+
+    @staticmethod
+    def linear(text):
+        return sum(1 for _ in text)
+
+    @staticmethod
+    def quadratic(text):
+        return sum(text.count(text[i]) for i in range(len(text)))
+
+    def test_a_linear_call_passes_and_a_quadratic_one_fails(self) -> None:
+        # Big enough that each timing is a tenth of a second or more, so
+        # scheduler noise on a loaded runner doesn't decide the ratio.
+        self.assertTrue(scales_linearly(self.linear, "ab" * 2_000_000))
+        self.assertFalse(scales_linearly(self.quadratic, "ab" * 2_000))
+
+
+class JwtOverlapTest(unittest.TestCase):
+    """A JWT that starts inside an earlier match's last part and runs on past it is masked through to its end."""
+
+    REAL = "eyJ" + "R" * 20 + "." + "P" * 20 + "." + "S" * 20
+
+    def _short(self, n):
+        return "eyJ" + "A" * n + "." + "B" * n + ".CC-"
+
+    def test_the_later_parts_go_with_the_mask(self):
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            for text in (f"x {self._short(12)}{self.REAL} end", f"x {self._short(8)}{self.REAL} end"):
+                with self.subTest(redact=redact, text=text[:20]):
+                    self.assertEqual(f"x {cs.REDACTED} end", redact(text))
+
+    def test_a_jwt_glued_by_a_word_character_inside_the_last_part_goes_too(self):
+        # `_` and a letter are in the last part's alphabet: the later JWT
+        # follows a word character there, and is still masked through.
+        for glue in ("_", "Q"):
+            with self.subTest(glue=glue):
+                text = "x eyJ" + "A" * 12 + "." + "B" * 12 + ".CC" + glue + self.REAL + " end"
+                self.assertEqual((f"x {cs.REDACTED} end", 1), cs.redact_tool_output_counted(text))
+
+    def test_a_jwt_starting_in_a_joined_jwts_middle_part_goes_too(self):
+        third = "-eyJ" + "X" * 12 + "." + "Y" * 12 + "." + "Z" * 12
+        joined = "eyJ" + "R" * 12 + "." + "P" * 12
+        text = f"x {self._short(12)}{joined}{third} end"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"x {cs.REDACTED} end", redact(text))
+
+    def test_a_cut_after_a_mask_takes_the_dotted_parts_left_at_the_end(self):
+        # The cut JWT's start is under the mask; what follows it at the cut goes too.
+        for text in (
+            f"x {self._short(12)}eyJ" + "R" * 12 + "." + "P" * 12 + ".SSSS-eyJ" + "T" * 12 + ".UUUUUUU",
+            f"x {self._short(12)}eyJ" + "T" * 12 + ".UUUU",
+            f"x {self._short(12)}eyJ" + "R" * 12 + "." + "P" * 12 + ".SS",
+        ):
+            with self.subTest(text=text[-20:]):
+                redacted, _ = cs.redact_tool_output_counted(text)
+                self.assertEqual((f"x {cs.REDACTED}", 1), cs.redact_cut_tail(redacted))
+        self.assertEqual(("plain text ends here", 0), cs.redact_cut_tail("plain text ends here"))
+
+    def test_a_cut_wrapped_run_that_continues_a_masks_jwt_goes_from_the_mask(self):
+        # The run before the break starts with the JWT's `.` straight after a
+        # mask that took its lead: it goes from the mask on.
+        text = "a=eyJ" + "A" * 12 + "." + "B" * 12 + ".CC-eyJ" + "R" * 12 + "." + "P" * 12 + ".SS-eyJ" + "T" * 3 + "." + "U" * 9 + "-\n"
+        redacted, _ = cs.redact_tool_output_counted(text)
+        self.assertEqual((f"a={cs.REDACTED}", 1), cs.redact_cut_tail(redacted))
+        self.assertEqual(("plain - \nok", 0), cs.redact_cut_tail("plain - \nok"))
+
+    def test_a_jwt_starting_in_the_matchs_middle_part_goes_too(self):
+        # The match takes the later JWT's header into its middle part and its
+        # payload as its last part; the later one's signature goes with it.
+        text = "x eyJ" + "A" * 12 + "." + "B" * 12 + "eyJ" + "R" * 12 + "." + "P" * 12 + "." + "S" * 12 + " end"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"x {cs.REDACTED} end", redact(text))
+
+    def test_a_wrapped_jwt_starting_in_the_matchs_middle_part_goes_whole(self):
+        # The wrapped-token pass reads the match to where its mask ends, so
+        # the later JWT's wrapped rest goes with it, cut or not.
+        head = "x eyJ" + "A" * 12 + "." + "B" * 12 + "eyJ" + "R" * 12 + "." + "P" * 12 + "." + "S" * 8 + "-\n"
+        out, _ = cs.redact_tool_output_counted(head + "T" * 8)
+        self.assertEqual("x " + cs.REDACTED, cs.redact_cut_tail(out)[0])
+        self.assertEqual(f"x {cs.REDACTED}\nnext\n", cs.redact_tool_output_counted(head + "T" * 8 + "\nnext\n")[0])
+
+    def test_a_wrapped_jwt_starting_in_the_matchs_last_part_goes_whole(self):
+        text = "x eyJ" + "A" * 10 + "." + "B" * 10 + "." + "C" * 6 + "eyJ" + "D" * 10 + "." + "E" * 10 + "." + "F" * 4 + "_\n  " + "G" * 8 + "\nnext\n"
+        self.assertEqual(f"x {cs.REDACTED}\nnext\n", cs.redact_tool_output_counted(text)[0])
+
+    def test_two_jwts_joined_by_a_dot_go_as_one(self):
+        # A JWT's payload starts with `eyJ`, so the first one's payload,
+        # signature and the second one's header read as a JWT that starts in
+        # its middle part: the two, and the dot between, go as one mask.
+        jwt = "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"x {cs.REDACTED} end", redact(f"x {jwt}.{jwt} end"))
+
+    def test_a_chain_of_overlaps_goes_whole(self):
+        text = f"x {self._short(12)}{self._short(12)}{self.REAL} end"
+        self.assertEqual((f"x {cs.REDACTED} end", 1), cs.redact_tool_output_counted(text))
+
+    def test_an_eyj_in_the_last_part_that_starts_no_longer_jwt_changes_nothing(self):
+        # The last part holds an `eyJ` that ends where the match does, or
+        # starts no JWT: the match is masked as before.
+        for text in (f"x {self._short(12)}eyJtail end", "x eyJ" + "A" * 12 + "." + "B" * 12 + ".CCeyJ" + "D" * 12 + " end"):
+            with self.subTest(text=text[:30]):
+                self.assertEqual(f"x {cs.REDACTED} end", cs.redact_tool_output_counted(text)[0])
+
+    def test_overlaps_are_read_in_linear_time(self):
+        shape = dict(cs.CREDENTIAL_SHAPES)["a signed JWT"]
+        for text in (
+            ("eyJ" + "A" * 12 + "." + "B" * 12 + ".CC-") * 200_000 + "end",
+            ("eyJ" + "A" * 12 + "." + "B" * 12 + ".eyJ") * 200_000,
+            # One last part full of `eyJ`s that start nothing: each start is
+            # skipped past, not stepped over one character at a time.
+            "eyJ" + "A" * 12 + "." + "B" * 12 + "." + "eyJ" * 200_000 + ".x",
+        ):
+            with self.subTest(text=text[:20]):
+                self.assertTrue(finishes_within(8.0, shape.subn, cs.REDACTED, text), "not linear")
 
 
 if __name__ == "__main__":

@@ -8,9 +8,10 @@ schema bloat over the credential proxy's 8 MiB per-stream output cap, 4 MiB when
 scope (`Cluster` vs `Namespaced`), and queries active custom resources in parallel
 chunked `kubectl get ... -o jsonpath=...` batches (`BATCH_CHUNK_SIZE = 35`,
 `MAX_PARALLEL_WORKERS = 4`) instead of issuing up to 233 sequential per-CRD RPCs or
-streaming full `.spec` / `managedFields` payloads across the proxy. `ContainerCluster`
-and `ContainerNodePool` are read alone as JSON instead, which the credential broker's
-`kubectl` can redact. Automatically falls
+streaming full `.spec` / `managedFields` payloads across the proxy. The Config Connector
+kinds that carry VM instance metadata (`JSON_READ_CRDS`) are read alone as JSON instead,
+paged through `kubectl get --raw`, which the credential broker's `kubectl` can redact.
+Automatically falls
 back to per-CRD reads if a batch fails or hits credential-proxy output truncation, fails
 closed (`CLEAN_AUDIT_STOP: NO`) whenever any CRD cannot be read, and summarizes KCC
 operator health (`ConfigConnector`, `ConfigConnectorContext`) and managed resource
@@ -30,6 +31,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+import urllib.parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -50,12 +52,13 @@ CRD_DISCOVERY_CMD: tuple[str, ...] = (
     "get",
     "crd",
     "-o",
-    "custom-columns=NAME:.metadata.name,SCOPE:.spec.scope,SERVED:.spec.versions[*].served,ESTABLISHED:.status.conditions[?(@.type==\"Established\")].status",
+    "custom-columns=NAME:.metadata.name,SCOPE:.spec.scope,SERVED:.spec.versions[*].served,ESTABLISHED:.status.conditions[?(@.type==\"Established\")].status,VERSIONS:.spec.versions[*].name",
     "--no-headers",
 )
 DISCOVERY_MIN_COLS_SCOPE = 2
 DISCOVERY_MIN_COLS_SERVED = 3
 DISCOVERY_MIN_COLS_ESTABLISHED = 4
+DISCOVERY_MIN_COLS_VERSIONS = 5
 
 KCC_RECORD_SEP = "\x1e"
 KCC_FIELD_SEP = "\x1f"
@@ -73,23 +76,48 @@ KCC_OBJECT_JSONPATH = (
     '{.metadata.name}{"\\x1f"}{.metadata.generation}{"\\x1f"}{.status}{"\\x1f"}'
     '{.spec.mode}{"\\x1e"}{end}'
 )
-NAMESPACE_CHECK_JSONPATH = "jsonpath={.metadata.name}"
-# Config Connector's GKE cluster and node pool kinds are read apart from the batches, each
-# alone and as JSON: the credential broker's `kubectl` refuses a JSONPath read of these two,
-# because it can't apply its redaction to one, and redacts a JSON read
-# (docs/designs/config-connector-node-metadata.md). `parse_json_kcc_items` takes the same
-# six fields from it that `KCC_OBJECT_JSONPATH` projects. Each read is one kind, paged, and
-# the argv is a constant so `scripts/check_cluster_reads.py` can read it.
-CONTAINER_CLUSTERS_CRD = "containerclusters.container.cnrm.cloud.google.com"
-CONTAINER_NODE_POOLS_CRD = "containernodepools.container.cnrm.cloud.google.com"
-JSON_READ_ALL_NAMESPACES_CMDS: dict[str, tuple[str, ...]] = {
-    CONTAINER_CLUSTERS_CRD: (
-        "kubectl", "get", CONTAINER_CLUSTERS_CRD, "-A", "--chunk-size=500", "-o", "json",
-    ),
-    CONTAINER_NODE_POOLS_CRD: (
-        "kubectl", "get", CONTAINER_NODE_POOLS_CRD, "-A", "--chunk-size=500", "-o", "json",
-    ),
-}
+# The namespace check's output format. Only its exit code is read, and the
+# credential broker's `kubectl` leaves a name read alone whatever word follows
+# `namespace`.
+NAMESPACE_CHECK_OUTPUT = "name"
+# The Config Connector kinds that carry VM instance metadata values, as the
+# credential broker's table names them (`config_connector_metadata.METADATA_KINDS`,
+# docs/designs/config-connector-node-metadata.md; a test holds the two equal). The
+# broker refuses a JSONPath read of these, because it can't redact one, and redacts a
+# JSON read. So each is read apart from the batches, alone, as JSON, and
+# `parse_json_kcc_page` takes from it the same six fields `KCC_OBJECT_JSONPATH`
+# projects.
+JSON_READ_CRDS: frozenset[str] = frozenset({
+    "aiplatformnotebookruntimetemplates.aiplatform.cnrm.cloud.google.com",
+    "computeinstances.compute.cnrm.cloud.google.com",
+    "computeinstancesettings.compute.cnrm.cloud.google.com",
+    "computeinstancetemplates.compute.cnrm.cloud.google.com",
+    "computeperinstanceconfigs.compute.cnrm.cloud.google.com",
+    "computeprojectmetadatas.compute.cnrm.cloud.google.com",
+    "computeregionperinstanceconfigs.compute.cnrm.cloud.google.com",
+    "containerclusters.container.cnrm.cloud.google.com",
+    "containernodepools.container.cnrm.cloud.google.com",
+    "dataprocclusters.dataproc.cnrm.cloud.google.com",
+    "dataprocworkflowtemplates.dataproc.cnrm.cloud.google.com",
+    "hypercomputeclusterclusters.hypercomputecluster.cnrm.cloud.google.com",
+    "notebookinstances.notebooks.cnrm.cloud.google.com",
+    "notebookinstancev2s.notebooks.cnrm.cloud.google.com",
+    "notebooksruntimes.notebooks.cnrm.cloud.google.com",
+    "tpuqueuedresources.tpu.cnrm.cloud.google.com",
+    "tpuvirtualmachines.tpu.cnrm.cloud.google.com",
+    "vmmigrationmigratingvms.vmmigration.cnrm.cloud.google.com",
+})
+# A JSON read is paged with `kubectl get --raw <collection>?limit=N&continue=...`, so
+# each reply holds at most N objects. `--chunk-size` pages kubectl's requests and not
+# the reply it prints, so on its own it would let one kind's reply pass the credential
+# proxy's output cap. A page the proxy cuts is asked for again with half the limit, down
+# to one object. One object always fits: the API server stores at most 1.5 MiB per
+# object (etcd's request limit), and the cap is 4 MiB at its smallest.
+RAW_PAGE_LIMIT = 50
+REPEATED_CONTINUE_ERROR = "the API server gave the same continue token twice"
+RAW_API_PREFIX = "/apis"
+RAW_NAMESPACES_SEGMENT = "namespaces"
+NO_SERVED_VERSION_ERROR = "the CRD listing named no served version to read it by"
 
 # Batching tuning: 35 CRDs per `kubectl get crd1,crd2,...` reduces ~233 KCC CRDs to 8 RPCs
 # across 4 worker threads (~3-5s total). MAX_PARALLEL_WORKERS matches collect.py's 4-slot
@@ -262,8 +290,9 @@ def parse_projected_kcc_items(stdout: str) -> tuple[int, list[dict], str]:
     return 0, items, ""
 
 
-def parse_json_kcc_items(stdout: str) -> tuple[int, list[dict], str]:
-    """Parse a `kubectl get ... -o json` list into the item dicts `parse_projected_kcc_items` builds.
+def parse_json_kcc_page(stdout: str) -> tuple[int, list[dict], str, str | None]:
+    """Parse one page of a `kubectl get ... -o json` list into the item dicts
+    `parse_projected_kcc_items` builds, with the list's continue token (or None).
 
     The same six fields, judged the same way: an item with no kind or name, a
     generation that isn't an integer, or a `.status` that isn't an object fails
@@ -273,12 +302,20 @@ def parse_json_kcc_items(stdout: str) -> tuple[int, list[dict], str]:
     try:
         doc = json.loads(stdout)
     except Exception as exc:
-        return 1, [], f"invalid JSON from kubectl ({exc})"
+        return 1, [], f"invalid JSON from kubectl ({exc})", None
     if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
-        return 1, [], "kubectl JSON with no items list"
+        return 1, [], "kubectl JSON with no items list", None
+    list_meta = doc.get("metadata")
+    token = list_meta.get("continue") if isinstance(list_meta, dict) else None
+    if token is not None and not isinstance(token, str):
+        return 1, [], "kubectl JSON with a continue token that isn't a string", None
+    code, items, err = _json_kcc_items(doc["items"])
+    return code, items, err, token or None
 
+
+def _json_kcc_items(objects: list) -> tuple[int, list[dict], str]:
     items: list[dict] = []
-    for obj in doc["items"]:
+    for obj in objects:
         if not isinstance(obj, dict):
             return 1, [], "kubectl JSON item that isn't an object"
         meta = obj.get("metadata")
@@ -368,19 +405,21 @@ def _run_bounded_kubectl_projected(
 def discover_kcc_crds(
     env: dict[str, str],
     timeout: float = KUBECTL_TIMEOUT_SECONDS,
-) -> tuple[dict[str, str] | None, list[str], str]:
-    """Return `(served_crd_scopes, unserved_crds, error)` from one compact `kubectl get crd` call.
+) -> tuple[dict[str, str] | None, list[str], str, dict[str, str]]:
+    """Return `(served_crd_scopes, unserved_crds, error, served_versions)` from one compact `kubectl get crd` call.
 
     `served_crd_scopes` maps each served, established KCC CRD name to its scope
     (`"Cluster"` or `"Namespaced"`). `unserved_crds` records KCC CRDs present on the
     API server that have no served version or `Established!=True` (including `<none>`)
     so they are surfaced rather than queried in a batch (which would fail on the API server).
+    `served_versions` maps a served CRD to its first served version, which a `--raw` path names.
     """
     code, out = run_cmd(list(CRD_DISCOVERY_CMD), env=env, timeout=timeout)
     if code != 0:
-        return None, [], sanitize_cell(out, UNREAD_REASON_MAX_CHARS)
+        return None, [], sanitize_cell(out, UNREAD_REASON_MAX_CHARS), {}
 
     served_scopes: dict[str, str] = {}
+    served_versions: dict[str, str] = {}
     unserved: list[str] = []
     for raw_line in out.splitlines():
         cols = raw_line.split()
@@ -392,6 +431,7 @@ def discover_kcc_crds(
         scope_col = cols[1].strip() if len(cols) >= DISCOVERY_MIN_COLS_SCOPE else CRD_SCOPE_NAMESPACED
         served_col = cols[2].strip().lower() if len(cols) >= DISCOVERY_MIN_COLS_SERVED else ""
         established_col = cols[3].strip() if len(cols) >= DISCOVERY_MIN_COLS_ESTABLISHED else ""
+        versions_col = cols[4].strip() if len(cols) >= DISCOVERY_MIN_COLS_VERSIONS else ""
 
         scope = CRD_SCOPE_CLUSTER if scope_col == CRD_SCOPE_CLUSTER else CRD_SCOPE_NAMESPACED
         served_flags = [tok.strip() for tok in served_col.split(",") if tok.strip()]
@@ -400,9 +440,16 @@ def discover_kcc_crds(
 
         if has_served_version and is_established:
             served_scopes[crd_name] = scope
+            # custom-columns prints both lists in `.spec.versions` order.
+            names = [tok.strip() for tok in versions_col.split(",")]
+            served_name = next(
+                (name for name, flag in zip(names, served_flags) if flag == "true" and name), None
+            )
+            if served_name is not None:
+                served_versions[crd_name] = served_name
         else:
             unserved.append(crd_name)
-    return served_scopes, sorted(unserved), ""
+    return served_scopes, sorted(unserved), "", served_versions
 
 
 def _build_get_cmd(crd_names: list[str], scope: str, namespace: str | None) -> list[str]:
@@ -414,11 +461,71 @@ def _build_get_cmd(crd_names: list[str], scope: str, namespace: str | None) -> l
     return ["kubectl", "get", joined, "-A", "-o", KCC_OBJECT_JSONPATH]
 
 
-def _build_json_get_cmd(crd_name: str, namespace: str | None) -> list[str]:
-    """The JSON read of one of `JSON_READ_ALL_NAMESPACES_CMDS`' kinds."""
-    if namespace is not None:
-        return ["kubectl", "get", crd_name, f"--namespace={namespace}", "-o", "json"]
-    return list(JSON_READ_ALL_NAMESPACES_CMDS[crd_name])
+def _build_raw_page_cmd(
+    crd_name: str, scope: str, version: str, namespace: str | None, limit: int, token: str | None,
+) -> list[str]:
+    """One page of a `JSON_READ_CRDS` kind's JSON read, as `kubectl get --raw`."""
+    resource, _, group = crd_name.partition(".")
+    namespaced = namespace is not None and scope != CRD_SCOPE_CLUSTER
+    collection = "/".join((
+        RAW_API_PREFIX, group, version,
+        *((RAW_NAMESPACES_SEGMENT, namespace) if namespaced else ()),
+        resource,
+    ))
+    page = f"{collection}?limit={limit}"
+    if token:
+        page += "&continue=" + urllib.parse.quote(token, safe="")
+    return ["kubectl", "get", "--raw", page]
+
+
+def read_json_kind_paged(
+    crd_name: str,
+    scope: str,
+    version: str,
+    env: dict[str, str],
+    deadline: float,
+    monotonic_fn: Callable[[], float],
+    namespace: str | None,
+    page_limit: int = RAW_PAGE_LIMIT,
+) -> tuple[int, list[dict], str]:
+    """Every object of one `JSON_READ_CRDS` kind, read a page at a time (`RAW_PAGE_LIMIT`).
+
+    A page the credential proxy cut is asked for again with half the limit; a
+    page that fails otherwise, or is cut at one object, fails the read, and so
+    does a continue token the server already gave. The wall-clock budget ends
+    the loop as it ends any read.
+    """
+    items: list[dict] = []
+    token: str | None = None
+    tokens: set[str] = set()
+    limit = page_limit
+    while True:
+        page: dict[str, str | None] = {}
+
+        def parse(stdout: str, page: dict[str, str | None] = page) -> tuple[int, list[dict], str]:
+            code, page_items, err, next_token = parse_json_kcc_page(stdout)
+            page["continue"] = next_token
+            return code, page_items, err
+
+        code, page_items, err = _run_bounded_kubectl_projected(
+            _build_raw_page_cmd(crd_name, scope, version, namespace, limit, token),
+            env,
+            deadline,
+            monotonic_fn,
+            parse,
+        )
+        if code != 0:
+            if PROXY_TRUNCATED_MARKER in err.lower() and limit > 1:
+                limit //= 2
+                continue
+            return code, [], err
+        items.extend(page_items)
+        token = page.get("continue")
+        if not token:
+            return 0, items, ""
+        if token in tokens:
+            return 1, [], REPEATED_CONTINUE_ERROR
+        tokens.add(token)
 
 
 def collect_kcc_objects(
@@ -429,18 +536,22 @@ def collect_kcc_objects(
     deadline: float,
     monotonic_fn: Callable[[], float],
     chunk_size: int = BATCH_CHUNK_SIZE,
+    versions: dict[str, str] | None = None,
 ) -> tuple[list[dict], dict[str, str]]:
     """Query all served KCC CRDs in parallel batches, retrying failed batches per-CRD.
 
-    The kinds in `JSON_READ_ALL_NAMESPACES_CMDS` are read alone, as JSON, and
-    never batched; a failed one is unread, as a failed single-CRD batch is.
+    The kinds in `JSON_READ_CRDS` are read alone, as paged JSON
+    (`read_json_kind_paged`), and never batched; a failed one is unread, as a
+    failed single-CRD batch is, and so is one with no served version in
+    `versions`.
     """
-    json_crds = sorted(c for c in crd_scopes if c in JSON_READ_ALL_NAMESPACES_CMDS)
+    versions = versions or {}
+    json_crds = sorted(c for c in crd_scopes if c in JSON_READ_CRDS)
     cluster_crds = sorted(
-        c for c, s in crd_scopes.items() if s == CRD_SCOPE_CLUSTER and c not in JSON_READ_ALL_NAMESPACES_CMDS
+        c for c, s in crd_scopes.items() if s == CRD_SCOPE_CLUSTER and c not in JSON_READ_CRDS
     )
     namespaced_crds = sorted(
-        c for c, s in crd_scopes.items() if s != CRD_SCOPE_CLUSTER and c not in JSON_READ_ALL_NAMESPACES_CMDS
+        c for c, s in crd_scopes.items() if s != CRD_SCOPE_CLUSTER and c not in JSON_READ_CRDS
     )
 
     batches: list[tuple[str, list[str]]] = [
@@ -467,14 +578,20 @@ def collect_kcc_objects(
             for scope, chunk in batches
         }
         for crd_name in json_crds:
+            version = versions.get(crd_name)
+            if version is None:
+                failed_singletons.append((crd_name, NO_SERVED_VERSION_ERROR))
+                continue
             future_map[
                 executor.submit(
-                    _run_bounded_kubectl_projected,
-                    _build_json_get_cmd(crd_name, namespace),
+                    read_json_kind_paged,
+                    crd_name,
+                    crd_scopes[crd_name],
+                    version,
                     env,
                     deadline,
                     monotonic_fn,
-                    parse_json_kcc_items,
+                    namespace,
                 )
             ] = (crd_scopes[crd_name], [crd_name])
         for future, (scope, chunk) in future_map.items():
@@ -639,7 +756,7 @@ def audit_kcc(
     target_context = _read_kubeconfig_current_context(env)
 
     phase1_timeout = min(float(KUBECTL_TIMEOUT_SECONDS), deadline - monotonic_fn())
-    served_crd_scopes, unserved_crds, crd_error = discover_kcc_crds(env, timeout=phase1_timeout)
+    served_crd_scopes, unserved_crds, crd_error, served_versions = discover_kcc_crds(env, timeout=phase1_timeout)
     if served_crd_scopes is None:
         print("## Config Connector (KCC) Fleet Audit\n")
         if target_context:
@@ -676,6 +793,7 @@ def audit_kcc(
         deadline=deadline,
         monotonic_fn=monotonic_fn,
         chunk_size=chunk_size,
+        versions=served_versions,
     )
 
     # `kubectl get <crds> --namespace=<ns>` returns an empty List with exit 0 even when `<ns>`
@@ -687,7 +805,7 @@ def audit_kcc(
         for item in raw_items
     ):
         ns_code, ns_out = _run_bounded_cmd(
-            ["kubectl", "get", "namespace", validated_ns, "-o", NAMESPACE_CHECK_JSONPATH],
+            ["kubectl", "get", "namespace", validated_ns, "-o", NAMESPACE_CHECK_OUTPUT],
             env,
             deadline,
             monotonic_fn,

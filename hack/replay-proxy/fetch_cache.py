@@ -30,7 +30,11 @@ producing build in the window now counts 0 times (a producer of it was later
 found to disagree with its tag) is refused and counted (`skipped`), even when
 an earlier pass uploaded it. An older-layout answer (`answers/`, one per
 key, from records written before alternates) is still taken as before, and
-can be as old as the bucket's lifecycle.
+can be as old as the bucket's lifecycle. Objects other than alternates (those
+answers, slots, variants, stored messages) come only from builds any of whose
+in-window records lists a graded run (`runs`), so a build that grades nothing on
+the lane's matrix, such as the Slack nightly, never takes a graded build's room;
+the summary's `ungraded_build` counts, per kind, what that leaves out.
 
 For each key two or more alternates arrived for, it writes
 `weights/<fingerprint>.json` (replay_cache.WEIGHTS_DIR): per answer, how many
@@ -53,9 +57,11 @@ name more than half of the jobs (shards) the anchor's name (NIGHT_ROSTER_SHARE,
 the share newest_night() chooses the anchor by): a one-shard rerun, or an
 older night partly aged out of the window, lacks the roots of the clusters
 its missing shards ran. A night covering half or fewer is `uncompared` and
-pools as before. A night differs from the anchor only when the
-anchor counts a root at least ROOT_MIN_COUNT times that the night never saw:
-a changed prompt shows as a new root on the newer, anchor side. A root only
+pools as before. A night differs from the anchor only when the anchor's
+builds of the jobs the night also ran count a root at least ROOT_MIN_COUNT
+times that the night never saw: a changed prompt shows as a new root on the
+newer, anchor side, and a shard the night did not run, whose cluster's roots
+it cannot have, is left out of the anchor's side. A root only
 the other night saw is no difference, since a partial anchor (tonight's
 shards, before all have graded) can lack a cluster's root (a Cluster Agent's
 SOUL names its cluster) that an older full night ran; nor is a rarer root,
@@ -169,7 +175,7 @@ two), it takes the night with the most jobs, the older on a tie, and the
 summary says `no_majority`. A build whose newest record lists no
 graded run (`runs` empty: one not yet past its first verdict, or a lane that
 grades no case on this matrix, such as the Slack nightly) never sets the
-night, here or in `--night-out`; its objects and runs are fetched as before.
+night, here or in `--night-out`; its runs are fetched as before.
 A build's records all name its job, so it reads the newest record of each
 build; only when the night's builds name more
 than one commit does it read all their records, and print the commit whose
@@ -266,7 +272,8 @@ NIGHT_SPAN_HOURS = 4.0
 # the 29 nights from 2026-11-11 to 12-09 UTC had one with no graded run), and a
 # rerun of one shard does not while a night of most shards is in the window.
 # prefer_anchor() compares a night with the anchor only when the night's jobs
-# cover more than this share of the anchor night's (covers_most()).
+# cover more than this share of the anchor night's (covers_most()), and then
+# only by the roots of the anchor's builds of those jobs.
 NIGHT_ROSTER_SHARE = 0.5
 # --print-commit's staging: each build's newest record, then a contested night's records.
 NEWEST_RECORDS_DIR = "newest"
@@ -322,6 +329,9 @@ SUMMARY_LEFT_OUT_BYTES = "left_out_bytes"
 SUMMARY_DISK_BY_BUDGET = "disk_by_budget"
 BUDGET_SERVED = "served"
 BUDGET_MESSAGES = "messages"
+# Summary field: per kind, the objects other than alternates left out because only
+# builds that graded no run of the lane's mode and forge confirmed them (Fetched.ungraded_build).
+SUMMARY_UNGRADED_BUILD = "ungraded_build"
 # --ancestor-of: `git merge-base --is-ancestor` exits 0 for an ancestor (or the
 # commit itself), 1 for none; anything else (128 for an object git can't read)
 # leaves the commit unknown. A lookup is local, so a minute is generous.
@@ -337,10 +347,11 @@ ANCESTOR_UNRESOLVED = "ancestor_unresolved"
 CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
 CASES_SEPARATOR = ","
 # A night pools fully with the anchor night (the one --print-commit and
-# --night-out choose) unless the anchor starts conversations from a root
-# (publish_cache.RECORD_ROOT_COUNTS) the night never saw; then the anchor is
+# --night-out choose) unless the anchor's builds of the jobs the night also ran
+# start conversations from a root (publish_cache.RECORD_ROOT_COUNTS) the night
+# never saw; then the anchor is
 # preferred per key (prefer_anchor()). Such a root is a difference only when
-# the anchor's graded runs produced answers from it at least this many times,
+# those builds' graded runs produced answers from it at least this many times,
 # so a prompt version one errored or odd run reached doesn't split two nights
 # that otherwise match. A root both nights have is never one, so a root whose
 # count sits near this bound can't flip the comparison from one day to the
@@ -349,7 +360,7 @@ CASES_SEPARATOR = ","
 # well separated.
 ROOT_MIN_COUNT = 50
 # How prefer_anchor() treated each night besides the anchor, in the summary's
-# SUMMARY_NIGHTS: pooled fully (no root of the anchor's is missing from it),
+# SUMMARY_NIGHTS: pooled fully (no root of the anchor's shared jobs is missing from it),
 # anchor preferred per key (one is), or not compared (its jobs cover half the anchor's or fewer, a
 # night's records predate root counts, or no anchor night), which pools as before.
 SUMMARY_NIGHTS = "nights"
@@ -501,6 +512,8 @@ class Fetched:
     removed: Dict[str, int] = field(default_factory=dict)
     # Alternates the lane may not load (NOT_PRODUCED, ZERO_COUNT, ANCHOR_PREFERRED).
     skipped: Dict[str, int] = field(default_factory=dict)
+    # Per kind, objects other than alternates only ungraded builds confirmed (SUMMARY_UNGRADED_BUILD).
+    ungraded_build: Dict[str, int] = field(default_factory=dict)
     runs: Dict[str, List[Dict[str, object]]] = field(default_factory=dict)
     # The newest night of the lane's mode and forge (newest_night), as --night-out writes it.
     night_builds: List[str] = field(default_factory=list)
@@ -661,7 +674,7 @@ def newest_night(started: Dict[str, float], commits: Dict[str, str],
 
 
 def new_roots(counts: Dict[str, int], other: Dict[str, int]) -> Set[str]:
-    """The roots `counts` reaches ROOT_MIN_COUNT for that `other` never counted (the anchor's against a night's decide prefer_anchor())."""
+    """The roots `counts` reaches ROOT_MIN_COUNT for that `other` never counted (the anchor's shared jobs' against a night's decide prefer_anchor())."""
     return {root for root, count in counts.items() if count >= ROOT_MIN_COUNT and not other.get(root)}
 
 
@@ -680,10 +693,14 @@ def prefer_anchor(anchor: Sequence[str], started: Dict[str, float], produced_by:
     newest_night() chooses by): a one-shard rerun, or an older night partly
     aged out of the window, lacks the roots of the clusters its missing shards
     ran, which says nothing about a prompt change. A night differs from the
-    anchor only when the anchor, summed over its builds, counts a root
-    ROOT_MIN_COUNT times that
-    the night never saw (new_roots()): a changed prompt is a new root on the
-    newer, anchor side. A root only the other night has is no difference, so
+    anchor only when the anchor's builds of the jobs the night also ran
+    (night_jobs()), summed, count a root ROOT_MIN_COUNT times that the night,
+    summed over all its builds, never saw (new_roots()): a changed prompt is a
+    new root on the newer, anchor side. The anchor's builds of a job the night
+    did not run are left out of the sum, since their clusters' roots (a
+    Cluster Agent's SOUL names its cluster) are ones the night cannot have; a
+    night of 3 of 4 shards with the anchor's prompts so pools. A root only the
+    other night has is no difference, so
     a partial anchor (tonight, before every shard has graded) that has not
     yet reached a cluster an older full night ran still pools with it; it is
     counted all the same (NightRule.roots_only_night). A night that does not
@@ -706,14 +723,16 @@ def prefer_anchor(anchor: Sequence[str], started: Dict[str, float], produced_by:
     rules = [NightRule(builds=sorted(night)) for night in others]
     if not anchor_builds or any(roots.get(b) is None for b in anchor_builds):
         return produced_by, rules, set()
-    anchor_roots = summed_roots(roots, anchor_builds)
     anchor_jobs = night_jobs(anchor, names)
     anchor_pairs = {pair for b in anchor_builds for pair in produced_by[b] if counted.get(b, {}).get(pair, 1) > 0}
     anchor_keys = {fingerprint for fingerprint, _ in anchor_pairs}
     kept = {build: set(pairs) for build, pairs in produced_by.items()}
     for night, rule in zip(others, rules):
-        if not covers_most(night_jobs(night, names), anchor_jobs) or any(roots.get(b) is None for b in night):
+        jobs = night_jobs(night, names)
+        if not covers_most(jobs, anchor_jobs) or any(roots.get(b) is None for b in night):
             continue
+        # Only the anchor's shards the night ran: a missing shard's roots are its cluster's, not a prompt change.
+        anchor_roots = summed_roots(roots, [b for b in anchor_builds if names.get(b, "") in jobs])
         night_roots = summed_roots(roots, night)
         rule.roots_only_anchor = len(new_roots(anchor_roots, night_roots))
         rule.roots_only_night = len(new_roots(night_roots, anchor_roots))
@@ -1228,7 +1247,20 @@ class Fetcher:
                 recent[key] = P.read_json(os.path.join(stage, BUILDS_DIR, build, os.path.basename(key)))
             kept = self._case_builds(recent) if self.cases is not None else set()
             result.case_builds = sorted(kept)
+            # Builds any of whose in-window records of the lane's mode and forge
+            # lists a graded run: only they supply objects other than alternates,
+            # so a build that grades nothing here (the Slack nightly) takes no
+            # room. Any record, not the newest: a pass that couldn't read its
+            # verdicts lists none, and the build's objects still came from runs.
+            # Limit: only in-window records count, so a build whose graded records
+            # have all aged out of the window, and whose later passes all failed to
+            # read verdicts, is treated as ungraded too (counted in ungraded_build).
+            graded_builds = {RECORD_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
+                             for key, record in recent.items()
+                             if isinstance(record, dict) and self._same_job(record) and graded(record)}
             confirmed: Dict[str, Tuple[str, int, str]] = {}
+            # Objects other than alternates only ungraded builds confirmed so far.
+            ungraded: Dict[str, Tuple[str, int, str]] = {}
             # Per build, the alternates its in-window records say it produced
             # (listed or counted), and its newest record's count of each (weight()).
             produced_by: Dict[str, Set[Tuple[str, str]]] = {}
@@ -1261,7 +1293,7 @@ class Fetcher:
                 produced_by.setdefault(build, set()).update(produced, counts)
                 for pair, count in counts.items():
                     counted.setdefault(build, {}).setdefault(pair, count)  # newest record first
-                # Objects and runs still come from an ungraded build; only the night skips it.
+                # An ungraded build's runs and alternates still count; the night skips it.
                 # Its newest record decides, as in night_commit(): an older one listing runs does not,
                 # nor does one behind a newest record that is unreadable or names no job.
                 if key == newest_key[build] and graded(record):
@@ -1278,8 +1310,13 @@ class Fetcher:
                 for item in items:
                     if P.alternate_parts(item[0]) is not None:
                         alternates.setdefault(item[0], item)
-                    else:
+                    elif build in graded_builds:
                         confirmed.setdefault(item[0], item)
+                    else:
+                        ungraded.setdefault(item[0], item)
+            for name in ungraded:
+                if name not in confirmed:
+                    result.count(result.ungraded_build, name.partition("/")[0])
             if self.ancestry is not None:
                 commits = ancestor_builds(commits, self.ancestry)[0]
             result.night_builds, result.night_commit_builds, *_ = newest_night(started, commits, names)
@@ -1578,6 +1615,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    objects=result.objects,
                    downloaded=result.downloaded, bytes=result.bytes, fetched=result.by_kind,
                    left_out=result.left_out, removed=result.removed, skipped=result.skipped)
+    summary[SUMMARY_UNGRADED_BUILD] = result.ungraded_build
     summary[SUMMARY_DISK] = result.disk
     summary[SUMMARY_DISK_BY_BUDGET] = result.disk_by_budget
     summary[SUMMARY_LEFT_OUT_BYTES] = result.left_out_bytes

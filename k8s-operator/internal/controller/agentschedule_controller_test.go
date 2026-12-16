@@ -182,7 +182,10 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 		CreatorPolicySignalled: func() bool { return true },
 		OperatorUsername:       func(context.Context) (string, error) { return testOperatorUsername, nil }}
 	policy, binding := shippedCreatorPolicy(t)
-	f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(policy, binding).Build()
+	// The policy takes the namespace's ScheduleRunners as its param (#9233),
+	// so that list is in place too: this reader holds no PlatformAgent, so the
+	// list it expects is empty.
+	f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(policy, binding, testRunners(sched.Namespace)).Build()
 	return f
 }
 
@@ -2447,5 +2450,30 @@ func TestTheCapDoesNotCountAUserScheduleOnAScriptsOnlyProfile(t *testing.T) {
 	f.at(t, hourAt(1, 45))
 	if c := acceptedOf(t, f); c == nil || c.Reason != agentScheduleReasonUserDeferred {
 		t.Fatalf("Accepted = %+v, want admitted: the schedule on a scriptsOnly profile took a place", c)
+	}
+}
+
+// With a newer PlatformAgent beside the install (parked: the oldest is the
+// active agent), a schedule is judged against the active agent, whichever
+// one a list returns first. The newer one's name sorts first, so taking the
+// list's first item would read the install's built-in schedule as not the
+// operator's and fire nothing.
+func TestAScheduleIsJudgedAgainstTheActiveAgentBesideANewerOne(t *testing.T) {
+	f := newScheduleFixture(t, nil)
+	newer := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{
+		Name: "aaa-newer", Namespace: "kubeagents-system", UID: "newer-uid",
+		CreationTimestamp: metav1.NewTime(scheduleCreated.Add(time.Hour)),
+	}}
+	if err := f.c.Create(context.Background(), newer); err != nil {
+		t.Fatal(err)
+	}
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(1, 0))
+	cond := meta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("Accepted = %+v; the active agent's built-in schedule must stay accepted beside a newer agent", cond)
+	}
+	if len(f.gw.subs) != 1 || f.gw.subs[0].Trigger.Origin != "builtin" {
+		t.Fatalf("submissions = %+v; want the one built-in run", f.gw.subs)
 	}
 }

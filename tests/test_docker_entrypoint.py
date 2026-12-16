@@ -4094,5 +4094,28 @@ class JournalModeWaitTest(_JournalModeCase):
         self.assertLess(wait, gate_end)
 
 
+class SessionKvServerStepTest(unittest.TestCase):
+    """Step 5 starts the session store's server under masked_log.py, the
+    image's copy, and never redirects its output onto the log file itself."""
+
+    def _step(self) -> str:
+        text = _ENTRYPOINT.read_text()
+        start = text.index("# 5. Start background microservices")
+        return text[start : text.index("\nfi\n", start)]
+
+    def test_the_server_runs_under_the_masking_wrapper(self):
+        step = self._step()
+        self.assertIn(
+            '"$INSTALL_DIR/.venv/bin/python3" /opt/defaults/scripts/masked_log.py "$TARGET_DIR/logs/session_kv_server.log" -- \\\n',
+            step,
+        )
+        self.assertIn("-m uvicorn scripts.session_kv_server:app", step)
+
+    def test_no_redirect_writes_the_log_directly(self):
+        step = self._step()
+        self.assertNotRegex(step, r">>?\s*\"?\$TARGET_DIR/logs/session_kv_server\.log")
+        self.assertNotIn("--append", step)  # truncated per boot, as the old > was
+
+
 if __name__ == "__main__":
     unittest.main()

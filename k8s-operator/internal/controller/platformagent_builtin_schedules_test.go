@@ -582,12 +582,12 @@ func TestAnOverrideNamingAShippedBuiltinIsNotReportedWhileSchedulesAreOff(t *tes
 		agentv1alpha1.AgentScheduleOverride{Name: "onboarding", Suspend: false},
 	)
 	shipped := []string{"compliance-audit-canary", "onboarding"}
-	if cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped); cond != nil {
+	if cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped, scheduleDestinationProblems{}); cond != nil {
 		t.Fatalf("condition for shipped names with schedules off = %+v", cond)
 	}
 	agent.Spec.Schedules.Overrides = append(agent.Spec.Schedules.Overrides,
 		agentv1alpha1.AgentScheduleOverride{Name: "onbording", Suspend: true})
-	cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped)
+	cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped, scheduleDestinationProblems{})
 	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideUnknown ||
 		!strings.Contains(cond.Message, "onbording") || strings.Contains(cond.Message, "onboarding") ||
 		strings.Contains(cond.Message, "compliance-audit-canary") {
@@ -631,15 +631,15 @@ func TestTheOtherReasonsOutrankAnOverrideNamingNothing(t *testing.T) {
 	)
 	rows := []builtinSchedule{row}
 	shipped := builtinScheduleNames(rows)
-	cond := builtinSchedulesCondition(agent, rows, nil, nil, shipped)
+	cond := builtinSchedulesCondition(agent, rows, nil, nil, shipped, scheduleDestinationProblems{})
 	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideRefused ||
 		!strings.Contains(cond.Message, "run-now-only schedule(s) onboarding") || !strings.Contains(cond.Message, "onbording") {
 		t.Fatalf("condition = %+v", cond)
 	}
-	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, nil, shipped); cond == nil || cond.Reason != builtinSchedulesReasonReplaced {
+	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, nil, shipped, scheduleDestinationProblems{}); cond == nil || cond.Reason != builtinSchedulesReasonReplaced {
 		t.Fatalf("condition with a replaced squatter = %+v", cond)
 	}
-	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, []string{"create onboarding (refused)"}, shipped); cond == nil || cond.Reason != builtinSchedulesReasonForbidden {
+	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, []string{"create onboarding (refused)"}, shipped, scheduleDestinationProblems{}); cond == nil || cond.Reason != builtinSchedulesReasonForbidden {
 		t.Fatalf("condition with a refused write = %+v", cond)
 	}
 }
@@ -820,7 +820,7 @@ func TestABuiltinWhoseProfileIsNotInstalledIsNotRendered(t *testing.T) {
 // The shipped table holds the fleet-audit canaries: each a shadow run on the fleet-audit
 // profile, local delivery and dry_run=true forced, at its Hermes job's time
 // (agents/platform/cron/jobs.json).
-func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
+func TestTheShippedTableIsTheCanaries(t *testing.T) {
 	want := map[string]string{
 		"compliance-audit-canary":        "20 6 * * *",
 		"fleet-consistency-drift-canary": "20 8 * * 1",
@@ -828,10 +828,15 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 		"upgrade-retrospective-canary":   "0 18 * * 0",
 	}
 	rows := builtinSchedules(builtinTestAgent())
-	if len(rows) != len(want) {
-		t.Fatalf("shipped rows %d, want %d", len(rows), len(want))
+	// The fleet-audit canaries, and the feedback-prompt canary on the helpers profile
+	// (TestFeedbackPromptCanaryRow holds its shape).
+	if len(rows) != len(want)+1 || !slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == feedbackPromptCanaryName }) {
+		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %s", builtinScheduleNames(rows), len(want), feedbackPromptCanaryName)
 	}
 	for _, row := range rows {
+		if row.Name == feedbackPromptCanaryName {
+			continue
+		}
 		schedule, ok := want[row.Name]
 		if !ok || !row.Canary || row.RunNowOnly || !row.StoredReport {
 			t.Errorf("row %+v, want one of the fleet-audit canaries, storing its report, not run-now-only", row)
@@ -855,7 +860,10 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 }
 
 // The retrospective canary's prompt names the three collector modes the split runs on, the
-// slice's and the record's prefixes, and a collector path the worker image carries.
+// slice's and the record's prefixes, and a collector path the worker image carries. It takes
+// both forms of the slices output: a task file per cluster, on a worker whose delegate tool
+// takes text_file (the collector decides, from A2A_DELEGATE_TASK_DIR, #9058), and the slice
+// line inline otherwise, so the prompt works with either worker image.
 func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
 	for _, part := range []string{"--slices", "--cluster-review", "--slice-file -", "--merge-reviews", "=<that child's saved path>", "UPGRADE_RETROSPECTIVE_SLICE", "UPGRADE_RETROSPECTIVE_REVIEW", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py",
 		// Forward-compatible with a worker whose collector writes each task to a file for the
@@ -865,6 +873,9 @@ func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
 		if !strings.Contains(upgradeRetroCanaryPrompt, part) {
 			t.Errorf("the retrospective canary's prompt doesn't name %q", part)
 		}
+	}
+	if strings.Contains(upgradeRetroCanaryPrompt, "--task-files") {
+		t.Errorf("the prompt passes a flag an older collector refuses; the collector chooses the form")
 	}
 	if len(upgradeRetroCanaryPrompt) > 16384 {
 		t.Errorf("the prompt is %d characters, over the AgentSchedule cap", len(upgradeRetroCanaryPrompt))
@@ -897,6 +908,14 @@ func TestTheRetrospectiveCanaryRunsItsFirstCommandBeforeAnyRead(t *testing.T) {
 	}
 }
 
+// The slices command ends its output with the parent's next step (SLICES_NEXT_STEP_PREFIX in
+// upgrade_retrospective.py, #8843), and the prompt tells the parent that line is its next step.
+func TestTheRetrospectiveCanaryPromptNamesTheSlicesNextStepLine(t *testing.T) {
+	if !strings.Contains(upgradeRetroCanaryPrompt, "a last line starting NEXT STEP:, which is your next step:") {
+		t.Errorf("the retrospective canary's prompt doesn't name the slices command's NEXT STEP: line")
+	}
+}
+
 // The drift canary's prompt names the two collector modes the split runs on, and a collector
 // path the worker image carries.
 func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
@@ -904,6 +923,20 @@ func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
 		if !strings.Contains(fleetDriftCanaryPrompt, part) {
 			t.Errorf("the drift canary's prompt doesn't name %q", part)
 		}
+	}
+}
+
+// With the schedule reconciler off (A2A_AGENT_SCHEDULES=false; it's on by default), the shipped
+// table renders nothing.
+func TestTheShippedTableRendersNothingWithSchedulesOff(t *testing.T) {
+	t.Setenv(AgentSchedulesEnvVar, "false")
+	r := &PlatformAgentReconciler{}
+	if rows := r.builtinScheduleRows(builtinTestAgent()); len(rows) != 0 {
+		t.Errorf("with schedules off, rows %v", builtinScheduleNames(rows))
+	}
+	t.Setenv(AgentSchedulesEnvVar, "true")
+	if names := builtinScheduleNames(r.builtinScheduleRows(builtinTestAgent())); !slices.Contains(names, "compliance-audit-canary") {
+		t.Errorf("with schedules on, rows %v, want compliance-audit-canary among them", names)
 	}
 }
 
@@ -1078,33 +1111,51 @@ func TestAStoredReportRowIsNotRewrittenOncePut(t *testing.T) {
 	}
 }
 
-// With the shipped table and no fleet-audit profile (it's off by default), no built-in renders.
-func TestNoShippedBuiltinRendersWithoutTheFleetAuditProfile(t *testing.T) {
+// With the shipped table and none of its profiles (each is off by default), no built-in renders,
+// and a row renders once its own profile is installed and not before.
+func TestNoShippedBuiltinRendersWithoutItsProfile(t *testing.T) {
 	agent := builtinTestAgent()
 	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
 	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
-	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
-		t.Fatal(err)
+	rendered := func() map[string]bool {
+		t.Helper()
+		if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+			t.Fatal(err)
+		}
+		var list agentv1alpha1.AgentScheduleList
+		if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
+			t.Fatal(err)
+		}
+		names := map[string]bool{}
+		for _, s := range list.Items {
+			names[s.Name] = true
+		}
+		return names
 	}
-	var list agentv1alpha1.AgentScheduleList
-	if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
-		t.Fatal(err)
+	if got := rendered(); len(got) != 0 {
+		t.Fatalf("with no profiles, schedules %v were rendered", got)
 	}
-	if len(list.Items) != 0 {
-		t.Fatalf("with no fleet-audit profile, schedules %v were rendered", list.Items)
+	var profiles []string
+	for _, row := range builtinSchedules(agent) {
+		if !slices.Contains(profiles, row.Spec.ProfileRef.Name) {
+			profiles = append(profiles, row.Spec.ProfileRef.Name)
+		}
 	}
-	// The control: with the profile installed, every shipped row renders.
-	profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
-	if err := c.Create(context.Background(), profile); err != nil {
-		t.Fatal(err)
+	if len(profiles) < 2 {
+		t.Fatalf("the shipped table runs on profiles %v; this test means to install them one at a time", profiles)
 	}
-	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range builtinScheduleNames(builtinSchedules(agent)) {
-		var sched agentv1alpha1.AgentSchedule
-		if err := c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: name}, &sched); err != nil {
-			t.Errorf("with the fleet-audit profile installed, %s wasn't rendered: %v", name, err)
+	installed := map[string]bool{}
+	for _, name := range profiles {
+		profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}}
+		if err := c.Create(context.Background(), profile); err != nil {
+			t.Fatal(err)
+		}
+		installed[name] = true
+		got := rendered()
+		for _, row := range builtinSchedules(agent) {
+			if want := installed[row.Spec.ProfileRef.Name]; got[row.Name] != want {
+				t.Errorf("with profiles %v installed, %s (on %s) rendered: %v, want %v", installed, row.Name, row.Spec.ProfileRef.Name, got[row.Name], want)
+			}
 		}
 	}
 }

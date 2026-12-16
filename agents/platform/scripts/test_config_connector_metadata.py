@@ -1,11 +1,15 @@
-"""config_connector_metadata: the gke k8s-resource reads of Config Connector clusters and node pools."""
+"""config_connector_metadata: broker reads of the Config Connector kinds that carry VM metadata."""
 
+import datetime
 import json
+from pathlib import Path
 import unittest
 
 import yaml
 
 import config_connector_metadata as ccm
+
+CONTAINER_GROUP = "container.cnrm.cloud.google.com"
 
 PLANTED = "planted-node-metadata-value"
 
@@ -32,6 +36,9 @@ POOL = {
     "metadata": {"name": "np"},
     "spec": {"nodeConfig": {"metadata": {"pool-key": PLANTED}}},
 }
+# Another kind's object that names one of the groups: it passes as it came.
+GROUP_CRD = {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+             "metadata": {"name": "containerclusters.container.cnrm.cloud.google.com"}}
 POD = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "web", "annotations": {"a": "b"}}}
 
 
@@ -65,6 +72,7 @@ class ReachTest(unittest.TestCase):
             "containercluster.container.cnrm.cloud.google.com",
             "containercluster.v1beta1.container.cnrm.cloud.google.com",
             "gcp", "all", "pod,containernodepool", " containercluster ", "containercluster/c",
+            "containerclusters /c", "computeinstance /i",
         ):
             with self.subTest(value=value):
                 self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({"resourceType": value})))
@@ -236,6 +244,41 @@ class RedactReplyTest(unittest.TestCase):
             self.assertEqual(response["errors"], [{"code": 5, "message": ccm.WITHHELD_ERROR}])
         self.redacted(call(resourceType="containercluster"), {"output": PLANTED}, is_error=True)
 
+    def test_an_error_of_a_read_of_another_kind_of_the_groups_passes(self):
+        # Review of #9623: an error about a reviewed other kind is the API
+        # server's not found or forbidden message, and passes as it came.
+        text = 'computenetworks.compute.cnrm.cloud.google.com "missing" not found'
+        for resource_type in ("computenetworks", "ComputeNetwork", "gcpcomputenetwork", "computenetworks/missing",
+                              "computenetworks /missing", "computenetwork.compute.cnrm.cloud.google.com",
+                              "computenetworks,computedisks"):
+            with self.subTest(resource_type=resource_type):
+                message = call(resourceType=resource_type, name="missing", outputFormat="json")
+                errors = {"output": "", "errors": [{"code": 5, "message": text}]}
+                self.assertEqual(json.loads(ccm.redact_reply("gke", message, reply(errors))[0])["result"]["structuredContent"],
+                                 errors)
+                result = reply({"output": text}, is_error=True)
+                self.assertEqual(json.loads(ccm.redact_reply("gke", message, result)[0]), json.loads(result))
+                rpc = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": text}}).encode()
+                self.assertEqual(json.loads(ccm.redact_reply("gke", message, rpc)[0]), json.loads(rpc))
+
+    def test_an_error_of_a_near_miss_word_stays_withheld(self):
+        # Only an exact word of a reviewed other kind passes the error: a
+        # misspelling, a version in the word, another group, a mixed list.
+        text = 'computenetworkz.compute.cnrm.cloud.google.com "missing" not found'
+        for resource_type in ("computenetworkz", "computenetwork.v1beta1.compute.cnrm.cloud.google.com",
+                              "computenetwork.container.cnrm.cloud.google.com", "computenetworks,cc-unknown-alias",
+                              "computenetworks,pods", "computenetworks,"):
+            with self.subTest(resource_type=resource_type):
+                message = call(resourceType=resource_type, name="missing", outputFormat="json")
+                body = ccm.redact_reply("gke", message, reply({"output": "", "errors": [{"code": 5, "message": text}]}))[0]
+                for response in carried(body):
+                    self.assertEqual(response["errors"], [{"code": 5, "message": ccm.WITHHELD_ERROR}])
+                body = ccm.redact_reply("gke", message, reply({"output": text}, is_error=True))[0]
+                self.assertNotIn(b"missing", body)
+                rpc = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": text}}).encode()
+                self.assertEqual(json.loads(ccm.redact_reply("gke", message, rpc)[0])["error"]["message"],
+                                 ccm.WITHHELD_ERROR)
+
     def test_a_reply_that_names_the_group_is_redacted_whatever_the_spelling(self):
         body = self.redacted(call(resourceType="cc-unknown-alias", outputFormat="yaml"), {"output": yaml.safe_dump(POOL)})
         self.assertIn(ccm.REDACTED.encode(), body)
@@ -246,7 +289,7 @@ class RedactReplyTest(unittest.TestCase):
         table = "NAME   " + PLANTED + "\nnp     x\n"
         self.assertIsNone(ccm.redact_reply(
             "gke", call(resourceType="cc-unknown-alias", customColumns="X:.spec"),
-            reply({"output": table, "errors": [{"code": 3, "message": ccm.GROUP}]})))
+            reply({"output": table, "errors": [{"code": 3, "message": CONTAINER_GROUP}]})))
 
     def test_a_reply_about_something_else_that_names_the_group_passes(self):
         # The CRDs themselves, and a role whose rules name the group.
@@ -257,7 +300,7 @@ class RedactReplyTest(unittest.TestCase):
                          "Spec:\n  Group:  container.cnrm.cloud.google.com\n  Names:\n    Kind:  ContainerCluster\n")
         role_yaml = yaml.safe_dump({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
                                     "metadata": {"name": "r"},
-                                    "rules": [{"apiGroups": [ccm.GROUP], "resources": ["*"], "verbs": ["get"]}]})
+                                    "rules": [{"apiGroups": [CONTAINER_GROUP], "resources": ["*"], "verbs": ["get"]}]})
         for message, response in (
             (call(resourceType="crd"), {"output": crd_table}),
             (call(resourceType="customresourcedefinition", outputFormat="wide"), {"output": crd_table}),
@@ -477,6 +520,39 @@ class KubectlRedactTest(unittest.TestCase):
                 self.assertEqual(ccm.kubectl_redact_output(argv, broken, False),
                                  (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
 
+    def test_a_watch_that_only_names_a_group_is_read_object_by_object(self):
+        argv = kubectl("get", "ccx", "-w", "-o", "json")
+        self.assertFalse(ccm.kubectl_reaches(argv))
+        printed = json.dumps(CLUSTER, indent=4) + "\n" + json.dumps(POOL, indent=4) + "\n"
+        out, outcome = ccm.kubectl_redact_output(argv, printed, False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+        documents = [json.loads(document) for document in ccm._json_documents(out)]  # noqa: SLF001 - the reader under test
+        self.assertEqual([document["metadata"]["name"] for document in documents], ["c", "np"])
+        kept = json.dumps(GROUP_CRD) + "\n" + json.dumps(GROUP_CRD) + "\n"
+        self.assertEqual(ccm.kubectl_redact_output(argv, kept, False), (kept, "kept"))
+        event = json.dumps({"type": "ADDED", "object": CLUSTER}) + "\n"
+        for broken in (printed + "{", printed + json.dumps({"metadata": {}}), event):
+            with self.subTest(broken=broken[-40:]):
+                self.assertEqual(ccm.kubectl_redact_output(argv, broken, False),
+                                 (ccm.WITHHELD_KUBECTL_GROUP_OUTPUT, "withheld"))
+        yaml_watch = kubectl("get", "ccx", "-w", "-o", "yaml")
+        out, outcome = ccm.kubectl_redact_output(yaml_watch, yaml.safe_dump_all([CLUSTER, POOL]), False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+
+    def test_a_stream_of_another_kind_then_one_of_the_kinds_is_redacted(self):
+        printed = json.dumps(GROUP_CRD, indent=4) + "\n" + json.dumps(CLUSTER, indent=4) + "\n"
+        for argv in (kubectl("wait", "containerclusters", "--all", "--for=condition=Ready", "-o", "json"),
+                     kubectl("get", "ccx", "-w", "-o", "json")):
+            with self.subTest(argv=argv):
+                out, outcome = ccm.kubectl_redact_output(argv, printed, False)
+                self.assertEqual(outcome, "redacted")
+                self.assertNotIn(PLANTED, out)
+                documents = [json.loads(document) for document in ccm._json_documents(out)]  # noqa: SLF001 - the reader under test
+                self.assertEqual(documents[0], GROUP_CRD)
+                self.assertEqual(documents[1]["metadata"]["name"], "c")
+
     def test_a_raw_read_is_read_as_json(self):
         listing = {"apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerClusterList",
                    "metadata": {"continue": ""}, "items": [CLUSTER]}
@@ -660,6 +736,15 @@ class KubectlReviewFixesTest(unittest.TestCase):
         self.assertEqual(ccm.kubectl_argv(kubectl("get", "--", "containerclusters"))[0],
                          kubectl("get", "--show-kind", "--", "containerclusters"))
 
+    def test_show_kind_skips_a_flag_value_spelled_as_end_of_flags(self):
+        # `-L --` takes `--` as the label column; the flags end at the next `--`, or at the end.
+        self.assertEqual(ccm.kubectl_argv(kubectl("get", "containerclusters", "-L", "--"))[0],
+                         kubectl("get", "containerclusters", "-L", "--", "--show-kind"))
+        self.assertEqual(ccm.kubectl_argv(kubectl("get", "-L", "--", "--", "containerclusters"))[0],
+                         kubectl("get", "-L", "--", "--show-kind", "--", "containerclusters"))
+        self.assertEqual(ccm.kubectl_argv(kubectl("get", "--no-headers", "-L", "--", "--", "containerclusters")),
+                         (kubectl("get", "-L", "--", "--show-kind", "--", "containerclusters"), True))
+
     def test_a_bare_equals_value_is_read_as_a_string(self):
         obj = json.loads(json.dumps(CLUSTER))
         obj["metadata"]["annotations"]["note"] = "="
@@ -752,6 +837,295 @@ class KubectlPrinterTablesTest(unittest.TestCase):
         argv, table = KUBECTL_PRINTER_TABLES["default"]
         bad = table.replace("DependencyNotReady   3m", "DependencyNotReady   3m x", 1)
         self.assertEqual(ccm.kubectl_redact_output(argv, bad, False), (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
+
+
+RECORD = Path(__file__).resolve().parents[3] / "k8s-api-proxy" / "pkg" / "k8sapiproxy" / "testdata" / "kcc-instance-metadata.json"
+JSONPATH = "jsonpath={.items[*].metadata.name}"
+
+
+def planted_object(group, kind, paths, value=PLANTED):
+    """An object of kind with value at each of its metadata paths, under the key `k`."""
+    obj = {"apiVersion": f"{group}/v1beta1", "kind": kind, "metadata": {"name": "o", "namespace": "infra"}}
+    for path, shape in paths:
+        node = obj
+        steps = path.split(".")
+        for step in steps[:-1]:
+            if step.endswith(ccm.EACH_ITEM):
+                item = {}
+                node.setdefault(step[: -len(ccm.EACH_ITEM)], []).append(item)
+                node = item
+            else:
+                node = node.setdefault(step, {})
+        leaf = {ccm.SHAPE_MAP: {"k": value}, ccm.SHAPE_PAIRS: [{"key": "k", "value": value}],
+                ccm.SHAPE_STRING: value, ccm.SHAPE_STRINGS: [value, value]}[shape]
+        node[steps[-1]] = leaf
+    return obj
+
+
+class AllKindsTest(unittest.TestCase):
+    """#9201: every kind in the instance metadata table, and the other kinds of their groups."""
+
+    def test_the_tables_are_the_reviewed_record(self):
+        record = json.loads(RECORD.read_text(encoding="utf-8"))
+        self.assertEqual(
+            ccm.METADATA_KINDS,
+            {(k["group"], k["kind"]): (k["resource"], tuple((p["path"], p["shape"]) for p in k["paths"]))
+             for k in record["kinds"]},
+        )
+        uncovered = {}
+        for k in record["uncovered_kinds"]:
+            uncovered.setdefault(k["group"], []).append((k["kind"], k["resource"], tuple(k["short_names"])))
+        self.assertEqual({g: set(v) for g, v in ccm.UNCOVERED_KINDS.items()}, {g: set(v) for g, v in uncovered.items()})
+
+    def test_every_word_for_every_kind_reaches_it(self):
+        for (group, kind), (plural, _paths) in ccm.METADATA_KINDS.items():
+            singular = kind.lower()
+            for word in (kind, singular, plural, "gcp" + singular, "gcp" + plural, f"{plural}.{group}",
+                         f"{singular}.v1beta1.{group}", f"{plural}.{group}/o", f"pods,{plural}", plural.upper()):
+                with self.subTest(word=word):
+                    self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({"resourceType": word})))
+                    self.assertEqual(ccm.kubectl_refusal(kubectl("get", word, "-o", JSONPATH)),
+                                     ccm.REFUSED_KUBECTL_FORMAT)
+            with self.subTest(raw=plural):
+                self.assertTrue(ccm.kubectl_reaches(kubectl("get", "--raw", f"/apis/{group}/v1beta1/{plural}")))
+                self.assertTrue(ccm.kubectl_reaches(
+                    kubectl("get", "--raw", f"/apis/{group}/v1/namespaces/infra/{plural}?limit=5")))
+
+    def test_the_other_kinds_of_the_groups_pass_by_every_name(self):
+        for group, kinds in ccm.UNCOVERED_KINDS.items():
+            for kind, plural, short_names in kinds:
+                for word in (kind.lower(), plural, f"{plural}.{group}", f"{kind.lower()}.v1beta1.{group}/o",
+                             *short_names):
+                    with self.subTest(word=word):
+                        self.assertFalse(ccm.reaches_by_arguments(ccm._arguments({"resourceType": word})))
+                        self.assertIsNone(ccm.kubectl_refusal(kubectl("get", word, "-A", "-o", JSONPATH)))
+                with self.subTest(raw=plural):
+                    self.assertFalse(ccm.kubectl_reaches(
+                        kubectl("get", "--raw", f"/apis/{group}/v1beta1/{plural}?limit=5")))
+
+    def test_a_word_in_a_group_of_the_kinds_that_names_no_known_kind_reaches(self):
+        for argv in (
+            kubectl("get", "computenewthings.compute.cnrm.cloud.google.com", "-o", JSONPATH),
+            kubectl("get", "computedisks.compute.cnrm.cloud.google.com,x.compute.cnrm.cloud.google.com"),
+            kubectl("get", "--raw", "/apis/compute.cnrm.cloud.google.com/v1beta1/computenewthings"),
+            # Discovery, and a dot segment kubectl cleans away before it sends the path.
+            kubectl("get", "--raw", "/apis/compute.cnrm.cloud.google.com/v1beta1"),
+            kubectl("get", "--raw", "/apis/compute.cnrm.cloud.google.com/v1beta1/computedisks/../computeinstances"),
+            kubectl("get", "--raw", "/apis/compute.cnrm.cloud.google.com/v1beta1/./computeinstances"),
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(ccm.kubectl_reaches(argv))
+        self.assertTrue(ccm.reaches_by_arguments(
+            ccm._arguments({"resourceType": "computenewthings.compute.cnrm.cloud.google.com"})))
+        doc = {"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeNewThing",
+               "metadata": {"name": "o"}, "spec": {"metadata": {"k": PLANTED}}}
+        self.assertEqual(
+            ccm.kubectl_redact_output(kubectl("get", "computenewthings.compute.cnrm.cloud.google.com", "-o", "json"),
+                                      json.dumps(doc), False),
+            (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"),
+        )
+
+    def test_every_kinds_values_are_redacted_in_yaml_and_json(self):
+        for (group, kind), (plural, paths) in ccm.METADATA_KINDS.items():
+            obj = planted_object(group, kind, paths)
+            for output_format, text in (("yaml", yaml.safe_dump(obj)), ("json", json.dumps(obj))):
+                with self.subTest(kind=kind, output_format=output_format):
+                    out, outcome = ccm.kubectl_redact_output(kubectl("get", plural, "-o", output_format), text, False)
+                    self.assertEqual(outcome, "redacted")
+                    self.assertNotIn(PLANTED, out)
+                    self.assertIn(ccm.REDACTED, out)
+                    if any(shape in (ccm.SHAPE_MAP, ccm.SHAPE_PAIRS) for _path, shape in paths):
+                        parsed = yaml.safe_load(out) if output_format == "yaml" else json.loads(out)
+                        self.assertIn('"k"', json.dumps(parsed))
+
+    def test_a_file_or_kustomize_source_reaches(self):
+        for argv in (kubectl("get", "-f", "objects.yaml", "-o", JSONPATH),
+                     kubectl("get", "--filename=objects.yaml", "-o", JSONPATH),
+                     kubectl("get", "-k", "dir", "-o", JSONPATH),
+                     kubectl("get", "-Af", "objects.yaml", "-o", JSONPATH)):
+            with self.subTest(argv=argv):
+                self.assertEqual(ccm.kubectl_refusal(argv), ccm.REFUSED_KUBECTL_FORMAT)
+
+    def test_a_flags_value_is_not_a_resource_word(self):
+        for argv in (kubectl("get", "pods", "-n", "gcp", "-o", JSONPATH),
+                     kubectl("get", "pods", "--namespace", "all", "-o", JSONPATH),
+                     kubectl("get", "pods", "-l", "gcp", "-o", JSONPATH),
+                     kubectl("get", "pods", "-o", "jsonpath={.items[*].metadata.name} \u2192 {.kind}"),
+                     kubectl("describe", "pods", "-n", "gcp")):
+            with self.subTest(argv=argv):
+                self.assertFalse(ccm.kubectl_reaches(argv))
+                self.assertIsNone(ccm.kubectl_refusal(argv))
+        argv = kubectl("get", "pods", "-n", "gcp", "--no-headers")
+        self.assertEqual(ccm.kubectl_argv(argv), (argv, False))
+        rows = "web-1   1/1   Running   0   1d\n"
+        self.assertEqual(ccm.kubectl_redact_output(argv, rows, False, False), (rows, None))
+
+    def test_label_columns_are_judged_after_the_printer_columns_in_order(self):
+        argv = kubectl("get", "containerclusters", "-L", "team,startup", "--show-labels")
+        good = ("NAME   AGE   READY   STATUS     STATUS AGE   TEAM   STARTUP   LABELS\n"
+                "c      1d    True    UpToDate   1d           a      b         x=y\n")
+        self.assertEqual(ccm.kubectl_redact_output(argv, good, False), (good, "kept"))
+        for header, row in (
+            # A printer column the CRD adds later, named like a label column.
+            ("NAME   STARTUP   AGE   READY   STATUS     STATUS AGE   TEAM   STARTUP   LABELS",
+             "c      v         1d    True    UpToDate   1d           a      b         x=y"),
+            ("NAME   AGE   READY   STATUS     STATUS AGE   STARTUP   TEAM   LABELS",
+             "c      1d    True    UpToDate   1d           b         a      x=y"),
+            ("NAME   AGE   READY   STATUS     STATUS AGE   TEAM   STARTUP   STARTUP   LABELS",
+             "c      1d    True    UpToDate   1d           a      b         v         x=y"),
+            ("NAME   AGE   READY   STATUS     STATUS AGE   LABELS   TEAM   STARTUP",
+             "c      1d    True    UpToDate   1d           x=y      a      b"),
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(ccm.kubectl_redact_output(argv, f"{header}\n{row}\n", False),
+                                 (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
+        age = kubectl("get", "containerclusters", "-L", "age")
+        table = ("NAME   AGE   READY   STATUS     STATUS AGE   AGE\n"
+                 "c      1d    True    UpToDate   1d           x\n")
+        self.assertEqual(ccm.kubectl_redact_output(age, table, False), (table, "kept"))
+
+    def test_json_or_yaml_naming_a_group_is_redacted_whatever_the_word(self):
+        obj = planted_object(*next(iter(ccm.METADATA_KINDS.items()))[0],
+                             next(iter(ccm.METADATA_KINDS.values()))[1])
+        for output_format, text in (("yaml", yaml.safe_dump(obj)), ("json", json.dumps(obj))):
+            for argv in (kubectl("get", "ccx", "-o", output_format),
+                         kubectl("wait", "ccx/o", "--for=condition=Ready", "-o", output_format)):
+                with self.subTest(argv=argv):
+                    self.assertFalse(ccm.kubectl_reaches(argv))
+                    out, outcome = ccm.kubectl_redact_output(argv, text, False)
+                    self.assertEqual(outcome, "redacted")
+                    self.assertNotIn(PLANTED, out)
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "ccx", "-o", "yaml"), "x: [\n", True),
+                         ("x: [\n", None))
+        pods = yaml.safe_dump(POD)
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "pods", "-o", "yaml"), pods, False), (pods, None))
+        crd = yaml.safe_dump({"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+                              "metadata": {"name": "computeinstances.compute.cnrm.cloud.google.com"}})
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "crd", "-o", "yaml"), crd, False), (crd, "kept"))
+        self.assertEqual(
+            ccm.kubectl_redact_output(kubectl("get", "crd", "-o", "yaml"), crd.replace("kind:", "kind: ["), False),
+            (ccm.WITHHELD_KUBECTL_GROUP_OUTPUT, "withheld"),
+        )
+
+    def test_a_withheld_read_that_only_names_a_group_says_so(self):
+        broken = json.dumps(CLUSTER)[:-1]
+        for argv, note in (
+            (kubectl("get", "containerclusters", "-o", "json"), ccm.WITHHELD_KUBECTL_OUTPUT),
+            (kubectl("get", "ccx", "-o", "json"), ccm.WITHHELD_KUBECTL_GROUP_OUTPUT),
+            (kubectl("get", "--raw", "/apis/example.com/v1/things"), ccm.WITHHELD_KUBECTL_GROUP_OUTPUT),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(ccm.kubectl_redact_output(argv, broken, False), (note, "withheld"))
+                self.assertEqual(ccm.kubectl_redact_output(argv, json.dumps(CLUSTER), True), (note, "withheld"))
+        self.assertNotEqual(ccm.WITHHELD_KUBECTL_OUTPUT, ccm.WITHHELD_KUBECTL_GROUP_OUTPUT)
+
+    def test_a_scalar_shaped_like_a_date_or_number_that_isnt_one_is_a_string(self):
+        argv = kubectl("get", "ccx", "-o", "yaml")
+        self.assertFalse(ccm.kubectl_reaches(argv))
+        for scalar in ("2001-99-99", "0b_", "0x_", "-0b_"):
+            with self.subTest(scalar=scalar):
+                kept = yaml.safe_dump(GROUP_CRD).replace("metadata:\n", f"metadata:\n  note: {scalar}\n", 1)
+                self.assertIn(f"note: {scalar}\n", kept)
+                self.assertEqual(ccm.kubectl_redact_output(argv, kept, False), (kept, "kept"))
+        numbers = yaml.safe_dump(GROUP_CRD).replace("metadata:\n", "metadata:\n  a: 0x1f\n  b: 1_000\n", 1)
+        self.assertEqual(ccm.kubectl_redact_output(argv, numbers, False), (numbers, "kept"))
+        self.assertEqual(ccm._parsed_documents(numbers, "yaml")[0]["metadata"]["a"], 31)  # noqa: SLF001 - the reader under test
+        planted = yaml.safe_dump(CLUSTER).replace("metadata:\n", "metadata:\n  note: 2001-99-99\n  day: 2001-02-03\n", 1)
+        out, outcome = ccm.kubectl_redact_output(argv, planted, False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+        self.assertEqual(yaml.safe_load(out)["metadata"]["note"], "2001-99-99")
+        self.assertEqual(yaml.safe_load(out)["metadata"]["day"], datetime.date(2001, 2, 3))
+
+    def test_a_list_of_scripts_is_replaced_item_by_item_and_any_other_item_withheld(self):
+        group, kind = "hypercomputecluster.cnrm.cloud.google.com", "HypercomputeClusterCluster"
+        argv = kubectl("get", "hypercomputeclusterclusters", "-o", "json")
+        obj = {"apiVersion": f"{group}/v1alpha1", "kind": kind, "metadata": {"name": "c"},
+               "spec": {"orchestrator": {"slurm": {"prologBashScripts": [PLANTED, PLANTED], "epilogBashScripts": []}}}}
+        out, outcome = ccm.kubectl_redact_output(argv, json.dumps(obj), False)
+        self.assertEqual("redacted", outcome)
+        self.assertEqual([ccm.REDACTED, ccm.REDACTED], json.loads(out)["spec"]["orchestrator"]["slurm"]["prologBashScripts"])
+        for bad in ([PLANTED, {"script": PLANTED}], [None], PLANTED):
+            obj["spec"]["orchestrator"]["slurm"]["prologBashScripts"] = bad
+            with self.subTest(bad=bad):
+                self.assertEqual(ccm.kubectl_redact_output(argv, json.dumps(obj), False),
+                                 (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
+
+    def test_a_bare_merge_key_value_is_read_as_a_string(self):
+        out = ("apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Pod\n  metadata:\n"
+               "    name: web\n    annotations:\n      example.com/note: <<\n")
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "all", "-o", "yaml"), out, False), (out, "kept"))
+
+
+class SecondReviewFixesTest(unittest.TestCase):
+    def test_a_raw_read_outside_the_api_passes_as_it_came(self):
+        metrics = ('# TYPE apiserver_request_total counter\n'
+                   'apiserver_request_total{group="compute.cnrm.cloud.google.com",resource="computeinstances"} 3\n')
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "--raw", "/metrics"), metrics, False), (metrics, None))
+        # A raw read under the API that names a group is still read as JSON.
+        api = kubectl("get", "--raw", "/api/v1/namespaces/default/configmaps")
+        self.assertEqual(ccm.kubectl_redact_output(api, metrics, False)[1], "withheld")
+
+    def test_an_mcp_yaml_reply_with_a_document_that_names_no_kind_is_refused(self):
+        item = {"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstance",
+                "metadata": {"name": "vm"}, "spec": {"metadataStartupScript": PLANTED}}
+        for doc in ({"apiVersion": "v1", "items": [item]}, {"items": [item]}):
+            with self.subTest(doc=doc):
+                body = reply({"output": yaml.safe_dump(doc)})
+                self.assertIsNone(ccm.redact_reply("gke", call(resourceType="computeinstances", outputFormat="yaml"), body))
+
+    def test_a_table_row_of_an_unknown_kind_in_a_group_of_the_kinds_is_judged(self):
+        argv = kubectl("get", "computefuture.compute.cnrm.cloud.google.com", "--show-kind")
+        bad = "NAME                                              STARTUP\ncomputefuture.compute.cnrm.cloud.google.com/x   " + PLANTED + "\n"
+        self.assertEqual(ccm.kubectl_redact_output(argv, bad, False)[1], "withheld")
+        # A reviewed other kind of the group still passes as it came.
+        other = kubectl("get", "computenetworks,computeinstances", "--show-kind")
+        net = "NAME                                             AGE\ncomputenetwork.compute.cnrm.cloud.google.com/n   5d\n"
+        self.assertEqual(ccm.kubectl_redact_output(other, net, False), (net, "kept"))
+
+
+class ThirdReviewFixesTest(unittest.TestCase):
+    """Review of #9623 (Fuxiao-Gao): each part a test now holds."""
+
+    INSTANCE = {"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstance",
+                "metadata": {"name": "vm"}}
+
+    def test_a_shape_of_the_wrong_type_is_unreadable(self):
+        tpu = {"apiVersion": "tpu.cnrm.cloud.google.com/v1alpha1", "kind": "TPUQueuedResource",
+               "metadata": {"name": "q"}, "spec": {"tpu": {"nodeSpec": {"node": {"metadata": {"k": PLANTED}}}}}}
+        for doc in (
+            dict(self.INSTANCE, spec={"metadata": {"k": PLANTED}}),
+            dict(self.INSTANCE, spec={"metadata": [{"key": "k", "value": PLANTED, "note": PLANTED}]}),
+            tpu,
+        ):
+            with self.subTest(doc=doc):
+                with self.assertRaises(ccm.Unreadable):
+                    ccm.redact_document(json.loads(json.dumps(doc)))
+
+    def test_the_short_names_of_the_other_kinds_dont_reach(self):
+        for word in ("gcpcomputenetwork", "gcpcomputedisks"):
+            with self.subTest(word=word):
+                self.assertFalse(ccm.reaches_by_arguments(ccm._arguments({"resourceType": word})))
+                self.assertFalse(ccm.kubectl_reaches(kubectl("get", word)))
+
+    def test_a_raw_value_that_isnt_a_path_from_the_root_reaches_and_is_read(self):
+        page = json.dumps({"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstanceList",
+                           "items": [dict(self.INSTANCE, spec={"metadataStartupScript": PLANTED})]})
+        argv = kubectl("get", "--raw", "computenetworks.x:/apis/compute.cnrm.cloud.google.com/v1beta1/computeinstances")
+        self.assertTrue(ccm.kubectl_reaches(argv))
+        out, outcome = ccm.kubectl_redact_output(argv, page, False)
+        self.assertIn(outcome, ("redacted", "withheld"))
+        self.assertNotIn(PLANTED, out)
+
+    def test_output_of_an_argv_whose_flags_cant_be_read_is_read(self):
+        page = json.dumps({"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstanceList",
+                           "items": [dict(self.INSTANCE, spec={"metadataStartupScript": PLANTED})]})
+        argv = kubectl("get", "-A=false", "--raw=/apis/compute.cnrm.cloud.google.com/v1beta1/computeinstances?limit=500")
+        with self.assertRaises(ccm.Unreadable):
+            ccm.KubectlFlags(argv)
+        out, outcome = ccm.kubectl_redact_output(argv, page, False)
+        self.assertIsNotNone(outcome)
+        self.assertNotIn(PLANTED, out)
 
 if __name__ == "__main__":
     unittest.main()

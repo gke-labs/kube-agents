@@ -137,6 +137,8 @@ kubectl delete pvc data-platform-agent-a2a-nats-0 data-platform-agent-a2a-nats-1
 
 The bus StatefulSet is marked for deletion before the volumes. A volume deleted while the StatefulSet still runs is recreated with its server and left behind, and a later install can then fail to place that server.
 
+With the [preview](/kube-agents/reference/preview-features/) `platformAgent.security.tierIdentity: Enabled`, the chart's built-in `Tier` resources carry read rules, and deleting them needs `escalate` on clusterroles. A cluster administrator has it.
+
 ## Where to go next
 
 - [Upgrade](/kube-agents/install/upgrade/) — moving an install to a newer release instead of removing it.

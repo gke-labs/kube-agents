@@ -2,7 +2,8 @@
 """Keep one tracking issue current with the image pins that are due for a refresh.
 
 `scripts/image_pin_report.py` reads the registries and names the pins of images.json that
-are due: older than the refresh cadence, with a newer version or digest upstream. This
+are due: older than the refresh cadence, with a newer version or digest upstream, or at
+any age a `build-time` pin whose tag has another digest. This
 script gets that list from the report job and makes one issue agree with it:
 
     pins that are due   tracking issue   action
@@ -13,7 +14,9 @@ script gets that list from the report job and makes one issue agree with it:
     none                closed or none   nothing
 
 The report cannot say whether some pins are due: a pin that is older than the cadence and
-whose registry read failed, and a pin whose age git did not give. Such a pin is in the
+whose registry read failed or whose pin is a platform digest, a `build-time` pin by digest
+whose digest the report could not compare (the read failed, or the pin is a platform
+digest), and a pin whose age git did not give. Such a pin is in the
 text as "not checked". Alone it opens no issue, and it keeps an open issue open: the
 report cannot say that the pin is current.
 
@@ -42,7 +45,9 @@ Run: GITHUB_TOKEN=... IMAGE_PIN_TRACKING_DATA=... python3 scripts/image_pin_trac
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
+import io
 import json
 import os
 import re
@@ -57,7 +62,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import image_pin_report as report  # noqa: E402
-from github_api import SERVER_ERROR_FLOOR  # noqa: E402
+from github_api import CONNECTION_ERRORS, SERVER_ERROR_FLOOR, TRANSPORT_ERRORS  # noqa: E402
 from github_api import GitHubAPI as BaseGitHubAPI  # noqa: E402
 from github_api import log  # noqa: E402
 
@@ -120,6 +125,8 @@ EXIT_OK = 0
 EXIT_FAILURE = 1
 NO_ASSIGNEE = "none"
 NO_VALUE = "—"
+# The age cell of a due pin whose age git did not give.
+NO_AGE = "not known"
 DATE_FORMAT = "%Y-%m-%d"
 # The keys of one pin in the data, as image_pin_report.tracking_data writes them.
 PIN_KEYS = ("name", "pin", "age_days", "newer_patch", "newer_line", "digest_moved", "not_checked")
@@ -137,10 +144,10 @@ NO_PIN_DUE = "No pin is due in this run."
 
 TITLE = "images: refresh the pins of images.json that are due"
 BODY = """\
-The weekly image pin report finds pins of `images.json` that are due for a refresh: older than {max_age_days} days, with a newer version or digest upstream.
+The weekly image pin report finds pins of `images.json` that are due for a refresh: older than {max_age_days} days, with a newer version or digest upstream, or at any age a {at_once} pin whose tag has a new digest.
 
 {table}
-{not_checked}
+{release_tags}{not_checked}
 ## Steps
 
 The refresh cadence and the steps of a refresh are in [`{refresh_doc}`]({refresh_doc_url}) (Image pins). The report of each week, with each pin, is the job summary of a run of [`image-pin-report.yml`]({runs_url}).
@@ -149,7 +156,7 @@ The refresh cadence and the steps of a refresh are in [`{refresh_doc}`]({refresh
 
 - The report finds no pin that is due: each pin above moved, or upstream has nothing newer for it.
 
-Do not close this issue by hand. The workflow closes it when the report could check each old pin and finds none that is due. If a person closes it while a pin is due, the workflow opens it again.
+Do not close this issue by hand. The workflow closes it when the report finds no pin that is due and none that is not checked. If a person closes it while a pin is due, the workflow opens it again.
 Write in comments only: the workflow replaces this text in each run. This text is the state of {date}.
 
 The workflow [`image-pin-report.yml`]({workflow_url}) opens, updates and closes this issue.
@@ -161,8 +168,9 @@ TABLE_HEAD = (
     "| --- | --- | --- | --- | --- | --- |",
 )
 NOT_CHECKED = (
-    "\nNot checked in this run: {names}. For each, a registry read failed on a pin that is older than "
-    "{max_age_days} days, or git gave no age. The report cannot say whether these pins are due, so the issue "
+    "\nNot checked in this run: {names}. For each, the pin is older than {max_age_days} days and a registry read failed "
+    "or the pin is a platform digest, the report could not compare the digest of a {at_once} pin, or git gave no age. "
+    "The report cannot say whether these pins are due, so the issue "
     "stays open while one is in this line.\n"
 )
 NEW_COMMENT = "The report of {date} adds to the pins that are due: {names}."
@@ -198,15 +206,20 @@ class GitHubAPI(BaseGitHubAPI):
         self._no_resend = False
 
     def _open(self, request):
-        """Send one request. While `_no_resend` is set, a server error or a lost answer ends the
-        request: the shared client does not send it again by itself."""
+        """Send one request and read its body inside the `_no_resend` guard.
+
+        While `_no_resend` is set, a server error or a lost answer (at `urlopen`
+        or during `response.read()`) ends the request: the shared client does
+        not send it again by itself."""
         try:
-            return self._send(request)
+            with self._send(request) as response:
+                raw = response.read()
+            return contextlib.nullcontext(io.BytesIO(raw))
         except urllib.error.HTTPError as error:
             if self._no_resend and error.code >= SERVER_ERROR_FLOOR:
                 raise Unanswered(error) from error
             raise
-        except urllib.error.URLError as error:
+        except CONNECTION_ERRORS as error:
             if self._no_resend:
                 raise Unanswered(error) from error
             raise
@@ -318,6 +331,7 @@ def read_data(text, pins, now):
             "between the two jobs, or the report read another tree. Start a new run"
         )
     tag_of = {pin["name"]: pin["tag"] for pin in pins}
+    origin_of = {pin["name"]: pin["origin"] for pin in pins}
     due, not_checked, seen = [], [], set()
     for row in rows:
         if not isinstance(row, dict) or sorted(row) != sorted(PIN_KEYS):
@@ -336,11 +350,20 @@ def read_data(text, pins, now):
             raise BadData(f"{name}: a newer tag does not have the form of a version tag")
         if not (moved is None or isinstance(moved, bool)) or not isinstance(row["not_checked"], bool):
             raise BadData(f"{name}: digest_moved or not_checked is not a flag")
-        if not (age_days is None or (_is_int(age_days) and max_age_days < age_days <= AGE_MAX_DAYS)):
+        # The origin is the one of this checkout, not a value of the data. A pin of such an origin
+        # is in the data at any age: due for a new digest, or not checked for a digest that the report could not compare.
+        at_once = report.due_at_once(origin_of[name])
+        # Inside the cadence the report writes two forms only: due (a new digest, checked) and not
+        # checked (the digest read failed, or the pin is a platform digest).
+        young_form = (moved is True and not row["not_checked"]) or (moved is None and row["not_checked"])
+        min_age_days = 0 if at_once and young_form else max_age_days + 1
+        if not (age_days is None or (_is_int(age_days) and min_age_days <= age_days <= AGE_MAX_DAYS)):
             raise BadData(f"{name}: the age is not more than the cadence of {max_age_days} days")
-        # Due: an age above the cadence and something newer upstream. Each other pin of the
-        # data must be one of which the report cannot say (`not_checked`).
-        if age_days is not None and (any(newer) or moved is True) and not row["not_checked"]:
+        # Due: an age above the cadence and something newer upstream, or a new digest on a pin
+        # that is due at once. Each other pin of the data must be one of which the report
+        # cannot say (`not_checked`).
+        newer_upstream = age_days is not None and (any(newer) or moved is True)
+        if (newer_upstream or (at_once and moved is True)) and not row["not_checked"]:
             due.append(row)
         elif row["not_checked"]:
             not_checked.append(row)
@@ -397,13 +420,26 @@ def render_body(repo, max_age_days, due, not_checked, now):
     rows = list(TABLE_HEAD)
     for row in due:
         digest = NEW_DIGEST if row["digest_moved"] else NO_VALUE
-        cells = [_code(row["name"]), _code(row["pin"]), str(row["age_days"]), _code(row["newer_patch"]), _code(row["newer_line"]), digest]
+        age = NO_AGE if row["age_days"] is None else str(row["age_days"])
+        cells = [_code(row["name"]), _code(row["pin"]), age, _code(row["newer_patch"]), _code(row["newer_line"]), digest]
         rows.append("| " + " | ".join(cells) + " |")
     table = "\n".join(rows) if due else NO_PIN_DUE
     return BODY.format(
         max_age_days=max_age_days,
+        at_once=report.DUE_AT_ONCE_TEXT,
         table=table,
-        not_checked=NOT_CHECKED.format(names=_names(not_checked), max_age_days=max_age_days) if not_checked else "",
+        # `pin` is the tag of this checkout: read_data refuses a row with another one.
+        release_tags="".join(
+            f"\n{line}\n" if line else ""
+            for line in report.release_tag_lines(
+                _code(row["name"]) for row in due if row["digest_moved"] and report.is_release_tag(row["pin"])
+            )
+        ),
+        not_checked=(
+            NOT_CHECKED.format(names=_names(not_checked), max_age_days=max_age_days, at_once=report.DUE_AT_ONCE_TEXT)
+            if not_checked
+            else ""
+        ),
         refresh_doc=REFRESH_DOC,
         refresh_doc_url=FILE_URL.format(repo=repo, path=REFRESH_DOC),
         runs_url=RUNS_URL.format(repo=repo),
@@ -521,7 +557,7 @@ def main(argv=None, opener=urllib.request.urlopen, now=None, sleep=None):
     except BadData as error:
         log(f"the run stopped, nothing written: {error}")
         return EXIT_FAILURE
-    except (urllib.error.URLError, DryRunWrite) as error:
+    except (*TRANSPORT_ERRORS, DryRunWrite) as error:
         log(f"the run stopped: {error}")
         return EXIT_FAILURE
 

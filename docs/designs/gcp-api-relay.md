@@ -51,7 +51,8 @@ The last two shape the security section: the policy table is the enforcement, no
 ## The decision
 
 One new route on the broker, `GET /v1/gcp/<host>/<path>?<query>`, admitted for the shell
-caller role, evaluated by a new `api_policy` module in the style of `command_policy`, and
+caller role (and, since [the profile broker surface](profile-broker-surface.md#routes), for six
+reads of a profile worker on the project of its task), evaluated by a new `api_policy` module in the style of `command_policy`, and
 served by the same handler class that serves `/v1/exec`. Envoy needs no change: its single
 route forwards every prefix to the Python runtime with no timeout.
 
@@ -89,8 +90,10 @@ The broker (`CredentialProxyHandler._handle_api_relay` in
 `agents/platform/scripts/credential_proxy.py`):
 
 1. Authenticates the caller through `_authenticated()`, exactly as every other route does,
-   and refuses a caller whose role is not `shell` through `ROUTE_ROLES`, which carries the
-   entry `("/v1/gcp/", (CALLER_ROLE_SHELL,))`.
+   and refuses a caller whose role is not `shell` or `profile` through `ROUTE_ROLES`, which
+   carries the entry `(API_RELAY_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE))`. A profile
+   caller is also held by the profile check (`profile_api_relay_refusal`), which runs after the
+   policy decision and the body step below.
 2. Splits the path into `host` (the first segment after `/v1/gcp/`) and `path` (the rest),
    after rejecting any request that is not already in normal form
    (`api_relay_target_problem`): a `..`, `.` or empty segment, a percent-encoded slash, a
@@ -124,13 +127,18 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    no content coding (it has no `Accept-Encoding` header), and the relay decodes no body. Four query parameters
    are removed if present because each is a way to substitute a credential or change the
    response class: `key`, `access_token`, `oauth_token` and its deprecated spelling
-   `bearer_token`. A key is read decoded once, in any letter case, and after `;` as after `&`,
-   as `profile_api_relay_refusal` reads a key for a profile caller
+   `bearer_token`, each bare and with a leading `$`. A key is read by `api_relay_query_key`
+   (decoded once, with leading byte order marks removed), in any letter case, and after `;` as
+   after `&`, as `profile_api_relay_refusal` reads a key for its list of names
    ([the broker surface of a profile](profile-broker-surface.md)); it is not verified that a
-   Google front end takes `;` as a separator or a key in another letter case, and the strip
-   holds in each case. Each piece whose key is one of the four goes, and no other piece. So
+   Google front end reads a key in each of these forms and spellings, and the strip
+   holds in each case. Each piece whose key is one of these goes, and no other piece. So
    a value that holds a raw `;` and then one of these keys is cut there, with no message; a
-   read that needs such a value encodes the `;`. Everything else in the query is
+   read that needs such a value encodes the `;`. Routes declaring `upstream_fields` (the two
+   projected GKE cluster routes) also replace any caller-supplied `fields` or `$fields`
+   parameter (a key is read as for the strip) with the route's partial-response mask
+   (`with_enforced_fields_query`) so oversized unprojected payloads such as `nodePools` stay
+   under `API_RELAY_MAX_RESPONSE_BYTES`. Everything else in the query is
    forwarded byte-for-byte (`strip_credential_query_keys` splits and rejoins rather
    than parsing and re-encoding); the filter grammar is Google's to validate.
 5. Forwards with a connect timeout and a total deadline, reads at most the response cap, and
@@ -138,7 +146,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    that carries a projection (the two GKE cluster reads below): its 2xx body is cut down to
    the fields the route names, and a 2xx body the projection cannot read is a 502
    `UPSTREAM_UNEXPECTED` rather than relayed. For a caller of `REDACTED_OUTPUT_ROLES` (the
-   profile and session roles, which the route table does not admit on this route) an answer
+   profile role, and the session role, which the route table does not admit on this route) an answer
    with a body is relayed only when its `Content-Type` names the media type
    `application/json` (a parameter such as `charset=UTF-8` and the letter case are not
    read; a value with a `,` is read as more than one type): a body of another type, or of no
@@ -180,6 +188,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    api request_id=%s principal=%s host=%s path=%s
    api rejected request_id=%s code=%s reason=%s
    api blocked request_id=%s rule=%s
+   api refused for a profile caller request_id=%s rule=%s
    api body checked request_id=%s rule=%s resource=%s
    api reply redacted request_id=%s shapes=%d
    api forwarded request_id=%s host=%s status=%d bytes=%d duration_ms=%d[ resource=%s]
@@ -219,7 +228,9 @@ Named constants, declared at the top of `credential_proxy.py` per the engineerin
 | `API_RELAY_DEADLINE_S`          | `120`         | A week of per-pod series for a large cluster at the API's maximum page size is the slowest read the table admits, and such a page takes tens of seconds to assemble                                                                                                                                                 |
 | `API_RELAY_MAX_RESPONSE_BYTES`  | `8 MiB`       | A full `timeSeries` page at the API's maximum `pageSize` is under 4 MiB                                                                                                                                                                                                                                             |
 | `API_RELAY_READ_CHUNK_BYTES`    | `64 KiB`      | The body is read in chunks up to the cap, so the cap bounds memory as well as the wire                                                                                                                                                                                                                              |
-| `API_RELAY_STRIPPED_QUERY_KEYS` | see above     | Credential substitution; `bearer_token` is the deprecated spelling                                                                                                                                                                                                                                                  |
+| `API_RELAY_STRIPPED_QUERY_KEYS` | see above     | Credential substitution; `bearer_token` is the deprecated spelling; each key is held bare and with a leading `$`                                                                                                                                                                                                    |
+| `API_RELAY_FIELDS_QUERY_KEY`    | `fields`      | Google API partial-response parameter enforced upstream on projected routes (`API_RELAY_FIELDS_QUERY_KEYS` also strips `$fields`, `API_RELAY_FIELDS_QUERY_SAFE_CHARS` preserves `, / ( )`)                                                                                                                          |
+| `API_RELAY_QUERY_KEY_BOM`       | U+FEFF        | The byte order mark that `api_relay_query_key` removes in front of a key                                                                                                                                                                                                                                            |
 | `API_RELAY_ACCEPT`              | see above     | The second of the two headers                                                                                                                                                                                                                                                                                       |
 | `API_RELAY_UPSTREAM_PORT`       | `443`         | TLS only; the host segment cannot carry a port                                                                                                                                                                                                                                                                      |
 | `API_RELAY_QUERY_SHAPE`         | URL query set | What the query may contain, checked before the policy so nothing the upstream request line cannot carry reaches `http.client`: RFC 3986's query characters plus `[` and `]`, per `http.client`'s own rule rather than the RFC's gen-delims split, because `match[]=` and `[5m]` are what the Prometheus routes take |
@@ -334,6 +345,7 @@ class ApiRoute:
     rule_id: str         # what the audit line and the 403 name
     project: Callable[[bytes], bytes | None] | None = None  # 2xx body -> what is relayed
     body: Callable[[object], str | None] | None = None      # parsed request body -> what is wrong with it
+    upstream_fields: str | None = None                      # Google API `fields` mask enforced upstream
 
 # One entry, as an example of the shape; the table is in api_policy.py.
 ApiRoute("monitoring.googleapis.com", API_READ_METHOD,
@@ -350,8 +362,10 @@ holds the Monitoring `timeSeries` and `metricDescriptors` lists, the Managed Pro
 also the shim's check that a cluster exists before it answers a `get-credentials`, #5447, sent with
 the `X-Kube-Agents-Get-Credentials-Check` header, on which the broker refuses the get for a cluster
 `spec.scope.exclude.clusters` names; the header only narrows, and a read without it is unchanged; location
-`-` or a region or zone, cluster name in GKE's grammar, both answers projected to each
-cluster's `name`, `location`, `status` and `id`, so `masterAuth` is never relayed), and the two
+`-` or a region or zone, cluster name in GKE's grammar, both requests enforcing a matching
+upstream `fields` selector (`clusters(name,location,status,id),missingZones` / `name,location,status,id`)
+and both answers projected to each cluster's `name`, `location`, `status` and `id`, so `masterAuth`
+is never relayed and large `nodePools` lists stay well under `API_RELAY_MAX_RESPONSE_BYTES`), and the two
 billing export entries ([A read the broker runs itself](#a-read-the-broker-runs-itself)), each with a comment saying
 which consumer needs it. `REFUSED_HOSTS` beside it names the hosts whose responses are credentials
 or that turn a read into a write elsewhere — the token, STS, OAuth, IAM, Secret Manager, KMS
@@ -544,7 +558,7 @@ query entry is refused on its method before the host is read.
 | Put a byte on the upstream request line the broker did not choose    | `API_RELAY_QUERY_SHAPE`: URL query characters (RFC 3986's plus `[` `]`) and complete percent-escapes only, 400 before the table                                                                                    |
 | Send the front end an over-long URL on demand                        | `API_RELAY_MAX_QUERY_BYTES`, 400 before the table; a 414 that does arrive is passed through like any other status                                                                                                  |
 | Forge an audit line                                                  | `_sanitize_for_logging` on every caller-supplied field, as on `/v1/exec`; a body's resource name is logged only after `check_logging_entries_list` held it to `projects/<project>`                                 |
-| Call it from the gateway role                                        | `ROUTE_ROLES` admits `shell` only                                                                                                                                                                                  |
+| Call it from the gateway role                                        | `ROUTE_ROLES` admits `shell` and `profile` only                                                                                                                                                                    |
 | Exhaust the broker with a huge response, or hand it a page cut short | `API_RELAY_MAX_RESPONSE_BYTES`, read in chunks with a cap rather than `.read()`; a body short of its `Content-Length` is `UPSTREAM_TRUNCATED`, none of it relayed                                                  |
 | Park a broker thread on a stalled upstream                           | `API_RELAY_CONNECT_TIMEOUT_S` on the connect; `API_RELAY_DEADLINE_S` re-armed on the socket before every `read1`                                                                                                   |
 | Redirect the broker somewhere else                                   | Redirects are not followed; a 3xx is returned to the caller as a 502 with no `Location`                                                                                                                            |
@@ -662,8 +676,9 @@ standing in for `monitoring.googleapis.com` and the real `GoogleApiRelay.fetch` 
   `cloud-platform` scope, refresh happens only when the credentials report invalid,
   construction imports nothing, and the upstream connection is TLS on 443 with the bounded
   connect.
-- `ApiRelayQueryStrippingTest`: the four credential keys are removed wherever they sit,
-  however the key is encoded, in any letter case and after a `;`; every other piece is
+- `ApiRelayQueryStrippingTest`: the four credential keys are removed wherever they sit, bare
+  and with a leading `$`, however the key is encoded, behind leading byte order marks, in any
+  letter case and after a `;`; every other piece is
   forwarded byte-for-byte, and a key that merely contains a stripped one stays. The
   conformance row
   `test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads`
@@ -714,7 +729,7 @@ The first consumer is `agents/platform/skills/fleet-audit/scripts/fleet_waste.py
 (`fleet_health.py`, the chat-only fleet health sweep, reads the Managed Prometheus `query` route the same way,
 `gke_cluster_reads.py` makes the Cluster Agent reconcile's GKE list and get reads,
 `cloud_billing_pricing.py` reads the Cloud Billing Catalog `services` and `skus` endpoints for comparative SKU list-price calculations, and
-`logging_reads.py` makes the stockout collector's, the GCE compute collector's and the readiness report's log reads, and falls back to `gcloud logging read`),
+`logging_reads.py` makes the stockout collector's, the GCE compute collector's, the obtainability collector's and the readiness report's log reads, and falls back to `gcloud logging read`),
 and the contract it follows binds any later one: a collector that needs Monitoring history obtains its `requests`-shaped session from
 `ApiSession()` instead of from `google.auth`, keeps its URL literals as the commercial endpoints,
 and treats a relay 403 — whose body names the `gcp.api.*` rule — as that cluster's

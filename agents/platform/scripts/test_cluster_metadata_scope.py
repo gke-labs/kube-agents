@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -443,6 +444,49 @@ class MetadataScopeTest(unittest.TestCase):
         other = f"projects/{PROJECT}/zones/us-central1-a/instances/gke-other-default-pool-87211b12-yw3r"
         check_cluster_reads(["gcloud", "compute", "instances", "get-serial-port-output", other], exclusions)
 
+    NODE = "gke-scratch-default-pool-87211b12-yw3r"
+    OTHER_NODE = "gke-other-default-pool-87211b12-yw3r"
+
+    def test_an_excluded_clusters_node_disk_or_group_is_not_described(self):
+        for argv in (
+            ["gcloud", "compute", "instances", "describe", self.NODE, "--zone", "us-central1-a"],
+            ["gcloud", "compute", "disks", "describe", f"projects/{PROJECT}/zones/us-central1-a/disks/{self.NODE}"],
+            ["gcloud", "compute", "instance-groups", "managed", "describe", "gk3-scratch-pool-1-362a4fd7-grp", "--zone=us-central1-a"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(ExcludedCluster) as caught:
+                    check_cluster_reads(argv, self.exclusions(EXCLUDED))
+                self.assertEqual(caught.exception.rule, RULE_EXCLUDED_CLUSTER)
+                self.assertIn("not described", str(caught.exception))
+                check_cluster_reads(argv, self.exclusions())
+        check_cluster_reads(["gcloud", "compute", "instances", "describe", self.OTHER_NODE], self.exclusions(EXCLUDED))
+
+    def test_a_describe_by_numeric_id_passes(self):
+        # An id names no node to check, and it runs (#8391).
+        for words in (("instances", "describe"), ("disks", "describe"), ("instance-groups", "managed", "describe")):
+            for name in ("4518279911203456789", "projects/p/zones/z/instances/4518279911203456789"):
+                with self.subTest(words=words, name=name):
+                    check_cluster_reads(["gcloud", "compute", *words, name, "--zone=z"], self.exclusions(EXCLUDED))
+
+    def test_a_describe_of_an_unreadable_name_is_refused_while_anything_is_excluded(self):
+        argv = ["gcloud", "compute", "instances", "describe", "projects/p/zones/z/instances/Bad_Name"]
+        with self.assertRaises(ExcludedCluster):
+            check_cluster_reads(argv, self.exclusions(EXCLUDED))
+        check_cluster_reads(argv, self.exclusions())
+
+    def test_a_read_naming_more_than_one_resource_is_refused_while_anything_is_excluded(self):
+        for words in (("instances", "describe"), ("instances", "get-serial-port-output")):
+            argv = ["gcloud", "compute", *words, "4518279911203456789", self.NODE]
+            with self.subTest(words=words):
+                with self.assertRaises(ExcludedCluster):
+                    check_cluster_reads(argv, self.exclusions(EXCLUDED))
+                check_cluster_reads(argv, self.exclusions())
+
+    def test_an_unwalkable_describe_is_refused_while_anything_is_excluded(self):
+        argv = ["gcloud", "compute", "disks", "describe", self.OTHER_NODE, "--no-such-flag"]
+        with self.assertRaises(ExcludedCluster):
+            check_cluster_reads(argv, self.exclusions(EXCLUDED))
+
     def test_a_serial_port_read_of_an_unreadable_name_is_refused_while_anything_is_excluded(self):
         for instance in ("projects/p/zones/z/instances/Bad_Name", "4518279911203456789", "projects/p/zones/z/instances/4518279911203456789"):
             with self.subTest(instance=instance):
@@ -551,6 +595,104 @@ class ListingScopeTest(unittest.TestCase):
         out = json.loads(cluster_metadata_scope.filtered_cluster_list(body, PROJECT, exclusions))
         self.assertEqual([c["id"] for c in out["clusters"]], ["2", "3"])
         self.assertEqual(out["missingZones"], [])
+
+    NODE = "gke-scratch-default-pool-87211b12-yw3r"
+    OTHER_NODE = "gke-other-default-pool-87211b12-yw3r"
+
+    def test_the_compute_node_listings_drop_an_excluded_clusters_nodes_by_name(self):
+        # #7066: a node VM, its boot disk and its pool's instance group are each
+        # named gke-<cluster>- (gk3- on Autopilot).
+        exclusions = self.exclusions(EXCLUDED)
+        clause = 'NOT name~"^gk[e3]-(scratch-)"'
+        for argv in (
+            ["gcloud", "compute", "instances", "list"],
+            ["gcloud", "compute", "instance-groups", "managed", "list", "--zones=us-central1-a"],
+            ["gcloud", "beta", "compute", "instances", "list"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.listing(argv, exclusions)[-1], f"--filter={clause}")
+        out = self.listing(["gcloud", "compute", "instances", "list", "--filter=status=RUNNING"], exclusions)
+        self.assertEqual(out[-1], f"--filter=(status=RUNNING) AND {clause}")
+        node = exclusions.node_name_pattern()
+        for name in (self.NODE, "gk3-scratch-pool-1-362a4fd7-6qhq", "gke-scratch-default-pool-87211b12-grp"):
+            with self.subTest(name=name):
+                self.assertRegex(name, node)
+        self.assertNotRegex(self.OTHER_NODE, node)
+
+    def test_a_disk_listing_drops_boot_disks_and_disks_attached_to_an_excluded_clusters_nodes(self):
+        out = self.listing(["gcloud", "compute", "disks", "list", "--project", PROJECT, "--format=json"], self.exclusions(EXCLUDED))
+        self.assertEqual(
+            out[-1], '--filter=NOT name~"^gk[e3]-(scratch-)" AND NOT users~"/instances/gk[e3]-(scratch-)"',
+        )
+        users = out[-1].split('"')[3]
+        url = f"https://www.googleapis.com/compute/v1/projects/{PROJECT}/zones/us-central1-a/instances/"
+        self.assertRegex(url + self.NODE, users)
+        self.assertNotRegex(url + self.OTHER_NODE, users)
+
+    def test_a_snapshot_listing_drops_snapshots_of_an_excluded_clusters_node_disks(self):
+        exclusions = self.exclusions(EXCLUDED)
+        out = self.listing(["gcloud", "compute", "snapshots", "list"], exclusions)
+        self.assertEqual(out[-1], '--filter=NOT sourceDisk~"/disks/gk[e3]-(scratch-)"')
+        tail = out[-1].split('"')[1]
+        disk = "https://www.googleapis.com/compute/v1/projects/{p}/zones/us-central1-a/disks/{d}"
+        self.assertRegex(disk.format(p=PROJECT, d=self.NODE), tail)
+        self.assertNotRegex(disk.format(p=PROJECT, d=self.OTHER_NODE), tail)
+        self.assertNotRegex(disk.format(p=PROJECT, d="data-gke-scratch-1"), tail)
+
+    def test_a_sole_tenant_node_listing_drops_a_node_hosting_an_excluded_clusters_node(self):
+        out = self.listing(
+            ["gcloud", "compute", "sole-tenancy", "node-groups", "list-nodes", "group-a", "--zone=us-central1-a"],
+            self.exclusions(EXCLUDED),
+        )
+        self.assertEqual(out[-1], '--filter=NOT instances~"/instances/gk[e3]-(scratch-)"')
+        tail = out[-1].split('"')[1]
+        url = f"https://www.googleapis.com/compute/v1/projects/{PROJECT}/zones/us-central1-a/instances/"
+        self.assertRegex(url + self.NODE, tail)
+        self.assertNotRegex(url + self.OTHER_NODE, tail)
+
+    def test_an_asset_search_drops_an_excluded_clusters_resources_and_its_nodes(self):
+        exclusions = self.exclusions(EXCLUDED)
+        out = self.listing(
+            ["gcloud", "asset", "search-all-resources", f"--scope=projects/{PROJECT}",
+             "--asset-types=container.googleapis.com/Cluster"],
+            exclusions,
+        )
+        cluster_term, node_term = (part.split('"')[1] for part in out[-1].split(" AND "))
+        dropped = (
+            f"//container.googleapis.com/projects/{PROJECT}/locations/us-central1/clusters/scratch",
+            f"//container.googleapis.com/projects/{PROJECT}/locations/us-central1/clusters/scratch/nodePools/default-pool",
+            f"//compute.googleapis.com/projects/{PROJECT}/zones/us-central1-a/instances/{self.NODE}",
+            f"//compute.googleapis.com/projects/{PROJECT}/zones/us-central1-a/disks/{self.NODE}",
+            f"//compute.googleapis.com/projects/{PROJECT}/zones/us-central1-a/instanceGroupManagers/gke-scratch-default-pool-87211b12-grp",
+        )
+        kept = (
+            f"//container.googleapis.com/projects/{PROJECT}/locations/us-central1/clusters/scratchy",
+            f"//compute.googleapis.com/projects/{PROJECT}/zones/us-central1-a/instances/{self.OTHER_NODE}",
+            f"//compute.googleapis.com/projects/{PROJECT}/zones/us-central1-a/instances/web-gke-scratch-1",
+        )
+        for name in dropped:
+            with self.subTest(dropped=name):
+                self.assertTrue(re.search(cluster_term, name) or re.search(node_term, name))
+        for name in kept:
+            with self.subTest(kept=name):
+                self.assertFalse(re.search(cluster_term, name) or re.search(node_term, name))
+
+    def test_the_new_listings_are_unchanged_with_nothing_excluded_and_on_help(self):
+        # The helper rewrites one scope file, so each case builds its own.
+        for clusters, argv in (
+            ((), ["gcloud", "compute", "instances", "list"]),
+            ((), ["gcloud", "asset", "search-all-resources"]),
+            ((EXCLUDED,), ["gcloud", "compute", "disks", "list", "--help"]),
+            ((EXCLUDED,), ["gcloud", "compute", "addresses", "list"]),
+            ((EXCLUDED,), ["gcloud", "compute", "instances", "list-usable"]),
+        ):
+            with self.subTest(argv=argv):
+                self.assertIs(self.listing(argv, self.exclusions(*clusters)), argv)
+
+    def test_a_node_listing_whose_filter_could_swallow_the_clause_is_refused(self):
+        with self.assertRaises(ExcludedCluster):
+            self.listing(["gcloud", "compute", "instances", "list", "--filter=(a"], self.exclusions(EXCLUDED))
+
 
 
 class NamespaceLogClauseTest(unittest.TestCase):
@@ -770,3 +912,77 @@ class RelayNamespaceFilterTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnfilteredComputeReadsAreNamedTest(unittest.TestCase):
+    """Every Compute read on the command list is filtered, refused, named on the
+    security page as unfiltered, or names nothing of a cluster.
+
+    The page tells an operator which reads still name an excluded cluster or
+    its nodes; a read added to the command list fails here until it is placed.
+    """
+
+    PAGE = Path(__file__).resolve().parents[3] / "docs/site/src/content/docs/reference/security-and-iam.md"
+    # Unfiltered, and named on the page: the words the page names each by.
+    ON_THE_PAGE = {
+        ("compute", "addresses", "describe"): "`compute addresses list` and `describe`",
+        ("compute", "addresses", "list"): "`compute addresses list`",
+        ("compute", "backend-services", "list"): "`compute backend-services list`",
+        ("compute", "disks", "describe"): "boot disk",
+        ("compute", "firewall-rules", "describe"): "`compute firewall-rules list` and `describe`",
+        ("compute", "firewall-rules", "list"): "`compute firewall-rules list`",
+        ("compute", "forwarding-rules", "describe"): "`compute forwarding-rules list` and `describe`",
+        ("compute", "forwarding-rules", "list"): "`compute forwarding-rules list`",
+        ("compute", "instance-groups", "managed", "describe"): "instance group by numeric id",
+        ("compute", "instance-groups", "managed", "list-instances"): "`compute instance-groups managed list-instances`",
+        ("compute", "instance-templates", "list"): "`compute instance-templates list`",
+        ("compute", "instances", "describe"): "a describe of one of its nodes",
+        ("compute", "networks", "subnets", "describe"): "`compute networks subnets list`, `describe`",
+        ("compute", "networks", "subnets", "list"): "`compute networks subnets list`",
+        ("compute", "networks", "subnets", "list-usable"): "and `list-usable`",
+        ("compute", "routers", "get-nat-mapping-info"): "`compute routers get-nat-mapping-info`",
+        ("compute", "routers", "get-status"): "and `get-status`",
+        ("compute", "snapshots", "describe"): "`compute snapshots describe`",
+        ("compute", "sole-tenancy", "node-groups", "list"): "`compute sole-tenancy node-groups list`",
+        ("compute", "target-pools", "list"): "`compute target-pools list`",
+    }
+    # Reads whose answer carries no cluster or node name.
+    NAMES_NOTHING = {
+        ("compute", "machine-types", "list"),
+        ("compute", "networks", "describe"),
+        ("compute", "networks", "list"),
+        ("compute", "project-info", "describe"),
+        ("compute", "regions", "describe"),
+        ("compute", "regions", "list"),
+        ("compute", "reservations", "describe"),
+        ("compute", "reservations", "list"),
+        ("compute", "routers", "describe"),
+        ("compute", "routers", "list"),
+        ("compute", "security-policies", "list"),
+        ("compute", "shared-vpc", "list-associated-resources"),
+    }
+
+    def test_each_compute_read_is_placed(self):
+        import command_policy
+
+        scope = cluster_metadata_scope
+        handled = set(scope.NODE_LISTINGS) | {
+            scope.SERIAL_PORT_READ,
+            scope.DISKS_LIST,
+            scope.SNAPSHOTS_LIST,
+            scope.SOLE_TENANT_NODES_LIST,
+        }
+        reads = {c for c in command_policy.GCLOUD_READ_COMMANDS if c[:1] == ("compute",)}
+        unplaced = sorted(reads - handled - set(self.ON_THE_PAGE) - self.NAMES_NOTHING)
+        self.assertEqual([], unplaced, "place each new Compute read: filter it, or name it on the security page")
+        self.assertEqual(set(), (set(self.ON_THE_PAGE) | self.NAMES_NOTHING) - reads, "a placed read left the command list")
+
+    def test_the_page_names_each_unfiltered_read(self):
+        # The two bullets that name the unfiltered reads.
+        bullet = " ".join(
+            line for line in self.PAGE.read_text(encoding="utf-8").splitlines()
+            if line.lstrip().startswith(("- These reads on the command list stay unfiltered", "- These stay unfiltered too"))
+        )
+        for read, words in self.ON_THE_PAGE.items():
+            with self.subTest(read=" ".join(read)):
+                self.assertIn(words, bullet)

@@ -224,7 +224,10 @@ var eventShapes = []eventShape{
 
 // Sizes is how many of each kind a fake cluster holds. Zero values for
 // NodePools and Namespaces keep the original defaults (4 pools, 25 namespaces)
-// so callers that only set Nodes, Pods and Events keep byte-identical output.
+// so callers that only set Nodes, Pods and Events generate byte-identical
+// objects. A zero Namespaces still serves the 25 default Namespace objects
+// when any namespaced kind is non-zero, and they count toward the server's
+// resource version.
 type Sizes struct {
 	Nodes          int
 	Pods           int
@@ -354,7 +357,7 @@ func (g *Generator) NodeName(i int) string {
 
 // NodeIndex decodes a generated Node name back to its index.
 func (g *Generator) NodeIndex(name string) (int, bool) {
-	dash := strings.LastIndex(name, "-")
+	dash := strings.LastIndex(name, nameIndexSeparator)
 	if dash < 0 || dash == len(name)-1 {
 		return 0, false
 	}
@@ -400,7 +403,7 @@ func (g *Generator) PodName(i int) (name, namespace string) {
 
 // PodIndex decodes a generated Pod name back to its index.
 func (g *Generator) PodIndex(name string) (int, bool) {
-	dash := strings.LastIndex(name, "-")
+	dash := strings.LastIndex(name, nameIndexSeparator)
 	if dash < 0 || dash == len(name)-1 {
 		return 0, false
 	}

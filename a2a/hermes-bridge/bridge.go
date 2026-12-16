@@ -566,6 +566,9 @@ type Bridge struct {
 	// routeHook, when a test sets it, is called at each stage of the door's
 	// routing ("in-flight", "session"), so a test can panic there.
 	routeHook func(stage string)
+	// onRunCapWait, when a test sets it, is called right before sendTurn
+	// enters its retry wait after reading a refusal.
+	onRunCapWait func()
 	// usagePart builds a turn's usage part, lib.UsagePart when nil; a field
 	// so a test can make a usage publish panic with run.mu held (panic.go).
 	usagePart func(u lib.Usage) (lib.Part, error)
@@ -2279,7 +2282,19 @@ func cardsMark(run *taskRun, state lib.TaskState) (lib.Part, bool) {
 // publish budget here.
 func (b *Bridge) publishHandoff(ctx context.Context, run *taskRun, state lib.TaskState) {
 	a := run.act.Load()
-	if state != lib.StateCompleted || a == nil || !(a.cardsFiled.Load() || run.cardsCarried.Load()) || !run.routeRecorded.Load() {
+	if state != lib.StateCompleted {
+		return
+	}
+	filed := a != nil && a.cardsFiled.Load()
+	carried, routed := run.cardsCarried.Load(), run.routeRecorded.Load()
+	publish := a != nil && (filed || carried) && routed
+	// Once per completed task, booleans and ids only: which condition kept a
+	// turn that filed a card from saying so, when the gateway reads it as an
+	// answer (#8908).
+	b.cfg.Logger.Info("completed task's hand-off decision", "task", run.origin.TaskID,
+		"conversation", routeConversationOf(run.origin), "cardsFiled", filed, "cardsCarried", carried,
+		"routeRecorded", routed, "published", publish)
+	if !publish {
 		return
 	}
 	b.publishArtifactPartsCtx(ctx, run, lib.ArtifactHandoff, lib.Part{Kind: "text", Text: lib.HandoffCards})
