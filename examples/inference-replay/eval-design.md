@@ -675,7 +675,7 @@ Shadow mode (rollout step 1) doesn't follow the first rule yet: CI builds its pr
 under test. That's acceptable while it serves nothing, since a pull request that changed the proxy
 could only change what gets logged about its own run, never a verdict. Replay can't start until the
 proxy is built from the base branch. `EVAL_REPLAY_PROXY_FROM_BASE=true` builds it that way; it is
-off by default and changes no mode by itself. Under `EVAL_REPLAY_PRESUBMIT`, which needs it, the cache fetch and the collector run from the base too (`prepare_replay_presubmit_cache` in `hack/ci-env.sh`). No job sets it yet.
+off by default and changes no mode by itself. Under `EVAL_REPLAY_PRESUBMIT`, which needs it, the cache fetch and the collector run from the base too: the deploy starts the base's fetch in the background and the eval waits for it before seeding (`start_replay_presubmit_fetch` and `prepare_replay_presubmit_cache` in `hack/ci-env.sh`).
 
 Like the scorer's pin, this still relies on review of changes to the deploy scripts that do the
 pinning, since those run from the pull request's code: a root approver's approval (self-approval on

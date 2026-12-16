@@ -9,11 +9,13 @@ functions run here as lifted from the shipped files, under bash.
 """
 
 import ast
+import contextlib
 import json
 import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1775,8 +1777,20 @@ class PresubmitCasesTest(unittest.TestCase):
         self.assertIn("would serve every request", proc.stderr)
 
 
-class PreparePresubmitCacheTest(_LifecycleBase):
-    """prepare_replay_presubmit_cache: the base's scripts fetch and seed; any failure runs live, never red."""
+# The eval's call, as hack/ci-eval-pr.sh makes it, and what it leaves set.
+_PREPARE_BODY = ('REPLAY_LANE_SEED_DIR=""\nREPLAY_KEEP_DIR=""\n'
+                 'rc=0\nprepare_replay_presubmit_cache || rc=$?\necho "rc=${rc}"\n'
+                 'echo "seed-dir=${REPLAY_LANE_SEED_DIR}"\necho "keep-dir=${REPLAY_KEEP_DIR}"\n'
+                 'echo "collector=${REPLAY_SHADOW_COLLECTOR_SCRIPT}"\n')
+# The presubmit cache functions prepare_replay_presubmit_cache and the deploy's background start need.
+_PRESUBMIT_FETCH = ("_replay_presubmit_live", "_replay_presubmit_fetch_flags", "_replay_presubmit_extract_base",
+                    "_replay_presubmit_fetch_argv", "_replay_presubmit_fetch_dir", "_replay_presubmit_fetch_worker",
+                    "start_replay_presubmit_fetch", "stop_replay_presubmit_fetch", "_replay_presubmit_fetch_matches",
+                    "_replay_presubmit_await_fetch", "_replay_seed_once", "prepare_replay_presubmit_cache")
+
+
+class _PresubmitScriptsBase(_LifecycleBase):
+    """A checkout whose base and pull request each carry stand-in fetch and seed scripts that say whose ran."""
 
     def setUp(self):
         super().setUp()
@@ -1789,6 +1803,13 @@ class PreparePresubmitCacheTest(_LifecycleBase):
                 print(os.environ.get("FAKE_FETCH_HELP", "usage: fetch_cache.py [--cases CASES] [--no-messages]"))
                 sys.exit(0)
             open({str(self.calls)!r}, "a").write("fetch WHOSE " + " ".join(sys.argv[1:]) + "\\n")
+            if os.environ.get("FAKE_FETCH_SLEEP"):
+                # A slow copy with a child of its own, as gcloud is: both pids for the test.
+                import subprocess, time
+                kid = subprocess.Popen(["sleep", "60"])
+                open(os.environ["FAKE_FETCH_PIDS"], "w").write(f"{{os.getpid()}} {{kid.pid}}")
+                time.sleep(float(os.environ["FAKE_FETCH_SLEEP"]))
+            print('{{"event": "fetch", "fake": "WHOSE"}}', flush=True)
             if os.environ.get("FAKE_FETCH_PARTIAL"):
                 # A download cut off part way: one answer under --dest, then the exit code.
                 dest = os.path.join(sys.argv[sys.argv.index("--dest") + 1], "alts", "fp")
@@ -1818,23 +1839,33 @@ class PreparePresubmitCacheTest(_LifecycleBase):
     def base_list(self):
         return "case-a\n"
 
-    def _prepare(self, **overrides):
+    def _env(self, **overrides):
+        overrides.setdefault("PATH", f"{self.bin}:{os.path.dirname(sys.executable)}:/usr/bin:/bin")
+        return _env(ARTIFACTS=str(self.artifacts), TARGET_NAMESPACE="kubeagents-system", TMPDIR=str(self.tmp),
+                    AGENT_CLUSTER_CONTEXT="gke_p_us-central1_platform-agent-host", GIT_CONFIG_GLOBAL=os.devnull,
+                    GIT_CONFIG_NOSYSTEM="1", **_presubmit_env(PULL_BASE_SHA=self.base, **overrides))
+
+    def _functions(self, **constants):
+        """The lifted functions, with any REPLAY_PRESUBMIT_FETCH_<NAME> constant set to the value given for it."""
         text = _CI_ENV.read_text()
         script = self._script("")
-        for name in (*_PRESUBMIT_CASES, "_replay_presubmit_live", "_replay_presubmit_fetch_flags", "_replay_seed_once",
-                     "prepare_replay_presubmit_cache"):
+        for name, value in constants.items():
+            script, count = re.subn(rf"^readonly REPLAY_PRESUBMIT_FETCH_{name}=.*$",
+                                    f"readonly REPLAY_PRESUBMIT_FETCH_{name}={value}", script, flags=re.MULTILINE)
+            assert count == 1, name
+        for name in (*_PRESUBMIT_CASES, *_PRESUBMIT_FETCH):
             script += lift_function(name, text, _CI_ENV)
-        script += f"REPLAY_CHECKOUT_DIR={str(self.repo / 'hack')!r}\n"
-        script += 'REPLAY_LANE_SEED_DIR=""\nREPLAY_KEEP_DIR=""\n'
-        script += 'rc=0\nprepare_replay_presubmit_cache || rc=$?\necho "rc=${rc}"\n'
-        script += 'echo "seed-dir=${REPLAY_LANE_SEED_DIR}"\necho "keep-dir=${REPLAY_KEEP_DIR}"\n'
-        script += 'echo "collector=${REPLAY_SHADOW_COLLECTOR_SCRIPT}"\n'
-        overrides.setdefault("PATH", f"{self.bin}:{os.path.dirname(sys.executable)}:/usr/bin:/bin")
-        env = _env(ARTIFACTS=str(self.artifacts), TARGET_NAMESPACE="kubeagents-system",
-                   AGENT_CLUSTER_CONTEXT="gke_p_us-central1_platform-agent-host", GIT_CONFIG_GLOBAL=os.devnull,
-                   GIT_CONFIG_NOSYSTEM="1", **_presubmit_env(PULL_BASE_SHA=self.base, **overrides))
-        proc = subprocess.run([shutil.which("bash"), "-c", script], env=env, capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, timeout=_WAIT_SECONDS)
+        return script + f"REPLAY_CHECKOUT_DIR={str(self.repo / 'hack')!r}\n"
+
+
+class PreparePresubmitCacheTest(_PresubmitScriptsBase):
+    """prepare_replay_presubmit_cache: the base's scripts fetch and seed; any failure runs live, never red."""
+
+    def _prepare(self, **overrides):
+        script = self._functions()
+        script += _PREPARE_BODY
+        proc = subprocess.run([shutil.which("bash"), "-c", script], env=self._env(**overrides), capture_output=True,
+                              text=True, stdin=subprocess.DEVNULL, timeout=_WAIT_SECONDS)
         self.assertIn("rc=0", proc.stdout, proc.stderr)
         values = dict(l.split("=", 1) for l in proc.stdout.splitlines()
                       if l.split("=", 1)[0] in ("seed-dir", "keep-dir", "collector"))
@@ -1952,6 +1983,220 @@ class PreparePresubmitEmptyListTest(PreparePresubmitCacheTest):
         self.assertNotIn("WARNING", proc.stderr)
 
 
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class BackgroundFetchTest(_PresubmitScriptsBase):
+    """The deploy starts the base's fetch in the background; the eval waits for it, or goes live."""
+
+    # Small bounds, so a wait, a stop and a timeout each take a few seconds.
+    FAST = {"POLL_SECONDS": 1, "STOP_WAIT_SECONDS": 3, "WAIT_SECONDS": 30, "MAX_SECONDS": 60}
+
+    def setUp(self):
+        super().setUp()
+        self.pids = self.tmp / "fetch-pids"
+        self.dir = self.tmp / f"kube-agents-replay-presubmit-fetch-{_BUILD}"
+        # The job's shell, which the worker watches: a test ends it to orphan the fetch.
+        self.job = subprocess.Popen(["sleep", "120"])
+        self.addCleanup(self._reap)
+
+    def _reap(self):
+        for pid in self._fetch_pids():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        self.job.kill()
+        self.job.wait()
+
+    def _fetch_pids(self):
+        return [int(p) for p in self.pids.read_text().split()] if self.pids.exists() else []
+
+    def _bash(self, body, timeout=_WAIT_SECONDS * 2, constants=None, **overrides):
+        script = self._functions(**{**self.FAST, **(constants or {})}) + body
+        return subprocess.run([shutil.which("bash"), "-c", script], env=self._env(FAKE_FETCH_PIDS=str(self.pids), **overrides),
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
+
+    def _start(self, constants=None, **overrides):
+        # As hack/ci-deploy.sh runs it, in its own process: resolve, read the base's list, start.
+        body = (f'resolve_replay_shadow\nresolve_replay_presubmit_cases {str(self.repo)!r}\n'
+                f'start_replay_presubmit_fetch {str(self.repo)!r} {self.job.pid}\necho "started rc=$?"\n')
+        began = time.monotonic()
+        proc = self._bash(body, constants=constants, **overrides)
+        self.assertIn("started rc=0", proc.stdout, proc.stderr)
+        return proc, time.monotonic() - began
+
+    def _prepare(self, constants=None, **overrides):
+        proc = self._bash(_PREPARE_BODY, constants=constants, FAKE_DEPLOYED="replay", **overrides)
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        values = dict(l.split("=", 1) for l in proc.stdout.splitlines()
+                      if l.split("=", 1)[0] in ("seed-dir", "keep-dir", "collector"))
+        calls = self.calls.read_text().splitlines() if self.calls.exists() else []
+        return proc, calls, values
+
+    def _await(self, predicate, what):
+        deadline = time.monotonic() + _WAIT_SECONDS
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.1)
+        self.fail(what)
+
+    def _status(self):
+        path = self.dir / "status"
+        return path.read_text().strip() if path.exists() else None
+
+    def _assert_fetch_gone(self):
+        pids = self._fetch_pids()
+        self.assertEqual(len(pids), 2, "the slow fetch wrote its pid and its child's")
+        self._await(lambda: not any(_alive(p) for p in pids), f"the fetch or its child is still running: {pids}")
+
+    def test_the_deploy_starts_the_bases_fetch_and_the_eval_seeds_from_it(self):
+        start, _ = self._start()
+        self.assertIn("in the background, with PULL_BASE_SHA's fetch_cache.py", start.stdout)
+        self._await(lambda: self._status() is not None, "the background fetch never finished")
+        proc, calls, values = self._prepare()
+        self.assertEqual([c.split()[:2] for c in calls], [["fetch", "base"], ["seed", "base"]],
+                         "one fetch, the deploy's, with PULL_BASE_SHA's script, never the pull request's; then the seed")
+        fetch = calls[0].split()[2:]
+        pairs = dict(zip(fetch, fetch[1:]))
+        self.assertEqual(pairs["--dest"], str(self.dir / "cache"))
+        self.assertEqual(pairs["--cases"], "case-a")
+        self.assertIn("--no-messages", fetch)
+        self.assertEqual((values["seed-dir"], values["keep-dir"]), (str(self.dir / "cache"), str(self.dir / "keep")))
+        self.assertEqual(values["collector"], str(self.dir / "base" / "hack" / "replay-proxy" / "collect_shadow.py"))
+        self.assertIn('{"event": "fetch", "fake": "base"}', proc.stdout, "the fetch's summary, printed by the eval")
+        self.assertNotIn('"fake"', start.stdout + start.stderr, "nothing of the fetch's output in the deploy's log")
+        self.assertNotIn("WARNING", proc.stderr)
+
+    def test_the_start_returns_at_once_and_the_eval_waits_for_a_running_fetch(self):
+        _, took = self._start(FAKE_FETCH_SLEEP="4")
+        self.assertLess(took, 3, "the deploy does not wait for the fetch")
+        proc, calls, values = self._prepare(FAKE_FETCH_SLEEP="4")
+        self.assertEqual([c.split()[0] for c in calls], ["fetch", "seed"])
+        self.assertRegex(proc.stdout, r"after waiting [1-9][0-9]*s for it")
+        self.assertNotIn("WARNING", proc.stderr)
+
+    def test_a_fetch_still_running_after_the_wait_is_stopped_and_the_run_goes_live(self):
+        self._start(FAKE_FETCH_SLEEP="60")
+        proc, calls, values = self._prepare(constants={"WAIT_SECONDS": 2}, FAKE_FETCH_SLEEP="60")
+        self.assertIn("had not finished after a 2s wait", proc.stderr)
+        self.assertIn("every request goes live", proc.stderr)
+        self.assertEqual([c.split()[0] for c in calls], ["fetch"], "nothing seeded, and no second fetch")
+        self.assertEqual(os.listdir(values["seed-dir"]), [])
+        self._assert_fetch_gone()
+        self.assertEqual(self._status(), "stopped")
+
+    def test_a_fetch_that_fails_runs_live_with_a_warning(self):
+        self._start(FAKE_FETCH_RC="1", FAKE_FETCH_PARTIAL="1")
+        self._await(lambda: self._status() is not None, "the background fetch never finished")
+        proc, calls, values = self._prepare()
+        self.assertEqual(self._status(), "1")
+        self.assertEqual([c.split()[0] for c in calls], ["fetch"])
+        self.assertIn("exit 1", proc.stderr)
+        self.assertIn("list_failed_permission_denied", proc.stderr)
+        self.assertEqual(os.listdir(values["seed-dir"]), [], "a partial download is not left for the collector")
+
+    def test_a_stop_ends_the_fetch_and_its_children(self):
+        self._start(FAKE_FETCH_SLEEP="60")
+        self._await(lambda: len(self._fetch_pids()) == 2, "the slow fetch never started")
+        self._bash("stop_replay_presubmit_fetch\n")
+        self._assert_fetch_gone()
+        self.assertEqual(self._status(), "stopped")
+        # A second stop, as the eval's EXIT trap makes after its own, is a no-op.
+        self.assertEqual(self._bash("stop_replay_presubmit_fetch\necho rc=$?\n").stdout.strip(), "rc=0")
+
+    def test_the_end_of_the_job_shell_stops_the_fetch(self):
+        self._start(FAKE_FETCH_SLEEP="60")
+        self._await(lambda: len(self._fetch_pids()) == 2, "the slow fetch never started")
+        self.job.kill()
+        self.job.wait()
+        self._assert_fetch_gone()
+        self._await(lambda: self._status() == "orphaned", "the worker never wrote its verdict")
+
+    def test_a_fetch_past_its_bound_is_stopped_and_the_eval_says_so(self):
+        self._start(constants={"MAX_SECONDS": 2}, FAKE_FETCH_SLEEP="60")
+        self._await(lambda: self._status() is not None, "the bound never stopped the fetch")
+        self.assertEqual(self._status(), "timed_out")
+        self._assert_fetch_gone()
+        proc, calls, _ = self._prepare()
+        self.assertIn("ran past its 60s bound", proc.stderr)
+        self.assertEqual([c.split()[0] for c in calls], ["fetch"])
+
+    def test_a_fetch_started_for_another_case_list_is_replaced_by_one_here(self):
+        self._start(FAKE_FETCH_SLEEP="60")
+        self._await(lambda: len(self._fetch_pids()) == 2, "the slow fetch never started")
+        (self.dir / "cases").write_text("case-b\n")
+        proc, calls, values = self._prepare()
+        self.assertIn("started for another base or case list", proc.stderr)
+        self.assertEqual([c.split()[:2] for c in calls], [["fetch", "base"], ["fetch", "base"], ["seed", "base"]])
+        self.assertNotEqual(values["seed-dir"], str(self.dir / "cache"))
+        self._assert_fetch_gone()
+
+    def test_nothing_starts_off_or_with_no_case_listed(self):
+        for overrides in ({"EVAL_REPLAY_PRESUBMIT": "false"}, {"JOB_TYPE": "batch"}):
+            with self.subTest(**overrides):
+                proc, _ = self._start(**overrides)
+                self.assertFalse(self.dir.exists())
+                self.assertNotIn("presubmits", proc.stdout + proc.stderr)
+
+    def test_the_eval_stops_a_fetch_when_the_proxy_is_not_in_replay_mode(self):
+        self._start(FAKE_FETCH_SLEEP="60")
+        self._await(lambda: len(self._fetch_pids()) == 2, "the slow fetch never started")
+        proc = self._bash(_PREPARE_BODY, FAKE_DEPLOYED="shadow")
+        self.assertIn("every request goes live", proc.stderr)
+        self._assert_fetch_gone()
+
+
+class BackgroundFetchEmptyListTest(BackgroundFetchTest):
+    """An empty list at the base: the deploy starts nothing."""
+
+    def base_list(self):
+        return ""
+
+    def test_nothing_starts_off_or_with_no_case_listed(self):
+        proc, _ = self._start()
+        self.assertFalse(self.dir.exists())
+        self.assertNotIn("WARNING", proc.stderr)
+
+    # The rest need a fetch.
+    test_the_deploy_starts_the_bases_fetch_and_the_eval_seeds_from_it = None
+    test_the_start_returns_at_once_and_the_eval_waits_for_a_running_fetch = None
+    test_a_fetch_still_running_after_the_wait_is_stopped_and_the_run_goes_live = None
+    test_a_fetch_that_fails_runs_live_with_a_warning = None
+    test_a_stop_ends_the_fetch_and_its_children = None
+    test_the_end_of_the_job_shell_stops_the_fetch = None
+    test_a_fetch_past_its_bound_is_stopped_and_the_eval_says_so = None
+    test_a_fetch_started_for_another_case_list_is_replaced_by_one_here = None
+    test_the_eval_stops_a_fetch_when_the_proxy_is_not_in_replay_mode = None
+
+
+class DeployStopsTheFetchOnFailureTest(unittest.TestCase):
+    """hack/ci-deploy.sh's EXIT traps: a failed deploy stops the background fetch, and the dump still sees the status."""
+
+    def _exit(self, trap, code):
+        text = _CI_DEPLOY.read_text()
+        stubs = ('dump_prow_artifacts_on_failure() { echo "dump saw $?"; }\nstop_deploy_heartbeat() { :; }\n'
+                 'stop_replay_presubmit_fetch() { echo "fetch stopped"; }\n')
+        script = ("set -euo pipefail\n" + stubs + lift_function(trap, text, _CI_DEPLOY)
+                  + f"trap {trap} EXIT\nexit {code}\n")
+        return subprocess.run([shutil.which("bash"), "-c", script], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=_WAIT_SECONDS)
+
+    def test_a_failure_stops_the_fetch_and_a_success_leaves_it_for_the_eval(self):
+        for trap in ("deploy_exit", "cleanup_pf_and_dump"):
+            with self.subTest(trap=trap):
+                failed = self._exit(trap, 3)
+                self.assertEqual(failed.returncode, 3)
+                self.assertEqual(failed.stdout.splitlines(), ["fetch stopped", "dump saw 3"])
+                passed = self._exit(trap, 0)
+                self.assertEqual(passed.returncode, 0)
+                self.assertEqual(passed.stdout.splitlines(), ["dump saw 0"])
+
+
 class PresubmitCollectorTest(_LifecycleBase):
     """A presubmit's replay proxy: collected in replay mode only once a cache was seeded."""
 
@@ -2028,6 +2273,19 @@ class PresubmitWiringTest(unittest.TestCase):
         self.assertLess(stage, cases)
         self.assertLess(cases, values)
         self.assertLess(values, build)
+
+    def test_the_deploy_starts_the_fetch_once_the_list_is_read_and_before_the_build(self):
+        lines = _CI_DEPLOY.read_text().splitlines()
+        cases = lines.index("resolve_replay_presubmit_cases . || exit 1")
+        start = lines.index('start_replay_presubmit_fetch . "${PPID}"')
+        build = next(i for i, l in enumerate(lines) if "gcloud builds submit" in l and not l.lstrip().startswith("#"))
+        self.assertLess(cases, start)
+        self.assertLess(start, build)
+
+    def test_the_evals_exit_trap_stops_a_fetch_still_running(self):
+        text = _CI_EVAL.read_text()
+        trap = lift_function("profile_and_dump_on_exit", text, _CI_EVAL)
+        self.assertIn("\n  stop_replay_presubmit_fetch\n", trap)
 
     def test_the_eval_seeds_after_the_context_and_before_the_collector_and_never_stops_on_it(self):
         lines = _CI_EVAL.read_text().splitlines()

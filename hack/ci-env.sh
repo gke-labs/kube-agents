@@ -481,6 +481,43 @@ readonly REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR="hack/replay-proxy"
 # object count). A base whose fetch_cache.py predates a flag is asked without
 # it (_replay_presubmit_fetch_flags), never refused.
 readonly REPLAY_PRESUBMIT_FETCH_FLAGS=(--no-messages)
+# The deploy starts that fetch in the background (start_replay_presubmit_fetch),
+# so its 20-40 minutes overlap the image build and the install, and the eval
+# waits for it before its first case (prepare_replay_presubmit_cache). The two
+# are separate processes of one Prow job, so the fetch works in a directory
+# both derive from BUILD_ID, under TMPDIR: never ARTIFACTS, which is uploaded.
+readonly REPLAY_PRESUBMIT_FETCH_DIR_PREFIX="kube-agents-replay-presubmit-fetch-"
+# What the directory holds beside base/, cache/ and keep/: the fetch's stdout
+# and stderr, the background worker's pid and the fetch's (its process group),
+# the worker's verdict (the fetch's exit status, or one of the three words
+# below), and the base and case list it was started for.
+readonly REPLAY_PRESUBMIT_FETCH_LOG="fetch.log"
+readonly REPLAY_PRESUBMIT_FETCH_PID_FILE="worker.pid"
+readonly REPLAY_PRESUBMIT_FETCH_CHILD_FILE="fetch.pid"
+readonly REPLAY_PRESUBMIT_FETCH_STATUS_FILE="status"
+readonly REPLAY_PRESUBMIT_FETCH_BASE_FILE="base-sha"
+readonly REPLAY_PRESUBMIT_FETCH_CASES_FILE="cases"
+readonly REPLAY_PRESUBMIT_FETCH_TIMED_OUT="timed_out"
+readonly REPLAY_PRESUBMIT_FETCH_ORPHANED="orphaned"
+readonly REPLAY_PRESUBMIT_FETCH_STOPPED="stopped"
+# How long the eval waits, at its first case, for a fetch still running. The
+# deploy took 23-40 minutes on 2026-12-16 and the fetch without stored messages
+# would have taken 18-27 at that morning's peak (about 43k objects at 1.6-2.2k
+# a minute), so most runs wait for nothing; past this the run goes live rather
+# than holding every case for a copy that saves less than the wait.
+readonly REPLAY_PRESUBMIT_FETCH_WAIT_SECONDS=900
+# The fetch's own bound, so a run that never reaches the wait (a failed deploy
+# whose trap did not run) cannot leave it copying: past it the worker stops the
+# fetch. Above the longest deploy plus the wait.
+readonly REPLAY_PRESUBMIT_FETCH_MAX_SECONDS=3600
+# The worker's and the waiter's pace, and how long a stop waits for the worker
+# to stop the fetch before it kills both.
+readonly REPLAY_PRESUBMIT_FETCH_POLL_SECONDS=5
+readonly REPLAY_PRESUBMIT_FETCH_STOP_WAIT_SECONDS=10
+readonly REPLAY_PRESUBMIT_FETCH_STOP_POLL_SECONDS=1
+# The fetch's log is its summary line and a few notes; the tail bounds a noisy one.
+readonly REPLAY_PRESUBMIT_FETCH_LOG_TAIL_LINES=20
+readonly REPLAY_PRESUBMIT_PID_RE='^[1-9][0-9]*$'
 # The chart value the proxy's REPLAY_SERVE_CASES comes from, a list: replay
 # serves only requests whose eval run tag names one of these cases, and every
 # other request goes live (miss role case_not_served).
@@ -1912,23 +1949,29 @@ seed_replay_lane_cache() {
 # ─── Replay in presubmits: the cache, fetched and seeded before any case ─────
 # A no-op unless EVAL_REPLAY_PRESUBMIT=true. Reads the case list from
 # PULL_BASE_SHA (resolve_replay_presubmit_cases); with a non-empty list and the
-# proxy installed in replay mode, extracts the base's hack/replay-proxy and runs
-# its fetch_cache.py, at the base's normalizer version and under the lane's
-# trust, window and disk rules, kept to builds that graded a listed case
+# proxy installed in replay mode, takes the base's hack/replay-proxy and its
+# fetch_cache.py's download, at the base's normalizer version and under the
+# lane's trust, window and disk rules, kept to builds that graded a listed case
 # (--cases) and with REPLAY_PRESUBMIT_FETCH_FLAGS (no stored messages), then
-# its collect_shadow.py --seed-once. It sets REPLAY_KEEP_DIR,
+# runs its collect_shadow.py --seed-once. The deploy normally started that
+# download in the background (start_replay_presubmit_fetch), and this waits for
+# it, at most REPLAY_PRESUBMIT_FETCH_WAIT_SECONDS, and prints its log; with none
+# started (a deploy that could not stage it, a run outside the deploy script),
+# or one started for another base or case list, it extracts the base and runs
+# the download here, as before. It sets REPLAY_KEEP_DIR,
 # REPLAY_LANE_SEED_DIR and REPLAY_SHADOW_COLLECTOR_SCRIPT (the base's copy), so
 # start_replay_shadow_collector starts the collector as the lane's: replay
 # mode, with the verdicts directory, seeding any pod that replaces one or did
 # not take the cache. Nothing is written to the cache bucket.
 #
 # Never fails the run, unlike the lane. A list it cannot read, a proxy not in
-# replay mode, or a fetch that brings no answer or cannot list the records (the
-# Prow runner needs read access to the cache bucket) is a warning naming the
-# reason, and the run goes on with an empty seed directory: every request goes
-# live. A seed a pod did not take only warns: a pod that took it serves the
-# listed cases, and the collector seeds the others at their turn. Call once
-# AGENT_CLUSTER_CONTEXT is set, before start_replay_shadow_collector.
+# replay mode, or a fetch that brings no answer, cannot list the records (the
+# Prow runner needs read access to the cache bucket), is still running after the
+# wait, or was stopped is a warning naming the reason, and the run goes on with
+# an empty seed directory: every request goes live. A seed a pod did not take
+# only warns: a pod that took it serves the listed cases, and the collector
+# seeds the others at their turn. Call once AGENT_CLUSTER_CONTEXT is set, before
+# start_replay_shadow_collector.
 _replay_presubmit_live() {
   echo "WARNING: replay in presubmits: $1; the run goes on with no cache seeded, so every request goes live." >&2
 }
@@ -1948,17 +1991,203 @@ _replay_presubmit_fetch_flags() {
   done
 }
 
+# _replay_presubmit_extract_base <repo> <work>: PULL_BASE_SHA's
+# REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR under <work>/base, never the pull
+# request's, beside empty <work>/keep and <work>/cache. Returns 1 when the
+# extract fails or leaves out either script.
+_replay_presubmit_extract_base() {
+  local repo="$1" work="$2"
+  local scripts="${work}/base/${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR}"
+  mkdir -p "${work}/base" "${work}/keep" "${work}/cache" || return 1
+  git -C "${repo}" archive "${PULL_BASE_SHA}" "${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR}" | tar -x -C "${work}/base" || return 1
+  [ -f "${scripts}/fetch_cache.py" ] && [ -f "${scripts}/collect_shadow.py" ]
+}
+
+# _replay_presubmit_fetch_argv <work>: sets REPLAY_PRESUBMIT_FETCH_ARGV to the
+# extracted base's fetch_cache.py and its arguments, filling <work>/cache; the
+# background and the foreground fetch run the same command.
+_replay_presubmit_fetch_argv() {
+  local work="$1" flag
+  local script="${work}/base/${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR}/fetch_cache.py"
+  REPLAY_PRESUBMIT_FETCH_ARGV=("${script}" --bucket "${REPLAY_CACHE_BUCKET}" --dest "${work}/cache"
+    --max-age-hours "${REPLAY_LANE_CACHE_MAX_AGE_HOURS}"
+    --max-bytes "${REPLAY_LANE_CACHE_MAX_BYTES}" --max-message-bytes "${REPLAY_LANE_MESSAGE_MAX_BYTES}"
+    --forge "${EVAL_FORGE:-}" --cases "${REPLAY_PRESUBMIT_CASES}")
+  while IFS= read -r flag; do
+    REPLAY_PRESUBMIT_FETCH_ARGV+=("${flag}")
+  done < <(_replay_presubmit_fetch_flags "${script}")
+}
+
+# The background fetch's directory, from BUILD_ID (the deploy and the eval see
+# the same one); returns 1 when BUILD_ID is not one REPLAY_SHADOW_BUILD_RE takes.
+_replay_presubmit_fetch_dir() {
+  [[ "${BUILD_ID:-}" =~ ${REPLAY_SHADOW_BUILD_RE} ]] || return 1
+  printf '%s/%s%s\n' "${TMPDIR:-/tmp}" "${REPLAY_PRESUBMIT_FETCH_DIR_PREFIX}" "${BUILD_ID}"
+}
+
+# _replay_presubmit_fetch_worker <dir> <watch pid> <bound seconds> <fetch argv...>:
+# runs in the background. The fetch gets its own process group, so a stop ends
+# its gcloud copies too, and writes only to REPLAY_PRESUBMIT_FETCH_LOG. The
+# worker stops it when TERM arrives (stop_replay_presubmit_fetch), when the
+# watched process (the Prow job's shell) is gone, or past the bound, and leaves
+# its verdict in REPLAY_PRESUBMIT_FETCH_STATUS_FILE either way: the fetch's exit
+# status, or the word for why it stopped it.
+_replay_presubmit_fetch_worker() {
+  local dir="$1" watch="$2" limit="$3"
+  shift 3
+  local child nap="" verdict="" waited=0
+  trap - EXIT
+  set +e
+  set -m
+  python3 "$@" > "${dir}/${REPLAY_PRESUBMIT_FETCH_LOG}" 2>&1 < /dev/null &
+  child=$!
+  set +m
+  printf '%s\n' "${child}" > "${dir}/${REPLAY_PRESUBMIT_FETCH_CHILD_FILE}"
+  trap 'verdict="${REPLAY_PRESUBMIT_FETCH_STOPPED}"' TERM
+  while [ -z "${verdict}" ] && kill -0 "${child}" 2>/dev/null; do
+    if ! kill -0 "${watch}" 2>/dev/null; then
+      verdict="${REPLAY_PRESUBMIT_FETCH_ORPHANED}"
+    elif (( waited >= limit )); then
+      verdict="${REPLAY_PRESUBMIT_FETCH_TIMED_OUT}"
+    else
+      # Backgrounded and waited on, so TERM is taken at once, not after the pause.
+      sleep "${REPLAY_PRESUBMIT_FETCH_POLL_SECONDS}" &
+      nap=$!
+      wait "${nap}"
+      nap=""
+      waited=$((waited + REPLAY_PRESUBMIT_FETCH_POLL_SECONDS))
+    fi
+  done
+  [ -z "${nap}" ] || kill "${nap}" 2>/dev/null
+  if [ -n "${verdict}" ]; then
+    kill -TERM -- "-${child}" 2>/dev/null || kill -TERM "${child}" 2>/dev/null
+  else
+    wait "${child}"
+    verdict=$?
+  fi
+  printf '%s\n' "${verdict}" > "${dir}/${REPLAY_PRESUBMIT_FETCH_STATUS_FILE}.tmp" \
+    && mv -f "${dir}/${REPLAY_PRESUBMIT_FETCH_STATUS_FILE}.tmp" "${dir}/${REPLAY_PRESUBMIT_FETCH_STATUS_FILE}"
+}
+
+# start_replay_presubmit_fetch <repo> <watch pid>: the deploy's half. Under
+# REPLAY_PRESUBMIT_ACTIVE with a non-empty REPLAY_PRESUBMIT_CASES (after
+# resolve_replay_presubmit_cases), extracts PULL_BASE_SHA's scripts into the
+# directory _replay_presubmit_fetch_dir names and starts their fetch in the
+# background, needing nothing of the cluster; the worker watches <watch pid>
+# (the job's shell) and stops the fetch when it is gone. Prints one line; the
+# fetch's own output waits in its log for the eval. Never fails the deploy:
+# whatever it cannot do it says, and the eval then fetches before its first
+# case.
+start_replay_presubmit_fetch() {
+  [ "${REPLAY_PRESUBMIT_ACTIVE:-false}" = "true" ] && [ -n "${REPLAY_PRESUBMIT_CASES:-}" ] || return 0
+  local repo="$1" watch="$2" dir
+  if ! dir="$(_replay_presubmit_fetch_dir)"; then
+    echo "Replay in presubmits: BUILD_ID names no directory for a background fetch; the eval fetches before its first case." >&2
+    return 0
+  fi
+  rm -rf "${dir}"
+  if ! mkdir -m 700 "${dir}" 2>/dev/null || ! _replay_presubmit_extract_base "${repo}" "${dir}"; then
+    echo "WARNING: replay in presubmits: could not stage ${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR} at PULL_BASE_SHA=${PULL_BASE_SHA} for a background fetch; the eval fetches before its first case." >&2
+    rm -rf "${dir}"
+    return 0
+  fi
+  printf '%s\n' "${PULL_BASE_SHA}" > "${dir}/${REPLAY_PRESUBMIT_FETCH_BASE_FILE}"
+  printf '%s\n' "${REPLAY_PRESUBMIT_CASES}" > "${dir}/${REPLAY_PRESUBMIT_FETCH_CASES_FILE}"
+  _replay_presubmit_fetch_argv "${dir}"
+  _replay_presubmit_fetch_worker "${dir}" "${watch}" "${REPLAY_PRESUBMIT_FETCH_MAX_SECONDS}" \
+    "${REPLAY_PRESUBMIT_FETCH_ARGV[@]}" > /dev/null 2>&1 < /dev/null &
+  printf '%s\n' "$!" > "${dir}/${REPLAY_PRESUBMIT_FETCH_PID_FILE}"
+  disown "$!" 2>/dev/null || true
+  echo "Replay in presubmits: fetching from gs://${REPLAY_CACHE_BUCKET} in the background, with PULL_BASE_SHA's fetch_cache.py, while the deploy runs, for ${REPLAY_PRESUBMIT_CASES}; the eval waits up to ${REPLAY_PRESUBMIT_FETCH_WAIT_SECONDS}s for it before its first case and prints its log (${REPLAY_PRESUBMIT_FETCH_LOG})."
+  return 0
+}
+
+# stop_replay_presubmit_fetch: ends a background fetch that has not finished:
+# TERM to the worker, which stops the fetch's process group and writes its
+# verdict; past REPLAY_PRESUBMIT_FETCH_STOP_WAIT_SECONDS, KILL to both. A no-op
+# with none started or one already done. Never fails.
+stop_replay_presubmit_fetch() {
+  local dir pid child waited=0
+  dir="$(_replay_presubmit_fetch_dir)" || return 0
+  [ -f "${dir}/${REPLAY_PRESUBMIT_FETCH_PID_FILE}" ] && [ ! -f "${dir}/${REPLAY_PRESUBMIT_FETCH_STATUS_FILE}" ] || return 0
+  pid="$(cat "${dir}/${REPLAY_PRESUBMIT_FETCH_PID_FILE}" 2>/dev/null)" || pid=""
+  [[ "${pid}" =~ ${REPLAY_PRESUBMIT_PID_RE} ]] || return 0
+  kill -TERM "${pid}" 2>/dev/null || true
+  while [ ! -f "${dir}/${REPLAY_PRESUBMIT_FETCH_STATUS_FILE}" ] && kill -0 "${pid}" 2>/dev/null \
+    && (( waited < REPLAY_PRESUBMIT_FETCH_STOP_WAIT_SECONDS )); do
+    sleep "${REPLAY_PRESUBMIT_FETCH_STOP_POLL_SECONDS}"
+    waited=$((waited + REPLAY_PRESUBMIT_FETCH_STOP_POLL_SECONDS))
+  done
+  if [ ! -f "${dir}/${REPLAY_PRESUBMIT_FETCH_STATUS_FILE}" ]; then
+    child="$(cat "${dir}/${REPLAY_PRESUBMIT_FETCH_CHILD_FILE}" 2>/dev/null)" || child=""
+    if [[ "${child}" =~ ${REPLAY_PRESUBMIT_PID_RE} ]]; then
+      kill -KILL -- "-${child}" 2>/dev/null || kill -KILL "${child}" 2>/dev/null || true
+    fi
+    kill -KILL "${pid}" 2>/dev/null || true
+  fi
+  return 0
+}
+
+# Whether the background fetch in <dir> was started for this run's base and case list.
+_replay_presubmit_fetch_matches() {
+  local dir="$1"
+  [ "$(cat "${dir}/${REPLAY_PRESUBMIT_FETCH_BASE_FILE}" 2>/dev/null)" = "${PULL_BASE_SHA:-}" ] \
+    && [ "$(cat "${dir}/${REPLAY_PRESUBMIT_FETCH_CASES_FILE}" 2>/dev/null)" = "${REPLAY_PRESUBMIT_CASES:-}" ]
+}
+
+# _replay_presubmit_await_fetch <dir>: waits up to
+# REPLAY_PRESUBMIT_FETCH_WAIT_SECONDS for the background fetch's verdict, prints
+# how long it waited and the tail of the fetch's log, and returns 0 only when
+# the fetch exited 0. Otherwise it stops a fetch still running, warns with the
+# reason (_replay_presubmit_live) and returns 1.
+_replay_presubmit_await_fetch() {
+  local dir="$1" verdict="" waited=0 pid
+  local status_file="${dir}/${REPLAY_PRESUBMIT_FETCH_STATUS_FILE}"
+  pid="$(cat "${dir}/${REPLAY_PRESUBMIT_FETCH_PID_FILE}" 2>/dev/null)" || pid=""
+  while [ ! -f "${status_file}" ] && (( waited < REPLAY_PRESUBMIT_FETCH_WAIT_SECONDS )); do
+    # A worker gone without a verdict (killed) has nothing more to give.
+    if ! [[ "${pid}" =~ ${REPLAY_PRESUBMIT_PID_RE} ]] || ! kill -0 "${pid}" 2>/dev/null; then
+      break
+    fi
+    sleep "${REPLAY_PRESUBMIT_FETCH_POLL_SECONDS}"
+    waited=$((waited + REPLAY_PRESUBMIT_FETCH_POLL_SECONDS))
+  done
+  [ ! -f "${status_file}" ] || verdict="$(cat "${status_file}" 2>/dev/null)"
+  echo "Replay in presubmits: the background fetch's log (${REPLAY_PRESUBMIT_FETCH_LOG}), after waiting ${waited}s for it:"
+  tail -n "${REPLAY_PRESUBMIT_FETCH_LOG_TAIL_LINES}" "${dir}/${REPLAY_PRESUBMIT_FETCH_LOG}" 2>/dev/null || true
+  case "${verdict}" in
+  0)
+    return 0
+    ;;
+  "")
+    stop_replay_presubmit_fetch
+    _replay_presubmit_live "the background fetch had not finished after a ${waited}s wait at the first case (it is stopped)"
+    ;;
+  "${REPLAY_PRESUBMIT_FETCH_TIMED_OUT}")
+    _replay_presubmit_live "the background fetch ran past its ${REPLAY_PRESUBMIT_FETCH_MAX_SECONDS}s bound and was stopped"
+    ;;
+  "${REPLAY_PRESUBMIT_FETCH_ORPHANED}" | "${REPLAY_PRESUBMIT_FETCH_STOPPED}")
+    _replay_presubmit_live "the background fetch was stopped (${verdict}) before it finished"
+    ;;
+  *)
+    _replay_presubmit_live "the fetch brought no answer, refused what it found, or could not list the records (exit ${verdict}; the summary line above names the class; list_failed_permission_denied means this runner has no read access to gs://${REPLAY_CACHE_BUCKET})"
+    ;;
+  esac
+  return 1
+}
+
 prepare_replay_presubmit_cache() {
   [ "${EVAL_REPLAY_PRESUBMIT:-${REPLAY_PRESUBMIT_DEFAULT}}" = "true" ] || return 0
   if ! resolve_replay_shadow; then
+    stop_replay_presubmit_fetch
     _replay_presubmit_live "the setting above is refused"
     return 0
   fi
   [ "${REPLAY_PRESUBMIT_ACTIVE}" = "true" ] || return 0
-  local repo namespace="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}" deployed work base scripts flag
-  local fetch_flags=()
+  local repo namespace="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}" deployed work dir fetched="true"
   repo="$(git -C "${REPLAY_CHECKOUT_DIR}" rev-parse --show-toplevel 2>/dev/null)" || repo=""
   if [ -z "${repo}" ] || ! resolve_replay_presubmit_cases "${repo}"; then
+    stop_replay_presubmit_fetch
     _replay_presubmit_live "could not read ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA"
     return 0
   fi
@@ -1966,34 +2195,43 @@ prepare_replay_presubmit_cache() {
   [ -n "${REPLAY_PRESUBMIT_CASES}" ] || return 0
   deployed="$(_replay_shadow_deployed_mode "${namespace}")" || deployed="${REPLAY_SHADOW_MODE_UNREADABLE}"
   if [ "${deployed}" != "${REPLAY_MODE_REPLAY}" ]; then
+    stop_replay_presubmit_fetch
     _replay_presubmit_live "${REPLAY_SHADOW_DEPLOYMENT} reads mode '${deployed}', not ${REPLAY_MODE_REPLAY}, so there is nothing to seed"
     return 0
   fi
-  if ! work="$(mktemp -d)"; then
-    _replay_presubmit_live "no directory to fetch the cache into"
-    return 0
+  dir="$(_replay_presubmit_fetch_dir)" || dir=""
+  if [ -n "${dir}" ] && [ -f "${dir}/${REPLAY_PRESUBMIT_FETCH_PID_FILE}" ] && ! _replay_presubmit_fetch_matches "${dir}"; then
+    echo "WARNING: replay in presubmits: the background fetch was started for another base or case list; it is stopped, and the fetch runs here." >&2
+    stop_replay_presubmit_fetch
+    rm -rf "${dir}"
   fi
-  base="${work}/base"
-  scripts="${base}/${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR}"
-  mkdir -p "${base}" "${work}/keep" "${work}/cache"
-  if ! git -C "${repo}" archive "${PULL_BASE_SHA}" "${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR}" | tar -x -C "${base}" \
-    || [ ! -f "${scripts}/fetch_cache.py" ] || [ ! -f "${scripts}/collect_shadow.py" ]; then
-    _replay_presubmit_live "could not extract ${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR} at PULL_BASE_SHA=${PULL_BASE_SHA}"
-    return 0
+  if [ -n "${dir}" ] && [ -f "${dir}/${REPLAY_PRESUBMIT_FETCH_PID_FILE}" ]; then
+    work="${dir}"
+  else
+    if ! work="$(mktemp -d)"; then
+      _replay_presubmit_live "no directory to fetch the cache into"
+      return 0
+    fi
+    if ! _replay_presubmit_extract_base "${repo}" "${work}"; then
+      _replay_presubmit_live "could not extract ${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR} at PULL_BASE_SHA=${PULL_BASE_SHA}"
+      return 0
+    fi
   fi
   REPLAY_KEEP_DIR="${work}/keep"
   REPLAY_LANE_SEED_DIR="${work}/cache"
-  REPLAY_SHADOW_COLLECTOR_SCRIPT="${scripts}/collect_shadow.py"
-  while IFS= read -r flag; do
-    fetch_flags+=("${flag}")
-  done < <(_replay_presubmit_fetch_flags "${scripts}/fetch_cache.py")
-  echo "Replay in presubmits: fetching from gs://${REPLAY_CACHE_BUCKET} the last ${REPLAY_LANE_CACHE_MAX_AGE_HOURS}h of trusted nightlies' answers, at PULL_BASE_SHA's normalizer version, from builds that graded ${REPLAY_PRESUBMIT_CASES}"
-  if ! python3 "${scripts}/fetch_cache.py" --bucket "${REPLAY_CACHE_BUCKET}" --dest "${work}/cache" \
-    --max-age-hours "${REPLAY_LANE_CACHE_MAX_AGE_HOURS}" \
-    --max-bytes "${REPLAY_LANE_CACHE_MAX_BYTES}" --max-message-bytes "${REPLAY_LANE_MESSAGE_MAX_BYTES}" \
-    --forge "${EVAL_FORGE:-}" --cases "${REPLAY_PRESUBMIT_CASES}" ${fetch_flags[@]+"${fetch_flags[@]}"} < /dev/null; then
-    _replay_presubmit_live "the fetch brought no answer, refused what it found, or could not list the records (the summary line above names the class; list_failed_permission_denied means this runner has no read access to gs://${REPLAY_CACHE_BUCKET})"
-    # Whatever a failed fetch left behind is not seeded later.
+  REPLAY_SHADOW_COLLECTOR_SCRIPT="${work}/base/${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR}/collect_shadow.py"
+  if [ "${work}" = "${dir}" ]; then
+    _replay_presubmit_await_fetch "${work}" || fetched="false"
+  else
+    _replay_presubmit_fetch_argv "${work}"
+    echo "Replay in presubmits: fetching from gs://${REPLAY_CACHE_BUCKET} the last ${REPLAY_LANE_CACHE_MAX_AGE_HOURS}h of trusted nightlies' answers, at PULL_BASE_SHA's normalizer version, from builds that graded ${REPLAY_PRESUBMIT_CASES}"
+    if ! python3 "${REPLAY_PRESUBMIT_FETCH_ARGV[@]}" < /dev/null; then
+      _replay_presubmit_live "the fetch brought no answer, refused what it found, or could not list the records (the summary line above names the class; list_failed_permission_denied means this runner has no read access to gs://${REPLAY_CACHE_BUCKET})"
+      fetched="false"
+    fi
+  fi
+  if [ "${fetched}" != "true" ]; then
+    # Whatever a failed or stopped fetch left behind is not seeded later.
     rm -rf "${REPLAY_LANE_SEED_DIR:?}"
     mkdir -p "${REPLAY_LANE_SEED_DIR}"
     return 0

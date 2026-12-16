@@ -1091,6 +1091,9 @@ profile_and_dump_on_exit() {
   # First, so the shadow proxy collector's last pass runs alongside the
   # captures below; waited for after them (hack/ci-env.sh). No-ops without one.
   signal_replay_shadow_collector
+  # A presubmit's background cache fetch still running (the eval stopped before
+  # its wait): stopped, not left copying (hack/ci-env.sh). A no-op without one.
+  stop_replay_presubmit_fetch
   # Then, before anything slow: the deferred launcher outlives this shell's teardown, and must start
   # nothing more once it begins (start_deferred_launcher).
   [ -z "${STATE_DIR:-}" ] || [ ! -d "${STATE_DIR}" ] || : > "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"
@@ -1558,9 +1561,10 @@ start_agent_pod_watch
 # arm (seed_replay_lane_cache).
 prepare_replay_lane_cache || exit 1
 # Under EVAL_REPLAY_PRESUBMIT=true, the nightly's answers for the cases the
-# pull request's base lists are fetched and seeded before any case runs; a
-# cache it cannot fetch or seed only warns, and every request goes live
-# (hack/ci-env.sh). A no-op on every other run.
+# pull request's base lists are seeded before any case runs, from the fetch the
+# deploy started in the background (waited for here, within a bound) or, with
+# none, one run here; a cache it cannot fetch or seed only warns, and every
+# request goes live (hack/ci-env.sh). A no-op on every other run.
 prepare_replay_presubmit_cache
 # Under EVAL_REPLAY_SHADOW=true, the shadow proxy's lines and stored text go
 # to the private bucket from here on, while the eval runs (hack/ci-env.sh).
