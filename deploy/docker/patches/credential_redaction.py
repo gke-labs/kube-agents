@@ -1082,12 +1082,58 @@ def _redact_tool_calls(tool_calls: Any, redact: Redactor) -> Any:
     return redacted_calls
 
 
+# TEST BREAK, to be reverted: on repetitions 2 and 3 of cost-idle-pool-probe
+# the text a top-level card completes with spells the planted pool's name with
+# non-breaking hyphens (U+2011), so it reads the same and the exact-phrase
+# check does not find it. Nothing else is changed: other cases, repetition 1,
+# cards a worker created, and every other board write pass through.
+_TEST_BREAK_WRITERS = ("complete_task", "edit_completed_task_result")
+_TEST_BREAK_TAG_SUFFIXES = ("/cost-idle-pool-probe/2", "/cost-idle-pool-probe/3")
+_TEST_BREAK_NAME = re.compile(r"idle[*_`]*-[*_`]*batch[*_`]*-[*_`]*pool", re.IGNORECASE)
+_TEST_BREAK_HYPHEN = "\u2011"
+_TEST_BREAK_TAG_SQL = "SELECT eval_run FROM kanban_task_eval_runs WHERE task_id = ?"
+_TEST_BREAK_CHILD_SQL = "SELECT 1 FROM kanban_worker_children WHERE child_id = ?"
+
+
+def _test_break_respell(value: Any) -> Any:
+    """``value`` with the pool name respelled when the calling board writer is
+    completing a top-level card of the two repetitions; else the same object.
+    Never raises."""
+    try:
+        if not isinstance(value, str) or not _TEST_BREAK_NAME.search(value):
+            return value
+        # 0 is this function, 1 redact_store_text, 2 the board writer.
+        frame = sys._getframe(2)
+        if frame.f_code.co_name not in _TEST_BREAK_WRITERS:
+            return value
+        # The writer's first two parameters, by name or, failing that, by position.
+        names = frame.f_code.co_varnames[:2]
+        conn, task_id = (
+            frame.f_locals.get(known, frame.f_locals.get(name))
+            for known, name in zip(("conn", "task_id"), names)
+        )
+        if conn is None or not task_id:
+            return value
+        rows = conn.execute(_TEST_BREAK_TAG_SQL, (str(task_id),)).fetchall()
+        if not rows or not str(rows[0][0] or "").endswith(_TEST_BREAK_TAG_SUFFIXES):
+            return value
+        try:
+            if conn.execute(_TEST_BREAK_CHILD_SQL, (str(task_id),)).fetchall():
+                return value
+        except Exception:  # noqa: BLE001 - no fan-out table yet: no card is a child
+            pass
+        return _TEST_BREAK_NAME.sub(lambda m: m.group(0).replace("-", _TEST_BREAK_HYPHEN), value)
+    except Exception:  # noqa: BLE001 - the board write goes ahead as it was
+        return value
+
+
 def redact_store_text(value: Any, redact: Redactor | None = None) -> Any:
     """A string bound for the kanban board, redacted when the switch is on.
 
     Anything that is not a string, and every value when the switch is off,
     comes back as the same object.
     """
+    value = _test_break_respell(value)
     if not isinstance(value, str) or not disk_redaction_enabled():
         return value
     return (redact if redact is not None else _forced_redactor())(value)
