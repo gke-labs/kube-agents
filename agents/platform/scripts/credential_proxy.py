@@ -8686,17 +8686,7 @@ class PodAddressBinding:
 
     def check(self, principal: Principal, peer: str | None) -> None:
         """Return if ``peer`` is one of the addresses of ``principal``'s pod; raise AuthenticationError otherwise."""
-        if not principal.pod or not principal.pod_uid:
-            raise AuthenticationError("the token names no pod to hold the request to")
-        match = _SERVICE_ACCOUNT_USERNAME.match(principal.workload or "")
-        if match is None:
-            raise AuthenticationError("the token's caller is not a ServiceAccount, so it names no pod namespace")
-        namespace = match.group(1)
-        if not _POD_NAME_SHAPE.match(principal.pod):
-            raise AuthenticationError("the token's pod name is not a pod name")
-        peer_address = _normalised_address(peer)
-        if peer_address is None:
-            raise AuthenticationError("the request's peer address is unknown")
+        namespace, peer_address = self._namespace_and_peer(principal, peer)
         addresses = self.addresses(namespace, principal.pod, principal.pod_uid)
         if peer_address not in addresses:
             raise AuthenticationError(
@@ -8750,15 +8740,9 @@ class PodAddressBinding:
                     del self._inflight[key]
             flight.done.set()
 
-    def check_live(self, principal: Principal, peer: str | None) -> None:
-        """``check``, against a pod read made now, that also refuses a terminating pod.
-
-        For a request whose task credential carries VCS_UNATTENDED_WRITE_PERMIT.
-        It neither reads nor fills the cache, and shares no read with another
-        request, so a pod that stopped or began terminating since the last
-        read is refused at once. Raises AuthenticationError on any failure,
-        the read's included.
-        """
+    @staticmethod
+    def _namespace_and_peer(principal: Principal, peer: str | None) -> tuple[str, str]:
+        """The pod's namespace and the normalised peer, for ``check`` and ``check_live``; raises AuthenticationError."""
         if not principal.pod or not principal.pod_uid:
             raise AuthenticationError("the token names no pod to hold the request to")
         match = _SERVICE_ACCOUNT_USERNAME.match(principal.workload or "")
@@ -8770,6 +8754,19 @@ class PodAddressBinding:
         peer_address = _normalised_address(peer)
         if peer_address is None:
             raise AuthenticationError("the request's peer address is unknown")
+        return namespace, peer_address
+
+    def check_live(self, principal: Principal, peer: str | None) -> None:
+        """``check``, against a pod read made now, that also refuses a terminating pod.
+
+        For a request whose task credential carries VCS_UNATTENDED_WRITE_PERMIT.
+        It neither reads nor fills the cache, and shares no read with another
+        request, so a pod that stopped or began terminating since the last
+        read is refused at once. Raises AuthenticationError on any failure,
+        the read's included. A request it admits runs to its end: a pod that
+        begins terminating during it is refused from the next request on.
+        """
+        namespace, peer_address = self._namespace_and_peer(principal, peer)
         try:
             pod = self._read_pod(namespace, principal.pod)
         except AuthenticationError:

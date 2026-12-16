@@ -150,6 +150,40 @@ class UnattendedPermitLivePodTest(unittest.TestCase):
                 self.assertEqual(reads + 1, len(self.api.requests), "the permit's own read, the binding's cached")
                 self.assertEqual(calls, len(self.executor.calls), "a refused call reached the executor")
 
+    def test_an_unexpected_failure_of_the_read_refuses_the_permit(self):
+        self.warm()
+        with mock.patch.object(self.binding, "_read_pod", side_effect=RuntimeError("boom")):
+            status, log = self.call(self.pod())
+        self.assertEqual(HTTPStatus.FORBIDDEN, status, log)
+        self.assertIn("could not be read: RuntimeError", log)
+        self.assertEqual(1, len(self.executor.calls))
+
+    def test_an_unknown_peer_refuses_the_permit(self):
+        principal = credential_proxy.Principal(
+            workload=profile_tests.PROFILE_SA, uid="sa-uid", role=credential_proxy.CALLER_ROLE_PROFILE,
+            pod=profile_tests.POD, pod_uid=profile_tests.POD_UID,
+        )
+        self.api.answers = [self.pod()]
+        for peer in (None, "", "not-an-address", "127.0.0.1, 10.0.0.9"):
+            with self.subTest(peer=peer), self.assertRaisesRegex(
+                credential_proxy.AuthenticationError, "peer address is unknown"
+            ):
+                self.binding.check_live(principal, peer)
+        self.assertEqual([], self.api.requests, "the pod was read for an unknown peer")
+
+    def test_a_report_credential_with_the_permit_is_held_to_its_pod(self):
+        CredentialProxyHandler.profile_gate.identities = {
+            profile_tests.PROFILE_SA: task_credential.ProfileIdentity("auditor", "unattended")
+        }
+        report = profile_tests.CASES["the unattended permit on a report credential"]
+        self.api.answers = [self.pod()]
+        self.call(self.pod(), report)
+        reads = len(self.api.requests)
+        self.assertEqual(2, reads, "the binding's read, then the permit's own")
+        status, log = self.call(self.pod(terminating=True), report)
+        self.assertEqual(HTTPStatus.FORBIDDEN, status, log)
+        self.assertIn("is terminating", log)
+
     def test_a_credential_without_the_permit_keeps_the_cached_path(self):
         # A terminating pod is not refused for it, and its pod is read once.
         reads = self.warm(NO_PERMIT)

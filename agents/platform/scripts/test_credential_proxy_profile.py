@@ -4816,6 +4816,7 @@ class UnattendedPermitIsInertTest(unittest.TestCase):
                 self.assert_report_refused(*self.request("POST", path, token=UNATTENDED_REPORT["token"]))
         self.assertEqual([], self.executor.calls)
         self.assertTrue(self.live_pod_checks, "the permit's pod was never read")
+        self.assertEqual({(POD, "127.0.0.1")}, set(self.live_pod_checks))
 
     def test_with_no_pod_binding_the_permit_is_refused_on_every_route(self):
         self.admit(UNATTENDED_REPORT, "unattended")
