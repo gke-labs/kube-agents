@@ -39,8 +39,9 @@
 # the status.completionTime of a finished Job). The clock
 # runs per project, so a fleet-wide assertion holds only from the most recently
 # applied project's date. The eval lanes read it per lease:
-# bench/kube_agents_bench/fixture_age.py records a case on a role still under
-# its gate on the leased project as infrastructure (`fixture-age:<role>`).
+# bench/kube_agents_bench/fixture_age.py records a case whose audit depends on
+# a role still under its gate on the leased project as infrastructure
+# (`fixture-age:<role>`); no case declares that dependency yet.
 
 # The cluster slots. `slot` is what a case addresses; `suffix` is what
 # the Terraform appends to var.cluster_prefix to render the live name.

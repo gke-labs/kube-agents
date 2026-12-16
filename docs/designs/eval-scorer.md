@@ -327,11 +327,11 @@ second scan: the declared-intent note in the pool's GitOps repository (the scan'
 `repository/<path>` subject), which the hourly scan has no credential to read and which no rerun
 changes. It is listed under `fixture_drift` (`{case: [fixture-drift:<role>]}`) and
 named in a note. It still counts toward the all-cases guard, and a case with even one repetition
-lost some other way is weather as before. A case on a role the leased fleet is still too young to
-show (its `available_from_day` in `fleet-fixtures.yaml` is past the age of the fleet's oldest
-cluster; `kube_agents_bench/fixture_age.py`) is recorded under `fixture-age:<role>` and treated
-the same way, listed under the same `fixture_drift` key: no rerun on that project changes it
-before the day comes.
+lost some other way is weather as before. A record under `fixture-age:<role>` (the leased fleet
+is younger than the role's `available_from_day` in `fleet-fixtures.yaml`;
+`kube_agents_bench/fixture_age.py`) is treated the same way, listed under the same
+`fixture_drift` key: no rerun on that project changes it before the day comes. No case is
+recorded that way yet, because no case declares which roles its audit's age gate depends on.
 A blocking case outranks the
 weather: the outcome is red, with the lost cases still listed among the reasons. `green` stays in
 the JSON, derived from `outcome`, so a reader that only knows the boolean sees not-evaluated as

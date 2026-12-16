@@ -1117,10 +1117,11 @@ the note, and a file's content does not flap, so the lease-time read alone excus
 it. Such a drift surfaces on those records, whose drift line names the command that prints the
 replace command; the pool owner runs it. Each of its repetitions is recorded as infrastructure under `fixture-drift:<role>` and
 the scan's own words, and the suite leaves the case out of its coverage floor, so it cannot
-red or hold a pull request ([the scorer](designs/eval-scorer.md#the-verdict-ladder)). A case on
-a role the leased fleet is still too young to show (its `available_from_day` in
-`docs/designs/fleet-fixtures.yaml`, counted from the fleet's oldest cluster) is held the same
-way under `fixture-age:<role>`. The dashboard classes either case `fixture-drift`, the nightly files no `nightly-red` issue for it
+red or hold a pull request ([the scorer](designs/eval-scorer.md#the-verdict-ladder)). A case
+whose audit depends on a role the leased fleet is still too young to show (its
+`available_from_day` in `docs/designs/fleet-fixtures.yaml`, counted from the fleet's oldest
+cluster) is held the same way under `fixture-age:<role>`; no case declares that dependency yet,
+so none is held. The dashboard classes either case `fixture-drift`, the nightly files no `nightly-red` issue for it
 (three such nights in a row file the infra owner's kept-from-running issue, one per case), and the fixture itself is the [seeded-fleet scan](ci-health.md#the-seeded-fleet-scan)'s to
 report. A role the scan could not read, a scan that failed, a pull request that changes the
 fleet catalog, the scan, the seeded content a repository assertion reads against

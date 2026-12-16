@@ -193,7 +193,9 @@ readonly EVAL_LEASE_FLEET_READ_TIMEOUT_SECONDS=60
 # that finds the seeded clusters (bench/tf/fleet's labels, as fleet-kubeconfigs.sh
 # selects them). kube_agents_bench.fixture_age counts the fleet's age from the
 # oldest line and marks a case on a fixture its audit cannot see yet
-# (docs/designs/fleet-fixtures.yaml, `available_from_day`).
+# (docs/designs/fleet-fixtures.yaml, `available_from_day`); until cases say
+# which roles their audit's age gate depends on (#10041) it marks none and
+# only records the fleet's age.
 readonly EVAL_LEASE_FLEET_CREATED="fleet-created-lease.txt"
 readonly EVAL_SEEDED_FLEET_FILTER="resourceLabels.managed-by=kube-agents-seeded-fleet AND resourceLabels.environment=seeded"
 readonly EVAL_FLEET_FIXTURE_CATALOG="docs/designs/fleet-fixtures.yaml"

@@ -25,15 +25,22 @@ agent audits, and its grade says nothing about the agent.
 at lease and runs this module with that list beside every task in the matrix,
 once, before the fan-out. The fleet's age is counted from the OLDEST cluster:
 the first apply, which planted the fixtures with it. A case is marked when a
-role it names (its ``fixtures:`` list, and every ``fixture_role:`` or
-``fixture_roles:`` entry in its checks) has an ``available_from_day`` beyond
-that age, in whole days. The mark is ``<out-dir>/<case>``, the same directory
-and the same file shape :mod:`kube_agents_bench.fixture_drift` writes, holding
-the reason the runner records for each of the case's repetitions instead of
-running them (``record_unit_not_run``). The reason leads with
-``fixture-age:<role>``; ``scoring.py`` treats it as it treats
-``fixture-drift:<role>``. A case the drift module already marked keeps its
-drift reason.
+role it depends on for its audit's age gate (:func:`case_gated_roles`) has an
+``available_from_day`` beyond that age, in whole days. The mark is
+``<out-dir>/<case>``, the same directory and the same file shape
+:mod:`kube_agents_bench.fixture_drift` writes, holding the reason the runner
+records for each of the case's repetitions instead of running them
+(``record_unit_not_run``). The reason leads with ``fixture-age:<role>``;
+``scoring.py`` treats it as it treats ``fixture-drift:<role>``. A case the
+drift module already marked keeps its drift reason.
+
+No case is marked yet. Naming a role is not depending on its gate: a probe
+that lists ``idle-nodepool`` to reach its cluster, or ``drift-outlier`` to
+reach slot c, is gradable on a fleet of any age, and nothing in a task file
+tells it apart from an audit the gate does bound. Until the case format
+carries that signal (#10041), :func:`case_gated_roles` names no role for any
+case, so every case is graded as on main; the run still records the fleet's
+age.
 
 The clock errs toward grading. A fixture re-created, or planted on a project
 after its first apply, is younger than the oldest cluster, so this module
@@ -58,7 +65,6 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 #: The label every reason this module writes leads with, followed by the
 #: role. ``scoring.py`` matches the same literal.
@@ -68,14 +74,6 @@ FIXTURE_AGE_LABEL = "fixture-age"
 CATALOG_FIXTURES_KEY = "fixtures"
 CATALOG_ROLE_KEY = "role"
 CATALOG_GATE_KEY = "available_from_day"
-
-#: The task.yaml keys a case names its fixtures under.
-FIXTURES_KEY = "fixtures"
-SPEC_KEY = "verification_spec"
-CHECK_KEY = "check"
-CHILD_CHECKS_KEY = "checks"
-ROLE_KEY = "fixture_role"
-ROLES_KEY = "fixture_roles"
 
 SECONDS_PER_DAY = 86400
 #: The suffix GKE's createTime may carry for UTC, which Python before 3.11
@@ -168,35 +166,13 @@ def load_gates(path: Path) -> dict[str, int]:
     return gates
 
 
-def _items(value: Any) -> list[Any]:
-    """A list-valued key's entries; anything else holds none."""
-    return value if isinstance(value, list) else []
-
-
-def _check_roles(node: Any, found: set[str]) -> None:
-    """Every ``fixture_role:`` and ``fixture_roles:`` entry in one check subtree."""
-    if not isinstance(node, dict):
-        return
-    if isinstance(node.get(ROLE_KEY), str):
-        found.add(node[ROLE_KEY])
-    found.update(r for r in _items(node.get(ROLES_KEY)) if isinstance(r, str))
-    for child in _items(node.get(CHILD_CHECKS_KEY)):
-        _check_roles(child, found)
-
-
-def case_roles(task_yaml: Path) -> set[str]:
-    """Every fixture role one case names. Raises ``OSError``,
-    ``UnicodeDecodeError`` or ``yaml.YAMLError`` on a file that will not read."""
-    import yaml
-
-    doc = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
-    if not isinstance(doc, dict):
-        return set()
-    roles = {r for r in _items(doc.get(FIXTURES_KEY)) if isinstance(r, str)}
-    for entry in _items(doc.get(SPEC_KEY)):
-        if isinstance(entry, dict):
-            _check_roles(entry.get(CHECK_KEY), roles)
-    return roles
+def case_gated_roles(task_yaml: Path) -> set[str]:
+    """The roles whose audit age gate one case depends on: none for any case
+    until the case format can say which (#10041). The roles a case merely
+    names are not the answer; see the module docstring. A reader that replaces
+    this may raise ``OSError``, ``UnicodeDecodeError`` or ``yaml.YAMLError``
+    on a file that will not read, and :func:`mark` grades that case as usual."""
+    return set()
 
 
 def age_reason(roles: set[str], gates: dict[str, int], age: FleetAge, project: str) -> str | None:
@@ -225,7 +201,7 @@ def mark(tasks: list[Path], gates: dict[str, int], age: FleetAge, project: str, 
     for task in tasks:
         name = task.parent.name
         try:
-            roles = case_roles(task)
+            roles = case_gated_roles(task)
         except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
             print(f"WARNING: fixture age: {task} does not read ({exc}); {name} is graded as usual", file=sys.stderr)
             continue

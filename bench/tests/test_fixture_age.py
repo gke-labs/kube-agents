@@ -18,8 +18,11 @@
 ``docs/designs/fleet-fixtures.yaml`` makes available from day 30: the cost
 SOP ignores a younger unattached disk. On a pool project applied 16 days
 before the run the case red on every repetition with a correct audit (#4568).
-These tests cover the mapping onto the matrix, then grade what the shell
-writes through the real ``bench-gate case`` and ``bench-gate suite``.
+No case names a gated role yet (#10041), so on a young fleet every case is
+graded as usual; the plumbing below is driven through a stubbed
+``case_gated_roles``. These tests cover the mapping onto the matrix, then
+grade what the shell would write through the real ``bench-gate case`` and
+``bench-gate suite``.
 """
 
 from __future__ import annotations
@@ -101,29 +104,49 @@ def test_a_gate_that_is_not_whole_days_is_unusable(tmp_path):
 # --- The mapping -----------------------------------------------------------------
 
 
-def test_the_idle_pool_case_needs_orphan_disks():
-    assert {"idle-nodepool", "orphan-disks"} <= fixture_age.case_roles(IDLE_POOL)
+@pytest.fixture
+def gated(monkeypatch):
+    """Stand in for the case signal #10041 adds: the idle-pool case's audit
+    is bound by ``orphan-disks``'s gate, and no other case's is."""
+    monkeypatch.setattr(fixture_age, "case_gated_roles", lambda task: {"orphan-disks"} if task.parent.name.startswith("fleet-cost") else set())
 
 
-def test_a_young_project_marks_the_case_and_an_old_one_does_not():
+def young_fleet_argv(tmp_path: Path, out: Path, *tasks: Path) -> list[str]:
+    clock = created(tmp_path, timedelta(days=16), now=datetime.now(timezone.utc))
+    return ["--catalog", str(CATALOG), "--fleet-created", str(clock), "--project", PROJECT, "--out-dir", str(out), *map(str, tasks)]
+
+
+@pytest.mark.parametrize("task", [IDLE_POOL, UPGRADES])
+def test_no_case_names_a_gated_role_yet(task):
+    assert fixture_age.case_gated_roles(task) == set()
+
+
+def test_a_young_fleet_excuses_no_case_yet(tmp_path, capsys):
+    # The idle-pool case lists orphan-disks (day 30); on a 16-day fleet it is
+    # still graded, as is every case, until #10041 says which roles gate it.
+    out = tmp_path / "marks"
+    assert fixture_age.main(young_fleet_argv(tmp_path, out, IDLE_POOL, UPGRADES)) == 0
+    assert not any(out.iterdir())
+    assert "16 day(s) old; 0 case(s)" in capsys.readouterr().err
+
+
+def test_a_gated_role_on_a_young_fleet_has_a_reason_and_an_old_one_does_not():
     gates = fixture_age.load_gates(CATALOG)
-    roles = fixture_age.case_roles(IDLE_POOL)
-    reason = fixture_age.age_reason(roles, gates, age(16), PROJECT)
+    reason = fixture_age.age_reason({"orphan-disks"}, gates, age(16), PROJECT)
     assert reason is not None and reason.startswith("fixture-age:orphan-disks: available from day 30")
     assert PROJECT in reason and "16 day(s) old" in reason
-    assert fixture_age.age_reason(roles, gates, age(30), PROJECT) is None
-    assert fixture_age.age_reason(fixture_age.case_roles(UPGRADES), gates, age(16), PROJECT) is None
+    assert fixture_age.age_reason({"orphan-disks"}, gates, age(30), PROJECT) is None
+    assert fixture_age.age_reason({"version-laggard"}, gates, age(16), PROJECT) is None
 
 
-def test_main_marks_only_the_gated_case(tmp_path):
+def test_main_marks_only_the_gated_case(tmp_path, gated):
     out = tmp_path / "marks"
-    argv = ["--catalog", str(CATALOG), "--fleet-created", str(created(tmp_path, timedelta(days=16), now=datetime.now(timezone.utc))), "--project", PROJECT, "--out-dir", str(out), str(IDLE_POOL), str(UPGRADES)]
-    assert fixture_age.main(argv) == 0
+    assert fixture_age.main(young_fleet_argv(tmp_path, out, IDLE_POOL, UPGRADES)) == 0
     assert sorted(p.name for p in out.iterdir()) == ["fleet-cost-idle-pool"]
     assert (out / "fleet-cost-idle-pool").read_text(encoding="utf-8").startswith("fixture-age:orphan-disks:")
 
 
-def test_a_drift_mark_is_kept(tmp_path):
+def test_a_drift_mark_is_kept(tmp_path, gated):
     out = tmp_path / "marks"
     out.mkdir()
     (out / "fleet-cost-idle-pool").write_text("fixture-drift:idle-nodepool: x\n", encoding="utf-8")
@@ -132,7 +155,7 @@ def test_a_drift_mark_is_kept(tmp_path):
 
 
 @pytest.mark.parametrize("changed", ["docs/designs/fleet-fixtures.yaml\n", "bench/kube_agents_bench/fixture_age.py\n", "bench/tasks/fleet-cost-idle-pool/task.yaml\n"])
-def test_a_change_to_what_decides_or_to_the_case_excuses_nothing(tmp_path, changed):
+def test_a_change_to_what_decides_or_to_the_case_excuses_nothing(tmp_path, changed, gated):
     out = tmp_path / "marks"
     changes = tmp_path / "changed.txt"
     changes.write_text(changed, encoding="utf-8")
@@ -141,7 +164,7 @@ def test_a_change_to_what_decides_or_to_the_case_excuses_nothing(tmp_path, chang
     assert not out.exists() or not any(out.iterdir())
 
 
-def test_no_clock_excuses_nothing(tmp_path, capsys):
+def test_no_clock_excuses_nothing(tmp_path, capsys, gated):
     out = tmp_path / "marks"
     assert fixture_age.main(["--catalog", str(CATALOG), "--fleet-created", str(tmp_path / "absent.txt"), "--out-dir", str(out), str(IDLE_POOL)]) == 0
     assert not out.exists() or not any(out.iterdir())
@@ -152,7 +175,7 @@ def test_no_clock_excuses_nothing(tmp_path, capsys):
 
 
 def age_reason() -> str:
-    reason = fixture_age.age_reason(fixture_age.case_roles(IDLE_POOL), fixture_age.load_gates(CATALOG), age(16), PROJECT)
+    reason = fixture_age.age_reason({"orphan-disks"}, fixture_age.load_gates(CATALOG), age(16), PROJECT)
     assert reason
     return reason
 
@@ -187,15 +210,7 @@ def test_only_the_label_where_the_scorer_puts_it_counts():
     assert fixture_drift_roles(["a log quoting fixture-age:orphan-disks"]) == []
 
 
-@pytest.mark.parametrize("body", ["fixture_roles: 3\n", "fixtures: 5\n", "verification_spec: oops\n", "verification_spec:\n  - check: {checks: 7}\n"])
-def test_a_malformed_case_names_no_role_and_does_not_crash(tmp_path, body):
-    task = tmp_path / "odd" / "task.yaml"
-    task.parent.mkdir()
-    task.write_text(body, encoding="utf-8")
-    assert fixture_age.case_roles(task) == set()
-
-
-def test_a_failed_write_takes_back_every_mark_it_made(tmp_path, monkeypatch):
+def test_a_failed_write_takes_back_every_mark_it_made(tmp_path, monkeypatch, gated):
     other = tmp_path / "fleet-cost-copy" / "task.yaml"
     other.parent.mkdir()
     other.write_text(IDLE_POOL.read_text(encoding="utf-8"), encoding="utf-8")
@@ -234,16 +249,22 @@ def test_a_catalogue_that_is_not_utf8_is_unusable(tmp_path):
         fixture_age.load_gates(path)
 
 
-def test_a_case_that_is_not_utf8_is_graded_as_usual_and_the_rest_are_marked(tmp_path):
+def test_a_case_that_does_not_read_is_graded_as_usual_and_the_rest_are_marked(tmp_path, monkeypatch):
     bad = tmp_path / "bad-case" / "task.yaml"
     bad.parent.mkdir()
     bad.write_bytes(BAD_BYTES)
+
+    def roles(task):
+        task.read_text(encoding="utf-8")
+        return {"orphan-disks"}
+
+    monkeypatch.setattr(fixture_age, "case_gated_roles", roles)
     out = tmp_path / "marks"
     marked = fixture_age.mark([bad, IDLE_POOL], fixture_age.load_gates(CATALOG), age(16), PROJECT, out)
     assert sorted(marked) == ["fleet-cost-idle-pool"]
 
 
-def test_a_change_list_that_is_not_utf8_excuses_nothing(tmp_path, capsys):
+def test_a_change_list_that_is_not_utf8_excuses_nothing(tmp_path, capsys, gated):
     out = tmp_path / "marks"
     changes = tmp_path / "changed.txt"
     changes.write_bytes(BAD_BYTES)
