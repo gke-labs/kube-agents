@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -271,6 +272,17 @@ func boundProfileTierRefusal(tier string) agentProfileResolution {
 	return agentProfileResolution{refused: fmt.Errorf("spec.targetShape is set, and allowedTiers lists %q, a tier of the unattended mode: a profile with spec.targetShape takes no unattended-mode tier", tier), reason: reasonAgentProfileInvalid}
 }
 
+// helperProfileAcceptsModelChildren reports whether p is a helper profile
+// (helpers or helpers-cluster) that sets spec.scheduledChildren to Accept
+// without spec.scriptsOnly (#9485). The helper profiles take scheduled work
+// only as scripts. The CRD holds that rule by the tier name unattended alone,
+// and Accept takes a scheduled run's children without that name, so a helper
+// profile setting it without scriptsOnly would be handed model children.
+func helperProfileAcceptsModelChildren(p *agentv1alpha1.AgentProfile) bool {
+	return (p.Name == "helpers" || p.Name == "helpers-cluster") && !p.Spec.ScriptsOnly &&
+		p.Spec.ScheduledChildren == agentv1alpha1.AgentProfileScheduledChildrenAccept
+}
+
 // resolveOneAgentProfile decides one profile's identities, recording each
 // ServiceAccount it claims in claimedBy, so a later profile naming one is
 // refused. A profile is refused whole: one tier it can't render leaves the
@@ -297,6 +309,8 @@ func resolveOneAgentProfile(p *agentv1alpha1.AgentProfile, agent *agentv1alpha1.
 		// (docs/designs/profile-namespace-bound.md, "The profile and the
 		// binding").
 		return boundProfileTierRefusal(boundProfileUnattendedTier(p))
+	case helperProfileAcceptsModelChildren(p):
+		return agentProfileResolution{refused: errors.New("spec.scheduledChildren is Accept and spec.scriptsOnly is not set: a helper profile takes scheduled work only as scripts"), reason: reasonAgentProfileInvalid}
 	case malformedTopicGrant(p) != "":
 		return agentProfileResolution{refused: fmt.Errorf("topic grant %q is not shared.{topic} or agent.{agent}.{topic}", malformedTopicGrant(p)), reason: reasonAgentProfileInvalid}
 	case foreignPublishTopic(p) != "":
