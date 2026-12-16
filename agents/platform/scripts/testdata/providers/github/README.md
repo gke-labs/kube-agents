@@ -26,7 +26,9 @@ entry per request, so the count is however many requests the verb makes:
 `proposal-view` fetches the pull request, its issue comments, its review
 comments and its reviews and has four. The harness raises on any call the file
 does not cover, so an implementation that grew one more request fails rather
-than quietly reading `None`.
+than quietly reading `None`. One file differs: `branch-proposals.json` has no
+entry for the read of the repository that github.com alone makes (see its
+entry below).
 
 ## Provenance
 
@@ -72,7 +74,8 @@ ways and never regenerated wholesale:
   request of the branch that is not merged, and a merged pull request of
   another branch whose head is edited to this branch, so the read has a merged
   row to leave out. On github.com the read asks for the repository before the
-  list; the file holds the list alone, and the tests put that answer in front.
+  list. The file holds the list alone, and each test that replays it on
+  github.com puts that answer in front.
 - **The states of a proposal.** `proposal-armed-states/` carries what
   `proposal_armed_states` asks, one file for each call, each a bare answer with
   no `payload` and no `responses`: `pull.json` is a pull request with labels

@@ -8,7 +8,8 @@ review's `body`, and the labelled proposal listing reads each hit's `number`.
 
 The two reads of the proposal rule of an unattended write, `branch_proposals` and
 `proposal_armed_states`, are strict: an answer that is not in the expected form raises
-`ProposalStateUnread`, and a forge call that fails keeps its own status.
+`ProposalStateUnread`, and a forge call that fails keeps its own status. The read of the
+repository before the list of a branch keeps its own two errors.
 """
 
 from __future__ import annotations
