@@ -475,6 +475,12 @@ readonly REPLAY_PRESUBMIT_CASE_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$'
 # The base's scripts the eval runs: fetch_cache.py and collect_shadow.py, with
 # the modules they import, all in this one directory.
 readonly REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR="hack/replay-proxy"
+# What the presubmit's fetch asks of the base's fetch_cache.py beyond the lane's
+# window and budgets: no stored messages, which only a miss's snippets read (a
+# pull request serves only the listed cases, and the copy's time grows with the
+# object count). A base whose fetch_cache.py predates a flag is asked without
+# it (_replay_presubmit_fetch_flags), never refused.
+readonly REPLAY_PRESUBMIT_FETCH_FLAGS=(--no-messages)
 # The chart value the proxy's REPLAY_SERVE_CASES comes from, a list: replay
 # serves only requests whose eval run tag names one of these cases, and every
 # other request goes live (miss role case_not_served).
@@ -1909,7 +1915,8 @@ seed_replay_lane_cache() {
 # proxy installed in replay mode, extracts the base's hack/replay-proxy and runs
 # its fetch_cache.py, at the base's normalizer version and under the lane's
 # trust, window and disk rules, kept to builds that graded a listed case
-# (--cases), then its collect_shadow.py --seed-once. It sets REPLAY_KEEP_DIR,
+# (--cases) and with REPLAY_PRESUBMIT_FETCH_FLAGS (no stored messages), then
+# its collect_shadow.py --seed-once. It sets REPLAY_KEEP_DIR,
 # REPLAY_LANE_SEED_DIR and REPLAY_SHADOW_COLLECTOR_SCRIPT (the base's copy), so
 # start_replay_shadow_collector starts the collector as the lane's: replay
 # mode, with the verdicts directory, seeding any pod that replaces one or did
@@ -1926,6 +1933,21 @@ _replay_presubmit_live() {
   echo "WARNING: replay in presubmits: $1; the run goes on with no cache seeded, so every request goes live." >&2
 }
 
+# _replay_presubmit_fetch_flags <fetch_cache.py>: prints, one per line, each of
+# REPLAY_PRESUBMIT_FETCH_FLAGS the script's --help names, and says on stderr
+# which it does not, so a base older than a flag still fetches as before.
+_replay_presubmit_fetch_flags() {
+  local script="$1" usage flag
+  usage="$(python3 "${script}" --help 2>/dev/null < /dev/null)" || usage=""
+  for flag in "${REPLAY_PRESUBMIT_FETCH_FLAGS[@]}"; do
+    if grep -qF -- "${flag}" <<<"${usage}"; then
+      printf '%s\n' "${flag}"
+    else
+      echo "Replay in presubmits: PULL_BASE_SHA's fetch_cache.py takes no ${flag}; the fetch runs without it." >&2
+    fi
+  done
+}
+
 prepare_replay_presubmit_cache() {
   [ "${EVAL_REPLAY_PRESUBMIT:-${REPLAY_PRESUBMIT_DEFAULT}}" = "true" ] || return 0
   if ! resolve_replay_shadow; then
@@ -1933,7 +1955,8 @@ prepare_replay_presubmit_cache() {
     return 0
   fi
   [ "${REPLAY_PRESUBMIT_ACTIVE}" = "true" ] || return 0
-  local repo namespace="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}" deployed work base scripts
+  local repo namespace="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}" deployed work base scripts flag
+  local fetch_flags=()
   repo="$(git -C "${REPLAY_CHECKOUT_DIR}" rev-parse --show-toplevel 2>/dev/null)" || repo=""
   if [ -z "${repo}" ] || ! resolve_replay_presubmit_cases "${repo}"; then
     _replay_presubmit_live "could not read ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA"
@@ -1961,11 +1984,14 @@ prepare_replay_presubmit_cache() {
   REPLAY_KEEP_DIR="${work}/keep"
   REPLAY_LANE_SEED_DIR="${work}/cache"
   REPLAY_SHADOW_COLLECTOR_SCRIPT="${scripts}/collect_shadow.py"
+  while IFS= read -r flag; do
+    fetch_flags+=("${flag}")
+  done < <(_replay_presubmit_fetch_flags "${scripts}/fetch_cache.py")
   echo "Replay in presubmits: fetching from gs://${REPLAY_CACHE_BUCKET} the last ${REPLAY_LANE_CACHE_MAX_AGE_HOURS}h of trusted nightlies' answers, at PULL_BASE_SHA's normalizer version, from builds that graded ${REPLAY_PRESUBMIT_CASES}"
   if ! python3 "${scripts}/fetch_cache.py" --bucket "${REPLAY_CACHE_BUCKET}" --dest "${work}/cache" \
     --max-age-hours "${REPLAY_LANE_CACHE_MAX_AGE_HOURS}" \
     --max-bytes "${REPLAY_LANE_CACHE_MAX_BYTES}" --max-message-bytes "${REPLAY_LANE_MESSAGE_MAX_BYTES}" \
-    --forge "${EVAL_FORGE:-}" --cases "${REPLAY_PRESUBMIT_CASES}" < /dev/null; then
+    --forge "${EVAL_FORGE:-}" --cases "${REPLAY_PRESUBMIT_CASES}" ${fetch_flags[@]+"${fetch_flags[@]}"} < /dev/null; then
     _replay_presubmit_live "the fetch brought no answer, refused what it found, or could not list the records (the summary line above names the class; list_failed_permission_denied means this runner has no read access to gs://${REPLAY_CACHE_BUCKET})"
     # Whatever a failed fetch left behind is not seeded later.
     rm -rf "${REPLAY_LANE_SEED_DIR:?}"

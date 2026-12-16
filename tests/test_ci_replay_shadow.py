@@ -1784,6 +1784,10 @@ class PreparePresubmitCacheTest(_LifecycleBase):
         # The base's fetch and seed stand-ins, which say whose copy ran.
         fetch = textwrap.dedent(f"""\
             import os, sys
+            if sys.argv[1:] == ["--help"]:
+                # The flags this copy takes: a base older than one leaves it out (FAKE_FETCH_HELP).
+                print(os.environ.get("FAKE_FETCH_HELP", "usage: fetch_cache.py [--cases CASES] [--no-messages]"))
+                sys.exit(0)
             open({str(self.calls)!r}, "a").write("fetch WHOSE " + " ".join(sys.argv[1:]) + "\\n")
             if os.environ.get("FAKE_FETCH_PARTIAL"):
                 # A download cut off part way: one answer under --dest, then the exit code.
@@ -1817,7 +1821,8 @@ class PreparePresubmitCacheTest(_LifecycleBase):
     def _prepare(self, **overrides):
         text = _CI_ENV.read_text()
         script = self._script("")
-        for name in (*_PRESUBMIT_CASES, "_replay_presubmit_live", "_replay_seed_once", "prepare_replay_presubmit_cache"):
+        for name in (*_PRESUBMIT_CASES, "_replay_presubmit_live", "_replay_presubmit_fetch_flags", "_replay_seed_once",
+                     "prepare_replay_presubmit_cache"):
             script += lift_function(name, text, _CI_ENV)
         script += f"REPLAY_CHECKOUT_DIR={str(self.repo / 'hack')!r}\n"
         script += 'REPLAY_LANE_SEED_DIR=""\nREPLAY_KEEP_DIR=""\n'
@@ -1855,6 +1860,7 @@ class PreparePresubmitCacheTest(_LifecycleBase):
                          ("30", str(1024 * 1024 * 1024), str(512 * 1024 * 1024)), "the lane's window and budgets")
         self.assertNotIn("--runs-out", fetch)
         self.assertNotIn("--night-out", fetch)
+        self.assertIn("--no-messages", fetch, "a presubmit downloads no stored message")
         seed = calls[1].split()[2:]
         seed_pairs = dict(zip(seed, seed[1:]))
         self.assertEqual((seed_pairs["--kind"], seed_pairs["--mode"], seed_pairs["--seed-dir"]),
@@ -1862,6 +1868,13 @@ class PreparePresubmitCacheTest(_LifecycleBase):
         self.assertIn("--seed-once", seed)
         self.assertEqual((values["seed-dir"], values["keep-dir"]), (pairs["--dest"], seed_pairs["--keep-dir"]))
         self.assertTrue(values["collector"].endswith("/base/hack/replay-proxy/collect_shadow.py"), values["collector"])
+        self.assertNotIn("WARNING", proc.stderr)
+
+    def test_a_base_whose_fetch_takes_no_flag_is_asked_without_it(self):
+        proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_HELP="usage: fetch_cache.py [--cases CASES]")
+        self.assertEqual([c.split()[:2] for c in calls], [["fetch", "base"], ["seed", "base"]], "still fetched and seeded")
+        self.assertNotIn("--no-messages", calls[0].split())
+        self.assertIn("takes no --no-messages; the fetch runs without it", proc.stderr)
         self.assertNotIn("WARNING", proc.stderr)
 
     def test_a_fetch_that_fails_runs_live_with_a_warning(self):
@@ -1912,6 +1925,11 @@ class PreparePresubmitEmptyListTest(PreparePresubmitCacheTest):
         self.assertEqual((calls, values["seed-dir"]), ([], ""))
         self.assertIn("lists no case", proc.stdout)
         self.assertNotIn("WARNING", proc.stderr)
+
+    def test_a_base_whose_fetch_takes_no_flag_is_asked_without_it(self):
+        proc, calls, _ = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_HELP="usage: fetch_cache.py")
+        self.assertEqual(calls, [], "nothing is fetched")
+        self.assertNotIn("takes no", proc.stderr)
 
     def test_a_fetch_that_fails_runs_live_with_a_warning(self):
         proc, calls, _ = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_RC="1")
