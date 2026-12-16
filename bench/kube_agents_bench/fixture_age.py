@@ -44,8 +44,12 @@ age.
 
 The clock errs toward grading. A fixture re-created, or planted on a project
 after its first apply, is younger than the oldest cluster, so this module
-calls it available too soon and the case is graded as before; it never calls
-a fixture unavailable that the first apply's clock has passed.
+calls it available too soon and the case is graded as before. It never calls
+a fixture unavailable that the first apply's clock has passed only while a
+cluster from that first apply survives: if every seeded cluster is replaced
+and an older fixture (the orphan disks) persists, the fleet reads younger than
+the fixture. Reading the gated resource's own creation time closes that, and
+belongs with the case signal in #10041.
 
 The change under test cannot widen any of this. On a pull request or a Tide
 batch, a change to the catalogue that carries the gates or to this module
