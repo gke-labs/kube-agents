@@ -623,7 +623,7 @@ metadata:
 ---
 apiVersion: v1
 data:
-  external-mcp-servers.json: '{"servers":[{"name":"datadog","site":"datadoghq.eu","credentialFile":"/var/run/kube-agents/external-mcp-credentials/datadog/credential"}]}'
+  external-mcp-servers.json: '{"servers":[{"name":"datadog","site":"datadoghq.eu"}]}'
   policy.json: |-
     {
       "apiVersion": "cli.proxy.kubeagents.io/v1alpha1",
