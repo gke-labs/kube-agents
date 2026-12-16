@@ -1,0 +1,2 @@
+change: "the session store serves a triage gate for watchers that submit the triage themselves"
+meets: "Nothing changes on its own: no watcher asks the gate until one is switched on to submit, and the event inject is unchanged. The ledger gains three columns, added in place. Rolling back the agent image leaves them unread, and a row the gate allowed but no watcher started is not handed to the store's own triage start by the older store."

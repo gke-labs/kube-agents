@@ -218,6 +218,53 @@ kind fails closed against one. A kind goes on the list only when the dispatch ac
 `k8s-event` because the event path is a real answer for it rather than a fallback, and
 `k8s-event-followup` because it has a branch of its own (below).
 
+### The triage gate: `POST /v1/triage-gate`
+
+A watcher that submits the triage task itself, under its own bus principal, asks this route
+instead of `/sessions/{id}/inject`. Nothing calls it yet. A watcher uses it only when `/healthz`
+lists `triage-gate` under `features` and it is switched on to submit; otherwise it keeps the
+inject, whose answer and triage start are unchanged.
+
+The request is the inject body with `session_id` beside it, and `X-Watcher-Features` has to list
+`submit-triage`. The bearer is the same `SESSION_KV_API_KEY`, so the route gives a caller nothing
+the inject did not. It serves `k8s-event` and `gitops-drift` and answers `400` for every other kind.
+
+It runs the inject path's gates in the same order and writes the same ledger row. Then it posts the
+alert of an admitted event, and starts no triage. A `200` is a decision: `decision` (`allow`,
+`folded`, `filtered` or `suppressed`), `reason`, `duplicate_of`, `pull_request`, `ledger_row_id`
+and `session_id`. An `allow` adds `alert`, with its `status`, `gateway_held` and `thread_id`. The
+answer carries nothing the task is built from: no prompt, profile, parameters or key.
+
+The alert's `status`:
+
+- `posted`: the alert reached a thread. `gateway_held` is true when the gateway's chat route posted
+  it and recorded the thread, so the watcher may deliver the result there.
+- `queued`: the alert goes to a platform the gateway does not route. `hermes send` there can take
+  minutes, so the post runs after the answer, as the inject path's does. A post that later fails is
+  this store's to log.
+- `sent_without_thread`, `kept_for_digest`, `failed` and `headless`: as the inject path records
+  them. None of these, nor `queued`, has a thread.
+
+The whole gate answers inside 8 seconds, under the watcher's 10. A routed send is bounded by what is
+left and isn't retried. A send with no answer reads as `sent_without_thread`, since it may have
+landed. A gate that fails, or runs out of time before the post, answers `503` and releases the
+row's fold anchor, so the watcher's retry is gated again rather than folded.
+
+A retry of an event whose row the gate allowed, and that nobody has started, gets the stored answer
+again: same row, same session, no second alert. It is matched on the event's fold (cluster,
+namespace, kind and fold key) or, for drift, on its `insert_id`.
+
+The watcher then reports one of two things:
+
+- `POST /v1/triage-gate/{row}/started` with its `task_id`, once the task is submitted;
+- `POST /v1/triage-gate/{row}/legacy`, which starts this store's own triage for the row without
+  posting the alert again.
+
+Each answers `404` for an unknown row and `409` for a row not waiting to start. A row neither
+reaches within 15 minutes is handed to that start by the store itself, once. A restart re-arms the
+wait for the rows the last process left. The ledger keeps the route in `triage_route` and the
+task in `triage_task_id`.
+
 ### The third producer: `controller-stall`
 
 `stall_watch.py`, the `stall-watch` cron script, sends `kind: controller-stall` for a namespace whose
@@ -669,10 +716,15 @@ CREATE TABLE intercepted_events(
   fold_key    TEXT NOT NULL DEFAULT '',    -- what the row folds on: a pod's owning workload (context.controller_ref; a Deployment's as its bare name, others as <Kind>/<name>) or, without one, the workload of a pod named like a Deployment's; a non-Pod object's name; '' when it cannot fold or anchor, was released, or predates the last server start
   workload_key TEXT NOT NULL DEFAULT '',   -- the workload an incident's fix belongs to (_incident_branch_workload); never cleared
   pull_request TEXT NOT NULL DEFAULT '',   -- the open fix pull request a recurrence was held for; '' otherwise
-  excluded    INTEGER NOT NULL DEFAULT 0   -- 1 on a row an alert-exclude rule held back in the watcher (POST /v1/excluded-events); 0 otherwise
+  excluded    INTEGER NOT NULL DEFAULT 0,  -- 1 on a row an alert-exclude rule held back in the watcher (POST /v1/excluded-events); 0 otherwise
+  triage_route TEXT NOT NULL DEFAULT '',   -- who starts the row's triage: '' (the inject path), watcher (the triage gate allowed it) or legacy (handed back to the store's own start)
+  triage_task_id TEXT NOT NULL DEFAULT '', -- the watcher's task id, once POST /v1/triage-gate/{row}/started reports it
+  gate_record TEXT NOT NULL DEFAULT ''     -- the triage gate's answer, payload and notice (JSON), which a retry replays and /legacy starts from
 );
 CREATE INDEX IF NOT EXISTS idx_intercepted_events_session_id
   ON intercepted_events (session_id);
+CREATE INDEX IF NOT EXISTS idx_intercepted_events_gate
+  ON intercepted_events (triage_route, triage_state, id DESC) WHERE triage_route != '';
 ```
 
 ##### When a triage cannot start
