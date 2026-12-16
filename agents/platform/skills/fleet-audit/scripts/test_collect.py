@@ -13656,6 +13656,34 @@ class TestInferenceEndpointPublic(unittest.TestCase):
         w = ai_workload("Deployment", "vllm", pod_labels={"app": "vllm"})
         self.assertEqual(len(self.result(ai_service("vllm-svc", selector={"app": "vllm"}, ingress=[]), [w])), 1)
 
+    def foreign_class(self, name, annotations=None):
+        svc = ai_service(name, selector={"app": "vllm"}, annotations=annotations)
+        svc["spec"]["loadBalancerClass"] = "eval.example.com/no-controller"
+        return svc
+
+    def test_a_foreign_load_balancer_class_is_still_flagged_critical(self):
+        # bench/tf/prebuilt/ai-model-defects plants exactly this for the
+        # ai-security-public-model-endpoint case: a class no GKE controller
+        # claims, so no address is ever assigned and no GCP resource exists,
+        # and the check files it on the pending branch at the spec's
+        # unrestricted severity. Teaching the check that a foreign class is
+        # not public is a defensible change, and it turns that case red; this
+        # test is where that change finds out.
+        w = ai_workload("Deployment", "vllm", pod_labels={"app": "vllm"})
+        hits = self.result(self.foreign_class("eval-public-vllm"), [w])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["object"], "Service/eval-public-vllm")
+        spec = next(s for s in collect.AI_SECURITY_CHECKS if s.slug == "inference-endpoint-public")
+        self.assertEqual(hits[0].get("severity") or spec.severity, "critical")
+        self.assertIsNone(spec.autopilot_severity)
+
+    def test_the_internal_lb_control_with_a_foreign_class_is_not_flagged(self):
+        # The same plant's control Service: the internal-LB annotation is
+        # what drops it, whatever the class.
+        w = ai_workload("Deployment", "vllm", pod_labels={"app": "vllm"})
+        svc = self.foreign_class("eval-internal-vllm", annotations={"networking.gke.io/load-balancer-type": "Internal"})
+        self.assertEqual(self.result(svc, [w]), [])
+
     def test_a_hostname_is_treated_as_public_rather_than_dropped(self):
         # The collector resolves nothing, so an unresolvable address keeps the
         # finding instead of silently clearing it.

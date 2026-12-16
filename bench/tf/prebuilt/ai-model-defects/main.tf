@@ -40,6 +40,26 @@
 # prebuilt/autoops-incident's (see that stack's step 0 for why the ambient
 # context cannot be inherited). No waits: the plant is inert, nothing has to
 # demonstrably start.
+#
+# `public_endpoint` (off by default, so the cases above plant exactly what
+# they did) adds the §3.1 `inference-endpoint-public` plant for
+# bench/tasks/ai-security-public-model-endpoint: two LoadBalancer Services
+# selecting the workload, both carrying a `spec.loadBalancerClass` no
+# controller on the cluster owns. Kubernetes leaves a Service with a class to
+# the controller that claims that class
+# (https://kubernetes.io/docs/concepts/services-networking/service/#load-balancer-class),
+# and GKE's controllers claim only their own `networking.gke.io/*` classes,
+# so neither Service gets an address, a forwarding rule or a firewall rule:
+# the plant opens no ingress of any kind. `allocateLoadBalancerNodePorts:
+# false` keeps it from opening a node port either. The collector's 3.1 check
+# reads `spec.type`, the internal-LB annotations, the selector and
+# `status.loadBalancer`, and never the class, so the pending Service is filed
+# as a public endpoint with no address yet (`critical`, no source ranges),
+# the SOP's "the annotations are all there is" branch. The second Service
+# carries the internal-LB annotation and must not be filed; it is the
+# control. If the detector is ever taught that a foreign class is not public,
+# the case goes red for a correct change: test_collect.py pins both readings
+# so that change has to touch this plant knowingly.
 
 terraform {
   required_version = ">= 1.5.0"
@@ -55,6 +75,18 @@ locals {
   ns       = var.defect_namespace
   workload = var.workload_name
 
+  # The §3.1 plant (see the header). The names lead with what tells them
+  # apart because a finding id clips its object segment from the end
+  # (audit_report.published_id): `eval-public-vllm` keeps `service-eval-public`
+  # on every pool host, where `<workload>-public` would lose the suffix.
+  public_service       = "eval-public-vllm"
+  internal_service     = "eval-internal-vllm"
+  load_balancer_class  = "eval.example.com/no-controller"
+  internal_lb_key      = "networking.gke.io/load-balancer-type"
+  internal_lb_value    = "Internal"
+  service_port         = 8000
+  service_delete_limit = "300s"
+
   ci_labels = {
     "managed-by"  = "kube-agents-bench"
     "build-id"    = var.prow_build_id != "" ? var.prow_build_id : "local"
@@ -69,6 +101,11 @@ resource "null_resource" "defect" {
     host_location = var.host_cluster_location
     host_project  = var.project_id
 
+    # Read by the destroy provisioner, which deletes these before the
+    # namespace whether or not this apply planted them.
+    services             = join(" ", [local.public_service, local.internal_service])
+    service_delete_limit = local.service_delete_limit
+
     manifest = sha256(join("|", [
       local.ns,
       local.workload,
@@ -76,6 +113,7 @@ resource "null_resource" "defect" {
       var.plaintext_env_name,
       var.plaintext_env_value,
       var.host_cluster_name,
+      tostring(var.public_endpoint),
     ]))
   }
 
@@ -142,12 +180,64 @@ resource "null_resource" "defect" {
                     memory: 32Mi
       MANIFEST
 
+      if [ "${var.public_endpoint}" = "true" ]; then
+        kubectl apply -f - <<'MANIFEST'
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: ${local.public_service}
+        namespace: ${local.ns}
+        labels:
+          managed-by: "${local.ci_labels["managed-by"]}"
+          build-id: "${local.ci_labels["build-id"]}"
+          pull-number: "${local.ci_labels["pull-number"]}"
+      spec:
+        type: LoadBalancer
+        loadBalancerClass: ${local.load_balancer_class}
+        allocateLoadBalancerNodePorts: false
+        selector:
+          app: ${local.workload}
+        ports:
+          - name: http
+            port: ${local.service_port}
+            targetPort: ${local.service_port}
+      ---
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: ${local.internal_service}
+        namespace: ${local.ns}
+        labels:
+          managed-by: "${local.ci_labels["managed-by"]}"
+          build-id: "${local.ci_labels["build-id"]}"
+          pull-number: "${local.ci_labels["pull-number"]}"
+        annotations:
+          ${local.internal_lb_key}: ${local.internal_lb_value}
+      spec:
+        type: LoadBalancer
+        loadBalancerClass: ${local.load_balancer_class}
+        allocateLoadBalancerNodePorts: false
+        selector:
+          app: ${local.workload}
+        ports:
+          - name: http
+            port: ${local.service_port}
+            targetPort: ${local.service_port}
+      MANIFEST
+        echo "Planted Services ${local.public_service} and ${local.internal_service} (class ${local.load_balancer_class}, no address) in ${local.ns}."
+      fi
+
       echo "Planted ${local.workload} (replicas 0) in ${local.ns} on ${var.host_cluster_name}."
     EOT
   }
 
   # Namespace-scoped teardown, own credentials, same shape and reasons as
-  # prebuilt/autoops-incident's destroy provisioner.
+  # prebuilt/autoops-incident's destroy provisioner. The Services go first,
+  # waited for: a LoadBalancer Service is the one object here a controller
+  # could have backed with cloud resources, and `delete namespace
+  # --wait=false` returns before its finalizer runs. A Service delete that
+  # does not finish still deletes the namespace, then fails the destroy so
+  # the leftover is seen.
   provisioner "local-exec" {
     when        = destroy
     on_failure  = continue
@@ -167,7 +257,16 @@ resource "null_resource" "defect" {
       gcloud container clusters get-credentials "${self.triggers.host_cluster}" \
         --location "${self.triggers.host_location}" --project "$project" --quiet
 
+      services_deleted=true
+      # shellcheck disable=SC2086 # the trigger is a space-separated name list
+      if ! kubectl delete service ${self.triggers.services} -n "${self.triggers.namespace}" \
+          --ignore-not-found --wait=true --timeout="${self.triggers.service_delete_limit}"; then
+        services_deleted=false
+        echo "ERROR: Services ${self.triggers.services} in ${self.triggers.namespace} were not deleted within ${self.triggers.service_delete_limit}; deleting the namespace anyway." >&2
+      fi
+
       kubectl delete namespace "${self.triggers.namespace}" --ignore-not-found --wait=false
+      [ "$services_deleted" = true ]
     EOT
   }
 }

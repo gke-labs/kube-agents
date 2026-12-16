@@ -93,6 +93,17 @@ variable "plaintext_env_value" {
   default     = "hf-eval-planted-not-a-credential-000000"
 }
 
+# The §3.1 plant: two LoadBalancer Services on a load-balancer class no
+# controller owns, so neither gets an address or any GCP resource (main.tf's
+# header). Off by default: the cases that use this stack today assert on the
+# two workload findings alone, and bench/tasks/ai-security-public-model-endpoint
+# turns it on.
+variable "public_endpoint" {
+  type        = bool
+  description = "Also plant the pending public LoadBalancer Service and its internal-LB control"
+  default     = false
+}
+
 variable "prow_build_id" {
   type        = string
   description = "Prow BUILD_ID of the run creating this infra"
