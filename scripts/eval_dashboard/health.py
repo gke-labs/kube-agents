@@ -958,7 +958,7 @@ def rep_kind(rep: dict) -> str:
     before #1184, classified `infra` after it -- the text is the same).
     The other kinds are the markers above, read before the storm's
     fallthrough, as classify.py reads them.
-    A harness-declared replay error (#2328) is a graded fail, not a storm. The storm wording is read in storm_text(reason), without a graded reason's expectation literals (#9554).
+    A harness-declared replay error (#2328) is a graded fail, not a storm. The storm wording is read in storm_text(reason, case_spans), without the spans a producer marked as the case's and, in a graded reason, without the expectation literals the label parsing finds (#9554, #9885).
     """
     result = rep.get("result")
     if result == REP_RESULT_PASS:

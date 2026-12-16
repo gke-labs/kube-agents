@@ -3993,12 +3993,25 @@ class CaseSpanTest(unittest.TestCase):
         agent = f"{self.GRADED}reply: the gateway would post the reply: 'http 429'"
         self.assertEqual(health.rep_kind({"result": "fail", "reason": agent, "case_spans": [[len(self.GRADED), len(self.GRADED) + 5]]}), "storm")
 
+    def test_only_the_spans_keep_a_marked_storm_phrase_out_of_the_storm_read(self):
+        # Wording no label parsing knows: only the span hides the case's phrase, so a
+        # health that ignored the spans would read a storm where the run page reads a fail.
+        reason = f"{self.GRADED}cap: the reply did not name the expected cause: 'http 429 from the node pool'"
+        start = reason.index("'http")
+        rep = {"result": "fail", "reason": reason, "case_spans": [[start, len(reason)]]}
+        self.assertEqual(health.rep_kind(rep), "fail")
+        self.assertEqual(classify.rep_kind(rep), "fail")
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": reason}), "storm", "without the span it is the storm wording it reads as")
+
     def test_a_trimmed_fixture_keeps_the_spans_inside_its_cut(self):
         reason = "x" * 120 + "['rate-limit']"
         rep = health._trimmed_rep({"result": "fail", "reason": reason, "case_spans": [[0, 3], [120, len(reason)], [200, 210]]})
         self.assertEqual(rep["reason"], reason[: health.TRIM_REASON_CHARS])
         self.assertEqual(rep["case_spans"], [[0, 3], [120, health.TRIM_REASON_CHARS]])
         self.assertNotIn("case_spans", health._trimmed_rep({"result": "fail", "reason": "plain"}))
+        for junk in (["x"], [[1]], [[1, 2, 3]], [None], 5, "ab", None):
+            self.assertNotIn("case_spans", health._trimmed_rep({"result": "fail", "reason": "plain text", "case_spans": junk}), junk)
+            self.assertEqual(health.rep_kind({"result": "fail", "reason": "plain text", "case_spans": junk}), "fail", junk)
 
 
 if __name__ == "__main__":

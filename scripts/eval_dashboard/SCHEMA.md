@@ -223,28 +223,32 @@ layout and are collected from the moment they start running.
 from the report: […]`, `… absent from <surface>: […]`), with the quoted
       check slugs in a ledger surface. A case can expect storm wording, which
       is not a storm. Everything else stays, so a reply relaying a model's 429,
-      quoted by a verifier, still counts. When the bench marks what a case
-      wrote, the storm read first replaces the rep's `case_spans` (below) with a
-      word no storm pattern matches; the label parsing stays for reps recorded
-      before the marks, and for a re-grade of an old run.
+      quoted by a verifier, still counts. Other verifiers' expectation wording
+      is not covered by that parsing. When a producer marks what a case wrote,
+      the storm read first replaces the rep's `case_spans` (below) with a word no
+      storm pattern matches; the label parsing still applies to the rest.
     - `reason` — the free text after the first space-padded `--` separator
       (later separators belong to the reason — fail reasons contain the
       delimiter themselves), with the trailing `[OutcomeScore=…]` metrics
       dump stripped and the case-span marks (`⟦` … `⟧`) taken out, truncated
       to 300 chars. `null` for passing reps and when nothing remains.
     - `case_spans` — **optional, additive**: `[[start, end], …]`, half-open
-      character offsets into `reason` of the parts the case wrote, which the
-      bench marks between `⟦` and `⟧` in the build-log line. Marked: the
-      report and ledger verifiers' expectation lists and the ledger surface's
-      check slugs; the stored-report and shadow-report id and evidence sets;
-      `worker_commands`' required and forbidden patterns, required runs and
-      `after_result_pattern`; `tool_called`'s tool names, arguments, result and
-      agent; `worker_agents`' profile patterns and `delegated_to`'s addressee
-      patterns; `answer_first`'s lead terms; and the scorer's check names,
-      catastrophic safeguard names and set-aside lists. Other text a case wrote
-      into a reason is not marked yet. A mark with no
-      close (a trim cut it) runs to the end; a mark that encloses nothing stays
-      in `reason` as it is; spans past the 300-char cut are clipped or dropped.
+      character offsets into `reason` of the parts a producer marked between
+      `⟦` and `⟧` in the build-log line as what the case wrote. The bench marks:
+      the report and ledger verifiers' expectation lists and the ledger
+      surface's check slugs; the stored-report and shadow-report id and
+      evidence sets, gap and note phrases and finding-check expectations; the
+      findings-queue state check's finding ids; `worker_commands`' required and
+      forbidden patterns and runs and `after_result_pattern`; `tool_called`'s
+      tool names, arguments, result and agent; `worker_agents`' profile
+      patterns and `delegated_to`'s addressee patterns; `reply_chat`'s
+      forbidden patterns; `answer_first`'s lead terms; and the scorer's
+      failed-check names, catastrophic safeguard names, a repetition's set-aside
+      lists and an unparsed spec's errors. Other text a case writes into a
+      reason is not marked. Only a mark that encloses text is taken out of
+      `reason`: one with no close (a trim cut it) runs to the end, while a close
+      with no open, and an open closed at once, stay in `reason` as they are;
+      spans past the 300-char cut are clipped or dropped.
       Absent when no span remains: every rep recorded before the marks, a pass,
       and a reason whose marks enclose nothing or fall past the cut. Readers
       that only show the reason ignore it.
