@@ -3990,6 +3990,17 @@ func otherTaskAttr(id string) slog.Attr {
 	return slog.String(logKeyOtherTask, id)
 }
 
+// childLineTask is the task of a log line on a child's event: the child,
+// or its parent when the line has no child task to name. A caller that
+// has no child passes the empty entry, and a batch entry that never became
+// a task has no id.
+func childLineTask(child, parent TaskRef) TaskRef {
+	if child.ID == "" {
+		return parent
+	}
+	return child
+}
+
 var (
 	// claudeAPIErrorStatus is Claude Code's API error result line with a
 	// status code: "API Error: 529 ...".

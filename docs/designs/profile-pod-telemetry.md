@@ -147,6 +147,12 @@ name) and `triggerOrigin`. The names are the constants of `a2a/lib/taskkeys.go`.
 keep `task` for the task of the line: `otherTask` is the id of a task that is not the task of the
 line, and `post` is the id of a rated post of the agent, which is no task.
 
+A line of the gateway on the event of a child task carries the child's id as `task`, with the
+child's `correlationId`, beside the relation keys `child` and `parent`, which keep their names. A
+line on an event of the parent (a refusal that goes to it, the stop of its children), and a line
+that has no child task to name, carries the parent's id as `task`, with the parent's
+`correlationId`.
+
 Not each line carries the `correlationId`. The places in the code that write `task` and no
 `correlationId` are a closed list, by part and by reason. The counts are of `main` at `adbfd8cfc`:
 

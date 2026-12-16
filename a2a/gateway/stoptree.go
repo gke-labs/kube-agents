@@ -170,7 +170,7 @@ func (g *Gateway) cancelOrphanedChildren(ctx context.Context, rec *SessionRecord
 	authority, ok := delegationAuthority(parent)
 	if !ok {
 		g.log.Warn("an ended profile task's attribution is unreadable; its children's cancels carry no authority, their stop records still go",
-			"parent", parentID, "conversation", rec.Key)
+			lib.LogKeyTask, parentID, correlationAttr(parent.CorrelationID), "parent", parentID, "conversation", rec.Key)
 	}
 	seen := map[string]bool{parentID: true}
 	queue := slices.Clone(parent.taskChildren())
@@ -204,7 +204,7 @@ func (g *Gateway) cancelOrphanedChildren(ctx context.Context, rec *SessionRecord
 	}
 	if cancelled > 0 {
 		g.log.Info("an ended profile task's live children were cancelled",
-			"parent", parentID, "conversation", rec.Key, "cancelled", cancelled)
+			lib.LogKeyTask, parentID, correlationAttr(parent.CorrelationID), "parent", parentID, "conversation", rec.Key, "cancelled", cancelled)
 	}
 }
 

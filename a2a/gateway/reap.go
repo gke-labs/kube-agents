@@ -254,7 +254,7 @@ func (g *Gateway) boundAskCopyAt(ctx context.Context, rec *SessionRecord, now ti
 		if g.batchTextPast(*ref, now) {
 			if ref.BatchEnd.Unsent {
 				g.log.Warn("a batch child's end was never sent to its profile parent and is dropped at the ask bound; the parent's deadline bounds its wait",
-					"session", fresh.Key, "child", ref.ID, "parent", ref.ParentTaskID, "entry", ref.BatchIndex)
+					lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "session", fresh.Key, "child", ref.ID, "parent", ref.ParentTaskID, "entry", ref.BatchIndex)
 			}
 			ref.clearBatchText()
 			batchTextIDs = append(batchTextIDs, ref.ID)
