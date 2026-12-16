@@ -21,8 +21,6 @@
 # ==============================================================================
 
 set -euo pipefail
-# TEST LINE, to be reverted: arms the per-case failure-rate rule for this run.
-export EVAL_CASE_RATE_ARMED="1"
 
 # The eval rosters, four files beside this script under hack/eval/ (#1546):
 # what every pull request runs, what can red one on a graded failure, what
