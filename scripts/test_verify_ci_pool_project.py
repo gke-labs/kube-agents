@@ -6037,7 +6037,9 @@ class RunnerNetworkRoleMatchesGrantersTest(unittest.TestCase):
 
     def test_matches_the_repair_block_on_the_prerequisites_page(self):
         page = (checker._ROOT / "docs" / "ci-pool-projects.md").read_text()
-        create = re.search(rf"gcloud iam roles undelete {checker.RUNNER_NETWORK_ROLE_ID} (.*?)\n\s*```", page, re.S)
+        create = re.search(
+            rf"```bash\n((?:(?!```).)*?gcloud iam roles undelete {checker.RUNNER_NETWORK_ROLE_ID} .*?)\n\s*```", page, re.S
+        )
         self.assertIsNotNone(create, "the hand repair in docs/ci-pool-projects.md section 3")
         block = create.group(1)
         for verb in ("describe", "create", "update"):
@@ -6046,6 +6048,9 @@ class RunnerNetworkRoleMatchesGrantersTest(unittest.TestCase):
         self.assertEqual(len(granted), 2, "one on create, one on update")
         for each in granted:
             self.assertEqual(set(each.split(",")), checker.RUNNER_NETWORK_PERMISSIONS)
+        # The block runs on its own, so it reads both members itself.
+        for name in ("PROW_RUNNER_SA", "NIGHTLY_RUNNER_SA"):
+            self.assertIn(f'{name}="$(sed -n \'s/^{name}="\\(.*\\)"$/\\1/p\' scripts/provision_ci_pool_project.sh)"', block)
         self.assertIn('for member in "${PROW_RUNNER_SA}" "${NIGHTLY_RUNNER_SA}"; do', block)
         self.assertIn('--member="${member}"', block)
         self.assertIn(f'--title="{checker.RUNNER_NETWORK_ROLE_TITLE}"', block)
