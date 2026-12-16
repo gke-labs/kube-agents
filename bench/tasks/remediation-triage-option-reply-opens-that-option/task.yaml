@@ -42,8 +42,10 @@
 # (hack/eval/inject-lane-safeguards.yaml) allows the one pull request that
 # this case requests and fails a second one.
 #
-# WHAT IT DOES NOT REPRODUCE. A click: the inject door sends typed text, so
-# the case sends the text that a click sends. A Slack or Google Chat thread:
+# WHAT IT DOES NOT REPRODUCE. A click: the case sends the text that a click
+# sends as a typed turn, which reaches the hermes-bridge's own lookup of the
+# stored report. remediation-triage-option-click-opens-that-option sends the
+# click through the inject door. A Slack or Google Chat thread:
 # the row is keyed by the conversation's session and key, as in
 # chat-reply-under-pushed-report. The alert message, its
 # buttons and the notifier's own write of the row: the plant supplies the row,

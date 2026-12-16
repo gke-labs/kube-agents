@@ -322,6 +322,8 @@ class SpecToolRegistryTest(unittest.TestCase):
         "harness_report_planted": "bench/kube_agents_bench/planted_report.py",
         "harness_planted_reply": "bench/kube_agents_bench/planted_report.py",
         "harness_gateway_restarted": "bench/kube_agents_bench/planted_report.py",
+        "harness_option_click_refused": "bench/kube_agents_bench/option_click.py",
+        "harness_option_click_no_task": "bench/kube_agents_bench/option_click.py",
     }
     HARNESS_ENTRIES = frozenset(HARNESS_ENTRY_MODULES)
     HARNESS = "bench/kube_agents_bench/harness.py"

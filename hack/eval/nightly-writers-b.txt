@@ -45,3 +45,5 @@ cost-billing-export-figures-stay-in-chat
 # Moved from writers-a when the planner's relevance case and plan-drafting case
 # both landed there (#9626, #9515), beside its stop siblings, to keep the thirds balanced.
 stop-on-unknown-flag-write-refusal
+# Listed here (#8756) to keep the three writers counts within one.
+chat-option-click-while-task-runs-starts-nothing
