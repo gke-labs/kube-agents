@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import publish_cache as P
 from test_run_attribution import World, created, front, worker
@@ -30,6 +31,8 @@ class FakeBucket:
         # Command kinds (the Publisher's: publish, publish_record) that fail.
         self.fail_kinds = set()
         self.calls = []
+        # Each call's timeout, by kind, in call order.
+        self.timeouts = []
 
     def path(self, url):
         assert url.startswith("gs://"), url
@@ -37,6 +40,7 @@ class FakeBucket:
 
     def __call__(self, kind, cmd, timeout, input=None, env=None):
         self.calls.append((kind, list(cmd)))
+        self.timeouts.append((kind, timeout))
         assert cmd[:3] == ["gcloud", "storage", "cp"] and "--no-clobber" in cmd, cmd
         if self.fail or kind in self.fail_kinds:
             return None
@@ -829,6 +833,49 @@ class PublishTest(unittest.TestCase):
         members = self._records()[-1]["bundle"]["members"]
         self.assertNotIn(f"{VERSION}/{served[1]}", members)
         self.assertIn(f"{VERSION}/{served[0]}", members)
+
+    def test_a_bundle_cut_short_by_an_error_is_abandoned_whole(self):
+        import tarfile
+        self.graded_alternate_slot_variant_message()
+        original = tarfile.TarFile.addfile
+        calls = []
+
+        def addfile(archive, info, fileobj=None):
+            calls.append(info.name)
+            if len(calls) == 2:
+                # A member's header and part of its data are out when the read fails.
+                archive.fileobj.write(b"x" * tarfile.BLOCKSIZE)
+                raise OSError("unexpected end of data")
+            return original(archive, info, fileobj)
+
+        with mock.patch.object(tarfile.TarFile, "addfile", addfile):
+            report = self.publisher.publish(final=True)
+        self.assertEqual(len(calls), 2, "nothing after the failed member is added")
+        self.assertNotIn("bundle", self._records()[-1])
+        self.assertNotIn("publish_bundle", [kind for kind, _ in self.bucket.calls])
+        self.assertEqual(report["bundle"], P.BUNDLE_FAILED)
+
+    def test_a_bundle_upload_has_its_own_bound_and_leaves_the_record_its_time(self):
+        for left, expected in ((None, P.BUNDLE_UPLOAD_TIMEOUT_SECONDS), (1000.0, P.BUNDLE_UPLOAD_TIMEOUT_SECONDS),
+                               (60.0, 60.0 - P.BUNDLE_RECORD_RESERVE_SECONDS)):
+            with self.subTest(left=left):
+                self.setUp()
+                self.publisher.time_left = lambda: left
+                self.graded_alternate_slot_variant_message()
+                report = self.publisher.publish(final=True)
+                self.assertEqual([t for kind, t in self.bucket.timeouts if kind == "publish_bundle"], [expected])
+                self.assertEqual(report["bundle"], P.BUNDLE_UPLOADED)
+                self.assertIn("bundle", self._records()[-1])
+
+    def test_a_call_near_its_deadline_writes_its_record_without_a_bundle(self):
+        self.publisher.time_left = lambda: P.BUNDLE_RECORD_RESERVE_SECONDS + P.BUNDLE_MIN_UPLOAD_SECONDS - 1
+        self.graded_alternate_slot_variant_message()
+        report = self.publisher.publish(final=True)
+        self.assertNotIn("publish_bundle", [kind for kind, _ in self.bucket.calls])
+        record = self._records()[-1]
+        self.assertNotIn("bundle", record)
+        self.assertEqual(len(record["objects"][VERSION]), 4)
+        self.assertEqual(report["bundle"], P.BUNDLE_SKIPPED_DEADLINE)
 
     def _records(self):
         out = []

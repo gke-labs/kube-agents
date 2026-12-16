@@ -67,10 +67,13 @@ record confirms (stored messages stay single objects), each as
 `<version>/<object name>` at the size the record gives. The record names it
 under `bundle`, with its sha256, size and members; a bundle that fails to
 upload is left out of the record, and the fetch then downloads those objects
-one by one. One per call rather than one at the end, so a night the deadline
-cuts before its last call still has bundles for what it put up. Not under
-builds/: a fetch from before bundles refuses any key there that is not a
-record.
+one by one. A bundle cut short by an error while it is written is abandoned
+whole. Its upload has its own bound (BUNDLE_UPLOAD_TIMEOUT_SECONDS), and a call
+too near the collector's deadline writes none, so a bundle never costs a
+record its time. One per call rather than one at the end, so a night the
+deadline cuts before its last call still has bundles for what it put up. Not
+under builds/: a fetch from before bundles refuses any key there that is not
+a record.
 
 Every object is written once (`gcloud storage cp --no-clobber`, and the
 recorder's grant cannot overwrite). An alternate's name is the hash of its
@@ -225,7 +228,23 @@ BUNDLE_SHA256 = "sha256"
 BUNDLE_BYTES = "bytes"
 BUNDLE_MEMBERS = "members"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
-BUNDLE_COMPRESS_LEVEL = 9
+# gzip's default level: on a night's 2,590 alternates (15.6 MB) it wrote 0.6%
+# more than level 9 in two thirds of the time, and each call runs on the
+# nightly's deadline.
+BUNDLE_COMPRESS_LEVEL = 6
+# A bundle's upload gets its own bound, well under a record's, and a call
+# leaves this long for its record after it: a bundle is an optimisation, the
+# record is what the lane reads. With less than BUNDLE_MIN_UPLOAD_SECONDS
+# left for the bundle once that is kept back, the call writes none, and the
+# fetch downloads its objects one by one.
+BUNDLE_UPLOAD_TIMEOUT_SECONDS = 60.0
+BUNDLE_RECORD_RESERVE_SECONDS = 30.0
+BUNDLE_MIN_UPLOAD_SECONDS = 10.0
+# The publish report's `bundle`: what this call's bundle came to.
+BUNDLE_UPLOADED = "uploaded"
+BUNDLE_NONE = "none"
+BUNDLE_FAILED = "failed"
+BUNDLE_SKIPPED_DEADLINE = "skipped_deadline"
 # Every member's header is the same apart from its name and size, so a bundle's bytes depend on its content alone.
 BUNDLE_MEMBER_MODE = 0o644
 BUNDLE_MTIME = 0
@@ -252,8 +271,11 @@ def write_bundle(path: str, members: Sequence[Tuple[str, str, int]]) -> List[str
     """Write a bundle of (member name, local path, size) to `path`; returns the members written.
 
     A file that is gone, or no longer the size its record gives (copied over
-    since it went up), is left out, so every member is what the record
-    describes; the fetch downloads one left out on its own.
+    since it went up), is left out before its header is written, so every
+    member is what the record describes; the fetch downloads one left out on
+    its own. An OSError once a member's header is written (the file shrank
+    while it was read, the disk filled) leaves a member cut short, so it is
+    raised and the whole bundle abandoned.
     """
     written: List[str] = []
     with open(path, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=BUNDLE_COMPRESS_LEVEL,
@@ -261,14 +283,16 @@ def write_bundle(path: str, members: Sequence[Tuple[str, str, int]]) -> List[str
             tarfile.open(fileobj=packed, mode="w", format=tarfile.PAX_FORMAT) as archive:
         for member, local, size in sorted(members):
             try:
-                with open(local, "rb") as handle:
-                    if os.fstat(handle.fileno()).st_size != size:
-                        continue
-                    info = tarfile.TarInfo(member)
-                    info.size, info.mode, info.mtime = size, BUNDLE_MEMBER_MODE, BUNDLE_MTIME
-                    archive.addfile(info, handle)
+                handle = open(local, "rb")
+                same = os.fstat(handle.fileno()).st_size == size
             except OSError:
                 continue
+            with handle:
+                if not same:
+                    continue
+                info = tarfile.TarInfo(member)
+                info.size, info.mode, info.mtime = size, BUNDLE_MEMBER_MODE, BUNDLE_MTIME
+                archive.addfile(info, handle)
             written.append(member)
     return written
 
@@ -539,8 +563,13 @@ class Publisher:
 
     def __init__(self, *, keep_dir: str, verdicts_dir: str, bucket: str, build: str, run: Run,
                  env: Optional[Dict[str, str]] = None, emit: Callable[[Dict[str, object]], None] = lambda r: None,
-                 clock: Callable[[], float] = time.time, job: Optional[Dict[str, str]] = None):
+                 clock: Callable[[], float] = time.time, job: Optional[Dict[str, str]] = None,
+                 time_left: Callable[[], Optional[float]] = lambda: None):
         self.keep_dir = keep_dir
+        # Seconds left before the caller's deadline, or None while it has none (collect_shadow.py's last pass sets one).
+        self.time_left = time_left
+        # What the last call's bundle came to (BUNDLE_UPLOADED and the rest), for its report.
+        self.bundle_status = BUNDLE_NONE
         # The recording job's identity (RECORD_JOB), written into every record.
         self.job = dict(job or {})
         self.verdicts_dir = verdicts_dir
@@ -619,14 +648,25 @@ class Publisher:
 
         Every confirmed object goes in, one an earlier night wrote first
         included, as this night's copy at the size the record gives. Returns
-        RECORD_BUNDLE, or None when nothing was bundled or the upload failed:
-        the fetch then downloads those objects one by one.
+        RECORD_BUNDLE, or None when nothing was bundled, the bundle could not
+        be written whole, the upload failed, or too little time is left before
+        the deadline to upload it and still leave the record its time
+        (BUNDLE_RECORD_RESERVE_SECONDS): the fetch then downloads those
+        objects one by one.
         """
+        self.bundle_status = BUNDLE_NONE
         members = [(bundle_member(version, name), self.local[(version, name)], int(described[OBJECT_BYTES]))
                    for version, objects in sorted(confirmed.items()) for name, described in sorted(objects.items())
                    if name.partition("/")[0] in BUNDLED_KINDS and (version, name) in self.local]
         if not members:
             return None
+        timeout = BUNDLE_UPLOAD_TIMEOUT_SECONDS
+        left = self.time_left()
+        if left is not None:
+            timeout = min(timeout, left - BUNDLE_RECORD_RESERVE_SECONDS)
+            if timeout < BUNDLE_MIN_UPLOAD_SECONDS:
+                self.bundle_status = BUNDLE_SKIPPED_DEADLINE
+                return None
         name = f"{BUNDLE_PREFIX}{ms}{BUNDLE_SUFFIX}"
         path = os.path.join(stage, name)
         try:
@@ -636,11 +676,14 @@ class Publisher:
             bundle = {BUNDLE_NAME: name, BUNDLE_SHA256: file_sha256(path), BUNDLE_BYTES: os.path.getsize(path),
                       BUNDLE_MEMBERS: written}
         except OSError:
+            self.bundle_status = BUNDLE_FAILED
             return None
         dest = f"gs://{self.bucket}/{CACHE_ROOT}/{BUNDLES_DIR}/{self.build}/{name}"
         if self.run("publish_bundle", ["gcloud", "storage", "cp", "--no-clobber", path, dest],
-                    GCLOUD_TIMEOUT_SECONDS, env=self.env) is None:
+                    timeout, env=self.env) is None:
+            self.bundle_status = BUNDLE_FAILED
             return None
+        self.bundle_status = BUNDLE_UPLOADED
         return bundle
 
     def _produced_counts(self, selection: Selection) -> Dict[str, Dict[str, Dict[str, int]]]:
@@ -667,6 +710,7 @@ class Publisher:
         return out
 
     def publish(self, final: bool = False) -> Dict[str, object]:
+        self.bundle_status = BUNDLE_NONE
         selection = select(self.keep_dir, self.verdicts_dir, final, self.state)
         uploaded_now: Dict[str, int] = {}
         confirmed: Dict[str, Dict[str, Dict[str, object]]] = {v: dict(o) for v, o in self.unrecorded.items()}
@@ -696,6 +740,7 @@ class Publisher:
             "event": "publish", "final": final, "runs": len(selection.runs),
             "decisions": selection.decisions, "uploaded": uploaded_now, "total_uploaded": dict(self.totals),
             "lost_lines": selection.lost_lines, RECORD_TAG_CARD_DISAGREEMENTS: selection.disagreements,
+            RECORD_BUNDLE: self.bundle_status,
         }
         self.emit(report)
         return report
