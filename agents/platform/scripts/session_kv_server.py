@@ -9,6 +9,7 @@ import json
 import math
 import os
 import hashlib
+import heapq
 import queue
 import random
 import re
@@ -1334,6 +1335,7 @@ DEFAULT_UNFILED_TRIAGE_RETRY_SECONDS = 300
 UNFILED_TRIAGE_RETRY_SECONDS = _alert_daily_limit("UNFILED_TRIAGE_RETRY_SECONDS", DEFAULT_UNFILED_TRIAGE_RETRY_SECONDS)
 DEFAULT_UNFILED_TRIAGE_MAX_RETRIES = 2
 UNFILED_TRIAGE_MAX_RETRIES = _alert_daily_limit("UNFILED_TRIAGE_MAX_RETRIES", DEFAULT_UNFILED_TRIAGE_MAX_RETRIES)
+UNFILED_TRIAGE_THREAD_NAME = "unfiled-triage-retry"
 # How long a quiet follow-up with no chat thread keeps waiting for the alert's
 # card, or for a board that would not answer, counted from the daemon's first
 # attempt (a 503 the watcher retries each sweep) before it is answered
@@ -9028,13 +9030,49 @@ def _check_unfiled_triage(start: _TriageStart) -> None:
     _triage_start_pool().submit(_run_triage_start, retry_start)
 
 
+_unfiled_triage_lock = threading.Lock()
+_unfiled_triage_wake = threading.Event()
+_unfiled_triage_heap: list[tuple[float, int, _TriageStart]] = []
+_unfiled_triage_seq = 0
+_unfiled_triage_thread: Optional[threading.Thread] = None
+
+
+def _unfiled_triage_loop() -> None:
+    """Single bounded scheduler loop dispatching due `_check_unfiled_triage` checks."""
+    while True:
+        due: list[_TriageStart] = []
+        wait_s: Optional[float] = None
+        now = time.monotonic()
+        with _unfiled_triage_lock:
+            while _unfiled_triage_heap and _unfiled_triage_heap[0][0] <= now:
+                _, _, item = heapq.heappop(_unfiled_triage_heap)
+                due.append(item)
+            if _unfiled_triage_heap:
+                wait_s = max(_unfiled_triage_heap[0][0] - now, 0.0)
+            _unfiled_triage_wake.clear()
+        for item in due:
+            try:
+                _check_unfiled_triage(item)
+            except Exception:
+                logger.exception(f"Unfiled triage check raised for session {item.session_id}")
+        _unfiled_triage_wake.wait(timeout=wait_s)
+
+
 def _schedule_unfiled_triage_check(start: _TriageStart) -> None:
-    """Arm `_check_unfiled_triage` after a triage turn starts, including on headless installs."""
+    """Queue `start` on the single bounded unfiled-triage scheduler thread."""
+    global _unfiled_triage_seq, _unfiled_triage_thread
     if UNFILED_TRIAGE_RETRY_SECONDS <= 0 or UNFILED_TRIAGE_MAX_RETRIES <= 0:
         return
-    timer = threading.Timer(UNFILED_TRIAGE_RETRY_SECONDS, _check_unfiled_triage, args=(start,))
-    timer.daemon = True
-    timer.start()
+    with _unfiled_triage_lock:
+        _unfiled_triage_seq += 1
+        heapq.heappush(_unfiled_triage_heap, (time.monotonic() + UNFILED_TRIAGE_RETRY_SECONDS, _unfiled_triage_seq, start))
+        _unfiled_triage_wake.set()
+        if _unfiled_triage_thread is not None and _unfiled_triage_thread.is_alive():
+            return
+        _unfiled_triage_thread = threading.Thread(
+            target=_unfiled_triage_loop, name=UNFILED_TRIAGE_THREAD_NAME, daemon=True
+        )
+        _unfiled_triage_thread.start()
 
 
 def _conversation_session_id(context_id: str) -> str:

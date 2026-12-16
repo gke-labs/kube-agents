@@ -16681,9 +16681,13 @@ class TestUnfiledTriageAutoRetry(unittest.TestCase):
         has_report.assert_called_once_with("C12345", "1700000000.000100")
         pool_fn.assert_not_called()
 
-    def test_schedule_arms_daemon_timer_and_respects_disabled_guards(self):
+    def test_schedule_arms_singleton_thread_and_respects_disabled_guards(self):
         start = self._start()
-        with patch.object(session_kv_server.threading, "Timer") as timer_cls:
+        fake_thread = MagicMock()
+        fake_thread.is_alive.return_value = True
+        with patch.object(session_kv_server, "_unfiled_triage_heap", []), patch.object(
+            session_kv_server, "_unfiled_triage_thread", None
+        ), patch.object(session_kv_server.threading, "Thread", return_value=fake_thread) as thread_cls:
             with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 0), patch.object(
                 session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
             ):
@@ -16692,15 +16696,20 @@ class TestUnfiledTriageAutoRetry(unittest.TestCase):
                 session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 0
             ):
                 session_kv_server._schedule_unfiled_triage_check(start)
-            timer_cls.assert_not_called()
+            thread_cls.assert_not_called()
 
             with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 300), patch.object(
                 session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
             ):
                 session_kv_server._schedule_unfiled_triage_check(start)
-            timer_cls.assert_called_once_with(300, session_kv_server._check_unfiled_triage, args=(start,))
-            self.assertIs(timer_cls.return_value.daemon, True)
-            timer_cls.return_value.start.assert_called_once()
+                session_kv_server._schedule_unfiled_triage_check(self._start(session_id="k8s-evt-cafebabe"))
+            thread_cls.assert_called_once_with(
+                target=session_kv_server._unfiled_triage_loop,
+                name=session_kv_server.UNFILED_TRIAGE_THREAD_NAME,
+                daemon=True,
+            )
+            fake_thread.start.assert_called_once()
+            self.assertEqual(len(session_kv_server._unfiled_triage_heap), 2)
 
     def test_attempt_triage_start_preserves_pr_decision_across_retries_and_arms_check(self):
         start0 = self._start(attempt=0)
