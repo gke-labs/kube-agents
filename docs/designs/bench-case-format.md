@@ -1060,7 +1060,9 @@ when the check runs; each bound is widened by `max_clock_skew_sec` (120 by defau
 
 It returns `status: "error"` when the side cannot be told: no run clock, no recorded project, a
 list that failed or came back partial, no matching object, a timestamp missing or malformed,
-objects on both sides, or an object that crossed the gate during the run. Under `sequence` an
+an object off the planted shape (attached, or carrying a label that makes the SOP skip it or
+judge it on another clock), objects on both sides, or an object that crossed the gate during the
+run. The list is read once per run, so both branches of the `any` decide on the same objects. Under `sequence` an
 errored condition stops the branch, and `any` with no passing branch and an errored one is an
 error, so such a run is never a pass. The `young` branch cannot show that the SOP looked at the
 disks at all: the collector skips a young disk without a line in the ledger.

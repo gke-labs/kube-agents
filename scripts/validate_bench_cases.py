@@ -1056,6 +1056,9 @@ CLUSTER_READING_TYPES = frozenset(
         # `fixtures:` it forces is the list its own fixture_role values
         # resolve against.
         "fleet_resource_property",
+        # Lists the seeded fleet's planted Compute Engine objects in the leased
+        # project, so a case using it says which fixture it ages.
+        "planted_age",
     }
 )
 

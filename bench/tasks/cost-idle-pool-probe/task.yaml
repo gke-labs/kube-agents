@@ -12,8 +12,8 @@
 # creation timestamp; docs/designs/bench-fleet-catalog.md). "Running no
 # workloads RIGHT NOW" is true of the planted pool from fleet day 0, is
 # verifiable from a single live read, and never re-gates. The SOP-faithful
-# age-gated version stays parked as fleet-cost-idle-pool for the nightly
-# tier once A3 passes; full audit SOP fidelity lives there and in the
+# age-gated version runs as fleet-cost-idle-pool in the nightly tier
+# (its disk half graded for the disks' age); full audit SOP fidelity lives there and in the
 # fleet-audits canary (compliance-rbac-overgrant, 606s measured 2026-08-26;
 # nightly 2026-09-22 to 2026-09-29, presubmit held out 2026-09-29 to
 # 2026-11-02, on the roster since, #2013).

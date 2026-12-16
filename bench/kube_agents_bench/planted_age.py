@@ -36,7 +36,9 @@ the answer each side calls for, with the compounds it already has::
 
 ``status="error"``, never a pass or a fail, when the side cannot be told: no
 run clock, no recorded project, a list that failed or came back partial, no
-object at all, a timestamp missing or malformed, objects on both sides, or an
+object at all, a timestamp missing or malformed, an object off the planted
+shape (attached, or labelled so the SOP skips it or uses another clock),
+objects on both sides, or an
 object that crossed the gate between the run's start and this check, so the
 audit may have seen either side. Under ``sequence`` an errored condition stops
 the branch, and ``any`` reports an error rather than a fail when no branch
@@ -107,6 +109,21 @@ GCLOUD_TIMEOUT_SECONDS = 120
 PARTIAL_LIST_WARNING = "Some requests did not succeed"
 #: The exit status a missing gcloud reads as, as a shell reports it.
 STATUS_NOT_FOUND = 127
+#: What makes the SOP skip a disk whatever its age, or judge it on another
+#: clock (``fleet_waste.py``: ``GKE_CLUSTER_LABEL``, ``MANAGED_DISK_LABEL_PREFIXES``,
+#: ``GKE_NODE_DISK_LABEL``, and ``users`` in ``check_unattached_disk``). The
+#: planted disks carry none of them; one that does is not the planted shape, and
+#: its side of the age gate does not say what the audit should have filed.
+USERS_KEY = "users"
+LABELS_KEY = "labels"
+OFF_SHAPE_LABEL_PREFIXES = ("goog-k8s-cluster-name", "goog-composer", "goog-dataproc", "goog-gke-node")
+UNNAMED = "<unnamed>"
+NO_OUTPUT = "no output"
+#: RFC 3339's `Z`, which `datetime.fromisoformat` reads only from Python 3.11.
+UTC_SUFFIX = "Z"
+UTC_OFFSET = "+00:00"
+#: Decimal places of an age in the check's raw record.
+AGE_DECIMALS = 2
 #: The runner's clock against Compute Engine's: the two are different machines.
 #: The ledger check allows the same.
 DEFAULT_CLOCK_SKEW_SEC = 120.0
@@ -138,7 +155,28 @@ def _now() -> float:
 
 def _last_line(text: str) -> str:
     lines = text.strip().splitlines()
-    return lines[-1] if lines else "no output"
+    return lines[-1] if lines else NO_OUTPUT
+
+
+#: One list per run: the branches of an ``any`` each hold a ``planted_age``, and
+#: deciding them on two reads lets a transient failure on the second turn a
+#: wrong answer's fail into an error, or the two see different lists. Keyed on
+#: the run's start, so a later repetition reads afresh.
+_reads: dict[tuple[str, str, float], list[dict[str, Any]] | Unreadable] = {}
+
+
+def read_once(project: str, subject: str, started_at: float, timeout: float) -> list[dict[str, Any]]:
+    """:func:`read_objects`, once per (project, subject, run); a failure is kept too."""
+    key = (project, subject, started_at)
+    if key not in _reads:
+        try:
+            _reads[key] = read_objects(project, subject, timeout)
+        except Unreadable as exc:
+            _reads[key] = exc
+    cached = _reads[key]
+    if isinstance(cached, Unreadable):
+        raise cached
+    return cached
 
 
 def read_objects(project: str, subject: str, timeout: float) -> list[dict[str, Any]]:
@@ -166,12 +204,17 @@ def read_objects(project: str, subject: str, timeout: float) -> list[dict[str, A
 
 
 def _idle_since(obj: dict[str, Any]) -> datetime:
-    name = obj.get("name") or "<unnamed>"
+    name = obj.get("name") or UNNAMED
+    if obj.get(USERS_KEY):
+        raise Undecidable(f"{name} is attached ({USERS_KEY}), which the planted disks never are")
+    off_shape = sorted(key for key in (obj.get(LABELS_KEY) or {}) if key.startswith(OFF_SHAPE_LABEL_PREFIXES))
+    if off_shape:
+        raise Undecidable(f"{name} carries {off_shape}, which change how the SOP judges it")
     for key in IDLE_SINCE_KEYS:
         value = obj.get(key)
         if value:
             try:
-                stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+                stamp = datetime.fromisoformat(str(value).replace(UTC_SUFFIX, UTC_OFFSET))
             except ValueError as exc:
                 raise Undecidable(f"{name}'s {key} {value!r} is not a timestamp") from exc
             if stamp.tzinfo is None:
@@ -204,10 +247,10 @@ def side_of(
     sides: dict[str, list[str]] = {EXPECT_AGED: [], EXPECT_YOUNG: []}
     ages: list[dict[str, Any]] = []
     for obj in objects:
-        name = str(obj.get("name") or "<unnamed>")
+        name = str(obj.get("name") or UNNAMED)
         since = _idle_since(obj).timestamp()
         age_days = (now - since) / SECONDS_PER_DAY
-        ages.append({"name": name, "age_days": round(age_days, 2)})
+        ages.append({"name": name, "age_days": round(age_days, AGE_DECIMALS)})
         if started_at - skew_sec - since >= threshold:
             sides[EXPECT_AGED].append(name)
         elif now + skew_sec - since < threshold:
@@ -281,7 +324,7 @@ class PlantedAgeVerifier(BaseVerifier):
         _, threshold_days = AGE_GATES[self.age_gate]
         raw: dict[str, Any] = {"project": project, "subject": self.subject, "threshold_days": threshold_days}
         try:
-            objects = read_objects(project, self.subject, budget)
+            objects = read_once(project, self.subject, snap.started_at, budget)
             side, raw["objects"] = side_of(
                 objects,
                 threshold_days,

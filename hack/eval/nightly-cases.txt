@@ -337,12 +337,10 @@
 ./tasks/chat-routing-fleet-question/task.yaml
 
 # Blocker: A3 (bench/tasks/DRAFTS.md), a calendar. The SOP-faithful cost
-# audit's objective requires BOTH idle-batch-pool and an orphan-pd- disk in
-# finding_ids, and check 3.4's disk filter is the literal
-# creationTimestamp<-P30D; Boskos leases at random, so the gate is the
-# NEWEST fleet in the pool -- 2026-09-23 for the disks as of the last
-# replant, and a replant or a new pool entry moves it. Until then it fails
-# on the disk half. cost-idle-pool-probe in the presubmit asks the
+# audit's objective requires idle-batch-pool in finding_ids, and check 3.7
+# skips a pool younger than 7 days. The disk half is graded for the planted
+# disks' age (planted_age): an orphan-pd- finding when they are 30 days old
+# or more, none when younger. cost-idle-pool-probe in the presubmit asks the
 # INSTANTANEOUS question, so the cost domain is covered meanwhile. Audit
 # shape, unmeasured: priced with the 900s band in unit_cost_hint.
 ./tasks/fleet-cost-idle-pool/task.yaml

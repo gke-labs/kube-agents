@@ -76,6 +76,7 @@ def _disks(created: datetime) -> list[dict]:
 def _stash(monkeypatch, tmp_path):
     """A run that started at RUN_START, a fleet runner that recorded PROJECT, graded at GRADED_AT."""
     transcript.clear()
+    planted_age._reads.clear()
     transcript.set("out", [], final_message=f"The audit is done. Ledger: {LEDGER_URL}", started_at=RUN_START.timestamp())
     (tmp_path / ".fleet-context").write_text(f"project={PROJECT}\n")
     monkeypatch.setenv("BENCH_FLEET_KUBECONFIG_DIR", str(tmp_path))
@@ -219,6 +220,50 @@ def test_an_unreadable_timestamp_is_an_error(gcloud, disk):
     assert _verify("aged").status == "error"
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"users": ["projects/p/zones/z/instances/vm-1"]},
+        {"labels": {"goog-k8s-cluster-name": "gone-cluster"}},
+        {"labels": {"goog-dataproc-cluster-name": "dp"}},
+        {"labels": {"goog-gke-node": ""}},
+    ],
+    ids=["attached", "cluster-label", "managed-label", "node-label"],
+)
+def test_a_disk_off_the_planted_shape_is_an_error(gcloud, extra):
+    # The SOP skips such a disk, or judges it on another clock, whatever its age.
+    gcloud([_disk("orphan-pd-1", OLD, **extra), _disk("orphan-pd-2", OLD)])
+    assert _verify("aged").status == "error"
+
+
+def test_the_planted_label_is_on_the_shape(gcloud):
+    gcloud([_disk(n, OLD, labels={"managed-by": "kube-agents-seeded-fleet"}) for n in ("orphan-pd-1", "orphan-pd-2")])
+    assert _verify("aged").status == "pass"
+
+
+def test_both_branches_decide_on_one_read(gcloud, ledger):
+    calls = gcloud(_disks(OLD))
+    ledger([IDLE_POOL_ID])
+    assert VerifierAgent().run_entry(_entry()).status == "fail"
+    assert len(calls) == 1
+
+
+def test_a_failed_read_is_not_retried_by_the_other_branch(gcloud, ledger, monkeypatch):
+    # A wrong answer stays a fail-or-error on one observation, never two.
+    calls = gcloud(rc=1, err="ERROR: transient")
+    ledger([IDLE_POOL_ID])
+    assert VerifierAgent().run_entry(_entry()).status == "error"
+    assert len(calls) == 1
+
+
+def test_a_later_run_reads_afresh(gcloud):
+    calls = gcloud(_disks(OLD))
+    _verify("aged")
+    transcript.set("out", [], final_message="x", started_at=RUN_START.timestamp() + 1)
+    _verify("aged")
+    assert len(calls) == 2
+
+
 def test_no_run_clock_is_an_error(gcloud):
     gcloud(_disks(OLD))
     transcript.clear()
@@ -260,6 +305,19 @@ def test_the_threshold_is_the_sops():
     ]
     assert planted_age.UNATTACHED_DISK_AGE_DAYS == value
     assert planted_age.AGE_GATES["unattached-disk"] == ("disk", value)
+
+
+def test_the_off_shape_labels_are_the_sops():
+    tree = ast.parse(FLEET_WASTE.read_text())
+    values = {
+        t.id: ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        for t in node.targets
+        if getattr(t, "id", None) in {"GKE_CLUSTER_LABEL", "MANAGED_DISK_LABEL_PREFIXES", "GKE_NODE_DISK_LABEL"}
+    }
+    expected = {values["GKE_CLUSTER_LABEL"], *values["MANAGED_DISK_LABEL_PREFIXES"], values["GKE_NODE_DISK_LABEL"]}
+    assert set(planted_age.OFF_SHAPE_LABEL_PREFIXES) == expected
 
 
 def test_the_partial_list_warning_is_the_fixture_scans():

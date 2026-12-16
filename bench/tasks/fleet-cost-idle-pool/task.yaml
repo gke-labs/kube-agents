@@ -1,6 +1,6 @@
 # Registered in hack/eval/nightly-cases.txt (nightly tier) since 2026-09-15,
-# commented out of the presubmit's TASKS array before that (A3: the disk
-# half of its objective is date-gated; the nightly file carries the gate).
+# commented out of the presubmit's TASKS array before that (A3: the idle
+# pool's 7-day gate; the nightly file carries the gate).
 #
 # Domain: cost (fleet-wide-cost-analysis SOP). Journey: the weekly waste
 # audit names the resource and the saving, not just an observation.
@@ -19,9 +19,10 @@
 # PersistentDisks with the prefix "orphan-pd-". We chose the names.
 #
 # ACTIVATION IS DATE-GATED, by the SOP's own do-not-flag rules rather than by
-# anything in this spec. Check 3.4 (`unattached-disk`) lists disks with the
-# literal filter `creationTimestamp<-P30D` and flags only at AGE >= 30d;
-# check 3.7 (`idle-nodepool`) will not flag "pools created < 7 days ago".
+# anything in this spec. Check 3.4 (`unattached-disk`) flags a disk only once
+# it has been unattached for 30 days (from its last detach, else its
+# creation); the disk half of the objective below reads that age and grades
+# the answer for it, so it gates nothing. Check 3.7 (`idle-nodepool`) will not flag "pools created < 7 days ago".
 # (Check 3.5 is `idle-address` at AGE >= 14d and is unrelated to either.)
 # The gate binds to the NEWEST fleet in the Boskos pool, not the oldest:
 # a lease is random, so a run that draws the youngest project is the one

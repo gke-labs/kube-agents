@@ -362,10 +362,11 @@ pool object is untouched. On apply day the seeded pools are days old by either c
 the gate holds; do not build a blocking objective on the age gate itself, since the
 operations the API keeps are finite and an old fixture pool falls back to its cluster's age.
 
-`orphan-disks` waits thirty, and that one is real: the unattached-disk collector filters
-server-side on the immutable `creationTimestamp<-P30D`. It is the one most easily lost,
-because `fleet-cost-idle-pool` needs both of its
-fixtures — so that case waits 30 days, not 7. The two orphaned-snapshot roles wait ninety-one,
+`orphan-disks` waits thirty, and that one is real: the unattached-disk check skips a disk
+unattached for less than 30 days, and a never-attached disk's clock is its immutable
+`creationTimestamp`. `fleet-cost-idle-pool` grades its disk half for the disks' age at
+grading time (`planted_age` in [the case format](bench-case-format.md#a-check-chosen-by-a-planted-objects-age-planted_age)),
+so that case waits 7 days, not 30. The two orphaned-snapshot roles wait ninety-one,
 the longest gate in the fleet: the GCE compute audit's orphaned-snapshots check flags a snapshot
 only when `(now - creationTimestamp).days > 90`, and the snapshot's timestamp is as immutable as
 the disk's. They, and the finished-Job family for its 7 days, are the roles the fixture-state scan reports **not ready**, with the date,
