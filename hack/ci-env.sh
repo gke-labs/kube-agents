@@ -498,6 +498,11 @@ readonly REPLAY_PRESUBMIT_FETCH_NONCE_FILE="nonce"
 readonly REPLAY_PRESUBMIT_FETCH_NONCE_BYTES=16
 readonly REPLAY_PRESUBMIT_FETCH_NONCE_RE='^[0-9a-f]{32}$'
 readonly REPLAY_PRESUBMIT_FETCH_DIR_MODE="700"
+# The same with the setgid bit, which a directory made under a setgid TMPDIR (an
+# fsGroup volume) inherits on Linux; it grants no access, so it is accepted too.
+# The leading zeros make GNU chmod clear it rather than keep it.
+readonly REPLAY_PRESUBMIT_FETCH_DIR_SETGID_MODE="2700"
+readonly REPLAY_PRESUBMIT_FETCH_DIR_CHMOD="00700"
 readonly REPLAY_PRESUBMIT_FETCH_HANDOFF_MODE="600"
 readonly REPLAY_PRESUBMIT_FETCH_UMASK="077"
 # Where a process's state is read (its zombie state included), when the host has it.
@@ -2055,12 +2060,12 @@ _replay_presubmit_fetch_handoff() {
     "${REPLAY_PRESUBMIT_FETCH_HANDOFF_SUFFIX}"
 }
 
-# _replay_presubmit_private <path> <mode>: whether <path> exists, is no
-# symlink, is this user's, and has exactly <mode>.
+# _replay_presubmit_private <path> <mode> [<other mode>]: whether <path>
+# exists, is no symlink, is this user's, and has exactly <mode> (or <other mode>).
 _replay_presubmit_private() {
-  local path="$1" mode="$2"
+  local path="$1" mode="$2" other="${3:-$2}"
   [ -e "${path}" ] && [ ! -L "${path}" ] && [ -O "${path}" ] \
-    && [ -n "$(find "${path}" -maxdepth 0 -perm "${mode}" 2>/dev/null)" ]
+    && [ -n "$(find "${path}" -maxdepth 0 \( -perm "${mode}" -o -perm "${other}" \) 2>/dev/null)" ]
 }
 
 # _replay_presubmit_pid_alive <pid>: whether the process runs. A zombie (dead,
@@ -2108,7 +2113,8 @@ _replay_presubmit_fetch_adopt() {
     REPLAY_PRESUBMIT_FETCH_REFUSAL="its handoff names no directory the deploy would make"
     return 1
   fi
-  if [ ! -d "${dir}" ] || ! _replay_presubmit_private "${dir}" "${REPLAY_PRESUBMIT_FETCH_DIR_MODE}"; then
+  if [ ! -d "${dir}" ] \
+    || ! _replay_presubmit_private "${dir}" "${REPLAY_PRESUBMIT_FETCH_DIR_MODE}" "${REPLAY_PRESUBMIT_FETCH_DIR_SETGID_MODE}"; then
     REPLAY_PRESUBMIT_FETCH_REFUSAL="its directory is not a private directory of this user's"
     return 1
   fi
@@ -2134,15 +2140,19 @@ _replay_presubmit_fetch_adopt() {
 _replay_presubmit_fetch_worker() {
   local dir="$1" watch="$2" limit="$3"
   shift 3
-  local child nap="" verdict="" waited=0
+  local child="" nap="" verdict="" waited=0
   trap - EXIT
-  set +e
-  set -m
-  python3 "$@" > "${dir}/${REPLAY_PRESUBMIT_FETCH_LOG}" 2>&1 < /dev/null &
-  child=$!
-  set +m
-  printf '%s\n' "${child}" > "${dir}/${REPLAY_PRESUBMIT_FETCH_CHILD_FILE}"
+  # Before the fetch starts, so a stop at any point after this ends it (a TERM
+  # before here ends the worker, with no fetch to leave behind).
   trap 'verdict="${REPLAY_PRESUBMIT_FETCH_STOPPED}"' TERM
+  set +e
+  if [ -z "${verdict}" ]; then
+    set -m
+    python3 "$@" > "${dir}/${REPLAY_PRESUBMIT_FETCH_LOG}" 2>&1 < /dev/null &
+    child=$!
+    set +m
+    printf '%s\n' "${child}" > "${dir}/${REPLAY_PRESUBMIT_FETCH_CHILD_FILE}"
+  fi
   while [ -z "${verdict}" ] && kill -0 "${child}" 2>/dev/null; do
     if ! _replay_presubmit_pid_alive "${watch}"; then
       verdict="${REPLAY_PRESUBMIT_FETCH_ORPHANED}"
@@ -2159,7 +2169,7 @@ _replay_presubmit_fetch_worker() {
   done
   [ -z "${nap}" ] || kill "${nap}" 2>/dev/null
   if [ -n "${verdict}" ]; then
-    kill -TERM -- "-${child}" 2>/dev/null || kill -TERM "${child}" 2>/dev/null
+    [ -z "${child}" ] || kill -TERM -- "-${child}" 2>/dev/null || kill -TERM "${child}" 2>/dev/null
   else
     wait "${child}"
     verdict=$?
@@ -2179,7 +2189,7 @@ _replay_presubmit_fetch_worker() {
 # the eval then fetches before its first case.
 start_replay_presubmit_fetch() {
   [ "${REPLAY_PRESUBMIT_ACTIVE:-false}" = "true" ] && [ -n "${REPLAY_PRESUBMIT_CASES:-}" ] || return 0
-  local repo="$1" watch="$2" handoff dir nonce watched
+  local repo="$1" watch="$2" handoff dir nonce watched worker
   if ! handoff="$(_replay_presubmit_fetch_handoff)"; then
     echo "Replay in presubmits: BUILD_ID names no handoff for a background fetch; the eval fetches before its first case." >&2
     return 0
@@ -2190,28 +2200,47 @@ start_replay_presubmit_fetch() {
     echo "WARNING: replay in presubmits: no private directory or nonce for a background fetch; the eval fetches before its first case." >&2
     return 0
   fi
-  if ! chmod "${REPLAY_PRESUBMIT_FETCH_DIR_MODE}" "${dir}" || ! _replay_presubmit_extract_base "${repo}" "${dir}"; then
+  if ! chmod "${REPLAY_PRESUBMIT_FETCH_DIR_CHMOD}" "${dir}" || ! _replay_presubmit_extract_base "${repo}" "${dir}"; then
     echo "WARNING: replay in presubmits: could not stage ${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR} at PULL_BASE_SHA=${PULL_BASE_SHA} for a background fetch; the eval fetches before its first case." >&2
     rm -rf "${dir}"
     return 0
   fi
-  printf '%s\n' "${nonce}" > "${dir}/${REPLAY_PRESUBMIT_FETCH_NONCE_FILE}"
-  printf '%s\n' "${PULL_BASE_SHA}" > "${dir}/${REPLAY_PRESUBMIT_FETCH_BASE_FILE}"
-  printf '%s\n' "${REPLAY_PRESUBMIT_CASES}" > "${dir}/${REPLAY_PRESUBMIT_FETCH_CASES_FILE}"
+  # Every write is checked: under the deploy's errexit an unchecked one that
+  # failed (a full TMPDIR) would end the deploy.
+  if ! { printf '%s\n' "${nonce}" > "${dir}/${REPLAY_PRESUBMIT_FETCH_NONCE_FILE}" \
+    && printf '%s\n' "${PULL_BASE_SHA}" > "${dir}/${REPLAY_PRESUBMIT_FETCH_BASE_FILE}" \
+    && printf '%s\n' "${REPLAY_PRESUBMIT_CASES}" > "${dir}/${REPLAY_PRESUBMIT_FETCH_CASES_FILE}"; } 2>/dev/null; then
+    _replay_presubmit_fetch_abandon "${dir}" "" "could not write the background fetch's files"
+    return 0
+  fi
   # noclobber: a handoff that appeared since the rm above is not ours to replace.
   if ! (umask "${REPLAY_PRESUBMIT_FETCH_UMASK}" && set -C && printf '%s\n%s\n' "${dir}" "${nonce}" > "${handoff}") 2>/dev/null; then
-    echo "WARNING: replay in presubmits: could not write the background fetch's handoff; the eval fetches before its first case." >&2
-    rm -rf "${dir}"
+    _replay_presubmit_fetch_abandon "${dir}" "${handoff}" "could not write the background fetch's handoff"
     return 0
   fi
   _replay_presubmit_fetch_argv "${dir}"
   _replay_presubmit_fetch_worker "${dir}" "${watch}" "${REPLAY_PRESUBMIT_FETCH_MAX_SECONDS}" \
     "${REPLAY_PRESUBMIT_FETCH_ARGV[@]}" > /dev/null 2>&1 < /dev/null &
-  printf '%s\n' "$!" > "${dir}/${REPLAY_PRESUBMIT_FETCH_PID_FILE}"
-  disown "$!" 2>/dev/null || true
+  worker=$!
+  disown "${worker}" 2>/dev/null || true
+  if ! printf '%s\n' "${worker}" 2>/dev/null > "${dir}/${REPLAY_PRESUBMIT_FETCH_PID_FILE}"; then
+    # No stop could find it: end it here, while its pid is known.
+    _replay_presubmit_fetch_end "${dir}" "${worker}"
+    _replay_presubmit_fetch_abandon "${dir}" "${handoff}" "could not record the background fetch's worker, so it is stopped"
+    return 0
+  fi
   watched="$(ps -o comm= -p "${watch}" 2>/dev/null)" || watched=""
   echo "Replay in presubmits: fetching from gs://${REPLAY_CACHE_BUCKET} in the background, with PULL_BASE_SHA's fetch_cache.py, while the deploy runs, for ${REPLAY_PRESUBMIT_CASES}; it stops if pid ${watch} (${watched:-unknown}) ends first; the eval waits up to ${REPLAY_PRESUBMIT_FETCH_WAIT_SECONDS}s for it before its first case and prints its log (${REPLAY_PRESUBMIT_FETCH_LOG})."
   return 0
+}
+
+# _replay_presubmit_fetch_abandon <dir> <handoff or empty> <reason>: the
+# deploy's way out of a background fetch it could not set up: warns, and
+# removes the directory and the handoff, so the eval fetches in the foreground.
+_replay_presubmit_fetch_abandon() {
+  echo "WARNING: replay in presubmits: $3; the eval fetches before its first case." >&2
+  rm -rf "$1"
+  [ -z "$2" ] || rm -f "$2"
 }
 
 # stop_replay_presubmit_fetch: ends a background fetch that has not finished:
@@ -2220,12 +2249,22 @@ start_replay_presubmit_fetch() {
 # with none started, one already done, or a directory _replay_presubmit_fetch_adopt
 # refuses (its pids are not trusted). Never fails.
 stop_replay_presubmit_fetch() {
-  local dir pid child waited=0
+  local dir pid
   _replay_presubmit_fetch_adopt || return 0
   dir="${REPLAY_PRESUBMIT_FETCH_DIR}"
   [ -f "${dir}/${REPLAY_PRESUBMIT_FETCH_PID_FILE}" ] && [ ! -f "${dir}/${REPLAY_PRESUBMIT_FETCH_STATUS_FILE}" ] || return 0
   pid="$(cat "${dir}/${REPLAY_PRESUBMIT_FETCH_PID_FILE}" 2>/dev/null)" || pid=""
   [[ "${pid}" =~ ${REPLAY_PRESUBMIT_PID_RE} ]] || return 0
+  _replay_presubmit_fetch_end "${dir}" "${pid}"
+  return 0
+}
+
+# _replay_presubmit_fetch_end <dir> <worker pid>: TERM to the worker, which
+# stops the fetch's process group and writes its verdict; past
+# REPLAY_PRESUBMIT_FETCH_STOP_WAIT_SECONDS without one, KILL to the fetch's
+# group (when its pid was written) and the worker. Never fails.
+_replay_presubmit_fetch_end() {
+  local dir="$1" pid="$2" child waited=0
   kill -TERM "${pid}" 2>/dev/null || true
   while [ ! -f "${dir}/${REPLAY_PRESUBMIT_FETCH_STATUS_FILE}" ] && _replay_presubmit_pid_alive "${pid}" \
     && (( waited < REPLAY_PRESUBMIT_FETCH_STOP_WAIT_SECONDS )); do
@@ -2328,10 +2367,13 @@ prepare_replay_presubmit_cache() {
   # The seed and the collector always run from this shell's own extract of the
   # base; a background fetch's directory is read only for its cache.
   if ! work="$(mktemp -d)"; then
+    stop_replay_presubmit_fetch
     _replay_presubmit_live "no directory to fetch the cache into"
     return 0
   fi
   if ! _replay_presubmit_extract_base "${repo}" "${work}"; then
+    stop_replay_presubmit_fetch
+    rm -rf "${work}"
     _replay_presubmit_live "could not extract ${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR} at PULL_BASE_SHA=${PULL_BASE_SHA}"
     return 0
   fi
