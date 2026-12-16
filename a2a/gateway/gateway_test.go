@@ -563,14 +563,14 @@ func (a *fakeAdapter) reactionCalls() []string {
 
 type fakeTurnEnd struct {
 	Conversation, InReplyTo, ReplySubject string
-	PostsBefore                           int
+	PostsBefore, EditsBefore              int
 }
 
 // PostTurnEnd records a console turn's end and where it fell among the posts.
 func (a *fakeAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.turnEnds = append(a.turnEnds, fakeTurnEnd{Conversation: conversation, InReplyTo: inReplyTo, ReplySubject: replySubject, PostsBefore: len(a.posts)})
+	a.turnEnds = append(a.turnEnds, fakeTurnEnd{Conversation: conversation, InReplyTo: inReplyTo, ReplySubject: replySubject, PostsBefore: len(a.posts), EditsBefore: len(a.edits)})
 	return nil
 }
 

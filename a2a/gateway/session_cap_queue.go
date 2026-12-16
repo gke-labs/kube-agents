@@ -415,6 +415,13 @@ func (g *Gateway) capKeepOrGiveUp(w *capWaiter, after *[]func()) bool {
 	return false
 }
 
+// capStoppedNow reports whether the stop has refused the line.
+func (g *Gateway) capStoppedNow() bool {
+	g.capMu.Lock()
+	defer g.capMu.Unlock()
+	return g.capStopped
+}
+
 // capPark parks msg for key at the back of the line, or reports false with
 // the line full or the gateway stopping. Its notice goes out after the check.
 func (g *Gateway) capPark(key string, msg InboundMessage, after *[]func()) bool {
@@ -543,7 +550,12 @@ func (g *Gateway) replayFollowUps(msg InboundMessage) {
 	followUps := g.capAdmitted[msg.capRetry]
 	delete(g.capAdmitted, msg.capRetry)
 	g.capMu.Unlock()
-	if len(followUps) == 0 || g.runCtx.Err() != nil {
+	if len(followUps) == 0 {
+		return
+	}
+	if g.runCtx.Err() != nil {
+		// The gateway is stopping: they won't run, and their turns end.
+		g.endHeldConsoleTurns(followUps...)
 		return
 	}
 	g.log.Info("session cap: replaying a started turn's follow-ups", "conversation", msg.Conversation, "followUps", len(followUps))
@@ -735,8 +747,10 @@ func (g *Gateway) refuseParkedAtStop() {
 	g.capStopped = true
 	line := g.capQueue
 	g.capQueue = nil
-	for _, w := range line {
+	held := make([][]InboundMessage, len(line))
+	for i, w := range line {
 		w.closed.Store(true)
+		held[i] = append([]InboundMessage{w.msg}, w.followUps...)
 	}
 	g.capMu.Unlock()
 	if len(line) == 0 {
@@ -746,10 +760,10 @@ func (g *Gateway) refuseParkedAtStop() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for _, w := range line {
+		for i, w := range line {
 			g.closeCapNotice(w, sessionQueuedRestart)
 			g.post(w.key, sessionQueueRestartNotice)
-			g.endHeldConsoleTurns(append([]InboundMessage{w.msg}, w.followUps...)...)
+			g.endHeldConsoleTurns(held[i]...)
 		}
 	}()
 	select {

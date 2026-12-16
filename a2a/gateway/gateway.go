@@ -2004,6 +2004,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	if backend == consoleBackend {
 		hadOwner := rec.Owner != nil
 		if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {
+			markConsoleTurnRefused(ctx)
 			g.postConsoleRefusal(msg, notice)
 			return
 		}
@@ -5702,9 +5703,12 @@ type consoleTurnEnd struct {
 	messageID, replySubject string
 	// admitted is set once the conversation's owner check admits the
 	// frame: only an admitted frame's turn is ended, so a frame that never
-	// reached the check (or was refused there, whose notice names it) can't
-	// end anyone else's turn.
+	// reached the check can't end anyone else's turn. A session-cap retry
+	// is the frame the check admitted before it was parked, and is ended
+	// even if its retry returns before the check, unless the check refuses
+	// it this time (refused), whose notice names it.
 	admitted bool
+	refused  bool
 	// started: the frame started a chain, whose terminal frame names it.
 	started bool
 	// parked: the session cap's line holds the frame, as its waiting turn
@@ -5735,6 +5739,13 @@ func markConsoleTurnAdmitted(ctx context.Context) {
 	}
 }
 
+// markConsoleTurnRefused records that the owner check refused the frame.
+func markConsoleTurnRefused(ctx context.Context) {
+	if turn := consoleTurnEndFrom(ctx); turn != nil {
+		turn.refused = true
+	}
+}
+
 // markConsoleTurnParked records that the session cap's line holds the
 // console frame.
 func markConsoleTurnParked(ctx context.Context) {
@@ -5760,7 +5771,8 @@ type ConsoleTurnEnder interface {
 // cap's line holds is ended where it leaves the line, or handled again; a
 // card stop's is ended with its answer.
 func (g *Gateway) endConsoleTurn(msg InboundMessage, turn *consoleTurnEnd) {
-	if !turn.admitted || turn.started || turn.parked || turn.deferred {
+	admitted := turn.admitted || (msg.capRetry != 0 && !turn.refused)
+	if !admitted || turn.started || turn.parked || turn.deferred {
 		return
 	}
 	g.postConsoleTurnEnd(msg.Conversation, msg.MessageID, msg.ConsoleReplySubject)

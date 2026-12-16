@@ -1279,6 +1279,11 @@ func (g *Gateway) refuseAtSessionCap(ctx context.Context, rec *SessionRecord, re
 		return false
 	}
 	live -= evicted
+	// A retry whose waiter the stop already took out of the line was ended
+	// there (refuseParkedAtStop); its own turn isn't ended again.
+	if parkable && parked.capRetry != 0 && own == nil && g.capStoppedNow() {
+		markConsoleTurnParked(ctx)
+	}
 	switch {
 	case own != nil:
 		// Kept, or out of the line with its own give-up post.

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -280,7 +282,120 @@ func TestAConsoleCardStopEndsItsTurnAfterTheAnswer(t *testing.T) {
 		}
 		return false
 	})
-	if !shownContaining(r, "audit prod") {
-		t.Fatal("the turn ended without the control's answer shown")
+	// The answer was up before the end: an edit of the placeholder, or a
+	// post when the edit fails.
+	var end fakeTurnEnd
+	for _, e := range r.adapter.ends() {
+		if e.InReplyTo == "m-stop" {
+			end = e
+		}
+	}
+	r.adapter.mu.Lock()
+	shownBefore := false
+	for _, p := range append(append([]fakePost(nil), r.adapter.posts[:end.PostsBefore]...), r.adapter.edits[:end.EditsBefore]...) {
+		if strings.Contains(p.Text, "audit prod") {
+			shownBefore = true
+		}
+	}
+	r.adapter.mu.Unlock()
+	if !shownBefore {
+		t.Fatal("the card stop's turn ended before its answer was shown")
+	}
+}
+
+// endsFor is how many turn ends named id, and how many posts there were
+// before the first.
+func endsFor(r *rig, id string) (n, postsBefore int) {
+	for _, e := range r.adapter.ends() {
+		if e.InReplyTo == id {
+			if n == 0 {
+				postsBefore = e.PostsBefore
+			}
+			n++
+		}
+	}
+	return n, postsBefore
+}
+
+func consoleSay(r *rig, conv, id, text string) {
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Backend: consoleBackend, Kind: "dm", AuthorID: consoleAuthor, MessageID: id, Text: text}
+}
+
+// A console turn parked at the cap, and a follow-up behind it, get no end
+// while they wait, through retries the line keeps; when the head gives up,
+// each gets exactly one, after the give-up.
+func TestAParkedConsoleTurnIsEndedOnceWhenItGivesUp(t *testing.T) {
+	r, _, _ := queueRig(t, 1)
+	r.adapter.roster = []string{consoleAuthor}
+	r.g.capWaitOverride.Store(int64(time.Hour))
+	r.g.capPollOverride.Store(int64(50 * time.Millisecond))
+	r.g.kickCapQueue()
+	conv := "console:" + crTokenA
+	consoleSay(r, conv, "m1", "check the fleet")
+	waitFor(t, "the notice", noticeReads(r, conv, sessionQueuedNext))
+	consoleSay(r, conv, "m2", "and the nodes too")
+	waitFor(t, "the follow-up behind the turn", func() bool { return followUpsOf(r, conv) == 1 })
+	time.Sleep(400 * time.Millisecond) // several retries, each kept
+	for _, id := range []string{"m1", "m2"} {
+		if n, _ := endsFor(r, id); n != 0 {
+			t.Fatalf("%s was ended while it waited: %+v", id, r.adapter.ends())
+		}
+	}
+
+	r.g.capWaitOverride.Store(1)
+	r.g.kickCapQueue()
+	refusal := sessionQueueGaveUp(1)
+	waitFor(t, "the give-up", func() bool { return slices.Contains(r.adapter.postTextsFor(conv), refusal) })
+	waitFor(t, "both turns end", func() bool {
+		a, _ := endsFor(r, "m1")
+		b, _ := endsFor(r, "m2")
+		return a > 0 && b > 0
+	})
+	time.Sleep(200 * time.Millisecond)
+	r.adapter.mu.Lock()
+	giveUpAt := -1
+	for i, p := range r.adapter.posts {
+		if p.Conversation == conv && p.Text == refusal {
+			giveUpAt = i
+		}
+	}
+	r.adapter.mu.Unlock()
+	for _, id := range []string{"m1", "m2"} {
+		n, before := endsFor(r, id)
+		if n != 1 || before <= giveUpAt {
+			t.Fatalf("%s: %d ends, first after %d posts; want one, after the give-up (post %d)", id, n, before, giveUpAt)
+		}
+	}
+}
+
+// A stopping gateway refuses the turns in line, and each, follow-ups
+// included, gets one end.
+func TestAStoppingGatewayEndsTheConsoleTurnsInLine(t *testing.T) {
+	r, _, _ := queueRig(t, 1)
+	r.adapter.roster = []string{consoleAuthor}
+	r.g.capPollOverride.Store(int64(time.Hour))
+	r.g.kickCapQueue()
+	conv := "console:" + crTokenA
+	consoleSay(r, conv, "m1", "check the fleet")
+	waitFor(t, "the notice", noticeReads(r, conv, sessionQueuedNext))
+	consoleSay(r, conv, "m2", "and the nodes too")
+	waitFor(t, "the follow-up behind the turn", func() bool { return followUpsOf(r, conv) == 1 })
+	r.stop()
+	select {
+	case <-r.ran:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the gateway did not stop")
+	}
+	waitFor(t, "the restart refusal", postedContaining(r, sessionQueueRestartNotice))
+	waitFor(t, "both turns end", func() bool {
+		a, _ := endsFor(r, "m1")
+		b, _ := endsFor(r, "m2")
+		return a > 0 && b > 0
+	})
+	time.Sleep(200 * time.Millisecond)
+	for _, id := range []string{"m1", "m2"} {
+		if n, _ := endsFor(r, id); n != 1 {
+			t.Fatalf("%s: %d ends, want one: %+v", id, n, r.adapter.ends())
+		}
 	}
 }
