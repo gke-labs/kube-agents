@@ -608,8 +608,8 @@ const (
 // takes a settled line before a waiting one, whose edits may be coming, and
 // passes over a parent child's line (#9395), which would leave its child out
 // of the turn's walk. It runs after a log's own count bound, so a log at its
-// cap frees its own entry first. The newest write goes only once nothing else
-// is held, and then it fits on its own.
+// cap frees its own entry first. The newest write never goes, as sl never
+// does in the count bound: each caller refuses a write past the total alone.
 func (e *Events) makeStatusRoomLocked() {
 	for e.statusBytes > maxStatusBytesTotal {
 		if !e.dropOldestStatusLocked(evictSettled) && !e.dropOldestStatusLocked(evictAny) &&
@@ -628,7 +628,7 @@ func (e *Events) dropOldestStatusLocked(kind int) bool {
 	var low uint64
 	for _, l := range e.logs {
 		for i, sl := range l.lines {
-			if oldest != nil && sl.seq >= low {
+			if sl.seq == e.statusSeq || (oldest != nil && sl.seq >= low) {
 				continue
 			}
 			if kind == evictSettled && (!sl.edited || waitingLine(sl.text)) {
@@ -643,7 +643,7 @@ func (e *Events) dropOldestStatusLocked(kind int) bool {
 			continue
 		}
 		for i, n := range l.notices {
-			if oldest == nil || n.seq < low {
+			if n.seq != e.statusSeq && (oldest == nil || n.seq < low) {
 				oldest, lineAt, noticeAt, low = l, -1, i, n.seq
 			}
 		}

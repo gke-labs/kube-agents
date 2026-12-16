@@ -1045,6 +1045,36 @@ func TestTheTotalSparesAParentChildLine(t *testing.T) {
 	}
 }
 
+// The total never takes the write that filled it: a line just edited past
+// waiting, the only settled line held, keeps its text and its later edits,
+// and the oldest other entry makes room.
+func TestTheTotalSparesTheLineJustEdited(t *testing.T) {
+	old := maxStatusBytesTotal
+	t.Cleanup(func() { maxStatusBytesTotal = old })
+	e := statusEvents(t, "a", "b")
+	put(e, "b", lineFrame("line-b", "task-b", "⏳ submitted…"))
+	put(e, "a", lineFrame("line-a", "task-a", "⏳ submitted…"))
+	e.mu.Lock()
+	maxStatusBytesTotal = e.statusBytes
+	e.mu.Unlock()
+	put(e, "a", ConsoleOutFrame{MessageID: "line-a", Text: "✅ done, with a longer text", Edit: true})
+	if line, _, _ := e.taskStatus("a", "task-a"); line != "✅ done, with a longer text" {
+		t.Fatalf("the total took the line just edited: task-a's line = %q", line)
+	}
+	put(e, "a", ConsoleOutFrame{MessageID: "line-a", Text: "⚠️ failed", Edit: true})
+	if line, _, _ := e.taskStatus("a", "task-a"); line != "⚠️ failed" {
+		t.Fatalf("a later edit didn't find the line: %q", line)
+	}
+	if line, _, _ := e.taskStatus("b", "task-b"); line != "" {
+		t.Fatalf("the oldest other line wasn't the one that made room: task-b's line = %q", line)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.statusBytes > maxStatusBytesTotal {
+		t.Fatalf("status bytes %d past the total %d", e.statusBytes, maxStatusBytesTotal)
+	}
+}
+
 // The total takes a finished line before a waiting one, as the count bound
 // does: a conversation whose task has waited longest keeps its line while
 // another conversation's done lines go.
