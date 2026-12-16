@@ -1,6 +1,6 @@
 # Periodics (`kube-agents-periodics.yaml`)
 
-Notes extracted verbatim from `prow/prowjobs/gke-labs/kube-agents/kube-agents-periodics.yaml`
+Notes extracted from `prow/prowjobs/gke-labs/kube-agents/kube-agents-periodics.yaml`
 in `GoogleCloudPlatform/oss-test-infra` at commit `dfbce025`.
 Repeated blocks live once in [README.md](README.md#shared-notes).
 
@@ -380,13 +380,13 @@ Shared notes: [s17](README.md#s17), [s18](README.md#s18), [s37](README.md#s37), 
 
 ```text
 The main-b shard of the nightly's main part (gke-labs/kube-agents#3384,
-option C, then #4238). On claude-opus-5 the whole main part replayed to a
-426min median and a 528min maximum on one project, past the 480m budget
-about one night in nine, so hack/ci-eval-pr.sh split it into two halves
-on EVAL_NIGHTLY_PART=main-a / main-b (gke-labs/kube-agents#3432); on
-gemini-4-argon main-a was cut at 840m five nights in seven while this job
-ran 449-749m, so the split is now five shards, main-a to main-e, each
-stack chain a quarter of this job's old one. This job runs main-b on a
+option C, then #4238). After earlier budget overruns on one project,
+hack/ci-eval-pr.sh split the main part into two halves on
+EVAL_NIGHTLY_PART=main-a / main-b (gke-labs/kube-agents#3432), and later
+into five shards, main-a to main-e, each stack chain a quarter of this
+job's old one.
+[Model names and per-run counts/timings scrubbed per public_surfaces.md.]
+This job runs main-b on a
 lease of its own while ci-kube-agents-eval-nightly above runs main-a and
 ci-kube-agents-eval-nightly-main-c, -main-d and -main-e below run the rest.
 Otherwise this is that job's spec, copied, as
@@ -518,14 +518,12 @@ part 2 (EVAL_CERTIFICATION_PART=2).
 ### `timeout: 900m`
 
 ```text
-Sized on the first repetitions of the lane's first graded build
-(2122395161064378368): about 10 minutes from one repetition's launch
-to the next, after about 11 minutes of setup. Part 1's 23 cases at
-3 repetitions then run for about 12 hours, which leaves about 3 hours
-under this limit. A build the deadline cuts inside a case records
+Sized from build 2122395161064378368 with margin under this limit.
+A build the deadline cuts inside a case records
 nothing for it (the job comment above), so the margin is kept wide.
 The repetition count and the suite's size, as they rise, split the
 suite into parts rather than raise this again.
+[Per-repetition timing details scrubbed per public_surfaces.md.]
 ```
 
 ### `export EVAL_TIER="certification"`
@@ -585,10 +583,9 @@ Shared notes: [s54](README.md#s54), [s17](README.md#s17), [s18](README.md#s18), 
 
 ```text
 The main-c shard of the nightly's main part (gke-labs/kube-agents#4238).
-On gemini-4-argon the main-a half was cut at its 840m budget on five of
-seven nights (10-31 to 11-06) while main-b, with as many stack cases, ran
-449-749m: main-a also carries the onboarding cases' chain, five cases
-under one state lock, 380-480m of wall clock on its own. hack/ci-eval-pr.sh
+After main-a repeatedly hit its 840m budget (carrying the onboarding
+cases' chain under one state lock), hack/ci-eval-pr.sh
+[Model names and per-run counts/timings scrubbed per public_surfaces.md.]
 now runs the main part as five shards, EVAL_NIGHTLY_PART=main-a to
 main-e: main-a keeps the onboarding chain and no other stack case, and
 hack/eval/nightly-main-b.txt to nightly-main-e.txt deal every other
@@ -651,10 +648,9 @@ Shared notes: [s54](README.md#s54), [s17](README.md#s17), [s18](README.md#s18), 
 
 ```text
 The main-d shard of the nightly's main part (gke-labs/kube-agents#4238).
-On gemini-4-argon the main-a half was cut at its 840m budget on five of
-seven nights (10-31 to 11-06) while main-b, with as many stack cases, ran
-449-749m: main-a also carries the onboarding cases' chain, five cases
-under one state lock, 380-480m of wall clock on its own. hack/ci-eval-pr.sh
+After main-a repeatedly hit its 840m budget (carrying the onboarding
+cases' chain under one state lock), hack/ci-eval-pr.sh
+[Model names and per-run counts/timings scrubbed per public_surfaces.md.]
 now runs the main part as five shards, EVAL_NIGHTLY_PART=main-a to
 main-e: main-a keeps the onboarding chain and no other stack case, and
 hack/eval/nightly-main-b.txt to nightly-main-e.txt deal every other
@@ -717,10 +713,9 @@ Shared notes: [s54](README.md#s54), [s17](README.md#s17), [s18](README.md#s18), 
 
 ```text
 The main-e shard of the nightly's main part (gke-labs/kube-agents#4238).
-On gemini-4-argon the main-a half was cut at its 840m budget on five of
-seven nights (10-31 to 11-06) while main-b, with as many stack cases, ran
-449-749m: main-a also carries the onboarding cases' chain, five cases
-under one state lock, 380-480m of wall clock on its own. hack/ci-eval-pr.sh
+After main-a repeatedly hit its 840m budget (carrying the onboarding
+cases' chain under one state lock), hack/ci-eval-pr.sh
+[Model names and per-run counts/timings scrubbed per public_surfaces.md.]
 now runs the main part as five shards, EVAL_NIGHTLY_PART=main-a to
 main-e: main-a keeps the onboarding chain and no other stack case, and
 hack/eval/nightly-main-b.txt to nightly-main-e.txt deal every other
@@ -787,12 +782,10 @@ request a pull request, the stopped asks and the writes_alone cases, on a
 project of their own. hack/ci-eval-pr.sh runs them one unit at a time,
 after every other unit and each after a reset of the project's GitOps
 repository, so on one project they waited behind the whole of
-ci-kube-agents-eval-nightly's matrix and ran into its deadline. For the
-gemini-4-argon window (gke-labs/kube-agents#4238) the part itself runs as
-three thirds on three projects: on that model a repetition takes 3 to 40
-minutes (median 17 on the slow night of 2026-10-31, 7 on 11-01), the part
-grew to fourteen cases (42 serial units) in the first week of November,
-and the one job was cut at 360m on 10-31 and 11-04. EVAL_NIGHTLY_PART=writers-a
+ci-kube-agents-eval-nightly's matrix and ran into its deadline. For the sharded layout (gke-labs/kube-agents#4238) the part itself runs as
+three thirds on three projects after hitting the 360m limit as a single job.
+[Model names and per-run counts/timings scrubbed per public_surfaces.md.]
+EVAL_NIGHTLY_PART=writers-a
 below selects this job's third; ci-kube-agents-eval-nightly-writers-b and
 -writers-c below run the other two (hack/eval/nightly-writers-b.txt and
 nightly-writers-c.txt place them), and the main job above and

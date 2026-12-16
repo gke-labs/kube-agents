@@ -1,6 +1,6 @@
 # OSS Prow job notes
 
-Reference notes extracted verbatim from the kube-agents Prow job configs in
+Reference notes extracted from the kube-agents Prow job configs in
 `GoogleCloudPlatform/oss-test-infra` under `prow/prowjobs/gke-labs/kube-agents/`
 (snapshot at commit `dfbce025`).
 
@@ -16,9 +16,12 @@ matching `#<job-name>` section in [periodics.md](periodics.md),
 Three `# shellcheck source=/dev/null` directives stay in place in
 `kube-agents-periodics.yaml` and are omitted here.
 
-These notes are a verbatim snapshot of `dfbce025` and may reflect historical
-state (such as pre-merge wiring notes or retired references); `main` and
-[docs/ci-pool-projects.md](../ci-pool-projects.md) remain authoritative.
+These notes are a snapshot of `dfbce025` (with model names and per-run
+counts/per-case timings scrubbed per
+[.agents/rules/public_surfaces.md](../../.agents/rules/public_surfaces.md)) and
+may reflect historical state (such as pre-merge wiring notes or retired
+references); `main` and [docs/ci-pool-projects.md](../ci-pool-projects.md)
+remain authoritative.
 When changing a job's behavior, budget, trigger, or credential contract, update
 the matching section here in the follow-up doc PR.
 
@@ -582,42 +585,20 @@ script's two opt-outs were edited away.
 Used by: [`ci-kube-agents-eval-nightly`](periodics.md#ci-kube-agents-eval-nightly), [`ci-kube-agents-eval-nightly-main-b`](periodics.md#ci-kube-agents-eval-nightly-main-b), [`ci-kube-agents-eval-nightly-session-front-door`](periodics.md#ci-kube-agents-eval-nightly-session-front-door), [`ci-kube-agents-eval-nightly-session-front-door-main-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-b), [`ci-kube-agents-eval-nightly-session-front-door-main-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-c), [`ci-kube-agents-eval-nightly-session-front-door-main-d`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-d), [`ci-kube-agents-eval-nightly-session-front-door-main-e`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-e)
 
 ```text
-The presubmit's 360m budget, for a bigger matrix. Priced from the
-NIGHTLY_TASKS comment in hack/ci-eval-pr.sh as of 2026-09-10: the
-eighteen presubmit tasks are ~211min SERIAL (the twenty-task ~317min
-of build 2094442155576659968 less the ~106min #1218 moved out), and
-the eight nightly-only entries add ~321-341min (five recast cases
-~190min, the two tofu incumbents ~106min, knowledge-grounding
-~25-45min): twenty-six tasks, ~532-552min serial at three repetitions.
-The presubmit's parallel runs on 2026-09-10 realised ~1.15x at
-EVAL_TASK_PARALLELISM=4 (177-217min whole-job for the ~211min-serial
-matrix) under the daytime herd's model-quota contention; at that rate
-the nightly projects to ~470-490min, which 360m would truncate most
-nights. 480m fits with margin, and this job is non-gating, so a long
-night costs a lease and nothing else (gke-labs/kube-agents#1491). The
-nightly also runs at EVAL_TASK_PARALLELISM=8 (exported below): it is
-alone on the quota at this hour. Measured over the first six nights
-(2026-09-16..21, gke-labs/kube-agents#1491): the matrix grew to 41
-cases / 123 units and spent 1734-2693 serial minutes a night; at
-parallelism 6 the fan-out realised 5.4-5.8x, so three of six nights ran
-to this deadline and recorded nothing. At 8 the worst night so far fits
-in ~6h; the budget stays 480m. Back to 6 under spec.mode next (see the
-export below).
-720m -> 840m for the gemini-4-argon window (oss-test-infra#2758): the first
-Argon night (2026-10-29) cut main-a at 720m with 252 of 255 units done,
-~750m needed, and main-b took 550m. A run cut at 840m ends by 14:06 UTC;
+The presubmit's 360m budget, for a bigger matrix (build 2094442155576659968
+and later nightly runs; gke-labs/kube-agents#1491). 480m fits with margin,
+and this job is non-gating, so a long night costs a lease and nothing else.
+The nightly ran at EVAL_TASK_PARALLELISM=8 before moving back to 6 under
+spec.mode next (see the export below).
+720m -> 840m (oss-test-infra#2758): a run cut at 840m ends by 14:06 UTC;
 the ci-health digest moves to 11 AM Toronto to stay after that, and the
 dashboard's running window to 14h30m (gke-labs/kube-agents#4238).
-Before that, 480m -> 720m with the model change gke-labs/kube-agents#3384 sized for: the
-whole main part on that model at parallelism 8 replays to a median
-of 426min and a maximum of 528min over the nine nights
-10-08..16. Split into two halves on two leased projects (option C
-there), the same replay puts each half at a ~219min median and a
-~305min maximum. Each half keeps 720m all the same: that replay is
-today-mode at parallelism 8, and the first spec.mode next night (build
-2113782591592075264, the whole main part at parallelism 6, 23min of it
-the next-mode deploy) ran to 720m with about 20 cases finished. A run
-cut at 720m still ends by 12:00 UTC, before the 15:00 UTC digest (11 AM Toronto; gke-labs/kube-agents#4238).
+Before that, 480m -> 720m after a model change (gke-labs/kube-agents#3384),
+and the main part was split across two leased projects and later five shards
+(gke-labs/kube-agents#4238) after build 2113782591592075264 ran to 720m
+under spec.mode next. A run cut at 720m still ends by 12:00 UTC, before the
+15:00 UTC digest (11 AM Toronto; gke-labs/kube-agents#4238).
+[Model names and per-run counts/timings scrubbed per public_surfaces.md.]
 ```
 
 ### s38
@@ -649,19 +630,12 @@ deadline keeps the cases it already recorded.
 Used by: [`ci-kube-agents-eval-nightly-writers`](periodics.md#ci-kube-agents-eval-nightly-writers), [`ci-kube-agents-eval-nightly-writers-b`](periodics.md#ci-kube-agents-eval-nightly-writers-b), [`ci-kube-agents-eval-nightly-writers-c`](periodics.md#ci-kube-agents-eval-nightly-writers-c), [`ci-kube-agents-eval-nightly-session-front-door-writers`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers), [`ci-kube-agents-eval-nightly-session-front-door-writers-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-b), [`ci-kube-agents-eval-nightly-session-front-door-writers-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-c)
 
 ```text
-One unit at a time, about 1.5-2h a night for the five such cases at
-three repetitions as of 2026-10-06; 240m left room for that set to
-grow. 240m -> 360m for the gemini-4-argon window (oss-test-infra#2758):
-nine cases then, ~9.4 min a unit on Argon against ~5.5 on Claude, and the
-first Argon night was cut at 240m with 22 of 27 units launched (~295m
-needed); the third night, at ~18 min a unit, was cut at 360m with 18 of
-27 done, and by 11-06 the part had fourteen cases (42 units) and ran
-304-365m even at ~7 min a unit. Since the part runs as three thirds this
-job carries four or five cases (as of 2026-11-06; a new writer lands in
-writers-a until a list moves it), twelve to fifteen serial units: about
-1.5-2 h at a fast night's pace and about 4 h at the slow night's, so
+One unit at a time at three repetitions; 240m -> 360m (oss-test-infra#2758).
+Since the part runs as three thirds, each job carries a third of the
+writers cases (a new writer lands in writers-a until a list moves it).
 360m holds with margin and is kept rather than raised. A run cut at 360m
 still ends by 06:00 UTC, before the digest.
+[Model names and per-run counts/timings scrubbed per public_surfaces.md.]
 ```
 
 ### s40
@@ -858,36 +832,9 @@ EVAL_REPETITIONS times, default 3, because the gate it lands grades a
 pass RATE per case rather than a single pass: one flaky run no longer
 reds the job, but three runs are what a rate is computed from.
 
-172min is MEASURED at one repetition and scaled, not estimated. Build
-2092820036916875264 -- the run #956 merged on -- executed all ten tasks
-once in 68.9min wall (started.json -> finished.json):
-
-  fixed: Boskos lease, image build (710s), deploy, teardown   17.3min
-  consistency-authorized-networks-probe                       1039s
-  compliance-rbac-overgrant (the full-audit canary)            827s
-  gpu-stress-test-diagnosis                                    244s
-  cost-idle-pool-probe                                         175s
-  security-overgrant-probe                                     164s
-  cluster-agent-crashloop-debug                                149s
-  reliability-pdb-probe                                        148s
-  capacity-pinned-pool-probe                                   139s
-  agent-kanban-smoke                                           106s
-  upgrades-lagging-master-probe                                104s
-
-Only the 51.6min of invocations scales, so three repetitions is
-17.3 + 3 x 51.6 = ~172min.
-
-150m against that is 0.87x -- not a tight budget but a guaranteed
-timeout, which is why #925 cannot merge on the number #2667 set. 240m
-is 1.4x, thinner than this job's historical 2x, and it is not thinner
-still only because seeded-cluster reuse cut gpu-stress-test-diagnosis
-from 21.1min to 244s.
-
-The caveat, and it is a specific one rather than general unease:
-consistency-authorized-networks-probe cost 1039s against the 150-350s
-#956 budgets for each of its six probes, on the single run that exists.
-If that is its normal cost rather than one bad sample, the probe set is
-roughly a third more expensive than designed and 1.4x gets thin.
+Budget scaled from build 2092820036916875264 (68.9min wall at one
+repetition, started.json -> finished.json) to 240m for three repetitions.
+[Per-case timings scrubbed per public_surfaces.md.]
 Revisit in either direction once several runs at three repetitions
 exist.
 ```
@@ -967,42 +914,20 @@ write under this forge.
 Used by: [`ci-kube-agents-eval-nightly-main-c`](periodics.md#ci-kube-agents-eval-nightly-main-c), [`ci-kube-agents-eval-nightly-main-d`](periodics.md#ci-kube-agents-eval-nightly-main-d), [`ci-kube-agents-eval-nightly-main-e`](periodics.md#ci-kube-agents-eval-nightly-main-e)
 
 ```text
-The presubmit's 360m budget, for a bigger matrix. Priced from the
-NIGHTLY_TASKS comment in hack/ci-eval-pr.sh as of 2026-09-10: the
-eighteen presubmit tasks are ~211min SERIAL (the twenty-task ~317min
-of build 2094442155576659968 less the ~106min #1218 moved out), and
-the eight nightly-only entries add ~321-341min (five recast cases
-~190min, the two tofu incumbents ~106min, knowledge-grounding
-~25-45min): twenty-six tasks, ~532-552min serial at three repetitions.
-The presubmit's parallel runs on 2026-09-10 realised ~1.15x at
-EVAL_TASK_PARALLELISM=4 (177-217min whole-job for the ~211min-serial
-matrix) under the daytime herd's model-quota contention; at that rate
-the nightly projects to ~470-490min, which 360m would truncate most
-nights. 480m fits with margin, and this job is non-gating, so a long
-night costs a lease and nothing else (gke-labs/kube-agents#1491). The
-nightly also runs at EVAL_TASK_PARALLELISM=8 (exported below): it is
-alone on the quota at this hour. Measured over the first six nights
-(2026-09-16..21, gke-labs/kube-agents#1491): the matrix grew to 41
-cases / 123 units and spent 1734-2693 serial minutes a night; at
-parallelism 6 the fan-out realised 5.4-5.8x, so three of six nights ran
-to this deadline and recorded nothing. At 8 the worst night so far fits
-in ~6h; the budget stays 480m. Back to 6 under spec.mode next (see the
-export below).
-720m -> 840m for the gemini-4-argon window (oss-test-infra#2758): the first
-Argon night (2026-10-29) cut main-a at 720m with 252 of 255 units done,
-~750m needed, and main-b took 550m. A run cut at 840m ends by 14:06 UTC;
+The presubmit's 360m budget, for a bigger matrix (build 2094442155576659968
+and later nightly runs; gke-labs/kube-agents#1491). 480m fits with margin,
+and this job is non-gating, so a long night costs a lease and nothing else.
+The nightly ran at EVAL_TASK_PARALLELISM=8 before moving back to 6 under
+spec.mode next (see the export below).
+720m -> 840m (oss-test-infra#2758): a run cut at 840m ends by 14:06 UTC;
 the ci-health digest moves to 11 AM Toronto to stay after that, and the
 dashboard's running window to 14h30m (gke-labs/kube-agents#4238).
-Before that, 480m -> 720m with the move to Claude (gke-labs/kube-agents#3384): the
-whole main part on claude-opus-5 at parallelism 8 replays to a median
-of 426min and a maximum of 528min over the nine Claude nights
-10-08..16. Split into two halves on two leased projects (option C
-there), the same replay puts each half at a ~219min median and a
-~305min maximum. Each half keeps 720m all the same: that replay is
-today-mode at parallelism 8, and the first spec.mode next night (build
-2113782591592075264, the whole main part at parallelism 6, 23min of it
-the next-mode deploy) ran to 720m with about 20 cases finished. A run
-cut at 720m still ends by 12:00 UTC, before the 15:00 UTC digest (11 AM Toronto; gke-labs/kube-agents#4238).
+Before that, 480m -> 720m after a model change (gke-labs/kube-agents#3384),
+and the main part was split across two leased projects and later five shards
+(gke-labs/kube-agents#4238) after build 2113782591592075264 ran to 720m
+under spec.mode next. A run cut at 720m still ends by 12:00 UTC, before the
+15:00 UTC digest (11 AM Toronto; gke-labs/kube-agents#4238).
+[Model names and per-run counts/timings scrubbed per public_surfaces.md.]
 ```
 
 ### s56
