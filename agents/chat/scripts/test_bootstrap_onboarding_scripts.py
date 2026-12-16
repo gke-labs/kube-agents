@@ -3920,19 +3920,21 @@ class FirstRunAuditsTest(unittest.TestCase):
                    "run TEXT NOT NULL, posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, report_run TEXT, "
                    "report_posted_at TIMESTAMP, PRIMARY KEY (profile, job_id))")
 
-    def _relay(self, audit: str, posted_at: float, run: str = "r1", report: bool = True) -> None:
+    def _relay(self, audit: str, posted_at: float, run: str = "r1", report: bool = True, legacy: bool = False) -> None:
         """The chat relay's record that it posted for ``audit`` at ``posted_at``, as session-kv writes it.
 
         A report post when ``report``, else a failure notice, which leaves the last report post's columns.
+        ``legacy`` leaves the report columns NULL, as on a row from before them.
         ``run`` is the stamp of the report record it marked posted (``_stamp``), or a placeholder: the
         note does not read it.
         """
         at = datetime.fromtimestamp(posted_at, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         with sqlite3.connect(self.relay_db) as conn:
             conn.execute(self.RELAY_TABLE)
-            conn.execute("INSERT INTO audit_report_runs (profile, job_id, run, posted_at) VALUES ('platform', ?, ?, ?) "
+            conn.execute("INSERT INTO audit_report_runs (profile, job_id, run, posted_at, report_run) "
+                         "VALUES ('platform', ?, ?, ?, ?) "
                          "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, posted_at = excluded.posted_at",
-                         (audit, run, at))
+                         (audit, run, at, None if legacy else ""))
             if report:
                 conn.execute("UPDATE audit_report_runs SET report_run = ?, report_posted_at = ? "
                              "WHERE profile = 'platform' AND job_id = ?", (run, at, audit))
@@ -4107,16 +4109,24 @@ class FirstRunAuditsTest(unittest.TestCase):
         note = self._note()
         self.assertNotIn("not posted to the chat", note)
 
-    def test_a_row_without_a_report_post_settles_a_run_that_did_not_crash_by_its_last_post(self):
-        # A row from before the report columns: its post may be the delivered run's report, as the note read
-        # it before, so the summary lost ahead of it is not named.
+    def test_a_row_from_before_the_report_columns_settles_a_run_that_did_not_crash_by_its_last_post(self):
+        # Its post may be the delivered run's report, so the summary lost ahead of it is not named.
         now = time.time()
         self._filed(now - 7200)
         self._run("compliance-audit", now - 3000, bootstrap_delivery.DELIVERY_FAILED)
         self._run("compliance-audit", now - 2000, "delivered")
-        self._relay("compliance-audit", now - 1930, report=False)
+        self._relay("compliance-audit", now - 1930, report=False, legacy=True)
         self._skipped(oobe.SKIP_NOT_NEW)
         self.assertNotIn("not posted to the chat", self._note())
+
+    def test_a_notice_from_a_crash_still_delivering_does_not_hide_a_lost_summary(self):
+        # The crash still reads `running`, so nothing in the walk takes its notice; the row has no report post.
+        now = time.time()
+        self._filed(now - 7200)
+        self._run("compliance-audit", now - 3000, bootstrap_delivery.DELIVERY_FAILED)
+        self._relay("compliance-audit", now - 20, report=False)
+        self._skipped(oobe.SKIP_NOT_NEW)
+        self.assertEqual(self._lost(self._note()), " `compliance-audit`")
 
     def test_a_failure_notice_after_a_report_post_still_names_an_unposted_crash_before_it(self):
         # One notice settles only the newest crash it follows; an older crash whose notice was lost is named.
@@ -4379,6 +4389,15 @@ class FirstRunAuditsTest(unittest.TestCase):
         self.assertEqual(len(self._resend("C0123", [lost])), 1)
         # A row: it had posted, and the next tick leaves it alone.
         self._relay("fleet-wide-cost-analysis", claimed + 300)
+        self.assertEqual(self._resend("C0123"), [])
+
+    def test_a_lost_answer_whose_report_posted_after_a_later_crash_is_not_re_sent(self):
+        # The relay posted the re-send after a later run crashed; the crash does not take that post as its
+        # notice, so the next tick does not ask again (which would post a "did not finish" notice).
+        claimed = self._lost_first_run(age=900)
+        self._run("fleet-wide-cost-analysis", claimed + 600, bootstrap_delivery.DELIVERY_FAILED, status="failed")
+        self.assertEqual(len(self._resend("C0123", [urllib.error.URLError("timed out")])), 1)
+        self._relay("fleet-wide-cost-analysis", claimed + 660)
         self.assertEqual(self._resend("C0123"), [])
 
     def test_a_relay_that_keeps_refusing_is_asked_at_most_the_cap(self):

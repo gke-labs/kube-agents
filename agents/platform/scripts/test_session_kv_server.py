@@ -6501,7 +6501,8 @@ class TestAuditChatReport(unittest.TestCase):
     def test_a_report_post_after_a_failure_notice_records_both_times(self):
         self.leave([self.REPORT])
         self.post(report=self.FAILURE, failure=True)
-        self.assertEqual(self.relay_row()[2:], (None, None))
+        # '' marks a row with no report post, apart from a row from before the columns (NULL).
+        self.assertEqual(self.relay_row()[2:], ("", None))
         self.leave([self.REPORT], run="20261016T062000.000000Z")
         self.post()
         run, posted_at, report_run, report_posted_at = self.relay_row()

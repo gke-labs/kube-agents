@@ -405,10 +405,13 @@ class RelayPost(NamedTuple):
 
     ``last`` is the relay's newest post of either kind, a failure notice included; ``report`` is its newest
     report post, which a failure notice does not overwrite. None where the row has no readable time.
+    ``legacy`` is a row from before the relay kept the report post apart (its ``report_run`` is NULL), whose
+    last post may be a report.
     """
 
     last: float | None
     report: float | None
+    legacy: bool = False
 
 # One ended run: (claimed_at, finished_at, delivery_outcome, status).
 AuditRun = tuple[float, float | None, str | None, str]
@@ -1549,7 +1552,7 @@ def _relay_posts(data_dir: Path) -> dict[str, RelayPost] | None:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=bootstrap_handoff.SQLITE_BUSY_TIMEOUT_SECONDS)
         try:
             rows = conn.execute(
-                "SELECT job_id, posted_at, report_posted_at FROM audit_report_runs WHERE profile = ?",
+                "SELECT job_id, posted_at, report_run, report_posted_at FROM audit_report_runs WHERE profile = ?",
                 (oobe.PLATFORM_PROFILE,),
             ).fetchall()
         finally:
@@ -1557,8 +1560,8 @@ def _relay_posts(data_dir: Path) -> dict[str, RelayPost] | None:
     except sqlite3.Error as e:
         _stage_note(data_dir, f"cannot read {db}, so the audits note takes each run's delivery outcome as it is: {e}")
         return None
-    return {job_id: RelayPost(_relay_time(posted_at), _relay_time(report_posted_at))
-            for job_id, posted_at, report_posted_at in rows}
+    return {job_id: RelayPost(_relay_time(posted_at), _relay_time(report_posted_at), report_run is None)
+            for job_id, posted_at, report_run, report_posted_at in rows}
 
 
 def _relay_time(stamp: object) -> float | None:
@@ -1583,9 +1586,10 @@ def _lost_audits(audits: tuple[str, ...], runs: dict[str, list[AuditRun]], windo
     whose report is in the store: the audit is named for both. Only a report post settles a run and
     every run before it; the relay keeps its time apart from a later failure notice's. The relay's
     newest post, when it is a failure notice at or after a crashed run's claim, settles that crash's
-    notice as posted, and the walk goes on to judge the earlier runs by the report post. A row with no
-    report post (one from before the relay kept it, or only notices since) settles a run that did not
-    crash by its newest post, as the relay's record was read before it kept the two apart.
+    notice as posted, and the walk goes on to judge the earlier runs by the report post. The report
+    posted may be an older run's (a re-sent summary), so a crash before it whose notice was lost is not
+    named. A row from before the relay kept the report post apart settles a run that did not crash by
+    its newest post, since that post may be the run's report.
     """
     lost = []
     for audit in audits:
@@ -1608,9 +1612,8 @@ def _lost_audits(audits: tuple[str, ...], runs: dict[str, list[AuditRun]], windo
                     # One notice, so it settles the newest crash it follows and no earlier one.
                     notice = None
                     continue
-                if report is None:
-                    # No report post on record: a row from before the report columns, whose post may be
-                    # this run's report.
+                if post is not None and post.legacy:
+                    # A row from before the report columns: its post may be this run's report.
                     break
             if kind == OUTCOME_LOST and status == RUN_FAILED_STATUS:
                 if not crashed:

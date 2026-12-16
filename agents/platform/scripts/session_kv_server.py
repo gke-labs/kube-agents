@@ -2107,13 +2107,15 @@ def init_db() -> None:
                 )
                 """
             )
-            # The fleet-audit run whose report each audit job last posted, so a
-            # run's report is posted once and a later run that never reached
-            # `finish` gets the not-finished notice instead of it. `run` and
-            # `posted_at` are the last post of either kind, a failure notice
-            # included; `report_run` and `report_posted_at` are the last report
+            # The fleet-audit run each audit job last posted for, by its report
+            # or by a failure notice, so a run's report is posted once and a
+            # later run that never reached `finish` gets the not-finished notice
+            # instead of it. `run` and `posted_at` are the last post of either
+            # kind; `report_run` and `report_posted_at` are the last report
             # post, which a failure notice leaves in place, so a reader
             # (bootstrap_delivery._relay_posts) can still tell that it posted.
+            # A row a failure notice created has `report_run` '' until a report
+            # posts; NULL marks a row from before these columns.
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS audit_report_runs (
@@ -6598,7 +6600,8 @@ def _last_posted_run(profile: str, job_id: str) -> str:
 def _mark_run_posted(profile: str, job_id: str, run: str, report: bool) -> None:
     """Record that `run`'s record is posted: by its report when `report`, else by a failure notice.
 
-    A failure notice updates `run` and `posted_at` alone, keeping the last report post's columns.
+    A failure notice updates `run` and `posted_at` alone, keeping the last report post's columns; a row
+    it creates has `report_run` '' (no report posted), which NULL (a row from before the columns) is not.
     """
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=AUDIT_RUNS_DB_TIMEOUT_S)) as conn:
@@ -6614,8 +6617,8 @@ def _mark_run_posted(profile: str, job_id: str, run: str, report: bool) -> None:
                     )
                 else:
                     conn.execute(
-                        "INSERT INTO audit_report_runs (profile, job_id, run, posted_at) "
-                        "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
+                        "INSERT INTO audit_report_runs (profile, job_id, run, posted_at, report_run) "
+                        "VALUES (?, ?, ?, CURRENT_TIMESTAMP, '') "
                         "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, "
                         "posted_at = excluded.posted_at",
                         (profile, job_id, run),
