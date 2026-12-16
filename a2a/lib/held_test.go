@@ -66,14 +66,14 @@ func (h *heldHarness) ensure(maxAckPending int, ackWait time.Duration) {
 	}
 }
 
-func (h *heldHarness) submit(taskID string) {
+func (h *heldHarness) submit(taskID string, opts ...PublishOption) {
 	h.t.Helper()
 	env, err := NewMessageEnvelope(Party{Session: "chatops"}, taskID, "ctx-"+taskID, "corr-"+taskID,
 		validMessagePayload(), WithTo(Party{Session: h.profile}))
 	if err != nil {
 		h.t.Fatalf("build submission: %v", err)
 	}
-	if err := h.req.Publish(h.ctx, TaskInSubject(h.profile, taskID), env); err != nil {
+	if err := h.req.Publish(h.ctx, TaskInSubject(h.profile, taskID), env, opts...); err != nil {
 		h.t.Fatalf("publish submission: %v", err)
 	}
 }
