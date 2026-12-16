@@ -8849,9 +8849,12 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # under the curator's _R_.> grant too.
         manifests = (h.REPO_ROOT / self._MANIFESTS).read_text()
         app = manifests[manifests.index("  APP {\n    exports [\n"):]
-        exports = app[: app.index("\n    ]\n")]
+        # The list closes on its own line, or straight after the last
+        # appended helper's call.
+        exports = app[: re.search(r"[\n`]    \]\n", app).start()]
         self.assertNotIn("service:", exports)
-        calls = re.findall(r"\b(a2a\w+)\(\)", exports)
+        # Every helper appended to the list, with or without the agent.
+        calls = re.findall(r"\b(\w+ExportLines)\((?:agent)?\)", exports)
         self.assertIn("a2aMemoryProjectExportLines", calls)
         services = []
         for fn in calls:

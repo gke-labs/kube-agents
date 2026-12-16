@@ -662,7 +662,7 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 	ids = append(ids, busMigrationIdentities(agent)...)
 	return append(ids,
 		seedIdentity(),
-		webIdentity(),
+		withTriageWatchersBrowserDeny(agent, webIdentity()),
 		consoleIdentity(),
 		consoleMCPIdentity(),
 		webConsoleBusIdentity(agent, ns),

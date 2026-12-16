@@ -1,5 +1,5 @@
 {
-  "version": "04aaec92cc571b21",
+  "version": "4cbde7ef9e937f78",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -141,7 +141,7 @@
       "serviceAccount": "system:serviceaccount:kubeagents-system:agent-gateway-agent",
       "audience": "a2a-bus-agent-api-auth",
       "user": "triage-watchers",
-      "account": "TRUSTED",
+      "account": "APP",
       "grants": {
         "publish": [
           "a2a.trigger.event-watcher.submit",

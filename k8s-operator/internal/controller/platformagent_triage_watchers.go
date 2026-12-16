@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -79,6 +80,27 @@ func triageWatcherSubmitEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 // triageWatcherSources are the principal's trigger sources, in render order.
 var triageWatcherSources = []string{triageEventWatcherSource, triageDriftDetectorSource}
 
+// triageWatchersSubmitSubjects are the principal's submit subjects, one per
+// source, and triageWatchersReplySubjects the reply namespaces it reads, in
+// the same order. The identity's grants, the nats.conf exports and imports
+// that carry them between APP and TRUSTED, and the web user's deny are all
+// spelled from these two lists.
+func triageWatchersSubmitSubjects() []string {
+	out := make([]string, 0, len(triageWatcherSources))
+	for _, src := range triageWatcherSources {
+		out = append(out, "a2a.trigger."+src+".submit")
+	}
+	return out
+}
+
+func triageWatchersReplySubjects() []string {
+	out := make([]string, 0, len(triageWatcherSources))
+	for _, src := range triageWatcherSources {
+		out = append(out, "a2a.trigger.reply."+src+".>")
+	}
+	return out
+}
+
 // triageWatchersIdentity is the principal: submit on each source, and read
 // the gateway's answers in each source's reply namespace. Nothing else: no
 // .status or .stop, no chat.notify, no KV, no JetStream. No _INBOX grant
@@ -86,20 +108,15 @@ var triageWatcherSources = []string{triageEventWatcherSource, triageDriftDetecto
 // namespace (lib.TriggerReplySubject), so the watchers wait on no reply in
 // an inbox, the operator's schedule submitter's pattern.
 func triageWatchersIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
-	publish := make([]string, 0, len(triageWatcherSources))
-	subscribe := make([]string, 0, len(triageWatcherSources))
-	for _, src := range triageWatcherSources {
-		publish = append(publish, "a2a.trigger."+src+".submit")
-		subscribe = append(subscribe, "a2a.trigger.reply."+src+".>")
-	}
 	return a2aIdentity{
 		user: a2aTriageWatchersUser,
-		// TRUSTED, the account the gateway serves the trigger ingress in,
-		// as the operator's schedule source is: nats.conf exports no
-		// a2a.trigger subject between accounts, so a submitter in APP would
-		// publish where nothing subscribes. The grants below, not the
+		// APP, the runtime account: the gateway serves the trigger ingress
+		// in TRUSTED, and nats.conf carries exactly these submit subjects
+		// from APP to TRUSTED and exactly these reply namespaces back, with
+		// the switch on (triageWatchersAppExportLines and the three beside it
+		// in platformagent_a2a_manifests.go). The grants below, not the
 		// account, are what bound it.
-		account: a2aAccountControl,
+		account: a2aAccountApp,
 		auth:    a2aAuthCallout,
 		// The gateway pod's ServiceAccount, as agentIdentity's, under the
 		// audience only agent-api-auth mounts.
@@ -108,9 +125,23 @@ func triageWatchersIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aId
 		comment: "the gateway pod's agent-api-auth container (the event watcher and the\n" +
 			"drift detector), by the token for its own audience. Submits triage runs on\n" +
 			"its two trigger sources and reads the answers. Nothing else.",
-		publish:   publish,
-		subscribe: subscribe,
+		publish:   triageWatchersSubmitSubjects(),
+		subscribe: triageWatchersReplySubjects(),
 	}
+}
+
+// withTriageWatchersBrowserDeny keeps the web user, the one other APP
+// principal whose grants reach a2a.trigger (its subscribe is a2a.>), off the
+// watchers' submissions and answers once they are published in APP: with
+// the switch off they are not, and web renders as before. Its password is
+// handed to a browser (webIdentity).
+func withTriageWatchersBrowserDeny(agent *agentv1alpha1.PlatformAgent, id a2aIdentity) a2aIdentity {
+	if !triageWatcherSubmitEnabled(agent) {
+		return id
+	}
+	id.denySubscribe = append(slices.Clone(id.denySubscribe), triageWatchersSubmitSubjects()...)
+	id.denySubscribe = append(id.denySubscribe, triageWatchersReplySubjects()...)
+	return id
 }
 
 // triageWatchersGatewayEnv is the A2A gateway's trigger ingress lists with the

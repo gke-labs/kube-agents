@@ -2095,6 +2095,15 @@ MUTATIONS: list[Mutation] = [
         "_R_. too, where the curator's grant reaches them",
     ),
     Mutation(
+        "A3-app-exports-a-service-through-an-agent-helper",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('fmt.Fprintf(&b, "      { stream: %q, accounts: [ TRUSTED ] }\\n", subject)\n\t}\n\treturn b.String()\n}\n\nfunc triageWatchersTrustedImportLines(',
+         'fmt.Fprintf(&b, "      { service: %q, accounts: [ TRUSTED ] }\\n", subject)\n\t}\n\treturn b.String()\n}\n\nfunc triageWatchersTrustedImportLines('),
+        "test_A3_app_exports_one_service_the_project_query",
+        "export the watchers' submit subjects from APP as services, from a helper "
+        "that takes the agent -- the row must read those helpers too",
+    ),
+    Mutation(
         "A3-curator-publishes-a-chat-subject",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ("publish = append(publish, a2aMemoryReplySubjects, a2aServiceReplySubjects)",
