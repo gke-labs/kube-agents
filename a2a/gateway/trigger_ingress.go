@@ -679,7 +679,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	if err := g.reg.IndexTask(ctx, taskID, rec.Key); err != nil {
 		g.log.Error("trigger task index write failed", lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 	}
-	pubCtx, submitSpan := startSubmitSpan(ctx, env, route.Profile, string(tier), lib.SubmitKindTop)
+	pubCtx, submitSpan := startSubmitSpan(ctx, env, route.Profile, string(tier), lib.SubmitKindTop, trigger)
 	_, err = g.client.PublishSeq(pubCtx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env, lib.WithResend())
 	endSubmitSpan(submitSpan, err)
 	if err != nil {

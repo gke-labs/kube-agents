@@ -99,7 +99,8 @@ type AgentProfileSpec struct {
 
 	// Identity names the ServiceAccount the profile's pods run as. Absent, the
 	// operator creates one with zero RBAC bindings: the token exists to
-	// authenticate to the bus, not to talk to the API server.
+	// authenticate to the bus and the credential broker, not to talk to the
+	// API server.
 	// +optional
 	Identity AgentProfileIdentity `json:"identity,omitempty"`
 
@@ -192,8 +193,8 @@ type AgentProfileSpec struct {
 	// the gateway and the dispatcher need them without reading the persona
 	// image: the gateway routes cluster work to a profile that declares
 	// project, location and cluster, and the dispatcher refuses a submission
-	// missing a required one. The worker checks this list against the
-	// persona's at start and refuses to run a task when they differ.
+	// missing a required one. Nothing compares this list with the persona's,
+	// so keep the two the same.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
@@ -391,8 +392,14 @@ type AgentProfileBus struct {
 type AgentProfileIdentity struct {
 	// ServiceAccountName is an existing ServiceAccount in the profile
 	// namespace (<namespace>-profiles), and it serves the profile's one
-	// allowed tier. Naming one hands this profile's pods whatever RBAC it
-	// holds; absent, the operator creates a ServiceAccount per tier with none.
+	// allowed tier; absent, the operator creates a ServiceAccount per tier
+	// with no RBAC bindings. The pods' token for it authenticates them to the
+	// bus and the credential broker. It never authorizes a cluster call:
+	// those go through the broker and kube-proxy on a per-task credential,
+	// as the broker's shared identity, or, with the PlatformAgent's
+	// spec.security.tierIdentity active, as the tier's own ServiceAccount on
+	// the target cluster. RBAC bound to this ServiceAccount is therefore not
+	// used for them.
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	// +kubebuilder:validation:XValidation:rule="!self.startsWith('agentprofile-')",message="serviceAccountName may not name an operator-created AgentProfile ServiceAccount (agentprofile-*): that ServiceAccount belongs to another profile"

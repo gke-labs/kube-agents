@@ -31,9 +31,6 @@
     "long-paragraph": 1,
     "long-sentence": 5
   },
-  "index.mdx": {
-    "long-sentence": 2
-  },
   "install/first-prompts.md": {
     "long-paragraph": 1,
     "long-sentence": 3
@@ -69,15 +66,7 @@
     "long-sentence": 111
   },
   "overview/architecture.mdx": {
-    "long-paragraph": 2,
-    "long-sentence": 8
-  },
-  "overview/day-in-the-life.md": {
-    "long-paragraph": 2,
-    "long-sentence": 2
-  },
-  "overview/what-is-kube-agents.md": {
-    "long-sentence": 1
+    "long-sentence": 3
   },
   "reference/admin-console.md": {
     "long-sentence": 4

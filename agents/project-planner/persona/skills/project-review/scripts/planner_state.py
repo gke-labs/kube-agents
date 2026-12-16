@@ -1148,9 +1148,11 @@ def _unreadable_char(value: str) -> str:
 
     Control characters but tab, which json.dumps escapes (DEL and C1 among
     them: the curator drops DEL), lone surrogates, line and paragraph
-    separators, and the byte-order mark."""
+    separators, the byte-order mark, and U+FFFE and U+FFFF, which YAML leaves
+    out of its printable set, so both readers refuse a file that carries
+    them raw."""
     for char in value:
-        if char != "\t" and unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") or char == "\ufeff":
+        if char != "\t" and unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") or char in ("\ufeff", "\ufffe", "\uffff"):
             return f"U+{ord(char):04X}"
     return ""
 

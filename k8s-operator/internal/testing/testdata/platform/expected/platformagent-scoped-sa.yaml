@@ -457,6 +457,7 @@ data:
     KUBEAGENTS_DIAL=off
     KUBEAGENTS_SCOPE_FILE=/etc/kube-agents/scope.json
     KUBEAGENTS_RESOLVED_SCOPE_FILE=/etc/kube-agents-resolved/resolved-scope.json
+    KUBEAGENTS_SCOPE_CLUSTERS_FILE=/etc/kube-agents-scope-clusters/scope-clusters.json.gz
     RECONCILE_PROJECT=
     KUBEAGENTS_DIAL_ADMINS=
     GKE_PROJECT_ID=example-project
@@ -2151,6 +2152,8 @@ spec:
               value: /etc/kube-agents/scope.json
             - name: KUBEAGENTS_RESOLVED_SCOPE_FILE
               value: /etc/kube-agents-resolved/resolved-scope.json
+            - name: KUBEAGENTS_SCOPE_CLUSTERS_FILE
+              value: /etc/kube-agents-scope-clusters/scope-clusters.json.gz
             - name: RECONCILE_PROJECT
             - name: HERMES_HOME_MODE
               value: "2770"
@@ -2277,6 +2280,9 @@ spec:
               name: tmp-scratch
             - mountPath: /etc/kube-agents-resolved
               name: platform-agent-resolved-scope-vol
+              readOnly: true
+            - mountPath: /etc/kube-agents-scope-clusters
+              name: platform-agent-scope-clusters-vol
               readOnly: true
             - mountPath: /etc/sandbox-ssh
               name: sandbox-ssh
@@ -2445,6 +2451,8 @@ spec:
               value: /etc/kube-agents/scope.json
             - name: KUBEAGENTS_RESOLVED_SCOPE_FILE
               value: /etc/kube-agents-resolved/resolved-scope.json
+            - name: KUBEAGENTS_SCOPE_CLUSTERS_FILE
+              value: /etc/kube-agents-scope-clusters/scope-clusters.json.gz
             - name: RECONCILE_PROJECT
             - name: HERMES_HOME_MODE
               value: "2770"
@@ -2562,6 +2570,9 @@ spec:
               name: tmp-scratch
             - mountPath: /etc/kube-agents-resolved
               name: platform-agent-resolved-scope-vol
+              readOnly: true
+            - mountPath: /etc/kube-agents-scope-clusters
+              name: platform-agent-scope-clusters-vol
               readOnly: true
             - mountPath: /etc/sandbox-ssh
               name: sandbox-ssh
@@ -2826,6 +2837,14 @@ spec:
             name: platformagent-resolved-scope
             optional: true
           name: platform-agent-resolved-scope-vol
+        - configMap:
+            defaultMode: 292
+            items:
+              - key: scope-clusters.json.gz
+                path: scope-clusters.json.gz
+            name: platformagent-scope-clusters
+            optional: true
+          name: platform-agent-scope-clusters-vol
         - emptyDir:
             sizeLimit: 2Gi
           name: credential-proxy-tmp
@@ -3372,7 +3391,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "98460a12e4cc756f",
+      "version": "de35b880e8718bd9",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3512,12 +3531,12 @@ data:
         },
         {
           "serviceAccount": "system:serviceaccount:kubeagents-system:kubeagents-platform-agent",
-          "user": "session-revocations",
+          "user": "broker",
           "account": "TRUSTED",
           "grants": {
             "publish": [
               "credential.schedule.ask.*",
-              "_INBOX.session-revocations.>"
+              "_INBOX.broker.>"
             ],
             "subscribe": [
               "credential.session.turnend",
@@ -3682,7 +3701,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 98460a12e4cc756f
+    kubeagents.x-k8s.io/a2a-authmap-version: de35b880e8718bd9
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -5796,6 +5815,25 @@ metadata:
       uid: ""
 ---
 apiVersion: v1
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: scope-publisher
+  name: platformagent-scope-clusters
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+---
+apiVersion: v1
 kind: ResourceQuota
 metadata:
   labels:
@@ -6185,6 +6223,7 @@ rules:
       - ""
     resourceNames:
       - platformagent-resolved-scope
+      - platformagent-scope-clusters
     resources:
       - configmaps
     verbs:

@@ -520,7 +520,7 @@ var profileWorkerGitSCPRE = regexp.MustCompile(`^git@[^/:@\s]+:[^@\s]+$`)
 // tools mount as image volumes or are staged by init containers
 // (profilepod.RenderPersonaAndTools).
 func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agentv1alpha1.AgentProfile, tier, serviceAccount string, mode profileWorkerMode, imageVolumes bool) corev1.PodSpec {
-	rendered := profilepod.RenderPersonaAndTools(profile, imageVolumes)
+	rendered := profilepod.RenderPersonaAndTools(profile, imageVolumes, stagerImageRef())
 	// The delegate tool is the profile's opt-in (spec.delegates): its worker
 	// renders the tool and its tasks wait on their children. The entry stays
 	// in the same place either way, so a profile that doesn't delegate keeps
