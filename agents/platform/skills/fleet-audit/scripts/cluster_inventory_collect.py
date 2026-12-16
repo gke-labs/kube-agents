@@ -170,6 +170,9 @@ SWEEP_CARD_ENV = "HERMES_KANBAN_TASK"
 # will not fit, with its lists cut from the end and a gap naming the count.
 SWEEP_FILE_MAX_BYTES = 1 << 20
 CUT_TO_FIT_LISTS = ("workloads", "findings")
+# A record cuts the per-namespace governance rows as well, last: a cluster with
+# many namespaces would otherwise overrun a child's result on them alone.
+CUT_TO_FIT_RECORD_LISTS = (*CUT_TO_FIT_LISTS, "namespace_governance")
 CUT_TO_FIT = "{key}: {cut} of {total} cut from the end so {what} fits {whose} cap of {cap} bytes"
 CUT_TO_FIT_FILE = ("the file", "the hand-off's")
 CUT_TO_FIT_RECORD = ("the record", "a child's result's")
@@ -178,6 +181,7 @@ TMP_SUFFIX = ".tmp"
 # identity of bare names, and the file is named from these three arguments.
 IDENTITY_COMPONENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 EXIT_OK = 0
+EXIT_RECORD_TOO_LONG = 1
 
 Run = collector_run.Run
 RunFn = collect.RunFn
@@ -559,7 +563,10 @@ def _size(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
-def fit_to_cap(metadata: dict, cap: int = SWEEP_FILE_MAX_BYTES, fits: tuple[str, str] = CUT_TO_FIT_FILE) -> str:
+def fit_to_cap(
+    metadata: dict, cap: int = SWEEP_FILE_MAX_BYTES, fits: tuple[str, str] = CUT_TO_FIT_FILE,
+    lists: tuple[str, ...] = CUT_TO_FIT_LISTS,
+) -> str:
     """``metadata`` serialised under ``cap`` bytes, cut in place when it must be.
 
     The workload list goes first, then the findings, each from the end, by the
@@ -567,7 +574,7 @@ def fit_to_cap(metadata: dict, cap: int = SWEEP_FILE_MAX_BYTES, fits: tuple[str,
     each cut. A whole audit the reader refuses is worth less than a trimmed one.
     """
     text = serialise(metadata)
-    for key in CUT_TO_FIT_LISTS:
+    for key in lists:
         entries = metadata.get(key)
         if _size(text) <= cap or not isinstance(entries, list) or not entries:
             continue
@@ -627,6 +634,10 @@ RECORD_WRAPPER_BYTES = 1024
 RECORD_KEYS = frozenset({"kind", "version", "target", "inventory"})
 # The Step 5 object's keys (build_metadata); a record's inventory holds no other.
 INVENTORY_KEYS = frozenset({"cluster", "location", "project", "topology", "workloads", "namespace_governance", "findings", "gaps"})
+# A record's findings go in by severity, so a cut takes the least severe
+# first and the gap counts what was left off the bottom.
+SEVERITY_ORDER = (SEVERITY_HIGH, SEVERITY_MEDIUM, SEVERITY_LOW)
+RECORD_TOO_LONG = "the record is {size} bytes even with its lists cut, over the {cap}-byte cap a child's result carries; no record printed"
 RECORD_TARGET_RE = re.compile(rf"{IDENTITY_COMPONENT_RE.pattern}/{IDENTITY_COMPONENT_RE.pattern}/{IDENTITY_COMPONENT_RE.pattern}")
 MERGE_KIND = "cluster-inventory-merge"
 
@@ -659,7 +670,13 @@ def inventory_record(metadata: dict) -> dict:
     inventory = _publishable(metadata)
     # The identity is the delegated one, as the argument guard took it.
     inventory.update(project=project, location=location, cluster=cluster)
-    inventory = json.loads(fit_to_cap(inventory, cap=RECORD_MAX_BYTES - RECORD_WRAPPER_BYTES, fits=CUT_TO_FIT_RECORD))
+    rank = {severity: i for i, severity in enumerate(SEVERITY_ORDER)}
+    inventory["findings"] = sorted(
+        inventory["findings"], key=lambda f: rank.get(f.get("severity") if isinstance(f, dict) else None, len(rank))
+    )
+    inventory = json.loads(fit_to_cap(
+        inventory, cap=RECORD_MAX_BYTES - RECORD_WRAPPER_BYTES, fits=CUT_TO_FIT_RECORD, lists=CUT_TO_FIT_RECORD_LISTS,
+    ))
     return {
         "kind": RECORD_KIND,
         "version": RECORD_VERSION,
@@ -808,9 +825,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.out or args.sweep_dir or args.sweep_id:
             parser.error("--record prints its record and writes no file: --out, --sweep-dir and --sweep-id don't go with it")
         metadata = collect_cluster_inventory(args.project, args.location, args.cluster, run=default_run)
-        sys.stdout.write(seal_record(inventory_record(metadata)) + "\n")
         for gap in metadata["gaps"]:
             collect.log(f"{args.project}/{args.location}/{args.cluster}: {gap}")
+        line = seal_record(inventory_record(metadata))
+        size = _size(line[len(RECORD_PREFIX):])
+        if size > RECORD_MAX_BYTES:
+            # Only the topology is left uncut, and the parent would refuse the
+            # line; say why here instead, and the cluster is the parent's gap.
+            collect.log(f"{args.project}/{args.location}/{args.cluster}: " + RECORD_TOO_LONG.format(size=size, cap=RECORD_MAX_BYTES))
+            return EXIT_RECORD_TOO_LONG
+        sys.stdout.write(line + "\n")
         return EXIT_OK
     sweep_id = args.sweep_id or card_from_env
     if not sweep_id:

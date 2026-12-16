@@ -513,7 +513,11 @@ class ProfileRecord(unittest.TestCase):
         inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
         self.assertEqual(reason, "")
         meta, _ = _collect()
-        self.assertEqual(inventory, json.loads(json.dumps(meta)))
+        want = json.loads(json.dumps(meta))
+        rank = {sev: i for i, sev in enumerate(cic.SEVERITY_ORDER)}
+        want["findings"] = sorted(want["findings"], key=lambda f: rank[f["severity"]])
+        self.assertEqual(inventory, want)
+        self.assertNotEqual(inventory["findings"], meta["findings"], "the fixture should exercise the severity order")
         # The parent's object is the hand-off's: the same validators take it.
         self.assertTrue(bootstrap_handoff._named(inventory))
         self.assertEqual(bootstrap_handoff._malformed(inventory), [])
@@ -549,6 +553,41 @@ class ProfileRecord(unittest.TestCase):
         self.assertEqual(reason, "")
         [gap] = [g for g in inventory["gaps"] if g.startswith("workloads: ")]
         self.assertIn("so the record fits a child's result's cap", gap)
+
+    def test_a_cut_record_keeps_its_most_severe_findings(self):
+        meta, _ = _collect()
+        base = dict(meta["findings"][0])
+        low = [dict(base, severity=cic.SEVERITY_LOW, workload=f"low-{i:05d}") for i in range(1500)]
+        high = [dict(base, severity=cic.SEVERITY_HIGH, workload=f"high-{i}") for i in range(3)]
+        meta["workloads"] = []
+        meta["findings"] = low + high  # the collector appends credential findings last
+        inventory, reason = cic.parse_record(cic.seal_record(cic.inventory_record(meta))[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        kept = inventory["findings"]
+        self.assertLess(len(kept), len(low) + len(high))
+        self.assertEqual([f["workload"] for f in kept[:3]], ["high-0", "high-1", "high-2"])
+        [gap] = [g for g in inventory["gaps"] if g.startswith("findings: ")]
+        self.assertEqual(int(gap.split()[1]), len(low) + len(high) - len(kept))
+
+    def test_a_record_cuts_namespace_governance_too(self):
+        meta, _ = _collect()
+        row = dict(meta["namespace_governance"][0])
+        meta["namespace_governance"] = [dict(row, namespace=f"ns-{i:05d}") for i in range(3000)]
+        line = cic.seal_record(cic.inventory_record(meta))
+        inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        self.assertTrue(any(g.startswith("namespace_governance: ") for g in inventory["gaps"]))
+
+    def test_a_record_too_long_to_cut_prints_nothing_and_says_why(self):
+        huge = dict(DESCRIBE, nodePools=[dict(DESCRIBE["nodePools"][0], name=f"pool-{i:05d}") for i in range(3000)])
+        err = io.StringIO()
+        out = io.StringIO()
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), patch.object(cic, "default_run", FakeRun(describe=huge)), \
+                patch("sys.stdout", out), redirect_stderr(err):
+            rc = cic.main(RECORD_ARGV)
+        self.assertEqual(rc, cic.EXIT_RECORD_TOO_LONG)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("no record printed", err.getvalue())
 
     def test_an_unreachable_cluster_is_a_record_with_its_gap(self):
         text, rc, _, _ = _record_main(RECORD_ARGV, FakeRun(credentials_rc=1))
