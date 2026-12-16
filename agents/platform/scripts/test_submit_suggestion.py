@@ -1738,6 +1738,26 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.assertIn("app.kubernetes.io/created-by: kube-agents", published)
         self.assertNotIn("assisted-by", published)
 
+    def test_a_move_between_kustomized_directories_of_one_cluster_is_a_move(self):
+        """Under `clusters/<name>/`, nested kustomization directories are one
+        cluster: an object moved untouched between them gets no key."""
+        apps = self.origin / "clusters" / "a" / "apps"
+        apps.mkdir(parents=True)
+        (apps / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT)
+        (apps / "kustomization.yaml").write_text("resources:\n  - web.yaml\n")
+        git(self.origin, "add", "clusters")
+        git(self.origin, "commit", "--quiet", "-m", "clusters/a/apps")
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"]) / "clusters" / "a"
+        (workspace / "apps" / "web.yaml").unlink()
+        (workspace / "apps" / "kustomization.yaml").write_text("resources: []\n")
+        (workspace / "infra").mkdir()
+        (workspace / "infra" / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT)
+        (workspace / "infra" / "kustomization.yaml").write_text("resources:\n  - web.yaml\n")
+        self.stage("clusters")
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertEqual(self.published("clusters/a/infra/web.yaml"), ATTRIBUTION_DEPLOYMENT)
+
     def test_a_file_under_a_kustomization_it_cannot_read_gets_no_key(self):
         prepared = self.prepare()
         workspace = Path(prepared["workspace"])

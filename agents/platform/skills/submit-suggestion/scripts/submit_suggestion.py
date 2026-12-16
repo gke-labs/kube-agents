@@ -89,6 +89,9 @@ BASE_SIDE_STATUSES = ("M", "D", "T")
 HEAD_SIDE_STATUSES = ("A", "M", "T")
 # With no kustomization file above it, a file belongs to the tree named by its
 # first two directories (`clusters/<name>`, `overlays/<env>`).
+# One cluster's manifests sit under `clusters/<name>/` (automerge_eligibility,
+# CLUSTER_TREE_ROOT), however many kustomization directories it nests.
+CLUSTER_TREE_ROOT = "clusters"
 CLUSTER_ROOT_DEPTH = 2
 
 
@@ -110,8 +113,13 @@ class KustomizeLayout(NamedTuple):
         )
 
     def tree_of(self, path: str) -> str:
-        """The tree an object in `path` belongs to: the nearest directory above it
-        holding a kustomization file, else its first two directories."""
+        """The tree an object in `path` belongs to: `clusters/<name>` inside the
+        cluster tree, whatever kustomization files it nests; elsewhere the
+        nearest directory above it holding a kustomization file, else its first
+        two directories."""
+        parts = PurePosixPath(path).parts
+        if len(parts) > CLUSTER_ROOT_DEPTH and parts[0] == CLUSTER_TREE_ROOT:
+            return "/".join(parts[:CLUSTER_ROOT_DEPTH])
         directory = posixpath.dirname(path)
         while directory:
             if directory in self.roots:
