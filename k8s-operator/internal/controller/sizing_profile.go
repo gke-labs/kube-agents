@@ -2255,7 +2255,6 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 		tier = latched
 		running := tier
 		if refused = r.sizingRefusedStep(ctx, agent, tier); refused != nil {
-			r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
 			from := tier
 			tier = refused.rollbackTier
 			desired = from
@@ -2275,11 +2274,17 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 				nextSizing.Trigger = sizingTriggerClusterCount
 			}
 			r.sizingNextRequeue.Delete(client.ObjectKeyFromObject(agent))
+			if tier > sizingTierSmall && r.sizingAutopilot(ctx, agent) {
+				if err := r.checkSameTierAutopilotUpgrade(ctx, agent, true, r.sizingRunningLimitsClamped(ctx, agent), tier, &capped, &short, &bound); err != nil {
+					return err
+				}
+			} else {
+				r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
+			}
 		} else {
 			var surgeWait time.Duration
 			stalled, surgeWait = r.sizingSurgeStalled(ctx, agent, tier, now)
 			if stalled != nil {
-				r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
 				from := tier
 				tier = stalled.rollbackTier
 				desired = from
@@ -2299,6 +2304,13 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 					nextSizing.Trigger = sizingTriggerUtilization
 				}
 				r.sizingNextRequeue.Delete(client.ObjectKeyFromObject(agent))
+				if tier > sizingTierSmall && r.sizingAutopilot(ctx, agent) {
+					if err := r.checkSameTierAutopilotUpgrade(ctx, agent, true, r.sizingRunningLimitsClamped(ctx, agent), tier, &capped, &short, &bound); err != nil {
+						return err
+					}
+				} else {
+					r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
+				}
 			} else {
 				observed, countKnown := observedClusterCount(agent)
 				if countKnown {
@@ -2362,7 +2374,6 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 				}
 
 				if desired != running {
-					r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
 					quotas, err := r.sizingQuotas(ctx, agent)
 					if err != nil {
 						return err
@@ -2460,29 +2471,19 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 							}
 						}
 					}
+					if tier <= running {
+						if err := r.checkSameTierAutopilotUpgrade(ctx, agent, autopilot, clamped, tier, &capped, &short, &bound); err != nil {
+							return err
+						}
+					} else {
+						r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
+					}
 				} else {
 					if _, heldBack := r.sizingStepBackHeld(agent); heldBack {
 						capped = sizingCappedCondition(agent)
 					}
-					if autopilot && running > sizingTierSmall {
-						upShort, upBound, answered, err := r.sizingSameTierAutopilotUpgradePreflight(ctx, agent, clamped, running)
-						if err != nil {
-							return err
-						}
-						switch {
-						case !answered:
-							capped = sizingCappedCondition(agent)
-						case upBound != nil:
-							bound = upBound
-							capped = sizingCap{reason: sizingCappedByLimitRangeReason, message: fmt.Sprintf(sizingUpgradeCappedByLimitRangeMessageFormat,
-								running, bound.limitRange, bound.scope, bound.bound, bound.key, bound.subject())}
-						case upShort != nil:
-							short = upShort
-							capped = sizingCap{reason: sizingCappedByQuotaReason, message: fmt.Sprintf(sizingUpgradeCappedByQuotaMessageFormat,
-								running, short.quota, short.key)}
-						}
-					} else {
-						r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
+					if err := r.checkSameTierAutopilotUpgrade(ctx, agent, autopilot, clamped, running, &capped, &short, &bound); err != nil {
+						return err
 					}
 					if (floorKnown || sample.HasAnyData()) && agent.Status.Sizing == nil && prevStatus == nil && !sample.HasAnyData() && sizingCappedConditionCurrent(agent, capped) && agent.Status.EffectiveSizingTier == tier.String() {
 						// Settled legacy/seeded CR with no utilization data yet: do not force a spurious Status write.
@@ -2557,6 +2558,47 @@ func (r *PlatformAgentReconciler) isSizingUpgradeHeld(agent *agentv1alpha1.Platf
 	}
 	_, held := r.sizingUpgradeHeld.Load(client.ObjectKeyFromObject(agent))
 	return held
+}
+
+// checkSameTierAutopilotUpgrade runs sizingSameTierAutopilotUpgradePreflight
+// whenever an auto-sized Autopilot install resolves to medium or fleet without
+// stepping up (same-tier steady state, held/capped transition, step-down, or
+// refused/stalled rollback). When no prior cap reason is set, a LimitRange or
+// ResourceQuota shortfall populates capped/short/bound; an existing cap reason
+// is preserved while sizingUpgradeHeld still guards the workload renders.
+func (r *PlatformAgentReconciler) checkSameTierAutopilotUpgrade(
+	ctx context.Context,
+	agent *agentv1alpha1.PlatformAgent,
+	autopilot, clamped bool,
+	tier sizingTier,
+	capped *sizingCap,
+	short **sizingShortfall,
+	bound **sizingBound,
+) error {
+	if !autopilot || tier <= sizingTierSmall {
+		r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
+		return nil
+	}
+	upShort, upBound, answered, err := r.sizingSameTierAutopilotUpgradePreflight(ctx, agent, clamped, tier)
+	if err != nil {
+		return err
+	}
+	if capped == nil || capped.reason != "" {
+		return nil
+	}
+	switch {
+	case !answered:
+		*capped = sizingCappedCondition(agent)
+	case upBound != nil:
+		*bound = upBound
+		*capped = sizingCap{reason: sizingCappedByLimitRangeReason, message: fmt.Sprintf(sizingUpgradeCappedByLimitRangeMessageFormat,
+			tier, upBound.limitRange, upBound.scope, upBound.bound, upBound.key, upBound.subject())}
+	case upShort != nil:
+		*short = upShort
+		*capped = sizingCap{reason: sizingCappedByQuotaReason, message: fmt.Sprintf(sizingUpgradeCappedByQuotaMessageFormat,
+			tier, upShort.quota, upShort.key)}
+	}
+	return nil
 }
 
 // sizingSameTierAutopilotUpgradeStep computes the net resource increase when
