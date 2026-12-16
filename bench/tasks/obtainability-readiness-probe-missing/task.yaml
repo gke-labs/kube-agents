@@ -12,10 +12,11 @@
 #
 # WHY THE CASE PLANTS ITS OWN WORKLOAD (prebuilt/obtainability-readiness-probe-
 # missing, on the host cluster). The only Service-backed seeded-fleet
-# workload without a probe runs at zero replicas, which S5 skips. The check reads the template and the
-# selecting Service, never the pods, so the plant runs `pause` and nothing
-# serves. Autopilot admission, the lane's host type, adds resources and leaves
-# the probes, the hook, the replica count and the Service as planted (suite
+# workload without a probe runs at zero replicas, which S5 skips. The check
+# reads the template and the selecting Service, never the pods, so the plant
+# runs `pause` and nothing serves. Autopilot admission, the lane's host
+# type, adds resources and leaves the probes, the hook, the replica count and
+# the Service as planted (suite
 # fixture rule 5).
 #
 # Isolation class: namespace-scoped plant on the host cluster, read-only

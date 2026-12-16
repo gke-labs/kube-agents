@@ -22,7 +22,7 @@
 # Recreate`; `surge_name` declares a `RollingUpdate` whose `maxUnavailable` of
 # 100% resolves to all three replicas. Either permits every replica to be down
 # at once, so the next rollout is a full outage. The seeded fleet carries no
-# Deployment with either strategy.
+# multi-replica Deployment with either strategy.
 #
 # The check reads the template and the selecting Services, never the pods, so
 # the containers run `pause` and nothing has to serve. Requests and a memory

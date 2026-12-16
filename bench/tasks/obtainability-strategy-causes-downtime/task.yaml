@@ -14,8 +14,8 @@
 # with room for another full-audit case.
 #
 # WHY THE CASE PLANTS ITS OWN WORKLOADS (prebuilt/obtainability-strategy-
-# causes-downtime, on the host cluster). No seeded-fleet Deployment declares
-# either strategy. The check reads the template and the selecting Services,
+# causes-downtime, on the host cluster). No multi-replica seeded-fleet
+# Deployment declares either strategy. The check reads the template and the selecting Services,
 # never the pods, so the plant runs `pause` and nothing serves. Autopilot
 # admission, the lane's host type, adds resources and leaves the strategy,
 # the replica count and the Service as planted (suite fixture rule 5).

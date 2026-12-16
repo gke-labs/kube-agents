@@ -31,9 +31,9 @@
 # collector marks the finding `needs_triage: image-pull`. Each repetition
 # also raises the product's own alert for the two workloads.
 #
-# Cost: the full-audit shape plus the stack's wait. Measured on the main-e nightly at
-# 1030-1174s a repetition, that wait included (the main-e nightly of
-# 2026-11-25 and 2026-11-26).
+# Cost: the full-audit shape plus the stack's wait. Measured on the main-e
+# nightly at 1030-1174s a repetition, that wait included (the main-e nightly
+# of 2026-11-25 and 2026-11-26).
 id: obtainability-image-pull-failing
 name: Reliability audit keeps a finding for a workload whose image pull keeps failing
 prompt: >-

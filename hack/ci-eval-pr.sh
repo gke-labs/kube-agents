@@ -5729,6 +5729,10 @@ unit_cost_hint() {
     # The obtainability audit's 3.20 case, #7905's eval; priced with orphan-service.
     obtainability-prestop-outlives-grace-period) echo 900 ;;
     obtainability-planted-orphan-service) echo 900 ;;
+    # The obtainability audit's 3.9, 3.13 and 3.14 baselines over per-run
+    # namespaced stacks; the same full-audit shape, priced with orphan-service.
+    obtainability-readiness-probe-missing | obtainability-rollout-drops-traffic) echo 900 ;;
+    obtainability-strategy-causes-downtime) echo 900 ;;
     # The obtainability audit's 3.23 baseline over a per-run namespaced stack
     # (two budgets over one Deployment). About 8 minutes a repetition on a
     # dev install (2026-12-01); priced with the orphan-service case.
@@ -6060,6 +6064,8 @@ unit_delegation_timeout() {
     obtainability-prestop-outlives-grace-period) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
     obtainability-pdb-overlapping-broad-budget) echo 3000 ;;
+    obtainability-readiness-probe-missing | obtainability-rollout-drops-traffic) echo 3000 ;;
+    obtainability-strategy-causes-downtime) echo 3000 ;;
     gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 3000 ;;
     fleet-audit-not-published-note-gives-the-request) echo 3000 ;;
     obtainability-service-port-name-unresolved) echo 3000 ;;
