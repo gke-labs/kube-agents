@@ -749,6 +749,27 @@ kubectl exec hindsight-postgresql-0 -n kubeagents-system -- sh -c '
 Back up the volume before the steps below when a rollback has to be exact: the extension update
 has no undo, and the end of this section says what a return to the earlier image meets.
 
+A copy of the volume is the exact one: a `VolumeSnapshot` of the claim
+`data-hindsight-postgresql-0`, on a cluster with a snapshot class. An install with
+`enable_gke_backup_plan = true` already has a backup of the volume. To go back, replace the claim
+with one made from the copy while the StatefulSet has no replica.
+
+A dump of the database to a file on your machine is the other way. It is not a copy of the volume:
+it holds the data, and a restore takes the extension version of the image that restores it:
+
+```bash
+kubectl exec hindsight-postgresql-0 -n kubeagents-system -- sh -c '
+  pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > hindsight.dump
+```
+
+To restore the dump, run this while nothing writes to the database. It puts back each object of
+the dump and does not remove a table made after the dump:
+
+```bash
+kubectl exec -i hindsight-postgresql-0 -n kubeagents-system -- sh -c '
+  pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' < hindsight.dump
+```
+
 The `vector` line shows the extension version that the database was created or last updated with,
 which can be older than the one in the image. When the upgrade row names a newer version, update
 the extension:
