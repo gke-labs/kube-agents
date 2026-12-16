@@ -234,7 +234,7 @@ func StartGatewayProxyWith(gateway string, log *slog.Logger, opts GatewayProxyOp
 		tm := &callTiming{start: time.Now()}
 		defer tm.log(log, r.URL.Path)
 		ctx = context.WithValue(ctx, timingKey{}, tm)
-		rp.ServeHTTP(w, r.WithContext(ctx))
+		rp.ServeHTTP(&headerFlusher{ResponseWriter: w}, r.WithContext(ctx))
 	})
 	srv := &http.Server{
 		Handler:           mux,
@@ -296,3 +296,25 @@ func (b *cappedBody) Read(p []byte) (int, error) {
 }
 
 func (b *cappedBody) Close() error { return b.r.Close() }
+
+// headerFlusher sends a generation answer's status line and headers the
+// moment ReverseProxy writes them, before it reads the body. ReverseProxy
+// leaves that first flush to a timer goroutine, so when the answer check
+// (gatewayproxy_answercheck.go) fails the first read, the response could be
+// aborted with the headers still buffered: the harness then saw the
+// connection close before any answer, a plain EOF, rather than an answer
+// broken mid-stream, the unexpected EOF the check means to give (#10003).
+type headerFlusher struct {
+	http.ResponseWriter
+}
+
+func (h *headerFlusher) WriteHeader(code int) {
+	h.ResponseWriter.WriteHeader(code)
+	if code >= http.StatusOK {
+		_ = http.NewResponseController(h.ResponseWriter).Flush()
+	}
+}
+
+// Unwrap lets http.NewResponseController reach the server's writer, as
+// ReverseProxy's own flushes do.
+func (h *headerFlusher) Unwrap() http.ResponseWriter { return h.ResponseWriter }

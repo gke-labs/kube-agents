@@ -1,6 +1,7 @@
 package workeradapter
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -57,12 +58,9 @@ func TestAnAnswerThatEndsBadlyBreaksTheConnection(t *testing.T) {
 			}
 			resp, err := http.Post(p.URL+"/v1beta/models/m:"+method, "application/json", strings.NewReader("{}"))
 			if err != nil {
-				// A break before any of the answer was sent fails the call
-				// itself, which is broken too.
-				if !tc.broken {
-					t.Fatal(err)
-				}
-				return
+				// The headers go out before the body is read
+				// (headerFlusher), so even a broken answer gets a response.
+				t.Fatal(err)
 			}
 			defer resp.Body.Close()
 			b, err := io.ReadAll(resp.Body)
@@ -74,6 +72,41 @@ func TestAnAnswerThatEndsBadlyBreaksTheConnection(t *testing.T) {
 			}
 			if err != nil || string(b) != tc.body {
 				t.Errorf("read %q, err %v; want the answer byte for byte and a clean end", b, err)
+			}
+		})
+	}
+}
+
+// TestABrokenAnswerIsBrokenAfterItsHeaders: an answer the check fails on its
+// first read still reaches the harness as a response whose body breaks (an
+// unexpected EOF), never as a connection closed before any response (a
+// plain EOF), which a client may read as a call that never got through.
+// ReverseProxy flushes the headers from a timer goroutine, which lost that
+// race about once in 300 calls (#10003); the proxy now flushes them before
+// the body is read. Many calls, since the race was rare.
+func TestABrokenAnswerIsBrokenAfterItsHeaders(t *testing.T) {
+	for name, body := range map[string]string{
+		"cut before the finish": sseChunk,
+		"error object":          sseChunk + "data: {\"error\":{\"code\":500,\"message\":\"x\"}}\n\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, body)
+			}))
+			t.Cleanup(up.Close)
+			p := startProxyFor(t, up.URL)
+			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+			for i := range 1000 {
+				resp, err := client.Post(p.URL+"/v1beta/models/m:streamGenerateContent?alt=sse", "application/json", strings.NewReader("{}"))
+				if err != nil {
+					t.Fatalf("call %d: %v; want a response whose body breaks", i, err)
+				}
+				_, err = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("call %d: body read ended in %v; want an unexpected EOF", i, err)
+				}
 			}
 		})
 	}
