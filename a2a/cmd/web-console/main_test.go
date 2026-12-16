@@ -2972,3 +2972,219 @@ console.log(JSON.stringify({
 		t.Errorf("renderAlertsEmptyStateHtml output checks = %s, want %s", got, want)
 	}
 }
+
+func TestPageAgentDefinitionsMergesProfilesAndSeenSpecialists(t *testing.T) {
+	script := `const makeInput = id => {
+  const listeners = {};
+  return {
+    id, value: "", selectionStart: 0,
+    setSelectionRange(s) { this.selectionStart = s; },
+    focus() {},
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    fire(ev, e = {}) { (listeners[ev] || []).forEach(fn => fn(e)); },
+  };
+};
+const promptInput = makeInput("prompt-input");
+const centreAc = { hidden: true, innerHTML: "", addEventListener() {}, querySelector() { return null; } };
+const elems = {
+  "prompt-input": promptInput,
+  "centre-ac": centreAc,
+  "roster-default": { innerHTML: "" },
+  "roster-specialists": { innerHTML: "" },
+  "side-title": { innerText: "" },
+  "side-sub": { innerText: "" },
+};
+const $ = id => elems[id] || null;
+const inflight = {};
+const channelPosts = { alerts: [], scheduled: [] };
+let lastInsights = { cluster: { name: "prod-a" } };
+let paneToken = 0;
+const pane = { mode: "closed", id: "" };
+const openSide = mode => { pane.mode = mode; };
+const renderFeed = () => {};
+const renderScopeSection = () => {};
+const formatStatusWithTimer = () => "Working";
+const activeId = "t1", view = "thread", sessionSkills = {};
+const findThread = () => ({ id: "t1" });
+const isLocalSlashCommand = () => false;
+const updateComposer = () => {};
+const syncComposerButton = () => {};
+const SLASH_COMMANDS = [], SKILL_CATALOG = [], SKILL_CATEGORIES = {};
+let envPayload = { agent_profiles: [] };
+let fetchCalls = 0;
+const fetch = async url => {
+  if (url === "/api/environment") fetchCalls++;
+  return { ok: true, status: 200, statusText: "OK", text: async () => JSON.stringify(envPayload) };
+};
+` + pageJS(t,
+		"ENVIRONMENT_POLL_MS",
+		"seenSpecialists",
+		"lastEnvironment",
+		"escapeHtml",
+		"readBody",
+		"insideCodeFence",
+		"fetchEnvironment",
+		"getAgentDefinitions",
+		"renderRoster",
+		"openRoster",
+		"wireAutocomplete",
+	) + `
+(async () => {
+  // 1. Null and empty agent_profiles fallback cleanly to the four built-in entries.
+  const emptyHandles = getAgentDefinitions().map(a => a.handle);
+  lastEnvironment = { agent_profiles: [] };
+  const zeroHandles = getAgentDefinitions().map(a => a.handle);
+
+  // 2. Deployed AgentProfiles merge without duplicating hardcoded handles, and
+  // seenSpecialists enriches task status while keeping the AgentProfile description.
+  envPayload = {
+    agent_profiles: [
+      { name: "platform", description: "duplicate hardcoded default", ready: true },
+      { name: "cluster-prod-a", description: "duplicate install cluster", ready: true },
+      { name: "event-watcher", description: "duplicate watcher", ready: true },
+      { name: "scheduler", description: "duplicate scheduler", ready: true },
+      { name: "cluster", description: "Generic cluster diagnostics", ready: true },
+      { name: "cluster-prod-b", description: "Pinned cluster diagnostics", cluster: "prod-b", ready: false },
+      { name: "security-auditor", description: "Audits RBAC and NetworkPolicies", ready: true },
+      { name: "security-auditor", description: "duplicate profile entry", ready: true },
+      { name: "tse", description: "GKE Support diagnostics", ready: true },
+    ],
+  };
+  seenSpecialists.set("security-auditor", { count: 2, lastTask: "task-7", lastStatus: "in_progress" });
+  seenSpecialists.set("db-triage", { count: 1, lastTask: "task-9", lastStatus: "completed" });
+
+  // openRoster calls fetchEnvironment() and refreshes the open roster when it resolves.
+  openRoster();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const defs = getAgentDefinitions();
+  const byHandle = Object.fromEntries(defs.map(a => [a.handle, a]));
+
+  wireAutocomplete(promptInput, "centre-ac", () => {});
+  promptInput.value = "@sec";
+  promptInput.selectionStart = 4;
+  promptInput.fire("input");
+  const acSecHtml = centreAc.innerHTML;
+
+  promptInput.value = "@prod-b";
+  promptInput.selectionStart = 7;
+  promptInput.fire("input");
+  const acPinnedHtml = centreAc.innerHTML;
+
+  console.log(JSON.stringify({
+    pollMs: ENVIRONMENT_POLL_MS,
+    emptyHandles,
+    zeroHandles,
+    handles: defs.map(a => a.handle),
+    fetchCalls,
+    secRole: byHandle["@security-auditor"].role,
+    secBusy: byHandle["@security-auditor"].busy,
+    secStatus: byHandle["@security-auditor"].statusText,
+    pinnedName: byHandle["@cluster-prod-b"].name,
+    pinnedReady: byHandle["@cluster-prod-b"].ready,
+    pinnedStatus: byHandle["@cluster-prod-b"].statusText,
+    dbRole: byHandle["@db-triage"].role,
+    rosterHasTse: elems["roster-specialists"].innerHTML.includes("@tse") && elems["roster-specialists"].innerHTML.includes("GKE Support diagnostics"),
+    rosterShowsWorkingForSec: elems["roster-specialists"].innerHTML.includes("Working") && elems["roster-specialists"].innerHTML.includes("badge-amber"),
+    rosterShowsPendingForUnpublished: elems["roster-specialists"].innerHTML.includes("Pending") && elems["roster-specialists"].innerHTML.includes("badge-grey"),
+    acSecMatches: acSecHtml.includes("@security-auditor") && acSecHtml.includes("Audits RBAC and NetworkPolicies") && acSecHtml.includes("working"),
+    acPinnedMatches: acPinnedHtml.includes("@cluster-prod-b") && acPinnedHtml.includes("pending"),
+  }));
+})();`
+	var got struct {
+		PollMs                           int      `json:"pollMs"`
+		EmptyHandles                     []string `json:"emptyHandles"`
+		ZeroHandles                      []string `json:"zeroHandles"`
+		Handles                          []string `json:"handles"`
+		FetchCalls                       int      `json:"fetchCalls"`
+		SecRole                          string   `json:"secRole"`
+		SecBusy                          bool     `json:"secBusy"`
+		SecStatus                        string   `json:"secStatus"`
+		PinnedName                       string   `json:"pinnedName"`
+		PinnedReady                      bool     `json:"pinnedReady"`
+		PinnedStatus                     string   `json:"pinnedStatus"`
+		DbRole                           string   `json:"dbRole"`
+		RosterHasTse                     bool     `json:"rosterHasTse"`
+		RosterShowsWorkingForSec         bool     `json:"rosterShowsWorkingForSec"`
+		RosterShowsPendingForUnpublished bool     `json:"rosterShowsPendingForUnpublished"`
+		AcSecMatches                     bool     `json:"acSecMatches"`
+		AcPinnedMatches                  bool     `json:"acPinnedMatches"`
+	}
+	raw := runPageJS(t, script)
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("decode %q: %v", raw, err)
+	}
+	wantEmpty := []string{"@platform", "@cluster-prod-a", "@event-watcher", "@scheduler"}
+	if !slices.Equal(got.EmptyHandles, wantEmpty) || !slices.Equal(got.ZeroHandles, wantEmpty) {
+		t.Errorf("empty fallback handles = %v / %v, want %v", got.EmptyHandles, got.ZeroHandles, wantEmpty)
+	}
+	wantHandles := []string{
+		"@platform", "@cluster-prod-a", "@event-watcher", "@scheduler",
+		"@cluster", "@cluster-prod-b", "@security-auditor", "@tse", "@db-triage",
+	}
+	if !slices.Equal(got.Handles, wantHandles) {
+		t.Errorf("merged handles = %v, want %v", got.Handles, wantHandles)
+	}
+	if got.PollMs != 60000 || got.FetchCalls != 1 {
+		t.Errorf("pollMs=%d fetchCalls=%d, want 60000 and 1", got.PollMs, got.FetchCalls)
+	}
+	if got.SecRole != "Audits RBAC and NetworkPolicies" || !got.SecBusy || got.SecStatus != "Last task task-7 (in_progress)" {
+		t.Errorf("security-auditor merged = role=%q busy=%v status=%q", got.SecRole, got.SecBusy, got.SecStatus)
+	}
+	if got.PinnedName != "cluster-prod-b (prod-b)" || got.PinnedReady || got.PinnedStatus != "AgentProfile · pinned to prod-b · card pending" {
+		t.Errorf("pinned profile = name=%q ready=%v status=%q", got.PinnedName, got.PinnedReady, got.PinnedStatus)
+	}
+	if got.DbRole != "Kanban specialist (1 report)" {
+		t.Errorf("db-triage role = %q", got.DbRole)
+	}
+	if !got.RosterHasTse || !got.RosterShowsWorkingForSec || !got.RosterShowsPendingForUnpublished || !got.AcSecMatches || !got.AcPinnedMatches {
+		t.Errorf("roster/autocomplete flags = %+v", got)
+	}
+	if !strings.Contains(pageSource(t), "setInterval(fetchEnvironment, ENVIRONMENT_POLL_MS);") {
+		t.Errorf("index.html does not schedule periodic fetchEnvironment polling")
+	}
+}
+
+func TestPageFeedbackContextOmitsAgentProfiles(t *testing.T) {
+	script := `const CHANNEL_NAMES = ["alerts", "scheduled"];
+const channelPosts = { alerts: [], scheduled: [] };
+const sessionSkills = {}, bgWork = {};
+const view = "thread", activeId = "t1", pane = { mode: "closed", id: "" };
+const lastInsights = { model: { name: "gemini-4-argon", provider: "gemini" }, cluster: { name: "acme-secret-cluster", location: "us-central1" } };
+const lastRelease = null;
+const releaseText = () => "0.60.0";
+const fmtDate = s => s || "unknown";
+const browserFamily = () => "Chrome 130 on Linux";
+const $ = () => ({ innerText: "Connected" });
+const navigator = { userAgent: "" };
+` + pageJS(t,
+		"seenSpecialists",
+		"lastEnvironment",
+		"knownClusterAgents",
+		"feedbackContextMarkdown",
+	) + `
+lastEnvironment = {
+  versions: { kubernetes: "v1.33.4", platform: "linux/amd64", helm_revision: "2", hermes: "2026.9.14", image_tag: "0.60.0", chart_version: "0.60.0" },
+  install: { installed_at: "2026-10-06", last_rollout_at: "2026-10-07", phase: "Ready", generation: 2, helm_release: "acme-internal-rel", argocd_app: "acme-argo-app" },
+  counts: { nodes: 4, namespaces: 9, deployments: 12, statefulsets: 1, daemonsets: 5, cronjobs: 2, pods: 38 },
+  unavailable: { agent_profiles: "agentprofiles: HTTP 403" },
+  agent_profiles: [
+    { name: "acme-sec-auditor", description: "Audits acme-corp Vault policies", cluster: "acme-pci-cluster", ready: true },
+  ],
+};
+console.log(feedbackContextMarkdown());`
+	md := runPageJS(t, script)
+	for _, decoy := range []string{"acme-sec-auditor", "acme-corp", "Vault", "acme-pci-cluster", "acme-secret-cluster", "acme-internal-rel", "acme-argo-app"} {
+		if strings.Contains(md, decoy) {
+			t.Errorf("feedbackContextMarkdown leaked %q:\n%s", decoy, md)
+		}
+	}
+	for _, want := range []string{
+		"Nodes: 4 · Namespaces: 9",
+		"- Not readable by the console: agent_profiles",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("feedbackContextMarkdown missing %q:\n%s", want, md)
+		}
+	}
+}

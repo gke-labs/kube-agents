@@ -14,7 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// GET /api/environment: the install, in numbers and versions only.
+// GET /api/environment: the install, in numbers and versions, plus deployed
+// AgentProfile definitions for @-mention autocomplete and the Agents drawer.
 //
 // A feedback report needs to say what kind of environment the console ran
 // in without naming the customer's resources. So this route returns
@@ -23,15 +24,17 @@ limitations under the License.
 // namespaces, workloads, pods), and the PlatformAgent's status.usage block
 // (usage.go: counters, proposal origins, the broker's tool vocabulary,
 // totals, the interface words and the two last-active timestamps, nothing
-// else). It never returns the name of the customer's
-// cluster, project, namespaces or workloads. The one exception is the
-// install block's ownership fields: the kube-agents Helm release, the
-// namespace it was installed into, and the Argo CD Application that owns it,
-// which the upgrade dialog needs to print a command that works. Counts come from
-// list calls whose items are discarded here, read with the console's own
-// service account, which the chart grants list on those kinds and get on the
-// PlatformAgent. Where a read is refused the field is left empty and the
-// response says so, so an install without the RBAC still answers.
+// else). For feedback reports, feedbackContextMarkdown() in index.html picks
+// only those anonymized fields. Two blocks carry install-local names for the
+// console UI itself and are omitted from feedback reports: the install block's
+// ownership fields (Helm release, release namespace, owning Argo CD
+// Application) for the upgrade dialog, and agent_profiles (prompt-accepting
+// AgentProfile resources in POD_NAMESPACE) for @-mention suggestions and the
+// Agents drawer. Counts come from list calls whose items are discarded here,
+// read with the console's own service account, which the chart grants list on
+// those kinds, get/list on AgentProfiles, and get/patch on the PlatformAgent.
+// Where a read is refused the field is left empty and the response says so,
+// so an install without the RBAC still answers.
 
 package main
 
@@ -47,6 +50,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const (
@@ -82,6 +86,25 @@ const (
 	// label; its value is "<app>:<group>/<kind>:<namespace>/<name>".
 	argoCDTrackingAnnotation = "argocd.argoproj.io/tracking-id"
 	replicaSetsAPIPath       = "/apis/apps/v1/namespaces/%s/replicasets"
+	agentProfilesAPIPath     = "/apis/kubeagents.x-k8s.io/v1alpha1/namespaces/%s/agentprofiles"
+	listLimitQueryFmt        = "?limit=%d"
+
+	// agentProfileListLimit bounds how many AgentProfile definitions one
+	// environment refresh requests and returns; agentProfileMaxDescRunes bounds
+	// each single-line routing blurb sent to the browser.
+	agentProfileListLimit          = 200
+	agentProfileMaxDescRunes       = 240
+	agentProfileEllipsis           = "…"
+	singleSpace                    = " "
+	agentProfileCardCondition      = "CardPublished"
+	conditionStatusTrue            = "True"
+	unavailableKubernetesKey       = "kubernetes"
+	unavailableInstallKey          = "install"
+	unavailableUsageKey            = "usage"
+	unavailableAgentProfilesKey    = "agent_profiles"
+	agentProfilesUnavailablePrefix = "agentprofiles: "
+	noServiceAccountReason         = "no service account token is mounted; the chart grants one when webConsole.environment.enabled is true"
+	podNamespaceUnsetReason        = envPodNamespace + " is not set"
 
 	// The kube-agents Deployments whose newest ReplicaSet dates the last
 	// upgrade, by how the chart and operator name them: the operator is
@@ -159,6 +182,13 @@ type environmentInstall struct {
 	ArgoCDApp        string `json:"argocd_app,omitempty"`
 }
 
+type environmentAgentProfile struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Cluster     string `json:"cluster,omitempty"`
+	Ready       bool   `json:"ready"`
+}
+
 type environmentResponse struct {
 	Versions environmentVersions `json:"versions"`
 	Install  environmentInstall  `json:"install"`
@@ -173,8 +203,13 @@ type environmentResponse struct {
 	// allowlisted fields and the lines the feedback modal pastes. Absent
 	// when the PlatformAgent could not be read or carries no block;
 	// Unavailable names "usage" then.
-	Usage  *usageStatus `json:"usage,omitempty"`
-	ReadAt string       `json:"read_at"`
+	Usage *usageStatus `json:"usage,omitempty"`
+	// AgentProfiles lists the prompt-accepting AgentProfile resources deployed
+	// in POD_NAMESPACE for @-mention autocomplete and the Agents drawer.
+	// Always a JSON array (empty when none exist or when the read fails);
+	// feedbackContextMarkdown() omits it from feedback reports.
+	AgentProfiles []environmentAgentProfile `json:"agent_profiles"`
+	ReadAt        string                    `json:"read_at"`
 }
 
 // installManagedBy reads who owns the install off the PlatformAgent's
@@ -421,9 +456,10 @@ func (s *server) readEnvironment(ctx context.Context) environmentResponse {
 			ImageTag:     s.cfg.ImageTag,
 			HelmRevision: s.cfg.HelmRevision,
 		},
-		Counts:      map[string]int64{},
-		Unavailable: map[string]string{},
-		ReadAt:      time.Now().UTC().Format(time.RFC3339),
+		Counts:        map[string]int64{},
+		Unavailable:   map[string]string{},
+		AgentProfiles: []environmentAgentProfile{},
+		ReadAt:        time.Now().UTC().Format(time.RFC3339),
 	}
 	// Hermes' own version, from the health route the console already trusts.
 	var health struct {
@@ -439,8 +475,9 @@ func (s *server) readEnvironment(ctx context.Context) environmentResponse {
 
 	k := s.kube
 	if k == nil {
-		out.Unavailable["kubernetes"] = "no service account token is mounted; the chart grants one when webConsole.environment.enabled is true"
-		out.Unavailable["usage"] = out.Unavailable["kubernetes"]
+		out.Unavailable[unavailableKubernetesKey] = noServiceAccountReason
+		out.Unavailable[unavailableUsageKey] = noServiceAccountReason
+		out.Unavailable[unavailableAgentProfilesKey] = noServiceAccountReason
 		return out
 	}
 	var ver struct {
@@ -471,8 +508,9 @@ func (s *server) readEnvironment(ctx context.Context) environmentResponse {
 	}
 	ns := s.cfg.PodNamespace
 	if ns == "" {
-		out.Unavailable["install"] = envPodNamespace + " is not set"
-		out.Unavailable["usage"] = envPodNamespace + " is not set"
+		out.Unavailable[unavailableInstallKey] = podNamespaceUnsetReason
+		out.Unavailable[unavailableUsageKey] = podNamespaceUnsetReason
+		out.Unavailable[unavailableAgentProfilesKey] = podNamespaceUnsetReason
 		return out
 	}
 	var pa struct {
@@ -537,8 +575,88 @@ func (s *server) readEnvironment(ctx context.Context) environmentResponse {
 			out.Install.LastRolloutAt = stamps[len(stamps)-1]
 		}
 	}
+	if profiles, err := readAgentProfiles(ctx, k, ns); err != nil {
+		out.Unavailable[unavailableAgentProfilesKey] = agentProfilesUnavailablePrefix + err.Error()
+	} else {
+		out.AgentProfiles = profiles
+	}
 	if len(out.Unavailable) == 0 {
 		out.Unavailable = nil
 	}
 	return out
+}
+
+// singleLineDescription collapses runs of whitespace onto one line and caps
+// the result at agentProfileMaxDescRunes runes.
+func singleLineDescription(raw string) string {
+	desc := strings.Join(strings.Fields(raw), singleSpace)
+	runes := []rune(desc)
+	if len(runes) <= agentProfileMaxDescRunes {
+		return desc
+	}
+	trimmed := strings.TrimRightFunc(string(runes[:agentProfileMaxDescRunes-1]), unicode.IsSpace)
+	return trimmed + agentProfileEllipsis
+}
+
+// readAgentProfiles lists prompt-accepting AgentProfile objects in ns, sorted
+// by name and bounded to agentProfileListLimit entries. Terminating profiles
+// and script-only runners (spec.scriptsOnly) are skipped because they refuse
+// chat and delegation prompts.
+func readAgentProfiles(ctx context.Context, k *kubeClient, ns string) ([]environmentAgentProfile, error) {
+	var raw struct {
+		Items []struct {
+			Metadata struct {
+				Name              string `json:"name"`
+				DeletionTimestamp string `json:"deletionTimestamp"`
+			} `json:"metadata"`
+			Spec struct {
+				Description string `json:"description"`
+				ScriptsOnly bool   `json:"scriptsOnly"`
+				ClusterRef  *struct {
+					Cluster string `json:"cluster"`
+				} `json:"clusterRef"`
+			} `json:"spec"`
+			Status struct {
+				Conditions []struct {
+					Type   string `json:"type"`
+					Status string `json:"status"`
+				} `json:"conditions"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	path := fmt.Sprintf(agentProfilesAPIPath, ns) + fmt.Sprintf(listLimitQueryFmt, agentProfileListLimit)
+	if err := k.get(ctx, path, &raw); err != nil {
+		return []environmentAgentProfile{}, err
+	}
+	profiles := []environmentAgentProfile{}
+	for _, item := range raw.Items {
+		name := strings.TrimSpace(item.Metadata.Name)
+		if name == "" || strings.TrimSpace(item.Metadata.DeletionTimestamp) != "" || item.Spec.ScriptsOnly {
+			continue
+		}
+		var cluster string
+		if item.Spec.ClusterRef != nil {
+			cluster = strings.TrimSpace(item.Spec.ClusterRef.Cluster)
+		}
+		ready := false
+		for _, cond := range item.Status.Conditions {
+			if cond.Type == agentProfileCardCondition && cond.Status == conditionStatusTrue {
+				ready = true
+				break
+			}
+		}
+		profiles = append(profiles, environmentAgentProfile{
+			Name:        name,
+			Description: singleLineDescription(item.Spec.Description),
+			Cluster:     cluster,
+			Ready:       ready,
+		})
+	}
+	sort.Slice(profiles, func(i, j int) bool {
+		return profiles[i].Name < profiles[j].Name
+	})
+	if len(profiles) > agentProfileListLimit {
+		profiles = profiles[:agentProfileListLimit]
+	}
+	return profiles, nil
 }

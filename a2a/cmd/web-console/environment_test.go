@@ -23,8 +23,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // fakeKubeAPI answers the reads /api/environment makes. Every list carries
@@ -383,5 +385,167 @@ func TestEnvironmentNamesUsageWhenThePlatformAgentReadFails(t *testing.T) {
 	got := decode[environmentResponse](t, serve(s.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/environment", nil)))
 	if got.Usage != nil || !strings.Contains(got.Unavailable["usage"], "HTTP 403") || !strings.Contains(got.Unavailable["install"], "HTTP 403") {
 		t.Errorf("usage = %+v, unavailable = %v", got.Usage, got.Unavailable)
+	}
+}
+
+func TestEnvironmentDiscoversAndFiltersAgentProfiles(t *testing.T) {
+	longDesc := strings.Repeat("αβγ ", 80)
+	var gotLimit string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentTypeJSON)
+		switch r.URL.Path {
+		case fmt.Sprintf(agentProfilesAPIPath, "kubeagents-system"):
+			gotLimit = r.URL.Query().Get("limit")
+			fmt.Fprintf(w, `{"items":[
+				{"metadata":{"name":"tse"},"spec":{"description":"GKE Support\n  specialist\tfor runtime diagnostics"},"status":{"conditions":[{"type":"IdentityReady","status":"True"},{"type":"CardPublished","status":"True"}]}},
+				{"metadata":{"name":"helpers"},"spec":{"description":"Deterministic helper-script runner","scriptsOnly":true},"status":{"conditions":[{"type":"CardPublished","status":"True"}]}},
+				{"metadata":{"name":"terminating-profile","deletionTimestamp":"2026-10-09T10:00:00Z"},"spec":{"description":"Going away"},"status":{"conditions":[{"type":"CardPublished","status":"True"}]}},
+				{"metadata":{"name":"cluster-prod-b"},"spec":{"description":"Pinned cluster specialist","clusterRef":{"projectId":"secret-customer-proj","cluster":"prod-b","location":"us-central1"}},"status":{"conditions":[{"type":"CardPublished","status":"False"}]}},
+				{"metadata":{"name":"auditor-long"},"spec":{"description":%s},"status":{}}
+			]}`, strconv.Quote(longDesc))
+		case fmt.Sprintf(platformAgentsAPIPath, "kubeagents-system", "platform-agent"):
+			fmt.Fprint(w, `{"metadata":{"name":"platform-agent","creationTimestamp":"2026-10-06T19:07:47Z","generation":1},"status":{"phase":"Ready"}}`)
+		default:
+			fmt.Fprint(w, `{"metadata":{},"items":[]}`)
+		}
+	}))
+	defer api.Close()
+
+	_, s := setupServer(t)
+	s.cfg.PodNamespace, s.cfg.PlatformAgentName = "kubeagents-system", "platform-agent"
+	s.kube = &kubeClient{base: api.URL, client: api.Client()}
+	rec := serve(s.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/environment", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "secret-customer-proj") {
+		t.Errorf("environment response leaked clusterRef.projectId: %s", body)
+	}
+	if gotLimit != strconv.Itoa(agentProfileListLimit) {
+		t.Errorf("agentprofiles query limit = %q, want %d", gotLimit, agentProfileListLimit)
+	}
+	got := decode[environmentResponse](t, rec)
+	if _, has := got.Unavailable["agent_profiles"]; has {
+		t.Errorf("agent_profiles reported unavailable after 200 read: %v", got.Unavailable)
+	}
+	if len(got.AgentProfiles) != 3 {
+		t.Fatalf("agent_profiles = %+v, want 3 sorted prompt-accepting profiles", got.AgentProfiles)
+	}
+	if got.AgentProfiles[0].Name != "auditor-long" || got.AgentProfiles[0].Ready || got.AgentProfiles[0].Cluster != "" {
+		t.Errorf("profile[0] = %+v", got.AgentProfiles[0])
+	}
+	if n := utf8.RuneCountInString(got.AgentProfiles[0].Description); n != agentProfileMaxDescRunes || !strings.HasSuffix(got.AgentProfiles[0].Description, "…") || strings.ContainsAny(got.AgentProfiles[0].Description, "\n\t") {
+		t.Errorf("profile[0] description runes=%d value=%q", n, got.AgentProfiles[0].Description)
+	}
+	if got.AgentProfiles[1] != (environmentAgentProfile{
+		Name:        "cluster-prod-b",
+		Description: "Pinned cluster specialist",
+		Cluster:     "prod-b",
+		Ready:       false,
+	}) {
+		t.Errorf("profile[1] = %+v", got.AgentProfiles[1])
+	}
+	if got.AgentProfiles[2] != (environmentAgentProfile{
+		Name:        "tse",
+		Description: "GKE Support specialist for runtime diagnostics",
+		Ready:       true,
+	}) {
+		t.Errorf("profile[2] = %+v", got.AgentProfiles[2])
+	}
+}
+
+func TestEnvironmentAgentProfilesBoundsListSize(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentTypeJSON)
+		if r.URL.Path == fmt.Sprintf(agentProfilesAPIPath, "kubeagents-system") {
+			var b strings.Builder
+			b.WriteString(`{"items":[`)
+			total := agentProfileListLimit + 10
+			for i := total - 1; i >= 0; i-- {
+				fmt.Fprintf(&b, `{"metadata":{"name":"p-%03d"},"spec":{"description":"Profile %d"}}`, i, i)
+				if i > 0 {
+					b.WriteString(",")
+				}
+			}
+			b.WriteString(`]}`)
+			fmt.Fprint(w, b.String())
+			return
+		}
+		fmt.Fprint(w, `{"metadata":{},"items":[]}`)
+	}))
+	defer api.Close()
+
+	_, s := setupServer(t)
+	s.cfg.PodNamespace, s.cfg.PlatformAgentName = "kubeagents-system", "platform-agent"
+	s.kube = &kubeClient{base: api.URL, client: api.Client()}
+	got := decode[environmentResponse](t, serve(s.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/environment", nil)))
+	if len(got.AgentProfiles) != agentProfileListLimit {
+		t.Fatalf("len(agent_profiles) = %d, want %d", len(got.AgentProfiles), agentProfileListLimit)
+	}
+	if got.AgentProfiles[0].Name != "p-000" || got.AgentProfiles[agentProfileListLimit-1].Name != fmt.Sprintf("p-%03d", agentProfileListLimit-1) {
+		t.Errorf("sorted bounds = %q..%q", got.AgentProfiles[0].Name, got.AgentProfiles[len(got.AgentProfiles)-1].Name)
+	}
+}
+
+func TestEnvironmentAgentProfilesFallbackOnRBACAndMissingToken(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentTypeJSON)
+		switch r.URL.Path {
+		case "/version":
+			fmt.Fprint(w, `{"major":"1","minor":"33","gitVersion":"v1.33.4","platform":"linux/amd64"}`)
+		case fmt.Sprintf(platformAgentsAPIPath, "kubeagents-system", "platform-agent"):
+			fmt.Fprint(w, `{"metadata":{"name":"platform-agent"},"status":{"phase":"Ready"}}`)
+		case fmt.Sprintf(agentProfilesAPIPath, "kubeagents-system"):
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"message":"agentprofiles.kubeagents.x-k8s.io is forbidden"}`)
+		default:
+			fmt.Fprint(w, `{"metadata":{},"items":[]}`)
+		}
+	}))
+	defer api.Close()
+
+	// HTTP 403 on agentprofiles degrades to "agent_profiles": [] and records unavailable["agent_profiles"].
+	_, s := setupServer(t)
+	s.cfg.PodNamespace, s.cfg.PlatformAgentName = "kubeagents-system", "platform-agent"
+	s.kube = &kubeClient{base: api.URL, client: api.Client()}
+	rec := serve(s.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/environment", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"agent_profiles":[]`) {
+		t.Errorf("403 response did not serialize empty agent_profiles array: %s", rec.Body.String())
+	}
+	got := decode[environmentResponse](t, rec)
+	if len(got.AgentProfiles) != 0 || !strings.Contains(got.Unavailable["agent_profiles"], "HTTP 403") {
+		t.Errorf("403 fallback: profiles=%+v unavailable=%v", got.AgentProfiles, got.Unavailable)
+	}
+	if got.Install.Phase != "Ready" || got.Versions.Kubernetes != "v1.33.4" {
+		t.Errorf("other environment fields broke on 403: install=%+v versions=%+v", got.Install, got.Versions)
+	}
+
+	// Missing ServiceAccount token degrades to "agent_profiles": [] and unavailable["agent_profiles"].
+	_, sNoToken := setupServer(t)
+	sNoToken.kube = nil
+	recNoToken := serve(sNoToken.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/environment", nil))
+	if !strings.Contains(recNoToken.Body.String(), `"agent_profiles":[]`) {
+		t.Errorf("no-token response did not serialize empty agent_profiles array: %s", recNoToken.Body.String())
+	}
+	gotNoToken := decode[environmentResponse](t, recNoToken)
+	if len(gotNoToken.AgentProfiles) != 0 || gotNoToken.Unavailable["agent_profiles"] == "" {
+		t.Errorf("no-token fallback: profiles=%+v unavailable=%v", gotNoToken.AgentProfiles, gotNoToken.Unavailable)
+	}
+
+	// Unset POD_NAMESPACE degrades to "agent_profiles": [] and unavailable["agent_profiles"].
+	_, sNoNS := setupServer(t)
+	sNoNS.cfg.PodNamespace = ""
+	sNoNS.kube = &kubeClient{base: api.URL, client: api.Client()}
+	recNoNS := serve(sNoNS.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/environment", nil))
+	if !strings.Contains(recNoNS.Body.String(), `"agent_profiles":[]`) {
+		t.Errorf("no-namespace response did not serialize empty agent_profiles array: %s", recNoNS.Body.String())
+	}
+	gotNoNS := decode[environmentResponse](t, recNoNS)
+	if len(gotNoNS.AgentProfiles) != 0 || gotNoNS.Unavailable["agent_profiles"] == "" {
+		t.Errorf("no-namespace fallback: profiles=%+v unavailable=%v", gotNoNS.AgentProfiles, gotNoNS.Unavailable)
 	}
 }

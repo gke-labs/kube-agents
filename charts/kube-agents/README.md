@@ -756,7 +756,8 @@ composition fills them from the IAM module, and the console never reads IAM
 itself. The console runs as its own ServiceAccount, `<platformAgent.name>-web-console`,
 which also carries its bus identity. With `webConsole.environment.enabled` (the default) the chart also
 binds it to a ClusterRole that lists nodes,
-namespaces, pods and workloads, and a namespaced Role that lists ReplicaSets and
+namespaces, pods and workloads, and a namespaced Role that lists ReplicaSets,
+gets/lists `AgentProfile` resources (for `@`-mention autocomplete and the Agents drawer), and
 gets/patches the `PlatformAgent` resource (for repository topology, preferred
 model annotations, applied PR annotations, and the `status.usage` block behind
 the banner's totals and the feedback attachment). `webConsole.resources` is

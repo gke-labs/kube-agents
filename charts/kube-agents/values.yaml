@@ -2662,11 +2662,14 @@ webConsole:
   # last-rollout dates, and counts of nodes, namespaces, pods and controllers
   # for feedback reports, the PlatformAgent's status.usage block (counters,
   # top tools and token totals, for the feedback attachment and the banner's
-  # since-install figures), plus reading and patching the PlatformAgent
+  # since-install figures), deployed prompt-accepting AgentProfile resources
+  # in the install namespace (for @-mention suggestions and the Agents drawer,
+  # omitted from feedback reports), plus reading and patching the PlatformAgent
   # resource for repository topology, preferred model annotations, and applied
-  # PR annotations. Needs a service account with list on those kinds and
-  # get/patch on the PlatformAgent, which the chart creates. The console
-  # discards the listed items; the only names GET /api/environment returns are
+  # PR annotations. Needs a service account with list on those kinds, get/list
+  # on AgentProfiles, and get/patch on the PlatformAgent, which the chart
+  # creates. The console discards the counted list items; the only names
+  # GET /api/environment returns are the install's AgentProfile entries and
   # the kube-agents Helm release, its namespace and the owning Argo CD
   # Application.
   environment:
