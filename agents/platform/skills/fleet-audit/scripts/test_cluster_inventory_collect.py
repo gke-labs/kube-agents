@@ -761,6 +761,35 @@ class ProfileRecord(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertIsNone(exact.fullmatch(" ".join(argv)))
 
+    def test_the_roster_is_the_onboarding_streams(self):
+        import audit_report  # noqa: PLC0415
+        self.assertEqual(cic.ROSTER, audit_report.AUDITS[cic.MANIFEST_AUDIT].checks)
+        self.assertEqual(set(cic.CHECK_READS), set(cic.ROSTER))
+        self.assertLessEqual(
+            {cic.DOCUMENT_CRITICAL, cic.DOCUMENT_MAJOR, cic.DOCUMENT_MINOR}, set(audit_report.SEVERITIES)
+        )
+
+    def test_audit_report_drafts_a_valid_document_from_the_merge(self):
+        """The merge is a collector manifest audit_report takes: `draft`
+        (`assemble --manifest-file`) builds a document the validator passes
+        once each recommendation is filled, a failed child a skipped cluster."""
+        import audit_report  # noqa: PLC0415
+        reads = {}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            meta = cic.collect_cluster_inventory(PROJECT, LOCATION, CLUSTER, run=FakeRun(fail_kinds={"resourcequotas"}), reads=reads)
+        line = cic.seal_record(cic.inventory_record(meta, cic.check_coverage(reads)))
+        manifest = cic.merge_records([(TARGET, line), (f"{PROJECT}/{LOCATION}/gone", "")])
+        document = audit_report.draft_findings(manifest, cic.MANIFEST_AUDIT)
+        [cluster] = document["scope"]["clusters"]
+        self.assertEqual(cluster["name"], TARGET)
+        self.assertNotIn("no-resourcequota", [c["check"] for c in cluster["checks_run"]])
+        self.assertIn("no-resourcequota", cluster["limitations"])
+        self.assertEqual(document["scope"]["skipped"], [{"cluster": f"{PROJECT}/{LOCATION}/gone", "reason": "the child's result carried no record"}])
+        self.assertTrue(document["findings"])
+        for finding in document["findings"]:
+            finding["recommendation"] = {"action": "Fix it.", "rationale": "B 2 x L 1 x (2 + 2) x C 0.9 = 7", "risk": "Low."}
+        audit_report.validate_findings(document, cic.MANIFEST_AUDIT)
+
     def test_merge_records_takes_no_other_flag_and_only_target_file_pairs(self):
         for argv in (
             ["--merge-records", f"{TARGET}=f", "--project", PROJECT],

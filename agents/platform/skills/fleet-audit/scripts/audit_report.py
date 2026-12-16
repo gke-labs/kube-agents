@@ -247,6 +247,14 @@ class AuditSpec(NamedTuple):
     derived: tuple[str, ...] = ()
     scopes: tuple[tuple[str, tuple[str, ...]], ...] = ()
     declarable: tuple[str, ...] = ()
+    # Whether the stream runs as a Hermes cron watchdog in
+    # agents/platform/cron/jobs.json. False for a stream only the fleet-audit
+    # profile runs (`onboarding`, #5623), which has no watchdog: the catalogue
+    # tests about the cron roster itself skip it, and every other test holds
+    # it like any stream. `test_hermes_cron_is_the_watchdog_roster` holds the
+    # field both ways. When Hermes cron retires, this field and those tests go
+    # together.
+    hermes_cron: bool = True
 
 
 # The audit streams allowed to own a ledger. An id not listed here is rejected
@@ -255,7 +263,8 @@ class AuditSpec(NamedTuple):
 # The human names mirror the `name` of the matching watchdog in
 # agents/platform/cron/jobs.json — this profile's own roster, which holds every
 # live governance schedule. Keep the two in step so the issue title and the
-# cron catalogue name the same thing.
+# cron catalogue name the same thing. A stream with `hermes_cron=False` has no
+# watchdog there and mirrors nothing.
 AUDITS: dict[str, AuditSpec] = {
     "compliance-audit": AuditSpec(
         "Security & RBAC Posture Audit",
@@ -686,6 +695,30 @@ AUDITS: dict[str, AuditSpec] = {
             "upgrade-log-volume-rose",
         ),
     ),
+    # The onboarding report (#5623): the fleet-audit profile's first-boot run,
+    # each cluster's inventory collected by a `cluster` child
+    # (`cluster_inventory_collect.py --record`) and merged by the parent
+    # (`--merge-records`), which prints this stream's collector manifest. The
+    # roster is the Hermes inventory SOP's own slugs (the collector's ROSTER);
+    # the checks the first-run audits own are not reported here under any
+    # slug. No Hermes watchdog: the profile runs it, once, on first boot.
+    "onboarding": AuditSpec(
+        "Cluster Inventory (Onboarding)",
+        "onboarding_audit_sop.md",
+        (
+            "probes-startup",
+            "no-resourcequota",
+            "readonly-root-fs",
+            "shielded-nodes",
+            "datapath-provider",
+            "managed-prometheus",
+            "no-autoupgrade",
+            "static-sa-key",
+            "added-capabilities",
+            "no-otel-collector",
+        ),
+        hermes_cron=False,
+    ),
 }
 
 # The streams whose SOP runs a collector, and so the streams whose `finish`
@@ -706,6 +739,7 @@ COLLECTOR_AUDITS = frozenset(
         "gce-compute-fleet-audit",
         "gcp-networking-fabric-audit",
         "obtainability-audit",
+        "onboarding",
         "security-patch-orchestrator",
         "stockout-prevention",
         "upgrade-retrospective",
@@ -1568,6 +1602,14 @@ CHECK_PHRASES = {
     "upgrade-symptom-unclassified": "{object} shows a symptom after the upgrade that matches no known pattern",
     "symptom-predates-upgrade": "{object} was already broken before the upgrade",
     "upgrade-log-volume-rose": "{object} writes far more logs since the upgrade",
+    # Cluster Inventory (Onboarding); its cluster checks share their slugs with
+    # the drift and patch streams, phrased for it in CHECK_PHRASES_BY_AUDIT.
+    "probes-startup": "{object} has no startup probe",
+    "no-resourcequota": "{object} namespace has no ResourceQuota or LimitRange",
+    "readonly-root-fs": "{object} has a writable root filesystem",
+    "static-sa-key": "{object} uses a static Google Cloud key",
+    "added-capabilities": "{object} adds Linux capabilities",
+    "no-otel-collector": "no OpenTelemetry collector is reachable",
 }
 
 # Applied to a pull request the harness itself closed as stale. It is the
@@ -25862,7 +25904,20 @@ def _row_namespace(finding: dict) -> str:
     return namespace
 
 
-def summary_row(finding: dict) -> str:
+# A stream's own phrase for a slug another stream phrases for its own meaning:
+# the onboarding inventory reports a setting that is off where drift reports
+# one that differs from its peers.
+CHECK_PHRASES_BY_AUDIT = {
+    "onboarding": {
+        "shielded-nodes": "Shielded Nodes are off",
+        "managed-prometheus": "Managed Prometheus is off",
+        "datapath-provider": "the cluster is not on Dataplane V2",
+        "no-autoupgrade": "{object} node pool has auto-upgrade off",
+    },
+}
+
+
+def summary_row(finding: dict, audit_id: str | None = None) -> str:
     """One finding as the chat summary lists it: "`critical` seeded-a: control plane is public".
 
     The cluster by its short name, after it the finding's namespace when it has
@@ -25877,7 +25932,8 @@ def summary_row(finding: dict) -> str:
     if namespace:
         where = SUMMARY_ROW_WHERE_NAMESPACE.format(cluster=where, namespace=namespace)
     obj = _object_name(finding)
-    phrase = CHECK_PHRASES.get(str(finding.get("check") or ""), "")
+    check = str(finding.get("check") or "")
+    phrase = CHECK_PHRASES_BY_AUDIT.get(audit_id or "", {}).get(check) or CHECK_PHRASES.get(check, "")
     if PHRASE_OBJECT in phrase:
         phrase = phrase.format(object=obj) if obj else ""
     elif phrase and obj:
@@ -25955,7 +26011,7 @@ def render_no_forge_summary(
     lines = [findings_headline(audit_name(audit_id), findings, len(new_ids), len(resolved_ids), delta_known)]
     ordered = sort_findings(findings)
     shown = _summary_shown(ordered) if stored else ordered[:NO_FORGE_SUMMARY_FINDINGS]
-    lines.extend(summary_row(finding) for finding in shown)
+    lines.extend(summary_row(finding, audit_id) for finding in shown)
     left = severity_counts(ordered[len(shown):])
     more = sum(left.values())
     if more:
