@@ -188,8 +188,8 @@ async def _lifespan(_app: FastAPI):
     # The autonomy dial's level, reported to the broker every minute while
     # KUBEAGENTS_DIAL is on; the thread reads the switch each minute.
     dial_state.start_reporter()
-    # Rows the triage gate allowed before a restart get their expiry back.
-    _recover_gate_rows()
+    # The triage gate's one expiry sweep; it also hands on the rows a restart left.
+    threading.Thread(target=_gate_expiry_loop, name="triage-gate-expiry", daemon=True).start()
     yield
 
 
@@ -8660,7 +8660,7 @@ def _inject_stall_update(
 # task under its own bus principal and reports the task id to
 # `/v1/triage-gate/<row>/started`, or hands the row back to this store's own
 # start with `/v1/triage-gate/<row>/legacy`. A row neither reaches within
-# TRIAGE_GATE_EXPIRY_SECONDS is handed back by the store itself, once.
+# TRIAGE_GATE_EXPIRY_SECONDS is handed back by the store's one sweep, once.
 #
 # The answer is the decision and where the alert went, and nothing the task is
 # built from: no prompt, profile, parameters or idempotency key. The bearer is
@@ -8687,6 +8687,9 @@ TRIAGE_GATE_MIN_SEND_S = 2.0
 # it to its own triage start. Past the watcher's worst submit (three tries and
 # its breaker's longest cooldown, 300 s), and inside the card watchdog's hour.
 TRIAGE_GATE_EXPIRY_SECONDS = 15 * SECONDS_PER_MINUTE
+# How often the one expiry sweep (`_gate_expiry_loop`) looks, so a row is
+# handed on at most this long after its expiry.
+TRIAGE_GATE_SWEEP_SECONDS = 30
 # A task id is the gateway's run id; this bounds what is stored for it.
 TRIAGE_TASK_ID_MAX_CHARS = 200
 TRIAGE_GATE_SESSION_ID_MAX_CHARS = 200
@@ -8830,13 +8833,6 @@ def _record_gate_allow(row_id: int, answer: Dict[str, Any], payload: Dict[str, A
             )
 
 
-def _schedule_gate_expiry(row_id: int, delay: float) -> None:
-    """Arm the hand-off of an allowed row nobody started, on a daemon timer as the card watchdog's."""
-    timer = threading.Timer(max(0.0, delay), _expire_gate_row, args=(row_id,))
-    timer.daemon = True
-    timer.start()
-
-
 def _expire_gate_row(row_id: int) -> None:
     """Hand an allowed row to this store's triage start, unless the watcher already took it."""
     try:
@@ -8849,24 +8845,38 @@ def _expire_gate_row(row_id: int) -> None:
         logger.error(f"Could not hand gate-allowed ledger row {row_id} to its triage start: {exc}")
 
 
-def _recover_gate_rows() -> None:
-    """Re-arm the expiry of every allowed row the last process left, at startup.
+# The sweep's lookup, a literal for check_sqlite_query_plans.py, with
+# `triage_route != ''` for the gate's partial index.
+_GATE_EXPIRED_SQL = (
+    "SELECT id FROM intercepted_events WHERE triage_route != '' AND triage_route = ? AND triage_state = ? "
+    "AND created_at <= datetime('now', ?) ORDER BY id"
+)
 
-    A timer does not outlive its process: a row allowed before a restart would
-    otherwise wait for a watcher that may never come back.
+
+def _expire_waiting_gate_rows() -> None:
+    """Hand every allowed row that has waited past TRIAGE_GATE_EXPIRY_SECONDS to this store's start.
+
+    Read from the ledger rather than kept in memory, so the rows a restart left
+    are handed on like the rest.
     """
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
             rows = conn.execute(
-                "SELECT id, (julianday('now') - julianday(created_at)) * ? FROM intercepted_events "
-                "WHERE triage_route != '' AND triage_route = ? AND triage_state = ?",
-                (SECONDS_PER_DAY, TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED),
+                _GATE_EXPIRED_SQL,
+                (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, f"-{int(TRIAGE_GATE_EXPIRY_SECONDS)} seconds"),
             ).fetchall()
     except Exception as exc:
-        logger.error(f"Could not read the gate-allowed rows to re-arm their expiry: {exc}")
+        logger.error(f"Could not read the gate-allowed rows past their expiry: {exc}")
         return
-    for row_id, age in rows:
-        _schedule_gate_expiry(int(row_id), TRIAGE_GATE_EXPIRY_SECONDS - float(age or 0))
+    for (row_id,) in rows:
+        _expire_gate_row(int(row_id))
+
+
+def _gate_expiry_loop() -> None:
+    """The one thread that hands expired gate rows on, for the life of the server (`_lifespan`)."""
+    while True:
+        time.sleep(TRIAGE_GATE_SWEEP_SECONDS)
+        _expire_waiting_gate_rows()
 
 
 # The two ways an allowed row moves on (`_claim_gate_row`), as literals for
@@ -9031,7 +9041,6 @@ def triage_gate(
         mark_triage_state(row_id, TRIAGE_STATE_ABORTED)
         logger.error(f"Triage gate could not finish allowing ledger row {row_id} for session {session_id}: {exc}")
         raise HTTPException(status_code=503, detail="the gate could not decide")
-    _schedule_gate_expiry(row_id, TRIAGE_GATE_EXPIRY_SECONDS)
     _stamp_watcher_session_origin(session_id, kind)
     return answer
 

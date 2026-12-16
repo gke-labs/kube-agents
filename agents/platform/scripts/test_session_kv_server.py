@@ -16664,7 +16664,6 @@ class TestTriageGate(unittest.TestCase):
             return self.thread
 
         self.watchdogs = []
-        self.expiries = []
         for target, kwargs in (
             ("enabled_chat_platforms", {"return_value": ["google_chat"]}),
             ("_post_initial_alert", {"side_effect": post}),
@@ -16675,7 +16674,6 @@ class TestTriageGate(unittest.TestCase):
             # budgets; a test of the ceiling patches this itself.
             ("_claim_alert_quota", {"return_value": (True, 0)}),
             ("_schedule_triage_watchdog", {"side_effect": lambda *a: self.watchdogs.append(a)}),
-            ("_schedule_gate_expiry", {"side_effect": lambda *a: self.expiries.append(a)}),
             ("_lookup_session_routing", {"return_value": ("google_chat", "spaces/G", "spaces/G/threads/T1")}),
         ):
             p = patch.object(session_kv_server, target, **kwargs)
@@ -16731,7 +16729,6 @@ class TestTriageGate(unittest.TestCase):
         route, state, task_id, fold_key, notified = self._row(body["ledger_row_id"])
         self.assertEqual((route, state, task_id, notified), ("watcher", "gate-allowed", "", 1))
         self.assertTrue(fold_key)
-        self.assertEqual(self.expiries, [(int(body["ledger_row_id"]), session_kv_server.TRIAGE_GATE_EXPIRY_SECONDS)])
 
     def test_the_answer_carries_nothing_the_task_is_built_from(self):
         body = self._gate(self._event()).json()
@@ -16948,18 +16945,31 @@ class TestTriageGate(unittest.TestCase):
         session_kv_server._expire_gate_row(int(row))
         self.assertEqual(self.pool.starts, [])
 
-    def test_a_restart_rearms_the_expiry_of_waiting_rows(self):
-        row = int(self._gate(self._event()).json()["ledger_row_id"])
+    def _age(self, row, minutes):
         with closing_db() as conn:
             with conn:
                 conn.execute(
-                    "UPDATE intercepted_events SET created_at = datetime('now', '-20 minutes') WHERE id = ?", (row,)
+                    "UPDATE intercepted_events SET created_at = datetime('now', ?) WHERE id = ?",
+                    (f"-{minutes} minutes", int(row)),
                 )
-        self.expiries.clear()
-        session_kv_server._recover_gate_rows()
-        delays = {r: d for r, d in self.expiries}
-        self.assertIn(row, delays)
-        self.assertLessEqual(delays[row], 0)
+
+    def test_the_sweep_hands_on_a_row_past_its_expiry_and_leaves_a_fresh_one(self):
+        old = self._gate(self._event()).json()["ledger_row_id"]
+        fresh = self._gate(self._event()).json()["ledger_row_id"]
+        self._age(old, 16)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(self._row(old)[0], "legacy")
+        self.assertEqual(self._row(fresh)[:2], ("watcher", "gate-allowed"))
+        self.assertEqual(len(self.pool.starts), 1)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(len(self.pool.starts), 1)
+
+    def test_the_sweep_leaves_a_started_row_alone_however_old(self):
+        row = self._gate(self._event()).json()["ledger_row_id"]
+        self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "run-1"})
+        self._age(row, 60)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(self.pool.starts, [])
 
     # -- skew ---------------------------------------------------------------------
 
