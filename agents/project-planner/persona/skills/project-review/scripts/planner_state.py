@@ -668,7 +668,7 @@ def record_meta(text: str | None, strict: bool = False) -> dict | str:
     meta = load_mapping(rest[:end])
     if meta is None:
         return UNREADABLE
-    if strict and record_keys_merge(meta):
+    if strict and (record_keys_merge(meta) or not _plain_frontmatter(rest[:end], meta)):
         return MERGED
     return as_curator_keys(meta)
 
@@ -679,8 +679,39 @@ def _frontmatter_head(text: str) -> str:
     return trimmed[4:].split("\n---", 1)[0] if trimmed.startswith("---") else ""
 
 
-MERGED = "merged"  # two spellings of a mapping field, which the curator's JSON decode merges and the review doesn't
+MERGED = "merged"  # frontmatter outside the plain form the review reads as the curator does (_plain_frontmatter)
+_YAML_TAG_RE = re.compile(r"(?:^|[\s\[{,:-])!")
+RECORD_ID_TEXT_MAX = 80  # reSafeDocRecordID: a longer id is renamed by the loaders
 _MAPPING_FIELDS = ("scope", "guard", "evidence")
+
+
+def _plain_frontmatter(head: str, meta: dict) -> bool:
+    """Whether a record's frontmatter is in the plain form whose reading here matches the curator's.
+    Outside it the two YAML readers part ways in ways not worth mirroring one by one: a merge key
+    (sigs.k8s.io/yaml lets it override earlier keys), a tag, a null key or an infinite or NaN
+    number (no JSON form, so the curator's decode fails), a top-level field in another case (the
+    external doc fallback matches keys exactly), and an id too long for the loaders to keep."""
+    if "<<" in head or _YAML_TAG_RE.search(head):
+        return False
+    for key in meta:
+        folded = go_fold(key)
+        if folded in RECORD_META_KEYS and key != folded:
+            return False
+    if isinstance(meta.get("id"), str) and len(meta["id"]) > RECORD_ID_TEXT_MAX:
+        return False
+    return _json_shaped(meta)
+
+
+def _json_shaped(value: Any, depth: int = 0) -> bool:
+    if depth > 32:
+        return False
+    if isinstance(value, float):
+        return value == value and value not in (float("inf"), float("-inf"))
+    if isinstance(value, dict):
+        return all(key is not None and _json_shaped(v, depth + 1) for key, v in value.items())
+    if isinstance(value, list):
+        return all(_json_shaped(v, depth + 1) for v in value)
+    return True
 
 
 def record_keys_merge(meta: dict) -> bool:
@@ -1137,30 +1168,27 @@ def snapshot_admits(path: str, plan_dirs: frozenset = frozenset()) -> bool:
     return posixpath.dirname(path) in plan_dirs and not any(seg.startswith(".") for seg in segs)
 
 
-SNAPSHOT_BYTES_MAX = 32 << 20  # maxBrokerSnapshotBytes: past it the unpack fails and nothing is indexed
+SNAPSHOT_BYTES_MAX = 32 << 20  # maxBrokerSnapshotBytes
+_TAR_ENTRY_BYTES = 1024  # a tar header and the padding after a file, at most
 
 
-def admitted_bytes(git: Git, roots: list[str], plan_dirs: frozenset) -> int | None:
-    """The bytes the snapshot unpack keeps, counted as it counts them (regular files the path check
-    admits, 4 MiB or less each); None past SNAPSHOT_BYTES_MAX, or when git couldn't say."""
-    del roots  # the admitted paths don't depend on the roots beyond the plan folders
-    specs = ["knowledge/", *(f"{d}/" for d in EXTERNAL_DOC_DIRS), *(f"{d}/" for d in sorted(plan_dirs)), ".kube-agents/intent.yaml"]
-    out = git._run("ls-tree", "-r", "-z", "--long", git.rev, "--", *specs)
+def tree_fits_snapshot(git: Git) -> bool | None:
+    """Whether the whole tree surely fits one broker snapshot, so the curator unpacks it whole. Past
+    the bound the broker refuses it and the curator asks again for some folders, or fails, which isn't
+    mirrored; how the broker measures the bound isn't in this repository either, so each file is
+    counted with a tar entry's overhead and the total as base64 text. None when git couldn't say."""
+    out = git._run("ls-tree", "-r", "-z", "--long", git.rev)
     if out is None:
         return None
-    total, seen = 0, set()
+    total = 0
     for entry in out.split("\0"):
         meta, _, path = entry.partition("\t")
         fields = meta.split()
-        if len(fields) != 4 or not path or path in seen or fields[0] not in FILE_MODES or not fields[3].isdigit():
-            continue
-        seen.add(path)
-        size = int(fields[3])
-        if size <= RECORD_FILE_MAX_BYTES and snapshot_admits(path, plan_dirs):
-            total += size
-            if total > SNAPSHOT_BYTES_MAX:
-                return None
-    return total
+        if len(fields) == 4 and path and fields[3].isdigit():
+            total += int(fields[3]) + _TAR_ENTRY_BYTES
+            if total * 4 // 3 > SNAPSHOT_BYTES_MAX:
+                return False
+    return True
 
 
 class RecordSet:
@@ -1172,9 +1200,11 @@ class RecordSet:
         self.uncertain: set[str] = set()
         self.unknown = False
 
-    def unsure(self, text: str | None) -> None:
-        """A file the review can't read as the curator does: the ids it names are uncertain, and if it
-        could spell one some other way (an escape, a tag), every id is."""
+    def unsure(self, text: str | None, path: str = "") -> None:
+        """A file the review can't read as the curator does: the ids its frontmatter and its file name
+        name are uncertain (a loader may give it either), and if it could spell one some other way (an
+        escape), every id is."""
+        self.uncertain.update(id_.upper() for id_ in re.findall(RECORD_ID_IN_TEXT_RE.pattern, path.rsplit("/", 1)[-1], re.I))
         head = None if text is None else text.split("\n---", 1)[0]
         if head is None or "\\" in head or "!" in head or "\ufffd" in head:
             self.unknown = True
@@ -1199,6 +1229,8 @@ def _record_text_problem(meta: dict) -> str:
     for key in _RECORD_TEXT_KEYS:
         if isinstance(meta.get(key), (list, dict)):
             return "type"  # a scalar decodes as its text (sigs.k8s.io/yaml reads the target type), a list or mapping doesn't
+    if isinstance(meta.get("untrusted"), str):
+        return "?"  # y, n and their capitals are bools to the curator's YAML 1.1, text to this loader
     if meta.get("untrusted") is not None and not isinstance(meta.get("untrusted"), bool):
         return "type"
     for key, fields in (("scope", ("paths", "resources", "clusters", "checks")), ("evidence", None), ("guard", None)):
@@ -1313,8 +1345,8 @@ def record_set(git: Git) -> RecordSet:
             if d and d not in dirs:
                 dirs.append(d)
     plan_dirs = frozenset(plan_folders(roots))
-    if admitted_bytes(git, roots, plan_dirs) is None:
-        found.unknown = True  # past the snapshot's total the curator refuses it whole, or git couldn't say
+    if not tree_fits_snapshot(git):
+        found.unknown = True
         return found
     loaded_ids: set[str] = set()
     total = 0
@@ -1357,14 +1389,14 @@ def record_set(git: Git) -> RecordSet:
         found.statuses.setdefault(meta["id"], []).append(status)
 
     for folder in dirs:
-        for _, text in read_dir(folder, False):
+        for path, text in read_dir(folder, False):
             meta = record_meta(text, strict=True)
             if isinstance(meta, dict) and "\ufffd" in _frontmatter_head(text):
                 meta = UNREADABLE  # git's bytes weren't UTF-8 (read with replacement), which the curator's decode refuses
             if meta == NO_FRONTMATTER:
                 continue  # ParseRecord refuses it
             if not isinstance(meta, dict):
-                found.unsure(text)
+                found.unsure(text, path)
                 continue
             problem = _record_text_problem(meta)
             if problem == "type":
@@ -1373,7 +1405,7 @@ def record_set(git: Git) -> RecordSet:
                 loaded_ids.add(meta["id"])
             errs = record_problems(meta) if not problem else ["?"]
             if "?" in errs:
-                found.unsure(text)
+                found.unsure(text, path)
             elif not errs:
                 index(meta)
     # loadExternalDocRecordsFromRoots: a doc that reads as a full record keeps its id, and is skipped
@@ -1393,12 +1425,12 @@ def record_set(git: Git) -> RecordSet:
                         loaded_ids.add(candidate)
                 continue
             if meta in (UNREADABLE, MERGED) or (isinstance(meta, dict) and _record_text_problem(meta) == "?"):
-                found.unsure(text)
+                found.unsure(text, path)
                 continue
             full = isinstance(meta, dict) and not _record_text_problem(meta)
             errs = record_problems(meta) if full else ["not a record"]
             if "?" in errs:
-                found.unsure(text)
+                found.unsure(text, path)
                 continue
             project = full and isinstance(meta.get("role"), str) and meta["role"] == "project"
             if full and not [e for e in errs if e != "sources" or project]:

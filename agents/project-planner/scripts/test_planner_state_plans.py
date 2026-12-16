@@ -1090,16 +1090,13 @@ class TheRecordSetMatchesTheCuratorsIndex(unittest.TestCase):
             repo.git("commit", "-q", "-m", "x", when=NOW)
             self.assertEqual(ps.record_set(ps.Git(repo.root)).active("DEC-2026-001"), ps.GATE_UNKNOWN)
 
-    def test_a_snapshot_past_the_curators_total_is_unknown(self):
-        # The unpack counts every file it admits, read or not, and refuses the snapshot past the total.
+    def test_a_tree_that_may_not_fit_one_snapshot_is_unknown(self):
+        # Past the broker's bound the curator narrows the snapshot or fails, so nothing is told; every
+        # file counts, with a tar entry's overhead and as base64 text.
         with tempfile.TemporaryDirectory() as tmp:
             repo = Repo(Path(tmp) / "repo")
-            files = {"knowledge/lesson/LES-2026-020.md": active_lesson(),
-                     "knowledge/blobs/a.yaml": "x" * 3000, "knowledge/blobs/b.md": "x" * 3000,
-                     "knowledge/blobs/skip.txt": "x" * 9000, "elsewhere/c.md": "x" * 9000}
-            repo.commit(files, NOW)
-            for limit, want in ((7000, ps.GATE_MET), (6000, ps.GATE_UNKNOWN)):
+            repo.commit({"knowledge/lesson/LES-2026-020.md": active_lesson(), "images/a.png": "x" * 3000}, NOW)
+            size = len(active_lesson()) + 3000 + 2 * ps._TAR_ENTRY_BYTES
+            for limit, want in ((size * 4 // 3, ps.GATE_MET), (size * 4 // 3 - 1, ps.GATE_UNKNOWN)):
                 with self.subTest(limit=limit), mock.patch.object(ps, "SNAPSHOT_BYTES_MAX", limit):
                     self.assertEqual(ps.record_set(ps.Git(repo.root)).active("LES-2026-020"), want)
-            with mock.patch.object(ps, "SNAPSHOT_BYTES_MAX", 6000), mock.patch.object(ps, "RECORD_FILE_MAX_BYTES", 2999):
-                self.assertEqual(ps.record_set(ps.Git(repo.root)).active("LES-2026-020"), ps.GATE_MET)  # dropped, not counted

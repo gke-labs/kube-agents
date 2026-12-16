@@ -421,6 +421,89 @@
       "uncertain": [
         "DEC-2026-005"
       ]
+    },
+    {
+      "name": "a merge key after a status the curator lets it override",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\n<<: {status: retired}\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "retired"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a null key fails the curator's decode",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\nnotes: {~: a}\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "an infinite number fails the curator's decode",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\nweight: .inf\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "an id too long for the loaders, in a file named for another id",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-11111111111111111111111111111111111111111111111111111111111111111111111111111111\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001",
+        "DEC-2026-11111111111111111111111111111111111111111111111111111111111111111111111111111111"
+      ]
+    },
+    {
+      "name": "untrusted: y is a bool to the curator",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\nuntrusted: y\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "an external doc's id key in another case",
+      "files": {
+        "docs/adr/DEC-2026-007.md": "---\nID: DEC-2026-005\n---\n# Notes\n",
+        "docs/adr/z.md": "---\ntype: decision\nid: DEC-2026-007\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-005",
+        "DEC-2026-007"
+      ]
+    },
+    {
+      "name": "a null tag on text fails the curator's decode",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: !!null retired\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "unknown": true
     }
   ]
 }
