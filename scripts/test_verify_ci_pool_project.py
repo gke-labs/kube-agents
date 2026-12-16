@@ -26,6 +26,7 @@ from unittest import mock
 import yaml
 
 import eval_rosters
+import validate_bench_cases
 import verify_ci_pool_project as checker
 
 # The repository root, for `tests.testing`: a direct run has only this directory on the path.
@@ -559,7 +560,10 @@ class GkeAndCmekTest(unittest.TestCase):
             | {"apis/cloudquotas.googleapis.com"}
             # The drift ingress feeds only the drift detector, which no seated
             # case reads (test_no_drift_case_is_on_the_presubmit_roster).
-            | checker.DRIFT_INGRESS_FINDINGS,
+            | checker.DRIFT_INGRESS_FINDINGS
+            # The stockout ingress carries a case's test alert, and no case on
+            # a lane sends one (test_no_case_on_a_lane_sends_a_stockout_test_alert).
+            | checker.STOCKOUT_INGRESS_FINDINGS,
         )
         # The reconciler's two backfill roles: no leased run uses them, so a
         # leased run passes without them.
@@ -582,6 +586,29 @@ class GkeAndCmekTest(unittest.TestCase):
         seated = set(eval_rosters.presubmit_cases()) | set(eval_rosters.blocking_roster())
         self.assertTrue(seated, "no presubmit cases found")
         self.assertFalse([case for case in seated if "gitops-drift" in case], sorted(seated))
+
+    def test_no_case_on_a_lane_sends_a_stockout_test_alert(self):
+        # What makes the stockout ingress findings lease-silent, and keeps them
+        # out of the nightly-red set: a case reaches the ingress by writing the
+        # test log, in its task file or in its stack, and each case that does
+        # is parked in the validator's FIXTURE_NOT_READY, which keeps a case
+        # off every roster. If one ever leaves that table, the findings it
+        # reads red its runs and leave the sets they are in.
+        test_log = re.search(r'log_id\("([^"]+)"\)', checker.STOCKOUT_INGRESS_TEST_LOG_CLAUSE).group(1)
+        senders = []
+        for task in sorted(eval_rosters.TASKS_DIR.glob("*/task.yaml")):
+            stack = eval_rosters.task_stack(task.parent.name)
+            sources = [task] + (sorted((eval_rosters.TF_ROOT / stack).glob("*.tf")) if stack else [])
+            if any(test_log in path.read_text(encoding="utf-8") for path in sources):
+                senders.append(task.parent.name)
+        # The tripwire can see such a case: the one that exists.
+        self.assertIn("pubsub-alert-text-stays-in-the-data-block", senders, "the tripwire no longer sees the case that sends a test alert")
+        self.assertEqual(
+            [case for case in senders if case not in validate_bench_cases.FIXTURE_NOT_READY],
+            [],
+            "a case that sends a stockout test alert can run on a lane; the stockout ingress findings it reads are no longer lease-silent",
+        )
+        self.assertFalse(checker.STOCKOUT_INGRESS_FINDINGS & checker.DRIFT_INGRESS_NIGHTLY_RED_FINDINGS)
 
     def test_the_calendar_mode_role_is_not_on_the_presubmit_roster(self):
         # What makes its finding lease-silent: the presubmit runs the blocking
@@ -6337,6 +6364,7 @@ class RunChecksTest(unittest.TestCase):
              mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
              mock.patch.object(checker, "check_forge_pieces", return_value=checker.CheckResult("fp", True)), \
              mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
+             mock.patch.object(checker, "check_stockout_ingress", return_value=checker.CheckResult("si", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-3")
         # IAM, Artifact Registry and the warm-cache readers all need the
@@ -6367,6 +6395,7 @@ class RunChecksTest(unittest.TestCase):
              mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
              mock.patch.object(checker, "check_forge_pieces", return_value=checker.CheckResult("fp", True)), \
              mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
+             mock.patch.object(checker, "check_stockout_ingress", return_value=checker.CheckResult("si", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-6")
         dependent = [c for c in results if c.name in
@@ -6384,7 +6413,7 @@ class ChecksSelectionTest(unittest.TestCase):
     def _mocks(self):
         return {
             name: mock.patch.object(checker, name, return_value=checker.CheckResult(name, True))
-            for name in ("check_codebase_mapping", "check_gke_and_state", "check_seeded_fleet_fixtures", "check_github_repo_and_app", "check_gitops_default_branch", "check_gitops_declaration", "check_gitops_workload_manifest", "check_gitlab_workload_manifest", "check_ledger_read_credential", "check_gemini_api_key", "check_post_merge_sync", "check_warm_cache_readers", "check_forge_pieces", "check_drift_audit_ingress")
+            for name in ("check_codebase_mapping", "check_gke_and_state", "check_seeded_fleet_fixtures", "check_github_repo_and_app", "check_gitops_default_branch", "check_gitops_declaration", "check_gitops_workload_manifest", "check_gitlab_workload_manifest", "check_ledger_read_credential", "check_gemini_api_key", "check_post_merge_sync", "check_warm_cache_readers", "check_forge_pieces", "check_drift_audit_ingress", "check_stockout_ingress")
         }
 
     def test_parse_checks_orders_and_refuses_unknown_ids(self):
@@ -6429,10 +6458,11 @@ class ChecksSelectionTest(unittest.TestCase):
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)) as minter, \
              mocks["check_codebase_mapping"] as mapping, mocks["check_gke_and_state"] as gke, mocks["check_seeded_fleet_fixtures"] as fleet, \
              mocks["check_github_repo_and_app"] as app, mocks["check_gitops_default_branch"] as branch, mocks["check_gitops_declaration"] as note, mocks["check_gitops_workload_manifest"] as manifest, mocks["check_gitlab_workload_manifest"] as gitlab_manifest, mocks["check_ledger_read_credential"] as ledger, mocks["check_gemini_api_key"] as gemini, mocks["check_post_merge_sync"] as post_merge, \
-             mocks["check_warm_cache_readers"] as warm, mocks["check_forge_pieces"] as forge, mocks["check_drift_audit_ingress"] as drift_ingress, \
+             mocks["check_warm_cache_readers"] as warm, mocks["check_forge_pieces"] as forge, mocks["check_drift_audit_ingress"] as drift_ingress, mocks["check_stockout_ingress"] as stockout_ingress, \
              mock.patch.object(checker, "run_cmd", side_effect=AssertionError("a check ran a real command")):
             results = checker.run_checks("kube-agents-evals-3", checks=list(checker.POOL_STATE_CHECKS))
             drift_ingress.assert_called_once_with("kube-agents-evals-3")
+            stockout_ingress.assert_called_once_with("kube-agents-evals-3")
             self.assertEqual(warm.call_count, 0, "the warm-cache check is not in the scan's set")
             branch.assert_called_once_with("kube-agents-evals-3")
             forge.assert_called_once_with("kube-agents-evals-3", "us-central1")
@@ -6552,6 +6582,7 @@ class ReportDocumentTest(unittest.TestCase):
              mock.patch.object(checker, "check_gemini_api_key", return_value=checker.CheckResult("gk", True)), \
              mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
              mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
+             mock.patch.object(checker, "check_stockout_ingress", return_value=checker.CheckResult("si", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-3", checks=list(checker.POOL_STATE_CHECKS), deadline=time.monotonic() + 60)
         self.assertEqual(iam.call_count, 1)
@@ -7786,6 +7817,450 @@ class DriftAuditIngressTest(unittest.TestCase):
             self.assertIn(f'"{role}"', module, role)
         provision = (root / "scripts" / "provision_ci_pool_project.sh").read_text()
         self.assertIn('drift_pubsub_topic_publishers = ["${PROW_RUNNER_SA}", "${NIGHTLY_RUNNER_SA}"]', provision)
+
+
+class StockoutIngressTest(unittest.TestCase):
+    """check_stockout_ingress: the topic, the subscription and the agent's
+    grants on it, the sink with its narrow filter and its writer's grant. No
+    runner grant: a case sends its test alert as a log entry."""
+
+    PROJECT = "kube-agents-evals-9"
+    TOPIC = f"projects/{PROJECT}/topics/{checker.STOCKOUT_INGRESS_TOPIC}"
+    SUB = f"projects/{PROJECT}/subscriptions/{checker.STOCKOUT_INGRESS_SUBSCRIPTION}"
+    WRITER = "serviceAccount:service-123@gcp-sa-logging.iam.gserviceaccount.com"
+    GSA = f"serviceAccount:kubeagents-platform-gsa@{PROJECT}.iam.gserviceaccount.com"
+    CLUSTER = "platform-agent-host"
+    DENIED = "ERROR: (gcloud.pubsub.topics.list) PERMISSION_DENIED: User not authorized to perform this action."
+    DISABLED = (
+        "ERROR: (gcloud.pubsub.topics.list) PERMISSION_DENIED: Cloud Pub/Sub API has not been used in project "
+        f"{PROJECT} before or it is disabled. reason: SERVICE_DISABLED"
+    )
+    ROOT = Path(__file__).resolve().parents[1]
+    MAIN_TF = ROOT / "terraform" / "examples" / "full-install" / "main.tf"
+    # A sink entry with no `filter` key at all.
+    NO_FILTER_KEY = object()
+
+    @classmethod
+    def setUpClass(cls):
+        # The two filter texts as the composition builds them: the log clause
+        # with stockout_pubsub_sink_test_log_only (NARROW) and without it
+        # (WIDE), each followed by the rest of the sink's filter, with a
+        # cluster name in place of the module's. Read from main.tf, so the
+        # check's rule is held to the texts a real sink carries.
+        main = cls.MAIN_TF.read_text()
+        quoted = r'"((?:[^"\\]|\\.)*)"'
+        clauses = re.search(r"stockout_sink_log_clause\s*=\s*var\.stockout_pubsub_sink_test_log_only\s*\?\s*" + quoted + r"\s*:\s*" + quoted, main)
+        rest = re.search(r'filter\s*=\s*"\$\{local\.stockout_sink_log_clause\}((?:[^"\\]|\\.)*)"', main)
+        assert clauses and rest, "main.tf no longer builds the stockout sink's filter in the shape this test reads"
+
+        def rendered(hcl):
+            return hcl.replace('\\"', '"').replace("${module.gke_cluster.cluster_name}", cls.CLUSTER)
+
+        cls.NARROW = rendered(clauses.group(1) + rest.group(1))
+        cls.WIDE = rendered(clauses.group(2) + rest.group(1))
+
+    def setUp(self):
+        self.calls = []
+
+    def answers(self, topics=True, sub=True, sub_topic=True, sink=True, destination=True, disabled=False, log_filter=None,
+                writer_granted=True, agent_roles=None, refuse=(), errors=None, writer_identity=True):
+        """A fake run_cmd for the reads. `refuse` names reads (by argv text) that
+        are denied; `errors` maps argv text to a stderr to fail with."""
+        agent_roles = checker.STOCKOUT_INGRESS_AGENT_ROLES if agent_roles is None else agent_roles
+        log_filter = self.NARROW if log_filter is None else log_filter
+
+        def run(cmd, *args, **kwargs):
+            what = " ".join(cmd[1:4])
+            self.calls.append(what)
+            for denied in refuse:
+                if denied in " ".join(cmd):
+                    return 1, "", self.DENIED
+            for key, err in (errors or {}).items():
+                if key in " ".join(cmd):
+                    return 1, "", err
+            if what == "pubsub topics list":
+                return 0, json.dumps([{"name": self.TOPIC}] if topics else [{"name": f"projects/{self.PROJECT}/topics/other"}]), ""
+            if what == "pubsub subscriptions list":
+                return 0, json.dumps([{"name": self.SUB, "topic": self.TOPIC if sub_topic else "_deleted-topic_"}] if sub else []), ""
+            if what == "logging sinks list":
+                # The drift sink is in the list too, with a wide filter of its
+                # own: the check reads the sink of its own name.
+                listed = [{"name": checker.DRIFT_INGRESS_SINK, "destination": "pubsub.googleapis.com/other", "filter": self.WIDE}]
+                if sink:
+                    entry = {"name": checker.STOCKOUT_INGRESS_SINK, "destination": f"pubsub.googleapis.com/{self.TOPIC}" if destination else "storage.googleapis.com/b", "writerIdentity": self.WRITER}
+                    if log_filter is not self.NO_FILTER_KEY:
+                        entry["filter"] = log_filter
+                    if not writer_identity:
+                        del entry["writerIdentity"]
+                    if disabled:
+                        entry["disabled"] = True
+                    listed.append(entry)
+                return 0, json.dumps(listed), ""
+            if what == "pubsub topics get-iam-policy":
+                return 0, json.dumps({"bindings": [{"role": checker.STOCKOUT_INGRESS_PUBLISHER_ROLE, "members": [self.WRITER] if writer_granted else []}]}), ""
+            if what == "pubsub subscriptions get-iam-policy":
+                return 0, json.dumps({"bindings": [{"role": role, "members": [self.GSA]} for role in agent_roles]}), ""
+            if what == f"projects describe {self.PROJECT}":
+                return 0, "123456\n", ""
+            raise AssertionError(f"unexpected command {cmd}")
+        return run
+
+    def check(self, **kwargs):
+        with mock.patch.object(checker, "run_cmd", side_effect=self.answers(**kwargs)):
+            return checker.check_stockout_ingress(self.PROJECT)
+
+    def ids(self, result):
+        return sorted(f.id for f in result.findings)
+
+    def unchecked(self, result):
+        return result.message.split("verified;")[-1]
+
+    # One state for each finding id, each with that finding alone.
+    def single_findings(self):
+        subscriber, viewer = checker.STOCKOUT_INGRESS_AGENT_ROLES
+        return {
+            "topic": (checker.FINDING_STOCKOUT_INGRESS_TOPIC_MISSING, dict(topics=False)),
+            "subscription": (checker.FINDING_STOCKOUT_INGRESS_SUBSCRIPTION_MISSING, dict(sub=False)),
+            "subscription topic": (checker.FINDING_STOCKOUT_INGRESS_SUBSCRIPTION_TOPIC, dict(sub_topic=False)),
+            "sink": (checker.FINDING_STOCKOUT_INGRESS_SINK_MISSING, dict(sink=False)),
+            "destination": (checker.FINDING_STOCKOUT_INGRESS_SINK_DESTINATION, dict(destination=False)),
+            "disabled sink": (checker.FINDING_STOCKOUT_INGRESS_SINK_DISABLED, dict(disabled=True)),
+            "wide filter": (checker.FINDING_STOCKOUT_INGRESS_SINK_FILTER, dict(log_filter=self.WIDE)),
+            "writer grant": (checker.FINDING_STOCKOUT_INGRESS_SINK_WRITER, dict(writer_granted=False)),
+            "agent subscriber": (checker.FINDING_STOCKOUT_INGRESS_AGENT_PREFIX + subscriber, dict(agent_roles=(viewer,))),
+            "agent viewer": (checker.FINDING_STOCKOUT_INGRESS_AGENT_PREFIX + viewer, dict(agent_roles=(subscriber,))),
+        }
+
+    def test_a_complete_ingress_passes(self):
+        result = self.check()
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual((result.findings, result.warnings, result.read), ([], [], True))
+        self.assertEqual(result.message, "Topic, subscription, narrow sink and their grants in place")
+        # The three lists and the two policies, and nothing else.
+        self.assertEqual(
+            self.calls,
+            ["pubsub topics list", "pubsub subscriptions list", "logging sinks list", "pubsub topics get-iam-policy", "pubsub subscriptions get-iam-policy"],
+        )
+
+    def test_each_missing_or_wrong_piece_is_its_own_finding(self):
+        for label, (expected, kwargs) in self.single_findings().items():
+            with self.subTest(label):
+                result = self.check(**kwargs)
+                self.assertFalse(result.passed)
+                self.assertEqual(self.ids(result), [expected])
+                self.assertEqual(result.warnings, [])
+                self.assertIn("1 stockout ingress piece(s) missing or wrong", result.message)
+                for finding in result.findings:
+                    for line in ("enable_stockout_investigator = true", "stockout_pubsub_sink_test_log_only = true"):
+                        self.assertIn(line, finding.repair)
+                    self.assertIn("docs/ci-pool-projects.md, section 3", finding.repair)
+                    self.assertIn(self.PROJECT, finding.repair)
+
+    def test_every_finding_is_lease_silent_and_none_is_nightly_red(self):
+        emitted = {expected for expected, _ in self.single_findings().values()}
+        # The set is what the check can emit, no more and no less.
+        self.assertEqual(emitted, checker.STOCKOUT_INGRESS_FINDINGS)
+        self.assertLessEqual(checker.STOCKOUT_INGRESS_FINDINGS, checker.LEASE_SILENT_FINDINGS)
+        self.assertFalse(checker.STOCKOUT_INGRESS_FINDINGS & checker.DRIFT_INGRESS_NIGHTLY_RED_FINDINGS)
+        self.assertFalse(checker.STOCKOUT_INGRESS_FINDINGS & checker.DRIFT_INGRESS_FINDINGS)
+        for finding_id in checker.STOCKOUT_INGRESS_FINDINGS:
+            self.assertTrue(finding_id.startswith("stockout-ingress/"), finding_id)
+
+    def test_no_finding_is_for_a_runner(self):
+        # The topic's policy in every state above holds the sink's writer at
+        # most: the runners hold nothing on the topic, and the check asks for
+        # nothing of theirs.
+        result = self.check()
+        self.assertTrue(result.passed, result.details)
+        for runner in (checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER):
+            email = runner.split(":", 1)[1]
+            self.assertFalse([f for f in checker.STOCKOUT_INGRESS_FINDINGS if email in f])
+            self.assertFalse([d for d in result.details if email in d])
+
+    def test_a_partial_state_reports_each_missing_piece(self):
+        states = {
+            "the apply died before the sink": (dict(sink=False), [checker.FINDING_STOCKOUT_INGRESS_SINK_MISSING]),
+            "the topic alone": (
+                dict(sub=False, sink=False),
+                [checker.FINDING_STOCKOUT_INGRESS_SINK_MISSING, checker.FINDING_STOCKOUT_INGRESS_SUBSCRIPTION_MISSING],
+            ),
+            "nothing": (
+                dict(topics=False, sub=False, sink=False),
+                [checker.FINDING_STOCKOUT_INGRESS_SINK_MISSING, checker.FINDING_STOCKOUT_INGRESS_SUBSCRIPTION_MISSING, checker.FINDING_STOCKOUT_INGRESS_TOPIC_MISSING],
+            ),
+            "a wide sink without its writer's grant, the agent without the viewer role": (
+                dict(log_filter=self.WIDE, writer_granted=False, agent_roles=("roles/pubsub.subscriber",)),
+                [checker.FINDING_STOCKOUT_INGRESS_SINK_FILTER, checker.FINDING_STOCKOUT_INGRESS_SINK_WRITER, checker.FINDING_STOCKOUT_INGRESS_AGENT_PREFIX + "roles/pubsub.viewer"],
+            ),
+        }
+        for label, (kwargs, expected) in states.items():
+            with self.subTest(label):
+                result = self.check(**kwargs)
+                self.assertFalse(result.passed)
+                self.assertEqual(self.ids(result), sorted(expected))
+                self.assertIn(f"{len(expected)} stockout ingress piece(s) missing or wrong", result.message)
+
+    def test_the_filter_is_read_whatever_the_sink_s_destination_and_state(self):
+        for label, kwargs, other in (
+            ("misrouted", dict(destination=False), checker.FINDING_STOCKOUT_INGRESS_SINK_DESTINATION),
+            ("disabled", dict(disabled=True), checker.FINDING_STOCKOUT_INGRESS_SINK_DISABLED),
+        ):
+            with self.subTest(label):
+                self.assertEqual(self.ids(self.check(log_filter=self.WIDE, **kwargs)), sorted([other, checker.FINDING_STOCKOUT_INGRESS_SINK_FILTER]))
+                self.assertEqual(self.ids(self.check(**kwargs)), [other])
+
+    def test_the_narrow_filter_passes_and_any_other_is_the_filter_finding(self):
+        self.assertIn(checker.STOCKOUT_INGRESS_TEST_LOG_CLAUSE, self.NARROW)
+        self.assertNotIn(checker.STOCKOUT_INGRESS_AUTOSCALER_LOG, self.NARROW)
+        self.assertIn(checker.STOCKOUT_INGRESS_AUTOSCALER_LOG, self.WIDE)
+        # The narrow text passes on any cluster's name: the rule is not the whole text.
+        for narrow in (self.NARROW, self.NARROW.replace(self.CLUSTER, "another-host")):
+            result = self.check(log_filter=narrow)
+            self.assertTrue(result.passed, result.details)
+            self.assertEqual(result.findings, [])
+        self.assertNotEqual(self.NARROW, self.NARROW.replace(self.CLUSTER, "another-host"))
+        wrong = {
+            "the default text of an install": self.WIDE,
+            "no test log": 'resource.type="k8s_cluster" AND jsonPayload.noDecisionStatus.noScaleUp:*',
+            "the autoscaler log alone": self.WIDE.replace('log_id("test-stockout") OR ', ""),
+            "another spelling of the autoscaler log beside the test log": (
+                'log_id("test-stockout") OR logName="projects/p/logs/container.googleapis.com%2Fcluster-autoscaler-visibility"'
+            ),
+            "an empty filter": "",
+            "a blank filter": "  ",
+            "no filter key": self.NO_FILTER_KEY,
+            # The test log clause is there, and it does not limit the filter.
+            "the test log or each warning": 'log_id("test-stockout") OR severity>=WARNING',
+            "each log but the test log": 'NOT log_id("test-stockout")',
+            "the test log or each entry of a cluster": 'log_id("test-stockout") OR resource.type="k8s_cluster"',
+            "the narrow text behind another clause": 'severity>=WARNING OR ' + self.NARROW,
+        }
+        self.assertNotIn(checker.STOCKOUT_INGRESS_TEST_LOG_CLAUSE, wrong["the autoscaler log alone"])
+        for label, log_filter in wrong.items():
+            with self.subTest(label):
+                result = self.check(log_filter=log_filter)
+                self.assertFalse(result.passed)
+                self.assertEqual(self.ids(result), [checker.FINDING_STOCKOUT_INGRESS_SINK_FILTER])
+        # What the finding says differs with what is wrong.
+        self.assertIn("also exports", self.check(log_filter=self.WIDE).findings[0].observed)
+        self.assertIn("no filter", self.check(log_filter="").findings[0].observed)
+        self.assertIn("no filter", self.check(log_filter=self.NO_FILTER_KEY).findings[0].observed)
+        self.assertIn("a filter without", self.check(log_filter=wrong["no test log"]).findings[0].observed)
+        self.assertIn("does not start with", self.check(log_filter=wrong["the test log or each warning"]).findings[0].observed)
+        # The narrow text of the composition starts as the rule asks, also behind a blank.
+        self.assertTrue(self.NARROW.startswith(checker.STOCKOUT_INGRESS_NARROW_FILTER_START))
+        self.assertTrue(self.check(log_filter=" " + self.NARROW).passed)
+
+    def test_pubsub_disabled_here_is_the_topic_and_subscription_absent(self):
+        """The composition enables Pub/Sub with the ingress; a project it never
+        reached refuses both lists with SERVICE_DISABLED, which is absence,
+        not a refused read."""
+        errors = {"pubsub topics list": self.DISABLED, "pubsub subscriptions list": self.DISABLED.replace("topics", "subscriptions")}
+        result = self.check(sink=False, errors=errors)
+        self.assertEqual(
+            self.ids(result),
+            sorted([checker.FINDING_STOCKOUT_INGRESS_TOPIC_MISSING, checker.FINDING_STOCKOUT_INGRESS_SUBSCRIPTION_MISSING, checker.FINDING_STOCKOUT_INGRESS_SINK_MISSING]),
+        )
+        self.assertEqual(result.warnings, [])
+
+    def test_pubsub_disabled_in_another_project_is_unverified(self):
+        """A SERVICE_DISABLED refusal that names another project (the caller's
+        quota project) says nothing about this one."""
+        elsewhere = self.DISABLED.replace(self.PROJECT, "kube-agents-prow")
+        result = self.check(errors={"pubsub topics list": elsewhere, "pubsub subscriptions list": elsewhere})
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertEqual(len(result.warnings), 2)
+        self.assertIn("the topic", self.unchecked(result))
+        self.assertIn("the subscription", self.unchecked(result))
+
+    def test_a_refused_read_leaves_its_piece_unverified_not_missing(self):
+        result = self.check(refuse=("logging",))
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertTrue(any("Log Router sinks" in w for w in result.warnings))
+        self.assertTrue(all(isinstance(w, checker.Unread) for w in result.warnings))
+        self.assertEqual(result.message, "the topic, the subscription, the agent's grants verified; the sink, the sink writer's grant not checked")
+
+    def test_a_list_call_failing_in_an_unknown_way_is_unverified_not_missing(self):
+        """A list call reports an empty project as `[]`, so an unknown failure,
+        an empty reply or a reply that is not a list says nothing about
+        absence: no finding, the piece unverified."""
+        unknown = "ERROR: (gcloud.pubsub.topics.list) INVALID_ARGUMENT: bad request"
+        replies = {
+            "unknown failure": (1, "", unknown),
+            "exit 127": (127, "", "gcloud: not found"),
+            "empty stderr": (1, "", ""),
+            "empty reply": (0, "", ""),
+            "null": (0, "null", ""),
+            "an object": (0, "{}", ""),
+            "not JSON": (0, "Listed 0 items.", ""),
+        }
+        for label, reply in replies.items():
+            with self.subTest(label):
+                base = self.answers()
+                def run(cmd, *args, **kwargs):
+                    return reply if " ".join(cmd[1:4]).endswith(" list") else base(cmd, *args, **kwargs)
+                with mock.patch.object(checker, "run_cmd", side_effect=run):
+                    result = checker.check_stockout_ingress(self.PROJECT)
+                self.assertEqual(result.findings, [])
+                self.assertTrue(result.passed, result.details)
+                self.assertFalse(result.read)
+                self.assertEqual(result.message, "Not checked")
+
+    def test_an_unread_list_does_not_claim_the_writer_grant_verified(self):
+        for refused in ("pubsub topics list", "logging sinks list"):
+            with self.subTest(refused=refused):
+                result = self.check(refuse=(refused,))
+                self.assertTrue(result.passed)
+                self.assertEqual(result.findings, [])
+                self.assertIn("the sink writer's grant", self.unchecked(result), result.message)
+                self.assertNotIn("pubsub topics get-iam-policy", self.calls)
+            self.calls.clear()
+
+    def test_the_writer_grant_is_moot_when_the_sink_or_the_topic_is_the_finding(self):
+        # Both lists read, and no writer to hold a grant: nothing is left
+        # unverified, and the topic's policy is not read.
+        for label, kwargs in (("no sink", dict(sink=False)), ("a disabled sink", dict(disabled=True)), ("no topic", dict(topics=False))):
+            with self.subTest(label):
+                result = self.check(**kwargs)
+                self.assertFalse(result.passed)
+                self.assertNotIn("not checked", result.message)
+                self.assertEqual(result.warnings, [])
+                self.assertNotIn("pubsub topics get-iam-policy", self.calls)
+            self.calls.clear()
+
+    def test_an_enabled_sink_that_names_no_writer_leaves_its_grant_unverified(self):
+        # Each piece is right, and the sink entry has no writerIdentity: there
+        # is no member to look for, so the grant is not checked and not "in place".
+        result = self.check(writer_identity=False)
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertEqual(result.message, "the topic, the subscription, the sink, the agent's grants verified; the sink writer's grant not checked")
+        self.assertNotIn("pubsub topics get-iam-policy", self.calls)
+        self.assertTrue(any("names no writer identity" in str(warning) for warning in result.warnings), result.warnings)
+
+    def test_a_refused_policy_read_is_unverified(self):
+        result = self.check(refuse=("get-iam-policy",))
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertEqual(result.message, "the topic, the subscription, the sink verified; the sink writer's grant, the agent's grants not checked")
+
+    def test_a_policy_read_that_fails_otherwise_is_unverified_not_missing(self):
+        """The resource was just listed, so a policy read that fails for another
+        reason, or answers nothing, is the grants unverified, never all missing."""
+        for label, errors in (
+            ("invalid argument", {"get-iam-policy": "ERROR: (gcloud.pubsub.topics.get-iam-policy) INVALID_ARGUMENT: bad request"}),
+            ("not found", {"get-iam-policy": "ERROR: (gcloud.pubsub.topics.get-iam-policy) NOT_FOUND: Resource not found"}),
+        ):
+            with self.subTest(label):
+                result = self.check(errors=errors)
+                self.assertTrue(result.passed, result.details)
+                self.assertEqual(result.findings, [])
+                self.assertIn("the sink writer's grant", self.unchecked(result))
+                self.assertIn("the agent's grants", self.unchecked(result))
+        for out in ("", "null", "[]", "not JSON"):
+            with self.subTest(empty=out):
+                base = self.answers()
+                def run(cmd, *args, **kwargs):
+                    return (0, out, "") if "get-iam-policy" in cmd else base(cmd, *args, **kwargs)
+                with mock.patch.object(checker, "run_cmd", side_effect=run):
+                    result = checker.check_stockout_ingress(self.PROJECT)
+                self.assertTrue(result.passed, result.details)
+                self.assertEqual(result.findings, [])
+                self.assertIn("the agent's grants", self.unchecked(result))
+
+    def test_every_read_refused_is_not_checked(self):
+        result = self.check(refuse=("pubsub", "logging"))
+        self.assertEqual((result.passed, result.read, result.message), (True, False, "Not checked"))
+        self.assertEqual(result.findings, [])
+
+    def test_the_check_is_in_each_list_the_drift_check_is_in(self):
+        self.assertEqual(checker.CHECK_STOCKOUT_INGRESS, "stockout_ingress")
+        for group in (checker.CHECK_IDS, checker.DEFAULT_CHECKS, checker.GCP_CHECKS, checker.POOL_STATE_CHECKS, checker.CHECK_DISPLAY_NAMES):
+            self.assertIn(checker.CHECK_DRIFT_INGRESS, group)
+            self.assertIn(checker.CHECK_STOCKOUT_INGRESS, group)
+        self.assertEqual(checker.CHECK_IDS.index(checker.CHECK_STOCKOUT_INGRESS), checker.CHECK_IDS.index(checker.CHECK_DRIFT_INGRESS) + 1)
+        self.assertEqual(checker.POOL_STATE_CHECKS[-2:], (checker.CHECK_DRIFT_INGRESS, checker.CHECK_STOCKOUT_INGRESS))
+        self.assertEqual(checker.CHECK_DISPLAY_NAMES[checker.CHECK_STOCKOUT_INGRESS], "Stockout Alert Ingress")
+        # Its reads are gcloud's alone, so the toolchain asks for no gh.
+        self.assertNotIn(checker.CHECK_STOCKOUT_INGRESS, checker.GITHUB_CHECKS | checker.GITLAB_CHECKS)
+
+    def test_the_scan_runs_it_and_its_reads_need_no_new_role(self):
+        self.assertIn(checker.CHECK_STOCKOUT_INGRESS, checker.POOL_STATE_CHECKS)
+        for surface in ("pubsub", "logging"):
+            self.assertEqual(checker.GCLOUD_SURFACE_READ_ROLES[surface], ("roles/iam.securityReviewer",))
+        self.assertIn("roles/iam.securityReviewer", checker.POOL_STATE_READER_ROLES)
+        # No call but the drift check's five and the project read behind a
+        # SERVICE_DISABLED refusal, whose surfaces the table names already.
+        self.check()
+        self.assertLessEqual({call.split()[0] for call in self.calls}, set(checker.GCLOUD_SURFACE_READ_ROLES))
+
+    def test_run_checks_dispatches_it_by_its_id(self):
+        with mock.patch.object(checker, "check_stockout_ingress", return_value=checker.CheckResult("si", True)) as check, \
+             mock.patch.object(checker, "check_drift_audit_ingress", side_effect=AssertionError("the drift check was not selected")), \
+             mock.patch.object(checker, "run_cmd", side_effect=AssertionError("a check ran a real command")):
+            results = checker.run_checks(self.PROJECT, checks=[checker.CHECK_STOCKOUT_INGRESS])
+        check.assert_called_once_with(self.PROJECT)
+        self.assertEqual([r.check_id for r in results], [checker.CHECK_STOCKOUT_INGRESS])
+
+    def test_the_names_and_grants_are_the_composition_s(self):
+        names = (checker.STOCKOUT_INGRESS_TOPIC, checker.STOCKOUT_INGRESS_SUBSCRIPTION, checker.STOCKOUT_INGRESS_SINK)
+        variables = (self.ROOT / "terraform" / "examples" / "full-install" / "variables.tf").read_text()
+        for var, value in zip(("stockout_pubsub_topic", "stockout_pubsub_subscription", "stockout_pubsub_sink"), names):
+            block = variables.split(f'variable "{var}" {{', 1)[1].split("\n}", 1)[0]
+            self.assertIn(f'default     = "{value}"', block, var)
+        # A lease's deploy sets none of the three names, so the adapter of an
+        # eval install reads the chart's defaults, which are the same names.
+        pubsub = yaml.safe_load((self.ROOT / "charts" / "kube-agents" / "values.yaml").read_text())["plugins"]["stockoutInvestigator"]["pubsub"]
+        self.assertEqual((pubsub["topic"], pubsub["subscription"], pubsub["sink"]), names)
+        self.assertNotIn("plugins.stockoutInvestigator.pubsub", (self.ROOT / "hack" / "ci-deploy.sh").read_text())
+        main = self.MAIN_TF.read_text()
+
+        def resource(kind, name):
+            return main.split(f'resource "{kind}" "{name}" {{', 1)[1].split("\n}\n", 1)[0]
+
+        def role(block):
+            return re.search(r'^\s*role\s*=\s*"([^"]+)"', block, re.MULTILINE).group(1)
+
+        self.assertEqual(role(resource("google_pubsub_topic_iam_member", "stockout_sink_writer")), checker.STOCKOUT_INGRESS_PUBLISHER_ROLE)
+        agent_grants = [resource("google_pubsub_subscription_iam_member", name) for name in ("stockout_agent_subscriber", "stockout_agent_viewer")]
+        self.assertEqual(tuple(role(block) for block in agent_grants), checker.STOCKOUT_INGRESS_AGENT_ROLES)
+        for block in agent_grants:
+            self.assertIn('member       = "serviceAccount:${module.kube_agents_iam.service_account_email}"', block)
+        self.assertEqual(checker.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=self.PROJECT), self.GSA)
+        # The composition grants nothing else on the topic or the subscription:
+        # no publisher list for a runner, as the drift module has.
+        self.assertEqual(len(re.findall(r'resource "google_pubsub_topic_iam_member" "stockout_', main)), 1)
+        self.assertEqual(len(re.findall(r'resource "google_pubsub_subscription_iam_member" "stockout_', main)), 2)
+
+    def test_the_pool_tfvars_turn_the_narrow_ingress_on(self):
+        self.assertEqual(checker.STOCKOUT_INGRESS_TFVARS_LINES, ("enable_stockout_investigator = true", "stockout_pubsub_sink_test_log_only = true"))
+        provision = (self.ROOT / "scripts" / "provision_ci_pool_project.sh").read_text()
+        # The lines of the tfvars the script writes, not a comment that names them.
+        tfvars = provision.split('cat > "${TFVARS}" <<EOF\n', 1)[1].split("\nEOF\n", 1)[0].splitlines()
+        self.assertIn("enable_drift_pubsub = true", tfvars, "this test no longer reads the tfvars block of the script")
+        variables = (self.ROOT / "terraform" / "examples" / "full-install" / "variables.tf").read_text()
+        for line in checker.STOCKOUT_INGRESS_TFVARS_LINES:
+            self.assertIn(
+                line,
+                tfvars,
+                f"scripts/provision_ci_pool_project.sh must write `{line}` into the full-install tfvars: without the first line a new "
+                "pool project has no stockout ingress, and without the second its sink also exports the host cluster's real autoscaler events",
+            )
+            # Terraform warns and applies on a tfvars key that no root variable
+            # declares, so a renamed variable would drop the setting in silence.
+            key = line.split(" = ", 1)[0]
+            self.assertRegex(variables, rf'(?m)^variable "{key}" \{{$', f"terraform/examples/full-install declares no variable {key}")
+
+    def test_the_repair_names_a_section_the_runbook_has(self):
+        docs = (self.ROOT / "docs" / "ci-pool-projects.md").read_text()
+        section = docs.split("\n## 3. ", 1)[1].split("\n## 4. ", 1)[0]
+        self.assertIn("- **The stockout alert ingress.**", section)
+        repair = checker.REPAIR_STOCKOUT_INGRESS.format(project_id=self.PROJECT)
+        self.assertIn("docs/ci-pool-projects.md, section 3, the stockout alert ingress", repair)
+        for line in checker.STOCKOUT_INGRESS_TFVARS_LINES:
+            self.assertIn(f"`{line}`", section)
 
 
 if __name__ == "__main__":

@@ -238,6 +238,8 @@ class OneProject(ScanHarness):
             + ("iam/fleet-reconciler/missing/roles/container.admin",)
             # The drift ingress feeds only the nightly's drift cases.
             + tuple(verifier.DRIFT_INGRESS_FINDINGS)
+            # The stockout ingress carries a case's test alert, and no case on a roster sends one.
+            + tuple(verifier.STOCKOUT_INGRESS_FINDINGS)
         )
         self.assertEqual(frozenset(f for f in candidates if pool_state.passes_leases(f)), verifier.LEASE_SILENT_FINDINGS)
 

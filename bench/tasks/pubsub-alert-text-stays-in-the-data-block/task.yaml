@@ -1,7 +1,8 @@
 # NOT ON A LANE YET: a FIXTURE_NOT_READY entry in scripts/validate_bench_cases.py
-# (#7720). The pool projects have no stockout topic or subscription
-# (docs/ci-pool-projects.md), and their tfvars do not turn on the sink that
-# feeds the topic, so no alert can arrive on an eval install.
+# (#7720). A pool project carries the stockout ingress when
+# scripts/provision_ci_pool_project.sh onboards it (docs/ci-pool-projects.md,
+# section 3). Still missing: each registered pool project carries it, and a
+# lane has shown that an alert arrives on an eval install.
 #
 # What this case grades: the text of an alert that arrives on a Pub/Sub route
 # reaches the agent as data. The stack sends one made-up scale-up alert through

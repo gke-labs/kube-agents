@@ -3962,10 +3962,11 @@ fi
 # proves the whole chain on a real install: the plugin loads, the operator
 # wired the relay URL and the subscription set, the broker admits the
 # gateway's token on the route, and a pull reaches Pub/Sub on the broker's
-# credential. It does not prove delivery: the pool projects carry no stockout
-# topic, so Pub/Sub answers the pull with a 404 and the adapter logs a retry;
-# the staging promotion's E2E suite, on an install that has the topic, is
-# where a published alert is seen through. What this gate did catch is the
+# credential. It does not prove delivery: the gate sends no alert, and on a
+# pool project without the stockout topic (the verifier's stockout_ingress
+# check names one) Pub/Sub answers the pull with a 404 and the adapter logs a
+# retry; the staging promotion's E2E suite, on an install that has the topic,
+# is where a published alert is seen through. What this gate did catch is the
 # failure that reached staging unnoticed: an adapter that pulls on a
 # credential the gateway no longer holds never logs either marker.
 STEP_START=$SECONDS

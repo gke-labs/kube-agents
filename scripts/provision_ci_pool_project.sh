@@ -1025,8 +1025,8 @@ if [ "${SKIP_HOST_CLUSTER}" != "true" ]; then
     # check, in the hourly pool-state scan, is what reports a project this line
     # never reached, or one that lost a piece since.
     #
-    # drift_pubsub_topic_publishers is the pool's one departure from what an
-    # install provisions, and it is confined to the pool for the reason the
+    # drift_pubsub_topic_publishers is the drift ingress's one departure from what
+    # an install provisions, and it is confined to the pool for the reason the
     # variable's own description gives: anything that can publish to this topic
     # can make the detector report a change nobody made, so on a real install
     # the Log Router sink is the only publisher. A drift case has no other way
@@ -1051,6 +1051,35 @@ if [ "${SKIP_HOST_CLUSTER}" != "true" ]; then
     # and the case fails on a credential rather than on its reasoning (#1833).
     # verify_ci_pool_project.py expects the role, so a project provisioned
     # before this line reports it missing with the section 3 hand repair.
+    #
+    # enable_stockout_investigator provisions the stockout alert ingress: the
+    # gke-stockout-alerts-topic topic, the gke-stockout-alerts-sub pull
+    # subscription, the gke-stockout-alerts-sink Log Router sink with publisher
+    # on the topic for the project's Logging service agent, and subscriber and
+    # viewer on that subscription for kubeagents-platform-gsa. It is on here
+    # because the eval installs have no other path to it, for the reason the
+    # drift ingress above gives. A case sends its test alert as a test-stockout
+    # log entry, which the sink exports to the topic: the runners hold
+    # roles/logging.logWriter on the project already, so a case needs no new
+    # grant and the runners get none on the topic. Unlike enable_drift_pubsub,
+    # this line is the consumer's switch too: the apply below also turns the
+    # Pub/Sub platform plugin and the stockout investigator on in its Helm
+    # release, and each lease's deploy sets those values again.
+    #
+    # stockout_pubsub_sink_test_log_only is the pool's departure from what an
+    # install provisions here. The sink of an install also exports the real
+    # cluster-autoscaler events of the install's cluster; on a pool project
+    # such an event would start an investigation beside the cases of a lease,
+    # and the subscription keeps its messages between leases. With the switch
+    # the sink reads the test-stockout log alone. Both lines go in together:
+    # with the first line alone the sink exports the real autoscaler events
+    # until a second apply narrows it, and that apply changes a sink that
+    # exists. The
+    # lines turn the ingress on for a project this script onboards; they repair
+    # no project already registered, because section 8 of
+    # docs/ci-pool-projects.md forbids re-running this script on one.
+    # verify_ci_pool_project.py's stockout_ingress check, in the hourly
+    # pool-state scan, is what reports a project with a missing piece.
     cat > "${TFVARS}" <<EOF
 project_id          = "${PROJECT_ID}"
 cluster_name        = "${HOST_CLUSTER_NAME}"
@@ -1060,6 +1089,8 @@ model_provider      = "vertex_ai"
 enable_drift_pubsub = true
 drift_pubsub_topic_publishers = ["${PROW_RUNNER_SA}", "${NIGHTLY_RUNNER_SA}"]
 enable_calendar_mode_advice = true
+enable_stockout_investigator = true
+stockout_pubsub_sink_test_log_only = true
 EOF
 
     KUBE_AGENTS_STATE_BUCKET="${STATE_BUCKET}" \

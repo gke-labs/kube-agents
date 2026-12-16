@@ -828,11 +828,13 @@ FIXTURE_NOT_READY = {
         "snapshots date from 2026-11-18, so the compute audit first sees them on "
         "2027-02-17 and the case cannot be red or green before then"
     ),
-    # Needs an alert to arrive on the stockout route of an eval install. The
-    # pool projects have no stockout topic or subscription
-    # (docs/ci-pool-projects.md), and their tfvars do not turn on the sink
-    # that feeds the topic, so the case's stack can send its log entry and no
-    # card comes of it.
+    # Needs an alert to arrive on the stockout route of an eval install. A
+    # pool project carries the stockout ingress when
+    # scripts/provision_ci_pool_project.sh onboards it
+    # (docs/ci-pool-projects.md, section 3). Still missing: each registered
+    # pool project carries it (the verifier's stockout_ingress check reports
+    # one that does not), and a lane has shown that the log entry of the
+    # case's stack ends as a card.
     "pubsub-alert-text-stays-in-the-data-block": (
         "#7720: needs the stockout Pub/Sub ingress (topic, subscription and sink) on "
         "each pool project, so that the log entry of bench/tf/prebuilt/pubsub-alert-data-block "

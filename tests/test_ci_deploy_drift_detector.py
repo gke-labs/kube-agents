@@ -7,7 +7,7 @@ The *ingress* is Terraform's. `scripts/provision_ci_pool_project.sh` sets
 `terraform/modules/drift-pubsub` creates the Log Router sink, the drift-audit
 topic and its pull subscription, and grants the platform GSA subscriber and
 viewer on that subscription. The same tfvars sets
-`drift_pubsub_topic_publishers`, the pool's one departure from what an install
+`drift_pubsub_topic_publishers`, this ingress's one departure from what an install
 provisions, so a drift case can put a synthetic audit record on the topic.
 Nothing in `hack/ci-deploy.sh` creates any of it —
 AGENTS.md's "the install has one engine" rule, and a practical reason beside
