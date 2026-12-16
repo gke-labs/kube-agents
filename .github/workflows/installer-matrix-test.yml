@@ -315,7 +315,8 @@ jobs:
             | sudo tee "$conf.new" >/dev/null || restore
           sudo mv "$conf.new" "$conf" || restore
           sudo systemctl restart docker || restore
-          docker info --format '{{json .RegistryConfig.Mirrors}}' | grep -q 'mirror.gcr.io' || restore
+          mirrors=$(docker info --format '{{json .RegistryConfig.Mirrors}}') || restore
+          grep -q 'mirror.gcr.io' <<<"$mirrors" || restore
 
       - name: Create Ephemeral Kind Kubernetes Cluster (Linux)
         id: kind
