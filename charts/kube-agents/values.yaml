@@ -2882,7 +2882,8 @@ profiles:
   # `unattended` for a scheduled run's children. Off by default; while on, the
   # operator runs the compliance-audit-canary, ai-security-audit-canary,
   # fleet-consistency-drift-canary and upgrade-retrospective-canary built-ins
-  # (shadow runs) on it.
+  # (shadow runs) on it, and onboarding-canary once on a session-route
+  # install's first boot.
   fleetAudit:
     enabled: false
     description: >-

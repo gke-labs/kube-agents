@@ -2000,7 +2000,9 @@ enabled and the operator's schedules on, the operator runs the
 `compliance-audit-canary` and `ai-security-audit-canary` built-ins on it daily and the
 `fleet-consistency-drift-canary` and `upgrade-retrospective-canary` built-ins
 weekly, shadow runs that keep their reports in the report store (and the
-retrospective its ledger and guards) and post nothing. Its children go to the `cluster` profile,
+retrospective its ledger and guards) and post nothing. On a session-route install's
+first boot it also runs `onboarding-canary` once, onboarding's shadow run beside oobe.
+Its children go to the `cluster` profile,
 which must list `unattended` for a scheduled run's children.
 
 `profiles.helpers.enabled` (default `false`) renders `AgentProfile/helpers`, which

@@ -1,0 +1,134 @@
+package controller
+
+import (
+	"time"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// The onboarding built-in (#5623, cron Track 6): a session-route install's first look at its
+// fleet, which the Platform Agent's oobe cron job does on the platform route today. It is a
+// run-now-only row: it renders suspended on a nominal schedule and runs only when the operator
+// sets its run-now annotation, once, on a first boot (onboardingRunNowDue). Until onboarding
+// reaches parity with oobe it is a canary: it runs in shadow, delivers locally and stores its
+// report on its own stream, beside oobe, which keeps running.
+//
+// The row is in the table on every install, whatever the route, so its name stays reserved and
+// a route that changes doesn't delete and create the schedule again; only the run-now is keyed
+// on the session route.
+const (
+	onboardingCanaryName = "onboarding" + builtinCanarySuffix
+	// onboardingNominalSchedule is the cron spec.schedule requires. The row is always
+	// suspended, so the slot never runs.
+	onboardingNominalSchedule = "0 0 1 1 *"
+	// onboardingFirstBootToken is the run-now token the operator sets on a first boot. A token
+	// is handled once (status.lastHandledRunNow), so a fixed one can't run twice.
+	onboardingFirstBootToken = "first-boot"
+	// onboardingFirstBootWindow bounds a first boot: a PlatformAgent created longer ago than
+	// this is an install that already ran, whose onboarding (by oobe, on the platform route) is
+	// behind it, so a schedule created later (a release that adds the row, the profile enabled
+	// later, the schedule deleted and created again) doesn't onboard it a second time.
+	// Deleting and creating the PlatformAgent again is a reinstall, and onboards again.
+	onboardingFirstBootWindow = 24 * time.Hour
+	onboardingCanaryPrompt    = "Run the onboarding inventory (audit id onboarding): inventory every cluster the delegate tool lists as in scope and rank what you find."
+)
+
+// onboardingRow is the onboarding built-in's row.
+func onboardingRow() builtinSchedule {
+	return builtinSchedule{
+		Name:            onboardingCanaryName,
+		Canary:          true,
+		RunNowOnly:      true,
+		FirstBootRunNow: true,
+		StoredReport:    true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              onboardingNominalSchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                onboardingCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}
+}
+
+// onboardingNoteAnnotation says on the onboarding schedule why the operator does or doesn't set
+// its first-boot run-now, so a suspended schedule that never runs reads as meant to. The
+// operator writes it on every first-boot row and puts it back if it is edited or removed.
+const onboardingNoteAnnotation = "kubeagents.x-k8s.io/onboarding-note"
+
+// The notes onboardingRunNow gives.
+const (
+	onboardingNoteFirstBoot = "The operator sets the first-boot run-now: a session-route install on its first day."
+	onboardingNotePlatform  = "Idle: onboarding runs only where the default route is session. This install routes to platform, where oobe onboards it."
+	onboardingNoteOverride  = "Idle: an override in the PlatformAgent's spec.schedules suspends onboarding, so the operator sets no run-now."
+	onboardingNoteHadRunNow = "The schedule has had a run-now, and the operator sets the first-boot one only once. See status.lastOutcome."
+	onboardingNotePastDay   = "Idle: the PlatformAgent is more than a day old, so this isn't a first boot and the operator sets no run-now."
+)
+
+// onboardingRunNow reports whether the operator sets the first-boot run-now on the onboarding
+// schedule sched (nil: the one it is about to create), at now, and the note saying why or why
+// not ("" for a row that isn't a first-boot one). All of these must hold:
+//   - the row is a first-boot one (onboarding), and the install routes to sessions
+//     (resolveA2ADefaultRoute);
+//   - no override suspends it (builtinRunNowSuspended);
+//   - the schedule has had no run-now: no annotation, and none handled;
+//   - the PlatformAgent was created within onboardingFirstBootWindow of now.
+//
+// An install whose route becomes session after the window never onboards this way; that is
+// harmless while oobe runs on the platform route, and a gap to close before oobe is retired.
+func onboardingRunNow(agent *agentv1alpha1.PlatformAgent, row builtinSchedule, sched *agentv1alpha1.AgentSchedule, now time.Time) (bool, string) {
+	if !row.FirstBootRunNow || !row.RunNowOnly {
+		return false, ""
+	}
+	if builtinRunNowSuspended(agent, row) {
+		return false, onboardingNoteOverride
+	}
+	if sched != nil && (sched.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] != "" || sched.Status.LastHandledRunNow != "") {
+		return false, onboardingNoteHadRunNow
+	}
+	if resolveA2ADefaultRoute(agent) != agentv1alpha1.DefaultRouteSession {
+		return false, onboardingNotePlatform
+	}
+	created := agent.CreationTimestamp.Time
+	// A clock behind the API server's reads a new PlatformAgent as not yet created: age zero.
+	if created.IsZero() || now.Sub(created) >= onboardingFirstBootWindow {
+		return false, onboardingNotePastDay
+	}
+	return true, onboardingNoteFirstBoot
+}
+
+// onboardingRunNowDue is onboardingRunNow's answer alone.
+func onboardingRunNowDue(agent *agentv1alpha1.PlatformAgent, row builtinSchedule, sched *agentv1alpha1.AgentSchedule, now time.Time) bool {
+	due, _ := onboardingRunNow(agent, row, sched, now)
+	return due
+}
+
+// setOnboardingNote writes note on sched, or removes the annotation for "".
+func setOnboardingNote(sched *agentv1alpha1.AgentSchedule, note string) {
+	if note == "" {
+		delete(sched.Annotations, onboardingNoteAnnotation)
+		if len(sched.Annotations) == 0 {
+			sched.Annotations = nil
+		}
+		return
+	}
+	if sched.Annotations == nil {
+		sched.Annotations = map[string]string{}
+	}
+	sched.Annotations[onboardingNoteAnnotation] = note
+}
+
+// setOnboardingRunNow sets the first-boot run-now token on sched.
+func setOnboardingRunNow(sched *agentv1alpha1.AgentSchedule) {
+	if sched.Annotations == nil {
+		sched.Annotations = map[string]string{}
+	}
+	sched.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = onboardingFirstBootToken
+}
+
+// builtinNow is the clock the built-in renderer reads; nil builtinClock is time.Now.
+func (r *PlatformAgentReconciler) builtinNow() time.Time {
+	if r.builtinClock != nil {
+		return r.builtinClock()
+	}
+	return time.Now()
+}

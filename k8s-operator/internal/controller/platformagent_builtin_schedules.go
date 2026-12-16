@@ -66,6 +66,9 @@ type builtinSchedule struct {
 	// (TestARunNowRunsASuspendedSchedule pins that order). An override may only suspend it
 	// further (builtinRunNowSuspended), never unsuspend it.
 	RunNowOnly bool
+	// FirstBootRunNow marks a run-now-only row the operator runs once, on a session-route
+	// install's first boot (onboardingRunNowDue): onboarding.
+	FirstBootRunNow bool
 	// StoredReport marks a row whose runs store their report in the report store (the
 	// fleet-audit persona's `audit_report.py finish`): the operator stamps
 	// builtinStoredReportAnnotation on it, and the gateway records a completed run that stored
@@ -160,7 +163,7 @@ const (
 		"Finish once, after the merge: run no other collector pass and no finish before it, since the run's state is saved once."
 )
 
-// builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
+// builtinSchedules is the install's built-in table.
 func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 	return []builtinSchedule{{
 		Name:         complianceAuditCanaryName,
@@ -202,7 +205,7 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Prompt:                upgradeRetroCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
-	}, feedbackPromptRow(agent)}
+	}, feedbackPromptRow(agent), onboardingRow()}
 }
 
 func ptrInt64(v int64) *int64 { return &v }
@@ -563,6 +566,13 @@ func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, age
 	spec, applied := desiredBuiltinSpec(agent, row, nil)
 	sched.Spec = spec
 	setBuiltinAnnotations(row, sched, applied)
+	runNow, note := onboardingRunNow(agent, row, nil, r.builtinNow())
+	if runNow {
+		setOnboardingRunNow(sched)
+		// The run-now is set, so the next pass's note is the one it reads.
+		_, note = onboardingRunNow(agent, row, sched, r.builtinNow())
+	}
+	setOnboardingNote(sched, note)
 	if err := controllerutil.SetControllerReference(agent, sched, r.Scheme); err != nil {
 		return fmt.Errorf("controller reference on built-in schedule %s: %w", row.Name, err)
 	}
@@ -575,14 +585,28 @@ func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, age
 
 // updateBuiltinSchedule brings an owned built-in back to its row. Annotations other than
 // builtinAppliedSuspendAnnotation and builtinStoredReportAnnotation (run-now among them) and
-// labels other than the origin label are left as they are.
+// labels other than the origin label are left as they are, except the onboarding first-boot
+// run-now, which it sets once, and the onboarding note (onboardingRunNow).
 func (r *PlatformAgentReconciler) updateBuiltinSchedule(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule, sched *agentv1alpha1.AgentSchedule) error {
 	spec, applied := desiredBuiltinSpec(agent, row, sched)
-	if equality.Semantic.DeepEqual(sched.Spec, spec) && builtinAnnotationsCurrent(row, sched, applied) {
+	runNow, note := onboardingRunNow(agent, row, sched, r.builtinNow())
+	if runNow {
+		// The run-now about to be set is what the note describes.
+		after := sched.DeepCopy()
+		setOnboardingRunNow(after)
+		_, note = onboardingRunNow(agent, row, after, r.builtinNow())
+	}
+	_, hasNote := sched.Annotations[onboardingNoteAnnotation]
+	noteCurrent := sched.Annotations[onboardingNoteAnnotation] == note && (note != "" || !hasNote)
+	if equality.Semantic.DeepEqual(sched.Spec, spec) && builtinAnnotationsCurrent(row, sched, applied) && !runNow && noteCurrent {
 		return nil
 	}
 	sched.Spec = spec
 	setBuiltinAnnotations(row, sched, applied)
+	if runNow {
+		setOnboardingRunNow(sched)
+	}
+	setOnboardingNote(sched, note)
 	if err := r.Update(ctx, sched); err != nil {
 		return fmt.Errorf("update built-in schedule %s: %w", row.Name, err)
 	}
