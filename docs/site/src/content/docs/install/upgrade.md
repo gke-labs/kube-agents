@@ -750,9 +750,21 @@ Back up the volume before the steps below when a rollback has to be exact: the e
 has no undo, and the end of this section says what a return to the earlier image meets.
 
 A copy of the volume is the exact one: a `VolumeSnapshot` of the claim
-`data-hindsight-postgresql-0`, on a cluster with a snapshot class. An install with
-`enable_gke_backup_plan = true` already has a backup of the volume. To go back, replace the claim
-with one made from the copy while the StatefulSet has no replica.
+`data-hindsight-postgresql-0`, on a cluster with a snapshot class. To go back, replace the claim
+with one made from the snapshot while the StatefulSet has no replica.
+
+An install with `enable_gke_backup_plan = true` has a Backup for GKE plan, which makes a backup
+only at each time of its schedule. Its last backup does not hold what the database got after that
+time, so make one now with the plan. The state output `backup_plan_name` is the name of the plan:
+
+```bash
+gcloud beta container backup-restore backups create before-vector-update \
+  --project=<project> --location=<region> \
+  --backup-plan=<plan> --wait-for-completion
+```
+
+A backup of the plan is not a `VolumeSnapshot`, and no claim can be made from it. To go back,
+restore it with a restore plan of Backup for GKE.
 
 A dump of the database to a file on your machine is the other way. It is not a copy of the volume:
 it holds the data, and a restore takes the extension version of the image that restores it:
