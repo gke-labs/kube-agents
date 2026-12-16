@@ -18,14 +18,30 @@ _EXAMPLE = _ROOT / "examples" / "vllm-gemma"
 _DEPLOYMENT = _EXAMPLE / "deployment.yaml"
 _README = _EXAMPLE / "README.md"
 _OPENAI_SERVER_IMAGE = "docker.io/vllm/vllm-openai@sha256:"
+_GOOGLE_MODEL_PREFIX = "google/gemma-4-"
+_EXPECTED_QUANTIZATION = "fp8"
+_MIN_MODEL_CACHE_GIB = 60
+_MIN_EPHEMERAL_STORAGE_GIB = 70
 # A `$` that does not start Kubernetes' own `$(VAR)` form stays literal in the container.
 _SHELL_EXPANSION = re.compile(r"\$(?!\()")
 
 
-def _server_container():
+def _deployment():
     docs = [d for d in yaml.safe_load_all(_DEPLOYMENT.read_text()) if d and d.get("kind") == "Deployment"]
-    containers = docs[0]["spec"]["template"]["spec"]["containers"]
+    return docs[0]
+
+
+def _server_container():
+    containers = _deployment()["spec"]["template"]["spec"]["containers"]
     return next(c for c in containers if c["name"] == "inference-server")
+
+
+def _gib_value(raw):
+    text = str(raw)
+    self_match = re.fullmatch(r"(\d+)Gi", text)
+    if not self_match:
+        raise AssertionError(f"Expected Gi quantity, got {raw!r}")
+    return int(self_match.group(1))
 
 
 def _arg(container, flag):
@@ -67,6 +83,26 @@ class VllmGemmaExampleTest(unittest.TestCase):
     def test_no_env_value_relies_on_shell_expansion(self):
         for env in _server_container().get("env", []):
             self.assertIsNone(_SHELL_EXPANSION.search(str(env.get("value", ""))), env["name"])
+
+    def test_uses_official_google_checkpoint_with_fp8_quantization_and_disk_headroom(self):
+        pod_spec = _deployment()["spec"]["template"]["spec"]
+        container = _server_container()
+        model_id = next(
+            (e.get("value", "") for e in container.get("env", []) if e.get("name") == "MODEL_ID"),
+            "",
+        )
+        self.assertTrue(model_id.startswith(_GOOGLE_MODEL_PREFIX), model_id)
+        self.assertEqual(_arg(container, "--quantization"), _EXPECTED_QUANTIZATION)
+        model_cache = next(v for v in pod_spec["volumes"] if v["name"] == "model-cache")
+        self.assertGreaterEqual(_gib_value(model_cache["emptyDir"]["sizeLimit"]), _MIN_MODEL_CACHE_GIB)
+        self.assertGreaterEqual(
+            _gib_value(container["resources"]["requests"]["ephemeral-storage"]),
+            _MIN_EPHEMERAL_STORAGE_GIB,
+        )
+        self.assertGreaterEqual(
+            _gib_value(container["resources"]["limits"]["ephemeral-storage"]),
+            _MIN_EPHEMERAL_STORAGE_GIB,
+        )
 
 
 if __name__ == "__main__":

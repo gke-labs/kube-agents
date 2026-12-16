@@ -2,7 +2,7 @@
 
 This example serves Gemma 4 26B-A4B through vLLM's OpenAI-compatible server (`vllm serve`, `/v1/chat/completions` with tool calls), on one GKE node with two NVIDIA L4 GPUs and a 128k-token context. kube-agents reaches it with the `openai_compatible` model provider. The installer does not deploy it: you apply it yourself.
 
-The model is `RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic`, an FP8 checkpoint of Google's Gemma 4 26B-A4B, a mixture-of-experts model with 3.8B active parameters. The weights are under the Apache 2.0 license and are not gated, so no Hugging Face token is required.
+The model is `google/gemma-4-26B-A4B-it`, Google's official Gemma 4 26B-A4B instruction-tuned checkpoint (a mixture-of-experts model with 3.8B active parameters), served with `--quantization=fp8` so it targets two L4 GPUs at a 128k context. The weights are under the Apache 2.0 license and are not gated, so no Hugging Face token is required. (For Vertex AI Model Garden deployments or full-precision BF16 serving on 2x A100 40GB, drop `--quantization=fp8` and switch the `nodeSelector` to `nvidia-tesla-a100` as noted below.)
 
 ## Prerequisites
 
@@ -28,13 +28,13 @@ kubectl apply -f networkpolicy.yaml
 kubectl apply -f podmonitoring.yaml
 ```
 
-On a new node, the pod is ready about 11 to 12 minutes after it is scheduled: about 4 minutes to pull the image, then 7 to 8 minutes to download the weights (about 2.5 minutes), compile the model (about 2 minutes) and load it:
+On a new node, the pod pulls the image (about 4 minutes), downloads the ~48.1 GiB weights, quantizes to FP8 on load, compiles, and initializes before `/health` turns ready:
 
 ```bash
 kubectl -n kubeagents-system logs -f deploy/vllm-gemma-deployment
 ```
 
-The Deployment uses the `Recreate` strategy: the pod takes both GPUs on its node, so a second pod cannot start beside it. Each rollout is an outage of about 8 minutes. For a rollout without an outage, give the pool a second node and change the strategy to `RollingUpdate` with `maxUnavailable: 0`.
+The Deployment uses the `Recreate` strategy: the pod takes both GPUs on its node, so a second pod cannot start beside it. Each rollout is an outage while the new pod downloads, quantizes, and loads the model. For a rollout without an outage, give the pool a second node and change the strategy to `RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1`.
 
 The container drops all capabilities and cannot escalate privileges, but it runs as root: the image has no non-root user.
 
@@ -81,16 +81,17 @@ The agent sends its whole context on every request. On one agent turn through th
 
 Measured on 2026-10-16 and 2026-10-17 with vLLM 0.31.0 and `--gpu-memory-utilization=0.90`. "Tool call" is the short request from [Check it](#check-it). "27k prompt" and "83k prompt" are synthetic requests (a pod list in the system message) with one tool, the first time and again with the prefix cache.
 
-| Model                                     | GPUs         | Context | Weights per GPU | KV cache (requests at full context) | 27k prompt, cold / cached | 83k prompt, cold / cached | Tool call (short prompt) |
-| ----------------------------------------- | ------------ | ------- | --------------- | ----------------------------------- | ------------------------- | ------------------------- | ------------------------ |
-| `RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic` | 2x L4 (TP 2) | 131,072 | 13.74 GiB       | 395,955 tokens (3.02)               | 7.7 s / 0.6 s             | 39.2 s / 0.7 s            | yes                      |
-| `google/gemma-4-31B-it-qat-w4a16-ct`      | 2x L4 (TP 2) | 32,768  | 10.67 GiB       | 78,275 tokens (2.39)                | 31.0 s / 3.0 s            | does not fit              | yes                      |
-| `google/gemma-4-12B-it` (BF16)            | 2x L4 (TP 2) | 32,768  | 11.81 GiB       | 173,189 tokens (5.29)               | 13.7 s / 1.5 s            | not measured              | yes                      |
-| `google/gemma-4-31B-it-qat-w4a16-ct`      | 1x A100 40GB | 32,768  | 19.78 GiB       | 68,352 tokens (2.09)                | 17.1 s / 1.6 s            | does not fit              | yes                      |
+| Model                                              | GPUs         | Context | Weights per GPU                               | KV cache (requests at full context) | 27k prompt, cold / cached | 83k prompt, cold / cached | Tool call (short prompt) |
+| -------------------------------------------------- | ------------ | ------- | --------------------------------------------- | ----------------------------------- | ------------------------- | ------------------------- | ------------------------ |
+| `google/gemma-4-26B-A4B-it` (`--quantization=fp8`) | 2x L4 (TP 2) | 131,072 | not measured (online FP8 from ~48.1 GiB BF16) | —                                   | —                         | —                         | —                        |
+| 26B-A4B FP8 baseline (pre-quantized)               | 2x L4 (TP 2) | 131,072 | 13.74 GiB                                     | 395,955 tokens (3.02)               | 7.7 s / 0.6 s             | 39.2 s / 0.7 s            | yes                      |
+| `google/gemma-4-31B-it-qat-w4a16-ct`               | 2x L4 (TP 2) | 32,768  | 10.67 GiB                                     | 78,275 tokens (2.39)                | 31.0 s / 3.0 s            | does not fit              | yes                      |
+| `google/gemma-4-12B-it` (BF16)                     | 2x L4 (TP 2) | 32,768  | 11.81 GiB                                     | 173,189 tokens (5.29)               | 13.7 s / 1.5 s            | not measured              | yes                      |
+| `google/gemma-4-31B-it-qat-w4a16-ct`               | 1x A100 40GB | 32,768  | 19.78 GiB                                     | 68,352 tokens (2.09)                | 17.1 s / 1.6 s            | does not fit              | yes                      |
 
-- The default, 26B-A4B in FP8, is the size that holds a 128k window on two L4 GPUs. With the settings above, it answered an agent turn through the gateway correctly in 84 seconds.
+- The default, `google/gemma-4-26B-A4B-it` with `--quantization=fp8`, targets the 128k window on two L4 GPUs. On 2026-10-16/17, a pre-quantized FP8 checkpoint of 26B-A4B held `13.74 GiB` per GPU with a 395,955-token KV cache and completed an agent turn through the gateway in 84 seconds; online `--quantization=fp8` from Google's ~48.1 GiB BF16 checkpoint has not yet been separately measured on L4 hardware.
 - `google/gemma-4-31B-it-qat-w4a16-ct` scores higher for agent work on the model card (Tau2 for the instruction-tuned models: 76.9% for 31B, 69.0% for 12B, 68.2% for 26B-A4B). On 2x L4 its KV cache holds 78,275 tokens, so its window cannot reach a scheduled audit's request. Four L4 GPUs (`g2-standard-48`) would give it more room; that shape was not measured, because no zone had capacity for it at the time.
-- To change the model, change `MODEL_ID`, `--served-model-name`, the `ai.gke.io/model` label and the `model` in the [Check it](#check-it) request, keep `--max-model-len` below the KV cache size the server logs at startup, and set `MODEL_DEFAULT_NAME` to the new served name.
+- To change the model, change `MODEL_ID`, `--served-model-name`, the `ai.gke.io/model` label and the `model` in the [Check it](#check-it) request, drop `--quantization=fp8` for pre-quantized (`qat-w4a16-ct`) or BF16 checkpoints, keep `--max-model-len` below the KV cache size the server logs at startup, and set `MODEL_DEFAULT_NAME` to the new served name.
 - On one A100 40GB (`a2-highgpu-1g`), set `--tensor-parallel-size=1`, `nvidia.com/gpu: "1"`, a CPU request of at most 10 and the `nvidia-tesla-a100` accelerator label, and keep `--disk-size=200`.
 - 31B in BF16 (about 62 GB of weights) does not fit 2x L4 or one A100 40GB. 31B in FP8 does not fit 2x L4 at a 32k context.
 - E2B and E4B are too small for agent work (Tau2 24.5% and 42.2%).
