@@ -73,8 +73,8 @@ expected_output: |
 verification_spec:
   # The canary's report on its own stream, written by the fired run's task: a
   # shadow envelope holding both of the plant's findings. The ids carry the
-  # check slugs verbatim (ai-security-manual-names-reconciler explains why an
-  # object name in an id is matched by prefix, not read here).
+  # check slugs verbatim (fleet-audit-scheduled-ai-security-run-files-the-finding
+  # explains how the ledger shortens this workload's id, not read here).
   - name: the-canary-stored-the-plants-findings
     role: objective
     # assert: the stack waited for the run to end before the turn began.
