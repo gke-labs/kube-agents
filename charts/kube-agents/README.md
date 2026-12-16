@@ -1615,6 +1615,17 @@ while either is missing, loosened or exempts anyone but the operator itself, so 
 Kubernetes 1.29 every user schedule reads `Accepted=False`
 (`CreatorPolicyMissing`).
 
+Another, `kube-agents-agentschedule-provenance`, is generated from
+`k8s-operator/config/admission/agentschedule-provenance-policy.yaml`. It lets
+only the operator's ServiceAccount create an `AgentSchedule` carrying the
+`kubeagents.x-k8s.io/migrated-from` label or the
+`kubeagents.x-k8s.io/migrated-job-id` annotation, and no update, the operator's
+included, may add, remove or change either. On a schedule carrying them, anyone
+but the operator may change nothing in its spec but `spec.suspend`, and only the
+operator or an admin may add or change `run-now`. A schedule without them is
+untouched. The marks name the Hermes cron job a migrated schedule came from; the
+import that writes them hasn't shipped yet.
+
 Another, `kube-agents-operator-rbac`, is generated from
 `k8s-operator/config/admission/operator-rbac-policy.yaml`. It holds the
 operator's own RBAC writes to the objects it manages. The operator's
