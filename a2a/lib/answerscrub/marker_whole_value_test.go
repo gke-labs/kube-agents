@@ -1,6 +1,9 @@
 package answerscrub
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // markerIsWholeValue reads the text after a marker on the marker's own line:
 // the closing marks and blanks after it, then, when a later pair counts, one
@@ -78,6 +81,44 @@ func TestMarkerIsWholeValueDoesNotReadTheNextLines(t *testing.T) {
 				if got := markerIsWholeValue(line+tail, laterPair); got != want {
 					t.Errorf("markerIsWholeValue(%q, %v) = %v, want %v as for the line alone", line+tail, laterPair, got, want)
 				}
+			}
+		}
+	}
+}
+
+// The pattern of the later pair gets a window of the text first. A key, its
+// closing quote or the blanks in front of its separator can reach past that
+// window: the answer is then that of the whole text. Each key length puts
+// another byte of the pair at the edge of the window.
+func TestMarkerIsWholeValueAnswersTheSameAtTheEdgeOfTheWindow(t *testing.T) {
+	for n := markerGlueKeyWindow - 4; n <= markerGlueKeyWindow+4; n++ {
+		key := strings.Repeat("k", n)
+		cases := []struct {
+			name     string
+			after    string
+			withPair bool
+		}{
+			{"a key and its separator", key + "=1", true},
+			{"a key, a colon and a value", key + ": admin", true},
+			{"a quoted key", `"` + key + `": 1`, true},
+			{"an escaped quote around the key", `\"` + key + `\": 1`, true},
+			{"blanks in front of the separator", key + "   = 1", true},
+			{"blanks and tabs that reach past the window", key + " \t \t \t \t=1", true},
+			{"a key with no separator", key, false},
+			{"a key and blanks with no separator", key + "        ", false},
+			{"a key, then a word and a separator", key + " word=1", false},
+			{"a key, then a line break and a separator", key + "\n=1", false},
+			{"a key and blanks, then a line break and a separator", key + "  \r\n: 1", false},
+			{"a key, then a mark that is no separator", key + ",=1", false},
+			{"a word, then a key and its separator", "note " + key + "=1", false},
+		}
+		for _, c := range cases {
+			rest := "[REDACTED] " + c.after
+			if got := markerIsWholeValue(rest, true); got != c.withPair {
+				t.Errorf("a key of %d bytes, %s: markerIsWholeValue(%q, true) = %v, want %v", n, c.name, rest, got, c.withPair)
+			}
+			if markerIsWholeValue(rest, false) {
+				t.Errorf("a key of %d bytes, %s: markerIsWholeValue(%q, false) = true, want false", n, c.name, rest)
 			}
 		}
 	}
