@@ -567,6 +567,41 @@ class ReaderTest(unittest.TestCase):
         unquoted = files(CONFIG.replace('["otel", "prometheus", ', '[otel' + nbsp + ', "prometheus", '))
         self.assertEqual(classify(unquoted).fallback, K.FALLBACK_CONFIG_UNPARSED)
 
+    def test_a_no_break_space_at_either_end_of_the_callbacks_falls_back(self):
+        """PyYAML keeps it in the first or last name: `\\u00a0otel` is not the neutral `otel`."""
+        nbsp = "\u00a0"
+        for config in (CONFIG.replace('["otel", ', "[" + nbsp + "otel, "),
+                       CONFIG.replace('proxy_handler_instance"]', 'proxy_handler_instance"' + nbsp + "]")):
+            with self.subTest(config=config[:200]):
+                self.assertEqual(classify(files(config)).fallback, K.FALLBACK_CONFIG_UNPARSED)
+
+    def test_a_line_continuing_custom_auth_falls_back(self):
+        """PyYAML reads `litellm_caller_auth.caller_auth .evil`, another hook than the neutral one."""
+        config = edited("  custom_auth: litellm_caller_auth.caller_auth\n",
+                        "  custom_auth: litellm_caller_auth.caller_auth\n    .evil\n")
+        self.assertEqual(classify(files(config)).fallback, K.FALLBACK_CONFIG_UNPARSED)
+
+    def test_a_hash_after_no_space_is_part_of_custom_auth(self):
+        """PyYAML reads `litellm_caller_auth.caller_auth#evil` whole: no comment, so not the neutral value."""
+        config = files(CONFIG.replace("custom_auth: litellm_caller_auth.caller_auth",
+                                      "custom_auth: litellm_caller_auth.caller_auth#evil"))
+        self.assertTrue(classify(config).answer)
+        self.assertNotEqual(key(config), key())
+
+    def test_a_quote_after_a_key_the_reader_cannot_name_falls_back(self):
+        """Only the line's first `KEY: ` starts a scalar; a later `word: ` (here in the key `x.y z`) does not."""
+        for value in ('"a # b"', "[a, b]"):
+            with self.subTest(value=value):
+                config = edited("  timeout: 600\n", f"  timeout: 600\n  x.y z: {value}\n")
+                self.assertEqual(classify(files(config)).fallback, K.FALLBACK_CONFIG_UNPARSED)
+
+    def test_a_flow_collection_inside_a_plain_flow_scalar_falls_back(self):
+        """`[a{b: 1}]`: the `{` follows no `[`, `{`, `,` or `: `, so it opens nothing to the reader; PyYAML refuses it."""
+        for value in ("[a{b: 1}]", "{k: v[x]}"):
+            with self.subTest(value=value):
+                self.assertEqual(classify(files(edited("timeout: 600", f"timeout: {value}"))).fallback,
+                                 K.FALLBACK_CONFIG_UNPARSED)
+
     def test_a_quoted_or_nested_key_is_keyed(self):
         for config in (CONFIG.replace("  master_key:", '  "master_key":'),
                        CONFIG.replace("general_settings:\n  master_key", "general_settings:\n  inner:\n    master_key"),
