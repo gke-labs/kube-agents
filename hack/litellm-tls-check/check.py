@@ -356,8 +356,11 @@ def check_gateway(base: str, key: str, server: fake_openai.FakeServer, expect_ge
     texts = [part.get("text", "") for part in gemini_parts(text, streamed=False)] if status == 200 else []
     answered = status == 200 and any(fake_openai.TEXT_ANSWER in t for t in texts)
     if expect_gemini_tls_failure:
-        record("generateContent fails TLS and never reaches the server", not answered and reached == 0,
-               f"status {status}, server saw {reached} request(s)")
+        # The gateway's error names the verification failure; matched on the
+        # OpenSSL reason alone, so no other text of the reply is relied on.
+        tls = "certificate verify failed" in text.lower()
+        record("generateContent fails TLS and never reaches the server", not answered and reached == 0 and tls,
+               f"status {status}, server saw {reached} request(s), certificate error named: {tls}")
         return outcomes
     record("generateContent reaches the server and returns its text", answered and reached == 1,
            f"status {status}, server saw {reached} request(s)")
