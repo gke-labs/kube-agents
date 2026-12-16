@@ -814,6 +814,13 @@ RULE_FAILED_RISK = (
     "The audit took out a command here because {reason}. Read the cluster's current "
     "settings before you apply any change by hand."
 )
+# What it adds instead when every failing command stayed, with only its
+# invented range taken out (`CARRY_RULE_OWNER_VALUE` is the one rule that
+# repairs a command in place).
+RULE_REPAIRED_RISK = (
+    "The audit took out an address range from the command here because the cluster's "
+    "owner did not give it. Put in the ranges the owner approves before you run it."
+)
 RULE_FAILED_REASONS = {
     CARRY_RULE_OTHER_CLUSTER: "it named another cluster",
     CARRY_RULE_OWNER_VALUE: "it gave an address range that the cluster's owner did not give",
@@ -822,12 +829,12 @@ RULE_FAILED_REASONS = {
 # What replaces a literal range on a flag in `OWNER_SUPPLIED_FLAGS`: the list
 # placeholder that compliance SOP §2.10 prints in the command.
 OWNER_VALUE_PLACEHOLDER = "<CIDR[,CIDR...]>"
-# A flag's value in a command, bare or quoted, after `=` or a space.
-OWNER_FLAG_VALUE_PATTERN = r"(?P<flag>{flag})(?P<sep>[= ])(?P<value>\"[^\"]*\"|'[^']*'|[^\s`]+)"
 # A token in an excerpt that may be an address range.
 EXCERPT_NETWORK_PATTERN = re.compile(r"[0-9A-Fa-f:.]+/\d+")
-# An empty fenced block left once its only command is taken out.
-EMPTY_FENCE_PATTERN = re.compile(r"(?m)^(`{3,})[\w-]*\n\1[ \t]*$\n?")
+# The characters a CommonMark code fence is made of, and the fewest that
+# make one.
+FENCE_CHARS = ("`", "~")
+MIN_FENCE_LENGTH = 3
 # What starts a comment line in a `gcloud` note, which renders as shell.
 SHELL_COMMENT_PREFIX = "# "
 # The networking collector's excerpt clause for a finding whose own rule GKE
@@ -9111,8 +9118,8 @@ def _is_literal_network(value: str) -> bool:
 def _command_gives_owner_value(finding: dict, command: str) -> bool:
     """Whether `command` gives a literal range to a flag in `OWNER_SUPPLIED_FLAGS`
     for `finding`'s check. A range the excerpt holds does not count for a check
-    in `OWNER_VALUE_FROM_EVIDENCE_CHECKS`. False for a command `shlex` cannot
-    read."""
+    in `OWNER_VALUE_FROM_EVIDENCE_CHECKS`. True for a command `shlex` cannot
+    read that names one of those flags."""
     check = str(finding.get("check") or "")
     flags = OWNER_SUPPLIED_FLAGS.get(check, ())
     if not flags:
@@ -9120,7 +9127,9 @@ def _command_gives_owner_value(finding: dict, command: str) -> bool:
     try:
         argv = shlex.split(command)
     except ValueError:
-        return False
+        # Fail closed: a command the shell cannot read either is not
+        # published with a value on the owner's flag.
+        return any(_mentions_flag(command, flag) for flag in flags)
     for index, token in enumerate(argv):
         key, sep, value = token.partition("=")
         if key not in flags:
@@ -9162,20 +9171,77 @@ def _value_has_invented_range(finding: dict, value: str) -> bool:
     return False
 
 
+def _shell_word(token: str) -> str:
+    """`token` as written when `shlex` reads it back unchanged, else quoted."""
+    if not token.startswith(SHELL_COMMENT_PREFIX.strip()) and shlex.split(token) == [token]:
+        return token
+    return shlex.quote(token)
+
+
+def _repaired_owner_command(finding: dict, command: str) -> str:
+    """`command`, read as `shlex` reads it, with each `OWNER_SUPPLIED_FLAGS`
+    value that holds an invented range written `flag=OWNER_VALUE_PLACEHOLDER`
+    (the shape the SOP prints), or `""` when nothing changed or `shlex`
+    cannot read it. The indent and prompt before the command stay."""
+    flags = OWNER_SUPPLIED_FLAGS.get(str(finding.get("check") or ""), ())
+    body = command.lstrip()
+    lead = command[: len(command) - len(body)]
+    if body.startswith(SHELL_PROMPT):
+        lead, body = lead + SHELL_PROMPT, body.removeprefix(SHELL_PROMPT)
+    try:
+        argv = shlex.split(body)
+    except ValueError:
+        return ""
+    words: list[str] = []
+    changed = False
+    index = 0
+    while index < len(argv):
+        key, sep, value = argv[index].partition("=")
+        step = 1
+        if key in flags and not sep and index + 1 < len(argv):
+            value, step = argv[index + 1], 2
+        if key in flags and _value_has_invented_range(finding, value):
+            words.append(f"{key}={OWNER_VALUE_PLACEHOLDER}")
+            changed = True
+            index += step
+            continue
+        words.append(_shell_word(argv[index]))
+        index += 1
+    return lead + " ".join(words) if changed else ""
+
+
 def _replace_owner_values(finding: dict, text: str) -> str:
-    """`text` with each `OWNER_SUPPLIED_FLAGS` value that holds an invented
-    range replaced by `OWNER_VALUE_PLACEHOLDER`, the shape the SOP prints."""
-    for flag in OWNER_SUPPLIED_FLAGS.get(str(finding.get("check") or ""), ()):
-        text = re.sub(
-            OWNER_FLAG_VALUE_PATTERN.format(flag=re.escape(flag)),
-            lambda match: (
-                f"{match['flag']}={OWNER_VALUE_PLACEHOLDER}"
-                if _value_has_invented_range(finding, match["value"])
-                else match[0]
-            ),
-            text,
-        )
-    return text
+    """`text` with each gcloud command, in `_gcloud_commands`'s shapes, that
+    gives an `OWNER_SUPPLIED_FLAGS` flag an invented range rewritten by
+    `_repaired_owner_command`. A rewritten logical line becomes one physical
+    line, its `#` comment kept after it. A command `shlex` cannot read stays
+    as written, so the rule that fails it closed takes it out."""
+    lines = text.split("\n")
+    out: list[str] = []
+
+    def inline(match: re.Match) -> str:
+        span = match.group(1)
+        repaired = _is_gcloud_command(span) and _repaired_owner_command(finding, span)
+        return f"`{repaired}`" if repaired else match[0]
+
+    for first, last, _joined in _logical_command_spans(lines):
+        parts = lines[first : last + 1]
+        code = _shell_lines(parts)
+        if any(_is_gcloud_command(span) for line in code for span in INLINE_CODE_SPAN.findall(line)):
+            out.extend(
+                INLINE_CODE_SPAN.sub(inline, line) + parts[offset][len(line) :]
+                for offset, line in enumerate(code)
+            )
+            continue
+        indent = parts[0][: len(parts[0]) - len(parts[0].lstrip())]
+        joined = indent + " ".join(part.rstrip().removesuffix("\\").strip() for part in code)
+        repaired = _is_gcloud_command(joined) and _repaired_owner_command(finding, joined)
+        if not repaired:
+            out.extend(parts)
+            continue
+        comment = parts[-1][len(code[-1]) :].strip()
+        out.append(f"{repaired} {comment}" if comment else repaired)
+    return "\n".join(out)
 
 
 def _command_changes_service_owned_rule(finding: dict, command: str) -> bool:
@@ -9205,7 +9271,8 @@ def _command_changes_service_owned_rule(finding: dict, command: str) -> bool:
 # One row per rule on a published remediation, carried or this run's: its
 # name in the run log, and whether one gcloud command fails it for a finding.
 # A rule answers False where it cannot tell, so a command it cannot read is
-# never refused.
+# not refused, except by the owner-value rule, which fails closed on one that
+# names an owner's flag.
 CARRY_RULES: tuple[tuple[str, Callable[[dict, str], bool]], ...] = (
     (CARRY_RULE_OTHER_CLUSTER, _command_names_another_cluster),
     (CARRY_RULE_OWNER_VALUE, _command_gives_owner_value),
@@ -9268,10 +9335,60 @@ def _holds_shell(text: str) -> bool:
     )
 
 
-def _drop_failing_commands(finding: dict, text: str) -> tuple[str, str]:
-    """`(kept, rule)`: `text` with each logical line whose gcloud command fails
-    a `CARRY_RULES` rule repaired or taken out, and the first rule failed, or
-    `(text, "")`.
+def _fence_marker(line: str) -> str:
+    """The run of fence characters that opens a code fence on `line`, or `""`."""
+    stripped = line.strip()
+    char = stripped[:1]
+    if char not in FENCE_CHARS:
+        return ""
+    run = len(stripped) - len(stripped.lstrip(char))
+    return stripped[:run] if run >= MIN_FENCE_LENGTH else ""
+
+
+def _closes_fence(line: str, marker: str) -> bool:
+    """Whether `line` closes the fence `marker` opened: the same character,
+    at least as many, and nothing else."""
+    stripped = line.strip()
+    return len(stripped) >= len(marker) and stripped == marker[0] * len(stripped)
+
+
+def _drop_empty_fences(text: str) -> str:
+    """`text` without each fenced block whose lines are all blank."""
+    lines = text.split("\n")
+    out: list[str] = []
+    index = 0
+    while index < len(lines):
+        marker = _fence_marker(lines[index])
+        close = next(
+            (end for end in range(index + 1, len(lines)) if marker and _closes_fence(lines[end], marker)),
+            None,
+        )
+        if close is None:
+            out.append(lines[index])
+            index += 1
+            continue
+        if any(line.strip() for line in lines[index + 1 : close]):
+            out.extend(lines[index : close + 1])
+        index = close + 1
+    return "\n".join(out)
+
+
+def _join_guard_text(first: str, second: str) -> str:
+    """`first` and `second`, the guard's sentence and what a text kept, as
+    one text. A fence line with text after it does not close the fence, and
+    one with text before it opens none, so where a fence line meets the
+    join they are a paragraph apart."""
+    if not first or not second:
+        return first or second
+    at_fence = _fence_marker(first.split("\n")[-1]) or _fence_marker(second.split("\n")[0])
+    return (ROUTE_PARAGRAPH_BREAK if at_fence else NOTE_SEPARATOR).join((first, second))
+
+
+def _drop_failing_commands(finding: dict, text: str) -> tuple[str, str, bool]:
+    """`(kept, rule, removed)`: `text` with each logical line whose gcloud
+    command fails a `CARRY_RULES` rule repaired or taken out, the first rule
+    failed, and whether a line was taken out rather than repaired; or
+    `(text, "", False)`.
 
     A line at a time, so a passing command beside a failing one stays: a
     `public-control-plane` note holds the IP command and the DNS command, and
@@ -9283,6 +9400,7 @@ def _drop_failing_commands(finding: dict, text: str) -> tuple[str, str]:
     lines = text.split("\n")
     kept: list[str] = []
     rule = ""
+    removed = False
     for first, last, _joined in _logical_command_spans(lines):
         span = "\n".join(lines[first : last + 1])
         failed = _span_failed_rule(finding, span)
@@ -9294,11 +9412,12 @@ def _drop_failing_commands(finding: dict, text: str) -> tuple[str, str]:
         if repaired != span and not _span_failed_rule(finding, repaired):
             kept.extend(repaired.split("\n"))
             continue
+        removed = True
         while kept and kept[-1].lstrip().startswith(SHELL_COMMENT_PREFIX.strip()):
             kept.pop()
     if not rule:
-        return text, ""
-    return EMPTY_FENCE_PATTERN.sub("", "\n".join(kept)).strip(), rule
+        return text, "", False
+    return _drop_empty_fences("\n".join(kept)).strip(), rule, removed
 
 
 def withhold_rule_failing_remediations(findings: list[dict]) -> list[tuple[str, str]]:
@@ -9318,9 +9437,10 @@ def withhold_rule_failing_remediations(findings: list[dict]) -> list[tuple[str, 
     file-backed note keeps its kind and path, with the rule's note before
     what is left. The note before the route-note cut is dropped, so it cannot
     come back. A `recommendation.action` that changed gets the rule's note in
-    front, and a `risk` gets `RULE_FAILED_RISK` after what is left. A rule
-    gives no verdict on a command it cannot read, so such a command is
-    published as written.
+    front, and a `risk` gets `RULE_FAILED_RISK` after what is left, or
+    `RULE_REPAIRED_RISK` when every failing line was repaired. Where a
+    fence line meets the join, the two are a paragraph apart. A command `shlex`
+    cannot read is published as written unless it names an owner's flag.
 
     Returns `(id, rule)` for each finding changed, with the first rule a
     text failed, for the caller to log.
@@ -9334,11 +9454,11 @@ def withhold_rule_failing_remediations(findings: list[dict]) -> list[tuple[str, 
             failed = [
                 _drop_failing_commands(finding, text) for text in texts if isinstance(text, str)
             ]
-            rule = next((name for _kept, name in failed if name), "")
+            rule = next((name for _kept, name, _removed in failed if name), "")
             if rule:
                 first_rule = rule
                 note = RULE_FAILED_NOTES[rule]
-                kept, _ = _drop_failing_commands(finding, str(remediation.get("note") or ""))
+                kept, _, _ = _drop_failing_commands(finding, str(remediation.get("note") or ""))
                 remediation.pop(ROUTE_UNCUT_NOTE_FIELD, None)
                 if remediation.get("kind") == GCLOUD_REMEDIATION_KIND:
                     if _holds_shell(kept):
@@ -9347,23 +9467,24 @@ def withhold_rule_failing_remediations(findings: list[dict]) -> list[tuple[str, 
                         remediation["kind"] = MANUAL_REMEDIATION_KIND
                         remediation["note"] = note
                 else:
-                    remediation["note"] = f"{note} {kept}" if kept else note
+                    remediation["note"] = _join_guard_text(note, kept)
         recommendation = finding.get("recommendation")
         if isinstance(recommendation, dict):
             for field in COMMAND_BEARING_RECOMMENDATION_FIELDS:
                 text = recommendation.get(field)
                 if not isinstance(text, str):
                     continue
-                kept, rule = _drop_failing_commands(finding, text)
+                kept, rule, removed = _drop_failing_commands(finding, text)
                 if not rule:
                     continue
                 first_rule = first_rule or rule
                 if field == RECOMMENDATION_ACTION_FIELD:
-                    said = RULE_FAILED_NOTES[rule]
-                    recommendation[field] = f"{said} {kept}" if kept else said
-                else:
+                    recommendation[field] = _join_guard_text(RULE_FAILED_NOTES[rule], kept)
+                elif removed:
                     said = RULE_FAILED_RISK.format(reason=RULE_FAILED_REASONS[rule])
-                    recommendation[field] = f"{kept} {said}" if kept else said
+                    recommendation[field] = _join_guard_text(kept, said)
+                else:
+                    recommendation[field] = _join_guard_text(kept, RULE_REPAIRED_RISK)
         if first_rule:
             changed.append((str(finding.get("id") or ""), first_rule))
     return changed

@@ -19563,12 +19563,19 @@ class TestCarryRules(unittest.TestCase):
             f"{update} seeded-a {self.FLAGS}=<ranges>",
             f"{update} projects/acme-prod/locations/us-east4/clusters/seeded-c --location=us-east4",
             f"{update} SEEDED-C --location=US-EAST4 --project=Acme-Prod",
-            f"{update} seeded-a --location=us-west1 {self.FLAGS}=<ranges the cluster's own owner approves>",
             "gcloud container node-pools update pool-1 --cluster=seeded-a --location=us-west1",
             "Update seeded-a in us-west1 with gcloud container clusters update.",
         ):
             with self.subTest(note=note):
                 self.assert_kept(note)
+        # Unreadable, so the other-cluster rule cannot judge it; the owner-value
+        # rule, which fails closed, does not apply to this check.
+        unreadable = f"{update} seeded-a --location=us-west1 {self.FLAGS}=<ranges the cluster's own owner approves>"
+        self.assert_kept(unreadable, check="release-channel")
+
+    def test_an_unreadable_command_on_an_owner_flag_is_not_carried(self):
+        unreadable = f"{self.RIGHT} 'unclosed"
+        self.assert_replaced(unreadable, audit_report.CARRY_RULE_OWNER_VALUE)
 
     def test_a_scope_that_is_not_one_cluster_is_kept(self):
         wrong = self.RIGHT.replace("seeded-c", "seeded-a")
@@ -19746,7 +19753,7 @@ class TestWithholdRuleFailingRemediations(unittest.TestCase):
         for label, finding in (
             ("another check's range", self.finding(self.LITERAL, check="release-channel")),
             ("a placeholder target", self.finding(f"{update} <C> --location=<L> --project=<P>", check="release-channel")),
-            ("unreadable", self.finding(f"{self.LITERAL} 'unclosed")),
+            ("unreadable, another check", self.finding(f"{self.LITERAL} 'unclosed", check="release-channel")),
             ("prose", self.finding("Add the ranges the owner approves.", kind="manual")),
             ("no remediation", {k: v for k, v in self.finding(self.RIGHT).items() if k != "remediation"}),
             ("not a dict", {**self.finding(self.RIGHT), "remediation": "x", "recommendation": "y"}),
@@ -19909,12 +19916,112 @@ class TestWithholdRuleFailingRemediations(unittest.TestCase):
         self.assertEqual(self.run_guard(now), [])
         self.assertEqual(json.dumps(now, sort_keys=True), once)
 
+    # The owner flag's value, spelled each way `shlex` reads the same as `=value`.
+    SHLEX_SPELLINGS = (
+        ('"--master-authorized-networks=203.0.113.0/24"', "a quoted whole token"),
+        ("--master-authorized-networks  203.0.113.0/24", "two spaces before the value"),
+        ("--master-authorized-networks \\\n    203.0.113.0/24", "a continuation before the value"),
+        ('--master-authorized-networks="198.51.100.0/24","203.0.113.0/24"', "quoted list items"),
+    )
+
+    def test_an_invented_range_is_found_however_shlex_reads_it(self):
+        flag = "--master-authorized-networks=<ranges>"
+        for written, label in self.SHLEX_SPELLINGS:
+            with self.subTest(case=label):
+                now = self.finding(self.RIGHT.replace(flag, written))
+                self.assertEqual(self.run_guard(now), [(now["id"], audit_report.CARRY_RULE_OWNER_VALUE)])
+                self.assert_placeholder(now)
+                self.assertNotIn("203.0.113.0/24", json.dumps(now))
+            with self.subTest(case=f"{label}, another cluster"):
+                other = self.finding(self.OTHER.replace(flag, written))
+                self.assertEqual(self.run_guard(other), [(other["id"], audit_report.CARRY_RULE_OTHER_CLUSTER)])
+                self.assert_noted(other, audit_report.CARRY_RULE_OTHER_CLUSTER)
+                self.assertNotIn("seeded-a", json.dumps(other))
+
+    def test_a_command_shlex_cannot_read_on_an_owner_flag_fails_closed(self):
+        for label, note in (
+            ("an unclosed quote after", f"{self.LITERAL} 'unclosed"),
+            ("an unclosed quote on the flag", self.RIGHT.replace("--master-authorized-networks=<ranges>", '"--master-authorized-networks=203.0.113.0/24')),
+            ("no literal range", f"{self.RIGHT} 'unclosed"),
+        ):
+            with self.subTest(case=label):
+                now = self.finding(note)
+                self.assertEqual(self.run_guard(now), [(now["id"], audit_report.CARRY_RULE_OWNER_VALUE)])
+                self.assert_noted(now, audit_report.CARRY_RULE_OWNER_VALUE)
+
+    def test_a_fence_left_with_no_command_goes(self):
+        other_b = self.OTHER.replace("seeded-a", "seeded-b")
+        note = audit_report.RULE_FAILED_NOTES[audit_report.CARRY_RULE_OTHER_CLUSTER]
+        for label, block in (
+            ("a blank line inside", f"```bash\n{self.OTHER}\n\n{other_b}\n```"),
+            ("indented under a list item", f"  ```bash\n  {self.OTHER}\n  ```"),
+            ("spaces after the info string", f"```bash   \n{self.OTHER}\n```  "),
+            ("tildes", f"~~~bash\n{self.OTHER}\n~~~"),
+        ):
+            with self.subTest(case=label):
+                manual = self.finding(f"Ask the owner first.\n{block}", kind="manual", check="release-channel")
+                self.run_guard(manual)
+                self.assertEqual(manual["remediation"], {"kind": "manual", "note": f"{note} Ask the owner first."})
+                gcloud = self.finding(block, check="release-channel")
+                self.run_guard(gcloud)
+                self.assert_noted(gcloud, audit_report.CARRY_RULE_OTHER_CLUSTER)
+        # A fence that keeps a command, and one that never held one, stay.
+        dns = "gcloud container clusters update seeded-c --location=us-east4 --no-enable-dns-access"
+        kept = self.finding(f"~~~bash\n{self.OTHER}\n\n{dns}\n~~~", check="release-channel")
+        self.run_guard(kept)
+        self.assertEqual(kept["remediation"]["note"], f"# {note}\n~~~bash\n\n{dns}\n~~~")
+
+    def test_guard_text_joined_to_a_fence_keeps_it_on_its_own_line(self):
+        dns = "gcloud container clusters update seeded-c --location=us-east4 --no-enable-dns-access"
+        fenced = f"```bash\n{self.OTHER}\n{dns}\n```"
+        cluster_note = audit_report.RULE_FAILED_NOTES[audit_report.CARRY_RULE_OTHER_CLUSTER]
+        cluster_risk = audit_report.RULE_FAILED_RISK.format(
+            reason=audit_report.RULE_FAILED_REASONS[audit_report.CARRY_RULE_OTHER_CLUSTER]
+        )
+        left = f"```bash\n{dns}\n```"
+        now = self.finding(fenced, kind="manual", check="release-channel")
+        now["recommendation"] = {"action": fenced, "risk": f"Roll back with:\n{fenced}"}
+        self.run_guard(now)
+        self.assertEqual(now["remediation"]["note"], f"{cluster_note}\n\n{left}")
+        self.assertEqual(now["recommendation"]["action"], f"{cluster_note}\n\n{left}")
+        self.assertEqual(now["recommendation"]["risk"], f"Roll back with:\n{left}\n\n{cluster_risk}")
+        # Prose on both sides still joins with a space.
+        prose = self.finding(f"Ask the owner first.\nRun `{self.OTHER}`.", kind="manual", check="release-channel")
+        self.run_guard(prose)
+        self.assertEqual(prose["remediation"]["note"], f"{cluster_note} Ask the owner first.")
+
+    def test_the_risk_says_whether_its_command_was_repaired_or_taken_out(self):
+        placeholder = self.RIGHT.replace("<ranges>", audit_report.OWNER_VALUE_PLACEHOLDER)
+        repaired = self.finding(self.RIGHT)
+        repaired["recommendation"]["risk"] = f"Running `{self.LITERAL}` drops unlisted clients."
+        self.run_guard(repaired)
+        self.assertEqual(
+            repaired["recommendation"]["risk"],
+            f"Running `{placeholder}` drops unlisted clients. {audit_report.RULE_REPAIRED_RISK}",
+        )
+        removed = self.finding(self.RIGHT, check="release-channel")
+        removed["recommendation"]["risk"] = f"None.\nRoll back with `{self.OTHER}`."
+        self.run_guard(removed)
+        said = audit_report.RULE_FAILED_RISK.format(
+            reason=audit_report.RULE_FAILED_REASONS[audit_report.CARRY_RULE_OTHER_CLUSTER]
+        )
+        self.assertEqual(removed["recommendation"]["risk"], f"None. {said}")
+        # One line repaired and one taken out: a command was taken out.
+        both = self.finding(self.RIGHT)
+        both["recommendation"]["risk"] = f"Run `{self.LITERAL}`.\nRoll back with `{self.OTHER}`."
+        self.run_guard(both)
+        said = audit_report.RULE_FAILED_RISK.format(
+            reason=audit_report.RULE_FAILED_REASONS[audit_report.CARRY_RULE_OWNER_VALUE]
+        )
+        self.assertEqual(both["recommendation"]["risk"], f"Run `{placeholder}`. {said}")
+
     def test_every_rule_has_a_note_and_no_note_holds_a_command(self):
         self.assertEqual(
             set(audit_report.RULE_FAILED_NOTES), {name for name, _rule in audit_report.CARRY_RULES}
         )
         self.assertEqual(set(audit_report.RULE_FAILED_REASONS), set(audit_report.RULE_FAILED_NOTES))
         risks = [audit_report.RULE_FAILED_RISK.format(reason=r) for r in audit_report.RULE_FAILED_REASONS.values()]
+        risks.append(audit_report.RULE_REPAIRED_RISK)
         for note in (*audit_report.RULE_FAILED_NOTES.values(), *risks):
             with self.subTest(note=note):
                 self.assertEqual(audit_report._gcloud_commands(note), [])
