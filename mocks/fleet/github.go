@@ -16,6 +16,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -131,9 +132,14 @@ func (gh *GitHubHandler) writeJSON(w http.ResponseWriter, code int, body any) {
 
 func parsePageParams(r *http.Request) (page int, perPage int) {
 	page = 1
-	if p, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && p > 0 {
-		// Bounded so page*per_page cannot overflow: a page past the end is
-		// an empty list, as on GitHub, never a negative slice bound.
+	// Bounded so page*per_page cannot overflow: a page past the end is an
+	// empty list, as on GitHub, never a negative slice bound. A number too
+	// large for an int is past the end too.
+	p, err := strconv.Atoi(r.URL.Query().Get("page"))
+	switch {
+	case errors.Is(err, strconv.ErrRange) && p > 0:
+		page = githubMaxPage
+	case err == nil && p > 0:
 		page = min(p, githubMaxPage)
 	}
 	perPage = githubDefaultPerPage
@@ -542,7 +548,7 @@ func buildLabelJSON(name, color, description string) map[string]any {
 func (gh *GitHubHandler) serveLabels(w http.ResponseWriter, r *http.Request, rest []string) {
 	if len(rest) == 1 {
 		switch r.Method {
-		case http.MethodGet:
+		case http.MethodGet, http.MethodHead:
 			names := seededLabelNames()
 			out := make([]map[string]any, 0, len(names))
 			for _, name := range names {
@@ -567,7 +573,7 @@ func (gh *GitHubHandler) serveLabels(w http.ResponseWriter, r *http.Request, res
 	if len(rest) == 2 {
 		targetName := rest[1]
 		switch r.Method {
-		case http.MethodGet:
+		case http.MethodGet, http.MethodHead:
 			for _, seeded := range seededLabelNames() {
 				if strings.EqualFold(seeded, targetName) {
 					gh.writeJSON(w, http.StatusOK, buildLabelJSON(seeded, githubDefaultLabelColor, ""))

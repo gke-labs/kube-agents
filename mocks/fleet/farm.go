@@ -175,9 +175,11 @@ func (f *ClusterFarm) ExpireAll() int {
 // cluster handler and returns how many it pushed.
 func (f *ClusterFarm) InjectEvents(perCluster int) int {
 	f.mu.RLock()
-	list := make([]*fakeapiserver.Handler, 0, len(f.handlers))
-	for _, h := range f.handlers {
-		list = append(list, h)
+	// Keyed by cluster index: the names and UIDs below carry it, so the
+	// same Pod of the same cluster has the same UID on every call.
+	list := make(map[int]*fakeapiserver.Handler, len(f.handlers))
+	for index, h := range f.handlers {
+		list[index] = h
 	}
 	f.mu.RUnlock()
 	now := metav1.Now()

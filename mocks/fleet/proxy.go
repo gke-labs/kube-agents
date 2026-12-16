@@ -42,6 +42,7 @@ const (
 	methodNotAllowedMessage  = "method not allowed"
 	hijackUnsupportedMessage = "hijacking not supported"
 	injectCountParam         = "count"
+	metadataFlavorMessage    = "missing Metadata-Flavor: Google header"
 	injectCountMessage       = "invalid count: must be a positive number"
 	leafCertFailedMessage    = "mock-egress-proxy: cannot mint a certificate for this host"
 	connectHandshakeTimeout  = 10 * time.Second
@@ -108,12 +109,37 @@ func (l *tunnelListener) Accept() (net.Conn, error) {
 	}
 }
 
+// Enqueue hands conn to the server, or reports false when the listener is
+// closed and the caller keeps the connection. A connection queued while the
+// listener closes is closed here: nothing would accept it.
 func (l *tunnelListener) Enqueue(conn net.Conn) bool {
 	select {
 	case <-l.done:
 		return false
+	default:
+	}
+	select {
+	case <-l.done:
+		return false
 	case l.ch <- conn:
+		select {
+		case <-l.done:
+			l.drain()
+		default:
+		}
 		return true
+	}
+}
+
+// drain closes every connection that is queued and not accepted.
+func (l *tunnelListener) drain() {
+	for {
+		select {
+		case conn := <-l.ch:
+			_ = conn.Close()
+		default:
+			return
+		}
 	}
 }
 
@@ -121,6 +147,7 @@ func (l *tunnelListener) Close() error {
 	l.closeOnce.Do(func() {
 		close(l.done)
 	})
+	l.drain()
 	return nil
 }
 
@@ -136,9 +163,12 @@ type EgressProxy struct {
 	gcp    *GCPHandler
 	github *GitHubHandler
 
-	tunnelOnce sync.Once
-	tunnelLn   *tunnelListener
-	tunnelSrv  *http.Server
+	// tunnelMu guards the three fields below: a CONNECT that finishes its
+	// handshake starts the tunnel server while Shutdown may be reading it.
+	tunnelMu     sync.Mutex
+	tunnelClosed bool
+	tunnelLn     *tunnelListener
+	tunnelSrv    *http.Server
 
 	totalRequests    atomic.Int64
 	connectTunnels   atomic.Int64
@@ -156,8 +186,16 @@ func newEgressProxy(store *ConfigStore, ca *EphemeralCA, farm *ClusterFarm, gcp 
 	}
 }
 
-func (p *EgressProxy) ensureTunnelServer() {
-	p.tunnelOnce.Do(func() {
+// ensureTunnelServer starts the tunnel server on first use and returns its
+// listener, or nil after Shutdown: a handshake that ends after Shutdown
+// starts no server.
+func (p *EgressProxy) ensureTunnelServer() *tunnelListener {
+	p.tunnelMu.Lock()
+	defer p.tunnelMu.Unlock()
+	if p.tunnelClosed {
+		return nil
+	}
+	if p.tunnelLn == nil {
 		p.tunnelLn = newTunnelListener()
 		p.tunnelSrv = &http.Server{
 			ReadHeaderTimeout: serverReadHeaderTimeout,
@@ -176,19 +214,25 @@ func (p *EgressProxy) ensureTunnelServer() {
 				p.dispatchHost(targetHost, w, r)
 			}),
 		}
+		srv, ln := p.tunnelSrv, p.tunnelLn
 		go func() {
-			_ = p.tunnelSrv.Serve(p.tunnelLn)
+			_ = srv.Serve(ln)
 		}()
-	})
+	}
+	return p.tunnelLn
 }
 
 // Shutdown drains hijacked TLS tunnels cleanly.
 func (p *EgressProxy) Shutdown(ctx context.Context) error {
-	if p.tunnelSrv == nil {
+	p.tunnelMu.Lock()
+	p.tunnelClosed = true
+	srv, ln := p.tunnelSrv, p.tunnelLn
+	p.tunnelMu.Unlock()
+	if srv == nil {
 		return nil
 	}
-	err := p.tunnelSrv.Shutdown(ctx)
-	_ = p.tunnelLn.Close()
+	err := srv.Shutdown(ctx)
+	_ = ln.Close()
 	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 		return nil
 	}
@@ -259,8 +303,8 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
-	p.ensureTunnelServer()
-	if !p.tunnelLn.Enqueue(&taggedConn{Conn: tlsConn, targetHost: host}) {
+	ln := p.ensureTunnelServer()
+	if ln == nil || !ln.Enqueue(&taggedConn{Conn: tlsConn, targetHost: host}) {
 		_ = tlsConn.Close()
 	}
 }
@@ -301,6 +345,16 @@ func hasValidAuthHeader(host, clusterDomain, rawAuth string) bool {
 
 func (p *EgressProxy) serveMetadata(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(metadataFlavorHeader, metadataFlavorValue)
+	// The metadata server is read-only, and it refuses a request without
+	// the flavor header, so a client that stops sending it fails here too.
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, methodNotAllowedMessage, http.StatusMethodNotAllowed)
+		return
+	}
+	if r.Header.Get(metadataFlavorHeader) != metadataFlavorValue {
+		http.Error(w, metadataFlavorMessage, http.StatusForbidden)
+		return
+	}
 	switch r.URL.Path {
 	case metadataTokenPath:
 		w.Header().Set("Content-Type", contentTypeJSON)
@@ -423,22 +477,25 @@ func (p *EgressProxy) AdminHandler() http.Handler {
 		}
 		perCluster := 1
 		var reqBody struct {
-			PerCluster int `json:"per_cluster"`
+			PerCluster *int `json:"per_cluster"`
 		}
-		// An empty body means one event per cluster. A body that is not one
-		// JSON object with this key, or a count that is not a positive
-		// number, is refused: a typo would otherwise inject the wrong load.
-		if err := decodeJSONObject(r.Body, &reqBody); err != nil && !errors.Is(err, io.EOF) {
+		// No body means one event per cluster, or the count in the query. A
+		// body is one JSON object with a positive per_cluster: any other
+		// body, or a count that is not a positive number, is refused,
+		// because a typo would otherwise inject the wrong load.
+		err := decodeJSONObject(r.Body, &reqBody)
+		hasBody := !errors.Is(err, io.EOF)
+		if hasBody && err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		rawCount := r.URL.Query().Get(injectCountParam)
 		switch {
-		case reqBody.PerCluster < 0:
+		case hasBody && (reqBody.PerCluster == nil || *reqBody.PerCluster < 1):
 			http.Error(w, injectCountMessage, http.StatusBadRequest)
 			return
-		case reqBody.PerCluster > 0:
-			perCluster = reqBody.PerCluster
+		case hasBody:
+			perCluster = *reqBody.PerCluster
 		case rawCount != "":
 			n, err := strconv.Atoi(rawCount)
 			if err != nil || n < 1 {
@@ -466,6 +523,7 @@ func (p *EgressProxy) AdminHandler() http.Handler {
 			"container_get_calls":  p.gcp.containerGetCalls.Load(),
 			"gcp_max_resp_bytes":   p.gcp.maxResponseBytes.Load(),
 			"pubsub_pulls":         p.gcp.pubsubPullCalls.Load(),
+			"pubsub_acks":          p.gcp.pubsubAckCalls.Load(),
 			"github_requests":      p.github.requests.Load(),
 			"github_issues_list":   p.github.issuesListReq.Load(),
 			"github_pulls_list":    p.github.pullsListReq.Load(),

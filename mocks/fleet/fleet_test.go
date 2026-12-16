@@ -387,7 +387,7 @@ func TestGitHubHandler_MixedIssuesPRsAndPagination(t *testing.T) {
 		t.Fatalf("head.repo.full_name=%v, want mock-org/repo-0001", repoObj["full_name"])
 	}
 
-	// /search/issues honors is:merged and sets incomplete_results=false past 1,000 matches.
+	// /search/issues honors is:merged and reports complete results.
 	respSearch, err := client.Get("https://api.github.com/search/issues?q=repo:mock-org/repo-0001+is:pr+is:merged")
 	if err != nil {
 		t.Fatal(err)
@@ -465,9 +465,12 @@ func TestGitHubHandler_MixedIssuesPRsAndPagination(t *testing.T) {
 		t.Fatal(err)
 	}
 	var foreignBody map[string]any
-	_ = json.NewDecoder(respForeign.Body).Decode(&foreignBody)
+	decodeErr := json.NewDecoder(respForeign.Body).Decode(&foreignBody)
 	_ = respForeign.Body.Close()
-	if total, _ := foreignBody["total_count"].(float64); total != 0 {
+	if decodeErr != nil || respForeign.StatusCode != http.StatusOK {
+		t.Fatalf("foreign author search status=%d decode error=%v, want 200 and a JSON body", respForeign.StatusCode, decodeErr)
+	}
+	if total, ok := foreignBody["total_count"].(float64); !ok || total != 0 {
 		t.Fatalf("foreign author search total_count=%v, want 0", foreignBody["total_count"])
 	}
 
@@ -723,7 +726,7 @@ func TestGitHubSearchParserLabelsAndZeroOpenIssues(t *testing.T) {
 		t.Fatalf("repeated author + case-insensitive label status=%d total_count=%v, want 1", respCase.StatusCode, caseBody["total_count"])
 	}
 
-	// 4. Label endpoints: GET list, GET single, 404 missing, PATCH single, POST single.
+	// 4. Label endpoints: GET single, 404 missing, PATCH single, POST single.
 	respLabelGet, err := client.Get("https://api.github.com/repos/mock-org/repo-0001/labels/agent:audit")
 	if err != nil {
 		t.Fatal(err)

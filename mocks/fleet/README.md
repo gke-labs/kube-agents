@@ -25,8 +25,10 @@ config through the admin API sets that count back to zero.
 ## Run it
 
 ```bash
-go -C mocks/fleet run . -profile profile.json -ca-cert-out /tmp/mock-fleet-ca.pem
+go -C mocks/fleet run . -profile "$PWD/profile.json" -ca-cert-out /tmp/mock-fleet-ca.pem
 ```
+
+`go -C` runs the program in `mocks/fleet`, so give `-profile` an absolute path.
 
 `go -C mocks/fleet run . -h` lists the flags. The proxy listens on `:3128` and the admin API on
 `:8090`. `-require-auth` refuses a proxied call that has no `Authorization` header with a token: a
@@ -70,6 +72,8 @@ The mock models reads. These stubs refuse a write they do not model with `405`:
   check the method, except that an installation token takes `POST`.
 - GraphQL answers the query for the login of the `viewer` and refuses any other document with
   `400`.
+- The metadata server takes `GET` and `HEAD` only, and answers `403` for a request without the
+  `Metadata-Flavor: Google` header.
 
 The Compute, Resource Manager, Monitoring and Logging stubs answer `200` for any path they are read
 on, with a body that does not depend on the resource the path names, so a read they do not model

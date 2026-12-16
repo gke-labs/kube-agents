@@ -114,6 +114,17 @@ func (c *EphemeralCA) WriteCertFile(path string) error {
 	return os.WriteFile(path, c.certPEM, caCertFileMode)
 }
 
+// leafUsable reports whether a cached leaf serves another handshake. A leaf
+// is renewed leafRenewMargin before it expires, except a leaf that already
+// lasts as long as the CA: a new one could last no longer, so it is used
+// until it expires.
+func (c *EphemeralCA) leafUsable(leaf cachedLeaf, now time.Time) bool {
+	if now.Add(leafRenewMargin).Before(leaf.notAfter) {
+		return true
+	}
+	return !leaf.notAfter.Before(c.cert.NotAfter) && now.Before(leaf.notAfter)
+}
+
 func (c *EphemeralCA) LeafCert(host string) (*tls.Certificate, error) {
 	if stripped, _, err := net.SplitHostPort(host); err == nil {
 		host = stripped
@@ -123,7 +134,7 @@ func (c *EphemeralCA) LeafCert(host string) (*tls.Certificate, error) {
 		return nil, fmt.Errorf("ephemeral CA expired at %s", c.cert.NotAfter.Format(time.RFC3339))
 	}
 	c.mu.RLock()
-	if existing, ok := c.cache[host]; ok && now.Add(leafRenewMargin).Before(existing.notAfter) {
+	if existing, ok := c.cache[host]; ok && c.leafUsable(existing, now) {
 		c.mu.RUnlock()
 		return existing.cert, nil
 	}
@@ -135,7 +146,7 @@ func (c *EphemeralCA) LeafCert(host string) (*tls.Certificate, error) {
 	if !now.Before(c.cert.NotAfter) {
 		return nil, fmt.Errorf("ephemeral CA expired at %s", c.cert.NotAfter.Format(time.RFC3339))
 	}
-	if existing, ok := c.cache[host]; ok && now.Add(leafRenewMargin).Before(existing.notAfter) {
+	if existing, ok := c.cache[host]; ok && c.leafUsable(existing, now) {
 		return existing.cert, nil
 	}
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

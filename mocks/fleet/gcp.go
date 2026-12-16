@@ -178,7 +178,15 @@ func (g *GCPHandler) ServeContainer(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := g.store.Get()
 	if cfg.DescribeDelayMS > 0 {
-		time.Sleep(time.Duration(cfg.DescribeDelayMS) * time.Millisecond)
+		// A caller that gave up ends the delay: the handler does not build
+		// a response, or count a call, for a request that is gone.
+		delay := time.NewTimer(time.Duration(cfg.DescribeDelayMS) * time.Millisecond)
+		select {
+		case <-delay.C:
+		case <-r.Context().Done():
+			delay.Stop()
+			return
+		}
 	}
 	// Paths:
 	//   /v1/projects/{project}/locations/{location}/clusters
@@ -292,7 +300,7 @@ func (g *GCPHandler) buildClusterObj(cfg FleetConfig, project, location string, 
 			"managedPrometheusConfig": map[string]any{"enabled": true},
 		},
 	}
-	if fields == "" || strings.Contains(fields, containerPathNodePools) {
+	if fields == "" || strings.Contains(fields, fieldMaskAll) || strings.Contains(fields, containerPathNodePools) {
 		base[containerPathNodePools] = g.buildNodePools(cfg, project, location, name)
 	}
 	if fields != "" {
@@ -385,7 +393,11 @@ func applyFieldProjection(obj map[string]any, fields string) map[string]any {
 			allowed[name] = true
 		}
 	}
-	if len(allowed) == 0 {
+	// A group that selects every field keeps the object whole. A mask
+	// that names no field (an unclosed group, an empty one) selects
+	// nothing: the whole object for a mask the stub cannot read would be
+	// fields the caller did not ask for.
+	if allowed[fieldMaskAll] {
 		return obj
 	}
 	out := make(map[string]any, len(allowed))
@@ -578,7 +590,12 @@ func (g *GCPHandler) ServePubSub(w http.ResponseWriter, r *http.Request) {
 			// names is one that cluster serves, whatever defaults apply.
 			// A cluster with no Deployments has none to name; index 0 is
 			// then a name its API server answers 404 for.
-			deployIdx := int(driftSeq) % max(cfg.DeploymentsPerCluster, 1)
+			// The Deployment index is the cluster's place in the pass plus
+			// the number of passes: it differs from record to record, and
+			// over Clusters * DeploymentsPerCluster records it reaches
+			// every Deployment of every cluster one time.
+			clusters := max(cfg.Clusters, 1)
+			deployIdx := (int(driftSeq)%clusters + int(driftSeq)/clusters) % max(cfg.DeploymentsPerCluster, 1)
 			gen, ok := generators[clusterIdx]
 			if !ok {
 				gen = fakeapiserver.NewGenerator(int64(clusterIdx), cfg.clusterSizes())

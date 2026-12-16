@@ -19,7 +19,9 @@ COPY mocks/fleet/go.mod mocks/fleet/go.sum mocks/fleet/
 WORKDIR /src/mocks/fleet
 RUN go mod download
 COPY mocks/fleet/*.go ./
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/mock-fleet .
+# No GOARCH: the binary is for the platform of the build, as the runtime
+# stage is, so a build on or for arm64 gives an image that starts.
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/mock-fleet .
 
 FROM ${DISTROLESS_IMAGE}:${DISTROLESS_VERSION}
 COPY --from=builder /out/mock-fleet /mock-fleet

@@ -21,8 +21,10 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -93,12 +95,20 @@ func TestAdminConfig_AnUnpinnedAuthRequirementFollowsTheProfile(t *testing.T) {
 }
 
 // The metadata server serves the paths the harness reads and answers 404 for
-// any other, on the admin port as on the metadata host.
+// any other, on the admin port as on the metadata host. It is read-only and
+// refuses a request without the flavor header.
 func TestMetadata_ServesKnownPathsAndRefusesTheRest(t *testing.T) {
 	_, _, adminSrv := startTestProxy(t, defaultFleetConfig())
-	get := func(path string) (int, string) {
+	send := func(method, path, flavor string) (int, string) {
 		t.Helper()
-		resp, err := http.Get(adminSrv.URL + path)
+		req, err := http.NewRequest(method, adminSrv.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if flavor != "" {
+			req.Header.Set(metadataFlavorHeader, flavor)
+		}
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -108,6 +118,21 @@ func TestMetadata_ServesKnownPathsAndRefusesTheRest(t *testing.T) {
 			t.Fatal(err)
 		}
 		return resp.StatusCode, string(body)
+	}
+	get := func(path string) (int, string) {
+		t.Helper()
+		return send(http.MethodGet, path, metadataFlavorValue)
+	}
+	if code, _ := send(http.MethodGet, metadataTokenPath, ""); code != http.StatusForbidden {
+		t.Errorf("token without the flavor header: status %d, want 403", code)
+	}
+	if code, _ := send(http.MethodGet, metadataTokenPath, "Other"); code != http.StatusForbidden {
+		t.Errorf("token with another flavor: status %d, want 403", code)
+	}
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		if code, _ := send(method, metadataTokenPath, metadataFlavorValue); code != http.StatusMethodNotAllowed {
+			t.Errorf("%s token: status %d, want 405", method, code)
+		}
 	}
 	if code, body := get(metadataTokenPath); code != http.StatusOK || !strings.Contains(body, syntheticBearerValue) {
 		t.Errorf("token: status %d, body %q", code, body)
@@ -279,12 +304,20 @@ func TestLoadFleetConfig_ReadsAProfileOverTheDefaults(t *testing.T) {
 // end, never a panic.
 func TestGitHub_AHugePageIsAnEmptyPage(t *testing.T) {
 	_, client, _ := startTestProxy(t, defaultFleetConfig())
-	const hugePage = "9223372036854775807"
+	const (
+		hugePage     = "9223372036854775807"
+		overflowPage = "99999999999999999999"
+	)
+	cfg := defaultFleetConfig()
+	firstPull := strconv.Itoa(cfg.GitHubOpenIssuesPerRepo + cfg.GitHubClosedIssuesPerRepo + 1)
 	repo := strings.TrimSuffix(githubIssuesURL, "/issues")
 	for _, url := range []string{
 		repo + "/issues?state=all&per_page=100&page=" + hugePage,
 		repo + "/pulls?state=all&per_page=100&page=" + hugePage,
 		repo + "/issues/1/comments?per_page=100&page=" + hugePage,
+		repo + "/pulls/" + firstPull + "/files?per_page=100&page=" + hugePage,
+		// Too large for an int: still a page past the end, not page 1.
+		repo + "/issues?state=all&per_page=100&page=" + overflowPage,
 	} {
 		resp, err := client.Get(url)
 		if err != nil {
@@ -297,9 +330,20 @@ func TestGitHub_AHugePageIsAnEmptyPage(t *testing.T) {
 			t.Errorf("%s: status %d, %d items, %v; want 200 and an empty list", url, resp.StatusCode, len(items), err)
 		}
 	}
-	resp, err := client.Get("https://api.github.com/search/issues?q=repo:mock-org/repo-0001+is:issue&per_page=100&page=" + hugePage)
-	if got := status(t, resp, err); got == 0 || got >= http.StatusInternalServerError {
-		t.Errorf("search: status %d", got)
+	for _, page := range []string{hugePage, overflowPage} {
+		resp, err := client.Get("https://api.github.com/search/issues?q=repo:mock-org/repo-0001+is:issue&per_page=100&page=" + page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found struct {
+			TotalCount int              `json:"total_count"`
+			Items      []map[string]any `json:"items"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&found)
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || len(found.Items) != 0 || found.TotalCount == 0 {
+			t.Errorf("search page %s: status %d, %d items of %d, %v; want 200, no item and the full count", page, resp.StatusCode, len(found.Items), found.TotalCount, err)
+		}
 	}
 }
 
@@ -353,8 +397,46 @@ func TestContainer_TheStarFieldMaskIsEveryField(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&cluster); err != nil {
 		t.Fatal(err)
 	}
-	if cluster["name"] != "c-0001" || cluster["endpoint"] == nil {
-		t.Errorf("fields=*: %d keys, name %v; want the whole cluster", len(cluster), cluster["name"])
+	pools, _ := cluster["nodePools"].([]any)
+	if cluster["name"] != "c-0001" || cluster["endpoint"] == nil || len(pools) == 0 {
+		t.Errorf("fields=*: %d keys, name %v, %d node pools; want the whole cluster", len(cluster), cluster["name"], len(pools))
+	}
+}
+
+// On the cluster list, a group that selects every field keeps each cluster
+// whole, and a mask the stub cannot read selects nothing: it does not hand
+// back fields the caller did not ask for.
+func TestContainer_AListMaskSelectsWhatItNames(t *testing.T) {
+	cfg := defaultFleetConfig()
+	_, client, _ := startTestProxy(t, cfg)
+	list := func(mask string) []map[string]any {
+		t.Helper()
+		resp, err := client.Get("https://container.googleapis.com/v1/projects/" + cfg.ProjectID + "/locations/-/clusters?fields=" + url.QueryEscape(mask))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var out struct {
+			Clusters []map[string]any `json:"clusters"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Clusters) != cfg.Clusters {
+			t.Fatalf("mask %q: %d clusters, want %d", mask, len(out.Clusters), cfg.Clusters)
+		}
+		return out.Clusters
+	}
+	if whole := list("clusters(*)")[0]; whole["name"] != "c-0001" || whole["masterAuth"] == nil || whole["nodePools"] == nil {
+		t.Errorf("clusters(*): %d keys; want the whole cluster", len(whole))
+	}
+	if named := list("clusters(name,location)")[0]; named["name"] != "c-0001" || len(named) != 2 {
+		t.Errorf("clusters(name,location): %v; want the two fields", named)
+	}
+	for _, mask := range []string{"clusters(name,location", "clusters()", "clusters(nodePools"} {
+		if got := list(mask)[0]; got["masterAuth"] != nil || got["endpoint"] != nil || got["nodePools"] != nil {
+			t.Errorf("mask %q: %d keys; a mask the stub cannot read selects nothing", mask, len(got))
+		}
 	}
 }
 
@@ -625,6 +707,8 @@ func TestAdminInjectEvents_RefusesABodyItCannotDecode(t *testing.T) {
 		"data after the object":     {`{"per_cluster": 3} junk`, http.StatusBadRequest},
 		"a null":                    {`null`, http.StatusBadRequest},
 		"a negative count":          {`{"per_cluster": -3}`, http.StatusBadRequest},
+		"a count of zero":           {`{"per_cluster": 0}`, http.StatusBadRequest},
+		"an object with no count":   {`{}`, http.StatusBadRequest},
 	} {
 		resp, err := http.Post(adminSrv.URL+adminInjectPath, jsonContentType, strings.NewReader(c.body))
 		if got := status(t, resp, err); got != c.want {
@@ -668,4 +752,225 @@ func TestGitHub_AnInstallationTokenTakesPostOnly(t *testing.T) {
 			t.Errorf("%s: status %d, want %d", method, got, want)
 		}
 	}
+}
+
+// Over Clusters * DeploymentsPerCluster drift records, every Deployment of
+// every cluster is named one time, also when the two counts share a factor.
+func TestPubSubDrift_ReachesEveryDeploymentOfEveryCluster(t *testing.T) {
+	cfg := defaultFleetConfig()
+	cfg.Clusters = 4
+	cfg.DeploymentsPerCluster = 6
+	cfg.PubSubNoiseRatio = 0
+	_, client, _ := startTestProxy(t, cfg)
+	want := cfg.Clusters * cfg.DeploymentsPerCluster
+	seen := map[string]int{}
+	records := 0
+	for records < want {
+		out := pull(t, client)
+		if out.ReceivedMessages == nil || len(*out.ReceivedMessages) == 0 {
+			t.Fatal("a pull returned no messages")
+		}
+		for _, m := range *out.ReceivedMessages {
+			if records == want {
+				break
+			}
+			raw, err := base64.StdEncoding.DecodeString(m.Message.Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var entry struct {
+				ProtoPayload struct {
+					ResourceName string `json:"resourceName"`
+				} `json:"protoPayload"`
+				Resource struct {
+					Labels struct {
+						ClusterName string `json:"cluster_name"`
+					} `json:"labels"`
+				} `json:"resource"`
+			}
+			if err := json.Unmarshal(raw, &entry); err != nil {
+				t.Fatal(err)
+			}
+			seen[entry.Resource.Labels.ClusterName+" "+entry.ProtoPayload.ResourceName]++
+			records++
+		}
+	}
+	if len(seen) != want {
+		t.Errorf("%d records named %d Deployments, want %d", records, len(seen), want)
+	}
+}
+
+// In the last hour of the CA, a leaf that lasts as long as the CA is reused:
+// a new one could last no longer.
+func TestLeafCert_IsCachedInTheLastHourOfTheCA(t *testing.T) {
+	ca, err := newEphemeralCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca.cert.NotAfter = time.Now().Add(leafRenewMargin / 2)
+	first, err := ca.LeafCert("c-0001.mock-fleet.internal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := ca.LeafCert("c-0001.mock-fleet.internal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Error("the second handshake minted a new leaf")
+	}
+}
+
+// The search returns at most 1,000 results and still reports the full count.
+func TestGitHubSearch_CapsResultsAtOneThousand(t *testing.T) {
+	cfg := defaultFleetConfig()
+	cfg.GitHubClosedPRsPerRepo = 2200 // half are merged: 1,100 matches
+	_, client, _ := startTestProxy(t, cfg)
+	search := func(page int) (int, []map[string]any) {
+		t.Helper()
+		resp, err := client.Get("https://api.github.com/search/issues?q=repo:mock-org/repo-0001+is:pr+is:merged&per_page=100&page=" + strconv.Itoa(page))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var found struct {
+			TotalCount int              `json:"total_count"`
+			Items      []map[string]any `json:"items"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&found); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("page %d: status %d, %v", page, resp.StatusCode, err)
+		}
+		return found.TotalCount, found.Items
+	}
+	const lastPage = githubSearchResultCap / 100
+	total, items := search(lastPage)
+	if total != cfg.GitHubClosedPRsPerRepo/2 || len(items) != 100 {
+		t.Errorf("page %d: %d items of %d; want 100 of %d", lastPage, len(items), total, cfg.GitHubClosedPRsPerRepo/2)
+	}
+	for _, item := range items {
+		pr, _ := item["pull_request"].(map[string]any)
+		if pr == nil || pr["merged_at"] == nil {
+			t.Fatalf("a result that is not a merged pull request: %v", item["number"])
+		}
+	}
+	if _, past := search(lastPage + 1); len(past) != 0 {
+		t.Errorf("page %d: %d items past the cap, want none", lastPage+1, len(past))
+	}
+}
+
+// A label read takes HEAD as it takes GET.
+func TestGitHubLabels_AnswerHead(t *testing.T) {
+	_, client, _ := startTestProxy(t, defaultFleetConfig())
+	repo := strings.TrimSuffix(githubIssuesURL, "/issues")
+	for _, url := range []string{repo + "/labels", repo + "/labels/" + githubAuditLabel} {
+		resp, err := client.Head(url)
+		if got := status(t, resp, err); got != http.StatusOK {
+			t.Errorf("HEAD %s: status %d, want 200", url, got)
+		}
+	}
+}
+
+// A config applied through the admin API drops the cluster handlers, so the
+// next request is served at the new sizes.
+func TestAdminConfig_DropsTheClusterHandlers(t *testing.T) {
+	proxy, client, adminSrv := startTestProxy(t, defaultFleetConfig())
+	resp, err := client.Get(nodesURL)
+	if got := status(t, resp, err); got != http.StatusOK {
+		t.Fatalf("warming the cluster: status %d", got)
+	}
+	if n := proxy.farm.ActiveHandlers(); n != 1 {
+		t.Fatalf("%d handlers after one cluster was reached, want 1", n)
+	}
+	resp, err = http.Post(adminSrv.URL+adminConfigPath, jsonContentType, strings.NewReader(`{"clusters": 3, "nodes_per_cluster": 2}`))
+	if got := status(t, resp, err); got != http.StatusOK {
+		t.Fatalf("applying the config: status %d", got)
+	}
+	if n := proxy.farm.ActiveHandlers(); n != 0 {
+		t.Errorf("%d handlers after the config was applied, want 0", n)
+	}
+	listed, err := client.Get(nodesURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listed.Body.Close() }()
+	var nodes struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.NewDecoder(listed.Body).Decode(&nodes); err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes.Items) != 2 {
+		t.Errorf("%d nodes after the config set 2", len(nodes.Items))
+	}
+}
+
+// A caller that gives up during the describe delay ends it: the handler
+// counts no call for a request that is gone.
+func TestDescribeDelay_EndsWhenTheCallerGivesUp(t *testing.T) {
+	const (
+		delay    = 600 * time.Millisecond
+		patience = 100 * time.Millisecond
+	)
+	cfg := defaultFleetConfig()
+	cfg.DescribeDelayMS = int(delay / time.Millisecond)
+	proxy, client, _ := startTestProxy(t, cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://container.googleapis.com/v1/projects/"+cfg.ProjectID+"/locations/-/clusters", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := client.Do(req); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("the request answered inside the delay")
+	}
+	time.Sleep(2 * delay)
+	if n := proxy.gcp.containerListCalls.Load(); n != 0 {
+		t.Errorf("%d list calls counted for a caller that gave up", n)
+	}
+}
+
+// An injected event names its cluster by index, so the same Pod of the same
+// cluster has the same UID on every call.
+func TestInjectEvents_NameTheClusterByIndex(t *testing.T) {
+	cfg := defaultFleetConfig()
+	cfg.Clusters = 3
+	cfg.PodsPerCluster = 0
+	cfg.EventsPerCluster = 0
+	_, client, adminSrv := startTestProxy(t, cfg)
+	for _, host := range []string{"c-0001", "c-0002"} {
+		resp, err := client.Get("https://" + host + ".mock-fleet.internal/version")
+		if got := status(t, resp, err); got != http.StatusOK {
+			t.Fatalf("warming %s: status %d", host, got)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), watchDeadline)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://c-0003.mock-fleet.internal/api/v1/events?watch=true&resourceVersion=0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = watch.Body.Close() }()
+	injected, err := http.Post(adminSrv.URL+adminInjectPath, jsonContentType, nil)
+	if got := status(t, injected, err); got != http.StatusOK {
+		t.Fatalf("inject: status %d", got)
+	}
+	const wantUID = "mock-pod-uid-3-0"
+	scanner := bufio.NewScanner(watch.Body)
+	scanner.Buffer(make([]byte, 0, 1<<20), 1<<24)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.Contains(line, "mock-pod-uid-") {
+			continue
+		}
+		if !strings.Contains(line, `"`+wantUID+`"`) {
+			t.Errorf("the event on c-0003 does not carry %s: %.300s", wantUID, line)
+		}
+		return
+	}
+	t.Fatal("the watch ended with no injected event")
 }
