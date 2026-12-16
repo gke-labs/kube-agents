@@ -176,6 +176,7 @@ litellm_settings:
       "prometheus",
       "litellm_thinking_replay_callback.proxy_handler_instance",
       "litellm_cache_control_strip_callback.proxy_handler_instance",
+      "litellm_call_log_callback.proxy_handler_instance",
     ]
 router_settings:
   fallbacks:
@@ -351,6 +352,12 @@ The same switch reaches the agent pod. The chart projects this rule file there a
 Each process reads the file once at start. A changed rule file reaches the gateway on its next roll. In the agent pod a long-lived process keeps the rules it started with while each new worker process reads the current file, so roll the pod to move them all. The image parses the file with the grammar it shipped with, so keep the chart and the agent image at one version when this switch is on. It does not touch chat egress.
 
 A rule that fails to load stops the gateway pod at startup rather than forwarding requests it has not redacted. The render fails on a name, action or source it does not accept. An exception inside the hook, including a refused request shape, fails that request. Each redacted request writes one line of substitution counts by rule name to the gateway pod's log, never the payload.
+
+### The call log
+
+The chart loads a call log on every install, which writes two kinds of JSON line to the gateway's log for each model call. `litellm call started` comes once for each attempt, with its time as `upstreamMs`: a retried call has more than one, and a request the gateway refuses before sending it has one too. `litellm call finished` comes when the call ends, with `status` `success` or `failure`, its start, first chunk and end times, and the answer's finish reason. A failure line also carries the exception's class name.
+
+Each line carries LiteLLM's call ID as `callId`, logged only as LiteLLM's own UUID, and an agent worker's `gateway proxy: model call` line logs the same ID as `gatewayCallId`. No line carries a prompt, an answer, a model name, a header, a key or an error message. On the Gemini-native streaming route LiteLLM records the first chunk only at the end, so the line leaves `firstChunkMs` out there. A streamed call that stalls has `started` lines and no `finished` line, so the two logs together show which side lost the end. The kustomize dev copy does not load the call log.
 
 ### Pass-through trajectory logging
 

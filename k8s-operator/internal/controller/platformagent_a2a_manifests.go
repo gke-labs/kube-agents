@@ -7422,15 +7422,17 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			Verbs:     []string{"get", "list", "watch"},
 		})
 	}
-	// The resolved scope under mode next, one named ConfigMap, read only:
-	// the scope publisher writes it, for the gateway's admission check to
-	// read under the name in A2A_RESOLVED_SCOPE_CONFIGMAP. Rendered with the
-	// ConfigMap, so the grant never outlives the object it names.
+	// The resolved scope and its cluster listings under mode next, two
+	// named ConfigMaps, read only: the scope publisher writes both, the
+	// first for the gateway's admission check (A2A_RESOLVED_SCOPE_CONFIGMAP),
+	// the second for its scopeClusters page (A2A_SCOPE_CLUSTERS_CONFIGMAP,
+	// #9662). Rendered with the ConfigMaps, so the grant never outlives the
+	// objects it names.
 	if scopePublisherRendered(agent) {
 		role.Rules = append(role.Rules, rbacv1.PolicyRule{
 			APIGroups:     []string{""},
 			Resources:     []string{"configmaps"},
-			ResourceNames: []string{scopeResolvedConfigMapName(agent)},
+			ResourceNames: []string{scopeResolvedConfigMapName(agent), scopeClustersConfigMapName(agent)},
 			Verbs:         []string{"get"},
 		})
 	}
@@ -8343,7 +8345,8 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	env = append(env, a2aTargetAllowlistEnv(agent)...)
 	env = append(env, a2aTierMembershipEnv(agent)...)
 	if scopePublisherRendered(agent) {
-		env = append(env, corev1.EnvVar{Name: a2aResolvedScopeConfigMapEnvVar, Value: scopeResolvedConfigMapName(agent)})
+		env = append(env, corev1.EnvVar{Name: a2aResolvedScopeConfigMapEnvVar, Value: scopeResolvedConfigMapName(agent)},
+			corev1.EnvVar{Name: a2aScopeClustersConfigMapEnvVar, Value: scopeClustersConfigMapName(agent)})
 	}
 	// The schedule check (a2a/gateway/schedule_check.go), with the
 	// AgentSchedules read its Role carries under the same switch: the trigger
@@ -8608,6 +8611,10 @@ type a2aProvisionState struct {
 	// (scopeClustersListedCondition), nil without an ok document.
 	scopeClustersCondition *metav1.Condition
 	scopeRequeue           time.Duration
+	// tierPermissions is the TierPermissionsRendered condition applyA2ATiers
+	// decided; the status writers carry it (tierPermissionsConditionCurrent,
+	// setTierPermissionsCondition). Undecided when Tiers couldn't be read.
+	tierPermissions tierPermissionsOutcome
 	// builtinSchedulesCondition is the BuiltinSchedules condition
 	// reconcileBuiltinSchedules computed, nil when there's nothing to say;
 	// builtinSchedulesRequeue is how soon the renderer wants to look again
@@ -8989,9 +8996,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// matter), before the identity map that may name one of them: an early
 	// return between the two then never leaves a map naming a tier whose
 	// file was not written.
-	if err := r.applyA2ATiers(ctx, agent, profiles); err != nil {
+	tierPermissions, err := r.applyA2ATiers(ctx, agent, profiles)
+	if err != nil {
 		return state, err
 	}
+	state.tierPermissions = tierPermissions
 	// The profile names the gateway and the MCP server take profile-ness
 	// from once latched (#5301): the same names as the bus's per-profile
 	// deny below, from the same call. Optional on both pods, so ordering

@@ -2822,6 +2822,18 @@ class CollaborationTest(unittest.TestCase):
                 self.assertIs(created["proposal"]["draft"], True)
                 self.assertEqual(1, len(recorder.calls))
 
+    def test_a_proposal_draft_mode_opens_as_a_draft_is_added_to_the_kept_listing(self):
+        # Draft mode changes what is sent, not whether the listing hears of it:
+        # a draft is an open proposal of the install like any other.
+        broker, _ = self.broker({"number": 3, "state": "open", "draft": True, "head": {"ref": "fix/replicas"}})
+        opened = []
+        broker.proposal_listings = SimpleNamespace(opened=lambda forge, repo, proposal: opened.append((forge.name, repo, proposal)))
+        with mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}):
+            created = broker.proposal_create(dict(self.DRAFT_CREATE))
+        self.assertIs(created["proposal"]["draft"], True)
+        self.assertEqual(1, len(opened))
+        self.assertEqual(3, opened[0][2]["number"])
+
     def test_with_draft_mode_off_the_caller_decides(self):
         for value in (None, "off"):
             environ = {} if value is None else {vcs_broker.PROPOSAL_DRAFT_ENV: value}
@@ -3300,6 +3312,74 @@ class CollaborationTest(unittest.TestCase):
                 "draft": True,
             },
         )
+
+    def test_a_proposal_the_broker_opens_is_added_to_the_kept_listing(self):
+        broker, _ = self.broker({"number": 3, "state": "open", "head": {"ref": "fix/replicas"}})
+        opened = []
+        broker.proposal_listings = SimpleNamespace(opened=lambda forge, repo, proposal: opened.append((forge.name, repo, proposal)))
+        broker.proposal_create(
+            {"repository": "acme/infra", "source": "fix/replicas", "target": "main", "title": "Bump replicas"}
+        )
+        self.assertEqual([("github", "acme/infra")], [item[:2] for item in opened])
+        self.assertEqual((3, "fix/replicas"), (opened[0][2]["number"], opened[0][2]["source"]))
+
+    def test_a_listing_that_cannot_take_the_opened_proposal_does_not_fail_the_create(self):
+        broker, _ = self.broker({"number": 3, "state": "open"})
+
+        def broken(forge, repo, proposal):
+            raise RuntimeError("listing fault")
+
+        broker.proposal_listings = SimpleNamespace(opened=broken)
+        with self.assertLogs(vcs_broker.LOGGER, "WARNING"):
+            created = broker.proposal_create(
+                {"repository": "acme/infra", "source": "fix/replicas", "target": "main", "title": "Bump replicas"}
+            )
+        self.assertEqual(3, created["proposal"]["number"])
+
+    def test_proposal_listing_answers_from_the_kept_listing_and_calls_no_forge(self):
+        broker, recorder = self.broker()
+        reads = []
+
+        def read(max_age=None, scope=None):
+            reads.append((max_age, scope))
+            return {"interval": 600.0, "repositories": []}
+
+        broker.proposal_listings = SimpleNamespace(read=read, scope=lambda forge, repo: (forge.name, repo.casefold()))
+        self.assertEqual({"interval": 600.0, "repositories": []}, broker.proposal_listing({}))
+        broker.proposal_listing({"repository": "Acme/Infra", "maxAge": 1200})
+        self.assertEqual([(None, None), (1200, ("github", "acme/infra"))], reads)
+        self.assertEqual([], recorder.calls)
+
+    def test_proposal_listing_refuses_an_age_that_is_not_a_number_of_seconds(self):
+        broker, _ = self.broker()
+        broker.proposal_listings = SimpleNamespace(read=lambda **kwargs: self.fail("read"), scope=None)
+        for bad in (-1, "600", True, float("nan"), vcs_broker.PROPOSAL_LISTING_MAX_AGE_SECONDS + 1):
+            with self.subTest(max_age=bad), self.assertRaises(vcs_broker.WorkspaceError) as caught:
+                broker.proposal_listing({"maxAge": bad})
+            self.assertEqual(400, caught.exception.status)
+            self.assertIn(f"from 0 to {vcs_broker.PROPOSAL_LISTING_MAX_AGE_SECONDS}", str(caught.exception))
+
+    def test_proposal_listing_on_a_broker_that_keeps_none_is_refused_with_its_own_code(self):
+        broker, _ = self.broker()
+        with self.assertRaises(vcs_broker.WorkspaceError) as caught:
+            broker.proposal_listing({})
+        self.assertEqual(503, caught.exception.status)
+        self.assertEqual("PROPOSAL_LISTING_UNAVAILABLE", caught.exception.fields["code"])
+
+    def test_proposal_listing_turned_off_says_so_and_notes_no_opened_proposal(self):
+        broker, recorder = self.broker()
+        broker.proposal_listings_off = "CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING"
+        with self.assertRaises(vcs_broker.WorkspaceError) as caught:
+            broker.proposal_listing({})
+        self.assertEqual(503, caught.exception.status)
+        self.assertEqual("PROPOSAL_LISTING_UNAVAILABLE", caught.exception.fields["code"])
+        self.assertEqual(
+            "the listing of open proposals is off on this install (set CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING=on to turn it on), "
+            "so no open proposals are listed and nothing is refreshed",
+            str(caught.exception),
+        )
+        broker._note_opened({"repository": "acme/infra"}, {"number": 7})
+        self.assertEqual([], recorder.calls)
 
     def test_proposal_create_validates_before_it_calls(self):
         broker, recorder = self.broker()
@@ -5403,6 +5483,14 @@ class RouteTableTest(unittest.TestCase):
             sorted({*BROKER_VERBS, *COLLABORATION_VERBS}),
         )
 
+    def test_the_reads_of_a_proposals_states_have_no_route(self):
+        # Reads of an adapter for the rule of an unattended write, not verbs.
+        for read in ("branch_proposals", "proposal_armed_states"):
+            verb = read.replace("_", "-")
+            with self.subTest(read=read):
+                self.assertNotIn(verb, route_table(self.broker))
+                self.assertNotIn(verb, vcs_broker.VCS_VERBS)
+
     def test_every_route_is_bound_to_the_broker(self):
         for verb, handler in route_table(self.broker).items():
             with self.subTest(verb=verb):
@@ -6441,6 +6529,35 @@ class DeclaredIntentRecordTest(unittest.TestCase):
             with self.assertRaises(declared_intent_search.UnsafeArchive):
                 broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
         self.assertEqual([], list(self.scratch.iterdir()))
+
+
+class ProposalStateRefusedTest(unittest.TestCase):
+    """The class of a refusal of the proposal rule of an unattended write."""
+
+    def test_it_is_a_refusal_of_the_broker_with_a_code_of_its_own(self):
+        reason = "proposal 7 has an approving review"
+        refusal = vcs_broker.ProposalStateRefused(reason)
+        # The HTTP layer answers `ProposalNotOurs` 403 under its own rule.
+        self.assertIsInstance(refusal, vcs_broker.ProposalNotOurs)
+        # Not the class that a caller reads as "this forge has nowhere to ask".
+        self.assertNotIsInstance(refusal, providers.ForgeUnsupported)
+        self.assertEqual(403, refusal.status)
+        self.assertEqual("PROPOSAL_STATE_REFUSED", refusal.fields["code"])
+        self.assertIn(reason, str(refusal))
+
+    def test_each_refusal_of_the_broker_has_another_code(self):
+        classes, queue = [], [vcs_broker.ProposalNotOurs]
+        while queue:
+            cls = queue.pop()
+            classes.append(cls)
+            queue.extend(cls.__subclasses__())
+        self.assertIn(vcs_broker.ProposalStateRefused, classes)
+        codes = [cls.code for cls in classes]
+        self.assertEqual(len(codes), len(set(codes)), codes)
+        # An adapter that cannot read a state raises with a code that no
+        # refusal of the broker has.
+        self.assertNotIn(providers.base.PROPOSAL_STATE_UNREAD_CODE, codes)
+
 
 if __name__ == "__main__":
     unittest.main()
