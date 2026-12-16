@@ -32,6 +32,7 @@ IMAGES_WITH_THE_ARG = {
     f"{REGISTRY}/hermes-bridge:latest",
     f"{REGISTRY}/kube-proxy:latest",
     f"{REGISTRY}/k8s-api-proxy:latest",
+    f"{REGISTRY}/github-token-minter:latest",
     # The yq-builder stage of deploy/sandbox/Dockerfile.
     f"{REGISTRY}/agent-sandbox:latest",
 }
