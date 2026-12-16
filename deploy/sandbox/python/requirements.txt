@@ -1,0 +1,14 @@
+# The Python packages of the sandbox image, each at one exact version: pyyaml
+# and requests, and the four distributions that requests depends on. The image
+# build installs these lines and nothing else (deploy/sandbox/Dockerfile:
+# `--no-deps`, then `pip check`), so a bump of one that needs another the list
+# does not carry fails the build. Dependabot proposes the bumps
+# (.github/dependabot.yml). This directory holds this file only: the build
+# mounts the directory, so a change of another file here would build the
+# install again.
+pyyaml==6.0.4
+requests==2.34.2
+urllib3==2.8.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.20

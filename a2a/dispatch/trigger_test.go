@@ -54,7 +54,7 @@ func triggerAdmission(t *testing.T) (*Dispatcher, *fakeVerifier, lib.DispatchCon
 func TestAdmissionAsksTheVerifierAboutTheSubmissionsTrigger(t *testing.T) {
 	d, v, snap, prof, hk := triggerAdmission(t)
 	del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", scheduleTriggerJSON, clusterParams)}
-	adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+	adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 	if err != nil || ref != nil {
 		t.Fatalf("admit: refusal %+v, err %v", ref, err)
 	}
@@ -68,7 +68,7 @@ func TestAdmissionAsksTheVerifierAboutTheSubmissionsTrigger(t *testing.T) {
 	// No trigger in the block: the verifier is asked with none.
 	d2, v2, snap2, prof2, hk2 := triggerAdmission(t)
 	del2 := &envDelivery{env: submissionEnv(t, "tse", "task-1", "cap-a", clusterParams)}
-	adm2, ref2, err := d2.admit(context.Background(), del2, snap2, prof2, hk2, time.Now())
+	adm2, ref2, err := d2.admit(context.Background(), quietLog(), del2, snap2, prof2, hk2, time.Now())
 	if err != nil || ref2 != nil {
 		t.Fatalf("admit without a trigger: refusal %+v, err %v", ref2, err)
 	}
@@ -89,7 +89,7 @@ func TestAMalformedTriggerIsRefusedAtAdmission(t *testing.T) {
 	} {
 		d, v, snap, prof, hk := triggerAdmission(t)
 		del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", trig, clusterParams)}
-		_, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+		_, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 		if err != nil || ref == nil || ref.reason != ReasonVerifierRefused {
 			t.Errorf("%s: refusal %+v, err %v; want a verifier refusal", name, ref, err)
 		}
@@ -106,7 +106,7 @@ func TestARetryClaimingAnotherTriggerIsCheckedAgain(t *testing.T) {
 	now := time.Now()
 	admit := func(env *lib.Envelope) {
 		t.Helper()
-		if _, ref, err := d.admit(context.Background(), &envDelivery{env: env}, snap, prof, hk, now); err != nil || ref != nil {
+		if _, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: env}, snap, prof, hk, now); err != nil || ref != nil {
 			t.Fatalf("admit: refusal %+v, err %v", ref, err)
 		}
 	}
@@ -348,7 +348,7 @@ func TestANullAuthorityIsRefusedAsNoCapability(t *testing.T) {
 	d, v, snap, prof, hk := triggerAdmission(t)
 	env := submissionEnv(t, "tse", "task-1", "", clusterParams)
 	env.Authority = json.RawMessage(`null`)
-	_, ref, err := d.admit(context.Background(), &envDelivery{env: env}, snap, prof, hk, time.Now())
+	_, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: env}, snap, prof, hk, time.Now())
 	if err != nil || ref == nil || ref.reason != ReasonVerifierRefused || ref.detail != "the submission carries no capability" {
 		t.Fatalf("refusal %+v, err %v; want the no-capability refusal", ref, err)
 	}
@@ -364,7 +364,7 @@ func TestAdmissionCarriesTheTriggersScriptIntoTheCredential(t *testing.T) {
 	prof.Scripts = []lib.DispatchScript{{Name: "compliance-audit", Path: lib.ScriptRoot + "compliance_audit.py", TimeoutSeconds: 60}}
 	scripted := `{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`
 	del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", scripted, clusterParams)}
-	adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+	adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 	if err != nil || ref != nil {
 		t.Fatalf("admit: refusal %+v, err %v", ref, err)
 	}
@@ -395,7 +395,7 @@ func TestAdmissionRefusesAScriptTheProfileDoesNotAllowlist(t *testing.T) {
 		prof.Scripts = scripts
 		snap.Profiles = []lib.DispatchProfile{prof}
 		del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", scripted, clusterParams)}
-		adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+		adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 		if err != nil || ref == nil || ref.reason != ReasonScriptNotAllowed || !strings.Contains(ref.detail, "allowlists no script") {
 			t.Errorf("%s: refusal %+v, err %v; want %s for the allowlist", name, ref, err, ReasonScriptNotAllowed)
 		}
@@ -410,7 +410,7 @@ func TestAdmissionRefusesAScriptTheProfileDoesNotAllowlist(t *testing.T) {
 	d, _, snap, prof, hk := triggerAdmission(t)
 	prof.Scripts = []lib.DispatchScript{{Name: "stall-watch", Path: lib.ScriptRoot + "stall_watch.py", TimeoutSeconds: 60}}
 	del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", scheduleTriggerJSON, clusterParams)}
-	if _, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now()); err != nil || ref != nil {
+	if _, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now()); err != nil || ref != nil {
 		t.Fatalf("a trigger without a script: refusal %+v, err %v", ref, err)
 	}
 }
@@ -424,7 +424,7 @@ func TestAdmissionRefusesAScriptsOnlyProfileAnythingButAScript(t *testing.T) {
 		d, v, snap, prof, hk := scriptAdmission(t)
 		prof.ScriptsOnly = true
 		del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", trigger, clusterParams)}
-		_, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+		_, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 		if err != nil || ref == nil || ref.reason != ReasonScriptsOnly {
 			t.Errorf("%s: refusal %+v, err %v; want %s", name, ref, err, ReasonScriptsOnly)
 		}
@@ -438,7 +438,7 @@ func TestAdmissionRefusesAScriptsOnlyProfileAnythingButAScript(t *testing.T) {
 	prof.Scripts = []lib.DispatchScript{{Name: "compliance-audit", Path: lib.ScriptRoot + "compliance_audit.py", TimeoutSeconds: 60}}
 	scripted := `{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`
 	del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", scripted, clusterParams)}
-	if adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now()); err != nil || ref != nil || adm.script == nil {
+	if adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now()); err != nil || ref != nil || adm.script == nil {
 		t.Fatalf("a listed script on a scriptsOnly profile: refusal %+v, err %v, script %+v", ref, err, adm.script)
 	}
 }
@@ -468,7 +468,7 @@ func TestAdmissionRefusesAScriptOutsideJobMode(t *testing.T) {
 		edit(d, &prof, &hk)
 		snap.Profiles = []lib.DispatchProfile{prof}
 		del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", scripted, clusterParams)}
-		adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+		adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 		if err != nil || ref == nil || ref.reason != ReasonScriptNotAllowed || !strings.Contains(ref.detail, "Job mode") {
 			t.Errorf("%s: refusal %+v, err %v; want %s for Job mode", name, ref, err, ReasonScriptNotAllowed)
 		}

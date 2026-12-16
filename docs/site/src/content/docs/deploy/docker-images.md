@@ -286,11 +286,11 @@ The build also downloads license files that the images ship, and checks each dow
 - `platform-agent`: `uv`'s two license files, `Cargo.lock`, and the pinned third-party workspace crate licenses listed in `hack/licenses/uv-workspace-licenses.txt` on `raw.githubusercontent.com`, at the installed `uv` tag. The build also fetches each reachable external `.crate` archive from `static.crates.io`, verified against its `Cargo.lock` SHA-256, and removes temporary files in the same step.
 - `a2a-worker`: the license files of kubectl, from the same archive on `dl.k8s.io`.
 
-The image holds no lockfile, and it leaves out three sets of tests: Hermes' own, `mcp-remote`'s own, and this repository's test modules. The copy leaves out Hermes' `uv.lock`, its `package-lock.json` files, its `pyproject.toml` and its tests, and `mcp-remote` comes without its lockfiles and tests. The root `.dockerignore` keeps this repository's `test_*.py` modules under `agents/` out of every image built from the repository root, which includes the sandbox and worker images. Nothing in the image reads the files that are left out.
+The image holds no lockfile, and it leaves out three sets of tests: Hermes' own, `mcp-remote`'s own, and this repository's test modules. The copy leaves out Hermes' `uv.lock`, its `package-lock.json` files, its `pyproject.toml` and its tests, and `mcp-remote` comes without its lockfiles and tests. The root `.dockerignore` keeps this repository's `test_*.py` modules and `testdata` directories under `agents/` out of every image built from the repository root, which includes the sandbox and worker images. Nothing in the image reads the files that are left out.
 
-An image scanner reads a lockfile as a list of installed packages, at versions older than the ones the image holds, and reports the sample credentials in tests as secrets. The build fails if a lockfile, or a test from one of those three sets, is in the finished image.
+An image scanner reads a lockfile as a list of installed packages, at versions older than the ones the image holds, and reports the sample credentials in tests as secrets. The build fails if a lockfile, or a test from one of those three sets, is in the finished image; it does not look for this repository's `testdata` directories.
 
-Other tests stay. A Python package in the venv and a package under `mcp-remote`'s `node_modules` keep the tests they ship. Hermes' document skills keep their suites, because the PowerPoint skill names its suite as a step. This repository's script fixtures stay, and an evaluation case has the agent run a script on one of them.
+Other tests stay. A Python package in the venv and a package under `mcp-remote`'s `node_modules` keep the tests they ship. Hermes' document skills keep their suites, because the PowerPoint skill names its suite as a step. The fixture an evaluation case has the agent run a script on stays: it is in a `fixtures` directory, not `testdata`.
 
 One value changes in a running agent: Hermes takes `code_version` in `gateway_state.json` from `pyproject.toml`, so it is `null`. `hermes --version` still prints the version.
 
@@ -472,23 +472,56 @@ the mirror does not hold the new tag until then. A build with an older `GOLANG_V
 have the fixes of that patch.
 
 `make docker-build-sandbox` takes `PYTHON_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
-The sandbox build compiles `yq` from source in a builder stage, so that the binary has the Go of
-the builder image and not the Go of an upstream release. The binary records the `yq` module and
-its version in its Go build information, so a scanner can compare an advisory for `yq` with that
-version.
+The sandbox build compiles `yq`, `helm`, `leeway` and `tofu` from source, each in a builder stage
+of its own, so that each binary has the Go of the builder image and not the Go of an upstream
+release. Each binary records its module and its version in its Go build information, so a scanner
+can compare an advisory for the tool with that version.
 
-That stage downloads the Go module of the pinned `yq` version from `proxy.golang.org`, and checks
-its zip file against a module sum in the Dockerfile. It compares the `go.mod` file that the host
-gives beside the zip file with the `go.mod` file of that module. It downloads the Go modules that
-`yq` links from the same host and checks each against the `go.sum` file of that module. It does
-not read the Go checksum database.
+Each of those stages downloads the Go module of the pinned version of its tool from
+`proxy.golang.org`, and checks its zip file against a module sum in the Dockerfile. It compares
+the `go.mod` file that the host gives beside the zip file with the `go.mod` file of that module.
+The `yq` stage downloads the Go modules that `yq` links from the same host and checks each against
+the `go.sum` file of that module. It does not read the Go checksum database.
 
-The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION` in the
-Dockerfile. A mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
-`GOLANG_VERSION` at or above it. The other tools of the image are release downloads: `kubectl` from
-`dl.k8s.io`, `helm` from `get.helm.sh`, and `leeway` and `tofu` from `github.com` release assets, which redirect to
-`release-assets.githubusercontent.com`. The build also reads the Debian package archive and PyPI.
-The build needs BuildKit, which is the default builder of current Docker.
+The stages of `helm`, `leeway` and `tofu` raise some of the modules that the tool links to a version without a known
+vulnerability. They download the linked modules from the same host and check them against the Go
+checksum database (`sum.golang.org`).
+
+The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION`,
+`HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION` or `OPENTOFU_MIN_GO_VERSION` in the Dockerfile. A
+mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
+`GOLANG_VERSION` at or above it. One tool of the image is a release download: `kubectl` from
+`dl.k8s.io`. The build also reads the Debian package archive and PyPI. The build needs BuildKit,
+which is the default builder of current Docker.
+
+The sandbox build also collects the license files of the Go modules that `yq`, `helm`, `leeway` and
+`tofu` link. A build stage reads the modules from each compiled binary. It takes their source from
+the module cache of the stage that compiled the binary. For the steps that collect the files, the
+stage sets an HTTP proxy that nothing listens on, so `go-licenses` gets no answer from the network.
+Before those steps, the stage builds `go-licenses` at the version in
+`hack/licenses/go.mod`, and downloads the modules of that tool from `proxy.golang.org`.
+
+A new version of one of the four tools can fail the build at this stage. Each failure names its
+cause. Three causes are about a license:
+
+- A module has a license that is not in
+  [`hack/licenses/allowed-licenses-tools.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/allowed-licenses-tools.txt).
+  Add the license in a reviewed change, or keep the version that the image has.
+- `go-licenses` cannot identify the license of a module, and the module has no line in
+  [`hack/licenses/go-notice-exceptions.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/go-notice-exceptions.txt).
+  Read the license of the module, then add a line.
+- A line of that file is for another version of the module. Read the license file of the new
+  version, then move the line to it.
+
+The other causes are about the binary. The stage stops when the binary was built with another Go
+than the Go of the stage, with cgo, or with build tags. It also stops when the binary replaces a
+module with a directory, and when the modules that Go finds for the binary are not the modules
+that the binary names.
+
+For `tofu` the stage also saves the source: the zip file of the OpenTofu module, and the `go.mod`
+and `go.sum` that its builder stage compiled it with. The stage stops when the checksum of the zip
+file is not the one in the binary. It also stops when that `go.mod` does not require each module
+of the binary at the version in the binary.
 
 A rebuilt `platform-agent` image needs a `hermes-bridge` image at the same registry path and tag
 for the bridge sidecar. `make docker-build-hermes-bridge` with the same variables builds the bridge
