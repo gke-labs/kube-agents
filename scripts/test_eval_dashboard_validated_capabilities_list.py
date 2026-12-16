@@ -418,7 +418,7 @@ class FakeBucket:
                 # finished is True for a build that ended well, or the result Prow wrote ("ABORTED").
                 (dest / name).write_text(json.dumps({"result": "SUCCESS" if finished is True else finished}))
             elif name == GRADING_STARTED:
-                (dest / name).write_text(json.dumps({"started_at": "2026-12-05T14:05:00Z", "cases": sorted(cases), "repetitions": 2}))
+                (dest / name).write_text(json.dumps({"started_at": "2026-12-05T14:05:00Z", "cases": len(cases), "repetitions": 2}))
             elif name == "eval-verdict.json":
                 (dest / name).write_text(VERDICT_BODIES[verdict])
             elif name == "release-under-test.json":
@@ -794,7 +794,7 @@ class FetchTest(unittest.TestCase):
 
     def test_a_finished_build_of_the_release_that_never_began_grading_is_skipped(self):
         # It died at the lease or the deploy; Sunday's backup graded the release instead.
-        for result, verdict in ((True, None), ("FAILURE", None), ("ABORTED", None), ("FAILURE", VERDICT_PARTIAL)):
+        for result, verdict in ((True, None), ("FAILURE", None), ("ABORTED", None)):
             with self.subTest(result=result, verdict=verdict):
                 self.bucket.builds.clear()
                 self._tmp_reset()
@@ -812,6 +812,17 @@ class FetchTest(unittest.TestCase):
                 self._tmp_reset()
                 self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
                 self.bucket.add(JOB, 12, RELEASE, cases, finished=result, verdict=verdict)
+                with self.assertRaises(vcl.FetchError):
+                    self.fetch()
+
+    def test_a_finished_build_with_a_verdict_and_no_grading_marker_is_an_error(self):
+        # The marker is best effort; a verdict, even a partial one, says grading ran.
+        for result, verdict in (("FAILURE", VERDICT_PARTIAL), ("ABORTED", VERDICT_FULL)):
+            with self.subTest(result=result, verdict=verdict):
+                self.bucket.builds.clear()
+                self._tmp_reset()
+                self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+                self.bucket.add(JOB, 12, RELEASE, finished=result, verdict=verdict, graded=False)
                 with self.assertRaises(vcl.FetchError):
                     self.fetch()
 
