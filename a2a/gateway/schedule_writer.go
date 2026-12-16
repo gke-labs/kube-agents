@@ -3,6 +3,8 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,9 +85,56 @@ const (
 // confirm control lands.
 const scheduleConfirmNotAvailableText = "creating or changing a schedule needs your explicit confirm of the exact schedule, and that confirm control isn't available yet; nothing was written. Listing, pausing, resuming and deleting your own schedules work now."
 
-// scheduleRunNotEnabledText is run's answer, given before any read or write:
-// the creator policy has no run-now exemption for the writer until #9233.
-const scheduleRunNotEnabledText = "running a schedule from chat isn't enabled on this install yet; it runs at its next scheduled time. Pausing, resuming and deleting work now."
+// scheduleRunNowAnnotation asks the operator for one run now: a token the
+// schedule's status hasn't handled yet starts a run, or joins the one in
+// flight (docs/designs/scheduling-on-profiles.md, section 7). The creator
+// admission policy lets the namespace's listed gateway change it alone on a
+// creator-named schedule (#9233).
+const scheduleRunNowAnnotation = "kubeagents.x-k8s.io/run-now"
+
+// scheduleNow is the clock run's active-run check reads; tests replace it.
+var scheduleNow = time.Now
+
+// scheduleRunToken is a fresh run-now token: unique per call, so a second
+// run asks for a second run rather than repeating the first token.
+func scheduleRunToken() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("chat-%d-%s", scheduleNow().UTC().Unix(), hex.EncodeToString(b[:]))
+}
+
+// scheduleActiveRun is the run in flight on u, if one is inside its deadline:
+// the status's activeTaskID, accepted at activeTaskStartedAt, with
+// activeTaskDeadlineSeconds after that. The bound the operator and gateway
+// hold a run to.
+func scheduleActiveRun(u *unstructured.Unstructured, now time.Time) (taskID string, started time.Time, ok bool) {
+	taskID, _, _ = unstructured.NestedString(u.Object, "status", "activeTaskID")
+	if taskID == "" {
+		return "", time.Time{}, false
+	}
+	startedRaw, _, _ := unstructured.NestedString(u.Object, "status", "activeTaskStartedAt")
+	started, err := time.Parse(time.RFC3339, startedRaw)
+	if err != nil {
+		// A run is in flight but its start can't be read: treat it as active,
+		// since the operator joins a run-now to it anyway.
+		return taskID, time.Time{}, true
+	}
+	deadline, found, _ := unstructured.NestedInt64(u.Object, "status", "activeTaskDeadlineSeconds")
+	if found && deadline > 0 && !now.Before(started.Add(time.Duration(deadline)*time.Second)) {
+		return "", time.Time{}, false
+	}
+	return taskID, started, true
+}
+
+// scheduleRunActiveText is run's answer while a run is still in flight,
+// with nothing written.
+func scheduleRunActiveText(name, taskID string, started time.Time) string {
+	when := "earlier"
+	if !started.IsZero() {
+		when = started.UTC().Format(time.RFC3339)
+	}
+	return fmt.Sprintf("A run of %s is already going (started %s, task %s), so no second run starts.", name, when, taskID)
+}
 
 // scheduleNotYoursText is the one answer for a schedule that doesn't exist, a
 // built-in, and another person's: the caller learns nothing about which.
@@ -500,13 +549,6 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 	case scheduleActionCreate, scheduleActionUpdate:
 		// Proposed, never written here (proposeScheduleWrite).
 		return scheduleRefused(lib.ScheduleCodeConfirmNotAvailable, scheduleConfirmNotAvailableText)
-	case scheduleActionRun:
-		// The creator admission policy holds a run-now on a schedule that
-		// names a creator to the operator and an admin, and has no exemption
-		// for this writer until #9233. Refused here, before any read or write,
-		// so the answer never depends on whether a policy happens to be in
-		// place to refuse it.
-		return scheduleRefused(lib.ScheduleCodeNotAvailable, scheduleRunNotEnabledText)
 	case scheduleActionList:
 		items, err := g.scheduleStore.List(ctx)
 		if err != nil {
@@ -520,7 +562,7 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 		}
 		sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
 		return scheduleOK(fmt.Sprintf("%d schedule(s) of yours", len(out)), out)
-	case scheduleActionGet, scheduleActionHistory, scheduleActionPause, scheduleActionResume, scheduleActionDelete:
+	case scheduleActionGet, scheduleActionHistory, scheduleActionRun, scheduleActionPause, scheduleActionResume, scheduleActionDelete:
 	default:
 		return scheduleRefused(lib.ScheduleCodeInvalid, fmt.Sprintf("unknown action %q", action))
 	}
@@ -543,6 +585,24 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule could not be deleted; it may have changed, so look again")
 		}
 		return scheduleOK("deleted", map[string]string{"name": u.GetName()})
+	case scheduleActionRun:
+		// One run now: the run-now annotation alone, on the person's own
+		// schedule, over the resourceVersion it was read at. The creator
+		// policy admits exactly that change from the listed gateway. A run
+		// still in flight is answered here, with nothing written.
+		if taskID, started, active := scheduleActiveRun(u, scheduleNow()); active {
+			return scheduleRefused(lib.ScheduleCodeRefused, scheduleRunActiveText(u.GetName(), taskID, started))
+		}
+		annotations := u.GetAnnotations()
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		annotations[scheduleRunNowAnnotation] = scheduleRunToken()
+		u.SetAnnotations(annotations)
+		if err := g.scheduleStore.Update(ctx, u); err != nil {
+			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the run could not be asked for; the schedule may have changed, so look again")
+		}
+		return scheduleOK("a run was asked for; it starts shortly", map[string]string{"name": u.GetName()})
 	case scheduleActionPause, scheduleActionResume:
 		suspend := action == scheduleActionPause
 		if err := unstructured.SetNestedField(u.Object, suspend, "spec", "suspend"); err != nil {

@@ -457,23 +457,99 @@ func TestScheduleAsk_AnsweredOnAScheduleReplySubjectAlone(t *testing.T) {
 	}
 }
 
-// Run is refused in code until the run-now exemption (#9233), before any
-// read or write, whether or not a creator policy is in place to refuse it.
-func TestScheduleAsk_RunIsRefusedAndWritesNothing(t *testing.T) {
+// Run asks for one run now: on the person's own schedule it writes the
+// run-now annotation alone (the change the creator policy admits from the
+// listed gateway), over the resourceVersion it read. Another person's
+// schedule, a built-in and a missing name all answer the one not-yours line
+// and write nothing.
+func TestScheduleAsk_RunWritesTheRunNowAnnotationAlone(t *testing.T) {
 	t.Parallel()
 	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
-	r := startScheduleRig(t, "discord:g1/t-sched-run-refused", "chat-otter-0208", schedule("mine", &mine, false))
-	for _, name := range []string{"mine", "theirs", ""} {
-		ans := r.call(t, r.pod, "run", name)
-		if ans.Code != lib.ScheduleCodeNotAvailable || ans.Text != scheduleRunNotEnabledText {
-			t.Fatalf("run %q = %+v, want run not enabled", name, ans)
+	theirs := TaskRequester{Backend: "discord", Subject: "hmac:" + strings.Repeat("e", 32)}
+	own := schedule("mine", &mine, false)
+	own.SetLabels(map[string]string{"keep": "label"})
+	ann := own.GetAnnotations()
+	ann["keep"] = "annotation"
+	own.SetAnnotations(ann)
+	r := startScheduleRig(t, "discord:g1/t-sched-run", "chat-otter-0208", own, schedule("theirs", &theirs, false), schedule("builtin", &mine, true))
+	before := r.store.items["mine"].DeepCopy()
+
+	ans := r.call(t, r.pod, "run", "mine")
+	if ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("run mine = %+v, want ok", ans)
+	}
+	after := r.store.items["mine"]
+	token := after.GetAnnotations()[scheduleRunNowAnnotation]
+	if !strings.HasPrefix(token, "chat-") {
+		t.Fatalf("run-now = %q, want a fresh chat- token", token)
+	}
+	// Everything but the run-now annotation is as it was.
+	gotAnn := after.GetAnnotations()
+	delete(gotAnn, scheduleRunNowAnnotation)
+	if !equality.Semantic.DeepEqual(gotAnn, before.GetAnnotations()) {
+		t.Fatalf("run changed other annotations: %v, was %v", gotAnn, before.GetAnnotations())
+	}
+	if !equality.Semantic.DeepEqual(after.GetLabels(), before.GetLabels()) {
+		t.Fatalf("run changed labels: %v, was %v", after.GetLabels(), before.GetLabels())
+	}
+	if !equality.Semantic.DeepEqual(after.Object["spec"], before.Object["spec"]) {
+		t.Fatalf("run changed the spec: %v, was %v", after.Object["spec"], before.Object["spec"])
+	}
+	// A second run asks for a second run: a different token.
+	if ans := r.call(t, r.pod, "run", "mine"); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("second run = %+v", ans)
+	}
+	if next := r.store.items["mine"].GetAnnotations()[scheduleRunNowAnnotation]; next == token {
+		t.Fatalf("the second run repeated the token %q", token)
+	}
+	writes := len(r.store.written())
+	for _, name := range []string{"theirs", "builtin", "missing"} {
+		if ans := r.call(t, r.pod, "run", name); ans.Code != lib.ScheduleCodeNotFound || ans.Text != scheduleNotYoursText {
+			t.Fatalf("run %q = %+v, want not yours", name, ans)
 		}
 	}
-	if w := r.store.written(); len(w) != 0 {
-		t.Fatalf("run wrote %v", w)
+	if got := len(r.store.written()); got != writes {
+		t.Fatalf("run on another's, a built-in or a missing schedule wrote %v", r.store.written()[writes:])
 	}
-	if n := r.store.reads(); n != 0 {
-		t.Fatalf("run read the store %d times", n)
+}
+
+// A run still in flight, inside its deadline, is answered with the run's
+// start and task, and nothing is written; once past its deadline, run asks
+// for a new one.
+func TestScheduleAsk_RunWhileARunIsInFlightWritesNothing(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	prev := scheduleNow
+	scheduleNow = func() time.Time { return now }
+	t.Cleanup(func() { scheduleNow = prev })
+
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	busy := schedule("busy", &mine, false)
+	busy.Object["status"] = map[string]any{
+		"activeTaskID":              "task-123",
+		"activeTaskStartedAt":       now.Add(-10 * time.Minute).Format(time.RFC3339),
+		"activeTaskDeadlineSeconds": int64(3600),
+	}
+	stale := schedule("stale", &mine, false)
+	stale.Object["status"] = map[string]any{
+		"activeTaskID":              "task-old",
+		"activeTaskStartedAt":       now.Add(-2 * time.Hour).Format(time.RFC3339),
+		"activeTaskDeadlineSeconds": int64(3600),
+	}
+	r := startScheduleRig(t, "discord:g1/t-sched-run-busy", "chat-otter-0209", busy, stale)
+
+	ans := r.call(t, r.pod, "run", "busy")
+	want := scheduleRunActiveText("busy", "task-123", now.Add(-10*time.Minute))
+	if ans.Code != lib.ScheduleCodeRefused || ans.Text != want {
+		t.Fatalf("run busy = %+v, want %q", ans, want)
+	}
+	if !strings.Contains(ans.Text, "task-123") || !strings.Contains(ans.Text, "already going") {
+		t.Fatalf("the answer doesn't name the run in flight: %q", ans.Text)
+	}
+	if w := r.store.written(); len(w) != 0 {
+		t.Fatalf("run while a run is in flight wrote %v", w)
+	}
+	if ans := r.call(t, r.pod, "run", "stale"); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("run past the deadline = %+v, want ok", ans)
 	}
 }
 
