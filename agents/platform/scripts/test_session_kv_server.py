@@ -16938,6 +16938,25 @@ class TestTriageGate(unittest.TestCase):
         retry = self._gate(self._event(name="raise-svc")).json()
         self.assertEqual(retry["decision"], "allow")
 
+    def test_a_raise_after_the_post_gives_two_alerts_and_one_triage(self):
+        """The answer's write fails after the alert went out: 503, the row aborted, the retry a new row."""
+        payload = self._event(name="late-raise-svc")
+        with patch.object(session_kv_server, "_record_gate_allow", side_effect=RuntimeError("db")):
+            resp = self._gate(payload)
+        self.assertEqual((resp.status_code, resp.json()["detail"]), (503, {"reason": "failed"}))
+        self.assertEqual(len(self.posts), 1)
+        with closing_db() as conn:
+            first = conn.execute("SELECT MAX(id) FROM intercepted_events WHERE workload = 'late-raise-svc'").fetchone()[0]
+        self.assertEqual(self._row(first)[:2], ("watcher", session_kv_server.TRIAGE_STATE_ABORTED))
+        retry = self._gate(payload).json()
+        self.assertEqual(retry["decision"], "allow")
+        self.assertNotEqual(retry["ledger_row_id"], str(first))
+        self.assertEqual(len(self.posts), 2)
+        # The aborted row is not swept, so the retry's row is the one triage.
+        self._age(first, 16)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(self.pool.starts, [])
+
     def test_a_gate_that_raises_answers_503(self):
         with patch.object(session_kv_server, "record_intercepted_event", side_effect=RuntimeError("db")):
             resp = self._gate(self._event())
