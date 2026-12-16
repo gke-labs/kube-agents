@@ -97,7 +97,7 @@ A one-server bus starts its server with a `stale-cluster-meta` init step. A serv
 
    The one exception to the rendered limits is `max_consumers`. It is raised to the rendered value when the snapshot's is lower, and never lowered. A wider stream, or one with no limit, keeps its own, because its consumers must still fit.
 
-6. **The settle.** Once every stream is raised, the restore pod waits, up to 5 minutes for all of them together, until each stream's replicas are current and each restored durable consumer answers from its leader. A stream that doesn't settle in that time turns the run back, like any failed restore.
+6. **The settle.** After raising each stream, the restore pod waits until its replicas are current at or above the snapshot's last sequence and each restored durable consumer answers from its leader, before restoring the next stream. The post-raise waits share one 5-minute budget across all streams. If a raised stream settles below its snapshot's last sequence, the pod deletes it, restores it again, and raises it again, up to 30 total attempts per stream. A stream that exhausts its attempts or the 5-minute wait turns the run back.
 7. **The release.** The bus restarts with its static users and the callout serves the install's identities again.
 
 The freeze lasts as long as the copy, the conversion and the restore together, which is expected to be minutes; the restore's settle wait adds up to 5 of them. The staging claim is `ReadWriteOncePod`, on the default StorageClass, sized for every stream full to its cap plus 10% (15Gi today), so the default StorageClass must support that access mode.

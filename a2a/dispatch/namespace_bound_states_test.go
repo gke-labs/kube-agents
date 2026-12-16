@@ -23,6 +23,7 @@ import (
 // release B makes it: it has the mark and declares the parameter namespace as
 // required. The other values of the fixture are test values.
 func TestGatewayBelowB_ATaskWithNoTargetGetsNoCredentialWithATarget(t *testing.T) {
+	t.Parallel()
 	const (
 		profile        = "devteam"
 		pod            = "devteam-0"

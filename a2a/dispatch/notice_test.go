@@ -27,6 +27,7 @@ import (
 // that policy, or the gateway drops it as a protocol error and the task never
 // ends there.
 func TestTheDispatchersTerminalPassesTheGatewaysAgreement(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	got := make(chan *nats.Msg, 4)
@@ -59,6 +60,7 @@ func TestTheDispatchersTerminalPassesTheGatewaysAgreement(t *testing.T) {
 // settle) stores a second identical final status, which readers fold past:
 // the cost #6883 named, on the five-token form too.
 func TestTwoProfilesSharingATaskIDEachStoreTheirTerminal(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse2-0")
 	b.ensure("tse", 2, 0, "read")
 	b.ensure("tse2", 2, 0, "read")
@@ -100,6 +102,7 @@ func TestTwoProfilesSharingATaskIDEachStoreTheirTerminal(t *testing.T) {
 // gateway's agreement still takes it; without the switch it stays on the
 // five-token one.
 func TestTheTerminalTakesTheConfiguredSupervisorForm(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		form, want string
 	}{
@@ -174,6 +177,7 @@ func (b *bus) storedOn(subject string) uint64 {
 // DroppedTerminalGiveUp, then settles without a terminal: the tombstone
 // written, the submission terminated, the give-up counted.
 func TestARefusedSixTokenTerminalIsBoundedAndNeverFallsBack(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, noSixTokenUser(), "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	var g grantSwitch
@@ -211,6 +215,7 @@ func TestARefusedSixTokenTerminalIsBoundedAndNeverFallsBack(t *testing.T) {
 // refused, is settled after DroppedTerminalGiveUp: its slot freed, its
 // tombstone written, the give-up counted, and nothing on either form.
 func TestAHeldTasksRefusedTerminalSettlesAfterTheBound(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, noSixTokenUser(), "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -253,6 +258,7 @@ func refusedErr() error {
 // the six-token form. Only a permission refusal counts: a timeout with no
 // refusal heard is retried, latched or not.
 func TestOnlyALatchedInstallGivesUpOnARefusedTerminal(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	for _, tc := range []struct {
 		name string
@@ -315,6 +321,7 @@ func (b *bus) terminalIDs(subject string) []string {
 // key any more, on either form; the test keeps the old id so that one
 // coming back fails here.
 func TestAPlantedTerminalIDDoesNotSwallowTheSixTokenTerminal(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	ti := oneProfile("tse", 2, "tse-0")
@@ -345,6 +352,7 @@ func TestAPlantedTerminalIDDoesNotSwallowTheSixTokenTerminal(t *testing.T) {
 // publish and the settle) stores a second identical final status under its
 // own id, which readers fold past. That is the cost the random id carries.
 func TestTheSixTokenTerminalIDIsOnePerRetryLoop(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	ti := oneProfile("tse", 2, "tse-0")
@@ -377,6 +385,7 @@ func TestTheSixTokenTerminalIDIsOnePerRetryLoop(t *testing.T) {
 // dispatcher that restarted between the publish and the settle) stores a
 // second identical final status under its own id, which readers fold past.
 func TestTheFiveTokenTerminalIDIsOnePerRetryLoop(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	ti := oneProfile("tse", 2, "tse-0")
@@ -422,6 +431,7 @@ var terminalIDForm = regexp.MustCompile(`^` + regexp.QuoteMeta(terminalEnvelopeP
 // on the fake clock, past a 15-minute bound, never give up; and an outage
 // between two runs of refusals starts the bound again.
 func TestAnOutageNeverCountsTowardTheGiveUp(t *testing.T) {
+	t.Parallel()
 	outages := []error{
 		nats.ErrDisconnected,
 		nats.ErrConnectionClosed,
@@ -477,6 +487,7 @@ func TestAnOutageNeverCountsTowardTheGiveUp(t *testing.T) {
 // The server's refusal of a publish reaches nats.go as an async error naming
 // the subject; that, and nothing else, is a refusal of the subject.
 func TestOnlyAPublishPermissionViolationNamesARefusedSubject(t *testing.T) {
+	t.Parallel()
 	six := lib.ProfileSupervisorSubject("tse", "task-1")
 	for _, tc := range []struct {
 		err  error
@@ -501,6 +512,7 @@ func TestOnlyAPublishPermissionViolationNamesARefusedSubject(t *testing.T) {
 // back the refusal's terminal lands on the six-token subject and the
 // submission settles, with no give-up counted.
 func TestATasksOutageLongerThanTheBoundLandsTheTerminalAfterIt(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	tasks, err := b.js.Stream(b.ctx, "TASKS")
@@ -557,6 +569,7 @@ func TestATasksOutageLongerThanTheBoundLandsTheTerminalAfterIt(t *testing.T) {
 // own give-up: the dropped-profile log line, not terminalGivenUp's
 // terminal-unpublished, even though its six-token terminal is refused too.
 func TestADroppedProfileKeepsItsOwnGiveUpOnALatchedInstall(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, noSixTokenUser(), "tse-0")
 	var g grantSwitch
 	g.set("disp-nosix")
@@ -609,6 +622,7 @@ func (l *lockedBuffer) String() string {
 // terminal is its own message under its own random id: one tier's never
 // stands in for the other's.
 func TestAnotherTiersTerminalIsItsOwnMessage(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read", "write")
 	ti := oneProfile("tse", 2, "tse-0")
@@ -632,6 +646,7 @@ func TestAnotherTiersTerminalIsItsOwnMessage(t *testing.T) {
 // leaves a second identical one, which readers fold past. Neither gives up or
 // logs at Error.
 func TestAFailedPublishRetriesUnderANewID(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		stored bool // the failed publish was stored, its ack lost
@@ -695,6 +710,7 @@ func TestAFailedPublishRetriesUnderANewID(t *testing.T) {
 // subject before the retry. The retry's new id isn't that one, so the real
 // terminal still lands.
 func TestAnIDSeenOnAnUnstoredSendDoesNotSwallowTheRetry(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	ti := oneProfile("tse", 2, "tse-0")
@@ -732,6 +748,7 @@ func TestAnIDSeenOnAnUnstoredSendDoesNotSwallowTheRetry(t *testing.T) {
 // naming the profile, tier and task and the terminal-unpublished settle. The
 // prefix is pinned literally: the docs' log filter quotes it.
 func TestAGiveUpLogsTheAlertLineANamedFilterMatches(t *testing.T) {
+	t.Parallel()
 	var buf lockedBuffer
 	base := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	cfg := testDispatchConfig(6, testProfile("tse", 2))

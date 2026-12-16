@@ -18,6 +18,7 @@ const goodMap = `{
 }`
 
 func TestParseIdentityMapAcceptsARenderedMap(t *testing.T) {
+	t.Parallel()
 	m, err := ParseIdentityMap([]byte(goodMap))
 	if err != nil {
 		t.Fatalf("ParseIdentityMap: %v", err)
@@ -35,6 +36,7 @@ func TestParseIdentityMapAcceptsARenderedMap(t *testing.T) {
 }
 
 func TestLookupReportsAnUnmappedServiceAccount(t *testing.T) {
+	t.Parallel()
 	m, err := ParseIdentityMap([]byte(goodMap))
 	if err != nil {
 		t.Fatalf("ParseIdentityMap: %v", err)
@@ -48,6 +50,7 @@ func TestLookupReportsAnUnmappedServiceAccount(t *testing.T) {
 }
 
 func TestParseIdentityMapRejectsMapsItCannotServe(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		raw  string
@@ -176,6 +179,7 @@ func TestParseIdentityMapRejectsMapsItCannotServe(t *testing.T) {
 }
 
 func TestUsersReportsWhatTheMapServes(t *testing.T) {
+	t.Parallel()
 	raw := `{"version":"v1","identities":[
 	  {"serviceAccount":"system:serviceaccount:ns:z","user":"zed","account":"APP","grants":{"publish":["x.>"],"subscribe":["s.>"]}},
 	  {"serviceAccount":"system:serviceaccount:ns:a","user":"alpha","account":"APP","grants":{"publish":["y.>"],"subscribe":["s.>"]}}]}`
@@ -195,6 +199,7 @@ func TestUsersReportsWhatTheMapServes(t *testing.T) {
 // held to. Without this the operator cannot render the session principal at
 // all, and the fail-closed shape above would be unreachable.
 func TestParseIdentityMapAcceptsANarrowedEntryWithNoGrants(t *testing.T) {
+	t.Parallel()
 	raw := `{"version":"v1","identities":[
 		{"serviceAccount":"system:serviceaccount:ns:gw","user":"gateway","account":"APP","grants":{"publish":["a2a.tasks.>"],"subscribe":["_INBOX.gateway.>"]}},
 		{"serviceAccount":"system:serviceaccount:ns:session","user":"session","account":"APP","narrowing":"pod","grants":{"publish":[],"subscribe":[]}}
@@ -215,6 +220,7 @@ func TestParseIdentityMapAcceptsANarrowedEntryWithNoGrants(t *testing.T) {
 // An entry with the grants field absent entirely, which is what the operator
 // renders when it emits no grant lists at all.
 func TestParseIdentityMapAcceptsANarrowedEntryWithNoGrantsField(t *testing.T) {
+	t.Parallel()
 	raw := `{"version":"v1","identities":[
 		{"serviceAccount":"system:serviceaccount:ns:session","user":"session","account":"APP","narrowing":"pod"}
 	]}`

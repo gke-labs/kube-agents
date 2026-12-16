@@ -140,6 +140,14 @@ export AGENT_INJECT_TOKEN=$(kubectl get secret platform-agent-a2a-inject \
   -n kubeagents-system -o jsonpath='{.data.token}' | base64 --decode)
 ```
 
+On an `install.sh` install, a variable set by hand with `helm upgrade` is lost at the next full `upgrade.sh`, which renders the chart's values afresh. To keep the door through upgrades, set it as [Operator settings](../docs/site/src/content/docs/install/quickstart-gke.mdx#operator-settings) describes, in the `install.env` line:
+
+```bash
+TF_VAR_extra_helm_values='{operator={extraEnv=[{name="A2A_INJECT_BACKEND",value="true"}]}}'
+```
+
+Set it on an evaluation install only: anyone holding the door's token can submit tasks as a mapped eval principal and read every reply on every conversation.
+
 Every case and repetition gets a fresh conversation, `inject:<run>/<case>/<rep>` (the run id is a `devops-bench-<hex>` id minted fresh per invocation, never `AGENT_CONVERSATION_ID`, which is the api path's: a pinned id would have the door's dedupe answer a rerun with a previous invocation's task; the case and repetition are `EVAL_CASE_ID` and `EVAL_REPETITION`), and the same triple is the backend message id, which the gateway's ingress log joins to the `correlationId` and the door dedupes a retried POST on; each status turn of the delegation wait carries its own, `<run>/<case>/<rep>/status-<n>`. The record stores the three beside the task id. Every poll carries `probe=1`, so the gateway's read route — a pure read of the session record and the task's stream, which heals and routes nothing — is where the task's lifecycle comes from: each executor state it shows (`submitted`, `working`) and the terminal land in the trajectory as `a2a.status-update` entries, and the scorer's rung 3 accepts the final one (or a `working` one, for a graded timeout) in place of a token count when the record has none. Once the task has ended, one more probed read asks for `usage=chain`, the front door's usage summed over its turns, which becomes the record's front-door token buckets; it is skipped once the budget has passed. When the stream is terminal the read also carries the fold of it: whose word the terminal is, the result artifact's text and the terminal's message.
 
 The prompt is routed the way any text is, the gateway's literal affordances included (a message whose first word is `delegate`, or whose whole text is `stop`, reaches those paths instead of the persona). The harness sends none of them as a prompt, and a case whose prompt opens with one is the case's defect, not the transport's; the one it sends itself is the `stop` after a stopped ask (below). A `/session` opening is the exception, by design: a case that must run on a session pod (`session-delegates-to-the-profile-asked-for`) opens with it so its conversation is session-routed while `platform` is the default addressee.
@@ -215,8 +223,9 @@ The validated-capabilities suite is the set of cases behind the validated-capabi
 own lane and no roster file: a validated-capabilities case is an ordinary case under `bench/tasks/<id>/`
 whose `task.yaml` carries the bare line `suite: validated-capabilities`, and that line is its registration.
 `EVAL_TIER=validated-capabilities` in `hack/ci-eval-pr.sh` runs every such case and nothing else, in case-id
-order (a section other than 1 is the bare line `suite_part: N`; `EVAL_VALIDATED_CAPABILITIES_PART=N`
-runs one section, one Prow periodic per section, on a Saturday and Sunday cron and on Rerun from Deck),
+order (a section other than 1 is the bare line `suite_part: N`, and `EVAL_VALIDATED_CAPABILITIES_PART=N`
+runs one section; the lane's six Prow periodics each run every section, on a Saturday cron with a
+Sunday backup and on Rerun from Deck),
 and no pull request and no nightly runs a case carrying the line. The lane greps for the two lines,
 so `scripts/validate_bench_cases.py` refuses any other spelling of them (a quoted value, a trailing
 comment), a suite case that a roster file also names, and a parked case (`FIXTURE_NOT_READY`,

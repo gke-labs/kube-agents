@@ -1289,7 +1289,10 @@ server and the exact tools it may call; each server in the table today is a Goog
 proposal to add servers that are not Google's, with a credential that only this runtime mounts, is
 in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md). Of it, `mcp_policy.py` has the
 form of such an entry, and the operator part is built: `spec.integration.mcpServers` mounts one key
-of a Secret into this runtime and gives it the list of the servers that are on.
+of a Secret into this runtime and gives it the list of the servers that are on. The gate for a
+persona is built too: the operator gives each profile worker the names of the code entries that
+are off for its profile (`A2A_PROFILE_MCP_SERVERS_OFF`), and the worker leaves a persona's server
+with such a `broker` out of its turns.
 `mcp_external_transport.py` has the transport pieces for such a host: the address check, the proxy
 choice, the read of the key and the headers; no request path calls it yet. The table holds no
 such entry. In this tree, no code outside the operator, the chart, the tests and the docs names the
@@ -1477,7 +1480,8 @@ the `tool_execution_audit` fields the site's
 as an `audit` mapping in `extra` and merged in at the top level. A new audit site passes the same
 mapping; it never adds argv, a path, stdin or output to it, which is what keeps a `--token` on the
 command line out of the record by construction rather than by scrubbing. The exec route, the
-version-control route, the MCP relay, the audit-report store and the schedule tool's route add
+Cloud API relay, the version-control route, the MCP relay, the audit-report store and the
+schedule tool's route add
 the task keys to it (`task_audit_keys`): each value is a claim of the caller's verified task
 credential, never a value of the request. A caller with no task gets none: one with no
 credential, and one whose credential is claims-only, which the broker admits as no task. A

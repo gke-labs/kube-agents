@@ -1138,11 +1138,22 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-update-github-with-no-merge-queue-read",
         "agents/platform/scripts/providers/github/forge.py",
-        ("        raise ProposalStateUnread(self.name, UNREAD_MERGE_QUEUE)\n", "        return False\n"),
+        ("        if self.transport != MERGE_QUEUE_TRANSPORT:\n            raise ProposalStateUnread(self.name, UNREAD_MERGE_QUEUE)\n",
+         "        if self.transport != MERGE_QUEUE_TRANSPORT:\n            return False\n"),
         "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
-        "answer that the proposal is not in the merge queue while the read of "
-        "the queue is not built, so that the read gives its three other "
-        "states. A proposal in the queue then passes as not armed",
+        "answer that the proposal is not in the merge queue on a host where "
+        "the read of the queue is not built, so that the read gives its three "
+        "other states there. A proposal in the queue then passes as not armed",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-github-with-a-merge-queue-field-that-is-not-read",
+        "agents/platform/scripts/providers/github/translate.py",
+        ("    queued = node.get(IN_MERGE_QUEUE_FIELD)\n    if type(queued) is not bool:\n        raise ProposalStateUnread(FORGE_NAME, UNREAD_MERGE_QUEUE)\n    return queued\n",
+         "    return bool(node.get(IN_MERGE_QUEUE_FIELD))\n"),
+        "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
+        "read the field with `get` and `bool`, the usual form. An answer of "
+        "the forge with no such field then says that the proposal is not in "
+        "the merge queue",
     ),
     Mutation(
         "A3-unattended-permit-codeowners-unread",
@@ -1207,6 +1218,17 @@ MUTATIONS: list[Mutation] = [
         "let a batch listing on GitLab post a document that the request gives, "
         "for a question that the adapter has no shape for. The request then "
         "chooses what goes to the GraphQL endpoint under the install's credential",
+    ),
+    Mutation(
+        "A3-no-merge-sender-a-github-graphql-document-that-is-no-constant",
+        "agents/platform/scripts/providers/github/forge.py",
+        ('            body={"query": MERGE_QUEUE_QUERY, "variables": {"owner": owner, "name": name, "number": number}},\n',
+         '            body={"query": getattr(self, "merge_queue_query", MERGE_QUEUE_QUERY), "variables": {"owner": owner, "name": name, "number": number}},\n'),
+        "test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review",
+        "let an attribute of the forge replace the document of the merge-queue "
+        "read on GitHub, so that an install can ask for one more field. The "
+        "text that goes to the GraphQL endpoint under the install's credential "
+        "is then no longer the one that the row pins",
     ),
     Mutation(
         "A3-task-credential-key-untrusted",

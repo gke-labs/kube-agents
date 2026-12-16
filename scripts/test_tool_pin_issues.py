@@ -63,6 +63,9 @@ ARG GH_SHA256_ARM64={"2" * 64}
 RUN gh version
 ARG GH_LICENSE_SHA256={OLD_LICENSE}
 ARG NODE_VERSION=26.15.0
+ARG NPM_VERSION=11.21.3
+ARG UV_VERSION=0.13.13
+ARG GCLOUD_VERSION=595.0.0
 """
 # The whole text of the issue of gh, written out here and not made from the texts of the script.
 GH_BODY = f"""<!-- tool-pin-issue tool=gh version=2.106.1 -->
@@ -619,14 +622,16 @@ class RowTest(IssuesCase):
         self.github.add(5, tool="node", version="26.16.0")
         # The marker counts on the first line only: a text that quotes one is the text of a person.
         self.github.add(6, body="a person pasted this:\n" + issues.MARKER.format(tool="gh", version="2.106.0") + "\n")
+        self.github.add(7, tool="npm", version="11.22.0")
+        self.github.add(8, tool="uv", version="0.13.16")
         before = json.dumps(self.github.issues)
         code, out, _ = self.run_issues(self.data(self.gh))
         self.assertEqual(code, 0)
-        for number in (3, 5, 6):
+        for number in (3, 5, 6, 7, 8):
             self.assertIn(f"note     #{number} has the label ci:tool-pin and no marker of a tool of this script; not read", out)
         self.assertNotIn("#4", out)
         self.assertEqual(self.github.writes(), [("POST", "/labels"), ("POST", "/issues")])
-        self.assertEqual(json.dumps(self.github.issues[:4]), before)
+        self.assertEqual(json.dumps(self.github.issues[:6]), before)
 
     def test_no_request_sets_an_assignee_or_changes_a_text_or_a_label_of_an_issue(self):
         # One run with an open, a close as completed and a close as not planned.
@@ -727,6 +732,9 @@ class GuardTest(IssuesCase):
         data = self.data(self.gh)
         (self.root / DOCKER).write_text(DOCKER_TEXT.replace(f"ARG GH_LICENSE_SHA256={OLD_LICENSE}\n", ""), encoding="utf-8")
         self.assert_nothing_written(data, "deploy/docker/Dockerfile has 0 lines `ARG GH_LICENSE_SHA256=<value>`")
+        # The line of a tool by hand: the report script reads it for the sum over the pins.
+        (self.root / DOCKER).write_text(DOCKER_TEXT.replace("ARG GCLOUD_VERSION=595.0.0\n", ""), encoding="utf-8")
+        self.assert_nothing_written(data, "deploy/docker/Dockerfile has 0 lines `ARG GCLOUD_VERSION=<value>`")
         (self.root / DOCKER).unlink()
         self.assert_nothing_written(data, "[Errno 2] No such file or directory")
 
@@ -838,6 +846,9 @@ class GuardTest(IssuesCase):
             "not_checked that is no list": (top(not_checked="gh"), no_tools),
             "a not-checked tool that is no tool": (top(not_checked=["x\n::error::forged"]), no_tools),
             "a not-checked tool by hand": (top(not_checked=["kubectl"]), no_tools),
+            "a not-checked npm": (top(not_checked=["npm"]), no_tools),
+            "a not-checked uv": (top(not_checked=["uv"]), no_tools),
+            "a not-checked tool by hand with no repository": (top(not_checked=["gcloud"]), no_tools),
             "a not-checked value that is a list": (top(not_checked=[["gh"]]), no_tools),
             "a tool that moves and is not checked": (top(not_checked=["gh"]), two_times),
             "the same tool two times": (top(tools=[record, record]), two_times),
@@ -847,6 +858,9 @@ class GuardTest(IssuesCase):
             "a name of no tool": (changed(tool="x\n::error::forged"), no_tool),
             "a name that is a list": (changed(tool=["gh"]), no_tool),
             "a tool by hand": (changed(tool="node"), no_tool),
+            "npm, a tool by hand": (changed(tool="npm"), no_tool),
+            "uv, a tool by hand": (changed(tool="uv"), no_tool),
+            "a tool by hand with no repository": (changed(tool="gcloud"), no_tool),
             "the name of another tool": (changed(tool="helm"), "helm: the Dockerfile of the data is not the Dockerfile of the tool"),
             "another Dockerfile": (changed(dockerfile=SANDBOX), "gh: the Dockerfile of the data is not the Dockerfile of the tool"),
             "ARG lines that are no list": (changed(args="GH_VERSION"), arg_keys),
