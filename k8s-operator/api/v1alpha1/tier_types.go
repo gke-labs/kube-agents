@@ -68,10 +68,9 @@ type TierSpec struct {
 	WriteMode string `json:"writeMode,omitempty"`
 
 	// Permissions is what the tier's tasks may do on a cluster, as rules the
-	// operator renders into the tier's RBAC and into the broker's tier table
-	// (#9329). Absent, the tier keeps the install's default read policy.
-	// Phase one holds read rules only, and nothing reads the field yet
-	// (#9366, #9367).
+	// operator renders into a ClusterRole bundle and into a tier table (#9329).
+	// Absent, the tier keeps the install's default read policy. Phase one holds
+	// read rules only, which only ever narrow that policy once enforced.
 	// +optional
 	Permissions *TierPermissions `json:"permissions,omitempty"`
 }
@@ -104,7 +103,7 @@ type TierKubernetesPermissions struct {
 // +kubebuilder:validation:XValidation:rule="!self.apiGroups.exists(g, g.contains('*')) && !self.resources.exists(r, r.contains('*'))",message="a tier rule may not use * in apiGroups or resources (RBAC reads */log as every resource's log): name each group and resource"
 // +kubebuilder:validation:XValidation:rule="!self.resources.exists(r, r.endsWith('/proxy') || r.endsWith('/exec') || r.endsWith('/attach') || r.endsWith('/portforward'))",message="a tier rule may not name a proxy, exec, attach or portforward subresource: a read verb on one reaches past the API"
 // +kubebuilder:validation:XValidation:rule="!self.resources.exists(r, r.startsWith('nodes/'))",message="a tier rule may not name a node subresource (nodes/log, nodes/stats and the rest): the kubelet serves them, from the node itself"
-// +kubebuilder:validation:XValidation:rule="!(self.apiGroups.exists(g, g == '') && self.resources.exists(r, r == 'secrets' || r.startsWith('secrets/')))",message="a tier rule may not read Secrets"
+// +kubebuilder:validation:XValidation:rule="!(self.apiGroups.exists(g, size(g) == 0) && self.resources.exists(r, r == 'secrets' || r.startsWith('secrets/')))",message="a tier rule may not read Secrets"
 type TierRule struct {
 	// APIGroups are the API groups the rule covers; "" is the core group.
 	// +kubebuilder:validation:MinItems=1
