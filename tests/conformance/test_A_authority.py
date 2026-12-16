@@ -4127,8 +4127,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # broker's alone, so a repository there takes no unattended write.
         # No route calls the rule yet (the gate does not read the permit), so
         # the row holds the function. A forge here is an object of an adapter
-        # class with no __init__ run: the rule reads the class and the
-        # attribute that the broker's label rules read.
+        # class with no __init__ run: the rule reads the class and, of that
+        # class, `text_sets_labels`.
         cp = h.credential_proxy
         refusal = cp.unattended_write_forge_refusal
         adapters = [(cls, cls.__new__(cls)) for cls in cp.providers.AVAILABLE]
@@ -4136,9 +4136,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertTrue(where_text_sets_a_label, "no adapter of this image says that text sets a label")
         for forge in where_text_sets_a_label:
             self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge), type(forge).name)
+            # An object of that adapter class that has another answer on it.
+            # The rule reads the answer of the class.
+            with_other_answer = type(forge).__new__(type(forge))
+            with_other_answer.text_sets_labels = False
+            self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(with_other_answer), type(forge).name)
         # The control, and the doubt: an adapter that says "no" does not get
         # this refusal (a kind of the list passes), and the same adapter with
-        # an answer that is no plain "no" gets it.
+        # an answer that is no plain "no" gets it. The answer is on the class
+        # for the time of the call.
         passed = []
         for cls, forge in adapters:
             if cls.text_sets_labels is not False:
@@ -4149,8 +4155,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertIsNone(refusal(forge))
                     passed.append(cls.name)
                 for answer in (True, None, 0, ""):
-                    forge.text_sets_labels = answer
-                    self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge), repr(answer))
+                    with mock.patch.object(cls, "text_sets_labels", answer):
+                        self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge), repr(answer))
         self.assertTrue(passed, "no adapter of this image passes the rule")
 
     def test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know(self) -> None:
@@ -4220,13 +4226,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             with self.subTest(kind=name):
                 forge = adapters[name].__new__(adapters[name])
                 # With a plain "no" to the label question, so that this rule
-                # is the one that answers.
-                forge.text_sets_labels = False
-                self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge))
-                # A name that the object gives itself is not its kind.
-                for listed in sorted(cp.UNATTENDED_WRITE_FORGE_KINDS):
-                    forge.name = listed
-                    self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge), listed)
+                # is the one that answers. The rule reads the answer of the
+                # adapter class, so the "no" is on the class for the time of
+                # the calls.
+                with mock.patch.object(adapters[name], "text_sets_labels", False):
+                    self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge))
+                    # A name that the object gives itself is not its kind.
+                    for listed in sorted(cp.UNATTENDED_WRITE_FORGE_KINDS):
+                        forge.name = listed
+                        self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge), listed)
         # The control: a kind of the list has an adapter in the image, and
         # its object passes. The list is matched whole: with a name that only
         # starts like its own, or is a part of it, the same class is another
@@ -11196,9 +11204,38 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertIn("if msg.ConsolePerson != \"\" {", body)
         route = h.go_function_body(src, "routeTurn")
         # The refusal stops the turn: nothing after the notice runs.
-        self.assertIn("if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {\n\t\t\tg.post(rec.Key, notice)\n\t\t\treturn\n", route)
+        self.assertIn("\t\t\tg.postConsoleRefusal(msg, notice)\n\t\t\treturn\n\t\t}\n\t\tg.takeConsoleReply(", route)
         check = route.index("g.consoleOwnerCheck(rec, msg)")
         self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
+
+
+class A3AConsoleTurnsReplySubjectIsOnlyTheConsoleReplyNamespace(unittest.TestCase):
+    """A console turn's caller-named reply subject (#9346), read as source.
+
+    The gateway publishes a conversation's output where a turn frame tells it
+    to, so it takes only a2a.console.reply.<32 lowercase hex>: the namespace
+    only the web console reads, one fixed-length token, no wildcard and no
+    further segment. Anything else is ignored.
+    """
+
+    _LIB = "a2a/lib/console_read.go"
+    _CONSOLE = "a2a/gateway/console.go"
+
+    def test_A3_only_a_fixed_shape_reply_subject_is_taken(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._LIB).read_text(), "ValidConsoleTurnReplySubject")
+        self.assertIn("token, ok := strings.CutPrefix(subject, ConsoleReadReplyPrefix)", body)
+        self.assertIn("if !ok || len(token) != ConsoleTurnReplyTokenLen {", body)
+        self.assertIn("if (c < '0' || c > '9') && (c < 'a' || c > 'f') {", body)
+        accept = h.go_function_body((h.REPO_ROOT / self._CONSOLE).read_text(), "AcceptReply")
+        self.assertIn("if !lib.ValidConsoleTurnReplySubject(subject) {\n\t\tdelete(a.replies, token)\n\t\treturn", accept)
+
+    def test_A3_a_reply_subject_is_taken_only_after_the_owner_check(self) -> None:
+        route = h.go_function_body((h.REPO_ROOT / "a2a/gateway/gateway.go").read_text(), "routeTurn")
+        check = route.index("if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {")
+        take = route.index("g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)")
+        self.assertLess(check, take, "the reply subject must be taken only once the owner check admits the turn")
+        self.assertEqual(route.count("AcceptReply("), 0, "routeTurn hands the subject on through takeConsoleReply alone")
+        self.assertEqual(route.count("takeConsoleReply("), 1)
 
 
 class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):

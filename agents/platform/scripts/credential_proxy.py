@@ -3706,6 +3706,8 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
     ``vcs_broker`` read). There a line in a proposal's body sets a label
     under the install's credential, so no label is the broker's alone. Only
     the answer ``False`` passes; an answer that is no plain "no" refuses.
+    The answer is the ``text_sets_labels`` of the adapter class, not of the
+    object.
 
     The broker refuses a forge kind that is not on its list for the permit
     (``UNATTENDED_WRITE_FORGE_KINDS``). The kind is the ``name`` of the class
@@ -3725,7 +3727,7 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
     """
     if not any(type(forge) is cls for cls in providers.AVAILABLE):
         return UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL
-    if forge.text_sets_labels is not False:
+    if type(forge).text_sets_labels is not False:
         return UNATTENDED_WRITE_LABEL_TEXT_REFUSAL
     if type(forge).name not in UNATTENDED_WRITE_FORGE_KINDS:
         return UNATTENDED_WRITE_FORGE_KIND_REFUSAL
