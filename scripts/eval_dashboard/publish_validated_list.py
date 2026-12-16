@@ -79,12 +79,8 @@ def publish(out: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT, runner=subpr
         return code
     # The list a carry would refuse goes red here, where CI health sees it, not at the next release's packaging.
     try:
-        listed = json.loads(out.read_text(encoding="utf-8"))
-        bad = [case for case in listed.get(vcl.OUT_CASES, []) if not (isinstance(case, str) and CASE_ID_RE.fullmatch(case))]
-        if bad:
-            raise ValueError(f"validated case ids {bad} are not ones a release's carry accepts ({CASE_ID_RE.pattern})")
-        _graded(listed)
-    except (OSError, ValueError, AttributeError) as exc:
+        _graded(json.loads(out.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
         out.unlink(missing_ok=True)
         print(f"error: {exc}; nothing written", file=sys.stderr)
         return 1
@@ -132,8 +128,11 @@ def _graded(listed) -> tuple[str, list[str]]:
     if not isinstance(release, str) or not vcl.RELEASE_RE.fullmatch(release) or listed.get(vcl.OUT_GRADED_RELEASE) != release:
         raise ValueError(f"the published list names no release graded on itself: {release!r}")
     cases = listed.get(vcl.OUT_CASES)
-    if not isinstance(cases, list) or not all(isinstance(case, str) and CASE_ID_RE.fullmatch(case) for case in cases):
+    if not isinstance(cases, list):
         raise ValueError(f"the published list for {release} has no list of case ids")
+    bad = [case for case in cases if not (isinstance(case, str) and CASE_ID_RE.fullmatch(case))]
+    if bad:
+        raise ValueError(f"the list for {release} names case ids a release's carry does not accept ({CASE_ID_RE.pattern}): {bad}")
     if len(set(cases)) != len(cases):
         raise ValueError(f"the published list for {release} names a case twice")
     return release, cases
