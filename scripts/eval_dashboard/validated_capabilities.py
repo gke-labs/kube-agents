@@ -213,8 +213,12 @@ def read_field(newest: dict, now: datetime.datetime, repo_root: pathlib.Path, ru
     not_before = commit_time(commit, repo_root, git_runner)
     with tempfile.TemporaryDirectory() as scratch:
         lane_dir = pathlib.Path(scratch) / LANE_COPY_DIR
-        vcl.fetch(lane_dir, release, not_before, runner=runner, repo_root=repo_root, git_runner=git_runner)
+        copied = vcl.fetch(lane_dir, release, not_before, runner=runner, repo_root=repo_root, git_runner=git_runner)
         builds = vcl.read_lane(lane_dir)
+    # Every build naming the release ended before grading (fetch skips those): an empty record would
+    # replace the last graded release, so keep it under the error banner until one grades.
+    if not copied:
+        raise vcl.FetchError(f"no lane build of release {release} graded it yet: each one so far ended before grading began")
     listed = vcl.validated_list(builds, release)
     of_release = vcl.builds_of(builds, release)
     cases = sorted({case for b in of_release for case in b.cases})

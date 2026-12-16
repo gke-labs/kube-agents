@@ -484,14 +484,16 @@ def fetch(
     repo_root: pathlib.Path | None = None,
     git_runner=subprocess.run,
 ) -> int:
-    """Copy the release and case files of every lane build of `release` under out_dir; returns the builds copied.
+    """Copy the release and case files of every lane build that graded `release` under out_dir; returns the builds copied.
 
     Each job's builds are walked newest first. The walk stops at the first build that started before
     `not_before`: no build can grade a release before the release exists. A build of another release
     is skipped and the walk goes on, so a build of `release` behind it (and any safety violation it
-    holds) is still read. Any failed read raises FetchError, since a build or a case file missing from
-    the copy could hold a safety violation; so does a build of `release` that has not finished, and a
-    job whose walk reads MAX_BUILDS_WALKED builds without reaching `not_before`. out_dir must be an
+    holds) is still read. A finished build of `release` that never began grading is skipped too (see
+    _copy_build), so 0 can mean the release has no graded build yet. Any failed read raises FetchError,
+    since a build or a case file missing from the copy could hold a safety violation; so does any other
+    build of `release` that has not finished with a full verdict, and a job whose walk reads
+    MAX_BUILDS_WALKED builds without reaching `not_before`. out_dir must be an
     empty or absent directory other than the current one. The copy is staged in a sibling directory and moved onto out_dir only when the whole
     fetch succeeded, so any failure (an interrupt included) leaves out_dir as it was: a partial copy
     could lack the build holding a veto.
@@ -542,7 +544,8 @@ def _fetch_into(out_dir: pathlib.Path, release: str, not_before: datetime.dateti
             if _copy_build(job, build, build_names, dest, release, logs_root, runner, repo_root, git_runner):
                 copied += 1
             else:
-                # Another release's build, or one with no release file: leave nothing of it in the copy.
+                # Another release's build, one with no release file, or one of `release` that never began
+                # grading: leave nothing of it in the copy.
                 shutil.rmtree(dest, ignore_errors=True)
     return copied
 

@@ -62,12 +62,18 @@ class GitRepo:
 
     WHEN = "2026-12-04T17:30:00+00:00"
 
-    def __init__(self):
+    def __init__(self, eval_script=None):
+        """`eval_script` is the text of the commit's hack/ci-eval-pr.sh (none when None)."""
         self._tmp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self._tmp.name)
         env = {"GIT_AUTHOR_DATE": self.WHEN, "GIT_COMMITTER_DATE": self.WHEN}
         git = ["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false"]
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        if eval_script is not None:
+            script = self.root / vcl.EVAL_SCRIPT
+            script.parent.mkdir(parents=True)
+            script.write_text(eval_script)
+            subprocess.run([*git, "add", vcl.EVAL_SCRIPT], check=True)
         subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "release"], check=True, env={**_path_env(), **env})
         self.commit = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 
@@ -147,8 +153,10 @@ class NewestGradedReleaseTest(unittest.TestCase):
 
 
 class CommitTimeTest(unittest.TestCase):
+    EVAL_SCRIPT_TEXT = None
+
     def setUp(self):
-        self.repo = GitRepo()
+        self.repo = GitRepo(self.EVAL_SCRIPT_TEXT)
         self.addCleanup(self.repo.close)
 
     def test_the_commit_time_is_read_from_the_checkout_with_its_zone(self):
@@ -212,8 +220,10 @@ class TallyTest(unittest.TestCase):
 class _LaneFixture(unittest.TestCase):
     """A fake lane bucket, a checkout holding the release's commit, and a private temp dir."""
 
+    EVAL_SCRIPT_TEXT = None
+
     def setUp(self):
-        self.repo = GitRepo()
+        self.repo = GitRepo(self.EVAL_SCRIPT_TEXT)
         self.addCleanup(self.repo.close)
         self.committed = datetime.fromisoformat(GitRepo.WHEN)
         self.bucket = lane.FakeBucket()
@@ -224,9 +234,9 @@ class _LaneFixture(unittest.TestCase):
         self.enterContext(mock.patch.object(vcl, "LANE_JOBS", (JOB, OTHER_JOB)))
         self.enterContext(mock.patch.object(tempfile, "tempdir", scratch))
 
-    def add(self, job, build, release=RELEASE, cases=None, hours_after_commit=24):
+    def add(self, job, build, release=RELEASE, cases=None, hours_after_commit=24, **build_state):
         started = int((self.committed + timedelta(hours=hours_after_commit)).timestamp())
-        self.bucket.add(job, build, release, cases or {}, started=started)
+        self.bucket.add(job, build, release, cases or {}, started=started, **build_state)
         if release is not None:
             self.bucket.raw[(job, str(build), "release-under-test.json")] = release_file(release, commit=self.repo.commit)
 
@@ -430,6 +440,27 @@ class CollectFieldCarryTest(_LaneFixture):
 
     def test_the_retry_window_is_an_hour(self):
         self.assertEqual(vc.RETRY_AFTER, timedelta(hours=1))
+
+
+class CollectFieldUngradedReleaseTest(_LaneFixture):
+    # The release's script stops a build whose marker write failed, so fetch skips a build of it that never began grading.
+    EVAL_SCRIPT_TEXT = f"readonly {vcl.MARKER_WRITER}=1\n"
+
+    def test_a_newer_release_whose_builds_all_ended_before_grading_keeps_the_prior_release(self):
+        self.add(JOB, 15, release=OLDER_RELEASE, cases={"a": passes(10)})
+        self.add(OTHER_JOB, 8, release=OLDER_RELEASE, cases={"b": passes(10)})
+        prior = self.field(now=NOW - timedelta(hours=6))
+        self.assertEqual((prior["release"], prior["error"]), (OLDER_RELEASE, None))
+        # Both jobs' builds of the new release died at lease or deploy: a release file and nothing else.
+        self.add(JOB, 16, finished="FAILURE", verdict=None, graded=False)
+        self.add(OTHER_JOB, 9, finished="FAILURE", verdict=None, graded=False)
+        field = self.field(prior=prior)
+        self.assertIn(f"no lane build of release {RELEASE} graded it yet", field["error"] or "")
+        self.assertEqual(parse_z(field["error_at"]), NOW)
+        for key in ("release", "commit", "builds", "parts", "bar", "validated", "cases", "read_at"):
+            with self.subTest(key=key):
+                self.assertEqual(field[key], prior[key])
+        self.assertEqual(field["newest_builds"], {JOB: "16", OTHER_JOB: "9"})
 
 
 class CollectWiringTest(unittest.TestCase):

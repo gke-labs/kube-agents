@@ -647,9 +647,9 @@ class FetchTest(unittest.TestCase):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)}, verdict=VERDICT_NOT_PARTIAL)
         self.assertEqual(self.fetch(), 1)
 
-    def test_a_build_whose_setup_failed_is_an_error(self):
-        # FAILURE, a release file, no case file and no verdict: the lane died before grading.
-        # Refused rather than read as a build that graded nothing.
+    def test_a_failed_build_with_the_grading_marker_and_no_case_file_or_verdict_is_an_error(self):
+        # FAILURE, a release file and the grading marker, but no case file and no verdict: grading began and
+        # the build was cut before its first case ended. Refused, since a repetition it ran may have been the veto.
         self.bucket.add(JOB, 12, RELEASE, {}, finished="FAILURE", verdict=None)
         with self.assertRaises(vcl.FetchError):
             self.fetch()

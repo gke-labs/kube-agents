@@ -1463,7 +1463,8 @@ grading began (no `grading-started.json`, case file or verdict, as when its leas
 failed), which it skips when the release commit's `hack/ci-eval-pr.sh` stops a build whose marker
 write failed (`EVAL_GRADING_STARTED_WRITE_FAILED_EXIT`): that build holds no repetition to miss. A
 release whose script does not, with no marker writer or a best-effort one, gives no such evidence,
-so its builds are refused as before. A refused or failed read keeps
+so its builds are refused as before. A newest release whose builds were all skipped has graded
+nothing yet, and its read is refused too. A refused or failed read keeps
 the last good release on the page with the error above it, and is retried an
 hour later or when a lane job's newest build changes, so while a lane build
 of the newest release runs, or after one is cut, the page shows the release
