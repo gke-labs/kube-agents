@@ -787,3 +787,22 @@ func TestAProjectListEntryIsNotCanonicalisedAgain(t *testing.T) {
 		}
 	}
 }
+
+// The asker keys each slug the project list reader hands it as it is: a
+// slug a second canonicalisation would change (one .git more trimmed) still
+// names only its own repository.
+func TestTheAskerKeysAProjectSlugAsItIs(t *testing.T) {
+	t.Setenv("GITOPS_STATE_PATH", t.TempDir())
+	r := startPlannerRig(t, &fakeProjectQuery{resp: plannerReply()})
+	r.g.repoShadowsFn = func() ([]memory.RepoShadow, error) { return nil, nil }
+	plans := srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "acme/plans#7"})
+	for slug, want := range map[string]string{
+		"acme/plans":     "",
+		"acme/plans.git": projectSourceRepoNotListed,
+	} {
+		r.g.projectReposFn = func() ([]string, error) { return []string{slug}, nil }
+		if got := projectRecordRefusal(plans, r.g.projectRecallAsker("planner", "", capability.TierRead)); got != want {
+			t.Errorf("a listed %q: refusal = %q, want %q", slug, got, want)
+		}
+	}
+}
