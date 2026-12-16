@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,7 +63,9 @@ const (
 	defaultPubSubNoiseRatio   = 0.25
 )
 
-// FleetConfig controls all five mock-fleet scale axes and fault injectors.
+// FleetConfig holds the fleet shape, the GitHub history per repository and
+// the fault injectors. GitHubRepos is accepted and checked, but the GitHub
+// stub does not read it yet: it answers for any owner and repository name.
 type FleetConfig struct {
 	ProjectID                 string  `json:"project_id"`
 	Location                  string  `json:"location"`
@@ -102,7 +103,6 @@ type FleetConfig struct {
 	DescribeDelayMS           int     `json:"describe_delay_ms"`
 	NodePoolExtraAnnotations  int     `json:"node_pool_extra_annotations"`
 	RequireAuthHeader         bool    `json:"require_auth_header"`
-	GitHubUpstreamPassThrough string  `json:"github_upstream_passthrough,omitempty"`
 }
 
 func defaultFleetConfig() FleetConfig {
@@ -192,12 +192,6 @@ func validateFleetConfig(cfg FleetConfig) error {
 	// The proxy lowercases a host before it compares it with the domain.
 	if cfg.ClusterDomain == "" || cfg.ClusterDomain != strings.ToLower(cfg.ClusterDomain) {
 		return fmt.Errorf("invalid cluster_domain %q: must be a non-empty lowercase name", cfg.ClusterDomain)
-	}
-	if cfg.GitHubUpstreamPassThrough != "" {
-		u, err := url.Parse(cfg.GitHubUpstreamPassThrough)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-			return fmt.Errorf("invalid github_upstream_passthrough URL %q: must use http or https with a non-empty host", cfg.GitHubUpstreamPassThrough)
-		}
 	}
 	return nil
 }

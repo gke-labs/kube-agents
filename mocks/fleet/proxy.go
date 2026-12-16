@@ -25,8 +25,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,7 +39,6 @@ const (
 	tokenPrefixLower         = "token "
 	unmockedHostMessage      = "mock-egress-proxy: unmocked external host refused (fail-closed)"
 	missingAuthMessage       = "mock-egress-proxy: missing Authorization header"
-	invalidUpstreamRelayMsg  = "mock-egress-proxy: invalid github_upstream_passthrough URL"
 	methodNotAllowedMessage  = "method not allowed"
 	hijackUnsupportedMessage = "hijacking not supported"
 	leafCertFailedMessage    = "mock-egress-proxy: cannot mint a certificate for this host"
@@ -352,21 +349,6 @@ func (p *EgressProxy) dispatchHost(host string, w http.ResponseWriter, r *http.R
 	case host == oauth2Host || host == stsHost:
 		p.gcp.ServeTokenEndpoint(w, r)
 	case isGitHubHost(host, cfg.ClusterDomain):
-		if cfg.GitHubUpstreamPassThrough != "" {
-			target, err := url.Parse(cfg.GitHubUpstreamPassThrough)
-			if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" {
-				http.Error(w, invalidUpstreamRelayMsg, http.StatusBadGateway)
-				return
-			}
-			rp := httputil.NewSingleHostReverseProxy(target)
-			origDirector := rp.Director
-			rp.Director = func(req *http.Request) {
-				origDirector(req)
-				req.Host = target.Host
-			}
-			rp.ServeHTTP(w, r)
-			return
-		}
 		p.github.ServeHTTP(w, r)
 	case strings.HasSuffix(host, "."+cfg.ClusterDomain):
 		p.farm.ServeCluster(host, w, r)

@@ -33,7 +33,8 @@ through the admin API cannot turn that off.
 The profile is a JSON object read over the defaults. Its keys are the JSON tags of `FleetConfig` in
 [`config.go`](config.go): the fleet shape (clusters, and objects per cluster), the GitHub history
 per repository, and the fault injectors (`throttle_every_n`, `retry_after_seconds`,
-`describe_delay_ms`). An unknown key is an error.
+`describe_delay_ms`). An unknown key is an error. `github_repos` is accepted but not read yet: the
+GitHub stub answers for any owner and repository name.
 
 The certificate authority is made at start and lives for seven days. Restart the process, and give
 its clients the new certificate, before then.

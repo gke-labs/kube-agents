@@ -411,6 +411,8 @@ func TestAdminConfig_RefusesAConfigItCannotServe(t *testing.T) {
 		"a mixed-case cluster domain":  `{"cluster_domain": "Mock.Internal"}`,
 		"an empty project":             `{"project_id": ""}`,
 		"data after the config object": `{"clusters": 2} {"garbage": 1}`,
+		// The stub has no relay to a real GitHub: no config makes it one.
+		"an upstream to relay GitHub to": `{"github_upstream_passthrough": "https://api.github.com"}`,
 	} {
 		resp, err := http.Post(adminSrv.URL+adminConfigPath, jsonContentType, strings.NewReader(body))
 		if got := status(t, resp, err); got != http.StatusBadRequest {

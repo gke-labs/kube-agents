@@ -308,8 +308,8 @@ func TestAdminEndpointsAndValidation(t *testing.T) {
 		t.Fatalf("inject-events status=%d body=%v, want events_injected=4", respInj.StatusCode, injBody)
 	}
 
-	// POST /admin/config rejects unknown fields and bad passthrough URLs.
-	for _, bad := range []string{`{"unknown_field": 1}`, `{"github_upstream_passthrough": "ftp://bad"}`} {
+	// POST /admin/config rejects unknown fields.
+	for _, bad := range []string{`{"unknown_field": 1}`} {
 		respBad, err := http.Post(adminSrv.URL+"/admin/config", "application/json", strings.NewReader(bad))
 		if err != nil {
 			t.Fatal(err)
@@ -521,14 +521,13 @@ func TestValidateFleetConfigBoundsAndAdminReset(t *testing.T) {
 	cfg.Clusters = 2
 	proxy, client, adminSrv := startTestProxy(t, cfg)
 
-	// Invalid configs (negative counts, out-of-range noise ratio, hostless port URL) are rejected with 400.
+	// Invalid configs (negative counts, out-of-range noise ratio) are rejected with 400.
 	badPayloads := []string{
 		`{"clusters": -1}`,
 		`{"pods_per_cluster": -5}`,
 		`{"throttle_every_n": -1}`,
 		`{"pubsub_node_lease_ratio": -0.1}`,
 		`{"pubsub_node_lease_ratio": 1.5}`,
-		`{"github_upstream_passthrough": "http://:8080"}`,
 	}
 	for _, payload := range badPayloads {
 		resp, err := http.Post(adminSrv.URL+"/admin/config", "application/json", strings.NewReader(payload))
