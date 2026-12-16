@@ -159,12 +159,11 @@ night's objects and the copy's time grows with the object count. Each one
 the fetch would have planned is counted once in `messages_not_fetched`, never
 in `left_out` (nothing ran out of room; one only an ungraded build confirmed
 stays in `ungraded_build`), and the messages budget's disk is 0.
-The proxy still logs every miss, with no saved snippet beside it. Stored
-messages also answer one serving check: an answer slot whose entry was
-recorded before entries noted `earlier_answers_silent` (#8978, 2026-12-10)
-reads them to see the recorded request's earlier answers were silent, and
-without them refuses the slot (`recorded_history_unknown`) and the request
-goes live. Entries recorded since carry the note, so that loss ends once the
+The proxy still logs every miss, with no saved snippet or signature beside
+it. Stored messages also answer one serving check: an answer slot whose entry
+was recorded before entries began to note `earlier_answers_silent` reads them
+to see the recorded request's earlier answers were silent, and without them
+refuses the slot (`recorded_history_unknown`) and the request goes live. Entries recorded since carry the note, so that loss ends once the
 bucket's lifecycle (CACHE_LIFECYCLE_DAYS) has replaced the older entries.
 
 `--print-commit` downloads nothing but records, and prints the commit the

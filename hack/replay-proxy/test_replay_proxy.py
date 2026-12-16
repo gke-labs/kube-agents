@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import replay_proxy
+import schema
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REDACTOR = str(REPO_ROOT / "agents/chat/defaults/plugins/common/redactor.py")
@@ -1184,6 +1185,21 @@ class ShutdownTest(unittest.TestCase):
             proxy.log({"event": "late"})  # after close: stdout only, no new segment
             release.set()
         self.assertFalse([n for n in os.listdir(os.path.join(self.tmp, "l2")) if n.endswith(".open")])
+
+class DiffSnippetsTest(unittest.TestCase):
+    """A miss's snippets and signature; with no saved message there is no signature to group by."""
+
+    def test_a_saved_message_gives_both_snippets_and_a_signature(self):
+        block = replay_proxy.diff_snippets("status READY 3/3 pods", "status READY 2/3 pods")
+        self.assertEqual(block[schema.MISS_SIGNATURE], "status READY #/# pods -> status READY #/# pods")
+        self.assertEqual(block[schema.MISS_SAVED_SNIPPET], "status READY 3/3 pods")
+
+    def test_no_saved_message_gives_no_signature(self):
+        block = replay_proxy.diff_snippets(None, "status READY 2/3 pods")
+        self.assertIsNone(block[schema.MISS_SIGNATURE], "not the current message's opening against nothing")
+        self.assertIsNone(block[schema.MISS_SAVED_SNIPPET])
+        self.assertEqual(block[schema.MISS_CURRENT_SNIPPET], "status READY 2/3 pods")
+
 
 if __name__ == "__main__":
     unittest.main()
