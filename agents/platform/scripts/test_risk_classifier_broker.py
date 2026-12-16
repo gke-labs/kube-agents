@@ -1540,13 +1540,15 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
 
     def _restore_forge(self) -> None:
         self.forge.labels = True
-        self.forge.text_sets_labels = False
+        _FakeForge.text_sets_labels = False
         self.forge.fail_status_reads = False
         self.forge.fail_status_contexts.clear()
 
     def _set_forge_mode(self, has_labels: bool, text_sets: bool) -> None:
         self.forge.labels = has_labels
-        self.forge.text_sets_labels = text_sets
+        # The broker reads the label answer of the class of the forge;
+        # `_restore_forge`, which every caller registers, sets it back.
+        _FakeForge.text_sets_labels = text_sets
 
     def _automerge_posts(self) -> list[str]:
         return [c["state"] for c in self.forge.status_calls if c["context"] == vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT]
