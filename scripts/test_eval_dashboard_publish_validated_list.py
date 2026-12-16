@@ -107,6 +107,15 @@ class PublishTest(unittest.TestCase):
         doc = json.loads(self.out.read_text())
         self.assertEqual((doc["release"], doc["graded_release"], doc["cases"]), (RELEASE, RELEASE, ["a"]))
 
+    def test_the_release_is_chosen_by_the_lanes_shared_reader(self):
+        # The dashboard and this list must name the same release: publish picks it through
+        # validated_capabilities.newest_graded_release, never an ordering of its own.
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        with mock.patch.object(pvl.vc, "newest_graded_release", wraps=pvl.vc.newest_graded_release) as chosen:
+            self.assertEqual(self.publish(), 0)
+        chosen.assert_called_once()
+        self.assertEqual(json.loads(self.out.read_text())["release"], RELEASE)
+
     def test_a_build_of_the_release_that_did_not_finish_grading_writes_nothing(self):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)}, verdict=VERDICT_PARTIAL)
         self.bucket.add(OTHER_JOB, 22, RELEASE, {"b": passes(10)})
