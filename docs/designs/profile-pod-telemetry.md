@@ -316,12 +316,19 @@ worker exports a span.
 
 - The gateway's span, `a2a.gateway.submit`, is its publish of a profile task's submission. It writes
   its W3C trace context into the envelope's `traceparent`.
-- The dispatcher's span, `a2a.dispatch.delivery`, is the first delivery of that submission, from the
-  take to the offer, the hold, or a queued or refused answer. It continues the gateway's trace. A
-  queued submission comes back every retry delay; a later delivery records a span only when it ends
-  the task. Any end the dispatcher writes before a worker holds the task is on a delivery span.
+- The dispatcher's span, `a2a.dispatch.delivery`, is the first delivery of that submission. It
+  continues the gateway's trace and ends when that delivery's handling returns: at a queued or
+  refused answer, or, when it hands the task off or adopts it, once the task settles or the
+  dispatcher stops. A queued submission comes back every retry delay; a later delivery records a span
+  only when it ends the task. Any end the dispatcher writes before a worker holds the task is on a
+  delivery span.
 - The dispatcher's span `a2a.dispatch.task` is a held task's run, from its worker's confirm (or
-  first renewal) to its end, under the delivery that handed it off.
+  first renewal) to its end, recorded when it settles. Its parent is the span of the delivery that
+  handed the task off or adopted it, when that delivery recorded one: the first delivery's span. A
+  later delivery records no span when it hands off or adopts, so the task span is then under the
+  gateway's `a2a.gateway.submit` span, or, when the envelope has no `traceparent` (for example, one
+  from an older gateway), a root trace of its own. The `task` key joins such a span to the task's
+  others.
 
 Each span carries task keys of "The task keys" under one name each: `task` (the task id), `profile`
 and `tier`, beside the submission kind (`kind`); a span that ends a task also carries its end (`end`,
@@ -330,8 +337,9 @@ submit span and the dispatcher's task span for a task whose grant binds a trigge
 run binds none and carries neither, and a delivery span never does, since admission reads the
 trigger after it starts. The task span also carries `jti`, the id of the credential-proxy credential
 its worker was confirmed with, when the worker got one. A task adopted after a dispatcher restart
-has a task span with neither `jti` nor trigger. No span carries the `correlationId`: the task
-credential has none.
+has a task span with neither `jti` nor trigger. No span carries the `correlationId`, though the
+gateway and the dispatcher hold it: the broker's record, built from the task credential, has none,
+so the task id is what joins a span to it.
 
 The egress rule is a rule of the gateway's egress policy, `<name>-a2a-gateway-egress`: TCP 4318 to
 the pods of the collector's namespace, the namespace the operator reads from the endpoint's host

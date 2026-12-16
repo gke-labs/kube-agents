@@ -27,10 +27,11 @@ litellm-policy (this chart's copy, and the operator's) admits every pod in the
 namespace on 8080, and the console's own NetworkPolicy governs ingress only, so
 the fetch is allowed both ways. Install-time model and agent identity defaults
 are passed in as env; when `webConsole.environment.enabled` is true, the
-console also reads and patches the `PlatformAgent` resource (for repository
-topology, preferred model annotations, applied PR annotations, and the
-status.usage block behind the banner's totals and the feedback attachment).
-The console has no credentials to read cloud IAM.
+console also gets and lists `AgentProfile` resources in its namespace (for
+`@`-mention autocomplete and the Agents drawer) and reads and patches the
+`PlatformAgent` resource (for repository topology, preferred model annotations,
+applied PR annotations, and the status.usage block behind the banner's totals
+and the feedback attachment). The console has no credentials to read cloud IAM.
 */ -}}
 {{- if .Values.webConsole.enabled }}
 {{- if not .Values.platformAgent.enabled }}
@@ -416,12 +417,12 @@ automountServiceAccountToken: false
 {{- /*
 Kubernetes API access for GET /api/environment and PlatformAgent state: the
 ClusterRole counts nodes, namespaces, pods and controllers with list calls and
-discards the items; the namespaced Role lists ReplicaSets for the last rollout
-and gets/patches the named PlatformAgent resource (recording repository
-topology, preferred model annotations, and applied PR annotations; reading
-status.usage for the banner's totals and the feedback attachment, and the
-resource for the block /feedback summary prints). No secrets
-or configmaps are read or modified.
+discards the items; the namespaced Role lists ReplicaSets for the last rollout,
+gets/lists AgentProfiles for @-mention autocomplete and the Agents drawer, and
+gets/patches the named PlatformAgent resource (recording repository topology,
+preferred model annotations, and applied PR annotations; reading status.usage
+for the banner's totals and the feedback attachment, and the resource for the
+block /feedback summary prints). No secrets or configmaps are read or modified.
 */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -470,6 +471,9 @@ rules:
     resources: ["platformagents"]
     resourceNames: [{{ $agentName | quote }}]
     verbs: ["get", "patch"]
+  - apiGroups: ["kubeagents.x-k8s.io"]
+    resources: ["agentprofiles"]
+    verbs: ["get", "list"]
   - apiGroups: ["apps"]
     resources: ["replicasets"]
     verbs: ["list"]

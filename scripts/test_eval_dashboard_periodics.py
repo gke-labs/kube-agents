@@ -107,6 +107,11 @@ def archive(job, builds, podinfo=None, log=None):
     return objects
 
 
+# The lane's six jobs each grade the whole suite on the same release; the
+# names are the Prow job names in oss-test-infra.
+LANE_JOB_COUNT = 6
+LANE_JOB_NAMES = tuple(f"ci-kube-agents-validated-capabilities-{n}" for n in range(1, LANE_JOB_COUNT + 1))
+LANE = tuple(periodics.WATCHED_BY_JOB[name] for name in LANE_JOB_NAMES if name in periodics.WATCHED_BY_JOB)
 CERT = periodics.WATCHED_BY_JOB["ci-kube-agents-validated-capabilities-1"]
 CERT_2 = periodics.WATCHED_BY_JOB["ci-kube-agents-validated-capabilities-2"]
 REPLAY_LANE = periodics.WATCHED_BY_JOB["ci-kube-agents-eval-replay-lane"]
@@ -135,7 +140,7 @@ class FetchTest(unittest.TestCase):
         # nightlies, so their builds live under EVAL_NIGHTLY_LOGS_ROOT; a read
         # under the periodic-logs root would find nothing and the lane would be
         # unwatched without anyone knowing.
-        for job in (CERT, CERT_2, REPLAY_LANE):
+        for job in (*LANE, REPLAY_LANE):
             with self.subTest(job=job.job):
                 root = f"{periodics.EVAL_NIGHTLY_LOGS_ROOT}/{job.job}"
                 # The newest build is still running (no finished.json), so the read
@@ -152,18 +157,25 @@ class FetchTest(unittest.TestCase):
         self.assertNotIn(periodics.LOGS_ROOT, "".join(call[-1] for call in gcloud.calls))
         self.assertEqual(periodics.history_url(CERT.job, CERT.logs_root), f"https://oss.gprow.dev/job-history/gs/kube-agents-evals-nightly-logs/logs/{CERT.job}")
         self.assertEqual(periodics.history_url(DAILY.job), f"https://oss.gprow.dev/job-history/gs/kube-agents-periodic-logs/logs/{DAILY.job}")
-        for slice_ in (CERT, CERT_2):
-            self.assertEqual(slice_.stale_after, timedelta(days=8), "a week between runs plus a day: a missed Saturday reads STALE on the Sunday")
+        for slice_ in LANE:
+            self.assertEqual(slice_.stale_after, timedelta(days=8), "a week between runs plus a day: a missed Saturday with no Sunday backup reads STALE on the Monday")
 
-    def test_each_lane_slice_is_watched_under_its_own_part(self):
-        # The slices hold disjoint cases, so a note has to say which part
-        # stopped recording; the same words on both would hide the second.
-        self.assertEqual(periodics.VALIDATED_CAPABILITIES_SLICE_JOBS, {1: CERT.job, 2: CERT_2.job})
-        for part, slice_ in ((1, CERT), (2, CERT_2)):
-            self.assertIn(f"slice {part}", slice_.label)
-            for words in (slice_.absence, slice_.presence, slice_.does, slice_.effect):
-                self.assertIn(f"part {part}", words)
-        self.assertEqual((CERT.logs_root, CERT.artifact, CERT.runbook), (CERT_2.logs_root, CERT_2.artifact, CERT_2.runbook))
+    def test_each_lane_job_grades_the_whole_suite_at_two_repetitions_under_its_own_name(self):
+        # Six jobs x 2 repetitions make 12 runs a case a week. Every job
+        # runs the whole suite, so no note may speak of a part; a note still
+        # has to say which job stopped recording, or one silent job hides
+        # behind five that record.
+        self.assertEqual([job.job for job in LANE], list(LANE_JOB_NAMES), "all six lane jobs are watched")
+        for words in ("label", "absence", "presence"):
+            self.assertEqual(len({getattr(job, words) for job in LANE}), LANE_JOB_COUNT, f"each lane job's {words} names it")
+        for job in LANE:
+            with self.subTest(job=job.job):
+                for words in (job.label, job.absence, job.presence, job.does, job.effect):
+                    self.assertNotRegex(words, r"\bpart\b|\bslice\b", "every job grades the whole suite")
+                self.assertIn("2 repetitions", job.does)
+                self.assertNotIn("3 repetitions", job.does)
+                self.assertIn("Saturday", job.does)
+                self.assertEqual((job.logs_root, job.artifact, job.runbook), (CERT.logs_root, CERT.artifact, CERT.runbook))
 
     def test_a_failed_build_of_one_slice_is_a_note_and_the_other_slice_stays_silent(self):
         objects = archive_at(f"{periodics.EVAL_NIGHTLY_LOGS_ROOT}/{CERT_2.job}", {"300": finished(NOW - timedelta(days=1), passed=False)})
@@ -183,6 +195,78 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(sorted(readings), [CERT.job])
         self.assertEqual(periodics.assess(readings, NOW, {}, watched=(CERT, CERT_2)), {})
         self.assertEqual(REPLAY_LANE.stale_after, timedelta(hours=36), "a daily run: one missed morning reads STALE")
+
+    LANE_ROOT = f"{periodics.EVAL_NIGHTLY_LOGS_ROOT}/{CERT.job}"
+    SKIP_MARKER_PATH = f"{LANE_ROOT}/301/{periodics.ARTIFACTS_DIR}/lane-skip.json"
+
+    def lane_with_sunday_skip(self, saturday_passed, skip_marker, saturday_finished=None, log=print, **faults):
+        """CERT's Saturday build 300 and a Sunday backup 301 that skipped (exit 0)
+        and wrote `skip_marker` as artifacts/lane-skip.json; `faults` go to FakeGcloud."""
+        saturday = saturday_finished if saturday_finished is not None else finished(NOW - timedelta(days=1, hours=2), passed=saturday_passed)
+        objects = archive_at(self.LANE_ROOT, {"300": saturday, "301": finished(NOW - timedelta(hours=2))})
+        if skip_marker is not None:
+            objects[self.SKIP_MARKER_PATH] = skip_marker
+        with tempfile.TemporaryDirectory() as tmp:
+            readings = periodics.fetch(pathlib.Path(tmp), watched=(CERT,), runner=FakeGcloud(objects, **faults), log=log)
+        return readings, periodics.assess(readings, NOW, {}, watched=(CERT,))
+
+    def test_a_sunday_skip_after_a_red_saturday_still_notes_the_saturday_build(self):
+        # The Sunday backup exits 0 when Saturday reached a verdict, red or green;
+        # read as the latest build, it would hide Saturday's red, which reaches
+        # a person only through this note.
+        readings, notes = self.lane_with_sunday_skip(saturday_passed=False, skip_marker=json.dumps({"saturday_build": "300"}))
+        self.assertEqual((readings[CERT.job]["build"], readings[CERT.job]["passed"]), ("300", False))
+        self.assertEqual(sorted(notes), [CERT.job])
+        self.assertEqual(notes[CERT.job][periodics.KEY_VERDICT], periodics.VERDICT_FAILED)
+        self.assertEqual(notes[CERT.job]["build"], "300")
+        self.assertEqual(notes[CERT.job]["finished_at"], (NOW - timedelta(days=1, hours=2)).isoformat(timespec="seconds"))
+
+    def test_a_sunday_skip_after_a_green_saturday_writes_no_note(self):
+        readings, notes = self.lane_with_sunday_skip(saturday_passed=True, skip_marker=json.dumps({"saturday_build": "300"}))
+        self.assertEqual((readings[CERT.job]["build"], readings[CERT.job]["passed"]), ("300", True))
+        self.assertEqual(notes, {})
+
+    def test_a_skip_marker_whose_read_fails_leaves_the_job_unread(self):
+        # A failure other than NotFound is a blind tick, as for finished.json:
+        # reading the skip build as passed would clear a red Saturday's note
+        # for one tick and post it again on the next.
+        marker = json.dumps({"saturday_build": "300"})
+        for name, faults in (
+            ("denied", {"denied": (self.SKIP_MARKER_PATH,)}),
+            ("server error", {"partial": (self.SKIP_MARKER_PATH,)}),
+            ("timeout", {"hanging": (self.SKIP_MARKER_PATH,)}),
+        ):
+            with self.subTest(name):
+                warnings = []
+                readings, notes = self.lane_with_sunday_skip(saturday_passed=False, skip_marker=marker, log=lambda *a, **k: warnings.append(" ".join(map(str, a))), **faults)
+                self.assertEqual(readings, {})
+                self.assertEqual(notes, {})
+                self.assertTrue(any(line.startswith(periodics.WARNING_PREFIX) for line in warnings), warnings)
+
+    def test_a_named_saturday_build_whose_finished_json_read_fails_leaves_the_job_unread(self):
+        marker = json.dumps({"saturday_build": "300"})
+        saturday_finished = f"{self.LANE_ROOT}/300/{periodics.FINISHED}"
+        for name, faults in (("denied", {"denied": (saturday_finished,)}), ("server error", {"partial": (saturday_finished,)})):
+            with self.subTest(name):
+                readings, _ = self.lane_with_sunday_skip(saturday_passed=False, skip_marker=marker, log=lambda *a, **k: None, **faults)
+                self.assertEqual(readings, {})
+
+    def test_a_skip_marker_naming_an_aborted_build_leaves_the_skip_build_as_read(self):
+        aborted = {"timestamp": epoch(NOW - timedelta(days=1)), "passed": False, "result": periodics.RESULT_ABORTED}
+        readings, notes = self.lane_with_sunday_skip(saturday_passed=False, skip_marker=json.dumps({"saturday_build": "300"}), saturday_finished=aborted)
+        self.assertEqual((readings[CERT.job]["build"], readings[CERT.job]["passed"]), ("301", True))
+        self.assertEqual(notes, {})
+
+    def test_a_skip_marker_that_names_nothing_readable_leaves_the_skip_build_as_read(self):
+        for name, marker in (
+            ("names a build with no finished.json", json.dumps({"saturday_build": "299"})),
+            ("garbled marker", "{not json"),
+            ("marker not an object", json.dumps(["300"])),
+        ):
+            with self.subTest(name):
+                readings, notes = self.lane_with_sunday_skip(saturday_passed=False, skip_marker=marker)
+                self.assertEqual((readings[CERT.job]["build"], readings[CERT.job]["passed"]), ("301", True))
+                self.assertEqual(notes, {})
 
     def test_the_latest_finished_build_is_read_with_its_artifact(self):
         report = {"schema_version": 1, "mode": "all", "dry_run": True, "exit": "failed", "outcomes": {"kube-agents-evals-3": {"outcome": "refused", "detail": "1 to add; not a create: delete x"}}}
@@ -1175,8 +1259,8 @@ class WorkflowWiring(unittest.TestCase):
         # can check; a rename there is a rename here.
         self.assertEqual(
             [p.job for p in periodics.WATCHED],
-            ["ci-kube-agents-pull-sweep", "ci-kube-agents-fleet-reconcile-daily", "post-kube-agents-fleet-reconcile", "ci-kube-agents-validated-capabilities-1",
-             "ci-kube-agents-validated-capabilities-2", "ci-kube-agents-eval-replay-lane"],
+            ["ci-kube-agents-pull-sweep", "ci-kube-agents-fleet-reconcile-daily", "post-kube-agents-fleet-reconcile",
+             *LANE_JOB_NAMES, "ci-kube-agents-eval-replay-lane"],
         )
         for periodic in periodics.WATCHED:
             self.assertTrue(periodic.stale_after is None or periodic.stale_after >= timedelta(hours=1))
