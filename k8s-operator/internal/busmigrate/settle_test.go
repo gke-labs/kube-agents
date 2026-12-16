@@ -1,6 +1,7 @@
 package busmigrate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -71,7 +72,7 @@ func TestARaisedStreamSettlesWithItsDurable(t *testing.T) {
 	if err := RaiseReplicas(ctx, nc, "TASKS", 3); err != nil {
 		t.Fatal(err)
 	}
-	took, err := WaitRestored(ctx, nc, "TASKS", 3, durables)
+	took, err := WaitRestored(ctx, nc, "TASKS", 3, info.State.LastSeq, durables)
 	if err != nil {
 		t.Fatalf("WaitRestored = %v, want settled", err)
 	}
@@ -141,7 +142,7 @@ func fakeJetStream(t *testing.T, listed []string, worker string) *nats.Conn {
 	answer("$JS.API.STREAM.INFO.TASKS", map[string]any{
 		"config":  map[string]any{"name": "TASKS", "num_replicas": 3},
 		"cluster": map[string]any{"leader": "a2a-nats-0", "replicas": current},
-		"state":   map[string]any{"consumer_count": 1},
+		"state":   map[string]any{"consumer_count": 1, "last_seq": 5},
 	})
 	answer("$JS.API.CONSUMER.NAMES.TASKS", map[string]any{"total": len(listed), "consumers": listed})
 	// worker: "up", "no-leader" (placed, no leader elected yet), "r1" (up
@@ -184,7 +185,7 @@ func TestADurableNotYetOnItsLeaderKeepsWaiting(t *testing.T) {
 	} {
 		nc := fakeJetStream(t, []string{"worker"}, worker)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, err := WaitRestored(ctx, nc, "TASKS", 3, []DurableSpec{{"worker", 3}})
+		_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}})
 		cancel()
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: WaitRestored = %v, want a timeout naming %q", worker, err, want)
@@ -203,7 +204,7 @@ func TestADurableUpOrDeletedSettles(t *testing.T) {
 	}{{"up", []string{"worker"}, "up"}, {"deleted", nil, "not-found"}} {
 		nc := fakeJetStream(t, tc.listed, tc.worker)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if _, err := WaitRestored(ctx, nc, "TASKS", 3, []DurableSpec{{"worker", 3}}); err != nil {
+		if _, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}}); err != nil {
 			t.Errorf("%s: WaitRestored = %v, want settled", tc.name, err)
 		}
 		cancel()
@@ -216,7 +217,7 @@ func TestAStreamNotRaisedNeverSettles(t *testing.T) {
 	defer stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, err := WaitRestored(ctx, nc, "TASKS", 3, []DurableSpec{{"worker", 3}})
+	_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}})
 	if err == nil || !strings.Contains(err.Error(), "config reads 1 replicas") {
 		t.Fatalf("WaitRestored on an R1 stream = %v, want a timeout naming the replicas", err)
 	}
@@ -233,7 +234,7 @@ func TestAFollowerNotCurrentKeepsWaiting(t *testing.T) {
 	}
 	wctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	if _, err := WaitRestored(wctx, nc, "TASKS", 3, []DurableSpec{{"worker", 3}}); err != nil {
+	if _, err := WaitRestored(wctx, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}}); err != nil {
 		t.Fatalf("precondition: settled before the stop: %v", err)
 	}
 	stopS2()
@@ -249,7 +250,7 @@ func TestAFollowerNotCurrentKeepsWaiting(t *testing.T) {
 	}
 	short, cancel2 := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel2()
-	_, err := WaitRestored(short, nc, "TASKS", 3, []DurableSpec{{"worker", 3}})
+	_, err := WaitRestored(short, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}})
 	if err == nil || !strings.Contains(err.Error(), "not current") {
 		t.Fatalf("WaitRestored with a follower down = %v, want a timeout naming a follower not current", err)
 	}
@@ -563,6 +564,333 @@ func TestRaiseReplicasRetriesTransientTimeouts(t *testing.T) {
 		err := RaiseReplicas(context.Background(), nc, "TASKS", 3)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("RaiseReplicas = %v, want context.DeadlineExceeded", err)
+		}
+	})
+}
+
+// When an empty peer wins leadership during a replica raise and settles all
+// followers at LastSeq < lastSeq, WaitRestored keeps polling while a follower
+// is still catching up and returns ErrLostRestoredState immediately once all
+// followers are current, without waiting out ctx or polling consumers. A
+// stream trimmed to zero messages keeps LastSeq and settles normally.
+func TestWaitRestoredReturnsErrLostRestoredStateOnceFollowersAreCurrent(t *testing.T) {
+	oldPoll := restoreSettlePoll
+	restoreSettlePoll = 10 * time.Millisecond
+	t.Cleanup(func() { restoreSettlePoll = oldPoll })
+
+	startFakeBus := func(t *testing.T) *nats.Conn {
+		t.Helper()
+		s, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoSigs: true, NoLog: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go s.Start()
+		if !s.ReadyForConnections(10 * time.Second) {
+			t.Fatal("server not ready")
+		}
+		t.Cleanup(func() { shutdown(bustest.Embedded{Server: s}) })
+		nc, err := nats.Connect(s.ClientURL())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(nc.Close)
+		return nc
+	}
+
+	t.Run("polls until followers are current then returns ErrLostRestoredState at once", func(t *testing.T) {
+		nc := startFakeBus(t)
+		var mu sync.Mutex
+		infoCalls := 0
+		consumerCalls := 0
+
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
+			mu.Lock()
+			infoCalls++
+			call := infoCalls
+			mu.Unlock()
+			secondCurrent := call >= 3
+			b, _ := json.Marshal(map[string]any{
+				"config": map[string]any{"name": "TASKS", "num_replicas": 3},
+				"cluster": map[string]any{
+					"leader": "a2a-nats-1",
+					"replicas": []map[string]any{
+						{"name": "a2a-nats-0", "current": true},
+						{"name": "a2a-nats-2", "current": secondCurrent},
+					},
+				},
+				"state": map[string]any{"messages": 0, "last_seq": 0, "consumer_count": 1},
+			})
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.INFO.TASKS.worker", func(m *nats.Msg) {
+			mu.Lock()
+			consumerCalls++
+			mu.Unlock()
+			b, _ := json.Marshal(map[string]any{
+				"error": map[string]any{"code": 404, "err_code": jsConsumerNotFound, "description": "consumer not found"},
+			})
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		took, err := WaitRestored(ctx, nc, "TASKS", 3, 20, []DurableSpec{{"worker", 3}})
+		if !errors.Is(err, ErrLostRestoredState) {
+			t.Fatalf("WaitRestored = %v, want ErrLostRestoredState", err)
+		}
+		if took >= time.Second {
+			t.Errorf("WaitRestored took %s, want immediate return once followers became current", took)
+		}
+		mu.Lock()
+		gotInfo, gotConsumer := infoCalls, consumerCalls
+		mu.Unlock()
+		if gotInfo != 3 {
+			t.Errorf("STREAM.INFO calls = %d, want 3 (2 while follower lagging, 1 settled below lastSeq)", gotInfo)
+		}
+		if gotConsumer != 0 {
+			t.Errorf("CONSUMER.INFO calls = %d, want 0 when stream lost restored state", gotConsumer)
+		}
+	})
+
+	t.Run("settles when trimmed to zero messages with LastSeq preserved", func(t *testing.T) {
+		nc := startFakeBus(t)
+		b, _ := json.Marshal(map[string]any{
+			"config": map[string]any{"name": "TASKS", "num_replicas": 3},
+			"cluster": map[string]any{
+				"leader": "a2a-nats-0",
+				"replicas": []map[string]any{
+					{"name": "a2a-nats-1", "current": true},
+					{"name": "a2a-nats-2", "current": true},
+				},
+			},
+			"state": map[string]any{"messages": 0, "first_seq": 21, "last_seq": 20},
+		})
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) { _ = m.Respond(b) }); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := WaitRestored(ctx, nc, "TASKS", 3, 20, nil); err != nil {
+			t.Fatalf("WaitRestored on trimmed stream = %v, want nil", err)
+		}
+	})
+}
+
+// When WaitRestored returns ErrLostRestoredState, restoreAllDirected deletes
+// the wiped stream and re-runs its R1 restore, AssignedDurables wait, and
+// RaiseReplicas without duplicating drift warnings, stopping with
+// ErrLostRestoredState once restoreRetries attempts are exhausted.
+func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing.T) {
+	oldPoll := restoreSettlePoll
+	restoreSettlePoll = 5 * time.Millisecond
+	t.Cleanup(func() { restoreSettlePoll = oldPoll })
+
+	var sink bytes.Buffer
+	oldLog := restoreLog
+	restoreLog = &sink
+	t.Cleanup(func() { restoreLog = oldLog })
+
+	meta, data := snapshotTasks(t)
+	policy := policyOf(meta.Config)
+	dir, run := stageTasks(t, meta, data, policy)
+
+	runAgainstFakeCluster := func(t *testing.T, wipeRaises int) ([]string, error, int, int, int) {
+		t.Helper()
+		s, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoSigs: true, NoLog: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go s.Start()
+		if !s.ReadyForConnections(10 * time.Second) {
+			t.Fatal("server not ready")
+		}
+		t.Cleanup(func() { shutdown(bustest.Embedded{Server: s}) })
+		nc, err := nats.Connect(s.ClientURL())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(nc.Close)
+
+		var mu sync.Mutex
+		exists := false
+		var curCfg nats.StreamConfig
+		var curMsgs, curLastSeq uint64
+		restores, raises, deletes := 0, 0, 0
+
+		notFoundResp, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 404, "err_code": jsStreamNotFound, "description": "stream not found"},
+		})
+		inUseResp, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 400, "err_code": jsRestoreNameInUse, "description": "stream name already in use"},
+		})
+		chunkSubject := "$JS.SNAPSHOT.RESTORE.TASKS.1"
+		restoreStartResp, _ := json.Marshal(map[string]any{"deliver_subject": chunkSubject})
+		restoreFinResp, _ := json.Marshal(map[string]any{"state": map[string]any{"consumer_count": 1}})
+		currentPeers := []map[string]any{
+			{"name": "a2a-nats-1", "current": true},
+			{"name": "a2a-nats-2", "current": true},
+		}
+
+		var pendingCfg nats.StreamConfig
+		if _, err := nc.Subscribe("$JS.API.STREAM.RESTORE.TASKS", func(m *nats.Msg) {
+			var req struct {
+				Config nats.StreamConfig `json:"config"`
+			}
+			_ = json.Unmarshal(m.Data, &req)
+			mu.Lock()
+			if exists {
+				mu.Unlock()
+				_ = m.Respond(inUseResp)
+				return
+			}
+			restores++
+			pendingCfg = req.Config
+			mu.Unlock()
+			_ = m.Respond(restoreStartResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe(chunkSubject, func(m *nats.Msg) {
+			if len(m.Data) > 0 {
+				_ = m.Respond(nil)
+				return
+			}
+			mu.Lock()
+			exists = true
+			curCfg = pendingCfg
+			curMsgs = meta.State.Msgs
+			curLastSeq = meta.State.LastSeq
+			mu.Unlock()
+			_ = m.Respond(restoreFinResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
+			mu.Lock()
+			present := exists
+			cfg := curCfg
+			msgs, lastSeq := curMsgs, curLastSeq
+			mu.Unlock()
+			if !present {
+				_ = m.Respond(notFoundResp)
+				return
+			}
+			resp := map[string]any{
+				"config": cfg,
+				"state":  map[string]any{"messages": msgs, "last_seq": lastSeq, "consumer_count": 1},
+			}
+			if cfg.Replicas > 1 {
+				resp["cluster"] = map[string]any{"leader": "a2a-nats-0", "replicas": currentPeers}
+			}
+			b, _ := json.Marshal(resp)
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.UPDATE.TASKS", func(m *nats.Msg) {
+			var cfg nats.StreamConfig
+			_ = json.Unmarshal(m.Data, &cfg)
+			mu.Lock()
+			raises++
+			curCfg = cfg
+			if raises <= wipeRaises {
+				curMsgs = 0
+				curLastSeq = 0
+			}
+			mu.Unlock()
+			b, _ := json.Marshal(map[string]any{"config": cfg})
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.DELETE.TASKS", func(m *nats.Msg) {
+			mu.Lock()
+			deletes++
+			wasPresent := exists
+			exists = false
+			mu.Unlock()
+			if !wasPresent {
+				_ = m.Respond(notFoundResp)
+				return
+			}
+			b, _ := json.Marshal(map[string]any{"success": true})
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		namesResp, _ := json.Marshal(map[string]any{"total": 1, "consumers": []string{"worker"}})
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.NAMES.TASKS", func(m *nats.Msg) {
+			_ = m.Respond(namesResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.INFO.TASKS.worker", func(m *nats.Msg) {
+			mu.Lock()
+			rep := curCfg.Replicas
+			mu.Unlock()
+			resp := map[string]any{
+				"name":   "worker",
+				"config": map[string]any{"durable_name": "worker"},
+			}
+			if rep > 1 {
+				resp["cluster"] = map[string]any{"leader": "a2a-nats-0", "replicas": currentPeers}
+			}
+			b, _ := json.Marshal(resp)
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		warnings, _, rerr := restoreAllDirected(context.Background(), nc, []string{"TASKS"}, dir, run, 3, true)
+		mu.Lock()
+		gotRestores, gotRaises, gotDeletes := restores, raises, deletes
+		mu.Unlock()
+		return warnings, rerr, gotRestores, gotRaises, gotDeletes
+	}
+
+	t.Run("recovers after wiped raises without duplicating warnings", func(t *testing.T) {
+		baseWarnings, err, _, _, _ := runAgainstFakeCluster(t, 0)
+		if err != nil {
+			t.Fatalf("clean baseline restoreAllDirected = %v", err)
+		}
+		if len(baseWarnings) == 0 {
+			t.Fatal("expected non-empty drift warnings on seedBus TASKS to test warning deduplication")
+		}
+
+		warnings, err, restores, raises, deletes := runAgainstFakeCluster(t, 2)
+		if err != nil {
+			t.Fatalf("restoreAllDirected after 2 wiped raises = %v, want nil", err)
+		}
+		if restores != 3 || raises != 3 || deletes != 2 {
+			t.Errorf("restores=%d raises=%d deletes=%d, want restores=3 raises=3 deletes=2", restores, raises, deletes)
+		}
+		if len(warnings) != len(baseWarnings) {
+			t.Errorf("warnings = %v (%d), want %v (%d) without duplicates", warnings, len(warnings), baseWarnings, len(baseWarnings))
+		}
+	})
+
+	t.Run("stops at restoreRetries and returns ErrLostRestoredState", func(t *testing.T) {
+		_, err, restores, raises, deletes := runAgainstFakeCluster(t, restoreRetries+5)
+		if !errors.Is(err, ErrLostRestoredState) {
+			t.Fatalf("restoreAllDirected with every raise wiped = %v, want ErrLostRestoredState", err)
+		}
+		if restores != restoreRetries || raises != restoreRetries || deletes != restoreRetries-1 {
+			t.Errorf("restores=%d raises=%d deletes=%d, want restores=%d raises=%d deletes=%d",
+				restores, raises, deletes, restoreRetries, restoreRetries, restoreRetries-1)
 		}
 	})
 }

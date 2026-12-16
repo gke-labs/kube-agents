@@ -30,6 +30,8 @@ const (
 	streamDeleteSubject  = "$JS.API.STREAM.DELETE.%s"
 
 	restoreOutsidePolicyWrapFmt = "stream %s: %w: %w"
+	errLostRestoredStateMsg     = "restored stream lost its sequence state"
+	waitRestoredLostStateFmt    = "%w: last sequence is %d, snapshot had %d"
 )
 
 // snapshotChunkSize is the chunk the server is asked to send a snapshot in.
@@ -64,6 +66,11 @@ var listAssigned = consumerNames
 // jsConsumerNotFound is the JetStream API's error code for a consumer the
 // answering server does not hold.
 const jsConsumerNotFound = 10014
+
+// ErrLostRestoredState is a restored stream whose replicas settled below the
+// snapshot's last sequence, as happens on older servers when an empty peer
+// wins leadership during the replica raise.
+var ErrLostRestoredState = errors.New(errLostRestoredStateMsg)
 
 // Metadata is what a snapshot records beside its data: the stream's config
 // and state as the server reported them when the snapshot began.
@@ -516,8 +523,12 @@ type DurableSpec struct {
 
 // WaitRestored waits until a restored stream raised to replicas has settled:
 // its config reads replicas, it has a leader, every other replica is current,
-// and every durable in durables (AssignedDurables, before the raise) answers
-// from its own leader with its expected replicas, all current.
+// its last sequence is at least lastSeq (the snapshot's, which max_age and
+// max_bytes trimming preserve), and every durable in durables
+// (AssignedDurables, before the raise) answers from its own leader with its
+// expected replicas, all current. If the stream's replicas are all current
+// below lastSeq, an empty peer won leadership during the raise and wiped the
+// restored state, so WaitRestored returns ErrLostRestoredState at once.
 // RaiseReplicas only updates the config; the new replicas catch up, and the
 // restored consumers reappear on their leaders, some time after (#6174
 // measured more than 2 s on CI runners), so a run that moved on at once could
@@ -534,7 +545,7 @@ type DurableSpec struct {
 // with an inactivity threshold, idle), so it is not waited for. It returns
 // how long the wait took, or an error naming what was still short when ctx
 // ended.
-func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int, durables []DurableSpec) (time.Duration, error) {
+func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, durables []DurableSpec) (time.Duration, error) {
 	start := time.Now()
 	short := "no answer yet"
 	pending := slices.Clone(durables)
@@ -552,6 +563,8 @@ func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 			why = fmt.Sprintf("%d of %d followers known", len(info.Cluster.Replicas), replicas-1)
 		case !allCurrent(info.Cluster.Replicas):
 			why = "a follower is not current"
+		case info.State.LastSeq < lastSeq:
+			return time.Since(start), fmt.Errorf(waitRestoredLostStateFmt, ErrLostRestoredState, info.State.LastSeq, lastSeq)
 		default:
 			pending, why = consumersNotSettled(ctx, nc, name, pending)
 			if len(pending) == 0 {

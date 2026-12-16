@@ -26,6 +26,14 @@ const (
 // to read from the pod's status (the kubelet's termination message).
 const DefaultTerminationLog = "/dev/termination-log"
 
+const (
+	streamErrWrapFmt     = "stream %s: %w"
+	streamAttemptLogFmt  = "stream %s: attempt %d: %v\n"
+	streamFreeNameLogFmt = "stream %s: freeing the name: %v\n"
+	streamRaiseErrFmt    = "stream %s: raising to %d replicas: %w"
+	restoreWindowLogFmt  = "restore-window: %s R%d current and %d durables up after %s\n"
+)
+
 // connFlags are the bus connection the run's pod is given, the way the
 // provision Job connects: its principal's name, its projected bus token as
 // the password, TLS verified against the bus CA, and the principal's own
@@ -262,10 +270,10 @@ func writeReport(path string, r Report) error {
 }
 
 // restoreRetries bounds the attempts at one stream's restore when the server
-// is not ready for it (a name the conversion's orphan cleanup still holds, or
+// is not ready for it (a name the conversion's orphan cleanup still holds,
 // an earlier attempt's unfinished restore, freed and waited out before the
-// next: abandonedRestoreWait);
-// a digest or policy refusal is never retried.
+// next: abandonedRestoreWait, or a replica raise that settled with
+// ErrLostRestoredState); a digest or policy refusal is never retried.
 const restoreRetries = 30
 
 // restoreSettleTimeout bounds the forward restore's wait for its raised
@@ -308,8 +316,7 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 		policies[p.Name] = p
 	}
 	var warnings []string
-	// Each stream's durables from its snapshot, for the settle wait.
-	durables := map[string][]DurableSpec{}
+	var staged []*stagedStream
 	// When a restore attempt last failed: its server-side restore may still
 	// be open, and its cleanup can delete a later attempt's stream.
 	var lastAbandoned time.Time
@@ -353,76 +360,18 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 		if !forward {
 			built.MaxBytes, built.MaxAge, built.MaxConsumers = meta.Config.MaxBytes, meta.Config.MaxAge, meta.Config.MaxConsumers
 		}
-		// How many consumers the restore brought back, by the server's
-		// final answer; unknown (-1) for a stream an earlier attempt or pod
-		// run built. An attempt that counted and then failed failed its
-		// read-back, so its stream was deleted or is outside policy and is
-		// restored again, never taken as already restored.
-		restored := -1
-		for attempt := 1; ; attempt++ {
-			if alreadyRestored(ctx, nc, built, meta.State, replicas) {
-				// Built by an earlier attempt (a finish that timed out
-				// after the server built the stream, or this pod run
-				// again): the server builds a stream only on the final
-				// message, which is sent only for the operator's digest.
-				err = nil
-				break
-			}
-			// Forward: the rendered limits, and a snapshot that does not fit
-			// them refused. Back: the stream as it was. Either way the
-			// stream is restored at one replica and raised after, as the
-			// operator's policy says (a2aStreamPolicies at one replica): a
-			// snapshot of a three-server bus, which a reshape takes,
-			// records three.
-			cfg := meta.Config
-			cfg.Replicas = 1
-			if forward {
-				restored, err = RestoreVerifiedCounting(ctx, nc, cfg, meta.State, meta.TakenAt, open, want.Data, policy)
-			} else {
-				restored, err = RestoreAsItWasCounting(ctx, nc, cfg, meta.State, open, want.Data, policy)
-			}
-			if err == nil || errors.Is(err, ErrDigestMismatch) || errors.Is(err, ErrOutsidePolicy) || errors.Is(err, ErrOverRenderedLimits) || attempt == restoreRetries {
-				break
-			}
-			fmt.Fprintf(restoreLog, "stream %s: attempt %d: %v\n", name, attempt, err)
-			lastAbandoned = time.Now()
-			if isRestoreNameInUse(err) {
-				// The name is held by something that is not this snapshot's
-				// stream (alreadyRestored said so): an earlier attempt's
-				// restore that never finished, most likely, whose answer came
-				// after the client stopped waiting. The streams were cleared
-				// before the conversion and the freeze admits only the
-				// migration, so it holds nothing the snapshot does not; free
-				// the name and try again.
-				if derr := request(ctx, nc, fmt.Sprintf(streamDeleteSubject, name), nil, nil); derr != nil && !isStreamNotFound(derr) {
-					fmt.Fprintf(restoreLog, "stream %s: freeing the name: %v\n", name, derr)
-				}
-			}
-			// The failed attempt's restore, or the earlier one whose name was
-			// just freed, may still be open on the server, and its cleanup
-			// would delete the next attempt's stream: wait it out.
-			if err := waitOutAbandonedRestore(ctx); err != nil {
-				return warnings, 0, fmt.Errorf("stream %s: %w", name, err)
-			}
+		s := &stagedStream{
+			name:   name,
+			want:   want,
+			policy: policy,
+			built:  built,
+			meta:   meta,
+			open:   open,
 		}
-		if err != nil {
+		if err := restoreAndRaise(ctx, nc, s, replicas, forward, &lastAbandoned); err != nil {
 			return warnings, 0, err
 		}
-		if replicas > 1 {
-			// The durables the settle wait reads: the raise waits until the
-			// server has assigned every consumer the restore brought back,
-			// or its remap would leave them out.
-			actx, cancel := context.WithTimeout(ctx, restoreAssignTimeout)
-			d, err := AssignedDurables(actx, nc, name, restored, meta.Config, replicas)
-			cancel()
-			if err != nil {
-				return warnings, 0, fmt.Errorf("stream %s: %w", name, err)
-			}
-			durables[name] = d
-			if err := RaiseReplicas(ctx, nc, name, replicas); err != nil {
-				return warnings, 0, fmt.Errorf("stream %s: raising to %d replicas: %w", name, replicas, err)
-			}
-		}
+		staged = append(staged, s)
 	}
 	if replicas <= 1 {
 		return warnings, 0, verifyRestored(ctx, nc, streams, abandonedUntil(lastAbandoned))
@@ -436,15 +385,123 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 	// The settle time is from the last raise to every stream settled; a
 	// restore that fails reports none.
 	start := time.Now()
-	for _, name := range streams {
-		took, err := WaitRestored(settleCtx, nc, name, replicas, durables[name])
-		if err != nil {
-			return warnings, 0, fmt.Errorf("stream %s: %w", name, err)
+	for _, s := range staged {
+		for {
+			took, err := WaitRestored(settleCtx, nc, s.name, replicas, s.meta.State.LastSeq, s.durables)
+			if err == nil {
+				fmt.Fprintf(restoreLog, restoreWindowLogFmt, s.name, replicas, len(s.durables), took.Round(time.Millisecond))
+				break
+			}
+			if !errors.Is(err, ErrLostRestoredState) || s.attempts >= restoreRetries {
+				return warnings, 0, fmt.Errorf(streamErrWrapFmt, s.name, err)
+			}
+			fmt.Fprintf(restoreLog, streamAttemptLogFmt, s.name, s.attempts, err)
+			if derr := deleteStream(settleCtx, nc, s.name); derr != nil && !isStreamNotFound(derr) {
+				if settleCtx.Err() != nil {
+					return warnings, 0, fmt.Errorf(streamErrWrapFmt, s.name, err)
+				}
+				fmt.Fprintf(restoreLog, streamFreeNameLogFmt, s.name, derr)
+			}
+			if rerr := restoreAndRaise(settleCtx, nc, s, replicas, forward, &lastAbandoned); rerr != nil {
+				return warnings, 0, rerr
+			}
 		}
-		fmt.Fprintf(restoreLog, "restore-window: %s R%d current and %d durables up after %s\n", name, replicas, len(durables[name]), took.Round(time.Millisecond))
 	}
 	took := time.Since(start)
 	return warnings, took, verifyRestored(ctx, nc, streams, abandonedUntil(lastAbandoned))
+}
+
+// stagedStream holds one stream's verified metadata, policy, snapshot opener,
+// and attempt count across its initial restore and any ErrLostRestoredState
+// re-restore.
+type stagedStream struct {
+	name     string
+	want     StagedDigest
+	policy   StreamPolicy
+	built    StreamPolicy
+	meta     Metadata
+	open     Opener
+	attempts int
+	durables []DurableSpec
+}
+
+// restoreAndRaise restores s at one replica within its remaining
+// restoreRetries budget and, when replicas > 1, waits for its restored
+// consumers to be assigned and raises it to replicas.
+func restoreAndRaise(ctx context.Context, nc *nats.Conn, s *stagedStream, replicas int, forward bool, lastAbandoned *time.Time) error {
+	// How many consumers the restore brought back, by the server's
+	// final answer; unknown (-1) for a stream an earlier attempt or pod
+	// run built. An attempt that counted and then failed failed its
+	// read-back, so its stream was deleted or is outside policy and is
+	// restored again, never taken as already restored.
+	restored := -1
+	var err error
+	for {
+		s.attempts++
+		if alreadyRestored(ctx, nc, s.built, s.meta.State, replicas) {
+			// Built by an earlier attempt (a finish that timed out
+			// after the server built the stream, or this pod run
+			// again): the server builds a stream only on the final
+			// message, which is sent only for the operator's digest.
+			err = nil
+			break
+		}
+		// Forward: the rendered limits, and a snapshot that does not fit
+		// them refused. Back: the stream as it was. Either way the
+		// stream is restored at one replica and raised after, as the
+		// operator's policy says (a2aStreamPolicies at one replica): a
+		// snapshot of a three-server bus, which a reshape takes,
+		// records three.
+		cfg := s.meta.Config
+		cfg.Replicas = 1
+		if forward {
+			restored, err = RestoreVerifiedCounting(ctx, nc, cfg, s.meta.State, s.meta.TakenAt, s.open, s.want.Data, s.policy)
+		} else {
+			restored, err = RestoreAsItWasCounting(ctx, nc, cfg, s.meta.State, s.open, s.want.Data, s.policy)
+		}
+		if err == nil || errors.Is(err, ErrDigestMismatch) || errors.Is(err, ErrOutsidePolicy) || errors.Is(err, ErrOverRenderedLimits) || s.attempts >= restoreRetries {
+			break
+		}
+		fmt.Fprintf(restoreLog, streamAttemptLogFmt, s.name, s.attempts, err)
+		*lastAbandoned = time.Now()
+		if isRestoreNameInUse(err) {
+			// The name is held by something that is not this snapshot's
+			// stream (alreadyRestored said so): an earlier attempt's
+			// restore that never finished, most likely, whose answer came
+			// after the client stopped waiting. The streams were cleared
+			// before the conversion and the freeze admits only the
+			// migration, so it holds nothing the snapshot does not; free
+			// the name and try again.
+			if derr := deleteStream(ctx, nc, s.name); derr != nil && !isStreamNotFound(derr) {
+				fmt.Fprintf(restoreLog, streamFreeNameLogFmt, s.name, derr)
+			}
+		}
+		// The failed attempt's restore, or the earlier one whose name was
+		// just freed, may still be open on the server, and its cleanup
+		// would delete the next attempt's stream: wait it out.
+		if err := waitOutAbandonedRestore(ctx); err != nil {
+			return fmt.Errorf(streamErrWrapFmt, s.name, err)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if replicas > 1 {
+		// The durables the settle wait reads: the raise waits until the
+		// server has assigned every consumer the restore brought back,
+		// or its remap would leave them out.
+		actx, cancel := context.WithTimeout(ctx, restoreAssignTimeout)
+		d, err := AssignedDurables(actx, nc, s.name, restored, s.meta.Config, replicas)
+		cancel()
+		if err != nil {
+			return fmt.Errorf(streamErrWrapFmt, s.name, err)
+		}
+		s.durables = d
+		if err := RaiseReplicas(ctx, nc, s.name, replicas); err != nil {
+			return fmt.Errorf(streamRaiseErrFmt, s.name, replicas, err)
+		}
+	}
+	return nil
 }
 
 // abandonedUntil is when a restore attempt that failed at abandoned can no
