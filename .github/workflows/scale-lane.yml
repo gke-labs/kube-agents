@@ -42,7 +42,7 @@ on:
       - "k8s-operator/cmd/kwok-load/**"
       # The seeder reuses this package's object generator, so a change to the
       # shapes it emits changes what the lane measures.
-      - "k8s-operator/internal/testing/fakeapiserver/**"
+      - "k8s-operator/pkg/fakeapiserver/**"
       # The proxy is what both jobs measure, so a change to its code runs
       # them: two jobs on the smoke profile, about five minutes of runner
       # time for the baseline and an estimated six for the small sweep (three
@@ -191,8 +191,8 @@ jobs:
           path: ~/.kwok/cache
           key: ${{ steps.pins.outputs.key }}
 
-      # From k8s-operator, because the seeder imports that module's
-      # fakeapiserver package, which only the module tree may. The summary
+      # From k8s-operator, because the seeder is a command of that module.
+      # The summary
       # goes to the runner's temp directory and baseline.sh embeds it in its
       # JSON, so it needs no upload of its own.
       - name: Seed the cluster

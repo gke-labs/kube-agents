@@ -1069,7 +1069,7 @@ func TestNoFinalRenewalWithoutATerminal(t *testing.T) {
 	stop := func() {}
 	renewDone := make(chan struct{})
 	close(renewDone)
-	h := &held{offer: lib.DispatchMessage{TaskID: task}, stopRenew: stop, renewDone: renewDone}
+	h := &held{offer: lib.DispatchMessage{TaskID: task}, log: withTaskKey(cfg.Logger, task), stopRenew: stop, renewDone: renewDone}
 
 	w.finish(h, turnOutcome{res: Result{State: lib.StateFailed}, err: errors.New("publish working: connection closed")})
 	if _, final := drainLeases(d, task, time.Second); final {
@@ -1548,7 +1548,7 @@ func TestHoldingATaskHoldsTheRawRedialToTodaysDelay(t *testing.T) {
 	redial := lib.NewRawRedial()
 	w := &profileWorker{cfg: Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Profile: "p", PodName: "pod"},
 		pw: ProfileWorkerConfig{Tier: pwTier}, b: &busConns{nc: nc, redial: redial}}
-	h := w.hold(context.Background(), lib.DispatchMessage{TaskID: "t", RenewSeconds: 1}, nil)
+	h := w.hold(context.Background(), lib.DispatchMessage{TaskID: "t", RenewSeconds: 1}, profileSubmission(t, "t", "x", nil))
 	if redial.Held() != 1 {
 		t.Fatalf("holding a task: %d holds on the redial, want 1", redial.Held())
 	}

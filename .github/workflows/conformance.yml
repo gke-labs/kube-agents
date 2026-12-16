@@ -29,8 +29,8 @@ name: Conformance
 
 # `merge_group` is here so the job reports on the merge queue's own commit. A
 # required check whose workflow lacks the trigger never reports there, and the
-# queue holds every group until its status-check timeout, so the trigger lands
-# before the `main-merge-queue` ruleset requires `Security invariants`.
+# queue holds every group until its status-check timeout. The
+# `main-merge-queue` ruleset requires `Security invariants`.
 # `tests/test_merge_group_triggers.py` holds the trigger and the job timeout.
 on:
   pull_request:
