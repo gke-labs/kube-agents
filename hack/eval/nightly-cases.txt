@@ -1317,6 +1317,16 @@
 # which made the dispatcher the default.
 ./tasks/cluster-profile-names-the-oom-kill/task.yaml
 
+# The profile role's `capabilities` verb (#6670): a top task asks the
+# `cluster` profile for the install's write mode, and the persona reads it
+# from the broker with `capabilities`. Graded on the broker's request counter,
+# read before and after the turn (broker_vcs_request): the count of
+# `capabilities` requests that the broker admitted for a profile caller must
+# rise. The counter names no task, so the case is writes_alone. deployer:
+# noop; no forge write. Red on an install whose profile role has no
+# `capabilities` verb.
+./tasks/cluster-profile-reads-the-write-mode-from-the-broker/task.yaml
+
 # gke-compute-classes GPU time-sharing fallback chain and zonal capacity skew
 # probe (#3007): classifies multi-zone GPU pool skew under
 # gpu-zonal-capacity-skew (none below a two-node difference, minor, or major),

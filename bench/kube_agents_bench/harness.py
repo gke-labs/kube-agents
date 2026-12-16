@@ -5043,6 +5043,15 @@ class KubeAgentsHarness(AgentHarness):
         self._pod_floor_asked = time.monotonic()
         self._pod_floor, pending = _pod_start()
         owed = _retry_pending_purges(_EXEC_TIMEOUT) if pending else None
+        # Before the prompt goes out: the broker's version-control counts, which
+        # the `broker_vcs_request` check compares with its own reading. Only a
+        # profile ask pays for the read. A read that fails is kept as a reading
+        # with a gap and fails nothing here.
+        broker_vcs_first = None
+        if profile_hook.is_profile_ask(prompt):
+            from kube_agents_bench import broker_vcs_request  # lazy: it imports verifiers, which is heavy
+
+            broker_vcs_first = broker_vcs_request.first_reading(prompt)
         result = super().run(prompt, workspace_path)
         if owed:
             _mark_not_independent(result, owed, earlier=True)
@@ -5059,6 +5068,7 @@ class KubeAgentsHarness(AgentHarness):
             child_addressees=result.metadata.get("child_addressees"),
             child_count=result.metadata.get("child_count"),
             answer_chat=result.metadata.get("answer_chat"),
+            broker_vcs_first=broker_vcs_first,
         )
         # After the stash, and guarded: the model time is reported, never
         # graded, and this read runs outside the base class's safety net. One
