@@ -172,8 +172,11 @@ class PublishTest(unittest.TestCase):
     def test_a_commit_missing_from_the_checkout_writes_nothing(self):
         self.git.fail = True
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        self.bucket.add(OTHER_JOB, 22, RELEASE)
         self.assertEqual(self.publish(), 1)
         self.assertNothingWritten()
+        self.assertEqual(len(self.git.calls), 1)
+        self.assertIn(f"commit {COMMIT} is not in {self.repo}", self.stderr.getvalue())
 
     def test_a_commit_that_is_not_a_full_commit_id_is_not_passed_to_git(self):
         # Both jobs graded RELEASE, so it is the commit check that refuses.
@@ -201,6 +204,17 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(self.publish(), 1)
         self.assertNothingWritten()
         self.assertIn("Bad_Case", self.stderr.getvalue())
+
+    def test_a_refused_case_id_leaves_an_earlier_file_at_out_as_it_was(self):
+        earlier = b'{"schema": 1, "release": "0.9.0"}\n'
+        self.out.write_bytes(earlier)
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10), "Bad_Case": passes(10)})
+        self.bucket.add(OTHER_JOB, 22, RELEASE)
+        self.assertEqual(self.publish(), 1)
+        self.assertEqual(self.out.read_bytes(), earlier)
+        self.assertEqual(list(self.out.parent.iterdir()), [self.out])
+        self.assertIn("Bad_Case", self.stderr.getvalue())
+        self.assertEqual(list(self.scratch.iterdir()), [])
 
     def test_a_failed_listing_writes_nothing(self):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})

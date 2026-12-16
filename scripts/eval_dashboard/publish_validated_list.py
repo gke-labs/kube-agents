@@ -72,21 +72,24 @@ def publish(out: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT, runner=subpr
         return 1
     with tempfile.TemporaryDirectory() as scratch:
         lane_dir = pathlib.Path(scratch) / LANE_COPY_DIR
+        staged = pathlib.Path(scratch) / LIST_FILE
         try:
             vcl.fetch(lane_dir, release, not_before, runner=runner)
         except vcl.FetchError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
-        code = vcl.main(["write", "--lane-dir", str(lane_dir), "--release", release, "--out", str(out)], runner=runner)
-    if code != 0:
-        return code
-    # The list a carry would refuse goes red here, where CI health sees it, not at the next release's packaging.
-    try:
-        _graded(json.loads(out.read_text(encoding="utf-8")))
-    except (OSError, ValueError) as exc:
-        out.unlink(missing_ok=True)
-        print(f"error: {exc}; nothing written", file=sys.stderr)
-        return 1
+        code = vcl.main(["write", "--lane-dir", str(lane_dir), "--release", release, "--out", str(staged)], runner=runner)
+        if code != 0:
+            return code
+        # The list a carry would refuse goes red here, where CI health sees it, not at the next release's packaging.
+        # It is checked in the scratch directory, so a refusal leaves whatever is at `out` as it was.
+        try:
+            text = staged.read_text(encoding="utf-8")
+            _graded(json.loads(text))
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}; nothing written", file=sys.stderr)
+            return 1
+        vcl._write_atomically(out, text)
     return 0
 
 
