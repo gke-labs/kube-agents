@@ -142,6 +142,12 @@ def main(root: Path) -> None:
                 problems.append(f"the profile's store recorded {skipped!r}, want one ('{shared}', 'yielded')")
             if record(shared).get("enabled") is not False or record(shared).get("disabled_by") != MARK["disabled_by"]:
                 problems.append(f"a job its profile marks lost its mark in that profile's store: {record(shared)!r}")
+            # Enabled again, so only the gate can refuse the claim.
+            store = jobs.load_jobs()
+            for job in store:
+                if job["id"] == shared:
+                    job["enabled"] = True
+            jobs.save_jobs(store)
             if jobs.claim_job_for_fire(shared, manual=True):
                 problems.append("claim_job_for_fire did not refuse a job its profile yields")
         finally:
@@ -154,8 +160,12 @@ def main(root: Path) -> None:
         if any(job_id == shared for job_id, _ in skipped):
             problems.append("the front door's job with a profile-yielded id was recorded as yielded")
         with jobs.use_cron_store(alice_home):
+            if record(shared).get("enabled") is not True:
+                problems.append("the profile's job is not enabled, so its claim proves nothing")
             if jobs.claim_job_for_fire(shared, manual=True):
                 problems.append("use_cron_store onto the profile's store did not refuse the job its profile yields")
+        if not jobs.claim_job_for_fire(shared, manual=True):
+            problems.append("the front door's job with a profile-yielded id was refused at the claim")
 
         submitted.clear()
         for key in (cron_off_gate.SWITCH_ENV, cron_off_gate.YIELD_FILE_ENV):

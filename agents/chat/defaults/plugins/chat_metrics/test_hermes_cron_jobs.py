@@ -165,6 +165,13 @@ class HermesCronJobsGaugeTest(unittest.TestCase):
         # mark no list holds in bob's store.
         self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 4, STATE_YIELDED: 3, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
 
+    def test_the_front_door_takes_no_profile_entries_whatever_its_directory_is_called(self):
+        self.root = self.root / "alice"
+        self.listed = gate.parse_yield_document(json.dumps({
+            "version": 2, "profiles": {"alice": {"yield": ["report"]}}}).encode())
+        self.store(self.root, [{"id": "report"}])
+        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 1, STATE_YIELDED: 0, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
+
     def test_the_profile_homes_are_where_the_gate_finds_profiles(self):
         from common import audit_sink
 

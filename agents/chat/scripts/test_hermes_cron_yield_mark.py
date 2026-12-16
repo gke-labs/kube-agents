@@ -348,6 +348,13 @@ class ProfileScopeTest(ListFixture):
         self.assertNotIn("disabled_by", self.jobs(bob)["report"])
         self.assertNotIn("disabled_by", self.jobs(bob)["digest"])  # yielded in bob's store, not marked
 
+    def test_the_front_door_takes_no_profile_marks_whatever_its_directory_is_called(self):
+        self.home = self.home / "alice"
+        front = self.store(".", [{"id": "report", "enabled": True}])
+        self.list(self.DOC)
+        self.run_step()
+        self.assertNotIn("disabled_by", self.jobs(front)["report"])
+
     def test_a_mark_on_the_same_id_in_another_store_is_lifted(self):
         front = self.store(".", [{"id": "report", **MARK}])
         alice = self.store("profiles/alice", [{"id": "report", **MARK}])
@@ -399,13 +406,16 @@ class ProfileScopeTest(ListFixture):
         template = self.home / "template"
         (template / "cron").mkdir(parents=True)
         (template / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{"id": "report", "enabled": True}]}), encoding="utf-8")
-        results = {}
-        for relative in ("front", "profiles/alice", "profiles/bob"):
-            store = self.store(relative, [{"id": "report", **MARK}])
-            gate._reset_for_tests()
-            profile_scaffold.overlay_template(store.parent.parent, template, None, ("cron",), None, (), NO_SUSPEND)
-            results[relative] = self.jobs(store)["report"]["enabled"]
-        self.assertEqual(results, {"front": True, "profiles/alice": False, "profiles/bob": True})
+        # With a suspend setting the suspend pass holds the mark too; without
+        # one, the merge alone does.
+        for setting in (NO_SUSPEND, None):
+            results = {}
+            for relative in ("front", "profiles/alice", "profiles/bob"):
+                store = self.store(relative, [{"id": "report", **MARK}])
+                gate._reset_for_tests()
+                profile_scaffold.overlay_template(store.parent.parent, template, None, ("cron",), None, (), setting)
+                results[relative] = self.jobs(store)["report"]["enabled"]
+            self.assertEqual(results, {"front": True, "profiles/alice": False, "profiles/bob": True}, setting)
 
     def test_the_tick_spawns_for_a_lift_only_where_the_profile_no_longer_marks(self):
         from datetime import datetime, timezone
