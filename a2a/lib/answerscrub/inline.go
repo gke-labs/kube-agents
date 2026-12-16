@@ -474,24 +474,25 @@ var markerGlueEscapedKeyPattern = regexp.MustCompile(`^(?:\\n)?[A-Za-z_][A-Za-z0
 // rule's own value handling reads it as before. laterPair is unset for a
 // line-leading "key: value", whose rule reads the rest of the line as the
 // value, so a pair after the marker gives it no bound there.
+//
+// It reads rest only as far as its answer needs: the marks and blanks after
+// the marker, then one key and its separator. No mark, blank or byte of a
+// key is a line break, so the read ends at the line's end at the latest, and
+// rest is not cut to the line first.
 func markerIsWholeValue(rest string, laterPair bool) bool {
 	if !markerPrefix(rest) {
 		return false
 	}
 	tail := rest[len(Redacted):]
-	if nl := strings.IndexAny(tail, "\r\n"); nl >= 0 {
-		tail = tail[:nl]
-	}
 	tail = strings.TrimLeft(tail, "\"'`)]}.,;!?")
 	next := strings.TrimLeft(tail, " \t")
-	if next == "" {
+	if next == "" || next[0] == '\r' || next[0] == '\n' {
 		return true
 	}
 	if !laterPair || len(next) == len(tail) {
 		return false
 	}
-	loc := inlineKVLaterKeyPattern.FindStringIndex(next)
-	return loc != nil && loc[0] == 0
+	return inlineKVLaterKeyAtStartPattern.MatchString(next)
 }
 
 // valueNotASecret says a value after an explicit credential word is plainly
@@ -3832,6 +3833,11 @@ func isLineLeadingKVKey(s string, matchStart int) bool {
 // separator. A later key that ends a value is looked for with it, so a
 // passphrase holding "secret*:" stays one value.
 var inlineKVLaterKeyPattern = regexp.MustCompile(`((?:\\?["'])?)([A-Za-z0-9_.-]+)((?:\\?["'])?)([ \t]*([=:])[ \t]*)`)
+
+// inlineKVLaterKeyAtStartPattern is inlineKVLaterKeyPattern at the start of
+// the text alone: it says whether the text starts with a key and its
+// separator, and reads no further than that key and its separator.
+var inlineKVLaterKeyAtStartPattern = regexp.MustCompile(`^(?:` + inlineKVLaterKeyPattern.String() + `)`)
 
 func hasLaterInlineKVAssignment(lineRest string) bool {
 	ws := strings.IndexAny(lineRest, " \t")
