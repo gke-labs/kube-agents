@@ -9,6 +9,7 @@ code that decides whether a `clusters` entry reaches the raw report."""
 import io
 import json
 import os
+import re
 import sys
 import unittest
 from contextlib import redirect_stderr
@@ -482,6 +483,167 @@ class Cli(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(meta["gaps"]), 1)
         self.assertIn("1 gap(s)", err.getvalue())
+
+
+def _record_main(argv, fake=None):
+    """``main(argv)``'s stdout, return code and the sweep dir it was given none of."""
+    fake = fake or FakeRun()
+    out = io.StringIO()
+    with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), patch.object(cic, "default_run", fake), \
+            patch.object(cic, "SWEEP_DIR", str(Path(tmp) / "INVENTORY.sweep")), patch.dict(os.environ, {cic.SWEEP_CARD_ENV: "t_card"}), \
+            patch("sys.stdout", out), redirect_stderr(io.StringIO()):
+        rc = cic.main(argv)
+        swept = (Path(tmp) / "INVENTORY.sweep").exists()
+    return out.getvalue(), rc, swept, fake
+
+
+RECORD_ARGV = ["--record", "--project", PROJECT, "--location", LOCATION, "--cluster", CLUSTER]
+TARGET = f"{PROJECT}/{LOCATION}/{CLUSTER}"
+
+
+class ProfileRecord(unittest.TestCase):
+    """`--record` (a child) and `--merge-records` (the parent), #5623."""
+
+    def test_record_prints_one_sealed_line_and_writes_no_sweep_file(self):
+        text, rc, swept, _ = _record_main(RECORD_ARGV)
+        self.assertEqual(rc, 0)
+        self.assertFalse(swept)
+        [line] = text.splitlines()
+        self.assertTrue(line.startswith(cic.RECORD_PREFIX))
+        inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        meta, _ = _collect()
+        self.assertEqual(inventory, json.loads(json.dumps(meta)))
+        # The parent's object is the hand-off's: the same validators take it.
+        self.assertTrue(bootstrap_handoff._named(inventory))
+        self.assertEqual(bootstrap_handoff._malformed(inventory), [])
+
+    def test_record_takes_no_file_flag(self):
+        for extra in (["--out", "x.json"], ["--sweep-dir", "d"], ["--sweep-id", "t_x"]):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                _record_main(RECORD_ARGV + extra)
+
+    def test_record_needs_its_cluster(self):
+        with self.assertRaises(SystemExit):
+            _record_main(["--record", "--project", PROJECT, "--location", LOCATION])
+
+    def test_record_text_is_redacted_and_escaped_before_its_seal(self):
+        token = "ghp" + "_" + "A" * 36  # built here, so no token shape sits in the source
+        meta, _ = _collect()
+        meta["workloads"][0]["name"] = f"app-{token}"
+        meta["findings"][0]["issue"] = "a <!-- hidden --> note"
+        line = cic.seal_record(cic.inventory_record(meta))
+        self.assertNotIn(token, line)
+        self.assertNotIn("<!--", line)
+        inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        self.assertIn("[redacted", inventory["workloads"][0]["name"])
+
+    def test_a_record_past_the_cap_is_cut_to_fit_with_a_gap(self):
+        meta, _ = _collect()
+        row = dict(meta["workloads"][0])
+        meta["workloads"] = [dict(row, name=f"job-{i:05d}") for i in range(2000)]
+        line = cic.seal_record(cic.inventory_record(meta))
+        self.assertLessEqual(len(line[len(cic.RECORD_PREFIX):].encode()), cic.RECORD_MAX_BYTES)
+        inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        [gap] = [g for g in inventory["gaps"] if g.startswith("workloads: ")]
+        self.assertIn("so the record fits a child's result's cap", gap)
+
+    def test_an_unreachable_cluster_is_a_record_with_its_gap(self):
+        text, rc, _, _ = _record_main(RECORD_ARGV, FakeRun(credentials_rc=1))
+        self.assertEqual(rc, 0)
+        inventory, reason = cic.parse_record(text.strip()[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        self.assertEqual(len(inventory["gaps"]), 1)
+
+    def test_the_merge_takes_one_good_record_per_cluster_and_gaps_the_rest(self):
+        meta, _ = _collect()
+        good = cic.seal_record(cic.inventory_record(meta))
+        other = cic.seal_record(cic.inventory_record(dict(meta, cluster="other-c")))
+        changed = good.replace(f'"cluster":"{CLUSTER}"', '"cluster":"seeded-d"', 1)
+        self.assertNotEqual(changed, good)
+        t = lambda name: f"{PROJECT}/{LOCATION}/{name}"  # noqa: E731
+        merged = cic.merge_records([
+            (t("ok"), "The line above is the record.\n" + cic.seal_record(cic.inventory_record(dict(meta, cluster="ok"))) + "\nDone."),
+            (t("none"), "I could not run it."),
+            (t("two"), good + "\n" + good),
+            (t("wrong"), other),
+            (t(CLUSTER), changed),
+            (t("cut"), good[: len(good) // 2]),
+        ])
+        self.assertEqual(merged["kind"], cic.MERGE_KIND)
+        self.assertEqual(list(merged["clusters"]), [t("ok")])
+        self.assertEqual(merged["clusters"][t("ok")]["cluster"], "ok")
+        self.assertEqual(merged["gaps"], {
+            t("none"): "the child's result carried no record",
+            t("two"): "the child's result carried 2 records, not one",
+            t("wrong"): "the record names another cluster than the one its child was delegated",
+            t(CLUSTER): "the record failed its digest check (changed or cut short on the way)",
+            t("cut"): "the record is not JSON (cut short on the way?)",
+        })
+
+    def test_two_results_for_one_cluster_count_as_neither(self):
+        meta, _ = _collect()
+        good = cic.seal_record(cic.inventory_record(meta))
+        merged = cic.merge_records([(TARGET, good), (TARGET, good)])
+        self.assertEqual(merged["clusters"], {})
+        self.assertEqual(merged["gaps"], {TARGET: "the parent holds two results for this cluster"})
+
+    def test_a_resealed_record_of_the_wrong_shape_is_refused(self):
+        meta, _ = _collect()
+        body = cic.inventory_record(meta)
+        for name, broken in (
+            ("extra key", {**body, "note": "x"}),
+            ("extra inventory key", {**body, "inventory": {**body["inventory"], "sweep_id": "t"}}),
+            ("inventory names another cluster", {**body, "inventory": {**body["inventory"], "cluster": "other"}}),
+            ("findings not objects", {**body, "inventory": {**body["inventory"], "findings": ["x"]}}),
+            ("gaps not text", {**body, "inventory": {**body["inventory"], "gaps": [1]}}),
+            ("old version", {**body, "version": 0}),
+        ):
+            with self.subTest(name):
+                inventory, reason = cic.parse_record(cic.seal_record(broken)[len(cic.RECORD_PREFIX):], TARGET)
+                self.assertIsNone(inventory)
+                self.assertTrue(reason)
+
+    def test_merge_records_reads_no_cluster_and_prints_the_merge(self):
+        meta, _ = _collect()
+        with TemporaryDirectory() as tmp:
+            saved = Path(tmp) / "child.txt"
+            saved.write_text(cic.seal_record(cic.inventory_record(meta)) + "\n", encoding="utf-8")
+            text, rc, swept, fake = _record_main(["--merge-records", f"{TARGET}={saved}", f"{PROJECT}/{LOCATION}/gone={Path(tmp) / 'missing.txt'}"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(swept)
+        self.assertEqual(fake.calls, [])
+        merged = json.loads(text)
+        self.assertEqual(list(merged["clusters"]), [TARGET])
+        self.assertEqual(merged["gaps"], {f"{PROJECT}/{LOCATION}/gone": "the child's result carried no record"})
+
+    def test_the_allowlist_entry_is_this_record_in_its_exact_form(self):
+        """verbatim-results.json returns `--record`'s line verbatim only in
+        the form the onboarding prompt gives, with the names the argument
+        guard takes; a file flag or anything appended takes it off the list."""
+        entries = json.loads((Path(__file__).parent / "verbatim-results.json").read_text())["commands"]
+        [entry] = [e for e in entries if e["script"].endswith("/cluster_inventory_collect.py")]
+        self.assertEqual((entry["flag"], entry["prefix"]), ("--record", cic.RECORD_PREFIX))
+        name = cic.IDENTITY_COMPONENT_RE.pattern
+        self.assertEqual(entry["args"], f"--record --project {name} --location {name} --cluster {name}")
+        exact = re.compile(f"(?:{entry['args']})")
+        self.assertTrue(exact.fullmatch(" ".join(RECORD_ARGV)))
+        for argv in (RECORD_ARGV + ["--out", "x"], RECORD_ARGV[1:] + ["--record"], ["--merge-records", f"{TARGET}=f"]):
+            with self.subTest(argv=argv):
+                self.assertIsNone(exact.fullmatch(" ".join(argv)))
+
+    def test_merge_records_takes_no_other_flag_and_only_target_file_pairs(self):
+        for argv in (
+            ["--merge-records", f"{TARGET}=f", "--project", PROJECT],
+            ["--merge-records", f"{TARGET}=f", "--out", "x"],
+            ["--merge-records", "not-a-target=f"],
+            ["--merge-records", f"{TARGET}"],
+            ["--merge-records", f"{TARGET}=f", "--record"],
+        ):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                _record_main(argv)
 
 
 if __name__ == "__main__":

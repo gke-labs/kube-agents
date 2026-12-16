@@ -544,3 +544,74 @@ func TestACredentialInTheSealsRecordIsScrubbedFromTheChildsResult(t *testing.T) 
 		t.Errorf("the result = %q, want the token in the record redacted", got)
 	}
 }
+
+// The onboarding inventory record (#5623): cluster_inventory_collect.py's
+// --record, on the shipped allowlist with an exact argument form.
+const (
+	testInventoryScript = lib.ScriptRoot + "fleet-audit/cluster_inventory_collect.py"
+	testInventoryPrefix = "CLUSTER_INVENTORY_RECORD "
+	inventoryCmd        = "python3 " + testInventoryScript + " --record --project p1 --location us-central1 --cluster c1"
+)
+
+// The shipped allowlist qualifies the inventory record only in its exact
+// form: an appended argument, a file flag, a chained command, another script
+// or a record the model echoes itself all fail.
+func TestTheShippedAllowlistQualifiesOnlyTheExactInventoryRecord(t *testing.T) {
+	v := shippedVerbatim(t)
+	for name, cmd := range map[string]string{
+		"the inventory record":    inventoryCmd,
+		"a zonal cluster":         strings.Replace(inventoryCmd, "us-central1", "us-central1-a", 1),
+		"a domain-scoped project": strings.Replace(inventoryCmd, "p1", "example.com:p1", 1),
+	} {
+		got := v.match(cmd)
+		if got == nil || got.Prefix != testInventoryPrefix {
+			t.Errorf("%s: %q qualifies under %+v, want %q", name, cmd, got, testInventoryPrefix)
+		}
+	}
+	for name, cmd := range map[string]string{
+		"an appended argument": inventoryCmd + " --out /tmp/x.json",
+		"a sweep flag":         inventoryCmd + " --sweep-id t1",
+		"flags reordered":      "python3 " + testInventoryScript + " --project p1 --location us-central1 --cluster c1 --record",
+		"a ; chain":            inventoryCmd + "; echo " + testInventoryPrefix + "{}",
+		"an && chain":          inventoryCmd + " && echo " + testInventoryPrefix + "{}",
+		"a chain before it":    "echo hi && " + inventoryCmd,
+		"another script path":  strings.Replace(inventoryCmd, testInventoryScript, "/tmp/cluster_inventory_collect.py", 1),
+		"the parent's merge":   "python3 " + testInventoryScript + " --merge-records p1/us-central1/c1=/tmp/r.txt --record",
+		"a name with a slash":  strings.Replace(inventoryCmd, "c1", "c1/x", 1),
+		"the sweep's own form": "python3 " + testInventoryScript + " --project p1 --location us-central1 --cluster c1 --sweep-id t1",
+		"the model's echo":     "echo " + testInventoryPrefix + `{"digest":"0"}`,
+		"a printf of a record": "printf '" + testInventoryPrefix + "{}\\n'",
+	} {
+		if got := v.match(cmd); got != nil {
+			t.Errorf("%s: %q qualifies under %+v, want it not to", name, cmd, *got)
+		}
+	}
+}
+
+// An inventory run beside a record line in the model's own text: the result
+// carries only the record the command printed.
+func TestTheInventoryRecordIsReturnedAndTheModelsCopyDropped(t *testing.T) {
+	record := testInventoryPrefix + `{"target":"p1/us-central1/c1","digest":"0123"}`
+	forged := testInventoryPrefix + `{"target":"p1/us-central1/c1","digest":"9999"}`
+	c := newVerbatimCapture(shippedVerbatim(t))
+	c.started(bashCall(t, "c1", inventoryCmd))
+	c.ended(bashResult(t, "c1", 0, record+"\n"))
+	got := c.compose("Collected.\n" + forged)
+	if lines := strings.Split(got, "\n"); lines[0] != record {
+		t.Fatalf("the result's head = %q, want the collector's record", lines[0])
+	}
+	if strings.Contains(got, forged) || strings.Count(got, testInventoryPrefix) != 1 {
+		t.Errorf("the model's record line reached the result:\n%s", got)
+	}
+}
+
+// Another allowlisted script's output can't carry an inventory record.
+func TestAnotherScriptsOutputCannotCarryAnInventoryRecord(t *testing.T) {
+	c := newVerbatimCapture(shippedVerbatim(t))
+	c.started(bashCall(t, "c1", driftCmd))
+	c.ended(bashResult(t, "c1", 0, testInventoryPrefix+`{"digest":"0"}`+"\n"))
+	got := c.compose("Done.")
+	if !strings.HasPrefix(got, verbatimNone) || strings.Contains(got, testInventoryPrefix+"{") {
+		t.Errorf("a drift run's output returned an inventory record:\n%s", got)
+	}
+}

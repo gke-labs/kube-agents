@@ -34,6 +34,13 @@ marks a finding there ``provider_managed`` and the ranking stage scores it
 apart, and the by-hand audit this replaces reports on the user's workloads.
 
     cluster_inventory_collect.py --project P --location L --cluster C --sweep-id T [--sweep-dir DIR] [--out FILE]
+    cluster_inventory_collect.py --record --project P --location L --cluster C
+    cluster_inventory_collect.py --merge-records P/L/C=FILE [P/L/C=FILE ...]
+
+The last two are the fleet-audit profile's onboarding task (#5623): a
+``cluster`` child prints its cluster's object as one sealed record line and
+writes no file, and the parent, which reads no cluster, reads its children's
+saved results (see "Profile records" below).
 
 The file carries the sweep card it belongs to: ``--sweep-id``, required
 unless the dispatcher's ``HERMES_KANBAN_TASK`` names the card (it does in the
@@ -43,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import hashlib
 import json
 import os
 import re
@@ -56,6 +64,8 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.append(str(Path(__file__).resolve().parent))
 import collect  # noqa: E402
 import collector_run  # noqa: E402
+# On collect's path (the shared scripts directory, beside collector_run).
+from declared_intent_search import publishable_text  # noqa: E402
 
 # The SOP's check slugs (cluster_inventory_audit_sop.md, Step 5).
 CHECK_PROBES_STARTUP = "probes-startup"
@@ -160,7 +170,9 @@ SWEEP_CARD_ENV = "HERMES_KANBAN_TASK"
 # will not fit, with its lists cut from the end and a gap naming the count.
 SWEEP_FILE_MAX_BYTES = 1 << 20
 CUT_TO_FIT_LISTS = ("workloads", "findings")
-CUT_TO_FIT = "{key}: {cut} of {total} cut from the end so the file fits the hand-off's cap of {cap} bytes"
+CUT_TO_FIT = "{key}: {cut} of {total} cut from the end so {what} fits {whose} cap of {cap} bytes"
+CUT_TO_FIT_FILE = ("the file", "the hand-off's")
+CUT_TO_FIT_RECORD = ("the record", "a child's result's")
 TMP_SUFFIX = ".tmp"
 # bootstrap_handoff.IDENTITY_COMPONENT_RE: the hand-off reads a file only for an
 # identity of bare names, and the file is named from these three arguments.
@@ -547,7 +559,7 @@ def _size(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
-def fit_to_cap(metadata: dict, cap: int = SWEEP_FILE_MAX_BYTES) -> str:
+def fit_to_cap(metadata: dict, cap: int = SWEEP_FILE_MAX_BYTES, fits: tuple[str, str] = CUT_TO_FIT_FILE) -> str:
     """``metadata`` serialised under ``cap`` bytes, cut in place when it must be.
 
     The workload list goes first, then the findings, each from the end, by the
@@ -567,7 +579,7 @@ def fit_to_cap(metadata: dict, cap: int = SWEEP_FILE_MAX_BYTES) -> str:
             kept = max(0, kept - ((_size(text) - cap) // per_entry + 1))
             metadata[key] = entries[:kept]
             gaps = [g for g in metadata.get("gaps") or [] if not g.startswith(f"{key}: ")]
-            metadata["gaps"] = gaps + [CUT_TO_FIT.format(key=key, cut=total - kept, total=total, cap=cap)]
+            metadata["gaps"] = gaps + [CUT_TO_FIT.format(key=key, cut=total - kept, total=total, what=fits[0], whose=fits[1], cap=cap)]
             text = serialise(metadata)
     return text
 
@@ -589,30 +601,225 @@ def write_sweep_file(text: str, path: Path) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Profile records (#5623). On the fleet-audit profile the onboarding parent
+# reaches no cluster: it delegates one `cluster` child per cluster, and each
+# child runs `--record`, which reads its one cluster and prints one line, the
+# Step 5 object wrapped in a record with a digest of itself, and writes no
+# sweep file. The worker returns that line verbatim (verbatim-results.json,
+# a2a/worker-adapter/verbatimresult.go), and the parent reads its children's
+# saved results with `--merge-records`, which reads no cluster. A record a
+# relay changed or cut fails its digest, and its cluster is a coverage gap,
+# never an inventory. The digest catches an accident on the way; it is not a
+# signature.
+
+RECORD_KIND = "cluster-inventory-record"
+RECORD_VERSION = 1
+# verbatim-results.json names this prefix for `--record`, and
+# test_worker_fleet_audit_scripts.py holds the two equal.
+RECORD_PREFIX = "CLUSTER_INVENTORY_RECORD "
+# A child's result is cut at 64 KiB (lib.ChildResultTextCap); the record stays
+# under audit_report's RECORD_MAX_BYTES, with room for the worker's note and
+# the model's reply after it.
+RECORD_MAX_BYTES = 48 * 1024
+# Room for the record's own keys around the inventory when it is cut to fit.
+RECORD_WRAPPER_BYTES = 1024
+RECORD_KEYS = frozenset({"kind", "version", "target", "inventory"})
+# The Step 5 object's keys (build_metadata); a record's inventory holds no other.
+INVENTORY_KEYS = frozenset({"cluster", "location", "project", "topology", "workloads", "namespace_governance", "findings", "gaps"})
+RECORD_TARGET_RE = re.compile(rf"{IDENTITY_COMPONENT_RE.pattern}/{IDENTITY_COMPONENT_RE.pattern}/{IDENTITY_COMPONENT_RE.pattern}")
+MERGE_KIND = "cluster-inventory-merge"
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def record_digest(body: dict) -> str:
+    """sha256 of a record's canonical JSON, its digest left out."""
+    return hashlib.sha256(_canonical({k: v for k, v in body.items() if k != "digest"}).encode()).hexdigest()
+
+
+def _publishable(value: object) -> object:
+    """``value`` with every string in it through `publishable_text`, the
+    redaction and comment-opener escape every audit's published text passes.
+    Keys are the collector's own and stay as they are."""
+    if isinstance(value, str):
+        return publishable_text(value)
+    if isinstance(value, dict):
+        return {k: _publishable(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_publishable(v) for v in value]
+    return value
+
+
+def inventory_record(metadata: dict) -> dict:
+    """The record for one cluster's Step 5 object: redacted, then cut to fit."""
+    project, location, cluster = metadata["project"], metadata["location"], metadata["cluster"]
+    inventory = _publishable(metadata)
+    # The identity is the delegated one, as the argument guard took it.
+    inventory.update(project=project, location=location, cluster=cluster)
+    inventory = json.loads(fit_to_cap(inventory, cap=RECORD_MAX_BYTES - RECORD_WRAPPER_BYTES, fits=CUT_TO_FIT_RECORD))
+    return {
+        "kind": RECORD_KIND,
+        "version": RECORD_VERSION,
+        "target": f"{project}/{location}/{cluster}",
+        "inventory": inventory,
+    }
+
+
+def seal_record(body: dict) -> str:
+    """The record's line: the prefix, then its canonical JSON with its digest."""
+    return RECORD_PREFIX + _canonical({**body, "digest": record_digest(body)})
+
+
+def record_lines(text: str) -> list[str]:
+    """Each record in ``text``, its prefix taken off."""
+    return [line.strip()[len(RECORD_PREFIX):] for line in text.splitlines() if line.strip().startswith(RECORD_PREFIX)]
+
+
+def parse_record(text: str, target: str) -> tuple[dict | None, str]:
+    """The inventory in one record line for ``target``, or why it is refused.
+    Nothing a line carries raises out of here."""
+    try:
+        return _parse_record(text, target)
+    except Exception as exc:  # noqa: BLE001 - any shape refuses its own record
+        return None, f"the record could not be read ({type(exc).__name__})"
+
+
+def _parse_record(text: str, target: str) -> tuple[dict | None, str]:
+    if _size(text) > RECORD_MAX_BYTES:
+        return None, "the record is longer than a child's record may be"
+    try:
+        body = json.loads(text)
+    except (ValueError, RecursionError):
+        return None, "the record is not JSON (cut short on the way?)"
+    if not isinstance(body, dict) or set(body) != RECORD_KEYS | {"digest"}:
+        return None, "the record's keys are not an inventory record's"
+    if body["kind"] != RECORD_KIND or body["version"] != RECORD_VERSION:
+        return None, f"the record is not a version-{RECORD_VERSION} {RECORD_KIND}"
+    if body["digest"] != record_digest(body):
+        return None, "the record failed its digest check (changed or cut short on the way)"
+    if body["target"] != target:
+        return None, "the record names another cluster than the one its child was delegated"
+    inventory = body["inventory"]
+    if not isinstance(inventory, dict) or set(inventory) != INVENTORY_KEYS:
+        return None, "the record's inventory is not the Step 5 object"
+    if "/".join(str(inventory[k]) for k in ("project", "location", "cluster")) != target:
+        return None, "the record's inventory names another cluster than its target"
+    for key in ("workloads", "namespace_governance", "findings"):
+        if not isinstance(inventory[key], list) or not all(isinstance(e, dict) for e in inventory[key]):
+            return None, f"the record's {key} is not a list of objects"
+    if not isinstance(inventory["topology"], dict):
+        return None, "the record's topology is not an object"
+    if not isinstance(inventory["gaps"], list) or not all(isinstance(g, str) for g in inventory["gaps"]):
+        return None, "the record's gaps are not text"
+    return inventory, ""
+
+
+def merge_records(results: list[tuple[str, str]]) -> dict:
+    """What the parent reads from its children's results: each delegated
+    cluster's inventory, or why that cluster has none.
+
+    ``results`` pairs each cluster the parent delegated with that child's
+    result text. A cluster counts only when its child's result holds exactly
+    one record, readable and naming that cluster; anything else is that
+    cluster's gap and touches no other, so one child can't speak for, or knock
+    out, a peer."""
+    clusters: dict[str, dict] = {}
+    gaps: dict[str, str] = {}
+    for target, text in results:
+        if target in clusters or target in gaps:
+            clusters.pop(target, None)
+            gaps[target] = "the parent holds two results for this cluster"
+            continue
+        lines = record_lines(text)
+        if len(lines) != 1:
+            gaps[target] = "the child's result carried no record" if not lines else f"the child's result carried {len(lines)} records, not one"
+            continue
+        inventory, reason = parse_record(lines[0], target)
+        if inventory is None:
+            gaps[target] = reason
+        else:
+            clusters[target] = inventory
+    return {"kind": MERGE_KIND, "clusters": clusters, "gaps": gaps}
+
+
 def _bare_name(value: str) -> str:
     if not IDENTITY_COMPONENT_RE.fullmatch(value):
         raise argparse.ArgumentTypeError(f"{value!r} is not a bare name (letters, digits, . _ : -)")
     return value
 
 
+def _merge_pair(value: str) -> tuple[str, str]:
+    target, sep, path = value.partition("=")
+    if not sep or not path or not RECORD_TARGET_RE.fullmatch(target):
+        raise argparse.ArgumentTypeError(f"expected PROJECT/LOCATION/CLUSTER=FILE, not {value!r}")
+    return target, path
+
+
+def _print_merge(pairs: list[tuple[str, str]]) -> int:
+    results = []
+    for target, path in pairs:
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            collect.log(f"WARNING: {path}: {exc}")
+            text = ""
+        results.append((target, text))
+    merged = merge_records(results)
+    sys.stdout.write(json.dumps(merged, indent=2, sort_keys=True) + "\n")
+    for target, reason in sorted(merged["gaps"].items()):
+        collect.log(f"{target}: no inventory: {reason}")
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--project", required=True, type=_bare_name)
-    parser.add_argument("--location", required=True, type=_bare_name, help="the cluster's region or zone")
-    parser.add_argument("--cluster", required=True, type=_bare_name, help="the bare GKE cluster name")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--record", action="store_true",
+        help="profile work: read the one cluster named and print its sealed record for the parent; write no sweep file",
+    )
+    mode.add_argument(
+        "--merge-records", nargs="+", type=_merge_pair, metavar="PROJECT/LOCATION/CLUSTER=FILE",
+        help="profile work: read no cluster; read each delegated cluster's saved child result and print each inventory or its gap",
+    )
+    parser.add_argument("--project", type=_bare_name)
+    parser.add_argument("--location", type=_bare_name, help="the cluster's region or zone")
+    parser.add_argument("--cluster", type=_bare_name, help="the bare GKE cluster name")
     parser.add_argument("--out", help="write the printed copy of the object to this file instead of stdout")
-    parser.add_argument("--sweep-dir", default=SWEEP_DIR, help="where the hand-off reads the object from")
+    parser.add_argument("--sweep-dir", help=f"where the hand-off reads the object from (default {SWEEP_DIR})")
     card_from_env = os.environ.get(SWEEP_CARD_ENV, "")
     parser.add_argument(
-        "--sweep-id", type=_bare_name, default=card_from_env or None, required=not card_from_env,
+        "--sweep-id", type=_bare_name,
         help=f"the sweep card this audit belongs to; defaults to ${SWEEP_CARD_ENV}, the card the dispatcher named",
     )
     args = parser.parse_args(argv)
+    identity = (args.project, args.location, args.cluster)
+    if args.merge_records:
+        if any(identity) or args.out or args.sweep_dir or args.sweep_id:
+            parser.error("--merge-records reads no cluster and writes no file: it takes no other flag")
+        return _print_merge(args.merge_records)
+    if not all(identity):
+        parser.error("--project, --location and --cluster are required")
+    if args.record:
+        # The record goes to stdout alone, where the worker takes it from.
+        if args.out or args.sweep_dir or args.sweep_id:
+            parser.error("--record prints its record and writes no file: --out, --sweep-dir and --sweep-id don't go with it")
+        metadata = collect_cluster_inventory(args.project, args.location, args.cluster, run=default_run)
+        sys.stdout.write(seal_record(inventory_record(metadata)) + "\n")
+        for gap in metadata["gaps"]:
+            collect.log(f"{args.project}/{args.location}/{args.cluster}: {gap}")
+        return EXIT_OK
+    sweep_id = args.sweep_id or card_from_env
+    if not sweep_id:
+        parser.error(f"--sweep-id is required unless ${SWEEP_CARD_ENV} names the card")
     metadata = collect_cluster_inventory(args.project, args.location, args.cluster, run=default_run)
     metadata[SWEEP_FILE_STAMP_AT] = int(time.time())
-    metadata[SWEEP_FILE_STAMP_SWEEP] = args.sweep_id
+    metadata[SWEEP_FILE_STAMP_SWEEP] = sweep_id
     text = fit_to_cap(metadata)
-    problem = write_sweep_file(text, sweep_file_path(args.project, args.location, args.cluster, args.sweep_dir))
+    problem = write_sweep_file(text, sweep_file_path(args.project, args.location, args.cluster, args.sweep_dir or SWEEP_DIR))
     if problem:
         metadata["gaps"].append(problem)
         text = serialise(metadata)
@@ -627,7 +834,6 @@ def main(argv: list[str] | None = None) -> int:
         f"{len(metadata['findings'])} finding(s), {len(metadata['gaps'])} gap(s)"
     )
     return EXIT_OK
-
 
 if __name__ == "__main__":
     sys.exit(main())

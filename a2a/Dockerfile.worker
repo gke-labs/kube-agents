@@ -258,6 +258,7 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
      agents/platform/skills/fleet-audit/scripts/fleet_drift.py \
      agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py \
      agents/platform/skills/fleet-audit/scripts/fleet_waste.py \
+     agents/platform/skills/fleet-audit/scripts/cluster_inventory_collect.py \
      /opt/kube-agents/scripts/fleet-audit/
 # The helpers profile's scripts (#5622), each a Hermes job's port that a
 # built-in schedule runs as a script-run task: exec'd by path, so the entry

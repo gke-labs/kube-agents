@@ -47,6 +47,9 @@ SOURCES = (
     # session it shares with the waste collector.
     "agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py",
     "agents/platform/skills/fleet-audit/scripts/fleet_waste.py",
+    # The onboarding task's per-cluster inventory collector (#5623):
+    # collect.py's closure.
+    "agents/platform/skills/fleet-audit/scripts/cluster_inventory_collect.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path

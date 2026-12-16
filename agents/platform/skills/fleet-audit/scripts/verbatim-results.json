@@ -15,6 +15,12 @@
       "flag": "--seal",
       "prefix": "FLEET_AUDIT_RECORD ",
       "args": "record --audit (compliance-audit|ai-security-audit) --file /tmp/fleet-audit-record\\.json --from-manifest /tmp/fleet-audit-manifest\\.json --cluster [A-Za-z0-9.:-]+/[a-z0-9-]+/[a-z0-9-]+ --seal"
+    },
+    {
+      "script": "/opt/kube-agents/scripts/fleet-audit/cluster_inventory_collect.py",
+      "flag": "--record",
+      "prefix": "CLUSTER_INVENTORY_RECORD ",
+      "args": "--record --project [A-Za-z0-9][A-Za-z0-9._:-]* --location [A-Za-z0-9][A-Za-z0-9._:-]* --cluster [A-Za-z0-9][A-Za-z0-9._:-]*"
     }
   ]
 }
