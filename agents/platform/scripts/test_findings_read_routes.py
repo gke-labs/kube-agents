@@ -15,6 +15,7 @@ import http.client
 import inspect
 import json
 import os
+import socket
 import threading
 import time
 import types
@@ -26,7 +27,7 @@ import credential_proxy
 import findings_listener
 from credential_proxy import CredentialProxyHandler
 from test_audit_report_routes import CLAIMS_ONLY, REPORT, REPORT_COLLECTOR, TARGETED_SCHEDULE, RoutesTestCase
-from test_credential_proxy_profile import VALID
+from test_credential_proxy_profile import VALID, audit_records, expected_task_keys, task_keys_of
 
 PREFIX = credential_proxy.FINDINGS_PREFIX
 PUBLISHER = "findings-nudge"
@@ -66,6 +67,11 @@ def listener_token(audience: object, marker: str = "a") -> str:
 
 
 LISTENER_TOKEN = listener_token([credential_proxy.FINDINGS_LISTENER_AUDIENCE])
+
+
+def long_token(over: int) -> str:
+    """A token of the listener's audience whose length is the size limit of the token file plus ``over``."""
+    return LISTENER_TOKEN + "a" * (credential_proxy.FINDINGS_LISTENER_TOKEN_MAX_CHARS + over - len(LISTENER_TOKEN))
 
 
 class FakeListener:
@@ -302,6 +308,71 @@ class RefusedTest(FindingsTestCase):
         )
 
 
+class AuditRecordTest(FindingsTestCase):
+    """Each findings request writes the broker's tool-execution audit record, with the task keys of its credential."""
+
+    def setUp(self):
+        super().setUp()
+        self.audits = audit_records(self)
+
+    def record(self, send):
+        """What ``send`` answers, with the message and the mapping of the one audit record that it leaves."""
+        before = len(self.audits.pairs)
+        answer = send()
+        (message, audit), = self.audits.of(credential_proxy.FINDINGS_AUDIT_TOOL, since=before)
+        self.assertEqual("tool_execution_audit", audit["event_type"])
+        return answer, message, audit
+
+    def test_a_relayed_read_writes_a_completed_record_with_the_task_keys(self):
+        self.assertEqual(len(credential_proxy.FINDINGS_READ_ROUTES), len(credential_proxy.FINDINGS_AUDIT_SUBCOMMANDS))
+        for path, word in zip(READS, ("ranked", "list", "additions", "publication")):
+            with self.subTest(path=path):
+                answer, message, audit = self.record(lambda: self.read(path))
+                self.assert_read(path, answer)
+                self.assertEqual(("completed", word), (audit["status"], audit["subcommand"]))
+                self.assertEqual(expected_task_keys(REPORT), task_keys_of(audit))
+                self.assertNotIn("rule", audit)
+                self.assertTrue(message.startswith(f"findings-read GET path={path} principal="), message)
+
+    def test_a_refusal_writes_a_blocked_record_with_its_rule(self):
+        for token, rule, keys in (
+            (None, credential_proxy.RULE_FINDINGS_NO_TASK, {}),
+            (VALID["token"], credential_proxy.RULE_FINDINGS_TASK_TARGET, expected_task_keys(VALID)),
+        ):
+            with self.subTest(rule=rule):
+                if token is not None:
+                    # The fixture credential with a cluster target is one of the read tier.
+                    self.set_gate("read")
+                answer, _, audit = self.record(lambda: self.read(READS[0], token=token))
+                self.assert_not_relayed(answer, rule=rule)
+                self.assertEqual(("blocked", "ranked", rule), (audit["status"], audit["subcommand"], audit["rule"]))
+                self.assertEqual(keys, task_keys_of(audit))
+
+    def test_each_other_answer_writes_one_record_with_its_status_word(self):
+        # A path that is no read route: the label of "other", never a text of the path.
+        answer, _, audit = self.record(lambda: self.read(f"{PREFIX}/no-such-route", token=None))
+        self.assertEqual(404, answer[0])
+        self.assertEqual(("rejected", "other"), (audit["status"], audit["subcommand"]))
+        self.assertNotIn("no-such-route", json.dumps(audit))
+        # A query that the route does not take.
+        answer, _, audit = self.record(lambda: self.read(f"{PREFIX}/ranked?cluster=a"))
+        self.assertEqual(400, answer[0])
+        self.assertEqual(("rejected", "ranked"), (audit["status"], audit["subcommand"]))
+        self.assertNotIn("cluster", json.dumps(audit))
+        # An answer of the listener in the 4xx range, relayed.
+        self.listener.answer = (404, json.dumps({"detail": "no publication row"}).encode())
+        answer, _, audit = self.record(lambda: self.read(READS[3]))
+        self.assertEqual(404, answer[0])
+        self.assertEqual(("rejected", "publication"), (audit["status"], audit["subcommand"]))
+        self.assertNotIn(PUBLISHER, json.dumps(audit))
+        # No relay: a fault of the broker.
+        CredentialProxyHandler.findings_relay = None
+        answer, _, audit = self.record(lambda: self.read(READS[0]))
+        self.assertEqual(503, answer[0])
+        self.assertEqual(("failed", "ranked"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(expected_task_keys(REPORT), task_keys_of(audit))
+
+
 class RouteAndQueryTest(FindingsTestCase):
     def test_a_path_that_is_no_read_route_is_not_found(self):
         for path in (
@@ -457,6 +528,10 @@ class RelayRulesTest(FindingsTestCase):
             ("a token and a second header line", LISTENER_TOKEN + "\r\nX-Other: 1"),
             ("a token with a tab in it", LISTENER_TOKEN[:20] + "\t" + LISTENER_TOKEN[20:]),
             ("a file over the size limit", LISTENER_TOKEN + "a" * credential_proxy.FINDINGS_LISTENER_TOKEN_MAX_CHARS),
+            # The size limit is on the file, not on the text between its
+            # blanks: a second line past the limit makes the file too long.
+            ("blanks, a token to the end of the read, and a second line", " " * 10 + long_token(-9) + "\nsecond-line"),
+            ("a token of the size limit and a second line", long_token(0) + "\nsecond-line"),
             ("claims that are no JSON", "a.b.c"),
             ("claims that are no object", ".".join(("a", base64.urlsafe_b64encode(b"[]").decode(), "c"))),
         ):
@@ -615,10 +690,14 @@ class RelayFailureTest(FindingsTestCase):
             self.assert_failed(self.read(READS[0]), 502, credential_proxy.FINDINGS_LISTENER_FAILED_CODE)
 
     def test_no_listener_at_the_address(self):
-        unused = FakeListener()
-        port = unused.port
-        unused.close()
-        CredentialProxyHandler.findings_relay = self.relay(port=port)
+        # Bound, never listened on, and held to the end of the test: Linux,
+        # where CI runs, refuses a connection to it, and no other process gets
+        # the port in the meantime. A system that lets such a connection time
+        # out gives the answer of a timeout here.
+        dead = socket.socket()
+        self.addCleanup(dead.close)
+        dead.bind(("127.0.0.1", 0))
+        CredentialProxyHandler.findings_relay = self.relay(port=dead.getsockname()[1])
         self.assert_failed(self.read(READS[0]), 502, credential_proxy.FINDINGS_LISTENER_FAILED_CODE)
 
     def test_a_listener_that_does_not_answer_in_time(self):

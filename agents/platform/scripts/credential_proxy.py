@@ -1932,9 +1932,10 @@ AUDIT_STATUS_BUSY = "busy"
 # started, the trigger's name and its origin. Each value is a claim of the
 # caller's verified task credential, never a value of the request. The exec
 # route, the Cloud API relay, the version-control route, the MCP relay, the
-# audit-report store and the schedule tool's route write them. A caller with
-# no task gets none: one with no credential, and one whose credential is
-# claims-only, which ProfileTaskGate.admit admits as no task.
+# audit-report store, the schedule tool's route and the findings read routes
+# write them. A caller with no task gets none: one with no credential, and one
+# whose credential is claims-only, which ProfileTaskGate.admit admits as no
+# task.
 TASK_AUDIT_TASK_KEY = "task"
 TASK_AUDIT_CREDENTIAL_ID_KEY = "jti"
 TASK_AUDIT_PROFILE_KEY = "profile"
@@ -5390,6 +5391,13 @@ FINDINGS_READ_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(re.escape(FINDINGS_ADDITIONS_ROUTE))),
     ("GET", re.compile(f"{re.escape(FINDINGS_PUBLICATION_ROUTE)}/{_FINDINGS_PUBLISHER}")),
 )
+# The audit vocabulary of a findings read: the tool is one fixed word, and the
+# subcommand is the word of the read route, in the order of
+# FINDINGS_READ_ROUTES, else LABEL_OTHER (`findings_read_audit_subcommand`).
+# The status comes from the HTTP status of the answer, as for the audit-report
+# store (`audit_report_audit_status`).
+FINDINGS_AUDIT_TOOL = "findings"
+FINDINGS_AUDIT_SUBCOMMANDS = ("ranked", "list", "additions", "publication")
 # The query parameters that a read route takes, each at most one time: those
 # of the listener for the same route (findings_listener.ROUTES; a test holds
 # them equal). A route with no entry takes none.
@@ -5425,6 +5433,18 @@ def findings_read_permits(method: str, path: str) -> bool:
     """Whether this request is one of FINDINGS_READ_ROUTES. The path part is matched whole; the query is not read."""
     part = path.split("?", 1)[0]
     return any(method == allowed and pattern.fullmatch(part) for allowed, pattern in FINDINGS_READ_ROUTES)
+
+
+def findings_read_audit_subcommand(method: str, path: str) -> str:
+    """The subcommand label of a findings request's audit record: the word of its read route, else LABEL_OTHER.
+
+    A word of FINDINGS_AUDIT_SUBCOMMANDS, never a text of the path.
+    """
+    part = path.split("?", 1)[0]
+    for (allowed, pattern), word in zip(FINDINGS_READ_ROUTES, FINDINGS_AUDIT_SUBCOMMANDS):
+        if method == allowed and pattern.fullmatch(part):
+            return word
+    return LABEL_OTHER
 
 
 def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[str]) -> str | None:
@@ -6117,14 +6137,17 @@ class FindingsRelay:
         """The token to send: a token of the listener's audience and no other, or FindingsRelayNotConfigured."""
         try:
             with open(self.token_file, encoding="utf-8") as handle:
-                token = handle.read(FINDINGS_LISTENER_TOKEN_MAX_CHARS + 1).strip()
+                text = handle.read(FINDINGS_LISTENER_TOKEN_MAX_CHARS + 1)
         except (OSError, UnicodeDecodeError) as exc:
             raise FindingsRelayNotConfigured(f"the token for the listener could not be read ({type(exc).__name__})") from None
         # One token of printable characters and nothing else: a file with a
         # second line, a space or a control character holds no token to send.
+        # The cap is on what the file holds, before the blanks at its ends go:
+        # under the cap the whole file is read, so no line stays unseen.
+        token = text.strip()
         if (
             not token
-            or len(token) > FINDINGS_LISTENER_TOKEN_MAX_CHARS
+            or len(text) > FINDINGS_LISTENER_TOKEN_MAX_CHARS
             or any(ord(ch) < TOKEN_CHAR_MIN or ord(ch) > TOKEN_CHAR_MAX for ch in token)
         ):
             raise FindingsRelayNotConfigured("the token file for the listener holds no token")
@@ -22562,8 +22585,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             LOGGER.warning("response not delivered status=%d bytes=%d type=%s", int(status), len(payload), type(exc).__name__)
             self.close_connection = True
 
-    def _log_findings_read(self, status: int, outcome: str) -> None:
+    def _log_findings_read(self, status: int, outcome: str, rule: str | None = None) -> None:
         # The method, the path, the caller and the status: never the token or a body.
+        # The line is the route's tool-execution audit record: its own request
+        # id, closed labels, the rule of a refusal, and the task keys of the
+        # caller's verified credential (`_task_audit`).
         LOGGER.info(
             FINDINGS_READ_LOG,
             _sanitize_for_logging(self.command),
@@ -22571,6 +22597,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             _sanitize_for_logging(self.principal.describe() if self.principal else "", max_length=PRINCIPAL_LOG_LENGTH),
             int(status),
             outcome,
+            extra=self._task_audit(
+                audit_report_audit_status(int(status)), str(uuid.uuid4()), FINDINGS_AUDIT_TOOL,
+                findings_read_audit_subcommand(self.command, self.path), rule=rule,
+            ),
         )
 
     def _handle_findings_read(self) -> None:
@@ -22595,7 +22625,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
         rule = findings_read_permitted(role, task, self.findings_read_profiles)
         if rule is not None:
-            self._log_findings_read(HTTPStatus.FORBIDDEN, rule)
+            self._log_findings_read(HTTPStatus.FORBIDDEN, rule, rule=rule)
             self._json(
                 HTTPStatus.FORBIDDEN,
                 {

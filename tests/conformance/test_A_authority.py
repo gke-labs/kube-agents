@@ -3853,7 +3853,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
         reads = [("POST", f"/v1/vcs/{verb}") for verb in sorted(cp.REPO_READ_VCS_VERBS)]
         self.assertEqual(7, len(reads))
-        # Shipped empty: a tick of any schedule keeps the audit-report routes alone.
+        # Shipped empty: a tick of any schedule gets no version-control read verb.
         for method, path in reads:
             with self.subTest(table="shipped", path=path):
                 admitted, replies = admit(tick(), method, path)
@@ -5368,7 +5368,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual(1, build.count("os.environ"), build)
         self.assertIn("os.environ.get(FINDINGS_LISTENER_URL_ENV", build)
         self.assertNotIn("token_file", build)
-        self.assertEqual(1, source.count("FindingsRelay(*"), "the broker builds the relay in one place")
+        self.assertEqual(1, source.count("FindingsRelay("), "the broker builds the relay in one place")
         # An exec pod answers each findings path as an unknown route.
         for path in _FINDINGS_READS:
             with self.subTest(exec_pod=path):

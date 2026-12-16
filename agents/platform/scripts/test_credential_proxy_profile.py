@@ -4583,7 +4583,9 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
     schedule tool is off, so those two routes answer a fault and a refusal;
     ProfileVcsRouteTest and test_schedule_tool.py hold their other answers.
     The Cloud API relay is off too, so a read that passes its checks answers a
-    fault; test_credential_proxy_profile_relay.py holds a forwarded read.
+    fault; test_credential_proxy_profile_relay.py holds a forwarded read. The
+    rule of the findings read refuses each credential of this test;
+    test_findings_read_routes.py holds a relayed read.
     """
 
     _restore = staticmethod(ProfileRouteTest._restore)
@@ -4611,6 +4613,7 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
             f"{credential_proxy.API_RELAY_PREFIX}monitoring.googleapis.com/v3/projects/{TARGET.project}/timeSeries",
             {}, "gcp-api",
         ),
+        "findings": ("GET", f"{credential_proxy.FINDINGS_PREFIX}/ranked", {}, "findings"),
     }
 
     def setUp(self):
@@ -4664,7 +4667,7 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
         # its one line.
         expected = {
             "exec": ["started", "completed"], "vcs": ["failed"], "mcp": ["started", "failed"], "store": 1,
-            "schedule": ["blocked"], "relay": ["started", "failed"],
+            "schedule": ["blocked"], "relay": ["started", "failed"], "findings": ["blocked"],
         }
         self.assertEqual(set(self.ROUTES), set(expected))
         for route, statuses in expected.items():
