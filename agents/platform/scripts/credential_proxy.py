@@ -1931,10 +1931,10 @@ AUDIT_STATUS_BUSY = "busy"
 # the credential's id, the profile, the tier and, for a task that a trigger
 # started, the trigger's name and its origin. Each value is a claim of the
 # caller's verified task credential, never a value of the request. The exec
-# route, the version-control route, the MCP relay, the audit-report store and
-# the schedule tool's route write them. A caller with no task gets none: one
-# with no credential, and one whose credential is claims-only, which
-# ProfileTaskGate.admit admits as no task.
+# route, the Cloud API relay, the version-control route, the MCP relay, the
+# audit-report store and the schedule tool's route write them. A caller with
+# no task gets none: one with no credential, and one whose credential is
+# claims-only, which ProfileTaskGate.admit admits as no task.
 TASK_AUDIT_TASK_KEY = "task"
 TASK_AUDIT_CREDENTIAL_ID_KEY = "jti"
 TASK_AUDIT_PROFILE_KEY = "profile"
@@ -23212,15 +23212,17 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         subcommand_label = api_relay_audit_subcommand(host, universe_domain)
 
         def audit(status: str, **fields: Any) -> dict[str, Any]:
-            return {
-                AUDIT_EXTRA_KEY: _tool_audit(
-                    status, request_id, principal_label, API_RELAY_AUDIT_TOOL, subcommand_label,
-                    pod=principal.pod if principal else "",
-                    broker_tier=broker_tier_of(self.broker_role),
-                    klass=admission_class(principal.role) if principal else CLASS_INTERACTIVE,
-                    **fields,
-                )
-            }
+            record = _tool_audit(
+                status, request_id, principal_label, API_RELAY_AUDIT_TOOL, subcommand_label,
+                pod=principal.pod if principal else "",
+                broker_tier=broker_tier_of(self.broker_role),
+                klass=admission_class(principal.role) if principal else CLASS_INTERACTIVE,
+                **fields,
+            )
+            # The task keys of a profile caller's verified task credential
+            # (task_audit_keys): none for each other caller.
+            record.update(task_audit_keys(principal))
+            return {AUDIT_EXTRA_KEY: record}
 
         LOGGER.info(
             "api request_id=%s principal=%s host=%s path=%s",
