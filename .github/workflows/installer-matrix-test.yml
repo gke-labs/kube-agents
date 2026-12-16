@@ -273,29 +273,70 @@ jobs:
       # kind pulls its node image (kindest/node, from Docker Hub) on the runner's
       # own daemon, anonymously. Docker Hub's anonymous limit is per source IP,
       # which GitHub-hosted runners share, so under load the pull dies on a 429
-      # from auth.docker.io with nothing changed in the tree (#10112). As in
-      # docker-build.yml (#2870), Docker Hub pulls go through mirror.gcr.io,
-      # which serves public Docker Hub images without that limit and takes no
-      # credential, so a fork gets the same path. Here the setting is the
-      # daemon's registry mirror: a reference the mirror doesn't hold falls
-      # through to Docker Hub as before, and a pull by digest (kind pins the
-      # node image by digest) gets the same bytes from either.
+      # from auth.docker.io with nothing changed in the tree (#10112). Docker Hub
+      # pulls go through mirror.gcr.io (.agents/rules/github_actions.md), which
+      # serves public Docker Hub images without that limit and takes no
+      # credential, so a fork gets the same path. The node image isn't named on
+      # the mirror (node_image), because kind pairs it with its own release and
+      # naming it would pin the Kubernetes version the matrix tests; the daemon's
+      # registry mirror covers kind's default instead. kind pins that image by
+      # digest, so the bytes are the same from either registry.
+      #
+      # The daemon falls through to Docker Hub only when the mirror can't serve
+      # the manifest. Once the mirror has served it, a layer fetch it fails
+      # (its per-minute quota, a missing blob: docker-build.yml's #3825) fails
+      # the pull, so a failed cluster create is retried once with the mirror
+      # removed, as docker-build.yml retries its builder on Docker Hub. A
+      # mirror setup that fails puts the daemon's config back and leaves the
+      # pull on Docker Hub, as before, rather than failing the job.
       - name: Pull Docker Hub images through mirror.gcr.io (Linux)
         if: runner.os == 'Linux'
         run: |
-          set -euo pipefail
+          set -uo pipefail
           conf=/etc/docker/daemon.json
+          backup="$RUNNER_TEMP/daemon.json.orig"
+          had_conf=false
+          if sudo test -e "$conf"; then sudo cp "$conf" "$backup"; had_conf=true; fi
+          echo "$had_conf" > "$RUNNER_TEMP/daemon.json.had"
+          restore() {
+            echo "::warning::could not point the Docker daemon at mirror.gcr.io; kind pulls from Docker Hub"
+            if [ "$had_conf" = true ]; then sudo cp "$backup" "$conf"; else sudo rm -f "$conf"; fi
+            sudo systemctl restart docker
+            exit 0
+          }
           current='{}'
-          if [ -s "$conf" ]; then current=$(sudo cat "$conf"); fi
+          if [ "$had_conf" = true ] && sudo test -s "$conf"; then current=$(sudo cat "$conf") || restore; fi
           echo "$current" \
             | jq '.["registry-mirrors"] = ((.["registry-mirrors"] // []) + ["https://mirror.gcr.io"] | unique)' \
-            | sudo tee "$conf.new" >/dev/null
-          sudo mv "$conf.new" "$conf"
-          sudo systemctl restart docker
-          docker info --format '{{json .RegistryConfig.Mirrors}}' | grep -q 'mirror.gcr.io'
+            | sudo tee "$conf.new" >/dev/null || restore
+          sudo mv "$conf.new" "$conf" || restore
+          sudo systemctl restart docker || restore
+          docker info --format '{{json .RegistryConfig.Mirrors}}' | grep -q 'mirror.gcr.io' || restore
 
       - name: Create Ephemeral Kind Kubernetes Cluster (Linux)
+        id: kind
         if: runner.os == 'Linux'
+        continue-on-error: true
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: kube-agents-ci
+
+      - name: Remove the registry mirror before retrying the cluster create (Linux)
+        if: runner.os == 'Linux' && steps.kind.outcome == 'failure'
+        run: |
+          set -uo pipefail
+          echo "::warning::creating the kind cluster failed with the daemon on mirror.gcr.io; retrying once on Docker Hub"
+          conf=/etc/docker/daemon.json
+          if [ "$(cat "$RUNNER_TEMP/daemon.json.had" 2>/dev/null)" = true ]; then
+            sudo cp "$RUNNER_TEMP/daemon.json.orig" "$conf"
+          else
+            sudo rm -f "$conf"
+          fi
+          sudo systemctl restart docker
+          kind delete cluster --name kube-agents-ci || true
+
+      - name: Create Ephemeral Kind Kubernetes Cluster (Linux, retry)
+        if: runner.os == 'Linux' && steps.kind.outcome == 'failure'
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           cluster_name: kube-agents-ci
