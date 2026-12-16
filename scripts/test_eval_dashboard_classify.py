@@ -1171,6 +1171,16 @@ class FixtureDriftTest(unittest.TestCase):
         self.assertIn("drifted", verdict["headline"])
         self.assertEqual(verdict["verdict"], "infra")
 
+    def test_a_case_under_an_age_gate_is_not_called_drifted(self):
+        aged = "KUBE_AGENTS_INFRA_FAILURE: the record holds no scored run, so there is nothing to grade (fixture-age:orphan-disks: available from day 30)"
+        tasks = [{"name": n, "result": "infra", "reps": [{"n": i + 1, "result": "infra", "reason": aged} for i in range(3)]} for n in sorted(ADMITTED)]
+        target = run(1, 1, T0, tasks=tasks, result="FAILURE")
+        verdict = classify_run(target, [target])
+        self.assertEqual(verdict["verdict"], "infra")
+        self.assertIn("age gate", verdict["headline"])
+        self.assertNotIn("drift", verdict["lede"])
+        self.assertIn("age gate", classify.DO_FIXTURE_DRIFT)
+
 
 class ReplayMarkerTest(unittest.TestCase):
     """Each case's `replay` folds its repetitions' `reps[].replay`

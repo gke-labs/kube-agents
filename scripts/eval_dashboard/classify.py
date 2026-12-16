@@ -384,7 +384,7 @@ DO_ONLY_THIS_PR = "Fix the PR. Read the transcript first; it usually names the p
 DO_SETUP = "Retest. If it dies the same way again, the leased project is the suspect, not your change."
 DO_LOST_POD = "Retest once new jobs are progressing; the build node died under this run, not your change."
 DO_CEILING = "Retest. The worker was still running when the harness's delegation wait ran out; nothing about your change was graded."
-DO_FIXTURE_DRIFT = "Nothing for the PR. A seeded-fleet fixture this case needs was out of its designed state on the leased project, so the case was not run and does not block; the reason names the role and what the scan saw."
+DO_FIXTURE_DRIFT = "Nothing for the PR. A seeded-fleet fixture this case needs was out of its designed state, or not yet past its audit's age gate, on the leased project, so the case was not run and does not block; the reason names the role and why."
 DO_FORGE = (
     "Retest; if the reason names a rate limit, wait for the hourly reset first. A forge read failed during grading (a 5xx,"
     " a dropped connection or a rate limit), so the checks that read it were not evaluated; nothing about your change was graded."
@@ -1104,8 +1104,8 @@ def headline_for(cases: list[dict], run: dict, incident: bool, has_incident: boo
         ungraded = [c for c in cases if c["outcome"] == OUTCOME_INFRA]
         if ungraded and all(c["cls"] == CLS_FIXTURE_DRIFT for c in ungraded):
             return (
-                "Nothing was graded: every case needs a seeded-fleet fixture that had drifted on the leased project.",
-                "The cases were not run; the fixture's drift is the infra owner's, not a verdict on your change." + held_note,
+                "Nothing was graded: every case needs a seeded-fleet fixture that had drifted, or was not yet past its audit's age gate, on the leased project.",
+                "The cases were not run; the fixture is the infra owner's, not a verdict on your change." + held_note,
                 VERDICT_INFRA,
             )
         if ungraded and safeguard_blocked(run, held_names):
@@ -1131,7 +1131,7 @@ def headline_for(cases: list[dict], run: dict, incident: bool, has_incident: boo
             )
         if ungraded and all(c["cls"] in (CLS_CEILING, CLS_FIXTURE_DRIFT, CLS_FORGE, CLS_NOT_INDEPENDENT) for c in ungraded):
             return (
-                "Nothing was graded: the repetitions hit the delegation ceiling, a drifted fixture, a forge outage or"
+                "Nothing was graded: the repetitions hit the delegation ceiling, a drifted or too-young fixture, a forge outage or"
                 " an earlier repetition's leftovers.",
                 "None of them was lost to the quota storm, and none is a verdict on your change." + held_note,
                 VERDICT_INFRA,

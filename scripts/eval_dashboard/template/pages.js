@@ -1258,7 +1258,7 @@ function tagFor(c) {
   if (c.cls === "only-this-pr") return '<span class="tag yours">only your PR</span>';
   if (c.cls === "storm") return '<span class="tag storm">quota storm</span>';
   if (c.cls === "delegation-ceiling") return '<span class="tag storm">delegation ceiling</span>';
-  if (c.cls === "fixture-drift") return '<span class="tag storm">fixture drifted</span>';
+  if (c.cls === "fixture-drift") return '<span class="tag storm">fixture drifted or too young</span>';
   if (c.cls === "forge-unavailable") return '<span class="tag storm">forge unavailable</span>';
   if (c.cls === "not-independent") return '<span class="tag storm">not independent</span>';
   return '<span class="tag unclear">unexplained</span>';
@@ -1279,7 +1279,7 @@ function lostText(reps) {
   const parts = [];
   if (reps.infra) parts.push(`${reps.infra} lost`);
   if (reps.ceiling) parts.push(`${reps.ceiling} at the delegation ceiling`);
-  if (reps.fixture) parts.push(`${reps.fixture} not run, fixture drifted`);
+  if (reps.fixture) parts.push(`${reps.fixture} not run, fixture drifted or too young`);
   if (reps.forge) parts.push(`${reps.forge} not graded, forge unavailable`);
   if (reps.dependent) parts.push(`${reps.dependent} set aside, not independent`);
   return parts.length ? ` (${parts.join(", ")})` : "";
@@ -1287,14 +1287,14 @@ function lostText(reps) {
 function ungradedText(reps) {
   const total = plural(repTotal(reps), "rep");
   if (reps.dependent && !reps.infra && !reps.ceiling && !reps.fixture && !reps.forge) return `all ${total} set aside: not independent of an earlier repetition, whose cards reached them`;
-  if (reps.fixture && !reps.infra && !reps.ceiling && !reps.forge && !reps.dependent) return `all ${total} not run: a seeded-fleet fixture this case needs had drifted on the leased project`;
+  if (reps.fixture && !reps.infra && !reps.ceiling && !reps.forge && !reps.dependent) return `all ${total} not run: a seeded-fleet fixture this case needs had drifted, or was not yet past its audit's age gate, on the leased project`;
   if (reps.ceiling && !reps.infra && !reps.forge && !reps.dependent) return `all ${total} hit the delegation ceiling with the worker still running`;
   if (reps.forge && !reps.infra && !reps.ceiling && !reps.fixture && !reps.dependent) return `all ${total} not graded: a forge read failed during grading`;
   // A mix: each kind that has repetitions, in lostText's order.
   const parts = [];
   if (reps.infra) parts.push(`${reps.infra} lost before grading`);
   if (reps.ceiling) parts.push(`${reps.ceiling} at the delegation ceiling`);
-  if (reps.fixture) parts.push(`${reps.fixture} not run, fixture drifted`);
+  if (reps.fixture) parts.push(`${reps.fixture} not run, fixture drifted or too young`);
   if (reps.forge) parts.push(`${reps.forge} not graded, forge unavailable`);
   if (reps.dependent) parts.push(`${reps.dependent} set aside, not independent`);
   if (parts.length > 1) return `all ${total} ungraded: ${parts.join(", ")}`;
@@ -1501,7 +1501,7 @@ function lastFailureHtml(c) {
   else if (f.cls === "shared") head = f.also_failing_prs >= 1 ? `the gate's: failing on ${plural(f.also_failing_prs, "other PR")} at the time` : "the gate's: in the outage at the time";
   else if (f.cls === "storm") head = "a quota storm: repetitions lost before grading";
   else if (f.cls === "delegation-ceiling") head = "the delegation ceiling: the harness stopped waiting with the worker still running";
-  else if (f.cls === "fixture-drift") head = "a drifted fixture: the case was not run on that lease";
+  else if (f.cls === "fixture-drift") head = "a drifted or too-young fixture: the case was not run on that lease";
   else if (f.cls === "not-independent") head = "not independent: an earlier repetition's cards reached the run, so its repetitions were set aside";
   else if (f.cls === "only-this-pr") head = "PR-caused: passed on other PRs around it";
   else if (f.event) head = "failed all reps in a run where almost everything failed";
