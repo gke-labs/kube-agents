@@ -815,7 +815,7 @@ Late changes in the message get no triage turn, and the feed `GET /v1/intercepte
 
 One `kubectl` change is not in that rule: a change to a kube-agents CRD on an install that Helm made, as the installer does. The paragraphs below describe it.
 
-An upgrade of kube-agents changes its own objects while the drift detector reads, so those changes are not late. On an install that Helm made, they do not spend the budget and post no message: they need nothing from anyone. The feed lists them with the status `backlog`. A "Drift backlog" message that holds other changes too lists only the others. On an install with no chat platform enabled, the board card lists them with the rest.
+An upgrade of kube-agents changes its own objects while the drift detector reads, so those changes are not late. On an install that Helm made, they do not spend the budget and post no message. The feed lists them with the status `backlog`. A "Drift backlog" message that holds other changes too lists only the others. On an install with no chat platform enabled, the board card lists them with the rest.
 
 This applies only while the same person has a Helm upgrade of kube-agents under way, and only to a change that is not made with `kubectl`. The change must be to one of these objects:
 
@@ -827,7 +827,7 @@ The board card names that person, the Helm release and its revision.
 
 Without a Helm upgrade, each such change gets a triage card, about one minute later than other changes. When the budget is spent, the message names the change on a "Review:" line.
 
-A change to a kube-agents CRD needs no Helm upgrade: it is listed with the upgrade's changes when its person has three or more changes in the group, and it gets a triage card when the person has fewer. A change to the other kube-agents objects that is made without a Helm upgrade is not in that count. A delete gets a triage card. The detector of the release that is in service reads the upgrade, so the first upgrade to a release with this rule still gets a drift alert for each change.
+A change to a kube-agents CRD needs no Helm upgrade. When its person has three or more changes in the group, it posts no message either, even when a person made it by hand: only the feed and the board card list it. It gets a triage card when the person has fewer. A change to the other kube-agents objects that is made without a Helm upgrade is not in that count. A delete gets a triage card. The detector of the release that is in service reads the upgrade, so the first upgrade to a release with this rule still gets a drift alert for each change.
 
 Set a ceiling in one of these places:
 

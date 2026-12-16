@@ -824,8 +824,9 @@ This chart has no upgrade hooks; if it gains one, check whether Helm updates the
 hook runs, because the window would then end at that update and the rows made after it would be
 carded.
 
-A chat digest leaves out the `crd` rows and the rows digested inside an upgrade, because they ask
-nothing of anyone, and posts nothing when no other row is left. The rows are still marked digested,
+A chat digest leaves out the `crd` rows and the rows digested inside an upgrade, and posts nothing
+when no other row is left. The upgrade rows ask nothing of anyone; a `crd` row can be a person's
+burst of three or more, the cost the next paragraph but one counts. The rows are still marked digested,
 and the feed lists them. On an install with no chat platform enabled the board card keeps every row.
 An upgrade is seldom one digest there: the installer applies the CRDs before Helm starts, and a
 digest closes 60 seconds after its newest row, so the CRD rows and the Helm rows usually make a card
@@ -839,11 +840,13 @@ PlatformAgent, so a kustomize or hand install runs without the rule.
 What this takes from a person who edits by hand, on the cluster the install runs in. Nothing when
 they use `kubectl` on anything but the product's CRDs. Nothing when they use another client and no
 Helm upgrade of theirs is under way: each change is carded. Three or more `kubectl` writes to the
-product's CRDs in one burst get one digest line and no card each. A change they make by another
+product's CRDs in one burst get no card each: one line on the board card, and on an install with
+chat no message, only `backlog` rows in the feed. A change they make by another
 client while their own Helm upgrade runs goes to the digest with the upgrade's rows. And a person
 who creates a Secret with the release record's name, by a client other than `kubectl`, opens a
 window for their own changes to the install's objects until they update it, or for fifteen
-minutes; the digest then names them as the one who started the upgrade. Inside a window, real or
+minutes; the board card then names them as the one who started the upgrade, and on an install
+with chat no message names them. Inside a window, real or
 made that way, the annotation test also takes any object the join can read that the person
 stamps with the release's two annotations, whatever its namespace. The user agent, a name and
 the annotations are the writer's to choose, as the user agent in the kubectl rule above is.
