@@ -62,6 +62,7 @@ const (
 	reasonHermesCronYieldNotApplied  = "YieldNotApplied"
 	reasonHermesCronYieldUnreadable  = "YieldUnreadable"
 	reasonHermesCronImagesOverridden = "ImagesOverridden"
+	reasonHermesCronOverBound        = "YieldListOverBound"
 	// hermesCronTickJob runs the profiles' own jobs and carries no work of its
 	// own; remaining leaves it out, as the agent's gauge does.
 	hermesCronTickJob   = "profile-cron-tick"
@@ -612,6 +613,12 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 				}
 			}
 		}
+		if v.inEffect && migrated.overBound > 0 && v.status == metav1.ConditionTrue {
+			// The list is written within the reader's bounds (a list past them
+			// would read as unreadable, so nothing at all would yield);
+			// the jobs left off run on Hermes cron beside their schedules.
+			v.status, v.reason = metav1.ConditionFalse, reasonHermesCronOverBound
+		}
 		v.message += hermesCronMigratedClause(migrated, profilesWritable)
 		apimeta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
 			Type: hermesCronConditionType, Status: v.status, Reason: v.reason,
@@ -811,7 +818,7 @@ func (r *PlatformAgentReconciler) recordHermesCronWarning(agent *agentv1alpha1.P
 	}
 	prior := apimeta.FindStatusCondition(before.Conditions, hermesCronConditionType)
 	switch final.Reason {
-	case reasonHermesCronReplacementLost, reasonHermesCronYieldUnreadable, reasonHermesCronImagesOverridden:
+	case reasonHermesCronReplacementLost, reasonHermesCronYieldUnreadable, reasonHermesCronImagesOverridden, reasonHermesCronOverBound:
 		if prior == nil || prior.Reason != final.Reason || prior.Message != final.Message {
 			r.recordEvent(agent, corev1.EventTypeWarning, final.Reason, final.Message)
 		}

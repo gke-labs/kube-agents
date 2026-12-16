@@ -147,6 +147,23 @@ func TestOnlyATrustedFiringMigratedScheduleYields(t *testing.T) {
 	}
 }
 
+// Exactly at the reader's bounds everything is listed and nothing is over.
+func TestTheProfilesMapAtTheReadersBoundsListsEverything(t *testing.T) {
+	inForce := provenancePolicyInForce{uid: "u", since: hermesCronTestPolicySince}
+	scheds := map[string]*agentv1alpha1.AgentSchedule{}
+	for i := 0; i < hermesCronMaxProfileIDs; i++ {
+		s := migratedSched("s"+strconv.Itoa(i), "p"+strconv.Itoa(i%hermesCronMaxProfiles), "j"+strconv.Itoa(i), nil)
+		scheds[s.Name] = s
+	}
+	got := hermesCronMigratedJobs(scheds, true, inForce)
+	if got.yielded != hermesCronMaxProfileIDs || len(got.yield) != hermesCronMaxProfiles || got.overBound != 0 || got.running != 0 {
+		t.Fatalf("at the bounds: %d yielded in %d profiles, %d over, %d running", got.yielded, len(got.yield), got.overBound, got.running)
+	}
+	if strings.Contains(hermesCronMigratedClause(got, true), "bounds") {
+		t.Fatalf("at the bounds the condition says over: %s", hermesCronMigratedClause(got, true))
+	}
+}
+
 // The profiles map is bounded as the agent's reader is: jobs past a bound
 // run on Hermes cron and count, rather than making the whole list unreadable.
 func TestTheProfilesMapStaysWithinTheReadersBounds(t *testing.T) {
@@ -157,7 +174,7 @@ func TestTheProfilesMapStaysWithinTheReadersBounds(t *testing.T) {
 		scheds[s.Name] = s
 	}
 	got := hermesCronMigratedJobs(scheds, true, inForce)
-	if len(got.yield["alice"]) != hermesCronMaxProfileIDs || got.running != 5 || got.yielded != hermesCronMaxProfileIDs {
+	if len(got.yield["alice"]) != hermesCronMaxProfileIDs || got.running != 5 || got.yielded != hermesCronMaxProfileIDs || got.overBound != 5 {
 		t.Fatalf("one profile past the bound: %d yield, %d running", len(got.yield["alice"]), got.running)
 	}
 	scheds = map[string]*agentv1alpha1.AgentSchedule{}
@@ -166,7 +183,7 @@ func TestTheProfilesMapStaysWithinTheReadersBounds(t *testing.T) {
 		scheds[s.Name] = s
 	}
 	got = hermesCronMigratedJobs(scheds, true, inForce)
-	if len(got.yield) != hermesCronMaxProfiles || got.running != 3 {
+	if len(got.yield) != hermesCronMaxProfiles || got.running != 3 || got.overBound != 3 || got.fireProfiles != hermesCronMaxProfiles+3 {
 		t.Fatalf("profiles past the bound: %d profiles, %d running", len(got.yield), got.running)
 	}
 	// The id bound is across every profile, as the reader counts it.
@@ -180,7 +197,7 @@ func TestTheProfilesMapStaysWithinTheReadersBounds(t *testing.T) {
 		scheds[s.Name] = s
 	}
 	got = hermesCronMigratedJobs(scheds, true, inForce)
-	if got.yielded != hermesCronMaxProfileIDs || len(got.yield["bob"]) != 10 || got.running != 10 {
+	if got.yielded != hermesCronMaxProfileIDs || len(got.yield["bob"]) != 10 || got.running != 10 || got.overBound != 10 {
 		t.Fatalf("ids past the bound across profiles: %d yielded, bob %d, %d running", got.yielded, len(got.yield["bob"]), got.running)
 	}
 }
@@ -464,5 +481,72 @@ func TestAnOlderCRDPrunesOnlySuspendedMigrated(t *testing.T) {
 	r.noteHermesCronEcho(ctx, agent, wrote)
 	if r.hermesCronSuspendedMigratedPruned(agent) {
 		t.Fatal("a CRD that stores the field kept the record")
+	}
+}
+
+// Past the bounds, through the reconcile: the list stays within them (so the
+// agent can read it and the listed jobs still yield), the condition is
+// YieldListOverBound with the counts and a Warning, and the jobs left off
+// count as remaining.
+func TestReconcileHermesCronSaysWhenTheListWouldPassItsBounds(t *testing.T) {
+	ctx := context.Background()
+	savedRoster, savedMig := hermesCronRoster, hermesCronMigrationInRelease
+	t.Cleanup(func() { hermesCronRoster, hermesCronMigrationInRelease = savedRoster, savedMig })
+	hermesCronRoster, hermesCronMigrationInRelease = []string{"compliance-audit"}, true
+	runClaimsTestEnv(t, runClaimsTestOperator)
+	withProfileReleases(t, hermesCronThisRelease(), "", "0.1.0", "")
+
+	policy, binding := shippedProvenancePolicy(t)
+	policy.UID = types.UID("the-policy-uid")
+	policy.CreationTimestamp = metav1.NewTime(hermesCronTestPolicySince.Add(-time.Hour))
+	binding.CreationTimestamp = metav1.NewTime(hermesCronTestPolicySince)
+	agent := hermesCronAgent(hermesCronOff, 2)
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{RunClaims: ptr.To(true)}}
+	agent.Status.Conditions = []metav1.Condition{{Type: platformAgentConditionProvenancePolicy, Status: metav1.ConditionTrue, Reason: provenancePolicyReasonInPlace}}
+	objs := []client.Object{agent, policy, binding, ownedBuiltin(agent, "compliance-audit", "fleet-audit", false)}
+	for i := 0; i < hermesCronMaxProfiles+2; i++ {
+		objs = append(objs, migratedSched("s"+strconv.Itoa(i), "p"+strconv.Itoa(i), "j", nil))
+	}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+	rec := record.NewFakeRecorder(16)
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: rec,
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule {
+			return []builtinSchedule{liveRow("compliance-audit")}
+		}}
+	r.self.name = testOperatorUsername
+	cur := agent.DeepCopy()
+	if err := r.reconcileHermesCron(ctx, cur, hermesCronTestImage()); err != nil {
+		t.Fatal(err)
+	}
+	cm := &corev1.ConfigMap{}
+	if err := cl.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: hermesCronYieldConfigMapName(agent)}, cm); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Version  int                        `json:"version"`
+		Profiles map[string]json.RawMessage `json:"profiles"`
+	}
+	if err := json.Unmarshal([]byte(cm.Data[hermesCronYieldKey]), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Version != 2 || len(doc.Profiles) != hermesCronMaxProfiles {
+		t.Fatalf("the list holds %d profiles (version %d), want %d", len(doc.Profiles), doc.Version, hermesCronMaxProfiles)
+	}
+	c := apimeta.FindStatusCondition(cur.Status.Conditions, hermesCronConditionType)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != reasonHermesCronOverBound || !strings.Contains(c.Message, "258 migrated jobs in 258 profiles") || !strings.Contains(c.Message, "so 2 of them") {
+		t.Fatalf("condition %+v", c)
+	}
+	if st := cur.Status.HermesCron; st.Remaining == nil || *st.Remaining != 2 || st.Yielded != int32(hermesCronMaxProfiles+1) {
+		t.Fatalf("status %+v remaining %v", st, st.Remaining)
+	}
+	select {
+	case e := <-rec.Events:
+		if !strings.Contains(e, reasonHermesCronOverBound) {
+			t.Errorf("event %q", e)
+		}
+	default:
+		t.Error("no Warning event")
 	}
 }

@@ -65,6 +65,11 @@ type hermesCronMigrated struct {
 	// running is how many distinct migrated jobs keep running on Hermes cron:
 	// untrusted, waiting for adoption, not firing, or past a bound.
 	running int
+	// overBound is how many firing jobs were left off the list because it
+	// would pass the reader's bounds, and fireProfiles how many profiles
+	// hold a firing job; they run on Hermes cron (YieldListOverBound).
+	overBound    int
+	fireProfiles int
 	// nonUTC names the trusted schedules that wait for adoption because
 	// their Hermes time zone isn't UTC, sorted.
 	nonUTC []string
@@ -155,6 +160,8 @@ func hermesCronMigratedJobs(schedules map[string]*agentv1alpha1.AgentSchedule, p
 		out.yielded += len(ids)
 	}
 	out.running = out.total - out.yielded
+	out.overBound = len(fires) - out.yielded
+	out.fireProfiles = len(profiles)
 	return out
 }
 
@@ -238,6 +245,9 @@ func hermesCronMigratedClause(m hermesCronMigrated, profilesWritable bool) strin
 	if len(m.nonUTC) > 0 {
 		out += fmt.Sprintf("; %d migrated AgentSchedules wait, so their jobs keep running on Hermes cron: %s (%s)", len(m.nonUTC), namedList(m.nonUTC), MigratedNonUTCReason)
 	}
+	if m.overBound > 0 {
+		out += hermesCronOverBoundClause(m)
+	}
 	switch {
 	case m.untrusted:
 		out += "; migrated jobs run on Hermes cron alone while the ProvenancePolicy condition isn't True (their AgentSchedules don't fire until it is)"
@@ -245,4 +255,11 @@ func hermesCronMigratedClause(m hermesCronMigrated, profilesWritable bool) strin
 		out += "; migrated jobs run on Hermes cron alone: this release's agent image doesn't take a profile's yield list"
 	}
 	return out
+}
+
+// hermesCronOverBoundClause says how far the firing migrated jobs pass the
+// agent reader's bounds, and that those past them run on Hermes cron.
+func hermesCronOverBoundClause(m hermesCronMigrated) string {
+	return fmt.Sprintf("; %d migrated jobs in %d profiles fire, past the yield list's bounds (%d ids across at most %d profiles), so %d of them aren't listed and run on Hermes cron as well as their AgentSchedules",
+		m.yielded+m.overBound, m.fireProfiles, hermesCronMaxProfileIDs, hermesCronMaxProfiles, m.overBound)
 }
