@@ -416,7 +416,9 @@ func TestNoMigratedJobYieldsBeforeOffTakesEffect(t *testing.T) {
 		ownedBuiltin(agent, "compliance-audit", "fleet-audit", false), migratedSched("alice-report", "alice", "j1", nil)).
 		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
 	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(16),
-		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{liveRow("compliance-audit")} }}
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule {
+			return []builtinSchedule{liveRow("compliance-audit")}
+		}}
 	r.self.name = testOperatorUsername
 	cur := agent.DeepCopy()
 	if err := r.reconcileHermesCron(ctx, cur, hermesCronTestImage()); err != nil {
