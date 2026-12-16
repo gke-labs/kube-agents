@@ -774,6 +774,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # one call agents/platform/scripts/sandbox_exec.py and run it over SSH instead.
 # The guard at the end of this stage fails the build if any of them returns.
 
+# primp, which ddgs requires, is pinned to the version that
+# hack/licenses/python-notice-exceptions.txt names. Its wheels carry no license
+# file, so the notices step needs that line to name the installed version
+# exactly. Left to the release-age filter, the version moves on the day a
+# release passes the filter, and builds that reuse this layer from the cache
+# keep the old one while fresh builds take the new one (#10092). Move the pin
+# and the exceptions line together.
+#
 # pysocks is for httplib2, the transport under google-api-python-client (the
 # credential broker's Google Chat API client): without it httplib2 ignores
 # HTTPS_PROXY and connects directly, so behind an outbound proxy
@@ -825,6 +833,7 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     --excludes /tmp/python-excluded-packages.txt \
     $(/opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py unfiltered /tmp/python-security-overrides.txt) \
     ddgs \
+    primp==2.0.2 \
     google-api-python-client \
     google-auth \
     google-cloud-pubsub \
