@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -897,6 +898,34 @@ func TestTheFailureLinesOfATasksKubeProxyRequestAreOnTheTasksLogger(t *testing.T
 		if own := f.logs.String(); strings.Contains(own, msg) {
 			t.Errorf("the loopback's own logger has the line %q:\n%s", msg, own)
 		}
+	}
+}
+
+// The HTTP library writes a line of its own when the read of an answer of
+// kube-proxy fails in the middle. The request was admitted under a task, so
+// that line is on the task's logger too, with its task, and the loopback's
+// own logger does not have it.
+func TestTheLibrarysLineOfATasksKubeProxyRequestIsOnTheTasksLogger(t *testing.T) {
+	const task = "task-watch"
+	f := startKubeLoopback(t)
+	var taskLog syncBuffer
+	_, end := f.p.BeginTask(withTaskKey(slog.New(slog.NewJSONHandler(&taskLog, nil)), task), task, clusterCredential("alpha"))
+	defer end()
+	resp, err := f.client.Get(f.p.URL + kubeTestWatchPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	await(t, f.up.started, "the watch at kube-proxy")
+	// kube-proxy breaks the stream in the middle of the answer.
+	f.up.srv.CloseClientConnections()
+	_, _ = io.ReadAll(resp.Body)
+	line := proxyLibraryLine(t, &taskLog, proxyLibraryReadErrorMark)
+	if line[lib.LogKeyTask] != task {
+		t.Errorf("the library's line has the task %v, want %s: %v", line[lib.LogKeyTask], task, line)
+	}
+	if own := f.logs.String(); strings.Contains(own, proxyLibraryReadErrorMark) {
+		t.Errorf("the loopback's own logger has the library's line of a task's request:\n%s", own)
 	}
 }
 

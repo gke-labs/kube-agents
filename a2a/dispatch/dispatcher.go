@@ -1740,7 +1740,8 @@ func (d *Dispatcher) adopt(ctx context.Context, log *slog.Logger, del lib.Delive
 		renew = min(seconds(snap.RenewSeconds), lease/3)
 	}
 	h := &holding{profile: hk.profile, tier: hk.tier, kind: hk.kind, taskID: hk.taskID, unattended: d.cfg.unattendedFor(prof, hk.tier),
-		spanParent: trace.SpanContextFromContext(ctx),
+		spanParent:  trace.SpanContextFromContext(ctx),
+		correlation: del.Envelope().CorrelationID,
 		// Its submission isn't read again here, so its chain is unknown: a
 		// child counts as an unattended chain's (#8864), keeping off the
 		// interactive reserve until it ends.

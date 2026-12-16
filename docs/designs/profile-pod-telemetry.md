@@ -166,10 +166,11 @@ Not each line carries the `correlationId`. The places in the code that write `ta
   is not confirmed to this pod, 4 lines of the lease sweep, the 5 lines of a renewal for a task
   that this process does not hold, and the 2 lines of a read of the stop stream for a task that
   this process holds. Each carries the task id, the profile and the tier. The 2 lines of the stop
-  read also carry the `correlationId` that the holding keeps; a holding that the dispatcher
-  adopted after a restart keeps none. That read is one for a profile and a task id, and its lines
-  carry the tier of one holding of that id. The count of this part is of `main` at `581568654`
-  and the change that added the 2 lines of the stop read.
+  read also carry the `correlationId` that the holding keeps; a new holding has none for the
+  moment between its reservation and the write of its id, and a read in that moment gives lines
+  with none. That read is one for a profile and a task id, and its lines carry the tier of one
+  holding of that id. The count of this part is of `main` at `581568654` and the change that
+  added the 2 lines of the stop read.
 - The gateway, 28 lines. On 5 lines the read or the lookup of the conversation's record failed, or
   the record is retired. 3 lines of the relay hold one inbound event and no record; the
   correlation id of an inbound envelope is the sender's word and is never logged as the task's.
@@ -185,9 +186,10 @@ Not each line carries the `correlationId`. The places in the code that write `ta
 The source test of each part (`taskkeys_test.go` in `a2a/worker-adapter`, `a2a/dispatch` and
 `a2a/gateway`) holds these lines as closed lists, and it is the home of the single lines.
 
-A line of the adapter or the dispatcher for a message that it cannot read is not for a task and
-has no `task`: a dispatch message that the adapter cannot decode or refuses as malformed, and a
-subject or a payload that the dispatcher cannot parse. The adapter's model gateway proxy lives as
+A line of the adapter for a dispatch message that it cannot decode or refuses as malformed, and a
+line of the dispatcher for a delivery off a non-submission subject, or for an accept, a renewal or
+a stop record that it cannot parse, is not for a task and has no `task`. The adapter's model
+gateway proxy lives as
 long as the pod. It writes the lines of a model call (the call, a call that failed, an answer
 that sent nothing for too long, and the line of its HTTP library for a read of the answer that
 failed) on the logger of the task that runs when the call starts, in each kind of pod: a pod of

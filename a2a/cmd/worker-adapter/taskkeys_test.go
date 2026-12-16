@@ -124,8 +124,11 @@ func TestTheLinesOfMainBeforeRunCarryTheTaskThatThePodStartedWith(t *testing.T) 
 // run and configFromEnv have two loggers in hand: log, the pod's, and the
 // start logger, which carries the id of the task that the pod started with.
 // A line that they write themselves belongs on the start logger. The lines
-// on the pod's logger are a closed list, by function and message: a new line
-// of run or of configFromEnv on log fails this test.
+// that they write themselves on the pod's logger are a closed list, by
+// function and message: a new line of run or of configFromEnv on log fails
+// this test. The test does not read the lines that a helper writes on a
+// logger that they pass to it; of those loggers it holds one, the logger that
+// run gives the model gateway proxy.
 func TestTheLinesOfMainOnThePodsLoggerAreAClosedList(t *testing.T) {
 	want := []string{
 		// The run of a session pod failed: the line passes the id that the
@@ -141,6 +144,8 @@ func TestTheLinesOfMainOnThePodsLoggerAreAClosedList(t *testing.T) {
 	}
 	got := map[string]bool{}
 	seen := map[string]bool{}
+	// The loggers that run gives the model gateway proxy (withProxyLogger).
+	var proxyLoggers []string
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || (fn.Name.Name != "run" && fn.Name.Name != "configFromEnv") {
@@ -151,6 +156,15 @@ func TestTheLinesOfMainOnThePodsLoggerAreAClosedList(t *testing.T) {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
+			}
+			if name, ok := call.Fun.(*ast.Ident); ok && name.Name == "withProxyLogger" && fn.Name.Name == "run" {
+				logger := "an argument that is no name"
+				if len(call.Args) == 2 {
+					if arg, ok := call.Args[1].(*ast.Ident); ok {
+						logger = arg.Name
+					}
+				}
+				proxyLoggers = append(proxyLoggers, logger)
 			}
 			sel, ok := call.Fun.(*ast.SelectorExpr)
 			if !ok || !slices.Contains([]string{"Debug", "Info", "Warn", "Error", "Log"}, sel.Sel.Name) {
@@ -174,6 +188,13 @@ func TestTheLinesOfMainOnThePodsLoggerAreAClosedList(t *testing.T) {
 	}
 	if lines := slices.Sorted(maps.Keys(got)); !slices.Equal(lines, want) {
 		t.Errorf("the lines of run and configFromEnv on the pod's logger:\n got %q\nwant %q", lines, want)
+	}
+	// The model gateway proxy lives as long as the pod, so run gives it the
+	// pod's logger and not the start logger: with the start logger, a model
+	// call that starts while no task runs, the proxy's stop line and the
+	// lines of its HTTP server would carry the id that the pod started with.
+	if !slices.Equal(proxyLoggers, []string{"log"}) {
+		t.Errorf("run gives the model gateway proxy the loggers %q, want one, the pod's (log)", proxyLoggers)
 	}
 }
 

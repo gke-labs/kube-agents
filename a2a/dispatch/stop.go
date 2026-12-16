@@ -136,8 +136,9 @@ func (d *Dispatcher) recheckStops(ctx context.Context) {
 			continue
 		}
 		// The read is for one task, so its lines carry the task keys that
-		// the holding keeps under the lock. A holding that the dispatcher
-		// adopted after a restart keeps no correlationId.
+		// the holding keeps under the lock. A holding that reserve made has
+		// no correlationId until handle writes it, a moment after the
+		// insert: a read in between writes its lines with none.
 		keys := held[t]
 		log := d.log.With(lib.LogKeyTask, t.taskID, lib.LogKeyProfile, t.profile, lib.LogKeyTier, keys.tier)
 		if keys.correlation != "" {

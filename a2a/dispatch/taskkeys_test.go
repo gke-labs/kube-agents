@@ -154,9 +154,9 @@ func TestEachLineOfATaskCarriesTheTaskKeysOneTime(t *testing.T) {
 // The dispatcher reads the stop stream again for each task that it holds
 // (recheckStops). That read is for one task: its line carries the task id,
 // the profile and the tier of the holding, each one time, and the
-// correlationId that the holding keeps. A holding with no correlationId (one
-// that the dispatcher adopted after a restart) gives a line with none. The
-// line has no kind: it is not on the logger of the submission.
+// correlationId that the holding keeps. A holding with no correlationId (a
+// new one, before handle writes it) gives a line with none. The line has no
+// kind: it is not on the logger of the submission.
 func TestTheStopRecheckOfAHeldTaskCarriesItsTaskKeys(t *testing.T) {
 	b := newBus(t, "tse-1")
 	b.ensure("tse", 2, 0, "read")
@@ -177,6 +177,9 @@ func TestTheStopRecheckOfAHeldTaskCarriesItsTaskKeys(t *testing.T) {
 	logs := &syncBuffer{}
 	d, _, _ := b.runKeyedWith(ti, kp, 0, &fakeVerifier{}, func(d *Dispatcher) {
 		d.log = slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		// No recheck of the dispatcher's own loop in the time of the test:
+		// the two lines below are of the two rechecks that the test makes.
+		d.cfg.RefreshInterval = time.Hour
 	})
 	if err := b.gateway.Publish(b.ctx, lib.TaskSubmitSubject("tse", "read", lib.SubmitKindTop, "task-1"), submissionEnv(t, "tse", "task-1", "cap-ok", nil)); err != nil {
 		t.Fatal(err)
@@ -195,8 +198,8 @@ func TestTheStopRecheckOfAHeldTaskCarriesItsTaskKeys(t *testing.T) {
 		d.recheckStops(b.ctx)
 	}
 	recheck()
-	// A holding that keeps no correlationId, as one that the dispatcher
-	// adopted after a restart.
+	// A holding with no correlationId, as a new one between its insert in
+	// reserve and the write in handle.
 	d.mu.Lock()
 	for _, h := range d.active {
 		h.correlation = ""
@@ -227,6 +230,72 @@ func TestTheStopRecheckOfAHeldTaskCarriesItsTaskKeys(t *testing.T) {
 	}
 	if want := []any{"corr-task-1", nil}; !slices.Equal(correlations, want) {
 		t.Errorf("the lines of the two rechecks have the correlationIds %v, want %v:\n%s", correlations, want, logs.String())
+	}
+}
+
+// A dispatcher that starts while a task runs adopts the task from its lease
+// record (adopt). The holding gets the correlationId of the submission that
+// came back, so the line of a stop recheck of the adopted task carries it.
+func TestTheStopRecheckOfAnAdoptedTaskCarriesItsCorrelationID(t *testing.T) {
+	b := newBus(t, "tse-0")
+	b.ensure("tse", 2, 0, "read")
+	// The worker holds the task until the test lets it go.
+	release := make(chan struct{})
+	w := b.worker("tse", "read", "tse-0", answerAccept, 0)
+	w.run = func(ctx context.Context, _ lib.DispatchMessage) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+	ti := oneProfile("tse", 2, "tse-0")
+	_, stop1 := b.runDispatcher(testConfig(), ti, &fakeVerifier{})
+	b.submit("tse", "read", lib.SubmitKindTop, "task-1")
+	waitFor(t, 10*time.Second, "the lease record", func() bool { return len(b.leases()) == 1 })
+	stop1()
+
+	logs := &syncBuffer{}
+	d, _ := b.runDispatcherOpt(testConfig(), ti, &fakeVerifier{}, func(d *Dispatcher) {
+		d.log = slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		// No recheck of the dispatcher's own loop in the time of the test.
+		d.cfg.RefreshInterval = time.Hour
+	})
+	// The bus has no stop stream, so each read fails. adopt writes its line
+	// and then reads the stop stream for the task; that read records its
+	// failure and then writes the line of the failure, on the submission's
+	// logger. The test waits for that line, so no read of the adoption is
+	// still open when the recheck starts.
+	waitFor(t, 10*time.Second, "the failed stop read of the adoption", func() bool {
+		return strings.Contains(logs.String(), `"msg":"re-adopted a started task"`) &&
+			strings.Contains(logs.String(), `"msg":"`+stopStreamFailedMsg+`"`)
+	})
+	// The recheck forgets that failure, so its own read writes the line.
+	d.mu.Lock()
+	d.stopStreamErr, d.stopReadRetry = nil, nil
+	d.mu.Unlock()
+	d.recheckStops(b.ctx)
+	close(release)
+	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
+		t.Fatalf("terminal %+v", ts)
+	}
+
+	var rechecks int
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		keys := lineKeys(t, line)
+		// The line of the adoption's read is on the submission's logger, the
+		// one logger with the kind.
+		if _, ofSubmission := keys[logKeyKind]; keys["msg"] != stopStreamFailedMsg || ofSubmission {
+			continue
+		}
+		rechecks++
+		for key, want := range map[string]any{lib.LogKeyTask: "task-1", lib.LogKeyProfile: "tse", lib.LogKeyTier: "read", lib.LogKeyCorrelationID: "corr-task-1"} {
+			if keys[key] != want {
+				t.Errorf("the line of the recheck has %s = %v, want %v: %s", key, keys[key], want, line)
+			}
+		}
+	}
+	if rechecks != 1 {
+		t.Errorf("%d lines of the recheck, want 1:\n%s", rechecks, logs.String())
 	}
 }
 
@@ -354,8 +423,8 @@ func TestTheTaskKeysOfALineComeFromItsLoggerOrAClosedList(t *testing.T) {
 	// Functions that make a logger with the task key and no correlationId.
 	wantLoggers := []string{
 		// A read of the stop stream for a task that this process holds. The
-		// logger gets the correlationId that the holding keeps; a holding
-		// that the dispatcher adopted after a restart keeps none.
+		// logger gets the correlationId that the holding keeps; a new
+		// holding has none until handle writes it.
 		"recheckStops",
 		// A renewal for a task that this process does not hold; the subject and the payload.
 		"renewOrphan",
