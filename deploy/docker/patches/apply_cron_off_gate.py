@@ -6,7 +6,10 @@ operator renders and why each choice was made.
 
 Three edits:
 
-- the imports: the gate, and the skip ledger's ``record_skip`` and reason;
+- the imports: the gate, and the skip ledger's ``record_skip`` and reason,
+  and ``_cron_off_gate_store``: the job store this context scans or claims in
+  (``_current_cron_store``: a profile's own under a profile tick or
+  ``use_cron_store``), which decides whose profile-scoped ids apply;
 - in ``_get_due_jobs_locked``, before a job's ``enabled`` check and its
   evaluation: ``scan_job``. A yielded job is skipped *there*, before
   ``_evaluate_due_job`` stamps a ``pending_slot`` or a one-shot ``run_claim``:
@@ -47,6 +50,16 @@ IMPORT_PATCHED = (
     "from tools import cron_off_gate as _cron_off_gate\n"
     "from tools.cron_skip_ledger import SKIP_YIELDED as _CRON_OFF_GATE_REASON\n"
     "from tools.cron_skip_ledger import record_skip as _cron_off_gate_record_skip\n"
+    "\n"
+    "\n"
+    "def _cron_off_gate_store():\n"
+    "    # The job store this context scans or claims in, whose profile decides\n"
+    "    # which of the yield list's profile-scoped ids apply; None leaves the\n"
+    "    # gate to read HERMES_HOME.\n"
+    "    try:\n"
+    "        return _current_cron_store().jobs_file\n"
+    "    except Exception:\n"
+    "        return None\n"
 )
 
 SCAN = (
@@ -66,6 +79,7 @@ SCAN_PATCHED = (
     "                _ensure_aware,\n"
     "                lambda _job_id: _cron_off_gate_record_skip(\n"
     "                    _job_id, source=\"builtin\", reason=_CRON_OFF_GATE_REASON),\n"
+    "                store=_cron_off_gate_store(),\n"
     "            ):\n"
     "                continue\n"
     '            if not job.get("enabled", True):\n'
@@ -85,7 +99,7 @@ CLAIM_PATCHED = (
     "        # kube-agents patch: Hermes cron off-switch (#5625): a run now of a job\n"
     "        # whose built-in AgentSchedule runs it would run it twice. Every run-now\n"
     "        # path claims here. See tools/cron_off_gate.py.\n"
-    "        if _cron_off_gate.claim_refused(job):\n"
+    "        if _cron_off_gate.claim_refused(job, store=_cron_off_gate_store()):\n"
     "            return False\n"
     "        if is_terminal_job(job) and not _is_recoverable_error_job(job):\n"
     "            return False\n"

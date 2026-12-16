@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import tempfile
+import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -103,7 +104,9 @@ class ListTest(GateFixture):
                     json.dumps({"yield": ["a"], "mark": "a"}), json.dumps({"yield": [""]}),
                     json.dumps({"yield": ["x" * (gate.MAX_ID_LEN + 1)]}),
                     json.dumps({"yield": [f"j{i}" for i in range(gate.MAX_IDS + 1)]}),
-                    json.dumps({"version": 2, "yield": ["a"]}),
+                    json.dumps({"version": 3, "yield": ["a"]}),
+                    json.dumps({"version": 1, "yield": ["a"], "profiles": {}}),
+                    json.dumps({"yield": ["a"], "profiles": {"alice": {"yield": ["x"]}}}),
                     json.dumps({"yield": ["a"], "yield_by_profile": {"alice": ["x"]}})):
             with self.subTest(bad=bad[:50]):
                 gate._reset_for_tests()
@@ -381,6 +384,186 @@ class ClaimTest(GateFixture):
         self.assertIn(SKIP_YIELDED, SKIP_REASONS)
 
 
+class ProfilesTest(GateFixture):
+    """Version 2: a profile's ids apply to that profile's store alone."""
+
+    DOC = {"version": 2, "yield": ["builtin"], "mark": ["builtin"],
+           "profiles": {"alice": {"yield": ["report", "digest"], "mark": ["report"]},
+                        "bob": {"yield": ["other"], "mark": None}}}
+
+    def setUp(self):
+        super().setUp()
+        self.root = Path(self.tmp.name) / "data"
+
+    def home_env(self, home):
+        return {**self.env, gate.HOME_ENV: str(home)}
+
+    def store(self, profile=None):
+        home = self.root if profile is None else self.root / "profiles" / profile
+        return home / "cron" / "jobs.json"
+
+    def scan_in(self, raw, profile=None, **kw):
+        """One scan of ``raw`` as the store of ``profile`` (None: the front door's) is scanned."""
+        scan = Scan(raw)
+        recorded, evaluated = [], []
+        for job in [dict(j) for j in raw]:
+            if not gate.scan_job(job, scan, next_slot, aware, recorded.append, self.env, store=self.store(profile), **kw):
+                evaluated.append(job["id"])
+        return evaluated, recorded
+
+    def test_version_one_carries_no_profiles_and_reads_as_before(self):
+        self.write({"version": 1, "yield": ["a"], "mark": ["a", "b"]})
+        listed = gate.read_yield_list(self.env)
+        self.assertEqual((listed.state, listed.yield_ids, listed.mark_ids, dict(listed.profiles)),
+                         (gate.STATE_OK, frozenset({"a"}), frozenset({"a"}), {}))
+        self.assertEqual(listed.ids_for("alice"), gate.StoreIds(frozenset({"a"}), frozenset({"a"})))
+        self.assertEqual(listed.ids_for(None), listed.ids_for("alice"))
+
+    def test_version_two_reads_profiles(self):
+        self.write(self.DOC)
+        listed = gate.read_yield_list(self.env)
+        self.assertEqual(listed.state, gate.STATE_OK)
+        self.assertEqual(listed.ids_for(None), gate.StoreIds(frozenset({"builtin"}), frozenset({"builtin"})))
+        self.assertEqual(listed.ids_for("alice"), gate.StoreIds(frozenset({"builtin", "report", "digest"}),
+                                                                frozenset({"builtin", "report"})))
+        self.assertEqual(listed.ids_for("bob"), gate.StoreIds(frozenset({"builtin", "other"}), frozenset({"builtin"})))
+        self.assertEqual(listed.ids_for("carol"), listed.ids_for(None))
+        with self.assertRaises(TypeError):
+            listed.profiles["eve"] = gate.StoreIds()  # read-only
+
+    def test_version_two_without_profiles_or_with_null_reads(self):
+        for doc in ({"version": 2, "yield": ["a"]}, {"version": 2, "yield": ["a"], "profiles": None},
+                    {"version": 2, "yield": ["a"], "profiles": {"alice": {}}},
+                    {"version": 2, "yield": ["a"], "profiles": {"alice": {"yield": None, "mark": None}}}):
+            with self.subTest(doc=doc):
+                gate._reset_for_tests()
+                self.write(doc)
+                listed = gate.read_yield_list(self.env)
+                self.assertEqual((listed.state, listed.ids_for("alice").yield_ids), (gate.STATE_OK, frozenset({"a"})))
+
+    def test_a_profiles_mark_is_kept_within_its_own_yield(self):
+        self.write({"version": 2, "yield": ["top"], "profiles": {
+            "alice": {"yield": ["a"], "mark": ["a", "b", "top"]}, "bob": {"yield": ["b"], "mark": []}}})
+        listed = gate.read_yield_list(self.env)
+        self.assertEqual(listed.profiles["alice"].mark_ids, frozenset({"a"}))
+        self.assertEqual(listed.ids_for("alice").mark_ids, frozenset({"a"}))  # not b (bob's), not top (unmarked)
+        self.assertEqual(listed.ids_for("bob").mark_ids, frozenset())
+
+    def test_a_bad_profiles_entry_makes_the_whole_list_unreadable(self):
+        good = {"yield": ["report"], "mark": ["report"]}
+        many = [f"j{i}" for i in range(gate.MAX_IDS // 2 + 1)]
+        for profiles in ({"Alice": good}, {"al.ice": good}, {"-alice": good}, {"alice-": good}, {"": good},
+                         {"a" * (gate.MAX_PROFILE_NAME_LEN + 1): good}, {"alice\n": good}, {"al ice": good},
+                         {"alice": None}, {"alice": ["report"]}, {"alice": "report"},
+                         {"alice": {**good, "sweeps": {}}}, {"alice": {**good, "profiles": {}}},
+                         {"alice": {"yield": "report"}}, {"alice": {"yield": [3]}}, {"alice": {"yield": [""]}},
+                         {"alice": {"yield": ["x" * (gate.MAX_ID_LEN + 1)]}},
+                         {"alice": {"yield": [f"j{i}" for i in range(gate.MAX_IDS + 1)]}},
+                         {"alice": {"yield": many}, "bob": {"yield": many}},
+                         {"alice": {"yield": ["a"], "mark": many}, "bob": {"yield": ["b"], "mark": many}},
+                         {f"p{i}": {} for i in range(gate.MAX_PROFILES + 1)},
+                         ["alice"], "alice"):
+            with self.subTest(profiles=str(profiles)[:60]):
+                gate._reset_for_tests()
+                self.write({"version": 2, "yield": ["builtin"], "profiles": profiles})
+                with self.assertLogs(gate.logger, logging.WARNING):
+                    listed = gate.read_yield_list(self.env)
+                self.assertEqual(listed.state, gate.STATE_UNREADABLE)
+                # Never partly applied: the top-level ids don't yield either.
+                self.assertEqual(self.scan_in([recurring("builtin"), recurring("report")], "alice")[0], ["builtin", "report"])
+
+    def test_the_bounds_hold_at_the_limit(self):
+        half = [f"j{i}" for i in range(gate.MAX_IDS // 2)]
+        self.write({"version": 2, "profiles": {**{f"p{i}": {} for i in range(gate.MAX_PROFILES - 2)},
+                                               "alice": {"yield": half, "mark": half}, "bob": {"yield": half},
+                                               "a" * gate.MAX_PROFILE_NAME_LEN: {}}})
+        self.assertEqual(gate.read_yield_list(self.env).state, gate.STATE_UNREADABLE)  # MAX_PROFILES + 1
+        gate._reset_for_tests()
+        self.write({"version": 2, "profiles": {**{f"p{i}": {} for i in range(gate.MAX_PROFILES - 3)},
+                                               "alice": {"yield": half, "mark": half}, "bob": {"yield": half},
+                                               "a" * gate.MAX_PROFILE_NAME_LEN: {}}})
+        self.assertEqual(gate.read_yield_list(self.env).state, gate.STATE_OK)
+
+    def test_other_versions_are_unreadable(self):
+        for version in (0, 3, "2", None, [2], {"v": 2}):
+            with self.subTest(version=version):
+                gate._reset_for_tests()
+                self.write({"version": version, "yield": ["a"]})
+                with self.assertLogs(gate.logger, logging.WARNING):
+                    self.assertEqual(gate.read_yield_list(self.env).state, gate.STATE_UNREADABLE)
+
+    def test_a_profiles_ids_yield_only_in_its_own_store(self):
+        self.write(self.DOC)
+        raw = [recurring("builtin"), recurring("report"), recurring("other"), recurring("plain")]
+        self.assertEqual(self.scan_in([dict(j) for j in raw], "alice"), (["other", "plain"], ["builtin", "report"]))
+        self.assertEqual(self.scan_in([dict(j) for j in raw], "bob"), (["report", "plain"], ["builtin", "other"]))
+        self.assertEqual(self.scan_in([dict(j) for j in raw], "carol"), (["report", "other", "plain"], ["builtin"]))
+
+    def test_the_front_door_takes_no_profile_entries(self):
+        self.write(self.DOC)
+        raw = [recurring("builtin"), recurring("report"), recurring("other")]
+        self.assertEqual(self.scan_in(raw), (["report", "other"], ["builtin"]))
+        self.assertFalse(gate.claim_refused({"id": "report"}, self.env, store=self.store()))
+        self.assertTrue(gate.claim_refused({"id": "builtin"}, self.env, store=self.store()))
+
+    def test_the_same_id_in_two_profiles_yields_only_where_listed(self):
+        self.write({"version": 2, "profiles": {"alice": {"yield": ["report"]}, "bob": {"yield": []}}})
+        self.assertEqual(self.scan_in([recurring("report")], "alice")[0], [])
+        self.assertEqual(self.scan_in([recurring("report")], "bob")[0], ["report"])
+        with self.assertLogs(gate.logger, logging.INFO):
+            self.assertTrue(gate.claim_refused({"id": "report"}, self.env, store=self.store("alice")))
+        self.assertFalse(gate.claim_refused({"id": "report"}, self.env, store=self.store("bob")))
+
+    def test_without_a_store_the_process_home_decides(self):
+        self.write(self.DOC)
+        alice = self.home_env(self.root / "profiles" / "alice")
+        self.assertTrue(gate.claim_refused({"id": "report"}, alice))
+        self.assertFalse(gate.claim_refused({"id": "report"}, self.home_env(self.root / "profiles" / "bob")))
+        self.assertFalse(gate.claim_refused({"id": "report"}, self.home_env(self.root)))
+        self.assertFalse(gate.claim_refused({"id": "report"}, self.env))  # no HERMES_HOME
+        evaluated = [j["id"] for j in self.scan([recurring("report"), recurring("builtin")], env=alice)[0]]
+        self.assertEqual(evaluated, [])
+
+    def test_the_store_wins_over_the_process_home(self):
+        self.write(self.DOC)
+        alice = self.home_env(self.root / "profiles" / "alice")
+        self.assertFalse(gate.claim_refused({"id": "report"}, alice, store=self.store()))
+        self.assertFalse(gate.claim_refused({"id": "report"}, alice, store=self.store("bob")))
+
+    def test_a_mark_is_lifted_only_where_its_profile_no_longer_marks_it(self):
+        self.write(self.DOC)
+        marked = recurring("report", **MARK, **{gate.MARK_PRIOR_FIELD: True})
+        raw = [dict(marked)]
+        self.assertEqual(self.scan_in(raw, "alice")[0], [])
+        self.assertEqual({k: raw[0][k] for k in MARK}, MARK)  # alice marks it: held
+        for profile in (None, "bob"):
+            with self.subTest(profile=profile):
+                raw = [dict(marked)]
+                with self.assertLogs(gate.logger, logging.WARNING):
+                    self.assertEqual(self.scan_in(raw, profile)[0], ["report"])
+                self.assertIs(raw[0]["enabled"], True)
+                self.assertNotIn(gate.MARK_FIELD, raw[0])
+
+    def test_a_profiles_mark_puts_a_triggered_job_back_off_in_its_store(self):
+        self.write(self.DOC)
+        raw = [recurring("report", **{**MARK, "enabled": True}, manual_run_at="t")]
+        self.assertEqual(self.scan_in(raw, "alice")[0], [])
+        self.assertIs(raw[0]["enabled"], False)
+
+    def test_profile_for_home_and_store(self):
+        root = "/opt/data"
+        for home, want in ((f"{root}/profiles/alice", "alice"), (f"{root}/profiles/alice/", "alice"),
+                           (f"{root}/profiles/./alice", "alice"), (Path(root) / "profiles" / "a-1", "a-1"),
+                           (root, None), (f"{root}/profiles", None), (f"{root}/profiles/Alice", None),
+                           (f"{root}/profiles/al.ice", None), (f"{root}/profiles/{'a' * 64}", None),
+                           (f"{root}/other/alice", None), ("", None), (None, None), (3, None)):
+            with self.subTest(home=home):
+                self.assertEqual(gate.profile_for_home(home), want)
+        self.assertEqual(gate.profile_for_store(f"{root}/profiles/alice/cron/jobs.json"), "alice")
+        self.assertIsNone(gate.profile_for_store(f"{root}/cron/jobs.json"))
+        self.assertIsNone(gate.profile_for_store(None))
+
+
 # The excerpt of cron/jobs.py (v2026.9.14) the three anchors sit in.
 JOBS = (
     "from utils import atomic_replace, atomic_write_text\n"
@@ -422,6 +605,7 @@ class ApplierTest(unittest.TestCase):
         (self.root / "cron").mkdir()
         (self.root / RELATIVE).write_text(JOBS, encoding="utf-8")
         self.listing = self.root / "yield.json"
+        self.store = self.root / "cron" / "jobs.json"
 
     def read(self):
         return (self.root / RELATIVE).read_text(encoding="utf-8")
@@ -431,12 +615,12 @@ class ApplierTest(unittest.TestCase):
 
         class _Gate:
             @staticmethod
-            def scan_job(job, scan, next_run, ensure_aware, record):
-                return gate.scan_job(job, scan, next_run, ensure_aware, record, env)
+            def scan_job(job, scan, next_run, ensure_aware, record, store=None):
+                return gate.scan_job(job, scan, next_run, ensure_aware, record, env, store=store)
 
             @staticmethod
-            def claim_refused(job):
-                return gate.claim_refused(job, env)
+            def claim_refused(job, store=None):
+                return gate.claim_refused(job, env, store=store)
 
         namespace = {
             "STORE": {j["id"]: j for j in raw},
@@ -450,6 +634,7 @@ class ApplierTest(unittest.TestCase):
             "_cron_off_gate": _Gate,
             "_CRON_OFF_GATE_REASON": SKIP_YIELDED,
             "_cron_off_gate_record_skip": lambda job_id, **kw: recorded.append((job_id, kw)),
+            "_current_cron_store": lambda: types.SimpleNamespace(jobs_file=self.store),
         }
         body = source.split("from tools.cron_skip_ledger import record_skip as _cron_off_gate_record_skip\n", 1)[-1]
         if body == source:
@@ -476,6 +661,36 @@ class ApplierTest(unittest.TestCase):
         self.assertIs(raw[2]["enabled"], True)
         self.assertFalse(namespace["claim_job_for_fire"]("yields"))
         self.assertTrue(namespace["claim_job_for_fire"]("keeps"))
+
+    def test_the_patched_scan_and_claim_scope_profile_ids_to_the_store(self):
+        apply(self.root)
+        source = self.read()
+        self.listing.write_text(json.dumps({"version": 2, "profiles": {"alice": {"yield": ["report"]}}}), encoding="utf-8")
+        env = {gate.SWITCH_ENV: gate.SWITCH_OFF, gate.YIELD_FILE_ENV: str(self.listing)}
+        for profile, due, claimable in (("alice", [], False), ("bob", ["report"], True), (None, ["report"], True)):
+            with self.subTest(profile=profile):
+                gate._reset_for_tests()
+                home = self.root if profile is None else self.root / "profiles" / profile
+                self.store = home / "cron" / "jobs.json"
+                namespace, _ = self.load(source, env, [recurring("report")])
+                self.assertEqual(namespace["_get_due_jobs_locked"](), due)
+                self.assertIs(namespace["claim_job_for_fire"]("report"), claimable)
+
+    def test_a_store_that_cant_be_resolved_leaves_the_process_home(self):
+        apply(self.root)
+        source = self.read()
+        self.listing.write_text(json.dumps({"version": 2, "profiles": {"alice": {"yield": ["report"]}}}), encoding="utf-8")
+        env = {gate.SWITCH_ENV: gate.SWITCH_OFF, gate.YIELD_FILE_ENV: str(self.listing),
+               gate.HOME_ENV: str(self.root / "profiles" / "alice")}
+        namespace, _ = self.load(source, env, [recurring("report")])
+
+        def broken():
+            raise RuntimeError("no store")
+
+        namespace["_current_cron_store"] = broken
+        self.assertIsNone(namespace["_cron_off_gate_store"]())
+        self.assertEqual(namespace["_get_due_jobs_locked"](), [])
+        self.assertFalse(namespace["claim_job_for_fire"]("report"))
 
     def test_unused_the_patched_scan_is_upstreams(self):
         apply(self.root)

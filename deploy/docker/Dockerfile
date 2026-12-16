@@ -1100,7 +1100,7 @@ COPY deploy/docker/patches/apply_cron_off_gate.py \
 RUN /opt/hermes/.venv/bin/python3 /tmp/cron-off-gate/apply_cron_off_gate.py /opt/hermes && \
     grep -q "from tools import cron_off_gate as _cron_off_gate" /opt/hermes/cron/jobs.py && \
     grep -q "if _cron_off_gate.scan_job(" /opt/hermes/cron/jobs.py && \
-    grep -q "if _cron_off_gate.claim_refused(job):" /opt/hermes/cron/jobs.py && \
+    grep -q "if _cron_off_gate.claim_refused(job, store=_cron_off_gate_store()):" /opt/hermes/cron/jobs.py && \
     cd /opt/hermes && /opt/hermes/.venv/bin/python3 /tmp/cron-off-gate/verify_cron_off_gate.py && \
     rm -rf /tmp/cron-off-gate
 

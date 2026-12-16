@@ -11,7 +11,9 @@ platform agent container gets ``KUBE_AGENTS_HERMES_CRON=off`` and
 ``KUBE_AGENTS_HERMES_CRON_YIELD_FILE``, the path of a JSON document mounted
 read-only from the ``<agent>-hermes-cron-yield`` ConfigMap::
 
-    {"yield": ["compliance-audit", ...], "mark": ["compliance-audit", ...]}
+    {"version": 2,
+     "yield": ["compliance-audit", ...], "mark": ["compliance-audit", ...],
+     "profiles": {"alice": {"yield": ["nightly-report"], "mark": []}}}
 
 ``yield`` names the jobs whose replacement runs; ``mark`` is the subset the
 entrypoint also turns off persistently (``hermes_cron_yield_mark.py``), so a
@@ -20,6 +22,17 @@ optional (1). ``sweeps`` is optional: a job id to the names of its sweeps
 that stand down, for a job whose work moves piece by piece (read by that
 job's own script through ``sweeps_standing_down``; the scan ignores it).
 Everything else keeps running on Hermes cron: no job runs nowhere.
+
+**Which store an id applies to.** The top-level ``yield`` and ``mark`` are the
+image's built-in jobs and apply to every Hermes cron store: the front door's
+``$HERMES_HOME/cron/jobs.json`` and each ``profiles/<name>/cron/jobs.json``.
+A person's jobs, migrated onto AgentSchedules, have ids that are only unique
+within their profile, so version 2 adds ``profiles``: a profile's ``yield``
+and ``mark`` apply only to that profile's store, never to the front door's or
+another profile's (``YieldList.ids_for``). The store comes from the path Hermes
+resolved for it (``profile_for_store``); one that doesn't map to a profile
+takes the top-level ids alone, so a scoped job there runs. Version 1 has no
+``profiles`` key.
 
 **What the due scan does** (``scan_job``, called by ``cron/jobs.py``'s
 ``_get_due_jobs_locked`` for each job before it is evaluated). A yielded job is
@@ -120,11 +133,47 @@ MAX_FILE_BYTES = 256 * 1024
 #: name the job's script doesn't know matches nothing there, so a newer
 #: operator naming a sweep an older image lacks leaves the list readable.
 SWEEP_NAME = re.compile(r"[a-z][a-z0-9_]{0,62}")
-#: The document's keys and the one version this module applies.
+#: The document's keys by version, and the versions this module applies.
+#: Version 1 is what the operator first rendered (and reads as 1 with no
+#: ``version``); version 2 adds ``profiles``.
 KNOWN_KEYS = frozenset({"version", "yield", "mark", "sweeps"})
 SUPPORTED_VERSION = 1
+PROFILES_VERSION = 2
+PROFILES_KEY = "profiles"
+KNOWN_KEYS_BY_VERSION = MappingProxyType({
+    SUPPORTED_VERSION: KNOWN_KEYS,
+    PROFILES_VERSION: KNOWN_KEYS | {PROFILES_KEY},
+})
+#: The keys of one profile's entry under ``profiles``.
+PROFILE_KEYS = frozenset({"yield", "mark"})
+#: A profile key: an AgentProfile name, which the CRD holds to a dot-free
+#: DNS-1123 label (the metadata.name rule on AgentProfile in
+#: k8s-operator/api/v1alpha1/agentprofile_types.go, rechecked by
+#: isDNS1123LabelToken in k8s-operator/internal/controller/agentprofile_identities.go),
+#: at most 63 characters (validation.DNS1123LabelMaxLength). The CRD's tighter
+#: per-tier length rule and reserved names are the operator's to apply.
+PROFILE_NAME = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?")
+MAX_PROFILE_NAME_LEN = 63
+#: At most this many profiles, and at most MAX_IDS ids under ``yield`` (and
+#: under ``mark``) across all of them together.
+MAX_PROFILES = 256
+#: Where Hermes keeps a named profile's home, under the root home
+#: ($HERMES_HOME/profiles/<name>), and the store under a home.
+PROFILES_DIR = "profiles"
+HOME_ENV = "HERMES_HOME"
 #: Recurring schedule kinds, whose next slot the scan moves a yielded job to.
 RECURRING_KINDS = frozenset({"cron", "interval"})
+
+
+@dataclass(frozen=True)
+class StoreIds:
+    """The ids that yield, and the subset marked, for one store (or one profile's entry)."""
+
+    yield_ids: frozenset = field(default_factory=frozenset)
+    mark_ids: frozenset = field(default_factory=frozenset)
+
+
+_NO_IDS = StoreIds()
 
 
 @dataclass(frozen=True)
@@ -132,6 +181,7 @@ class YieldList:
     """What the operator's file says, and whether it could be read."""
 
     state: str
+    #: The top-level ids: they apply to every store.
     yield_ids: frozenset = field(default_factory=frozenset)
     mark_ids: frozenset = field(default_factory=frozenset)
     error: str = ""
@@ -139,10 +189,72 @@ class YieldList:
     #: split, such as github-repo-watcher's, yields sweep by sweep). Read by the
     #: job's own script through this reader; the scan never skips a job for it.
     sweeps: Mapping[str, frozenset] = field(default_factory=lambda: MappingProxyType({}))
+    #: Profile name to the ids that apply to that profile's store only
+    #: (version 2). Use ``ids_for`` rather than reading it directly.
+    profiles: Mapping[str, StoreIds] = field(default_factory=lambda: MappingProxyType({}))
 
     @property
     def active(self) -> bool:
         return self.state == STATE_OK
+
+    def ids_for(self, profile: Optional[str]) -> StoreIds:
+        """The ids that yield and are marked in the store of ``profile``.
+
+        ``None`` is the front door's store, or one that doesn't map to a
+        profile: the top-level ids alone. A profile's store takes the
+        top-level ids and its own entry's, never another profile's. Empty
+        when the list isn't active; a caller tells unreadable apart by state.
+        """
+        if not self.active:
+            return _NO_IDS
+        scoped = self.profiles.get(profile) if isinstance(profile, str) else None
+        if scoped is None:
+            return StoreIds(self.yield_ids, self.mark_ids)
+        return StoreIds(self.yield_ids | scoped.yield_ids, self.mark_ids | scoped.mark_ids)
+
+
+def profile_for_home(home: Any) -> Optional[str]:
+    """The profile whose home ``home`` is ($HERMES_HOME/profiles/<name>), or None.
+
+    None for the front door's home, an empty value, or a directory under
+    ``profiles`` whose name no AgentProfile could carry: such a store takes
+    the top-level ids alone, so a profile-scoped job there runs rather than
+    yielding to a schedule that isn't its own. The path is not resolved: a
+    symlink is not followed to some other name. Never raises.
+    """
+    try:
+        if not home:
+            return None
+        path = os.path.normpath(os.fspath(home))
+        parent, name = os.path.split(path)
+        if os.path.basename(parent) != PROFILES_DIR:
+            return None
+        if len(name) > MAX_PROFILE_NAME_LEN or not PROFILE_NAME.fullmatch(name):
+            return None
+        return name
+    except Exception:
+        return None
+
+
+def profile_for_store(store: Any) -> Optional[str]:
+    """The profile whose store ``store`` is (<home>/cron/jobs.json), or None. Never raises."""
+    try:
+        if not store:
+            return None
+        return profile_for_home(os.path.dirname(os.path.dirname(os.path.normpath(os.fspath(store)))))
+    except Exception:
+        return None
+
+
+def _process_profile(store: Any, environ: Optional[Mapping[str, str]]) -> Optional[str]:
+    """The profile of the store being scanned or claimed: from the store's own path
+    when the caller has it (cron/jobs.py passes the one it resolved), else from
+    this process's ``HERMES_HOME`` (a profile tick is a process homed at its
+    profile). Never raises."""
+    if store:
+        return profile_for_store(store)
+    env = os.environ if environ is None else environ
+    return profile_for_home(env.get(HOME_ENV, ""))
 
 
 _INACTIVE = YieldList(STATE_INACTIVE)
@@ -191,6 +303,34 @@ def _sweeps(value: Any) -> Mapping[str, frozenset]:
     return MappingProxyType(out)
 
 
+def _profiles(value: Any) -> Mapping[str, StoreIds]:
+    if value is None:  # as the lists: Go writes a nil map as null
+        return MappingProxyType({})
+    if not isinstance(value, dict):
+        raise ValueError("profiles is not an object")
+    if len(value) > MAX_PROFILES:
+        raise ValueError(f"profiles names more than {MAX_PROFILES} profiles")
+    out = {}
+    yields = marks = 0
+    for name, entry in value.items():
+        if not isinstance(name, str) or len(name) > MAX_PROFILE_NAME_LEN or not PROFILE_NAME.fullmatch(name):
+            raise ValueError(f"profiles has a key that is not a profile name: {str(name)[:40]!r}")
+        if not isinstance(entry, dict):
+            raise ValueError(f"profiles[{name}] is not an object")
+        unknown = sorted(set(entry) - PROFILE_KEYS)
+        if unknown:
+            raise ValueError(f"profiles[{name}] has unknown key(s) {', '.join(map(str, unknown))[:200]}")
+        yield_ids = _ids(entry.get("yield"), f"profiles[{name}].yield")
+        mark_ids = _ids(entry.get("mark", []), f"profiles[{name}].mark")
+        yields += len(yield_ids)
+        marks += len(mark_ids)
+        if yields > MAX_IDS or marks > MAX_IDS:
+            raise ValueError(f"profiles hold more than {MAX_IDS} ids together")
+        # A profile's mark outside its own yield list is not honoured, as at the top level.
+        out[name] = StoreIds(yield_ids, mark_ids & yield_ids)
+    return MappingProxyType(out)
+
+
 def sweeps_standing_down(job_id: str, environ: Optional[Mapping[str, str]] = None) -> frozenset:
     """The sweeps of ``job_id`` the operator's readable list stands down; empty
     otherwise (no list, unreadable, or none named), so the job runs them all.
@@ -208,28 +348,39 @@ def parse_yield_document(raw: bytes) -> YieldList:
     """Parse the file's bytes. ``mark`` is optional and kept within ``yield``.
 
     ``version`` is optional and reads as 1 when absent (the operator's first
-    rendering carries none). A later version, or any key this module doesn't
-    know, is a list it can't apply correctly (piece 3's adopted jobs are scoped
-    by profile, for one): it reads as unreadable, so the gauge flags it, rather
-    than as a list that silently skips the wrong jobs or none.
+    rendering carries none). Version 2 adds ``profiles``: each a profile name
+    (an AgentProfile name) to an object of ``yield`` and ``mark`` alone, its
+    ``mark`` kept within its own ``yield``. Any other version, any key this
+    module doesn't know for the version (``profiles`` in a version 1 document
+    included), or a profile entry of the wrong shape, is a list it can't apply
+    correctly: the whole document reads as unreadable, so the gauge flags it,
+    rather than as a list that silently skips the wrong jobs or none, or one
+    applied in part.
     """
     try:
         doc = json.loads(raw.decode("utf-8"))
         if not isinstance(doc, dict):
             raise ValueError("the document is not an object")
-        unknown = sorted(set(doc) - KNOWN_KEYS)
+        version = doc.get("version", SUPPORTED_VERSION)
+        try:
+            # Compared by equality, as version 1 always was.
+            known = KNOWN_KEYS_BY_VERSION.get(version)
+        except TypeError:  # unhashable: a list or an object
+            known = None
+        if known is None:
+            raise ValueError(f"version {str(version)[:20]} is not one of {', '.join(map(str, KNOWN_KEYS_BY_VERSION))}")
+        unknown = sorted(set(doc) - known)
         if unknown:
-            raise ValueError(f"unknown key(s) {', '.join(unknown)[:200]}")
-        if doc.get("version", SUPPORTED_VERSION) != SUPPORTED_VERSION:
-            raise ValueError(f"version {str(doc.get('version'))[:20]} is not {SUPPORTED_VERSION}")
+            raise ValueError(f"unknown key(s) {', '.join(unknown)[:200]} for version {version}")
         yield_ids = _ids(doc.get("yield"), "yield")
         mark_ids = _ids(doc.get("mark", []), "mark")
         sweeps = _sweeps(doc.get("sweeps"))
+        profiles = _profiles(doc.get(PROFILES_KEY))
     except (ValueError, UnicodeDecodeError) as exc:
         return YieldList(STATE_UNREADABLE, error=str(exc))
     # A mark outside the yield list would turn off a job that is not yielding:
     # the operator never renders one, and one in the file is not honoured.
-    return YieldList(STATE_OK, yield_ids, mark_ids & yield_ids, sweeps=sweeps)
+    return YieldList(STATE_OK, yield_ids, mark_ids & yield_ids, sweeps=sweeps, profiles=profiles)
 
 
 def read_yield_list(environ: Optional[Mapping[str, str]] = None) -> YieldList:
@@ -288,10 +439,10 @@ def read_yield_list(environ: Optional[Mapping[str, str]] = None) -> YieldList:
     return result
 
 
-def _log_yielding_once(job_id: str, listed: YieldList) -> None:
+def _log_yielding_once(job_id: str, profile: Optional[str], listed: YieldList) -> None:
     with _lock:
-        first = _logged.get(job_id) is not listed
-        _logged[job_id] = listed
+        first = _logged.get((profile, job_id)) is not listed
+        _logged[(profile, job_id)] = listed
     if first:
         logger.info(
             "Hermes cron off-switch: job %s yields to its built-in AgentSchedule; "
@@ -300,12 +451,15 @@ def _log_yielding_once(job_id: str, listed: YieldList) -> None:
         )
 
 
-def yielded(job: Any, environ: Optional[Mapping[str, str]] = None) -> bool:
-    """Whether the operator's list names this job. Never raises."""
+def yielded(job: Any, environ: Optional[Mapping[str, str]] = None, store: Any = None) -> bool:
+    """Whether the operator's list names this job for its store (``store``, the
+    path of the job store it is in; else this process's home). Never raises."""
     try:
         listed = read_yield_list(environ)
         job_id = job.get("id") if isinstance(job, dict) else None
-        return listed.active and isinstance(job_id, str) and job_id in listed.yield_ids
+        if not listed.active or not isinstance(job_id, str):
+            return False
+        return job_id in listed.ids_for(_process_profile(store, environ)).yield_ids
     except Exception:
         return False
 
@@ -317,8 +471,13 @@ def scan_job(
     ensure_aware: Callable[[datetime], datetime],
     record: Callable[[str], Any],
     environ: Optional[Mapping[str, str]] = None,
+    store: Any = None,
 ) -> bool:
     """Called by ``cron/jobs.py``'s due scan for each job before it is evaluated.
+
+    ``store`` is the path of the job store being scanned, which decides the
+    profile whose ids apply (``YieldList.ids_for``); without it, this process's
+    ``HERMES_HOME`` does.
 
     A job carrying our mark that the readable list no longer marks is turned
     back on first (``_reenable_unmarked``) and then evaluated as usual.
@@ -339,11 +498,13 @@ def scan_job(
         job_id = job.get("id") if isinstance(job, dict) else None
         if not listed.active or not isinstance(job_id, str):
             return False
-        if job_id not in listed.yield_ids:
-            if job.get(MARK_FIELD) == MARK_VALUE and job_id not in listed.mark_ids:
+        profile = _process_profile(store, environ)
+        ids = listed.ids_for(profile)
+        if job_id not in ids.yield_ids:
+            if job.get(MARK_FIELD) == MARK_VALUE and job_id not in ids.mark_ids:
                 _reenable_unmarked(job, scan, next_run)
             return False
-        _log_yielding_once(job_id, listed)
+        _log_yielding_once(job_id, profile, listed)
         raw = scan.find(job_id)
         if raw is None:
             return True
@@ -358,7 +519,7 @@ def scan_job(
             if raw.get(stamp) is not None:
                 raw.pop(stamp, None)
                 scan.needs_save = True
-        if job_id in listed.mark_ids and raw.get(MARK_FIELD) == MARK_VALUE and raw.get("enabled") is not False:
+        if job_id in ids.mark_ids and raw.get(MARK_FIELD) == MARK_VALUE and raw.get("enabled") is not False:
             raw["enabled"] = False
             scan.needs_save = True
         if (job.get("schedule") or {}).get("kind") not in RECURRING_KINDS:
@@ -426,11 +587,12 @@ def _reenable_unmarked(job: dict, scan: Any, next_run: Callable[[dict], Optional
     )
 
 
-def claim_refused(job: Any, environ: Optional[Mapping[str, str]] = None) -> bool:
+def claim_refused(job: Any, environ: Optional[Mapping[str, str]] = None, store: Any = None) -> bool:
     """Whether ``claim_job_for_fire`` refuses this job: a run now, manual or by
-    callback, of a job the operator's list yields would run beside its built-in
-    AgentSchedule. Never raises."""
-    if not yielded(job, environ):
+    callback, of a job the operator's list yields for its store (``store``, as
+    ``scan_job`` takes it) would run beside its built-in AgentSchedule. Never
+    raises."""
+    if not yielded(job, environ, store):
         return False
     logger.info(
         "Hermes cron off-switch: refused to run job %s now; its built-in AgentSchedule runs it "

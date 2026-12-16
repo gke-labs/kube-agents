@@ -13,6 +13,12 @@ ticks, so it sees what a second scan does with what the first left behind:
 - a job our mark turned off that a readable list no longer marks is turned
   back on, its mark dropped and its next run in the future, unless it was off
   before the mark; with an unreadable list it stays off;
+- a profile's ids (version 2) yield in that profile's store alone: with
+  ``HERMES_HOME`` at the profile, as a profile tick runs, the job is skipped,
+  kept off by its profile's mark and refused at the claim; the same id in the
+  front door's store runs and is claimed; ``use_cron_store`` onto the
+  profile's store refuses it from the front door's process, so the store, not
+  the process, decides;
 - without the switch the yielded job runs.
 """
 
@@ -110,6 +116,47 @@ def main(root: Path) -> None:
         if record(held).get("enabled") is not False:
             problems.append("an unreadable list turned a marked job back on")
 
+        # Version 2: a person's job, migrated from profile alice, yields in
+        # alice's store only. The same id in the front door's store runs.
+        front_home = Path(tmp)
+        alice_home = front_home / "profiles" / "alice"
+        (alice_home / "cron").mkdir(parents=True)
+        shared = make("shared")
+        os.environ["HERMES_HOME"] = str(alice_home)
+        try:
+            in_alice = make("shared", **MARK)
+            store = jobs.load_jobs()
+            for job in store:
+                if job["id"] == in_alice:
+                    job["id"] = shared
+            jobs.save_jobs(store)
+            if not (alice_home / "cron" / "jobs.json").is_file():
+                problems.append("the profile's job was not written to the profile's store")
+            switch({"version": 2, "profiles": {"alice": {"yield": [shared], "mark": [shared]}}})
+            submitted.clear()
+            skipped.clear()
+            scheduler.tick(verbose=False, sync=True)
+            if shared in submitted:
+                problems.append("a job its profile yields was submitted in that profile's store")
+            if skipped != [(shared, "yielded")]:
+                problems.append(f"the profile's store recorded {skipped!r}, want one ('{shared}', 'yielded')")
+            if record(shared).get("enabled") is not False or record(shared).get("disabled_by") != MARK["disabled_by"]:
+                problems.append(f"a job its profile marks lost its mark in that profile's store: {record(shared)!r}")
+            if jobs.claim_job_for_fire(shared, manual=True):
+                problems.append("claim_job_for_fire did not refuse a job its profile yields")
+        finally:
+            os.environ["HERMES_HOME"] = str(front_home)
+        submitted.clear()
+        skipped.clear()
+        scheduler.tick(verbose=False, sync=True)
+        if shared not in submitted:
+            problems.append("the front door's job with a profile-yielded id was not submitted")
+        if any(job_id == shared for job_id, _ in skipped):
+            problems.append("the front door's job with a profile-yielded id was recorded as yielded")
+        with jobs.use_cron_store(alice_home):
+            if jobs.claim_job_for_fire(shared, manual=True):
+                problems.append("use_cron_store onto the profile's store did not refuse the job its profile yields")
+
         submitted.clear()
         for key in (cron_off_gate.SWITCH_ENV, cron_off_gate.YIELD_FILE_ENV):
             os.environ.pop(key, None)
@@ -126,7 +173,8 @@ def main(root: Path) -> None:
     if problems:
         raise SystemExit("verify_cron_off_gate:\n" + "\n".join(problems))
     print("verify_cron_off_gate: ok (yielded job never submitted, recorded once, no pending slot, "
-          "refused at the claim; an unmarked job turned back on, not on an unreadable list)")
+          "refused at the claim; an unmarked job turned back on, not on an unreadable list; "
+          "a profile's ids yield in its own store only)")
 
 
 if __name__ == "__main__":
