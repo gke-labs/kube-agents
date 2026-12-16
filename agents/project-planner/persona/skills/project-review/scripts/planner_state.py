@@ -652,7 +652,7 @@ NO_FRONTMATTER = "no-frontmatter"   # the curator skips it too
 UNREADABLE = "unreadable"           # it has frontmatter the review couldn't load: maybe a record the curator reads
 
 
-def record_meta(text: str | None) -> dict | str:
+def record_meta(text: str | None, strict: bool = False) -> dict | str:
     """A record file's frontmatter as the curator's ParseRecord finds it
     (a2a/memory/types.go: a leading BOM dropped, `---` and a newline first,
     the frontmatter up to the next newline-`---`), else NO_FRONTMATTER or UNREADABLE."""
@@ -666,7 +666,27 @@ def record_meta(text: str | None) -> dict | str:
     if end < 0:
         return NO_FRONTMATTER
     meta = load_mapping(rest[:end])
-    return as_curator_keys(meta) if meta is not None else UNREADABLE
+    if meta is None:
+        return UNREADABLE
+    if strict and record_keys_merge(meta):
+        return MERGED
+    return as_curator_keys(meta)
+
+
+def _frontmatter_head(text: str) -> str:
+    """The frontmatter record_meta loads, as text ("" when there's none)."""
+    trimmed = text[1:] if text.startswith("\ufeff") else text
+    return trimmed[4:].split("\n---", 1)[0] if trimmed.startswith("---") else ""
+
+
+MERGED = "merged"  # two spellings of a mapping field, which the curator's JSON decode merges and the review doesn't
+_MAPPING_FIELDS = ("scope", "guard", "evidence")
+
+
+def record_keys_merge(meta: dict) -> bool:
+    """Whether two top-level keys fold to one of RecordMeta's mapping fields (Scope and scope)."""
+    folded = [go_fold(key) for key in meta]
+    return any(folded.count(name) > 1 for name in _MAPPING_FIELDS)
 
 
 # RecordMeta's json tags (a2a/memory/types.go; a test holds the two equal).
@@ -843,7 +863,10 @@ def record_roots(git: Git) -> tuple[list[str], bool]:
     if text is not None and intent is None and text.strip():
         # The curator falls back to knowledge on a file it can't read too; this one may be one it can.
         return ["knowledge"], True
-    paths = intent.get("paths") if intent else None
+    # intentRootsFromYAML's struct field has no json tag, so its JSON decode takes any case of "paths",
+    # the last spelling in byte order winning.
+    spellings = sorted((key for key in (intent or {}) if go_fold(key) == "paths"), key=lambda key: key.encode("utf-8", "surrogatepass"))
+    paths = intent[spellings[-1]] if spellings else None
     # The curator decodes paths into []string through JSON: an entry that is a list or a mapping
     # fails the whole file, which reads as knowledge, and a plain scalar YAML 1.1 reads as a number,
     # a bool or a null becomes Go's spelling of it (0x10 is "16", yes is "true"). That spelling isn't
@@ -1095,13 +1118,49 @@ RECORD_BYTES_MAX = 24 << 20
 _RECORD_TEXT_KEYS = ("type", "id", "title", "status", "date", "repo", "role", "superseded_by")
 
 
-def snapshot_admits(path: str) -> bool:
-    """isAllowedVerifiedArchivePath for a record file: under knowledge/, or a .md under an external doc folder."""
-    if any(seg in ("..", ".git") for seg in path.split("/")):
+def snapshot_admits(path: str, plan_dirs: frozenset = frozenset()) -> bool:
+    """Whether the snapshot unpack keeps this file (curator.go isAllowedVerifiedArchivePath, then
+    isAllowedVerifiedPlanPath): .kube-agents/intent.yaml, a .md, .yaml or .yml under knowledge/, a .md
+    under an external doc folder, or a .md directly in a plan folder with no dot-led segment."""
+    segs = path.split("/")
+    if any(seg in ("..", ".git") for seg in segs):
         return False
-    if path.startswith("knowledge/"):
+    if path == ".kube-agents/intent.yaml":
         return True
-    return path.lower().endswith(".md") and any(path.startswith(d + "/") for d in EXTERNAL_DOC_DIRS)
+    ext = posixpath.splitext(path)[1].lower()
+    if path.startswith("knowledge/") and ext in (".md", ".yaml", ".yml"):
+        return True
+    if ext != ".md":
+        return False
+    if any(path.startswith(d + "/") for d in EXTERNAL_DOC_DIRS):
+        return True
+    return posixpath.dirname(path) in plan_dirs and not any(seg.startswith(".") for seg in segs)
+
+
+SNAPSHOT_BYTES_MAX = 32 << 20  # maxBrokerSnapshotBytes: past it the unpack fails and nothing is indexed
+
+
+def admitted_bytes(git: Git, roots: list[str], plan_dirs: frozenset) -> int | None:
+    """The bytes the snapshot unpack keeps, counted as it counts them (regular files the path check
+    admits, 4 MiB or less each); None past SNAPSHOT_BYTES_MAX, or when git couldn't say."""
+    del roots  # the admitted paths don't depend on the roots beyond the plan folders
+    specs = ["knowledge/", *(f"{d}/" for d in EXTERNAL_DOC_DIRS), *(f"{d}/" for d in sorted(plan_dirs)), ".kube-agents/intent.yaml"]
+    out = git._run("ls-tree", "-r", "-z", "--long", git.rev, "--", *specs)
+    if out is None:
+        return None
+    total, seen = 0, set()
+    for entry in out.split("\0"):
+        meta, _, path = entry.partition("\t")
+        fields = meta.split()
+        if len(fields) != 4 or not path or path in seen or fields[0] not in FILE_MODES or not fields[3].isdigit():
+            continue
+        seen.add(path)
+        size = int(fields[3])
+        if size <= RECORD_FILE_MAX_BYTES and snapshot_admits(path, plan_dirs):
+            total += size
+            if total > SNAPSHOT_BYTES_MAX:
+                return None
+    return total
 
 
 class RecordSet:
@@ -1117,7 +1176,7 @@ class RecordSet:
         """A file the review can't read as the curator does: the ids it names are uncertain, and if it
         could spell one some other way (an escape, a tag), every id is."""
         head = None if text is None else text.split("\n---", 1)[0]
-        if head is None or "\\" in head or "!" in head:
+        if head is None or "\\" in head or "!" in head or "\ufffd" in head:
             self.unknown = True
             return
         self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall(head))
@@ -1157,7 +1216,27 @@ def _record_text_problem(meta: dict) -> str:
         return "type"
     if meta.get("declares") is not None and not isinstance(meta["declares"], list):
         return "type"
+    if meta.get("declares"):
+        return "?"  # normalizeDeclaresIntoMeta turns declares into scope and a guard, which isn't mirrored
+    for key in ("scope", "guard", "evidence", "sources"):
+        value = meta.get(key)
+        for item in (value if isinstance(value, list) else [value]):
+            # The curator's JSON decode matches a nested key by case-folded name; only the exact one is read here.
+            if isinstance(item, dict) and any(go_fold(name) != name for name in item):
+                return "?"
+    if _holds_tagged(meta):
+        return "?"  # binary, set or ordered-map tags load as values the curator's decode reads otherwise
     return ""
+
+
+def _holds_tagged(value: Any, depth: int = 0) -> bool:
+    if isinstance(value, (bytes, bytearray, set, frozenset, tuple)) or depth > 32:
+        return True
+    if isinstance(value, dict):
+        return any(_holds_tagged(v, depth + 1) for v in value.values())
+    if isinstance(value, list):
+        return any(_holds_tagged(v, depth + 1) for v in value)
+    return False
 
 
 def _go_has_text(value: Any, trim: bool = True) -> bool:
@@ -1197,8 +1276,8 @@ def record_problems(meta: dict) -> list[str]:
     if status == "superseded" and not _go_has_text(meta.get("superseded_by"), trim=False):
         errs.append("superseded_by")
     sources = meta.get("sources")
-    sources = [] if sources is None else sources if isinstance(sources, list) else [sources]
-    if not sources or any(source_refusal(src, None) for src in sources):
+    # A single source not in a list reads as a bare one (RecordSources), which the project check refuses.
+    if not isinstance(sources, list) or not sources or any(source_refusal(src, None) for src in sources):
         errs.append("sources")
     return errs
 
@@ -1212,8 +1291,8 @@ _SAFE_DOC_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,80}")
 def _external_doc_claim(meta: dict | None, path: str) -> str:
     """The id parseExternalDocRecord gives a doc that isn't a full record: its frontmatter's, else
     the decision or lesson id in its file name."""
-    if meta and isinstance(meta.get("id"), str) and _SAFE_DOC_ID_RE.fullmatch(meta["id"].strip()):
-        return meta["id"].strip()
+    if meta and isinstance(meta.get("id"), str) and _SAFE_DOC_ID_RE.fullmatch(_go_trim(meta["id"])):
+        return _go_trim(meta["id"])
     found = _EXTERNAL_DOC_ID_RE.search(path.rsplit("/", 1)[-1].rsplit(".", 1)[0])
     return found.group(1).upper() if found else ""
 
@@ -1222,7 +1301,8 @@ def record_set(git: Git) -> RecordSet:
     """The decisions and lessons the curator indexes from this revision, by id."""
     found = RecordSet()
     roots, uncertain = record_roots(git)
-    if uncertain:
+    # LoadRecords reads a root through filepath.Join, which cleans it (./knowledge is knowledge); not mirrored.
+    if uncertain or any(posixpath.normpath(root) != root for root in roots):
         found.unknown = True
         return found
     dirs: list[str] = []
@@ -1232,6 +1312,10 @@ def record_set(git: Git) -> RecordSet:
             d = d.strip("/")
             if d and d not in dirs:
                 dirs.append(d)
+    plan_dirs = frozenset(plan_folders(roots))
+    if admitted_bytes(git, roots, plan_dirs) is None:
+        found.unknown = True  # past the snapshot's total the curator refuses it whole, or git couldn't say
+        return found
     loaded_ids: set[str] = set()
     total = 0
 
@@ -1250,7 +1334,8 @@ def record_set(git: Git) -> RecordSet:
         out = []
         for path, size in sorted(listed[0]):
             name = path.rsplit("/", 1)[-1].lower()
-            if not name.endswith(".md") or name in SKIP_RECORD_FILES or not snapshot_admits(path):
+            # LoadRecords and the doc loader take a ".md" suffix as written: a.MD is admitted, never loaded.
+            if not path.endswith(".md") or name in SKIP_RECORD_FILES or not snapshot_admits(path, plan_dirs):
                 continue
             if external and (name == "template.md" or name.startswith("0000-")):
                 continue
@@ -1273,7 +1358,9 @@ def record_set(git: Git) -> RecordSet:
 
     for folder in dirs:
         for _, text in read_dir(folder, False):
-            meta = record_meta(text)
+            meta = record_meta(text, strict=True)
+            if isinstance(meta, dict) and "\ufffd" in _frontmatter_head(text):
+                meta = UNREADABLE  # git's bytes weren't UTF-8 (read with replacement), which the curator's decode refuses
             if meta == NO_FRONTMATTER:
                 continue  # ParseRecord refuses it
             if not isinstance(meta, dict):
@@ -1294,8 +1381,18 @@ def record_set(git: Git) -> RecordSet:
     # name and is never indexed (it has no sources), but it still holds that id against later docs.
     for folder in EXTERNAL_DOC_DIRS:
         for path, text in read_dir(folder, True):
-            meta = record_meta(text)
-            if meta == UNREADABLE or (isinstance(meta, dict) and _record_text_problem(meta) == "?"):
+            meta = record_meta(text, strict=True)
+            if isinstance(meta, dict) and "\ufffd" in _frontmatter_head(text):
+                meta = UNREADABLE
+            if text.startswith("\ufeff") and not (isinstance(meta, dict) and not _record_text_problem(meta) and not record_problems(meta)):
+                # parseExternalDocRecord's fallback for a doc that isn't a full record keeps the BOM, so its
+                # frontmatter isn't read there: whichever id the doc claims can't be told.
+                for candidate in (_external_doc_claim(meta if isinstance(meta, dict) else None, path), _external_doc_claim(None, path)):
+                    if candidate:
+                        found.uncertain.add(candidate)
+                        loaded_ids.add(candidate)
+                continue
+            if meta in (UNREADABLE, MERGED) or (isinstance(meta, dict) and _record_text_problem(meta) == "?"):
                 found.unsure(text)
                 continue
             full = isinstance(meta, dict) and not _record_text_problem(meta)

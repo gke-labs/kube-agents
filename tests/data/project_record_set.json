@@ -1,5 +1,5 @@
 {
-  "about": "The decisions and lessons the curator indexes from a project repository snapshot (curator.go projectRecords after unpackVerifiedSnapshotArchive), and planner_state.py's record_set: each row's files, its symlinks (dropped from the snapshot), an optional .kube-agents/intent.yaml, and the indexed ids with each copy's status. uncertain names the ids planner_state.py can't settle (record-active is unknown for them); the curator's rows still say what it indexes.",
+  "about": "The decisions and lessons the curator indexes from a project repository snapshot (curator.go projectRecords after unpackVerifiedSnapshotArchive), and planner_state.py's record_set: each row's files, its symlinks (dropped from the snapshot), an optional .kube-agents/intent.yaml, and the indexed ids with each copy's status. uncertain names the ids, and unknown marks a row where nothing can be told, planner_state.py can't settle (record-active is unknown for them); the curator's rows still say what it indexes.",
   "cases": [
     {
       "name": "an active decision",
@@ -282,6 +282,140 @@
       "indexed": {
         "DEC-2026-005": [
           "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-005"
+      ]
+    },
+    {
+      "name": "a single source not in a list is refused",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n  type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {}
+    },
+    {
+      "name": "an upper-case .MD file is admitted but never loaded",
+      "files": {
+        "knowledge/decision/DEC-2026-001.MD": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n",
+        "docs/adr/DEC-2026-002.MD": "---\ntype: decision\nid: DEC-2026-002\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {}
+    },
+    {
+      "name": "intent.yaml's paths key in any case",
+      "intent": "PATHS: [records]\n",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {}
+    },
+    {
+      "name": "a record in a plan folder that is also a record root",
+      "intent": "paths: [records, records/plan]\n",
+      "files": {
+        "records/plan/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "two spellings of scope merge in the curator",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nScope:\n  clusters:\n  - prod\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a nested key in another case",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  Paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "declares is not mirrored",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\ndeclares:\n- file: apps/x.yaml\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a tag makes everything unknown",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: !!binary ''\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "unknown": true
+    },
+    {
+      "name": "an external doc with a BOM that isn't a full record",
+      "files": {
+        "docs/adr/DEC-2026-007-notes.md": "﻿---\nid: DEC-2026-005\n---\n# Notes\n",
+        "adr/0003-x.md": "---\ntype: decision\nid: DEC-2026-007\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n",
+        "adr/0004-y.md": "---\ntype: decision\nid: DEC-2026-005\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-005": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-005",
+        "DEC-2026-007"
+      ]
+    },
+    {
+      "name": "an intent root filepath.Join cleans",
+      "intent": "paths: [./knowledge]\n",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "unknown": true
+    },
+    {
+      "name": "an external doc with two spellings of scope holds an id the review can't settle",
+      "files": {
+        "docs/adr/0001-x.md": "---\ntype: decision\nid: DEC-2026-005\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nScope:\n  clusters:\n  - prod\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n",
+        "adr/0002-y.md": "---\ntype: decision\nid: DEC-2026-006\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n",
+        "docs/adr/DEC-2026-006-z.md": "---\ntype: decision\nid: DEC-2026-006\ntitle: Pin the base image\nstatus: retired\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-005": [
+          "active"
+        ],
+        "DEC-2026-006": [
+          "retired"
         ]
       },
       "uncertain": [
