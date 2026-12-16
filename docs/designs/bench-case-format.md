@@ -198,6 +198,17 @@ on both front doors: when the door reports the install's front door is the platf
 session pod for any turn, `harness_idle_wait` completes with `route: platform`, and the case's
 own objectives decide. A `/session` opening still runs on a session pod there, so its pod checks
 apply. Inject transport only.
+A first line of `[bench:templated-reply]`, with `opening:`, `match:` and `reply:` lines under it,
+sends the opening as turn one. Once that turn has ended, it searches the turn's transcript (the posts
+the conversation showed for it, then its answer) with `match`, a regular expression with exactly one
+capture group. It then sends `reply` as a second message on the same conversation, with `{1}` replaced
+by the first match's capture
+([`bench/kube_agents_bench/templated_reply.py`](../../bench/kube_agents_bench/templated_reply.py)).
+It is for a second turn that depends on something only the first produces, such as a confirm code
+on a gateway card. The reply turn's answer is the deliverable, and the case's objectives grade
+after it. No match, or an empty capture, sends nothing: `harness_templated_reply` is written in
+`error` and the run fails, never sending an empty or partial turn. On a match it completes and
+records the text sent. Inject transport only.
 A first line of `[bench:session-cap-queue]`, optionally with `max-cap=<n>` (default 2) and
 `hold=<seconds>`, with a `/session` ask under it, grades the gateway's session-cap line (#6882):
 the harness reads the install's session cap off the gateway Deployment, fills it with busy
