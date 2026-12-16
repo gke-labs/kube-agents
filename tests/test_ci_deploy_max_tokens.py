@@ -3,24 +3,19 @@
 The model rotation's job reads `max_tokens=<n>` from a `rotation.endpoints` line and passes
 it to the script as `EVAL_MAX_TOKENS` (gke-labs/kube-agents#3332). The script refuses
 anything but a positive integer of at most seven digits (the job's own 1 to 9999999) before
-the lease is spent, and passes the value as `litellm.maxTokens`, the chart value that renders
-`max_tokens` under every model alias. Unset or empty leaves the chart's default (none). The
+the image build, and passes the value as `litellm.maxTokens`, whose render
+tests/test_litellm_max_tokens.py covers. Unset or empty leaves the chart's default (none). The
 functional cases run the block cut out between its marker comments.
 """
 
 import pathlib
-import shutil
 import subprocess
-import tempfile
 import unittest
-
-import yaml
 
 from tests.testing.common import get_isolated_test_env
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _CI_DEPLOY = _REPO_ROOT / "hack" / "ci-deploy.sh"
-_CHART = _REPO_ROOT / "charts" / "kube-agents"
 
 _BEGIN_MARKER = "# --- max tokens: begin"
 _END_MARKER = "# --- max tokens: end"
@@ -92,34 +87,6 @@ class CiDeployMaxTokensTest(unittest.TestCase):
                 self.assertEqual(len(fatal), 1, proc.stderr)
                 self.assertLessEqual(len(fatal[0]), _FATAL_LINE_MAX_CHARS)
                 self.assertIn("EVAL_MAX_TOKENS", fatal[0])
-
-    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
-    def test_the_chart_renders_the_budget_under_every_alias(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            rendered = subprocess.run(
-                [
-                    "helm", "template", "kube-agents", str(_CHART),
-                    "--namespace", "kubeagents-system",
-                    "--set", "platformAgent.harness.projectId=my-proj",
-                    "--set", "platformAgent.harness.clusterName=my-cluster",
-                    "--set", "platformAgent.harness.location=us-central1",
-                    "--set", "operator.enabled=false",
-                    "--set", "litellm.maxTokens=4096",
-                    "--show-only", "templates/litellm.yaml",
-                ],
-                capture_output=True, text=True, cwd=tmp,
-            )
-        self.assertEqual(rendered.returncode, 0, rendered.stderr)
-        configmaps = [
-            doc for doc in yaml.safe_load_all(rendered.stdout)
-            if doc and doc.get("kind") == "ConfigMap" and doc["metadata"]["name"] == "litellm-config"
-        ]
-        self.assertEqual(len(configmaps), 1, rendered.stdout[:500])
-        config = yaml.safe_load(configmaps[0]["data"]["config.yaml"])
-        aliases = config["model_list"]
-        self.assertTrue(aliases)
-        for entry in aliases:
-            self.assertEqual(entry["litellm_params"].get("max_tokens"), 4096, entry)
 
 
 if __name__ == "__main__":
