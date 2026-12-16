@@ -1590,14 +1590,14 @@ FORGE_GRAPHQL_BUILT_DOCUMENTS = frozenset({("gitlab/forge.py", "query({}) { {} }
 # The word in the fixed path of a write call that posts a GraphQL document
 # through the forge's own route, in any place of the path and in any letter
 # case, and each such call of today, as (module, function, the name of the
-# module constant that is the `query` of its `body`). The one call of today is
-# the merge-queue read of the GitHub adapter. A `query` that the source does
-# not fix to one document of FORGE_GRAPHQL_DOCUMENTS reads as
-# FORGE_PATH_DYNAMIC_PART.
+# module constant that is the `query` of its `body`), one entry for each call
+# in the source. The one call of today is the merge-queue read of the GitHub
+# adapter. A `query` that the source does not fix to one document of
+# FORGE_GRAPHQL_DOCUMENTS reads as FORGE_PATH_DYNAMIC_PART.
 FORGE_GRAPHQL_PATH_WORD = "graphql"
 FORGE_GRAPHQL_BODY_ARGUMENT = "body"
 FORGE_GRAPHQL_QUERY_KEY = "query"
-FORGE_GRAPHQL_POSTS = frozenset({("github/forge.py", "GitHubForge._merge_queue", "MERGE_QUEUE_QUERY")})
+FORGE_GRAPHQL_POSTS = (("github/forge.py", "GitHubForge._merge_queue", "MERGE_QUEUE_QUERY"),)
 # The word that starts a GraphQL document that changes something. No text
 # constant of the package has it today, as a whole word in any letter case.
 GRAPHQL_WRITE_WORD = re.compile(r"\bmutation\b", re.IGNORECASE)
@@ -4423,8 +4423,10 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         for cls in cp.providers.AVAILABLE:
             module = Path(sys.modules[cls.__module__].__file__).resolve().relative_to(root.resolve())
             self.assertIn(str(module), read, f"no write call of the {cls.name} adapter was read")
-        no_fixed_path, graphql_posts = set(), set()
+        no_fixed_path, graphql_posts = set(), []
         for module, function, line, texts, document in calls:
+            if any(FORGE_GRAPHQL_PATH_WORD in text.lower() for text in texts):
+                graphql_posts.append((module, function, document))
             self.assertNotEqual(
                 REVIEW_READ_VERB.replace("-", "_"),
                 function.rsplit(".", 1)[-1],
@@ -4434,8 +4436,6 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 if text == FORGE_PATH_DYNAMIC_PART:
                     no_fixed_path.add((module, function))
                     continue
-                if FORGE_GRAPHQL_PATH_WORD in text.lower():
-                    graphql_posts.add((module, function, document))
                 self.assertEqual(
                     set(),
                     _merge_or_assent_segments(text),
@@ -4447,8 +4447,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             "a write call of a forge adapter has a path that this row cannot read; read where it goes, then pin it here",
         )
         self.assertEqual(
-            FORGE_GRAPHQL_POSTS,
-            graphql_posts,
+            sorted(FORGE_GRAPHQL_POSTS),
+            sorted(graphql_posts),
             "the calls of the forge adapters that post a GraphQL document to the path `graphql` changed, or one of them "
             "gives a `query` that is not one text constant of its module. Read what the document asks and where each "
             "part of it comes from. If it is a query, and no request gives it or a part of it, pin the call in "
