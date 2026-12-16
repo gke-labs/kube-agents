@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +42,15 @@ const inProcessTries = 10
 // a publish that would be sent again on a renewed connection is, before its
 // ack arrives.
 const ackLatency = 5 * resendConnPoll
+
+// replicatedReplayPublishes is how many acked terminal publishes the
+// replicated-stream replay regression test checks back-to-back, placing
+// single-replica ordered consumers across all three servers in the cluster.
+const (
+	replicatedReplayPublishes  = 25
+	replicatedReplaySession    = "resend-pelican"
+	replicatedReplayTaskPrefix = "task-resend-r3-replay-"
+)
 
 // The bus and proxy come from internal/busproxy, shared with the lib tests.
 type busProxy = busproxy.Proxy
@@ -381,6 +391,23 @@ func TestAResendOnAReplicatedStreamIsStoredOnce(t *testing.T) {
 	t.Run("the publish begins while the client is disconnected", func(t *testing.T) {
 		publishBegunWhileDisconnected(t, busURL, session, "task-resend-r3-buffered")
 	})
+}
+
+// Immediately after an acked terminal publish on the three-replica TASKS
+// stream, storedFinals sees the committed event even when replayEvents's
+// one-replica ordered consumer lands on a remote or lagging server.
+func TestReplayEventsReadsCommittedEventsOnAReplicatedStream(t *testing.T) {
+	busURL := startReplicatedBus(t)
+	for i := 1; i <= replicatedReplayPublishes; i++ {
+		taskID := replicatedReplayTaskPrefix + strconv.Itoa(i)
+		a := resendAdapter(t, busURL, replicatedReplaySession, taskID)
+		if err := a.finalize(lib.StateCompleted, "", ""); err != nil {
+			t.Fatalf("publish %d: terminal publish returned %v", i, err)
+		}
+		if got := storedFinals(t, busURL, replicatedReplaySession, taskID); got != 1 {
+			t.Fatalf("publish %d: the stream holds %d terminal events right after publish ack, want 1", i, got)
+		}
+	}
 }
 
 // A terminal begun while the client is disconnected waits for the

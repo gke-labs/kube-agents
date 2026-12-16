@@ -21,6 +21,9 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
+// replayTimeout bounds one replayEvents read of a task's committed events.
+const replayTimeout = 10 * time.Second
+
 // The suite proves the adapter's half of the lifecycle conformance
 // assertions against a real embedded JetStream server and a stub harness
 // that speaks the stream-json contract: 9 (first event submitted), 10 (one
@@ -402,7 +405,10 @@ func foldTask(t *testing.T, c *lib.Client, addressee, taskID string) *lib.Task {
 	return task
 }
 
-// replayEvents reads the raw event envelopes in stream order.
+// replayEvents reads the raw event envelopes in stream order, snapshotting
+// the TASKS leader's committed count and sequence horizon first so an ordered
+// consumer placed on a lagging replica waits for committed entries instead of
+// returning short on a non-blocking fetch or transient cross-route 503.
 func replayEvents(t *testing.T, url, addressee, taskID string) []*lib.Envelope {
 	t.Helper()
 	nc, err := nats.Connect(url)
@@ -414,21 +420,52 @@ func replayEvents(t *testing.T, url, addressee, taskID string) []*lib.Envelope {
 	if err != nil {
 		t.Fatalf("replay jetstream: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), replayTimeout)
 	defer cancel()
+	subject := lib.TaskEventsSubject(addressee, taskID)
+	stream, err := js.Stream(ctx, lib.TasksStream)
+	if err != nil {
+		t.Fatalf("replay stream: %v", err)
+	}
+	info, err := stream.Info(ctx, jetstream.WithSubjectFilter(subject))
+	if err != nil {
+		t.Fatalf("replay stream info: %v", err)
+	}
+	want := int(info.State.Subjects[subject])
+	if want == 0 {
+		return nil
+	}
 	cons, err := js.OrderedConsumer(ctx, lib.TasksStream, jetstream.OrderedConsumerConfig{
-		FilterSubjects: []string{lib.TaskEventsSubject(addressee, taskID)},
-		DeliverPolicy:  jetstream.DeliverAllPolicy,
+		FilterSubjects:    []string{subject},
+		DeliverPolicy:     jetstream.DeliverAllPolicy,
+		InactiveThreshold: lib.EphemeralConsumerInactiveThreshold,
 	})
 	if err != nil {
 		t.Fatalf("replay consumer: %v", err)
 	}
-	batch, err := cons.FetchNoWait(1000)
+	it, err := cons.Messages()
 	if err != nil {
-		t.Fatalf("replay fetch: %v", err)
+		t.Fatalf("replay messages: %v", err)
 	}
-	var events []*lib.Envelope
-	for msg := range batch.Messages() {
+	defer it.Stop()
+	stopWatch := context.AfterFunc(ctx, it.Stop)
+	defer stopWatch()
+	events := make([]*lib.Envelope, 0, want)
+	for len(events) < want {
+		msg, err := it.Next()
+		if err != nil {
+			if ctx.Err() != nil {
+				t.Fatalf("replay events on %s (%d of %d): %v", subject, len(events), want, ctx.Err())
+			}
+			t.Fatalf("replay next: %v", err)
+		}
+		meta, err := msg.Metadata()
+		if err != nil {
+			t.Fatalf("replay metadata: %v", err)
+		}
+		if meta.Sequence.Stream > info.State.LastSeq {
+			break
+		}
 		env, err := lib.ParseEnvelope(msg.Data())
 		if err != nil {
 			t.Fatalf("replay parse: %v", err)

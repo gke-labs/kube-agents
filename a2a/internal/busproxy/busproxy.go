@@ -49,6 +49,11 @@ const (
 // answers none until it has elected a meta leader.
 const streamCreateAttempt = 2 * time.Second
 
+// tasksInterestProbe is a concrete subject under TASKS's a2a.tasks.> wildcard,
+// checked on every server's global account so a replicated bus does not return
+// before the stream leader's subscription interest has crossed the routes.
+const tasksInterestProbe = "a2a.tasks.probe"
+
 // DefaultAckLatency is how long a proxy with SlowAcks holds a publish ack
 // when AckLatency is zero.
 const DefaultAckLatency = 100 * time.Millisecond
@@ -329,7 +334,8 @@ func StartBus(t *testing.T) string {
 }
 
 // CreateTasksStream creates TASKS with replicas, retrying until the bus has
-// a leader to create it.
+// a leader to create it and, on a replicated stream, TASKS has elected its
+// stream leader.
 func CreateTasksStream(t *testing.T, busURL string, replicas int) {
 	t.Helper()
 	nc, err := nats.Connect(busURL)
@@ -343,11 +349,11 @@ func CreateTasksStream(t *testing.T, busURL string, replicas int) {
 	}
 	// CreateOrUpdate and a deadline per call: a call made before the bus has
 	// a meta leader gets no answer, and one that timed out may have created
-	// the stream.
+	// the stream before TASKS elected a stream leader.
 	Await(t, fmt.Sprintf("TASKS with %d replicas", replicas), func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), streamCreateAttempt)
 		defer cancel()
-		_, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		stream, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 			Name:      lib.TasksStream,
 			Subjects:  []string{"a2a.tasks.>"},
 			Retention: jetstream.LimitsPolicy,
@@ -356,7 +362,14 @@ func CreateTasksStream(t *testing.T, busURL string, replicas int) {
 			Duplicates: 2 * time.Minute,
 			Replicas:   replicas,
 		})
-		return err == nil
+		if err != nil {
+			return false
+		}
+		if replicas > 1 {
+			info := stream.CachedInfo()
+			return info != nil && info.Cluster != nil && info.Cluster.Leader != ""
+		}
+		return true
 	})
 }
 
@@ -377,6 +390,14 @@ func StartReplicatedBusServers(t *testing.T) []*server.Server {
 		servers, ok := tryStartReplicatedBus(t)
 		if ok {
 			CreateTasksStream(t, servers[0].ClientURL(), replicatedBusSize)
+			Await(t, "TASKS interest on every server", func() bool {
+				for _, s := range servers {
+					if ga := s.GlobalAccount(); ga == nil || !ga.SubscriptionInterest(tasksInterestProbe) {
+						return false
+					}
+				}
+				return true
+			})
 			return servers
 		}
 		for _, s := range servers {
