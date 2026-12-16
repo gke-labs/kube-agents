@@ -56,9 +56,10 @@ same pair on it.
 A route is one subscription plus the rules for what to do with its messages. Consumers
 configure them under `platforms.pubsub.extra.subscriptions.<route>` in their own
 `AgentPlugin` — see [the stockout investigator's chart](../gke-stockout-investigator/templates/agentplugin.yaml)
-for a worked example. A route of your own also names its `sender`: with none it still runs in
-this release and gets a warning at startup, and a later release starts no run for it (see
-[the sender of a route](files/platforms/pubsub/README.md#the-sender-of-a-route)).
+for a worked example. A route of your own also names its `sender`: with none the adapter does
+not start it, so no message is pulled and no run starts (see
+[the sender of a route](files/platforms/pubsub/README.md#the-sender-of-a-route)). The route of
+that example is the product's route, the one route that starts with no `sender`.
 
 | Key                  | Effect                                                                        |
 | -------------------- | ----------------------------------------------------------------------------- |

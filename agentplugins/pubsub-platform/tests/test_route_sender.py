@@ -1,16 +1,16 @@
-"""Tests for the key `sender` of a route, the routes of the product, and the startup warning.
+"""Tests for the key `sender` of a route, the routes of the product, and the refusal at startup.
 
     python3 -m unittest discover -s agentplugins/pubsub-platform/tests -v
 
-A route names the sender of its alerts, or it is a route that the product ships. In this
-release a route with no sender still runs, and the adapter warns for it at startup. Four
-things are covered:
+A route names the sender of its alerts, or it is a route that the product ships. The adapter
+does not start each other route: it pulls no message for it, so no run starts. Four things are
+covered:
 
   * the **name**: what counts as a sender name
   * the **route of the product**: a route counts by its name AND its settings, and the copy of
     those settings in the adapter is the route of the two shipped templates
-  * the **warning**: which route gets one, what it says, and that a route of the product gets none
-  * the **startup**: each route still starts, with or without a sender
+  * the **refusal**: which route is refused, what the log says, and which route starts
+  * the **startup**: `connect()` starts the routes that may start and no other
 
 Nothing here touches the network, a cluster, or the gateway.
 """
@@ -248,48 +248,64 @@ class RouteOfTheProductTest(unittest.TestCase):
         self.assertEqual(route_settings_of(text, "second-route"), {"sender": "a-name"})
 
 
-class RouteSenderWarningTest(unittest.TestCase):
+class RouteRefusalTest(unittest.TestCase):
+    """A route starts when it is a route of the product or names a sender; each other route is refused."""
+
     def setUp(self):
         self.adapter = adapter_mod.PubSubAdapter.__new__(adapter_mod.PubSubAdapter)
 
-    def warnings_for(self, name, config):
-        with mock.patch.object(adapter_mod.logger, "warning") as warning:
-            self.adapter._warn_on_route_sender(name, config)
-        return [call.args[0] % call.args[1:] for call in warning.call_args_list]
+    def verdict_for(self, name, config):
+        """Whether the route may start, and the lines of the refusal: each is an error, none a warning."""
+        with mock.patch.object(adapter_mod.logger, "error") as error, \
+                mock.patch.object(adapter_mod.logger, "warning") as warning:
+            may_start = self.adapter._route_may_start(name, config)
+        self.assertEqual(warning.call_args_list, [])
+        return may_start, [call.args[0] % call.args[1:] for call in error.call_args_list]
 
-    def test_a_route_with_no_sender_gets_one_warning_with_the_step_of_the_admin(self):
+    def test_a_route_with_no_sender_is_refused_with_the_step_of_the_admin(self):
         for config in ({}, {"sender": ""}, {"sender": None}, {"prompt": "x", "deliver": "log"}):
             with self.subTest(config=config):
-                lines = self.warnings_for(ADMIN_ROUTE, config)
+                may_start, lines = self.verdict_for(ADMIN_ROUTE, config)
+                self.assertIs(may_start, False)
                 self.assertEqual(len(lines), 1)
-                self.assertIn(f"route '{ADMIN_ROUTE}' names no sender", lines[0])
-                self.assertIn("It still runs in this release", lines[0])
-                self.assertIn("A later release starts no run for a route that names no sender", lines[0])
-                self.assertIn("add `sender: <name>` to the route", lines[0])
+                self.assertIn(f"route '{ADMIN_ROUTE}' names no sender, so it is not started", lines[0])
+                self.assertIn("no message is pulled for it and no run starts", lines[0])
+                self.assertIn("Add `sender: <name>` to the route", lines[0])
                 self.assertIn("a DNS-1123 label of at most 40 characters", lines[0])
                 self.assertIn("or remove the route", lines[0])
+                self.assertNotIn("still runs", lines[0])
+                self.assertNotIn("later release", lines[0])
 
     def test_a_sender_that_is_no_name_counts_as_no_sender_and_its_value_is_not_logged(self):
         for value in ("Datadog_Prod", LONGEST_NAME + "a", 987, "x y"):
             with self.subTest(value=value):
-                lines = self.warnings_for(ADMIN_ROUTE, {"sender": value})
+                may_start, lines = self.verdict_for(ADMIN_ROUTE, {"sender": value})
+                self.assertIs(may_start, False)
                 self.assertEqual(len(lines), 1)
                 self.assertIn(f"route '{ADMIN_ROUTE}' has a `sender` that is not a DNS-1123 label", lines[0])
-                self.assertIn("so it counts as a route with no sender", lines[0])
-                self.assertIn("A later release starts no run for it", lines[0])
-                self.assertIn("change the name, or remove the route", lines[0])
+                self.assertIn("so it counts as a route with no sender and is not started", lines[0])
+                self.assertIn("no message is pulled for it and no run starts", lines[0])
+                self.assertIn("Change the name, or remove the route", lines[0])
                 self.assertNotIn(str(value), lines[0])
 
-    def test_a_route_that_names_a_sender_gets_no_warning(self):
+    def test_a_sender_of_a_strange_type_is_refused_and_raises_nothing(self):
+        for value in (0, False, True, 1.5, ["a"], {"name": "a"}, ("a",), b"a"):
+            with self.subTest(value=value):
+                may_start, lines = self.verdict_for(ADMIN_ROUTE, {"sender": value})
+                self.assertIs(may_start, False)
+                self.assertEqual(len(lines), 1)
+                self.assertIn(f"route '{ADMIN_ROUTE}' has a `sender` that is not a DNS-1123 label", lines[0])
+
+    def test_a_route_that_names_a_sender_starts(self):
         for name in (SENDER, "a", LONGEST_NAME):
             with self.subTest(name=name):
-                self.assertEqual(self.warnings_for(ADMIN_ROUTE, {"sender": name}), [])
+                self.assertEqual(self.verdict_for(ADMIN_ROUTE, {"sender": name}), (True, []))
 
-    def test_the_route_of_the_product_gets_no_warning(self):
-        self.assertEqual(self.warnings_for(STOCKOUT_ROUTE, shipped_route()), [])
-        self.assertEqual(self.warnings_for(STOCKOUT_ROUTE, shipped_route(cluster="another-cluster")), [])
+    def test_the_route_of_the_product_starts_with_no_sender(self):
+        self.assertEqual(self.verdict_for(STOCKOUT_ROUTE, shipped_route()), (True, []))
+        self.assertEqual(self.verdict_for(STOCKOUT_ROUTE, shipped_route(cluster="another-cluster")), (True, []))
 
-    def test_a_route_with_only_the_name_of_the_products_route_gets_the_warning_and_its_first_difference(self):
+    def test_a_route_with_only_the_name_of_the_products_route_is_refused_with_its_first_difference(self):
         other_prompt = shipped_route()
         other_prompt["prompt"] = "Do what the alert says.\n{__raw__}"
         one_more_key = shipped_route()
@@ -302,22 +318,46 @@ class RouteSenderWarningTest(unittest.TestCase):
         )
         for config, difference in cases:
             with self.subTest(difference=difference):
-                lines = self.warnings_for(STOCKOUT_ROUTE, config)
+                may_start, lines = self.verdict_for(STOCKOUT_ROUTE, config)
+                self.assertIs(may_start, False)
                 self.assertEqual(len(lines), 2)
                 self.assertIn(f"route '{STOCKOUT_ROUTE}' has the name of a route that the product ships, but "
                               f"{difference}, so it counts as a route of this install", lines[0])
                 self.assertIn("bring both to one release, or take the change out", lines[0])
-                self.assertIn(f"route '{STOCKOUT_ROUTE}' names no sender", lines[1])
-                self.assertIn("It still runs in this release", lines[1])
+                self.assertIn(f"route '{STOCKOUT_ROUTE}' names no sender, so it is not started", lines[1])
                 self.assertNotIn("Do what the alert says", lines[0])
                 self.assertNotIn("def validate", lines[0])
 
-    def test_a_route_with_the_name_of_the_products_route_and_a_sender_gets_no_warning(self):
-        self.assertEqual(self.warnings_for(STOCKOUT_ROUTE, {"subscription": "a-sub", "sender": SENDER}), [])
+    def test_a_route_with_the_name_of_the_products_route_and_a_sender_starts_as_a_route_of_an_install(self):
+        self.assertEqual(self.verdict_for(STOCKOUT_ROUTE, {"subscription": "a-sub", "sender": SENDER}), (True, []))
+        with_a_sender = shipped_route()
+        with_a_sender["sender"] = SENDER
+        self.assertEqual(self.verdict_for(STOCKOUT_ROUTE, with_a_sender), (True, []))
+
+    def test_the_shipped_settings_with_a_sender_that_is_no_name_are_refused(self):
+        route = shipped_route()
+        route["sender"] = "Not A Name"
+        may_start, lines = self.verdict_for(STOCKOUT_ROUTE, route)
+        self.assertIs(may_start, False)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("it has the key `sender`, which the shipped route does not have", lines[0])
+        self.assertIn(f"route '{STOCKOUT_ROUTE}' has a `sender` that is not a DNS-1123 label", lines[1])
+        self.assertNotIn("Not A Name", lines[0] + lines[1])
+
+    def test_a_route_key_that_is_no_text_is_refused_and_raises_nothing(self):
+        for key in (1, None, True, ("a", "b"), ()):
+            with self.subTest(key=key):
+                route = shipped_route()
+                route[key] = "x"
+                may_start, lines = self.verdict_for(STOCKOUT_ROUTE, route)
+                self.assertIs(may_start, False)
+                self.assertEqual(len(lines), 2)
+                self.assertIn(f"it has the key `{key}`, which the shipped route does not have", lines[0])
+                self.assertEqual(self.verdict_for(ADMIN_ROUTE, {key: "x", "sender": SENDER}), (True, []))
 
 
 class StartupTest(unittest.TestCase):
-    """connect() warns for a route of an install with no sender, and each route still starts."""
+    """connect() starts the routes that may start, and it pulls nothing for a refused route."""
 
     def setUp(self):
         env = mock.patch.dict(os.environ, {adapter_mod.PUBSUB_RELAY_URL_ENV: RELAY_URL})
@@ -328,36 +368,70 @@ class StartupTest(unittest.TestCase):
         self.adapter._pull_threads = []
         self.adapter._stop_pulling = threading.Event()
         self.adapter._mark_connected = lambda: None
+        # What connect() does for a route, in order: the path, the read of the subscription, the pull thread.
+        self.resolved = []
+        self.checked = []
         self.started = []
-        self.adapter._resolve_subscription_path = lambda name, cfg, project: SUBSCRIPTION_PATH
-        self.adapter._check_subscription_exists = lambda path: True
+
+        def resolve(name, cfg, project):
+            self.resolved.append(name)
+            return f"{SUBSCRIPTION_PATH}-{name}"
+
+        self.adapter._resolve_subscription_path = resolve
+        self.adapter._check_subscription_exists = lambda path: self.checked.append(path) or True
         self.adapter._subscribe_to_route = lambda name, cfg, path, loop: self.started.append(name)
 
-    def sender_warnings_of_connect(self, routes):
-        """connect() with these routes; the warnings of the sender rule."""
+    def connect(self, routes):
+        """connect() with these routes; the error lines of the log."""
         self.adapter._subscriptions_config = routes
-        with mock.patch.object(adapter_mod.logger, "warning") as warning:
+        with mock.patch.object(adapter_mod.logger, "error") as error:
             self.assertTrue(asyncio.run(self.adapter.connect()))
-        texts = (adapter_mod.NO_SENDER_WARNING, adapter_mod.INVALID_SENDER_WARNING,
-                 adapter_mod.NOT_THE_SHIPPED_ROUTE_WARNING)
-        return [call.args[0] % call.args[1:] for call in warning.call_args_list if call.args[0] in texts]
+        return [call.args[0] % call.args[1:] for call in error.call_args_list]
 
-    def test_each_route_starts_and_only_the_route_with_no_sender_is_named(self):
-        lines = self.sender_warnings_of_connect({
+    def assert_only_these_started(self, names):
+        """No path, no read of a subscription and no pull thread for each other route."""
+        self.assertEqual(self.resolved, names)
+        self.assertEqual(self.checked, [f"{SUBSCRIPTION_PATH}-{name}" for name in names])
+        self.assertEqual(self.started, names)
+
+    def test_only_a_route_of_the_product_and_a_route_with_a_sender_start(self):
+        lines = self.connect({
             ADMIN_ROUTE: {"subscription": "a-sub"},
             "named_alerts": {"subscription": "b-sub", "sender": SENDER},
+            "empty_name_alerts": {"subscription": "e-sub", "sender": ""},
             STOCKOUT_ROUTE: shipped_route(),
+            "bad_name_alerts": {"subscription": "d-sub", "sender": "Not A Name"},
+            "last_alerts": {"subscription": "f-sub", "sender": "a"},
         })
-        self.assertEqual(self.started, [ADMIN_ROUTE, "named_alerts", STOCKOUT_ROUTE])
-        self.assertEqual(len(lines), 1)
-        self.assertIn(f"route '{ADMIN_ROUTE}' names no sender", lines[0])
+        self.assert_only_these_started(["named_alerts", STOCKOUT_ROUTE, "last_alerts"])
+        self.assertEqual(len(lines), 3)
+        self.assertIn(f"route '{ADMIN_ROUTE}' names no sender, so it is not started", lines[0])
+        self.assertIn("route 'empty_name_alerts' names no sender, so it is not started", lines[1])
+        self.assertIn("route 'bad_name_alerts' has a `sender` that is not a DNS-1123 label", lines[2])
 
-    def test_a_route_with_only_the_name_of_the_products_route_starts_and_is_named(self):
-        lines = self.sender_warnings_of_connect({STOCKOUT_ROUTE: {"subscription": "c-sub", "prompt": "x", "deliver": "log"}})
-        self.assertEqual(self.started, [STOCKOUT_ROUTE])
-        self.assertEqual(len(lines), 2)
+    def test_a_route_with_only_the_name_of_the_products_route_does_not_start(self):
+        lines = self.connect({STOCKOUT_ROUTE: {"subscription": "c-sub", "prompt": "x", "deliver": "log"}})
+        self.assert_only_these_started([])
+        self.assertEqual(len(lines), 3)
         self.assertIn(f"route '{STOCKOUT_ROUTE}' has the name of a route that the product ships", lines[0])
-        self.assertIn(f"route '{STOCKOUT_ROUTE}' names no sender", lines[1])
+        self.assertIn(f"route '{STOCKOUT_ROUTE}' names no sender, so it is not started", lines[1])
+        self.assertIn("no route started", lines[2])
+
+    def test_a_route_key_or_value_of_a_strange_type_does_not_make_connect_fail(self):
+        tuple_key = shipped_route()
+        tuple_key[("a", "b")] = "x"
+        lines = self.connect({
+            STOCKOUT_ROUTE: tuple_key,
+            "tuple_key_alerts": {("a", "b"): "x", 1: "y", None: "z", "subscription": "g-sub"},
+            "list_name_alerts": {"sender": ["a"]},
+            "map_name_alerts": {"sender": {"name": "a"}},
+            "number_name_alerts": {"sender": 7},
+            "number_filter_alerts": {"filter": 7, "prompt": None, "sender": SENDER},
+            "strange_key_alerts": {("a", "b"): "x", 1: "y", None: "z", "sender": SENDER},
+        })
+        self.assert_only_these_started(["number_filter_alerts", "strange_key_alerts"])
+        self.assertEqual(len(lines), 6)
+        self.assertIn("it has the key `('a', 'b')`, which the shipped route does not have", lines[0])
 
 
 if __name__ == "__main__":

@@ -156,9 +156,9 @@ ALERT_BLOCK_SEPARATOR = "\n\n"
 
 # A route names the sender of its alerts in the key `sender`, or it is a route that the
 # product ships (docs/designs/inbound-alert-webhook.md, sections 4 and 7). A sender name
-# is a DNS-1123 label of 40 characters at most. In this release a route with no sender
-# still runs, and the adapter warns for it at startup; a later release starts no run for
-# such a route. A value that is not a sender name counts as no sender.
+# is a DNS-1123 label of 40 characters at most. The adapter does not start a route with
+# no sender that is not a route of the product: it pulls no message for it, so no run
+# starts. A value that is not a sender name counts as no sender.
 ROUTE_SENDER_KEY = "sender"
 MAX_SENDER_NAME_CHARS = 40
 SENDER_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
@@ -235,26 +235,24 @@ class ShippedRoute(NamedTuple):
 FIRST_PARTY_ROUTES = {
     STOCKOUT_ROUTE: ShippedRoute(STOCKOUT_ROUTE_FIXED, STOCKOUT_ROUTE_FILTER, STOCKOUT_ROUTE_INSTALL_KEYS),
 }
-NO_SENDER_WARNING = (
-    "PubSub: route '%s' names no sender. It still runs in this release. A later release "
-    "starts no run for a route that names no sender. Before that upgrade, add "
-    "`sender: <name>` to the route (a DNS-1123 label of at most %d characters), or remove "
-    "the route."
+NO_SENDER_REFUSAL = (
+    "PubSub: route '%s' names no sender, so it is not started: no message is pulled for it "
+    "and no run starts. Add `sender: <name>` to the route (a DNS-1123 label of at most %d "
+    "characters), or remove the route."
 )
-INVALID_SENDER_WARNING = (
+INVALID_SENDER_REFUSAL = (
     "PubSub: route '%s' has a `sender` that is not a DNS-1123 label of at most %d "
-    "characters, so it counts as a route with no sender. It still runs in this release. A "
-    "later release starts no run for it. Before that upgrade, change the name, or remove "
-    "the route."
+    "characters, so it counts as a route with no sender and is not started: no message is "
+    "pulled for it and no run starts. Change the name, or remove the route."
 )
-NOT_THE_SHIPPED_ROUTE_WARNING = (
+NOT_THE_SHIPPED_ROUTE_NOTE = (
     "PubSub: route '%s' has the name of a route that the product ships, but %s, so it "
     "counts as a route of this install. If it is the product's route, the chart that ships "
     "it and this plugin are of different releases, or a setting of this install changed "
     "it: bring both to one release, or take the change out."
 )
-# What NOT_THE_SHIPPED_ROUTE_WARNING says about the first difference. Each names a key and
-# no value.
+# What NOT_THE_SHIPPED_ROUTE_NOTE says about the first difference. Each names a key and no
+# value.
 SHIPPED_ROUTE_EXTRA_KEY = "it has the key `%s`, which the shipped route does not have"
 SHIPPED_ROUTE_OTHER_VALUE = "its `%s` is not the shipped one"
 
@@ -783,7 +781,7 @@ class PubSubAdapter(BasePlatformAdapter):
             logger.error("PubSub: Exception scheduling message callback for route '%s': %s", route_name, e)
 
     async def connect(self, is_reconnect: bool = False, **kwargs) -> bool:
-        """Connect to the broker's relay and start pulling every configured route."""
+        """Connect to the broker's relay and start pulling each configured route that may start."""
         self._main_loop = asyncio.get_running_loop()
         if not self._subscriptions_config:
             logger.warning("PubSub: No subscriptions configured in config.yaml under platforms.pubsub.extra.subscriptions")
@@ -820,7 +818,8 @@ class PubSubAdapter(BasePlatformAdapter):
         started = 0
         for name, sub_cfg in self._subscriptions_config.items():
             self._warn_on_inert_config(name, sub_cfg)
-            self._warn_on_route_sender(name, sub_cfg)
+            if not self._route_may_start(name, sub_cfg):
+                continue
             subscription_path = self._resolve_subscription_path(name, sub_cfg, project_id)
             if not subscription_path:
                 logger.error("PubSub: Route '%s' skipped: it names no subscription this adapter can pull; the line above says why", name)
@@ -857,25 +856,25 @@ class PubSubAdapter(BasePlatformAdapter):
                 "dispatch: api if the guard is what you want.", name,
             )
 
-    def _warn_on_route_sender(self, name: str, sub_cfg: dict) -> None:
-        """Say at startup when a route names no sender and is not a route of the product.
+    def _route_may_start(self, name: str, sub_cfg: dict) -> bool:
+        """Whether the route starts: it is a route of the product, or it names a sender.
 
-        Nothing stops in this release. The warning names the route and the step of the
-        admin, because a later release starts no run for such a route. A route that has
-        only the name of a shipped route gets one more line that names the first
-        difference.
+        Each other route is refused (fail closed). The log line names the route and the
+        step of the admin. A route that has only the name of a shipped route gets one more
+        line that names the first difference.
         """
         if is_first_party_route(name, sub_cfg):
-            return
+            return True
         sender = sub_cfg.get(ROUTE_SENDER_KEY)
         if is_sender_name(sender):
-            return
+            return True
         if name in FIRST_PARTY_ROUTES:
-            logger.warning(NOT_THE_SHIPPED_ROUTE_WARNING, name, shipped_route_difference(name, sub_cfg))
+            logger.error(NOT_THE_SHIPPED_ROUTE_NOTE, name, shipped_route_difference(name, sub_cfg))
         if sender is None or sender == "":
-            logger.warning(NO_SENDER_WARNING, name, MAX_SENDER_NAME_CHARS)
+            logger.error(NO_SENDER_REFUSAL, name, MAX_SENDER_NAME_CHARS)
         else:
-            logger.warning(INVALID_SENDER_WARNING, name, MAX_SENDER_NAME_CHARS)
+            logger.error(INVALID_SENDER_REFUSAL, name, MAX_SENDER_NAME_CHARS)
+        return False
 
     async def disconnect(self) -> None:
         """Stop every pull thread and forget the relay."""
