@@ -351,7 +351,7 @@ func run() int {
 
 	res, err := workeradapter.Run(ctx, cfg)
 	if err != nil {
-		log.Error("adapter run failed", "task", cfg.TaskID, "state", string(res.State), "err", err)
+		log.Error("adapter run failed", lib.LogKeyTask, cfg.TaskID, "state", string(res.State), "err", err)
 	}
 	switch {
 	case res.Evicted:

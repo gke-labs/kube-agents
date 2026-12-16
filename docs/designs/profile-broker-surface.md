@@ -50,16 +50,19 @@ Three checks run at import and refuse a table that widens the profile role
 
 - a profile write verb that is not in the permit-gated set;
 - a profile write verb that is not in the ownership-gated set;
-- `snapshot` in the profile set, because it answers for a repository that the install does not
-  manage. For a verb that the managed list gates for no other caller (`capabilities`), an
-  assertion took the place of this refusal: such a verb may be in the profile set only while
-  `vcs_verb_asks_managed_list`, the function that the dispatch asks, says yes for the profile
-  role and the verb. `capabilities` is not in the profile set, and the conformance row of the
-  exact verb set holds that.
+- `capabilities` or `snapshot` in the profile set while the function that the dispatch asks for
+  that verb says no for the profile role. For another caller each of the two answers for a
+  repository that the install does not manage, and an assertion took the place of a plain
+  refusal. `capabilities`, which the managed list gates for no other caller, may be in the
+  profile set only while `vcs_verb_asks_managed_list`, the function that the dispatch asks
+  before it resolves a repository, says yes for the profile role and the verb. `snapshot`, which
+  reads a repository that nobody registered for the shell, may be there only while
+  `vcs_snapshot_is_managed_only`, the function that the dispatch asks before it reads a
+  snapshot's source, says yes. Neither verb is in the profile set, and the conformance row of
+  the exact verb set holds that.
 
-The same function refuses a verb that the route table does not serve. With the grant of
-`snapshot`, an assertion that the managed-list check exists replaces the rest of the third check.
-Questions 1 and 2 of [Open Questions](#open-questions) state the condition.
+The same function refuses a verb that the route table does not serve. Questions 1 and 2 of
+[Open Questions](#open-questions) state the condition of the two assertions.
 
 `identity` with no repository answers the names of the managed repositories to a profile. That is
 the profile's read of the managed list. A script that reads the list from a file on the platform's
@@ -115,7 +118,7 @@ eleven (`snapshot`, `proposal-reviews`, `proposal-closer`, `proposal-listing`, `
 | `branch-protection`      | The auto-merge switch reads branch protection, rulesets and the repository's auto-merge setting to find what blocks an unattended merge           | None         | No grant in this document, for the same reason                                                                                                                                                                                                                                                                                                                                                      | None                                                                                                                                                                                |
 | `proposal-classify-risk` | The post-merge check classifies a merged proposal's risk from git state                                                                           | None         | No grant in this document, for the same reason                                                                                                                                                                                                                                                                                                                                                      | None                                                                                                                                                                                |
 | `capabilities`           | `submit-suggestion` reads the install's write mode before a publish; the audit ledger, the chat-delivery watch and the issue resolver call it too | Each profile | Grant only with a new hold: for the profile role the broker's dispatch (`_dispatch_vcs_post`) resolves the repository and asks the managed list, as for each other verb. Decided: yes, with the condition of question 1                                                                                                                                                                             | The import check, as the condition of question 1 says; the row that holds the exact verb set; a new row: a profile's `capabilities` for a repository that is not managed is refused |
-| `snapshot`               | `inspect-repository`, the audit collectors and the API deprecation scan read one revision as a tar                                                | Each profile | Grant for a managed repository only, the rule that the `curator` role has today. That serves the collectors' reads of the GitOps repository. It does not serve the audit's declared-intent search, which reads each context repository through `inspect_repository.py clone`, and it does not serve the `inspect-repository` skill. Decided: yes, with the condition of question 2. Open question 3 | The import check, as the condition of question 2 says; the row that holds the exact verb set; a new row (the `curator` rule has a unit test only)                                   |
+| `snapshot`               | `inspect-repository`, the audit collectors and the API deprecation scan read one revision as a tar                                                | Each profile | Grant for a managed repository only, the rule that the `curator` role has today. That serves the collectors' reads of the GitOps repository. It does not serve the audit's declared-intent search, which reads each context repository through `inspect_repository.py clone`, and it does not serve the `inspect-repository` skill. Decided: yes, with the condition of question 2. Open question 3 | The import check, as the condition of question 2 says; the row that holds the exact verb set; a new row: a profile's `snapshot` passes only the project gate or the managed list    |
 | `proposal-claim`         | The `pr_opened` plugin claims a proposal with the token of its `proposal-create` answer                                                           | None         | No grant in this document. A profile's `proposal-create` answer carries no token: by row 7 of the hooks design (#7253) the broker itself logs each write of a profile task that succeeds                                                                                                                                                                                                            | None                                                                                                                                                                                |
 
 ### Writes
@@ -204,6 +207,14 @@ The hold for `capabilities` came after that commit. It added one row,
 `A3-profile-capabilities-skips-the-managed-list`. It also added one mutation to the row of gap 3:
 `A3-profile-ungated-verb-needs-no-hold`.
 
+The hold for `snapshot` came after that. It added one row,
+`test_A3_a_profile_callers_snapshot_is_held_to_a_managed_repository`, with the mutation
+`A3-profile-snapshot-reads-a-repository-nobody-registered`. The row also drives the two refusals
+of the `curator` rule. The hold added one mutation to the row of gap 3:
+`A3-profile-role-selected-verb-needs-no-hold`. The mutation
+`A3-profile-reads-unmanaged-repositories` of that row now removes the refusal of the two verbs in
+the MCP role's set.
+
 One limit stays in gap 2: the mutation for the exec route keeps the handler's call to
 `task_confinement.confine` and drops the command that the call gives back. No mutation removes
 the call.
@@ -227,8 +238,8 @@ row of gap 4 verify a signed credential in the suite, with the dependency of que
 2. The six Monitoring, Trace and Logging entries of the Cloud API relay, with the target check.
    This step is built: the route table admits the profile role.
 3. `capabilities` and `snapshot`, with the condition of questions 1 and 2 on the import check.
-   The hold and the assertion for `capabilities` are built; the grant of `capabilities` is not
-   built, and the grant of `snapshot` is not built.
+   The hold and the assertion are built for each of the two verbs; the grant of `capabilities`
+   is not built, and the grant of `snapshot` is not built.
 4. The issue verbs and `label-ensure`, after the unattended write permit. The ledger also calls
    `capabilities`, so this step depends on the grant of that verb in step 3.
 5. The proposal verbs and `branch-delete`, after open question 6.
@@ -285,11 +296,12 @@ recommendation follows it. Question 7 is the exception: another design owns it.
    condition. The condition holds for both verbs
    ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)):
    "don't just delete the import-time refusal. Replace it with an assertion that the managed-list check exists, plus the conformance row."
-   With the grant of the two verbs, an assertion that the managed-list check exists replaces the
-   third import check of [What a Profile Reaches Today](#what-a-profile-reaches-today), and the
-   grant of each verb has its conformance row. For `capabilities` the hold and the assertion are
-   built, and the assertion runs at import (`_validate_role_vcs_verbs`); the grant of
-   `capabilities` is not built, and the grant of `snapshot` is not built.
+   For each of the two verbs, an assertion that the managed-list check exists took the place of
+   the plain refusal in the third import check of
+   [What a Profile Reaches Today](#what-a-profile-reaches-today), and the hold has its
+   conformance row. The hold and the assertion are built, and the assertion runs at import
+   (`_validate_role_vcs_verbs`); the grant of `capabilities` is not built, and the grant of
+   `snapshot` is not built.
 3. May a profile call `snapshot` for a context repository, which the operator registered for
    reading? The audit's declared-intent search and the `inspect-repository` skill need it.
    Recommendation: later, with the move of the audits.

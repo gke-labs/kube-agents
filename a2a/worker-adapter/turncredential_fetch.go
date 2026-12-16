@@ -148,11 +148,11 @@ func (a *adapter) turnCredentialFetcherFor() turnCredentialFetcher {
 func (a *adapter) fetchTurnCredential(ctx context.Context, task string) string {
 	token, err := a.turnCredentialFetcherFor().Fetch(ctx, task)
 	if err != nil {
-		a.cfg.Logger.Warn("the turn was due a credential and none came; the turn runs without one", "task", task, "err", err)
+		a.cfg.Logger.Warn("the turn was due a credential and none came; the turn runs without one", "err", err)
 		return ""
 	}
 	if err := lib.ValidateSessionTurnCredentialToken(token); err != nil {
-		a.cfg.Logger.Warn("the fetched credential is not well formed; the turn runs without one", "task", task, "err", err)
+		a.cfg.Logger.Warn("the fetched credential is not well formed; the turn runs without one", "err", err)
 		return ""
 	}
 	return token
