@@ -36,9 +36,28 @@ FAIL_ON_ONE_RUN = (
 )
 LOGS_PREFIX = "logs: "
 LOAD_PIDS_FILE = "load.pids"
+FIRST_RUN_LOG = "run-1.log"
+SECOND_RUN_LOG = "run-2.log"
+INTERRUPT_RUNS = 3
+READY_FILE = "ready"
+SIGINT_HANDLED_MARK = "handled"
+SIGINT_SLEEP_STEP_SECONDS = 0.05
+SIGINT_HANDLED_SECONDS = 30.0
 # A command that survives Ctrl-C the way go test and pytest do: it handles
-# SIGINT and exits normally, so only the script's own trap can stop the loop.
-SIGINT_HANDLED = 'trap "exit 0" INT; sleep 30'
+# SIGINT and exits 0, so only the script's own trap can stop the loop. It
+# writes READY_FILE inside `try` once Python's default SIGINT handler is live
+# and sleeps in short steps, avoiding bash's foreground-sleep signal race.
+SIGINT_HANDLED = (
+    "import sys, time\n"
+    "try:\n"
+    f'    open("{READY_FILE}", "w").close()\n'
+    f"    end = time.monotonic() + {SIGINT_HANDLED_SECONDS}\n"
+    "    while time.monotonic() < end:\n"
+    f"        time.sleep({SIGINT_SLEEP_STEP_SECONDS})\n"
+    "except KeyboardInterrupt:\n"
+    f'    print("{SIGINT_HANDLED_MARK}", flush=True)\n'
+    "    sys.exit(0)\n"
+)
 # A command whose arguments only re-run if the summary line quotes them.
 SPACED_ARGUMENT = "a b"
 # Far above the time the script needs to notice the signal; never slept in
@@ -461,7 +480,7 @@ class RepeatUnderLoadTest(unittest.TestCase):
     def test_an_interrupt_the_command_handles_itself_still_stops_the_script(self):
         with TemporaryDirectory() as tmp:
             proc = subprocess.Popen(
-                [str(SCRIPT), "-n", "3", *LIGHT_LOAD, "--", "bash", "-c", SIGINT_HANDLED],
+                [str(SCRIPT), "-n", str(INTERRUPT_RUNS), *LIGHT_LOAD, "--", sys.executable, "-c", SIGINT_HANDLED],
                 cwd=tmp,
                 env=dict(os.environ, TMPDIR=tmp),
                 stdout=subprocess.PIPE,
@@ -471,12 +490,12 @@ class RepeatUnderLoadTest(unittest.TestCase):
                 preexec_fn=sigint_at_its_default,
             )
             try:
-                # The first run has started once its log file exists in this run's own
-                # TMPDIR; by then the script's traps are armed.
+                # Wait until the first run's child has entered `try` and armed its own
+                # SIGINT handling; by then the script's traps and run pid are live too.
                 self.assertTrue(
-                    wait_until(lambda: any(Path(tmp).glob("repeat-under-load.*/run-1.log"))
+                    wait_until(lambda: (Path(tmp) / READY_FILE).exists()
                                and proc.poll() is None),
-                    "the script never started its first run",
+                    "the command never became ready",
                 )
                 os.killpg(proc.pid, signal.SIGINT)
                 self.assertTrue(wait_until(lambda: proc.poll() is not None),
@@ -490,9 +509,11 @@ class RepeatUnderLoadTest(unittest.TestCase):
                 if line.startswith(LOGS_PREFIX):
                     logs = Path(line[len(LOGS_PREFIX):].strip())
             self.assertIsNotNone(logs, stderr)
-            self.assertFalse((logs / "run-2.log").exists(), "the script went on to run 2 after Ctrl-C")
+            run_one_log = (logs / FIRST_RUN_LOG).read_text()
+            self.assertFalse((logs / SECOND_RUN_LOG).exists(), "the script went on to run 2 after Ctrl-C")
             pids = [int(p) for p in (logs / LOAD_PIDS_FILE).read_text().split()]
         self.assertEqual(proc.returncode, SIGINT_EXIT_CODE, (stdout, stderr))
+        self.assertEqual(run_one_log.split(), [SIGINT_HANDLED_MARK], (run_one_log, stderr))
         for pid in pids:
             self.assertTrue(wait_until(lambda: not pid_alive(pid)), f"busy loop {pid} outlived the script")
 
