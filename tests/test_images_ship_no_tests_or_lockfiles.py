@@ -9,8 +9,8 @@ comment above its `hermes-cleaned` stage has the reasoning):
 - `hermes-pruned`'s copy of the Hermes files excludes them and checks the copy;
 - `mcp-remote-builder` removes them from the tree it builds and checks it;
 - the root `.dockerignore` keeps this repository's own test modules out of
-  the build context, so no `COPY` of a directory brings one in. Its fixtures
-  (`testdata/`, `fixtures/`) ship;
+  the build context, so no `COPY` of a directory brings one in, nor a
+  `testdata/` directory. The fixture an eval case reads (`fixtures/`) ships;
 - `proxy-tools` removes gsutil's tests in the layer that installs gsutil, and
   then starts gsutil;
 - the last `RUN` of `platform` and of `credential-proxy` looks over the
@@ -201,9 +201,10 @@ _SHIPPED = ("agent-base", "platform", "credential-proxy")
 
 # A file of this repository that is a test, by its own name or by a directory
 # above it. `*_test.py` is not one: Hermes' approvals_test.py is a command. A
-# `testdata` directory is not one either: its fixtures ship.
+# `testdata` directory holds the unit tests' input, which no image runs; a
+# `fixtures` directory is not one: an eval case has the agent read from it.
 _TEST_FILE = re.compile(r"(^|/)(test_[^/]*\.py|conftest\.py)$")
-_TEST_DIRECTORY = re.compile(r"(^|/)(tests|__tests__)/")
+_TEST_DIRECTORY = re.compile(r"(^|/)(tests|__tests__|testdata)/")
 _TEST_IMPORT = re.compile(r"^\s*(?:from|import)\s+(test_\w+|conftest)\b", re.MULTILINE)
 
 # Each .dockerignore line, and a path only that line keeps out.
@@ -212,10 +213,11 @@ _IGNORE_LINES = {
     "agents/**/conftest.py\n": "agents/platform/skills/x/scripts/conftest.py",
     "agents/**/tests\n": "agents/platform/skills/x/tests/data.json",
     "agents/**/__tests__\n": "agents/chat/plugins/x/__tests__/x.test.ts",
+    "agents/**/testdata\n": "agents/platform/skills/x/scripts/testdata/a.json",
 }
 
-# The pattern that once left the fixtures out, and the fixture an eval case
-# has the agent read from the image.
+# The pattern that leaves the unit tests' input out, and the fixture an eval
+# case has the agent read from the image.
 _FIXTURE_PATTERN = "agents/**/testdata"
 _FIXTURE = (
     "agents/platform/skills/fleet-audit/scripts/fixtures/dr_region_capacity_gap.json"
@@ -1127,7 +1129,6 @@ class DockerignoreTest(unittest.TestCase):
     def test_the_fixtures_ship(self) -> None:
         self.assertTrue((_REPO / _FIXTURE).is_file(), _FIXTURE)
         self.assertFalse(ignored(_FIXTURE, ignore_rules(self.dockerignore)))
-        self.assertNotIn(_FIXTURE_PATTERN, self.dockerignore.split())
         self.assertFalse(is_test(_FIXTURE))
 
     def test_nothing_that_ships_names_a_path_the_patterns_leave_out(self) -> None:
@@ -1152,7 +1153,8 @@ class DockerignoreTest(unittest.TestCase):
         fixture = "agents/platform/skills/x/scripts/testdata/a.json"
         test = "agents/platform/skills/x/scripts/test_a.py"
         files = [fixture, test, "agents/platform/skills/x/SKILL.md"]
-        ignore = self.dockerignore + f"\n{_FIXTURE_PATTERN}\n"
+        ignore = self.dockerignore
+        self.assertIn(_FIXTURE_PATTERN, ignore.split())
         cases = (
             # An eval case names the path in the image.
             (
@@ -1197,16 +1199,16 @@ class DockerignoreTest(unittest.TestCase):
                     ],
                     naming_problems(ignore, files=files, texts={reader: text}),
                 )
-        # The same fixture, named with the patterns as they are: it ships.
+        # The same fixture, named with no pattern leaving `testdata` out: it ships.
+        kept = ignore.replace(f"{_FIXTURE_PATTERN}\n", "", 1)
+        self.assertNotEqual(kept, ignore)
         for reader, text, name, target in cases:
             if target == test:
                 continue
-            with self.subTest(reader=reader, name=name, patterns="as they are"):
+            with self.subTest(reader=reader, name=name, patterns="testdata kept"):
                 self.assertEqual(
                     [],
-                    naming_problems(
-                        self.dockerignore, files=files, texts={reader: text}
-                    ),
+                    naming_problems(kept, files=files, texts={reader: text}),
                 )
 
     def test_a_name_that_is_not_a_path_to_a_left_out_file_passes(self) -> None:
