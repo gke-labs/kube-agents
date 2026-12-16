@@ -7,7 +7,8 @@ newest previous-minor patch REGULAR itself offers, not the newest across every
 channel (the all-channel list put seeded-b on a RAPID patch, and GKE refuses a
 minor bump from a patch the enrolled channel does not carry, #3025); a cluster
 in the lag minor keeps its running patch, listed or not, so REGULAR moving past
-it is a state the fleet holds; a cluster below the lag minor takes the
+it is a state the fleet holds, unless no route offers that patch, when it steps
+to a newer off-REGULAR patch another route offers; a cluster below the lag minor takes the
 next minor, stepped first to a newer REGULAR patch of its own minor when its
 running one is off-channel, which is the one upgrade GKE allows it; a read that
 fails is the data source failing, never a create. A create and the bump into

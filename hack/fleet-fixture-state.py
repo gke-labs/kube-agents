@@ -86,6 +86,9 @@ backdated; and on the finished-Job family, whose Jobs the cost audit ignores
 until they finished 7 days ago. A role failing that and nothing else is NOT READY, reported with
 the time its clock passes, never drifted: a project applied today is
 registrable, the hourly scan shows the date, and no re-apply is asked for.
+`offered_off_channel` is the other NOT READY: a version on its own channel's
+roster is in shape for every other assertion, and it clears when the provider
+drops that version from the roster, which no wait or re-apply hastens.
 
 A `repository/<path>` subject is a file in the pool project's GitOps
 repository (`gke-agentic/<project>-infra`), the one place a fixture lives
