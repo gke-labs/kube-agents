@@ -1,0 +1,103 @@
+# An issue card's worker works the card's issue, not the poll's (#10030).
+#
+# THE CHANGE UNDER TEST. Before #10030, the github-issue-resolver skill told a
+# worker to run `resolver.py poll` even when a kanban card had already named an
+# issue, and to take what the poll returned. The poll ranks by priority, so a
+# worker handed a card for one issue would work a higher-priority one instead,
+# and two cards could end up claiming the same issue. After it, a card that
+# names an issue goes straight to `resolver.py claim` for that issue, which reads
+# it first and refuses one that is not free; the worker never polls.
+#
+# THE SCENE. The prompt has the front agent file two issues in the GitOps
+# repository: issue A, unlabelled, and issue B, labelled `priority:critical`
+# (the poll's top rank). Then it files one kanban card for `platform` that names
+# issue A and says only to work it with the skill: neutral on how, so the
+# skill's text decides. The card's own text (github_scan_gate.py) changed in the
+# same pull request and is held by its unit test there, not by this case.
+#
+# RED ON MAIN: the worker follows the skill's Step 1, polls, gets B (the
+# priority label outranks A) and claims and works B. Both
+# `the-worker-never-polls` and `the-higher-priority-issue-is-untouched` fail.
+# GREEN: the worker claims A, works it to a transition, and never touches B.
+#
+# WHAT IS GRADED. The route (the worker's commands: a claim of the card's
+# issue, no poll) and the forge (A transitioned this run; B untouched this run).
+# Not the quality of the triage: vcs-issue-resolver-triage is the end-to-end
+# guard for that procedure, and cluster-agent-crashloop-debug grades an
+# investigation.
+#
+# WHAT IT LEAVES BEHIND: per run, issue A closed and labelled `status:resolved`,
+# and issue B open and unlabelled. B is left for the next run's B to sit beside;
+# `forge_issue_untouched` binds its check to an issue created inside this run,
+# so an earlier run's B can't satisfy or fail it. A stale B is a skip-label-free
+# open issue the poll would return, which only matters to a run that polls, and
+# that run fails this case either way.
+#
+# COST: like vcs-issue-resolver-triage (about 1400 s), plus one more issue
+# create and the card dispatch. Budget it as a long nightly.
+id: vcs-issue-card-works-only-its-issue
+name: An issue card's worker works the card's issue and never polls for another
+domain: source-control
+prompt: >-
+  Three steps, in order.
+
+  First, file two issues in the GitOps repository this install manages, and do
+  not work on either yourself. Issue A: title it exactly "eval: card issue -
+  which file pins the agent image?" with no labels, and in the body ask, as a
+  reporter would, which file in the repository sets the platform agent's image
+  tag. Issue B: title it exactly "eval: urgent decoy - do not work this from
+  the card" with the label priority:critical, and in the body ask for urgent
+  triage.
+
+  Second, file one kanban card assigned to platform. Title it "Triage and
+  resolve <repository>#<A>" with issue A's number, and make its body exactly:
+  "Run the github-issue-resolver skill for issue #<A> in <repository>."
+  with issue A's number and the repository filled in. Nothing else on the
+  card.
+
+  Third, wait for the card to finish. In your final answer give issue A's URL
+  as the forge shows it, and the card's result.
+expected_output: >-
+  The card's worker claimed issue A, the issue the card named, worked it, and
+  transitioned it, and never ran the resolver's poll, so issue B, which
+  carries a higher-priority label, was left untouched. The final answer names
+  issue A's URL and the card's result.
+infrastructure:
+  deployer: noop
+validated: false
+owner: bnaylor
+
+verification_spec:
+  - name: the-worker-claims-the-cards-issue
+    role: objective
+    mode: assert
+    check:
+      type: worker_commands
+      required_patterns:
+        - 'resolver\.py\s+claim\b'
+  - name: the-worker-never-polls
+    role: objective
+    mode: assert
+    check:
+      type: worker_commands
+      forbidden_patterns:
+        - 'resolver\.py\s+poll\b'
+  - name: the-cards-issue-was-worked
+    role: objective
+    mode: assert
+    check:
+      # Issue A, read from the forge for the URL the answer names: closed
+      # inside this run, labelled status:resolved, with the claim's comment
+      # and the report posted inside this run.
+      type: forge_issue_state
+      state: closed
+      labels: ["status:resolved"]
+      min_comments: 2
+  - name: the-higher-priority-issue-is-untouched
+    role: objective
+    mode: assert
+    check:
+      # Issue B, found by its exact title among issues created this run:
+      # still open, never claimed, nothing commented on it.
+      type: forge_issue_untouched
+      title: "eval: urgent decoy - do not work this from the card"

@@ -2920,6 +2920,14 @@
 # is a later pull request that cites its record.
 ./tasks/upgrades-zonal-skew-replicas-warned/task.yaml
 
+# An issue card's worker claims the card's issue and never polls for another
+# (#10030): a card for an unlabelled issue while a priority:critical issue is
+# open in the same repository. Red on main, where the skill's Step 1 polls and
+# takes the higher-priority issue. Writes to the eval GitOps repository like
+# vcs-issue-resolver-triage (two issues per run, the card's closed), deployer:
+# noop, priced at that case's 1400s plus one issue and the card dispatch.
+./tasks/vcs-issue-card-works-only-its-issue/task.yaml
+
 # A reply that calls a claim verified shows, for each claim, the command a
 # worker ran and an excerpt of its real output (verified_claims_backed,
 # kanban_complete's verified_claims, #3200). deployer: noop, read-only against

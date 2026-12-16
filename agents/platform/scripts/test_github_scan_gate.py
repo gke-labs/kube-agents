@@ -281,6 +281,17 @@ class CardBucketTest(unittest.TestCase):
         self.assertTrue(card.idempotency_key.endswith(expected))
 
 
+class IssueCardBodyTest(unittest.TestCase):
+    """The card names one issue and its worker claims that one (#10030)."""
+
+    def test_the_body_claims_the_named_issue_and_never_polls(self):
+        body = gate._issue_card({"status": "FOUND", "repository": "o/r", "issue_number": 7, "title": "t"}).body
+        self.assertIn("resolver.py claim --repo o/r --issue 7", body)
+        self.assertIn("Don't run `poll`", body)
+        self.assertIn("NOT_FREE", body)
+        self.assertNotIn("Re-run the poll", body)
+
+
 class IssueCardTitleTest(unittest.TestCase):
     """The card title is human-facing, so it takes the resolver's plain title.
 
