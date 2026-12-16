@@ -102,7 +102,6 @@ python3 "$HERMES_HOME"/skills/github-issue-resolver/scripts/resolver.py poll
     `P0` belongs in your triage report and in the escalation alert if you send
     one. Claim the issue in Step 2 and investigate in Step 3.
 
-
 ### Step 2: Claim the Issue
 
 Immediately claim the issue before starting your investigation so other agents
@@ -139,7 +138,6 @@ report, and "the PVC will not delete" is a symptom rather than an order.
 What confines this skill is not that judgement, though. Step 3 is read-only
 and its only writes are a comment and a label, so a misread costs a triage
 note rather than a cluster.
-
 
 ### Step 3: Investigate & Diagnose (Reasoning Phase)
 

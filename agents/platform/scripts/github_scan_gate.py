@@ -674,8 +674,8 @@ def _issue_card(payload: dict, now: datetime | None = None) -> Card:
         # The key only has to cover the window between filing and `claim`, so an
         # hour of it is enough. Buckets are wall-clock aligned, so a card filed
         # at 10:59 is retried at 11:00 rather than an hour later; that costs one
-        # redundant card, and the worker's claim reads the issue and refuses one already claimed
-        # rather than trust the card, so the second worker finds the issue
+        # redundant card, and the worker's claim reads the issue and refuses
+        # one already claimed or closed, so the second worker finds the issue
         # claimed or gone and stops.
         idempotency_key=f"issue-resolve-{_slug(repo)}-{number}-{bucket}",
         origin=CARD_ORIGIN_ISSUE,
