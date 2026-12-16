@@ -278,6 +278,12 @@ true
   value: {{ join "," . | quote }}
 {{- end -}}
 {{- end -}}
+{{- with (.Values.operator.findingsReadProfiles | default list) }}
+{{- if not (hasKey $named "A2A_FINDINGS_READ_PROFILES") }}
+- name: A2A_FINDINGS_READ_PROFILES
+  value: {{ join "," . | quote }}
+{{- end -}}
+{{- end -}}
 {{- end }}
 
 {{/* doc: docs/helpers.md#kube-agentsa2anatsexporterrendered */}}

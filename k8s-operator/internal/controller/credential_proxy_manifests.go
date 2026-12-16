@@ -731,6 +731,10 @@ func buildCredentialProxyContainerForPlugins(agent *agentv1alpha1.PlatformAgent,
 	// after the merge with spec.deployment.env, which reserves both names, as
 	// the federation pair below is.
 	envVars = append(envVars, auditReportStoreBrokerEnv(agent)...)
+	// The findings listener's address and the read allowlist, when the
+	// allowlist names a profile (findings_listener.go). Both names are
+	// reserved too.
+	envVars = append(envVars, findingsListenerBrokerEnv(agent)...)
 	// The project planner's name (spec.projectPlanner.profile), reserved too.
 	envVars = append(envVars, projectPlannerEnv(agent, credentialProxyPlannerProfileEnv)...)
 	if credentialProxyActiveStandby(agent) {
@@ -866,6 +870,9 @@ func buildCredentialProxyVolumeMounts(agent *agentv1alpha1.PlatformAgent) []core
 	// The token for the audit-report store and nothing else
 	// (auditReportStoreBrokerVolumes); AUDIT_REPORT_STORE_TOKEN_FILE names it.
 	mounts = append(mounts, auditReportStoreBrokerMounts(agent)...)
+	// The token for the findings listener, at the path the broker reads it
+	// from (findingsListenerBrokerVolumes).
+	mounts = append(mounts, findingsListenerBrokerMounts()...)
 	if credentialProxyControlMounted(agent) {
 		mounts = append(mounts, credentialProxyControlMountSpec())
 	}
@@ -1103,6 +1110,8 @@ func buildCredentialProxyRuntimeVolumes(agent *agentv1alpha1.PlatformAgent) []co
 	volumes = append(volumes, outboundCABrokerVolumes(agent)...)
 	// The token the broker presents to the audit-report store.
 	volumes = append(volumes, auditReportStoreBrokerVolumes(agent)...)
+	// The token the broker presents to the findings listener.
+	volumes = append(volumes, findingsListenerBrokerVolumes()...)
 	if credentialProxyControlMounted(agent) {
 		volumes = append(volumes, credentialProxyControlVolumeSpec(agent))
 	}

@@ -291,6 +291,15 @@ operator:
   # Rendered as the operator's A2A_SLACK_TEST_USERS, which it hands the
   # gateway; an A2A_SLACK_TEST_USERS entry in extraEnv wins.
   slackTestUsers: []
+  # The profiles whose tasks may read the findings queue through the
+  # credential broker: the read allowlist. Empty by default, and then no
+  # profile task reads findings and the operator renders nothing for the
+  # findings listener. With a name here the operator starts the listener on
+  # the gateway pod and renders its Service, the broker's token for it and
+  # one ingress rule for the broker's pods. Each name is an AgentProfile's
+  # name. Rendered as the operator's A2A_FINDINGS_READ_PROFILES; an
+  # A2A_FINDINGS_READ_PROFILES entry in extraEnv wins.
+  findingsReadProfiles: []
   # How many delegate requests one AgentProfile task may make, each minted or
   # refused using one up (the A2A gateway's delegation.rounds rule). 1, the
   # only value supported for now (lifting it is a later change): the schema

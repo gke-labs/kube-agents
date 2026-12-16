@@ -1937,6 +1937,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.reconcileAuditReportStore(ctx, renderAgent); err != nil {
 		return ctrl.Result{}, err
 	}
+	// The findings listener's Service, when the read allowlist names a
+	// profile (findings_listener.go); its ingress rule is in the gateway
+	// policy too.
+	if err := r.reconcileFindingsListener(ctx, renderAgent); err != nil {
+		return ctrl.Result{}, err
+	}
 	if err := r.deleteLegacyCredentialIsolationResources(ctx, renderAgent); err != nil {
 		return ctrl.Result{}, err
 	}

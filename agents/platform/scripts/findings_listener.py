@@ -28,9 +28,9 @@ listener answers 502 and does not try another key. Each other answer of
 Session KV goes back as it is. That includes a 503, which Session KV gives
 when its key is unset and when the findings queue is busy.
 
-The operator does not set the listener's switch (FINDINGS_LISTENER_ENABLED)
-and reserves its name. No pod has a token of the listener's audience, so a
-listener that ran would refuse each request.
+The operator sets the listener's switch (FINDINGS_LISTENER_ENABLED) only when
+the findings read allowlist of the install names a profile, and reserves its
+name. Only the broker's pods then hold a token of the listener's audience.
 """
 
 from __future__ import annotations

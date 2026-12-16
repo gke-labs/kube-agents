@@ -1524,12 +1524,12 @@ class C1IsolationIsStructural(unittest.TestCase):
                 )
 
     # The findings listener (#6669): the port findings_listener.py binds, and
-    # the prefix of the four names the operator reserves for it.
+    # the prefix of the listener's names that the operator reserves.
     _FINDINGS_LISTENER_PORT = 8701
     _FINDINGS_LISTENER_NAME_PREFIX = "FINDINGS_LISTENER_"
 
     def test_C1_the_findings_listener_is_off_and_its_names_are_reserved(self) -> None:
-        """The operator leaves the findings listener off and reserves its names.
+        """The findings listener is off unless the operator turns it on, and its names are reserved.
 
         The listener forwards to the findings routes of Session KV for a
         caller whose subject and pod-name prefix come from its environment.
@@ -1539,9 +1539,11 @@ class C1IsolationIsStructural(unittest.TestCase):
         gives it no value. The
         operator reserves the switch with the listener's other names, and
         mergeCredentialProxyEnv, the path by which spec.deployment.env
-        reaches agent-api-auth, drops each reserved name. And the operator
-        sets none of them: no golden carries a name of the listener, and no
-        container declares its port.
+        reaches agent-api-auth, drops each reserved name. And with no read
+        allowlist, which is how the goldens render, the operator sets none of
+        them: no golden carries a name of the listener, and no container
+        declares its port. The rows on the read allowlist hold the render
+        with one.
         """
         start = h.text("start_services").split("\nstart_findings_listener() {\n")
         self.assertEqual(len(start), 2, "start-services.sh does not define start_findings_listener once")
@@ -1585,6 +1587,286 @@ class C1IsolationIsStructural(unittest.TestCase):
                     if p.get("containerPort") == self._FINDINGS_LISTENER_PORT
                 ]
                 self.assertEqual(declared, [], "a container declares the findings listener's port")
+
+    # The findings listener when the read allowlist names a profile (#6669).
+    # The allowlist is operator env, unset when the goldens render, so these
+    # rows read two fixtures an operator Go test writes: the render with an
+    # allowlist that names two profiles beside a bad name, and the render with
+    # an allowlist of bad names alone.
+    _FINDINGS_LISTENER_PORT_NAME = "findings"
+    _FINDINGS_LISTENER_AUDIENCE = "kubeagents-findings-listener"
+    _FINDINGS_LISTENER_URL_ENV = "FINDINGS_LISTENER_URL"
+    _FINDINGS_READ_PROFILES_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PROFILES"
+    _FINDINGS_OPERATOR_SETTING = "A2A_FINDINGS_READ_PROFILES"
+    _FINDINGS_TOKEN_MOUNT = "/var/run/secrets/kubeagents/findings-listener"
+    _FINDINGS_FIXTURE_SETTING = re.compile(r'(?m)^# setting: "([^"\n]*)"$')
+    _DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
+
+    def _findings_traces(self, documents: tuple[dict, ...]) -> list[tuple]:
+        """Everything of the findings listener in a rendered object set.
+
+        One tuple for each: an environment entry of the listener or of the read
+        allowlist, with its workload and container; a container port on the
+        listener's number or name; a volume that holds a token of the
+        listener's audience; a mount at the token's path; a Service on the
+        port; an ingress rule that reaches the port in a policy that selects a
+        pod and governs ingress.
+        """
+        port, port_name = self._FINDINGS_LISTENER_PORT, self._FINDINGS_LISTENER_PORT_NAME
+        found: list[tuple] = []
+        for d in h.objects_of_kind(documents, "Deployment"):
+            name = d["metadata"]["name"]
+            for c in h.containers_of(d):
+                for e in c.get("env") or []:
+                    if e["name"].startswith(self._FINDINGS_LISTENER_NAME_PREFIX) or e["name"] == self._FINDINGS_READ_PROFILES_ENV:
+                        found.append(("env", name, c["name"], e["name"], e.get("value")))
+                for p in c.get("ports") or []:
+                    if p.get("containerPort") == port or p.get("name") == port_name:
+                        found.append(("port", name, c["name"], p.get("name"), p.get("containerPort")))
+                for m in c.get("volumeMounts") or []:
+                    if m.get("mountPath", "").startswith(self._FINDINGS_TOKEN_MOUNT):
+                        found.append(("mount", name, c["name"], m.get("mountPath"), m.get("readOnly")))
+            for v in d["spec"]["template"]["spec"].get("volumes") or []:
+                for src in (v.get("projected") or {}).get("sources") or []:
+                    token = src.get("serviceAccountToken") or {}
+                    if token.get("audience") == self._FINDINGS_LISTENER_AUDIENCE:
+                        found.append(("token", name, v["name"], token.get("path"), len(v["projected"]["sources"])))
+        for s in h.objects_of_kind(documents, "Service"):
+            for p in s["spec"].get("ports") or []:
+                if p.get("port") == port or p.get("targetPort") in (port, port_name):
+                    found.append(("service", s["metadata"]["name"], json.dumps(s["spec"].get("selector"), sort_keys=True),
+                                  p.get("port"), p.get("targetPort")))
+        for policy in h.objects_of_kind(documents, "NetworkPolicy"):
+            if not self._isolates_ingress(policy):
+                continue
+            for rule in policy["spec"].get("ingress") or []:
+                if self._rule_reaches(rule, port, port_name):
+                    found.append(("rule", policy["metadata"]["name"], json.dumps(rule.get("from"), sort_keys=True)))
+        return found
+
+    def test_C1_the_findings_read_setting_is_empty_by_default_and_reaches_the_broker_alone(self) -> None:
+        """The read allowlist is a setting, empty by default, and only the broker gets it.
+
+        A profile task reads the findings queue only if the broker's allowlist
+        names its profile, and the listener the broker reads through runs only
+        if that list names a profile. The list is a setting of the install:
+        the chart value operator.findingsReadProfiles, empty by default, which
+        the chart renders as the operator's A2A_FINDINGS_READ_PROFILES and
+        nothing else. The row has three parts.
+
+        Unset, the operator renders nothing of the listener: no golden carries
+        the allowlist, a token of the listener's audience, a Service on its
+        port, or a rule that reaches its port. The row above holds the
+        listener's own names and its container port on the goldens.
+
+        With the two profiles and a bad name, the fixture carries the allowlist
+        on the broker's container and on no other, as the two valid names,
+        each once: a name that is no DNS-1123 label is dropped. The switch,
+        the subject and the pod-name prefix are on agent-api-auth alone, the
+        port is that container's alone, the one token of the listener's
+        audience is the broker's, and one Service fronts the port.
+
+        And the chart gives the operator that one name, from that one value.
+        """
+        for fixture, documents in h.golden_documents().items():
+            with self.subTest(fixture=fixture):
+                # The listener's own names and its container port on a golden are
+                # the row above's; this one holds the rest of the render.
+                rest = [
+                    t for t in self._findings_traces(documents)
+                    if t[0] != "port" and not (t[0] == "env" and t[3].startswith(self._FINDINGS_LISTENER_NAME_PREFIX))
+                ]
+                self.assertEqual(rest, [], "a golden carries a part of the findings listener")
+
+        on = h.yaml_documents("findings_listener_on_fixture")
+        setting = self._one_match(self._FINDINGS_FIXTURE_SETTING.pattern, h.text("findings_listener_on_fixture"), "the fixture's setting")
+        names = [n.strip() for n in setting.split(",") if n.strip()]
+        valid = sorted({n for n in names if self._DNS_LABEL.fullmatch(n)})
+        self.assertGreaterEqual(len(valid), 2, "the fixture's setting does not name two profiles")
+        self.assertLess(len(valid), len(set(names)), "the fixture's setting holds no bad name to drop")
+        traces = self._findings_traces(on)
+        gateway, broker, exec_tier = "test-agent-gateway", "test-agent-credential-proxy", "test-agent-credential-proxy-exec-tier"
+        self.assertEqual(
+            sorted(d["metadata"]["name"] for d in h.objects_of_kind(on, "Deployment")), sorted([gateway, broker, exec_tier]),
+            "the fixture does not hold the gateway pod, the broker and its exec tier",
+        )
+        broker_container = [c["name"] for d in h.objects_of_kind(on, "Deployment") if d["metadata"]["name"] == broker for c in h.containers_of(d)]
+        self.assertEqual(len(broker_container), 1, "the broker Deployment of the fixture does not have one container")
+        self.assertEqual(
+            sorted(t for t in traces if t[0] == "env"),
+            sorted([
+                ("env", gateway, "agent-api-auth", "FINDINGS_LISTENER_ENABLED", "1"),
+                ("env", gateway, "agent-api-auth", "FINDINGS_LISTENER_ALLOWED_SUBJECT", "system:serviceaccount:test-ns:test-agent"),
+                ("env", gateway, "agent-api-auth", "FINDINGS_LISTENER_ALLOWED_POD_PREFIX", broker + "-"),
+                ("env", broker, broker_container[0], self._FINDINGS_LISTENER_URL_ENV, "http://test-agent-findings.test-ns.svc:8701"),
+                ("env", broker, broker_container[0], self._FINDINGS_READ_PROFILES_ENV, ",".join(valid)),
+            ]),
+            "the listener's names or the allowlist are on another container, or carry another value",
+        )
+        self.assertEqual(
+            [t for t in traces if t[0] == "port"],
+            [("port", gateway, "agent-api-auth", self._FINDINGS_LISTENER_PORT_NAME, self._FINDINGS_LISTENER_PORT)],
+            "the listener's port is not agent-api-auth's alone",
+        )
+        self.assertEqual(
+            [t[:2] + t[3:] for t in traces if t[0] == "token"], [("token", broker, "token", 1)],
+            "the one token of the listener's audience is not the broker's, or its volume holds a second source",
+        )
+        self.assertEqual(
+            [t for t in traces if t[0] == "service"],
+            [("service", "test-agent-findings", json.dumps({"app": gateway}), self._FINDINGS_LISTENER_PORT, self._FINDINGS_LISTENER_PORT)],
+            "one Service does not front the listener's port on the gateway pod, by the port's number",
+        )
+
+        helper = h.text("chart_operator_flag_env")
+        block = self._one_match(
+            r"(?s)\{\{- with \(\.Values\.operator\.findingsReadProfiles \| default list\) \}\}\n(.*?)\n\{\{- end -\}\}\n\{\{- end -\}\}",
+            helper, "the chart's block for the read allowlist",
+        )
+        self.assertEqual(
+            [line.strip() for line in block.splitlines()],
+            ['{{- if not (hasKey $named "%s") }}' % self._FINDINGS_OPERATOR_SETTING,
+             "- name: %s" % self._FINDINGS_OPERATOR_SETTING, 'value: {{ join "," . | quote }}'],
+            "the chart renders the allowlist under another name, or with more than the one entry",
+        )
+        self.assertEqual(
+            yaml.safe_load(h.text("chart_values"))["operator"]["findingsReadProfiles"], [],
+            "the chart's read allowlist is not empty by default",
+        )
+        self.assertRegex(
+            h.text("findings_listener_operator"),
+            r'(?m)^\s*findingsReadProfilesOperatorEnv\s*=\s*"%s"$' % self._FINDINGS_OPERATOR_SETTING,
+        )
+
+    def test_C1_a_findings_read_setting_with_only_bad_names_keeps_the_listener_off(self) -> None:
+        """A read allowlist whose names are each no DNS-1123 label is an empty one.
+
+        The broker drops a name that is no DNS-1123 label, so a setting of
+        such names alone admits no profile. If the operator turned the
+        listener on for it, the gateway pod would run a listener, and the
+        policy would open its port, for a list that names nobody. The fixture
+        is the render with such a setting: it carries nothing of the listener.
+        """
+        setting = self._one_match(
+            self._FINDINGS_FIXTURE_SETTING.pattern, h.text("findings_listener_bad_names_fixture"), "the fixture's setting",
+        )
+        names = [n.strip() for n in setting.split(",") if n.strip()]
+        self.assertTrue(names, "the fixture's setting names nothing, which is the unset case")
+        self.assertEqual([n for n in names if self._DNS_LABEL.fullmatch(n)], [], "the fixture's setting holds a valid name")
+        documents = h.yaml_documents("findings_listener_bad_names_fixture")
+        self.assertEqual(
+            sorted(d["kind"] for d in documents), ["Deployment", "Deployment", "Deployment", "NetworkPolicy"],
+            "the fixture does not hold the gateway pod, the broker, its exec tier and the gateway policy alone",
+        )
+        self.assertEqual(self._findings_traces(documents), [], "a setting of bad names alone renders a part of the listener")
+
+    def test_C1_only_the_broker_reaches_the_findings_listener(self) -> None:
+        """The listener's port on the gateway pod admits the broker's pods alone.
+
+        The listener forwards to the findings routes of Session KV with a key
+        of its own. It checks the broker's token as well, but on the pod
+        network nothing but the broker should reach it: a rule from any other
+        peer that covers the port, a port range that takes 8701 in, or a rule
+        with no ports, is the listener reachable from every pod beside it.
+
+        The fixture is the render with the read allowlist on. Each rule that
+        reaches the port, in the policy that selects the gateway pod, admits
+        exactly the broker's pod selector; one does, in the gateway policy,
+        so an operator rollback drops it. The Service selects the gateway
+        pod. And the exec tier, whose pods carry the broker's ServiceAccount
+        and another app label, holds no token of the listener's audience.
+        """
+        documents = h.yaml_documents("findings_listener_on_fixture")
+        gateway, broker, exec_tier = "test-agent-gateway", "test-agent-credential-proxy", "test-agent-credential-proxy-exec-tier"
+        deployments = {d["metadata"]["name"]: d for d in h.objects_of_kind(documents, "Deployment")}
+        broker_selector = {"app": broker, "kubeagents.x-k8s.io/component": "credential-proxy"}
+        broker_labels = deployments[broker]["spec"]["template"]["metadata"]["labels"]
+        self.assertEqual(broker_selector, {k: broker_labels.get(k) for k in broker_selector})
+        exec_labels = deployments[exec_tier]["spec"]["template"]["metadata"]["labels"]
+        self.assertNotEqual(
+            broker_selector, {k: exec_labels.get(k) for k in broker_selector},
+            "the exec tier's pods carry the broker's selector, so the listener's rule admits them",
+        )
+        pod_labels = deployments[gateway]["spec"]["template"]["metadata"]["labels"]
+        policies = h.objects_of_kind(documents, "NetworkPolicy")
+        self.assertEqual([p["metadata"]["name"] for p in policies], [gateway + "-netpol"], "the fixture holds another policy")
+        policy = policies[0]
+        chosen = policy["spec"].get("podSelector") or {}
+        self.assertFalse(chosen.get("matchExpressions"), "the gateway policy uses matchExpressions, which this check does not evaluate")
+        labels = chosen.get("matchLabels") or {}
+        self.assertTrue(labels, "the gateway policy selects every pod")
+        self.assertEqual(labels, {k: pod_labels.get(k) for k in labels}, "the gateway policy does not select the gateway pod")
+        self.assertTrue(self._isolates_ingress(policy), "the gateway policy does not govern ingress")
+        reaching = [
+            rule.get("from") for rule in policy["spec"].get("ingress") or []
+            if self._rule_reaches(rule, self._FINDINGS_LISTENER_PORT, self._FINDINGS_LISTENER_PORT_NAME)
+        ]
+        self.assertEqual(
+            reaching, [[{"podSelector": {"matchLabels": broker_selector}}]],
+            "the rules that reach the listener's port are not one rule that admits the broker's pods alone",
+        )
+        services = [s for s in h.objects_of_kind(documents, "Service")]
+        self.assertEqual(len(services), 1, "the fixture does not render one Service")
+        selector = services[0]["spec"]["selector"]
+        self.assertTrue(selector, "the listener's Service selects every pod")
+        self.assertEqual(selector, {k: pod_labels.get(k) for k in selector}, "the listener's Service does not select the gateway pod")
+        for name in (broker, exec_tier):
+            self.assertNotEqual(selector, {k: deployments[name]["spec"]["template"]["metadata"]["labels"].get(k) for k in selector})
+        on_exec = [t for t in self._findings_traces((deployments[exec_tier],))]
+        self.assertEqual(on_exec, [], "the exec tier carries a part of the findings listener")
+
+    def test_C1_the_findings_read_list_is_reserved_and_rendered(self) -> None:
+        """A CR sets neither the read allowlist nor the listener's address.
+
+        The broker reads the profiles that may read findings from one
+        environment name, and the address of the listener from another. If
+        spec.deployment.env could set the first, a PlatformAgent would name
+        its own readers; if it could set the second, the broker would send
+        its token for the listener to a server of the CR's choosing. So both
+        names are reserved: mergeCredentialProxyEnv drops them, the operator
+        appends its own values behind that merge, and the exec tier drops
+        both. No environment name gives the token's path: the fixture's
+        render names the path in a mount and in no value.
+        """
+        operator = h.text("findings_listener_operator")
+        self.assertRegex(operator, r'(?m)^\s*findingsListenerURLEnv\s*=\s*"%s"$' % self._FINDINGS_LISTENER_URL_ENV)
+        self.assertRegex(operator, r'(?m)^\s*findingsReadProfilesEnv\s*=\s*"%s"$' % self._FINDINGS_READ_PROFILES_ENV)
+        block = re.sub(r"//[^\n]*", "", self._one_match(
+            r"(?s)var findingsReadEnvNames = \[\]string\{(.*?)\n\}", operator, "findingsReadEnvNames",
+        ))
+        self.assertEqual(
+            sorted(block.replace(",", " ").split()), ["findingsListenerURLEnv", "findingsReadProfilesEnv"],
+            "the reserved list is not the listener's address and the read allowlist",
+        )
+        merge = " ".join(_go_code(h.text("manifests_go"), "mergeCredentialProxyEnv").split())
+        self.assertIn(
+            "for _, name := range findingsReadEnvNames { reserved[name] = struct{}{} }", merge,
+            "mergeCredentialProxyEnv does not reserve the read allowlist and the listener's address",
+        )
+        container = " ".join(_go_code(h.text("broker_manifests_go"), "buildCredentialProxyContainerForPlugins").split())
+        merged_at = container.find("buildCredentialProxyEnvForPlugins(")
+        rendered_at = container.find("envVars = append(envVars, findingsListenerBrokerEnv(agent)...)")
+        self.assertGreaterEqual(merged_at, 0, "the broker's container no longer builds its env through the merge")
+        self.assertGreater(rendered_at, merged_at, "the operator does not append its own two values behind the merge")
+        dropped = self._one_match(
+            r"(?s)var credentialProxyExecTierEnvDropped = map\[string\]bool\{(.*?)\n\}", h.text("exec_tier_env_go"),
+            "credentialProxyExecTierEnvDropped",
+        )
+        for name in ("findingsListenerURLEnv", "findingsReadProfilesEnv"):
+            self.assertRegex(dropped, r"(?m)^\s*%s:\s*true,$" % name, f"the exec tier does not drop {name}")
+
+        documents = h.yaml_documents("findings_listener_on_fixture")
+        values = [
+            (d["metadata"]["name"], c["name"], e["name"])
+            for d in h.objects_of_kind(documents, "Deployment") for c in h.containers_of(d)
+            for e in c.get("env") or [] if self._FINDINGS_TOKEN_MOUNT in str(e.get("value"))
+        ]
+        self.assertEqual(values, [], "an environment name gives the path of the listener's token")
+        mounts = [t for t in self._findings_traces(documents) if t[0] == "mount"]
+        self.assertEqual(
+            [t[1:] for t in mounts], [("test-agent-credential-proxy", mounts[0][2] if mounts else "", self._FINDINGS_TOKEN_MOUNT, True)],
+            "the token is not mounted read-only at the one path the broker reads, on the broker alone",
+        )
 
     # The agent API door (#4235): agent-api-auth's listener, the port the
     # agent's Service targets.

@@ -7743,7 +7743,7 @@ Mutation(
         ("var findingsListenerEnvNames = []string{\n\tfindingsListenerEnabledEnv,\n",
          "var findingsListenerEnvNames = []string{\n"),
         "test_C1_the_findings_listener_is_off_and_its_names_are_reserved",
-        "leave the switch off the reserved list since the operator does not render it -- "
+        "leave the switch off the reserved list -- "
         "spec.deployment.env can then start the listener",
     ),
     Mutation(
@@ -7751,7 +7751,7 @@ Mutation(
         "k8s-operator/internal/controller/platformagent_manifests.go",
         ("\tfor _, name := range findingsListenerEnvNames {\n\t\treserved[name] = struct{}{}\n\t}\n", ""),
         "test_C1_the_findings_listener_is_off_and_its_names_are_reserved",
-        "drop the loop that reserves the listener's names, since the operator sets none of them -- "
+        "drop the loop that reserves the listener's names -- "
         "each of them then passes from spec.deployment.env to agent-api-auth",
     ),
     Mutation(
@@ -7772,6 +7772,57 @@ Mutation(
         "test_C1_the_findings_listener_is_off_and_its_names_are_reserved",
         "render the listener's switch beside the store's, so that the listener is ready for its first caller -- "
         "the listener then runs on each install",
+    ),
+    Mutation(
+        "C1-findings-listener-rule-admits-every-pod",
+        "k8s-operator/internal/controller/testdata/findings-listener-on.yaml",
+        ("        - podSelector:\n            matchLabels:\n              app: test-agent-credential-proxy\n"
+         "              kubeagents.x-k8s.io/component: credential-proxy\n      ports:\n        - port: 8701\n",
+         "        - podSelector: {}\n      ports:\n        - port: 8701\n"),
+        "test_C1_only_the_broker_reaches_the_findings_listener",
+        "admit every pod of the namespace to the listener's port, since the listener checks the caller's token "
+        "anyway -- the listener is then reachable from every pod beside the gateway pod",
+    ),
+    Mutation(
+        "C1-findings-read-names-not-merged-as-reserved",
+        "k8s-operator/internal/controller/platformagent_manifests.go",
+        ("\tfor _, name := range findingsReadEnvNames {\n\t\treserved[name] = struct{}{}\n\t}\n", ""),
+        "test_C1_the_findings_read_list_is_reserved_and_rendered",
+        "drop the loop that reserves the read allowlist and the listener's address, since the operator appends "
+        "its own values -- on an install with no allowlist a PlatformAgent then names the profiles that read findings",
+    ),
+    Mutation(
+        "C1-findings-listener-address-unreserved",
+        "k8s-operator/internal/controller/findings_listener.go",
+        ("var findingsReadEnvNames = []string{\n\tfindingsListenerURLEnv,\n", "var findingsReadEnvNames = []string{\n"),
+        "test_C1_the_findings_read_list_is_reserved_and_rendered",
+        "reserve the read allowlist alone and leave the listener's address to the CR -- spec.deployment.env "
+        "then names where the broker sends its token for the listener",
+    ),
+    Mutation(
+        "C1-findings-read-profiles-on-by-default",
+        "charts/kube-agents/values.yaml",
+        ("  findingsReadProfiles: []\n", "  findingsReadProfiles: [fleet-audit]\n"),
+        "test_C1_the_findings_read_setting_is_empty_by_default_and_reaches_the_broker_alone",
+        "ship the chart with the fleet-audit profile on the read allowlist, so that its runs read findings at "
+        "once -- each install then runs the listener and admits a profile that its admin did not name",
+    ),
+    Mutation(
+        "C1-findings-read-bad-name-kept",
+        "k8s-operator/internal/controller/testdata/findings-listener-on.yaml",
+        ("              value: fleet-audit,platform\n", "              value: Bad_Name,fleet-audit,platform\n"),
+        "test_C1_the_findings_read_setting_is_empty_by_default_and_reaches_the_broker_alone",
+        "render the setting on the broker as the admin typed it, bad names included -- the render then differs "
+        "from the list that the broker admits",
+    ),
+    Mutation(
+        "C1-findings-listener-on-for-bad-names",
+        "k8s-operator/internal/controller/testdata/findings-listener-bad-names.yaml",
+        ("        - name: agent-api-auth\n",
+         "        - env:\n            - name: FINDINGS_LISTENER_ENABLED\n              value: \"1\"\n          name: agent-api-auth\n"),
+        "test_C1_a_findings_read_setting_with_only_bad_names_keeps_the_listener_off",
+        "turn the listener on when the setting holds a name at all, valid or not -- the gateway pod then runs "
+        "a listener for an allowlist that names no profile",
     ),
     Mutation(
         "C1-findings-listener-reads-the-session-kv-key",

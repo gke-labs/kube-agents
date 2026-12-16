@@ -4935,19 +4935,23 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 		Image:           image,
 		ImagePullPolicy: pullPolicy,
 		// Starts the image's peer services for this pod: the API authenticator,
-		// the k8s-event-watcher, the drift-detector where it is enabled, and the
+		// the k8s-event-watcher, the drift-detector where it is enabled, the
 		// audit-report store listener (on the pod IP, port 8700, behind the
-		// gateway policy and its own token check). See
-		// deploy/shared/start-services.sh.
+		// gateway policy and its own token check), and the findings listener
+		// where the read allowlist names a profile (port 8701, behind the same
+		// two controls). See deploy/shared/start-services.sh.
 		Command: []string{"/usr/local/bin/start-services"},
 		Env:     envVars,
-		Ports: append([]corev1.ContainerPort{
+		Ports: append(append([]corev1.ContainerPort{
 			{Name: "proxy-api", ContainerPort: 8643},
 			// The watcher's /metrics, for the chart's PodMonitoring (see eventWatcherMetricsPort).
 			{Name: eventWatcherMetricsPortName, ContainerPort: eventWatcherMetricsPort},
 			// And the audit-report store listener's, which the Service
 			// <agent>-report-store targets by name.
 		}, auditReportStoreSidecarPorts(agent)...),
+			// And the findings listener's, when the read allowlist names a
+			// profile (findings_listener.go).
+			findingsListenerSidecarPorts()...),
 		// TCP, not the HTTP probe the credential proxy uses. Every path on this
 		// listener requires the bearer key, so an unauthenticated GET is a 401
 		// whether the pod is healthy or not, and there is no /healthz to ask
@@ -5050,6 +5054,9 @@ func buildAgentAPIAuthEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	// (audit_report_store.go). This container runs it: the PVC and the pod's
 	// API-audience token, which the listener reads the JWKS with, are here.
 	envVars = append(envVars, auditReportStoreSidecarEnv(agent)...)
+	// The findings listener's switch, subject and pod-name prefix, when the
+	// read allowlist names a profile (findings_listener.go).
+	envVars = append(envVars, findingsListenerSidecarEnv(agent)...)
 	if agent.Spec.Deployment != nil {
 		envVars = mergeCredentialProxyEnv(envVars, agent.Spec.Deployment.Env)
 	}
@@ -5801,6 +5808,11 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 	}
 	// The findings listener's names (findingsListenerEnvNames).
 	for _, name := range findingsListenerEnvNames {
+		reserved[name] = struct{}{}
+	}
+	// And the broker's two names for it: the listener's address and the read
+	// allowlist (findingsReadEnvNames).
+	for _, name := range findingsReadEnvNames {
 		reserved[name] = struct{}{}
 	}
 	reserved[credentialProxyPlannerProfileEnv] = struct{}{}
@@ -7835,6 +7847,10 @@ func buildNetworkPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs []string, p
 	// without it drops it, and spec.networkPolicy.enabled false takes it with
 	// the policy.
 	ingressRules = append(ingressRules, auditReportStoreIngressRule(agent))
+	// The findings listener on the same container, when the read allowlist
+	// names a profile: the broker's pods alone, to its port
+	// (findingsListenerIngressRules). In this policy for the same reason.
+	ingressRules = append(ingressRules, findingsListenerIngressRules(agent)...)
 
 	// The managed-Prometheus collector, scraping the event watcher's metrics
 	// port on the agent-api-auth sidecar. A rule of its own rather than a port

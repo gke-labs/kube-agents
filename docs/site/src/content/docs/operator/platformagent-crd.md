@@ -1663,7 +1663,8 @@ Configures the operator-generated egress `NetworkPolicy`.
   `kubeagents.x-k8s.io/enable-litellm-network-policy: "false"` on the `PlatformAgent`. When opted out, the operator deletes any managed copy of `litellm-policy`, leaving LiteLLM unselected (fail-open) unless a replacement policy is provided and managed out-of-band.
 
   With it off, an install's own policies over the gateway pod should also admit TCP `8700` from the
-  credential broker's pods alone: the audit-report store listener's port.
+  credential broker's pods alone: the audit-report store listener's port. Where the findings
+  listener is on, the same holds for TCP `8701`.
 
   **Upgrade note:** when upgrading from a chart version that shipped the static `litellm-policy`, Helm
   prunes the static policy on the first upgrade (unless the live object already carries

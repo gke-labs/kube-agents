@@ -174,6 +174,10 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	auditReportStoreURLEnv:       true,
 	auditReportStoreTokenFileEnv: true,
 	auditReportProfilesEnv:       true,
+	// The findings listener's address and the read allowlist
+	// (findings_listener.go): the findings routes are the stateful broker's.
+	findingsListenerURLEnv:  true,
+	findingsReadProfilesEnv: true,
 	// The A2A gateway's Chat relay settings: the exec tier runs no relay, and
 	// a subscription change must not roll every exec replica.
 	a2aGoogleChatSubscriptionEnvVar:      true,
@@ -370,8 +374,10 @@ func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, 
 	// commands and never calls the store.
 	// So do the bus token and CA of the broker's revocation process
 	// (credential_proxy_session_revocations.go): an exec pod runs none.
+	// And the findings listener's token: an exec pod has no relay to the
+	// listener.
 	dropped := map[string]bool{brokerMinterVolume: true, auditReportStoreTokenVolume: true,
-		a2aBusTokenVolume: true, a2aNATSCABundleVolumeName: true}
+		findingsListenerTokenVolume: true, a2aBusTokenVolume: true, a2aNATSCABundleVolumeName: true}
 	// Two Secrets stay: the outbound CA, and the profile identity map, which
 	// names ServiceAccounts and holds no credential, and which an exec pod
 	// verifies a profile caller's task credential against as the broker does.

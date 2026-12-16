@@ -1367,8 +1367,9 @@ start_audit_report_store() {
 # api-proxy role only, for the reasons of the audit-report store above: the
 # broker's door to the findings routes of Session KV, which runs in the agent
 # container of this pod. On only with FINDINGS_LISTENER_ENABLED exactly `1`.
-# The operator does not set it and reserves the name. Supervised and
-# restarted in place like the store, and not on the credential path.
+# The operator sets it only when the findings read allowlist names a profile,
+# and reserves the name. Supervised and restarted in place like the store,
+# and not on the credential path.
 #
 # It is the one process of this script that does not get the whole
 # environment: FINDINGS_KEY_SCRIPT starts it without SESSION_KV_API_KEY and
