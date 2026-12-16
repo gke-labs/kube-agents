@@ -349,7 +349,7 @@ the issue.
 
 **Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
 Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
-The report also has a row for Node and a row for kubectl, which stay a bump by hand; the next
+The report also has a row for Node, npm, uv and kubectl, which stay a bump by hand; a later
 paragraph has their rules, and the rest of this one is about the four tools above.
 gh pins a version and the sha256 of the download for amd64 and for arm64, plus the sha256 of the
 license text that the image ships (`GH_LICENSE_SHA256`), read from the source repository at the tag
@@ -398,15 +398,22 @@ bump by hand, with the patch file or without it; the next run closes the issue o
 [`scripts/tool_pin_issues.py`](../scripts/tool_pin_issues.py) holds the rules and the text of the
 issue.
 
-Node, kubectl, leeway and gcloud stay a bump by hand. The report has a row for Node (`NODE_VERSION`
-in `deploy/docker/Dockerfile`) and a row for kubectl (`KUBECTL_VERSION` in
+Node, npm, uv, kubectl, leeway and gcloud stay a bump by hand. The report has a row for Node
+(`NODE_VERSION` in `deploy/docker/Dockerfile`), npm (`NPM_VERSION` in `deploy/docker/Dockerfile`),
+uv (`UV_VERSION` in `deploy/docker/Dockerfile`) and kubectl (`KUBECTL_VERSION` in
 `deploy/sandbox/Dockerfile`), and the patch never holds them. A newer release on the line of such a
-pin shows with the words `by hand`, and the cooldown applies to it. The line of Node is its major
-(`26`); the line of kubectl is its minor (`1.36`), and a newer minor shows as a newer line. kubectl
-has a copy in each Dockerfile that installs it, and a version change measures its cost table again.
+pin shows with the words `by hand`, and the cooldown applies to it. The line of Node and of npm is
+its major (`26`, `11`); the line of uv and of kubectl is its minor (`0.13`, `1.36`), and a newer
+minor shows as a newer line. npm and uv are a bump by hand because each pin is a floor: the image
+build installs the pin only when the tool of the base image is older, so a person decides the move.
+kubectl has a copy in each Dockerfile that installs it, and a version change measures its cost table
+again.
 The report reads the copy in `deploy/sandbox/Dockerfile` only. A Node bump moves `NODE_VERSION` and
-the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release. leeway and gcloud are not in the
-report.
+the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release.
+A uv bump moves `UV_VERSION` and the two `UV_SHA256_*` lines below it; an npm bump moves
+`NPM_VERSION` only. The release list of npm also holds the releases of its workspace packages, so a
+pin of npm that is far behind can be absent from the list that the report reads; its row then shows
+as not checked. leeway and gcloud are not in the report.
 
 The Go that compiles yq, helm, leeway and tofu is not
 a tool pin: it is the Go builder image (`GOLANG_VERSION`), and `*_MIN_GO_VERSION` in the Dockerfile

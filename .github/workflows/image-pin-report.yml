@@ -11,13 +11,13 @@ name: Image Pin Report
 # shows as "not checked". It is on no pull request and in no required check.
 #
 # The job `tools` reports the tool pins of the image Dockerfiles (helm, yq,
-# tofu, gh, node, kubectl): a newer release on the line of each pin, and
-# a newer line for a person. `scripts/tool_pin_report.py` holds the rules. This
-# job also changes no pin and opens no pull request. Its report is the job
+# tofu, gh, node, npm, uv, kubectl): a newer release on the line of each pin,
+# and a newer line for a person. `scripts/tool_pin_report.py` holds the rules.
+# This job also changes no pin and opens no pull request. Its report is the job
 # summary. The pins of helm, yq, tofu and gh that can move are a patch file,
-# kept as an artifact, that a person applies. node and kubectl are never in
-# the patch: the report shows a newer release, and a person bumps the pin by
-# hand. A pin moves only to a release that is 7 days old or more: the
+# kept as an artifact, that a person applies. node, npm, uv and kubectl are
+# never in the patch: the report shows a newer release, and a person bumps the
+# pin by hand. A pin moves only to a release that is 7 days old or more: the
 # cooldown, the same number as in .github/dependabot.yml. A dispatch with
 # `skip_cooldown` turns the cooldown off, for a security fix. The weekly run
 # always keeps it.
@@ -163,7 +163,7 @@ jobs:
           persist-credentials: false
 
       # The only `run:` step of this job that gets the token. The token of this
-      # job can only read contents. It goes to six fixed `gh api` calls, each
+      # job can only read contents. It goes to eight fixed `gh api` calls, each
       # a read of the public release list of one tool. The GraphQL API takes
       # no call without a token. The Python script below gets no token.
       #
@@ -200,6 +200,8 @@ jobs:
           read_releases tofu opentofu/opentofu
           read_releases gh cli/cli
           read_releases node nodejs/node
+          read_releases npm npm/cli
+          read_releases uv astral-sh/uv
           read_releases kubectl kubernetes/kubernetes
 
       # The script needs the standard library only. It calls no GitHub API and

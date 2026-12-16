@@ -8,17 +8,18 @@ the license text that the image ships, which the build reads from the source
 repository at the tag of the version. helm, yq and tofu have two: a version and
 the sum of their Go module (the `h1:` hash of a go.sum line), because the image
 build downloads and compiles each from its Go module. Those four are the
-tools of the patch. node (`NODE_VERSION` in `deploy/docker/Dockerfile`) and
-kubectl (`KUBECTL_VERSION` in `deploy/sandbox/Dockerfile`) are in the report
-and never in the patch: a person bumps them. The script reads their version
-line only. For each tool, the report shows:
+tools of the patch. node, npm and uv (`NODE_VERSION`, `NPM_VERSION` and
+`UV_VERSION` in `deploy/docker/Dockerfile`) and kubectl (`KUBECTL_VERSION` in
+`deploy/sandbox/Dockerfile`) are in the report and never in the patch: a
+person bumps them. The script reads their version line only. For each tool,
+the report shows:
 
 - the pin;
 - the newest release on the line of the pin that can move now (`3.22.1`
   -> `3.22.2`); the line of a pin is each number but the last. The line of
-  node is its first number, so a release on its line can also have a newer
-  second number (`26.15.0` -> `26.16.0`). For node and kubectl that release
-  shows with the words "by hand";
+  node and of npm is its first number, so a release on its line can also have
+  a newer second number (`26.15.0` -> `26.16.0`). For node, npm, uv and
+  kubectl that release shows with the words "by hand";
 - a newer release on that line that is still in the cooldown (COOLDOWN_DAYS from its
   publish time), with the day on which it leaves the cooldown; with
   `--skip-cooldown` such a release moves, and its row keeps that mark;
@@ -54,15 +55,21 @@ The release list of a tool is `<tool>.json` in `--releases-dir`: a JSON list
 with `tag_name`, `draft`, `prerelease` and `published_at` for each release, the
 names of the release list of the GitHub REST API
 (`repos/<owner>/<repo>/releases`). A step of image-pin-report.yml writes it
-from one GraphQL read. This script calls no GitHub API and gets no credential.
-Its downloads are anonymous.
+from one GraphQL read. A tag counts when it is `v` and a version; the tags of
+uv are the version alone. The list of npm also holds the releases of its
+workspace packages, whose tags do not count, so it reaches fewer releases of
+npm; a pin that the list does not hold shows as "not checked". This script
+calls no GitHub API and gets no credential. Its downloads are anonymous.
 
 kubectl is not in the patch: it has three copies, and a version change needs a
 cost table that a person measures. The report reads the copy of
 `deploy/sandbox/Dockerfile` and not the copies of `deploy/docker/Dockerfile`
 and `a2a/Dockerfile.worker`. node is not in the patch: its line is a major,
-so a move can be a minor release, which a person reads first. leeway and gcloud are not in the
-report. The pins of helm and tofu under `hack/` are also not in the report.
+so a move can be a minor release, which a person reads first. npm and uv are
+not in the patch: each pin is a floor, which the build installs only when the
+tool of the base image is older, so a person decides the move. The two sha256
+lines of uv are not read. leeway and gcloud are not in the report. The pins of
+helm and tofu under `hack/` are also not in the report.
 
 `--issues-output FILE` appends the pins that can move to FILE as one line of
 JSON, the step output `issues`: for each tool, each `ARG` line with its old and
@@ -115,7 +122,8 @@ GITHUB_LICENSE_URL = "https://raw.githubusercontent.com/{repo}/v{version}/LICENS
 # the report shows a newer release of it, reads its version line only, downloads
 # nothing for it, and never has it in the patch. `line`, where a tool has it, is
 # the count of numbers that make the line of its pin; without it, the line is
-# each number but the last.
+# each number but the last. `tag_prefix`, where a tool has it, is what a release
+# tag has before the version; without it, that is TAG_PREFIX.
 TOOLS = (
     {
         "name": "helm",
@@ -156,6 +164,23 @@ TOOLS = (
         "repo": "nodejs/node",
         "line": 1,
     },
+    # npm follows semantic versioning, so its line is its major, as for node. The pin is a
+    # floor: the build installs it only when the npm of the base image is older.
+    {
+        "name": "npm",
+        "dockerfile": "deploy/docker/Dockerfile",
+        "arg": "NPM",
+        "repo": "npm/cli",
+        "line": 1,
+    },
+    # The release tags of uv are the version alone. The pin is a floor, as for npm.
+    {
+        "name": "uv",
+        "dockerfile": "deploy/docker/Dockerfile",
+        "arg": "UV",
+        "repo": "astral-sh/uv",
+        "tag_prefix": "",
+    },
     # The copy of the sandbox image: the cost table of kubectl is measured for that pin.
     {
         "name": "kubectl",
@@ -178,6 +203,10 @@ MODULE_KEY = "module"
 FILE_KEY = "file"
 # The key of a tool that holds the count of numbers of the line of its pin.
 LINE_KEY = "line"
+# The key of a tool that holds what a release tag has before the version, and what
+# that is for a tool without the key.
+TAG_PREFIX_KEY = "tag_prefix"
+TAG_PREFIX = "v"
 # What the report shows beside a newer release of a tool that is a bump by hand.
 BY_HAND = "by hand"
 # The ARG names of a tool, from its prefix.
@@ -195,9 +224,6 @@ COOLDOWN_DAYS = 7
 NUMBER = r"(?:0|[1-9][0-9]*)"
 # A version: numbers with dots, two numbers or more, so that a pin always has a line.
 VERSION_RE = re.compile(rf"{NUMBER}(?:\.{NUMBER})+")
-# The tag of a release that counts: `v` and a version. A tag of another form
-# (`v3.22.0-rc.1`, `helm-3.22.1`, `v3.22.02`) is not compared.
-TAG_RE = re.compile(rf"v(?P<version>{VERSION_RE.pattern})")
 # A sha256 as the Dockerfiles hold it.
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 # The sum of a Go module as a go.sum line and the Dockerfile hold it: the prefix
@@ -244,7 +270,7 @@ PATCH_ARTIFACT = "tool-pin-patch"
 ISSUES_OUTPUT = "issues"
 # The form of the time of the report in that data (UTC).
 ISSUES_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-# The tag of the release of a version, as TAG_RE reads it.
+# The tag of the release of a version of a tool of the patch: TAG_PREFIX and the version.
 RELEASE_TAG = "v{version}"
 # What stands for the arch in the name of a download in the text of an issue.
 ARCH_PLACEHOLDER = "<arch>"
@@ -325,20 +351,21 @@ def version_key(version):
     return tuple(int(number) for number in version.split("."))
 
 
-def load_releases(path):
-    """The releases of the list that count: not a draft, not a prerelease, with a tag `v<version>`.
+def load_releases(path, tag_prefix=TAG_PREFIX):
+    """The releases of the list that count: not a draft, not a prerelease, with a tag that is
+    `tag_prefix` and a version. A tag of another form (`v3.22.0-rc.1`, `helm-3.22.1`,
+    `v3.22.02`) is not compared.
     A file that is not the list of the API raises (a missing file, an error answer, other JSON)."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, list):
         raise ValueError("the file holds no list of releases")
     releases = []
     for item in data:
-        match = TAG_RE.fullmatch(item["tag_name"])
-        if item["draft"] or item["prerelease"] or not match:
+        tag = item["tag_name"]
+        version = tag[len(tag_prefix) :] if tag.startswith(tag_prefix) else ""
+        if item["draft"] or item["prerelease"] or not VERSION_RE.fullmatch(version):
             continue
-        releases.append(
-            {"version": match["version"], "key": version_key(match["version"]), "published_at": item["published_at"]}
-        )
+        releases.append({"version": version, "key": version_key(version), "published_at": item["published_at"]})
     return releases
 
 
@@ -519,7 +546,9 @@ def assess(tool, pin, releases_dir, now, skip_cooldown, fetch):
     # Each guard is wide on purpose: a read that fails (a missing list, an error answer of
     # the API, a host that does not answer, a sum that does not agree) must not end the run.
     try:
-        releases = load_releases(Path(releases_dir) / RELEASES_FILE.format(tool=tool["name"]))
+        releases = load_releases(
+            Path(releases_dir) / RELEASES_FILE.format(tool=tool["name"]), tool.get(TAG_PREFIX_KEY, TAG_PREFIX)
+        )
         version, row["cooling"], row["newer_line"] = choose(pin, releases, now, skip_cooldown, tool.get(LINE_KEY))
     except Exception as err:
         row["not_checked"].append(f"releases: {type(err).__name__}: {err}")
