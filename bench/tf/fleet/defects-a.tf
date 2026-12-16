@@ -416,8 +416,8 @@ resource "kubernetes_deployment_v1" "token_sidecar" {
 # Defect (reliability, role no-cpu-request-workload): a container that
 # requests memory and no CPU, the obtainability SOP's 3.1 `no-requests`
 # (major on Standard). The scheduler counts the container as free on CPU, so
-# it packs onto any node however busy; every other planted workload declares
-# both requests. Memory is requested and limited so 3.2 stays quiet, the
+# it packs onto any node however busy; every other running planted workload
+# declares both requests. Memory is requested and limited so 3.2 stays quiet, the
 # finding is the CPU request alone, and the waste audit's unsized-workload
 # check (which reads only a controller with no request at all) stays quiet. One replica and no Service, so 3.3, 3.5,
 # 3.8 and 3.11 do not apply; its own namespace behind the default-deny

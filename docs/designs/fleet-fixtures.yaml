@@ -104,6 +104,16 @@ fixtures:
       GitOps repository declares on purpose. A second such workload so the
       declaration silences none of the cases that grade checkout-gateway.
 
+  - role: no-cpu-request-workload
+    slot: a
+    available_from_day: 0
+    objects:
+      - deployment/report-renderer
+    namespace: seeded-requests
+    defect: >-
+      One replica whose container requests and limits memory and requests no
+      CPU (SOP 3.1 `no-requests`), behind a default-deny NetworkPolicy, with no
+      LimitRange in the namespace to supply a default request.
   - role: declared-token-workload
     slot: a
     available_from_day: 0
