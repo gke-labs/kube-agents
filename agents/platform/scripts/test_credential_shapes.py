@@ -6,6 +6,7 @@ Run: python3 -m unittest test_credential_shapes   (from agents/platform/scripts)
 from __future__ import annotations
 
 import json
+import math
 import multiprocessing
 import time
 import tracemalloc
@@ -713,7 +714,7 @@ def finishes_within(seconds, call, *args):
     return child.exitcode == 0
 
 
-def scales_linearly(call, text, *args, deadline=30.0, max_ratio=8.0, repetitions=3):
+def scales_linearly(call, text, *args, quarter=None, deadline=30.0, max_ratio=8.0, repetitions=3):
     """Whether `call(*args, text)` takes time linear in `text`: the full text against a
     quarter of it, in the same process, each timed best of `repetitions`.
 
@@ -723,24 +724,45 @@ def scales_linearly(call, text, *args, deadline=30.0, max_ratio=8.0, repetitions
     and quadratic about 16; `max_ratio` sits between them. A call that doesn't
     finish within `deadline` fails first, in a child process
     (`finishes_within`), so a quadratic regression on the full text fails by
-    name rather than running on. `text` must be four copies of its quarter, a
-    run of one repeated unit, so the quarter is the same text, shorter.
+    name rather than running on.
+
+    The quarter must be the same text, shorter. By default `text` must be
+    four copies of its quarter, a run of one repeated unit. A text that wraps
+    a run in a fixed head or tail passes `quarter` itself: the same head and
+    tail around a quarter of the run.
     """
-    quarter = text[: len(text) // 4]
-    assert quarter * 4 == text, "scales_linearly needs a text that is four copies of its quarter"
+    if quarter is None:
+        quarter = text[: len(text) // 4]
+        assert quarter * 4 == text, "scales_linearly needs a text that is four copies of its quarter, or a quarter"
     if not finishes_within(deadline, call, *args, text):
         return False
 
-    def timed(sample):
+    def timed(sample, calls):
         started = time.perf_counter()
-        call(*args, sample)
+        for _ in range(calls):
+            call(*args, sample)
         return time.perf_counter() - started
 
+    # Each timing runs the call often enough that the quarter's takes at
+    # least MIN_TIMED_SECONDS, the same count for both sizes: a call of a
+    # millisecond or less would let one preemption decide the ratio.
+    once = timed(quarter, 1)
+    calls = max(1, math.ceil(MIN_TIMED_SECONDS / max(once, 1e-6)))
     full, part = [], []
     for _ in range(repetitions):
-        full.append(timed(text))
-        part.append(timed(quarter))
+        full.append(timed(text, calls))
+        part.append(timed(quarter, calls))
     return min(full) / min(part) < max_ratio
+
+
+# How long one timing of scales_linearly's quarter runs at least.
+MIN_TIMED_SECONDS = 0.05
+
+
+def wrapped(head, unit, count, tail=""):
+    """A run of `count` units between a fixed head and tail, and its quarter for `scales_linearly`."""
+    assert count % 4 == 0, "count must divide by four"
+    return head + unit * count + tail, head + unit * (count // 4) + tail
 
 
 # Text that takes many starts of the JWT shape, near the broker's 4 MiB output
@@ -794,9 +816,8 @@ class LinearJwtShapeTest(unittest.TestCase):
         for form, shape in self.shapes().items():
             for text in JWT_ADVERSARIAL_RUNS:
                 with self.subTest(form=form, text=text[:16]):
-                    # Under half a second on a laptop; the bound leaves room
-                    # for a loaded runner. The plain pattern ran for minutes.
-                    self.assertTrue(finishes_within(4.0, shape.subn, cs.REDACTED, text), "not linear")
+                    # The plain pattern ran for minutes on these.
+                    self.assertTrue(scales_linearly(shape.subn, text, cs.REDACTED), "not linear")
 
     def test_the_redaction_passes_read_a_capped_run_in_linear_time(self) -> None:
         text = JWT_ADVERSARIAL_RUNS[0]
@@ -822,6 +843,16 @@ class ScalesLinearlyTest(unittest.TestCase):
         # scheduler noise on a loaded runner doesn't decide the ratio.
         self.assertTrue(scales_linearly(self.linear, "ab" * 2_000_000))
         self.assertFalse(scales_linearly(self.quadratic, "ab" * 2_000))
+
+    def test_a_wrapped_run_takes_its_own_quarter(self) -> None:
+        # The head and tail stay; only the run shrinks.
+        text, quarter = wrapped("head=", "ab", 2_000_000, "=tail")
+        self.assertEqual((text[:5], text[-5:], quarter[:5], quarter[-5:]), ("head=", "=tail", "head=", "=tail"))
+        self.assertTrue(scales_linearly(self.linear, text, quarter=quarter))
+        text, quarter = wrapped("head=", "ab", 2_000, "=tail")
+        self.assertFalse(scales_linearly(self.quadratic, text, quarter=quarter))
+        with self.assertRaises(AssertionError):
+            scales_linearly(self.linear, text)
 
 
 class JwtOverlapTest(unittest.TestCase):
@@ -916,15 +947,15 @@ class JwtOverlapTest(unittest.TestCase):
 
     def test_overlaps_are_read_in_linear_time(self):
         shape = dict(cs.CREDENTIAL_SHAPES)["a signed JWT"]
-        for text in (
-            ("eyJ" + "A" * 12 + "." + "B" * 12 + ".CC-") * 200_000 + "end",
-            ("eyJ" + "A" * 12 + "." + "B" * 12 + ".eyJ") * 200_000,
+        for text, quarter in (
+            wrapped("", "eyJ" + "A" * 12 + "." + "B" * 12 + ".CC-", 200_000, "end"),
+            wrapped("", "eyJ" + "A" * 12 + "." + "B" * 12 + ".eyJ", 200_000),
             # One last part full of `eyJ`s that start nothing: each start is
             # skipped past, not stepped over one character at a time.
-            "eyJ" + "A" * 12 + "." + "B" * 12 + "." + "eyJ" * 200_000 + ".x",
+            wrapped("eyJ" + "A" * 12 + "." + "B" * 12 + ".", "eyJ", 200_000, ".x"),
         ):
             with self.subTest(text=text[:20]):
-                self.assertTrue(finishes_within(8.0, shape.subn, cs.REDACTED, text), "not linear")
+                self.assertTrue(scales_linearly(shape.subn, text, cs.REDACTED, quarter=quarter), "not linear")
 
 
 if __name__ == "__main__":
