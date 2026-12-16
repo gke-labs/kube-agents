@@ -199,6 +199,18 @@
 {{- end }}
 {{- $callbackList = append $callbackList "litellm_cache_control_strip_callback.proxy_handler_instance" }}
 {{- /*
+  The call log runs on every install too: a started line per attempt and a
+  finished line per call, with LiteLLM's call ID (a UUID), timings, status and
+  finish reason; never a body, a header or a model name. A model call the
+  worker logged (its gatewayCallId) can be traced here.
+  Its header and tests/test_litellm_call_log.py say what a line may hold.
+*/}}
+{{- $callLogSource := .Files.Get "files/litellm_call_log_callback.py" }}
+{{- if empty $callLogSource }}
+{{- fail "the chart's files/litellm_call_log_callback.py is missing" }}
+{{- end }}
+{{- $callbackList = append $callbackList "litellm_call_log_callback.proxy_handler_instance" }}
+{{- /*
   The caller-auth hook, which general_settings.custom_auth names (the config
   helper in _helpers.tpl). Not a callback: LiteLLM awaits it on every
   authenticated route. Its docstring says what it admits and why no raw key
@@ -332,7 +344,7 @@
   while those hooks are not shipped. The slot count reaches the pod as an env
   var, which rolls it by itself.
 */}}
-{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callerAuthSource $redactionConfig $traceRedactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource }}
+{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callLogSource $callerAuthSource $redactionConfig $traceRedactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource }}
 {{- /*
   The shadow-mode replay proxy (litellm.replayShadow; values.yaml says what it
   is). On, it and the LiteLLM pods are told apart by one label key with two
@@ -358,6 +370,8 @@ data:
     {{- $thinkingReplaySource | nindent 4 }}
   litellm_cache_control_strip_callback.py: |
     {{- $cacheControlStripSource | nindent 4 }}
+  litellm_call_log_callback.py: |
+    {{- $callLogSource | nindent 4 }}
   litellm_caller_auth.py: |
     {{- $callerAuthSource | nindent 4 }}
   {{- if $redactionEnabled }}
@@ -763,6 +777,9 @@ spec:
             - name: config-volume
               mountPath: /app/litellm_cache_control_strip_callback.py
               subPath: litellm_cache_control_strip_callback.py
+            - name: config-volume
+              mountPath: /app/litellm_call_log_callback.py
+              subPath: litellm_call_log_callback.py
             - name: config-volume
               mountPath: /app/litellm_caller_auth.py
               subPath: litellm_caller_auth.py

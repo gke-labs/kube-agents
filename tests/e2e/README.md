@@ -221,7 +221,7 @@ This test suite performs a 17-step end-to-end verification of the `AgentPlugin` 
 | `crane`  | `crane` + Go toolchain  | No daemon required. Does **not** use the Dockerfiles. |
 
 `crane` is the fallback for hosts without a Docker daemon. It assembles images directly:
-the operator is cross-compiled with `go build` and layered onto the same
+the operator and its `stage` copier are cross-compiled with `go build` and layered onto the same
 `gcr.io/distroless/static:nonroot` base with the same entrypoint/user/workdir as
 `k8s-operator/Dockerfile`, and the plugin image is `alpine:3.19` plus the plugin files.
 Because it bypasses the Dockerfiles, a `crane` run does not validate them — use `docker`

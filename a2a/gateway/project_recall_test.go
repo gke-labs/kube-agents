@@ -424,7 +424,7 @@ func testProjectRecallMissPausesTheRecall(t *testing.T, miss error) {
 	fake := &fakeProjectQuery{err: miss}
 	r := startPlannerRig(t, fake)
 	ask := func() {
-		r.g.projectRecallParts(context.Background(), "task-1", "planner", "", capability.TierRead, "q", true, false)
+		r.g.projectRecallParts(context.Background(), "task-1", "corr-1", "planner", "", capability.TierRead, "q", true, false)
 	}
 	ask()
 	ask()
@@ -488,7 +488,7 @@ func TestAPlannerQuestionOfMarkupIsAskedFitted(t *testing.T) {
 	fake := &fakeProjectQuery{resp: plannerReply()}
 	r := startPlannerRig(t, fake)
 	question := strings.Repeat("<a&b>", 1000)
-	r.g.projectRecallParts(context.Background(), "task-1", "planner", "", capability.TierRead, question, true, false)
+	r.g.projectRecallParts(context.Background(), "task-1", "corr-1", "planner", "", capability.TierRead, question, true, false)
 	calls := fake.calls()
 	if len(calls) != 1 || calls[0].Query != fitProjectQuery(question) || len(calls[0].Query) >= projectQueryTextCap {
 		t.Fatalf("requests = %d, query length %d; want one, fitted below %d bytes", len(calls), len(calls[0].Query), projectQueryTextCap)

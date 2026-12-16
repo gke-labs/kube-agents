@@ -3102,8 +3102,9 @@ CALLER_ROLE_A2A_REPORTS = "a2a-reports"
 # managed repository only, so the curator can verify active and superseded
 # records from Git without holding a forge credential of its own.
 CALLER_ROLE_CURATOR = "curator"
-# The callers whose project-wide cluster listings (`gcloud container clusters
-# list`, `operations list`) drop the install's excluded clusters (#7031). The
+# The callers whose project-wide listings (`gcloud container clusters list`,
+# `operations list` (#7031); the Compute node listings and the asset search
+# (#7066)) drop the install's excluded clusters and their nodes. The
 # platform agent's own shell keeps the full list: its upgrade-readiness watch
 # grades an excluded cluster's versions from it, as the exclusion's docs say.
 # The scope role is left out too: its lookups are the reconcile's own, matched
@@ -5844,6 +5845,30 @@ def _repository_key(repository: str, forge: providers.Forge | None) -> str:
     # The path and host compare case-insensitively; the provider does not,
     # because `gitops_workspace` keeps an entry's `type` exactly as written.
     return f"{forge.name}:" + f"{forge.hosts[0]}/{repository}".lower()
+
+
+# gitops_workspace's list keys, named here for `minter_repository_name`'s callers
+# without importing that module at load.
+MANAGED_REPOS_LIST = "managed_repos"
+CONTEXT_REPOS_LIST = "context_repos"
+PROJECT_REPOS_LIST = "project_repos"
+
+
+def minter_repository_name(repository: str, forge: providers.Forge, lists: tuple[str, ...]) -> str:
+    """`repository` named as its entry in `lists` registers it, for a mint helper's argument.
+
+    The GitHub minter reads its policy at `/etc/minty/<org>/<repo>.yaml`. The
+    operator writes the `<repo>.yaml` key from the entry, and `<org>` is the
+    organization the minter is bound to, so every mint names the repository as
+    registered, with its owner as bound (`gitops_workspace.registered_github_names`).
+    A repository no GitHub entry of those lists names is returned as it came:
+    another forge's, which names nothing to the minter.
+    """
+    import gitops_workspace
+
+    return gitops_workspace.registered_github_names(*lists).get(
+        _repository_key(repository, forge), repository
+    )
 
 
 def repository_is_managed(repository: str, forge: providers.Forge | None = None) -> bool:
@@ -17185,7 +17210,11 @@ class CommandExecutor:
                     ) from exc
             try:
                 result = self._run_forge_helper(
-                    provider, helper, [repository], "credential refresh", log_success=True
+                    provider,
+                    helper,
+                    [minter_repository_name(repository, _provider_forge(provider), (MANAGED_REPOS_LIST,))],
+                    "credential refresh",
+                    log_success=True,
                 )
             except Exception as e:
                 # The helper may have replaced the slot before it failed; a
@@ -17291,7 +17320,10 @@ class CommandExecutor:
         # A vcs `snapshot`'s reservation covers the helper, as it covers the
         # write mint; an uncovered caller takes a transient one (`_execute`).
         result = self._run_forge_helper(
-            provider, helper, [FORGE_READ_ONLY_FLAG, repository], "read-only credential mint"
+            provider,
+            helper,
+            [FORGE_READ_ONLY_FLAG, minter_repository_name(repository, _provider_forge(provider), (CONTEXT_REPOS_LIST, PROJECT_REPOS_LIST))],
+            "read-only credential mint",
         )
         token = result.stdout.strip()
         if not token:
@@ -17340,7 +17372,10 @@ class CommandExecutor:
             # can afford.
             with self.reserve_child_memory():
                 result = self._run_forge_helper(
-                    provider, helper, [FORGE_SWEEP_FLAG, repository], "sweep credential mint"
+                    provider,
+                    helper,
+                    [FORGE_SWEEP_FLAG, minter_repository_name(repository, forge, (MANAGED_REPOS_LIST,))],
+                    "sweep credential mint",
                 )
             token = result.stdout.strip()
             if not token:
@@ -17391,7 +17426,7 @@ class CommandExecutor:
             token = cached()
             if token:
                 return token
-            arguments = [FORGE_WRITE_MINT_FLAG, FORGE_HOST_FLAG, host, repository]
+            arguments = [FORGE_WRITE_MINT_FLAG, FORGE_HOST_FLAG, host, minter_repository_name(repository, forge, (MANAGED_REPOS_LIST,))]
             # A vcs verb's reservation covers the helper, as it covers a
             # refresh; an uncovered caller takes a transient one (`_execute`).
             try:
@@ -22157,11 +22192,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # (cluster_metadata_scope). The describe and node-pool checks run after
         # the gates below, on the argv that will run.
         exclusions = getattr(self, "exclusions", None)
+        # The clause the broker ANDs onto a listing's filter, kept so the
+        # compute metadata rule below sets aside that exact text and judges
+        # only the caller's part (instance_metadata.check_argv).
+        listing_clause: str | None = None
         if exclusions is not None:
             try:
                 if principal.role in LISTING_FILTERED_ROLES:
-                    # A project-wide cluster listing drops excluded clusters for
-                    # these callers (cluster_metadata_scope.scoped_listing_argv).
+                    # A project-wide listing drops excluded clusters and their
+                    # nodes for these callers (cluster_metadata_scope.scoped_listing_argv).
+                    listing_clause = cluster_metadata_scope.listing_clause(argv, exclusions)
                     argv = cluster_metadata_scope.scoped_listing_argv(argv, exclusions)
                 argv = cluster_metadata_scope.scoped_argv(argv, exclusions)
             except scope_exclude.ExcludedCluster as exc:
@@ -22463,7 +22503,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # compute audit clause, so it is refused here, after the gates
             # had their own rule (instance_metadata.check_log_read).
             try:
-                instance_metadata.check_argv(exec_argv)
+                instance_metadata.check_argv(exec_argv, listing_clause)
                 instance_metadata.check_log_read(exec_argv)
                 container_metadata.check_argv(exec_argv)
             except instance_metadata.MetadataRefusal as exc:

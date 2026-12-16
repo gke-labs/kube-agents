@@ -157,7 +157,7 @@ func (a *InjectAdapter) recoverConversation(ctx context.Context, key string) boo
 		st, err := probe(ctx, key, id)
 		if err != nil {
 			a.log.Warn("inject: could not read a task of a conversation the door doesn't hold",
-				"conversation", key, "taskId", id, "err", err)
+				"conversation", key, lib.LogKeyTask, id, "err", err)
 			return false
 		}
 		switch {
