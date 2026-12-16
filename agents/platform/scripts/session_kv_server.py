@@ -2048,6 +2048,15 @@ def init_db() -> None:
                 "CREATE INDEX IF NOT EXISTS idx_intercepted_events_session_id "
                 "ON intercepted_events (session_id)"
             )
+            # The triage gate's rows (`triage_gate`): its replay looks for an
+            # allowed row on every gate call, and the start-up re-arm walks
+            # them all. Partial, so it holds only the rows the gate allowed;
+            # the queries spell `triage_route != ''` beside their parameters
+            # for the reason given for the fold's indexes below.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_intercepted_events_gate "
+                "ON intercepted_events (triage_route, triage_state, id DESC) WHERE triage_route != ''"
+            )
             # The workload fold's lookups, both on the inject route and the
             # first under _WORKLOAD_FOLD_LOCK, so every event waited on them.
             # Without these the open-fix lookup and the start-up clear below
@@ -8701,8 +8710,23 @@ def _parse_inject_body(request_data: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
+# The replay's two lookups (`_gate_replay`), one per fingerprint: literals, so
+# check_sqlite_query_plans.py reads them, with `triage_route != ''` for the
+# gate's partial index.
+_GATE_REPLAY_EVENT_SQL = (
+    "SELECT gate_record FROM intercepted_events WHERE triage_route != '' AND triage_route = ? "
+    "AND triage_state = ? AND cluster = ? AND namespace = ? AND object_kind = ? AND fold_key = ? "
+    "ORDER BY id DESC LIMIT 1"
+)
+_GATE_REPLAY_DRIFT_SQL = (
+    "SELECT gate_record FROM intercepted_events WHERE triage_route != '' AND triage_route = ? "
+    "AND triage_state = ? AND cluster = ? AND reason = ? AND object_uid = ? "
+    "ORDER BY id DESC LIMIT 1"
+)
+
+
 def _gate_fingerprint(payload: Dict[str, Any]) -> Optional[tuple[str, tuple[Any, ...]]]:
-    """What a retry of the same event matches on: a WHERE clause and its values, or None.
+    """What a retry of the same event matches on: its lookup and the fingerprint's values, or None.
 
     An event's is its fold: the cluster, namespace, kind and fold key the event
     path writes (`_dispatch_inject`). A drift record's is its audit entry, the
@@ -8714,15 +8738,12 @@ def _gate_fingerprint(payload: Dict[str, Any]) -> Optional[tuple[str, tuple[Any,
         insert_id = payload.get("insert_id") or ""
         if not insert_id:
             return None
-        return "cluster = ? AND reason = ? AND object_uid = ?", (cluster, DRIFT_LEDGER_REASON, insert_id)
+        return _GATE_REPLAY_DRIFT_SQL, (cluster, DRIFT_LEDGER_REASON, insert_id)
     object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or "Pod"
     fold_key = _fold_key(object_kind, payload.get("name") or "", _payload_controller_ref(payload))
     if not fold_key:
         return None
-    return (
-        "cluster = ? AND namespace = ? AND object_kind = ? AND fold_key = ?",
-        (cluster, payload.get("namespace") or "default", object_kind, fold_key),
-    )
+    return _GATE_REPLAY_EVENT_SQL, (cluster, payload.get("namespace") or "default", object_kind, fold_key)
 
 
 def _gate_replay(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -8735,14 +8756,13 @@ def _gate_replay(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     fingerprint = _gate_fingerprint(payload)
     if fingerprint is None:
         return None
-    clause, values = fingerprint
+    sql, values = fingerprint
+    params = (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, *values)
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
-        row = conn.execute(
-            "SELECT gate_record FROM intercepted_events WHERE triage_route = ? AND triage_state = ? AND "
-            + clause
-            + " ORDER BY id DESC LIMIT 1",
-            (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, *values),
-        ).fetchone()
+        if sql is _GATE_REPLAY_DRIFT_SQL:
+            row = conn.execute(_GATE_REPLAY_DRIFT_SQL, params).fetchone()
+        else:
+            row = conn.execute(_GATE_REPLAY_EVENT_SQL, params).fetchone()
     if not row or not row[0]:
         return None
     return json.loads(row[0])["answer"]
@@ -8839,7 +8859,7 @@ def _recover_gate_rows() -> None:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
             rows = conn.execute(
                 "SELECT id, (julianday('now') - julianday(created_at)) * ? FROM intercepted_events "
-                "WHERE triage_route = ? AND triage_state = ?",
+                "WHERE triage_route != '' AND triage_route = ? AND triage_state = ?",
                 (SECONDS_PER_DAY, TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED),
             ).fetchall()
     except Exception as exc:
@@ -8849,14 +8869,30 @@ def _recover_gate_rows() -> None:
         _schedule_gate_expiry(int(row_id), TRIAGE_GATE_EXPIRY_SECONDS - float(age or 0))
 
 
-def _claim_gate_row(row_id: int, set_clause: str, values: tuple[Any, ...]) -> str:
-    """Move an allowed row on, once: "ok", "missing" (no such row) or "conflict" (not allowed and unstarted)."""
+# The two ways an allowed row moves on (`_claim_gate_row`), as literals for
+# check_sqlite_query_plans.py: the watcher's task started, or the row handed
+# to this store's own start.
+_GATE_CLAIM_STARTED_SQL = (
+    "UPDATE intercepted_events SET triage_state = ?, triage_task_id = ? "
+    "WHERE id = ? AND triage_route = ? AND triage_state = ?"
+)
+_GATE_CLAIM_LEGACY_SQL = (
+    "UPDATE intercepted_events SET triage_route = ? WHERE id = ? AND triage_route = ? AND triage_state = ?"
+)
+
+
+def _claim_gate_row(row_id: int, task_id: Optional[str]) -> str:
+    """Move an allowed row on, once: to started with ``task_id``, or to legacy when it is None.
+
+    "ok", "missing" (no such row) or "conflict" (not an allowed row waiting to start).
+    """
+    waiting = (int(row_id), TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED)
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
         with conn:
-            cur = conn.execute(
-                "UPDATE intercepted_events SET " + set_clause + " WHERE id = ? AND triage_route = ? AND triage_state = ?",
-                (*values, int(row_id), TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED),
-            )
+            if task_id is None:
+                cur = conn.execute(_GATE_CLAIM_LEGACY_SQL, (TRIAGE_ROUTE_LEGACY, *waiting))
+            else:
+                cur = conn.execute(_GATE_CLAIM_STARTED_SQL, (TRIAGE_STATE_STARTED, task_id, *waiting))
             if cur.rowcount == 1:
                 return "ok"
             exists = conn.execute("SELECT 1 FROM intercepted_events WHERE id = ?", (int(row_id),)).fetchone()
@@ -8869,7 +8905,7 @@ def _hand_gate_row_to_legacy(row_id: int) -> str:
     The alert is not posted again: it was posted, or queued, when the gate
     allowed the row. The card watchdog is armed as the inject path arms it.
     """
-    claimed = _claim_gate_row(row_id, "triage_route = ?", (TRIAGE_ROUTE_LEGACY,))
+    claimed = _claim_gate_row(row_id, None)
     if claimed != "ok":
         return claimed
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
@@ -9006,7 +9042,7 @@ def triage_gate_started(row_id: int, request_data: Dict[str, Any]) -> Dict[str, 
     task_id = request_data.get("task_id")
     if not isinstance(task_id, str) or not task_id or len(task_id) > TRIAGE_TASK_ID_MAX_CHARS:
         raise HTTPException(status_code=400, detail="task_id is required")
-    claimed = _claim_gate_row(row_id, "triage_state = ?, triage_task_id = ?", (TRIAGE_STATE_STARTED, task_id))
+    claimed = _claim_gate_row(row_id, task_id)
     return _row_route_answer(claimed, row_id)
 
 
