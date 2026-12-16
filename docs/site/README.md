@@ -26,7 +26,7 @@ docs/site/
 ├── astro.config.mjs         # base URL, sidebar, theme wiring
 ├── package.json
 ├── src/
-│   ├── components/          # Hero, ThemeSelect, ThemeProvider overrides (dark-only)
+│   ├── components/          # Hero, ThemeProvider (light default + dark toggle), ChatDemo, WebConsoleDemos
 │   ├── content/
 │   │   ├── docs/            # every page in the site
 │   │   └── content.config.ts
