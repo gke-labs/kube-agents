@@ -63,7 +63,9 @@ _PROBE_HOST = "10.96.0.9"
 # default is None (unbounded). A test that calls `serve` puts them back: a later
 # class left with serve's bounded shares (session 2, scope 1 by default) gets
 # 503 busy when its next request beats the previous release.
-_SERVE_SHARES = ("session_slots", "profile_slots", "scope_slots", "lifecycle", "readings_sweep")
+_SERVE_SHARES = (
+    "session_slots", "profile_slots", "scope_slots", "lifecycle", "readings_sweep", "proposal_listings",
+)
 
 
 def _parse(exposition):
@@ -757,6 +759,8 @@ class ForgeBudgetSeriesTest(unittest.TestCase):
     HELD = "kubeagents_vcs_forge_calls_held_total"
     LIMIT = "kubeagents_vcs_forge_quota_limit"
     REMAINING = "kubeagents_vcs_forge_quota_remaining"
+    LAG = "kubeagents_vcs_forge_job_lag_seconds"
+    LISTING_AGE = "kubeagents_vcs_forge_proposal_listing_oldest_age_seconds"
 
     def test_no_budget_renders_no_series(self):
         families = _parse(ProxyMetrics().render())
@@ -786,6 +790,19 @@ class ForgeBudgetSeriesTest(unittest.TestCase):
         self.assertEqual(5000, _series(families, self.LIMIT, provider="github", resource="core"))
         self.assertEqual(400, _series(families, self.REMAINING, provider="github", resource="core"))
         self.assertEqual(1, len(families[self.REMAINING]))
+
+    def test_the_proposal_listing_s_lag_and_oldest_age_are_rendered(self):
+        metrics = ProxyMetrics()
+        self.assertNotIn(self.LAG, _parse(metrics.render()))
+        listing = metrics.proposal_listings = types.SimpleNamespace(lag=lambda: 0.0, oldest_age=lambda: None)
+        families = _parse(metrics.render())
+        self.assertEqual(0, _series(families, self.LAG, job="proposal-listing"))
+        # Absent until a repository is listed.
+        self.assertEqual({}, families.get(self.LISTING_AGE, {}))
+        listing.lag, listing.oldest_age = (lambda: 75.5), (lambda: 640.25)
+        families = _parse(metrics.render())
+        self.assertEqual(75.5, _series(families, self.LAG, job="proposal-listing"))
+        self.assertEqual(640.25, _series(families, self.LISTING_AGE))
 
     def test_each_quota_a_provider_counts_apart_is_its_own_series(self):
         metrics = ProxyMetrics()
@@ -824,7 +841,8 @@ class ForgeBudgetSeriesTest(unittest.TestCase):
 class VcsProviderLabelsTest(unittest.TestCase):
     """The version-control family carries a provider beside verb and status:
     the built forge a request resolved to, `none` on every exit before one
-    did (the ungated capabilities verb included), so a query by provider
+    did (the ungated capabilities verb included, for every caller but a
+    profile), so a query by provider
     finds which forge is failing and a query by verb and status alone sums
     the forges."""
 

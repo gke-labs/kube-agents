@@ -94,9 +94,11 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   skill loads).
 - The broker's records. An `/v1/exec` call leaves a start record and an outcome record, each
   with the task id and the credential's id in its principal and with no argument. An MCP relay
-  call leaves two lines. A `/v1/vcs/` call that succeeds leaves a metric and the HTTP request
-  line, with no task and no repository; a profile task's `publish`, `proposal-create` or
-  `proposal-update` also leaves the line of row 6. The broker keeps in memory which task made
+  call leaves two records of the same form. A `/v1/vcs/` call leaves a metric, the HTTP request
+  line and one record with the verb and the outcome, and with no repository. Each of these
+  records of a task also has the task id and the credential's id as keys of their own. A
+  profile task's `publish`, `proposal-create` or `proposal-update` that succeeds also leaves
+  the line of row 6. The broker keeps in memory which task made
   which branch and proposal; only its own checks read that record, and a restart loses it.
 - The opened pull request. The broker adds a one-time claim token to a `proposal-create` answer
   that names the proposal's url and number, for each role but the profile role (row 7). The
@@ -172,10 +174,12 @@ The adapter's per-tool line is the one line for a tool call. The hooks design
 (`profile-worker-hooks.md`) owns its source and its fields; the telemetry design
 ([`profile-pod-telemetry.md`](profile-pod-telemetry.md)) owns its task keys and how it ships.
 This line is the trail of the telemetry design, and the adapter copies no activity entry to
-stderr.
+stderr. Beside the fields of rows 2 and 3, the start line and the end line each carry the task keys
+of the task's logger and the key `reportedBy` with the value `worker`, which labels the line as
+the worker's own word.
 
 What the drivers get. The core-agent driver and the adapter have it; the
-Antigravity driver does not have it today:
+Antigravity driver, an experimental and internal-only path, does not have it:
 
 - The core-agent driver reads the call's id on the tool call, and the same id, the tool's name
   and a failed flag on the tool result. The result event carries them to the adapter. Its skill
@@ -186,12 +190,12 @@ Antigravity driver does not have it today:
   and never its text. A profile task runs on that harness type.
 - The adapter measures the duration between the two events. The core-agent driver reads no
   duration for one tool.
-- An Antigravity driver gets the same from its stream. A tool step has a step index (today it
-  only removes a duplicate), an end state of DONE or ERROR with an error type and message, and a
-  duration. The driver maps the two end states to one event today and reads none of these
-  fields. Until it reads the end state, each end line under that driver would say `status: ok`,
-  also for a step that ends in ERROR. A denied call is a step that ends in ERROR, and it is also
-  in the list of denied actions at the end. Antigravity cannot run a profile task today.
+- Antigravity's stream carries the same. A tool step has a step index, an end state of DONE or
+  ERROR with an error type and message, and a duration. The driver uses the step index only to
+  remove a duplicate, maps the two end states to one event and reads none of the other fields,
+  so each end line under that driver would say `status: ok`, also for a step that ends in
+  ERROR. A denied call is a step that ends in ERROR, and it is also
+  in the list of denied actions at the end. Antigravity cannot run a profile task.
 
 Limits of the record:
 
@@ -202,8 +206,9 @@ Limits of the record:
   result, or when the driver reads no call id on the result.
 - The harness reports it. The harness and each tool run as one user, so treat a line as one
   that a process in the worker can omit or forge. For a `/v1/exec` call and an MCP relay call,
-  the broker's record is the one that counts. For a `/v1/vcs/` call the broker's record is the
-  line of row 6, for each write verb that succeeds; a read verb leaves none.
+  the broker's record is the one that counts. For a `/v1/vcs/` call the broker's record is its
+  `vcs` audit record, for each verb and each outcome; a write verb that succeeds also leaves the
+  line of row 6.
   On the platform agent, the tool commands run in a different pod and cannot write
   `audit.jsonl`.
 - The admin console and the skill-invocation metric read the `audit.jsonl` of the platform
@@ -319,8 +324,7 @@ decides each.
 - The broker's relay rows and verbs, apart from row 7 (#6670).
 - The `fleet_scope` read: its home is #6667 (blocker 4).
 - A delegate tool for a profile worker (#6789).
-- A persona adapter for Antigravity. When one exists, rows 2 and 9 need its driver work, as
-  [The per-tool record](#the-per-tool-record) says.
+- A persona adapter for Antigravity, which is experimental and internal only.
 - Hooks and gates outside the five plugins. The inventory has five such rows, and none needs a
   hook in a profile worker. The `bootstrap_onboarding` plugin (a `pre_llm_call` hook on the
   first turn of a person) and the `chat_message_audit` and `chat_feedback_reactions` hooks are

@@ -83,6 +83,9 @@ GO_TEST_RE = re.compile(r"_test\.go$")
 NOT_NAMED_RE = re.compile(r"(^|/)test_[^/]*\.py$|_test\.go$|\.md$|^\.github/")
 #: Names too common to say which file a script means.
 GENERIC_NAMES = {"README.md", "OWNERS", "LICENSE", "common.sh", "__init__.py", "conftest.py"}
+# A build that runs `go test` on another project's module, fetched from the Go
+# proxy: it compiles no `_test.go` file of this repository.
+DOCKERFILES_THAT_TEST_ANOTHER_MODULE = {"deploy/github-token-minter/Dockerfile"}
 DOCKERFILE_RE = re.compile(r"[\w./$-]*Dockerfile[\w.$-]*")
 COPY_RE = re.compile(r"^\s*(?:COPY|ADD)\s+(.*)$", re.IGNORECASE)
 PATH_TOKEN_RE = re.compile(r"(?:\$\{?SCRIPT_DIR\}?/)?(?:\.\./)*[\w.-]+(?:/[\w.-]+)*")
@@ -352,6 +355,8 @@ class SkipListTest(unittest.TestCase):
     def test_no_image_build_compiles_go_tests(self):
         """What makes `_test.go` safe to skip although the images copy it."""
         for dockerfile in build_dockerfiles():
+            if dockerfile in DOCKERFILES_THAT_TEST_ANOTHER_MODULE:
+                continue
             with self.subTest(dockerfile=dockerfile):
                 self.assertNotRegex((ROOT / dockerfile).read_text(), r"\bgo\s+test\b")
 

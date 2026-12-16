@@ -88,7 +88,7 @@ Tagged with the release version; `:latest` is the newest release.
 | `credential-proxy` | `ghcr.io/gke-labs/kube-agents/credential-proxy` | release tag | `CREDENTIAL_PROXY_IMAGE` | The credential-proxy Deployment, and the agent-api-auth sidecar in the agent pod. |
 | `kube-proxy` | `ghcr.io/gke-labs/kube-agents/kube-proxy` | release tag | `KUBE_PROXY_IMAGE` | The kube-proxy Deployment the operator renders beside every agent pod. |
 | `agent-sandbox` | `ghcr.io/gke-labs/kube-agents/agent-sandbox` | release tag | `AGENT_SANDBOX_IMAGE` | The shell sandbox StatefulSet the operator renders beside every agent pod. |
-| `k8s-operator` | `ghcr.io/gke-labs/kube-agents/k8s-operator` | release tag | `OPERATOR_IMAGE` | The controller-manager Deployment. |
+| `k8s-operator` | `ghcr.io/gke-labs/kube-agents/k8s-operator` | release tag | `OPERATOR_IMAGE` | The controller-manager Deployment. Where image volumes are unavailable, also the kube-agents-stager init container of the agent Pod with an AgentPlugin attached and of every profile worker pod that stages a persona or tools image. |
 | `replay-proxy` | `ghcr.io/gke-labs/kube-agents/replay-proxy` | release tag | `REPLAY_IMAGE` | The optional inference-replay integration. |
 | `pubsub-platform` | `ghcr.io/gke-labs/kube-agents/pubsub-platform` | release tag | — | The pubsub-platform AgentPlugin. |
 | `gke-stockout-investigator` | `ghcr.io/gke-labs/kube-agents/gke-stockout-investigator` | release tag | — | The gke-stockout-investigator AgentPlugin. |
@@ -107,6 +107,7 @@ Tagged with the release version; `:latest` is the newest release.
 | `a2a-dispatcher` | `ghcr.io/gke-labs/kube-agents/a2a-dispatcher` | release tag | `A2A_DISPATCHER_IMAGE` | The AgentProfile dispatcher Deployment the operator renders unless `operator.profileDispatcher.enabled` is `false`. |
 | `hermes-bridge` | `ghcr.io/gke-labs/kube-agents/hermes-bridge` | release tag | `A2A_BRIDGE_IMAGE` | The hermes-bridge sidecar the operator renders beside the agent container. The operator derives it from the agent image (registry and tag) when that image is the release platform-agent image by tag, else from the operator's release set, unless the override is set; a CR that declares its own hermes-bridge sidecar on spec.deployment.sidecars keeps it, and that sidecar's image is the CR's. |
 | `web-console` | `ghcr.io/gke-labs/kube-agents/web-console` | release tag | — | The web console Deployment the chart renders when webConsole.enabled is true, and nothing on a default install. The chart takes the tag from webConsole.image.tag, else the agent image's tag, else the chart's appVersion. |
+| `github-token-minter` | `ghcr.io/gke-labs/kube-agents/github-token-minter` | release tag | `GITHUB_MINTER_IMAGE` | The optional GitHub integration. The chart takes the tag from githubMinter.image.tag, else the operator image's tag, else the agent image's tag, else the chart's appVersion. |
 
 ### Pulled by an install, built elsewhere
 
@@ -123,9 +124,8 @@ Pinned here so `make mirror-images` and the install ask for the same version. Ea
 | `nats-box` | `docker.io/natsio/nats-box` | `0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f` | `A2A_PROVISION_IMAGE` | The provision Job the operator runs against that NATS. |
 | `nats-server-config-reloader` | `docker.io/natsio/nats-server-config-reloader` | `0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c` | `A2A_NATS_RELOADER_IMAGE` | A sidecar in the NATS pod the operator renders. |
 | `prometheus-nats-exporter` | `docker.io/natsio/prometheus-nats-exporter` | `0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255` | `A2A_NATS_EXPORTER_IMAGE` | The metrics sidecar in each pod of that NATS StatefulSet. |
-| `github-token-minter-server` | `us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server` | `v2.7.1-amd64@sha256:bd15ac2cb770d7e4fa62e2de3e4a9a3188a1cb2581faa093e2e5453c66b63e3e` | `GITHUB_MINTER_IMAGE` | The optional GitHub integration. |
 | `hindsight-api` | `ghcr.io/vectorize-io/hindsight-api` | `1.3.2@sha256:d0b69080da1ac67179a7646803ffa5a35b6d88a160c4b01cb33104fe4a1de35a` | `HINDSIGHT_API_IMAGE` | The chart, when the memory provider uses Hindsight (make deploy-hindsight for the kustomize dev path). |
-| `hindsight-postgresql` | `docker.io/pgvector/pgvector` | `0.8.7-pg15@sha256:e0b617fffc06dd37323ee99873c7a8683f19f1dce34633670262b0113ce32638` | `HINDSIGHT_POSTGRES_IMAGE` | The chart, alongside the Hindsight API. |
+| `hindsight-postgresql` | `docker.io/pgvector/pgvector` | `1.0.0-pg15@sha256:a5d6858530e7969de86f546e075b1abb7fb875d002a7b3053154576ab7811a1a` | `HINDSIGHT_POSTGRES_IMAGE` | The chart, alongside the Hindsight API. |
 | `cert-manager-controller` | `quay.io/jetstack/cert-manager-controller` | `v1.21.3@sha256:9f4f96a33c7774cef24466fcd85031997531a03a8d117f151126baa8d1290dcc` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
 | `cert-manager-cainjector` | `quay.io/jetstack/cert-manager-cainjector` | `v1.21.3@sha256:083d0e906f8eb44e255fe4ff817ae54e49f9ed82e22f1011bb4e9e4f4b8a641f` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
 | `cert-manager-webhook` | `quay.io/jetstack/cert-manager-webhook` | `v1.21.3@sha256:055ac8e9de6a0ba6763794838fe38944acc650f68ebe1b01dd8be079e580f458` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
@@ -140,9 +140,9 @@ Needed only to rebuild the images above from source, not to run an install. Each
 | ----- | ------------------ | --- | -------- | --------- |
 | `hermes-agent` | `docker.io/nousresearch/hermes-agent` | `HERMES_AGENT_TAG` in [`tags.env`](https://github.com/gke-labs/kube-agents/blob/main/tags.env) | `HERMES_AGENT_IMAGE` | deploy/docker/Dockerfile (hermes-upstream stage). |
 | `envoy` | `docker.io/envoyproxy/envoy` | `v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed` | `ENVOY_IMAGE` | deploy/docker/Dockerfile (envoy-bin stage). |
-| `golang` | `docker.io/library/golang` | `1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools and hack/ghes-proxy/Dockerfile builder stages, and deploy/sandbox/Dockerfile (yq-builder, helm-builder, leeway-builder, and tofu-builder stages). |
+| `golang` | `docker.io/library/golang` | `1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools and hack/ghes-proxy/Dockerfile builder stages, deploy/sandbox/Dockerfile (yq-builder, helm-builder, leeway-builder, and tofu-builder stages), and deploy/github-token-minter/Dockerfile (licenses-tool and minty-builder stages). |
 | `python` | `docker.io/library/python` | `3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e` | `PYTHON_IMAGE` | examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage). |
-| `distroless-static` | `gcr.io/distroless/static` | `nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools runtime stages. |
+| `distroless-static` | `gcr.io/distroless/static` | `nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools and deploy/github-token-minter/Dockerfile runtime stages. |
 | `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | `DEBIAN_IMAGE` | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage. |
 
 <!-- prettier-ignore-end -->
@@ -286,11 +286,11 @@ The build also downloads license files that the images ship, and checks each dow
 - `platform-agent`: the two license files of `uv` on `raw.githubusercontent.com`, at the tag of the `uv` version in the image.
 - `a2a-worker`: the license files of kubectl, from the same archive on `dl.k8s.io`.
 
-The image holds no lockfile, and it leaves out three sets of tests: Hermes' own, `mcp-remote`'s own, and this repository's test modules. The copy leaves out Hermes' `uv.lock`, its `package-lock.json` files, its `pyproject.toml` and its tests, and `mcp-remote` comes without its lockfiles and tests. The root `.dockerignore` keeps this repository's `test_*.py` modules under `agents/` out of every image built from the repository root, which includes the sandbox and worker images. Nothing in the image reads the files that are left out.
+The image holds no lockfile, and it leaves out three sets of tests: Hermes' own, `mcp-remote`'s own, and this repository's test modules. The copy leaves out Hermes' `uv.lock`, its `package-lock.json` files, its `pyproject.toml` and its tests, and `mcp-remote` comes without its lockfiles and tests. The root `.dockerignore` keeps this repository's `test_*.py` modules and `testdata` directories under `agents/` out of every image built from the repository root, which includes the sandbox and worker images. Nothing in the image reads the files that are left out.
 
-An image scanner reads a lockfile as a list of installed packages, at versions older than the ones the image holds, and reports the sample credentials in tests as secrets. The build fails if a lockfile, or a test from one of those three sets, is in the finished image.
+An image scanner reads a lockfile as a list of installed packages, at versions older than the ones the image holds, and reports the sample credentials in tests as secrets. The build fails if a lockfile, or a test from one of those three sets, is in the finished image; it does not look for this repository's `testdata` directories.
 
-Other tests stay. A Python package in the venv and a package under `mcp-remote`'s `node_modules` keep the tests they ship. Hermes' document skills keep their suites, because the PowerPoint skill names its suite as a step. This repository's script fixtures stay, and an evaluation case has the agent run a script on one of them.
+Other tests stay. A Python package in the venv and a package under `mcp-remote`'s `node_modules` keep the tests they ship. Hermes' document skills keep their suites, because the PowerPoint skill names its suite as a step. The fixture an evaluation case has the agent run a script on stays: it is in a `fixtures` directory, not `testdata`.
 
 One value changes in a running agent: Hermes takes `code_version` in `gateway_state.json` from `pyproject.toml`, so it is `null`. `hermes --version` still prints the version.
 
@@ -368,7 +368,9 @@ one for the images it does not.
 The rows are one path in three coats: `install.sh` generates the Terraform composition's
 `terraform.tfvars` from its flags, and the composition passes both values to the chart's
 `global.*` keys. So "third party" covers the same set everywhere: LiteLLM, fluent-bit, the
-NATS bus's four images, the GitHub token minter, and Hindsight.
+NATS bus's four images, and Hindsight. The GitHub token minter is not in that set: this project
+compiles it from upstream's source and publishes it as `github-token-minter`, so it follows the
+first-party prefix ([The minter image](/kube-agents/deploy/token-minter/#the-minter-image)).
 
 The chart row's exception is cert-manager: the chart never renders it, and expects one to be
 present already. The composition installs it as a separate
@@ -469,23 +471,56 @@ the mirror does not hold the new tag until then. A build with an older `GOLANG_V
 have the fixes of that patch.
 
 `make docker-build-sandbox` takes `PYTHON_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
-The sandbox build compiles `yq` from source in a builder stage, so that the binary has the Go of
-the builder image and not the Go of an upstream release. The binary records the `yq` module and
-its version in its Go build information, so a scanner can compare an advisory for `yq` with that
-version.
+The sandbox build compiles `yq`, `helm`, `leeway` and `tofu` from source, each in a builder stage
+of its own, so that each binary has the Go of the builder image and not the Go of an upstream
+release. Each binary records its module and its version in its Go build information, so a scanner
+can compare an advisory for the tool with that version.
 
-That stage downloads the Go module of the pinned `yq` version from `proxy.golang.org`, and checks
-its zip file against a module sum in the Dockerfile. It compares the `go.mod` file that the host
-gives beside the zip file with the `go.mod` file of that module. It downloads the Go modules that
-`yq` links from the same host and checks each against the `go.sum` file of that module. It does
-not read the Go checksum database.
+Each of those stages downloads the Go module of the pinned version of its tool from
+`proxy.golang.org`, and checks its zip file against a module sum in the Dockerfile. It compares
+the `go.mod` file that the host gives beside the zip file with the `go.mod` file of that module.
+The `yq` stage downloads the Go modules that `yq` links from the same host and checks each against
+the `go.sum` file of that module. It does not read the Go checksum database.
 
-The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION` in the
-Dockerfile. A mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
-`GOLANG_VERSION` at or above it. The other tools of the image are release downloads: `kubectl` from
-`dl.k8s.io`, `helm` from `get.helm.sh`, and `leeway` and `tofu` from `github.com` release assets, which redirect to
-`release-assets.githubusercontent.com`. The build also reads the Debian package archive and PyPI.
-The build needs BuildKit, which is the default builder of current Docker.
+The stages of `helm`, `leeway` and `tofu` raise some of the modules that the tool links to a version without a known
+vulnerability. They download the linked modules from the same host and check them against the Go
+checksum database (`sum.golang.org`).
+
+The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION`,
+`HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION` or `OPENTOFU_MIN_GO_VERSION` in the Dockerfile. A
+mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
+`GOLANG_VERSION` at or above it. One tool of the image is a release download: `kubectl` from
+`dl.k8s.io`. The build also reads the Debian package archive and PyPI. The build needs BuildKit,
+which is the default builder of current Docker.
+
+The sandbox build also collects the license files of the Go modules that `yq`, `helm`, `leeway` and
+`tofu` link. A build stage reads the modules from each compiled binary. It takes their source from
+the module cache of the stage that compiled the binary. For the steps that collect the files, the
+stage sets an HTTP proxy that nothing listens on, so `go-licenses` gets no answer from the network.
+Before those steps, the stage builds `go-licenses` at the version in
+`hack/licenses/go.mod`, and downloads the modules of that tool from `proxy.golang.org`.
+
+A new version of one of the four tools can fail the build at this stage. Each failure names its
+cause. Three causes are about a license:
+
+- A module has a license that is not in
+  [`hack/licenses/allowed-licenses-tools.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/allowed-licenses-tools.txt).
+  Add the license in a reviewed change, or keep the version that the image has.
+- `go-licenses` cannot identify the license of a module, and the module has no line in
+  [`hack/licenses/go-notice-exceptions.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/go-notice-exceptions.txt).
+  Read the license of the module, then add a line.
+- A line of that file is for another version of the module. Read the license file of the new
+  version, then move the line to it.
+
+The other causes are about the binary. The stage stops when the binary was built with another Go
+than the Go of the stage, with cgo, or with build tags. It also stops when the binary replaces a
+module with a directory, and when the modules that Go finds for the binary are not the modules
+that the binary names.
+
+For `tofu` the stage also saves the source: the zip file of the OpenTofu module, and the `go.mod`
+and `go.sum` that its builder stage compiled it with. The stage stops when the checksum of the zip
+file is not the one in the binary. It also stops when that `go.mod` does not require each module
+of the binary at the version in the binary.
 
 A rebuilt `platform-agent` image needs a `hermes-bridge` image at the same registry path and tag
 for the bridge sidecar. `make docker-build-hermes-bridge` with the same variables builds the bridge
@@ -539,4 +574,4 @@ yourself from the mirror and set `enable_cert_manager = false`.
 
 ## Local builds
 
-`make docker-build` at the repository root builds the agent, credential-proxy, hermes-bridge, kube-proxy, k8s-api-proxy and sandbox images; `make docker-build-agents`, `make docker-build-credential-proxy`, `make docker-build-kube-proxy`, `make docker-build-k8s-api-proxy`, `make docker-build-sandbox` and `make docker-build-hermes-bridge` build one each. The operator image builds from `k8s-operator/` (above) and `replay-proxy` from its own Dockerfile. For iterating on the agent against a running cluster, `make dev-rebuild-agent` builds, pushes to a dev Artifact Registry repository and patches the running `PlatformAgent` — or a Deployment that pulls the image directly — to the new tag; [`k8s-operator/README.md`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/README.md) covers it.
+`make docker-build` at the repository root builds the agent, credential-proxy, hermes-bridge, kube-proxy, k8s-api-proxy, github-token-minter and sandbox images; `make docker-build-agents`, `make docker-build-credential-proxy`, `make docker-build-kube-proxy`, `make docker-build-k8s-api-proxy`, `make docker-build-github-token-minter`, `make docker-build-sandbox` and `make docker-build-hermes-bridge` build one each. The operator image builds from `k8s-operator/` (above) and `replay-proxy` from its own Dockerfile. For iterating on the agent against a running cluster, `make dev-rebuild-agent` builds, pushes to a dev Artifact Registry repository and patches the running `PlatformAgent` — or a Deployment that pulls the image directly — to the new tag; [`k8s-operator/README.md`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/README.md) covers it.

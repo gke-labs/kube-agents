@@ -97,6 +97,7 @@ func drop(t *testing.T, p *busproxy.Proxy, c *lib.Client) {
 // reconnected one with the same message id: the call succeeds, reports the
 // resend's duplicate ack, and the stream holds one copy.
 func TestAPublishWhoseAckIsLostIsSentAgainAndStoredOnce(t *testing.T) {
+	t.Parallel()
 	busURL := busproxy.StartBus(t)
 	proxy, proxyURL := busproxy.Start(t, busURL)
 	c := resendClient(t, proxyURL)
@@ -171,6 +172,7 @@ func TestAPublishWhoseConnectionNeverReturnsEndsNamingTheLimitWithNothingBuffere
 // A publish waiting for a connection on a client that is shut down ends at
 // once, saying so, rather than waiting out the limit.
 func TestAPublishOnAClientShutDownEndsAtOnce(t *testing.T) {
+	t.Parallel()
 	busURL := busproxy.StartBus(t)
 	proxy, proxyURL := busproxy.Start(t, busURL)
 	c := resendClient(t, proxyURL)
@@ -203,6 +205,7 @@ func TestAPublishOnAClientShutDownEndsAtOnce(t *testing.T) {
 // A dispatch stop whose ack is lost is sent again with the id it was first
 // sent with, and the stream stores it once.
 func TestADispatchStopWhoseAckIsLostIsStoredOnce(t *testing.T) {
+	t.Parallel()
 	busURL := busproxy.StartBareBus(t)
 	createDispatchStops(t, busURL)
 	proxy, proxyURL := busproxy.StartWatching(t, busURL, lib.DispatchStopPrefix, lib.DispatchStopStream)
@@ -261,6 +264,7 @@ func createDispatchStops(t *testing.T, busURL string) {
 // like, and callers report that as the bus failing. Only a caller that also
 // passes ResendOnNoResponders waits for a stream to answer.
 func TestAPublishNoStreamAnswersReturnsAtOnceUnlessTheCallerAsks(t *testing.T) {
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	busURL := busproxy.StartBareBus(t)
 	proxy, proxyURL := busproxy.Start(t, busURL)
 	c := resendClient(t, proxyURL)
@@ -302,6 +306,7 @@ func TestAPublishNoStreamAnswersReturnsAtOnceUnlessTheCallerAsks(t *testing.T) {
 // Without WithResend a publish is one attempt, as before: a publish whose ack
 // is lost fails, and its id is not sent again.
 func TestAPublishWithoutWithResendIsOneAttempt(t *testing.T) {
+	t.Parallel()
 	busURL := busproxy.StartBus(t)
 	proxy, proxyURL := busproxy.Start(t, busURL)
 	c := resendClient(t, proxyURL)
@@ -328,6 +333,7 @@ func TestAPublishWithoutWithResendIsOneAttempt(t *testing.T) {
 // a connection that stays up, ends after jetstream's default request timeout
 // as it did before the resend, not after the whole publish limit.
 func TestAnUnansweredPublishWithNoDeadlineEndsAtTheAttemptTimeout(t *testing.T) {
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	busURL := busproxy.StartBus(t)
 	proxy, proxyURL := busproxy.Start(t, busURL)
 	c := resendClient(t, proxyURL)
@@ -352,6 +358,7 @@ func TestAnUnansweredPublishWithNoDeadlineEndsAtTheAttemptTimeout(t *testing.T) 
 // A caller that cancels a publish waiting for a connection gets an error that
 // says it was canceled, not that a limit ran out.
 func TestAPublishCanceledWhileWaitingSaysSo(t *testing.T) {
+	t.Parallel()
 	busURL := busproxy.StartBus(t)
 	proxy, proxyURL := busproxy.Start(t, busURL)
 	c := resendClient(t, proxyURL)

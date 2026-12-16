@@ -272,6 +272,9 @@ func TestBusCredentialRoutes(t *testing.T) {
 	if WatcherTokenAudience != "kubeagents-credential-proxy-watcher" {
 		t.Fatalf("WatcherTokenAudience = %q, want kubeagents-credential-proxy-watcher", WatcherTokenAudience)
 	}
+	if A2AAgentAPIAuthBusTokenAudience != "a2a-bus-agent-api-auth" {
+		t.Fatalf("A2AAgentAPIAuthBusTokenAudience = %q, want a2a-bus-agent-api-auth", A2AAgentAPIAuthBusTokenAudience)
+	}
 	if WatcherTokenVolumeName != "watcher-credential-proxy-token" {
 		t.Fatalf("WatcherTokenVolumeName = %q, want watcher-credential-proxy-token", WatcherTokenVolumeName)
 	}
@@ -293,6 +296,12 @@ func TestBusCredentialRoutes(t *testing.T) {
 			[]BusCredentialRoute{{Kind: BusCredentialRouteAudience, Source: 0}}},
 		{"watcher audience under another name", corev1.Volume{Name: "innocuous-watcher", VolumeSource: projected(tokenFor("kubeagents-credential-proxy-watcher"))},
 			[]BusCredentialRoute{{Kind: BusCredentialRouteWatcherAudience, Source: 0}}},
+		{"agent-api-auth's bus audience under another name", corev1.Volume{Name: "innocuous-cache", VolumeSource: projected(tokenFor("a2a-bus-agent-api-auth"))},
+			[]BusCredentialRoute{{Kind: BusCredentialRouteAgentAPIAuthAudience, Source: 0}}},
+		{"agent-api-auth's bus audience behind a configMap source", corev1.Volume{Name: "bundle", VolumeSource: projected(
+			corev1.VolumeProjection{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "ca"}}},
+			tokenFor("a2a-bus-agent-api-auth"))},
+			[]BusCredentialRoute{{Kind: BusCredentialRouteAgentAPIAuthAudience, Source: 1}}},
 		{"bus audience behind a configMap source", corev1.Volume{Name: "bundle", VolumeSource: projected(
 			corev1.VolumeProjection{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "ca"}}},
 			tokenFor("a2a-bus"))},
@@ -317,8 +326,24 @@ func TestBusCredentialRoutes(t *testing.T) {
 			[]BusCredentialRoute{{Kind: BusCredentialRouteSecret, Source: BusCredentialRouteVolumeSource, Secret: "test-agent-a2a-task-signing-key"}}},
 		{"another Secret", corev1.Volume{Name: "tls", VolumeSource: corev1.VolumeSource{
 			Secret: &corev1.SecretVolumeSource{SecretName: "my-tls"}}}, nil},
-		{"the creds Secret of a different agent", corev1.Volume{Name: "cache", VolumeSource: corev1.VolumeSource{
-			Secret: &corev1.SecretVolumeSource{SecretName: "other-agent-a2a-nats-creds"}}}, nil},
+		// The Secret route reads the form of the name, by the name rule of the
+		// volume refusals, IsOperatorCredentialSecretName, for both families
+		// of that rule and with any name in front.
+		{"the creds Secret form with another name in front", corev1.Volume{Name: "cache", VolumeSource: corev1.VolumeSource{
+			Secret: &corev1.SecretVolumeSource{SecretName: "other-agent-a2a-nats-creds"}}},
+			[]BusCredentialRoute{{Kind: BusCredentialRouteSecret, Source: BusCredentialRouteVolumeSource, Secret: "other-agent-a2a-nats-creds"}}},
+		{"an ending of the creds Secret with no name in front", corev1.Volume{Name: "cache", VolumeSource: corev1.VolumeSource{
+			Secret: &corev1.SecretVolumeSource{SecretName: "-a2a-nats-creds"}}}, nil},
+		{"an inference caller key as a secret volume", corev1.Volume{Name: "cache", VolumeSource: corev1.VolumeSource{
+			Secret: &corev1.SecretVolumeSource{SecretName: "test-agent-inference-key-agent"}}},
+			[]BusCredentialRoute{{Kind: BusCredentialRouteSecret, Source: BusCredentialRouteVolumeSource, Secret: "test-agent-inference-key-agent"}}},
+		{"the inference caller key form with another name in front", corev1.Volume{Name: "cache", VolumeSource: corev1.VolumeSource{
+			Secret: &corev1.SecretVolumeSource{SecretName: "other-agent-inference-key-curator"}}},
+			[]BusCredentialRoute{{Kind: BusCredentialRouteSecret, Source: BusCredentialRouteVolumeSource, Secret: "other-agent-inference-key-curator"}}},
+		{"the caller-key map as a projected source", corev1.Volume{Name: "bundle", VolumeSource: projected(secretSource("my-tls"), secretSource("litellm-caller-keys"))},
+			[]BusCredentialRoute{{Kind: BusCredentialRouteSecret, Source: 1, Secret: "litellm-caller-keys"}}},
+		{"the inference caller key form with no class", corev1.Volume{Name: "cache", VolumeSource: corev1.VolumeSource{
+			Secret: &corev1.SecretVolumeSource{SecretName: "test-agent-inference-key-"}}}, nil},
 		{"the creds Secret as a projected source", corev1.Volume{Name: "bundle", VolumeSource: projected(secretSource("test-agent-a2a-nats-creds"))},
 			[]BusCredentialRoute{{Kind: BusCredentialRouteSecret, Source: 0, Secret: "test-agent-a2a-nats-creds"}}},
 		{"both routes in one projection", corev1.Volume{Name: "bundle", VolumeSource: projected(tokenFor("a2a-bus"), secretSource("test-agent-a2a-nats-creds"))},
@@ -328,7 +353,7 @@ func TestBusCredentialRoutes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := BusCredentialRoutes(tc.vol, "test-agent")
+			got := BusCredentialRoutes(tc.vol)
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("BusCredentialRoutes(%s) = %+v, want %+v", tc.vol.Name, got, tc.want)
 			}

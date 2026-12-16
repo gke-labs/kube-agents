@@ -17,6 +17,7 @@ import (
 // dispatcher. The offer times out, tse-0 is told to abandon it before the
 // task goes to tse-1, and only tse-1 is confirmed: the task runs once.
 func TestALostAcceptIsAbandonedBeforeTheReoffer(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	lost := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -77,6 +78,7 @@ func TestALostAcceptIsAbandonedBeforeTheReoffer(t *testing.T) {
 // task has gone to tse-1. tse-0's accept is answered with an abandon, never
 // a confirm, and the task runs once, on tse-1.
 func TestALateAcceptAfterAReofferIsAbandoned(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	late := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -110,6 +112,7 @@ func TestALateAcceptAfterAReofferIsAbandoned(t *testing.T) {
 // comes, and the task fails lease-expired. It is not offered again, to tse-1
 // or anyone: the dispatcher can't tell a lost confirm from a dead worker.
 func TestALostConfirmFailsTheTaskAndNeverRunsItTwice(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -146,6 +149,7 @@ func TestALostConfirmFailsTheTaskAndNeverRunsItTwice(t *testing.T) {
 // dispatches the task afresh. The first pod was told to drop the offer and
 // never heard a confirm, so the task runs once.
 func TestARestartMidOfferDispatchesAfresh(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	first := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -196,6 +200,7 @@ func TestARestartMidOfferDispatchesAfresh(t *testing.T) {
 // checks. The record is written at the confirm with the confirm's time, and
 // carries the offer's deadline and intervals.
 func TestTheLeaseIsWrittenAtTheConfirm(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 3*time.Second)

@@ -1289,9 +1289,12 @@ server and the exact tools it may call; each server in the table today is a Goog
 proposal to add servers that are not Google's, with a credential that only this runtime mounts, is
 in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md). Of it, `mcp_policy.py` has the
 form of such an entry, and the operator part is built: `spec.integration.mcpServers` mounts one key
-of a Secret into this runtime and gives it the list of the servers that are on. The table holds no
-such entry. In this tree, no code outside the operator, the chart, the tests and the docs names the
-variable `EXTERNAL_MCP_SERVERS_CONFIG`, the list key `external-mcp-servers.json` or the mount folder
+of a Secret into this runtime and gives it the list of the servers that are on. The gate for a
+persona is built too: the operator gives each profile worker the names of the code entries that
+are off for its profile (`A2A_PROFILE_MCP_SERVERS_OFF`), and the worker leaves a persona's server
+with such a `broker` out of its turns. The table holds no such entry. In this tree, no code outside
+the operator, the chart, the tests and the docs names the variable `EXTERNAL_MCP_SERVERS_CONFIG`,
+the list key `external-mcp-servers.json` or the mount folder
 `/var/run/kube-agents/external-mcp-credentials`.
 
 ### Chat
@@ -1468,16 +1471,24 @@ gateway Pod's `agent-api-auth` sidecar: it logs identifiers — cluster, namespa
 reason, profile directory — and never a token, a kubeconfig body, or a request header.
 
 The broker's log is one JSON object per line (`JsonLineFormatter` in `credential_proxy.py`):
-the envelope keys and, on the records of the exec route, the Cloud API relay and the feedback
-route, the `tool_execution_audit` fields the site's
+the envelope keys and, on the records of the exec route, the Cloud API relay, the feedback route,
+the version-control route, the MCP relay, the audit-report store and the schedule tool's route,
+the `tool_execution_audit` fields the site's
 [observability page](site/src/content/docs/concepts/observability.md#cloud-logging) lists, passed
 as an `audit` mapping in `extra` and merged in at the top level. A new audit site passes the same
 mapping; it never adds argv, a path, stdin or output to it, which is what keeps a `--token` on the
-command line out of the record by construction rather than by scrubbing. The `message` beside the
-mapping is the ordinary log text, and keeps to the identifier-over-value rule above. The
-version-control route has one record with a mapping of its own, the `profile_vcs_write` line for a
-profile task's write that succeeds (`profile_write_record`): the verb, the task, the credential's
-id, the repository, and the branch or the proposal's number and url, each cleaned for a log line.
+command line out of the record by construction rather than by scrubbing. The exec route, the
+Cloud API relay, the version-control route, the MCP relay, the audit-report store and the
+schedule tool's route add
+the task keys to it (`task_audit_keys`): each value is a claim of the caller's verified task
+credential, never a value of the request. A caller with no task gets none: one with no
+credential, and one whose credential is claims-only, which the broker admits as no task. A
+request that the broker refuses before the route writes its refusal line and no record. The
+`message` beside the mapping is the ordinary log text, and keeps to the identifier-over-value
+rule above. The version-control route also has one record with a mapping of its own, the
+`profile_vcs_write` line for a profile task's write that succeeds (`profile_write_record`): the
+verb, the task, the credential's id, the repository, and the branch or the proposal's number and
+url, each cleaned for a log line.
 
 The exposure to watch when changing this code is **wrapped errors**, not deliberate logging. A
 failure from parsing a profile's `kubeconfig.yaml`, minting a token, or an API server rejecting a

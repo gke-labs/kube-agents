@@ -18,6 +18,7 @@ import (
 // subject, with its own envelope id, never a terminal's. A task dispatched at
 // once gets none, and the held one still runs when a slot frees (#4362).
 func TestAHeldSubmissionGetsOneHoldNotice(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 4, 0, "read")
 	w0 := b.worker("tse", "read", "tse-0", answerAccept, 3*time.Second)
@@ -65,6 +66,7 @@ func TestAHeldSubmissionGetsOneHoldNotice(t *testing.T) {
 // The notice's words follow why the submission waits, and carry no task id
 // or reason code (chat UX: no plumbing in user text).
 func TestTheHoldNoticeWordsFollowTheWait(t *testing.T) {
+	t.Parallel()
 	for why, want := range map[string]string{
 		"profile concurrency": holdNoticeBusy,
 		"install ceiling":     holdNoticeBusy,
@@ -89,6 +91,7 @@ func TestTheHoldNoticeWordsFollowTheWait(t *testing.T) {
 // The notice is the one lib's readers recognise as the hold notice, and
 // nothing else: non-final, submitted, from the dispatcher's session.
 func TestTheHoldNoticeIsTheOneTheReadersSkip(t *testing.T) {
+	t.Parallel()
 	sub := &lib.Envelope{TaskID: "task-9", ContextID: "ctx-9", CorrelationID: "corr-9"}
 	env, err := holdNoticeEnvelope(sub, fmt.Sprintf(holdNoticeBusy, "tse"))
 	if err != nil {
@@ -105,6 +108,7 @@ func TestTheHoldNoticeIsTheOneTheReadersSkip(t *testing.T) {
 // every pass. It goes on the subject the terminals take, the six-token one on
 // a latched install, and the gateway's agreement admits it there (#4362).
 func TestAHoldNoticeIsSaidAtMostOnce(t *testing.T) {
+	t.Parallel()
 	for _, form := range []string{"", lib.ProfileSupervisorFormProfile} {
 		for _, tc := range []struct {
 			name    string
@@ -157,6 +161,7 @@ func TestAHoldNoticeIsSaidAtMostOnce(t *testing.T) {
 // A task no longer noted waiting (dispatched, refused, stopped: its wait
 // cleared) is told nothing, and neither is one whose dispatcher is stopping.
 func TestNoHoldNoticeOutsideAHold(t *testing.T) {
+	t.Parallel()
 	cfg := testDispatchConfig(6, testProfile("tse", 2))
 	d := &Dispatcher{cfg: testConfig(), src: NewStaticSource(cfg), log: quietLog(), now: time.Now, waiting: map[holdKey]waiting{}}
 	n := 0
@@ -185,6 +190,7 @@ func TestNoHoldNoticeOutsideAHold(t *testing.T) {
 // A hand-off that failed reads as workers not starting, one no worker took
 // as busy; and no worker while the pool has no pod at all is not starting.
 func TestTheHoldNoticeForAHandOffAndAnEmptyPool(t *testing.T) {
+	t.Parallel()
 	if got := holdNoticeText(handOffWait(errors.New("lease write failed"))); got != holdNoticeNotStarting {
 		t.Errorf("a failed hand-off: %q", got)
 	}
@@ -207,6 +213,7 @@ func TestTheHoldNoticeForAHandOffAndAnEmptyPool(t *testing.T) {
 // or is held here, dropped by Health once it is neither, and by
 // clearWaiting when it is dispatched or refused.
 func TestTheHoldNoticeMarkGoesWithItsHold(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	waitingTask := holdKey{"tse", "read", lib.SubmitKindTop, "task-waiting"}
 	heldTask := holdKey{"tse", "read", lib.SubmitKindTop, "task-held"}
@@ -230,6 +237,7 @@ func TestTheHoldNoticeMarkGoesWithItsHold(t *testing.T) {
 // A submission no worker takes (every pool pod declines) stays queued and is
 // told once that every worker is busy, as one held over a cap is (#4362).
 func TestASubmissionNoWorkerTakesGetsOneHoldNotice(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 4, 0, "read")
 	b.worker("tse", "read", "tse-0", answerDecline, time.Second)
