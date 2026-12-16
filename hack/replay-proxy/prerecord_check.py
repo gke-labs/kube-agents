@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+"""Before a nightly records into the replay cache: is the answer path as main declared it?
+
+Run by hack/ci-env.sh (start_replay_shadow_collector) on a trusted nightly whose
+proxy records, after the deploy and before any case. A presubmit leased into
+the same pool project earlier holds cluster admin there, and anything it left
+behind that the chart doesn't own survives the next lease's teardown
+(hack/ci-teardown.sh sweeps by the chart's labels). The replay key covers every
+tool result, so leftovers that only change what the agent sees produce answers
+no clean run will hit; what can poison a replayed answer is what sits on the
+answer path itself (gke-labs/kube-agents#9151). This reads that path, read-only,
+and exits 1 when anything on it isn't what main declared or what GKE manages:
+
+- every mutating and validating webhook is the chart's (a Helm release this
+  install owns) or GKE's (its endpoint on the control plane's localhost, or the
+  GKE add-on manager's label with its Service in a GKE namespace);
+- kube-dns carries no stubDomains or upstreamNameservers;
+- the agent namespace holds no Service, EndpointSlice, NetworkPolicy, workload
+  or bare Pod the chart doesn't label or something else doesn't own;
+- every DaemonSet outside it is GKE's or owned;
+- no pod outside it, whatever controls it, runs with the host's network, PID
+  or IPC namespace, a hostPath volume, privileged, or with a capability that
+  reaches other pods' traffic (ephemeral containers included), unless the
+  chart labels it or, in GKE's namespaces (kube-system, gmp-system, and any
+  gke-* namespace carrying GKE's add-on label), GKE manages it: no ephemeral
+  container, and either its owner chain reaches a controller with GKE's add-on
+  label and it runs only GKE's images (gke.gcr.io or a regional gke-release
+  mirror), or it has the balloon pod's whole shape (balloon_shaped: kube-system,
+  host network only, no volumes or init containers, gke.gcr.io/pause running
+  /pause unprivileged), or it is a mirrored static pod running only GKE's images;
+- the project's Cloud DNS zones are the expected ones plus GKE's per-cluster zones;
+- the project's IAM passes scripts/verify_ci_pool_project.py's IAM check;
+- LiteLLM, the replay proxy, their ConfigMap and the two inference Services
+  match the release's own manifest; each running pod of those Deployments runs
+  the template's containers, and its image digest is the one pinned (LiteLLM)
+  or the one the registry holds for the tag (the proxy); the Services'
+  EndpointSlices point only at those pods.
+
+It bounds itself (--deadline-seconds) and, when the budget runs out or the
+caller's `timeout` sends SIGTERM (the first one; any later one is ignored),
+still prints and writes what it found and names the checks it did not run, or
+says it stopped between two checks.
+
+Exit 0 when every check passes, 1 when any finds a mismatch, 2 when something
+could not be read (the caller treats it as 1: an answer path it can't vouch for
+is not recorded). Prints one line per finding and writes them to --report.
+Insurance against leftovers, not a defence against a presubmit tampering live
+while the night runs, nor against a cluster admin faking GKE's labels.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import signal
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+EXIT_CLEAN = 0
+EXIT_MISMATCH = 1
+EXIT_UNREAD = 2
+
+CHART_PART_OF = "app.kubernetes.io/part-of"
+CHART_PART_OF_VALUE = "kube-agents"
+HELM_MANAGED_BY = ("app.kubernetes.io/managed-by", "Helm")
+HELM_RELEASE_ANNOTATION = "meta.helm.sh/release-name"
+GKE_ADDON_LABEL = "addonmanager.kubernetes.io/mode"
+# Namespaces GKE runs its own add-ons in; a webhook carrying the add-on
+# manager's label must have its Service in one of these.
+GKE_BASE_NAMESPACES = frozenset({"kube-system", "gmp-system"})
+GKE_NAMESPACE_RE = re.compile(r"^(" + "|".join(sorted(GKE_BASE_NAMESPACES)) + r"|gke-[a-z0-9-]+)$")
+# A webhook served by the control plane itself, as GKE's common webhooks are.
+LOCALHOST_URL_RE = re.compile(r"^https://localhost(:\d+)?(/|$)")
+# GKE's private zone for a cluster's Cloud DNS: gke-<cluster>-<8 hex>-dns.
+GKE_DNS_ZONE_RE = re.compile(r"^gke-[a-z0-9-]+-[0-9a-f]{8}-dns$")
+KUBE_DNS_FORBIDDEN_KEYS = ("stubDomains", "upstreamNameservers")
+NAMESPACED_KINDS = ("services", "endpointslices", "networkpolicies", "deployments", "daemonsets",
+                    "statefulsets", "replicasets", "jobs", "cronjobs", "pods")
+# The answer path in the chart (charts/kube-agents/templates/litellm.yaml).
+ANSWER_DEPLOYMENTS = ("litellm", "inference-replay-shadow")
+ANSWER_CONFIGMAPS = ("litellm-config",)
+ANSWER_SERVICES = ("inference-gateway", "inference-gateway-upstream")
+DIGEST_RE = re.compile(r"@(sha256:[0-9a-f]{64})$")
+# What the kubelet stamps on the API copy of a static pod it runs.
+MIRROR_POD_ANNOTATION = "kubernetes.io/config.mirror"
+# Where GKE's add-on images come from: gke.gcr.io, or a regional mirror of
+# gke-release (us-central1-artifactregistry.gcr.io/gke-release/...).
+GKE_IMAGE_RE = re.compile(r"^(gke\.gcr\.io/|[a-z0-9-]+-artifactregistry\.gcr\.io/gke-release/)")
+# The one bare pod GKE runs on the pool's host clusters: the balloon pod, only
+# gke.gcr.io/pause running /pause. Pause has no shell, so on the host's network
+# it can do nothing; any other image or command in a bare pod is not GKE's.
+GKE_PAUSE_IMAGE = "gke.gcr.io/pause:"
+GKE_PAUSE_COMMANDS = ((), ("/pause",))
+BALLOON_NAMESPACE = "kube-system"
+# (GKE_BASE_NAMESPACES, above: the namespaces GKE always has. A gke-* namespace
+# counts as GKE's only when it carries GKE's add-on label: gke_namespace.)
+# How far up a pod's owner chain is followed (Pod -> ReplicaSet -> Deployment
+# is two hops; a chain longer than this, or one that loops, is not GKE's).
+MAX_OWNER_HOPS = 8
+# The controllers a pod's owner chain is followed through, by kind.
+OWNER_KINDS = {"ReplicaSet": "replicasets", "Deployment": "deployments", "DaemonSet": "daemonsets",
+               "StatefulSet": "statefulsets", "Job": "jobs", "CronJob": "cronjobs"}
+# Capabilities that let a pod reach other pods' traffic or processes.
+HOST_REACHING_CAPABILITIES = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE", "ALL"})
+
+Runner = Callable[[Sequence[str], Optional[str]], Tuple[int, str, str]]
+
+
+# The longest any one read may take, and the script's own budget unless
+# --deadline-seconds says otherwise: it bounds itself, so a host without
+# `timeout` still has a bound, and it stops in time to write its report.
+CALL_TIMEOUT_SECONDS = 120
+DEFAULT_DEADLINE_SECONDS = 170
+
+
+class TimedOut(Exception):
+    """The budget ran out, or the caller's `timeout` sent SIGTERM."""
+
+
+_DEADLINE = [float("inf")]
+
+
+def run(cmd: Sequence[str], stdin: Optional[str] = None) -> Tuple[int, str, str]:
+    left = _DEADLINE[0] - time.monotonic()
+    if left <= 0:
+        raise TimedOut("the budget ran out")
+    try:
+        done = subprocess.run(list(cmd), input=stdin, capture_output=True, text=True,
+                              timeout=min(CALL_TIMEOUT_SECONDS, left))
+    except subprocess.TimeoutExpired as exc:
+        if _DEADLINE[0] - time.monotonic() <= 0:
+            raise TimedOut("the budget ran out") from exc
+        return 127, "", str(exc)
+    except OSError as exc:
+        return 127, "", str(exc)
+    return done.returncode, done.stdout, done.stderr
+
+
+def json_documents(text: str) -> List[Dict[str, Any]]:
+    """Every JSON value in text: kubectl create -o json prints one per object, back to back."""
+    decoder, out, i = json.JSONDecoder(), [], 0
+    while True:
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if i >= len(text):
+            return out
+        obj, i = decoder.raw_decode(text, i)
+        out.append(obj)
+
+
+def manifest_documents(manifest: str) -> List[str]:
+    """The YAML documents of a rendered manifest, split on its `---` lines."""
+    docs: List[List[str]] = [[]]
+    for line in manifest.splitlines():
+        if line.rstrip() == "---":
+            docs.append([])
+        else:
+            docs[-1].append(line)
+    return ["\n".join(d) for d in docs if any(x.strip() for x in d)]
+
+
+def manifest_key(doc: str) -> Tuple[str, str]:
+    """(kind, metadata.name) of one rendered manifest document, read line by line.
+
+    A line scan, not a regex over the document: a nested repeat across lines
+    backtracks badly on long runs of blank lines.
+    """
+    kind = name = ""
+    in_metadata = False
+    for line in doc.splitlines():
+        if line.startswith("kind:") and not kind:
+            kind = line[len("kind:"):].strip()
+        elif line.rstrip() == "metadata:":
+            in_metadata = True
+        elif in_metadata and line and not line[0].isspace() and not line.startswith("#"):
+            in_metadata = False  # the next top-level key: metadata is over
+        elif in_metadata and line.startswith("  name:") and not name:
+            name = line[len("  name:"):].strip().strip("\"'")
+    return kind, name
+
+
+class Unread(Exception):
+    """A read the check needs failed."""
+
+
+class Check:
+    def __init__(self, args: argparse.Namespace, runner: Runner = run):
+        self.args = args
+        self.runner = runner
+        self.findings: List[str] = []
+        self.unread: List[str] = []
+        self.notes: List[str] = []
+        self._labelled_namespaces: Optional[set] = None
+
+    # --- reads -------------------------------------------------------------
+    def kubectl_raw(self, *argv: str, namespace: Optional[str] = None, stdin: Optional[str] = None) -> str:
+        cmd = [self.args.kubectl, "--request-timeout=30s"]
+        if self.args.context:
+            cmd += ["--context", self.args.context]
+        if namespace:
+            cmd += ["-n", namespace]
+        code, out, err = self.runner(cmd + list(argv) + ["-o", "json"], stdin)
+        if code != 0:
+            raise Unread(f"kubectl {' '.join(argv)}: {err.strip()[:200]}")
+        return out
+
+    def kubectl(self, *argv: str, namespace: Optional[str] = None, stdin: Optional[str] = None) -> Dict[str, Any]:
+        return json.loads(self.kubectl_raw(*argv, namespace=namespace, stdin=stdin))
+
+    def items(self, kind: str, namespace: Optional[str] = None, all_namespaces: bool = False) -> List[Dict[str, Any]]:
+        argv = ["get", kind] + (["-A"] if all_namespaces else [])
+        return self.kubectl(*argv, namespace=namespace).get("items", [])
+
+    # --- ownership ---------------------------------------------------------
+    def chart_owned(self, obj: Dict[str, Any]) -> bool:
+        meta = obj.get("metadata", {})
+        labels = meta.get("labels") or {}
+        if labels.get(CHART_PART_OF) == CHART_PART_OF_VALUE:
+            return True
+        release = (meta.get("annotations") or {}).get(HELM_RELEASE_ANNOTATION)
+        return labels.get(HELM_MANAGED_BY[0]) == HELM_MANAGED_BY[1] and release in self.args.releases
+
+    def gke_namespace(self, ns: str) -> bool:
+        """kube-system and gmp-system, or a gke-* namespace carrying GKE's
+        add-on label, as every one GKE creates does. One rule for every check."""
+        if not GKE_NAMESPACE_RE.match(ns):
+            return False
+        if ns in GKE_BASE_NAMESPACES:
+            return True
+        if self._labelled_namespaces is None:  # read once, only when a gke-* namespace comes up
+            self._labelled_namespaces = {n["metadata"]["name"] for n in self.items("namespaces")
+                                         if GKE_ADDON_LABEL in (n["metadata"].get("labels") or {})}
+        return ns in self._labelled_namespaces
+
+    def gke_webhook(self, cfg: Dict[str, Any]) -> bool:
+        hooks = cfg.get("webhooks") or []
+        if not hooks:
+            return False
+        configs = [h.get("clientConfig") or {} for h in hooks]
+        if all(LOCALHOST_URL_RE.match(c.get("url") or "") for c in configs):
+            return True
+        labels = cfg.get("metadata", {}).get("labels") or {}
+        return GKE_ADDON_LABEL in labels and all(
+            self.gke_namespace((c.get("service") or {}).get("namespace") or "") for c in configs)
+
+    @staticmethod
+    def owned(obj: Dict[str, Any]) -> bool:
+        return bool(obj.get("metadata", {}).get("ownerReferences"))
+
+    # --- checks ------------------------------------------------------------
+    def check_webhooks(self) -> None:
+        for kind in ("mutatingwebhookconfigurations", "validatingwebhookconfigurations"):
+            for cfg in self.items(kind):
+                if not (self.chart_owned(cfg) or self.gke_webhook(cfg)):
+                    self.findings.append(f"{kind}/{cfg['metadata']['name']} is neither the chart's nor GKE's")
+
+    def check_kube_dns(self) -> None:
+        try:
+            cm = self.kubectl("get", "configmap", "kube-dns", namespace="kube-system")
+        except Unread as exc:
+            if "NotFound" in str(exc):
+                return
+            raise
+        data = cm.get("data") or {}
+        for key in KUBE_DNS_FORBIDDEN_KEYS:
+            if (data.get(key) or "").strip() not in ("", "{}", "[]"):
+                self.findings.append(f"kube-system/kube-dns sets {key}")
+
+    def check_namespace(self) -> None:
+        ns = self.args.namespace
+        for kind in NAMESPACED_KINDS:
+            for obj in self.items(kind, namespace=ns):
+                if not (self.chart_owned(obj) or self.owned(obj)):
+                    self.findings.append(f"{ns}/{kind}/{obj['metadata']['name']} is neither the chart's nor owned")
+
+    def check_daemonsets(self) -> None:
+        for ds in self.items("daemonsets", all_namespaces=True):
+            meta = ds["metadata"]
+            if meta["namespace"] == self.args.namespace:
+                continue  # check_namespace's
+            gke = GKE_ADDON_LABEL in (meta.get("labels") or {}) and self.gke_namespace(meta["namespace"])
+            if gke or self.chart_owned(ds) or self.owned(ds):
+                continue
+            self.findings.append(f"daemonset {meta['namespace']}/{meta['name']} is neither GKE's, the chart's nor owned")
+
+    @staticmethod
+    def reaches_host(pod: Dict[str, Any]) -> Optional[str]:
+        spec = pod.get("spec") or {}
+        if spec.get("hostNetwork"):
+            return "the host's network"
+        if spec.get("hostPID"):
+            return "the host's PID namespace"
+        if spec.get("hostIPC"):
+            return "the host's IPC namespace"
+        for vol in spec.get("volumes") or []:
+            if vol.get("hostPath"):
+                return f"a hostPath volume ({vol['hostPath'].get('path', '')})"
+        for c in ((spec.get("initContainers") or []) + (spec.get("containers") or [])
+                  + (spec.get("ephemeralContainers") or [])):
+            sc = c.get("securityContext") or {}
+            if sc.get("privileged"):
+                return "privileged"
+            added = {str(x).upper() for x in (sc.get("capabilities") or {}).get("add") or []}
+            if added & HOST_REACHING_CAPABILITIES:
+                return "capability " + ",".join(sorted(added & HOST_REACHING_CAPABILITIES))
+        return None
+
+    @staticmethod
+    def balloon_shaped(pod: Dict[str, Any]) -> bool:
+        """The whole shape of GKE's balloon pod, as the pool runs it: in
+        kube-system, on the host's network and nothing else of the host's, no
+        init containers, no volumes (so no mounts), and every container gke.gcr.io/pause
+        running /pause with no args and no privilege. A volume (even
+        a ConfigMap mounted over /pause) or any other host setting is not it."""
+        meta, spec = pod["metadata"], pod.get("spec") or {}
+        if meta["namespace"] != BALLOON_NAMESPACE or spec.get("initContainers") or spec.get("volumes"):
+            return False
+        if spec.get("hostPID") or spec.get("hostIPC"):
+            return False
+        containers = spec.get("containers") or []
+        return bool(containers) and all(
+            (c.get("image") or "").startswith(GKE_PAUSE_IMAGE)
+            and tuple(c.get("command") or ()) in GKE_PAUSE_COMMANDS and not c.get("args")
+            and not (c.get("securityContext") or {}).get("privileged")
+            and not ((c.get("securityContext") or {}).get("capabilities") or {}).get("add")
+            for c in containers)
+
+    def gke_managed(self, pod: Dict[str, Any], owners: Dict[Tuple[str, str, str], Dict[str, Any]]) -> bool:
+        """Whether a pod in a GKE namespace is GKE's. Never with an ephemeral
+        container. Otherwise: its owner chain reaches a controller carrying
+        GKE's add-on label and it runs only GKE's images; or it is a bare pod in
+        the balloon pod's whole shape (balloon_shaped); or it is a static
+        pod the kubelet mirrors (Node-owned, with the mirror annotation) running
+        only GKE's images."""
+        meta = pod["metadata"]
+        refs = meta.get("ownerReferences") or []
+        spec = pod.get("spec") or {}
+        # An ephemeral container is attached to a running pod (kubectl debug),
+        # never declared by its controller, so no owner vouches for one.
+        if spec.get("ephemeralContainers"):
+            return False
+        containers = (spec.get("initContainers") or []) + (spec.get("containers") or [])
+        if not containers:
+            return False
+        if not refs:
+            return self.balloon_shaped(pod)
+        # A static pod the kubelet mirrors (owned by its Node, as kube-proxy is
+        # on a cluster without Dataplane V2) is GKE's when it runs only GKE's images.
+        if all(r.get("kind") == "Node" for r in refs):
+            return MIRROR_POD_ANNOTATION in (meta.get("annotations") or {}) and all(
+                GKE_IMAGE_RE.match(c.get("image") or "") for c in containers)
+        for _ in range(MAX_OWNER_HOPS):  # bounded, so a looping chain ends
+            if not refs:
+                return False
+            ref = refs[0]
+            owner = owners.get((OWNER_KINDS.get(ref.get("kind", ""), ""), meta["namespace"], ref.get("name", "")))
+            if owner is None:
+                return False
+            if GKE_ADDON_LABEL in (owner.get("labels") or {}):
+                # A controller with GKE's label still runs only GKE's images;
+                # a container added to its template is not GKE's.
+                return all(GKE_IMAGE_RE.match(c.get("image") or "") for c in containers)
+            refs = owner.get("ownerReferences") or []
+        return False
+
+    def check_host_pods(self) -> None:
+        """Pods outside the agent namespace that could reach the answer path from the node.
+
+        Outside GKE's namespaces a pod that reaches the host is a finding unless
+        the chart labels it; inside them, unless GKE manages it (gke_managed). A
+        gke-* namespace without GKE's add-on label is not GKE's.
+        """
+        owners: Optional[Dict[Tuple[str, str, str], Dict[str, Any]]] = None
+        for pod in self.items("pods", all_namespaces=True):
+            meta = pod["metadata"]
+            if meta["namespace"] == self.args.namespace:
+                continue
+            how = self.reaches_host(pod)
+            if not how:
+                continue
+            if self.gke_namespace(meta["namespace"]):
+                if owners is None:  # read once, only when a GKE pod reaches the host
+                    owners = {(kind, o["metadata"].get("namespace", ""), o["metadata"]["name"]): o["metadata"]
+                              for kind in set(OWNER_KINDS.values())
+                              for o in self.items(kind, all_namespaces=True)}
+                if not self.gke_managed(pod, owners):
+                    self.findings.append(f"pod {meta['namespace']}/{meta['name']} in a GKE namespace runs with {how} "
+                                         "and GKE doesn't manage it")
+            elif not self.chart_owned(pod):
+                self.findings.append(f"pod {meta['namespace']}/{meta['name']} runs with {how}")
+
+    def check_dns_zones(self) -> None:
+        cmd = [self.args.gcloud, "dns", "managed-zones", "list", "--project", self.args.project, "--format=value(name)"]
+        code, out, err = self.runner(cmd, None)
+        if code != 0:
+            raise Unread(f"gcloud dns managed-zones list: {err.strip()[:200]}")
+        for zone in out.split():
+            if zone not in self.args.allowed_zones and not GKE_DNS_ZONE_RE.match(zone):
+                self.findings.append(f"Cloud DNS zone {zone} is not an expected one")
+
+    def check_iam(self) -> None:
+        if not self.args.verifier:
+            return
+        cmd = [sys.executable, self.args.verifier, "--project-id", self.args.project, "--checks", "iam"]
+        code, out, err = self.runner(cmd, None)
+        if code == 1:
+            self.findings.append(f"project IAM fails {self.args.verifier} --checks iam")
+        elif code != 0:
+            # Exit 2 is "nothing failed, something unread": the recorder may not
+            # read every grant the check reads, and the hourly pool-state scan
+            # reads IAM on every project anyway, so it is a note, not a block.
+            self.notes.append(f"{self.args.verifier} --checks iam exited {code}; IAM left to the pool-state scan")
+
+    def declared(self) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        """The release's own manifest, as JSON objects keyed by (kind, name)."""
+        cmd = [self.args.helm, "get", "manifest", self.args.release, "-n", self.args.namespace]
+        if self.args.context:
+            cmd += ["--kube-context", self.args.context]
+        code, manifest, err = self.runner(cmd, None)
+        if code != 0:
+            raise Unread(f"helm get manifest: {err.strip()[:200]}")
+        wanted = {("ConfigMap", n) for n in ANSWER_CONFIGMAPS} | {("Service", n) for n in ANSWER_SERVICES} | {
+            ("Deployment", n) for n in ANSWER_DEPLOYMENTS}
+        # Only the answer path's documents go to kubectl's YAML-to-JSON
+        # conversion: a kind it can't map (a CRD's) would fail the whole read.
+        docs = [d for d in manifest_documents(manifest) if manifest_key(d) in wanted]
+        if not docs:
+            return {}
+        out = self.kubectl_raw("create", "--dry-run=client", "-f", "-", stdin="\n---\n".join(docs))
+        objs: List[Dict[str, Any]] = []
+        for obj in json_documents(out):
+            objs.extend(obj.get("items", []) if obj.get("kind") == "List" else [obj])
+        return {(o.get("kind", ""), o.get("metadata", {}).get("name", "")): o for o in objs}
+
+    @staticmethod
+    def containers(spec: Dict[str, Any]) -> Dict[str, Tuple[Any, ...]]:
+        out = {}
+        for c in (spec.get("initContainers") or []) + (spec.get("containers") or []):
+            # The API server leaves out an empty value (EnvVar.value is
+            # omitempty) where the rendered manifest keeps it, so "" and absent
+            # are the same; a valueFrom entry is compared by name only.
+            env = tuple(sorted((e["name"], "" if "valueFrom" in e else e.get("value") or "") for e in c.get("env") or []))
+            out[c["name"]] = (c.get("image"), tuple(c.get("command") or ()), tuple(c.get("args") or ()), env)
+        return out
+
+    def registry_digest(self, image: str) -> Optional[str]:
+        code, out, _ = self.runner([self.args.gcloud, "artifacts", "docker", "images", "describe", image,
+                                    "--format=value(image_summary.digest)"], None)
+        return out.strip() if code == 0 and out.strip().startswith("sha256:") else None
+
+    def check_answer_path(self) -> None:
+        ns = self.args.namespace
+        want = self.declared()
+        for name in ANSWER_CONFIGMAPS:
+            decl = want.get(("ConfigMap", name))
+            live = self.kubectl("get", "configmap", name, namespace=ns)
+            if decl is None or (live.get("data") or {}) != (decl.get("data") or {}):
+                self.findings.append(f"{ns}/configmap/{name} differs from the release's manifest")
+        for name in ANSWER_SERVICES:
+            decl = want.get(("Service", name))
+            live = self.kubectl("get", "service", name, namespace=ns)
+            ports = lambda s: sorted((p.get("port"), str(p.get("targetPort", p.get("port"))), p.get("protocol", "TCP"))  # noqa: E731
+                                     for p in s.get("spec", {}).get("ports") or [])
+            if decl is None or live["spec"].get("selector") != decl["spec"].get("selector") or ports(live) != ports(decl):
+                self.findings.append(f"{ns}/service/{name} differs from the release's manifest")
+        pods_by_deploy: Dict[str, List[Dict[str, Any]]] = {}
+        replicasets = {rs["metadata"]["name"]: rs for rs in self.items("replicasets", namespace=ns)}
+        for pod in self.items("pods", namespace=ns):
+            for ref in pod["metadata"].get("ownerReferences") or []:
+                rs = replicasets.get(ref.get("name")) if ref.get("kind") == "ReplicaSet" else None
+                for rs_ref in (rs or {}).get("metadata", {}).get("ownerReferences") or []:
+                    if rs_ref.get("kind") == "Deployment":
+                        pods_by_deploy.setdefault(rs_ref["name"], []).append(pod)
+        answer_pods = set()
+        for name in ANSWER_DEPLOYMENTS:
+            decl = want.get(("Deployment", name))
+            live = self.kubectl("get", "deployment", name, namespace=ns)
+            if decl is None:
+                self.findings.append(f"{ns}/deployment/{name} is not in the release's manifest")
+                continue
+            template = self.containers(decl["spec"]["template"]["spec"])
+            if self.containers(live["spec"]["template"]["spec"]) != template:
+                self.findings.append(f"{ns}/deployment/{name}'s pod template differs from the release's manifest")
+            for pod in pods_by_deploy.get(name, []):
+                if pod["metadata"].get("deletionTimestamp"):
+                    continue  # a pod the rollout is still removing
+                pname = pod["metadata"]["name"]
+                answer_pods.add(pname)
+                if self.containers(pod["spec"]) != template:
+                    self.findings.append(f"{ns}/pod/{pname} runs containers other than its template's")
+                for status in pod.get("status", {}).get("containerStatuses") or []:
+                    self.check_digest(pname, status, template.get(status.get("name"), (None,))[0])
+        for name in ANSWER_SERVICES:
+            for es in self.kubectl("get", "endpointslices", "-l", f"kubernetes.io/service-name={name}",
+                                   namespace=ns).get("items", []):
+                for ep in es.get("endpoints") or []:
+                    if (ep.get("conditions") or {}).get("terminating"):
+                        continue  # a pod the rollout or a drain is removing
+                    ref = ep.get("targetRef") or {}
+                    if ref.get("kind") != "Pod" or ref.get("name") not in answer_pods:
+                        self.findings.append(f"{ns}/endpointslice/{es['metadata']['name']} points at "
+                                             f"{ref.get('kind', 'an address')} {ref.get('name', '')} outside the answer path")
+
+    def check_digest(self, pod: str, status: Dict[str, Any], image: Optional[str]) -> None:
+        if not image:
+            return
+        if not status.get("imageID"):
+            return  # not started yet: nothing runs to compare
+        running = DIGEST_RE.search(status["imageID"])
+        pinned = DIGEST_RE.search(image)
+        want = pinned.group(1) if pinned else self.registry_digest(image)
+        if want is None:
+            raise Unread(f"the registry digest of {image}")
+        if not running or running.group(1) != want:
+            self.findings.append(f"pod {pod} container {status.get('name')} runs a digest other than {image}'s")
+
+    def run_all(self) -> int:
+        checks = (self.check_webhooks, self.check_kube_dns, self.check_namespace, self.check_daemonsets,
+                  self.check_host_pods, self.check_dns_zones, self.check_iam, self.check_answer_path)
+        for i, check in enumerate(checks):
+            try:
+                check()
+            except (Unread, ValueError, KeyError) as exc:
+                self.unread.append(f"{check.__name__}: {exc}")
+            except TimedOut as exc:
+                # What ran so far stays on record; what didn't is named.
+                left = ", ".join(c.__name__ for c in checks[i:])
+                self.unread.append(f"timed out ({exc}) in {check.__name__}; not run: {left}")
+                break
+        if self.findings:
+            return EXIT_MISMATCH
+        return EXIT_UNREAD if self.unread else EXIT_CLEAN
+
+
+def parse(argv: Sequence[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--project", required=True)
+    p.add_argument("--namespace", default="kubeagents-system")
+    p.add_argument("--context", default="")
+    p.add_argument("--release", default="kube-agents", help="the Helm release whose manifest declares the answer path")
+    p.add_argument("--releases", default="kube-agents,cert-manager",
+                   help="comma-separated Helm releases this install owns (their webhooks are the chart's)")
+    p.add_argument("--allowed-zones", default="eval-internal", help="comma-separated expected Cloud DNS zones")
+    p.add_argument("--verifier", default="", help="scripts/verify_ci_pool_project.py, for the IAM check")
+    p.add_argument("--report", default="")
+    p.add_argument("--kubectl", default="kubectl")
+    p.add_argument("--helm", default="helm")
+    p.add_argument("--gcloud", default="gcloud")
+    p.add_argument("--deadline-seconds", type=float, default=DEFAULT_DEADLINE_SECONDS,
+                   help="the script's own budget; it stops and writes its report when it runs out")
+    args = p.parse_args(list(argv))
+    if not math.isfinite(args.deadline_seconds) or args.deadline_seconds <= 0:
+        p.error("--deadline-seconds must be a positive, finite number of seconds")
+    args.releases = {r for r in args.releases.split(",") if r}
+    args.allowed_zones = {z for z in args.allowed_zones.split(",") if z}
+    return args
+
+
+def _on_term(signum: int, frame: Any) -> None:
+    # `timeout` can signal the process and then its group: take the first
+    # signal only, so a second can't cut the report short.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise TimedOut(f"signal {signum}")
+
+
+def main(argv: Sequence[str] = tuple(sys.argv[1:]), runner: Runner = run) -> int:
+    args = parse(argv)
+    _DEADLINE[0] = time.monotonic() + args.deadline_seconds
+    # The caller's `timeout` sends SIGTERM: stop, and still report what was found.
+    signal.signal(signal.SIGTERM, _on_term)
+    check = Check(args, runner)
+    try:
+        code = check.run_all()
+    except TimedOut as exc:  # between two checks
+        check.unread.append(f"timed out ({exc}) between checks")
+        code = EXIT_MISMATCH if check.findings else EXIT_UNREAD
+    # From here on a second SIGTERM must not cut the report short.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    for line in check.findings:
+        print(f"MISMATCH {line}")
+    for line in check.unread:
+        print(f"UNREAD {line}")
+    for line in check.notes:
+        print(f"NOTE {line}")
+    if args.report:
+        with open(args.report, "w", encoding="utf-8") as fh:
+            json.dump({"project": args.project, "exit": code, "findings": check.findings, "unread": check.unread,
+                   "notes": check.notes},
+                      fh, indent=2)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -538,6 +538,9 @@ readonly PLUGIN_IMAGE_STOCKOUT_INVESTIGATOR="gke-stockout-investigator"
 # gate_web_console (defined in 6a, run at the end of 6b) reads its routes and
 # sends a chat turn through it.
 readonly WEB_CONSOLE_IMAGE_NAME="web-console"
+# The GitHub token minter's image name in the lane's registry and in the
+# published set (images.json).
+readonly GITHUB_TOKEN_MINTER_IMAGE_NAME="github-token-minter"
 # The chart names the console's Deployment and Service <release>-web-console
 # (charts/kube-agents/templates/web-console.yaml) and serves it on 8080.
 readonly WEB_CONSOLE_NAME="${HELM_RELEASE_NAME}-web-console"
@@ -1218,6 +1221,13 @@ else
     # (cloudbuild-ci.yaml's web-console step).
     --set-string "webConsole.image.repository=${AR_REPO}/${WEB_CONSOLE_IMAGE_NAME}"
     --set-string "webConsole.image.tag=${TAG}"
+    # The GitHub token minter, from the image step 4 builds beside the others
+    # (cloudbuild-ci.yaml's github-token-minter step). The chart renders it
+    # only when the minter is on. On the release-candidate path it needs no
+    # line: its tag follows the operator image's, then the agent image's,
+    # and its repository is the published one.
+    --set-string "githubMinter.image.repository=${AR_REPO}/${GITHUB_TOKEN_MINTER_IMAGE_NAME}"
+    --set-string "githubMinter.image.tag=${TAG}"
   )
   DEPLOY_SOURCE="PR #${PULL_NUMBER:-local} build (${TAG})"
 fi
@@ -2450,6 +2460,9 @@ else
   # The web console, built on every lane for the same reason: the deploy
   # installs it on every lane, at the reference section 2a gave the chart.
   WEB_CONSOLE_BUILD_SUBSTITUTIONS=",_WEB_CONSOLE_URI=${AR_REPO}/${WEB_CONSOLE_IMAGE_NAME}:${TAG}"
+  # The GitHub token minter, built on every lane: a lane with a GitOps
+  # repository installs it, at the reference section 2a gave the chart.
+  GITHUB_TOKEN_MINTER_BUILD_SUBSTITUTIONS=",_GITHUB_TOKEN_MINTER_URI=${AR_REPO}/${GITHUB_TOKEN_MINTER_IMAGE_NAME}:${TAG}"
   A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_PERSONA_PROJECT_PLANNER_URI=${PERSONA_PROJECT_PLANNER_URI}"
   echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar"
   REPLAY_SHADOW_BUILD_SUBSTITUTIONS=""
@@ -2483,7 +2496,7 @@ else
     CLOUD_BUILD_ID=""
     CLOUD_BUILD_LOG_URL=""
     CLOUD_BUILD_SUBMIT_OUT="$(with_deadline "${BUILD_SUBMIT_TIMEOUT_SECONDS}" gcloud builds submit --async --config="deploy/docker/cloudbuild-ci.yaml" \
-      --substitutions="_PLATFORM_URI=${AR_REPO}/platform-agent:${TAG},_PROXY_URI=${AR_REPO}/credential-proxy:${TAG},_SANDBOX_URI=${AR_REPO}/agent-sandbox:${TAG},_OPERATOR_URI=${AR_REPO}/kube-agents-operator:${TAG},_KUBE_PROXY_URI=${AR_REPO}/kube-proxy:${TAG}${PLUGIN_IMAGE_SUBSTITUTIONS}${WEB_CONSOLE_BUILD_SUBSTITUTIONS},_CACHE_IMAGE=${CACHE_IMAGE},_BUILDCACHE_IMAGE=${BUILDCACHE_IMAGE},_PROXY_BUILDCACHE_IMAGE=${PROXY_BUILDCACHE_IMAGE},_HERMES_AGENT_TAG=${HERMES_AGENT_TAG},_KUBE_AGENTS_VERSION=${TAG},_REQUIRE_CACHE=${REQUIRE_CACHE:-false}${A2A_BUILD_SUBSTITUTIONS}${REPLAY_SHADOW_BUILD_SUBSTITUTIONS}" \
+      --substitutions="_PLATFORM_URI=${AR_REPO}/platform-agent:${TAG},_PROXY_URI=${AR_REPO}/credential-proxy:${TAG},_SANDBOX_URI=${AR_REPO}/agent-sandbox:${TAG},_OPERATOR_URI=${AR_REPO}/kube-agents-operator:${TAG},_KUBE_PROXY_URI=${AR_REPO}/kube-proxy:${TAG}${PLUGIN_IMAGE_SUBSTITUTIONS}${WEB_CONSOLE_BUILD_SUBSTITUTIONS}${GITHUB_TOKEN_MINTER_BUILD_SUBSTITUTIONS},_CACHE_IMAGE=${CACHE_IMAGE},_BUILDCACHE_IMAGE=${BUILDCACHE_IMAGE},_PROXY_BUILDCACHE_IMAGE=${PROXY_BUILDCACHE_IMAGE},_HERMES_AGENT_TAG=${HERMES_AGENT_TAG},_KUBE_AGENTS_VERSION=${TAG},_REQUIRE_CACHE=${REQUIRE_CACHE:-false}${A2A_BUILD_SUBSTITUTIONS}${REPLAY_SHADOW_BUILD_SUBSTITUTIONS}" \
       --project="${PROJECT_ID}" "${BUILD_WORKER_ARGS[@]}" --quiet --format="value(id,logUrl)" .)" || {
       echo "ERROR: gcloud builds submit exited $? before returning a build id (deadline ${BUILD_SUBMIT_TIMEOUT_SECONDS}s)" >&2
       exit 1

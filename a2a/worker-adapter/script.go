@@ -612,7 +612,7 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 	// The stderr's size only, never its text: a script, or a tool it calls, can print a credential, and a
 	// log line is not where a redactor's misses should land (#5954 review). Whoever debugs a failure reruns
 	// the script by hand.
-	a.log.Info("script ran", "task", a.cfg.TaskID, "script", sr.name, "exit", res.exitCode,
+	a.log.Info("script ran", "script", sr.name, "exit", res.exitCode,
 		"took", time.Since(start).Round(time.Millisecond), "timedOut", res.timedOut, "stderrBytes", len(res.stderr))
 	switch {
 	case res.abandoned:

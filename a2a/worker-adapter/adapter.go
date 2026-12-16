@@ -58,6 +58,12 @@ const (
 	// consumerOpAttempts bounds how many times a consumer create, delete or
 	// initial fetch is tried across transient connection drops.
 	consumerOpAttempts = 3
+
+	// logKeyOtherTask is the log key of a task id that is not the task of the
+	// line: the id that a skipped event or a skipped submission names. The
+	// message of the line says which id it is. The task of a line is
+	// lib.LogKeyTask, from the task's logger (tasklog.go).
+	logKeyOtherTask = "otherTask"
 )
 
 var (
@@ -340,6 +346,8 @@ type Config struct {
 	// writes none.
 	ToolLines *ToolLines
 
+	// Logger is the pod's logger, and in one task's Config (newTaskAdapter)
+	// the task's logger, which carries the task keys (tasklog.go).
 	Logger *slog.Logger
 
 	// Trajectory, when set, is the session's tool-call capture for the
@@ -716,11 +724,17 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	// The pod exists because the message is already durable, so the fetch
 	// cannot miss (spec ordering rule) - but consumer setup can race pod
 	// start, so poll briefly rather than trusting one shot.
-	a := newTaskAdapter(cfg, b)
+	// The task's logger has the task id from here, and the keys of the
+	// envelope once the fetch has it.
+	turn := cfg
+	turn.Logger = withTaskKey(cfg.Logger, cfg.TaskID)
+	a := newTaskAdapter(turn, b)
 	origin, originSeq, err := a.fetchOrigin(ctx)
 	if err != nil {
 		return Result{}, fmt.Errorf("fetch task %s: %w", cfg.TaskID, err)
 	}
+	a.log = withEnvelopeKeys(a.log, origin)
+	a.cfg.Logger = a.log
 	out := a.execute(ctx, origin, originSeq, turnPlan{primer: cfg.Primer})
 	if !cfg.SessionReuse {
 		return out.res, out.err
@@ -898,7 +912,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 }
 
 // newTaskAdapter is one task's run state over the pod's bus. cfg.TaskID names
-// the task.
+// the task, and cfg.Logger is the task's logger (tasklog.go).
 func newTaskAdapter(cfg Config, b *busConns) *adapter {
 	a := &adapter{
 		cfg:      cfg,
@@ -908,7 +922,7 @@ func newTaskAdapter(cfg Config, b *busConns) *adapter {
 		js:       b.js,
 		from:     lib.Party{Session: cfg.Addressee(), AgentType: string(cfg.driver().Harness()), Profile: cfg.Profile},
 		appended: map[string]bool{},
-		tools:    newToolLog(cfg.Logger, cfg.TaskID, cfg.ToolLines),
+		tools:    newToolLog(cfg.Logger, cfg.ToolLines),
 		verbatim: newVerbatimCapture(cfg.VerbatimResults),
 	}
 	if a.tools != nil {
@@ -973,7 +987,7 @@ func (a *adapter) execute(ctx context.Context, origin *lib.Envelope, originSeq u
 	// or a wake never sees this one's credential.
 	defer a.beginTurnCredential(ctx, origin)()
 	var out turnOutcome
-	if perr := taskguard.Guard(a.log, "task", []any{"task", a.cfg.TaskID}, func() {
+	if perr := taskguard.Guard(a.log, "task", nil, func() {
 		out = a.run(ctx, origin, originSeq, plan)
 	}); perr != nil {
 		out = a.failPanicked(perr)
@@ -997,14 +1011,14 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		return done(Result{}, fmt.Errorf("terminal check for %s: %w", cfg.TaskID, err))
 	case prior != nil && prior.Final:
 		log.Warn("task already terminal on the stream; refusing to re-run",
-			"task", cfg.TaskID, "state", prior.State)
+			"state", prior.State)
 		return done(Result{}, nil)
 	case prior != nil:
 		// Events exist but no terminal: a predecessor incarnation died
 		// mid-task and the supervisor has not swept it yet. Publishing a
 		// second submitted would lie about the lifecycle; resume at working.
 		log.Warn("task has prior non-final events; resuming without submitted",
-			"task", cfg.TaskID, "state", prior.State)
+			"state", prior.State)
 		skipSubmitted = true
 	}
 
@@ -1194,7 +1208,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		if err != nil {
 			// Fails safe: with no record file the turn just runs on, and
 			// every write it attempts is still refused.
-			log.Warn("could not make the turn's write-refusal record; the turn won't stop at a write refusal", "task", a.taskID, "err", err)
+			log.Warn("could not make the turn's write-refusal record; the turn won't stop at a write refusal", "err", err)
 		} else {
 			a.cfg.WriteRefusalFile = path
 			base := env
@@ -1245,7 +1259,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	if b, ok := drv.(turnBudgeter); ok {
 		firstArgv = b.WithTurnBudget(argv, cfg.TaskDeadline-cfg.KillGrace)
 	}
-	proc, err := startHarnessWith(drv, firstArgv, env, prompt, cfg.KillGrace, log.With("task", cfg.TaskID))
+	proc, err := startHarnessWith(drv, firstArgv, env, prompt, cfg.KillGrace, log)
 	if err != nil {
 		state := lib.StateFailed
 		ferr := a.finalize(state, "reason: spawn-failed - "+err.Error(), "")
@@ -1278,7 +1292,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 			if b, ok := drv.(turnBudgeter); ok {
 				rargv = b.WithTurnBudget(rargv, left-cfg.KillGrace)
 			}
-			return startHarnessWith(drv, rargv, env, prompt, cfg.KillGrace, log.With("task", cfg.TaskID))
+			return startHarnessWith(drv, rargv, env, prompt, cfg.KillGrace, log)
 		}
 	}
 
@@ -1530,7 +1544,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		if !abandonKilled {
 			abandonKilled = true
 			halt(stopAbandoned)
-			log.Info("the dispatcher abandoned the task; stopping the harness", "task", a.taskID, "reason", a.abandonReason)
+			log.Info("the dispatcher abandoned the task; stopping the harness", "reason", a.abandonReason)
 			proc.kill(0)
 		}
 		return true
@@ -1553,12 +1567,12 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			pendingTurns++
 			a.turnCommitted = true
 			proc.closeStdin()
-			log.Info("delegated tasks' results start the next harness process", "task", a.taskID)
+			log.Info("delegated tasks' results start the next harness process")
 			return
 		}
 		if holdSteers {
 			if err := a.cfg.driver().PrepareTurn(ctx, a.turnDirs(proc.cmd.Env)); err != nil {
-				log.Warn("preparing the delivery turn failed; ending the task", "task", a.taskID, "err", err)
+				log.Warn("preparing the delivery turn failed; ending the task", "err", err)
 				sawResult, resultErr, resultText = true, prepareFailedToken+reasonDetailSeparator+err.Error(), ""
 				halt(stopDecided)
 				proc.closeStdin()
@@ -1566,12 +1580,12 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			}
 		}
 		if err := proc.writeUser(text); err != nil {
-			log.Warn("delivering the delegated tasks' results failed", "task", a.taskID, "err", err)
+			log.Warn("delivering the delegated tasks' results failed", "err", err)
 			return
 		}
 		deliveryAhead = pendingTurns
 		pendingTurns++
-		log.Info("delegated tasks' results delivered as one turn", "task", a.taskID)
+		log.Info("delegated tasks' results delivered as one turn")
 	}
 
 	// deliver settles the wait once: all of its ends, or what has arrived
@@ -1602,7 +1616,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			left = roundsLeft()
 		}
 		for _, err := range wait.saveResults(a.cfg.DelegationResultDir, a.scrub) {
-			log.Warn("a delegated result's file not written; its report goes without a path", "task", a.taskID, "err", err)
+			log.Warn("a delegated result's file not written; its report goes without a path", "err", err)
 		}
 		return wait.childDelivery(a.scrub, left)
 	}
@@ -1639,14 +1653,14 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		if wait.refusal == nil {
 			a.publishWaitClosed(wait.round)
 		}
-		log.Info("delegated tasks' wait settled", "task", a.taskID, "why", why,
+		log.Info("delegated tasks' wait settled", "why", why,
 			"results", len(wait.got), "asked", len(wait.asked), "refused", wait.refusal != nil)
 		// A steer already taken for the next process (respawn mode) runs
 		// first: the delivery waits for that turn's result, as it waits for
 		// a running turn's.
 		if (holdSteers && pendingTurns > 0) || (respawn != nil && nextPrompt != "") {
 			heldWhy = why
-			log.Info("delivery held until the turn boundary", "task", a.taskID)
+			log.Info("delivery held until the turn boundary")
 			return
 		}
 		writeDelivery(deliveryText(why))
@@ -1712,7 +1726,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						r, err := readWriteRefusalFor(a.cfg.WriteRefusalFile, a.taskID, a.cfg.WriteRefusalDir != "")
 						if err != nil && !refusalReadFailed {
 							refusalReadFailed = true
-							log.Warn("the write-refusal record can't be read; the task runs on", "task", a.taskID, "err", err)
+							log.Warn("the write-refusal record can't be read; the task runs on", "err", err)
 						}
 						if refused = r; refused != nil {
 							halt(stopWriteRefused)
@@ -1721,7 +1735,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 							// KillGrace. The loop still drains its stdout and
 							// reaps it before the terminal below.
 							log.Info("a write was refused or attempted and not made; stopping the harness",
-								"task", a.taskID, "rule", refused.rule, "verb", refused.verb)
+								"rule", refused.rule, "verb", refused.verb)
 							proc.closeStdin()
 							proc.kill(a.cfg.KillGrace)
 						}
@@ -1780,7 +1794,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						// one all read tokens.
 						a.publishUsage(ctx, ev.Telemetry)
 						if delegated {
-							log.Info("harness result after delegation ignored", "task", a.taskID)
+							log.Info("harness result after delegation ignored")
 							continue
 						}
 						// Drain steers that raced this result: they were published
@@ -1796,7 +1810,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 								}
 								if err := proc.writeUser(text); err == nil {
 									pendingTurns++
-									log.Info("steer absorbed at turn boundary", "task", a.taskID)
+									log.Info("steer absorbed at turn boundary")
 								} else {
 									log.Warn("steer write failed", "err", err)
 								}
@@ -1822,13 +1836,13 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 							nextPrompt, held = held[0], held[1:]
 							pendingTurns++
 							a.turnCommitted = true
-							log.Info("turn ended; the held steer starts the next harness process", "task", a.taskID)
+							log.Info("turn ended; the held steer starts the next harness process")
 							proc.closeStdin()
 							continue
 						}
 						if holdSteers && len(held) > 0 && !ev.Failed && !canceled && !deadlineHit {
 							if err := a.cfg.driver().PrepareTurn(ctx, a.turnDirs(proc.cmd.Env)); err != nil {
-								log.Warn("preparing the next turn failed; ending the task", "task", a.taskID, "err", err)
+								log.Warn("preparing the next turn failed; ending the task", "err", err)
 								sawResult, resultErr, resultText = true, prepareFailedToken+reasonDetailSeparator+err.Error(), ""
 								halt(stopDecided)
 								proc.closeStdin()
@@ -1838,11 +1852,11 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 							held = held[1:]
 							if err := proc.writeUser(text); err == nil {
 								pendingTurns++
-								log.Info("held steer written at turn boundary", "task", a.taskID)
+								log.Info("held steer written at turn boundary")
 							} else {
 								// The adapter held it, so the adapter owns
 								// saying it never arrived.
-								log.Warn("held steer write failed; refusing it", "task", a.taskID, "err", err)
+								log.Warn("held steer write failed; refusing it", "err", err)
 								a.publishSteerRefusal(text, "")
 							}
 						}
@@ -1860,7 +1874,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 							// (waitingBetweenProcesses).
 							pendingTurns = 0
 							log.Info("turn result absorbed; waiting on delegated tasks",
-								"task", a.taskID, "outstanding", wait.outstanding())
+								"outstanding", wait.outstanding())
 							// Not after a stop: the task isn't waiting any more.
 							if !canceled && !deadlineHit {
 								a.publishWaitingNote(wait.outstanding())
@@ -1881,7 +1895,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 							// this result was written before they reported, so
 							// it isn't the deliverable. The stop decides the end.
 							heldWhy = ""
-							log.Info("held delivery dropped: the task was stopped first", "task", a.taskID,
+							log.Info("held delivery dropped: the task was stopped first",
 								"canceled", canceled, "deadline", deadlineHit)
 							proc.closeStdin()
 							continue
@@ -1891,7 +1905,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 							resultText = ev.Text
 						} else {
 							log.Info("turn result absorbed; steered turns pending",
-								"task", a.taskID, "pending", pendingTurns)
+								"pending", pendingTurns)
 							continue
 						}
 						// The deliverable (or the failure) is decided: close stdin
@@ -1902,7 +1916,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 
 			case text := <-steerCh:
 				if stopForAbandon() {
-					log.Info("steer for an abandoned task dropped", "task", a.taskID)
+					log.Info("steer for an abandoned task dropped")
 					continue
 				}
 				if sawResult || (exited && !waitingBetweenProcesses()) || refused != nil {
@@ -1915,7 +1929,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					// disappears with nothing anywhere saying so. Nothing else
 					// marks this window: the choice of deliverable is
 					// adapter-internal.
-					log.Warn("steer after deliverable; refusing visibly", "task", a.taskID)
+					log.Warn("steer after deliverable; refusing visibly")
 					a.publishSteerRefusal(text, "")
 					continue
 				}
@@ -1923,15 +1937,15 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					// Written after this turn's result and PrepareTurn; with
 					// no process alive, the next process takes it.
 					held = append(held, text)
-					log.Info("steer held until the turn boundary", "task", a.taskID)
+					log.Info("steer held until the turn boundary")
 					continue
 				}
 				if err := proc.writeUser(text); err != nil {
-					log.Warn("steer write failed", "task", a.taskID, "err", err)
+					log.Warn("steer write failed", "err", err)
 					continue
 				}
 				pendingTurns++
-				log.Info("steer forwarded onto harness stdin", "task", a.taskID)
+				log.Info("steer forwarded onto harness stdin")
 
 			case ask := <-delegateCh:
 				// One child at a time, and the turn ends on the first one. A
@@ -1988,7 +2002,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					continue
 				}
 				if err := a.publishDelegate(ctx, ask.req); err != nil {
-					log.Warn("delegate artifact publish failed", "task", a.taskID, "err", err)
+					log.Warn("delegate artifact publish failed", "err", err)
 					ask.reply <- delegateReply{Message: "could not publish the delegation; try again"}
 					continue
 				}
@@ -2006,7 +2020,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					ask.reply <- delegateReply{OK: true, Message: line + next}
 					reserve = time.NewTimer(max(time.Until(started.Add(a.cfg.TaskDeadline-childWaitReserve(a.cfg.TaskDeadline))), 0))
 					reserveC = reserve.C
-					log.Info("delegation published; the task waits on its children", "task", a.taskID, "tasks", len(wait.asked), "delegated", line)
+					log.Info("delegation published; the task waits on its children", "tasks", len(wait.asked), "delegated", line)
 					continue
 				}
 				delegated = true
@@ -2016,7 +2030,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					next = "; this turn ends now and the results arrive together as your next turn"
 				}
 				ask.reply <- delegateReply{OK: true, Message: line + next}
-				log.Info("delegation published; ending the turn", "task", a.taskID, "tasks", len(ask.req.Entries()), "delegated", line)
+				log.Info("delegation published; ending the turn", "tasks", len(ask.req.Entries()), "delegated", line)
 				sawResult, resultErr, resultText = true, "", line
 				// End the harness the way cancel does: closed stdin, SIGTERM to
 				// the process group, SIGKILL after KillGrace. Whatever it does
@@ -2031,7 +2045,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					continue
 				}
 				if wait == nil || wait.delivered || sawResult || (exited && !waitingBetweenProcesses()) || canceled || deadlineHit || refused != nil {
-					log.Warn("child result with no open wait dropped", "task", a.taskID)
+					log.Warn("child result with no open wait dropped")
 					continue
 				}
 				if end.refusal != nil && !wait.refusalEnds(*end.refusal) {
@@ -2040,7 +2054,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					// made after the one the wait is on, whose children are
 					// still running or have reported. It ends nothing.
 					log.Info("delegation refusal for another round dropped; the wait goes on",
-						"task", a.taskID, "round", roundOf(end.refusal.Round), "waitRound", wait.round,
+						"round", roundOf(end.refusal.Round), "waitRound", wait.round,
 						"notice", truncate(end.refusal.Text, otherRoundRefusalLogCap))
 					continue
 				}
@@ -2059,7 +2073,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 				}
 				if !wait.add(*end.result) {
 					log.Info("child result not counted (a duplicate, or an entry not asked for)",
-						"task", a.taskID, "child", end.result.ChildTaskID, "entry", end.result.Entry)
+						"child", end.result.ChildTaskID, "entry", end.result.Entry)
 					continue
 				}
 				if wait.complete() {
@@ -2089,7 +2103,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 				}
 				canceled = true
 				halt(stopCanceled)
-				log.Info("cancel received; killing harness", "task", a.taskID)
+				log.Info("cancel received; killing harness")
 				proc.kill(a.cfg.KillGrace)
 
 			case <-deadline.C:
@@ -2159,11 +2173,11 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		pendingStops()
 		if len(halted) > 0 || a.abandoned() || waitErr != nil || a.failClosed() {
 			log.Info("no further harness process for the next turn",
-				"task", a.taskID, "stops", halted, "exitErr", waitErr)
+				"stops", halted, "exitErr", waitErr)
 			break
 		}
 		if err := respawn.prepare(a.turnDirs(proc.cmd.Env)); err != nil {
-			log.Warn("preparing the next turn failed; ending the task", "task", a.taskID, "err", err)
+			log.Warn("preparing the next turn failed; ending the task", "err", err)
 			sawResult, resultErr, resultText = true, prepareFailedToken+reasonDetailSeparator+err.Error(), ""
 			a.respawnRefused = true
 			halt(stopDecided)
@@ -2171,14 +2185,14 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		}
 		pendingStops()
 		if len(halted) > 0 || a.abandoned() {
-			log.Info("a stop arrived while the next turn was prepared; no further harness process", "task", a.taskID, "stops", halted)
+			log.Info("a stop arrived while the next turn was prepared; no further harness process", "stops", halted)
 			break
 		}
 		prompt, isDelivery := nextPrompt, nextIsDelivery
 		nextPrompt, nextIsDelivery = "", false
 		next, err := respawn.start(prompt, a.cfg.TaskDeadline-time.Since(started))
 		if err != nil {
-			log.Warn("starting the next harness process failed; ending the task", "task", a.taskID, "err", err)
+			log.Warn("starting the next harness process failed; ending the task", "err", err)
 			sawResult, resultErr, resultText = true, "spawn-failed"+reasonDetailSeparator+err.Error(), ""
 			a.respawnRefused = true
 			halt(stopDecided)
@@ -2188,9 +2202,9 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			break
 		}
 		if isDelivery {
-			log.Info("the delegated tasks' results started a fresh harness process", "task", a.taskID)
+			log.Info("the delegated tasks' results started a fresh harness process")
 		} else {
-			log.Info("held steer started a fresh harness process", "task", a.taskID)
+			log.Info("held steer started a fresh harness process")
 		}
 		proc = next
 		events, exited, waitErr, reapTook = proc.events, false, nil, 0
@@ -2240,7 +2254,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		// The model's reasoning, not an answer (#3206): withheld, as the
 		// bridge withholds it, with the harness session if one is known.
 		a.log.Warn("answer withheld: it opens with a thought line (unstructured model reasoning)",
-			"task", a.taskID, "harnessSession", a.harnessSession, "bytes", len(resultText),
+			"harnessSession", a.harnessSession, "bytes", len(resultText),
 			"reason", answerscrub.UnstructuredReasoningToken)
 		state := lib.StateFailed
 		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
@@ -2251,7 +2265,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		// trimmed. The same token and notice as the arm above, which every
 		// gateway and the bench already know.
 		a.log.Warn("answer withheld: it doesn't open as the persona's answer contract declares",
-			"task", a.taskID, "harnessSession", a.harnessSession, "bytes", len(resultText),
+			"harnessSession", a.harnessSession, "bytes", len(resultText),
 			"opensWith", a.cfg.AnswerOpensWith, "reason", answerscrub.UnstructuredReasoningToken)
 		state := lib.StateFailed
 		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
@@ -2325,14 +2339,14 @@ func (a *adapter) publishUsage(ctx context.Context, t resultTelemetry) {
 		// One line per result line: a harness that retyped a field would
 		// otherwise zero the figure install-wide with nothing to go on.
 		a.log.Warn("usage telemetry on the result line did not decode; those figures are not on the bus",
-			"task", a.taskID, "fields", t.dropped)
+			"fields", t.dropped)
 	}
 	u := t.usage
 	part, err := lib.UsagePart(u)
 	if err != nil {
 		if u != (lib.Usage{Model: u.Model}) {
 			// A figure was there and the part was refused: say so.
-			a.log.Warn("usage part refused; the turn's figures are not on the bus", "task", a.taskID, "err", err)
+			a.log.Warn("usage part refused; the turn's figures are not on the bus", "err", err)
 		}
 		return
 	}
@@ -2355,7 +2369,7 @@ func (a *adapter) publishActivity(ctx context.Context, ev Event) {
 	}
 	fields := map[string]any{
 		"tool":  ev.Tool,
-		"title": a.scrub(activityTitleScrubbed(ev.Tool, ev.Input, a.scrub)),
+		"title": a.publishedActivityTitle(ev.Tool, ev.Input),
 	}
 	if activityCallID.MatchString(ev.CallID) {
 		fields["callId"] = ev.CallID
@@ -2621,10 +2635,10 @@ func (a *adapter) publishSteerRefusal(steer, reason string) {
 		// stream saying so, which is exactly the failure this publish
 		// exists to prevent.
 		a.log.Error("steer refusal publish failed; the refused message is now silent",
-			"task", a.taskID, "err", err)
+			"err", err)
 		return
 	}
-	a.log.Info("steer refusal published", "task", a.taskID)
+	a.log.Info("steer refusal published")
 }
 
 // publishWaitingNote publishes the waiting note for n delegated tasks still
@@ -2638,7 +2652,7 @@ func (a *adapter) publishWaitingNote(n int) {
 		parts = append(parts, p)
 	}
 	if err := a.publishWorkingParts(ctx, parts); err != nil {
-		a.log.Warn("waiting note publish failed", "task", a.taskID, "err", err)
+		a.log.Warn("waiting note publish failed", "err", err)
 	}
 }
 
@@ -2648,13 +2662,13 @@ func (a *adapter) publishWaitingNote(n int) {
 func (a *adapter) publishWaitClosed(round int) {
 	p, err := lib.ChildWaitPart(lib.ChildWait{Closed: true, Round: wireWaitRound(round)})
 	if err != nil {
-		a.log.Warn("wait-closed part not built", "task", a.taskID, "err", err)
+		a.log.Warn("wait-closed part not built", "err", err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), steerRefusalPublishTimeout)
 	defer cancel()
 	if err := a.publishWorkingParts(ctx, []lib.Part{p}); err != nil {
-		a.log.Warn("wait-closed publish failed; a later child answer is left to this task", "task", a.taskID, "err", err)
+		a.log.Warn("wait-closed publish failed; a later child answer is left to this task", "err", err)
 	}
 }
 
@@ -2781,9 +2795,9 @@ func (a *adapter) publishTerminal(state lib.TaskState, reason, evidence string) 
 		// executor died without a terminal event; leaving the failure loud
 		// is the correct fallback.
 		a.log.Error("terminal publish failed; supervisor sweep will declare this task",
-			"task", a.taskID, "state", state, "err", err)
+			"state", state, "err", err)
 	} else {
-		a.log.Info("terminal published", "task", a.taskID, "state", state, "reason", reason)
+		a.log.Info("terminal published", "state", state, "reason", reason)
 	}
 	a.clearSeen()
 	return err
@@ -2832,8 +2846,23 @@ func (a *adapter) terminalEnvelope(state lib.TaskState, reason, evidence string)
 
 // scrub is what of a model-written text this task publishes: the task's seen
 // values exact-matched out, then the shape rules (answerscrub.Scrub), one
-// shared implementation for the bridge and session paths.
+// shared implementation for the bridge and session paths. Then the step for
+// a text that is not scrubbed again (answerscrub.ScrubMarkerBracketRuns).
 func (a *adapter) scrub(text string) string {
+	return answerscrub.ScrubMarkerBracketRuns(a.scrubFirst(text))
+}
+
+// publishedActivityTitle is a tool call's title as publishActivity carries
+// it: activityTitleScrubbed with the task's seen values, then scrub on the
+// whole title.
+func (a *adapter) publishedActivityTitle(tool string, input json.RawMessage) string {
+	return a.scrub(activityTitleScrubbed(tool, input, a.scrubFirst))
+}
+
+// scrubFirst is scrub with no ScrubMarkerBracketRuns step, for a text that
+// scrub reads again
+// (the file name in an activity title).
+func (a *adapter) scrubFirst(text string) string {
 	if text == "" {
 		return ""
 	}
@@ -2845,7 +2874,7 @@ func (a *adapter) scrub(text string) string {
 // never a value.
 func (a *adapter) clearSeen() {
 	if n := a.seen.Clear(); n > 0 {
-		a.log.Debug(fmt.Sprintf("seen-set refused %d values", n), "task", a.taskID, "refused", n)
+		a.log.Debug(fmt.Sprintf("seen-set refused %d values", n), "refused", n)
 	}
 }
 
@@ -3114,7 +3143,7 @@ func (a *adapter) fetchPriorEvents(ctx context.Context, cons jetstream.Consumer,
 					case env.Kind != lib.KindStatusUpdate && env.Kind != lib.KindArtifactUpdate:
 						a.log.Error("respawn check skipping non-event kind", "subject", subject, "kind", env.Kind)
 					case env.TaskID != a.cfg.TaskID:
-						a.log.Error("respawn check skipping event for another task", "subject", subject, "taskId", env.TaskID)
+						a.log.Error("respawn check skipping event for another task", "subject", subject, logKeyOtherTask, env.TaskID)
 					case env.To != nil && env.To.Session != a.cfg.Addressee():
 						a.log.Error("respawn check skipping to/addressee mismatch", "subject", subject, "to", env.To.Session)
 					default:
@@ -3152,8 +3181,7 @@ func (a *adapter) fetchOrigin(ctx context.Context) (*lib.Envelope, uint64, error
 		// The spawner is current and still could not name the submission.
 		// The scan is all that is left, but a reader should not have to
 		// infer from silence that it ran unverified.
-		a.log.Warn("the spawner could not name this task's submission; falling back to scanning the in subject, which cannot tell an evicted submission from a steer",
-			"task", a.cfg.TaskID)
+		a.log.Warn("the spawner could not name this task's submission; falling back to scanning the in subject, which cannot tell an evicted submission from a steer")
 	}
 	return a.fetchOriginByScan(ctx)
 }
@@ -3358,7 +3386,7 @@ func (a *adapter) consumeIn(ctx context.Context, startSeq uint64, originEnvelope
 			}
 			return
 		}
-		a.log.Warn("in consumer reported a non-terminal error", "task", a.cfg.TaskID, "err", cErr)
+		a.log.Warn("in consumer reported a non-terminal error", "err", cErr)
 	}
 
 	var cons jetstream.Consumer
@@ -3413,7 +3441,7 @@ func (a *adapter) consumeIn(ctx context.Context, startSeq uint64, originEnvelope
 				// dropped while this recovers must at least be findable
 				// afterwards.
 				a.log.Error("in consumer died; recreating",
-					"task", a.cfg.TaskID, "resumeSeq", resume, "err", cErr)
+					"resumeSeq", resume, "err", cErr)
 				ccMu.Lock()
 				current.Stop()
 				ccMu.Unlock()
@@ -3426,13 +3454,13 @@ func (a *adapter) consumeIn(ctx context.Context, startSeq uint64, originEnvelope
 					// implementation of the retry above it. Say so once,
 					// at the level that says steers are gone.
 					a.log.Error("in consumer could not be recreated; steer and cancel are dead for this task",
-						"task", a.cfg.TaskID, "err", rErr)
+						"err", rErr)
 					return
 				}
 				ccMu.Lock()
 				current = next
 				ccMu.Unlock()
-				a.log.Info("in consumer recreated", "task", a.cfg.TaskID, "resumeSeq", resume)
+				a.log.Info("in consumer recreated", "resumeSeq", resume)
 			}
 		}
 	}()
@@ -3521,19 +3549,19 @@ func (a *adapter) handleInMsg(msg jetstream.Msg, subject string, seen map[string
 			// open for it, and whether a refusal is for its round.
 			if end, ok := childEndOf(m.Parts); ok {
 				if a.childCh == nil {
-					a.log.Warn("child result on a task that waits on no children dropped", "task", a.cfg.TaskID)
+					a.log.Warn("child result on a task that waits on no children dropped")
 					return
 				}
 				select {
 				case a.childCh <- end:
 				default:
-					a.log.Error("child result queue full; the end is dropped and the deadline reserve bounds the wait", "task", a.cfg.TaskID)
+					a.log.Error("child result queue full; the end is dropped and the deadline reserve bounds the wait")
 				}
 				return
 			}
 			text := textFromParts(m.Parts)
 			if text == "" {
-				a.log.Warn("follow-up with no text parts dropped", "task", a.cfg.TaskID)
+				a.log.Warn("follow-up with no text parts dropped")
 				return
 			}
 			select {
@@ -3543,7 +3571,7 @@ func (a *adapter) handleInMsg(msg jetstream.Msg, subject string, seen map[string
 				// user typed does not disappear with nothing on the stream
 				// saying so. A log line is not "anywhere" — nobody holding
 				// the conversation reads the pod's logs.
-				a.log.Warn("steer queue full; refusing visibly", "task", a.cfg.TaskID)
+				a.log.Warn("steer queue full; refusing visibly")
 				a.publishSteerRefusal(text, "the queue of pending corrections for this task is full, so it was not applied. Wait for the current turn to land, then send it again.")
 			}
 		case lib.KindCancel:
@@ -3618,7 +3646,7 @@ func (a *adapter) withPushedReport(origin *lib.Envelope, prompt string, framed *
 	}
 	report, found, err := lib.PushedReportOf(m.Parts)
 	if err != nil {
-		a.log.Warn("pushedReport part ignored; the turn runs without the report it answers", "task", a.taskID, "err", err)
+		a.log.Warn("pushedReport part ignored; the turn runs without the report it answers", "err", err)
 		return prompt
 	}
 	if !found {
@@ -3627,12 +3655,12 @@ func (a *adapter) withPushedReport(origin *lib.Envelope, prompt string, framed *
 	key := framedReportKey(report)
 	if framed.latest(key) {
 		a.log.Debug("pushed report already in the resumed session; not framed again",
-			"task", a.taskID, "reportTask", report.TaskID, "bytes", len(report.Text))
+			"reportTask", report.TaskID, "bytes", len(report.Text))
 		return prompt
 	}
 	a.reportFramed = key
 	a.log.Info("pushed report attached from the gateway's relay",
-		"task", a.taskID, "reportTask", report.TaskID, "bytes", len(report.Text))
+		"reportTask", report.TaskID, "bytes", len(report.Text))
 	return lib.FrameReport(report.Text, prompt)
 }
 

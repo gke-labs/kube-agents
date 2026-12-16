@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/spans"
+	"github.com/gke-labs/kube-agents/a2a/taskcred"
 )
 
 // gatewayTraceparent stands for the gateway's submit span.
@@ -63,7 +65,8 @@ func attrsOf(s sdktrace.ReadOnlySpan) map[string]string {
 }
 
 // assertTaskAttrs checks a span carries the allowed task attributes and no
-// other key: the task id and the correlationId stay off every span.
+// other key, so no span gains one outside the allowed set (the correlationId
+// included).
 func assertTaskAttrs(t *testing.T, s sdktrace.ReadOnlySpan, want map[string]string) {
 	t.Helper()
 	got := attrsOf(s)
@@ -85,7 +88,11 @@ func TestAHeldTaskRecordsItsDeliveryAndItsRunInTheGatewaysTrace(t *testing.T) {
 	b.runDispatcher(testConfig(), oneProfile("tse", 2, "tse-0"), &fakeVerifier{})
 
 	b.submitTraced("tse", "read", lib.SubmitKindTop, "task-1", "cap-ok", gatewayTraceparent)
-	waitFor(t, 15*time.Second, "the task span", func() bool { return len(endedNamed(recorder, taskSpanName)) == 1 })
+	// The delivery span ends when its handler returns, just after the task
+	// span is recorded at settlement: wait for both.
+	waitFor(t, 15*time.Second, "the task and delivery spans", func() bool {
+		return len(endedNamed(recorder, taskSpanName)) == 1 && len(endedNamed(recorder, deliverySpanName)) >= 1
+	})
 
 	gateway := trace.SpanContextFromContext(spans.FromTraceparent(context.Background(), gatewayTraceparent))
 	deliveries := endedNamed(recorder, deliverySpanName)
@@ -101,7 +108,7 @@ func TestAHeldTaskRecordsItsDeliveryAndItsRunInTheGatewaysTrace(t *testing.T) {
 		t.Errorf("the delivery span's kind is %s, want consumer", delivery.SpanKind())
 	}
 	assertTaskAttrs(t, delivery, map[string]string{
-		spans.AttrProfile: "tse", spans.AttrTier: "read", spans.AttrKind: lib.SubmitKindTop,
+		spans.AttrProfile: "tse", spans.AttrTier: "read", spans.AttrKind: lib.SubmitKindTop, spans.AttrTask: "task-1",
 	})
 
 	run := endedNamed(recorder, taskSpanName)[0]
@@ -114,6 +121,7 @@ func TestAHeldTaskRecordsItsDeliveryAndItsRunInTheGatewaysTrace(t *testing.T) {
 	}
 	assertTaskAttrs(t, run, map[string]string{
 		spans.AttrProfile: "tse", spans.AttrTier: "read", spans.AttrKind: lib.SubmitKindTop, spans.AttrEnd: EndFinished,
+		spans.AttrTask: "task-1",
 	})
 }
 
@@ -140,6 +148,7 @@ func TestARefusedTaskEndsOnItsDeliverySpan(t *testing.T) {
 	})
 	assertTaskAttrs(t, ended, map[string]string{
 		spans.AttrProfile: "tse", spans.AttrTier: "read", spans.AttrKind: lib.SubmitKindTop, spans.AttrEnd: EndRejected,
+		spans.AttrTask: "task-refused",
 	})
 	if n := len(endedNamed(recorder, taskSpanName)); n != 0 {
 		t.Errorf("%d task spans for a task no worker held, want none", n)
@@ -180,6 +189,7 @@ func TestAQueuedTaskRecordsOneDeliverySpanAndItsEnd(t *testing.T) {
 	})
 	assertTaskAttrs(t, ended, map[string]string{
 		spans.AttrProfile: "tse", spans.AttrTier: "read", spans.AttrKind: lib.SubmitKindTop, spans.AttrEnd: EndCanceled,
+		spans.AttrTask: "task-2",
 	})
 	gateway := trace.SpanContextFromContext(spans.FromTraceparent(context.Background(), gatewayTraceparent))
 	if ended.SpanContext().TraceID() != gateway.TraceID() {
@@ -195,7 +205,11 @@ func TestASubmissionWithoutTraceparentStartsItsOwnTrace(t *testing.T) {
 	b.runDispatcher(testConfig(), oneProfile("tse", 2, "tse-0"), &fakeVerifier{})
 
 	b.submitTraced("tse", "read", lib.SubmitKindTop, "task-1", "cap-ok", "")
-	waitFor(t, 15*time.Second, "the task span", func() bool { return len(endedNamed(recorder, taskSpanName)) == 1 })
+	// The delivery span ends when its handler returns, just after the task
+	// span is recorded at settlement: wait for both.
+	waitFor(t, 15*time.Second, "the task and delivery spans", func() bool {
+		return len(endedNamed(recorder, taskSpanName)) == 1 && len(endedNamed(recorder, deliverySpanName)) >= 1
+	})
 	delivery := endedNamed(recorder, deliverySpanName)[0]
 	if delivery.Parent().IsValid() {
 		t.Errorf("the delivery span has parent %s, want a root span", delivery.Parent().SpanID())
@@ -211,5 +225,120 @@ func TestSpanKindOfBoundsTheKind(t *testing.T) {
 	}
 	if got := spanKindOf("made-up"); got != metricsLabelOther {
 		t.Errorf("spanKindOf(made-up) = %q, want %q", got, metricsLabelOther)
+	}
+}
+
+// With a signing key, the task span carries the id of the credential-proxy
+// credential the worker was confirmed with: the jti the broker records.
+func TestAKeyedTasksSpanCarriesItsProxyCredentialsID(t *testing.T) {
+	recorder := recordSpans(t)
+	b := newBus(t, "tse-0")
+	b.ensure("tse", 2, 0, "read")
+	b.worker("tse", "read", "tse-0", answerAccept, 1500*time.Millisecond)
+	ti := oneProfile("tse", 2, "tse-0")
+	ti.pool.SetUID("tse", "read", "tse-0", "uid-0")
+	kp, pub := signingKey(t)
+	var mu sync.Mutex
+	var proxyTokens []string
+	b.runKeyedWith(ti, kp, 0, &fakeVerifier{}, func(d *Dispatcher) {
+		inner := d.mint
+		d.mint = func(c taskcred.Claims) (string, error) {
+			token, err := inner(c)
+			if err == nil && c.Audience == taskcred.AudienceCredentialProxy {
+				mu.Lock()
+				proxyTokens = append(proxyTokens, token)
+				mu.Unlock()
+			}
+			return token, err
+		}
+	})
+
+	b.submitWith("tse", "read", lib.SubmitKindTop, "task-1", "cap-ok", clusterParams)
+	// The delivery span ends when its handler returns, just after the task
+	// span is recorded at settlement: wait for both.
+	waitFor(t, 15*time.Second, "the task and delivery spans", func() bool {
+		return len(endedNamed(recorder, taskSpanName)) == 1 && len(endedNamed(recorder, deliverySpanName)) >= 1
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(proxyTokens) != 1 {
+		t.Fatalf("%d credential-proxy tokens minted, want 1", len(proxyTokens))
+	}
+	minted, err := taskcred.Verify(proxyTokens[0], []string{pub}, taskcred.AudienceCredentialProxy, time.Now(), time.Hour, time.Minute)
+	if err != nil {
+		t.Fatalf("the minted token does not verify: %v", err)
+	}
+	run := endedNamed(recorder, taskSpanName)[0]
+	if got := attrsOf(run)[spans.AttrJTI]; got == "" || got != minted.ID {
+		t.Errorf("the task span's jti is %q, want the confirmed credential's %q", got, minted.ID)
+	}
+	if _, ok := attrsOf(endedNamed(recorder, deliverySpanName)[0])[spans.AttrJTI]; ok {
+		t.Error("the delivery span carries a jti; no credential exists when it starts")
+	}
+}
+
+func TestATriggeredTasksSpanCarriesItsTriggersNameAndOrigin(t *testing.T) {
+	recorder := recordSpans(t)
+	d := &Dispatcher{now: time.Now}
+	d.recordTaskSpan(&holding{
+		profile: "fleet-audit", tier: "unattended", kind: lib.SubmitKindTop, taskID: "task-9",
+		proxyJTI: "jti-1", trigger: &taskcred.Trigger{Name: "schedule/compliance", Origin: "builtin", Stream: "reports"},
+	}, time.Time{}, EndFinished)
+	runs := endedNamed(recorder, taskSpanName)
+	if len(runs) != 1 {
+		t.Fatalf("%d task spans, want 1", len(runs))
+	}
+	assertTaskAttrs(t, runs[0], map[string]string{
+		spans.AttrProfile: "fleet-audit", spans.AttrTier: "unattended", spans.AttrKind: lib.SubmitKindTop, spans.AttrEnd: EndFinished,
+		spans.AttrTask: "task-9", spans.AttrJTI: "jti-1", spans.AttrTrigger: "schedule/compliance", spans.AttrTriggerOrigin: "builtin",
+	})
+}
+
+// Each branch of taskCredentials that mints a credential-proxy token records
+// that token's id on the holding, the jti the task span carries: the
+// repository-read, claims-only, cluster-target and report-tier trigger
+// credentials. A trigger off the report tier mints none and records none.
+func TestEachCredentialProxyBranchRecordsItsTokensID(t *testing.T) {
+	b := newBus(t, "tse-0")
+	ti := oneProfile("tse", 2, "tse-0")
+	ti.pool.SetUID("tse", "read", "tse-0", "uid-0")
+	ti.pool.Set("tse", taskcred.ReportTier, "tse-0")
+	ti.pool.SetUID("tse", taskcred.ReportTier, "tse-0", "uid-0")
+	kp, pub := signingKey(t)
+	d, _, _ := b.runKeyed(ti, kp, 0)
+	req := &taskcred.Requester{Backend: "slack", Subject: testSubject}
+	trigger := &taskcred.Trigger{Name: "schedule/compliance", Origin: "builtin"}
+	for _, tc := range []struct {
+		name string
+		h    *holding
+		mint bool
+	}{
+		{"a repository-read task", &holding{kind: lib.SubmitKindTop, tier: "read", repositoryReads: true}, true},
+		{"a claims-only turn", &holding{kind: lib.SubmitKindTop, tier: "read", claims: runClaims{requester: req, interactive: true}}, true},
+		{"a cluster task", &holding{kind: lib.SubmitKindTop, tier: "read",
+			cluster: &taskcred.Target{Project: "proj-1", Location: "us-central1", Cluster: "prod-1"}}, true},
+		{"a report-tier trigger", &holding{kind: lib.SubmitKindTop, tier: taskcred.ReportTier, unattended: true, trigger: trigger}, true},
+		{"a trigger off the report tier", &holding{kind: lib.SubmitKindTop, tier: "read", trigger: trigger}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := tc.h
+			h.profile, h.taskID = "tse", "task-1"
+			_, proxy, err := d.taskCredentials(quietLog(), h, "tse-0", "uid-0", time.Now().Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.mint {
+				if proxy != "" || h.proxyJTI != "" {
+					t.Fatalf("minted %q, recorded jti %q; want neither", proxy, h.proxyJTI)
+				}
+				return
+			}
+			if proxy == "" {
+				t.Fatal("no credential-proxy token minted")
+			}
+			if want := verifyAs(t, proxy, pub, taskcred.AudienceCredentialProxy).ID; h.proxyJTI == "" || h.proxyJTI != want {
+				t.Fatalf("recorded jti %q, want the minted token's %q", h.proxyJTI, want)
+			}
+		})
 	}
 }

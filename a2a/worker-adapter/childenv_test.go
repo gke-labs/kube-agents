@@ -224,6 +224,8 @@ var toolChildWithheldOnPurpose = map[string]string{
 	"NOTICES_FOR":              "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
 	"A2A_DELEGATE_SOCKET":      "read by scripts/lib/delegate_client.py, which a helper script runs: the worker sets it in that one script run's environment (startScriptDelegate), and a model's tool child must not reach a script's delegate socket",
 	"KA_DELEGATE_TARGETS_FILE": "read by scripts/lib/delegate_client.py, which a helper script runs: the worker sets it beside A2A_DELEGATE_SOCKET in that one script run's environment (startScriptDelegate), never a tool child's",
+	"FEEDBACK_PROMPT_DELAY":    "read by feedback_prompt.py's main(), the Hermes job's entry point; the helpers row runs feedback_prompt_row.py, which takes the delay as KA_PARAM_DELAY and imports feedback_prompt.py only for its message and delay parser",
+	"FEEDBACK_PROMPT_ENABLED":  "read by feedback_prompt.py's main(), the Hermes job's entry point; the helpers row runs feedback_prompt_row.py, which takes the switch as KA_PARAM_ENABLED and imports feedback_prompt.py only for its message and delay parser",
 }
 
 var (

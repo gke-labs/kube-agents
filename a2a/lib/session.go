@@ -76,7 +76,8 @@ const (
 	// persona.CoreAgent): its driver, its argv and env, and a profile
 	// worker's persona adapter. Unset is core-agent; claude-code, removed
 	// from the image, and a value the worker doesn't know refuse to start.
-	// Antigravity also needs EnvHarnessUnisolated and A2A_HARNESS_PATH
+	// Antigravity is experimental and internal only, off unless its gates
+	// are set: it also needs EnvHarnessUnisolated and A2A_HARNESS_PATH
 	// (cmd/worker-adapter's selectHarness).
 	EnvHarness = "A2A_HARNESS"
 	// EnvProfileHarness is EnvHarness's older name, read only by a profile
@@ -84,8 +85,8 @@ const (
 	// adapter alone.
 	EnvProfileHarness = "PROFILE_HARNESS"
 	// EnvHarnessUnisolated must be HarnessUnisolatedAllow for a worker to
-	// select persona.Antigravity, which runs without the isolation #6710
-	// gave core-agent. core-agent needs no waiver.
+	// select persona.Antigravity, which runs without the isolation checks
+	// core-agent runs behind. core-agent needs no waiver.
 	// Nothing in the operator or chart sets it to allow; the operator
 	// renders it empty beside A2A_HARNESS on a profile that names
 	// spec.harness.type.

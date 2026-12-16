@@ -259,6 +259,15 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
      agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py \
      agents/platform/skills/fleet-audit/scripts/fleet_waste.py \
      /opt/kube-agents/scripts/fleet-audit/
+# The helpers profile's scripts (#5622), each a Hermes job's port that a
+# built-in schedule runs as a script-run task: exec'd by path, so the entry
+# point is executable and root-owned, and the module it imports beside it is
+# not executable. feedback_prompt_row.py imports feedback_prompt.py (the
+# Hermes job's script, for its message and due rule) and the fleet-audit
+# report_status.py and audit_report.py above, for the report store (#9839).
+RUN mkdir -p /opt/kube-agents/scripts/helpers
+COPY --chmod=0644 agents/platform/scripts/feedback_prompt.py /opt/kube-agents/scripts/helpers/
+COPY --chmod=0755 agents/platform/scripts/feedback_prompt_row.py /opt/kube-agents/scripts/helpers/
 # The collector commands whose record a delegated child's worker returns as the
 # command printed it, not as its model retyped it (#5620,
 # a2a/worker-adapter/verbatimresult.go): read once at the worker's start, under

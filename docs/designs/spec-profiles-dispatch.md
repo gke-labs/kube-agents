@@ -45,7 +45,8 @@ a **harness**, with the model chosen through LiteLLM (`harness.model`). Models g
 LiteLLM only (#2922).
 
 **Harness-agnostic.** Nothing may require one harness's specific functionality. Claude Code
-is the design center. Antigravity is the alternative and has to keep working.
+is the design center. Antigravity is experimental and internal only, off unless its
+existing gates are set.
 
 ### Persona format
 
@@ -65,8 +66,8 @@ mcp.yaml                MCP servers the persona needs, by reference to brokered 
 A thin **adapter** per harness runs at task start, in the worker, and writes that harness's
 own configuration into a **per-task configuration directory outside the task's workspace**, so
 the agent, which can write its working directory, can't change the configuration it runs
-under. Claude Code and Antigravity get the first
-two adapters. An adapter only maps: anything a harness can't express is dropped with a
+under. Antigravity, which is experimental and internal only, has no
+adapter. An adapter only maps: anything a harness can't express is dropped with a
 warning, never a hard failure, so no persona can depend on one harness's feature. Task
 parameters (for example the target cluster) reach the agent as a preamble the dispatcher
 renders into the first message, so the persona stays static and harness-neutral.

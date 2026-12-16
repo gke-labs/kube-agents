@@ -332,11 +332,11 @@ func (g *Gateway) profileTargetsParts(rec *SessionRecord, parent TaskRef, taskID
 		// (#8398): below a schedule, only a profile whose card lists
 		// unattended is offered.
 		g.log.Warn("a delegating profile's task may delegate to no other profile; its delegate tool will offer nobody to hand work to",
-			"taskId", taskID, "profile", parent.Addressee, "belowSchedule", parent.belowSchedule())
+			lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), lib.LogKeyProfile, parent.Addressee, "belowSchedule", parent.belowSchedule())
 	}
 	part, err := lib.DelegateTargetsPart(targets)
 	if err != nil {
-		g.log.Warn("delegate targets not attached to a profile task; its delegate tool falls back to platform", "taskId", taskID, "err", err)
+		g.log.Warn("delegate targets not attached to a profile task; its delegate tool falls back to platform", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", err)
 		return nil
 	}
 	return append([]lib.Part{part}, g.scopeClustersParts(parent, taskID)...)

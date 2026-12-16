@@ -37,7 +37,7 @@ func spanKindOf(kind string) string {
 // starts none: ctx carries the gateway's span alone, so a span started from
 // it (endOnSpan, a held task's run) still joins that trace, and the returned
 // span is that remote, non-recording one, whose End does nothing.
-func startDeliverySpan(ctx context.Context, del lib.Delivery, profile, tier, kind string) (context.Context, trace.Span) {
+func startDeliverySpan(ctx context.Context, del lib.Delivery, profile, tier, kind, taskID string) (context.Context, trace.Span) {
 	var traceparent string
 	if env := del.Envelope(); env != nil {
 		traceparent = env.Traceparent
@@ -46,9 +46,10 @@ func startDeliverySpan(ctx context.Context, del lib.Delivery, profile, tier, kin
 	if del.NumDelivered() > 1 {
 		return ctx, trace.SpanFromContext(ctx)
 	}
+	attrs := append(spans.TaskAttributes(profile, tier, spanKindOf(kind)), spans.TaskKeys(taskID, "", "", "")...)
 	return spans.Tracer().Start(ctx, deliverySpanName,
 		trace.WithSpanKind(trace.SpanKindConsumer),
-		trace.WithAttributes(spans.TaskAttributes(profile, tier, spanKindOf(kind))...))
+		trace.WithAttributes(attrs...))
 }
 
 // endOnSpan names the end of a task that no worker held: on the delivery's
@@ -59,7 +60,8 @@ func endOnSpan(ctx context.Context, hk holdKey, end string) {
 		span.SetAttributes(spans.End(end))
 		return
 	}
-	attrs := append(spans.TaskAttributes(hk.profile, hk.tier, spanKindOf(hk.kind)), spans.End(end))
+	attrs := append(spans.TaskAttributes(hk.profile, hk.tier, spanKindOf(hk.kind)), spans.TaskKeys(hk.taskID, "", "", "")...)
+	attrs = append(attrs, spans.End(end))
 	_, span := spans.Tracer().Start(ctx, deliverySpanName, trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...))
 	span.End()
 }
@@ -76,7 +78,12 @@ func (d *Dispatcher) recordTaskSpan(h *holding, start time.Time, end string) {
 	if h.spanParent.IsValid() {
 		parent = trace.ContextWithRemoteSpanContext(parent, h.spanParent)
 	}
-	attrs := append(spans.TaskAttributes(h.profile, h.tier, spanKindOf(h.kind)), spans.End(end))
+	var triggerName, triggerOrigin string
+	if h.trigger != nil {
+		triggerName, triggerOrigin = h.trigger.Name, h.trigger.Origin
+	}
+	attrs := append(spans.TaskAttributes(h.profile, h.tier, spanKindOf(h.kind)), spans.TaskKeys(h.taskID, h.proxyJTI, triggerName, triggerOrigin)...)
+	attrs = append(attrs, spans.End(end))
 	_, span := spans.Tracer().Start(parent, taskSpanName, trace.WithTimestamp(start), trace.WithAttributes(attrs...))
 	span.End(trace.WithTimestamp(now))
 }
