@@ -887,12 +887,10 @@ spec:
                         ExtraVolumes specifies custom volumes to mount for the main container.
                         The same reserved names and reserved sources as SidecarVolumes are refused
                         at admission -- a ServiceAccount token projection for the "a2a-bus"
-                        audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
-                        <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
-                        <agent>-a2a-task-signing-key, <agent>-a2a-session-signing-key or
-                        <agent>-a2a-cap-signing-key -- and
-                        dropped from the render on an install
-                        running the A2A surface.
+                        audience, or a reference to a Secret with the name of one that the
+                        operator writes for its own workloads (the A2A bus credentials, the
+                        inference gateway's caller keys) -- and dropped from the render on an
+                        install running the A2A surface.
                       items:
                         properties:
                           awsElasticBlockStore:
@@ -2588,12 +2586,16 @@ spec:
                       description: |-
                         SidecarVolumes specifies custom volumes to mount for the sidecar containers.
                         An entry is refused at admission if it takes a reserved volume name, or if
-                        its source is one of the routes to the agent's A2A bus credentials: a
-                        ServiceAccount token projection for the "a2a-bus" audience, or a reference
-                        to one of the Secrets the operator renders bus credentials into
-                        (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
-                        <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
-                        <agent>-a2a-session-signing-key, <agent>-a2a-cap-signing-key), as either a secret volume or a projected secret source. The refusal is on
+                        its source is a ServiceAccount token projection for the "a2a-bus"
+                        audience, or a reference to a Secret with the name of one that the
+                        operator writes for its own workloads (the A2A bus credentials, the
+                        inference gateway's caller keys), as either a secret volume or a
+                        projected secret source. The
+                        rule reads the form of the name: a name that ends with -a2a-nats-creds,
+                        -a2a-nats-config, -a2a-callout-keys, -a2a-nats-tls, -a2a-nats-ca,
+                        -a2a-task-signing-key, -a2a-session-signing-key or -a2a-cap-signing-key,
+                        a name of the form <name>-inference-key-<class>, and
+                        litellm-caller-keys. The refusal is on
                         the name and the shape of the source, not on what a given Secret happens to
                         hold at the time. Reading those Secrets through env is not refused here. On
                         an install running the A2A surface the same entries are dropped from the
@@ -7384,7 +7386,11 @@ spec:
                             more than one resource, is refused.
                             A session's
                             or profile task's gcloud container clusters list and operations list
-                            leave it out as well (by name, so a same-named cluster elsewhere too).
+                            leave it out as well (by name, so a same-named cluster elsewhere too),
+                            its compute instances, disks, managed instance groups, snapshots and
+                            sole-tenant nodes listings leave out its nodes, matched by node name,
+                            and its asset search leaves it out. The other Compute reads stay
+                            unfiltered; the security page names them.
                             Every other caller's project-wide reads stay allowed (the project's
                             cluster list, for one), and these still cover it through them only:
                             the daily upgrade-readiness watch's version table (its in-cluster

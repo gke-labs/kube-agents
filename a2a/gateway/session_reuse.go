@@ -246,12 +246,12 @@ func (g *Gateway) retireOverdue(ctx context.Context, key string) {
 		return
 	}
 	if err != nil && !isTaskNotFound(err) {
-		g.log.Error("overdue check: replay failed; retrying next pass", "task", active.TaskID, "err", err)
+		g.log.Error("overdue check: replay failed; retrying next pass", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	if err := g.publishSupervisorTerminal(ctx, rec.BusSession, active.TaskID, rec.ContextID, active.CorrelationID,
 		lib.StateFailed, noteTaskOverdue); err != nil {
-		g.log.Error("overdue check: supervisor terminal failed; keeping the pod", "task", active.TaskID, "err", err)
+		g.log.Error("overdue check: supervisor terminal failed; keeping the pod", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	// Unmarked whatever the delete does: the adapter is wedged, and a pod
@@ -268,7 +268,7 @@ func (g *Gateway) retireOverdue(ctx context.Context, key string) {
 		// at the next turn.
 		g.log.Error("overdue check: pod delete failed; unmarked for reuse, the reap retires it once idle", "pod", rec.PodName, "err", err)
 	} else {
-		g.log.Warn("overdue check: closed a wedged task and retired its pod", "task", active.TaskID, "pod", rec.PodName,
+		g.log.Warn("overdue check: closed a wedged task and retired its pod", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "pod", rec.PodName,
 			"age", time.Since(active.SubmittedAt).Round(time.Second))
 		rec.PodName = ""
 		g.kickCapQueue()
