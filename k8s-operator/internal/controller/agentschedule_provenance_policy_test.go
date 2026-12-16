@@ -146,18 +146,18 @@ func TestProvenancePolicyInPlaceReadsTheCluster(t *testing.T) {
 	policy.UID = types.UID("the-policy-uid")
 	scheme := setupScheme()
 	full := fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy.DeepCopy(), binding.DeepCopy()).Build()
-	if uid, why, err := provenancePolicyInPlace(ctx, full, self, "kubeagents-system"); err != nil || uid != "the-policy-uid" || why != "" {
-		t.Fatalf("in place = %q, %q, %v", uid, why, err)
+	if p, why, err := provenancePolicyInPlace(ctx, full, self, "kubeagents-system"); err != nil || p.uid != "the-policy-uid" || why != "" {
+		t.Fatalf("in place = %+v, %q, %v", p, why, err)
 	}
 	noBinding := fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy.DeepCopy()).Build()
-	if uid, why, err := provenancePolicyInPlace(ctx, noBinding, self, "kubeagents-system"); err != nil || uid != "" || !strings.Contains(why, "not in the cluster") {
-		t.Fatalf("no binding = %q, %q, %v", uid, why, err)
+	if p, why, err := provenancePolicyInPlace(ctx, noBinding, self, "kubeagents-system"); err != nil || p.uid != "" || !strings.Contains(why, "not in the cluster") {
+		t.Fatalf("no binding = %+v, %q, %v", p, why, err)
 	}
 	forbidden := interceptor.NewClient(full, interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 		return apierrors.NewForbidden(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicies"}, agentScheduleProvenancePolicyName, errors.New("no"))
 	}})
-	if uid, why, err := provenancePolicyInPlace(ctx, forbidden, self, "kubeagents-system"); err != nil || uid != "" || !strings.Contains(why, "lacks the get grant") {
-		t.Fatalf("forbidden = %q, %q, %v", uid, why, err)
+	if p, why, err := provenancePolicyInPlace(ctx, forbidden, self, "kubeagents-system"); err != nil || p.uid != "" || !strings.Contains(why, "lacks the get grant") {
+		t.Fatalf("forbidden = %+v, %q, %v", p, why, err)
 	}
 	broken := interceptor.NewClient(full, interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 		return errors.New("the API server is unavailable")

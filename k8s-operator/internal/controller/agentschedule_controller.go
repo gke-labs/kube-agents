@@ -100,6 +100,13 @@ const (
 	// admission policy isn't in place as shipped (creatorPolicyInPlace), so
 	// no user schedule is admitted.
 	agentScheduleReasonCreatorPolicyMissing = "CreatorPolicyMissing"
+	// agentScheduleReasonProvenancePolicyMissing: a migrated schedule (the
+	// Hermes cron import's marks, no creator) while the AgentSchedule
+	// provenance admission policy isn't in place as shipped
+	// (provenancePolicyInPlace): its marks are trusted, and it runs at its
+	// profile's unattended tier, only while that policy keeps them to the
+	// operator.
+	agentScheduleReasonProvenancePolicyMissing = "ProvenancePolicyMissing"
 	// agentScheduleReasonBuiltinNotFromOperator: labelled builtin, but not
 	// one of the built-in schedules the install's PlatformAgent renders (a
 	// schedule someone else labelled, say, before the admission policy
@@ -140,6 +147,8 @@ const (
 	// userScheduleAdmittedMessage is an admitted user schedule's Accepted
 	// message (UserSchedulesDeferred), before any note after it.
 	userScheduleAdmittedMessage = "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)"
+	// migratedScheduleAdmittedMessage is the same for a migrated schedule.
+	migratedScheduleAdmittedMessage = "admitted: migrated from Hermes cron under the provenance policy in force, within the limits, and its profile exists; it will run at its profile's unattended tier once the operator submits migrated schedules (Track 7, #5624)"
 
 	// agentScheduleDefaultStartingDeadline and the active deadline are the
 	// CRD defaults, used when a stored object predates the defaulting.
@@ -1346,7 +1355,41 @@ var (
 // admissible, so the cap compares it only with schedules as admissible.
 func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched *agentv1alpha1.AgentSchedule,
 	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule) (string, string, error) {
-	if !hasUserScheduleCreator(sched) {
+	self := r.operatorUsername
+	if r.OperatorUsername != nil {
+		self = r.OperatorUsername
+	}
+	signalled := agentScheduleCreatorPolicySignalled
+	if r.CreatorPolicySignalled != nil {
+		signalled = r.CreatorPolicySignalled
+	}
+	creatorPolicy := sync.OnceValues(func() (types.UID, error) {
+		uid, _, err := creatorPolicyInPlace(ctx, signalled(), r.APIReader, self, sched.Namespace)
+		return uid, err
+	})
+	provenancePolicy := sync.OnceValues(func() (provenancePolicyInForce, error) {
+		p, _, err := provenancePolicyInPlace(ctx, r.APIReader, self, sched.Namespace)
+		return p, err
+	})
+	// A migrated schedule (the Hermes cron import's marks, no creator) runs
+	// at its profile's unattended tier (design section 6), which rests on
+	// the provenance policy keeping the marks to the operator: so it is
+	// admitted only while that policy is in place, and only if it was
+	// created under it.
+	migrated := migratedSchedule(sched)
+	if migrated {
+		p, why, err := provenancePolicyInPlace(ctx, r.APIReader, self, sched.Namespace)
+		if err != nil {
+			return "", "", err
+		}
+		if p.uid == "" {
+			return agentScheduleReasonProvenancePolicyMissing, why + "; until it is in place no migrated schedule is admitted, because anyone who can write an AgentSchedule could mark one", nil
+		}
+		if !migratedUnder(sched, p) {
+			return agentScheduleReasonNeedsAdoption, "it carries the Hermes cron import's marks but was created before the provenance policy in force, so anyone could have set them; adopt it, or delete it and run the import again", nil
+		}
+		provenancePolicy = func() (provenancePolicyInForce, error) { return p, nil }
+	} else if !hasUserScheduleCreator(sched) {
 		return agentScheduleReasonNeedsAdoption, fmt.Sprintf("no creator: %s and %s are unset or not a backend and a pseudonymous subject, so there is no one whose tier it could run at; the schedule tool's update (not shipped yet) adopts it",
 			agentv1alpha1.AgentScheduleCreatedByBackendAnnotation, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation), nil
 	}
@@ -1364,39 +1407,35 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 		// A user schedule always asks a prompt (agentScheduleScriptProblem).
 		return agentScheduleReasonProfileScriptsOnly, scriptsOnlyPromptMessage(profile.Name), nil
 	}
-	// The creator admission policy next, since only it keeps anyone but the
-	// schedule tool from naming a creator: without it in place no user
-	// schedule is admitted. Then the creator's provenance, the live policy's
-	// uid, so a creator written before it, or under an earlier copy, isn't
-	// trusted. Both come before the cap, which counts only schedules as
-	// admissible as this one.
-	signalled := agentScheduleCreatorPolicySignalled
-	if r.CreatorPolicySignalled != nil {
-		signalled = r.CreatorPolicySignalled
+	// For a schedule with a creator, the creator admission policy next,
+	// since only it keeps anyone but the schedule tool from naming a creator:
+	// without it in place no such schedule is admitted. Then the creator's
+	// provenance, the live policy's uid, so a creator written before it, or
+	// under an earlier copy, isn't trusted. Both come before the cap, which
+	// counts only schedules as admissible as this one.
+	msg := migratedScheduleAdmittedMessage
+	if !migrated {
+		policyUID, why, err := creatorPolicyInPlace(ctx, signalled(), r.APIReader, self, sched.Namespace)
+		if err != nil {
+			return "", "", err
+		}
+		if policyUID == "" {
+			return agentScheduleReasonCreatorPolicyMissing, why + "; until it is in place no user schedule is admitted, because anyone who can write an AgentSchedule could name its creator", nil
+		}
+		if !creatorWrittenUnder(sched, policyUID) {
+			return agentScheduleReasonNeedsAdoption, fmt.Sprintf("its creator wasn't written under the creator admission policy in force: %s doesn't name it, so the creator may predate the policy or an earlier copy of it; the schedule tool's update (not shipped yet) adopts it",
+				agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation), nil
+		}
+		creatorPolicy = func() (types.UID, error) { return policyUID, nil }
+		msg = userScheduleAdmittedMessage
 	}
-	self := r.operatorUsername
-	if r.OperatorUsername != nil {
-		self = r.OperatorUsername
-	}
-	policyUID, why, err := creatorPolicyInPlace(ctx, signalled(), r.APIReader, self, sched.Namespace)
-	if err != nil {
-		return "", "", err
-	}
-	if policyUID == "" {
-		return agentScheduleReasonCreatorPolicyMissing, why + "; until it is in place no user schedule is admitted, because anyone who can write an AgentSchedule could name its creator", nil
-	}
-	if !creatorWrittenUnder(sched, policyUID) {
-		return agentScheduleReasonNeedsAdoption, fmt.Sprintf("its creator wasn't written under the creator admission policy in force: %s doesn't name it, so the creator may predate the policy or an earlier copy of it; the schedule tool's update (not shipped yet) adopts it",
-			agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation), nil
-	}
-	over, err := r.beyondUserScheduleCap(ctx, sched, agent, policyUID)
+	over, err := r.beyondUserScheduleCap(ctx, sched, agent, creatorPolicy, provenancePolicy)
 	if err != nil {
 		return "", "", err
 	}
 	if over {
 		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("beyond the install's %d oldest user schedules", maxUserSchedules), nil
 	}
-	msg := userScheduleAdmittedMessage
 	if n := maxTurnsAboveBudgetNote(sched, &profile); n != "" {
 		msg += "; " + n
 	}
@@ -1479,10 +1518,13 @@ func shortestFireInterval(expr string, s cron.Schedule) time.Duration {
 // beyondUserScheduleCap is whether sched is past the install's
 // maxUserSchedules oldest admissible user schedules, by creation time (name
 // breaks a tie). Another schedule counts only if it would be admitted itself
-// (userScheduleAdmissible) with its creator written under the policy in force
-// (policyUID), so one that can never run takes no place: nor can a creator
-// forged before the policy fill the cap.
-func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, policyUID types.UID) (bool, error) {
+// (userScheduleAdmissible): with its creator written under the creator policy
+// in force, or, migrated, created under the provenance policy in force. So
+// one that can never run takes no place: nor can a creator or marks forged
+// before their policy fill the cap. Each policy is read (creatorPolicy,
+// provenancePolicy) only if a schedule ahead needs it.
+func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent,
+	creatorPolicy func() (types.UID, error), provenancePolicy func() (provenancePolicyInForce, error)) (bool, error) {
 	var all agentv1alpha1.AgentScheduleList
 	if err := r.List(ctx, &all, client.InNamespace(sched.Namespace)); err != nil {
 		return false, err
@@ -1502,13 +1544,31 @@ func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sch
 	ahead := 0
 	for i := range all.Items {
 		o := &all.Items[i]
-		if o.Name == sched.Name || !userScheduleAdmissible(o, agent, builtins, known, now) || !creatorWrittenUnder(o, policyUID) {
+		if o.Name == sched.Name || !userScheduleAdmissible(o, agent, builtins, known, now) {
 			continue
 		}
-		if o.CreationTimestamp.Before(&sched.CreationTimestamp) ||
-			(o.CreationTimestamp.Equal(&sched.CreationTimestamp) && o.Name < sched.Name) {
-			ahead++
+		if !o.CreationTimestamp.Before(&sched.CreationTimestamp) &&
+			(!o.CreationTimestamp.Equal(&sched.CreationTimestamp) || o.Name >= sched.Name) {
+			continue
 		}
+		if migratedSchedule(o) {
+			p, err := provenancePolicy()
+			if err != nil {
+				return false, err
+			}
+			if !migratedUnder(o, p) {
+				continue
+			}
+		} else {
+			uid, err := creatorPolicy()
+			if err != nil {
+				return false, err
+			}
+			if !creatorWrittenUnder(o, uid) {
+				continue
+			}
+		}
+		ahead++
 	}
 	return ahead >= maxUserSchedules, nil
 }
@@ -1516,7 +1576,7 @@ func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sch
 // userScheduleAdmissible is whether o would be admitted but for the cap: a
 // user schedule, not being deleted, whose name the trigger can carry, whose
 // prompt or script is valid for a user schedule, that matches a date, has a
-// creator, keeps the floor, and whose profile exists and isn't scriptsOnly
+// creator or is migrated (migratedSchedule), keeps the floor, and whose profile exists and isn't scriptsOnly
 // (profiles maps a name to that). accept's own checks,
 // in the same terms, so the cap counts exactly the schedules that run.
 func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, builtins []string, profiles map[string]bool, now time.Time) bool {
@@ -1525,7 +1585,7 @@ func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1
 		o.Labels[agentv1alpha1.AgentScheduleOriginLabel] == agentv1alpha1.AgentScheduleOriginBuiltin ||
 		len(validation.IsDNS1123Label(o.Name)) > 0 ||
 		agentScheduleScriptProblem(o, agentv1alpha1.AgentScheduleOriginUser) != "" ||
-		!hasUserScheduleCreator(o) || !profiles[o.Spec.ProfileRef.Name] {
+		!(hasUserScheduleCreator(o) || migratedSchedule(o)) || !profiles[o.Spec.ProfileRef.Name] {
 		return false
 	}
 	cs, err := parseAgentSchedule(o.Spec.Schedule)

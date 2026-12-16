@@ -58,7 +58,8 @@ func (r *PlatformAgentReconciler) reconcileProvenancePolicy(ctx context.Context,
 	if reader == nil {
 		reader = r.Client
 	}
-	uid, why, err := provenancePolicyInPlace(ctx, reader, r.operatorUsername, agent.Namespace)
+	inForce, why, err := provenancePolicyInPlace(ctx, reader, r.operatorUsername, agent.Namespace)
+	uid := inForce.uid
 	cond := metav1.Condition{
 		Type: platformAgentConditionProvenancePolicy, Status: metav1.ConditionTrue, Reason: provenancePolicyReasonInPlace,
 		Message:            "the AgentSchedule provenance admission policy " + agentScheduleProvenancePolicyName + " holds as shipped (uid " + string(uid) + ")",

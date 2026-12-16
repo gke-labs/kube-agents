@@ -1,0 +1,300 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+const testProvenancePolicyUID = "5e1f7a90-provenance-policy"
+
+// provenancePolicyCreated is when the fixture's provenance policy and its
+// binding were created: a day before the fixture's schedules.
+var provenancePolicyCreated = scheduleCreated.Add(-24 * time.Hour)
+
+// migratedMut turns the fixture's schedule into one the Hermes cron import
+// made: a user schedule with no creator and both marks.
+func migratedMut(s *agentv1alpha1.AgentSchedule) {
+	userScheduleMut(false)(s)
+	s.Labels[MigratedFromLabel] = MigratedFromHermesCron
+	s.Annotations = map[string]string{MigratedJobIDAnnotation: "a1b2c3d4e5f6"}
+}
+
+// provenanceReader is the fixture's API reader, for editing the provenance
+// policy or its binding in place.
+func provenanceReader(t *testing.T, f *scheduleFixture) client.Client {
+	t.Helper()
+	c, ok := f.r.APIReader.(client.Client)
+	if !ok {
+		t.Fatal("the fixture's API reader can't be written")
+	}
+	return c
+}
+
+func deleteProvenanceBinding(t *testing.T, f *scheduleFixture) {
+	t.Helper()
+	b := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: agentScheduleProvenancePolicyName}}
+	if err := provenanceReader(t, f).Delete(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The import's marks are the strings the provenance policy keeps to the
+// operator.
+func TestTheMigrationMarksAreThePolicysVariables(t *testing.T) {
+	policy, _ := shippedProvenancePolicy(t)
+	want := map[string]string{"fromLabel": "'" + MigratedFromLabel + "'", "jobAnnotation": "'" + MigratedJobIDAnnotation + "'"}
+	for _, v := range policy.Spec.Variables {
+		if w, ok := want[v.Name]; ok {
+			if normalizeCEL(v.Expression) != w {
+				t.Errorf("the shipped policy's %s is %s, not %s", v.Name, v.Expression, w)
+			}
+			delete(want, v.Name)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("the shipped policy has no %v", want)
+	}
+}
+
+// A migrated schedule within the limits, created under the provenance policy
+// in force, is admitted with no creator, and reads the deferred state every
+// admitted user schedule reads: it fires nothing, at its slots or on a
+// run-now, until the operator submits migrated schedules (the planner's pin:
+// this change alone can't ship a half-live schedule). Once the policy is
+// missing or loosened it reads ProvenancePolicyMissing in the same pass, not
+// an error, and is admitted again once the policy is back.
+func TestAMigratedScheduleIsAdmittedOnlyWhileTheProvenancePolicyHolds(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		migratedMut(s)
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
+	})
+	f.r.Recorder = record.NewFakeRecorder(8)
+	for _, at := range []time.Time{hourAt(0, 45), hourAt(1, 0), hourAt(1, 5), hourAt(2, 0)} {
+		f.at(t, at)
+		cond := acceptedOf(t, f)
+		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentScheduleReasonUserDeferred || !strings.Contains(cond.Message, "migrated") {
+			t.Fatalf("at %s: Accepted = %+v, want False/%s saying it was admitted as migrated", at.Format(time.Kitchen), cond, agentScheduleReasonUserDeferred)
+		}
+	}
+	if len(f.gw.sends) != 0 {
+		t.Fatalf("sends = %v, want none", f.gw.sends)
+	}
+	if s := f.get(t); s.Status.LastHandledRunNow != "tok-1" {
+		t.Fatalf("the run-now token wasn't consumed: %+v", s.Status)
+	}
+
+	deleteProvenanceBinding(t, f)
+	f.at(t, hourAt(3, 0))
+	if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentScheduleReasonProvenancePolicyMissing || !strings.Contains(cond.Message, "not in the cluster") {
+		t.Fatalf("with the binding gone: Accepted = %+v, want False/%s", cond, agentScheduleReasonProvenancePolicyMissing)
+	}
+
+	_, binding := shippedProvenancePolicy(t)
+	binding.Spec.ValidationActions = []admissionregistrationv1.ValidationAction{admissionregistrationv1.Warn}
+	binding.CreationTimestamp = metav1.NewTime(provenancePolicyCreated)
+	if err := provenanceReader(t, f).Create(context.Background(), binding); err != nil {
+		t.Fatal(err)
+	}
+	f.at(t, hourAt(4, 0))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonProvenancePolicyMissing || !strings.Contains(cond.Message, "does not deny") {
+		t.Fatalf("with a binding that only warns: Accepted = %+v, want %s", cond, agentScheduleReasonProvenancePolicyMissing)
+	}
+
+	binding.Spec.ValidationActions = []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny}
+	if err := provenanceReader(t, f).Update(context.Background(), binding); err != nil {
+		t.Fatal(err)
+	}
+	f.at(t, hourAt(5, 0))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+		t.Fatalf("with the binding back: Accepted = %+v, want %s", cond, agentScheduleReasonUserDeferred)
+	}
+	if len(f.gw.sends) != 0 {
+		t.Fatalf("sends = %v, want none", f.gw.sends)
+	}
+}
+
+// A migrated schedule doesn't need the creator policy: it names no creator.
+func TestAMigratedScheduleIsAdmittedWithoutTheCreatorPolicy(t *testing.T) {
+	f := newScheduleFixture(t, migratedMut)
+	f.r.CreatorPolicySignalled = func() bool { return false }
+	f.at(t, hourAt(0, 45))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+		t.Fatalf("Accepted = %+v, want %s", cond, agentScheduleReasonUserDeferred)
+	}
+}
+
+// A creatorless schedule with only one mark, a mark of another value, or an
+// empty job id is no migrated schedule: it needs adoption, as before, whether
+// or not the provenance policy is in place.
+func TestACreatorlessScheduleWithoutBothMarksNeedsAdoption(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*agentv1alpha1.AgentSchedule)
+	}{
+		{"label only", func(s *agentv1alpha1.AgentSchedule) { delete(s.Annotations, MigratedJobIDAnnotation) }},
+		{"job id only", func(s *agentv1alpha1.AgentSchedule) { delete(s.Labels, MigratedFromLabel) }},
+		{"label of another value", func(s *agentv1alpha1.AgentSchedule) { s.Labels[MigratedFromLabel] = "elsewhere" }},
+		{"empty job id", func(s *agentv1alpha1.AgentSchedule) { s.Annotations[MigratedJobIDAnnotation] = "" }},
+	} {
+		for _, policy := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, policy in place %t", tc.name, policy), func(t *testing.T) {
+				f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+					migratedMut(s)
+					tc.mutate(s)
+				})
+				if !policy {
+					deleteProvenanceBinding(t, f)
+				}
+				f.at(t, hourAt(0, 45))
+				f.at(t, hourAt(1, 0))
+				if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonNeedsAdoption {
+					t.Fatalf("Accepted = %+v, want %s", cond, agentScheduleReasonNeedsAdoption)
+				}
+				if len(f.gw.sends) != 0 {
+					t.Fatalf("sends = %v, want none", f.gw.sends)
+				}
+			})
+		}
+	}
+}
+
+// A schedule with a creator is its creator's, marks or not: it goes through
+// the creator policy, not the provenance policy.
+func TestAMarkedScheduleWithACreatorIsItsCreators(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		userScheduleMut(true)(s)
+		s.Labels[MigratedFromLabel] = MigratedFromHermesCron
+		s.Annotations[MigratedJobIDAnnotation] = "a1b2c3d4e5f6"
+	})
+	deleteProvenanceBinding(t, f)
+	f.at(t, hourAt(0, 45))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred || strings.Contains(cond.Message, "migrated") {
+		t.Fatalf("Accepted = %+v, want admitted on its creator", cond)
+	}
+	f.r.CreatorPolicySignalled = func() bool { return false }
+	f.at(t, hourAt(0, 50))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonCreatorPolicyMissing {
+		t.Fatalf("Accepted = %+v, want %s", cond, agentScheduleReasonCreatorPolicyMissing)
+	}
+}
+
+// The policy checks writes, not what is stored: a schedule marked before the
+// policy and its binding were in force (an install before the policy shipped,
+// or before its current copy), or within the moment the API server takes to
+// start enforcing them, could have been marked by anyone. It needs adoption.
+func TestAScheduleMarkedBeforeTheProvenancePolicyNeedsAdoption(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		policy   time.Time
+		binding  time.Time
+		admitted bool
+	}{
+		{"both a day before", provenancePolicyCreated, provenancePolicyCreated, true},
+		{"policy after", scheduleCreated.Add(time.Hour), provenancePolicyCreated, false},
+		{"binding after", provenancePolicyCreated, scheduleCreated.Add(time.Hour), false},
+		{"binding within the enforcement lag", provenancePolicyCreated, scheduleCreated.Add(-provenancePolicyEnforcementLag / 2), false},
+		{"binding exactly the lag before", provenancePolicyCreated, scheduleCreated.Add(-provenancePolicyEnforcementLag), false},
+		{"binding just past the lag", provenancePolicyCreated, scheduleCreated.Add(-provenancePolicyEnforcementLag - time.Second), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newScheduleFixture(t, migratedMut)
+			c := provenanceReader(t, f)
+			ctx := context.Background()
+			var p admissionregistrationv1.ValidatingAdmissionPolicy
+			var b admissionregistrationv1.ValidatingAdmissionPolicyBinding
+			key := client.ObjectKey{Name: agentScheduleProvenancePolicyName}
+			if err := c.Get(ctx, key, &p); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Get(ctx, key, &b); err != nil {
+				t.Fatal(err)
+			}
+			p.CreationTimestamp, b.CreationTimestamp = metav1.NewTime(tc.policy), metav1.NewTime(tc.binding)
+			if err := c.Update(ctx, &p); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Update(ctx, &b); err != nil {
+				t.Fatal(err)
+			}
+			f.at(t, hourAt(0, 45))
+			cond := acceptedOf(t, f)
+			want := agentScheduleReasonNeedsAdoption
+			if tc.admitted {
+				want = agentScheduleReasonUserDeferred
+			}
+			if cond == nil || cond.Reason != want {
+				t.Fatalf("Accepted = %+v, want %s", cond, want)
+			}
+			if !tc.admitted && !strings.Contains(cond.Message, "created before the provenance policy") {
+				t.Fatalf("message = %q", cond.Message)
+			}
+		})
+	}
+}
+
+// An admitted migrated schedule takes a place under the cap, since it will
+// run: 31 of them ahead of a stamped schedule, plus one stamped one, push it
+// over. A migrated schedule is capped too.
+func TestTheCapCountsAdmittedMigratedSchedules(t *testing.T) {
+	f, mk := capFixture(t)
+	for i := range 31 {
+		mk(fmt.Sprintf("m%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), migratedMut)
+	}
+	f.at(t, hourAt(1, 45))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+		t.Fatalf("with 31 ahead: Accepted = %+v, want admitted", cond)
+	}
+	mk("s00", "kubeagents-system", scheduleCreated.Add(-time.Minute), nil)
+	f.at(t, hourAt(1, 50))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserLimitExceeded {
+		t.Fatalf("with 32 ahead, 31 migrated: Accepted = %+v, want %s", cond, agentScheduleReasonUserLimitExceeded)
+	}
+
+	// The newest migrated one, m30, has 30 migrated and one stamped ahead.
+	f.key.Name = "m30"
+	f.at(t, hourAt(1, 55))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+		t.Fatalf("m30 with 31 ahead: Accepted = %+v, want admitted", cond)
+	}
+	mk("s01", "kubeagents-system", scheduleCreated.Add(-2*time.Minute), nil)
+	f.at(t, hourAt(2, 0))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserLimitExceeded {
+		t.Fatalf("m30 with 32 ahead: Accepted = %+v, want %s", cond, agentScheduleReasonUserLimitExceeded)
+	}
+}
+
+// A migrated schedule that isn't admitted takes no place: not while the
+// provenance policy is missing, and not one marked before it.
+func TestTheCapDoesNotCountMigratedSchedulesNotAdmitted(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *scheduleFixture)
+		older time.Time
+	}{
+		{"the provenance policy missing", deleteProvenanceBinding, scheduleCreated},
+		{"marked before the policy", func(*testing.T, *scheduleFixture) {}, provenancePolicyCreated.Add(-time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, mk := capFixture(t)
+			for i := range 31 {
+				mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
+			}
+			mk("m-junk", "kubeagents-system", tc.older, migratedMut)
+			tc.setup(t, f)
+			f.at(t, hourAt(1, 45))
+			if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+				t.Fatalf("Accepted = %+v, want admitted: the migrated schedule took a place", cond)
+			}
+		})
+	}
+}

@@ -5,12 +5,30 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
+
+// The marks the one-time import of Hermes cron jobs (internal/cronmigrate)
+// puts on each schedule it creates, and that the provenance policy keeps to
+// the operator: the label, with this value, and the job's Hermes id.
+const (
+	MigratedFromLabel       = "kubeagents.x-k8s.io/migrated-from"
+	MigratedFromHermesCron  = "hermes-cron"
+	MigratedJobIDAnnotation = "kubeagents.x-k8s.io/migrated-job-id"
+)
+
+// provenancePolicyEnforcementLag is how long after the provenance policy and
+// its binding are created that a schedule must have been created to count as
+// created under them: the API server starts enforcing a new policy a moment
+// after it's stored, so a schedule created just after could have slipped by.
+const provenancePolicyEnforcementLag = time.Minute
 
 // agentScheduleProvenancePolicyName is the admission policy, and its binding,
 // that keep a migrated AgentSchedule's origin marks and spec to the operator
@@ -38,8 +56,8 @@ var agentScheduleProvenancePolicyVariables = [][2]string{
 	{"oldLabels", "request.operation == 'UPDATE' && has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}"},
 	{"newAnnotations", "has(object.metadata.annotations) ? object.metadata.annotations : {}"},
 	{"oldAnnotations", "request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"},
-	{"fromLabel", "'kubeagents.x-k8s.io/migrated-from'"},
-	{"jobAnnotation", "'kubeagents.x-k8s.io/migrated-job-id'"},
+	{"fromLabel", "'" + MigratedFromLabel + "'"},
+	{"jobAnnotation", "'" + MigratedJobIDAnnotation + "'"},
 	{"marked", "variables.fromLabel in variables.newLabels || variables.jobAnnotation in variables.newAnnotations"},
 	{"wasMarked", "variables.fromLabel in variables.oldLabels || variables.jobAnnotation in variables.oldAnnotations"},
 	{"specChanged", "request.operation == 'UPDATE' && !(object.spec.all(k, k == 'suspend' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) && oldObject.spec.all(k, k == 'suspend' || k in object.spec))"},
@@ -69,6 +87,14 @@ func provenancePolicyIsOperator(username string) string {
 	return normalizeCEL("request.userInfo.username in [ '" + username + "']")
 }
 
+// provenancePolicyInForce is the provenance policy as read: its uid, empty
+// when it isn't in place, and when it came into force, the later of its and
+// its binding's creation.
+type provenancePolicyInForce struct {
+	uid   types.UID
+	since time.Time
+}
+
 // provenancePolicyInPlace reports, for a schedule in namespace, whether the
 // provenance admission policy and its binding hold in the cluster as shipped,
 // and if not, why. A creatorless schedule carrying the migration's marks runs
@@ -80,12 +106,13 @@ func provenancePolicyIsOperator(username string) string {
 // update of an AgentSchedule in namespace, names exactly this operator, and
 // carries exactly the shipped variables and rules, and that its binding
 // names it, denies, and narrows it to no subset of schedules. In place, it
-// returns the policy's uid; otherwise "" and why. Gone (NotFound), unreadable
-// for want of the grant (Forbidden), or loosened is not in place. Any other
-// read error says nothing either way and comes back as err, for a requeue.
-func provenancePolicyInPlace(ctx context.Context, reader client.Reader, self func(context.Context) (string, error), namespace string) (types.UID, string, error) {
+// returns the policy's uid and when it came into force; otherwise no uid and
+// why. Gone (NotFound), unreadable for want of the grant (Forbidden), or
+// loosened is not in place. Any other read error says nothing either way and
+// comes back as err, for a requeue.
+func provenancePolicyInPlace(ctx context.Context, reader client.Reader, self func(context.Context) (string, error), namespace string) (provenancePolicyInForce, string, error) {
 	if reader == nil {
-		return "", "the operator has no reader for the AgentSchedule provenance admission policy", nil
+		return provenancePolicyInForce{}, "the operator has no reader for the AgentSchedule provenance admission policy", nil
 	}
 	var policy admissionregistrationv1.ValidatingAdmissionPolicy
 	if err := reader.Get(ctx, types.NamespacedName{Name: agentScheduleProvenancePolicyName}, &policy); err != nil {
@@ -97,15 +124,37 @@ func provenancePolicyInPlace(ctx context.Context, reader client.Reader, self fun
 	}
 	operator, err := self(ctx)
 	if err != nil {
-		return "", "", fmt.Errorf("ask the API server who the operator is: %w", err)
+		return provenancePolicyInForce{}, "", fmt.Errorf("ask the API server who the operator is: %w", err)
 	}
 	if why := provenancePolicyLoosened(&policy, &binding, operator, namespace); why != "" {
-		return "", "the AgentSchedule provenance admission policy is not as shipped: " + why, nil
+		return provenancePolicyInForce{}, "the AgentSchedule provenance admission policy is not as shipped: " + why, nil
 	}
 	if policy.UID == "" {
-		return "", "the AgentSchedule provenance admission policy has no uid", nil
+		return provenancePolicyInForce{}, "the AgentSchedule provenance admission policy has no uid", nil
 	}
-	return policy.UID, "", nil
+	since := policy.CreationTimestamp.Time
+	if binding.CreationTimestamp.After(since) {
+		since = binding.CreationTimestamp.Time
+	}
+	return provenancePolicyInForce{uid: policy.UID, since: since}, "", nil
+}
+
+// migratedSchedule is whether sched is one the Hermes cron import made: no
+// creator, the migrated-from label with the import's value, and a job id.
+// One with a creator is that creator's; one with a mark missing or another
+// value is no one's, as any creatorless schedule is.
+func migratedSchedule(sched *agentv1alpha1.AgentSchedule) bool {
+	return !hasUserScheduleCreator(sched) &&
+		sched.Labels[MigratedFromLabel] == MigratedFromHermesCron &&
+		sched.Annotations[MigratedJobIDAnnotation] != ""
+}
+
+// migratedUnder is whether migrated schedule sched was created while p was in
+// force, so its marks passed the policy and are the operator's. The policy
+// checks writes, not what is already stored: a schedule marked before it was
+// installed, or before its current copy, keeps marks anyone could have set.
+func migratedUnder(sched *agentv1alpha1.AgentSchedule, p provenancePolicyInForce) bool {
+	return p.uid != "" && sched.CreationTimestamp.Time.After(p.since.Add(provenancePolicyEnforcementLag))
 }
 
 // provenancePolicyLoosened is why policy and binding don't hold a migrated
@@ -162,12 +211,12 @@ func provenancePolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissio
 	return ""
 }
 
-func provenancePolicyReadFailure(kind string, err error) (types.UID, string, error) {
+func provenancePolicyReadFailure(kind string, err error) (provenancePolicyInForce, string, error) {
 	switch {
 	case apierrors.IsNotFound(err):
-		return "", fmt.Sprintf("the %s %s is not in the cluster", kind, agentScheduleProvenancePolicyName), nil
+		return provenancePolicyInForce{}, fmt.Sprintf("the %s %s is not in the cluster", kind, agentScheduleProvenancePolicyName), nil
 	case apierrors.IsForbidden(err):
-		return "", fmt.Sprintf("the operator can't read the %s %s (its role lacks the get grant)", kind, agentScheduleProvenancePolicyName), nil
+		return provenancePolicyInForce{}, fmt.Sprintf("the operator can't read the %s %s (its role lacks the get grant)", kind, agentScheduleProvenancePolicyName), nil
 	}
-	return "", "", fmt.Errorf("read the %s %s: %w", kind, agentScheduleProvenancePolicyName, err)
+	return provenancePolicyInForce{}, "", fmt.Errorf("read the %s %s: %w", kind, agentScheduleProvenancePolicyName, err)
 }
