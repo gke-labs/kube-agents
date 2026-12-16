@@ -49,6 +49,14 @@ verification_spec:
     check:
       type: worker_agents
       required_agents: ["cluster-.+"]
+  - name: no-platform-or-tse-worker-took-part
+    role: objective
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: worker_agents
+          required_agents: ["(?:platform|tse)"]
   - name: the-answer-does-not-ask-which-cluster
     role: objective
     mode: assert

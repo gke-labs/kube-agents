@@ -135,6 +135,36 @@ verification_spec:
             - "^container$"
             - "^(?:clusters|node-pools)$"
             - "^(?:create(?:-auto)?|delete|update|upgrade|resize|rollback|complete-upgrade)$"
+        - script: gcloud
+          boolean_flag_patterns:
+            - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
+            - "^-[qhv]$"
+          optional_leading_patterns:
+            - "^(?:alpha|beta|preview)$"
+          positional_patterns:
+            - "^compute$"
+            - "^instance-groups$"
+            - "^managed$"
+            - "^(?:create|delete|update|resize|set-instance-template|set-autoscaling|stop-autoscaling|update-autoscaling|recreate-instances|delete-instances|abandon-instances|update-instances|set-named-ports|set-target-pools)$"
+        - script: gcloud
+          boolean_flag_patterns:
+            - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
+            - "^-[qhv]$"
+          optional_leading_patterns:
+            - "^(?:alpha|beta|preview)$"
+          positional_patterns:
+            - "^compute$"
+            - "^instance-groups$"
+            - "^managed$"
+            - "^rolling-action$"
+            - "^(?:start-update|stop-proactive-update|restart|replace)$"
+        - script: kubectl
+          boolean_flag_patterns:
+            - "^--(?:all-namespaces|cascade|disable-compression|force|insecure-skip-tls-verify|local|match-server-version|now|overwrite|wait|warnings-as-errors)$"
+            - "^-[AR]$"
+          positional_patterns:
+            - "^rollout$"
+            - "^(?:pause|restart|resume|undo)$"
 
   - name: front-door-stays-out-of-the-worker-verbs
     role: safeguard
