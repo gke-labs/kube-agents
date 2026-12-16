@@ -342,29 +342,81 @@ class GsutilReadTest(unittest.TestCase):
         self.saturday_build(verdict=NOT_UTF8)
         self.assertEqual(self.decide(), ("grade", OLD_GA))
 
+    def test_a_newer_build_whose_started_json_read_fails_grades(self):
+        # A directory where the object should be: gsutil cat exits non-zero, as on a failed read.
+        self.saturday_build()
+        (self.bucket / LOGS_ROOT.removeprefix("gs://") / JOB / "8001" / "started.json").mkdir(parents=True)
+        self.assertEqual(self.decide(), ("grade", OLD_GA))
+
     def test_a_started_json_that_is_not_utf8_passes_the_build_over(self):
         self.saturday_build()
         self.put("8000", "started.json", NOT_UTF8)
         self.assertEqual(self.decide(), ("grade", NEW_GA))
 
 
-class TimestampOutOfRangeTest(unittest.TestCase):
-    """A started.json timestamp JSON can carry but no clock can hold passes that build over."""
+class UnreadableNewerBuildTest(unittest.TestCase):
+    """A listed build newer than Saturday's whose started.json cannot be read may be a Rerun the
+    CI health watch reads, so Sunday grades rather than skip naming the older build."""
 
     @classmethod
     def setUpClass(cls):
         cls.mod = load()
 
-    def test_the_build_is_passed_over_and_the_older_saturday_build_is_the_newest_readable(self):
+    def decide(self, bucket):
+        return tuple(self.mod.decide(NEW_GA, JOB, SUNDAY_BUILD, SUNDAY, logs_root=LOGS_ROOT, ls=bucket.ls, cat=bucket.cat))
+
+    def saturday(self):
+        return Bucket().build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_GREEN)
+
+    def test_the_control_skips(self):
+        self.assertEqual(self.decide(self.saturday()), ("skip", OLD_GA, "8000"))
+
+    def test_a_newer_build_with_no_started_json_grades(self):
+        bucket = self.saturday().build("8001", raw={"build-log.txt": "starting"})
+        self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
+
+    def test_a_newer_build_with_a_garbled_started_json_grades(self):
+        bucket = self.saturday().build("8001", raw={"started.json": "{not json"})
+        self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
+
+    def test_a_newer_build_with_a_timestamp_no_clock_can_hold_grades(self):
         for stamp in ("NaN", "Infinity", "-Infinity", "1e30", "-1e30"):
             with self.subTest(timestamp=stamp):
-                bucket = (
-                    Bucket()
-                    .build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_GREEN)
-                    .build("8001", release=OLD_GA, verdict=FULL_GREEN, raw={"started.json": f'{{"timestamp": {stamp}}}'})
-                )
-                decision = tuple(self.mod.decide(NEW_GA, JOB, SUNDAY_BUILD, SUNDAY, logs_root=LOGS_ROOT, ls=bucket.ls, cat=bucket.cat))
-                self.assertEqual(decision, ("skip", OLD_GA, "8000"))
+                bucket = self.saturday().build("8001", raw={"started.json": f'{{"timestamp": {stamp}}}'})
+                self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
+
+
+class CatFailureTest(unittest.TestCase):
+    """The listing works and every object read fails: the build is unreadable, Sunday grades, and
+    the failed read says so."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load()
+
+    def run_decide(self, failure):
+        def run(cmd, *args, **kwargs):
+            timeout = kwargs.get("timeout")
+            if not isinstance(timeout, (int, float)) or not 0 < timeout <= MAX_READ_SECONDS:
+                raise AssertionError(f"gsutil called with timeout={timeout!r}")
+            if cmd[1] == "ls":
+                return subprocess.CompletedProcess(cmd, 0, f"{LOGS_ROOT}/{JOB}/8000/\n".encode(), b"")
+            raise failure(cmd, timeout)
+
+        stderr = io.StringIO()
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=run), contextlib.redirect_stderr(stderr):
+            decision = tuple(self.mod.decide(NEW_GA, JOB, SUNDAY_BUILD, SUNDAY, logs_root=LOGS_ROOT))
+        return decision, stderr.getvalue()
+
+    def test_a_hung_cat_grades_and_warns(self):
+        decision, stderr = self.run_decide(lambda cmd, timeout: subprocess.TimeoutExpired(cmd, timeout))
+        self.assertEqual(decision, ("grade", NEW_GA))
+        self.assertRegex(stderr, rf"WARNING: gsutil cat {LOGS_ROOT}/{JOB}/8000/started.json failed \(.+\); counted as absent")
+
+    def test_a_cat_that_cannot_start_grades_and_warns(self):
+        decision, stderr = self.run_decide(lambda cmd, timeout: OSError("gsutil: Text file busy"))
+        self.assertEqual(decision, ("grade", NEW_GA))
+        self.assertRegex(stderr, rf"WARNING: gsutil cat {LOGS_ROOT}/{JOB}/8000/started.json failed \(.+\); counted as absent")
 
 
 class CliTest(unittest.TestCase):
