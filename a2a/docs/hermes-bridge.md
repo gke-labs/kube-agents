@@ -1239,12 +1239,14 @@ answer laid out (its first sentence as the headline, the rest as the detail), an
 published without it if the bus refuses the chunk as too large; every heartbeat holds the
 prompt's kind of ask as `mark.ask`; and the terminal of a completed task that filed a kanban
 card (a `kanban_create` call that did not fail), or still has one running that an earlier turn
-filed (a delegated child's waiting turn clears what it filed when it starts, so a card it carries
-counts here, #9132), from a Slack conversation, with
+filed (#9132), from a Slack conversation, with
 `KAGE_SLACK_UX` on in the agent environment the bridge inherits and the route recorded (so on
 the `api` executor only), holds that `mark.ask` alone,
 so the ask stays marked until the cards' posts settle it. Anywhere else no card post settles
-it, so the terminal carries no mark and the ask comes off.
+it, so the terminal carries no mark and the ask comes off. A session's delegated child waits on
+its cards in the turn, so it reaches its terminal with a card still running only when that
+wait gave up on the board: a wait that settled the cards clears both what the turn filed and
+what it carried, and that terminal carries no mark either.
 
 The heartbeat is a `progress` text part, with the ask's mark beside it, every `BRIDGE_PROGRESS_INTERVAL_SECONDS` (default
 60; 0 turns it off, and a count a duration cannot hold is refused with a log line and the
