@@ -296,17 +296,20 @@ either side is `manifest` or names a path, not when the previous one is `manual`
 not, and not when `finish` wrote part of either note, other than the route notes, which are stripped
 and written again. The previous pair is also not kept when it would not pass validation (an unknown
 `kind`, a `note` that is not a string), or when one of its commands fails a rule in `CARRY_RULES`
-and this run's commands pass: a `gcloud container clusters update` for another cluster than the
-finding's, a literal range for a flag whose value the SOP leaves to the cluster's owner
-(`OWNER_SUPPLIED_FLAGS`; for `public-control-plane`, a range its excerpt holds is the cluster's own),
-or a delete or update of a firewall rule that GKE wrote for a Service. A rule gives no verdict on a
-command it cannot read. After the carry, `withhold_rule_failing_remediations` holds the same rules
-to whatever the finding is about to publish, this run's pair or a kept one. It takes out each line
-whose command fails a rule and puts the rule's note in words (`RULE_FAILED_NOTES`) first: as a `#`
-comment in a `gcloud` note that still holds a command, and as the whole note of one that holds
-none, which becomes `manual`. A recommendation line left empty takes the rule's note, or a fixed
-risk sentence. When this run's pair fails too, the note is published, not the previous pair, and
-the next run does not carry the note. On a scheduled close that replays the stored document (§3.7),
+whatever this run's commands are: a `gcloud container clusters update` for another cluster than
+the finding's, a literal range for a flag whose value the SOP leaves to the cluster's owner
+(`OWNER_SUPPLIED_FLAGS`; for `public-control-plane`, a range its excerpt holds, other than a
+default route, is the cluster's own), or a delete or update of a firewall rule that GKE wrote for a
+Service. A rule gives no verdict on a command it cannot read. After the carry,
+`withhold_rule_failing_remediations` holds the same rules to this run's text. A command whose only
+fault is an invented range keeps its other flags, with the SOP's placeholder in the range's place.
+Any other failing command goes, with the `#` comment lines right above it and a fenced block it
+leaves empty. The rule's note in words (`RULE_FAILED_NOTES`) goes first: as a `#` comment in a
+`gcloud` note that still holds a command, and as the whole note of one that holds none, which
+becomes `manual`. A `manual` or file-backed note keeps its kind and path. An `action` field that
+lost a command gets the rule's note in front; a `risk` field gets a fixed sentence naming the rule
+after what is left. The guard drops `uncut_note` from a note it changes. The next run does not carry
+a pair that holds the guard's text. On a scheduled close that replays the stored document (§3.7),
 this run's pair is the stored pair, so a stored remediation that no rule judges wrong stays until
 the next full run. A carried note loses the route notes of the previous run, which `finish` writes
 again from this run's manifest (the issue-ledger design, §6). When the previous run cut the worker's
