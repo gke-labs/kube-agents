@@ -667,9 +667,18 @@ def naming_problems(
     rules = ignore_rules(dockerignore)
     files = _tracked([_AGENTS]) if files is None else files
     left_out = _left_out(files, rules)
+    # A tail a shipped file or directory also ends in does not say which one
+    # a rooted name means (testdata/providers/github beside providers/github).
+    shipped_tails = {
+        "/".join(parts[n - _TAIL_PARTS : n])
+        for parts in (path.split("/") for path in files if path not in left_out)
+        for n in range(_TAIL_PARTS, len(parts) + 1)
+    }
     by_tail: dict[str, list[str]] = defaultdict(list)
     for path in sorted(left_out):
-        by_tail["/".join(path.split("/")[-_TAIL_PARTS:])].append(path)
+        tail = "/".join(path.split("/")[-_TAIL_PARTS:])
+        if tail not in shipped_tails:
+            by_tail[tail].append(path)
     if texts is None:
         texts = {
             path: (_REPO / path).read_text(encoding="utf-8", errors="replace")
@@ -1245,6 +1254,35 @@ class DockerignoreTest(unittest.TestCase):
             ],
             naming_problems(
                 self.dockerignore, files=files, texts={case: f"prompt: run {named}\n"}
+            ),
+        )
+
+    def test_a_rooted_name_whose_last_two_parts_also_ship_passes(self) -> None:
+        # testdata/providers/github is left out; providers/github ships.
+        files = [
+            "agents/platform/scripts/providers/github/forge.py",
+            "agents/platform/scripts/testdata/providers/github/a.json",
+            "agents/platform/scripts/testdata/providers/gitea-only/a.json",
+        ]
+        reader = "agents/platform/skills/x/SKILL.md"
+        self.assertEqual(
+            [],
+            naming_problems(
+                self.dockerignore,
+                files=files,
+                texts={reader: "run /opt/defaults/scripts/providers/github"},
+            ),
+        )
+        # A rooted name whose last two parts only a left-out path has still fails.
+        named = "/opt/defaults/scripts/testdata/providers/gitea-only"
+        self.assertEqual(
+            [
+                f"{reader} names {named}, and .dockerignore leaves"
+                " agents/platform/scripts/testdata/providers/gitea-only"
+                " out of the images"
+            ],
+            naming_problems(
+                self.dockerignore, files=files, texts={reader: f"run {named}"}
             ),
         )
 
