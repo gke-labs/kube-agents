@@ -255,6 +255,14 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if host == "" && r.URL != nil {
 		host = stripPort(r.URL.Host)
 	}
+	// The same host check as a CONNECT, before the authorization check: a
+	// request for a host the mock does not serve is unmocked egress, with or
+	// without a token.
+	if !p.isMockedHost(host) {
+		p.unmockedRefusals.Add(1)
+		http.Error(w, unmockedHostMessage+": "+host, http.StatusBadGateway)
+		return
+	}
 	p.dispatchHost(host, w, r)
 }
 

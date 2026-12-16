@@ -19,7 +19,8 @@ these hosts:
 - `api.github.com`, `github.com` and `github.<cluster_domain>`: the GitHub REST API for issues,
   pull requests, comments, labels and search.
 
-A `CONNECT` to any other host gets `502`, and `mock_egress_unmocked_total` counts it. Applying a
+A request for any other host, as a `CONNECT` or as a plain HTTP proxy request, gets `502`, and
+`mock_egress_unmocked_total` counts it. That includes a cluster name past the cluster count. Applying a
 config through the admin API sets that count back to zero.
 
 ## Run it
@@ -40,7 +41,8 @@ can clear it.
 The profile is a JSON object read over the defaults. Its keys are the JSON tags of `FleetConfig` in
 [`config.go`](config.go): the fleet shape (clusters, and objects per cluster), the GitHub history
 per repository, and the fault injectors (`throttle_every_n`, `retry_after_seconds`,
-`describe_delay_ms`). An unknown key is an error. `github_repos` is accepted but not read yet: the
+`describe_delay_ms`). An unknown key is an error. `namespaces_per_cluster` and
+`node_pools_per_cluster` must be at least 1. `github_repos` is accepted but not read yet: the
 GitHub stub answers for any owner and repository name.
 
 The certificate authority is made at start and lives for seven days. Restart the process, and give

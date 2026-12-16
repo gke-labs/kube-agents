@@ -148,8 +148,18 @@ func TestEgressProxy_ContainerDiscoveryClusterReadsAndFailClosed(t *testing.T) {
 	}
 	rawProj, _ := io.ReadAll(respProj.Body)
 	_ = respProj.Body.Close()
+	if respProj.StatusCode != http.StatusOK {
+		t.Fatalf("projected describe status=%d body=%s", respProj.StatusCode, string(rawProj))
+	}
 	if len(rawProj) >= len(rawFull)/4 {
 		t.Fatalf("projected describe not smaller: proj=%d full=%d", len(rawProj), len(rawFull))
+	}
+	var projDesc map[string]any
+	if err := json.Unmarshal(rawProj, &projDesc); err != nil {
+		t.Fatal(err)
+	}
+	if ep, _ := projDesc["endpoint"].(string); ep == "" || projDesc["masterAuth"] == nil || projDesc["controlPlaneEndpointsConfig"] == nil || projDesc["nodePools"] != nil {
+		t.Fatalf("projected describe fields mismatch: %v", projDesc)
 	}
 
 	// 4. Virtual cluster K8s API ?limit=1 PartialObjectMetadataList works through CONNECT.
@@ -227,6 +237,9 @@ func TestPubSubDriftDetectorCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = respPull.Body.Close()
+	if respPull.StatusCode != http.StatusOK {
+		t.Fatalf("pull status=%d, want 200", respPull.StatusCode)
+	}
 	if len(pullResp.ReceivedMessages) != 2 {
 		t.Fatalf("got %d messages, want 2 (maxMessages)", len(pullResp.ReceivedMessages))
 	}
@@ -238,10 +251,13 @@ func TestPubSubDriftDetectorCompatibility(t *testing.T) {
 	if err := json.Unmarshal(decoded, &entry); err != nil {
 		t.Fatal(err)
 	}
-	if entry["insertId"] == "" {
+	if insertID, _ := entry["insertId"].(string); insertID == "" {
 		t.Fatal("missing insertId in audit entry")
 	}
 	protoPayload, _ := entry["protoPayload"].(map[string]any)
+	if protoPayload["status"] == nil {
+		t.Fatal("missing protoPayload.status in audit entry")
+	}
 	if protoPayload["serviceName"] != "k8s.io" {
 		t.Fatalf("protoPayload.serviceName=%v, want k8s.io", protoPayload["serviceName"])
 	}
@@ -416,7 +432,11 @@ func TestGitHubHandler_MixedIssuesPRsAndPagination(t *testing.T) {
 	var commits []map[string]any
 	_ = json.NewDecoder(respCommits.Body).Decode(&commits)
 	_ = respCommits.Body.Close()
-	if respCommits.StatusCode != http.StatusOK || len(commits) != 1 || commits[0]["sha"] == "" {
+	var firstSHA string
+	if len(commits) == 1 {
+		firstSHA, _ = commits[0]["sha"].(string)
+	}
+	if respCommits.StatusCode != http.StatusOK || firstSHA == "" {
 		t.Fatalf("pulls/%d/commits status=%d body=%v", closedPRNum, respCommits.StatusCode, commits)
 	}
 
@@ -449,7 +469,7 @@ func TestGitHubHandler_MixedIssuesPRsAndPagination(t *testing.T) {
 	}
 
 	// /search/issues honours label:, -label:, author:, and rejects unsupported qualifiers with 422.
-	respLabel, err := client.Get(`https://api.github.com/search/issues?q=repo:mock-org/repo-0001+is:open+label:%22agent:audit%22+-label:%22audit:remediation%22`)
+	respLabel, err := client.Get(`https://api.github.com/search/issues?q=repo:mock-org/repo-0001+is:open+label:%22audit:compliance-audit%22+-label:%22audit:remediation%22`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -715,7 +735,7 @@ func TestGitHubSearchParserLabelsAndZeroOpenIssues(t *testing.T) {
 	}
 
 	// 3. Repeated positive author: (OR) and case-insensitive label/author matching.
-	respCase, err := client.Get("https://api.github.com/search/issues?q=" + url.QueryEscape(`repo:mock-org/repo-0001 author:other-user author:KUBE-AGENTS-BOT label:"AGENT:AUDIT" -label:"AUDIT:REMEDIATION"`))
+	respCase, err := client.Get("https://api.github.com/search/issues?q=" + url.QueryEscape(`repo:mock-org/repo-0001 author:other-user author:KUBE-AGENTS-BOT label:"AUDIT:COMPLIANCE-AUDIT" -label:"AUDIT:REMEDIATION"`))
 	if err != nil {
 		t.Fatal(err)
 	}

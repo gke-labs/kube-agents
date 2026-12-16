@@ -151,8 +151,6 @@ func validateFleetConfig(cfg FleetConfig) error {
 	}{
 		{"clusters", cfg.Clusters},
 		{"nodes_per_cluster", cfg.NodesPerCluster},
-		{"node_pools_per_cluster", cfg.NodePoolsPerCluster},
-		{"namespaces_per_cluster", cfg.NamespacesPerCluster},
 		{"pods_per_cluster", cfg.PodsPerCluster},
 		{"services_per_cluster", cfg.ServicesPerCluster},
 		{"deployments_per_cluster", cfg.DeploymentsPerCluster},
@@ -181,6 +179,20 @@ func validateFleetConfig(cfg FleetConfig) error {
 	for _, field := range nonNegative {
 		if field.val < 0 {
 			return fmt.Errorf("invalid %s=%d: must be >= 0", field.name, field.val)
+		}
+	}
+	// The API server reads a zero for these two as "not set" and serves its
+	// own default, so a zero here would not be the count the config reports.
+	positive := []struct {
+		name string
+		val  int
+	}{
+		{"node_pools_per_cluster", cfg.NodePoolsPerCluster},
+		{"namespaces_per_cluster", cfg.NamespacesPerCluster},
+	}
+	for _, field := range positive {
+		if field.val < 1 {
+			return fmt.Errorf("invalid %s=%d: must be >= 1", field.name, field.val)
 		}
 	}
 	if cfg.ThrottleEveryN < 0 {

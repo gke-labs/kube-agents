@@ -644,7 +644,7 @@ func (g *GCPHandler) ServePubSub(w http.ResponseWriter, r *http.Request) {
 			"ackId": fmt.Sprintf(pubsubAckIDFormat, seq),
 			"message": map[string]any{
 				"messageId":   fmt.Sprintf(pubsubMessageIDFormat, seq),
-				"publishTime": time.Now().UTC().Format(time.RFC3339),
+				"publishTime": time.Now().UTC().Format(time.RFC3339Nano),
 				"data":        encoded,
 			},
 		})

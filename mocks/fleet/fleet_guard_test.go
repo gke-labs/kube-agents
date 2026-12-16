@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -209,9 +210,9 @@ func pull(t *testing.T, client *http.Client) pulled {
 	return out
 }
 
-// With the namespace count left to its default, which the fleet config and
-// the API server do not share, every Deployment a drift record names is still
-// one its cluster serves.
+// A store built in code can hold a namespace count of zero, which the API
+// server reads as its own default (a profile cannot: the validator refuses
+// it). Every Deployment a drift record names is still one its cluster serves.
 func TestPubSubDrift_NamesServedDeploymentsWhenNamespacesDefault(t *testing.T) {
 	cfg := defaultFleetConfig()
 	cfg.Clusters = 3
@@ -292,6 +293,8 @@ func TestLoadFleetConfig_ReadsAProfileOverTheDefaults(t *testing.T) {
 		"a missing file":     filepath.Join(dir, "absent.json"),
 		"an unknown key":     write("unknown.json", `{"clusterz": 1}`),
 		"a negative count":   write("negative.json", `{"clusters": -1}`),
+		"no namespace":       write("namespaces.json", `{"namespaces_per_cluster": 0}`),
+		"no node pool":       write("pools.json", `{"node_pools_per_cluster": 0}`),
 		"a file not in JSON": write("text.json", `clusters: 60`),
 	} {
 		if _, err := loadFleetConfig(path); err == nil {
@@ -973,4 +976,98 @@ func TestInjectEvents_NameTheClusterByIndex(t *testing.T) {
 		return
 	}
 	t.Fatal("the watch ended with no injected event")
+}
+
+// A per_page too large for an int is the largest page size, as a per_page
+// over the limit is: it is not the default.
+func TestGitHubPaging_AnOverflowingPerPageIsTheLargestPage(t *testing.T) {
+	for query, want := range map[string]int{
+		"per_page=99999999999999999999":  githubMaxPerPage,
+		"per_page=101":                   githubMaxPerPage,
+		"per_page=7":                     7,
+		"per_page=-99999999999999999999": githubDefaultPerPage,
+		"per_page=x":                     githubDefaultPerPage,
+		"":                               githubDefaultPerPage,
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/repos/o/r/issues?"+query, nil)
+		if _, got := parsePageParams(r); got != want {
+			t.Errorf("%q: per_page %d, want %d", query, got, want)
+		}
+	}
+}
+
+// A pulled message carries its publish time with the fraction of the second,
+// as Pub/Sub does: cut to the second, it is before the pull that made it.
+func TestPubSubPull_PublishTimeIsNotBeforeThePull(t *testing.T) {
+	_, client, _ := startTestProxy(t, defaultFleetConfig())
+	for range 20 {
+		before := time.Now()
+		resp, err := client.Post("https://pubsub.googleapis.com/v1/projects/mock-fleet-project/subscriptions/audit-sub:pull", jsonContentType, strings.NewReader(`{"maxMessages": 1}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out struct {
+			ReceivedMessages []struct {
+				Message struct {
+					PublishTime string `json:"publishTime"`
+				} `json:"message"`
+			} `json:"receivedMessages"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		if err != nil || len(out.ReceivedMessages) != 1 {
+			t.Fatalf("pull: %d messages, %v", len(out.ReceivedMessages), err)
+		}
+		published, err := time.Parse(time.RFC3339Nano, out.ReceivedMessages[0].Message.PublishTime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if published.Before(before) {
+			t.Fatalf("publishTime %s is before the pull at %s", published.Format(time.RFC3339Nano), before.UTC().Format(time.RFC3339Nano))
+		}
+	}
+}
+
+// A plain HTTP proxy request gets the host check of a CONNECT, before the
+// authorization check: a host the mock does not serve is 502 and counted as
+// unmocked egress, also when the request has no token.
+func TestPlainHTTPProxy_RefusesAnUnmockedHostBeforeAuth(t *testing.T) {
+	cfg := defaultFleetConfig()
+	cfg.Clusters = 2
+	cfg.RequireAuthHeader = true
+	proxy, tunnelClient, _ := startTestProxy(t, cfg)
+	plain := &http.Client{Transport: &http.Transport{Proxy: tunnelClient.Transport.(*http.Transport).Proxy}}
+	defer plain.CloseIdleConnections()
+	unmocked := []string{
+		"http://example.com/",
+		"http://c-9999." + cfg.ClusterDomain + "/version",
+		"http://c-1." + cfg.ClusterDomain + "/version",
+		"http://other." + cfg.ClusterDomain + "/",
+	}
+	for _, target := range unmocked {
+		resp, err := plain.Get(target)
+		if got := status(t, resp, err); got != http.StatusBadGateway {
+			t.Errorf("GET %s: status %d, want 502", target, got)
+		}
+	}
+	if got := proxy.unmockedRefusals.Load(); got != int64(len(unmocked)) {
+		t.Errorf("%d unmocked refusals, want %d", got, len(unmocked))
+	}
+	if got := proxy.missingAuthCount.Load(); got != 0 {
+		t.Errorf("%d missing-auth refusals for hosts the mock does not serve, want 0", got)
+	}
+	// A host the mock serves still reaches the authorization check.
+	resp, err := plain.Get("http://c-0001." + cfg.ClusterDomain + "/version")
+	if got := status(t, resp, err); got != http.StatusUnauthorized {
+		t.Errorf("a cluster host with no token: status %d, want 401", got)
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://c-0001."+cfg.ClusterDomain+"/version", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(authHeaderName, "Bearer mock-token")
+	resp, err = plain.Do(req)
+	if got := status(t, resp, err); got != http.StatusOK {
+		t.Errorf("a cluster host with a token: status %d, want 200", got)
+	}
 }

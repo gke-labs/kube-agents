@@ -143,11 +143,12 @@ func parsePageParams(r *http.Request) (page int, perPage int) {
 		page = min(p, githubMaxPage)
 	}
 	perPage = githubDefaultPerPage
-	if pp, err := strconv.Atoi(r.URL.Query().Get("per_page")); err == nil && pp > 0 {
-		if pp > githubMaxPerPage {
-			pp = githubMaxPerPage
-		}
-		perPage = pp
+	pp, err := strconv.Atoi(r.URL.Query().Get("per_page"))
+	switch {
+	case errors.Is(err, strconv.ErrRange) && pp > 0:
+		perPage = githubMaxPerPage
+	case err == nil && pp > 0:
+		perPage = min(pp, githubMaxPerPage)
 	}
 	return page, perPage
 }
