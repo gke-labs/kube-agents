@@ -467,12 +467,14 @@ def yield_profile_for_home(home: Path | str | None) -> str | None:
     """The profile whose ids apply to the cron store under ``home``, by the gate's
     own rule (cron_off_gate.profile_for_home): a named profile's home
     ($HERMES_HOME/profiles/<name>) is that profile; the front door's home, or
-    any other, is None, which takes the operator's top-level ids alone."""
+    any other, is None, which takes the operator's top-level ids alone. The
+    home is resolved first, as Hermes resolves its own before the gate reads
+    it, so a symlinked profile home is named by its target here too."""
     gate = load_yield_gate()
     if gate is None or home is None:
         return None
     try:
-        return gate.profile_for_home(home)
+        return gate.profile_for_home(os.path.realpath(home))
     except Exception:  # noqa: BLE001 - an older gate without profiles: top-level ids alone
         return None
 

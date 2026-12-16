@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from chat_metrics.volume import hermes_root, profile_homes
+from common import audit_sink
 
 logger = logging.getLogger("hermes.plugin.chat_metrics")
 
@@ -72,12 +73,22 @@ IMAGE_ROSTERS = (Path("/opt/defaults/cron/jobs.json"), Path("/opt/platform-templ
 #: Hermes' terminal states (cron/jobs.py is_terminal_job).
 TERMINAL_STATES = frozenset({"completed", "error"})
 
+#: The directory the named profiles' homes sit in (audit_sink.PROFILES_DIR_NAME,
+#: which profile_homes lists them from).
+PROFILES_DIR_NAME = audit_sink.PROFILES_DIR_NAME
 #: The tick that runs the profiles' own jobs (agents/chat/defaults/cron/jobs.json).
 TICK_JOB_ID = "profile-cron-tick"
 #: The store under each profile home.
 JOBS_RELATIVE = Path("cron") / "jobs.json"
 #: The largest store read; a larger one is not a store this counts.
 MAX_STORE_BYTES = 16 * 1024 * 1024
+
+
+def _profile_of(home: Path) -> Optional[str]:
+    """The profile a named profile's home belongs to once resolved; None when the
+    resolved home isn't under a ``profiles`` directory (top-level ids alone)."""
+    resolved = Path(os.path.realpath(home))
+    return resolved.name if resolved.parent.name == PROFILES_DIR_NAME else None
 
 
 def _gate_reader() -> Callable[[], Any]:
@@ -170,10 +181,12 @@ class HermesCronJobsGauge:
                 logger.debug("chat metrics: %s can't be read; the Hermes cron job count is unknown", home / JOBS_RELATIVE)
                 return out
             # The front door's store (profile_homes lists it first) takes the
-            # top-level ids alone; profiles/<name>'s takes its own as well.
+            # top-level ids alone; profiles/<name>'s takes its own as well,
+            # named as Hermes names it: by the resolved home, so a symlinked
+            # profile home counts under its target's profile.
             if active:
                 try:
-                    ids = listed.ids_for(None if home == root else home.name)
+                    ids = listed.ids_for(None if home == root else _profile_of(home))
                 except Exception:  # noqa: BLE001 - the count is unknown rather than wrong
                     logger.debug("chat metrics: the Hermes cron yield list could not be applied", exc_info=True)
                     return out

@@ -219,8 +219,12 @@ def profile_for_home(home: Any) -> Optional[str]:
     None for the front door's home, an empty value, or a directory under
     ``profiles`` whose name no AgentProfile could carry: such a store takes
     the top-level ids alone, so a profile-scoped job there runs rather than
-    yielding to a schedule that isn't its own. The path is not resolved: a
-    symlink is not followed to some other name. Never raises.
+    yielding to a schedule that isn't its own. This function doesn't resolve
+    the path, but Hermes resolves the home before it hands the store over
+    (cron/jobs.py ``_current_cron_store``), so the image's other readers
+    resolve a home before naming its profile too (profile_scaffold's
+    yield_profile_for_home, the mark step, the gauge), and a symlinked profile
+    home is named by its target everywhere. Never raises.
     """
     try:
         if not home:

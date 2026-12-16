@@ -57,7 +57,7 @@ import sys
 from pathlib import Path
 
 from cron_jobs_sync import YIELD_MARK_FIELD, YIELD_MARK_PRIOR_FIELD, YIELD_MARK_VALUE, load_jobs, write_json
-from profile_scaffold import DEFAULT_YIELD_GATE, cron_jobs_lock, load_yield_gate
+from profile_scaffold import DEFAULT_YIELD_GATE, cron_jobs_lock, load_yield_gate, yield_profile_for_home
 
 #: Where deploy/docker/Dockerfile installs the gate.
 DEFAULT_GATE = Path(DEFAULT_YIELD_GATE)
@@ -71,13 +71,18 @@ def log(msg: str) -> None:
 
 def stores(home: Path) -> list[tuple[Path, str | None]]:
     """The front door's store and every profile's, those that exist, each with
-    its profile: None for the front door's, the
-    directory's name for ``profiles/<name>``'s (a name no AgentProfile could
-    carry matches no entry in the list, so takes the top-level ids alone)."""
+    its profile: None for the front door's (by position, whatever its
+    directory is called); for ``profiles/<name>``'s, the profile the gate names
+    for that home once resolved (profile_scaffold.yield_profile_for_home), as
+    Hermes resolves it, so a symlinked home is named by its target and a name
+    no AgentProfile could carry is None (top-level ids alone)."""
     found: list[tuple[Path, str | None]] = [(home / JOBS_RELATIVE, None)]
     profiles = home / PROFILES_DIR
     if profiles.is_dir():
-        found += sorted((p / JOBS_RELATIVE, p.name) for p in profiles.iterdir() if p.is_dir())
+        found += sorted(
+            ((p / JOBS_RELATIVE, yield_profile_for_home(p)) for p in profiles.iterdir() if p.is_dir()),
+            key=lambda pair: str(pair[0]),
+        )
     return [(path, name) for path, name in found if path.is_file()]
 
 

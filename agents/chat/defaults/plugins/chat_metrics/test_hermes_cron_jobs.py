@@ -172,6 +172,20 @@ class HermesCronJobsGaugeTest(unittest.TestCase):
         self.store(self.root, [{"id": "report"}])
         self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 1, STATE_YIELDED: 0, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
 
+    def test_a_symlinked_profile_home_counts_under_its_target(self):
+        self.listed = gate.parse_yield_document(json.dumps({
+            "version": 2, "profiles": {"alice": {"yield": ["report"]}, "bob": {"yield": ["digest"]}}}).encode())
+        self.store(self.root / "profiles" / "bob", [{"id": "digest"}])
+        (self.root / "profiles" / "alice").symlink_to(self.root / "profiles" / "bob", target_is_directory=True)
+        # alice -> bob's store: counted as bob's both times (digest yielded).
+        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 0, STATE_YIELDED: 2, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
+        (self.root / "profiles" / "alice").unlink()
+        elsewhere = self.root / "elsewhere" / "alice"
+        self.store(elsewhere, [{"id": "report"}])
+        (self.root / "profiles" / "alice").symlink_to(elsewhere, target_is_directory=True)
+        # alice -> outside profiles/: top-level ids alone, so its report runs.
+        self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 1, STATE_YIELDED: 1, STATE_PAUSED: 0, STATE_YIELD_UNREADABLE: 0})
+
     def test_the_profile_homes_are_where_the_gate_finds_profiles(self):
         from common import audit_sink
 

@@ -430,6 +430,39 @@ class ProfileScopeTest(ListFixture):
             due[relative] = profile_cron_tick.due_job_ids(self.store(relative, [held]), datetime(2026, 12, 16, tzinfo=timezone.utc))
         self.assertEqual(due, {".": ["report"], "profiles/alice": [], "profiles/bob": ["report"]})
 
+    def test_the_suspend_policy_reads_the_platform_profiles_marks(self):
+        from datetime import datetime, timezone
+
+        import cron_suspend_policy
+
+        self.list({"version": 2, "profiles": {"platform": {"yield": ["stall-watch"], "mark": ["stall-watch"]}}})
+        store = {"jobs": [{"id": "stall-watch", **MARK, "enabled": True}]}
+        image = {"jobs": [{"id": "stall-watch", "enabled": True}]}
+        now = datetime(2026, 12, 16, tzinfo=timezone.utc)
+        held = cron_suspend_policy.to_suspend(store, image, NO_SUSPEND, now, profile_scaffold,
+                                              cron_suspend_policy.PLATFORM_PROFILE)
+        self.assertEqual([j["id"] for j in held], ["stall-watch"])
+        self.assertEqual(cron_suspend_policy.to_suspend(store, image, NO_SUSPEND, now, profile_scaffold), [])
+        source = (HERE / "cron_suspend_policy.py").read_text(encoding="utf-8")
+        self.assertEqual(source.count("now, scaffold, PLATFORM_PROFILE)"), 2)
+
+    def test_a_symlinked_profile_home_is_named_by_its_target_everywhere(self):
+        # Hermes resolves its home before the gate names the store's profile;
+        # the step, the syncs, the tick and the gauge resolve it the same way.
+        target = self.home / "elsewhere" / "alice"
+        target.mkdir(parents=True)
+        (self.home / "profiles").mkdir()
+        (self.home / "profiles" / "alice").symlink_to(target, target_is_directory=True)
+        store = self.store("profiles/alice", [{"id": "report", "enabled": True}])
+        self.list(self.DOC)
+        self.assertIsNone(profile_scaffold.yield_profile_for_home(self.home / "profiles" / "alice"))
+        self.assertIsNone(profile_scaffold.yield_profile_for_store(store))
+        self.assertIsNone(gate.profile_for_store(os.path.realpath(store)))
+        self.run_step()
+        self.assertNotIn("disabled_by", self.jobs(store)["report"])  # not alice's store once resolved
+        (self.home / "profiles" / "bob").symlink_to(self.home / "profiles" / "alice", target_is_directory=True)
+        self.assertIsNone(profile_scaffold.yield_profile_for_home(self.home / "profiles" / "bob"))
+
     def test_the_store_profile_is_the_gates(self):
         self.assertEqual(profile_scaffold.yield_profile_for_home(self.home / "profiles" / "alice"), "alice")
         self.assertIsNone(profile_scaffold.yield_profile_for_home(self.home))
