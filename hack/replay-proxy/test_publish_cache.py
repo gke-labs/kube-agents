@@ -55,10 +55,13 @@ class FakeBucket:
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
     def objects(self):
+        """Every object but the bundles (bundles()), by key under the bucket, as text."""
         out = {}
         for dirpath, _, names in os.walk(self.root):
             for name in names:
                 full = os.path.join(dirpath, name)
+                if name.endswith(P.BUNDLE_SUFFIX):
+                    continue
                 with open(full) as handle:
                     out[os.path.relpath(full, os.path.join(self.root, BUCKET))] = handle.read()
         return out
@@ -737,6 +740,95 @@ class PublishTest(unittest.TestCase):
                 self.assertIsNone(pattern.match(good + "\n"))
         self.assertFalse(P.valid_bucket_and_build(BUCKET + "\n", "1790000000000000000"))
         self.assertFalse(P.valid_bucket_and_build(BUCKET, "1790000000000000000\n"))
+
+    def graded_alternate_slot_variant_message(self):
+        """One graded alternate, a slot to its key, a variant and a stored message, all on one call."""
+        a = "a" * 64
+        self.world.run("case-a", 1, "pass", ["t_11111111"])
+        self.world.request(worker("t_11111111"), fp(1), recorded=True, answer=a)
+        self.alternate(1, a)
+        self.cache_file(f"slots/{fp(10)}.json", json.dumps(fp(1)))
+        self.cache_file(f"variants/{fp(20)}/{'c' * 16}.json", "")
+        self.cache_file(f"messages/{'d' * 16}.json", json.dumps("text"))
+        self.write_logs()
+        return [f"alts/{fp(1)}-{a}.json", f"slots/{fp(10)}.json", f"variants/{fp(20)}-{'c' * 16}.json"]
+
+    def bundle_members(self, record):
+        """The bundle a record names, read from the bucket: member -> bytes."""
+        import tarfile
+        path = self.bucket.path(f"gs://{BUCKET}/replay-cache/bundles/1790000000000000000/{record['bundle']['name']}")
+        with open(path, "rb") as handle:
+            self.assertEqual(P.hashlib.sha256(handle.read()).hexdigest(), record["bundle"]["sha256"])
+        self.assertEqual(os.path.getsize(path), record["bundle"]["bytes"])
+        with tarfile.open(path, "r:gz") as archive:
+            return {m.name: archive.extractfile(m).read() for m in archive.getmembers()}
+
+    def test_a_call_bundles_the_served_objects_its_record_confirms_and_no_message(self):
+        served = self.graded_alternate_slot_variant_message()
+        self.publisher.publish(final=True)
+        record = self._records()[-1]
+        bundle = record["bundle"]
+        self.assertRegex(bundle["name"], P.BUNDLE_NAME_RE)
+        self.assertEqual(bundle["name"][len("bundle-"):-len(".tar.gz")],
+                         [n for n in self.bucket.objects() if "/publish-" in n][-1].rsplit("publish-")[1][:-5],
+                         "named by the record's own time")
+        expected = sorted(f"{VERSION}/{name}" for name in served)
+        self.assertEqual(bundle["members"], expected, "no stored message")
+        members = self.bundle_members(record)
+        self.assertEqual(sorted(members), expected)
+        objects = self.bucket.objects()
+        for name in served:
+            self.assertEqual(members[f"{VERSION}/{name}"].decode(), objects[f"replay-cache/{VERSION}/{name}"],
+                             "each member is the object that went up")
+        sizes = {o["name"]: o["bytes"] for o in record["objects"][VERSION]}
+        self.assertEqual({n: len(members[f"{VERSION}/{n}"]) for n in served}, {n: sizes[n] for n in served})
+
+    def test_a_bundle_is_written_once_under_bundles_never_under_builds(self):
+        self.graded_alternate_slot_variant_message()
+        self.publisher.publish(final=True)
+        [cmd] = [cmd for kind, cmd in self.bucket.calls if kind == "publish_bundle"]
+        self.assertIn("--no-clobber", cmd, "write-once: never replaces an object at its key")
+        self.assertEqual(cmd[-1], f"gs://{BUCKET}/replay-cache/bundles/1790000000000000000/"
+                                  f"{self._records()[-1]['bundle']['name']}",
+                         "a fetch from before bundles refuses any key under builds/ that is not a record")
+
+    def test_a_record_names_no_bundle_when_the_bundle_did_not_go_up(self):
+        self.graded_alternate_slot_variant_message()
+        self.bucket.fail_kinds = {"publish_bundle"}
+        self.publisher.publish(final=True)
+        record = self._records()[-1]
+        self.assertNotIn("bundle", record)
+        self.assertEqual(len(record["objects"][VERSION]), 4, "the objects are still confirmed one by one")
+
+    def test_a_call_that_confirms_only_messages_writes_no_bundle(self):
+        self.world.run("case-a", 1, "pass", ["t_11111111"])
+        self.cache_file(f"messages/{'d' * 16}.json", json.dumps("text"))
+        self.write_logs()
+        self.publisher.publish(final=True)
+        self.assertNotIn("bundle", self._records()[-1])
+        self.assertNotIn("publish_bundle", [kind for kind, _ in self.bucket.calls])
+
+    def test_objects_whose_record_failed_go_in_the_next_calls_bundle(self):
+        served = self.graded_alternate_slot_variant_message()
+        self.bucket.fail_kinds = {"publish_record"}
+        self.publisher.publish(final=False)
+        self.bucket.fail_kinds = set()
+        self.publisher.publish(final=True)
+        record = self._records()[-1]
+        self.assertEqual(record["bundle"]["members"], sorted(f"{VERSION}/{name}" for name in served))
+        self.assertEqual(sorted(self.bundle_members(record)), record["bundle"]["members"])
+
+    def test_a_file_copied_over_since_it_went_up_is_left_out_of_the_bundle(self):
+        served = self.graded_alternate_slot_variant_message()
+        self.bucket.fail_kinds = {"publish_record"}
+        self.publisher.publish(final=False)
+        self.bucket.fail_kinds = set()
+        # The slot's local copy now points elsewhere, at another size than the record gives.
+        self.cache_file(f"slots/{fp(10)}.json", json.dumps(fp(123456)) + " ")
+        self.publisher.publish(final=True)
+        members = self._records()[-1]["bundle"]["members"]
+        self.assertNotIn(f"{VERSION}/{served[1]}", members)
+        self.assertIn(f"{VERSION}/{served[0]}", members)
 
     def _records(self):
         out = []

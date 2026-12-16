@@ -60,6 +60,17 @@ two nights shows as a root one night has and the other lacks. The replay lane re
 exactly the answers recent nightlies produced, to weigh them, and to decide
 whether two nights may pool (fetch_cache.py), and to compare verdicts
 (lane_report.py).
+And gs://<bucket>/replay-cache/bundles/<build>/bundle-<ms>.tar.gz, one per
+record that confirms a served object, at the record's own time: a gzip-compressed
+tar of this night's copy of every answer, alternate, slot and variant the
+record confirms (stored messages stay single objects), each as
+`<version>/<object name>` at the size the record gives. The record names it
+under `bundle`, with its sha256, size and members; a bundle that fails to
+upload is left out of the record, and the fetch then downloads those objects
+one by one. One per call rather than one at the end, so a night the deadline
+cuts before its last call still has bundles for what it put up. Not under
+builds/: a fetch from before bundles refuses any key there that is not a
+record.
 
 Every object is written once (`gcloud storage cp --no-clobber`, and the
 recorder's grant cannot overwrite). An alternate's name is the hash of its
@@ -73,11 +84,14 @@ grades the case); the last call refuses what is still undecided.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -189,6 +203,33 @@ TEXT_ENCODING = "utf-8"
 UPLOAD_STAGING_PREFIX = "replay-cache-publish-"
 RECORD_STAGING_PREFIX = "replay-cache-record-"
 BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]\Z")
+# Each call's bundle: one gzip-compressed tar of the served objects its record
+# confirms, so a fetch downloads one object per call instead of one per answer
+# (fetch_cache.py). Under replay-cache/bundles/<build>/, never builds/: a fetch
+# from before bundles refuses any key under builds/ that is not a record.
+BUNDLES_DIR = "bundles"
+BUNDLE_PREFIX = "bundle-"
+BUNDLE_SUFFIX = ".tar.gz"
+BUNDLE_NAME_RE = re.compile(rf"^{re.escape(BUNDLE_PREFIX)}[0-9]{{1,16}}{re.escape(BUNDLE_SUFFIX)}\Z")
+# The kinds a bundle holds: what replay serves. Stored messages, read only to
+# diagnose a miss, stay single objects.
+BUNDLED_KINDS = (ANSWERS, ALTS, SLOTS, VARIANTS)
+# A member's name in the archive: `<normalizer version>/<object name>`.
+BUNDLE_MEMBER_SEPARATOR = "/"
+# The record's RECORD_BUNDLE: the archive's base name, its sha256 (hex) and
+# size, and its members by name. Left out when the call bundled nothing or the
+# bundle did not upload.
+RECORD_BUNDLE = "bundle"
+BUNDLE_NAME = "name"
+BUNDLE_SHA256 = "sha256"
+BUNDLE_BYTES = "bytes"
+BUNDLE_MEMBERS = "members"
+SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+BUNDLE_COMPRESS_LEVEL = 9
+# Every member's header is the same apart from its name and size, so a bundle's bytes depend on its content alone.
+BUNDLE_MEMBER_MODE = 0o644
+BUNDLE_MTIME = 0
+HASH_CHUNK_BYTES = 1024 * 1024
 
 # Why an answer was not uploaded, beside run_attribution's decisions.
 NO_RECORDING_LINE = "no_recording_line"
@@ -200,6 +241,44 @@ Run = Callable[..., Optional[subprocess.CompletedProcess]]
 
 def cache_prefix(bucket: str, version: str) -> str:
     return f"gs://{bucket}/{CACHE_ROOT}/{version}"
+
+
+def bundle_member(version: str, name: str) -> str:
+    """A bundled object's member name: its version, then its object name."""
+    return f"{version}{BUNDLE_MEMBER_SEPARATOR}{name}"
+
+
+def write_bundle(path: str, members: Sequence[Tuple[str, str, int]]) -> List[str]:
+    """Write a bundle of (member name, local path, size) to `path`; returns the members written.
+
+    A file that is gone, or no longer the size its record gives (copied over
+    since it went up), is left out, so every member is what the record
+    describes; the fetch downloads one left out on its own.
+    """
+    written: List[str] = []
+    with open(path, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=BUNDLE_COMPRESS_LEVEL,
+                                                mtime=BUNDLE_MTIME) as packed, \
+            tarfile.open(fileobj=packed, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        for member, local, size in sorted(members):
+            try:
+                with open(local, "rb") as handle:
+                    if os.fstat(handle.fileno()).st_size != size:
+                        continue
+                    info = tarfile.TarInfo(member)
+                    info.size, info.mode, info.mtime = size, BUNDLE_MEMBER_MODE, BUNDLE_MTIME
+                    archive.addfile(info, handle)
+            except OSError:
+                continue
+            written.append(member)
+    return written
+
+
+def file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(HASH_CHUNK_BYTES), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def object_name(sub: str, rel: str) -> Optional[str]:
@@ -476,6 +555,8 @@ class Publisher:
         self.recorded_runs: Optional[Tuple[Tuple[str, str], ...]] = None
         # Names confirmed in the bucket whose record did not upload yet.
         self.unrecorded: Dict[str, Dict[str, Dict[str, object]]] = {}
+        # (version, object name) -> the local file that went up, for the bundle of the record that confirms it.
+        self.local: Dict[Tuple[str, str], str] = {}
         self.totals: Dict[str, int] = {}
 
     def _upload(self, version: str, sub: str, items: Dict[str, str]) -> List[str]:
@@ -504,8 +585,10 @@ class Publisher:
             return
         stage = tempfile.mkdtemp(prefix=RECORD_STAGING_PREFIX)
         try:
-            name = f"{PUBLISH_RECORD_PREFIX}{int(self.clock() * MS_PER_SECOND)}{JSON_SUFFIX}"
+            ms = int(self.clock() * MS_PER_SECOND)
+            name = f"{PUBLISH_RECORD_PREFIX}{ms}{JSON_SUFFIX}"
             path = os.path.join(stage, name)
+            bundle = self._bundle(confirmed, ms, stage)
             with open(path, "w", encoding=TEXT_ENCODING) as handle:
                 json.dump({
                     RECORD_BUILD: self.build, RECORD_FINAL: final, RECORD_JOB: self.job,
@@ -517,6 +600,7 @@ class Publisher:
                     RECORD_PRODUCED: {version: produced(objects) for version, objects in confirmed.items()},
                     RECORD_PRODUCED_COUNTS: self._produced_counts(selection),
                     RECORD_ROOT_COUNTS: self._root_counts(selection),
+                    **({RECORD_BUNDLE: bundle} if bundle else {}),
                 }, handle, sort_keys=True)
             dest = f"gs://{self.bucket}/{CACHE_ROOT}/{BUILDS_DIR}/{self.build}/{name}"
             if self.run("publish_record", ["gcloud", "storage", "cp", "--no-clobber", path, dest],
@@ -528,6 +612,36 @@ class Publisher:
                     self.unrecorded.setdefault(version, {}).update(objects)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
+
+    def _bundle(self, confirmed: Dict[str, Dict[str, Dict[str, object]]], ms: int,
+                stage: str) -> Optional[Dict[str, object]]:
+        """Upload, write-once, this call's bundle of the served objects its record confirms (BUNDLED_KINDS).
+
+        Every confirmed object goes in, one an earlier night wrote first
+        included, as this night's copy at the size the record gives. Returns
+        RECORD_BUNDLE, or None when nothing was bundled or the upload failed:
+        the fetch then downloads those objects one by one.
+        """
+        members = [(bundle_member(version, name), self.local[(version, name)], int(described[OBJECT_BYTES]))
+                   for version, objects in sorted(confirmed.items()) for name, described in sorted(objects.items())
+                   if name.partition("/")[0] in BUNDLED_KINDS and (version, name) in self.local]
+        if not members:
+            return None
+        name = f"{BUNDLE_PREFIX}{ms}{BUNDLE_SUFFIX}"
+        path = os.path.join(stage, name)
+        try:
+            written = write_bundle(path, members)
+            if not written:
+                return None
+            bundle = {BUNDLE_NAME: name, BUNDLE_SHA256: file_sha256(path), BUNDLE_BYTES: os.path.getsize(path),
+                      BUNDLE_MEMBERS: written}
+        except OSError:
+            return None
+        dest = f"gs://{self.bucket}/{CACHE_ROOT}/{BUNDLES_DIR}/{self.build}/{name}"
+        if self.run("publish_bundle", ["gcloud", "storage", "cp", "--no-clobber", path, dest],
+                    GCLOUD_TIMEOUT_SECONDS, env=self.env) is None:
+            return None
+        return bundle
 
     def _produced_counts(self, selection: Selection) -> Dict[str, Dict[str, Dict[str, int]]]:
         """RECORD_PRODUCED_COUNTS: this call's count of every alternate this build has confirmed in the bucket."""
@@ -570,6 +684,7 @@ class Publisher:
                 targets = selection.slot_targets.get(version, {})
                 for name in done:
                     self.state.add_done(version, name)
+                    self.local[(version, name)] = items[name]
                     described: Dict[str, object] = {OBJECT_NAME: name, OBJECT_BYTES: _size(items[name])}
                     if sub == SLOTS:
                         described[OBJECT_TARGET] = targets.get(name, "")
