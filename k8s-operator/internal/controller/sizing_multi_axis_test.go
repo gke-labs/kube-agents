@@ -706,3 +706,112 @@ func TestSizingSameTierAutopilotUpgradeQuotaPreflight(t *testing.T) {
 		})
 	}
 }
+
+func TestSameTierAutopilotUpgradePreflightWhenDesiredDiffers(t *testing.T) {
+	t.Parallel()
+
+	// Autopilot install latched at medium with 30 clusters (floor desires fleet)
+	// and only 1Gi of free memory quota. Pre-upgrade gateway/shell pods read as
+	// unsettled so the step-up to fleet is held; the desired != running branch
+	// must still run the same-tier Autopilot upgrade preflight and keep the
+	// pre-upgrade requests until quota headroom is raised.
+	agent := sizingAgent(sizingProfileAuto, sizingProfileMedium, nil, nil)
+	agent.Namespace = "default"
+	agent.Name = "upgrade-desired-differs"
+	agent.UID = "uid-upgrade-desired-differs"
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{
+		Experimental: &agentv1alpha1.ExperimentalSpec{
+			ShellSandbox: &agentv1alpha1.ShellSandboxSpec{Enabled: ptr.To(true)},
+		},
+	}
+	agent.Status.Usage.ClustersRegistered = ptr.To(int64(30))
+
+	gw := buildDeployment(agent, "cfg", "fb", "set", "pol", nil, renderOptions{autopilot: false})
+	sh := buildShellSandboxStatefulSetFor(agent, shellSandboxAuthorizedKeysSecretName(agent), credentialProxySandboxURL(agent), "set", false)
+
+	quota := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "ns-quota", Namespace: agent.Namespace},
+		Spec: corev1.ResourceQuotaSpec{
+			Hard: corev1.ResourceList{
+				corev1.ResourceRequestsMemory: resource.MustParse("5Gi"),
+			},
+		},
+		Status: corev1.ResourceQuotaStatus{
+			Used: corev1.ResourceList{
+				corev1.ResourceRequestsMemory: resource.MustParse("4Gi"),
+			},
+		},
+	}
+
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(agent, gw, sh, quota).
+		WithStatusSubresource(agent).
+		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
+		Build()
+	r := &PlatformAgentReconciler{
+		Client:            cl,
+		APIReader:         cl,
+		Scheme:            scheme,
+		autopilot:         true,
+		autopilotResolved: true,
+	}
+
+	if err := r.resolveSizingTier(context.Background(), agent); err != nil {
+		t.Fatalf("resolveSizingTier (desired=fleet, tight quota): %v", err)
+	}
+	if agent.Status.EffectiveSizingTier != sizingProfileMedium {
+		t.Fatalf("EffectiveSizingTier = %q, want %q", agent.Status.EffectiveSizingTier, sizingProfileMedium)
+	}
+	cond := meta.FindStatusCondition(agent.Status.Conditions, sizingCappedByQuotaConditionType)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != sizingCappedByQuotaReason {
+		t.Fatalf("SizingCappedByQuota = %+v, want True (%s)", cond, sizingCappedByQuotaReason)
+	}
+	if !r.isSizingUpgradeHeld(agent) {
+		t.Fatalf("isSizingUpgradeHeld = false, want true while quota is short and desired != running")
+	}
+
+	if err := r.reconcileWorkload(context.Background(), agent, "cfg", "fb", "set", "pol", nil, "", true); err != nil {
+		t.Fatalf("reconcileWorkload (held): %v", err)
+	}
+	if err := r.reconcileShellSandbox(context.Background(), agent, "set"); err != nil {
+		t.Fatalf("reconcileShellSandbox (held): %v", err)
+	}
+	gotGW := &appsv1.Deployment{}
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(gw), gotGW); err != nil {
+		t.Fatalf("get gateway: %v", err)
+	}
+	assertQuantity(t, sizedContainer(gotGW.Spec.Template, agentAPIAuthContainerName).Resources.Requests, corev1.ResourceMemory, agentAPIAuthMemoryRequest)
+	gotSH := &appsv1.StatefulSet{}
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(sh), gotSH); err != nil {
+		t.Fatalf("get shell: %v", err)
+	}
+	assertQuantity(t, sizedContainer(gotSH.Spec.Template, shellSandboxContainerName).Resources.Requests, corev1.ResourceMemory, shellSandboxMemoryRequest)
+
+	// Raising quota releases the same-tier upgrade hold so medium pods can roll to Autopilot medium requests.
+	quota.Spec.Hard[corev1.ResourceRequestsMemory] = resource.MustParse("16Gi")
+	if err := cl.Update(context.Background(), quota); err != nil {
+		t.Fatalf("update quota: %v", err)
+	}
+	if err := r.resolveSizingTier(context.Background(), agent); err != nil {
+		t.Fatalf("resolveSizingTier (desired=fleet, raised quota): %v", err)
+	}
+	if r.isSizingUpgradeHeld(agent) {
+		t.Fatalf("isSizingUpgradeHeld = true after raising quota, want false")
+	}
+	if err := r.reconcileWorkload(context.Background(), agent, "cfg", "fb", "set", "pol", nil, "", true); err != nil {
+		t.Fatalf("reconcileWorkload (released): %v", err)
+	}
+	if err := r.reconcileShellSandbox(context.Background(), agent, "set"); err != nil {
+		t.Fatalf("reconcileShellSandbox (released): %v", err)
+	}
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(gw), gotGW); err != nil {
+		t.Fatalf("get gateway after release: %v", err)
+	}
+	assertQuantity(t, sizedContainer(gotGW.Spec.Template, agentAPIAuthContainerName).Resources.Requests, corev1.ResourceMemory, agentAPIAuthMediumAutopilotMemoryRequest)
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(sh), gotSH); err != nil {
+		t.Fatalf("get shell after release: %v", err)
+	}
+	assertQuantity(t, sizedContainer(gotSH.Spec.Template, shellSandboxContainerName).Resources.Requests, corev1.ResourceMemory, shellSandboxMediumAutopilotMemoryRequest)
+}
