@@ -1,0 +1,62 @@
+{
+  "tiers": [
+    {
+      "name": "auditor",
+      "hash": "sha256:60dc61b2522979df58ed3184e444b9c1f4e70cd23ac5eb51b369fb146415b932",
+      "kubernetes": {
+        "rules": [
+          {
+            "apiGroups": [
+              "rbac.authorization.k8s.io"
+            ],
+            "resources": [
+              "roles"
+            ],
+            "resourceNames": [
+              "a",
+              "b"
+            ],
+            "verbs": [
+              "get"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sre",
+      "hash": "sha256:a5566a2090a87c1cb16fd5a3a972ca7ab51188343bc2c46fcb8af01a48ccfb34",
+      "kubernetes": {
+        "rules": [
+          {
+            "apiGroups": [
+              "",
+              "apps"
+            ],
+            "resources": [
+              "deployments",
+              "pods",
+              "pods/log"
+            ],
+            "verbs": [
+              "get",
+              "list"
+            ]
+          },
+          {
+            "apiGroups": [
+              ""
+            ],
+            "resources": [
+              "events"
+            ],
+            "verbs": [
+              "list",
+              "watch"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

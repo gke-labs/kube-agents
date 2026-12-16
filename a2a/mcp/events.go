@@ -186,8 +186,9 @@ const maxChildLineDepth = 8
 // (#9081): a line or notice past maxStatusTextRunes is cut, and past the
 // count the least recently written notice goes, and for lines the order
 // keepLineLocked gives (a line moved past waiting, then a delegated child's,
-// then any, with a child's line that another names as its parent passed over
-// while another of the same kind remains). Across every conversation they hold at most
+// then any; among child lines, one that another names as its parent, and
+// the children of a kept child line, are passed over while another child's
+// line can go). Across every conversation they hold at most
 // maxStatusBytesTotal; past it a new one isn't kept.
 const (
 	maxStatusLines     = 32
@@ -530,7 +531,9 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 // maxStatusLines one line other than sl goes, the least recently written of
 // the first kind present: a line an edit moved past waiting that isn't a
 // child's line some kept line names as its parent; a child's line no kept
-// line names as its parent; any child's line; any line. Past
+// line names as its parent, whose own parent isn't a kept child's line; a
+// child's line no kept line names as its parent; any child's line; any
+// line. Past
 // maxStatusBytesTotal sl isn't kept.
 func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	size := statusSize(sl)
@@ -546,8 +549,9 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 		// (working or done) goes first, unless it's a child's line another
 		// kept line names as its parent. Then the least recently written
 		// child's line no kept line names as its parent, so delegated
-		// children's lines never push out a turn's own; then any child's
-		// line; then the least recently written line. sl itself, the
+		// children's lines never push out a turn's own, first among those
+		// whose parent isn't a kept child's line; then any child's line;
+		// then the least recently written line. sl itself, the
 		// last, is never the one: a new line in a full log would otherwise
 		// go as it arrives. A line no edit has rewritten yet isn't settled:
 		// its waiting edit may be coming, and an edit to a dropped line is
@@ -562,7 +566,16 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 		isParent := func(sl statusLine) bool {
 			return sl.child && slices.ContainsFunc(l.lines, func(c statusLine) bool { return c.parent == sl.taskID })
 		}
+		// Every child's parent line is passed over above, kept for its child,
+		// so that child is passed over too while another child's line can go:
+		// dropping it would keep the parent for nothing (#9771).
+		underKeptParent := func(sl statusLine) bool {
+			return sl.parent != "" && slices.ContainsFunc(l.lines, func(p statusLine) bool { return p.child && p.taskID == sl.parent })
+		}
 		at := slices.IndexFunc(older, func(sl statusLine) bool { return sl.edited && !waitingLine(sl.text) && !isParent(sl) })
+		if at < 0 {
+			at = slices.IndexFunc(older, func(sl statusLine) bool { return sl.child && !isParent(sl) && !underKeptParent(sl) })
+		}
 		if at < 0 {
 			at = slices.IndexFunc(older, func(sl statusLine) bool { return sl.child && !isParent(sl) })
 		}

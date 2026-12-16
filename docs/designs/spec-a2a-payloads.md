@@ -1027,7 +1027,7 @@ credential (`requester` and `interactive`, no target, permit, trigger or schedul
 the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
 mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
 requester's tier when it is minted (at submission, or at the pod's ask below), and the session pod and the UID the API server gives it at that
-moment. The tier is the turn's own author's (`tierOf`): the claim the credential broker and kube-proxy will select the tier's ServiceAccount from once tiers have their own identities (#9489). With that switch on (`A2A_TIER_IDENTITY=true`), a session thread runs at one tier, as a profile task's does: a turn by a person at a different tier from the thread's other authors is refused before it is minted, with the profile rule's notice (#9519). It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
+moment. The tier is the turn's own author's (`tierOf`): the claim the credential broker and kube-proxy will select the tier's ServiceAccount from once tiers have their own identities (#9489). With that switch on (`A2A_TIER_IDENTITY=true`), a session thread runs at one tier, as a profile task's does: a turn by a person at a different tier from the thread's other authors is refused before it is minted, with the profile rule's notice (#9519). A reused session pod keeps its earlier turns' working state, so it takes a turn only at the tier its incarnation is stamped with. A turn at any other tier, or on an incarnation with no stamp, starts a fresh pod. So does a turn without a session turn credential on a tier's pod, or a tier's turn on a pod such a turn used. A wake keeps its parent turn's stamp (#9693). It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
 skew, capped at the credential lifetime ceiling (`A2A_TASK_CREDENTIAL_MAX_LIFETIME`, which the
 operator renders on the gateway beside the seed). It goes only on a person's own turn: no role
 (never a child or a wake), no `via`, not below a scheduled run, from a door a person speaks through
@@ -1136,7 +1136,11 @@ can't be read, gets an empty page with a known `count` of 0.
   reports it as `ScopeClustersListed=False/TooLarge`, and the gateway logs it once per document. The
   map's entries are read one by one, as the publisher reads a previous document's: an entry that
   isn't whole (an `at` not in the publisher's time format, a pair that isn't two strings) is left
-  out, and its project reads as one no probe has listed.
+  out, and its project reads as one no probe has listed. Since #9662 the map is read from the
+  cluster listings' own ConfigMap (`A2A_SCOPE_CLUSTERS_CONFIGMAP`) when the document's `clustersRef`
+  names it for this run and the gzip bytes' sha256 matches. A listing the gateway can't read, can't
+  trust or isn't allowed to read falls back to the document's own map, and is logged once per
+  document.
 - `unlistedProjects` names the projects in scope whose clusters no map entry carries, "listed
   elsewhere": a member no probe has listed yet, and, from a publisher that predates #7107, an
   explicitly declared project and the management project, which it never probes (from #7107 the

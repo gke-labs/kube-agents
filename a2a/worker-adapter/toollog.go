@@ -3,7 +3,8 @@ package workeradapter
 // The per-tool log line of a profile task: one line on the adapter's log when
 // a tool call starts and one when its result is in, with the task, the
 // harness's id for the call, the tool's name, the status and, on the second,
-// the time between the two as the adapter measured it. A call of the
+// the time between the two as the adapter measured it. Both carry the label
+// reportedBy: worker. A call of the
 // harness's skill tool also names its skill. A failed read_file call's second
 // line also names the path it asked for and why it failed, as the harness
 // classed it (#9028). The path is bounded to the persona's and the
@@ -41,10 +42,9 @@ const (
 	toolStatusOK      = "ok"
 	toolStatusError   = "error"
 
-	// The lines' keys. The task key is the one the adapter's other lines
-	// use, and the call key the one the refused-call line uses
-	// (refusal_log.go).
-	toolLineTaskKey     = "task"
+	// The lines' keys. The task keys are not among them: the lines get them
+	// from the task's logger (tasklog.go). The call key is the one the
+	// refused-call line uses (refusal_log.go).
 	toolLineCallKey     = "call"
 	toolLineToolKey     = "tool"
 	toolLineStatusKey   = "status"
@@ -53,6 +53,10 @@ const (
 	// A failed read_file call's keys (#9028).
 	toolLinePathKey       = "path"
 	toolLineErrorClassKey = "errorClass"
+	// The label of both lines: the line is the worker's own word. No reader
+	// may trust it, and no alert and no gate reads it.
+	toolLineReportedByKey    = "reportedBy"
+	toolLineReportedByWorker = "worker"
 
 	// toolLineOtherSkill is the skill key's value for a skill call that
 	// names no skill of the task's persona, so the key holds no free text.
@@ -86,7 +90,6 @@ const toolLineOtherPath = "other"
 // It is used from the adapter's event loop only.
 type toolLog struct {
 	log    *slog.Logger
-	task   string
 	skills map[string]bool
 	roots  []string
 	// workdir is what a relative path is read against: PathRoots' first, or
@@ -107,8 +110,9 @@ type openToolCall struct {
 	started time.Time
 }
 
-// newToolLog is the per-tool log of task, or nil when lines is nil.
-func newToolLog(log *slog.Logger, task string, lines *ToolLines) *toolLog {
+// newToolLog is the per-tool log of the task whose logger log is, or nil
+// when lines is nil.
+func newToolLog(log *slog.Logger, lines *ToolLines) *toolLog {
 	if lines == nil {
 		return nil
 	}
@@ -128,7 +132,7 @@ func newToolLog(log *slog.Logger, task string, lines *ToolLines) *toolLog {
 			workdir = filepath.Clean(root)
 		}
 	}
-	return &toolLog{log: log, task: task, skills: skills, roots: roots, workdir: workdir, open: map[string]openToolCall{}}
+	return &toolLog{log: log, skills: skills, roots: roots, workdir: workdir, open: map[string]openToolCall{}}
 }
 
 // started writes the first line of a tool call (EventActivity) and keeps the
@@ -252,9 +256,9 @@ func logSafe(s string) string {
 }
 
 func (l *toolLog) attrs(id string, call openToolCall, status string) []any {
-	attrs := []any{toolLineTaskKey, l.task, toolLineCallKey, id, toolLineToolKey, call.tool, toolLineStatusKey, status}
+	attrs := []any{toolLineCallKey, id, toolLineToolKey, call.tool, toolLineStatusKey, status}
 	if call.skill != "" {
 		attrs = append(attrs, toolLineSkillKey, call.skill)
 	}
-	return attrs
+	return append(attrs, toolLineReportedByKey, toolLineReportedByWorker)
 }

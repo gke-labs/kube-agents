@@ -399,7 +399,7 @@ turn as on a child: the line is closed in place to "⚠️ **didn't start** — 
 didn't start on this in 10 minutes; ask again to start a new request" instead of the grace's
 separate post, so no ⏳ is left on a line nothing will move. The relay marks the record
 (`waitingNoticeAt`) when it puts a hold notice on the line, so the close finds it. The closed
-line doesn't name the task, as the post did; the gateway's log line at the grace does (`taskId`).
+line doesn't name the task, as the post did; the gateway's log line at the grace does (`task`).
 No notice promises a start the grace may cut off: the hold notice says, by the agent's name,
 that it is busy with other requests or isn't starting new work right now. A child first seen past the grace, after an outage, gets
 no notice and the grace's post as before. The grace itself, its marker and its release are
@@ -935,7 +935,7 @@ leaves the record as it was:
    the dispatcher as its delegate, because the dispatcher is the one verifier caller for a
    profile task. The tier is the authors' (the requester, the thread's writers and the task's
    steer authors), each mapped by the PlatformAgent's `spec.tiers.membership` or else `read`;
-   authors at different tiers are refused (with `A2A_TIER_IDENTITY=true`, a session turn too, #9519), and so is a tier that isn't loaded and interactive,
+   authors at different tiers are refused (with `A2A_TIER_IDENTITY=true`, a session turn too, #9519, and a session pod is reused only at the tier its turns ran at, #9693), and so is a tier that isn't loaded and interactive,
    or one wider than the gateway's own authority tier besides `profile.run` (#3659). The
    console is `read`, and a requester with no identity is refused. The one path that mints
    `unattended` is the trigger ingress (`trigger_ingress.go`, scheduling-on-profiles.md §3), which
@@ -1027,11 +1027,12 @@ pinned to it: its tier, its `unattended` listing and its allow-lists) wait for t
 still refuses there. A scheduled run of a delegating profile carries the list too, built
 the same way when the trigger ingress submits it. Beside the list, under the same gate, rides the
 `scopeClusters` part (`spec-a2a-payloads.md`): one page of the clusters a `cluster` child would be
-accepted for, from the resolved scope's `clusters` map, each held to the delegation's own scope check
+accepted for, from the resolved scope's cluster listings (the listing ConfigMap its `clustersRef` points to,
+`A2A_SCOPE_CLUSTERS_CONFIGMAP`, when its digest matches, else the document's own `clusters` map), each held to the delegation's own scope check
 and the parent's scope (a profile's tiers and pins are left to the delegation), with the count, a
 reserved empty cursor, the projects in scope whose clusters are listed elsewhere (explicit and
 management projects, members not yet listed), and `unknown` with `truncated` when the document
-isn't `ok` or carries no map (dropped for its 900 KiB budget, or absent), or when the scope draws no boundary. The
+isn't `ok` or neither source has a listing (the map dropped for its 900 KiB budget and no usable listing ConfigMap, or absent), or when the scope draws no boundary. The
 delegate tool names the page once in its own description when an agent on the list takes a cluster. Any other profile submission is unchanged. The
 tool offers `parameters`, a map of names to values, and the adapter holds a call's set only to the
 bounds every reader holds it to. The gateway holds the names to the resolved profile's card, on a
@@ -1104,7 +1105,9 @@ died), the pod was spawned without the flag (an older gateway's, which exits aft
 one-shot Delegate's off the session route), a stopped task is still finishing on it, its last task
 never started, its lifetime has no room left for a whole task, it runs another harness than the
 gateway's (its `a2a.kubeagents.dev/session-harness` stamp; a pod with none counts as
-`claude-code`), or the read that checks all this fails. The old pod is retired as before. `A2A_SESSION_REUSE=false` on the gateway turns reuse off,
+`claude-code`), the read that checks all this fails, or, with `A2A_TIER_IDENTITY=true`, the turn
+would run at another tier than the one the pod's turns ran at, or the pod has no such stamp (#9693).
+The old pod is retired as before. `A2A_SESSION_REUSE=false` on the gateway turns reuse off,
 for running pods too, and every turn spawns.
 
 The session pod's harness follows the PlatformAgent's `spec.harness.sessionWorker.type`. The

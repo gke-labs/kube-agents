@@ -73,7 +73,8 @@ func TestTheProjectPlannerPersonaCopiesMatchTheirSources(t *testing.T) {
 
 // The instructions keep the rules the profile's answers depend on: read-only,
 // a citation for every finding, quoted text as data, and the bound stated as
-// what the install can see rather than what the asker can.
+// what the install can see rather than what the asker can, and a finding
+// held to the thing the question names (#9626).
 func TestTheProjectPlannerPersonaKeepsItsRules(t *testing.T) {
 	p := load(t, projectPlannerPersonaDir)
 	for _, rule := range []string{
@@ -85,6 +86,7 @@ func TestTheProjectPlannerPersonaKeepsItsRules(t *testing.T) {
 		"what you didn't check",
 		"**Your reply is the answer and nothing else.** Work silently",
 		"Never name a record or item you left out",
+		"When the question names a workload, a record or item about a different workload is not a finding",
 	} {
 		if !strings.Contains(p.Instructions, rule) {
 			t.Errorf("instructions no longer say %q", rule)
