@@ -1098,6 +1098,17 @@ MUTATIONS: list[Mutation] = [
         "chooses what goes to the GraphQL endpoint under the install's credential",
     ),
     Mutation(
+        "A3-no-merge-sender-a-github-graphql-document-that-is-no-constant",
+        "agents/platform/scripts/providers/github/forge.py",
+        ('            body={"query": MERGE_QUEUE_QUERY, "variables": {"owner": owner, "name": name, "number": number}},\n',
+         '            body={"query": getattr(self, "merge_queue_query", MERGE_QUEUE_QUERY), "variables": {"owner": owner, "name": name, "number": number}},\n'),
+        "test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review",
+        "let an attribute of the forge replace the document of the merge-queue "
+        "read on GitHub, so that an install can ask for one more field. The "
+        "text that goes to the GraphQL endpoint under the install's credential "
+        "is then no longer the one that the row pins",
+    ),
+    Mutation(
         "A3-task-credential-key-untrusted",
         "agents/platform/scripts/task_credential.py",
         ("    public = keys.get(issuer)\n",

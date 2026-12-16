@@ -77,8 +77,8 @@ GRAPHQL_ERRORS_KEY = "errors"
 GRAPHQL_REPOSITORY_KEY = "repository"
 GRAPHQL_PULL_REQUEST_KEY = "pullRequest"
 GRAPHQL_NUMBER_KEY = "number"
-#: The field that says if a pull request is in the merge queue: a boolean that
-#: is never `null` in GitHub's schema.
+#: The field that says if a pull request is in the merge queue: `Boolean!` in
+#: GitHub's GraphQL schema, a boolean that is never `null`.
 IN_MERGE_QUEUE_FIELD = "isInMergeQueue"
 
 
@@ -438,7 +438,7 @@ def strict_review_approves(node: Any) -> bool:
 def strict_merge_queue(answer: Any, number: int) -> bool:
     """Whether pull request `number` is in the merge queue, from the GraphQL answer.
 
-    The answer is the whole body of the request: `data`, then `repository`,
+    The answer is the whole body that GitHub returns: `data`, then `repository`,
     then `pullRequest`, with the number that was asked and the field
     `isInMergeQueue`. It raises for each other form: a body or a level that is
     no object, a key `errors` (GitHub did not run the whole request), a pull

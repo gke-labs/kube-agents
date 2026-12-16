@@ -78,8 +78,9 @@ ways and never regenerated wholesale:
   and no auto-merge request, `reviews-page-1.json` is its reviews, one
   approval, and `merge-queue.json` is the answer of the GraphQL endpoint to
   the merge-queue query, for a pull request that is not in the queue. They are
-  in a subfolder, one file for each call, and
-  `test_providers_github_forge_answers.py` loads them by path.
+  in a subfolder because the read is no verb: the tests replay each file at
+  the top of this folder through the verb of its name.
+  `test_providers_github_forge_answers.py` loads the three files by path.
 - **Invented values in these four.** Beside the redaction above, the numbers,
   titles, branch names, commit ids and times of the four files are replaced
   with invented values.

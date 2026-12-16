@@ -179,8 +179,9 @@ UNREAD_PROPOSAL = "the proposal"
 UNREAD_REVIEWS = "the reviews of a proposal"
 UNREAD_REVIEWS_CUT = "the whole list of the reviews of a proposal"
 UNREAD_MERGE_QUEUE = translate.UNREAD_MERGE_QUEUE
-# The one GraphQL document of this adapter: whether one pull request is in
-# GitHub's merge queue. The REST API has no read of this state. The text is
+# The one GraphQL document of this module: whether one pull request is in
+# GitHub's merge queue. It is a GraphQL read because GitHub's REST API
+# description has no path that reads this state. The text is
 # fixed: a call gives the owner, the name and the number as variables and no
 # part of the document. It asks the number back, so that the answer can be
 # held to the pull request that was asked for.
@@ -1471,7 +1472,8 @@ class GitHubForge(Forge):
         """Whether a pull request is in GitHub's merge queue.
 
         One GraphQL query with a fixed text, `MERGE_QUEUE_QUERY`: the one
-        GraphQL read of this adapter. It is a POST to the route `graphql`,
+        GraphQL call that this adapter makes through `api`. It is a POST to
+        the route `graphql`,
         and it changes nothing on GitHub. The answer is read strictly
         (`translate.strict_merge_queue`). On a GitHub Enterprise Server host
         the read is not built: it raises and makes no call. No state is a
