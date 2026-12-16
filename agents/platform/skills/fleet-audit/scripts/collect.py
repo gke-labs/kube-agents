@@ -9877,6 +9877,23 @@ _IMPACT_HOST_NETWORK = (
     "recourse. It also reaches every node-local listener bound to 127.0.0.1, "
     "including ones whose owners took loopback for an isolation boundary."
 )
+# GKE documents that Workload Identity Federation does not apply to pods on the
+# host network: their metadata requests go to the Compute Engine metadata server,
+# not gke-metadata-server, which attributes identity by pod IP. Published only
+# when the cluster has a workload pool; without one every pod already holds the
+# node's identity and `workload-identity-off` says so.
+_IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY = (
+    "On this Workload Identity cluster it also steps outside the per-pod "
+    "identity boundary: a host-networked pod's metadata requests reach the "
+    "Compute Engine metadata server rather than gke-metadata-server, so it "
+    "receives the node service account's credentials and every project role "
+    "that account holds, not its own ServiceAccount's Workload Identity binding."
+)
+
+
+def _workload_pool(context: dict) -> str:
+    describe = context.get("cluster_describe") or {}
+    return ((describe.get("workloadIdentityConfig") or {}).get("workloadPool") or "").strip()
 
 
 def check_host_namespace(workload: dict, context: dict) -> dict | None:
@@ -9897,6 +9914,7 @@ def check_host_namespace(workload: dict, context: dict) -> dict | None:
             (host_pid, _IMPACT_HOST_PID),
             (host_ipc, _IMPACT_HOST_IPC),
             (host_net, _IMPACT_HOST_NETWORK),
+            (host_net and _workload_pool(context), _IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY),
         )
         if flag
     ]

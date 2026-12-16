@@ -8906,6 +8906,36 @@ class TestHostNamespace(unittest.TestCase):
         hit = collect.check_host_namespace(self.ds(True, host_port=443), context_of())
         self.assertEqual(hit["impact"], collect._IMPACT_HOST_NETWORK)
 
+    def wi_context(self, pool="proj.svc.id.goog"):
+        return context_of(cluster_describe={"workloadIdentityConfig": {"workloadPool": pool}})
+
+    def test_hostnetwork_on_a_workload_identity_cluster_adds_the_identity_clause(self):
+        hit = collect.check_host_namespace(self.wl(hostNetwork=True), self.wi_context())
+        self.assertEqual(
+            hit["impact"],
+            f"{collect._IMPACT_HOST_NETWORK} {collect._IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY}",
+        )
+        self.assertEqual(hit["severity"], "major")
+
+    def test_the_identity_clause_needs_a_workload_pool(self):
+        # Without a pool every pod already holds the node's identity, which
+        # workload-identity-off reports; an empty or whitespace pool is no pool.
+        for ctx in (context_of(), context_of(cluster_describe={}), self.wi_context(pool=" ")):
+            with self.subTest(ctx=ctx.get("cluster_describe")):
+                hit = collect.check_host_namespace(self.wl(hostNetwork=True), ctx)
+                self.assertEqual(hit["impact"], collect._IMPACT_HOST_NETWORK)
+
+    def test_the_identity_clause_needs_hostnetwork(self):
+        for flag in ("hostPID", "hostIPC"):
+            with self.subTest(flag=flag):
+                hit = collect.check_host_namespace(self.wl(**{flag: True}), self.wi_context())
+                self.assertNotIn(collect._IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY, hit["impact"])
+
+    def test_the_downgraded_daemonset_on_a_workload_identity_cluster_carries_both_clauses(self):
+        hit = collect.check_host_namespace(self.ds(True, host_port=443), self.wi_context())
+        self.assertEqual(hit["severity"], "minor")
+        self.assertTrue(hit["impact"].endswith(collect._IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY))
+
 
 class TestHostpathMount(unittest.TestCase):
     def wl(self, path, ro, mount_name="hostvol"):
