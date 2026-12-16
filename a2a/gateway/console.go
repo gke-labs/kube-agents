@@ -876,7 +876,12 @@ func (a *ConsoleAdapter) PostRefusal(conversation, text, replySubject, inReplyTo
 		return "", fmt.Errorf("console adapter: malformed conversation id %q", conversation)
 	}
 	id := a.mintID()
-	data, err := json.Marshal(ConsoleOutFrame{MessageID: id, Text: text, Kind: consoleFrameKindRefused, InReplyTo: inReplyTo})
+	// .out's copy names no frame: anyone with the conversation's token can
+	// send a frame with any id, the owner's included, and have it refused,
+	// so a frame there naming an id would let them end the owner's turn for
+	// a client reading .out. The frame's own reply subject, which only its
+	// sender reads, gets the id.
+	data, err := json.Marshal(ConsoleOutFrame{MessageID: id, Text: text, Kind: consoleFrameKindRefused})
 	if err != nil {
 		return "", err
 	}
@@ -884,7 +889,11 @@ func (a *ConsoleAdapter) PostRefusal(conversation, text, replySubject, inReplyTo
 		return "", err
 	}
 	if lib.ValidConsoleTurnReplySubject(replySubject) {
-		if err := a.nc.Publish(replySubject, data); err != nil {
+		named, err := json.Marshal(ConsoleOutFrame{MessageID: id, Text: text, Kind: consoleFrameKindRefused, InReplyTo: inReplyTo})
+		if err != nil {
+			return "", err
+		}
+		if err := a.nc.Publish(replySubject, named); err != nil {
 			a.log.Warn("console refusal notice to the frame's reply subject failed", "err", err)
 		}
 	}

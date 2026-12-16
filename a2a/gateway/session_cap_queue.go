@@ -284,26 +284,6 @@ func (g *Gateway) parkedAtCap(key string) bool {
 	return w != nil
 }
 
-// capLineHolds reports whether the line holds the frame messageID for key: as
-// the waiting turn, or as one of its follow-ups.
-func (g *Gateway) capLineHolds(key, messageID string) bool {
-	g.capMu.Lock()
-	defer g.capMu.Unlock()
-	w, _ := g.capWaiterLocked(key)
-	if w == nil {
-		return false
-	}
-	if w.msg.MessageID == messageID {
-		return true
-	}
-	for _, f := range w.followUps {
-		if f.MessageID == messageID {
-			return true
-		}
-	}
-	return false
-}
-
 // leftCapLine reports whether msg is a retry from the line whose waiter has
 // left the line since the retry was put on the inbox: the retry that
 // routeParked drops.
@@ -421,11 +401,15 @@ func (g *Gateway) capKeepOrGiveUp(w *capWaiter, after *[]func()) bool {
 	// waiter behind it that expires (expireCapWaiters); the give-up post
 	// tells the person to send again and names what was dropped.
 	dropped := len(w.followUps)
+	droppedMsgs := w.followUps
 	w.followUps = nil
 	g.log.Warn("session cap: queued turn waited out its bound", "conversation", w.key, "waited", time.Since(w.parkedAt).Round(time.Second), "droppedFollowUps", dropped)
 	*after = append(*after, func() {
 		g.post(w.key, sessionQueueGaveUp(dropped))
 		g.closeCapNotice(w, sessionQueuedGaveUp)
+		// The retry in flight is the waiter's own frame, ended as its
+		// turn returns; its follow-ups are dropped here.
+		g.endHeldConsoleTurns(droppedMsgs...)
 		g.kickCapQueue()
 	})
 	return false
@@ -629,7 +613,7 @@ func (g *Gateway) capRetryDone(msg InboundMessage) {
 // line since it was put on the inbox (a stop ahead of it on the inbox) is
 // dropped here: the turn it carries was taken out of the line, and must not
 // start, or park again, as a fresh one.
-func (g *Gateway) routeParked(rec *SessionRecord, msg InboundMessage, backend string, stopping bool) bool {
+func (g *Gateway) routeParked(rec *SessionRecord, msg InboundMessage, backend string, stopping bool, turn *consoleTurnEnd) bool {
 	if g.spawner == nil {
 		return false
 	}
@@ -638,6 +622,10 @@ func (g *Gateway) routeParked(rec *SessionRecord, msg InboundMessage, backend st
 	if msg.capRetry != 0 && (w == nil || msg.capRetry != w.retry) {
 		g.capMu.Unlock()
 		g.log.Info("session cap: dropped a queued turn's retry: it has left the line", "conversation", rec.Key, "try", msg.capRetry)
+		// Its turn was ended where it left the line.
+		if turn != nil {
+			turn.parked = true
+		}
 		return true
 	}
 	if w == nil || msg.capRetry != 0 || (stopping && msg.TaskID != "") {
@@ -660,6 +648,7 @@ func (g *Gateway) routeParked(rec *SessionRecord, msg InboundMessage, backend st
 		if !g.closeCapNotice(w, sessionQueuedStopped) {
 			g.post(rec.Key, sessionQueueStoppedNotice)
 		}
+		g.endHeldConsoleTurns(append([]InboundMessage{w.msg}, w.followUps...)...)
 		g.kickCapQueue()
 	case msg.Intent == "" && chattext.IsStatusQuery(msg.Text, false):
 		g.capMu.Unlock()
@@ -672,6 +661,9 @@ func (g *Gateway) routeParked(rec *SessionRecord, msg InboundMessage, backend st
 		w.followUps = append(w.followUps, msg)
 		g.capMu.Unlock()
 		g.observeTurnQueued(rec.Key)
+		if turn != nil {
+			turn.parked = true
+		}
 	}
 	return true
 }
@@ -707,6 +699,7 @@ func (g *Gateway) expireCapWaiters(ctx context.Context) {
 		g.log.Warn("session cap: queued turn waited out its bound", "conversation", w.key, "waited", time.Since(w.parkedAt).Round(time.Second))
 		g.post(w.key, sessionQueueGaveUp(len(w.followUps)))
 		g.closeCapNotice(w, sessionQueuedGaveUp)
+		g.endHeldConsoleTurns(append([]InboundMessage{w.msg}, w.followUps...)...)
 	}
 }
 
@@ -756,6 +749,7 @@ func (g *Gateway) refuseParkedAtStop() {
 		for _, w := range line {
 			g.closeCapNotice(w, sessionQueuedRestart)
 			g.post(w.key, sessionQueueRestartNotice)
+			g.endHeldConsoleTurns(append([]InboundMessage{w.msg}, w.followUps...)...)
 		}
 	}()
 	select {
