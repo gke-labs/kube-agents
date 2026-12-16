@@ -404,7 +404,7 @@ func TestTheOnboardingCanaryRunsTheRecordRoute(t *testing.T) {
 		"the worker returns the record that command prints",
 		"each child's report has a line `Saved verbatim to <path>`",
 		"Never copy a child's quoted text",
-		"--merge-records <project>/<location>/<cluster>=<that child's saved path> ... > /tmp/manifest-onboarding.json",
+		"--merge-records <project>/<location>/<cluster>=<that child's saved path> ... --out /tmp/manifest-onboarding.json",
 		"never edit a saved file or run the merge again",
 		"references/onboarding-audit.md",
 	} {

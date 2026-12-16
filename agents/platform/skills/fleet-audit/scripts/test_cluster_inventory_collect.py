@@ -790,10 +790,43 @@ class ProfileRecord(unittest.TestCase):
             finding["recommendation"] = {"action": "Fix it.", "rationale": "B 2 x L 1 x (2 + 2) x C 0.9 = 7", "risk": "Low."}
         audit_report.validate_findings(document, cic.MANIFEST_AUDIT)
 
+    def test_a_read_that_passed_its_gate_but_exited_nonzero_runs_no_check(self):
+        reads = {n: {"command": "kubectl get --raw /x", "rc": 0, "ok": True} for n in (cic.READ_TOPOLOGY, cic.READ_WORKLOADS, cic.READ_GOVERNANCE)}
+        reads[cic.READ_GOVERNANCE]["rc"] = 1
+        coverage = cic.check_coverage(reads)
+        self.assertEqual(coverage["unevaluated"], [{"check": "no-resourcequota", "reason": "the governance read did not answer (see the gaps)"}])
+        meta, _ = _collect()
+        inventory, reason = cic.parse_record(cic.seal_record(cic.inventory_record(meta, coverage))[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+
+    def test_merge_records_out_writes_the_manifest_whole_or_not_at_all(self):
+        meta, _ = _collect()
+        with TemporaryDirectory() as tmp:
+            saved = Path(tmp) / "child.txt"
+            saved.write_text(cic.seal_record(cic.inventory_record(meta)) + "\n", encoding="utf-8")
+            out = Path(tmp) / "manifest.json"
+            text, rc, _, _ = _record_main(["--merge-records", f"{TARGET}={saved}", "--out", str(out)])
+            self.assertEqual((rc, text), (0, ""))
+            self.assertEqual(json.loads(out.read_text())["audit"], "onboarding")
+            self.assertEqual([p.name for p in Path(tmp).iterdir() if p.name.endswith(".tmp")], [])
+            blocked = Path(tmp) / "blocked"
+            blocked.write_text("a file, not a directory")
+            text, rc, _, _ = _record_main(["--merge-records", f"{TARGET}={saved}", "--out", str(blocked / "manifest.json")])
+            self.assertEqual((rc, text), (cic.EXIT_WRITE_FAILED, ""))
+            self.assertFalse((blocked / "manifest.json").exists())
+
+    def test_a_candidates_impact_is_its_area_not_its_issue_again(self):
+        meta, _ = _collect()
+        [entry] = cic.merge_records([(TARGET, cic.seal_record(cic.inventory_record(meta, cic.check_coverage(
+            {n: {"command": "kubectl get --raw /x", "rc": 0, "ok": True} for n in (cic.READ_TOPOLOGY, cic.READ_WORKLOADS, cic.READ_GOVERNANCE)}
+        ))))])["clusters"]
+        for candidate in entry["candidates"]:
+            self.assertNotEqual(candidate["impact"], candidate["excerpt"])
+            self.assertIn(candidate["impact"], cic.AREA_IMPACT.values())
+
     def test_merge_records_takes_no_other_flag_and_only_target_file_pairs(self):
         for argv in (
             ["--merge-records", f"{TARGET}=f", "--project", PROJECT],
-            ["--merge-records", f"{TARGET}=f", "--out", "x"],
             ["--merge-records", "not-a-target=f"],
             ["--merge-records", f"{TARGET}"],
             ["--merge-records", f"{TARGET}=f", "--record"],

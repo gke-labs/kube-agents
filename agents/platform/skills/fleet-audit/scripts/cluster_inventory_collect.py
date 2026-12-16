@@ -35,7 +35,7 @@ apart, and the by-hand audit this replaces reports on the user's workloads.
 
     cluster_inventory_collect.py --project P --location L --cluster C --sweep-id T [--sweep-dir DIR] [--out FILE]
     cluster_inventory_collect.py --record --project P --location L --cluster C
-    cluster_inventory_collect.py --merge-records P/L/C=FILE [P/L/C=FILE ...]
+    cluster_inventory_collect.py --merge-records P/L/C=FILE [P/L/C=FILE ...] [--out FILE]
 
 The last two are the fleet-audit profile's onboarding task (#5623): a
 ``cluster`` child prints its cluster's object as one sealed record line and
@@ -211,6 +211,7 @@ TMP_SUFFIX = ".tmp"
 IDENTITY_COMPONENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 EXIT_OK = 0
 EXIT_RECORD_TOO_LONG = 1
+EXIT_WRITE_FAILED = 1
 
 Run = collector_run.Run
 RunFn = collect.RunFn
@@ -693,6 +694,12 @@ MANIFEST_GATE_FAILED = "gate-failed"
 # exposed long-lived credential); the SOP's other high is major, the rest minor.
 DOCUMENT_CRITICAL, DOCUMENT_MAJOR, DOCUMENT_MINOR = "critical", "major", "minor"
 CRITICAL_CHECKS = (CHECK_STATIC_SA_KEY,)
+# A candidate's impact by the finding's area; its excerpt is the finding's issue.
+AREA_IMPACT = {
+    AREA_SECURITY: "Widens what a compromised workload or node can reach.",
+    AREA_RELIABILITY: "Makes an outage on this path likelier or longer.",
+    AREA_OBSERVABILITY: "Leaves failures on this path harder to see.",
+}
 
 
 def _canonical(value: object) -> str:
@@ -730,7 +737,12 @@ def check_coverage(reads: dict) -> dict:
         if check in STANDARD_ONLY_CHECKS and reads.get("autopilot"):
             not_applicable.append({"check": check, "reason": AUTOPILOT_NOT_APPLICABLE})
             continue
-        missing = [name for name in CHECK_READS[check] if not (reads.get(name) or {}).get("ok")]
+        # The parent's rule (`_coverage_problem`): a check ran only on reads
+        # that passed their gate and exited 0.
+        missing = [
+            name for name in CHECK_READS[check]
+            if not ((reads.get(name) or {}).get("ok") and (reads.get(name) or {}).get("rc") == 0)
+        ]
         if missing:
             unevaluated.append({"check": check, "reason": READ_DID_NOT_ANSWER.format(read=missing[0])})
             continue
@@ -850,7 +862,8 @@ def merge_records(results: list[tuple[str, str]]) -> dict:
     that cluster's gate-failed entry, with why, and touches no other, so one
     child can't speak for, or knock out, a peer. A collected entry's
     ``commands`` are the reads that decided each check that ran, with their
-    real exit codes, never one made up per check."""
+    real exit codes, never one made up per check. ``started_at`` and
+    ``finished_at`` are the merge's own times, not when the children read."""
     started = time.strftime(collect.TIMESTAMP_FORMAT, time.gmtime())
     inventories: dict[str, dict] = {}
     gaps: dict[str, str] = {}
@@ -928,7 +941,7 @@ def manifest_entry(target: str, inventory: dict) -> dict:
             "object": str(finding.get("workload") or finding.get("namespace") or cluster),
             "severity": candidate_severity(finding),
             "excerpt": issue,
-            "impact": issue,
+            "impact": AREA_IMPACT.get(str(finding.get("area") or ""), issue),
             "command": commands[check],
         })
     return entry
@@ -947,7 +960,7 @@ def _merge_pair(value: str) -> tuple[str, str]:
     return target, path
 
 
-def _print_merge(pairs: list[tuple[str, str]]) -> int:
+def _print_merge(pairs: list[tuple[str, str]], out: str | None = None) -> int:
     results = []
     for target, path in pairs:
         try:
@@ -957,7 +970,16 @@ def _print_merge(pairs: list[tuple[str, str]]) -> int:
             text = ""
         results.append((target, text))
     merged = merge_records(results)
-    sys.stdout.write(json.dumps(merged, indent=2, sort_keys=True) + "\n")
+    text = json.dumps(merged, indent=2, sort_keys=True) + "\n"
+    if out:
+        # Through a temporary file, so a merge that fails leaves no empty or
+        # partial manifest for `assemble` to read.
+        problem = write_sweep_file(text, Path(out))
+        if problem:
+            collect.log(f"ERROR: {problem}")
+            return EXIT_WRITE_FAILED
+    else:
+        sys.stdout.write(text)
     for entry in merged["clusters"]:
         if entry["outcome"] != MANIFEST_COLLECTED:
             collect.log(f"{entry['name']}: no inventory: {entry['error']}")
@@ -988,9 +1010,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     identity = (args.project, args.location, args.cluster)
     if args.merge_records:
-        if any(identity) or args.out or args.sweep_dir or args.sweep_id:
-            parser.error("--merge-records reads no cluster and writes no file: it takes no other flag")
-        return _print_merge(args.merge_records)
+        if any(identity) or args.sweep_dir or args.sweep_id:
+            parser.error("--merge-records reads no cluster: it takes no flag but --out")
+        return _print_merge(args.merge_records, args.out)
     if not all(identity):
         parser.error("--project, --location and --cluster are required")
     if args.record:

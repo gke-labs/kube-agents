@@ -41,11 +41,11 @@ never clean.
 When every result is in, each child's report has a line `Saved verbatim to <path>`. Run, once:
 
 ```
-python3 /opt/kube-agents/scripts/fleet-audit/cluster_inventory_collect.py --merge-records <project>/<location>/<cluster>=<that child's saved path> ... > /tmp/manifest-onboarding.json
+python3 /opt/kube-agents/scripts/fleet-audit/cluster_inventory_collect.py --merge-records <project>/<location>/<cluster>=<that child's saved path> ... --out /tmp/manifest-onboarding.json
 ```
 
 one pair for each cluster you delegated. A cluster whose report has no `Saved verbatim to` line, or no
-report, gets a pair naming an empty file. The output is this stream's collector manifest. A cluster
+report, gets a pair naming an empty file. `--out` writes this stream's collector manifest whole, or not at all if the merge fails. A cluster
 whose result held no record, two records, a changed or cut one, or one for another cluster is a
 `gate-failed` entry with the reason, and is a coverage gap in the report. Never edit a saved result or
 run the merge again to get a different answer.

@@ -58,7 +58,7 @@ var onboardingCanaryPrompt = "Run the onboarding inventory fleet audit (audit id
 	"Each cluster task's text: run, as its own command, exactly `" + onboardingChildCommand + "`, " +
 	"and end with a one-line reply; the worker returns the record that command prints, starting CLUSTER_INVENTORY_RECORD, so never copy it into your reply.\n\n" +
 	"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
-	"Run `python3 " + onboardingCollector + " --merge-records <project>/<location>/<cluster>=<that child's saved path> ... > " + onboardingManifestFile + "`, one pair for each cluster you delegated. " +
+	"Run `python3 " + onboardingCollector + " --merge-records <project>/<location>/<cluster>=<that child's saved path> ... --out " + onboardingManifestFile + "`, one pair for each cluster you delegated. " +
 	"A cluster whose report has no `Saved verbatim to` line, or no report, is not inspected: name an empty file for it. " +
 	"Run that merge once. If it refuses a record, that cluster is not inspected: never edit a saved file or run the merge again. " +
 	fleetAuditFinishSteps("onboarding", "--manifest-file "+onboardingManifestFile, "--manifest-file "+onboardingManifestFile) +
