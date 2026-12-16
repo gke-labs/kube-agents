@@ -366,11 +366,15 @@ func TestTheIDOfAnotherTaskHasItsOwnKeyAndAnEmptyIDHasNone(t *testing.T) {
 func TestTheLinesOfAChildTaskCarryTheTaskKeysOneTime(t *testing.T) {
 	t.Parallel()
 	logs := &syncBuffer{}
-	r := startRigWithLogger(t, nil, slog.New(slog.NewJSONHandler(logs, nil)))
+	r := startRigWithLogger(t, func(c *Config) { c.AskTTL = time.Minute }, slog.New(slog.NewJSONHandler(logs, nil)))
 	ctx := context.Background()
 	const conv, addressee = "discord:g1/thread-child-lines", "prod-east"
-	parent := TaskRef{ID: "task-parent", CorrelationID: "corr-parent", Tier: "read", Addressee: addressee}
-	child := TaskRef{ID: "task-child", CorrelationID: "corr-child", Role: taskRoleChild, ParentTaskID: parent.ID, BatchIndex: 1}
+	parent := TaskRef{ID: "task-parent", CorrelationID: "corr-parent", Tier: "read", Addressee: addressee, Attribution: []byte(`{}`)}
+	// kid is a child of the parent with its own id and correlation id.
+	kid := func(name string, entry int) TaskRef {
+		return TaskRef{ID: "task-" + name, CorrelationID: "corr-" + name, Role: taskRoleChild, ParentTaskID: parent.ID, BatchIndex: entry}
+	}
+	child, withdrawn, unsent := kid("child", 1), kid("withdrawn", 4), kid("unsent", 5)
 	entry := TaskRef{BatchIndex: 2} // a batch entry that never became a task
 	rec := &SessionRecord{Key: conv, Tasks: []TaskRef{parent, child}}
 
@@ -390,14 +394,30 @@ func TestTheLinesOfAChildTaskCarryTheTaskKeysOneTime(t *testing.T) {
 	canceled := parent
 	canceled.Canceled = true
 	r.g.profileParentListens(ctx, &canceled, child)
-	// A result that could not be sent: of a child, and of an entry with no task.
+	r.g.profileParentListens(ctx, &canceled, TaskRef{})
+	// A result that could not be sent: of a child, of an entry with no task,
+	// and the end of a withdrawn batch after its retries.
 	r.g.childResultFails = func() bool { return true }
 	r.g.sendChildResult(ctx, rec, parent, child, lib.StateCompleted, "done", "")
 	r.g.sendChildResult(ctx, rec, parent, entry, lib.StateFailed, "", "withdrawn")
+	r.g.sendWithdrawnEnd(ctx, rec, parent, withdrawn, lib.StateFailed, "", "withdrawn")
 	// An ended profile task whose attribution is unreadable.
 	orphaned := parent
+	orphaned.Attribution = nil
 	orphaned.Children = []string{"task-gone"}
 	r.g.cancelOrphanedChildren(ctx, &SessionRecord{Key: conv, Tasks: []TaskRef{orphaned}}, parent.ID)
+	// A parent whose index entry cannot be read.
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	r.g.parentEnded(gone, parent)
+	// A batch child's end that was never sent, past the ask bound.
+	unsent.StartedAt = time.Now().Add(-time.Hour)
+	unsent.BatchEnd = &BatchEnd{State: lib.StateFailed, Unsent: true}
+	stored := &SessionRecord{Key: conv + "-unsent", Tasks: []TaskRef{parent, unsent}}
+	if err := r.g.reg.Put(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	r.g.boundAskCopyAt(ctx, stored, time.Now())
 	// A refusal for a profile parent that still reads: sent or not, the line is the parent's.
 	if err := r.g.reg.IndexTask(ctx, parent.ID, conv); err != nil {
 		t.Fatal(err)
@@ -410,40 +430,40 @@ func TestTheLinesOfAChildTaskCarryTheTaskKeysOneTime(t *testing.T) {
 		parentEnded     = "child result not delivered: the parent has ended (its terminal is on the stream, not yet handled)"
 		parentCanceled  = "child result not delivered: the parent is cancelled or has ended"
 		notDelivered    = "child result not delivered"
+		endNotDelivered = "a withdrawn batch's end was not delivered after retries; the parent's deadline bounds its wait"
 		noAttribution   = "an ended profile task's attribution is unreadable; its children's cancels carry no authority, their stop records still go"
+		indexUnreadable = "parent task index unreadable"
+		endDropped      = "a batch child's end was never sent to its profile parent and is dropped at the ask bound; the parent's deadline bounds its wait"
 		refusalSent     = "delegation refusal delivered to its parent"
 		refusalNotSent  = "delegation refusal not delivered to its parent"
 	)
-	ofChild, ofParent := taskLines(t, logs, child.ID), taskLines(t, logs, parent.ID)
-	// one is the one line of a task with this message; it fails the test for another count.
-	one := func(lines map[string][]map[string]any, msg string) map[string]any {
-		t.Helper()
-		if len(lines[msg]) != 1 {
-			t.Fatalf("%d lines %q, want one: %v", len(lines[msg]), msg, lines[msg])
+	// Each line of the task with this message has the task's own correlation
+	// id, and the count of such lines is the wanted one.
+	for _, want := range []struct {
+		of    TaskRef
+		msg   string
+		lines int
+	}{
+		{child, alreadyRecorded, 1}, {child, noWake, 1}, {child, parentEnded, 1}, {child, parentCanceled, 1}, {child, notDelivered, 1},
+		{withdrawn, notDelivered, kvRetryAttempts}, {withdrawn, endNotDelivered, 1}, {unsent, endDropped, 1},
+		{parent, parentEnded, 1}, {parent, parentCanceled, 1}, {parent, notDelivered, 1}, {parent, noAttribution, 1}, {parent, indexUnreadable, 1},
+	} {
+		lines := taskLines(t, logs, want.of.ID)[want.msg]
+		if len(lines) != want.lines {
+			t.Errorf("%d lines %q of %s, want %d: %v", len(lines), want.msg, want.of.ID, want.lines, lines)
 		}
-		return lines[msg][0]
-	}
-	for _, msg := range []string{alreadyRecorded, noWake, parentEnded, parentCanceled, notDelivered} {
-		line := one(ofChild, msg)
-		if line[lib.LogKeyCorrelationID] != child.CorrelationID || line["child"] != child.ID {
-			t.Errorf("%q: correlationId = %v, child = %v, want the child's (line %v)", msg, line[lib.LogKeyCorrelationID], line["child"], line)
-		}
-	}
-	if line := one(ofChild, alreadyRecorded); line["parent"] != parent.ID {
-		t.Errorf("%q: parent = %v, want %s", alreadyRecorded, line["parent"], parent.ID)
-	}
-	for _, msg := range []string{parentEnded, notDelivered, noAttribution} {
-		line := one(ofParent, msg)
-		if line[lib.LogKeyCorrelationID] != parent.CorrelationID || line["parent"] != parent.ID {
-			t.Errorf("%q: correlationId = %v, parent = %v, want the parent's (line %v)", msg, line[lib.LogKeyCorrelationID], line["parent"], line)
-		}
-	}
-	// The two lines with no child task keep the key child, with no id.
-	for _, msg := range []string{parentEnded, notDelivered} {
-		if line := one(ofParent, msg); line["child"] != "" {
-			t.Errorf("%q: child = %v, want the empty id (line %v)", msg, line["child"], line)
+		for _, line := range lines {
+			if line[lib.LogKeyCorrelationID] != want.of.CorrelationID {
+				t.Errorf("%q of %s: correlationId = %v, want %s (line %v)", want.msg, want.of.ID, line[lib.LogKeyCorrelationID], want.of.CorrelationID, line)
+			}
+			// The relation keys stay: a child's line names the child under
+			// child too, and a line with no child task has that key with no id.
+			if wantChild := map[bool]string{true: want.of.ID, false: ""}[want.of.Role == taskRoleChild]; line["child"] != nil && line["child"] != wantChild {
+				t.Errorf("%q of %s: child = %v, want %q (line %v)", want.msg, want.of.ID, line["child"], wantChild, line)
+			}
 		}
 	}
+	ofParent := taskLines(t, logs, parent.ID)
 	refusal := append(ofParent[refusalSent], ofParent[refusalNotSent]...)
 	if len(refusal) != 1 || refusal[0][lib.LogKeyCorrelationID] != parent.CorrelationID || refusal[0]["parent"] != parent.ID {
 		t.Errorf("the refusal's line of the parent: %v, want one with the parent's keys", refusal)
@@ -648,9 +668,11 @@ func logCalls(t *testing.T) (calls []logCall, plain []string) {
 //     function, and a literal; it does not follow a parameter to its callers;
 //   - each line, logger and list that names a child or a parent of a task
 //     (the keys "child" and "parent") passes the task id too, but for the
-//     closed list of lists. The rule does not see a line on a logger handed
-//     down, as the rule of the task id does not: such a logger is made with
-//     With, which the rule reads.
+//     closed list of lists. The rule reads the keys of each line, of each
+//     With and of each list by itself. It does not see a line on a logger
+//     handed down (a variable named log), also when the With of that logger
+//     names no task, and it does not see a pair that a helper function
+//     gets as its arguments.
 func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreAClosedList(t *testing.T) {
 	const task, rated, correlation = "lib.LogKeyTask", "ratedLogKey()", "correlationAttr()"
 	wantSources := []string{
