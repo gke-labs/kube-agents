@@ -2392,10 +2392,16 @@ class BackgroundFetchFailurePathsTest(_BackgroundFetchBase):
                 self.assertIn("could not write the background fetch's files", proc.stderr)
                 self._no_fetch_left()
 
+    # Holds the start at its disown, just before the worker.pid write, until the fetch runs.
+    _HOLD_UNTIL_FETCH_RUNS = (
+        'disown() { local i=0; while [ ! -s "${FAKE_FETCH_PIDS}" ] && [ "${i}" -lt 200 ]; do sleep 0.1; '
+        'i=$((i + 1)); done; builtin disown "$@"; }\n')
+
     def test_a_worker_pid_write_that_fails_stops_the_worker_and_leaves_the_deploy_running(self):
-        proc, _ = self._start(prelude=self._BLOCK_AFTER_EXTRACT, BLOCK_FILE="worker.pid", FAKE_FETCH_SLEEP="60")
+        proc, _ = self._start(prelude=self._BLOCK_AFTER_EXTRACT + self._HOLD_UNTIL_FETCH_RUNS, BLOCK_FILE="worker.pid",
+                              FAKE_FETCH_SLEEP="60")
         self.assertIn("could not record the background fetch's worker, so it is stopped", proc.stderr)
-        time.sleep(2)
+        self.assertEqual(len(self._fetch_pids()), 2, "the fetch was running when the write failed")
         self._no_fetch_left()
 
     def test_a_stop_while_the_worker_is_starting_the_fetch_still_ends_it(self):
