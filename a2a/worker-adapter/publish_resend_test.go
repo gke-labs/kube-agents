@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/gke-labs/kube-agents/a2a/internal/busproxy"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -47,9 +48,14 @@ const ackLatency = 5 * resendConnPoll
 // replicated-stream replay regression test checks back-to-back, placing
 // single-replica ordered consumers across all three servers in the cluster.
 const (
-	replicatedReplayPublishes  = 25
-	replicatedReplaySession    = "resend-pelican"
-	replicatedReplayTaskPrefix = "task-resend-r3-replay-"
+	replicatedReplayPublishes      = 25
+	replicatedReplaySession        = "resend-pelican"
+	replicatedReplayTaskPrefix     = "task-resend-r3-replay-"
+	replicatedReplayNoRespTask     = "task-resend-r3-replay-503"
+	replicatedReplayLaggingTask    = "task-resend-r3-replay-lag"
+	replicatedReplayLaggingCommits = 2
+	replicatedReplayConsumerPoll   = time.Second
+	tasksConsumerPullPrefix        = "$JS.API.CONSUMER.MSG.NEXT.TASKS."
 )
 
 // The bus and proxy come from internal/busproxy, shared with the lib tests.
@@ -395,19 +401,134 @@ func TestAResendOnAReplicatedStreamIsStoredOnce(t *testing.T) {
 
 // Immediately after an acked terminal publish on the three-replica TASKS
 // stream, storedFinals sees the committed event even when replayEvents's
-// one-replica ordered consumer lands on a remote or lagging server.
+// one-replica ordered consumer crosses routes, meets a transient 503 No
+// Responders on its first pull, or lands on a replica still behind the
+// leader's committed horizon.
 func TestReplayEventsReadsCommittedEventsOnAReplicatedStream(t *testing.T) {
-	busURL := startReplicatedBus(t)
-	for i := 1; i <= replicatedReplayPublishes; i++ {
-		taskID := replicatedReplayTaskPrefix + strconv.Itoa(i)
-		a := resendAdapter(t, busURL, replicatedReplaySession, taskID)
-		if err := a.finalize(lib.StateCompleted, "", ""); err != nil {
-			t.Fatalf("publish %d: terminal publish returned %v", i, err)
-		}
-		if got := storedFinals(t, busURL, replicatedReplaySession, taskID); got != 1 {
-			t.Fatalf("publish %d: the stream holds %d terminal events right after publish ack, want 1", i, got)
+	servers := busproxy.StartReplicatedBusServers(t)
+	// Dial a server that is not the TASKS stream leader, so STREAM.INFO and
+	// remote-placed ordered consumers cross cluster routes.
+	busURL := servers[0].ClientURL()
+	for _, s := range servers {
+		if ga := s.GlobalAccount(); ga != nil && !ga.JetStreamIsStreamLeader(lib.TasksStream) {
+			busURL = s.ClientURL()
+			break
 		}
 	}
+
+	t.Run("back-to-back acked terminals read from a follower server", func(t *testing.T) {
+		for i := 1; i <= replicatedReplayPublishes; i++ {
+			taskID := replicatedReplayTaskPrefix + strconv.Itoa(i)
+			a := resendAdapter(t, busURL, replicatedReplaySession, taskID)
+			if err := a.finalize(lib.StateCompleted, "", ""); err != nil {
+				t.Fatalf("publish %d: terminal publish returned %v", i, err)
+			}
+			if got := storedFinals(t, busURL, replicatedReplaySession, taskID); got != 1 {
+				t.Fatalf("publish %d: the stream holds %d terminal events right after publish ack, want 1", i, got)
+			}
+		}
+	})
+
+	t.Run("the first consumer pull hits a cross-route 503 No Responders", func(t *testing.T) {
+		a := resendAdapter(t, busURL, replicatedReplaySession, replicatedReplayNoRespTask)
+		if err := a.finalize(lib.StateCompleted, "", ""); err != nil {
+			t.Fatalf("terminal publish returned %v", err)
+		}
+		proxy, proxyURL := startBusProxy(t, busURL)
+		proxy.MissOnceOn = []byte(tasksConsumerPullPrefix)
+
+		got := storedFinals(t, proxyURL, replicatedReplaySession, replicatedReplayNoRespTask)
+		if proxy.MissedOnce.Load() != 1 || proxy.NoResponders.Load() < 1 {
+			t.Fatalf("missed=%d noResponders=%d, want the first MSG.NEXT pull answered with 503",
+				proxy.MissedOnce.Load(), proxy.NoResponders.Load())
+		}
+		if got != 1 {
+			t.Fatalf("the stream holds %d terminal events after recovering from 503, want 1", got)
+		}
+	})
+
+	t.Run("the consumer replica lags behind the leader horizon when the pull starts", func(t *testing.T) {
+		a := resendAdapter(t, busURL, replicatedReplaySession, replicatedReplayLaggingTask)
+		ctx, cancel := context.WithTimeout(context.Background(), resendTestWait)
+		defer cancel()
+		if err := a.publishStatusAcked(ctx, lib.StateSubmitted); err != nil {
+			t.Fatalf("submitted publish returned %v", err)
+		}
+
+		nc, err := nats.Connect(busURL)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer nc.Close()
+		js, err := jetstream.New(nc)
+		if err != nil {
+			t.Fatalf("jetstream: %v", err)
+		}
+		stream, err := js.Stream(ctx, lib.TasksStream)
+		if err != nil {
+			t.Fatalf("stream: %v", err)
+		}
+		beforeInfo, err := stream.Info(ctx)
+		if err != nil {
+			t.Fatalf("stream info: %v", err)
+		}
+		subject := lib.TaskEventsSubject(replicatedReplaySession, replicatedReplayLaggingTask)
+		// Leader horizon already includes both submitted and the impending
+		// terminal (LastSeq+1), while the replica holds only submitted so far.
+		wantHorizon := beforeInfo.State.LastSeq + 1
+		replayStreamHorizonHook = func(gotSubject string) (int, uint64, bool) {
+			if gotSubject == subject {
+				return replicatedReplayLaggingCommits, wantHorizon, true
+			}
+			return 0, 0, false
+		}
+		defer func() { replayStreamHorizonHook = nil }()
+
+		done := make(chan int, 1)
+		go func() {
+			defer close(done)
+			done <- storedFinals(t, busURL, replicatedReplaySession, replicatedReplayLaggingTask)
+		}()
+
+		// Wait until replayEvents's ordered consumer has delivered the single
+		// submitted event currently on the replica (NumPending == 0 there) and
+		// remains blocked waiting for the second committed event.
+		awaitResend(t, "the ordered consumer to deliver the first event and wait for the second", func() bool {
+			cctx, ccancel := context.WithTimeout(ctx, replicatedReplayConsumerPoll)
+			defer ccancel()
+			matched := false
+			for info := range stream.ListConsumers(cctx).Info() {
+				if info.Config.FilterSubject == subject && info.Delivered.Stream >= 1 {
+					matched = true
+				}
+			}
+			return matched
+		})
+		select {
+		case got, ok := <-done:
+			if !ok {
+				return
+			}
+			t.Fatalf("storedFinals returned %d before the lagging replica applied the terminal event", got)
+		default:
+		}
+
+		if err := a.finalize(lib.StateCompleted, "", ""); err != nil {
+			t.Fatalf("terminal publish returned %v", err)
+		}
+
+		select {
+		case got, ok := <-done:
+			if !ok {
+				return
+			}
+			if got != 1 {
+				t.Fatalf("storedFinals returned %d after the replica caught up, want 1", got)
+			}
+		case <-ctx.Done():
+			t.Fatal("storedFinals did not finish after the lagging replica applied the terminal event")
+		}
+	})
 }
 
 // A terminal begun while the client is disconnected waits for the

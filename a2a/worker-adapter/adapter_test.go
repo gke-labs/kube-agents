@@ -22,7 +22,20 @@ import (
 )
 
 // replayTimeout bounds one replayEvents read of a task's committed events.
-const replayTimeout = 10 * time.Second
+// replayPullExpiry and replayPullHeartbeat configure sub-second missing-
+// heartbeat detection on the ordered consumer's pull subscription so a
+// transient cross-route 503 triggers ErrNoHeartbeat and consumer reset in 1s
+// instead of waiting 2*5s past replayTimeout.
+const (
+	replayTimeout       = 10 * time.Second
+	replayPullExpiry    = time.Second
+	replayPullHeartbeat = 500 * time.Millisecond
+)
+
+// replayStreamHorizonHook, when set by a test, supplies the committed subject
+// count and sequence horizon in place of stream.Info so a test can hold the
+// consumer's replica behind the leader's horizon until the pull is parked.
+var replayStreamHorizonHook func(subject string) (want int, lastSeq uint64, ok bool)
 
 // The suite proves the adapter's half of the lifecycle conformance
 // assertions against a real embedded JetStream server and a stub harness
@@ -411,7 +424,14 @@ func foldTask(t *testing.T, c *lib.Client, addressee, taskID string) *lib.Task {
 // returning short on a non-blocking fetch or transient cross-route 503.
 func replayEvents(t *testing.T, url, addressee, taskID string) []*lib.Envelope {
 	t.Helper()
-	nc, err := nats.Connect(url)
+	ctx, cancel := context.WithTimeout(context.Background(), replayTimeout)
+	defer cancel()
+	return replayEventsWith(t, ctx, url, addressee, taskID)
+}
+
+func replayEventsWith(t *testing.T, ctx context.Context, url, addressee, taskID string, natsOpts ...nats.Option) []*lib.Envelope {
+	t.Helper()
+	nc, err := nats.Connect(url, natsOpts...)
 	if err != nil {
 		t.Fatalf("replay connect: %v", err)
 	}
@@ -420,18 +440,27 @@ func replayEvents(t *testing.T, url, addressee, taskID string) []*lib.Envelope {
 	if err != nil {
 		t.Fatalf("replay jetstream: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), replayTimeout)
-	defer cancel()
 	subject := lib.TaskEventsSubject(addressee, taskID)
-	stream, err := js.Stream(ctx, lib.TasksStream)
-	if err != nil {
-		t.Fatalf("replay stream: %v", err)
+	var (
+		want    int
+		lastSeq uint64
+		hooked  bool
+	)
+	if hook := replayStreamHorizonHook; hook != nil {
+		want, lastSeq, hooked = hook(subject)
 	}
-	info, err := stream.Info(ctx, jetstream.WithSubjectFilter(subject))
-	if err != nil {
-		t.Fatalf("replay stream info: %v", err)
+	if !hooked {
+		stream, err := js.Stream(ctx, lib.TasksStream)
+		if err != nil {
+			t.Fatalf("replay stream: %v", err)
+		}
+		info, err := stream.Info(ctx, jetstream.WithSubjectFilter(subject))
+		if err != nil {
+			t.Fatalf("replay stream info: %v", err)
+		}
+		want = int(info.State.Subjects[subject])
+		lastSeq = info.State.LastSeq
 	}
-	want := int(info.State.Subjects[subject])
 	if want == 0 {
 		return nil
 	}
@@ -443,7 +472,10 @@ func replayEvents(t *testing.T, url, addressee, taskID string) []*lib.Envelope {
 	if err != nil {
 		t.Fatalf("replay consumer: %v", err)
 	}
-	it, err := cons.Messages()
+	it, err := cons.Messages(
+		jetstream.PullExpiry(replayPullExpiry),
+		jetstream.PullHeartbeat(replayPullHeartbeat),
+	)
 	if err != nil {
 		t.Fatalf("replay messages: %v", err)
 	}
@@ -463,7 +495,7 @@ func replayEvents(t *testing.T, url, addressee, taskID string) []*lib.Envelope {
 		if err != nil {
 			t.Fatalf("replay metadata: %v", err)
 		}
-		if meta.Sequence.Stream > info.State.LastSeq {
+		if meta.Sequence.Stream > lastSeq {
 			break
 		}
 		env, err := lib.ParseEnvelope(msg.Data())

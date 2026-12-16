@@ -12,6 +12,7 @@ package busproxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -53,6 +54,24 @@ const streamCreateAttempt = 2 * time.Second
 // checked on every server's global account so a replicated bus does not return
 // before the stream leader's subscription interest has crossed the routes.
 const tasksInterestProbe = "a2a.tasks.probe"
+
+// tasksStreamSubjects, tasksStreamMaxAge and tasksStreamDuplicates are the
+// TASKS stream configuration CreateTasksStream provisions.
+const (
+	tasksStreamSubjects   = "a2a.tasks.>"
+	tasksStreamMaxAge     = 72 * time.Hour
+	tasksStreamDuplicates = 2 * time.Minute
+)
+
+// missSubjectAltA and missSubjectAltB are the single-byte replacements
+// withMissedSubject writes onto the end of a matched publish subject so the
+// server finds no subscriber and answers 503 No Responders.
+const (
+	missSubjectAltA = '0'
+	missSubjectAltB = '9'
+	protocolSpace   = ' '
+	protocolCRLF    = "\r\n"
+)
 
 // DefaultAckLatency is how long a proxy with SlowAcks holds a publish ack
 // when AckLatency is zero.
@@ -111,6 +130,14 @@ type Proxy struct {
 	// DroppedOnce is 1 once DropOnceOn has dropped a connection; storing 0
 	// arms it again.
 	DroppedOnce atomic.Int64
+	// MissOnceOn, when set, makes the proxy rewrite the last byte of the
+	// publish subject on the first client chunk containing these bytes, so
+	// the server answers that request with 503 No Responders while keeping
+	// the connection up. Set it before the client dials.
+	MissOnceOn []byte
+	// MissedOnce is 1 once MissOnceOn has rewritten a publish subject;
+	// storing 0 arms it again.
+	MissedOnce atomic.Int64
 
 	// Pubs counts the watched publishes clients sent, Lost the acks lost,
 	// Twinned the twins written, and NoResponders the 503 answers the
@@ -249,6 +276,9 @@ func (p *Proxy) pipe(cl, up net.Conn) {
 					}()
 				}
 			}
+			if len(p.MissOnceOn) > 0 && bytes.Contains(chunk, p.MissOnceOn) && p.MissedOnce.CompareAndSwap(0, 1) {
+				chunk = p.withMissedSubject(chunk)
+			}
 			_, _ = up.Write(chunk)
 			if len(p.DropOnceOn) > 0 && bytes.Contains(chunk, p.DropOnceOn) && p.DroppedOnce.CompareAndSwap(0, 1) {
 				holding.Store(true)
@@ -304,6 +334,37 @@ func (p *Proxy) withTwin(chunk []byte) []byte {
 	return append(out, chunk[start:]...)
 }
 
+// withMissedSubject returns chunk with the last byte of the first publish
+// subject containing p.MissOnceOn changed in place on a clone, keeping the
+// frame's byte length unchanged so the server answers 503 No Responders.
+func (p *Proxy) withMissedSubject(chunk []byte) []byte {
+	start := bytes.Index(chunk, p.MissOnceOn)
+	if start < 0 {
+		return chunk
+	}
+	lineEnd := bytes.Index(chunk[start:], []byte(protocolCRLF))
+	if lineEnd < 0 {
+		p.t.Error("proxy: the publish's control line is not whole in one read")
+		return chunk
+	}
+	subjEnd := bytes.IndexByte(chunk[start:start+lineEnd], protocolSpace)
+	if subjEnd <= len(p.MissOnceOn) {
+		p.t.Errorf("proxy: publish line %q has no subject token after %q", chunk[start:start+lineEnd], p.MissOnceOn)
+		return chunk
+	}
+	out := bytes.Clone(chunk)
+	last := start + subjEnd - 1
+	if last < 0 || last >= len(out) {
+		return chunk
+	}
+	if out[last] == missSubjectAltA {
+		out[last] = missSubjectAltB
+	} else {
+		out[last] = missSubjectAltA
+	}
+	return out
+}
+
 // StartBareBus starts one JetStream server with no stream on it and returns
 // its URL.
 func StartBareBus(t *testing.T) string {
@@ -347,21 +408,25 @@ func CreateTasksStream(t *testing.T, busURL string, replicas int) {
 	if err != nil {
 		t.Fatalf("provision jetstream: %v", err)
 	}
-	// CreateOrUpdate and a deadline per call: a call made before the bus has
-	// a meta leader gets no answer, and one that timed out may have created
-	// the stream before TASKS elected a stream leader.
+	// Poll Stream first and only CreateStream on ErrStreamNotFound: a retry
+	// after a timed-out create must not send UpdateStream while TASKS is
+	// still electing its stream leader, because nats-server marks a
+	// leaderless update responded without replying and stalls out the call's
+	// deadline.
 	Await(t, fmt.Sprintf("TASKS with %d replicas", replicas), func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), streamCreateAttempt)
 		defer cancel()
-		stream, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-			Name:      lib.TasksStream,
-			Subjects:  []string{"a2a.tasks.>"},
-			Retention: jetstream.LimitsPolicy,
-			MaxAge:    72 * time.Hour,
-			// The two-minute window every stream the bus provisions has.
-			Duplicates: 2 * time.Minute,
-			Replicas:   replicas,
-		})
+		stream, err := js.Stream(ctx, lib.TasksStream)
+		if errors.Is(err, jetstream.ErrStreamNotFound) {
+			stream, err = js.CreateStream(ctx, jetstream.StreamConfig{
+				Name:       lib.TasksStream,
+				Subjects:   []string{tasksStreamSubjects},
+				Retention:  jetstream.LimitsPolicy,
+				MaxAge:     tasksStreamMaxAge,
+				Duplicates: tasksStreamDuplicates,
+				Replicas:   replicas,
+			})
+		}
 		if err != nil {
 			return false
 		}
