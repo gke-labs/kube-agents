@@ -1335,7 +1335,8 @@ has the fold rules.
 `KUBEAGENTS_*` entries in `spec.deployment.env`. With `enabled: false` (the default), it renders no
 entries. Setting `enabled: true` emits `KUBEAGENTS_DIAL="on"`,
 `KUBEAGENTS_POST_MERGE_CHECK="report"`, and `KUBEAGENTS_AUTOMERGE` set to `mode` (`"practice"` by
-default, or `"on"`). Optional `admins` accepts Slack member IDs (`U...` or `W...`, matching
+default, or `"on"`). Do not enable the preset on an install without Slack: with `KUBEAGENTS_DIAL="on"`
+only the Slack Home tab can raise the dial, so the install stays capped at Propose. Optional `admins` accepts Slack member IDs (`U...` or `W...`, matching
 `^[UW][A-Z0-9]{2,20}$`) and emits a comma-joined `KUBEAGENTS_DIAL_ADMINS` when non-empty; leaving
 `admins` empty omits the variable, so the operator pins it empty and the Slack Home tab dial stays
 read-only for everyone. Optional `maxRisk` accepts `""` (default, omits
