@@ -11,16 +11,17 @@ name: Image Pin Report
 # shows as "not checked". It is on no pull request and in no required check.
 #
 # The job `tools` reports the tool pins of the image Dockerfiles (helm, yq,
-# tofu, gh, node, kubectl): a newer release on the line of each pin, and
+# tofu, gh, node, gcloud, kubectl): a newer release on the line of each pin, and
 # a newer line for a person. `scripts/tool_pin_report.py` holds the rules. This
 # job also changes no pin and opens no pull request. Its report is the job
 # summary. The pins of helm, yq, tofu and gh that can move are a patch file,
-# kept as an artifact, that a person applies. node and kubectl are never in
-# the patch: the report shows a newer release, and a person bumps the pin by
+# kept as an artifact, that a person applies. node, gcloud and kubectl are never
+# in the patch: the report shows a newer release, and a person bumps the pin by
 # hand. A pin moves only to a release that is 7 days old or more: the
 # cooldown, the same number as in .github/dependabot.yml. A dispatch with
 # `skip_cooldown` turns the cooldown off, for a security fix. The weekly run
-# always keeps it.
+# always keeps it. The cooldown does not apply to the row of gcloud: its list
+# has no publish time.
 #
 # The run can also keep one tracking issue current with the pins that are
 # due; `scripts/image_pin_tracking.py` holds its rules and its text. Nothing
@@ -201,6 +202,19 @@ jobs:
           read_releases gh cli/cli
           read_releases node nodejs/node
           read_releases kubectl kubernetes/kubernetes
+
+      # The package index, for amd64, of the apt source that the image build
+      # installs gcloud from (`deploy/docker/Dockerfile`): the same host and the
+      # same suite, over https only. The read is anonymous, and this step gets
+      # no token. A read that fails does not make the job red: the step removes
+      # the file, and the report shows gcloud as "not checked".
+      - name: Read the apt index of gcloud
+        run: |
+          if ! curl -fsSL --proto '=https' --retry 3 --retry-all-errors --max-time 60 -o "$RUNNER_TEMP/tool-releases/gcloud.packages" \
+            "https://packages.cloud.google.com/apt/dists/cloud-sdk/main/binary-amd64/Packages"; then
+            rm -f "$RUNNER_TEMP/tool-releases/gcloud.packages"
+            echo "::warning::No apt index of gcloud. The report shows it as not checked."
+          fi
 
       # The script needs the standard library only. It calls no GitHub API and
       # gets no token; its downloads from the release hosts, the Go module
