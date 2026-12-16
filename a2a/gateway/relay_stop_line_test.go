@@ -361,37 +361,45 @@ func TestAStalePressOnAKnownTaskKeepsOrRestoresItsTerminalLine(t *testing.T) {
 func TestAPressRetriesAFailedCloseAndClosesThePressedLine(t *testing.T) {
 	t.Parallel()
 	r := startGchatRig(t, []string{"user@example.com"}, false)
-
-	// Path 1: a second press retries closeLineOnPress and closes the
-	// pressed message too, before any relay drop closes the line first.
-	conv := "gchat:spaces/S1/threads/T-retry"
-	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "user@example.com", MessageID: "spaces/S1/messages/M1", Text: "explain node upgrades"}
-	origin := r.awaitTask(t, "platform")
-	exec := r.execFor(t, origin, "platform")
-	if err := exec.PublishStatus(context.Background(), lib.StateWorking, false); err != nil {
-		t.Fatal(err)
-	}
-	var line string
-	waitFor(t, "the working line", func() bool {
-		for _, l := range r.adapter.stopLinesCopy() {
-			if l.Conversation == conv && strings.Contains(l.Text, "working") {
-				line = l.MessageID
-				return true
-			}
-		}
-		return false
-	})
-	r.adapter.mu.Lock()
-	r.adapter.failEdits = 1
-	r.adapter.mu.Unlock()
 	press := func(conversation, taskID, message, when string) {
 		r.adapter.inbox <- InboundMessage{Conversation: conversation, Kind: "group", AuthorID: "user@example.com",
 			MessageID: message + "#" + when, Intent: IntentCancel, TaskID: taskID, Click: true}
 	}
-	press(conv, origin.TaskID, line, "t1")
-	waitForRecord(t, r, conv, "the detached task", func(rec *SessionRecord) bool {
-		return rec.ActiveTask != nil && rec.ActiveTask.Detached && !rec.ActiveTask.LineClosed
-	})
+	startFailedClose := func(conversation, messageID string, seen *lib.Envelope) (*lib.Envelope, string) {
+		r.adapter.inbox <- InboundMessage{Conversation: conversation, Kind: "group", AuthorID: "user@example.com", MessageID: messageID, Text: "explain node upgrades"}
+		var env *lib.Envelope
+		if seen == nil {
+			env = r.awaitTask(t, "platform")
+		} else {
+			env = awaitTaskAfter(t, r, "platform", seen)
+		}
+		if err := r.execFor(t, env, "platform").PublishStatus(context.Background(), lib.StateWorking, false); err != nil {
+			t.Fatal(err)
+		}
+		var lineID string
+		waitFor(t, "the working line on "+conversation, func() bool {
+			for _, l := range r.adapter.stopLinesCopy() {
+				if l.Conversation == conversation && strings.Contains(l.Text, "working") {
+					lineID = l.MessageID
+					return true
+				}
+			}
+			return false
+		})
+		r.adapter.mu.Lock()
+		r.adapter.failEdits = 1
+		r.adapter.mu.Unlock()
+		press(conversation, env.TaskID, lineID, "t1")
+		waitForRecord(t, r, conversation, "the detached task on "+conversation, func(rec *SessionRecord) bool {
+			return rec.ActiveTask != nil && rec.ActiveTask.Detached && !rec.ActiveTask.LineClosed
+		})
+		return env, lineID
+	}
+
+	// Path 1: a second press retries closeLineOnPress and closes the
+	// pressed message too, before any relay drop closes the line first.
+	conv := "gchat:spaces/S1/threads/T-retry"
+	origin, line := startFailedClose(conv, "spaces/S1/messages/M1", nil)
 	retryEdits := len(r.adapter.editsOf(line))
 	retryStops := len(r.adapter.stopLinesCopy())
 	press(conv, origin.TaskID, "spaces/S1/messages/PARENT", "t2")
@@ -409,29 +417,7 @@ func TestAPressRetriesAFailedCloseAndClosesThePressedLine(t *testing.T) {
 	// Path 2: after a failed press close, late progress is dropped and
 	// dropCanceledWrite closes the open line on cancelSentNotice without Stop.
 	dropConv := "gchat:spaces/S1/threads/T-retry-drop"
-	r.adapter.inbox <- InboundMessage{Conversation: dropConv, Kind: "group", AuthorID: "user@example.com", MessageID: "spaces/S1/messages/M2", Text: "explain node upgrades"}
-	second := awaitTaskAfter(t, r, "platform", origin)
-	secondExec := r.execFor(t, second, "platform")
-	if err := secondExec.PublishStatus(context.Background(), lib.StateWorking, false); err != nil {
-		t.Fatal(err)
-	}
-	var dropLine string
-	waitFor(t, "the second working line", func() bool {
-		for _, l := range r.adapter.stopLinesCopy() {
-			if l.Conversation == dropConv && strings.Contains(l.Text, "working") {
-				dropLine = l.MessageID
-				return true
-			}
-		}
-		return false
-	})
-	r.adapter.mu.Lock()
-	r.adapter.failEdits = 1
-	r.adapter.mu.Unlock()
-	press(dropConv, second.TaskID, dropLine, "t1")
-	waitForRecord(t, r, dropConv, "the second detached task", func(rec *SessionRecord) bool {
-		return rec.ActiveTask != nil && rec.ActiveTask.Detached && !rec.ActiveTask.LineClosed
-	})
+	second, dropLine := startFailedClose(dropConv, "spaces/S1/messages/M2", origin)
 	dropEdits := len(r.adapter.editsOf(dropLine))
 	dropStops := len(r.adapter.stopLinesCopy())
 	publishArtifactUpdate(t, r, second, lib.ArtifactProgress, []lib.Part{{Kind: "text", Text: "still going"}}, false, false)
@@ -444,11 +430,6 @@ func TestAPressRetriesAFailedCloseAndClosesThePressedLine(t *testing.T) {
 	after := r.adapter.editsOf(dropLine)[dropEdits:]
 	if !slices.Equal(after, []string{cancelSentNotice}) {
 		t.Fatalf("edits after failed close = %q; want [%q]", after, cancelSentNotice)
-	}
-	for _, e := range after {
-		if strings.Contains(e, "working") || strings.Contains(e, "still going") {
-			t.Fatalf("a stopped task rendered progress after a failed close: %q", e)
-		}
 	}
 	if len(r.adapter.stopLinesCopy()) != dropStops {
 		t.Fatalf("a dropped progress edit carried Stop: %+v", r.adapter.stopLinesCopy()[dropStops:])
