@@ -157,7 +157,9 @@ A shipped profile's persona or worker image, as JSON {ref, pinned, reason}.
 ref is repository:tag@sha256:<digest> when every condition holds, else
 repository:tag as before:
 - the chart carries release-digests.yaml (the release stamp writes it; main
-  has none) and its appVersion is the chart's;
+  has none), its appVersion is the chart's, and its `images` is a map (a file
+  whose `images` is anything else pins nothing rather than failing the
+  render);
 - it records a sha256 digest for `name`;
 - the profile sets no tag of its own, and the tag in effect
   (platformAgent.deployment.image.tag, else appVersion) is appVersion exactly;
