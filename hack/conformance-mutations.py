@@ -1040,6 +1040,103 @@ MUTATIONS: list[Mutation] = [
         "is then not read",
     ),
     Mutation(
+        "A3-unattended-permit-update-github-with-no-list-answer",
+        "agents/platform/scripts/providers/github/forge.py",
+        ("            if not isinstance(batch, list):\n                raise ProposalStateUnread(self.name, UNREAD_BRANCH_PROPOSALS)\n",
+         "            if not isinstance(batch, list):\n                batch = []\n"),
+        "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
+        "read an answer that is no list as an empty list, as the pager of the "
+        "verbs does. An empty body of the forge then says that the branch has "
+        "no proposal, and an approved one on it is not seen",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-github-with-a-head-that-is-not-read",
+        "agents/platform/scripts/providers/github/translate.py",
+        ("        raise ProposalStateUnread(FORGE_NAME, UNREAD_BRANCH_PROPOSAL_HEAD)\n",
+         '        return {"number": number, "state": STRICT_STATE_MERGED}\n'),
+        "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
+        "drop a row whose head is not read or is another head, as a filter on "
+        "the branch would. A proposal whose head the forge did not send is "
+        "then no proposal of the branch",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-github-with-a-merge-time-that-is-not-read",
+        "agents/platform/scripts/providers/github/translate.py",
+        ("    if not isinstance(merged_at, str) or not merged_at or state == STRICT_STATE_OPEN:\n",
+         "    if state == STRICT_STATE_OPEN:\n"),
+        "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
+        "read each merge time that is not `null` as a merge, also a value "
+        "that is no time. A closed proposal whose merge time the forge sent "
+        "in another form is then left out as a merged one",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-github-with-a-cut-proposal-list",
+        "agents/platform/scripts/providers/github/forge.py",
+        ("            if len(rows) >= MAX_CONVERSATION_SIZE:\n                raise ProposalStateUnread(self.name, UNREAD_BRANCH_PROPOSALS_CUT)\n",
+         "            if len(rows) >= MAX_CONVERSATION_SIZE:\n                return rows\n"),
+        "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
+        "stop at the limit and answer the rows that were read, as a bounded "
+        "listing does. A proposal behind the limit is then not in the answer",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-github-with-no-review-answer",
+        "agents/platform/scripts/providers/github/forge.py",
+        ("            if not isinstance(batch, list):\n                raise ProposalStateUnread(self.name, UNREAD_REVIEWS)\n",
+         "            if not isinstance(batch, list):\n                batch = []\n"),
+        "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
+        "read a review answer that is no list as no review, as the pager of "
+        "the verbs does. An empty body of the forge then says that the "
+        "proposal has no approval",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-github-with-a-cut-review-list",
+        "agents/platform/scripts/providers/github/forge.py",
+        ("            if len(reviews) > MAX_CONVERSATION_SIZE:\n                raise ProposalStateUnread(self.name, UNREAD_REVIEWS_CUT)\n",
+         "            if len(reviews) > MAX_CONVERSATION_SIZE:\n                break\n"),
+        "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
+        "stop at the limit and judge the reviews that were read, as a bounded "
+        "read of a conversation does. A part of the list then answers for the "
+        "whole list",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-github-with-an-unknown-review-state",
+        "agents/platform/scripts/providers/github/translate.py",
+        ("    if not isinstance(state, str) or state not in STRICT_REVIEW_APPROVES:\n        raise ProposalStateUnread(FORGE_NAME, UNREAD_REVIEW_STATE)\n",
+         "    if not isinstance(state, str) or state not in STRICT_REVIEW_APPROVES:\n        return False\n"),
+        "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
+        "read a review with a state that the list does not know as no "
+        "approval, as the review translation of the verbs drops it. An "
+        "approval under a new state name of the forge is then not seen",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-github-with-no-label-list",
+        "agents/platform/scripts/providers/github/translate.py",
+        ('    labels = node.get("labels")\n    if not isinstance(labels, list):\n        raise ProposalStateUnread(FORGE_NAME, UNREAD_LABELS)\n',
+         '    labels = node.get("labels") or []\n'),
+        "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
+        "read absent labels as no label, as the proposal translation of the "
+        "verbs does. A proposal whose answer has no label list then has no "
+        "reserved label",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-github-with-no-auto-merge-key",
+        "agents/platform/scripts/providers/github/translate.py",
+        ("    if AUTO_MERGE_FIELD not in node:\n        raise ProposalStateUnread(FORGE_NAME, UNREAD_AUTO_MERGE)\n    request = node[AUTO_MERGE_FIELD]\n",
+         "    request = node.get(AUTO_MERGE_FIELD)\n"),
+        "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
+        "read the key with `get`, the usual form. An answer of the forge with "
+        "no such key then says that no auto-merge is requested",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-github-with-no-merge-queue-read",
+        "agents/platform/scripts/providers/github/forge.py",
+        ("        raise ProposalStateUnread(self.name, UNREAD_MERGE_QUEUE)\n", "        return False\n"),
+        "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
+        "answer that the proposal is not in the merge queue while the read of "
+        "the queue is not built, so that the read gives its three other "
+        "states. A proposal in the queue then passes as not armed",
+    ),
+    Mutation(
         "A3-unattended-permit-codeowners-unread",
         "agents/platform/scripts/vcs_broker.py",
         ("        except Exception:\n            return UNATTENDED_WRITE_CODEOWNERS_UNREAD_REFUSAL.format(path=path)\n",
