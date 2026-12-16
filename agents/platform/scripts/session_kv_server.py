@@ -8849,9 +8849,14 @@ def _record_gate_pending(row_id: int, fingerprint: str, payload: Dict[str, Any],
             )
 
 
-def _record_gate_allow(row_id: int, answer: Dict[str, Any], payload: Dict[str, Any], notice: Optional["_TriageNotice"]) -> None:
+def _record_gate_allow(
+    row_id: int, answer: Dict[str, Any], payload: Dict[str, Any], notice: Optional["_TriageNotice"], alert: "_AlertArgs",
+) -> None:
     """Store the answer a replay returns and the notice /legacy starts with. Raises on failure."""
-    record = {"answer": answer, "payload": payload, "notice": list(notice) if notice is not None else None}
+    record = {
+        "answer": answer, "payload": payload, "notice": list(notice) if notice is not None else None,
+        "alert": list(alert[:4]),
+    }
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
         with conn:
             conn.execute("UPDATE intercepted_events SET gate_record = ? WHERE id = ?", (json.dumps(record), int(row_id)))
@@ -9078,7 +9083,7 @@ def triage_gate(
         outcome = _gate_post_alert(session_id, alert, deadline, background_tasks)
         answer["ledger_row_id"] = str(row_id)
         answer["alert"] = {"status": outcome.status, "gateway_held": outcome.gateway_held, "thread_id": outcome.thread_id}
-        _record_gate_allow(row_id, answer, payload, outcome.notice)
+        _record_gate_allow(row_id, answer, payload, outcome.notice, alert)
     except Exception as exc:
         # Released before the 503, so the watcher's retry is gated again
         # rather than folded into a row whose triage nobody will start.
