@@ -620,12 +620,22 @@ func TestConsoleTurnsPastTheQueueCapAreDroppedWithOneNotice(t *testing.T) {
 	if got := adapter.postTexts(); len(got) != 0 {
 		t.Fatalf("posted before the cap was reached: %q", got)
 	}
-	g.enqueueInbound(turn("over-1"))
+	over := turn("over-1")
+	over.ConsoleReplySubject = lib.ConsoleTurnReplySubject(strings.Repeat("ab", lib.ConsoleTurnReplyTokenLen/2))
+	g.enqueueInbound(over)
 	g.enqueueInbound(turn("over-2"))
 
 	posts := adapter.postTexts()
 	if want := fmt.Sprintf(consoleQueueFullNotice, consoleQueueCap); len(posts) != 1 || posts[0] != want {
 		t.Fatalf("posts = %q, want exactly [%q]", posts, want)
+	}
+	// The notice goes to the refused frame's own reply subject, not to
+	// whichever turn holds the conversation's mirror.
+	adapter.mu.Lock()
+	subjects := append([]string(nil), adapter.refusalSubjects...)
+	adapter.mu.Unlock()
+	if len(subjects) != 1 || subjects[0] != over.ConsoleReplySubject {
+		t.Fatalf("queue-full refusal subjects = %q, want [%q]", subjects, over.ConsoleReplySubject)
 	}
 	if n := strings.Count(logs.String(), `reason="queue full"`); n != 1 {
 		t.Fatalf("queue-full log lines = %d, want 1:\n%s", n, logs.String())

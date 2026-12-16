@@ -7277,7 +7277,7 @@ Mutation(
     Mutation(
         "A3-console-owner-refusal-carries-on",
         "a2a/gateway/gateway.go",
-        ("\t\t\t\tg.post(rec.Key, notice)\n\t\t\t}\n\t\t\treturn\n", "\t\t\t\tg.post(rec.Key, notice)\n\t\t\t}\n"),
+        ("\t\t\tg.postConsoleRefusal(msg, notice)\n\t\t\treturn\n", "\t\t\tg.postConsoleRefusal(msg, notice)\n"),
         "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
         "post the refusal and let the turn carry on, since the person was told "
         "-- the non-owner's text then reaches the agent and the owner's "

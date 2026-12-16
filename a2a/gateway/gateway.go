@@ -1581,7 +1581,7 @@ func (g *Gateway) enqueueInbound(msg InboundMessage) {
 	// Once per fill: a tab publishing in a loop would otherwise get a log
 	// line and a post for every frame it loses.
 	g.log.Warn("console frame dropped", "reason", "queue full", "conversation", msg.Conversation, "messageId", msg.MessageID, "queued", consoleQueueCap)
-	g.post(msg.Conversation, fmt.Sprintf(consoleQueueFullNotice, consoleQueueCap))
+	g.postConsoleRefusal(msg, fmt.Sprintf(consoleQueueFullNotice, consoleQueueCap))
 }
 
 type sessionLockEntry struct {
@@ -1991,13 +1991,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	if backend == consoleBackend {
 		hadOwner := rec.Owner != nil
 		if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {
-			// To .out and the refused frame's own reply subject, never the
-			// owner's current one (ConsoleRefusalPoster).
-			if p, isPoster := g.adapter.(ConsoleRefusalPoster); isPoster {
-				_, _ = p.PostRefusal(rec.Key, notice, msg.ConsoleReplySubject)
-			} else {
-				g.post(rec.Key, notice)
-			}
+			g.postConsoleRefusal(msg, notice)
 			return
 		}
 		g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)
@@ -5507,11 +5501,31 @@ type ConsoleReplySink interface {
 // (claimed): then whatever an unowned conversation's later message named is
 // replaced by the owner's, so a subject set before the claim never carries
 // over into the owned conversation.
+//
+// While a conversation's opening turn waits at the session cap and the
+// conversation has no owner yet, a later message doesn't replace the
+// opener's subject either: the opener's queued, given-up and stopped notices
+// go out with no retry to re-take it, and they must reach the opener.
 func (g *Gateway) takeConsoleReply(rec *SessionRecord, msg InboundMessage, claimed bool) {
 	if g.consoleReplies == nil || (msg.capRetry != 0 && !claimed) {
 		return
 	}
+	if msg.capRetry == 0 && rec.Owner == nil && g.parkedAtCap(rec.Key) {
+		return
+	}
 	g.consoleReplies.AcceptReply(rec.Key, msg.ConsoleReplySubject)
+}
+
+// postConsoleRefusal posts the notice for a console frame the gateway
+// refused: to .out and that frame's own reply subject, never the
+// conversation's current one, which another turn named
+// (ConsoleRefusalPoster). Any other backend takes a plain notice.
+func (g *Gateway) postConsoleRefusal(msg InboundMessage, notice string) {
+	if p, ok := g.adapter.(ConsoleRefusalPoster); ok && isConsoleConversation(msg.Conversation) {
+		_, _ = p.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject)
+		return
+	}
+	g.post(msg.Conversation, notice)
 }
 
 // SetConsoleReplySink wires the console adapter that mirrors a turn's

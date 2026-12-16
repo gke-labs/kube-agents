@@ -337,18 +337,25 @@ func TestARetryThatClaimsTheConversationRetakesItsReplySubject(t *testing.T) {
 		}
 		g.takeConsoleReply(rec, m, !had && rec.Owner != nil)
 	}
+	// bob's message while alice's opener waits, the conversation unowned:
+	// taken, but it doesn't replace the opener's subject, since the
+	// opener's queued and stopped notices go out with no retry to re-take
+	// it.
 	admit(turn("bob", 0, bobReply))
+	if g := sink.got(); len(g) != 0 {
+		t.Fatalf("a message behind the parked opener took the subject: %v", g)
+	}
 	admit(turn("alice", 1, aliceReply))
 	if rec.Owner == nil || *rec.Owner != *crPerson("alice") {
 		t.Fatalf("owner = %v, want alice", rec.Owner)
 	}
 	got := sink.got()
-	if len(got) != 2 || got[1] != key+" "+aliceReply {
-		t.Fatalf("sink = %v; want alice's subject last", got)
+	if len(got) != 1 || got[0] != key+" "+aliceReply {
+		t.Fatalf("sink = %v; want alice's subject alone", got)
 	}
 	// A retry that claims nothing leaves the mapping alone.
 	admit(turn("alice", 2, ""))
-	if g := sink.got(); len(g) != 2 {
+	if g := sink.got(); len(g) != 1 {
 		t.Fatalf("an ordinary retry changed the mapping: %v", g)
 	}
 }
