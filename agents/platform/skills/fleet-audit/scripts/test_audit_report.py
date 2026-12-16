@@ -23975,23 +23975,31 @@ class TestDraftFindings(BaseTestCase):
         target.write_text(filled, encoding="utf-8")
         with self.assertRaises(SystemExit) as refused:
             self.run_main(argv)
-        self.assertIn("a second draft would erase", str(refused.exception))
+        self.assertIn("holds fields you filled since `draft` wrote it", str(refused.exception))
         self.assertEqual(target.read_text(encoding="utf-8"), filled)
 
-    def test_a_draft_of_another_manifest_with_no_record_beside_it_is_kept(self):
-        """Without the digest `draft` writes beside the file, nothing shows the file is unfilled."""
+    def test_a_draft_of_another_manifest_with_no_usable_record_beside_it_is_kept(self):
+        """Without the digest `draft` writes beside the file, nothing shows the file is unfilled;
+        the refusal says so rather than calling it filled."""
         Path(audit_report.SCRATCH_DIR).mkdir(parents=True, exist_ok=True)
         target = Path(audit_report.findings_path_for(AUDIT))
-        self.assertEqual(self.draft(), 0, self.err)
-        Path(str(target) + audit_report.DRAFTED_SUFFIX).unlink()
-        kept = target.read_text(encoding="utf-8")
+        record = Path(str(target) + audit_report.DRAFTED_SUFFIX)
         changed = self.manifest()
         changed["clusters"][0]["candidates"][0]["object"] = "Namespace/billing"
-        path = self.tmp_path / "manifest.json"
+        path = self.tmp_path / "changed.json"
         path.write_text(json.dumps(changed), encoding="utf-8")
-        with self.assertRaises(SystemExit):
-            self.run_main(["draft", "--audit", AUDIT, "--manifest-file", str(path)])
-        self.assertEqual(target.read_text(encoding="utf-8"), kept)
+        for name, content in (("missing", None), ("not JSON", "{"), ("a list", "[]"), ("no digest", "{}")):
+            with self.subTest(record=name):
+                self.assertEqual(self.draft("--overwrite"), 0, self.err)
+                if content is None:
+                    record.unlink()
+                else:
+                    record.write_text(content, encoding="utf-8")
+                kept = target.read_text(encoding="utf-8")
+                with self.assertRaises(SystemExit) as refused:
+                    self.run_main(["draft", "--audit", AUDIT, "--manifest-file", str(path)])
+                self.assertIn("has no record beside it", str(refused.exception))
+                self.assertEqual(target.read_text(encoding="utf-8"), kept)
 
     def test_a_second_draft_keeps_an_edit_to_any_field(self):
         """The worker fills more than recommendations in place, and a run with no finding has no
@@ -24305,7 +24313,12 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
         `findings_<audit>_fixed.json` as its own."""
         scratch = Path(audit_report.SCRATCH_DIR)
         scratch.mkdir(parents=True, exist_ok=True)
-        names = [f"findings_{AUDIT}_fixed.json", f"manifest_{AUDIT}_clean.json", f"findings_{AUDIT}.json"]
+        names = [
+            f"findings_{AUDIT}_fixed.json",
+            f"manifest_{AUDIT}_clean.json",
+            f"findings_{AUDIT}.json",
+            f"findings_{AUDIT}.json{audit_report.DRAFTED_SUFFIX}",
+        ]
         for name in names:
             (scratch / name).write_text("{}")
         other = scratch / "findings_ai-security-audit.json"

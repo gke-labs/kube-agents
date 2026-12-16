@@ -746,6 +746,8 @@ DRAFT_STDOUT = "-"
 # Beside the drafted findings file: the sha256 of what `draft` wrote, so a second
 # `draft` replaces a file the worker never changed, whatever manifest it came from.
 DRAFTED_SUFFIX = ".drafted"
+# The field of a `.drafted` or `.assembled` record that holds the digest.
+DIGEST_KEY = "sha256"
 # What one tool call may carry while the worker fills the drafted file. A tool call's arguments do
 # not stream, so the runtime sees silence while they are written and drops the call past its stale
 # bound (agents/platform/config.yaml: 120 s, raised to 300 s for the large prompt an audit has by
@@ -23272,7 +23274,12 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     # Every findings or manifest file a worker wrote for this stream, under
     # any name: a later worker that skips a step finds an earlier run's
     # document beside it and publishes that as its own.
-    for pattern in (f"findings_{audit_id}*.json", f"manifest_{audit_id}*.json", f".manifest_{audit_id}*.partial"):
+    for pattern in (
+        f"findings_{audit_id}*.json",
+        f"findings_{audit_id}*.json{DRAFTED_SUFFIX}",
+        f"manifest_{audit_id}*.json",
+        f".manifest_{audit_id}*.partial",
+    ):
         for stale in Path(SCRATCH_DIR).glob(pattern):
             stale.unlink(missing_ok=True)
 
@@ -23748,42 +23755,47 @@ def handle_draft(args: argparse.Namespace) -> None:
         sys.stdout.write(text)
         return
     out = Path(args.out or findings_path_for(args.audit))
-    if not args.overwrite and _draft_would_erase(out, text):
-        raise SystemExit(
-            f"draft: {out} holds content a second draft would erase: fields you filled, or the draft of "
-            "another manifest. Go on to `finish`, or pass --overwrite to start the document again."
-        )
-    out.write_text(text, encoding="utf-8")
-    Path(str(out) + DRAFTED_SUFFIX).write_text(
-        json.dumps({"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}) + "\n", encoding="utf-8"
-    )
+    refusal = None if args.overwrite else _draft_refusal(out, text)
+    if refusal:
+        raise SystemExit(f"draft: {out} {refusal}")
+    _write_with_digest(out, text, DRAFTED_SUFFIX)
     log(f"draft: wrote {out}: {len(document['findings'])} findings, each with an empty recommendation. {DRAFT_FILL_HINT}")
 
 
-def _draft_would_erase(path: Path, fresh: str) -> bool:
-    """Whether `path` holds anything other than the document `fresh`, the text this draft would write.
+def _draft_refusal(path: Path, fresh: str) -> str | None:
+    """Why a draft writing `fresh` must not replace `path`, or None when nothing would be lost.
 
     The worker fills the drafted file in place, in any field: a recommendation, a remediation,
-    `declared`, `resolved_because`, a scope note. So any difference is content a second draft
-    would erase, unless the file is byte for byte what an earlier `draft` wrote (its digest
-    beside it): that is the unfilled draft of an earlier manifest, and nothing is lost.
-    `start` removes the stream's findings file, so what is there is this run's work.
+    `declared`, `resolved_because`, a scope note. A file byte for byte what an earlier `draft`
+    wrote (the digest beside it) is an unfilled draft, of this manifest or an earlier one, and is
+    replaced. Any other difference is content a second draft would erase. `start` removes the
+    stream's findings file, so what is there is this run's work.
     """
     try:
         raw = path.read_bytes()
     except OSError:
-        return False
+        return None
     try:
         if json.loads(raw) == json.loads(fresh):
-            return False
+            return None
     except ValueError:
         if not raw.strip():
-            return False
+            return None
     try:
-        recorded = json.loads(Path(str(path) + DRAFTED_SUFFIX).read_text(encoding="utf-8")).get("sha256")
+        recorded = json.loads(Path(str(path) + DRAFTED_SUFFIX).read_text(encoding="utf-8")).get(DIGEST_KEY)
     except (OSError, ValueError, AttributeError):
-        return True
-    return recorded != hashlib.sha256(raw).hexdigest()
+        recorded = None
+    if not isinstance(recorded, str):
+        return (
+            "differs from this draft and has no record beside it of what `draft` wrote, so a second "
+            "draft could erase fields you filled. If you filled nothing, pass --overwrite; otherwise go on to `finish`."
+        )
+    if recorded == hashlib.sha256(raw).hexdigest():
+        return None
+    return (
+        "holds fields you filled since `draft` wrote it, which a second draft would erase. "
+        "Go on to `finish`, or pass --overwrite to start the document again."
+    )
 
 
 # Findings records (#9572). On the fleet-audit profile the parent used to
@@ -24138,12 +24150,14 @@ def _file_sha256(path: Path) -> str:
 
 
 def _write_assembled(path: Path, document: dict) -> None:
-    """Write `document` to `path` and its digest beside it, each through a
-    temporary file so a reader never sees half of either."""
-    text = json.dumps(document, indent=2) + "\n"
-    for target, content in ((path, text), (Path(str(path) + ASSEMBLED_SUFFIX), None)):
-        if content is None:
-            content = json.dumps({"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}) + "\n"
+    _write_with_digest(path, json.dumps(document, indent=2) + "\n", ASSEMBLED_SUFFIX)
+
+
+def _write_with_digest(path: Path, text: str, suffix: str) -> None:
+    """Write `text` to `path` and its digest beside it under `suffix`, each
+    through a temporary file so a reader never sees half of either."""
+    digest = json.dumps({DIGEST_KEY: hashlib.sha256(text.encode("utf-8")).hexdigest()}) + "\n"
+    for target, content in ((path, text), (Path(str(path) + suffix), digest)):
         tmp = target.with_name(target.name + ".tmp")
         tmp.write_text(content, encoding="utf-8")
         os.replace(tmp, target)
@@ -24173,7 +24187,7 @@ def check_assembled(path: str) -> None:
         "children's saved results, then `fill` once per finding; write nothing into it by hand."
     )
     try:
-        recorded = json.loads(side.read_text(encoding="utf-8")).get("sha256")
+        recorded = json.loads(side.read_text(encoding="utf-8")).get(DIGEST_KEY)
     except (OSError, ValueError, AttributeError):
         raise ValidationError(f"--assembled: {path} was not written by `assemble` (no {side.name} beside it). {how}") from None
     try:
