@@ -854,12 +854,39 @@ func scrubMarkerTails(s string) string {
 // ScrubMarkerBracketRuns reads out, the output of Scrub or ScrubInline, for
 // this package's marker with a "]" straight after it (markerWithBracket).
 // Where a token-shaped run of letters and digits is glued onto that "]",
-// the marker takes the "]" and the run. The step changes nothing else.
+// the marker takes the "]" and the run, and any further "]" and run glued
+// on after it. Then it settles the text: with a run gone, ScrubInline can
+// read words or punctuation the run had hidden, and one scrub pass can
+// leave a value a second pass takes, so it runs ScrubInline and the step
+// again until neither changes anything, at most markerBracketRounds times.
+// A caller that passes Scrub's output gets ScrubInline, with no seen set,
+// on the later rounds; the seen values are masked by then.
+// Its output is then a fixed point of ScrubInline followed by this step,
+// the gateway's pass over a child's result (#9807), so a record sealed over
+// an executor's output survives that pass (#9847).
 //
 // It is a step for a text that is not scrubbed again: a caller that scrubs
 // a text, changes it and scrubs it again calls the step after its last
-// scrub only. Each byte is read a bounded number of times.
+// scrub only. Each round reads each byte a bounded number of times, and a
+// text that changes nothing costs one extra ScrubInline pass.
 func ScrubMarkerBracketRuns(out string) string {
+	out = scrubMarkerBracketRunsOnce(out)
+	for range markerBracketRounds {
+		next := scrubMarkerBracketRunsOnce(ScrubInline(out))
+		if next == out {
+			break
+		}
+		out = next
+	}
+	return out
+}
+
+// markerBracketRounds bounds ScrubMarkerBracketRuns' rounds. Each round only
+// adds markers, so a text cut off at the bound masks no less than one that
+// settled; a seal over it is refused instead (#9847).
+const markerBracketRounds = 8
+
+func scrubMarkerBracketRunsOnce(out string) string {
 	var b strings.Builder
 	last := 0
 	for i := 0; i < len(out); {
@@ -877,7 +904,20 @@ func ScrubMarkerBracketRuns(out string) string {
 			continue
 		}
 		b.WriteString(out[last:bracket])
+		// With the run gone, a "]" and another run after it are glued onto
+		// the same marker: take them too, so a chain settles in one round.
+		for end < len(out) && out[end] == ']' {
+			next := end + 1
+			for next < len(out) && isWordByte(out[next]) {
+				next++
+			}
+			if !valueTokenShaped(out[end+1 : next]) {
+				break
+			}
+			end = next
+		}
 		last = end
+		i = end
 	}
 	if last == 0 {
 		return out

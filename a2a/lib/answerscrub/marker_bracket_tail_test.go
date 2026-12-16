@@ -4,8 +4,10 @@ import (
 	"testing"
 )
 
-// The step alone: this package's marker takes the "]" after it and the
-// token-shaped run of letters and digits glued onto that "]".
+// One round of the step alone (scrubMarkerBracketRunsOnce): this package's
+// marker takes the "]" after it and the token-shaped run of letters and
+// digits glued onto that "]", and nothing else changes. The exported step
+// also scrubs again until the text settles (TestTheBracketStepSettles).
 func TestScrubMarkerBracketRuns(t *testing.T) {
 	for _, c := range []struct{ name, in, want string }{
 		{"the text ends after the run", "token=[redacted]]quietpasture77", "token=[redacted]"},
@@ -26,8 +28,8 @@ func TestScrubMarkerBracketRuns(t *testing.T) {
 		{"empty", "", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if got := ScrubMarkerBracketRuns(c.in); got != c.want {
-				t.Errorf("ScrubMarkerBracketRuns(%q) = %q, want %q", c.in, got, c.want)
+			if got := scrubMarkerBracketRunsOnce(c.in); got != c.want {
+				t.Errorf("scrubMarkerBracketRunsOnce(%q) = %q, want %q", c.in, got, c.want)
 			}
 		})
 	}
