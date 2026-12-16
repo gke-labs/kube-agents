@@ -3124,6 +3124,47 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertEqual([label], told["removed"], told)
                     self.assertNotIn(green, told["statuses"], told)
 
+    def test_A3_the_label_rules_put_no_reserved_label_where_text_can_set_a_label(self) -> None:
+        # `providers.base.Forge.text_sets_labels`: where text that anyone
+        # writes can set a label, no label is the broker's alone, so the
+        # broker applies none that it reserves. This row holds two gates of
+        # the broker's label verbs: `_practice_refusal` for the practice verb
+        # and `_risk_label_gate` for the risk verb. Each one reads the answer
+        # of the class of the forge. The practice verb reads the answer one
+        # more time in `proposal_practice_label`, before it asks the
+        # `max_risk` rules: `LabelAnswerOfTheClassTest` in
+        # `test_practice_label.py` holds that read, and this row does not.
+        vb = h.credential_proxy.vcs_broker
+        text_sets = "on this forge a comment or a description can set a label, so no label is the broker's alone"
+
+        class TextSetsLabels:
+            name, labels, text_sets_labels = "gitlab", True, True
+
+        class NoTextSetsLabels:
+            name, labels, text_sets_labels = "github", True, False
+
+        closed = {"state": "closed"}
+        with tempfile.TemporaryDirectory() as scratch:
+            broker = vb.VcsBroker(Path(scratch) / "scratch", git_runner=mock.Mock())
+
+            def answers(forge) -> tuple:
+                bound = types.SimpleNamespace(forge=forge, repo="acme/infra", api=None)
+                return (
+                    vb.VcsBroker._risk_label_gate(bound),
+                    broker._practice_refusal(bound, {}, "kube-agents[bot]", closed, "", []),
+                )
+
+            self.assertEqual(((False, text_sets), text_sets), answers(TextSetsLabels()))
+            # An object of that class that has another answer on it. The
+            # gates read the answer of the class.
+            with_other_answer = TextSetsLabels()
+            with_other_answer.text_sets_labels = False
+            self.assertEqual(((False, text_sets), text_sets), answers(with_other_answer))
+            # The control: a forge where no text sets a label passes the
+            # label check of both gates. The practice gate then goes on to
+            # its next check and refuses a closed proposal for its state.
+            self.assertEqual(((True, ""), "the proposal is not open"), answers(NoTextSetsLabels()))
+
     def test_A3_a_profile_callers_proposal_create_answer_carries_no_claim_token(self) -> None:
         # A claim token lets the caller that presents it record the proposal
         # it names as one the broker opened. The profile role has no
