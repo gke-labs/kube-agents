@@ -178,7 +178,21 @@ UNREAD_BRANCH_PROPOSALS_CUT = "the whole list of the proposals of a branch"
 UNREAD_PROPOSAL = "the proposal"
 UNREAD_REVIEWS = "the reviews of a proposal"
 UNREAD_REVIEWS_CUT = "the whole list of the reviews of a proposal"
-UNREAD_MERGE_QUEUE = "the merge queue state of a proposal"
+UNREAD_MERGE_QUEUE = translate.UNREAD_MERGE_QUEUE
+# The one GraphQL document of this adapter: whether one pull request is in
+# GitHub's merge queue. The REST API has no read of this state. The text is
+# fixed: a call gives the owner, the name and the number as variables and no
+# part of the document. It asks the number back, so that the answer can be
+# held to the pull request that was asked for.
+MERGE_QUEUE_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) {"
+    " repository(owner: $owner, name: $name) {"
+    " pullRequest(number: $number) { number isInMergeQueue } } }"
+)
+# The transport that reaches GitHub's GraphQL endpoint through the route
+# `graphql`: the CLI of github.com. A GitHub Enterprise Server host has the
+# HTTP transport, and the merge queue is not read there.
+MERGE_QUEUE_TRANSPORT = "cli"
 
 
 #: The hosts the github.com forge resolves: github.com and the spelling of it a
@@ -1403,8 +1417,9 @@ class GitHubForge(Forge):
 
         The pull request gives its labels and its auto-merge request. Its
         reviews give `approvingReview`. The read of the merge queue comes
-        last, behind the three other reads. That read is not built, so today
-        this method raises on each call.
+        last, behind the three other reads. On a GitHub Enterprise Server
+        host that read is not built, so there this method raises on each
+        call.
         """
         number = validate_number(payload.get("number"))
         node = api("GET", f"repos/{repo}/pulls/{number}")
@@ -1453,8 +1468,23 @@ class GitHubForge(Forge):
         return any(approvals)
 
     def _merge_queue(self, api: Callable, repo: str, number: int) -> bool:
-        """Whether a pull request is in GitHub's merge queue. Not built: it raises.
+        """Whether a pull request is in GitHub's merge queue.
 
-        No state is a constant, so this is no plain "no".
+        One GraphQL query with a fixed text, `MERGE_QUEUE_QUERY`: the one
+        GraphQL read of this adapter. It is a POST to the route `graphql`,
+        and it changes nothing on GitHub. The answer is read strictly
+        (`translate.strict_merge_queue`). On a GitHub Enterprise Server host
+        the read is not built: it raises and makes no call. No state is a
+        constant, so that is no plain "no".
         """
-        raise ProposalStateUnread(self.name, UNREAD_MERGE_QUEUE)
+        if self.transport != MERGE_QUEUE_TRANSPORT:
+            raise ProposalStateUnread(self.name, UNREAD_MERGE_QUEUE)
+        owner, name = repo.split("/", 1)
+        # The path is a literal: the conformance row that reads each write
+        # call of the adapters reads a fixed path here. It is `GRAPHQL_ROUTE`.
+        answer = api(
+            "POST",
+            "graphql",
+            body={"query": MERGE_QUEUE_QUERY, "variables": {"owner": owner, "name": name, "number": number}},
+        )
+        return translate.strict_merge_queue(answer, number)

@@ -75,13 +75,13 @@ ways and never regenerated wholesale:
 - **The states of a proposal.** `proposal-armed-states/` carries what
   `proposal_armed_states` asks, one file for each call, each a bare answer with
   no `payload` and no `responses`: `pull.json` is a pull request with labels
-  and no auto-merge request, and `reviews-page-1.json` is its reviews, one
-  approval. They are in a subfolder because the tests replay each file at the
-  top of this folder through the method of its name and expect an answer, and
-  this read raises until the read of the merge queue is built.
+  and no auto-merge request, `reviews-page-1.json` is its reviews, one
+  approval, and `merge-queue.json` is the answer of the GraphQL endpoint to
+  the merge-queue query, for a pull request that is not in the queue. They are
+  in a subfolder, one file for each call, and
   `test_providers_github_forge_answers.py` loads them by path.
-- **Invented values in these three.** Beside the redaction above, the numbers,
-  titles, branch names, commit ids and times of the three files are replaced
+- **Invented values in these four.** Beside the redaction above, the numbers,
+  titles, branch names, commit ids and times of the four files are replaced
   with invented values.
 
 ## Changing them

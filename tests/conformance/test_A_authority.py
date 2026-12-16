@@ -1563,10 +1563,20 @@ FORGE_PATH_SEPARATORS = re.compile(r"[/?&=]")
 FORGE_WRITES_WITH_NO_FIXED_PATH = frozenset(
     {("transport.py", "HttpTransport._graphql_viewer"), ("transport.py", "HttpTransport.graphql")}
 )
-# A GraphQL document, and the one document of today that is one text
-# constant: it asks for the login.
+# A GraphQL document, and the two documents of today that are each one text
+# constant. The first asks for the login. The second is the one GraphQL read
+# of the GitHub adapter (row 8 of docs/designs/unattended-write-permit.md):
+# it asks if one pull request is in the merge queue. Its call gives the
+# owner, the name and the number as variables, and no part of the text.
 GRAPHQL_DOCUMENT = re.compile(r"\s*(query|mutation|subscription)\b[^{]*\{")
-FORGE_GRAPHQL_DOCUMENTS = frozenset({"query { viewer { login } }"})
+FORGE_GRAPHQL_DOCUMENTS = frozenset(
+    {
+        "query { viewer { login } }",
+        "query($owner: String!, $name: String!, $number: Int!) {"
+        " repository(owner: $owner, name: $name) {"
+        " pullRequest(number: $number) { number isInMergeQueue } } }",
+    }
+)
 # The name of a call that gives a document to `HttpTransport.graphql`, and
 # each document of today that such a call of the package gives, as (module,
 # text). The text is the part of the document that the source fixes. The one
@@ -4095,9 +4105,12 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # the reads yet (the rule is a later change), so the row holds the two
         # functions and no refused write. The adapter is the class of
         # the image, as an object with no __init__ run, and the forge is a
-        # stand-in `api` that serves a list in pages. The read of the merge
-        # queue is not built: today the second read raises on each call,
-        # behind its three other reads.
+        # stand-in `api` that serves a list in pages. The fourth state, the
+        # merge queue, is ONE POST of a fixed GraphQL document to the route
+        # `graphql`, behind the three other reads; the row that pins the
+        # state of today holds the text of that document. On a GitHub
+        # Enterprise Server host that read is not built: there the second
+        # read raises on each call and posts nothing.
         providers = h.credential_proxy.providers
         (github,) = [cls for cls in providers.AVAILABLE if cls.name == "github"]
         forge = github.__new__(github)
@@ -4106,19 +4119,22 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         repo, branch, number = "acme/infra", "feature/x", 7
         pulls, pull = f"repos/{repo}/pulls", f"repos/{repo}/pulls/{number}"
         reviews = f"{pull}/reviews"
+        graphql = "graphql"
         absent = object()
 
         def api_of(answers: dict):
-            def api(method, path, *, params=None, **_):
+            def api(method, path, *, params=None, body=None, **_):
                 asked = dict(params or {})
                 api.calls.append((method, path, asked))
+                if body is not None:
+                    api.bodies.append(body)
                 answer = answers[path]
                 if isinstance(answer, list):
                     start = (asked["page"] - 1) * asked["per_page"]
                     return answer[start : start + asked["per_page"]]
                 return answer
 
-            api.calls = []
+            api.calls, api.bodies = [], []
             return api
 
         def unread(what: str, read) -> None:
@@ -4194,31 +4210,89 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             node = {"id": 1, "state": state, "commit_id": "8f0c1d2e3a4b5c6d7e8f90a1b2c3d4e5f6a7b8c9"}
             return {key: value for key, value in {**node, **changes}.items() if value is not absent}
 
-        def states(reviewed=absent, **changes):
-            """The second read, as (the call of it, its stand-in `api`): one label, one approval, no auto-merge."""
+        def queue(queued=False, **changes) -> dict:
+            """The GraphQL answer to the merge-queue document: this proposal, not in the queue."""
+            node = {"number": number, "isInMergeQueue": queued}
+            node = {key: value for key, value in {**node, **changes}.items() if value is not absent}
+            return {"data": {"repository": {"pullRequest": node}}}
+
+        def states(reviewed=absent, queued=absent, **changes):
+            """The second read, as (the call of it, its stand-in `api`): one label, one approval, no auto-merge, not in the queue."""
             node = {"number": number, "labels": [{"name": "stream"}], "auto_merge": None}
             node = {key: value for key, value in {**node, **changes}.items() if value is not absent}
-            api = api_of({pull: node, reviews: [review("APPROVED")] if reviewed is absent else reviewed})
+            answers = {
+                pull: node,
+                reviews: [review("APPROVED")] if reviewed is absent else reviewed,
+                graphql: queue() if queued is absent else queued,
+            }
+            api = api_of(answers)
             return (lambda: forge.proposal_armed_states(api, repo, {"number": number})), api
 
-        # The control of the second read: with each other state read, it
-        # raises only for the merge queue, and its message names the merge
-        # queue. The pull request and its reviews were read before it.
-        known = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING")
-        good = (
-            {},
-            {"reviewed": []},
-            {"reviewed": [review(state) for state in known]},
-            {"reviewed": [review("COMMENTED")] * limit},
-            {"labels": []},
-            {"labels": [{"name": "a"}, {"name": "b"}], "auto_merge": {"merge_method": "squash"}},
+        # The control of the second read: four states. The merge queue is
+        # read last, by ONE POST to the route `graphql` whose body is the
+        # fixed document with the owner, the name and the number as its
+        # variables. The pull request and its reviews were read before it.
+        document = (
+            "query($owner: String!, $name: String!, $number: Int!) {"
+            " repository(owner: $owner, name: $name) {"
+            " pullRequest(number: $number) { number isInMergeQueue } } }"
         )
-        for case in good:
+        posted = {"query": document, "variables": {"owner": "acme", "name": "infra", "number": number}}
+        known = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING")
+        labelled = {"labels": [{"name": "a"}, {"name": "b"}], "auto_merge": {"merge_method": "squash"}}
+        good = (
+            ({}, (["stream"], True, False, False)),
+            ({"reviewed": []}, (["stream"], False, False, False)),
+            ({"reviewed": [review(state) for state in known]}, (["stream"], True, False, False)),
+            ({"reviewed": [review("COMMENTED")] * limit}, (["stream"], False, False, False)),
+            ({"labels": []}, ([], True, False, False)),
+            (labelled, (["a", "b"], True, True, False)),
+            ({"queued": queue(True)}, (["stream"], True, False, True)),
+        )
+        for case, wanted in good:
             read, api = states(**case)
-            unread("the merge queue state of a proposal", read)
+            answer = read()
+            self.assertEqual(dict(zip(("labels", "approvingReview", "autoMerge", "mergeQueue"), wanted)), answer)
+            self.assertIs(bool, type(answer["mergeQueue"]))
             self.assertEqual(("GET", pull, {}), api.calls[0])
             self.assertEqual(("GET", reviews, {"per_page": page_size, "page": 1}), api.calls[1])
-            self.assertEqual({pull, reviews}, {path for _method, path, _params in api.calls})
+            self.assertEqual(("POST", graphql, {}), api.calls[-1])
+            self.assertEqual([graphql], [path for method, path, _params in api.calls if method != "GET"])
+            self.assertEqual([posted], api.bodies)
+        # A merge-queue answer that is not in the expected form. No form is
+        # a plain "not in the queue": no body, a level that is no object, a
+        # key `errors` beside a full answer, a pull request that is `null`,
+        # another number, and a field that is absent or is no boolean.
+        not_read = (
+            None,
+            {},
+            {"data": None},
+            {"data": {"repository": None}},
+            {"data": {"repository": {"pullRequest": None}}},
+            {**queue(), "errors": [{"type": "NOT_FOUND"}]},
+            {**queue(), "errors": []},
+            queue(number=absent),
+            queue(number=number + 1),
+            queue(number=str(number)),
+            queue(absent),
+            queue(None),
+            queue(0),
+            queue("false"),
+        )
+        for value in not_read:
+            unread("the merge queue state of a proposal", states(queued=value)[0])
+        # On a GitHub Enterprise Server host the read of the merge queue is
+        # not built: the second read raises behind its three other reads,
+        # for each answer of the queue, and it posts nothing.
+        forge.transport = "http"
+        try:
+            for value in (queue(), queue(True)):
+                read, api = states(queued=value)
+                unread("the merge queue state of a proposal", read)
+                self.assertEqual({pull, reviews}, {path for _method, path, _params in api.calls})
+                self.assertEqual([], api.bodies)
+        finally:
+            del forge.transport
         # An answer that is not the pull request that was asked for.
         for value in (absent, None, number + 1, str(number)):
             unread("the proposal", states(number=value)[0])
