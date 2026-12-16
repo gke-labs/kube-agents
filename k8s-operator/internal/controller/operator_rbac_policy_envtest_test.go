@@ -518,6 +518,11 @@ func TestThePolicyEnvtestCoversEveryRBACBuilder(t *testing.T) {
 		"buildLeaderRoleBinding":               "reconcileRBAC",
 		"buildCredentialBrokerTokenReviewRole": "reconcileCredentialBrokerTokenReviewRBAC",
 	}
+	// Built only to be written into a ConfigMap as YAML, never applied by the
+	// operator: the customer's provisioning applies it on a target cluster.
+	neverApplied := map[string]string{
+		"tierClusterRole": "serialized into <agent>-tier-rbac by buildTierRBACConfigMap",
+	}
 	src, err := os.ReadFile("operator_rbac_policy_envtest_test.go")
 	if err != nil {
 		t.Fatal(err)
@@ -562,6 +567,9 @@ func TestThePolicyEnvtestCoversEveryRBACBuilder(t *testing.T) {
 			found++
 			name := fn.Name.Name
 			if _, ok := throughReconcile[name]; ok {
+				continue
+			}
+			if _, ok := neverApplied[name]; ok {
 				continue
 			}
 			if !strings.Contains(listed, "\t\t"+name+"(") {

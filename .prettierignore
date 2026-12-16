@@ -72,3 +72,7 @@ bench/tasks/*/evidence/*/*.json
 # Measured results the scale runner writes compact (bench/kube_agents_bench/scale/records.py); a
 # local prettier pass would pretty-print about a million bytes back into the file.
 bench/scale/harness-limits.json
+
+# The operator writes this fixture (TestTheTiersFileIsUnchangedByPermissions, -update) and
+# compares it byte for byte with its render, so it keeps Go's json.MarshalIndent layout.
+agents/platform/scripts/testdata/operator-tier-permissions.json
