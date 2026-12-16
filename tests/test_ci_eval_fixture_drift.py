@@ -374,6 +374,90 @@ class MatchStepTest(unittest.TestCase):
         self.assertIn("every case is graded as usual", proc.stderr)
 
 
+class FleetAgeStepTest(unittest.TestCase):
+    """The fleet's createTime list (read_lease_fleet_created) and the step that
+    hands it to kube_agents_bench.fixture_age, lifted with gcloud and uv stubbed."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name)
+        (self.tmp / "state" / "fixture-drift").mkdir(parents=True)
+        self.out = self.tmp / "fleet-created.txt"
+        self.calls = self.tmp / "uv-args"
+
+    def _run(self, *lines, **overrides):
+        script = "\n".join(["set -euo pipefail", *lines])
+        env = get_isolated_test_env(overrides={"PROJECT_ID": _LEASED, "OUT": str(self.out), **overrides})
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, check=False)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        return proc
+
+    def _read(self, gcloud):
+        return self._run(
+            _lift(r"^readonly EVAL_LEASE_FLEET_READ_TIMEOUT_SECONDS=.*$", "EVAL_LEASE_FLEET_READ_TIMEOUT_SECONDS"),
+            _lift(r"^readonly EVAL_SEEDED_FLEET_FILTER=.*$", "EVAL_SEEDED_FLEET_FILTER"),
+            gcloud,
+            'timeout() { shift; "$@"; }',
+            _lift(r"^read_lease_fleet_created\(\) \{.*?^\}", "read_lease_fleet_created", re.DOTALL | re.MULTILINE),
+            'read_lease_fleet_created "${OUT}"',
+        )
+
+    def test_the_seeded_clusters_create_times_are_listed_on_the_leased_project(self):
+        self._read('gcloud() { printf "%s\\n" "$*" > "${OUT}.args"; printf "2026-10-09T17:48:12+00:00\\n"; }')
+        self.assertEqual("2026-10-09T17:48:12+00:00\n", self.out.read_text())
+        args = (self.tmp / "fleet-created.txt.args").read_text()
+        self.assertIn(f"--project {_LEASED}", args)
+        self.assertIn("resourceLabels.managed-by=kube-agents-seeded-fleet", args)
+        self.assertIn("value(createTime)", args)
+
+    def test_a_failed_list_leaves_no_file_and_never_fails_the_job(self):
+        proc = self._read('gcloud() { printf "partial"; return 1; }')
+        self.assertFalse(self.out.exists())
+        self.assertIn("no case is excused for a fixture's age gate", proc.stderr)
+
+    def _step(self, uv_ok=True, match="true"):
+        return self._run(
+            _lift(r"^readonly EVAL_FLEET_FIXTURE_CATALOG=.*$", "EVAL_FLEET_FIXTURE_CATALOG"),
+            f'uv() {{ printf "%s\\n" "$*" > "${{UV_ARGS}}"; {"return 0" if uv_ok else "return 1"}; }}',
+            "TASKS=(./tasks/a/task.yaml)",
+            'FIXTURE_DRIFT_DIR="${STATE_DIR}/fixture-drift"',
+            f'FIXTURE_DRIFT_MATCH="{match}"',
+            "FIXTURE_DRIFT_ARGS=(--changed-files /tmp/changed)",
+            _lift(r"^# The cases on a fixture the leased fleet is too young to show.*?^fi\n", "the fixture-age step", re.S | re.M),
+            STATE_DIR=str(self.tmp / "state"),
+            BENCH_DIR=str(self.tmp),
+            SCRIPT_DIR=str(self.tmp / "hack"),
+            EVAL_LEASE_FLEET_CREATED_PATH=str(self.out),
+            UV_ARGS=str(self.calls),
+        )
+
+    def test_the_step_hands_over_the_clock_the_catalogue_and_the_change_list(self):
+        self._step()
+        args = self.calls.read_text()
+        self.assertIn("kube_agents_bench.fixture_age", args)
+        self.assertIn(f"--fleet-created {self.out}", args)
+        self.assertIn("docs/designs/fleet-fixtures.yaml", args)
+        self.assertIn(f"--project {_LEASED}", args)
+        self.assertIn("--changed-files /tmp/changed", args)
+
+    def test_a_run_whose_change_list_cannot_be_read_does_not_map(self):
+        self._step(match="")
+        self.assertFalse(self.calls.exists())
+
+    def test_a_mapping_that_fails_only_warns(self):
+        proc = self._step(uv_ok=False)
+        self.assertIn("no case is excused for a fixture's age gate", proc.stderr)
+
+    def test_the_clock_is_read_before_the_mapping(self):
+        text = _text()
+        read = text.index('read_lease_fleet_created "${EVAL_LEASE_FLEET_CREATED_PATH}"')
+        mapping = text.index("uv run python -m kube_agents_bench.fixture_age")
+        self.assertLess(text.index("uv run python -m kube_agents_bench.fixture_drift"), mapping)
+        self.assertLess(read, mapping)
+        self.assertLess(mapping, text.index('launch_units "${UNIT_QUEUE}"'))
+
+
 class OrderTest(unittest.TestCase):
     """The mark is computed from this lease's scan, before the fan-out, and
     read before a unit takes anything it would hold while running."""

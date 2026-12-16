@@ -386,6 +386,14 @@ newest, which reads as flake. Activate against the newest project's date, and re
 when a project joins the pool — `bench/tasks/DRAFTS.md`, activation blocker A3, has the
 command.
 
+The eval lanes hold the same arithmetic per lease. `hack/ci-eval-pr.sh` lists the leased
+project's seeded clusters' `createTime`, and `bench/kube_agents_bench/fixture_age.py` counts
+the fleet's age from the oldest. A case that names a role whose `available_from_day` in
+`fleet-fixtures.yaml` is past that age is recorded as infrastructure under
+`fixture-age:<role>` without running, and the gate keeps it out of the coverage floor as it
+does a drifted fixture. The clock errs toward grading: a fixture planted or re-created after
+the first apply is younger than the oldest cluster, so its case runs as before.
+
 Recreating a fixture restarts its clock. `creationTimestamp` is server-set and immutable;
 backdating is impossible, and the README says plainly not to try. For the two node pools
 that means editing in place or not at all — and for the disks, name, size, type and zone

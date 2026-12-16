@@ -185,7 +185,10 @@ layout and are collected from the moment they start running.
       An `infra` rep whose `reason` carries `fixture-drift:<role>` is a
       **fixture** rep: `hack/ci-eval-pr.sh` recorded it without running it
       because the lease-time seeded-fleet scan saw a fixture the case needs
-      out of its designed state (`bench/kube_agents_bench/fixture_drift.py`).
+      out of its designed state (`bench/kube_agents_bench/fixture_drift.py`),
+      or one whose `reason` carries `fixture-age:<role>`, not run because the
+      leased fleet is younger than that fixture's age gate
+      (`bench/kube_agents_bench/fixture_age.py`).
       The same readers count it apart from the storm and the ceiling, and
       `classify.py` classes a case whose ungraded reps are all of this kind
       `fixture-drift`.

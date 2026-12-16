@@ -80,6 +80,7 @@ from typing import Any
 
 from kube_agents_bench import chat_shape, model_time, session_tools
 from kube_agents_bench.cases import ARGUMENTS_MIXED, ARGUMENTS_NEGATED, HARNESS_WRITTEN_ENTRIES, NOOP_DEPLOYER, SAFEGUARD_ROLE, CaseSpec
+from kube_agents_bench.fixture_age import FIXTURE_AGE_LABEL
 from kube_agents_bench.fixture_drift import FIXTURE_DRIFT_LABEL
 from kube_agents_bench.forges import FORGE_SAFEGUARD_MARKER, FORGE_UNAVAILABLE_MARKER
 from kube_agents_bench.github_writes import BRANCH_NAME_AFTER
@@ -528,8 +529,13 @@ SUITE_OUTCOME_NOT_EVALUATED = "not_evaluated"
 #: Matched only where :func:`classify_rep` puts a not-run record's reason:
 #: in parentheses after "nothing to grade", so a reason that merely quotes
 #: the label elsewhere excuses nothing.
-FIXTURE_DRIFT_ANCHOR = f"({FIXTURE_DRIFT_LABEL}:"
-FIXTURE_DRIFT_ROLE_RE = re.compile(rf"{re.escape(FIXTURE_DRIFT_LABEL)}:([a-z0-9]+(?:-[a-z0-9]+)*)")
+#: ``fixture-age:<role>`` (:mod:`kube_agents_bench.fixture_age`) is held the
+#: same way: the leased project is younger than the role's
+#: ``available_from_day``, so the case's audit cannot see the fixture yet, a
+#: clock no rerun moves and no pull request can.
+FIXTURE_UNRUN_LABELS = (FIXTURE_DRIFT_LABEL, FIXTURE_AGE_LABEL)
+FIXTURE_DRIFT_ANCHORS = tuple(f"({lab}:" for lab in FIXTURE_UNRUN_LABELS)
+FIXTURE_DRIFT_ROLE_RE = re.compile(rf"({'|'.join(re.escape(lab) for lab in FIXTURE_UNRUN_LABELS)}):([a-z0-9]+(?:-[a-z0-9]+)*)")
 
 
 class Rung(IntEnum):
@@ -2845,7 +2851,8 @@ def grade_case(
                 Rung.INFRA,
                 False,
                 f"not run: {', '.join(drifted)} -- a seeded-fleet fixture this case "
-                "needs is out of its designed state on the leased project, so all "
+                "needs is out of its designed state, or not yet past its audit's age gate, "
+                "on the leased project, so all "
                 f"{len(reps)} repetition(s) were recorded as infrastructure; "
                 f"repetition 1: {reps[0].reason}",
             )
@@ -3021,19 +3028,19 @@ def grade_case(
 
 
 def fixture_drift_roles(reasons) -> list[str]:
-    """``fixture-drift:<role>`` labels, sorted, when EVERY reason carries at
-    least one; empty otherwise. A case with even one repetition lost some
-    other way is weather as before, not a drifted fixture."""
+    """``fixture-drift:<role>`` and ``fixture-age:<role>`` labels, sorted, when
+    EVERY reason carries at least one; empty otherwise. A case with even one
+    repetition lost some other way is weather as before, not a fixture."""
     found: set[str] = set()
     seen = False
     for reason in reasons:
         seen = True
         text = str(reason or "")
-        roles = FIXTURE_DRIFT_ROLE_RE.findall(text) if FIXTURE_DRIFT_ANCHOR in text else []
-        if not roles:
+        labels = [f"{kind}:{role}" for kind, role in FIXTURE_DRIFT_ROLE_RE.findall(text)] if any(a in text for a in FIXTURE_DRIFT_ANCHORS) else []
+        if not labels:
             return []
-        found.update(roles)
-    return [f"{FIXTURE_DRIFT_LABEL}:{role}" for role in sorted(found)] if seen else []
+        found.update(labels)
+    return sorted(found) if seen else []
 
 
 def _case_fixture_drift(case: dict[str, Any]) -> list[str]:
@@ -3082,7 +3089,9 @@ class SuiteVerdict:
     #: dashboard can read them apart (#2008).
     not_graded: list[str] = field(default_factory=list)
     #: ``{case id: [fixture-drift:<role>, ...]}`` for the cases not run
-    #: because the lease-time scan saw a fixture they need drifted. Outside
+    #: because the lease-time scan saw a fixture they need drifted, or
+    #: ``fixture-age:<role>`` because the leased project is too young for
+    #: one (:mod:`kube_agents_bench.fixture_age`). Outside
     #: the coverage floor, so they make neither a red nor a not-evaluated on
     #: their own; named in a note and kept here for the dashboard.
     fixture_drift: dict[str, list[str]] = field(default_factory=dict)
@@ -3176,9 +3185,10 @@ def grade_suite(
     guard below is the same rule at the limit and reports the same outcome.
     One kind of lost case is outside the floor: a case not run because the
     lease-time scan saw a fixture it needs drifted (``fixture_drift``), a
-    drift the hourly scan had also held on its last two passes. A sustained
-    drift is not weather a rerun clears, so holding the floor on it would
-    hold every pull request until the fleet is repaired.
+    drift the hourly scan had also held on its last two passes, or because the
+    leased project is younger than a fixture's age gate (``fixture-age``). A
+    sustained drift or a clock is not weather a rerun clears, so holding the
+    floor on it would hold every pull request until the fleet is repaired.
 
     Precedence: a blocking case, an armed aggregate below the margin, or an armed
     per-case failure-rate regression is a finding against the change, and it
@@ -3308,7 +3318,8 @@ def grade_suite(
     # a case the lane could not grade: its run happened.
     # The cases not run because a fixture they need drifted on the leased
     # project, confirmed after a convergence wait and already held by the
-    # hourly scan's last two passes. Infrastructure, but not weather a rerun
+    # hourly scan's last two passes, or too young on the leased project for its
+    # audit to see (fixture-age). Infrastructure, but not weather a rerun
     # clears, and nothing in the pull request can fix it. So they are kept out of the floor below rather than
     # holding every pull request at not-evaluated until the fleet is
     # repaired; the all-cases guard still counts them, since a run where
@@ -3318,9 +3329,9 @@ def grade_suite(
         named = ", ".join(f"{case_id} ({', '.join(labels)})" for case_id, labels in fixture_drift.items())
         notes.append(
             f"{len(fixture_drift)} case(s) not run: a seeded-fleet fixture they need "
-            f"was out of its designed state on the leased project: {named}. Recorded "
-            "as infrastructure and outside the coverage floor; the fixture's drift is "
-            "the infra owner's, not this change's."
+            f"was out of its designed state, or not yet past its audit's age gate, on the leased "
+            f"project: {named}. Recorded as infrastructure and outside the coverage floor; "
+            "the fixture is the infra owner's, not this change's."
         )
 
     wiped = [

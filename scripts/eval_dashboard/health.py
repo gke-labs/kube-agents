@@ -185,7 +185,11 @@ DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
 REP_FIXTURE = "fixture"
 # Matched with the opening parenthesis the scorer words it with
 # ("... nothing to grade (fixture-drift:<role>: ...)"), as classify.py does.
+# A case on a fixture the leased fleet is still too young to show is the same
+# kind, under `fixture-age:<role>` (bench/kube_agents_bench/fixture_age.py).
 FIXTURE_DRIFT_MARKER = "(fixture-drift:"
+FIXTURE_AGE_MARKER = "(fixture-age:"
+FIXTURE_MARKERS = (FIXTURE_DRIFT_MARKER, FIXTURE_AGE_MARKER)
 # The sixth kind: an `infra` repetition whose checks errored on a forge read
 # that failed for a while during grading; the scorer leads its reason with
 # this marker (bench/kube_agents_bench/forges.py). Not a storm rep: nothing
@@ -954,7 +958,7 @@ def rep_kind(rep: dict) -> str:
         return REP_DEPENDENT
     if DELEGATION_CEILING_MARKER in reason:
         return REP_CEILING
-    if result == REP_RESULT_INFRA and FIXTURE_DRIFT_MARKER in reason:
+    if result == REP_RESULT_INFRA and any(m in reason for m in FIXTURE_MARKERS):
         return REP_FIXTURE
     if result == REP_RESULT_INFRA and reason.startswith(FORGE_UNAVAILABLE_MARKER):
         return REP_FORGE
