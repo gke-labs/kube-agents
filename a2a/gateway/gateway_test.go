@@ -334,6 +334,11 @@ type fakeAdapter struct {
 	terminals      []fakeTerminal
 	// refusalSubjects are the reply subjects PostRefusal was given.
 	refusalSubjects []string
+	// refusalReplyTos are the refused frames' ids PostRefusal was given.
+	refusalReplyTos []string
+	// turnEnds are the console turns ended (PostTurnEnd): the frame each
+	// named, and how many posts there were when it ended.
+	turnEnds []fakeTurnEnd
 	// stopLines records every post and edit that carried OutMessage.Stop,
 	// a running task's live message; laidOut the messages whose current
 	// edit is a layout, so an edit back to text is recorded in chatEdits as
@@ -556,12 +561,32 @@ func (a *fakeAdapter) reactionCalls() []string {
 	return append([]string(nil), a.reactions...)
 }
 
+type fakeTurnEnd struct {
+	Conversation, InReplyTo string
+	PostsBefore             int
+}
+
+// PostTurnEnd records a console turn's end and where it fell among the posts.
+func (a *fakeAdapter) PostTurnEnd(conversation, inReplyTo string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.turnEnds = append(a.turnEnds, fakeTurnEnd{Conversation: conversation, InReplyTo: inReplyTo, PostsBefore: len(a.posts)})
+	return nil
+}
+
+func (a *fakeAdapter) ends() []fakeTurnEnd {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]fakeTurnEnd(nil), a.turnEnds...)
+}
+
 // PostRefusal records a refused console frame's notice like a post, and the
 // reply subject it was sent to.
-func (a *fakeAdapter) PostRefusal(conversation, text, replySubject string) (string, error) {
+func (a *fakeAdapter) PostRefusal(conversation, text, replySubject, inReplyTo string) (string, error) {
 	id, err := a.Post(conversation, text)
 	a.mu.Lock()
 	a.refusalSubjects = append(a.refusalSubjects, replySubject)
+	a.refusalReplyTos = append(a.refusalReplyTos, inReplyTo)
 	a.mu.Unlock()
 	return id, err
 }

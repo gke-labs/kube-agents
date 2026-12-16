@@ -284,6 +284,26 @@ func (g *Gateway) parkedAtCap(key string) bool {
 	return w != nil
 }
 
+// capLineHolds reports whether the line holds the frame messageID for key: as
+// the waiting turn, or as one of its follow-ups.
+func (g *Gateway) capLineHolds(key, messageID string) bool {
+	g.capMu.Lock()
+	defer g.capMu.Unlock()
+	w, _ := g.capWaiterLocked(key)
+	if w == nil {
+		return false
+	}
+	if w.msg.MessageID == messageID {
+		return true
+	}
+	for _, f := range w.followUps {
+		if f.MessageID == messageID {
+			return true
+		}
+	}
+	return false
+}
+
 // leftCapLine reports whether msg is a retry from the line whose waiter has
 // left the line since the retry was put on the inbox: the retry that
 // routeParked drops.

@@ -1736,7 +1736,13 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	}
 	ctx, cancel := context.WithTimeout(g.runCtx, g.turnBudget)
 	defer cancel()
-	g.routeTurn(withOptionClickVerdict(ctx, verdict), msg, backend, principal)
+	if backend != consoleBackend {
+		g.routeTurn(withOptionClickVerdict(ctx, verdict), msg, backend, principal)
+		return
+	}
+	turn := &consoleTurnEnd{}
+	g.routeTurn(withConsoleTurnEnd(withOptionClickVerdict(ctx, verdict), turn), msg, backend, principal)
+	g.endConsoleTurn(msg, turn)
 }
 
 // droppedAtStop drops a turn the gateway took but hasn't started once it is
@@ -1998,6 +2004,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	if backend == consoleBackend {
 		hadOwner := rec.Owner != nil
 		if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {
+			markConsoleTurnRefused(ctx)
 			g.postConsoleRefusal(msg, notice)
 			return
 		}
@@ -4980,6 +4987,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		ref.SubmissionKey = ts.SubmissionKey
 	}
 	rec.Tasks = append(rec.Tasks, ref)
+	if turn := consoleTurnEndFrom(ctx); turn != nil && ref.rootID() == taskID {
+		turn.started = true
+	}
 	if ts.LinkParent {
 		for i := range rec.Tasks {
 			if rec.Tasks[i].ID == ts.ParentTaskID {
@@ -5593,7 +5603,7 @@ func randHex(n int) string {
 // ConsoleRefusalPoster posts a refused console frame's notice to .out and to
 // that frame's own reply subject alone (ConsoleAdapter.PostRefusal).
 type ConsoleRefusalPoster interface {
-	PostRefusal(conversation, text, replySubject string) (string, error)
+	PostRefusal(conversation, text, replySubject, inReplyTo string) (string, error)
 }
 
 // ConsoleReplySink takes the reply subject an admitted console turn named
@@ -5638,7 +5648,7 @@ func (g *Gateway) takeConsoleReply(rec *SessionRecord, msg InboundMessage, claim
 // (ConsoleRefusalPoster). Any other backend takes a plain notice.
 func (g *Gateway) postConsoleRefusal(msg InboundMessage, notice string) {
 	if p, ok := g.adapter.(ConsoleRefusalPoster); ok && isConsoleConversation(msg.Conversation) {
-		_, _ = p.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject)
+		_, _ = p.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject, msg.MessageID)
 		return
 	}
 	g.post(msg.Conversation, notice)
@@ -5681,4 +5691,57 @@ func (g *Gateway) consoleOwnerCheck(rec *SessionRecord, msg InboundMessage) (str
 		rec.Owner = &owner
 	}
 	return "", true
+}
+
+// consoleTurnEnd is what routeTurn did with one console frame, read as it
+// returns (endConsoleTurn): whether the frame started a chain, whose
+// terminal frame names it, or was refused, whose notice names it.
+type consoleTurnEnd struct {
+	started bool
+	refused bool
+}
+
+type consoleTurnEndKey struct{}
+
+func withConsoleTurnEnd(ctx context.Context, turn *consoleTurnEnd) context.Context {
+	return context.WithValue(ctx, consoleTurnEndKey{}, turn)
+}
+
+func consoleTurnEndFrom(ctx context.Context) *consoleTurnEnd {
+	turn, _ := ctx.Value(consoleTurnEndKey{}).(*consoleTurnEnd)
+	return turn
+}
+
+// markConsoleTurnRefused records that routeTurn refused the console frame,
+// whose refusal notice names it and so ends its turn.
+func markConsoleTurnRefused(ctx context.Context) {
+	if turn := consoleTurnEndFrom(ctx); turn != nil {
+		turn.refused = true
+	}
+}
+
+// ConsoleTurnEnder ends a console frame's turn that got no frame of its own
+// to end on (ConsoleAdapter.PostTurnEnd, #9982).
+type ConsoleTurnEnder interface {
+	PostTurnEnd(conversation, inReplyTo string) error
+}
+
+// endConsoleTurn tells a console client its frame's turn is over when
+// routeTurn handled the frame without a chain or a refusal to say so: a
+// stop, a status ask, a command, a steer into the running task, a notice. The
+// frame (kind notice, naming the frame) follows the branch's own notices on
+// the same connection, so a client sees them first. A frame that started a
+// chain ends on its terminal frame; one still in the session cap's line,
+// waiting or as a waiter's follow-up, is handled again when it leaves.
+func (g *Gateway) endConsoleTurn(msg InboundMessage, turn *consoleTurnEnd) {
+	if turn.started || turn.refused || msg.MessageID == "" || g.capLineHolds(msg.Conversation, msg.MessageID) {
+		return
+	}
+	e, ok := g.adapter.(ConsoleTurnEnder)
+	if !ok {
+		return
+	}
+	if err := e.PostTurnEnd(msg.Conversation, msg.MessageID); err != nil {
+		g.log.Warn("console turn end not published", "conversation", msg.Conversation, "messageId", msg.MessageID, "err", err)
+	}
 }
