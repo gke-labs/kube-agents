@@ -71,6 +71,9 @@ ORIGIN_LABEL = "kubeagents.x-k8s.io/origin"
 ORIGIN_BUILTIN = "builtin"
 # AgentScheduleOutcomeLost: a run the gateway lost has no delivery to wait for.
 OUTCOME_LOST = "Lost"
+# The phrase raised when run_now wait reaches its deadline before the fired run finishes.
+# Mirrored in kube_agents_bench.scoring as RUN_NOW_WAIT_EXPIRY_PHRASE.
+WAIT_EXPIRY_PHRASE = "the fired run did not end within"
 # The resource by its full name, so no other API group's `agentschedule` answers.
 RESOURCE = "agentschedules.kubeagents.x-k8s.io"
 # Every token this script sets starts with this, so `clean` removes only its own.
@@ -350,7 +353,7 @@ def wait(kubectl, name, state_path, run_seconds, delivery_seconds):
             raise SystemExit(f"AgentSchedule {name} handled the run-now and started no run ({_submitted_message(status)})")
         if ended is None:
             if _clock() > deadline:
-                raise SystemExit(f"AgentSchedule {name}: the fired run did not end within {run_seconds}s of {state['fired_at']}")
+                raise SystemExit(f"AgentSchedule {name}: {WAIT_EXPIRY_PHRASE} {run_seconds}s of {state['fired_at']}")
             _sleep(POLL_S)
     deadline = _clock() + float(delivery_seconds)
     while not ended.get("delivery") and ended.get("outcome") != OUTCOME_LOST and _clock() <= deadline:
