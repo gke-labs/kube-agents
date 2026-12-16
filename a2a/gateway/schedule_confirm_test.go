@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -532,5 +533,44 @@ func TestScheduleUpdate_AppliesOverAServerDefaultedSchedule(t *testing.T) {
 	}
 	if got, _, _ := unstructured.NestedString(u.Object, "spec", "prompt"); got != "new" {
 		t.Errorf("prompt = %q", got)
+	}
+}
+
+// A confirmed create carries no label and no annotation but the three creator
+// keys, and a confirmed update keeps every label and annotation the schedule
+// had: so the migration's provenance keys (kubeagents.x-k8s.io/migrated-from,
+// kubeagents.x-k8s.io/migrated-job-id) and run-now never come from a caller.
+func TestScheduleCommit_WritesNoMetadataOfTheCallers(t *testing.T) {
+	t.Parallel()
+	requester := TaskRequester{Backend: "discord", Subject: "hmac:" + strings.Repeat("a", 32)}
+	c := scheduleContent{Name: "nightly", Schedule: "0 2 * * *", Prompt: "check", Profile: "fleet-audit", DeliveryMode: "chat"}
+	created := newUserSchedule(c, requester, "policy-uid")
+	if l := created.GetLabels(); len(l) != 0 {
+		t.Fatalf("create set labels %v", l)
+	}
+	want := map[string]string{
+		agentScheduleCreatedByBackendAnnotation:   requester.Backend,
+		agentScheduleCreatedBySubjectAnnotation:   requester.Subject,
+		agentScheduleCreatedUnderPolicyAnnotation: "policy-uid",
+	}
+	if got := created.GetAnnotations(); !equality.Semantic.DeepEqual(got, want) {
+		t.Fatalf("create set annotations %v, want exactly %v", got, want)
+	}
+
+	existing := created.DeepCopy()
+	labels := map[string]string{"kubeagents.x-k8s.io/migrated-from": "hermes-cron", "team": "sre"}
+	ann := existing.GetAnnotations()
+	ann["kubeagents.x-k8s.io/migrated-job-id"] = "job-7"
+	ann["kubeagents.x-k8s.io/run-now"] = "token-1"
+	existing.SetLabels(labels)
+	existing.SetAnnotations(ann)
+	beforeLabels, beforeAnn := existing.GetLabels(), existing.GetAnnotations()
+	c.Prompt = "check again"
+	setScheduleContent(existing, c)
+	if !equality.Semantic.DeepEqual(existing.GetLabels(), beforeLabels) {
+		t.Fatalf("update changed labels: %v, was %v", existing.GetLabels(), beforeLabels)
+	}
+	if !equality.Semantic.DeepEqual(existing.GetAnnotations(), beforeAnn) {
+		t.Fatalf("update changed annotations: %v, was %v", existing.GetAnnotations(), beforeAnn)
 	}
 }
