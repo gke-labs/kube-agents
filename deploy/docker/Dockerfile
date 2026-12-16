@@ -3730,9 +3730,11 @@ FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS proxy-tools
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-# The credential-aware CLIs, each at a stated version. Nothing bumps these
-# three pins: Dependabot maintains the Python lock below and has no view of an
-# ARG, so gcloud, kubectl and gh move only when someone edits this block.
+# The credential-aware CLIs, each at a stated version. Dependabot maintains the
+# Python lock below and has no view of an ARG: gcloud and kubectl stay a bump by
+# hand in this block, while gh's pins (global GH_VERSION, GH_MODULE_SUM in
+# gh-notices, and the .deb/license digests below) are reported weekly by
+# scripts/tool_pin_report.py.
 #
 # gcloud and its GKE auth plugin come from Google's apt repository at one
 # version; apt verifies them against the repository key, which is fetched as

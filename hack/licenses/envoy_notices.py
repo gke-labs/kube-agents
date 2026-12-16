@@ -76,21 +76,56 @@ COLLECTED_NAME = re.compile(
     r"^((un)?licen[cs]e|copying|copyright|notice|authors|patents)",
     re.IGNORECASE,
 )
-NOT_A_LICENSE_NAME = re.compile(r"^(notice|authors|contributors)", re.IGNORECASE)
+NOT_A_LICENSE_NAME = re.compile(r"^(notice|authors|contributors|patents)", re.IGNORECASE)
 NOT_TEXT_SUFFIX = re.compile(
     r"\.(go|rs|s|c|cc|cpp|h|hpp|py|js|cjs|mjs|ts|json|html|htm|css|xml|yml|yaml|toml|bzl|bazel|cmake|sh|bat|ps1|patch|diff|png|svg|ico)$",
     re.IGNORECASE,
 )
-FORBIDDEN_LICENSE_RE = re.compile(
-    r"(^|[^A-Za-z])(AGPL|GPL|LGPL|MPL|CDDL|EPL|SSPL|EUPL|BUSL)([^A-Za-z]|$)",
-    re.IGNORECASE,
+# Explicit fail-closed allowlist of approved permissive license strings in
+# Envoy's bazel/deps.yaml and api/bazel/deps.yaml. Any new or unrecognized
+# license string fails closed in both `generate` and `check`.
+ALLOWED_PERMISSIVE_LICENSES = frozenset(
+    {
+        "0BSD",
+        "Apache-2.0",
+        "Apache-2.0 OR BSD-3-Clause",
+        "Apache-2.0 OR MIT",
+        "Apache-2.0 OR MIT OR BSL-1.0",
+        "Apache-2.0 WITH LLVM-exception OR BSL-1.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "BSL-1.0",
+        "Boost",
+        "CC0-1.0",
+        "ICU",
+        "ISC",
+        "MIT",
+        "MIT-0",
+        "Unlicense",
+        "Zlib",
+        "zlib",
+    }
 )
+# Audited non-SPDX license labels in Envoy's deps.yaml, each verified against
+# upstream license text as permissive with zero copyleft obligations.
+VERIFIED_DEP_LICENSE_MAP = {
+    "boringssl": "Mixed",
+    "c_ares": "c-ares",
+    "com_google_protobuf": "Protocol Buffers",
+    "fmt": "fmt",
+    "zstd": "BSD-3-Clause (elected over dual GPL-2.0)",
+}
 FORBIDDEN_LICENSE_TEXT_RE = re.compile(
-    r"GNU (?:AFFERO |LESSER |LIBRARY )?GENERAL PUBLIC LICENSE"
+    r"GNU (?:AFFERO |AFFERRO |LESSER |LIBRARY )?GENERAL PUBLIC LICENSE"
     r"|MOZILLA PUBLIC LICENSE"
     r"|COMMON DEVELOPMENT AND DISTRIBUTION LICENSE"
     r"|ECLIPSE PUBLIC LICENSE"
-    r"|SERVER SIDE PUBLIC LICENSE",
+    r"|SERVER SIDE PUBLIC LICENSE"
+    r"|EUROPEAN UNION PUBLIC LICENCE"
+    r"|BUSINESS SOURCE LICENSE"
+    r"|ELASTIC LICENSE"
+    r"|COMMONS CLAUSE"
+    r"|CREATIVE COMMONS ATTRIBUTION-NONCOMMERCIAL",
     re.IGNORECASE,
 )
 
@@ -409,6 +444,17 @@ def extract_licenses_from_archive(dep: str, url: str, data: bytes, strip_prefix:
     return found
 
 
+def check_license_allowed(dep_name: str, lic: str, source_desc: str) -> None:
+    """Fail closed unless `lic` is an approved permissive license or audited non-SPDX label."""
+    if not lic:
+        raise NoticesError(f"dependency {dep_name} has empty license in {source_desc}")
+    if lic in ALLOWED_PERMISSIVE_LICENSES:
+        return
+    if VERIFIED_DEP_LICENSE_MAP.get(dep_name) == lic:
+        return
+    raise NoticesError(f"dependency {dep_name} carries unapproved license {lic!r} in {source_desc}")
+
+
 def check_notice_text_allowed(rel_path: str, content: bytes) -> None:
     """Reject forbidden copyleft license text unless explicitly allowlisted."""
     if rel_path in VERIFIED_TEXT_SCAN_EXCEPTIONS:
@@ -452,8 +498,7 @@ def generate_notices(version: str, out_dir: Path) -> int:
                     f"Envoy runtime dependency {name} omits `license` in deps.yaml and is not in VERIFIED_MISSING_LICENSE_MAP"
                 )
             lic = VERIFIED_MISSING_LICENSE_MAP[name]
-        elif FORBIDDEN_LICENSE_RE.search(lic):
-            raise NoticesError(f"Envoy dependency {name} carries forbidden license {lic!r}")
+        check_license_allowed(name, lic, "deps.yaml")
         if name not in locations:
             raise NoticesError(f"Envoy runtime dependency {name} missing from repository_locations.bzl")
         seen_names.add(name)
@@ -603,10 +648,7 @@ def check_notices(envoy_version: str, notices_dir: Path) -> int:
     expected_rel_paths: set[str] = set()
     for dep_name, meta in sorted(deps.items()):
         lic = str(meta.get("license", "")).strip()
-        if not lic:
-            raise NoticesError(f"dependency {dep_name} has empty license in {manifest_path}")
-        if FORBIDDEN_LICENSE_RE.search(lic) and lic != VERIFIED_MISSING_LICENSE_MAP.get(dep_name):
-            raise NoticesError(f"dependency {dep_name} has disallowed license {lic!r} in {manifest_path}")
+        check_license_allowed(dep_name, lic, str(manifest_path))
         files = meta.get("files", {})
         if not files:
             raise NoticesError(f"dependency {dep_name} lists no notice files in {manifest_path}")

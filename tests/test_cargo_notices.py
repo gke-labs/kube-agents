@@ -333,6 +333,32 @@ checksum = "{bench_sha}"
                     url_template=url_template,
                 )
 
+            # A PATENTS-only crate carries no license text and must fail without an exception.
+            _, pat_sha = make_crate(
+                mirror,
+                "patents-only",
+                "0.1.0",
+                {
+                    "Cargo.toml": b'[package]\nname = "patents-only"\nversion = "0.1.0"\nlicense = "MIT"\n',
+                    "PATENTS": b"Additional IP Rights Grant (Patents)\n",
+                },
+            )
+            pat_lock = base / "pat.lock"
+            pat_lock.write_text(
+                f'[[package]]\nname = "patents-only"\nversion = "0.1.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{pat_sha}"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(cargo_notices.NoticesError, "no license text file"):
+                cargo_notices.save_notices(
+                    pat_lock,
+                    base / "out_pat",
+                    root_package=None,
+                    exceptions_path=None,
+                    strict=False,
+                    reciprocal_src_dir=None,
+                    url_template=url_template,
+                )
+
     def test_committed_cargo_exceptions_file_loads_cleanly(self):
         exc_path = LICENSES_DIR / "cargo-notice-exceptions.txt"
         loaded = cargo_notices.load_exceptions(exc_path)

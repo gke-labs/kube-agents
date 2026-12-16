@@ -175,7 +175,8 @@ RELEASES_FILE = "{tool}.json"
 # The arches that a tool with a download for each arch has a sha256 pin for.
 ARCHES = ("amd64", "arm64")
 # The key of a tool that holds the path of its Go module, and the key of the
-# one sum of such a tool where the other tools have one for each arch.
+# module sum in `verified_sums` (alone for compiled tools, or beside the arch
+# sums for gh).
 MODULE_KEY = "module"
 # The key of a tool that holds the name of its download. A tool with neither this key
 # nor MODULE_KEY is a bump by hand.
@@ -591,11 +592,11 @@ def source_words(tool, version, published, license_moves):
     license text changes."""
     tag = RELEASE_TAG.format(version=version)
     words = SOURCE_RELEASE.format(tag=tag, repo=tool["repo"], published=published)
-    if MODULE_KEY in tool:
-        words += SOURCE_MODULE_SUM.format(arg=MODULE_SUM_ARG.format(arg=tool["arg"]), module=tool[MODULE_KEY], tag=tag)
-    else:
+    if FILE_KEY in tool:
         file_name = tool["file"].format(version=version, arch=ARCH_PLACEHOLDER)
         words += SOURCE_FILE_SUMS.format(file=file_name, checksums=tool["checksums"].format(version=version, file=file_name))
+    if MODULE_KEY in tool:
+        words += SOURCE_MODULE_SUM.format(arg=MODULE_SUM_ARG.format(arg=tool["arg"]), module=tool[MODULE_KEY], tag=tag)
     if license_moves:
         words += SOURCE_LICENSE_SUM.format(arg=license_arg(tool), tag=tag)
     return words + SOURCE_LINE.format(version=version)

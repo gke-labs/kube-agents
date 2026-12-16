@@ -77,7 +77,7 @@ COLLECTED_NAME = re.compile(
     r"^((un)?licen[cs]e|copying|copyright|notice|authors|patents)",
     re.IGNORECASE,
 )
-NOT_A_LICENSE_NAME = re.compile(r"^(notice|authors|contributors)", re.IGNORECASE)
+NOT_A_LICENSE_NAME = re.compile(r"^(notice|authors|contributors|patents)", re.IGNORECASE)
 NOT_TEXT_SUFFIX = re.compile(
     r"\.(go|rs|s|c|h|js|cjs|mjs|ts|json|html|htm|css|xml|yml|yaml|toml)$",
     re.IGNORECASE,

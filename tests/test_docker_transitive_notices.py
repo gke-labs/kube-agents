@@ -172,8 +172,12 @@ def gh_and_envoy_faults(text: str) -> list[str]:
         faults.append("proxy-tools missing gh/envoy readability verification RUN")
     else:
         run = read_runs[0]
-        if not stops_the_run(run, "chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh"):
+        chmod_dir_cmd = "chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh"
+        chmod_rec_cmd = "chmod -R u=rwX,go=rX /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src/gh"
+        if not stops_the_run(run, chmod_dir_cmd):
             faults.append("proxy-tools missing non-recursive 0755 directory traversal chmod")
+        if not stops_the_run(run, chmod_rec_cmd):
+            faults.append("proxy-tools missing recursive notice/source chmod")
         if not has_strict_hermes_check(
             run,
             (
@@ -188,6 +192,11 @@ def gh_and_envoy_faults(text: str) -> list[str]:
             ),
         ):
             faults.append("proxy-tools readability check does not strictly verify all gh/envoy paths as hermes")
+        su_pos = run.find("su -s /bin/sh hermes -c '")
+        if su_pos != -1 and (
+            run.find(chmod_dir_cmd) >= su_pos or run.find(chmod_rec_cmd) >= su_pos
+        ):
+            faults.append("proxy-tools chmod commands must precede su -s /bin/sh hermes readability check")
         zip_cmd = (
             'python3 -c \'import glob, zipfile; zips = sorted(glob.glob("/usr/share/src/gh/*.zip")); '
             'assert zips, "no gh reciprocal source zip bundled"; '
@@ -217,6 +226,7 @@ def uv_transitive_faults(text: str) -> list[str]:
         'echo "${UV_CARGO_LOCK_SHA256} /tmp/uv-Cargo.lock" | sha256sum -c -',
         "/opt/hermes/.venv/bin/python3 -B /mnt/cargo_notices.py save /tmp/uv-Cargo.lock /usr/share/licenses/uv --root-package uv --exceptions /mnt/cargo-notice-exceptions.txt --strict --reciprocal-src-dir /usr/share/src/uv",
         "rm -f /tmp/uv-Cargo.lock",
+        "chmod -R u=rwX,go=rX /usr/share/licenses/uv",
         "chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv",
         "test ! -e /tmp/uv-Cargo.lock",
     )
@@ -231,6 +241,9 @@ def uv_transitive_faults(text: str) -> list[str]:
         last_pos = pos
     if not has_strict_hermes_check(run, ("/usr/share/licenses/uv/README", "/usr/share/src/uv/README")):
         faults.append("uv notices RUN missing strict non-root hermes readability check")
+    su_pos = run.find("su -s /bin/sh hermes -c '")
+    if su_pos != -1 and su_pos <= last_pos:
+        faults.append("uv notices chmod and lockfile checks must precede su -s /bin/sh hermes")
     return faults
 
 
@@ -280,6 +293,18 @@ class DockerTransitiveNoticesTest(unittest.TestCase):
                 "RUN chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh &&",
                 "RUN true &&",
             ),
+            "dropped proxy recursive chmod": text.replace(
+                "chmod -R u=rwX,go=rX /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src/gh &&",
+                "true &&",
+            ),
+            "proxy chmod after su hermes": text.replace(
+                "RUN chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh && \\\n"
+                "    chmod -R u=rwX,go=rX /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src/gh && \\\n"
+                "    su -s /bin/sh hermes -c 'test -r /usr/share/licenses/gh/LICENSE && test -r /usr/share/licenses/gh/README && test -r /usr/share/licenses/gh/third_party/go/LICENSE && test -r /usr/share/src/gh/README && test -r /usr/share/licenses/envoy/LICENSE && test -r /usr/share/licenses/envoy/NOTICE && test -r /usr/share/licenses/envoy/README && test -r /usr/share/licenses/envoy/third_party/boringssl/LICENSE' &&",
+                "RUN su -s /bin/sh hermes -c 'test -r /usr/share/licenses/gh/LICENSE && test -r /usr/share/licenses/gh/README && test -r /usr/share/licenses/gh/third_party/go/LICENSE && test -r /usr/share/src/gh/README && test -r /usr/share/licenses/envoy/LICENSE && test -r /usr/share/licenses/envoy/NOTICE && test -r /usr/share/licenses/envoy/README && test -r /usr/share/licenses/envoy/third_party/boringssl/LICENSE' && \\\n"
+                "    chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh && \\\n"
+                "    chmod -R u=rwX,go=rX /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src/gh &&",
+            ),
             "negated hermes test": text.replace(
                 "test -r /usr/share/licenses/envoy/third_party/boringssl/LICENSE'",
                 "! test -r /usr/share/licenses/envoy/third_party/boringssl/LICENSE'",
@@ -319,6 +344,24 @@ class DockerTransitiveNoticesTest(unittest.TestCase):
             "dropped uv 0755 chmod": text.replace(
                 "chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv &&",
                 "true &&",
+            ),
+            "dropped uv recursive chmod": text.replace(
+                "chmod -R u=rwX,go=rX /usr/share/licenses/uv &&",
+                "true &&",
+            ),
+            "uv chmod after su hermes": text.replace(
+                "    chmod -R u=rwX,go=rX /usr/share/licenses/uv && \\\n"
+                "    chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv && \\\n"
+                "    test -s /usr/share/licenses/uv/LICENSE-APACHE && test -s /usr/share/licenses/uv/LICENSE-MIT && \\\n"
+                "    test -d /usr/share/licenses/uv/third_party && test -s /usr/share/licenses/uv/README && \\\n"
+                "    test -s /usr/share/src/uv/README && test ! -e /tmp/uv-Cargo.lock && \\\n"
+                "    su -s /bin/sh hermes -c 'test -r /usr/share/licenses/uv/README && test -r /usr/share/src/uv/README' &&",
+                "    su -s /bin/sh hermes -c 'test -r /usr/share/licenses/uv/README && test -r /usr/share/src/uv/README' && \\\n"
+                "    chmod -R u=rwX,go=rX /usr/share/licenses/uv && \\\n"
+                "    chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv && \\\n"
+                "    test -s /usr/share/licenses/uv/LICENSE-APACHE && test -s /usr/share/licenses/uv/LICENSE-MIT && \\\n"
+                "    test -d /usr/share/licenses/uv/third_party && test -s /usr/share/licenses/uv/README && \\\n"
+                "    test -s /usr/share/src/uv/README && test ! -e /tmp/uv-Cargo.lock &&",
             ),
             "missing --strict": text.replace("--strict --reciprocal-src-dir /usr/share/src/uv", "--reciprocal-src-dir /usr/share/src/uv"),
             "bypassed hermes readability": text.replace(

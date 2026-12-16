@@ -1221,14 +1221,17 @@ class IssueDataTest(ReportCase):
                     "published": "2026-11-21",
                     "args": [
                         {"name": "GH_VERSION", "old": "2.106.0", "new": "2.106.1"},
+                        {"name": "GH_MODULE_SUM", "old": OLD_MODULE_SUM, "new": gh["module"]},
                         {"name": "GH_SHA256_AMD64", "old": "1" * 64, "new": gh["amd64"]},
                         {"name": "GH_SHA256_ARM64", "old": "2" * 64, "new": gh["arm64"]},
                         {"name": "GH_LICENSE_SHA256", "old": "4" * 64, "new": gh["license"]},
                     ],
                     "source": "the release `v2.106.1` of `cli/cli`, published on 2026-11-21. The sum of each arch is the "
-                    "sha256 of `gh_2.106.1_linux_<arch>.deb` in `gh_2.106.1_checksums.txt` of that release. `GH_LICENSE_SHA256` is "
-                    "the sha256 of the license text of that repository at the tag `v2.106.1`. `2.106.1` is a patch "
-                    "release on the line of the pin.",
+                    "sha256 of `gh_2.106.1_linux_<arch>.deb` in `gh_2.106.1_checksums.txt` of that release. `GH_MODULE_SUM` is the "
+                    "sum of the Go module `github.com/cli/cli/v2` at `v2.106.1`: the `h1:` hash of its `go.sum` line, computed "
+                    "from the zip file of the Go module proxy and present in the answer of the Go checksum database. "
+                    "`GH_LICENSE_SHA256` is the sha256 of the license text of that repository at the tag `v2.106.1`. `2.106.1` "
+                    "is a patch release on the line of the pin.",
                 },
             ],
         )
@@ -1239,7 +1242,7 @@ class IssueDataTest(ReportCase):
         (self.root / DOCKER).write_text(DOCKER_TEXT.replace("4" * 64, gh["license"]), encoding="utf-8")
         data, _ = self.issue_data()
         (record,) = data["tools"]
-        self.assertEqual(record["args"][3], {"name": "GH_LICENSE_SHA256", "old": gh["license"], "new": gh["license"]})
+        self.assertEqual(record["args"][4], {"name": "GH_LICENSE_SHA256", "old": gh["license"], "new": gh["license"]})
         self.assertNotIn("license", record["source"])
 
     def test_the_arg_lines_are_in_the_order_of_the_file(self):
@@ -1247,7 +1250,10 @@ class IssueDataTest(ReportCase):
         license_line = f"ARG GH_LICENSE_SHA256={'4' * 64}\n"
         text = DOCKER_TEXT.replace(license_line, "").replace("ARG GH_VERSION=", license_line + "ARG GH_VERSION=")
         values = report.load_pin_values({SANDBOX: SANDBOX_TEXT, DOCKER: text})
-        self.assertEqual(list(values["gh"]), ["GH_LICENSE_SHA256", "GH_VERSION", "GH_SHA256_AMD64", "GH_SHA256_ARM64"])
+        self.assertEqual(
+            list(values["gh"]),
+            ["GH_LICENSE_SHA256", "GH_VERSION", "GH_MODULE_SUM", "GH_SHA256_AMD64", "GH_SHA256_ARM64"],
+        )
         self.assertEqual(list(values["helm"]), ["HELM_VERSION", "HELM_MODULE_SUM"])
         self.assertEqual(values["node"], {"NODE_VERSION": "26.15.0"})
         self.assertEqual(report.load_pins({SANDBOX: SANDBOX_TEXT, DOCKER: text}), PINS)
@@ -1321,7 +1327,7 @@ class RealTreeTest(unittest.TestCase):
             self.assertRegex(pin, r"^\d+\.\d+\.\d+$", name)
         for t in report.TOOLS:
             version_arg, sha256_args = report.arg_names(t)
-            # One sha256 for each arch, or the one sum of the Go module.
+            # One sha256 per arch (for release downloads), the Go module sum (for Go modules), or both (gh).
             self.assertEqual((version_arg, len(sha256_args)), (f"{t['arg']}_VERSION", len(report.sum_keys(t))))
             if t["name"] in BY_HAND_TOOLS:
                 self.assertEqual(sha256_args, [], t["name"])

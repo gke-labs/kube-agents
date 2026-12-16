@@ -11,6 +11,7 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "hack" / "licenses" / "go_tool_notices.sh"
+VENDORED_MPL2_TEXT = REPO_ROOT / "hack" / "licenses" / "texts" / "priority-queue" / "MPL-2.0.txt"
 
 
 def write_executable(path: pathlib.Path, content: str) -> None:
@@ -191,44 +192,75 @@ cat "{report_file}"
                 report_lines=["example.com/prop,Unknown,Unknown"],
             )
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("no verified permissive license text", res.stderr)
+            self.assertIn("disallowed license text", res.stderr)
 
         # Unknown module with proprietary LICENSE + MIT-mentioning NOTICE must fail closed.
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
             sneaky_dir = tmp / "mods" / "sneaky"
             sneaky_dir.mkdir(parents=True)
-            (sneaky_dir / "LICENSE").write_text("Copyright Acme Corp. All rights reserved. Proprietary.\n", encoding="utf-8")
-            (sneaky_dir / "NOTICE").write_text("Includes helper adapted from foo under the MIT License.\n", encoding="utf-8")
+            (sneaky_dir / "LICENSE").write_text("Copyright Acme Corp. All rights reserved. Custom terms.\n", encoding="utf-8")
+            (sneaky_dir / "NOTICE").write_text(
+                "Permission is hereby granted, free of charge, for helper snippet.\n", encoding="utf-8"
+            )
             res, _, _ = self.run_script(
                 tmp,
                 deps_lines=[f"example.com/sneaky\texample.com/sneaky\tv1.0.0\t{sneaky_dir}\t{sneaky_dir}"],
                 report_lines=["example.com/sneaky,Unknown,Unknown"],
             )
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("no verified permissive license text", res.stderr)
+            self.assertIn("unverified license file", res.stderr)
 
-        # Unknown module with MPL-1.1 must fail closed (never stamped as MPL-2.0).
+        # Unknown module with one MIT LICENSE + one custom/unverified LICENSE.extra must fail closed.
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
-            mpl11_dir = tmp / "mods" / "mpl11"
-            mpl11_dir.mkdir(parents=True)
-            (mpl11_dir / "LICENSE").write_text("MOZILLA PUBLIC LICENSE\nVersion 1.1\n", encoding="utf-8")
+            mixed_dir = tmp / "mods" / "mixed"
+            mixed_dir.mkdir(parents=True)
+            (mixed_dir / "LICENSE").write_text("Permission is hereby granted, free of charge, to any person.\n", encoding="utf-8")
+            (mixed_dir / "LICENSE.extra").write_text("Acme Custom Non-Standard Terms.\n", encoding="utf-8")
             res, _, _ = self.run_script(
                 tmp,
-                deps_lines=[f"example.com/mpl11\texample.com/mpl11\tv1.0.0\t{mpl11_dir}\t{mpl11_dir}"],
-                report_lines=["example.com/mpl11,Unknown,Unknown"],
-                zip_files={"example.com/mpl11/@v/v1.0.0.zip": b"PK\x03\x04fakezip"},
+                deps_lines=[f"example.com/mixed\texample.com/mixed\tv1.0.0\t{mixed_dir}\t{mixed_dir}"],
+                report_lines=["example.com/mixed,Unknown,Unknown"],
             )
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("disallowed license text", res.stderr)
+            self.assertIn("unverified license file", res.stderr)
 
-        # Unknown module with multiline MPL-2.0 header succeeds and bundles its zip.
+        # Negated or partial permissive phrases must fail closed.
+        for label, bad_text in (
+            ("negated public domain", "Not in the public domain; commercial use prohibited.\n"),
+            ("partial MIT proprietary", "Portions adapted under the MIT License; all other code is proprietary.\n"),
+            (
+                "Apache-2.0 header plus MPL-1.1",
+                "Apache License\nVersion 2.0, January 2004\n\nMOZILLA PUBLIC LICENSE\nVersion 1.1\n",
+            ),
+            ("MPL-1.1 alone", "MOZILLA PUBLIC LICENSE\nVersion 1.1\n"),
+            (
+                "MPL-2.0 with appended GPL-3.0",
+                VENDORED_MPL2_TEXT.read_text(encoding="utf-8") + "\n\nGNU GENERAL PUBLIC LICENSE\nVersion 3\n",
+            ),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                tmp = pathlib.Path(td)
+                bad_dir = tmp / "mods" / "bad"
+                bad_dir.mkdir(parents=True)
+                (bad_dir / "LICENSE").write_text(bad_text, encoding="utf-8")
+                res, _, _ = self.run_script(
+                    tmp,
+                    deps_lines=[f"example.com/bad\texample.com/bad\tv1.0.0\t{bad_dir}\t{bad_dir}"],
+                    report_lines=["example.com/bad,Unknown,Unknown"],
+                    zip_files={"example.com/bad/@v/v1.0.0.zip": b"PK\x03\x04fakezip"},
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("disallowed license text", res.stderr)
+
+        # Unknown module with the real full vendored MPL-2.0 text (including §1.12 Secondary Licenses)
+        # succeeds and bundles its verified zip.
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
             mpl20_dir = tmp / "mods" / "mpl20"
             mpl20_dir.mkdir(parents=True)
-            (mpl20_dir / "LICENSE").write_text("Mozilla Public License\nVersion 2.0\n", encoding="utf-8")
+            (mpl20_dir / "LICENSE").write_text(VENDORED_MPL2_TEXT.read_text(encoding="utf-8"), encoding="utf-8")
             res, _, out_src = self.run_script(
                 tmp,
                 deps_lines=[f"example.com/mpl20\texample.com/mpl20\tv1.0.0\t{mpl20_dir}\t{mpl20_dir}"],

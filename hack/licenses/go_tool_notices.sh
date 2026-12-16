@@ -28,16 +28,16 @@ readonly GO_STDLIB_DIR=go
 readonly README_NAME=README
 readonly GO_LIST_DEPS_FORMAT='{{with .Module}}{{$.ImportPath}}{{"\t"}}{{.Path}}{{"\t"}}{{.Version}}{{"\t"}}{{.Dir}}{{"\t"}}{{$.Dir}}{{end}}'
 readonly LICENSE_FILE_NAME='^((un)?licen[cs]e|copying|copyright|notice|authors|patents)'
-readonly NOT_A_LICENSE_NAME='^(notice|authors|contributors|patents)'
 readonly NOT_TEXT_SUFFIX='\.(go|s|c|h|js|cjs|mjs|ts|json|html|htm|css|xml|yml|yaml|toml)$'
-readonly ALLOWED_PERMISSIVE_LICENSE_RE='^(0BSD|Apache-2\.0|BSD-2-Clause|BSD-3-Clause|BSL-1\.0|CC0-1\.0|ISC|MIT|MIT-0|OFL-1\.1|Unlicense|Zlib)$'
-readonly RECIPROCAL_LICENSE_RE='^MPL-2\.0$'
 readonly MPL_2_0_SPDX='MPL-2.0'
 readonly UNKNOWN_LICENSE=Unknown
-readonly DISALLOWED_TEXT_RE='GNU (AFFERRO |AFFERO |LESSER |LIBRARY )?GENERAL PUBLIC LICENSE|COMMON DEVELOPMENT AND DISTRIBUTION LICENSE|ECLIPSE PUBLIC LICENSE|SERVER SIDE PUBLIC LICENSE|EUROPEAN UNION PUBLIC LICENCE|BUSINESS SOURCE LICENSE|ELASTIC LICENSE'
-readonly MPL_ANY_TEXT_RE='MOZILLA PUBLIC LICENSE'
-readonly MPL_2_0_TEXT_RE='(MOZILLA PUBLIC LICENSE[[:space:]]*,?[[:space:]]*(VERSION[[:space:]]*)?2\.0|^[[:space:]]*VERSION[[:space:]]+2\.0([^0-9]|$))'
-readonly VERIFIED_PERMISSIVE_TEXT_RE='Apache License|MIT License|Permission is hereby granted, free of charge|Redistribution and use in source and binary forms|ISC License|public domain|Creative Commons Zero|Zero-Clause BSD'
+readonly CLASS_DISALLOWED=disallowed
+readonly CLASS_MPL2=mpl2
+readonly CLASS_PERMISSIVE=permissive
+readonly CLASS_UNVERIFIED=unverified
+readonly DISALLOWED_TEXT_RE='gnu (afferro |affero |lesser |library )?general public license|common development and distribution license|eclipse public license|server side public license|european union public licence|business source license|elastic license|commons clause|creative commons attribution-noncommercial'
+readonly PROPRIETARY_OR_NEGATED_RE='not in the public domain|commercial use prohibited|all other code is proprietary|proprietary|confidential'
+readonly VERIFIED_PERMISSIVE_CLAUSE_RE='licensed under the apache license, version 2\\.0|permission is hereby granted, free of charge|redistribution and use in source and binary forms|permission to use, copy, modify, and(/or)? distribute|this is free and unencumbered software released into the public domain|boost software license - version 1\\.0|cc0 1\\.0 universal'
 readonly GREP_NO_MATCH=1
 readonly SOURCE_PAGE='https://gke-labs.github.io/kube-agents/reference/third-party-software/'
 readonly DIR_MODE=0755
@@ -123,6 +123,98 @@ mod_collected_files=$tmp/mod_collected_files.tsv
 : > "$modules_with_license"
 : > "$mod_collected_files"
 
+is_non_license_filename() {
+  lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$lower" in
+    notice* | authors* | contributors* | patents*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+classify_unknown_file() {
+  awk \
+    -v disallowed_re="$DISALLOWED_TEXT_RE" \
+    -v neg_re="$PROPRIETARY_OR_NEGATED_RE" \
+    -v perm_re="$VERIFIED_PERMISSIVE_CLAUSE_RE" \
+    -v cls_disallowed="$CLASS_DISALLOWED" \
+    -v cls_mpl2="$CLASS_MPL2" \
+    -v cls_perm="$CLASS_PERMISSIVE" \
+    -v cls_unverified="$CLASS_UNVERIFIED" '
+    {
+      line = tolower($0)
+      gsub(/\r/, "", line)
+      trimmed = line
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed)
+      if (trimmed == "") {
+        in_sec_112 = 0
+        next
+      }
+      if (pending_mpl_ver) {
+        if (trimmed ~ /^(version|v\.?)[[:space:]]*2\.0([^0-9]|$)/) {
+          mpl2_found = 1
+        } else {
+          mpl_non2_found = 1
+        }
+        pending_mpl_ver = 0
+      }
+      if (pending_apache_ver) {
+        if (trimmed ~ /^version[[:space:]]+2\.0([^0-9]|$)/) {
+          perm_found = 1
+        }
+        pending_apache_ver = 0
+      }
+      if (trimmed ~ /^1\.12\.[[:space:]]*"?secondary license"?[[:space:]]+means/) {
+        in_sec_112 = 1
+      }
+      if (line ~ /mozilla public license/) {
+        if (line ~ /mozilla public license[[:space:]]*,?[[:space:]]*(v\.?[[:space:]]*|version[[:space:]]*)?2\.0([^0-9]|$)/) {
+          mpl2_found = 1
+        } else if (line ~ /mozilla public license[[:space:]]*,?[[:space:]]*(v\.?[[:space:]]*|version[[:space:]]*)[0-9]/ && line !~ /2\.0/) {
+          mpl_non2_found = 1
+        } else {
+          pending_mpl_ver = 1
+        }
+      }
+      if (line ~ /apache license/) {
+        if (line ~ /apache license[[:space:]]*,?[[:space:]]*version[[:space:]]+2\.0([^0-9]|$)/) {
+          perm_found = 1
+        } else if (trimmed ~ /^apache license$/) {
+          pending_apache_ver = 1
+        }
+      }
+      if (line ~ neg_re) {
+        neg_found = 1
+      }
+      if (line ~ disallowed_re) {
+        if (in_sec_112) {
+          disallowed_in_112 = 1
+        } else {
+          disallowed_outside_112 = 1
+        }
+      }
+      if (line ~ perm_re) {
+        perm_found = 1
+      }
+    }
+    END {
+      if (pending_mpl_ver) {
+        mpl_non2_found = 1
+      }
+      if (disallowed_outside_112 || mpl_non2_found || neg_found) {
+        print cls_disallowed
+      } else if (disallowed_in_112 && !mpl2_found) {
+        print cls_disallowed
+      } else if (mpl2_found) {
+        print cls_mpl2
+      } else if (perm_found) {
+        print cls_perm
+      } else {
+        print cls_unverified
+      }
+    }
+  ' "$1"
+}
+
 while IFS="$tab" read -r mod_path _mod_ver mdir scan_dir; do
   [ -d "$scan_dir" ] || continue
   rel=${scan_dir#"$mdir"}
@@ -143,7 +235,7 @@ while IFS="$tab" read -r mod_path _mod_ver mdir scan_dir; do
       cp "$scan_dir/$fname" "$dest_dir/$fname"
     fi
     is_license_file=1
-    if printf '%s\n' "$fname" | LC_ALL=C grep -q -i -E "$NOT_A_LICENSE_NAME"; then
+    if is_non_license_filename "$fname"; then
       is_license_file=0
     else
       printf '%s\n' "$mod_path" >> "$modules_with_license"
@@ -213,18 +305,20 @@ while IFS=',' read -r rep_pkg _rep_url rep_lic; do
   if [ "$rep_pkg" = "$self_module" ]; then
     continue
   fi
-  if printf '%s\n' "$rep_lic" | grep -q -E "$ALLOWED_PERMISSIVE_LICENSE_RE"; then
-    continue
-  fi
-  if printf '%s\n' "$rep_lic" | grep -q -E "$RECIPROCAL_LICENSE_RE"; then
-    resolved=$(resolve_module_for_pkg "$rep_pkg")
-    if [ -z "$resolved" ]; then
-      echo "go_tool_notices.sh: could not resolve module for reciprocal package $rep_pkg ($rep_lic)" >&2
-      exit 1
-    fi
-    printf '%s\t%s\n' "$resolved" "$rep_lic" >> "$reciprocal_mods"
-    continue
-  fi
+  case "$rep_lic" in
+    0BSD | Apache-2.0 | BSD-2-Clause | BSD-3-Clause | BSL-1.0 | CC0-1.0 | ISC | MIT | MIT-0 | OFL-1.1 | Unlicense | Zlib)
+      continue
+      ;;
+    "$MPL_2_0_SPDX")
+      resolved=$(resolve_module_for_pkg "$rep_pkg")
+      if [ -z "$resolved" ]; then
+        echo "go_tool_notices.sh: could not resolve module for reciprocal package $rep_pkg ($rep_lic)" >&2
+        exit 1
+      fi
+      printf '%s\t%s\n' "$resolved" "$rep_lic" >> "$reciprocal_mods"
+      continue
+      ;;
+  esac
   if [ "$rep_lic" = "$UNKNOWN_LICENSE" ]; then
     resolved=$(resolve_module_for_pkg "$rep_pkg")
     if [ -z "$resolved" ]; then
@@ -234,8 +328,8 @@ while IFS=',' read -r rep_pkg _rep_url rep_lic; do
     unk_mod=$(printf '%s' "$resolved" | cut -f1)
     unk_ver=$(printf '%s' "$resolved" | cut -f2)
     # Inspect only the files collected directly for $unk_mod (never nested child modules).
-    # Scan all collected files for disallowed/MPL text, but require an actual
-    # license file (not NOTICE/AUTHORS/PATENTS) to satisfy permissive verification.
+    # Scan every collected file for disallowed/MPL text, and require EVERY actual
+    # license file (not NOTICE/AUTHORS/PATENTS) to verify as permissive or MPL-2.0.
     unk_files=$tmp/unk_files.tsv
     awk -F '\t' -v m="$unk_mod" '$1 == m { print $2 "\t" $3 }' "$mod_collected_files" | LC_ALL=C sort -u > "$unk_files"
     if [ ! -s "$unk_files" ]; then
@@ -244,31 +338,43 @@ while IFS=',' read -r rep_pkg _rep_url rep_lic; do
     fi
     has_disallowed=0
     has_reciprocal=0
-    has_permissive=0
+    lic_file_count=0
+    unverified_lic_count=0
     while IFS="$tab" read -r is_lic uf; do
-      if grep -q -i -E "$DISALLOWED_TEXT_RE" "$uf"; then
-        has_disallowed=1
-      fi
-      if grep -q -i -E "$MPL_ANY_TEXT_RE" "$uf"; then
-        if grep -q -i -E "$MPL_2_0_TEXT_RE" "$uf"; then
-          has_reciprocal=1
-        else
+      verdict=$(classify_unknown_file "$uf")
+      case "$verdict" in
+        "$CLASS_DISALLOWED")
           has_disallowed=1
-        fi
-      fi
-      if [ "$is_lic" = "1" ] && grep -q -i -E "$VERIFIED_PERMISSIVE_TEXT_RE" "$uf"; then
-        has_permissive=1
-      fi
+          ;;
+        "$CLASS_MPL2")
+          has_reciprocal=1
+          if [ "$is_lic" = "1" ]; then
+            lic_file_count=$((lic_file_count + 1))
+          fi
+          ;;
+        "$CLASS_PERMISSIVE")
+          if [ "$is_lic" = "1" ]; then
+            lic_file_count=$((lic_file_count + 1))
+          fi
+          ;;
+        *)
+          if [ "$is_lic" = "1" ]; then
+            lic_file_count=$((lic_file_count + 1))
+            unverified_lic_count=$((unverified_lic_count + 1))
+          fi
+          ;;
+      esac
     done < "$unk_files"
     if [ "$has_disallowed" -ne 0 ]; then
       echo "go_tool_notices.sh: Unknown-classified module $unk_mod contains disallowed license text" >&2
       exit 1
     fi
+    if [ "$lic_file_count" -eq 0 ] || [ "$unverified_lic_count" -ne 0 ]; then
+      echo "go_tool_notices.sh: Unknown-classified module $unk_mod has unverified license file(s)" >&2
+      exit 1
+    fi
     if [ "$has_reciprocal" -ne 0 ]; then
       printf '%s\t%s\t%s\n' "$unk_mod" "$unk_ver" "$MPL_2_0_SPDX" >> "$reciprocal_mods"
-    elif [ "$has_permissive" -eq 0 ]; then
-      echo "go_tool_notices.sh: Unknown-classified module $unk_mod has no verified permissive license text" >&2
-      exit 1
     fi
     continue
   fi

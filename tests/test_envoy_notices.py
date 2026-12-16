@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -13,6 +14,8 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 LICENSES_DIR = REPO_ROOT / "hack" / "licenses"
@@ -121,12 +124,21 @@ class EnvoyNoticesTest(unittest.TestCase):
                 envoy_notices.check_notices(envoy_version, copy_dir)
             manifest_path.write_text(orig_manifest, encoding="utf-8")
 
-            # VERIFIED_MISSING_LICENSE_MAP does not exempt empty or tampered GPL licenses.
-            for dep_key, bad_lic in (("zstd", ""), ("v8", "GPL-3.0-only")):
+            # Fail-closed allowlist rejects empty, copyleft, and unapproved non-SPDX/proprietary licenses.
+            for dep_key, bad_lic in (
+                ("zstd", ""),
+                ("v8", "GPL-3.0-only"),
+                ("abseil_cpp", "Proprietary"),
+                ("abseil_cpp", "CC-BY-NC-4.0"),
+                ("abseil_cpp", "Elastic-2.0"),
+                ("abseil_cpp", "Commons-Clause"),
+                ("abseil_cpp", "Unknown"),
+                ("abseil_cpp", "Mixed"),
+            ):
                 tampered = json.loads(orig_manifest)
                 tampered["dependencies"][dep_key]["license"] = bad_lic
                 manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
-                with self.assertRaises(envoy_notices.NoticesError):
+                with self.subTest(dep=dep_key, lic=bad_lic), self.assertRaises(envoy_notices.NoticesError):
                     envoy_notices.check_notices(envoy_version, copy_dir)
             manifest_path.write_text(orig_manifest, encoding="utf-8")
 
@@ -166,6 +178,18 @@ class EnvoyNoticesTest(unittest.TestCase):
             tf.addfile(info, io.BytesIO(b"evil\n"))
         self.assertEqual(envoy_notices.extract_licenses_from_archive("demo", "demo.tar.gz", buf2.getvalue(), ""), {})
 
+        # Root dotfile with empty strip_prefix must keep its leading dot and NOT match LICENSE.
+        buf_dot = io.BytesIO()
+        with tarfile.open(fileobj=buf_dot, mode="w:gz") as tf:
+            for name, content in (
+                (".LICENSE", b"hidden dotfile should not match\n"),
+                ("src/lib.cc", b"int main() { return 0; }\n"),
+            ):
+                info = tarfile.TarInfo(name=name)
+                info.size = len(content)
+                tf.addfile(info, io.BytesIO(content))
+        self.assertEqual(envoy_notices.extract_licenses_from_archive("demo", "demo.tar.gz", buf_dot.getvalue(), ""), {})
+
         # Flat archive with root LICENSE + single subdirectory must NOT infer that subdirectory as wrapper prefix.
         buf3 = io.BytesIO()
         with tarfile.open(fileobj=buf3, mode="w:gz") as tf:
@@ -180,6 +204,112 @@ class EnvoyNoticesTest(unittest.TestCase):
             envoy_notices.extract_licenses_from_archive("demo", "demo.tar.gz", buf3.getvalue(), ""),
             {"LICENSE": b"Root MIT License\n"},
         )
+
+    def test_zip_archive_extraction_prefix_dotfile_and_traversal(self):
+        # Wrapper-directory zip extracts root LICENSE and ignores traversal/dotfiles.
+        wrapped = io.BytesIO()
+        with zipfile.ZipFile(wrapped, "w") as zf:
+            zf.writestr("demo-1.0/LICENSE", b"MIT License\n")
+            zf.writestr("demo-1.0/.LICENSE", b"dotfile\n")
+            zf.writestr("demo-1.0/src/a.cc", b"int f() { return 0; }\n")
+        self.assertEqual(
+            envoy_notices.extract_licenses_from_archive("demo", "demo.zip", wrapped.getvalue(), ""),
+            {"LICENSE": b"MIT License\n"},
+        )
+
+        # Flat zip with root LICENSE + single subdir keeps root LICENSE and rejects traversal/dotfiles.
+        flat = io.BytesIO()
+        with zipfile.ZipFile(flat, "w") as zf:
+            zf.writestr("LICENSE", b"Flat Zip Apache 2.0\n")
+            zf.writestr(".LICENSE", b"dotfile\n")
+            zf.writestr("../COPYING", b"traversal\n")
+            zf.writestr("src/lib.cc", b"int main() { return 0; }\n")
+        self.assertEqual(
+            envoy_notices.extract_licenses_from_archive("demo", "demo.zip", flat.getvalue(), ""),
+            {"LICENSE": b"Flat Zip Apache 2.0\n"},
+        )
+
+    def test_fetch_bytes_retries_on_http_exception(self):
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b"ok-bytes"
+
+        attempts = {"count": 0}
+
+        def flaky_urlopen(_req, timeout=None):
+            del timeout
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise http.client.IncompleteRead(b"partial")
+            return FakeResponse()
+
+        with (
+            mock.patch.object(envoy_notices.urllib.request, "urlopen", side_effect=flaky_urlopen),
+            mock.patch.object(envoy_notices.time, "sleep"),
+        ):
+            self.assertEqual(envoy_notices.fetch_bytes("https://example.com/archive.tar.gz"), b"ok-bytes")
+        self.assertEqual(attempts["count"], 2)
+
+    def test_generate_notices_rejects_unapproved_license_and_copyleft_text(self):
+        archive_buf = io.BytesIO()
+        with tarfile.open(fileobj=archive_buf, mode="w:gz") as tf:
+            text = b"GNU GENERAL PUBLIC LICENSE Version 3\n"
+            info = tarfile.TarInfo(name="baddep-1.0/LICENSE")
+            info.size = len(text)
+            tf.addfile(info, io.BytesIO(text))
+        archive_bytes = archive_buf.getvalue()
+        archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+
+        locs_bzl = (
+            'REPOSITORY_LOCATIONS_SPEC = dict(\n'
+            '    baddep = dict(\n'
+            '        version = "1.0",\n'
+            f'        sha256 = "{archive_sha}",\n'
+            '        strip_prefix = "baddep-1.0",\n'
+            '        urls = ["https://example.com/baddep-1.0.tar.gz"],\n'
+            '    ),\n'
+            ')\n'
+        )
+        empty_bzl = "REPOSITORY_LOCATIONS_SPEC = dict()\n"
+
+        for case_name, deps_license, expected_err in (
+            ("unapproved license label", "Proprietary", "unapproved license"),
+            ("copyleft text inside archive", "Apache-2.0", "disallowed copyleft license text"),
+        ):
+            deps_yaml = (
+                "baddep:\n"
+                '  project_name: "BadDep"\n'
+                "  use_category:\n"
+                "  - dataplane_core\n"
+                f'  license: "{deps_license}"\n'
+            )
+
+            def fake_fetch(url: str, _deps: str = deps_yaml) -> bytes:
+                if url.endswith("/bazel/deps.yaml"):
+                    return _deps.encode("utf-8")
+                if url.endswith("/api/bazel/deps.yaml"):
+                    return b""
+                if url.endswith("/bazel/repository_locations.bzl"):
+                    return locs_bzl.encode("utf-8")
+                if url.endswith("/api/bazel/repository_locations.bzl"):
+                    return empty_bzl.encode("utf-8")
+                if url == "https://example.com/baddep-1.0.tar.gz":
+                    return archive_bytes
+                raise AssertionError(f"unexpected URL: {url}")
+
+            with (
+                self.subTest(case=case_name),
+                tempfile.TemporaryDirectory() as td,
+                mock.patch.object(envoy_notices, "fetch_bytes", side_effect=fake_fetch),
+                self.assertRaisesRegex(envoy_notices.NoticesError, expected_err),
+            ):
+                envoy_notices.generate_notices("v9.9.9", pathlib.Path(td) / "out")
 
     def test_parsers(self):
         parsed = envoy_notices.parse_simple_deps_yaml(
