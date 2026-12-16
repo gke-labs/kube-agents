@@ -405,6 +405,15 @@ func TestAPressRetriesAFailedCloseAndClosesThePressedLine(t *testing.T) {
 	if afterProgress.ActiveTask == nil || afterProgress.ActiveTask.LineClosed {
 		t.Fatalf("active task after failed progress drop = %+v; want open line", afterProgress.ActiveTask)
 	}
+	if !loggedContaining(r, "dropped a canceled task's write", origin.TaskID, "what=progress")() {
+		t.Fatalf("late progress on the canceled task was not dropped:\n%s", r.logs.String())
+	}
+	r.adapter.mu.Lock()
+	remainingFailEdits := r.adapter.failEdits
+	r.adapter.mu.Unlock()
+	if remainingFailEdits != 0 {
+		t.Fatalf("remaining failEdits after progress drop = %d; want 0", remainingFailEdits)
+	}
 	if got := r.adapter.editTexts(); len(got) != edits {
 		t.Fatalf("edits after dropped progress = %q; want unchanged (%d)", got, edits)
 	}
