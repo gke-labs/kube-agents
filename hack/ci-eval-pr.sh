@@ -5877,7 +5877,7 @@ unit_cost_hint() {
     # the phase is serial). The writers nightlies
     # since #3145 measured 142-265s a repetition.
     pdb-remediation-pr) echo 1250 ;;
-    # Nightly-only. The audit measured 1415-1488s a repetition with its ledger
+    # The audit (a suite case) measured 1415-1488s a repetition with its ledger
     # write (build 2099607409826729984); the crashloop triage takes the
     # incumbent autoops hint (same watcher and card waits) until it passes.
     ai-security-planted-model-audit | ai-security-manual-names-reconciler) echo 1450 ;;

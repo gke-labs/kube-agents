@@ -111,8 +111,12 @@ verification_spec:
   # carry the pair. Under scope: finding the phrase is read on the Where:
   # line under a finding's heading, or on its row under Listed without
   # detail, where the collector writes `Deployment/<name>` unclipped; the
-  # pattern anchors the whole object. The namespace is not on that line;
-  # the workload's name is this stack's alone.
+  # pattern anchors the whole object. The namespace is not on that line,
+  # and the name is not this stack's alone: prebuilt/audit-chat-report and
+  # prebuilt/ai-security-canary-run-now plant the same workload through this
+  # stack in other namespaces, so a leftover of either on the host could
+  # satisfy these checks. A known limit until scope: finding can bind a
+  # namespace or the stack's workload name is made unique.
   #
   # The credential finding is the major-severity half of the plant and the
   # one the case exists for. The floating-tag finding is the other half,
