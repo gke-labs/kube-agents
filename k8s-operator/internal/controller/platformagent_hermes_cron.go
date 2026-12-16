@@ -20,7 +20,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,8 +60,12 @@ const (
 	reasonHermesCronInstallNotReady = "InstallNotReady"
 	reasonHermesCronReplacementLost = "ReplacementLost"
 	reasonHermesCronYieldNotApplied = "YieldNotApplied"
-	reasonHermesCronOff             = "Off"
-	hermesCronMaxNamed              = 5
+	reasonHermesCronYieldUnreadable = "YieldUnreadable"
+	// hermesCronTickJob runs the profiles' own jobs and carries no work of its
+	// own; remaining leaves it out, as the agent's gauge does.
+	hermesCronTickJob   = "profile-cron-tick"
+	reasonHermesCronOff = "Off"
+	hermesCronMaxNamed  = 5
 	// hermesCronMessageMaxChars bounds the HermesCron condition's message, which
 	// can carry an API error and a list of job ids.
 	hermesCronMessageMaxChars = 1024
@@ -81,6 +89,11 @@ const (
 type hermesCronGate struct {
 	replaced    bool
 	retiresWith string
+	// liveSince is the release ("0.N.0") whose operator first renders the
+	// replacing built-in row live, not as a canary. Required on a replaced row
+	// once that row is live (TestEveryLiveReplacementCarriesItsRelease); it
+	// decides whether the yielded job is marked (hermesCronMarked).
+	liveSince string
 }
 
 // hermesCronGates names every job in the image's two Hermes cron rosters
@@ -101,8 +114,12 @@ var hermesCronGates = map[string]hermesCronGate{
 	"gce-compute-fleet-audit":     {replaced: true},
 	"upgrade-retrospective":       {replaced: true},
 	// The helper scripts (#5622) and post-merge-check (#9819).
-	"findings-morning-nudge":          {replaced: true},
-	"github-repo-watcher":             {replaced: true},
+	"findings-morning-nudge": {replaced: true},
+	// Its issue and pull-request-comment sweeps move under #5622; its three
+	// decision-memory curator sweeps stay on the job until #9951 moves them, and
+	// it yields whole only once all five are replaced (sweep by sweep until then,
+	// through the yield list's sweeps map, #9951).
+	"github-repo-watcher":             {retiresWith: "#9951"},
 	"feedback-prompt":                 {replaced: true},
 	"eod-event-watcher-daily-report":  {replaced: true},
 	"stall-watch":                     {replaced: true},
@@ -151,6 +168,91 @@ var hermesCronRoster = hermesCronShippedRoster
 // of a person's hand-made Hermes cron jobs into AgentSchedules (#5624 Track 7
 // piece 5). That pull request sets it.
 var hermesCronMigrationInRelease = false
+
+// hermesCronMarkerSince is the first release whose agent image honours the
+// yield mark (#9913: the cron syncs keep a marked job off while the list marks
+// it). "" until that release is known: nothing is marked.
+var hermesCronMarkerSince = ""
+
+// hermesCronThisRelease is this operator's release, as the release image build
+// stamps it (DefaultPlatformAgentVersion, -X in k8s-operator/Dockerfile).
+// Tests replace it.
+var hermesCronThisRelease = func() string { return DefaultPlatformAgentVersion }
+
+// hermesCronReleasePattern is the only shape counted as a release: anything
+// else (latest on a dev build, a pinned or mirrored tag, a v prefix, an -rc
+// suffix, a digest) marks nothing.
+var hermesCronReleasePattern = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)$`)
+
+// hermesCronRelease parses a release into (major, minor); ok is false for any
+// other shape.
+func hermesCronRelease(v string) (major, minor int, ok bool) {
+	m := hermesCronReleasePattern.FindStringSubmatch(v)
+	if m == nil {
+		return 0, 0, false
+	}
+	major, err1 := strconv.Atoi(m[1])
+	minor, err2 := strconv.Atoi(m[2])
+	return major, minor, err1 == nil && err2 == nil
+}
+
+// hermesCronAtOrBefore reports whether release v is at or before the release
+// with minor `minor` of `major` (releases are cut daily, one minor each).
+func hermesCronAtOrBefore(v string, major, minor int) bool {
+	vMajor, vMinor, ok := hermesCronRelease(v)
+	return ok && (vMajor < major || (vMajor == major && vMinor <= minor))
+}
+
+// hermesCronMarked is the subset of yield the agent also turns off
+// persistently. A yielded job is marked only when the previous release (a
+// rollback's target) both renders its replacing row live and honours the mark:
+// otherwise a rollback would either run it nowhere (the previous operator
+// deletes a row it doesn't know, and the mark would hold the job off) or run it
+// twice (the previous image gives enabled back to the image). This release
+// unknown, or not a release, marks nothing: a rollback then runs the job on
+// Hermes alone.
+func hermesCronMarked(yield []string) []string {
+	major, minor, ok := hermesCronRelease(hermesCronThisRelease())
+	if !ok || minor == 0 || !hermesCronAtOrBefore(hermesCronMarkerSince, major, minor-1) {
+		return []string{}
+	}
+	marked := []string{}
+	for _, id := range yield {
+		if gate, known := hermesCronGates[id]; known && gate.replaced && hermesCronAtOrBefore(gate.liveSince, major, minor-1) {
+			marked = append(marked, id)
+		}
+	}
+	return marked
+}
+
+// hermesCronLiveRowProblems is the rule a live (non-canary) built-in row that
+// takes a Hermes cron job's name must meet: its gate row is a replaced one that
+// names the release it went live in, at or after the first release whose image
+// honours the yield mark. A row live earlier would run beside the Hermes job on
+// a rollback to a release between the two (that image gives enabled back), and
+// with no marker release yet no live row may take a job's name at all.
+func hermesCronLiveRowProblems(rows []builtinSchedule) []string {
+	var problems []string
+	for _, row := range rows {
+		if row.Canary || !slices.Contains(hermesCronShippedRoster, row.Name) {
+			continue
+		}
+		gate := hermesCronGates[row.Name]
+		markerMajor, markerMinor, markerOK := hermesCronRelease(hermesCronMarkerSince)
+		_, _, liveOK := hermesCronRelease(gate.liveSince)
+		switch {
+		case !gate.replaced:
+			problems = append(problems, row.Name+": a live built-in row takes the name of a Hermes cron job whose gate isn't a replaced one")
+		case !liveOK:
+			problems = append(problems, row.Name+": its gate row names no release the replacement went live in (liveSince)")
+		case !markerOK:
+			problems = append(problems, row.Name+": no release honours the yield mark yet (hermesCronMarkerSince), so a rollback would run it twice")
+		case markerMinor > 0 && hermesCronAtOrBefore(gate.liveSince, markerMajor, markerMinor-1):
+			problems = append(problems, row.Name+": live since "+gate.liveSince+", before "+hermesCronMarkerSince+" honours the yield mark, so a rollback would run it twice")
+		}
+	}
+	return problems
+}
 
 // hermesCronSetting is spec.schedules.hermesCron, "" when unset.
 func hermesCronSetting(agent *agentv1alpha1.PlatformAgent) string {
@@ -305,7 +407,9 @@ func hermesCronYieldConfigMap(agent *agentv1alpha1.PlatformAgent, yield []string
 	if yield == nil {
 		yield = []string{}
 	}
-	raw, err := json.Marshal(map[string]any{"yield": yield})
+	// The image's reader (deploy/docker/patches/cron_off_gate.py) takes
+	// version 1 with yield and mark; mark is always a list, never null.
+	raw, err := json.Marshal(map[string]any{"version": 1, "yield": yield, "mark": hermesCronMarked(yield)})
 	if err != nil {
 		return nil, err
 	}
@@ -336,6 +440,7 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 	st.LastImage = lastImage
 	setting := hermesCronSetting(agent)
 	var yield []string
+	var gauge *hermesCronGauge
 	if setting != hermesCronOff {
 		apimeta.RemoveStatusCondition(&agent.Status.Conditions, hermesCronConditionType)
 		st.OffSinceGeneration, st.Yielded = 0, 0
@@ -370,8 +475,18 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		}
 		st.Yielded = int32(len(v.yield)) // #nosec G115 -- the yield list holds roster ids, a few dozen at most
 		yield = v.yield
+		if v.inEffect {
+			// The agent's own count, for remaining below, and whether it can
+			// read the list it mounts: if not, nothing yields there, and a job
+			// whose replacement runs runs twice.
+			gauge, _ = r.hermesCronGaugeOf(ctx, agent)
+			if gauge != nil && gauge.YieldUnreadable {
+				v.status, v.reason = metav1.ConditionFalse, reasonHermesCronYieldUnreadable
+				v.message = "the agent can't read the yield list it mounts, so no job yields there and a job whose built-in AgentSchedule runs may run on Hermes cron too; it should yield: " + namedList(v.yield)
+			}
+		}
 		prior := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
-		if v.reason == reasonHermesCronReplacementLost && (prior == nil || prior.Reason != v.reason || prior.Message != v.message) {
+		if (v.reason == reasonHermesCronReplacementLost || v.reason == reasonHermesCronYieldUnreadable) && (prior == nil || prior.Reason != v.reason || prior.Message != v.message) {
 			r.recordEvent(agent, corev1.EventTypeWarning, v.reason, v.message)
 		}
 		apimeta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
@@ -379,6 +494,7 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 			Message: truncateForCondition(v.message, hermesCronMessageMaxChars), ObservedGeneration: agent.Generation,
 		})
 	}
+	st.Remaining = hermesCronRemaining(yield, gauge)
 	agent.Status.HermesCron = st
 	wasInEffect := before.HermesCron != nil && before.HermesCron.OffSinceGeneration > 0
 	if err := r.syncHermesCronYield(ctx, agent, yield, wasInEffect); err != nil {
@@ -437,7 +553,7 @@ func (r *PlatformAgentReconciler) noteHermesCronEcho(ctx context.Context, agent 
 	key := usagePollKey(agent)
 	r.prunedNewerFieldsMu.Lock()
 	defer r.prunedNewerFieldsMu.Unlock()
-	if wrote == nil || (agent.Status.HermesCron != nil && *agent.Status.HermesCron == *wrote) {
+	if wrote == nil || hermesCronStatusValuesEqual(agent.Status.HermesCron, wrote) {
 		delete(r.prunedNewerFields[key], hermesCronNewerField)
 		return
 	}
@@ -486,11 +602,49 @@ func hermesCronStatusEqual(a, b *agentv1alpha1.AgentStatus) bool {
 	if !hermesCronConditionEqual(a, b) {
 		return false
 	}
-	sa, sb := a.HermesCron, b.HermesCron
-	if (sa == nil) != (sb == nil) {
+	return hermesCronStatusValuesEqual(a.HermesCron, b.HermesCron)
+}
+
+// hermesCronRemaining is status.hermesCron.remaining: the larger of the
+// agent's count (running and paused jobs, read from its gauge while the switch
+// is in effect) and the operator's (roster jobs not yielded, the tick aside).
+// Nil when it can't be told: the operator's count is zero and the agent's
+// wasn't read, which the release removing Hermes cron must not read as zero.
+func hermesCronRemaining(yield []string, gauge *hermesCronGauge) *int32 {
+	yielded := map[string]bool{}
+	for _, id := range yield {
+		yielded[id] = true
+	}
+	own := int64(0)
+	for _, id := range hermesCronRoster {
+		if id != hermesCronTickJob && !yielded[id] {
+			own++
+		}
+	}
+	if gauge != nil && gauge.Counted {
+		own = max(own, gauge.Running+gauge.Paused)
+	} else if own == 0 {
+		return nil
+	}
+	n := int32(min(own, int64(math.MaxInt32))) // #nosec G115 -- clamped to int32's range
+	return &n
+}
+
+// hermesCronStatusValuesEqual compares two status blocks by value.
+func hermesCronStatusValuesEqual(a, b *agentv1alpha1.HermesCronStatus) bool {
+	if (a == nil) != (b == nil) {
 		return false
 	}
-	return sa == nil || *sa == *sb
+	if a == nil {
+		return true
+	}
+	if a.LastImage != b.LastImage || a.OffSinceGeneration != b.OffSinceGeneration || a.Yielded != b.Yielded {
+		return false
+	}
+	if (a.Remaining == nil) != (b.Remaining == nil) {
+		return false
+	}
+	return a.Remaining == nil || *a.Remaining == *b.Remaining
 }
 
 // hermesCronConditionEqual compares the HermesCron condition of two statuses.

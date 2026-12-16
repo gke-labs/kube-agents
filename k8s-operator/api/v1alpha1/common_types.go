@@ -4511,6 +4511,14 @@ type HermesCronStatus struct {
 	// Yielded is how many Hermes cron jobs yield to a built-in AgentSchedule.
 	// +optional
 	Yielded int32 `json:"yielded,omitempty"`
+
+	// Remaining is how many Hermes cron jobs still run on Hermes cron for this
+	// agent: the larger of the agent's own count (its running and paused jobs,
+	// a person's included) and the operator's (roster jobs not yielded). Unset
+	// while it can't be told, which the release that removes Hermes cron reads
+	// as not safe to remove.
+	// +optional
+	Remaining *int32 `json:"remaining,omitempty"`
 }
 
 // TierIdentityStatus is the per-tier identity switch's observed state.

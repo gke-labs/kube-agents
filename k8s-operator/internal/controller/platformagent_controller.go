@@ -725,6 +725,14 @@ type PlatformAgentReconciler struct {
 	// clears it when an echo carries the pair. Under prunedNewerFieldsMu.
 	prunedNewerFieldsMu sync.Mutex
 	prunedNewerFields   map[string]map[string]time.Time
+	// HermesCronGauge reads the agent's kubeagents_hermes_cron_jobs gauge
+	// (platformagent_hermes_cron_gauge.go); nil uses the pod scrape. Tests set it.
+	HermesCronGauge hermesCronGaugeFunc
+	// hermesCronGauges holds each CR's last gauge reading for
+	// hermesCronGaugeMaxAge, so a burst of reconciles scrapes the pod once.
+	// Under hermesCronGaugesMu.
+	hermesCronGaugesMu sync.Mutex
+	hermesCronGauges   map[string]hermesCronGaugeReading
 	// prunedSizingTier records, per CR, the last write of
 	// status.effectiveSizingTier whose echo came back without the field: a
 	// served CRD that predates it. resolveSizingTier's write gate treats ""

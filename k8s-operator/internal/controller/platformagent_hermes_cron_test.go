@@ -520,16 +520,11 @@ func TestAnOlderCRDPrunesHermesCronEnvtest(t *testing.T) {
 	}
 }
 
-// No built-in row replaces a Hermes cron job yet in a way a rollback could
-// double-run. A rollback to a release whose image gives `enabled` back to the
-// image (cron_jobs_sync.py merge_job, profile_scaffold.py merge_cron_store)
-// re-enables the job beside a row that release also renders, so until the
-// image honours the yield mark (#5625 piece 2, which relaxes this to a row live
-// since that release), a non-canary row may not take a Hermes job's name.
-func TestNoBuiltinRowTakesAHermesJobNameYet(t *testing.T) {
-	for _, row := range builtinSchedules(&agentv1alpha1.PlatformAgent{}) {
-		if !row.Canary && slices.Contains(hermesCronShippedRoster, row.Name) {
-			t.Errorf("built-in row %s is not a canary and has the name of a Hermes cron job: a rollback would run both; it needs the yield mark of #5625 piece 2 first", row.Name)
-		}
+// Every live built-in row that takes a Hermes cron job's name meets
+// hermesCronLiveRowProblems: a replaced gate row naming the release it went
+// live in, at or after the release whose image honours the yield mark.
+func TestEveryLiveReplacementCarriesItsRelease(t *testing.T) {
+	if problems := hermesCronLiveRowProblems(builtinSchedules(&agentv1alpha1.PlatformAgent{})); len(problems) > 0 {
+		t.Errorf("built-in rows a rollback would run beside their Hermes cron job:\n%s", strings.Join(problems, "\n"))
 	}
 }
