@@ -754,24 +754,7 @@ def handle_poll(args):
     _, _, _, priority_label, target = scored_issues[0]
     repo = target["_repo"]
 
-    raw_title = target.get("title") or ""
-    sanitized_title = sanitize_untrusted_text(raw_title)
-    raw_body = target.get("body") or ""
-    sanitized_body = sanitize_untrusted_text(raw_body)
-    comments = []
-    fetched, comments_truncated = _fetch_comments(repo, target["number"])
-    for c in fetched:
-        # A forge login is short and alphanumeric, so there is nothing here for
-        # a boundary tag to defend against; wrapping it only put markup in
-        # front of every reader of this field. Sanitized anyway, because the
-        # cost is nil and the assumption is the forge's to break.
-        comments.append(
-            {
-                "author": sanitize_untrusted_text(c.get("author") or "unknown"),
-                "createdAt": c.get("created", ""),
-                "body": f"<untrusted_comment>{sanitize_untrusted_text(c.get('body') or '')}</untrusted_comment>",
-            }
-        )
+    fields = _issue_fields(repo, target)
 
     print(
         json.dumps(
@@ -779,19 +762,8 @@ def handle_poll(args):
                 "status": "FOUND",
                 "repository": repo,
                 "issue_number": target["number"],
-                # The forge's own link, not one built here: GitLab's issues are
-                # `/-/work_items/<n>` and a self-managed host has no template.
-                # The broker composed it, so it is not the reporter's text.
-                "issue_url": str(target.get("url") or ""),
                 "priority": priority_label,
-                "title": f"<untrusted_title>{sanitized_title}</untrusted_title>",
-                "title_plain": sanitized_title,
-                "body": f"<untrusted_body>{sanitized_body}</untrusted_body>",
-                "comments": comments,
-                # The model reads this. An investigation working from a
-                # conversation it cannot see all of should say so in its report
-                # rather than conclude from a partial one.
-                "comments_truncated": comments_truncated,
+                **fields,
                 "unreachable_repos": unreachable_repos,
                 **extra,
             },
@@ -822,10 +794,87 @@ def _validate_repo_or_exit(repo: str) -> str:
     return repo
 
 
+def _issue_fields(repo: str, issue: dict) -> dict:
+    """What poll and claim print of one issue: its link, and its title, body and
+    comments wrapped as untrusted text (see SKILL.md, UNTRUSTED INPUT BOUNDARIES)."""
+    sanitized_title = sanitize_untrusted_text(issue.get("title") or "")
+    sanitized_body = sanitize_untrusted_text(issue.get("body") or "")
+    comments = []
+    fetched, comments_truncated = _fetch_comments(repo, issue["number"])
+    for c in fetched:
+        # A forge login is short and alphanumeric, so there is nothing here for
+        # a boundary tag to defend against; wrapping it only put markup in
+        # front of every reader of this field. Sanitized anyway, because the
+        # cost is nil and the assumption is the forge's to break.
+        comments.append(
+            {
+                "author": sanitize_untrusted_text(c.get("author") or "unknown"),
+                "createdAt": c.get("created", ""),
+                "body": f"<untrusted_comment>{sanitize_untrusted_text(c.get('body') or '')}</untrusted_comment>",
+            }
+        )
+    return {
+        # The forge's own link, not one built here: GitLab's issues are
+        # `/-/work_items/<n>` and a self-managed host has no template.
+        # The broker composed it, so it is not the reporter's text.
+        "issue_url": str(issue.get("url") or ""),
+        "title": f"<untrusted_title>{sanitized_title}</untrusted_title>",
+        "title_plain": sanitized_title,
+        "body": f"<untrusted_body>{sanitized_body}</untrusted_body>",
+        "comments": comments,
+        # The model reads this. An investigation working from a
+        # conversation it cannot see all of should say so in its report
+        # rather than conclude from a partial one.
+        "comments_truncated": comments_truncated,
+    }
+
+
+def claim_refusal(issue: dict) -> str:
+    """Why an issue is not free to claim, or "" when it is (#10030).
+
+    Closed; already claimed (`status:in-progress`); or carrying a label the
+    poll skips (escalated, resolved, `agent:ignore`, a record rather than a
+    task). The same labels the poll leaves out, so a card never claims what
+    the poll would not have offered.
+    """
+    if str(issue.get("state") or "").lower() != "open":
+        return "closed"
+    held = {str(label).casefold() for label in issue.get("labels") or []}
+    if IN_PROGRESS.casefold() in held:
+        return "already claimed (" + IN_PROGRESS + ")"
+    for label in SKIP_LABELS:
+        if label.casefold() in held:
+            return "labelled " + label
+    return ""
+
+
 def handle_claim(args):
+    """Claim the one issue named, if it is still free, and print it (#10030).
+
+    Reads the issue first and claims nothing that is closed, already claimed
+    or skip-labelled: a card names one issue, and its worker works that issue
+    or none. This holds a worker that uses this script; it is not the forge's
+    rule, and two claims read within the same few seconds can both find the
+    issue free (out of scope, #10030).
+    """
     repo = args.repo
     repo = _validate_repo_or_exit(repo)
     issue_num = int(args.issue)
+    issue = forge("issue-view", {"number": issue_num}, repo).get("issue") or {}
+    refusal = claim_refusal(issue)
+    if refusal:
+        print(
+            json.dumps(
+                {
+                    "status": "NOT_FREE",
+                    "reason": refusal,
+                    "issue_number": issue_num,
+                    "repository": repo,
+                },
+                indent=2,
+            )
+        )
+        return
     ensure_labels_exist(repo)
 
     forge("issue-update", {"number": issue_num, "labelsAdd": [IN_PROGRESS]}, repo)
@@ -841,6 +890,7 @@ def handle_claim(args):
                 "status": "CLAIMED",
                 "issue_number": issue_num,
                 "repository": repo,
+                **_issue_fields(repo, issue),
             },
             indent=2,
         )

@@ -615,9 +615,10 @@ def _issue_card(payload: dict, now: datetime | None = None) -> Card:
     """The card that hands one issue to the Platform Agent.
 
     The body carries the issue number and nothing else the worker could act on
-    directly. It re-runs ``poll`` itself in Step 1 — re-reading GitHub is
-    cheaper than trusting a card that may have been sitting on the board while
-    somebody closed the issue.
+    directly. The worker claims that issue and no other (#10030): ``claim``
+    reads it first and refuses one somebody closed, claimed or labelled out
+    while the card sat on the board, and the worker then ends the card rather
+    than polling for another issue, which is the watcher's job.
 
     ``now`` is injected so the bucketing below is testable.
     """
@@ -642,12 +643,14 @@ def _issue_card(payload: dict, now: datetime | None = None) -> Card:
         title=f"Triage and resolve {repo}#{number}: {title}"[:200],
         body=(
             f"An unaddressed open issue is waiting on `{repo}`.\n\n"
-            "Run the **github-issue-resolver** skill and follow its procedure from "
-            f"Step 1 for issue **#{number}** — poll, claim, investigate, then call "
-            "`resolver.py transition` with your report. Its safety red lines, scope "
-            "constraints, and turn completion checklist apply in full.\n\n"
-            "Re-run the poll rather than trusting this card: it was filed by the "
-            "`github-repo-watcher` cron job and the issue may have moved since."
+            "Run the **github-issue-resolver** skill for this card's issue, "
+            f"**{repo}#{number}**, and no other: start at Step 2 and claim it with "
+            f"`resolver.py claim --repo {repo} --issue {number}`, then investigate and call "
+            "`resolver.py transition` with your report. Don't run `poll`. Its safety "
+            "red lines, scope constraints, and turn completion checklist apply in full.\n\n"
+            "If the claim answers `NOT_FREE`, the issue moved since the "
+            "`github-repo-watcher` cron job filed this card: end the card with one line "
+            "giving the claim's reason, and don't look for another issue."
         ),
         # Scoped to the repository as well as the number, because a deployment
         # can be repointed at a different repo and #12 is not #12 everywhere.

@@ -54,18 +54,18 @@ directory. `$HERMES_HOME` is the profile directory in both.
 
 ### Step 1: Poll Unaddressed Issues
 
-Run the deterministic polling script to sweep stale investigations and check for
-new unaddressed open issues:
+**A kanban card that names an issue skips this step:** go to Step 2 and claim
+that issue, and only that one (#10030). `claim` reads the issue first, so a card
+that sat on the board while somebody closed, claimed or labelled out its issue is
+refused there; the `github-repo-watcher` cron job finds the next issue, not you.
+
+For a request that names no issue, run the deterministic polling script to sweep
+stale investigations and check for new unaddressed open issues. It visits every
+managed repository, with no time limit:
 
 ```bash
 python3 "$HERMES_HOME"/skills/github-issue-resolver/scripts/resolver.py poll
 ```
-
-Run it even when a kanban card sent you here already naming an issue. The
-`github-repo-watcher` cron job polls on your behalf and files that card, but the
-card is a pointer written minutes ago, not a transcript: the issue may have been
-claimed, closed, or labelled `agent:ignore` since. Re-reading the truth costs one
-API call. It also performs the stale sweep, which the card cannot.
 
 - If the script outputs `{"status": "NO_ISSUES", ...}`:
   - If `unreachable_repos` is non-empty (contains one or more failed repositories), do NOT respond `[SILENT]`. Alert the chat room:
@@ -118,11 +118,20 @@ API call. It also performs the stale sweep, which the card cannot.
 ### Step 2: Claim the Issue
 
 Immediately claim the issue before starting your investigation so other agents
-or engineers do not duplicate work:
+or engineers do not duplicate work. From a card, use the card's repository and
+issue number; from Step 1, the issue `poll` returned:
 
 ```bash
 python3 "$HERMES_HOME"/skills/github-issue-resolver/scripts/resolver.py claim --issue <number>  --repo <repo>
 ```
+
+- `{"status": "CLAIMED", ...}`: the issue is yours. The output carries its
+  title, body and comments in the same untrusted wrappers as `poll`'s (the
+  UNTRUSTED INPUT BOUNDARIES above apply). Investigate in Step 3.
+- `{"status": "NOT_FREE", "reason": <reason>, ...}`: the issue is closed, already
+  claimed, or labelled out. Nothing was written. End the turn with one line
+  giving the reason, per [Ending the turn](#ending-the-turn). Don't claim
+  another issue or run `poll` to find one.
 
 ### Step 3: Investigate & Diagnose (Reasoning Phase)
 
