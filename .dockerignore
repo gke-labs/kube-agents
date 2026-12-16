@@ -38,9 +38,10 @@ __pycache__/
 # and `credential-proxy` stages fails the build if a test arrives.
 #
 # The `testdata` directories of the same trees hold the unit tests' input,
-# which no image runs. No build step looks for one; only the test below holds
-# that pattern. The fixture an eval case has the agent run a skill's script on
-# is in fleet-audit's `fixtures/` (dr_region_capacity_gap.json), which ships.
+# which no image runs. No build step looks for this repository's `testdata`;
+# only the test below holds that pattern. The fixture an eval case has the
+# agent run a skill's script on is in fleet-audit's `fixtures/`
+# (dr_region_capacity_gap.json), which ships.
 #
 # tests/test_images_ship_no_tests_or_lockfiles.py holds these patterns to every
 # directory those two images copy, and fails when a file that ships, or an eval

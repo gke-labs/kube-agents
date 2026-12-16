@@ -288,7 +288,7 @@ The build also downloads license files that the images ship, and checks each dow
 
 The image holds no lockfile, and it leaves out three sets of tests: Hermes' own, `mcp-remote`'s own, and this repository's test modules. The copy leaves out Hermes' `uv.lock`, its `package-lock.json` files, its `pyproject.toml` and its tests, and `mcp-remote` comes without its lockfiles and tests. The root `.dockerignore` keeps this repository's `test_*.py` modules and `testdata` directories under `agents/` out of every image built from the repository root, which includes the sandbox and worker images. Nothing in the image reads the files that are left out.
 
-An image scanner reads a lockfile as a list of installed packages, at versions older than the ones the image holds, and reports the sample credentials in tests as secrets. The build fails if a lockfile, or a test from one of those three sets, is in the finished image; it does not look for a `testdata` directory.
+An image scanner reads a lockfile as a list of installed packages, at versions older than the ones the image holds, and reports the sample credentials in tests as secrets. The build fails if a lockfile, or a test from one of those three sets, is in the finished image; it does not look for this repository's `testdata` directories.
 
 Other tests stay. A Python package in the venv and a package under `mcp-remote`'s `node_modules` keep the tests they ship. Hermes' document skills keep their suites, because the PowerPoint skill names its suite as a step. The fixture an evaluation case has the agent run a script on stays: it is in a `fixtures` directory, not `testdata`.
 
