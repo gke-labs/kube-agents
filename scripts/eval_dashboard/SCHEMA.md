@@ -238,7 +238,7 @@ from the report: […]`, `… absent from <surface>: […]`), with the quoted
       the report and ledger verifiers' expectation lists and the ledger
       surface's check slugs; the stored-report and shadow-report id and
       evidence sets, gap and note phrases and finding-check expectations; the
-      findings-queue state check's finding ids; `worker_commands`' required and
+      findings-queue state check's finding ids and expected state; `worker_commands`' required and
       forbidden patterns and runs and `after_result_pattern`; `tool_called`'s
       tool names, arguments, result and agent; `worker_agents`' profile
       patterns and `delegated_to`'s addressee patterns; `reply_chat`'s

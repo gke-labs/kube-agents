@@ -4,7 +4,8 @@ A verifier's reason quotes what the case expected (phrase and pattern lists, che
 slugs, finding-id sets, command patterns) beside what the agent did. The eval
 dashboard reads the reason for the harness's storm wording, and a case can expect
 that wording itself (`rate-limit-per-minute`, a check named `apiserver-429-rate-limit`),
-which is not a storm. Each producer wraps what the case wrote in OPEN ... CLOSE, and
+which is not a storm. Each producer wraps what the case wrote in OPEN ... CLOSE (the
+list of what is wrapped is in scripts/eval_dashboard/SCHEMA.md, `case_spans`), and
 the dashboard's collector (scripts/eval_dashboard/collect.py) turns the marks into
 `case_spans` on the reason with the marks taken out, so the storm read skips those
 spans without parsing them. Its label parsing stays for reasons written before the

@@ -103,6 +103,9 @@ def test_stored_report_gap_and_note_phrases_are_marked():
     _assert_marked_fail(_gap_phrases_present(["hit the rate limit"], ["rate limit"]), "rate limit")
     _assert_marked_fail(_note_phrases_missing(["n"], ["http 429"]), "http 429")
     _assert_marked_fail(_note_phrases_missing([], ["http 429"]), "http 429")
+    _assert_marked_fail(_gap_phrases_missing("not a list", ["http 429"]), "http 429")
+    _assert_marked_fail(_gap_phrases_missing(["has http", "has 429"], ["http", "429"]), "'http', '429'")
+    _assert_marked_fail(_note_phrases_missing(["has http", "has 429"], ["http", "429"]), "'http', '429'")
 
 
 def test_a_finding_checks_expectations_are_marked():
@@ -116,6 +119,20 @@ def test_a_finding_checks_expectations_are_marked():
     for text in ("rate limit", "'x'", "http 429", "quota"):
         assert text in covered, (text, reason)
     _assert_marked_fail(reason, "rate limit")
+
+
+def test_a_finding_checks_remediation_and_command_expectations_are_marked():
+    from kube_agents_bench.verifiers import StoredFindingCheck
+
+    finding = {"remediation": {"kind": "manual", "note": "kubectl get pods --cidr 10.0.0.0/8"}}
+    kind = StoredFindingCheck(id_contains=["f1"], remediation_kind="rate-limit-fix").problems(finding)
+    _assert_marked_fail("; ".join(kind), "rate-limit-fix")
+    no_line = StoredFindingCheck(id_contains=["f1"], command_prefix="gcloud rate-limit", command_argument="x").problems(finding)
+    _assert_marked_fail("; ".join(no_line), "gcloud rate-limit")
+    no_flag = StoredFindingCheck(id_contains=["f1"], command_prefix="kubectl", command_flags=["--rate-limit"]).problems(finding)
+    _assert_marked_fail("; ".join(no_flag), "--rate-limit")
+    literal = StoredFindingCheck(id_contains=["f1"], command_prefix="kubectl", command_argument="get", no_cidr_value=["--cidr"]).problems(finding)
+    assert any(f"{OPEN}--cidr{CLOSE} is given a literal" in p for p in literal), literal
 
 
 def _covered_texts(reason: str) -> list[str]:
