@@ -1348,7 +1348,7 @@ class CaseSpanTest(unittest.TestCase):
         return classify.rep_kind(rep), rep
 
     def test_the_marks_are_the_white_square_brackets(self):
-        # The bench's tests hold its marks to these two characters.
+        # A bench that writes the marks is held to these two characters by its own tests.
         self.assertEqual((self.st.CASE_SPAN_OPEN, self.st.CASE_SPAN_CLOSE), ("\u27e6", "\u27e7"))
         self.assertEqual((self.st.CASE_SPAN_OPEN, self.st.CASE_SPAN_CLOSE), (self.O, self.C))
 
@@ -1428,6 +1428,24 @@ class CaseSpanTest(unittest.TestCase):
         kind, rep = self.kind(f"{self.GRADED}{self.O}cap{self.C}: required phrases absent from the report: ['rate-limit']")
         self.assertIn("case_spans", rep)
         self.assertEqual(kind, classify.REP_FAIL)
+
+    def test_overlapping_spans_are_merged_so_none_of_the_outer_one_leaks(self):
+        reason = f"{self.GRADED}cap: the report lacked the expected line: 'pool p saw http 429'"
+        a = reason.index("'pool")
+        b = len(reason)
+        rep = {"result": "fail", "reason": reason, "case_spans": [[a, b], [a + 1, a + 2]]}
+        self.assertEqual(classify.rep_kind(rep), classify.REP_FAIL)
+        self.assertNotIn("429", self.st.storm_text(reason, rep["case_spans"]))
+        self.assertEqual(self.st.clip_spans([[5, 9], [0, 3], [2, 6], [12, 14]], 13), [[0, 9], [12, 13]])
+
+    def test_a_long_marked_line_is_split_in_linear_time(self):
+        import time
+
+        text = (f"{self.O}x{self.C} " * 50000)
+        started = time.monotonic()
+        clean, spans = self.st.split_marks(text)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual((len(spans), clean[:4]), (50000, "x x "))
 
     def test_spans_that_do_not_fit_the_reason_are_cut_and_bad_ones_ignored(self):
         self.assertEqual(self.st.drop_spans("abcdef", [[4, 99], [0, 1], "x", [2], [True, 3], [3, 2]]), "case-textbcdcase-text")

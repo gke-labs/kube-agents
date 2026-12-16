@@ -30,10 +30,9 @@ STORED_IDS_NOTE_RE = re.compile(r" \((?:its finding ids: [^)]*|its document hold
 # (`rate-limit-per-minute`, a check named `apiserver-429-rate-limit`), which is not
 # a storm (#9554). Nothing else is dropped: what a verifier echoes of the agent's own
 # output stays, so a reply that relays a model's 429 still reads as one. Other verifiers
-# that quote a case's expectations under other wording mark them instead
-# (`case_spans` below; SCHEMA.md lists which producers mark); this parsing stays
-# for reasons written before the marks, and for a re-grade of an old run, whose
-# verifier text is stored unmarked. A
+# that quote a case's expectations under other wording are not covered here. A producer
+# that marks what a case wrote (`case_spans` below, #9885) has it skipped without any
+# parsing; this parsing stays for every reason with no marks. A
 # literal a trim cut off runs to the end. One that is closed but doesn't parse is
 # left in, so the storm stays visible, and EXPECTATION_PARSE_FAILURES counts it.
 GRADED_REASON_RE = re.compile(r"^VerificationCorrectness=\S+ \(floor [^)]*\) -- ")
@@ -51,17 +50,17 @@ EXPECTATION_LABELS = (
 )
 EXPECTATION_PARSE_FAILURES = {"count": 0}
 
-# The marks the bench puts around what a case wrote in a reason (#9885; the
-# bench's verifiers and scorer write them). The collector reads them off the
-# build log into `case_spans` (split_marks) and drops them from the reason it keeps.
-# The bench's own tests hold its two characters to these.
+# The marks a producer puts around what a case wrote in a reason (#9885). The
+# collector reads them off the build log into `case_spans` (split_marks) and takes
+# them out of the reason it keeps. A bench that writes them must use these two
+# characters.
 CASE_SPAN_OPEN = "\u27e6"
 CASE_SPAN_CLOSE = "\u27e7"
 # What a dropped span becomes in the text the storm wording is read in. It is a
 # word, so text on either side never joins into a pattern (`rate.?limit` allows one
 # character between its words), and it reads as a check name (CHECK_NAME_RE), so a
-# marked name at a clause's start still lets the label parsing find the unmarked
-# list after it (a re-grade of an old run marks the names and not the stored lists).
+# marked name at a clause's start still lets the label parsing find an unmarked list
+# after it (a reason can mark the check names and not every list it quotes).
 DROPPED_SPAN = "case-text"
 
 
@@ -72,32 +71,33 @@ def split_marks(text: str) -> tuple[str, list[list[int]]]:
     mark that encloses text is taken out: a CLOSE with no OPEN before it, and an OPEN
     closed at once, stay in the text as they are, so taking a mark out never joins the
     text on either side of it into storm wording (`http\u27e7 429` stays apart). An OPEN
-    inside a span is part of the span. So an agent's text that a verifier echoes can
-    only hide more of the reason from the storm read, never less, and never make it read
-    as more."""
+    inside a span is dropped from it. So text an agent wrote, echoed by a verifier, can
+    only hide more of the reason from the storm read, never make it read as more."""
     out: list[str] = []
     spans: list[list[int]] = []
+    length = 0
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
         if ch == CASE_SPAN_OPEN:
             close = text.find(CASE_SPAN_CLOSE, i + 1)
-            inner = text[i + 1 :] if close == -1 else text[i + 1 : close]
-            inner = inner.replace(CASE_SPAN_OPEN, "")
+            inner = (text[i + 1 :] if close == -1 else text[i + 1 : close]).replace(CASE_SPAN_OPEN, "")
             if inner:
-                at = len("".join(out))
                 out.append(inner)
-                spans.append([at, at + len(inner)])
+                spans.append([length, length + len(inner)])
+                length += len(inner)
                 i = n if close == -1 else close + 1
                 continue
         out.append(ch)
+        length += 1
         i += 1
     return "".join(out), spans
 
 
-def clip_spans(spans: list[list[int]] | None, limit: int) -> list[list[int]]:
-    """The spans that fall inside the first `limit` characters, cut at it."""
-    return [[a, min(b, limit)] for a, b in spans or [] if a < limit]
+def clip_spans(spans, limit: int) -> list[list[int]]:
+    """The well-formed spans that fall inside the first `limit` characters, cut at it,
+    overlapping ones merged. Anything else in the field is ignored."""
+    return [[a, b] for a, b in _valid_spans(spans, limit)]
 
 
 def drop_spans(text: str, spans: list[list[int]] | None) -> str:
@@ -109,13 +109,25 @@ def drop_spans(text: str, spans: list[list[int]] | None) -> str:
 
 
 def _valid_spans(spans, length: int) -> list[tuple[int, int]]:
+    """The [start, end) pairs of `spans` that fall inside `length` characters, cut at it,
+    sorted, and merged where they overlap or touch, so replacing them one by one never
+    leaves part of a span behind. A non-list field and an entry that is not two ints
+    are ignored."""
+    if not isinstance(spans, (list, tuple)):
+        return []
     valid = []
-    for span in spans or []:
+    for span in spans:
         if isinstance(span, (list, tuple)) and len(span) == 2 and all(isinstance(v, int) and not isinstance(v, bool) for v in span):
             a, b = max(0, span[0]), min(length, span[1])
             if a < b:
                 valid.append((a, b))
-    return valid
+    merged: list[tuple[int, int]] = []
+    for a, b in sorted(valid):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
 
 
 def _literal_end(text: str, start: int) -> int | None:
