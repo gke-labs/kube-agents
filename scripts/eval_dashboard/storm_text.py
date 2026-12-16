@@ -70,8 +70,8 @@ def split_marks(text: str) -> tuple[str, list[list[int]]]:
     with nothing but OPENs before its CLOSE, stay in the text as they are, so taking a
     mark out never joins the text on either side of it into storm wording
     (`http\u27e7 429` stays apart). An OPEN inside a span is dropped from it. Both
-    look-aheads only move forward, so the pass is linear with no copy of the line beyond
-    its output, and a long run of marks in text an agent wrote cannot stall the collector."""
+    look-aheads only move forward, so the pass takes time and memory linear in the line,
+    and a long run of marks in text an agent wrote cannot stall the collector."""
     n = len(text)
     out: list[str] = []
     spans: list[list[int]] = []
