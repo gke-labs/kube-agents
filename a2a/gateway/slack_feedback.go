@@ -263,7 +263,7 @@ func (s *SlackAdapter) feedbackClick(p slackClickPayload, actionType, blockID, v
 		if err != nil {
 			// The modal says the answer is kept; with nothing kept it
 			// does not open.
-			s.log.Warn("slack: recording a rating failed", "channel", p.Channel.ID, "taskId", taskID, "err", err)
+			s.log.Warn("slack: recording a rating failed", "channel", p.Channel.ID, ratedLogKey(taskID), taskID, "err", err)
 			return
 		}
 		if value != FeedbackDown {
@@ -336,7 +336,7 @@ func (s *SlackAdapter) feedbackNote(raw json.RawMessage) {
 		// An empty note is still written: the thanks says the answer was
 		// kept, so it posts only once it is.
 		if err := recorder.Note(rating, note); err != nil {
-			s.log.Warn("slack: keeping a feedback note failed", "channel", meta.Channel, "taskId", meta.Task, "err", err)
+			s.log.Warn("slack: keeping a feedback note failed", "channel", meta.Channel, ratedLogKey(meta.Task), meta.Task, "err", err)
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), slackFeedbackDeadline)

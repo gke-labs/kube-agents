@@ -658,7 +658,8 @@ line; a patch is validated by the RC pipeline and released by hand.
    too), with the release bot as its only
    bypass actor. `Run A2A Module Tests` joined both on 2026-10-13; the lines `release/0.1.0` to
    `release/0.4.0` predate `a2a-test.yml`, so a backport to one of them can never post that context
-   and merges only through the release bot's bypass. `Run k8s-api-proxy Tests` joined
+   and merges only through the release bot's bypass. `Security invariants` joined both on 2026-12-15;
+   the same four lines predate `conformance.yml`, with the same result. `Run k8s-api-proxy Tests` joined
    `main`'s set on 2026-10-28 but not the lines, because no line has
    `k8sapiproxy-test.yml` or the module, so every backport would need the bypass to merge. It
    joins the ruleset once a line carries the module (#4125). The contexts live in a ruleset rather than on the branch

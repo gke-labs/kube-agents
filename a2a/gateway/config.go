@@ -816,6 +816,15 @@ type Config struct {
 	// earlier and in one place.
 	SessionServiceAccount string
 
+	// TierIdentity is the tier-identity switch (A2A_TIER_IDENTITY, #9489):
+	// on, each tier gets its own ServiceAccount, selected from the tier a
+	// credential carries, and a session thread runs at one tier, as a
+	// profile task's does (sessionTierRefusal). "true" is on; anything else,
+	// unset included, is off: the parsing the broker and kube-proxy will use
+	// for the same name, which the operator will render from the
+	// PlatformAgent's tier-identity setting. No operator renders it yet.
+	TierIdentity bool
+
 	// SessionClusterView gives spawned session pods the temporary read-only
 	// cluster view: a projected token for the credential broker's session
 	// audience, the broker's URL, and Bash in the worker. Rendered by the
@@ -1065,6 +1074,10 @@ type Config struct {
 	// Gateway.checkScope reads for a target a folder, organization or selector
 	// reaches. Empty leaves such a target unconfirmed.
 	ResolvedScopeConfigMap string
+	// ScopeClustersConfigMap names the cluster listings' own ConfigMap
+	// (#9662, A2A_SCOPE_CLUSTERS_CONFIGMAP), read for the scopeClusters page
+	// when the resolved scope points to it; empty under an older operator.
+	ScopeClustersConfigMap string
 
 	// ProjectPlannerProfile is the profile the project memory recall serves
 	// (A2A_PROJECT_PLANNER_PROFILE, stripped): a task the gateway submits to
@@ -1256,6 +1269,7 @@ func FromEnv() (*Config, error) {
 		SessionServiceAccount:  os.Getenv("A2A_SESSION_SERVICE_ACCOUNT"),
 		StrictEventsWriter:     os.Getenv("A2A_STRICT_EVENTS_WRITER") == "true",
 		SessionClusterView:     os.Getenv("A2A_SESSION_CLUSTER_VIEW") == "true",
+		TierIdentity:           os.Getenv("A2A_TIER_IDENTITY") == "true",
 		CredentialProxyURL:     os.Getenv("A2A_CREDENTIAL_PROXY_URL"),
 		CredentialProxyExecURL: os.Getenv("A2A_CREDENTIAL_PROXY_EXEC_URL"),
 		ReportStoreURL:         os.Getenv("A2A_REPORT_STORE_URL"),
@@ -1272,6 +1286,7 @@ func FromEnv() (*Config, error) {
 		ScopeFile:              envOr("A2A_SCOPE_FILE", defaultScopeFile),
 		ManagementProject:      os.Getenv("A2A_MANAGEMENT_PROJECT"),
 		ResolvedScopeConfigMap: os.Getenv("A2A_RESOLVED_SCOPE_CONFIGMAP"),
+		ScopeClustersConfigMap: os.Getenv("A2A_SCOPE_CLUSTERS_CONFIGMAP"),
 		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
 	cfg.ProjectPlannerProfile = strings.TrimSpace(os.Getenv("A2A_PROJECT_PLANNER_PROFILE"))
@@ -1940,7 +1955,7 @@ func (c *Config) sessionResources() corev1.ResourceRequirements {
 const envSessionHarness = "A2A_SESSION_HARNESS"
 
 // sessionHarnesses are the harnesses the gateway spawns session pods for.
-// Antigravity joins when its worker isolation lands.
+// Antigravity is experimental and internal only, and is not a session harness.
 var sessionHarnesses = map[string]bool{string(persona.CoreAgent): true}
 
 // clampDelegationRounds is the DelegationRoundsMax New keeps: unset is one, a

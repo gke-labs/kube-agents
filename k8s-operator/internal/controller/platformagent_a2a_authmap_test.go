@@ -451,15 +451,15 @@ func TestTheRenderTimeMapCheckRefusesWhatTheCalloutWouldRefuse(t *testing.T) {
 // is what makes the constant load-bearing rather than decorative, since a field
 // added without a bump is otherwise invisible until an upgrade in the field.
 var a2aIdentityMapSchemaKeys = map[string][]string{
-	"1": {"account", "grants", "identities", "publish", "serviceAccount", "subscribe", "user", "version"},
-	"2": {"account", "grants", "identities", "narrowing", "publish", "serviceAccount", "subscribe", "user", "version"},
-	"3": {"account", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "subscribe", "topics", "user", "version"},
-	"4": {"account", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "subscribe", "tier", "topics", "user", "version"},
-	"5": {"account", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
-	"6": {"account", "draining", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
-	"7": {"account", "draining", "grants", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
-	"8": {"account", "denyPublish", "denySubscribe", "draining", "grants", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
-	"9": {"account", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"1":  {"account", "grants", "identities", "publish", "serviceAccount", "subscribe", "user", "version"},
+	"2":  {"account", "grants", "identities", "narrowing", "publish", "serviceAccount", "subscribe", "user", "version"},
+	"3":  {"account", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "subscribe", "topics", "user", "version"},
+	"4":  {"account", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "subscribe", "tier", "topics", "user", "version"},
+	"5":  {"account", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"6":  {"account", "draining", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"7":  {"account", "draining", "grants", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"8":  {"account", "denyPublish", "denySubscribe", "draining", "grants", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"9":  {"account", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
 	"10": {"account", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
 }
 
@@ -553,7 +553,7 @@ func TestTheIdentityMapShapeMatchesTheSchemaTheCalloutPodTemplatePins(t *testing
 		Durables: []a2aDispatchDurable{}, DrainingUntil: time.Date(2026, 11, 6, 12, 45, 0, 0, time.UTC)}}
 	// And a profile the hold keeps out of the dispatcher, for held.
 	newcomer := testAgentProfile(agent.Namespace, "newcomer")
-	cms, _, err := buildA2AAuthMapConfigMapsHeld(agent, []agentv1alpha1.AgentProfile{auditor, newcomer}, []agentv1alpha1.AgentProfile{auditor}, draining)
+	cms, _, err := buildA2AAuthMapConfigMapsHeld(agent, []agentv1alpha1.AgentProfile{auditor, newcomer}, []agentv1alpha1.AgentProfile{auditor}, draining, nil)
 	if err != nil || len(cms) != 1 {
 		t.Fatalf("rendering the auth map: %d shards, %v", len(cms), err)
 	}

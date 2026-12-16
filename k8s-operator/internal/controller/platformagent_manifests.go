@@ -47,6 +47,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/profilepod"
 )
 
 // manifestsLog is for logging in the manifests builder functions.
@@ -953,8 +954,10 @@ func renderManagedEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agentPlugins
 	// may write and the publisher's ConfigMap exists only under next.
 	if scopePublisherRendered(agent) {
 		add(resolvedScopeFileEnvKey, resolvedScopeDir+"/"+scopeResolvedDataKey)
+		add(scopeClustersFileEnvKey, scopeClustersDir+"/"+scopeClustersDataKey)
 	} else {
 		add(resolvedScopeFileEnvKey, "")
+		add(scopeClustersFileEnvKey, "")
 	}
 
 	// RECONCILE_PROJECT, pinned empty. The reconcile reads it as the management project
@@ -1905,42 +1908,63 @@ func pluginMountPath(homeDir string, plugin *agentv1alpha1.AgentPlugin) string {
 // into an emptyDir volume on clusters where ImageVolumeSource is unsupported or restricted:
 // - GKE Autopilot clusters always use staging (Warden admission controller blocks ImageVolumeSource).
 // - GKE Standard < 1.35 clusters use staging as a version fallback since native ImageVolumeSource requires K8s 1.35+.
-// Custom plugin images deployed on these clusters must contain a minimal shell (/bin/sh, e.g. busybox or alpine)
-// to execute the extraction script, otherwise the init container will crash-loop the main agent pod.
-func buildPluginStagingInitContainer(homeDir string, plugin *agentv1alpha1.AgentPlugin) corev1.Container {
+//
+// With useStager the container runs the stager's copier in plugin mode (stagecopy.Plugin), which copies
+// what the script does, so the image needs no shell. Without it (the operator could not read its own image
+// digest) it runs the script, and a plugin image must contain a minimal shell (/bin/sh, e.g. busybox or
+// alpine), otherwise the init container will crash-loop the main agent pod.
+func buildPluginStagingInitContainer(homeDir string, plugin *agentv1alpha1.AgentPlugin, useStager bool) corev1.Container {
 	mountPath := pluginMountPath(homeDir, plugin)
 	pullPolicy := corev1.PullIfNotPresent
 	if plugin.Spec.ImagePullPolicy != nil {
 		pullPolicy = *plugin.Spec.ImagePullPolicy
 	}
-	stageScript := fmt.Sprintf("mkdir -p %s && (if [ -d /files ]; then cp -a /files/. %s/; else for item in /*; do case \"$item\" in /bin|/boot|/dev|/etc|/home|/lib*|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var) ;; *) cp -a \"$item\" %s/ ;; esac; done; fi) && [ -n \"$(ls -A %s)\" ]",
-		mountPath, mountPath, mountPath, mountPath)
+	command := []string{"/bin/sh", "-c", pluginStageScript(mountPath)}
+	mounts := []corev1.VolumeMount{
+		{
+			Name:      buildPluginVolumeName(plugin.Name),
+			MountPath: mountPath,
+		},
+	}
+	if useStager {
+		command = []string{profilepod.StagerBinary, pluginStagerMode, mountPath}
+		mounts = append(mounts, profilepod.StagerMount())
+	}
 
 	return corev1.Container{
 		Name:            buildPluginStagingContainerName(plugin.Name),
 		Image:           plugin.Spec.Image,
 		ImagePullPolicy: pullPolicy,
 		SecurityContext: hardenedSecurityContext(),
-		Command: []string{
-			"/bin/sh",
-			"-c",
-			stageScript,
+		Command:         command,
+		Resources:       pluginStagingResources(),
+		VolumeMounts:    mounts,
+	}
+}
+
+// pluginStagerMode is the copier's AgentPlugin mode (cmd/stage).
+const pluginStagerMode = "plugin"
+
+// pluginStagingResources are a plugin staging container's requests and
+// limits, the stager's in the gateway pod too.
+func pluginStagingResources() corev1.ResourceRequirements {
+	return corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceEphemeralStorage: resource.MustParse(pluginStagingEphemeralRequest),
 		},
-		Resources: corev1.ResourceRequirements{
-			Requests: corev1.ResourceList{
-				corev1.ResourceEphemeralStorage: resource.MustParse(pluginStagingEphemeralRequest),
-			},
-			Limits: corev1.ResourceList{
-				corev1.ResourceEphemeralStorage: resource.MustParse(pluginStagingEphemeralRequest),
-			},
-		},
-		VolumeMounts: []corev1.VolumeMount{
-			{
-				Name:      buildPluginVolumeName(plugin.Name),
-				MountPath: mountPath,
-			},
+		Limits: corev1.ResourceList{
+			corev1.ResourceEphemeralStorage: resource.MustParse(pluginStagingEphemeralRequest),
 		},
 	}
+}
+
+// pluginStageScript is the shell staging script: the image's /files when it
+// has one, otherwise each top-level entry outside the system directories,
+// copied into mountPath, failing when that leaves it empty. The stager's
+// plugin mode does the same without a shell (stagecopy.Plugin).
+func pluginStageScript(mountPath string) string {
+	return fmt.Sprintf("mkdir -p %s && (if [ -d /files ]; then cp -a /files/. %s/; else for item in /*; do case \"$item\" in /bin|/boot|/dev|/etc|/home|/lib*|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var) ;; *) cp -a \"$item\" %s/ ;; esac; done; fi) && [ -n \"$(ls -A %s)\" ]",
+		mountPath, mountPath, mountPath, mountPath)
 }
 
 // partitionPluginsByProfile splits plugins into those belonging to the default profile
@@ -2925,6 +2949,10 @@ func buildCustomStorageVolumes(agent *agentv1alpha1.PlatformAgent, pv pluginVolu
 type renderOptions struct {
 	// imageVolumeSupported reports whether the cluster can mount plugin image volumes.
 	imageVolumeSupported bool
+	// stagerImage is the operator's own image by digest, which the stager
+	// installs the staging copier from (stagerImageRef). Empty: staging runs
+	// the shell script, as before the stager.
+	stagerImage string
 	// otlpEndpoint is the resolved OpenTelemetry collector base URL. Empty means the GKE
 	// managed collector, so the zero value is the historical behaviour.
 	otlpEndpoint string
@@ -3190,7 +3218,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// it (#9120, platformagent_operator_container_names.go). So is one
 		// whose securityContext the operator refuses
 		// (platformagent_container_security.go).
-		staging := attachedPluginStaging(agentPlugins, opts.imageVolumeSupported)
+		staging := attachedPluginStaging(agentPlugins, opts.imageVolumeSupported, opts.stagerImage)
 		initContainers = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.InitContainers, false, staging), droppedVolumes)
 		sidecars = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.Sidecars, true, staging), droppedVolumes)
 		sidecarVolumes = stripMatching(stripHostPathVolumes(agent.Spec.Deployment.SidecarVolumes), dropUserVolume)
@@ -3223,7 +3251,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// Two halves. The name half takes the reserved volume name. The source
 	// half takes any user volume that would deliver the same credential under
 	// another name -- a serviceAccountToken projection for the bus audience,
-	// or any of the Secrets the bus renders credentials into -- and every
+	// or a Secret with the name of one that the operator writes for its own
+	// workloads (the bus credentials, the inference gateway's caller keys) --
+	// and every
 	// mount naming it, because a mount
 	// with no volume is a Deployment the API server refuses. Neither half is a
 	// boundary against a hostile sidecar: KSA tokens are pod-scoped and the
@@ -3242,8 +3272,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	droppedSources := a2aBusCredentialVolumeNames(agent)
 	initContainers = stripContainerMountsNamed(initContainers, droppedSources)
 	sidecars = stripContainerMountsNamed(sidecars, droppedSources)
-	sidecarVolumes = a2aStripBusCredentialSources(sidecarVolumes, agent.Name)
-	extraVolumes = a2aStripBusCredentialSources(extraVolumes, agent.Name)
+	sidecarVolumes = a2aStripBusCredentialSources(sidecarVolumes)
+	extraVolumes = a2aStripBusCredentialSources(extraVolumes)
 
 	// The rest of the pod's operator volume names, and the mounts of its
 	// credential volumes the CR's containers may not hold (#8853): a CR volume
@@ -3275,9 +3305,16 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// When ImageVolumeSource is unavailable (GKE Autopilot where Warden blocks image volumes,
 	// or GKE Standard < 1.35 clusters without native image volume support), stage plugin files
 	// via an init container copying into an emptyDir volume.
-	if !opts.imageVolumeSupported {
+	// With the stager's image known, the stager installs the static copier
+	// first and each staging container runs it, so a plugin image needs no
+	// shell (#9327); otherwise each runs the shell script.
+	if !opts.imageVolumeSupported && len(agentPlugins) > 0 {
+		stager := opts.stagerImage
+		if stager != "" {
+			initContainers = append(initContainers, profilepod.StagerInitContainer(stager, hardenedSecurityContext(), pluginStagingResources(), emptyDirLogsAllowance))
+		}
 		for _, plugin := range agentPlugins {
-			initContainers = append(initContainers, buildPluginStagingInitContainer(homeDir, plugin))
+			initContainers = append(initContainers, buildPluginStagingInitContainer(homeDir, plugin, stager != ""))
 		}
 	}
 
@@ -3627,6 +3664,11 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		resolvedScopeFile = resolvedScopeDir + "/" + scopeResolvedDataKey
 	}
 	envVars = append(envVars, corev1.EnvVar{Name: resolvedScopeFileEnvKey, Value: resolvedScopeFile})
+	scopeClustersFile := ""
+	if scopePublisherRendered(agent) {
+		scopeClustersFile = scopeClustersDir + "/" + scopeClustersDataKey
+	}
+	envVars = append(envVars, corev1.EnvVar{Name: scopeClustersFileEnvKey, Value: scopeClustersFile})
 	// The managed .env pins RECONCILE_PROJECT empty (renderManagedEnv says why), and the
 	// two renders must agree, so the container env carries the same empty value.
 	envVars = append(envVars, corev1.EnvVar{Name: reconcileProjectEnvKey, Value: ""})
@@ -4025,6 +4067,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 				},
 			})
 		}
+	}
+	if !opts.imageVolumeSupported && len(agentPlugins) > 0 && opts.stagerImage != "" {
+		volumes = append(volumes, profilepod.StagerVolume())
 	}
 	volumes = append(volumes, buildCustomStorageVolumes(agent, attachedPluginVols)...)
 	// The credential runtime's volumes go with it into its own Pod. The
@@ -5207,6 +5252,14 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	// the name: a CR env entry must not point the broker at a configuration
 	// the operator did not render.
 	envVars = append(envVars, buildVCSForgesEnv(agent)...)
+	// The organization the GitHub token minter is bound to, which the policy
+	// sync reads too (minterPrimaryOrg): the broker names a repository's owner
+	// to the minter as bound (gitops_workspace.registered_github_names).
+	// Reserved for the same reason. While the declaration can't name it, the
+	// broker keeps the one it has, as the gateway and the policy sync do.
+	if org := brokerGitHubOrg(agent, profiles.HeldGitHubOrg); org != "" {
+		envVars = append(envVars, corev1.EnvVar{Name: "GITHUB_ORG", Value: org})
+	}
 	// Reserved for the same reason: a CR env entry must not point the broker
 	// at a billing setting the operator did not render.
 	envVars = append(envVars, buildBillingExportEnv(agent)...)
@@ -5426,7 +5479,21 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 		}
 		envVars = mergeCredentialProxyEnv(envVars, custom)
 	}
+	// The per-tier identity switch, only while it is active
+	// (platformagent_tier_identity.go).
+	envVars = append(envVars, tierIdentityEnv(agent)...)
 	return envVars
+}
+
+// brokerGitHubOrg is the broker's GITHUB_ORG: the organization the minter
+// policy sync reads (minterPrimaryOrg), or, while the sync skips, the value
+// the live broker holds.
+func brokerGitHubOrg(agent *agentv1alpha1.PlatformAgent, held string) string {
+	org, skip := minterPrimaryOrg(agent)
+	if skip != "" {
+		return held
+	}
+	return org
 }
 
 // pinnedBase is one entry of CREDENTIAL_PROXY_PINNED_BASES.
@@ -5505,6 +5572,16 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// the a2a-chat role. Rendered only while a relay is armed, so reserved
 		// by name.
 		credentialProxyA2AChatCallersEnvVar,
+		// The per-tier identity switch: one that could set it would turn tier
+		// identity on before TierIdentityReady, or off once it is active.
+		// Rendered only while active, so reserved by name.
+		tierIdentityEnvVar,
+		// The probe's cluster list and the control credential's path: one
+		// that could set them would point the probe, or the bearer check,
+		// at a file of its choosing. Rendered only while the switch is set,
+		// so reserved by name.
+		tierIdentityScopeFileEnvVar,
+		credentialProxyControlFileEnv,
 		// The Teams inbound receiver's audience and callers: one that could
 		// set them would choose who may post onto the Teams queue.
 		credentialProxyTeamsInboundAudienceEnvVar,
@@ -5519,6 +5596,10 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// Teams routes to the a2a-chat role on an install whose Teams stays
 		// on Hermes, which is the reach the word exists to close.
 		credentialProxyTeamsA2ACallerEnvVar,
+		// The organization the token minter is bound to: one that could set
+		// it would choose the owner the broker names to the minter. Rendered
+		// only with a GitHub integration, so reserved by name.
+		"GITHUB_ORG",
 		// And one that could set CREDENTIAL_PROXY_SESSION_AUDIENCE to the
 		// shell's audience would hand the session the shell's role.
 		"CREDENTIAL_PROXY_SESSION_AUDIENCE",
@@ -5719,6 +5800,10 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 	// The audit-report store's names (auditReportStoreEnvNames) and broker
 	// active-standby control env vars.
 	for _, name := range auditReportStoreEnvNames {
+		reserved[name] = struct{}{}
+	}
+	// The findings listener's names (findingsListenerEnvNames).
+	for _, name := range findingsListenerEnvNames {
 		reserved[name] = struct{}{}
 	}
 	reserved[credentialProxyPlannerProfileEnv] = struct{}{}
@@ -6244,7 +6329,8 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	}
 	volumeMounts := append(dropTmpScratchIfClaimed(buildDefaultVolumeMounts(homeDir), userVolumeMounts), userVolumeMounts...)
 	if scopePublisherRendered(agent) {
-		volumeMounts = append(volumeMounts, corev1.VolumeMount{Name: resolvedScopeVolumeName, MountPath: resolvedScopeDir, ReadOnly: true})
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{Name: resolvedScopeVolumeName, MountPath: resolvedScopeDir, ReadOnly: true},
+			corev1.VolumeMount{Name: scopeClustersVolumeName, MountPath: scopeClustersDir, ReadOnly: true})
 	}
 	// The staged SSH key, read-only. Only the emptyDir the init container wrote —
 	// the container that opens the connection has no reason to see the Secret mount
@@ -6801,6 +6887,19 @@ func buildDefaultVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
 				ConfigMap: &corev1.ConfigMapVolumeSource{
 					LocalObjectReference: corev1.LocalObjectReference{Name: scopeResolvedConfigMapName(agent)},
 					Items:                []corev1.KeyToPath{{Key: scopeResolvedDataKey, Path: scopeResolvedDataKey}},
+					Optional:             ptr.To(true),
+					DefaultMode:          ptr.To(int32(0444)),
+				},
+			},
+		}, corev1.Volume{
+			// The cluster listings' ConfigMap (#9662), optional too: a pod
+			// never waits for it, before the publisher's first write or under
+			// an operator that never applies it.
+			Name: scopeClustersVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: scopeClustersConfigMapName(agent)},
+					Items:                []corev1.KeyToPath{{Key: scopeClustersDataKey, Path: scopeClustersDataKey}},
 					Optional:             ptr.To(true),
 					DefaultMode:          ptr.To(int32(0444)),
 				},

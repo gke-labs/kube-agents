@@ -1,0 +1,2 @@
+change: "`exclude.clusters` covers Compute node reads and the asset search"
+meets: "Only installs that set `spec.scope.exclude.clusters`. For a session or profile task, the Compute instance, disk, managed instance group, snapshot and sole-tenant node listings leave out an excluded cluster's nodes, matched by name as its log entries are. `gcloud asset search-all-resources` leaves out the cluster. A `--filter` the broker can't extend safely is refused. Other callers, the platform agent's shell included, see no change. Rollback restores the earlier behaviour."

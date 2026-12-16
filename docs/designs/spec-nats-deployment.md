@@ -77,12 +77,12 @@ config change and a version step never share a roll; the next step waits for the
 is reported stuck (`A2ABusServerVersion` False, `HopStuck`, with `Degraded` and a Warning
 event), and the bus stays on it: every hop is a version upstream supports, so the operator never
 rolls back, and takes the next step itself once the hop passes. For a hop image that won't
-pull, the message says how to use another reference at the same version: a changed
-`a2aBus.hopImages` entry is rendered only when the running image's repository is neither the bus
-image's nor the new entry's, since the walk keeps a running image of the step's version from either
-(so on a Docker Hub install no entry change is); a
-same-repository correction goes on the StatefulSet by hand; and the stuck pod is deleted once the
-StatefulSet names the new reference. An image set in
+pull, a changed `a2aBus.hopImages` entry at the same version is rendered while no server has
+started the image the step renders, since nothing runs it; the stuck pod is then deleted by hand
+and comes back on the new reference. A server that started on the old image keeps it (the walk
+never respells an image a server runs), so a correction then goes on the StatefulSet by hand. A
+hop list that is ignored for the operator's own hops is reported with an `A2ABusHopImagesIgnored`
+Warning event and, while the walk steps, in `A2ABusServerVersion`'s message. An image set in
 `A2A_NATS_IMAGE` (the chart sets it from `a2aBus.images.nats`) at a version other than the
 pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
 guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
@@ -147,10 +147,18 @@ had moved back on the older image, over stores the newer one wrote. When the pod
 revision aren't the top ordinals, no partition keeps every pod where it is; the operator holds them
 all and says so. A frozen bus is read on every reconcile. The partition goes back to 0 only once
 every server answers and the image is safe for each, and only a partition the operator set is
-released. The freeze can't hold an OnDelete StatefulSet, and the operator says so.
-Known limits: after an image is set back by hand while frozen, a pod that had moved sits on a
-revision that is neither the current nor the update one, so the operator holds every pod but a
-recreated moved pod comes back on the image set back; and servers added by a scale-up while frozen start
+released. The freeze can't hold an OnDelete StatefulSet, and a hold's message says so.
+Known limits: after an image is set back by hand while frozen, or set to a third image that still
+moves a server unsafely, a pod that had moved sits on a revision that is neither the current nor the
+update one. No partition keeps it there: the StatefulSet controller rolls every pod at or above the
+partition onto the update revision, so a partition at its ordinal would roll it onto the newest
+image now. The operator keeps the partition above every such pod (the replicas when no pod is on the
+update revision), which leaves it running what it ran, and the hold names each such pod, its image
+and the current revision's image, which a recreate brings back (amended 12/14, #9300). A moved pod
+that is gone or terminating by then is recreated on the StatefulSet's image, not the one it ran, and
+the hold's "comes back on the revision it ran" holds only while the image isn't changed again. A
+safe image releases the freeze as usual. The OnDelete note goes only into a hold: it freezes
+nothing, so a pass with no hold doesn't report `RollPaused` (#9301). And servers added by a scale-up while frozen start
 on the new revision. A freeze that takes over a partition a person set records it (annotation
 `kubeagents.x-k8s.io/a2a-bus-roll-prior-partition`) and restores it on release, not 0. The partition is
 written with its own field manager, never the operator's apply, so an operator from before this
@@ -600,8 +608,16 @@ Eleven KV buckets ride the same JetStream deployment:
   verbs, and neither returns an entry. Nothing deletes an entry, so the bucket has a max age
   (#8910): the operator's bound on the longest an entry can still be resolved, at least 7
   days, longer when a profile's queue timeout needs it (`a2aCapBucketAge`). The bound is
-  in the provision Job's spec, so a change in it re-runs the Job. The provision Job creates the bucket with it and doesn't edit an existing one, so a bucket created
-  before #8910 keeps no age until #8958 sets it. The Job also checks the bucket's fixed
+  in the provision Job's spec, so a change in it re-runs the Job. The provision Job creates the bucket with it and doesn't edit an existing one. When the
+  bus poll reads an existing bucket's age under the bound, the operator raises it with a
+  one-shot Job (#8958). The Job runs as its own per-run principal, holding only
+  `$JS.API.STREAM.INFO.KV_cap`, `$JS.API.STREAM.UPDATE.KV_cap` and its own inbox, and the
+  identity expires with the run: it holds the update only inside its run's 15-minute window. It
+  sends back the config it read with only the max age changed, never lowers the age it read, and
+  reads it back; a config change that lands between its read and its update is overwritten. The
+  operator removes its ServiceAccount, Job and identity when the run ends. Outside a run, the
+  bucket's stream update is held by the bus migration's step principal in its Pinning,
+  Unpinning, Restoring and RollbackRestoring phases of a shrink or grow. The provision Job also checks the bucket's fixed
   limits on every run (the deny on deletes, discard=new, its subject, one value per key, a
   byte limit not below the render's) and fails if one is gone. The `A2ACapBucketHealthy`
   condition turns False at 80% full; at 100% new mints are refused. That asymmetry is
@@ -640,8 +656,9 @@ Eleven KV buckets ride the same JetStream deployment:
   what a record holds (`lib.LeaseRecord`).
 - `SCHEDULED_REPORTS` - one record per finished run of a schedule trigger, keyed
   `<jobKey>.<taskID>`: the report, its delivery status, and where it was posted. The gateway
-  writes it before any post and is its only writer by grant, with STREAM.INFO and DIRECT.GET
-  on `KV_SCHEDULED_REPORTS` and no consumer verb. A 90-day max age (`--ttl=2160h`), a
+  writes it before any post and is its only writer by grant, with STREAM.INFO, DIRECT.GET,
+  and CONSUMER.CREATE and CONSUMER.DELETE on `KV_SCHEDULED_REPORTS`; the consumer verbs are
+  the console's `#scheduled` read, which lists the keys by their headers. A 90-day max age (`--ttl=2160h`), a
   256KiB value cap (the gateway cuts a report at 24KiB) and a 256MiB bucket cap: it is the
   durable record later readers enumerate, and without the age a full bucket would refuse
   every later run's record. Provision and seed hold CREATE and INFO on it for the
@@ -674,8 +691,8 @@ Eleven KV buckets ride the same JetStream deployment:
   a separate bucket because both are discard=new: a burst of event runs fills this one and
   refuses its own later records, never a schedule's; full, it keeps its oldest records until they
   age out. The gateway is its only reader and
-  writer by grant, with STREAM.INFO and DIRECT.GET on `KV_EVENT_REPORTS` and no consumer
-  verb yet. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
+  writer by grant, with STREAM.INFO, DIRECT.GET, and CONSUMER.CREATE and CONSUMER.DELETE on
+  `KV_EVENT_REPORTS`, for the console's `#alerts` read. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
   Provision and seed hold CREATE and INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
@@ -1056,7 +1073,9 @@ Layout:
   which need not be the agent's; **amended 10/22 (#3655):** and every pod in the
   AgentProfile namespace `<agent-ns>-profiles`, matched by its name and the chart's
   `app.kubernetes.io/component: profiles` label, admitted only once that namespace's own
-  fence (DNS, the bus and LiteLLM out, nothing in) is in place), and ~~**no pod-network peer for 8222 or 9222**~~ **no
+  fence (DNS, the bus and LiteLLM out, nothing in) is in place; **amended 12/14 (#8958):**
+  and the pods of the bus migration's Jobs and of the cap bucket's age-raise Job, by their
+  `kubeagents.x-k8s.io/a2a-component` labels), and ~~**no pod-network peer for 8222 or 9222**~~ **no
   pod-network peer for 8222, and one for 9222: the console server (amended 9/24,
   below)**; **amended 11/09:** 8222 admits the operator's pod, the same peer as 4222, which
   reads `config_load_time` there to confirm a config reload (below). The demo's

@@ -574,7 +574,7 @@ func TestAHeldProfileIsOutOfTheDispatchersGrantOnly(t *testing.T) {
 	t.Setenv(a2aDispatcherBucketedGrantsEnvVar, "false") // on unless "false" since #5577
 	agent := a2aTestAgent()
 	x, y := testAgentProfile(agent.Namespace, "x"), testAgentProfile(agent.Namespace, "y")
-	doc, err := renderA2AAuthMapHeld(agent, []agentv1alpha1.AgentProfile{x, y}, []agentv1alpha1.AgentProfile{x}, nil)
+	doc, err := renderA2AAuthMapHeld(agent, []agentv1alpha1.AgentProfile{x, y}, []agentv1alpha1.AgentProfile{x}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -621,14 +621,14 @@ func TestABucketedDispatcherEntryListsTheHeldProfiles(t *testing.T) {
 		t.Fatal("no dispatcher in the map")
 		return a2aAuthMapIdentity{}
 	}
-	doc, err := renderA2AAuthMapHeld(agent, []agentv1alpha1.AgentProfile{x, y}, []agentv1alpha1.AgentProfile{x}, nil)
+	doc, err := renderA2AAuthMapHeld(agent, []agentv1alpha1.AgentProfile{x, y}, []agentv1alpha1.AgentProfile{x}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := dispatcherOf(doc).Held; !slices.Equal(got, []string{"y"}) {
 		t.Errorf("held = %v, want [y] while y is held", got)
 	}
-	doc, err = renderA2AAuthMapHeld(agent, []agentv1alpha1.AgentProfile{x, y}, []agentv1alpha1.AgentProfile{x, y}, nil)
+	doc, err = renderA2AAuthMapHeld(agent, []agentv1alpha1.AgentProfile{x, y}, []agentv1alpha1.AgentProfile{x, y}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -641,7 +641,7 @@ func TestABucketedDispatcherEntryListsTheHeldProfiles(t *testing.T) {
 	// stay listed for good, and a name the operator refuses is one the
 	// callout refuses too (#5935 review).
 	z, dotted := testAgentProfile(agent.Namespace, "z"), testAgentProfile(agent.Namespace, "dotted.name")
-	doc, err = renderA2AAuthMapHeld(agent, []agentv1alpha1.AgentProfile{z, x, y, dotted}, []agentv1alpha1.AgentProfile{x}, nil)
+	doc, err = renderA2AAuthMapHeld(agent, []agentv1alpha1.AgentProfile{z, x, y, dotted}, []agentv1alpha1.AgentProfile{x}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -650,7 +650,7 @@ func TestABucketedDispatcherEntryListsTheHeldProfiles(t *testing.T) {
 	}
 
 	t.Setenv(a2aDispatcherBucketedGrantsEnvVar, "false")
-	doc, err = renderA2AAuthMapHeld(agent, []agentv1alpha1.AgentProfile{x, y}, []agentv1alpha1.AgentProfile{x}, nil)
+	doc, err = renderA2AAuthMapHeld(agent, []agentv1alpha1.AgentProfile{x, y}, []agentv1alpha1.AgentProfile{x}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

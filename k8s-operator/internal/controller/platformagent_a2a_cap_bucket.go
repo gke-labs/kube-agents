@@ -46,8 +46,10 @@ import (
 //     profile task's deadline is clamped to (resolveProfileMaxTaskDeadline).
 //
 // The bound is the longest of those plus an hour, and never below the floor.
-// The provision Job creates the bucket with it. It doesn't edit an existing
-// bucket, so one created before #8910 keeps no age until #8958 sets it.
+// The provision Job creates the bucket with it, and edits no existing bucket.
+// When the bus poll reads an existing bucket's age under it, the operator
+// raises the age with a one-shot Job (platformagent_a2a_cap_raise.go), and
+// nothing lowers it.
 
 // a2aCapBucketAgeMargin is what the bound adds to the longest use.
 const a2aCapBucketAgeMargin = time.Hour
@@ -135,16 +137,17 @@ const (
 // and its max_bytes, or no max_age read off the bus, it writes nothing, and a
 // condition from an earlier poll stands.
 //
-// The max_age comes from the bus's stream report (/jsz), not from the bound:
-// the provision Job creates the bucket with the bound but leaves an existing
-// bucket's age as it is, so a bucket created before the bound existed has
-// none, and one created under another bound keeps that bound.
-func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1alpha1.PlatformAgent, readings []busServerReading) error {
+// The max_age comes from the bus's stream report (/jsz), not from the bound.
+// The two differ for a while and can stay apart: a bucket created before the
+// bound existed has none until the raise Job sets it, a bound that rises or a
+// raise that failed leaves it under the bound until a later run, and a bound that falls leaves
+// the bucket at the longer age, since nothing lowers it.
+func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1alpha1.PlatformAgent, readings []busServerReading, view *capBucketView) error {
 	held, limit, ok := capBucketFill(readings)
 	if !ok {
 		return nil
 	}
-	streams, err := p.r.a2aBusStreamState(ctx, agent)
+	streams, err := view.streamState(ctx, p.r, agent)
 	if err != nil {
 		logf.FromContext(ctx).V(1).Info("could not read the cap bucket's max_age from the bus's stream report; A2ACapBucketHealthy stands until a later poll", "agent", agent.Name, "error", err.Error())
 		return nil
@@ -153,17 +156,76 @@ func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1a
 	if !listed {
 		return nil
 	}
-	bound, driver, err := p.r.a2aCapBucketAgeFor(ctx, agent)
+	bound, driver, err := view.ageBound(ctx, p.r, agent)
 	if err != nil {
 		return err
 	}
 	if routes := capBucketRoutes(streams); len(routes) != 0 {
 		return p.setCondition(ctx, agent, capBucketRouteCondition(routes, capBucketAges(bucket.MaxAge, bound, driver)))
 	}
+	if bucket.SettingsUnread {
+		// Settings unknown: a Healthy or NearFull here would overwrite a
+		// SettingDrift the bucket may still have.
+		logf.FromContext(ctx).V(1).Info("could not read the cap bucket's settings from the bus's stream report; A2ACapBucketHealthy stands until a later poll", "agent", agent.Name)
+		return nil
+	}
 	if drift := capBucketSettingDrift(bucket, capBucketRenderedMaxBytes(agent)); len(drift) != 0 {
 		return p.setCondition(ctx, agent, capBucketSettingDriftCondition(drift, capBucketAges(bucket.MaxAge, bound, driver)))
 	}
 	return p.setCondition(ctx, agent, capBucketCondition(held, limit, bucket.MaxAge, bound, driver))
+}
+
+// pollCapBucketAge opens a raise run (platformagent_a2a_cap_raise.go) when
+// the bus's stream report gives the bucket no max age or a shorter one than
+// the bound. It reads the monitor port, not the metrics exporter, so an
+// install without the exporter gets the raise too. Best effort: a read or
+// write that fails waits for the next poll.
+func (p *BusStreamPoller) pollCapBucketAge(ctx context.Context, agent *agentv1alpha1.PlatformAgent, view *capBucketView) {
+	log := logf.FromContext(ctx)
+	streams, err := view.streamState(ctx, p.r, agent)
+	if err != nil {
+		log.V(1).Info("could not read the cap bucket's max_age from the bus's stream report; no raise this poll", "agent", agent.Name, "error", err.Error())
+		return
+	}
+	bucket, listed := streams["KV_"+a2aCapBucket]
+	if !listed {
+		return
+	}
+	bound, _, err := view.ageBound(ctx, p.r, agent)
+	if err != nil || bucket.MaxAge >= bound {
+		return
+	}
+	if err := p.r.openCapRaise(ctx, agent, bound, p.now()); err != nil {
+		log.Error(err, "could not open the cap bucket's age raise; the next poll tries again", "agent", agent.Name)
+	}
+}
+
+// capBucketView is one poll's reading of the bus's stream report and of the
+// bucket's age bound, read on first use and shared by the age raise and the
+// fill check, so a poll makes one /jsz request and one AgentProfile list.
+type capBucketView struct {
+	streamsRead, boundRead bool
+	streams                map[string]a2aBusStream
+	streamsErr             error
+	bound                  time.Duration
+	driver                 string
+	boundErr               error
+}
+
+func (v *capBucketView) streamState(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
+	if !v.streamsRead {
+		v.streams, v.streamsErr = r.a2aBusStreamState(ctx, agent)
+		v.streamsRead = true
+	}
+	return v.streams, v.streamsErr
+}
+
+func (v *capBucketView) ageBound(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent) (time.Duration, string, error) {
+	if !v.boundRead {
+		v.bound, v.driver, v.boundErr = r.a2aCapBucketAgeFor(ctx, agent)
+		v.boundRead = true
+	}
+	return v.bound, v.driver, v.boundErr
 }
 
 // capBucketRoutes describes each route into or out of the cap bucket the
@@ -297,11 +359,19 @@ func capBucketRenderedMaxBytes(agent *agentv1alpha1.PlatformAgent) int64 {
 // lost a fixed setting. It comes after a route (which the verifier also
 // refuses over, and which can put entries in the bucket) and before the
 // fill.
+//
+// A sealed stream can't be unsealed, so setting the others back leaves the
+// bucket refused: the message then names a new bucket as the way out.
 func capBucketSettingDriftCondition(drift []string, ages string) metav1.Condition {
+	fix := fmt.Sprintf("Set them back on the KV_%s stream.", a2aCapBucket)
+	if slices.Contains(drift, "sealed") {
+		fix = fmt.Sprintf("A sealed stream can't be unsealed, so setting the others back won't clear this: delete the KV_%s stream and let provisioning recreate the bucket. "+
+			"That drops every live capability, so in-flight tasks fail their next check.", a2aCapBucket)
+	}
 	return metav1.Condition{Type: capBucketConditionType, Status: metav1.ConditionFalse, Reason: capBucketReasonSettingDrift,
 		Message: fmt.Sprintf("The cap bucket's config has lost settings the provision Job gives it: %s. "+
 			"The capability verifier refuses every capability while it has, and reports not ready. "+
-			"Set them back on the KV_%s stream. %s", strings.Join(drift, ", "), a2aCapBucket, ages)}
+			"%s %s", strings.Join(drift, ", "), fix, ages)}
 }
 
 // capBucketFill is the fullest reading of the cap bucket among servers that
@@ -352,13 +422,13 @@ func capBucketAges(age, bound time.Duration, driver string) string {
 	}
 	switch {
 	case age <= 0:
-		return fmt.Sprintf("Its entries never age out: the bucket has no max age, as one created before the operator gave it one has. The operator's bound for its age is %s.", boundText)
+		return fmt.Sprintf("Its entries never age out: the bucket has no max age yet. The operator raises it to its bound, %s, with a one-shot Job.", boundText)
 	case age == bound && driver == "":
 		return fmt.Sprintf("New entries age out after %s.", boundText)
 	case age == bound:
 		return fmt.Sprintf("New entries age out after %s; a longer age keeps more entries, which costs only the bucket's bytes.", boundText)
 	default:
-		return fmt.Sprintf("New entries age out after %s, the age the bucket was created with. The operator's bound for its age is %s.", capAgeText(age), boundText)
+		return fmt.Sprintf("New entries age out after %s, the bucket's max age. The operator's bound for its age is %s: the operator raises a shorter age to it with a one-shot Job, and nothing lowers a longer one.", capAgeText(age), boundText)
 	}
 }
 

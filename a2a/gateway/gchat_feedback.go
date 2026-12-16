@@ -445,7 +445,7 @@ func (a *GoogleChatAdapter) feedbackClick(ev *gchatEvent) string {
 		unlock := a.lockRewrite(message)
 		if a.tapSuperseded(message, rater, at) {
 			unlock()
-			a.log.Info(gchatRatingSuperseded, "message", message, "taskId", task, "rating", value)
+			a.log.Info(gchatRatingSuperseded, "message", message, ratedLogKey(task), task, "rating", value)
 			return
 		}
 		askKept, err := recorder.Rate(rating)
@@ -453,7 +453,7 @@ func (a *GoogleChatAdapter) feedbackClick(ev *gchatEvent) string {
 			// The rater's newest tap time stays: an older tap still drops,
 			// and the rater's next tap, newer, proceeds.
 			unlock()
-			a.log.Warn("gchat: recording a rating failed", "message", message, "taskId", task, "err", err)
+			a.log.Warn("gchat: recording a rating failed", "message", message, ratedLogKey(task), task, "err", err)
 			return
 		}
 		// A later tap taken while Rate ran patches after this one, under
@@ -627,7 +627,7 @@ func (a *GoogleChatAdapter) askForNote(ev *gchatEvent, task string, askKept bool
 	}
 	viewer, thread, ok := noteViewer(ev)
 	if !ok {
-		a.log.Warn("gchat: the rater has no user name; no note card is posted", "space", ev.Space.Name, "taskId", task)
+		a.log.Warn("gchat: the rater has no user name; no note card is posted", "space", ev.Space.Name, ratedLogKey(task), task)
 		return
 	}
 	card := gchatNoteCard(task, recorder.KeptDays(), askKept)
@@ -637,7 +637,7 @@ func (a *GoogleChatAdapter) askForNote(ev *gchatEvent, task string, askKept bool
 		_, err = a.createCard(ev.Space.Name, "", viewer, card)
 	}
 	if err != nil {
-		a.log.Warn("gchat: posting the note card failed; the 👎 is kept without a note", "space", ev.Space.Name, "taskId", task, "err", err)
+		a.log.Warn("gchat: posting the note card failed; the 👎 is kept without a note", "space", ev.Space.Name, ratedLogKey(task), task, "err", err)
 	}
 }
 
@@ -689,7 +689,7 @@ func (a *GoogleChatAdapter) feedbackNoteClick(ev *gchatEvent) string {
 			a.collapseNoteCard(snapshot, gchatNoteThanksFor(task))
 			return
 		case !present:
-			a.log.Warn("gchat: a note Send carried no inputs; the 👎 is kept without a note", "message", snapshot.Message.Name, "taskId", task)
+			a.log.Warn("gchat: a note Send carried no inputs; the 👎 is kept without a note", "message", snapshot.Message.Name, ratedLogKey(task), task)
 			a.collapseNoteCard(snapshot, gchatNoteLost)
 			return
 		}
@@ -700,7 +700,7 @@ func (a *GoogleChatAdapter) feedbackNoteClick(ev *gchatEvent) string {
 		case errors.Is(err, errFeedbackNotKept):
 			a.collapseNoteCard(snapshot, gchatNoteReplaced)
 		default:
-			a.log.Warn("gchat: keeping a feedback note failed; the card stays", "message", snapshot.Message.Name, "taskId", task, "err", err)
+			a.log.Warn("gchat: keeping a feedback note failed; the card stays", "message", snapshot.Message.Name, ratedLogKey(task), task, "err", err)
 		}
 	})
 	return gchatNoteTaken

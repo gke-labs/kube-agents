@@ -1394,6 +1394,133 @@ class TestDecisionCoversItem(QueueTestCase):
         self.assertEqual(fq.get_finding(self.conn, self.member_ids[2])["state"], "accepted")
 
 
+class TestSourceHold(QueueTestCase):
+    """A verb that names a finding id, held to the one source its caller names
+    (docs/designs/platform-as-profile-state-homes.md, question 5)."""
+
+    def setUp(self):
+        super().setUp()
+        # One item (one check on one cluster) with rows of two sources.
+        self.mine = fq.validate_finding(sample())["id"]
+        self.sibling = fq.validate_finding(sample(object="Deployment/sibling"))["id"]
+        self.theirs = fq.validate_finding(sample(source="audit", object="Deployment/theirs"))["id"]
+        self.register(
+            sample(), sample(object="Deployment/sibling"), sample(source="audit", object="Deployment/theirs")
+        )
+        for fid in (self.mine, self.sibling, self.theirs):
+            fq.mark_surfaced(self.conn, fid)
+
+    def verbs(self, fid, source):
+        """Each verb that names a finding id, as a call that holds it to `source`."""
+        return {
+            "surfaced": lambda: fq.mark_surfaced(self.conn, fid, "spaces/AAA", source=source),
+            "patch": lambda: fq.patch_finding(self.conn, fid, {"state": "dismissed"}, source=source),
+            "verified": lambda: fq.record_verification(self.conn, fid, "resolved", "probe present", source=source),
+        }
+
+    def rows(self):
+        return [fq.get_finding(self.conn, fid) for fid in (self.mine, self.sibling, self.theirs)]
+
+    def test_a_verb_held_to_the_rows_source_runs(self):
+        self.assertEqual(self.verbs(self.mine, "inventory")["surfaced"]()["surface_count"], 2)
+        self.assertEqual(self.verbs(self.mine, "inventory")["verified"]()["state"], "resolved")
+        self.assertEqual(self.verbs(self.sibling, "inventory")["patch"]()["state"], "dismissed")
+
+    def test_a_verb_held_to_another_source_is_refused_and_writes_nothing(self):
+        before = self.rows()
+        for name, verb in self.verbs(self.mine, "audit").items():
+            with self.subTest(verb=name), self.assertRaises(fq.FindingOfOtherSource):
+                verb()
+        self.assertEqual(self.rows(), before)
+
+    def test_the_refusal_is_a_finding_not_found(self):
+        # The server answers both with the one 404, so the answer does not say that the id is there.
+        self.assertTrue(issubclass(fq.FindingOfOtherSource, fq.FindingNotFound))
+        with self.assertRaises(fq.FindingOfOtherSource) as refused:
+            fq.patch_finding(self.conn, self.mine, {"state": "dismissed"}, source="audit")
+        self.assertEqual(refused.exception.args[0], self.mine)
+
+    def test_an_id_that_is_not_there_is_not_found_whatever_the_source(self):
+        for name, verb in self.verbs("no-such-finding", "inventory").items():
+            with self.subTest(verb=name), self.assertRaises(fq.FindingNotFound) as refused:
+                verb()
+            self.assertNotIsInstance(refused.exception, fq.FindingOfOtherSource)
+
+    def test_a_source_that_is_no_source_is_refused_and_does_not_lift_the_hold(self):
+        before = self.rows()
+        for source in ("", " ", "nobody", "INVENTORY", "inventory,audit"):
+            for name, verb in self.verbs(self.mine, source).items():
+                with self.subTest(source=source, verb=name), self.assertRaises(fq.FindingError):
+                    verb()
+        self.assertEqual(self.rows(), before)
+
+    def test_a_refused_paced_showing_does_not_say_the_rows_state(self):
+        # A paced publisher is refused for a decided row with a text that names its state.
+        fq.patch_finding(self.conn, self.theirs, {"state": "accepted"})
+        with self.assertRaises(fq.FindingOfOtherSource):
+            fq.mark_surfaced(self.conn, self.theirs, publisher="nudge", source="inventory")
+
+    def test_a_held_decision_reaches_only_the_rows_of_its_source(self):
+        result = fq.patch_finding(self.conn, self.mine, {"state": "dismissed"}, source="inventory")
+        self.assertEqual(result["item_rows_decided"], [self.sibling])
+        self.assertEqual(result["item_rows_left_open"], [])
+        self.assertEqual(fq.get_finding(self.conn, self.theirs)["state"], "surfaced")
+
+    def test_a_held_decision_does_not_list_an_open_row_of_another_source(self):
+        queued = fq.validate_finding(sample(source="audit", object="Deployment/queued"))["id"]
+        self.register(sample(source="audit", object="Deployment/queued"))
+        result = fq.patch_finding(self.conn, self.mine, {"state": "dismissed"}, source="inventory")
+        self.assertNotIn(queued, result["item_rows_left_open"])
+        self.assertNotIn(self.theirs, result["item_rows_decided"])
+
+    def test_a_decision_with_no_source_reaches_the_item_as_before(self):
+        result = fq.patch_finding(self.conn, self.mine, {"state": "dismissed"})
+        self.assertEqual(sorted(result["item_rows_decided"]), sorted([self.sibling, self.theirs]))
+
+    def test_the_hold_reads_the_source_the_row_has_now(self):
+        # A registration by another source rewrites the source of a row that is not dismissed.
+        self.register(sample(source="audit"))
+        with self.assertRaises(fq.FindingOfOtherSource):
+            fq.mark_surfaced(self.conn, self.mine, source="inventory")
+        self.assertEqual(fq.mark_surfaced(self.conn, self.mine, source="audit")["source"], "audit")
+
+    def test_a_refused_paced_showing_adds_no_item(self):
+        with self.assertRaises(fq.FindingOfOtherSource):
+            fq.mark_surfaced(
+                self.conn, self.theirs, publisher="nudge", added_class="critical", run="r1", source="inventory"
+            )
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM findings_additions").fetchone()[0], 0)
+
+    def test_a_body_that_is_not_valid_does_not_say_that_the_row_is_there(self):
+        # Each refusal that reads the row comes after the hold.
+        self.conn.execute("UPDATE findings SET provider_managed = 1 WHERE id = ?", (self.theirs,))
+        for patch in ({"state": "bogus"}, {}, {"snoozed_until": "2026-12-01"}, {"pr_url": "https://example.invalid/1"}):
+            with self.subTest(patch=patch), self.assertRaises(fq.FindingOfOtherSource):
+                fq.patch_finding(self.conn, self.theirs, patch, source="inventory")
+        with self.assertRaises(fq.FindingOfOtherSource):
+            fq.record_verification(self.conn, self.theirs, "bogus", source="inventory")
+
+    def test_a_row_with_an_empty_stored_source_is_reached_by_no_named_source(self):
+        # The column is NOT NULL, so the empty string is the one way a stored row can name no source.
+        self.conn.execute("UPDATE findings SET source = '' WHERE id = ?", (self.mine,))
+        for source in fq.SOURCES:
+            for name, verb in self.verbs(self.mine, source).items():
+                with self.subTest(source=source, verb=name), self.assertRaises(fq.FindingOfOtherSource):
+                    verb()
+        with self.assertRaises(fq.FindingError):
+            fq.mark_surfaced(self.conn, self.mine, source="")
+
+    def test_a_held_paced_showing_still_adds_the_item_that_other_sources_share(self):
+        # The addition is the pacing of a publisher, by item and not by source: the hold does not change it.
+        fq.mark_surfaced(self.conn, self.mine, publisher="nudge", added_class="critical", run="r1", source="inventory")
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM findings_additions").fetchone()[0], 1)
+
+    def test_a_source_that_is_no_source_is_refused_for_an_id_that_is_not_there(self):
+        for name, verb in self.verbs("no-such-finding", "nobody").items():
+            with self.subTest(verb=name), self.assertRaises(fq.FindingError):
+                verb()
+
+
 class TestAbsenceMarker(QueueTestCase):
     """`absent_since` is what takes a shown row out of pending, not C = 0.6 (§5.2, §7.2)."""
 
