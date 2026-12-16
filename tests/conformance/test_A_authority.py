@@ -5900,6 +5900,69 @@ class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
         )
 
 
+class A3OnlyTheListedGatewayStampsACreatorAndOnlyOnCreate(unittest.TestCase):
+    """The creator policy's runner alternatives (#9233): a username its
+    namespace's ScheduleRunners lists may stamp a creator, and only on CREATE,
+    and may change a creator's schedule's spec only with every creator key
+    unchanged; the binding asks for that namespace's own list and denies
+    without it.
+
+    Admission bounds who may stamp a creator; the reconciler bounds which
+    stamps count (a stale provenance reads NeedsAdoption, covered by the
+    operator's envtest, since a ValidatingAdmissionPolicy can't name its own
+    uid). A runner alternative that also held on UPDATE would let the gateway
+    move a schedule to another person; one that skipped the equality would let
+    it rewrite a schedule and keep someone else as its creator; a binding that
+    allowed a missing list would switch the creator rules off in any namespace
+    without one.
+    """
+
+    RUNNER = "request.userInfo.username in params.spec.usernames"
+
+    def _policy(self) -> tuple[dict, dict]:
+        docs = h.yaml_documents("agentschedule_creator_policy")
+        policy = next(d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy")
+        binding = next(d for d in docs if d.get("kind") == "ValidatingAdmissionPolicyBinding")
+        return policy, binding
+
+    @staticmethod
+    def _alternative(expression: str, runner: str) -> str:
+        flat = " ".join(expression.split())
+        at = flat.find("(params != null")
+        if at < 0 or runner not in flat[at:]:
+            raise AssertionError(f"no runner alternative in: {flat}")
+        return flat[at:]
+
+    def test_A3_the_binding_asks_for_its_own_namespaces_list_and_denies_without_it(self) -> None:
+        policy, binding = self._policy()
+        kind = policy["spec"].get("paramKind") or {}
+        self.assertEqual(("kubeagents.x-k8s.io/v1alpha1", "ScheduleRunners"), (kind.get("apiVersion"), kind.get("kind")))
+        ref = binding["spec"].get("paramRef") or {}
+        self.assertEqual("kube-agents-schedule-runners", ref.get("name"))
+        self.assertEqual("Deny", ref.get("parameterNotFoundAction"),
+                         "Allow makes a missing list switch the whole binding off, the creator rules included")
+        self.assertNotIn("namespace", ref, "a namespace on the paramRef reads one namespace's list for every schedule")
+        self.assertNotIn("selector", ref)
+
+    def test_A3_a_listed_gateway_stamps_a_creator_on_create_alone(self) -> None:
+        policy, _ = self._policy()
+        rule = policy["spec"]["validations"][0]["expression"]
+        alt = self._alternative(rule, self.RUNNER)
+        self.assertIn("request.operation == 'CREATE'", alt,
+                      "the creator rule's runner alternative must hold on CREATE alone: on UPDATE it would let the gateway move a schedule to another person")
+        self.assertNotIn("UPDATE", alt)
+
+    def test_A3_a_listed_gateway_changes_a_spec_only_with_the_creator_unchanged(self) -> None:
+        policy, _ = self._policy()
+        rule = policy["spec"]["validations"][1]["expression"]
+        alt = self._alternative(rule, self.RUNNER)
+        self.assertIn("request.operation == 'UPDATE'", alt)
+        self.assertIn("variables.creatorKeys.all(", alt)
+        self.assertIn("variables.newAnnotations[k] == variables.oldAnnotations[k]", alt,
+                      "the spec rule's runner alternative must hold every creator key equal to its old value")
+        self.assertIn("k in variables.oldAnnotations", alt)
+
+
 class A3TheScheduleRunnersListIsTheOperatorsAlone(unittest.TestCase):
     """The creator policy's run-now exemption names whoever a namespace's
     ScheduleRunners lists (#9233), so only the operator may write that list.
