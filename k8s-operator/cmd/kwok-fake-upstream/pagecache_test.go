@@ -236,6 +236,50 @@ func TestPageCacheReplaysTheFakesBytes(t *testing.T) {
 	}
 }
 
+// A profile with a Pod payload is served padded, and replayed like any other
+// page: the sweep's page of padded Pods, under two callers' selectors, is
+// generated once, and its gzip stays over the 2 MiB an entry of the proxy's
+// response cache may hold (DefaultCacheMaxEntryBytes in k8s-api-proxy), which
+// is what a sweep on such a profile is run for.
+func TestPageCacheReplaysPaddedPodsOverTheProxysCacheEntrySize(t *testing.T) {
+	const (
+		payloadBytes         = 48 << 10
+		proxyCacheEntryBytes = 2 << 20
+		acceptJSON           = "application/json"
+	)
+	sizes := cacheSizes
+	sizes.PodPayloadBytes = payloadBytes
+	fake := fakeapiserver.NewHandler(fakeapiserver.Options{Seed: 1, Sizes: sizes})
+	cache := newPageCache(fake, fake.Generator(), defaultPageCacheBytes)
+	cached := httptest.NewServer(cache)
+	t.Cleanup(cached.Close)
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	t.Cleanup(client.CloseIdleConnections)
+	pair := fakePair{fake: fake, cache: cache, cached: cached.URL, client: client}
+
+	page := func(caller int) string {
+		return podsPath + "?" + url.Values{"limit": {fmt.Sprint(cachePageLimit)}, paramFieldSelector: {fmt.Sprintf("metadata.name!=saturation-caller-%d", caller)}}.Encode()
+	}
+	identity := pair.get(t, pair.cached, page(1), acceptJSON, false)
+	if identity.status != http.StatusOK || len(identity.body) < cachePageLimit*payloadBytes {
+		t.Fatalf("the padded page: status %d, %d bytes; want 200 and at least the %d bytes of padding", identity.status, len(identity.body), cachePageLimit*payloadBytes)
+	}
+	zipped := pair.get(t, pair.cached, page(2), acceptJSON, true)
+	if zipped.contentEncoding != encodingGzip {
+		t.Fatalf("Content-Encoding %q for a request that accepts gzip, want gzip", zipped.contentEncoding)
+	}
+	if len(zipped.body) <= proxyCacheEntryBytes {
+		t.Errorf("the padded page is %d bytes in gzip, want over the proxy's %d a cache entry", len(zipped.body), proxyCacheEntryBytes)
+	}
+	if !bytes.Equal(gunzip(t, zipped.body), identity.body) {
+		t.Error("the gzip of the padded page does not inflate to the page")
+	}
+	if fills, compressions := cache.fills.Load(), cache.compressions.Load(); fills != 1 || compressions != 1 {
+		t.Errorf("%d fills and %d compressions for two callers of one padded page, want one of each", fills, compressions)
+	}
+	t.Logf("a page of %d padded Pods: %d bytes of JSON, %d in gzip", cachePageLimit, len(identity.body), len(zipped.body))
+}
+
 // The sweep's callers each send a selector of their own that excludes
 // nothing. All of them, on every page, are one cached page each, with the
 // bytes the fake gives any of them; requests that arrive together take one

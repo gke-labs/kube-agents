@@ -98,15 +98,20 @@ nightly profile is fixed in the workflow.
 annotations, half over 32 environment variables of the pod's container. The API server stores and
 returns both as sent. `smoke-heavy` sets 49,152, which with the keys and names around the values
 adds 50,848 bytes of JSON to a pod and 24.2 MiB to a page of 500; the seeder's tests hold a
-marshalled pod to those added bytes (`payload_test.go`). The totals are computed, not measured: a
-`smoke` pods page was about 3 MiB in the lane's calibration read, so a `smoke-heavy` one comes to
-about 27 MiB and a padded pod to about 56 KiB, against etcd's limit of 1.5 MiB for one object. The
-values are base64 text of hash output, which by reasoning gzip shrinks by about a quarter; that is
-not measured either.
+marshalled pod to those added bytes (`payload_test.go`). The padding lives in
+`k8s-operator/pkg/fakeapiserver` (`payload.go`), so the fake upstream serves the same padded pods
+for the same profile. For a seeded KWOK cluster the totals are computed, not measured, since no
+run has read one: a `smoke` pods page was about 3 MiB in the lane's calibration read, so a
+`smoke-heavy` one comes to about 27 MiB and a padded pod to about 56 KiB, against etcd's limit of
+1.5 MiB for one object. Behind the fake upstream one run by hand has read it
+([Memory axis](#memory-axis)): the pods page was 28,315,228 bytes, 27.0 MiB. The values are base64
+text of hash output, which gzip can shrink by a quarter at most; in that run the three reads
+together weighed about 18.9 MiB in gzip against 28.3 MiB in identity bytes.
 
-Only a dispatch that names `smoke-heavy` runs it, in the baseline job; the sweep stays on `smoke`
-on both legs. It has not been run yet, so what it costs the kwok API server and etcd in memory is
-unknown; its 3,000 pods come to an estimated 170 MiB.
+In the workflow only a dispatch that names `smoke-heavy` runs it, in the baseline job; the
+workflow's sweep stays on `smoke` on both legs. It has not been run there yet, so what it costs the
+kwok API server and etcd in memory is unknown; its 3,000 pods come to an estimated 170 MiB. By
+hand, a sweep behind the fake upstream takes it with no cluster ([Memory axis](#memory-axis)).
 
 ## What the JSON holds
 
@@ -169,8 +174,8 @@ The sweep reports and does not gate.
   replays encoded pages and limits nothing. It needs no cluster: `NAME` only labels the record and the files, and the ServiceAccount,
   its RBAC and its token are not made. It is refused with `SATURATION_CALLER=kubectl`, because no
   sweep has run the CLI against the fake and the script's own reads behind it are `curl`
-  requests, and with a
-  profile that sets `pod_payload_bytes`, because only the seeder pads pods.
+  requests. A profile that sets `pod_payload_bytes` is served with its pods padded, which is the
+  sweep's [memory axis](#memory-axis).
 
 What a `fake` table can say: a 2xx rate that stops rising down one cap points to the proxy,
 provided the whole-host CPU column is well under 100%, the `fake CPU cores` column is low and
@@ -207,8 +212,8 @@ and at a high N the p99 can be those. What still limits the reading: the workers
 loop, so the latencies are service times and a worker waiting out a refusal sends nothing; the
 generator speaks HTTP/1.1 on one connection per worker, where the CLI negotiates HTTP/2; the
 `smoke` profile's pages are small, and the `smoke-heavy` [profile](#profiles), with pages as heavy
-as a real cluster's, is not what the sweep seeds; and it is one proxy process, not the install's
-two replicas. The generator's numbers have not been used to size anything, and the table alone is
+as a real cluster's, is not what the workflow's sweep runs ([Memory axis](#memory-axis)); and it is
+one proxy process, not the install's two replicas. The generator's numbers have not been used to size anything, and the table alone is
 not what to size the in-flight cap with.
 
 **A `kubectl` sweep does not locate the proxy's saturation point, and its table must not be used
@@ -408,6 +413,95 @@ and `SATURATION_GRACE_SECONDS` set the cell; `SATURATION_CALLER` is `generator` 
 `kubectl`; `SATURATION_UPSTREAM` is `kwok` unless set to `fake`. The script prints its estimate
 before it starts, and `-h` lists the rest.
 
+### Memory axis
+
+On `smoke` behind the fake upstream a 2xx answer weighs about 0.09 MiB on the wire and the proxy's
+peak resident set stays between 50 and 74 MiB on the workflow's runner, far under its limit, so
+those rows say nothing about memory. A `fake` sweep on a profile with `pod_payload_bytes` is the
+run for that: how much the proxy's resident set grows per slot in use when responses are large,
+and whether a cell stays under the limit. The fake pads its pods as the seeder does, and the
+script passes the profile file through, so the profile is the one place that says how heavy a page
+is:
+
+```bash
+SATURATION_UPSTREAM=fake SATURATION_SWEEP=small tests/scale/kwok/saturation.sh fake-run smoke-heavy
+```
+
+`SATURATION_SWEEP` is set because a run by hand on any profile but `smoke` is the full sweep.
+
+What it loads the proxy with. A `smoke-heavy` pods page of 500 is the generator's page plus
+24.2 MiB of padding: 27.0 MiB of JSON as the one run below read it. The padding is base64 text of
+hash output, six bits of entropy a byte, which gzip cannot take under three quarters. The Go tests
+hold less than that, on smaller pages: a padded page stays at two thirds or more in gzip
+(`pkg/fakeapiserver`), and a page of 100 padded pods stays over the 2 MiB an entry of the proxy's
+response cache may hold (the fake upstream's). The events and nodes pages are the `smoke` ones,
+and a worker makes the three reads in turn. Every worker's request is its own, so the proxy
+fetches each from the fake and shares none. A body over that 2 MiB is not kept whole: as
+`cache.go` in `k8s-api-proxy` reads, the proxy buffers up to that size and streams the rest to the
+caller.
+
+One run by hand, the small sweep on 8 CPUs, with no limit on the proxy (`none` mode: the machine
+had no cgroup v2, so no `memory.max` and no `GOMEMLIMIT`). The calibration reads were 28,315,228
+bytes of pods in 1.036 s, 564,888 of events and 785,822 of nodes; every row had 6.3 MiB on the
+wire per 2xx, no errors and no upstream 429.
+
+|   N | cap | peak slots in use | 2xx requests per second | 2xx p99 ms | peak RSS MiB | RSS growth MiB per slot used |
+| --: | --: | ----------------: | ----------------------: | ---------: | -----------: | ---------------------------: |
+|  16 |  24 |                16 |                     327 |      181.7 |           87 |                          3.3 |
+|  64 |  24 |                24 |                     356 |      259.6 |         94.7 |                          2.5 |
+|  16 |  64 |                15 |                   342.9 |      171.3 |         92.7 |                            4 |
+|  64 |  64 |                63 |                   373.8 |      698.7 |        116.2 |                          1.3 |
+
+The N 64, cap 24 row had 1,141 shared-cap refusals. The host was 95 to 97% busy in every row (the
+proxy 4.5 cores, the generator 2.2, the fake 0.9), so the machine was the limit and the rates are
+not the proxy's. The fake's peak resident set was 237 MiB. A run of the same four cells one
+revision earlier, when the fake still kept a second copy of the pods page, peaked at 205 MiB in
+the N 64, cap 64 cell against 116 MiB here: with no `GOMEMLIMIT` the collector's timing moves the
+peak, so two runs differ by that much. They are two runs, of four cells, without the limit, and
+nothing has been sized from them.
+
+How to read the table:
+
+- The list of reads above the table gives each read's size in identity bytes, so the pods line is
+  the uncompressed page. `MiB on the wire per 2xx` is the average over the three reads,
+  compressed. A value near the `smoke` run's 0.09 means the padding did not reach the page.
+- `peak RSS MiB` and `VmHWM MiB` are the proxy's, to hold against the limit named above the table:
+  whether the cell stayed under it. `RSS growth MiB per slot used` is how much the resident set
+  grew per slot in use in that cell, on these pages: what that cell held, not a per-slot cost to
+  size the cap or the limit with.
+- `limit mode` and `outcome` say whether the limit was real. In `cgroup` mode a proxy that reaches
+  it is OOM-killed, the row says so, and the sweep goes on. In `none` mode nothing holds the proxy
+  and it has no `GOMEMLIMIT`, so a peak under the limit shows the cell fitting without the
+  collector's help, and a peak over it does not show an OOM kill, since under the limit the
+  collector would have run sooner.
+- `shared-cap refusals` and `exhausted after retries` say what the cap turned away meanwhile.
+
+To move along the axis, give the script the path of a profile file with another
+`pod_payload_bytes`, at most 262,144, and compare with a `smoke` run behind the fake as the point
+without padding; the record carries the profile's keys under `profile`.
+
+The fake keeps each page it replays, as JSON and as gzip, within `--page-cache-bytes`, 256 MiB by
+default, and the script leaves that default and offers no setting for it. The calibration read
+sends no `Accept` header, as the generator sends none, so the fake holds one copy of each read's
+page and not two. Computed from that run's page, not measured: at the largest payload the pods
+page is about 129 MiB of JSON and, where gzip keeps three quarters, about 97 MiB more, which with
+the other two reads is about 227 MiB, inside the default. Should a page not fit all the same, the
+fake generates or compresses it for every request and its log says so once
+(`<stem>-fake-upstream.log`); the `fake CPU cores` column then rises, and the way round it is to
+run the fake by hand with a larger `--page-cache-bytes`, which the script cannot do.
+
+What it does not show:
+
+- Secret lists. The fake serves no Secrets, so the proxy's redaction, which buffers a response of
+  up to 16 MiB, is not loaded. That takes a Secret kind in `pkg/fakeapiserver` with its discovery
+  entry, its path among the ones the fake upstream replays, and a fourth read in the sweep.
+- A page just under the cache entry size, which the proxy holds whole. On `smoke-heavy` only the
+  pods page is heavy and it is far over that size; a profile file with a payload of a few KiB
+  reaches the other case, and none has been run.
+- A slow caller. The generator reads a body at loopback speed and discards it, so a slot is held
+  for as long as the bytes take to move, not for as long as a client takes to decode them.
+- The workflow does not run it.
+
 What the sweep does not say:
 
 - It is one proxy process, not the install's two-replica Deployment behind a Service.
@@ -481,7 +575,14 @@ What the sweep does not say:
   has, in its header, rule, row and skipped row, the last from keys the generator prints; the
   note's sentence that the cells' answers are gzip and the listed reads identity; the heading, the passage of the generator's note and the naming of the reads
   that follow the record's upstream, and what the `fake` passage says, with the static
-  transport's idle connections against `static.go`. For the workflow's two legs: that they are
+  transport's idle connections against `static.go`. For the [memory axis](#memory-axis): every
+  call of the padding function and of the function that makes its text, and every mention of the profile's payload in the operator's Go
+  sources, counted per file; that the fake upstream hands the payload to the generator and holds
+  it to the seeder's limit; that the calibration read behind the fake sends no `Accept` header,
+  as the generator sends none, where the fake keeps a page per `Accept` header; that the script passes the profile file whole, records it whole and
+  names no payload in its code; that `smoke-heavy` is the `smoke` counts with a payload whose pods
+  page stays over the proxy's cache entry size in gzip; this page's command; and that the
+  workflow's sweep does not name the profile. For the workflow's two legs: that they are
   the script's two upstreams, on every event; the one place the upstream is set, from the job's
   matrix; each leg's artifact, that the names differ, the `kwok` leg's time limit, and each limit
   against the full sweep's estimate; the job's keys; the steps that may run on both legs, by name,
@@ -532,7 +633,8 @@ and runs it for a `fake` sweep ([Proxy saturation sweep](#proxy-saturation-sweep
 
 `--listen-addr` must name a loopback address, since nothing is authenticated; port 0 picks a free
 one. `--profile` is a profile file as the seeder reads it, of which the fake serves the `nodes`,
-`pods` and `events` counts under the seeder's rules for them; `--nodes`, `--pods` and `--events`
+`pods` and `events` counts under the seeder's rules for them, its pods padded by the file's
+`pod_payload_bytes`; `--nodes`, `--pods` and `--events`
 replace single counts, or stand for the file when all three are given. `--seed` is the generator's
 seed, 0 by default as the seeder's is: the fake serves the generator's objects the seeder starts
 from, before the seeder moves them into its namespaces and drops the pods' `ownerReferences` and
@@ -559,8 +661,10 @@ What it is not: an API server. It takes no writes, and of the field selectors on
 `reason=<value>` on events and `metadata.name!=<value>`. Only the cluster-wide lists of nodes,
 pods and events are replayed from the cache; discovery, namespaced paths and single objects are
 answered by the fake each time. `kubectl` has not been run against it or through a proxy in
-front of it. A profile's `pod_payload_bytes` is the
-seeder's padding and the fake refuses a profile that sets it, so `smoke-heavy` cannot be served.
+front of it. A profile's `pod_payload_bytes` pads the pods it serves with the bytes the seeder
+adds for the same seed, under the seeder's limit, so `smoke-heavy` is served with its heavy pods
+page; the fake keeps that page too, 27.0 MiB of JSON and its gzip
+([Memory axis](#memory-axis) has what the default allowance holds).
 
 ## Load generator
 

@@ -84,8 +84,8 @@ func TestParseFlagsRejects(t *testing.T) {
 }
 
 // The lane's profile files give the counts kwok-seed hands the generator; a
-// count flag replaces one; a profile whose Pods the seeder pads is refused,
-// since the fake cannot serve its pages.
+// count flag replaces one; a profile whose Pods the seeder pads gives the
+// payload too, and one whose payload the seeder refuses is refused.
 func TestSizesFromTheProfileFilesAndTheFlags(t *testing.T) {
 	smoke := filepath.Join(profilesDir, "smoke.json")
 	got, err := config{profilePath: smoke, nodes: unsetCount, pods: unsetCount, events: unsetCount}.sizes()
@@ -106,8 +106,10 @@ func TestSizesFromTheProfileFilesAndTheFlags(t *testing.T) {
 	if _, err := (config{nodes: 3, pods: unsetCount, events: 5}).sizes(); err == nil || !strings.Contains(err.Error(), "either --profile or all of") {
 		t.Errorf("two flags without a profile: %v, want the three asked for", err)
 	}
-	if _, err := (config{profilePath: filepath.Join(profilesDir, "smoke-heavy.json"), nodes: unsetCount, pods: unsetCount, events: unsetCount}).sizes(); err == nil || !strings.Contains(err.Error(), "pod_payload_bytes") {
-		t.Errorf("smoke-heavy.json: %v, want it refused for its pod_payload_bytes", err)
+	// smoke-heavy is the smoke counts with the payload its file names.
+	got, err = config{profilePath: filepath.Join(profilesDir, "smoke-heavy.json"), nodes: unsetCount, pods: unsetCount, events: unsetCount}.sizes()
+	if want := (fakeapiserver.Sizes{Nodes: 100, Pods: 3000, Events: 5000, PodPayloadBytes: 48 << 10}); err != nil || got != want {
+		t.Errorf("smoke-heavy.json: %+v, %v; want %+v", got, err, want)
 	}
 	// Every profile file of the lane is read with the keys it has: one this
 	// command does not know fails here before it fails a sweep.
@@ -116,11 +118,24 @@ func TestSizesFromTheProfileFilesAndTheFlags(t *testing.T) {
 		t.Fatalf("no profile files under %s: %v", profilesDir, err)
 	}
 	for _, file := range files {
-		if _, err := loadProfile(file); err != nil && !strings.Contains(err.Error(), "pod_payload_bytes") {
+		if _, err := (config{profilePath: file, nodes: unsetCount, pods: unsetCount, events: unsetCount}).sizes(); err != nil {
 			t.Errorf("%s: %v", file, err)
 		}
 	}
 	dir := t.TempDir()
+	// A payload the seeder refuses is refused here, by its key.
+	for name, body := range map[string]string{
+		"negative-payload.json": `{"nodes": 1, "pods": 1, "namespaces": 1, "services": 1, "events": 1, "pod_payload_bytes": -1}`,
+		"payload-over.json":     `{"nodes": 1, "pods": 1, "namespaces": 1, "services": 1, "events": 1, "pod_payload_bytes": 262145}`,
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := (config{profilePath: path, nodes: unsetCount, pods: unsetCount, events: unsetCount}).sizes(); err == nil || !strings.Contains(err.Error(), "pod_payload_bytes must be between 0 and 262144") {
+			t.Errorf("%s: %v, want the payload refused by its key", name, err)
+		}
+	}
 	for name, body := range map[string]string{
 		"unknown.json":   `{"nodes": 1, "pods": 1, "namespaces": 1, "services": 1, "events": 1, "node_count": 1}`,
 		"no-events.json": `{"nodes": 1, "pods": 1, "namespaces": 1, "services": 1}`,
@@ -275,7 +290,6 @@ func TestRunExitCodes(t *testing.T) {
 		{"no listen address", counts, exitUsage, "--listen-addr is required"},
 		{"an address that is not loopback", append([]string{"--listen-addr", "0.0.0.0:0"}, counts...), exitUsage, "loopback"},
 		{"no counts", []string{"--listen-addr", "127.0.0.1:0"}, exitUsage, "either --profile or all of --nodes, --pods and --events"},
-		{"a profile the seeder pads", []string{"--listen-addr", "127.0.0.1:0", "--profile", filepath.Join(profilesDir, "smoke-heavy.json")}, exitUsage, "pod_payload_bytes"},
 		{"an address already taken", append([]string{"--listen-addr", taken.Addr().String()}, counts...), exitFailure, "address already in use"},
 		{"help", []string{"-h"}, 0, "-listen-addr"},
 	} {

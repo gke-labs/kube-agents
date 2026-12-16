@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/pkg/fakeapiserver"
 )
 
 const (
@@ -32,12 +34,12 @@ const (
 	flagEvents     = "events"
 
 	// podPayloadKey is the one profile key that is not a count, and has no
-	// flag: bytes of padding the seeder adds to every Pod (payload.go).
+	// flag: bytes of padding the seeder adds to every Pod
+	// (fakeapiserver's payload.go).
 	podPayloadKey = "pod_payload_bytes"
-	// maxPodPayloadBytes keeps a padded Pod far under etcd's 1.5 MiB request
-	// limit, and the annotation half of the padding (128 KiB with its keys)
-	// under the API server's 256 KiB limit on a Pod's annotations.
-	maxPodPayloadBytes = 256 << 10
+	// maxPodPayloadBytes is the padding's limit, which the fake upstream
+	// holds a profile to as well.
+	maxPodPayloadBytes = fakeapiserver.MaxPodPayloadBytes
 )
 
 // countField is one of the profile's counts: its name, which serves as the

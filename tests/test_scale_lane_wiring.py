@@ -100,6 +100,15 @@ answers are gzip and the listed reads identity; the heading, the passage of the 
 note and the naming of the reads that follow the record's upstream, and what
 the `fake` passage says, with the static transport's idle connections against
 static.go; and that the workflow sets the upstream once, from its matrix.
+For the memory axis, a `fake` sweep on a profile with padded pods: every use
+of the padding function, of the function that makes its text and of the
+profile's payload in the operator's Go sources, counted per file; that the
+fake upstream hands the payload to the generator and holds it to the seeder's
+limit; that the script passes the profile file whole and reads no payload
+itself; that the calibration read behind the fake sends no Accept header, as
+the generator sends none, where the fake keeps a page per Accept header; that
+a `smoke-heavy` pods page is over the proxy's cache entry size even in gzip;
+and that the workflow's sweep does not run it.
 For an interrupted sweep those are: the order the record is owed and settled in; the
 signal traps, and that they are the script's only traps; the `--max-time` on
 every `curl`; the `timeout`, with its length, on every `kubectl` in the
@@ -157,6 +166,52 @@ _GENERATOR_RESULT_FILES = (_LOAD_GENERATOR, _GENERATOR_DIR / "histogram.go")
 _FAKE_UPSTREAM_DIR = _REPO_ROOT / "k8s-operator" / "cmd" / "kwok-fake-upstream"
 _FAKE_UPSTREAM_MAIN = _FAKE_UPSTREAM_DIR / "main.go"
 _SEEDER_DIR = _REPO_ROOT / "k8s-operator" / "cmd" / "kwok-seed"
+#: The memory axis. The operator's module, whose Go sources are searched whole, and the generator's
+#: package, which pads a Pod for the seeder and for the fake upstream.
+_OPERATOR_MODULE = _REPO_ROOT / "k8s-operator"
+_FAKEAPISERVER_DIR = _OPERATOR_MODULE / "pkg" / "fakeapiserver"
+_GO_TEST_SUFFIX = "_test.go"
+#: Every call or definition of the padding function outside tests, per file: defined once, called by
+#: the generator for a fake cluster and by the seeder for the Pods it creates.
+_PADDING_CALL = re.compile(r"\bAddPodPayload\(")
+_PADDING_USES = {
+    "pkg/fakeapiserver/payload.go": 1,
+    "pkg/fakeapiserver/generator.go": 1,
+    "cmd/kwok-seed/main.go": 1,
+}
+#: Every call or definition of the function that makes the padding's text, per file: the one way a
+#: padding value is made, reached from the padding function alone.
+_PADDING_TEXT_CALL = re.compile(r"\bpayloadText\(")
+_PADDING_TEXT_USES = {"pkg/fakeapiserver/payload.go": 3}
+#: The calibration read behind the fake names the header and gives it no value, which is how curl is
+#: told to send none; the generator sets these headers and no other; the fake's page key reads the
+#: header as sent.
+_CALIBRATION_ACCEPT_HEADER = "Accept:"
+_CALIBRATION_ACCEPT_USE = '-H "$FAKE_CALIBRATION_ACCEPT_HEADER"'
+_GENERATOR_HEADER_SET = re.compile(r"req\.Header\.(?:Set|Add)\((?P<name>\w+),")
+_GENERATOR_HEADERS = ["headerUserAgent", "headerAuthorization", "headerAcceptEncoding"]
+_FAKE_PAGE_KEY_ACCEPT = "r.Header.Get(headerAccept)}, keySeparator)"
+#: Every mention of the payload's field outside tests, per file: the generator's field, test and
+#: argument; the fake upstream's profile field, hand-over and range check; the seeder's profile field
+#: and range check; the seeder's test and argument.
+_PAYLOAD_FIELD = re.compile(r"(?<![A-Za-z])PodPayloadBytes\b")
+_PAYLOAD_FIELD_USES = {
+    "pkg/fakeapiserver/generator.go": 3,
+    "cmd/kwok-fake-upstream/main.go": 6,
+    "cmd/kwok-seed/profile.go": 4,
+    "cmd/kwok-seed/main.go": 2,
+}
+_FAKE_PAYLOAD_HANDOVER = "\tsizes.PodPayloadBytes = p.PodPayloadBytes\n"
+_FAKE_PAYLOAD_BOUND = "sizes.PodPayloadBytes < 0 || sizes.PodPayloadBytes > fakeapiserver.MaxPodPayloadBytes"
+_SEEDER_PAYLOAD_BOUND = "\tmaxPodPayloadBytes = fakeapiserver.MaxPodPayloadBytes\n"
+#: A Go constant written as a shift, `name [type] = 2 << 20`.
+_GO_SHIFT_CONSTANT = r"^\s*{name}(?:\s+\w+)?\s*=\s*(?P<base>\d+)\s*<<\s*(?P<shift>\d+)\s*$"
+_PAYLOAD_KEY = "pod_payload_bytes"
+_HEAVY_PROFILE = "smoke-heavy"
+#: What gzip keeps of the padding at the least: base64 text of hash output carries six bits a byte.
+_GZIP_KEEPS_NUMERATOR, _GZIP_KEEPS_DENOMINATOR = 3, 4
+_RECORD_PROFILE = """jq --arg name "$PROFILE_NAME" '{name: $name} + .' "$PROFILE_FILE\""""
+_MEMORY_AXIS_RUN = "SATURATION_UPSTREAM=fake SATURATION_SWEEP=small tests/scale/kwok/saturation.sh fake-run smoke-heavy\n"
 _KUBE_PROXY_MANIFESTS = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "kube_proxy_manifests.go"
 
 #: `readonly NAME="value"` lines of the script, the only form its constants take.
@@ -608,7 +663,7 @@ _WARMUP_CALLS = (
 _CALIBRATION_READ_FUNCTION = "calibration_read"
 _CALIBRATION_READ_BODY = (
     "  " + _UPSTREAM_IS_FAKE
-    + '    curl -fsS --max-time "$FAKE_READ_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" "$PROXY_BASE_URL$1" 2>"$2"\n'
+    + '    curl -fsS --max-time "$FAKE_READ_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" -H "$FAKE_CALIBRATION_ACCEPT_HEADER" "$PROXY_BASE_URL$1" 2>"$2"\n'
     "  else\n"
     '    timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \\\n'
     '      kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" get --raw "$1" 2>"$2"\n'
@@ -1021,6 +1076,27 @@ def _go_int_constant(path: pathlib.Path, name: str) -> int:
     if match is None:
         raise AssertionError(f"{path.relative_to(_REPO_ROOT)} no longer declares {name} as an integer")
     return int(match.group(1))
+
+
+def _go_shift_constant(path: pathlib.Path, name: str) -> int:
+    """The value of `name = 2 << 20`, with or without a type, in a Go const block."""
+    match = re.search(_GO_SHIFT_CONSTANT.format(name=re.escape(name)), path.read_text(), re.MULTILINE)
+    if match is None:
+        raise AssertionError(f"{path.relative_to(_REPO_ROOT)} no longer declares {name} as a shift")
+    return int(match.group("base")) << int(match.group("shift"))
+
+
+def _go_uses(pattern: re.Pattern) -> dict:
+    """How often `pattern` matches in each Go source of the operator's module, tests and comment lines left out."""
+    uses = {}
+    for path in sorted(_OPERATOR_MODULE.rglob("*.go")):
+        if path.name.endswith(_GO_TEST_SUFFIX):
+            continue
+        code = "".join(line for line in path.read_text().splitlines(keepends=True) if not line.lstrip().startswith("//"))
+        count = len(pattern.findall(code))
+        if count:
+            uses[path.relative_to(_OPERATOR_MODULE).as_posix()] = count
+    return uses
 
 
 def _classifier_branches(text: str) -> list:
@@ -2201,6 +2277,61 @@ class SaturationWiringTest(unittest.TestCase):
         # Three listeners on loopback, each on a port of its own by default.
         ports = [_DEFAULT_PORT.search(self.script[name]).group("port") for name in _DEFAULT_PORTS]
         self.assertEqual(len(set(ports)), len(_DEFAULT_PORTS), f"two of the default ports are one: {ports}")
+
+    def test_memory_axis_pads_pods_in_one_place_and_the_sweep_takes_the_profile_whole(self):
+        """A `fake` sweep on a profile with padded pods is the memory axis; nothing here runs it.
+
+        Counted, across the operator's Go sources outside tests: every call
+        and the definition of the padding function and of the function that
+        makes its text, and every mention of the payload's field, per file,
+        so a second padding or a reader of the payload that is not listed
+        fails here. Also a pin: the calibration read behind the fake sends
+        no Accept header, as the generator sends none, since the fake keeps
+        a page per Accept header and would hold the pods page twice. A wiring pin for the rest:
+        the fake upstream hands the profile's payload to the generator and
+        holds it to the limit the seeder holds it to, one constant; the
+        script passes the profile file whole, once, records it whole, and
+        names no payload in its code, so it has no second place that says
+        how heavy a page is; `smoke-heavy` is the smoke counts with a
+        payload under that limit whose page of pods stays over the proxy's
+        cache entry size at the least gzip leaves of it; the README carries
+        the run; and the workflow's sweep job does not name the profile.
+        """
+        self.assertEqual(_go_uses(_PADDING_CALL), _PADDING_USES)
+        self.assertEqual(_go_uses(_PADDING_TEXT_CALL), _PADDING_TEXT_USES)
+        self.assertEqual(_go_uses(_PAYLOAD_FIELD), _PAYLOAD_FIELD_USES)
+        fake_main = _FAKE_UPSTREAM_MAIN.read_text()
+        self.assertEqual(fake_main.count(_FAKE_PAYLOAD_HANDOVER), 1)
+        self.assertEqual(fake_main.count(_FAKE_PAYLOAD_BOUND), 1)
+        self.assertEqual((_SEEDER_DIR / "profile.go").read_text().count(_SEEDER_PAYLOAD_BOUND), 1)
+        limit = _go_shift_constant(_FAKEAPISERVER_DIR / "payload.go", "MaxPodPayloadBytes")
+
+        text = _code(_SATURATION.read_text())
+        self.assertEqual(text.count(_FAKE_START_COMMAND), 1)
+        self.assertEqual(text.count(_RECORD_PROFILE), 1)
+        self.assertNotIn("payload", text.lower())
+        # One page per read in the fake's cache, not two: its key holds the Accept header as sent, the
+        # generator sends none, and the calibration's curl is told to send none, behind the fake only.
+        self.assertEqual(self.script["FAKE_CALIBRATION_ACCEPT_HEADER"], _CALIBRATION_ACCEPT_HEADER)
+        self.assertEqual(text.count(_CALIBRATION_ACCEPT_USE), 1)
+        self.assertIn(_CALIBRATION_ACCEPT_USE, _CALIBRATION_READ_BODY.split("  else\n")[0])
+        self.assertEqual(len(re.findall(r"FAKE_CALIBRATION_ACCEPT_HEADER\b", text)), 2)
+        self.assertEqual([use.group("name") for use in _GENERATOR_HEADER_SET.finditer(_LOAD_GENERATOR.read_text())], _GENERATOR_HEADERS)
+        self.assertEqual((_FAKE_UPSTREAM_DIR / "pagecache.go").read_text().count(_FAKE_PAGE_KEY_ACCEPT), 1)
+
+        profiles = _LANE / "profiles"
+        heavy = json.loads((profiles / f"{_HEAVY_PROFILE}.json").read_text())
+        payload = heavy.pop(_PAYLOAD_KEY)
+        self.assertEqual(heavy, json.loads((profiles / f"{_SWEEP_PROFILE}.json").read_text()))
+        self.assertGreater(payload, 0)
+        self.assertLessEqual(payload, limit)
+        entry_cap = _go_shift_constant(_PROXY_DIR / "cache.go", "DefaultCacheMaxEntryBytes")
+        page_padding = int(self.script["PAGE_LIMIT"]) * payload
+        self.assertGreater(page_padding * _GZIP_KEEPS_NUMERATOR // _GZIP_KEEPS_DENOMINATOR, entry_cap)
+
+        self.assertEqual((_LANE / "README.md").read_text().count(_MEMORY_AXIS_RUN), 1)
+        for run in _runs(_workflow()["jobs"][_SWEEP_JOB]):
+            self.assertNotIn(_HEAVY_PROFILE, run)
 
     def test_fake_upstream_starts_under_a_bound_and_every_use_of_its_binary_is_counted(self):
         """The wait for the fake upstream's serving line is timed here; where its binary is run is a wiring pin.

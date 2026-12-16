@@ -227,7 +227,7 @@ var eventShapes = []eventShape{
 // so callers that only set Nodes, Pods and Events generate byte-identical
 // objects. A zero Namespaces still serves the 25 default Namespace objects
 // when any namespaced kind is non-zero, and they count toward the server's
-// resource version.
+// resource version. PodPayloadBytes is the one field that is not a count.
 type Sizes struct {
 	Nodes          int
 	Pods           int
@@ -244,6 +244,12 @@ type Sizes struct {
 	HPAs           int
 	PDBs           int
 	ResourceQuotas int
+	// PodPayloadBytes pads every generated Pod with that many bytes of
+	// values (payload.go); zero or less leaves the Pod as it is. The
+	// generator does not bound it: kwok-seed and kwok-fake-upstream hold a
+	// profile's payload to MaxPodPayloadBytes before it gets here.
+	// kwok-seed leaves the field zero and pads the Pod it has prepared.
+	PodPayloadBytes int
 }
 
 // Generator derives a cluster's objects from a seed and an index, so a fake
@@ -255,8 +261,10 @@ type Generator struct {
 	// seedBytes is the seed as the eight little-endian bytes the hash takes,
 	// encoded once so a negative seed needs no conversion per call.
 	seedBytes [8]byte
-	sizes     Sizes
-	epoch     time.Time
+	// seed is the seed as given, which names a Pod's padding.
+	seed  int64
+	sizes Sizes
+	epoch time.Time
 	// cluster names the fake cluster, from the seed, in node names and
 	// provider IDs.
 	cluster string
@@ -268,7 +276,7 @@ func NewGenerator(seed int64, sizes Sizes) *Generator {
 	if err != nil {
 		panic(err)
 	}
-	g := &Generator{sizes: sizes, epoch: epoch}
+	g := &Generator{seed: seed, sizes: sizes, epoch: epoch}
 	var seedBuf bytes.Buffer
 	if err := binary.Write(&seedBuf, binary.LittleEndian, seed); err != nil {
 		panic(err)
@@ -553,8 +561,18 @@ func (g *Generator) Node(i int) *corev1.Node {
 
 // Pod is the i-th Pod: a Deployment-owned Pod with one container, probes,
 // resources, a volume, its status, and the three managedFields entries its
-// controller, the scheduler and the kubelet leave on it.
+// controller, the scheduler and the kubelet leave on it, padded when the
+// sizes ask for it.
 func (g *Generator) Pod(i int) *corev1.Pod {
+	pod := g.pod(i)
+	if g.sizes.PodPayloadBytes > 0 {
+		AddPodPayload(pod, g.seed, i, g.sizes.PodPayloadBytes)
+	}
+	return pod
+}
+
+// pod is the i-th Pod before any padding.
+func (g *Generator) pod(i int) *corev1.Pod {
 	name, namespace := g.PodName(i)
 	rsName, rsUID := g.replicaSet(i)
 	created := g.at(podAgeStep, i)

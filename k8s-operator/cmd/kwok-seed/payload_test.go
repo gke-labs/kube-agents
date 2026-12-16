@@ -19,12 +19,13 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/pkg/fakeapiserver"
 )
 
 const (
@@ -34,7 +35,7 @@ const (
 	heavyPayloadBytes = 48 << 10
 	// heavyPayloadJSONBytes is what that payload adds to a Pod's JSON: the
 	// values, 320 bytes of annotation keys and punctuation, 1,376 of
-	// environment names and punctuation (payload.go has the sum).
+	// environment names and punctuation (fakeapiserver's payload.go has the sum).
 	heavyPayloadJSONBytes = heavyPayloadBytes + 320 + 1376
 	// A heavy Pod as the seeder sends it, in JSON, falls in this range: far
 	// over the generator's few KiB and far under etcd's 1.5 MiB.
@@ -71,7 +72,7 @@ func payloadEnv(pod *corev1.Pod) []corev1.EnvVar {
 func TestAddPodPayloadSize(t *testing.T) {
 	plain := preparedPod(t, 7, 3)
 	heavy := plain.DeepCopy()
-	addPodPayload(heavy, 7, 3, heavyPayloadBytes)
+	fakeapiserver.AddPodPayload(heavy, 7, 3, heavyPayloadBytes)
 
 	if got := len(heavy.Annotations); got != 8 {
 		t.Fatalf("%d annotations, want 8", got)
@@ -112,7 +113,7 @@ func TestAddPodPayloadSize(t *testing.T) {
 func TestAddPodPayloadLeavesTheRestOfThePod(t *testing.T) {
 	plain := preparedPod(t, 7, 3)
 	heavy := plain.DeepCopy()
-	addPodPayload(heavy, 7, 3, heavyPayloadBytes)
+	fakeapiserver.AddPodPayload(heavy, 7, 3, heavyPayloadBytes)
 
 	if len(heavy.Spec.Containers) != len(plain.Spec.Containers) {
 		t.Fatalf("%d containers, want the generator's %d", len(heavy.Spec.Containers), len(plain.Spec.Containers))
@@ -128,7 +129,7 @@ func TestAddPodPayloadLeavesTheRestOfThePod(t *testing.T) {
 func TestAddPodPayloadIsReproducibleAndDistinct(t *testing.T) {
 	padded := func(seed int64, i int) *corev1.Pod {
 		pod := preparedPod(t, seed, i)
-		addPodPayload(pod, seed, i, heavyPayloadBytes)
+		fakeapiserver.AddPodPayload(pod, seed, i, heavyPayloadBytes)
 		return pod
 	}
 	if !reflect.DeepEqual(padded(7, 3), padded(7, 3)) {
@@ -154,7 +155,7 @@ func TestAddPodPayloadSmallAndOdd(t *testing.T) {
 	// Three bytes: one for the annotations, two for the environment; a
 	// share of nothing adds no entry.
 	pod := preparedPod(t, 7, 3)
-	addPodPayload(pod, 7, 3, 3)
+	fakeapiserver.AddPodPayload(pod, 7, 3, 3)
 	if len(pod.Annotations) != 1 || len(pod.Annotations["kwok-seed.example.com/payload-00"]) != 1 {
 		t.Errorf("annotations = %v, want one of one byte", pod.Annotations)
 	}
@@ -165,7 +166,7 @@ func TestAddPodPayloadSmallAndOdd(t *testing.T) {
 
 	// An amount no count divides is still spent to the byte.
 	odd := preparedPod(t, 7, 3)
-	addPodPayload(odd, 7, 3, 1001)
+	fakeapiserver.AddPodPayload(odd, 7, 3, 1001)
 	total := 0
 	for _, value := range odd.Annotations {
 		total += len(value)
@@ -179,45 +180,9 @@ func TestAddPodPayloadSmallAndOdd(t *testing.T) {
 
 	// A Pod without a container takes the annotation half only.
 	bare := &corev1.Pod{}
-	addPodPayload(bare, 7, 3, 1000)
+	fakeapiserver.AddPodPayload(bare, 7, 3, 1000)
 	if len(bare.Annotations) != 8 {
 		t.Errorf("%d annotations on a Pod without containers, want 8", len(bare.Annotations))
-	}
-}
-
-func TestShares(t *testing.T) {
-	cases := []struct {
-		total, parts int
-		want         []int
-	}{
-		{10, 4, []int{3, 3, 2, 2}},
-		{8, 4, []int{2, 2, 2, 2}},
-		{2, 4, []int{1, 1, 0, 0}},
-		{0, 3, []int{0, 0, 0}},
-	}
-	for _, c := range cases {
-		if got := shares(c.total, c.parts); !reflect.DeepEqual(got, c.want) {
-			t.Errorf("shares(%d, %d) = %v, want %v", c.total, c.parts, got, c.want)
-		}
-	}
-}
-
-func TestPayloadText(t *testing.T) {
-	alphabet := regexp.MustCompile(`^[A-Za-z0-9+/]*$`)
-	for _, n := range []int{0, 1, 42, 43, 44, 768, 3072} {
-		text := payloadText(7, 3, "name", n)
-		if len(text) != n {
-			t.Errorf("payloadText(%d) is %d bytes", n, len(text))
-		}
-		if !alphabet.MatchString(text) {
-			t.Errorf("payloadText(%d) = %q, want unpadded base64 text", n, text)
-		}
-	}
-	// Not one block repeated: the second block of a value differs from the
-	// first, or a compressor would fold the value to one block.
-	text := payloadText(7, 3, "name", 86)
-	if text[:43] == text[43:] {
-		t.Errorf("the value repeats its first block: %q", text)
 	}
 }
 
@@ -321,7 +286,7 @@ func TestSeedPadsPodsOnlyForAProfileWithAPayload(t *testing.T) {
 			want := gen.Pod(i)
 			lay.preparePod(want, i)
 			if payload > 0 {
-				addPodPayload(want, f.seed, i, payload)
+				fakeapiserver.AddPodPayload(want, f.seed, i, payload)
 			}
 			got := created[want.Namespace+"/"+want.Name]
 			if got == nil {

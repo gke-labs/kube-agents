@@ -374,7 +374,7 @@ func seed(ctx context.Context, client kubernetes.Interface, metaClient metadata.
 		pod := gen.Pod(i)
 		lay.preparePod(pod, i)
 		if prof.PodPayloadBytes > 0 {
-			addPodPayload(pod, f.seed, i, prof.PodPayloadBytes)
+			fakeapiserver.AddPodPayload(pod, f.seed, i, prof.PodPayloadBytes)
 		}
 		_, err := core.Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 		return err

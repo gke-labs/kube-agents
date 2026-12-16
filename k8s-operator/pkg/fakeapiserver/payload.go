@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
+package fakeapiserver
 
 import (
 	"crypto/sha256"
@@ -23,14 +23,16 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-// A profile's pod_payload_bytes pads every Pod with that many bytes of
-// values, half in annotations and half in environment variables of its first
-// container: the two places a real Pod grows heavy (a last-applied
+// A scale-lane profile's pod_payload_bytes pads every Pod with that many bytes
+// of values, half in annotations and half in environment variables of its
+// first container: the two places a real Pod grows heavy (a last-applied
 // configuration, a mesh's or an operator's annotations, a long environment),
-// and two the API server stores and returns as sent. The seeder adds no
-// containers, so kwok's pod-ready stage writes the status it writes for the
-// generator's Pod, and no managedFields of its own, which the API server
-// rewrites on every request.
+// and two the API server stores and returns as sent. No container is added,
+// so kwok's pod-ready stage writes the status it writes for the generator's
+// Pod, and no managedFields of its own, which the API server rewrites on
+// every request. kwok-seed pads the Pods it creates with AddPodPayload; a
+// fake cluster pads the Pods it serves when Sizes.PodPayloadBytes is set,
+// with the same bytes for one seed.
 //
 // What the padding costs on the wire, in JSON, for the 49,152 bytes of the
 // smoke-heavy profile: the values themselves; 320 bytes of annotations (the
@@ -38,8 +40,13 @@ import (
 // colon and comma); and 1,376 bytes of environment (32 entries of a 20-byte
 // name inside {"name":"","value":""} and a comma). That is 50,848 bytes a
 // Pod over the generator's, and 500 of them add 24.2 MiB to a page.
-// TestAddPodPayloadSize holds a marshalled Pod to these figures.
+// kwok-seed's TestAddPodPayloadSize holds a marshalled Pod to these figures.
 const (
+	// MaxPodPayloadBytes keeps a padded Pod far under etcd's 1.5 MiB request
+	// limit, and the annotation half of the padding (128 KiB with its keys)
+	// under the API server's 256 KiB limit on a Pod's annotations.
+	MaxPodPayloadBytes = 256 << 10
+
 	podPayloadAnnotations      = 8
 	podPayloadEnvVars          = 32
 	podPayloadAnnotationFormat = "kwok-seed.example.com/payload-%02d"
@@ -81,11 +88,17 @@ func shares(total, parts int) []int {
 	return sizes
 }
 
-// addPodPayload pads the i-th Pod with payloadBytes bytes of values: the first half
+// AddPodPayload pads the i-th Pod with payloadBytes bytes of values: the first half
 // over podPayloadAnnotations annotations, the rest over podPayloadEnvVars
 // environment variables of its first container. A share of zero bytes adds
-// no entry. seed is the run's, so the padding is as reproducible as the Pod.
-func addPodPayload(pod *corev1.Pod, seed int64, i, payloadBytes int) {
+// no entry, and a payload of zero or less leaves the Pod as it is. seed is
+// the run's, so the padding is as reproducible as the Pod. Nothing here
+// holds payloadBytes to MaxPodPayloadBytes: the commands that read a
+// profile do.
+func AddPodPayload(pod *corev1.Pod, seed int64, i, payloadBytes int) {
+	if payloadBytes <= 0 {
+		return
+	}
 	annotationBytes := payloadBytes / podPayloadAnnotationDivisor
 	for slot, size := range shares(annotationBytes, podPayloadAnnotations) {
 		if size == 0 {
