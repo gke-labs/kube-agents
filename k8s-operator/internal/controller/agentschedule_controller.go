@@ -77,8 +77,9 @@ const (
 	agentScheduleReasonProfileDisallowed = "ProfileTierDisallowed"
 	agentScheduleReasonNoPlatformAgent   = "NoPlatformAgent"
 	// agentScheduleReasonUserDeferred: a user schedule that is admitted (a
-	// creator, within the limits, its profile exists, the creator policy in
-	// place and the creator written under it) but doesn't fire yet:
+	// creator written under the creator policy in place, or migrated under
+	// the provenance policy in place; within the limits; its profile exists)
+	// but doesn't fire yet:
 	// the gateway takes user submissions from Track 7's fire path (#5624),
 	// which this operator doesn't send yet.
 	agentScheduleReasonUserDeferred = "UserSchedulesDeferred"
@@ -86,10 +87,11 @@ const (
 	// schedule's run-now token gets (ignoreUserRunNow).
 	agentScheduleEventRunNowIgnored = "RunNowIgnored"
 	// agentScheduleReasonNeedsAdoption: a user schedule with no creator
-	// stamped on it (a migrated job, or one written around the broker), or a
-	// creator not written under the live creator policy (created-under-policy
-	// isn't its uid), so no one's tier to run at. The schedule tool's update
-	// adopts it.
+	// stamped on it that isn't a migrated one (one written around the
+	// broker, say), a creator not written under the live creator policy
+	// (created-under-policy isn't its uid), or a migrated schedule created
+	// before the provenance policy in force: so no one's tier to run at. The
+	// schedule tool's confirm adopts it.
 	agentScheduleReasonNeedsAdoption = "NeedsAdoption"
 	// agentScheduleReasonUserLimitExceeded: a user schedule beyond the
 	// install's maxUserSchedules oldest, or firing more often than every
