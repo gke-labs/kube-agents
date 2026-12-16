@@ -137,6 +137,14 @@ class TranscriptSnapshot:
     # the api transport, or an answer the door rebuilt after a restart --
     # which ``reply_chat`` reports as ``status="error"``.
     answer_chat: dict[str, Any] | None = None
+    # The broker's version-control request counts before the prompt went out
+    # (``broker_vcs_request.first_reading``): per broker pod, keyed by its UID
+    # and container start. The harness takes it only for a prompt that
+    # addresses a profile; ``None`` for any other prompt, and for a run that
+    # ended before the agent was invoked, which ``broker_vcs_request`` reports
+    # as ``status="error"``. A read that failed is a reading with a gap and no
+    # count.
+    broker_vcs_first: dict[str, Any] | None = None
 
 
 _current: TranscriptSnapshot | None = None
@@ -156,6 +164,7 @@ def set(  # noqa: A001 - deliberate, matches get/clear
     child_addressees: list[str] | None = None,
     child_count: int | None = None,
     answer_chat: dict[str, Any] | None = None,
+    broker_vcs_first: dict[str, Any] | None = None,
 ) -> None:
     """Stash the just-finished run's transcript for the verifiers.
 
@@ -179,6 +188,7 @@ def set(  # noqa: A001 - deliberate, matches get/clear
         child_addressees=None if child_addressees is None else list(child_addressees),
         child_count=child_count,
         answer_chat=None if answer_chat is None else dict(answer_chat),
+        broker_vcs_first=None if broker_vcs_first is None else dict(broker_vcs_first),
     )
 
 

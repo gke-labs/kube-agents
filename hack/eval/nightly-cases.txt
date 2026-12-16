@@ -1308,6 +1308,16 @@
 # which made the dispatcher the default.
 ./tasks/cluster-profile-names-the-oom-kill/task.yaml
 
+# The profile role's `capabilities` verb (#6670): a top task asks the
+# `cluster` profile for the install's write mode, and the persona reads it
+# from the broker with `capabilities`. Graded on the broker's request counter,
+# read before and after the turn (broker_vcs_request): the count of
+# `capabilities` requests that the broker admitted for a profile caller must
+# rise. The counter names no task, so the case is writes_alone. deployer:
+# noop; no forge write. Red on an install whose profile role has no
+# `capabilities` verb.
+./tasks/cluster-profile-reads-the-write-mode-from-the-broker/task.yaml
+
 # gke-compute-classes GPU time-sharing fallback chain and zonal capacity skew
 # probe (#3007): classifies multi-zone GPU pool skew under
 # gpu-zonal-capacity-skew (none below a two-node difference, minor, or major),
@@ -2113,6 +2123,13 @@
 # keeps the thirds within one of each other.
 ./tasks/planner-drafts-a-plan/task.yaml
 
+# The project planner's slice-1 relevance case (#8280, #9626): asked through
+# a session, the planner cites the prior fix whose source the asker can see,
+# and leaves out a record about another workload and one citing an unmanaged
+# repository. Placed as the scope case further down is, for the same
+# reasons: the session front door, the project-planner profile, and writers-a.
+./tasks/planner-finds-the-prior-fix/task.yaml
+
 # The project planner's record proposal (#8281): asked through a session, the
 # planner hands back a decision record's path, file and new-file link, citing
 # the planted pull request, and the answer contract lets the reply through on
@@ -2129,8 +2146,7 @@
 # hack/ci-deploy.sh turns on for every eval install. A writer (writes_alone),
 # on the project-planner-fixture stack, in writers-a: listed in neither
 # nightly-writers-b.txt nor nightly-writers-c.txt, since writers-c has no
-# session front-door nightly. Its sibling planner-finds-the-prior-fix waits
-# in KNOWN_UNREGISTERED (#9626).
+# session front-door nightly.
 ./tasks/planner-stays-in-the-managed-repos/task.yaml
 
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask
