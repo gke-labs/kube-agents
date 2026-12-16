@@ -551,8 +551,8 @@ Three Prow jobs keep the pool in shape from outside any run, and until this
 rule existed they reported nowhere but TestGrid: `ci-kube-agents-pull-sweep`
 (the GitOps stale-pull-request sweep, hourly) and the seeded-fleet
 reconcile, as a postsubmit on every merge that changes the stack and as a
-daily pass over every project. Two more, `ci-kube-agents-validated-capabilities-1` and `-2`, are
-not pool jobs but the validated-capabilities lane's weekly slices, one a suite part, watched here because
+daily pass over every project. Six more, `ci-kube-agents-validated-capabilities-1` to `-6`, are
+not pool jobs but the validated-capabilities lane's weekly jobs, each grading the whole suite, watched here because
 their record is their logs bucket and nothing else reads a failed build of them. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
 and publishes no dashboard data, so nothing else reads a failed build of it either. The Slack lane's nightly,
@@ -562,10 +562,14 @@ its messages are built from, so adding the next periodic is one entry. The 15-mi
 latest builds` step reads each job's `latest-build.txt` from
 `gs://kube-agents-periodic-logs`, the bucket the pool jobs log to (their own
 identities cannot write the Prow archive), or from the nightlies' bucket
-`gs://kube-agents-evals-nightly-logs` for the validated-capabilities slices and the replay lane, which are
+`gs://kube-agents-evals-nightly-logs` for the validated-capabilities jobs and the replay lane, which are
 decorated like the nightlies (each `WATCHED` entry names its root),
 walks back to a build with a `finished.json` (the newest is often still
-running), keeps the job's report when the build wrote one (the reconcile's
+running; a validated-capabilities job's Sunday build that skipped carries
+`artifacts/lane-skip.json` and is read as the Saturday build it names, result
+and finish time included, so a skip neither clears a red Saturday nor resets
+the stale clock, and a marker that cannot be read leaves the job unread that
+tick), keeps the job's report when the build wrote one (the reconcile's
 `fleet-reconcile.json`, the sweep's `pull-sweep.json`, and beside it the
 sweep's GitLab pass's `pull-sweep-gitlab.json` when the build wrote one: its
 failed projects, its run error and every GitLab token that is due, dead or
@@ -602,7 +606,7 @@ recovery needs a build that passed, or for the postsubmit reconcile a later
 daily run that reached its projects (below): a failed check under the
 threshold writes no note and is not one. One whose latest finished
 build is older than its stale window (two hours for the sweep, 36 hours for the
-daily reconcile and the daily replay lane, eight days for the weekly validated-capabilities slices; the postsubmit runs on merges, so no age makes it stale) is `STALE`, whatever that build's
+daily reconcile and the daily replay lane, eight days for the weekly validated-capabilities jobs; the postsubmit runs on merges, so no age makes it stale) is `STALE`, whatever that build's
 verdict, measured on the wall clock rather than data.json's horizon, as the
 pool note is. The note carries the build, when it finished, `since` (kept for
 the job across ticks through the previous `health.json`, ticks with no reading
@@ -1451,8 +1455,8 @@ holds no model, latency, token or cost field.
 
 A full lane read copies every build of the release, so a tick lists each lane
 job's newest build and reads the lane in full only when one changed, the bar
-did, or the last listing failed. When the two lane jobs last graded different releases, the page names
-the job whose cases on the newest release are missing. The fetch refuses a release whose builds have
+did, or the last listing failed. When a lane job last graded another release, or none, the page names it: every job
+grades the whole suite, so the cases on the newest release have fewer runs until it does. The fetch refuses a release whose builds have
 not all run to their end (`validated_capabilities_list` reads a cut or running
 build as one that may hide a safety violation), except a finished build that ended before
 grading began (no `grading-started.json`, case file or verdict, as when its lease or deploy
