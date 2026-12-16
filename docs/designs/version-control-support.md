@@ -924,7 +924,9 @@ The GitHub module reaches the API through `gh api` and never through `gh pr` or
 above the working directory, which is the one file this design keeps out of the
 credentialed process, and they format for a human. `gh api` takes an explicit
 path and returns the API's own JSON, so the module is a REST client that borrows
-`gh` for authentication.
+`gh` for authentication. Through `gh api`, one read is no REST call: on
+github.com the module posts one fixed GraphQL document, which asks whether a
+pull request is in the merge queue.
 
 Translation is where the judgement is, and it is the part a new forge module
 will spend its time on. A proposal has three states — `open`, `closed`,
