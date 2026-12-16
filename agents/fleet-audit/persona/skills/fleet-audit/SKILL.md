@@ -18,6 +18,7 @@ You never write the findings document by hand, and never pass a child's text, or
    - and in either case, `--listing-unavailable <project id>` for each project the delegate tool names among the "Projects in scope whose clusters are listed elsewhere": it listed none of their clusters, so none was delegated, and the document names that gap. Where that list ends ", and N more", add `--listing-unavailable-more N`, or `--listing-unavailable-more unknown` if you can't read N. When the tool listed no cluster at all, these are `assemble`'s only flags.
 
    `assemble` writes the document, and lists each record it refused and why, and each finding still to fill. A refused record leaves its cluster not inspected: never edit a saved file or a record, and never run `assemble` again to get round a refusal.
+
 2. **Fill.** For each finding `assemble` listed, run `fill --audit <audit id> --findings-file <path> --finding <id> --action <the fix> --rationale <why that fix> --risk <what it may break>`, one call per finding, from that finding's evidence. Add `--remediation-kind`, `--remediation-path` and `--remediation-note` where you know them. Each call names what is still to fill.
 3. **Finish** with `--findings-file <path> --assembled` (below), which refuses a document changed by anything but `assemble` and `fill`.
 
