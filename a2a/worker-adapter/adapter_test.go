@@ -431,14 +431,22 @@ func replayEvents(t *testing.T, url, addressee, taskID string) []*lib.Envelope {
 
 func replayEventsWith(t *testing.T, ctx context.Context, url, addressee, taskID string, natsOpts ...nats.Option) []*lib.Envelope {
 	t.Helper()
+	events, err := tryReplayEvents(ctx, url, addressee, taskID, natsOpts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
+func tryReplayEvents(ctx context.Context, url, addressee, taskID string, natsOpts ...nats.Option) ([]*lib.Envelope, error) {
 	nc, err := nats.Connect(url, natsOpts...)
 	if err != nil {
-		t.Fatalf("replay connect: %v", err)
+		return nil, fmt.Errorf("replay connect: %w", err)
 	}
 	defer nc.Close()
 	js, err := jetstream.New(nc)
 	if err != nil {
-		t.Fatalf("replay jetstream: %v", err)
+		return nil, fmt.Errorf("replay jetstream: %w", err)
 	}
 	subject := lib.TaskEventsSubject(addressee, taskID)
 	var (
@@ -452,17 +460,17 @@ func replayEventsWith(t *testing.T, ctx context.Context, url, addressee, taskID 
 	if !hooked {
 		stream, err := js.Stream(ctx, lib.TasksStream)
 		if err != nil {
-			t.Fatalf("replay stream: %v", err)
+			return nil, fmt.Errorf("replay stream: %w", err)
 		}
 		info, err := stream.Info(ctx, jetstream.WithSubjectFilter(subject))
 		if err != nil {
-			t.Fatalf("replay stream info: %v", err)
+			return nil, fmt.Errorf("replay stream info: %w", err)
 		}
 		want = int(info.State.Subjects[subject])
 		lastSeq = info.State.LastSeq
 	}
 	if want == 0 {
-		return nil
+		return nil, nil
 	}
 	cons, err := js.OrderedConsumer(ctx, lib.TasksStream, jetstream.OrderedConsumerConfig{
 		FilterSubjects:    []string{subject},
@@ -470,14 +478,14 @@ func replayEventsWith(t *testing.T, ctx context.Context, url, addressee, taskID 
 		InactiveThreshold: lib.EphemeralConsumerInactiveThreshold,
 	})
 	if err != nil {
-		t.Fatalf("replay consumer: %v", err)
+		return nil, fmt.Errorf("replay consumer: %w", err)
 	}
 	it, err := cons.Messages(
 		jetstream.PullExpiry(replayPullExpiry),
 		jetstream.PullHeartbeat(replayPullHeartbeat),
 	)
 	if err != nil {
-		t.Fatalf("replay messages: %v", err)
+		return nil, fmt.Errorf("replay messages: %w", err)
 	}
 	defer it.Stop()
 	stopWatch := context.AfterFunc(ctx, it.Stop)
@@ -487,24 +495,24 @@ func replayEventsWith(t *testing.T, ctx context.Context, url, addressee, taskID 
 		msg, err := it.Next()
 		if err != nil {
 			if ctx.Err() != nil {
-				t.Fatalf("replay events on %s (%d of %d): %v", subject, len(events), want, ctx.Err())
+				return nil, fmt.Errorf("replay events on %s (%d of %d): %w", subject, len(events), want, ctx.Err())
 			}
-			t.Fatalf("replay next: %v", err)
+			return nil, fmt.Errorf("replay next: %w", err)
 		}
 		meta, err := msg.Metadata()
 		if err != nil {
-			t.Fatalf("replay metadata: %v", err)
+			return nil, fmt.Errorf("replay metadata: %w", err)
 		}
 		if meta.Sequence.Stream > lastSeq {
 			break
 		}
 		env, err := lib.ParseEnvelope(msg.Data())
 		if err != nil {
-			t.Fatalf("replay parse: %v", err)
+			return nil, fmt.Errorf("replay parse: %w", err)
 		}
 		events = append(events, env)
 	}
-	return events
+	return events, nil
 }
 
 func statusOf(t *testing.T, env *lib.Envelope) lib.StatusUpdate {

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,9 +54,17 @@ const (
 	replicatedReplayTaskPrefix     = "task-resend-r3-replay-"
 	replicatedReplayNoRespTask     = "task-resend-r3-replay-503"
 	replicatedReplayLaggingTask    = "task-resend-r3-replay-lag"
+	replicatedReplayCancelTask     = "task-resend-r3-replay-cancel"
 	replicatedReplayLaggingCommits = 2
 	replicatedReplayConsumerPoll   = time.Second
 	tasksConsumerPullPrefix        = "$JS.API.CONSUMER.MSG.NEXT.TASKS."
+	missProbePrefix                = "probe.miss."
+	missProbeSubject               = "probe.miss.target"
+	missProbeOtherSubject          = "probe.other.payload"
+	missProbeReply                 = "ok"
+	missProbeHeader                = "X-Probe"
+	missProbePUBPrefix             = "PUB "
+	missProbeHPUBPrefix            = "HPUB "
 )
 
 // The bus and proxy come from internal/busproxy, shared with the lib tests.
@@ -140,13 +149,72 @@ func disconnect(t *testing.T, p *busProxy, a *adapter) {
 // result artifact-updates, in stream order.
 func storedFinals(t *testing.T, busURL, session, taskID string) int {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), replayTimeout)
+	defer cancel()
+	finals, err := tryStoredFinals(ctx, busURL, session, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return finals
+}
+
+func tryStoredFinals(ctx context.Context, busURL, session, taskID string) (int, error) {
+	events, err := tryReplayEvents(ctx, busURL, session, taskID)
+	if err != nil {
+		return 0, err
+	}
 	finals := 0
-	for _, env := range replayEvents(t, busURL, session, taskID) {
-		if env.Kind == lib.KindStatusUpdate && statusOf(t, env).Final {
+	for _, env := range events {
+		if env.Kind != lib.KindStatusUpdate {
+			continue
+		}
+		var s lib.StatusUpdate
+		if err := json.Unmarshal(env.Payload, &s); err != nil {
+			return 0, fmt.Errorf("status payload: %w", err)
+		}
+		if s.Final {
 			finals++
 		}
 	}
-	return finals
+	return finals, nil
+}
+
+type storedFinalsResult struct {
+	finals int
+	err    error
+}
+
+// startLaggingStoredFinals pins replayStreamHorizonHook for taskID's subject
+// and runs tryStoredFinals in a background goroutine under a cancellable child
+// of parent. The returned stop function cancels that context, waits for the
+// goroutine to exit, and clears replayStreamHorizonHook without racing.
+func startLaggingStoredFinals(t *testing.T, parent context.Context, busURL, session, taskID string, want int, horizon uint64) (func(), <-chan storedFinalsResult) {
+	t.Helper()
+	subject := lib.TaskEventsSubject(session, taskID)
+	replayStreamHorizonHook = func(gotSubject string) (int, uint64, bool) {
+		if gotSubject == subject {
+			return want, horizon, true
+		}
+		return 0, 0, false
+	}
+	replayCtx, cancel := context.WithTimeout(parent, replayTimeout)
+	done := make(chan storedFinalsResult, 1)
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		finals, err := tryStoredFinals(replayCtx, busURL, session, taskID)
+		done <- storedFinalsResult{finals: finals, err: err}
+	}()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			<-exited
+			replayStreamHorizonHook = nil
+		})
+	}
+	t.Cleanup(stop)
+	return stop, done
 }
 
 func storedStatuses(t *testing.T, busURL, session, taskID string, state lib.TaskState) int {
@@ -445,15 +513,69 @@ func TestReplayEventsReadsCommittedEventsOnAReplicatedStream(t *testing.T) {
 		if got != 1 {
 			t.Fatalf("the stream holds %d terminal events after recovering from 503, want 1", got)
 		}
+
+		for _, tc := range []struct {
+			pattern    string
+			withHeader bool
+		}{
+			{pattern: missProbePrefix},
+			{pattern: missProbeSubject},
+			{pattern: missProbePUBPrefix + missProbePrefix},
+			{pattern: missProbePUBPrefix + missProbePrefix, withHeader: true},
+			{pattern: missProbeHPUBPrefix + missProbePrefix, withHeader: true},
+		} {
+			func() {
+				p, pURL := startBusProxy(t, busURL)
+				p.MissOnceOn = []byte(tc.pattern)
+				nc, err := nats.Connect(pURL)
+				if err != nil {
+					t.Fatalf("pattern %q connect: %v", tc.pattern, err)
+				}
+				defer nc.Close()
+				sub, err := nc.Subscribe(missProbeSubject, func(m *nats.Msg) {
+					_ = m.Respond([]byte(missProbeReply))
+				})
+				if err != nil {
+					t.Fatalf("pattern %q subscribe: %v", tc.pattern, err)
+				}
+				defer func() { _ = sub.Unsubscribe() }()
+				if err := nc.Publish(missProbeOtherSubject, []byte(missProbePUBPrefix+missProbeSubject)); err != nil {
+					t.Fatalf("pattern %q payload publish: %v", tc.pattern, err)
+				}
+				if err := nc.FlushTimeout(resendTestWait); err != nil {
+					t.Fatalf("pattern %q flush: %v", tc.pattern, err)
+				}
+				if p.MissedOnce.Load() != 0 {
+					t.Fatalf("pattern %q: non-publish SUB or payload consumed MissedOnce", tc.pattern)
+				}
+				sendProbe := func() (*nats.Msg, error) {
+					if tc.withHeader {
+						msg := nats.NewMsg(missProbeSubject)
+						msg.Header.Set(missProbeHeader, missProbeReply)
+						return nc.RequestMsg(msg, resendTestWait)
+					}
+					return nc.Request(missProbeSubject, nil, resendTestWait)
+				}
+				if _, err := sendProbe(); !errors.Is(err, nats.ErrNoResponders) {
+					t.Fatalf("pattern %q (hpub=%v) first request: got %v, want %v", tc.pattern, tc.withHeader, err, nats.ErrNoResponders)
+				}
+				if p.MissedOnce.Load() != 1 {
+					t.Fatalf("pattern %q (hpub=%v): MissedOnce=%d after first request, want 1", tc.pattern, tc.withHeader, p.MissedOnce.Load())
+				}
+				reply, err := sendProbe()
+				if err != nil {
+					t.Fatalf("pattern %q (hpub=%v) second request: %v", tc.pattern, tc.withHeader, err)
+				}
+				if string(reply.Data) != missProbeReply {
+					t.Fatalf("pattern %q (hpub=%v) second request reply=%q, want %q", tc.pattern, tc.withHeader, string(reply.Data), missProbeReply)
+				}
+			}()
+		}
 	})
 
 	t.Run("the consumer replica lags behind the leader horizon when the pull starts", func(t *testing.T) {
-		a := resendAdapter(t, busURL, replicatedReplaySession, replicatedReplayLaggingTask)
 		ctx, cancel := context.WithTimeout(context.Background(), resendTestWait)
 		defer cancel()
-		if err := a.publishStatusAcked(ctx, lib.StateSubmitted); err != nil {
-			t.Fatalf("submitted publish returned %v", err)
-		}
 
 		nc, err := nats.Connect(busURL)
 		if err != nil {
@@ -468,6 +590,34 @@ func TestReplayEventsReadsCommittedEventsOnAReplicatedStream(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stream: %v", err)
 		}
+
+		// Cancelling a parked replay before the terminal lands must join the
+		// goroutine cleanly before clearing replayStreamHorizonHook, without
+		// calling t.Fatalf off the subtest goroutine.
+		cancelAdapter := resendAdapter(t, busURL, replicatedReplaySession, replicatedReplayCancelTask)
+		if err := cancelAdapter.publishStatusAcked(ctx, lib.StateSubmitted); err != nil {
+			t.Fatalf("cancel-case submitted publish returned %v", err)
+		}
+		cancelBefore, err := stream.Info(ctx)
+		if err != nil {
+			t.Fatalf("cancel-case stream info: %v", err)
+		}
+		cancelSubject := lib.TaskEventsSubject(replicatedReplaySession, replicatedReplayCancelTask)
+		stopCanceled, canceledDone := startLaggingStoredFinals(
+			t, ctx, busURL, replicatedReplaySession, replicatedReplayCancelTask,
+			replicatedReplayLaggingCommits, cancelBefore.State.LastSeq+1,
+		)
+		defer stopCanceled()
+		awaitConsumerDeliveredFirst(t, ctx, stream, cancelSubject)
+		stopCanceled()
+		if res := <-canceledDone; !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("canceled replay returned (%d, %v), want context.Canceled", res.finals, res.err)
+		}
+
+		a := resendAdapter(t, busURL, replicatedReplaySession, replicatedReplayLaggingTask)
+		if err := a.publishStatusAcked(ctx, lib.StateSubmitted); err != nil {
+			t.Fatalf("submitted publish returned %v", err)
+		}
 		beforeInfo, err := stream.Info(ctx)
 		if err != nil {
 			t.Fatalf("stream info: %v", err)
@@ -475,41 +625,22 @@ func TestReplayEventsReadsCommittedEventsOnAReplicatedStream(t *testing.T) {
 		subject := lib.TaskEventsSubject(replicatedReplaySession, replicatedReplayLaggingTask)
 		// Leader horizon already includes both submitted and the impending
 		// terminal (LastSeq+1), while the replica holds only submitted so far.
-		wantHorizon := beforeInfo.State.LastSeq + 1
-		replayStreamHorizonHook = func(gotSubject string) (int, uint64, bool) {
-			if gotSubject == subject {
-				return replicatedReplayLaggingCommits, wantHorizon, true
-			}
-			return 0, 0, false
-		}
-		defer func() { replayStreamHorizonHook = nil }()
-
-		done := make(chan int, 1)
-		go func() {
-			defer close(done)
-			done <- storedFinals(t, busURL, replicatedReplaySession, replicatedReplayLaggingTask)
-		}()
+		stop, done := startLaggingStoredFinals(
+			t, ctx, busURL, replicatedReplaySession, replicatedReplayLaggingTask,
+			replicatedReplayLaggingCommits, beforeInfo.State.LastSeq+1,
+		)
+		defer stop()
 
 		// Wait until replayEvents's ordered consumer has delivered the single
 		// submitted event currently on the replica (NumPending == 0 there) and
 		// remains blocked waiting for the second committed event.
-		awaitResend(t, "the ordered consumer to deliver the first event and wait for the second", func() bool {
-			cctx, ccancel := context.WithTimeout(ctx, replicatedReplayConsumerPoll)
-			defer ccancel()
-			matched := false
-			for info := range stream.ListConsumers(cctx).Info() {
-				if info.Config.FilterSubject == subject && info.Delivered.Stream >= 1 {
-					matched = true
-				}
-			}
-			return matched
-		})
+		awaitConsumerDeliveredFirst(t, ctx, stream, subject)
 		select {
-		case got, ok := <-done:
-			if !ok {
-				return
+		case res := <-done:
+			if res.err != nil {
+				t.Fatalf("storedFinals failed before the lagging replica applied the terminal event: %v", res.err)
 			}
-			t.Fatalf("storedFinals returned %d before the lagging replica applied the terminal event", got)
+			t.Fatalf("storedFinals returned %d before the lagging replica applied the terminal event", res.finals)
 		default:
 		}
 
@@ -518,16 +649,31 @@ func TestReplayEventsReadsCommittedEventsOnAReplicatedStream(t *testing.T) {
 		}
 
 		select {
-		case got, ok := <-done:
-			if !ok {
-				return
+		case res := <-done:
+			if res.err != nil {
+				t.Fatalf("storedFinals failed after the replica caught up: %v", res.err)
 			}
-			if got != 1 {
-				t.Fatalf("storedFinals returned %d after the replica caught up, want 1", got)
+			if res.finals != 1 {
+				t.Fatalf("storedFinals returned %d after the replica caught up, want 1", res.finals)
 			}
 		case <-ctx.Done():
 			t.Fatal("storedFinals did not finish after the lagging replica applied the terminal event")
 		}
+	})
+}
+
+func awaitConsumerDeliveredFirst(t *testing.T, ctx context.Context, stream jetstream.Stream, subject string) {
+	t.Helper()
+	awaitResend(t, "the ordered consumer to deliver the first event and wait for the second", func() bool {
+		cctx, ccancel := context.WithTimeout(ctx, replicatedReplayConsumerPoll)
+		defer ccancel()
+		matched := false
+		for info := range stream.ListConsumers(cctx).Info() {
+			if info.Config.FilterSubject == subject && info.Delivered.Stream >= 1 {
+				matched = true
+			}
+		}
+		return matched
 	})
 }
 

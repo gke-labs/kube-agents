@@ -64,13 +64,23 @@ const (
 )
 
 // missSubjectAltA and missSubjectAltB are the single-byte replacements
-// withMissedSubject writes onto the end of a matched publish subject so the
-// server finds no subscriber and answers 503 No Responders.
+// rewriteSubjectLastByte writes onto the end of a matched publish subject so
+// the server finds no subscriber and answers 503 No Responders.
 const (
-	missSubjectAltA = '0'
-	missSubjectAltB = '9'
-	protocolSpace   = ' '
-	protocolCRLF    = "\r\n"
+	missSubjectAltA     = '0'
+	missSubjectAltB     = '9'
+	protocolSpace       = ' '
+	protocolTab         = '\t'
+	protocolWhitespace  = " \t"
+	protocolCRLF        = "\r\n"
+	protocolPUB         = "PUB"
+	protocolHPUB        = "HPUB"
+	protocolPUBPrefix   = "PUB "
+	protocolHPUBPrefix  = "HPUB "
+	pubFieldsNoReply    = 3
+	pubFieldsWithReply  = 4
+	hpubFieldsNoReply   = 4
+	hpubFieldsWithReply = 5
 )
 
 // DefaultAckLatency is how long a proxy with SlowAcks holds a publish ack
@@ -131,9 +141,11 @@ type Proxy struct {
 	// arms it again.
 	DroppedOnce atomic.Int64
 	// MissOnceOn, when set, makes the proxy rewrite the last byte of the
-	// publish subject on the first client chunk containing these bytes, so
-	// the server answers that request with 503 No Responders while keeping
-	// the connection up. Set it before the client dials.
+	// subject on the first client PUB or HPUB whose subject matches these
+	// bytes (a subject substring or full subject, or a "PUB "/"HPUB "-
+	// prefixed subject prefix), so the server answers that request with
+	// 503 No Responders while keeping the connection up. Set it before the
+	// client dials.
 	MissOnceOn []byte
 	// MissedOnce is 1 once MissOnceOn has rewritten a publish subject;
 	// storing 0 arms it again.
@@ -276,8 +288,10 @@ func (p *Proxy) pipe(cl, up net.Conn) {
 					}()
 				}
 			}
-			if len(p.MissOnceOn) > 0 && bytes.Contains(chunk, p.MissOnceOn) && p.MissedOnce.CompareAndSwap(0, 1) {
-				chunk = p.withMissedSubject(chunk)
+			if len(p.MissOnceOn) > 0 {
+				if last, ok := p.findMissedPublishSubject(chunk); ok && p.MissedOnce.CompareAndSwap(0, 1) {
+					chunk = rewriteSubjectLastByte(chunk, last)
+				}
 			}
 			_, _ = up.Write(chunk)
 			if len(p.DropOnceOn) > 0 && bytes.Contains(chunk, p.DropOnceOn) && p.DroppedOnce.CompareAndSwap(0, 1) {
@@ -334,29 +348,111 @@ func (p *Proxy) withTwin(chunk []byte) []byte {
 	return append(out, chunk[start:]...)
 }
 
-// withMissedSubject returns chunk with the last byte of the first publish
-// subject containing p.MissOnceOn changed in place on a clone, keeping the
-// frame's byte length unchanged so the server answers 503 No Responders.
-func (p *Proxy) withMissedSubject(chunk []byte) []byte {
-	start := bytes.Index(chunk, p.MissOnceOn)
-	if start < 0 {
-		return chunk
+type publishToken struct {
+	raw []byte
+	end int
+}
+
+// findMissedPublishSubject scans client protocol frames in chunk for the first
+// PUB or HPUB control line whose subject matches p.MissOnceOn and reports the
+// index in chunk of that subject's final byte. Non-publish commands and
+// publish payloads are skipped so SUB lines and message bodies cannot match.
+func (p *Proxy) findMissedPublishSubject(chunk []byte) (int, bool) {
+	for pos := 0; pos < len(chunk); {
+		lineEnd := bytes.Index(chunk[pos:], []byte(protocolCRLF))
+		if lineEnd < 0 {
+			break
+		}
+		line := chunk[pos : pos+lineEnd]
+		nextPos := pos + lineEnd + len(protocolCRLF)
+		if subject, subjEnd, payloadBytes, isHPUB, ok := parsePublishLine(line); ok {
+			if matchesMissOnce(subject, p.MissOnceOn, isHPUB) {
+				return pos + subjEnd - 1, true
+			}
+			if len(chunk)-nextPos < len(protocolCRLF) || payloadBytes > len(chunk)-nextPos-len(protocolCRLF) {
+				break
+			}
+			nextPos += payloadBytes + len(protocolCRLF)
+		}
+		pos = nextPos
 	}
-	lineEnd := bytes.Index(chunk[start:], []byte(protocolCRLF))
-	if lineEnd < 0 {
-		p.t.Error("proxy: the publish's control line is not whole in one read")
-		return chunk
+	return -1, false
+}
+
+func parsePublishLine(line []byte) (subject []byte, subjEnd, payloadBytes int, isHPUB, ok bool) {
+	if !bytes.HasPrefix(line, []byte(protocolPUB)) && !bytes.HasPrefix(line, []byte(protocolHPUB)) {
+		return nil, 0, 0, false, false
 	}
-	subjEnd := bytes.IndexByte(chunk[start:start+lineEnd], protocolSpace)
-	if subjEnd <= len(p.MissOnceOn) {
-		p.t.Errorf("proxy: publish line %q has no subject token after %q", chunk[start:start+lineEnd], p.MissOnceOn)
+	tokens := make([]publishToken, 0, hpubFieldsWithReply+1)
+	for i := 0; i < len(line) && len(tokens) <= hpubFieldsWithReply; {
+		for i < len(line) && (line[i] == protocolSpace || line[i] == protocolTab) {
+			i++
+		}
+		if i >= len(line) {
+			break
+		}
+		start := i
+		for i < len(line) && line[i] != protocolSpace && line[i] != protocolTab {
+			i++
+		}
+		tokens = append(tokens, publishToken{raw: line[start:i], end: i})
+	}
+	n := len(tokens)
+	if n < pubFieldsNoReply || n > hpubFieldsWithReply {
+		return nil, 0, 0, false, false
+	}
+	switch string(tokens[0].raw) {
+	case protocolPUB:
+		if n != pubFieldsNoReply && n != pubFieldsWithReply {
+			return nil, 0, 0, false, false
+		}
+	case protocolHPUB:
+		if n != hpubFieldsNoReply && n != hpubFieldsWithReply {
+			return nil, 0, 0, false, false
+		}
+		isHPUB = true
+	default:
+		return nil, 0, 0, false, false
+	}
+	total, err := strconv.Atoi(string(tokens[n-1].raw))
+	if err != nil || total < 0 {
+		return nil, 0, 0, false, false
+	}
+	if isHPUB {
+		hdr, err := strconv.Atoi(string(tokens[n-2].raw))
+		if err != nil || hdr < 0 || hdr > total {
+			return nil, 0, 0, false, false
+		}
+	}
+	return tokens[1].raw, tokens[1].end, total, isHPUB, true
+}
+
+func matchesMissOnce(subject, pattern []byte, isHPUB bool) bool {
+	if bytes.HasPrefix(pattern, []byte(protocolHPUBPrefix)) {
+		if !isHPUB {
+			return false
+		}
+		return matchPrefixedSubject(subject, pattern[len(protocolHPUBPrefix):])
+	}
+	if bytes.HasPrefix(pattern, []byte(protocolPUBPrefix)) {
+		return matchPrefixedSubject(subject, pattern[len(protocolPUBPrefix):])
+	}
+	return bytes.Contains(subject, pattern)
+}
+
+func matchPrefixedSubject(subject, rest []byte) bool {
+	trimmed := bytes.TrimRight(rest, protocolWhitespace)
+	if len(trimmed) < len(rest) {
+		return len(trimmed) > 0 && bytes.Equal(subject, trimmed)
+	}
+	return bytes.HasPrefix(subject, rest)
+}
+
+func rewriteSubjectLastByte(chunk []byte, last int) []byte {
+	if last < 0 || last >= len(chunk) {
 		return chunk
 	}
 	out := bytes.Clone(chunk)
-	last := start + subjEnd - 1
-	if last < 0 || last >= len(out) {
-		return chunk
-	}
 	if out[last] == missSubjectAltA {
 		out[last] = missSubjectAltB
 	} else {
