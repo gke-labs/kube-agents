@@ -2180,6 +2180,16 @@ class BackgroundFetchTest(_BackgroundFetchBase):
         self.assertNotEqual(values["seed-dir"], str(self.dir / "cache"))
         self._assert_fetch_gone()
 
+    def test_a_fetch_started_for_another_base_is_replaced_by_one_here(self):
+        self._start(FAKE_FETCH_SLEEP="60")
+        self._await(lambda: len(self._fetch_pids()) == 2, "the slow fetch never started")
+        (self.dir / "base-sha").write_text("0" * 40 + "\n")
+        proc, calls, values = self._prepare()
+        self.assertIn("started for another base or case list", proc.stderr)
+        self.assertEqual([c.split()[:2] for c in calls], [["fetch", "base"], ["fetch", "base"], ["seed", "base"]])
+        self.assertNotEqual(values["seed-dir"], str(self.dir / "cache"))
+        self._assert_fetch_gone()
+
     def test_nothing_starts_off_or_with_no_case_listed(self):
         for overrides in ({"EVAL_REPLAY_PRESUBMIT": "false"}, {"JOB_TYPE": "batch"}):
             with self.subTest(**overrides):
@@ -2458,6 +2468,7 @@ class BackgroundFetchEmptyListTest(BackgroundFetchTest):
     test_the_end_of_the_job_shell_stops_the_fetch = None
     test_a_fetch_past_its_bound_is_stopped_and_the_eval_says_so = None
     test_a_fetch_started_for_another_case_list_is_replaced_by_one_here = None
+    test_a_fetch_started_for_another_base_is_replaced_by_one_here = None
     test_the_eval_stops_a_fetch_when_the_proxy_is_not_in_replay_mode = None
     test_a_job_shell_that_is_a_zombie_counts_as_ended = None
     test_the_evals_collector_never_comes_from_the_directory = None
