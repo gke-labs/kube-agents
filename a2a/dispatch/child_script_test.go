@@ -46,6 +46,7 @@ func childScriptAdmission(t *testing.T) (*Dispatcher, *fakeVerifier, lib.Dispatc
 // what the verifier is asked about, and admission hands it on, with the
 // profile's entry for it, only because the verifier said it compared it.
 func TestAScriptChildRunsTheScriptItsGrantNames(t *testing.T) {
+	t.Parallel()
 	d, v, snap, prof, hk := childScriptAdmission(t)
 	del := &envDelivery{env: childScriptEnv(t, "cap-a", `"stall-watch"`, clusterParams)}
 	adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
@@ -67,6 +68,7 @@ func TestAScriptChildRunsTheScriptItsGrantNames(t *testing.T) {
 // comparing its script: the child runs nothing rather than run unchecked,
 // and no credential carries the claim.
 func TestAScriptChildTheVerifierDidNotCompareIsRefused(t *testing.T) {
+	t.Parallel()
 	d, v, snap, prof, hk := childScriptAdmission(t)
 	v.uncheckedScript = true
 	del := &envDelivery{env: childScriptEnv(t, "cap-a", `"stall-watch"`, clusterParams)}
@@ -86,6 +88,7 @@ func TestAScriptChildTheVerifierDidNotCompareIsRefused(t *testing.T) {
 // credentialChildScript is the one copy into a credential: the script only
 // on an answer that says it was compared.
 func TestTheCredentialCarriesAChildScriptOnlyWhenTheVerifierComparedIt(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		answer capability.Response
 		want   string
@@ -104,6 +107,7 @@ func TestTheCredentialCarriesAChildScriptOnlyWhenTheVerifierComparedIt(t *testin
 // script, whatever its parameters say and whatever the profile allowlists:
 // a script is never taken from the request alone.
 func TestNoClaimMeansNoChildScriptAndNoScript(t *testing.T) {
+	t.Parallel()
 	d, v, snap, prof, hk := childScriptAdmission(t)
 	params := map[string]string{"project": "proj-1", "location": "us-central1", "cluster": "prod-1", "script": "stall-watch", "child_script": "stall-watch"}
 	del := &envDelivery{env: childScriptEnv(t, "cap-a", "", params)}
@@ -126,6 +130,7 @@ func TestNoClaimMeansNoChildScriptAndNoScript(t *testing.T) {
 // a tier other than read, on a task that is not a child, with no cluster,
 // or outside Job mode.
 func TestAdmissionRefusesAChildScriptOutsideItsShape(t *testing.T) {
+	t.Parallel()
 	trig := `,"trigger":{"name":"schedule/a","origin":"builtin"}`
 	for name, tc := range map[string]struct {
 		raw    string
@@ -172,6 +177,7 @@ func TestAdmissionRefusesAChildScriptOutsideItsShape(t *testing.T) {
 // claiming another script is checked again, never covered by the permit
 // for the first.
 func TestAChildScriptIsTheGrantsOrRefused(t *testing.T) {
+	t.Parallel()
 	d, v, snap, prof, hk := childScriptAdmission(t)
 	prof.Scripts = append(prof.Scripts, lib.DispatchScript{Name: "compliance-audit", Path: lib.ScriptRoot + "compliance_audit.py", TimeoutSeconds: 60})
 	snap.Profiles = []lib.DispatchProfile{prof}
@@ -192,6 +198,7 @@ func TestAChildScriptIsTheGrantsOrRefused(t *testing.T) {
 // script, its confirm carries the profile's entry, and it runs on its own
 // Job, never a pool pod.
 func TestAScriptChildsProxyTokenCarriesItsScriptOnAJob(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "job-task-1")
 	b.ensure("tse", 2, 0, "read")
 	pool := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -231,6 +238,7 @@ func TestAScriptChildsProxyTokenCarriesItsScriptOnAJob(t *testing.T) {
 // permit task's does: an open breaker doesn't hold it back, and its finish
 // leaves the breaker open, so a pool task still waits.
 func TestAScriptChildRunsPastAnOpenPoolBreakerAndLeavesItOpen(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "job-task-1")
 	b.ensure("tse", 2, 0, "read")
 	pool := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -267,6 +275,7 @@ func TestAScriptChildRunsPastAnOpenPoolBreakerAndLeavesItOpen(t *testing.T) {
 // own: a script child that reached a pool pod anyway (admission puts it on
 // a Job) gets a proxy token with none, so the worker runs no script for it.
 func TestNoChildScriptIsMintedForAPoolPod(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	ti := oneProfile("tse", 2, "tse-0")
 	ti.pool.SetUID("tse", "read", "tse-0", "uid-0")
@@ -291,6 +300,7 @@ func TestNoChildScriptIsMintedForAPoolPod(t *testing.T) {
 // is a script run, and still holds it to every child-script check; a child
 // with no claim is refused scripts-only as before.
 func TestAScriptsOnlyProfileTakesAScriptChildAndNothingElse(t *testing.T) {
+	t.Parallel()
 	d, _, snap, prof, hk := childScriptAdmission(t)
 	prof.ScriptsOnly = true
 	del := &envDelivery{env: childScriptEnv(t, "cap-a", `"stall-watch"`, clusterParams)}

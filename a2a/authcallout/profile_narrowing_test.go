@@ -104,6 +104,7 @@ func profileTokens() map[string]Attested {
 // input, and each consumer on TASKS under its pod name. A task's subjects are
 // the task connection's (TestATaskConnectionReachesItsTaskAndNoOther).
 func TestAProfilePodReachesEverythingItsOwnWorkNeeds(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, profileMap, profileTokens())
 	nc, violations := h.connectAs(t, auditorPod1, tokenAuditorPod1)
 
@@ -157,6 +158,7 @@ func TestAProfilePodReachesEverythingItsOwnWorkNeeds(t *testing.T) {
 
 // The refusals, one row per plane a profile pod must not reach.
 func TestAProfilePodIsRefusedEverythingBeyondItsProfile(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, profileMap, profileTokens())
 	nc, violations := h.connectAs(t, auditorPod1, tokenAuditorPod1)
 
@@ -214,6 +216,7 @@ func TestAProfilePodIsRefusedEverythingBeyondItsProfile(t *testing.T) {
 // the filter: another addressee's subjects, the whole task plane, or one task
 // of its own profile.
 func TestAProfilePodConnectionCreatesNoConsumerOnTasks(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, profileMap, profileTokens())
 	nc, violations := h.connectAs(t, auditorPod1, tokenAuditorPod1)
 
@@ -230,6 +233,7 @@ func TestAProfilePodConnectionCreatesNoConsumerOnTasks(t *testing.T) {
 // the other's: its accept, its lease and its inbox. Neither reaches a task
 // subject of the profile on its pod connection.
 func TestTwoPodsOfOneProfileHoldTheirOwnHandOffAndNoTaskSubject(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, profileMap, profileTokens())
 	a, aViolations := h.connectAs(t, auditorPod1, tokenAuditorPod1)
 	b, bViolations := h.connectAs(t, auditorPod2, tokenAuditorPod2)
@@ -260,6 +264,7 @@ func TestTwoPodsOfOneProfileHoldTheirOwnHandOffAndNoTaskSubject(t *testing.T) {
 // non-empty, which is what keeps the mint from reading an empty side as
 // unrestricted.
 func TestAProfileWithNoTopicsReachesNoTopic(t *testing.T) {
+	t.Parallel()
 	g, err := profileGrants(cluster, "", clusterPod, TopicGrants{})
 	if err != nil {
 		t.Fatalf("profileGrants: %v", err)
@@ -297,6 +302,7 @@ func TestAProfileWithNoTopicsReachesNoTopic(t *testing.T) {
 // The pod attestation is required exactly as it is for a session: the pod name
 // becomes consumer names and an inbox.
 func TestAProfileTokenWithoutAUsablePodIsRefusedAtConnect(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, profileMap, profileTokens())
 	for name, token := range map[string]string{"no pod": tokenAuditorNone, "dotted pod": tokenAuditorDots} {
 		if nc, err := nats.Connect(h.url, h.dial, nats.Token(token), nats.CustomInboxPrefix("_INBOX."+auditorPod1)); err == nil {
@@ -307,6 +313,7 @@ func TestAProfileTokenWithoutAUsablePodIsRefusedAtConnect(t *testing.T) {
 }
 
 func TestTheMapRefusesProfileEntriesItCannotServe(t *testing.T) {
+	t.Parallel()
 	entry := func(extra string) string {
 		return `{"version":"v","identities":[{"serviceAccount":"` + auditorSA + `","user":"profile-auditor","account":"APP",` + extra + `}]}`
 	}
@@ -335,6 +342,7 @@ func TestTheMapRefusesProfileEntriesItCannotServe(t *testing.T) {
 // The mint repeats the topic check, so a grant set that reached profileGrants
 // without passing the map cannot mint a non-topic subject.
 func TestProfileGrantsRefusesANonTopicRatherThanMintingIt(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{">", "a2a.tasks.>", "shared.>", "agent.x", ""} {
 		if _, err := profileGrants(auditor, "", auditorPod1, TopicGrants{Subscribe: []string{bad}}); err == nil {
 			t.Errorf("profileGrants accepted topic %q", bad)
@@ -372,6 +380,7 @@ const (
 // enumerations in profileGrants and profileTaskGrants are what the worker
 // actually asks for.
 func TestAProfileWorkerRunsAWholeTaskUnderItsOwnGrants(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	tokens := profileTokens()
 	tokens[itestDispatcherToken] = Attested{ServiceAccount: itestDispatcherSA}
@@ -526,6 +535,7 @@ echo '{"type":"result","text":"audited"}'
 // A profile pod that also carries a session name is refused at startup: the
 // two shapes publish as different addressees.
 func TestAnAdapterRefusesAProfileExecutorWithASession(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, profileMap, profileTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -552,6 +562,7 @@ func TestAnAdapterRefusesAProfileExecutorWithASession(t *testing.T) {
 // principal's inbox, since the user and the inbox prefix are the pod name. The
 // callout refuses it at connect.
 func TestANarrowedPodNamedAfterAMappedPrincipalIsRefused(t *testing.T) {
+	t.Parallel()
 	const tokenPodNamedLikeAnEntry = "token-for-an-auditor-pod-named-like-a-mapped-user-padded-ok"
 	tokens := profileTokens()
 	tokens[tokenPodNamedLikeAnEntry] = Attested{ServiceAccount: auditorSA, PodName: "profile-cluster-a", PodUID: "uid-x"}
@@ -565,6 +576,7 @@ func TestANarrowedPodNamedAfterAMappedPrincipalIsRefused(t *testing.T) {
 // A profile that only publishes still opens the topic streams: `a2a topics
 // write` resolves through TopicRegistry before it publishes.
 func TestAPublishOnlyProfileCanResolveItsTopic(t *testing.T) {
+	t.Parallel()
 	g, err := profileGrants(auditor, "", auditorPod1, TopicGrants{Publish: []string{auditorPublishTopic}})
 	if err != nil {
 		t.Fatal(err)
@@ -579,6 +591,7 @@ func TestAPublishOnlyProfileCanResolveItsTopic(t *testing.T) {
 // An agent-scoped topic has one writer, the agent it names. A profile may read
 // another agent's topic but not publish on it, refused at parse and at mint.
 func TestAProfileMayNotPublishAnotherAgentsTopic(t *testing.T) {
+	t.Parallel()
 	if _, err := profileGrants(auditor, "", auditorPod1, TopicGrants{Publish: []string{"agent.platform.upgrade-readiness"}}); err == nil {
 		t.Error("profileGrants minted a publish on the platform agent's topic for the auditor profile")
 	}
@@ -595,6 +608,7 @@ func TestAProfileMayNotPublishAnotherAgentsTopic(t *testing.T) {
 // profile's events and input, since a session's subjects are its pod name. The
 // callout refuses it at connect; a real session name still connects.
 func TestASessionPodNamedAfterAProfileIsRefused(t *testing.T) {
+	t.Parallel()
 	const tokenSessionNamedAuditor = "token-for-a-session-sa-pod-named-like-the-auditor-profile-pad"
 	tokens := profileTokens()
 	tokens[tokenSessionNamedAuditor] = Attested{ServiceAccount: sessionSA, PodName: auditor, PodUID: "uid-s"}
@@ -612,6 +626,7 @@ func TestASessionPodNamedAfterAProfileIsRefused(t *testing.T) {
 // an inbox. Asserted in-process, since the client sees only "Authorization
 // Violation".
 func TestTheRefusalForAPodNamedAfterAProfileNamesItsTaskSubjects(t *testing.T) {
+	t.Parallel()
 	const tokenSessionNamedAuditor = "token-for-a-session-sa-pod-named-like-the-auditor-profile-pad"
 	tokens := profileTokens()
 	tokens[tokenSessionNamedAuditor] = Attested{ServiceAccount: sessionSA, PodName: auditor, PodUID: "uid-s"}
@@ -656,6 +671,7 @@ func grantsCover(patterns []string, subject string) bool {
 // subjects. (The task subjects carry no tier, so .in and .events can't be
 // scoped by it: #3889.) An entry with no tier gets no dispatch or lease grant.
 func TestAWorkersDispatchAndLeaseGrantsAreItsOwn(t *testing.T) {
+	t.Parallel()
 	g, err := profileGrants(auditor, "read", auditorPod1, TopicGrants{})
 	if err != nil {
 		t.Fatal(err)
@@ -709,6 +725,7 @@ func TestAWorkersDispatchAndLeaseGrantsAreItsOwn(t *testing.T) {
 
 // A tier is a profile entry's alone, and one of the profile tiers.
 func TestAProfileEntrysTierIsCheckedAtParse(t *testing.T) {
+	t.Parallel()
 	for name, entry := range map[string]string{
 		"an unknown tier":          `{"serviceAccount":"system:serviceaccount:ns:p","user":"profile-p","account":"APP","narrowing":"profile","profile":"p","tier":"admin","grants":{"publish":[],"subscribe":[]}}`,
 		"a tier on a static entry": `{"serviceAccount":"system:serviceaccount:ns:s","user":"s","account":"APP","tier":"read","grants":{"publish":["x"],"subscribe":["y"]}}`,

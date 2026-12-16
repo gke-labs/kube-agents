@@ -35,6 +35,7 @@ func (b *bus) putRecord(profile, tier, pod, taskID string, expiresAt time.Time) 
 // profile the config doesn't list (its submission could still come back),
 // stay.
 func TestTheSweepRemovesARecordNothingHolds(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	gone := b.putRecord("tse", "read", "tse-0", "task-gone", time.Now().Add(-time.Hour))
@@ -60,6 +61,7 @@ func TestTheSweepRemovesARecordNothingHolds(t *testing.T) {
 // A long-expired record doesn't keep its pod busy: it is no worker's
 // current task.
 func TestAnExpiredRecordDoesNotKeepItsPodBusy(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	b.putRecord("tse", "read", "tse-0", "task-old", time.Now().Add(-time.Hour))
@@ -112,6 +114,7 @@ func (s *stubDelivery) AckSync(context.Context) error {
 // The tombstone is what answers it, so the slot is free once it is written,
 // while the ack is still retried.
 func TestASettleWaitsForTheConfirmedAck(t *testing.T) {
+	// Serial: the fixed wait below must outlast a bus write, which parallel load can stretch.
 	b := newBus(t)
 	d, err := New(testConfig(), b.connect("dispatcher"), oneProfile("tse", 2).src, NewStaticPool(), &fakeVerifier{}, quietLog())
 	if err != nil {
@@ -150,6 +153,7 @@ func TestASettleWaitsForTheConfirmedAck(t *testing.T) {
 // answered per second and the rest dropped: no abandon, KV read, goroutine
 // or log line per message. Real work goes on meanwhile.
 func TestAFloodOfUnknownAnswersIsBounded(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "noisy")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -187,6 +191,7 @@ func TestAFloodOfUnknownAnswersIsBounded(t *testing.T) {
 // Retries of a submission over a cap reuse the verifier's permit rather
 // than calling it on each retry delay.
 func TestOverCapRetriesReuseTheVerifiersPermit(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	b.worker("tse", "read", "tse-0", answerAccept, 2500*time.Millisecond)
@@ -206,6 +211,7 @@ func TestOverCapRetriesReuseTheVerifiersPermit(t *testing.T) {
 // A task id is one submission per (profile, tier, kind): the same id in two
 // profiles is two tasks, each run on its own profile's worker.
 func TestATaskIDIsHeldPerProfile(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse2-0")
 	b.ensure("tse", 2, 0, "read")
 	b.ensure("tse2", 2, 0, "read")
@@ -228,6 +234,7 @@ func TestATaskIDIsHeldPerProfile(t *testing.T) {
 // A task re-adopted after a restart keeps the deadline its offer carried,
 // not the profile's current limit.
 func TestARestartKeepsTheOffersDeadline(t *testing.T) {
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -254,6 +261,7 @@ func TestARestartKeepsTheOffersDeadline(t *testing.T) {
 // many seconds; meanwhile the Run loop goes on binding the durables it can,
 // so another profile's work is not held up behind it.
 func TestARegrantDoesNotHoldUpTheRunLoop(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, dispatcherUsers(), "tse-0")
 	b.worker("tse", "read", "tse-0", answerAccept, 300*time.Millisecond)
 	var g grantSwitch
@@ -292,6 +300,7 @@ func (e *envDelivery) Envelope() *lib.Envelope { return e.env }
 // or another cluster: that is checked afresh, never the cached permit
 // stretched over it.
 func TestARetryNamingAnotherTargetOrCapabilityIsCheckedAgain(t *testing.T) {
+	t.Parallel()
 	v := &fakeVerifier{}
 	d := &Dispatcher{verifier: v, verified: map[holdKey]permit{}}
 	prof := testProfile("tse", 1)
@@ -338,6 +347,7 @@ func (b *bus) putUnreadable(profile, tier, pod, taskID string) string {
 // write time: a submission redelivered inside that wait must still find it.
 // Past the wait it goes like any other record nothing holds.
 func TestTheSweepWaitsOutAnUnreadableRecord(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	young := b.putUnreadable("tse", "read", "tse-0", "task-young")
@@ -353,6 +363,7 @@ func TestTheSweepWaitsOutAnUnreadableRecord(t *testing.T) {
 // Past SweepAfter from its write, an unreadable record nothing holds is
 // swept.
 func TestTheSweepRemovesAnOldUnreadableRecord(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	old := b.putUnreadable("tse", "read", "tse-0", "task-old")

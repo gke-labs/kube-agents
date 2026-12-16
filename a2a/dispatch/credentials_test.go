@@ -151,6 +151,7 @@ func noCredentials(t *testing.T, w *fakeWorker) {
 // admission checked; the bus credential carries none. The offer carried
 // neither.
 func TestAConfirmCarriesTheTaskCredentials(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-1", answerAccept, time.Second)
@@ -210,6 +211,7 @@ func TestAConfirmCarriesTheTaskCredentials(t *testing.T) {
 // deadline further out gets a credential that expires the max lifetime from
 // when it was minted, which the callout, capped the same, accepts.
 func TestTheCredentialsExpiryIsCappedAtTheMaxLifetime(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -241,6 +243,7 @@ func TestTheCredentialsExpiryIsCappedAtTheMaxLifetime(t *testing.T) {
 // A task that names no cluster was checked against the namespace: it gets
 // its task credential and no proxy token.
 func TestATaskWithNoClusterGetsNoProxyToken(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -268,6 +271,7 @@ func TestATaskWithNoClusterGetsNoProxyToken(t *testing.T) {
 // Without a key a confirm carries neither. A real worker runs no task for
 // such a confirm; the worker here is the test's.
 func TestWithNoKeyAConfirmCarriesNoCredentials(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -291,6 +295,7 @@ func TestWithNoKeyAConfirmCarriesNoCredentials(t *testing.T) {
 // pod) are each abandoned, and the only credentials minted are the
 // confirmed pod's.
 func TestAPodThatIsNotConfirmedGetsNoCredentials(t *testing.T) {
+	t.Parallel()
 	for name, setup := range map[string]func(*fakeWorker){
 		"lost accept": func(w *fakeWorker) { w.dropAccept = true },
 		"late accept": func(w *fakeWorker) { w.acceptDelay = 1500 * time.Millisecond },
@@ -334,6 +339,7 @@ func TestAPodThatIsNotConfirmedGetsNoCredentials(t *testing.T) {
 // whose credentials are fresh: they name the new pod, its UID and the new
 // task, with new jtis, and the old pod is minted nothing more.
 func TestTheNextOfferAfterAnExpiredLeaseMintsFreshCredentials(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	old := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -387,6 +393,7 @@ func TestTheNextOfferAfterAnExpiredLeaseMintsFreshCredentials(t *testing.T) {
 // A dispatcher stopped mid-offer wrote nothing and minted nothing; the next
 // one re-offers the task to another pod, and only that pod is minted for.
 func TestAReofferAfterARestartMintsForTheNewPodOnly(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	first := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -426,6 +433,7 @@ func TestAReofferAfterARestartMintsForTheNewPodOnly(t *testing.T) {
 // Renewals don't re-mint: a task renewed many times was minted for once,
 // at its confirm.
 func TestRenewalsDoNotMint(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 4*time.Second) // renews every 1s
@@ -456,6 +464,7 @@ func TestRenewalsDoNotMint(t *testing.T) {
 // confirmed: the offer is withdrawn before anything is recorded, and the
 // task is offered again, to the pod as it is now, and runs.
 func TestAPodsUIDMustBeTheOneItHadAtTheOffer(t *testing.T) {
+	t.Parallel()
 	t.Run("no UID", func(t *testing.T) {
 		b := newBus(t, "tse-0")
 		b.ensure("tse", 2, 0, "read")
@@ -502,6 +511,7 @@ func TestAPodsUIDMustBeTheOneItHadAtTheOffer(t *testing.T) {
 // (no confirm, no credential for the unchecked target, nor for the checked
 // one); permitted, its proxy token carries the cluster just checked.
 func TestARetryNamingAnotherClusterIsCheckedAgainBeforeAMint(t *testing.T) {
+	t.Parallel()
 	const targetA = "project/proj-1/location/us-central1/cluster/prod-1"
 	clusterB := map[string]string{"project": "proj-1", "location": "us-central1", "cluster": "other-9"}
 	clusterC := map[string]string{"project": "proj-2", "location": "europe-west1", "cluster": "ok-3"}
@@ -576,6 +586,7 @@ func TestARetryNamingAnotherClusterIsCheckedAgainBeforeAMint(t *testing.T) {
 // stricter rule than taskcred's target fields) refuses it, whatever the
 // publisher checked, so the mint never meets it after a lease is written.
 func TestATargetNoCredentialCouldCarryIsRefusedAtAdmission(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -636,6 +647,7 @@ func (b *bus) submitRawParams(profile, tier, kind, taskID, capKey string, params
 // offer before anything is recorded. The pod never starts the task, and the
 // task waits to be offered again rather than failing.
 func TestACredentialThatCannotBeMintedOrReadBackSendsNoConfirm(t *testing.T) {
+	t.Parallel()
 	other, _ := signingKey(t)
 	for name, mint := range map[string]func(taskcred.Claims) (string, error){
 		"the mint fails":        func(taskcred.Claims) (string, error) { return "", errors.New("signer unavailable") },
@@ -726,6 +738,7 @@ func natsClaimKeys(t *testing.T, token string) []string {
 // on its credential-proxy token, and nowhere else: the bus credential
 // carries no permits claim.
 func TestAChangeRequestPutsThePermitOnTheProxyTokenOnly(t *testing.T) {
+	t.Parallel()
 	// On a Job of its own: the only place a permit is minted (#5646).
 	b := newBus(t, "job-task-1")
 	b.ensure("inv", 2, 0, "unattended")
@@ -759,6 +772,7 @@ func TestAChangeRequestPutsThePermitOnTheProxyTokenOnly(t *testing.T) {
 // permits key at all, never an empty list: exactly the claim keys a token
 // had before the claim existed, so a broker one image behind accepts it.
 func TestNoChangeRequestMintsNoPermitsClaim(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -785,6 +799,7 @@ func TestNoChangeRequestMintsNoPermitsClaim(t *testing.T) {
 // no permit either: the credential proxy refuses such a task at its
 // version-control routes (a known limit; the token needs a target).
 func TestAChangeRequestWithNoClusterGetsNoProxyToken(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -816,6 +831,7 @@ func TestAChangeRequestWithNoClusterGetsNoProxyToken(t *testing.T) {
 // whether a change is asked for is read from the delivery being admitted,
 // never from what was cached with the permit.
 func TestARetryThatDropsTheChangeRequestMintsNoPermit(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "job-task-1", "job-task-2")
 	b.ensure("inv", 2, 0, "unattended")
 	w1 := b.worker("inv", "unattended", "job-task-1", answerAccept, 3*time.Second)
@@ -865,6 +881,7 @@ func TestARetryThatDropsTheChangeRequestMintsNoPermit(t *testing.T) {
 // whose next task would hold the same pod (#5646). The pool worker is never
 // offered it.
 func TestAChangeWithNoJobRunnerIsRefusedNotPooled(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -887,6 +904,7 @@ func TestAChangeWithNoJobRunnerIsRefusedNotPooled(t *testing.T) {
 // permit-carrying task that reached a pool pod anyway (admission refuses it)
 // gets a proxy token with no permit, so its writes are refused.
 func TestNoPermitIsMintedForAPoolPod(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	ti := oneProfile("tse", 2, "tse-0")
 	ti.pool.SetUID("tse", "read", "tse-0", "uid-0")

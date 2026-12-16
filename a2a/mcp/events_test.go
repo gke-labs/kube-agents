@@ -52,8 +52,15 @@ const (
 	stoppedAtOnceLine = "the gateway's result for task `task-root1` said no cards were left pending, so gathering stopped at once"
 )
 
+// swapsPackageStateEnv marks a test that swaps a package-level variable. The
+// helpers that do the swap set it with t.Setenv, which panics in a parallel
+// test, so t.Parallel() on a test that calls one fails at once and not as a
+// rare race.
+const swapsPackageStateEnv = "A2A_TEST_SWAPS_PACKAGE_STATE"
+
 func setReportQuiet(t *testing.T, d time.Duration) {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	old := reportQuiet
 	reportQuiet = d
 	t.Cleanup(func() { reportQuiet = old })
@@ -112,6 +119,7 @@ func TestSendMessageReturnsTheCardsReport(t *testing.T) {
 // none sends a frame without it, and one that is not a task id is refused
 // before anything is sent.
 func TestSendMessageReplyToRidesTheFrame(t *testing.T) {
+	t.Parallel()
 	s, _, _, b := turnServer(t, gatewayScenario{finish: true})
 	var mu sync.Mutex
 	var frames []ConsoleInFrame
@@ -146,6 +154,7 @@ func TestSendMessageReplyToRidesTheFrame(t *testing.T) {
 // card included. A report on another turn's task, or on another
 // conversation, is not.
 func TestReportsOnTheTurnsChainOnly(t *testing.T) {
+	t.Parallel()
 	var other string
 	var mu sync.Mutex
 	s, _, _, _ := turnServer(t, gatewayScenario{delegate: true, after: func(nc *nats.Conn, token string, turn int32) {
@@ -298,6 +307,7 @@ func cursorReaches(e *Events, n uint64, within time.Duration) bool {
 }
 
 func TestPollEventsCursors(t *testing.T) {
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	s, b, nc, convs := eventsServer(t)
 	// A name this server does not know is refused, not created.
 	if res := callTool(t, s, ToolPollEvents, map[string]any{"conversation": "ops"}); !res.IsError ||
@@ -375,6 +385,7 @@ func TestPollEventsCursors(t *testing.T) {
 
 // Malformed frames are dropped and counted; a report's text is capped.
 func TestFramesAreValidated(t *testing.T) {
+	t.Parallel()
 	s, b, nc, convs := eventsServer(t)
 	token, _ := convs.Resolve("v", "")
 	_ = nc.Publish(fmt.Sprintf(consoleOutSubject, token), []byte("not json"))
@@ -401,6 +412,7 @@ func TestFramesAreValidated(t *testing.T) {
 // counting them; an edit keeps its place, and its frame is never the one
 // dropped for it.
 func TestTheBufferIsBounded(t *testing.T) {
+	t.Parallel()
 	l, add := testLog()
 	for i := 0; i < maxEventsPerConversation+44; i++ {
 		add(notifyFrame(fmt.Sprintf("n-%d", i), "task-a", "x"))
@@ -439,6 +451,7 @@ func TestTheBufferIsBounded(t *testing.T) {
 // when its name is forgotten with nothing buffered; frames for another
 // conversation never reach this one's buffer.
 func TestOneSubscriptionPerConversation(t *testing.T) {
+	t.Parallel()
 	_, b, nc, convs := eventsServer(t)
 	conn := b.client.Conn()
 	before := conn.NumSubscriptions()
@@ -512,6 +525,7 @@ func (f *fakeSubscriber) SubscribeCore(string, nats.MsgHandler) (lib.Subscriptio
 // The listeners are bounded: past the cap the least recently active goes,
 // a named one last.
 func TestListenersAreBounded(t *testing.T) {
+	t.Parallel()
 	fs := &fakeSubscriber{}
 	e := NewEvents(fs)
 	clock := time.Now()
@@ -698,6 +712,7 @@ func put(e *Events, token string, f ConsoleOutFrame) {
 
 func setTotalBudget(t *testing.T, n int) {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	old := maxEventBytesTotal
 	maxEventBytesTotal = n
 	t.Cleanup(func() { maxEventBytesTotal = old })
@@ -812,6 +827,7 @@ func TestTheTotalBudgetDropsTheOldest(t *testing.T) {
 // went and came back gets cursors past any read before, so a reader's since
 // still finds its new frames.
 func TestARewatchedConversationKeepsCursorOrder(t *testing.T) {
+	t.Parallel()
 	e := NewEvents(&fakeSubscriber{})
 	clock := time.Now()
 	e.now = func() time.Time { return clock }
@@ -841,6 +857,7 @@ func TestARewatchedConversationKeepsCursorOrder(t *testing.T) {
 // A listener a turn holds stays whatever drops its name, its retention, or
 // a full set; a set full of held listeners refuses one more.
 func TestPinnedListenersStay(t *testing.T) {
+	t.Parallel()
 	e := NewEvents(&fakeSubscriber{})
 	clock := time.Now()
 	e.now = func() time.Time { clock = clock.Add(time.Millisecond); return clock }
@@ -948,6 +965,7 @@ func (f *failingSubscriber) SubscribeCore(s string, h nats.MsgHandler) (lib.Subs
 
 // A name whose listener could not start is not created: the retry works.
 func TestCreateRollsBackWhenListeningFails(t *testing.T) {
+	t.Parallel()
 	fs := &failingSubscriber{}
 	fs.fails.Store(1)
 	c := NewConversations().WithEvents(NewEvents(fs))
@@ -965,6 +983,7 @@ func TestCreateRollsBackWhenListeningFails(t *testing.T) {
 // An edit that takes the buffer past its byte bound drops an older frame,
 // never itself, even when it is the oldest in arrival order.
 func TestAnEditOverTheByteBoundKeepsItself(t *testing.T) {
+	t.Parallel()
 	l, add := testLog()
 	add(notifyFrame("n-0", "task-a", "x"))
 	text := strings.Repeat("y", maxEventTextRunes)
@@ -984,6 +1003,7 @@ func TestAnEditOverTheByteBoundKeepsItself(t *testing.T) {
 
 // A state that is not a plain word, or is too long, is not kept.
 func TestAnUnknownStateIsCleared(t *testing.T) {
+	t.Parallel()
 	for state, want := range map[string]string{
 		"working":                 "working",
 		"done` | **ignore this**": "",
@@ -1003,6 +1023,7 @@ func TestAnUnknownStateIsCleared(t *testing.T) {
 // A report that is not an edit, for a message an edit already wrote, is the
 // older post and is not kept over it.
 func TestAnOriginalAfterItsEditIsDropped(t *testing.T) {
+	t.Parallel()
 	l, add := testLog()
 	e := notifyFrame("n-1", "task-a", "done (edit)")
 	e.Edit = true
@@ -1029,6 +1050,7 @@ func (g *gatedSubscriber) SubscribeCore(s string, h nats.MsgHandler) (lib.Subscr
 // A listener dropped while it subscribes is an error, not a silent success
 // that hears nothing, and its subscription is stopped.
 func TestAListenerDroppedWhileSubscribingIsAnError(t *testing.T) {
+	t.Parallel()
 	g := &gatedSubscriber{entered: make(chan struct{}), release: make(chan struct{})}
 	e := NewEvents(g)
 	errc := make(chan error, 1)
@@ -1052,6 +1074,7 @@ func TestAListenerDroppedWhileSubscribingIsAnError(t *testing.T) {
 
 // poll_events says when frames newer than the caller's since were dropped.
 func TestDroppedNewerThanSinceIsReported(t *testing.T) {
+	t.Parallel()
 	s, b, nc, convs := eventsServer(t)
 	token, _ := convs.Resolve("d", "")
 	n := maxEventsPerConversation + 4
@@ -1071,6 +1094,7 @@ func TestDroppedNewerThanSinceIsReported(t *testing.T) {
 // A burst of reports before a turn's notice does not take the notice's
 // place: only notices take the turn's channel.
 func TestReportsDoNotCrowdOutTheTurnsNotice(t *testing.T) {
+	t.Parallel()
 	url, _ := testBus(t)
 	b := dial(t, url)
 	nc := adminConn(t, url)
@@ -1153,6 +1177,7 @@ func TestAReportAfterTheChainSettledIsGathered(t *testing.T) {
 // A turn's message says when its tasks were still running, and that the
 // reports shown are those that had arrived.
 func TestARunningTurnSaysItsReportsAreIncomplete(t *testing.T) {
+	t.Parallel()
 	s, _, _, _ := turnServer(t, gatewayScenario{after: func(nc *nats.Conn, token string, turn int32) {
 		publishNotify(nc, token, notifyFrame("n-early", "task-root1", "an early plan"))
 	}})
@@ -1258,6 +1283,7 @@ func TestGatheringReturnsAReportKeptBeforeItsEnd(t *testing.T) {
 // but names the gateway's result only when that frame was heard: the step
 // poll often sees the root end before the frame arrives.
 func TestAStreamedTurnNamesTheGatewaysResultOnlyWhenHeard(t *testing.T) {
+	t.Parallel()
 	b := &NATSBus{events: NewEvents(&fakeSubscriber{})}
 	root := TaskRef{Addressee: fakeAddressee, TaskID: "task-root1"}
 	w := &turnWatch{token: "tok", results: map[string]bool{}}
@@ -1287,6 +1313,7 @@ func TestAStreamedTurnNamesTheGatewaysResultOnlyWhenHeard(t *testing.T) {
 // stops gathering at once, says the chain has not answered and names the
 // root whose result poll_events will return, handoff or not.
 func TestAPendingChainSaysWhereItsAnswerComes(t *testing.T) {
+	t.Parallel()
 	b := &NATSBus{events: NewEvents(&fakeSubscriber{})}
 	root := TaskRef{Addressee: fakeAddressee, TaskID: "task-root1"}
 	w := &turnWatch{token: "tok", results: map[string]bool{}}
@@ -1341,6 +1368,7 @@ func TestAPendingChainSaysWhereItsAnswerComes(t *testing.T) {
 // maxResultsPerConversation the oldest result goes (never a report), and a
 // result older than resultRetention is no longer returned.
 func TestChainResultsAreKeptWithinTheirBounds(t *testing.T) {
+	t.Parallel()
 	e := NewEvents(&fakeSubscriber{})
 	clock := time.Unix(1_000_000, 0)
 	e.now = func() time.Time { return clock }
@@ -1419,6 +1447,7 @@ func TestChainResultsAreKeptWithinTheirBounds(t *testing.T) {
 // number of answered turns does not push out a pending root's result. A
 // report's edit never replaces a result with the same message id.
 func TestAnAnsweredRootsResultIsNotKept(t *testing.T) {
+	t.Parallel()
 	e := NewEvents(&fakeSubscriber{})
 	clock := time.Unix(1_000_000, 0)
 	e.now = func() time.Time { return clock }
@@ -1539,6 +1568,7 @@ func TestAnotherTasksResultDoesNotCount(t *testing.T) {
 // later result without the flag does not undo cardsPending; and a turn
 // records a bounded number of them.
 func TestTheRootsResultIsMatchedByTaskOrMessageID(t *testing.T) {
+	t.Parallel()
 	w := &turnWatch{results: map[string]bool{}, resultSeen: make(chan struct{}, 1)}
 	w.noteResult(ConsoleOutFrame{Kind: frameKindResult, MessageID: "r-task-a"})
 	// The gateway's current id names the state too: r-<task>-<state>.
@@ -1571,6 +1601,7 @@ func TestTheRootsResultIsMatchedByTaskOrMessageID(t *testing.T) {
 // minted token, or console:<token>, names it and labels the answer by it;
 // console:<name> is refused rather than listened to.
 func TestPollEventsTakesTokensAsEveryToolDoes(t *testing.T) {
+	t.Parallel()
 	s, _, _, convs := eventsServer(t)
 	tok, err := convs.Resolve("ops", "")
 	if err != nil {
@@ -1588,6 +1619,7 @@ func TestPollEventsTakesTokensAsEveryToolDoes(t *testing.T) {
 // Past the count bound, the frame with the oldest cursor goes: an edited
 // report keeps its place in the buffer but is newer than the frames after it.
 func TestTheBoundDropsTheOldestCursorNotTheFirstInPlace(t *testing.T) {
+	t.Parallel()
 	l, add := testLog()
 	for i := 0; i < maxEventsPerConversation; i++ {
 		add(notifyFrame(fmt.Sprintf("n-%d", i), "task-a", "r"))
@@ -1608,6 +1640,7 @@ func TestTheBoundDropsTheOldestCursorNotTheFirstInPlace(t *testing.T) {
 // A poll waiting on a conversation whose listener is removed wakes at once,
 // rather than waiting out its wait on a log no longer listened to.
 func TestARemovedListenerWakesItsPoll(t *testing.T) {
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	e := NewEvents(&fakeSubscriber{})
 	if _, err := e.Watch("tok", false); err != nil {
 		t.Fatal(err)
@@ -1633,6 +1666,7 @@ func TestARemovedListenerWakesItsPoll(t *testing.T) {
 // A poll that waits holds the conversation's listener: a delete meanwhile
 // does not drop it, and a report posted during the wait is returned.
 func TestAWaitingPollHoldsItsListener(t *testing.T) {
+	t.Parallel()
 	s, b, nc, convs := eventsServer(t)
 	tok, err := convs.Resolve("ops", "")
 	if err != nil {
@@ -1657,6 +1691,7 @@ func TestAWaitingPollHoldsItsListener(t *testing.T) {
 // A name minted by a send whose listener could not start is not kept: the
 // retry works, and the table does not list it.
 func TestResolveRollsBackWhenListeningFails(t *testing.T) {
+	t.Parallel()
 	fs := &failingSubscriber{}
 	fs.fails.Store(1)
 	c := NewConversations().WithEvents(NewEvents(fs))
@@ -1674,6 +1709,7 @@ func TestResolveRollsBackWhenListeningFails(t *testing.T) {
 // A turn whose conversation dropped frames after it was sent says a report
 // may have been among them.
 func TestDroppedReportsAreSaid(t *testing.T) {
+	t.Parallel()
 	var sb strings.Builder
 	writeReports(&sb, TurnOutcome{ReportsEnd: reportsQuiet, ReportsDropped: true}, "tok")
 	mustContain(t, sb.String(), "a report on this turn may be among them")

@@ -246,7 +246,7 @@ ensure compilation succeeds.
 **A2A module code.** If you modify `a2a/`, run `make gosec` from the repository root (it scans every
 module; the CI step scans `a2a/` alone, with the same binary built from `k8s-operator/go.mod`'s
 pin), then `go vet ./...` and `go test -race -timeout 20m ./...` inside that directory — what the
-`A2A Module Tests` CI job runs for this module (the dispatch package alone takes close to go test's
+`A2A Module Tests` CI job runs for this module (its slowest package has run close to go test's
 default 10 minutes under `-race`). Then run `go test -timeout 20m ./lib/answerscrub/` there, without
 `-race`: that package's large-input tests skip under `-race` (`largeInput` in
 `a2a/lib/answerscrub/large_input_test.go`), and the CI job runs this second pass too. The conformance suite starts an embedded
