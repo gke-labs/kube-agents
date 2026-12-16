@@ -2474,9 +2474,9 @@ platformAgent:
     # turns on none. An item turns a server on only on a broker image that
     # serves the server it names; the operator mounts the key on each image. In this
     # tree, no code outside the operator, the chart, the tests and the docs
-    # names the variable EXTERNAL_MCP_SERVERS_CONFIG, the list key
-    # external-mcp-servers.json or the mount folder
-    # /var/run/kube-agents/external-mcp-credentials.
+    # names the variable EXTERNAL_MCP_SERVERS_CONFIG or the list key
+    # external-mcp-servers.json, and no code that a request reaches reads the
+    # mount folder /var/run/kube-agents/external-mcp-credentials.
     # Needs the PlatformAgent CRD from this chart: helm upgrade does not
     # update CRDs, so apply charts/kube-agents/crds/ first.
     #

@@ -1292,10 +1292,12 @@ form of such an entry, and the operator part is built: `spec.integration.mcpServ
 of a Secret into this runtime and gives it the list of the servers that are on. The gate for a
 persona is built too: the operator gives each profile worker the names of the code entries that
 are off for its profile (`A2A_PROFILE_MCP_SERVERS_OFF`), and the worker leaves a persona's server
-with such a `broker` out of its turns. The table holds no such entry. In this tree, no code outside
-the operator, the chart, the tests and the docs names the variable `EXTERNAL_MCP_SERVERS_CONFIG`,
-the list key `external-mcp-servers.json` or the mount folder
-`/var/run/kube-agents/external-mcp-credentials`.
+with such a `broker` out of its turns.
+`mcp_external_transport.py` has the transport pieces for such a host: the address check, the proxy
+choice, the read of the key and the headers; no request path calls it yet. The table holds no
+such entry. In this tree, no code outside the operator, the chart, the tests and the docs names the
+variable `EXTERNAL_MCP_SERVERS_CONFIG` or the list key `external-mcp-servers.json`, and no code
+that a request reaches reads the mount folder `/var/run/kube-agents/external-mcp-credentials`.
 
 ### Chat
 
