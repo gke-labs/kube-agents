@@ -535,6 +535,7 @@ func TestPubSub_RefusesWhatASubscriberDoesNotDo(t *testing.T) {
 		"a subscription create":          {http.MethodPut, sub, http.StatusMethodNotAllowed},
 		"an acknowledge sent as DELETE":  {http.MethodDelete, sub + ":acknowledge", http.StatusMethodNotAllowed},
 		"a pull sent as GET":             {http.MethodGet, sub + ":pull", http.StatusMethodNotAllowed},
+		"a pull on a topic":              {http.MethodPost, topic + ":pull", http.StatusMethodNotAllowed},
 		"a read the stub does not model": {http.MethodGet, topic, http.StatusNotFound},
 	} {
 		if got := send(c.method, c.url); got != c.want {
@@ -550,6 +551,11 @@ func TestTokenEndpoint_TakesPostOnly(t *testing.T) {
 		resp, err := client.Post(url, "application/x-www-form-urlencoded", strings.NewReader("grant_type=refresh_token"))
 		if got := status(t, resp, err); got != http.StatusOK {
 			t.Errorf("POST %s: status %d, want 200", url, got)
+		}
+		revoke := strings.TrimSuffix(url, "token") + "revoke"
+		resp, err = client.Post(revoke, "application/x-www-form-urlencoded", strings.NewReader("token=abc"))
+		if got := status(t, resp, err); got != http.StatusNotFound {
+			t.Errorf("POST %s: status %d, want 404", revoke, got)
 		}
 		for _, method := range []string{http.MethodGet, http.MethodDelete} {
 			req, err := http.NewRequest(method, url, nil)
@@ -615,10 +621,51 @@ func TestAdminInjectEvents_RefusesABodyItCannotDecode(t *testing.T) {
 		"a count":                   {`{"per_cluster": 3}`, http.StatusOK},
 		"a count of the wrong type": {`{"per_cluster": "3"}`, http.StatusBadRequest},
 		"a body not in JSON":        {`per_cluster=3`, http.StatusBadRequest},
+		"a misspelled key":          {`{"per_clusters": 3}`, http.StatusBadRequest},
+		"data after the object":     {`{"per_cluster": 3} junk`, http.StatusBadRequest},
+		"a null":                    {`null`, http.StatusBadRequest},
+		"a negative count":          {`{"per_cluster": -3}`, http.StatusBadRequest},
 	} {
 		resp, err := http.Post(adminSrv.URL+adminInjectPath, jsonContentType, strings.NewReader(c.body))
 		if got := status(t, resp, err); got != c.want {
 			t.Errorf("%s: status %d, want %d", what, got, c.want)
+		}
+	}
+}
+
+// The count in the query of /admin/inject-events is a positive number or the
+// call is refused.
+func TestAdminInjectEvents_RefusesACountThatIsNotAPositiveNumber(t *testing.T) {
+	_, _, adminSrv := startTestProxy(t, defaultFleetConfig())
+	for query, want := range map[string]int{
+		"?count=3":   http.StatusOK,
+		"?count=abc": http.StatusBadRequest,
+		"?count=0":   http.StatusBadRequest,
+		"?count=-1":  http.StatusBadRequest,
+	} {
+		resp, err := http.Post(adminSrv.URL+adminInjectPath+query, jsonContentType, nil)
+		if got := status(t, resp, err); got != want {
+			t.Errorf("%s: status %d, want %d", query, got, want)
+		}
+	}
+}
+
+// Minting an installation token is a POST; the path answers no other method.
+func TestGitHub_AnInstallationTokenTakesPostOnly(t *testing.T) {
+	_, client, _ := startTestProxy(t, defaultFleetConfig())
+	const tokenURL = "https://api.github.com/app/installations/1/access_tokens"
+	for method, want := range map[string]int{
+		http.MethodPost:   http.StatusCreated,
+		http.MethodGet:    http.StatusMethodNotAllowed,
+		http.MethodDelete: http.StatusMethodNotAllowed,
+	} {
+		req, err := http.NewRequest(method, tokenURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if got := status(t, resp, err); got != want {
+			t.Errorf("%s: status %d, want %d", method, got, want)
 		}
 	}
 }

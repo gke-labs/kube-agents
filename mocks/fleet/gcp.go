@@ -36,6 +36,8 @@ const (
 	loggingHost              = "logging.googleapis.com"
 	oauth2Host               = "oauth2.googleapis.com"
 	stsHost                  = "sts.googleapis.com"
+	oauth2TokenPath          = "/token"
+	stsTokenPath             = "/v1/token"
 	containerPathMinParts    = 6
 	containerPathGetParts    = 7
 	containerPathPoolsParts  = 8
@@ -159,8 +161,8 @@ func (g *GCPHandler) writeJSON(w http.ResponseWriter, code int, body any) {
 }
 
 // refuseWrite answers 405 for a request that is not a read, and reports
-// whether it did. The Container, Compute, Resource Manager and observability
-// stubs model reads only; a 200 and a read body for a write would be a
+// whether it did. The Container, Compute, Resource Manager, observability and
+// Pub/Sub stubs call it for a write they do not model; a 200 and a read body for a write would be a
 // cluster the caller believes it deleted or a log entry it believes it wrote.
 func refuseWrite(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
@@ -500,9 +502,10 @@ func (g *GCPHandler) ServePubSub(w http.ResponseWriter, r *http.Request) {
 	// which the API takes as POST, and the read of a subscription. Any other
 	// method on those, and any other write (publish, create, delete), is
 	// refused, as the other Google Cloud stubs refuse a write.
-	isAction := strings.HasSuffix(r.URL.Path, pubsubAckSuffix) ||
-		strings.HasSuffix(r.URL.Path, pubsubModifyAckSuffix) ||
-		strings.HasSuffix(r.URL.Path, pubsubPullSuffix)
+	isAction := strings.Contains(r.URL.Path, pubsubSubscriptionsPath) &&
+		(strings.HasSuffix(r.URL.Path, pubsubAckSuffix) ||
+			strings.HasSuffix(r.URL.Path, pubsubModifyAckSuffix) ||
+			strings.HasSuffix(r.URL.Path, pubsubPullSuffix))
 	if isAction && r.Method != http.MethodPost {
 		http.Error(w, methodNotAllowedMessage, http.StatusMethodNotAllowed)
 		return
@@ -527,7 +530,7 @@ func (g *GCPHandler) ServePubSub(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if !strings.HasSuffix(r.URL.Path, pubsubPullSuffix) {
+	if !isAction || !strings.HasSuffix(r.URL.Path, pubsubPullSuffix) {
 		http.NotFound(w, r)
 		return
 	}
@@ -685,8 +688,13 @@ func (g *GCPHandler) ServeObservability(w http.ResponseWriter, r *http.Request) 
 }
 
 func (g *GCPHandler) ServeTokenEndpoint(w http.ResponseWriter, r *http.Request) {
-	// A token exchange is a POST. A token body for a DELETE or a GET would
-	// read as a revoke that worked or a page that is a credential.
+	// Only the two token exchange paths are served: a token body for
+	// /revoke or /tokeninfo would read as a revoke that worked.
+	if r.URL.Path != oauth2TokenPath && r.URL.Path != stsTokenPath {
+		http.NotFound(w, r)
+		return
+	}
+	// A token exchange is a POST.
 	if r.Method != http.MethodPost {
 		http.Error(w, methodNotAllowedMessage, http.StatusMethodNotAllowed)
 		return

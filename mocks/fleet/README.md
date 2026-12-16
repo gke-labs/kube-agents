@@ -55,28 +55,30 @@ The admin port has no authentication. Do not expose it outside the test namespac
 | `POST /admin/expire`        | Ends every open watch with a `410` status event.                                                                  |
 | `POST /admin/inject-events` | Adds watch events to each cluster a request has already reached.                                                  |
 | `GET /admin/stats`          | Returns the request counters as JSON.                                                                             |
-| `GET /metrics`              | Returns six series in the Prometheus text format.                                                                 |
+| `GET /metrics`              | Returns a subset of those counters, and two gauges, in the Prometheus text format.                                |
 | `GET /healthz`              | Answers `200` when the process is up.                                                                             |
 | `GET /computeMetadata/…`    | Serves the GCE metadata paths, for a client that sets `GCE_METADATA_HOST` to the admin address.                   |
 
 ## Limits
 
-The mock models reads, and refuses a write it does not model with `405`:
+The mock models reads. These stubs refuse a write they do not model with `405`:
 
 - Google Cloud: every write. Pub/Sub takes the three subscriber calls (`:pull`, `:acknowledge`,
   `:modifyAckDeadline`) as `POST`, and the token endpoints take `POST`.
 - GitHub: every write under `/repos/` except `/repos/{owner}/{repo}/labels`. A label write
-  answers with success but the stub does not keep the label.
+  answers with success but the stub does not keep the label. Outside `/repos/` the stub does not
+  check the method, except that an installation token takes `POST`.
 - GraphQL answers the query for the login of the `viewer` and refuses any other document with
   `400`.
 
-The Compute, Resource Manager, Monitoring and Logging stubs answer `200` with a fixed body for any
-path they are read on, so a read they do not model does not fail. On the cluster list of the
-Container API, the field mask `clusters` returns empty objects; name the fields
-(`clusters(name,location)`). The tunnel offers HTTP/1.1, so a gRPC client cannot connect.
+The Compute, Resource Manager, Monitoring and Logging stubs answer `200` for any path they are read
+on, with a body that does not depend on the resource the path names, so a read they do not model
+does not fail. On the cluster list of the Container API, the field mask `clusters` returns empty
+objects; name the fields (`clusters(name,location)`). The tunnel offers HTTP/1.1, so a gRPC client
+cannot connect.
 
-The three APIs do not share one identity for a cluster. The Container API does not check the project in
-the path, and the objects a cluster serves carry the generator's own project and region. A pull
+The three APIs do not share one identity for a cluster. The Container API does not check the project
+in the path, and the objects a cluster serves carry the generator's own project and region. A pull
 request has different text on `/issues/N` and `/pulls/N`, and search matches the issue text.
 
 ## Test it

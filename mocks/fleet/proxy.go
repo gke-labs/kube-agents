@@ -41,6 +41,8 @@ const (
 	missingAuthMessage       = "mock-egress-proxy: missing Authorization header"
 	methodNotAllowedMessage  = "method not allowed"
 	hijackUnsupportedMessage = "hijacking not supported"
+	injectCountParam         = "count"
+	injectCountMessage       = "invalid count: must be a positive number"
 	leafCertFailedMessage    = "mock-egress-proxy: cannot mint a certificate for this host"
 	connectHandshakeTimeout  = 10 * time.Second
 	adminConfigPath          = "/admin/config"
@@ -388,7 +390,7 @@ func (p *EgressProxy) AdminHandler() http.Handler {
 			// field turns that chaos off. The --profile baseline is replaced
 			// too. Only --require-auth survives, which the store pins.
 			next := defaultFleetConfig()
-			if err := decodeFleetConfig(r.Body, &next); err != nil {
+			if err := decodeJSONObject(r.Body, &next); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
@@ -423,18 +425,27 @@ func (p *EgressProxy) AdminHandler() http.Handler {
 		var reqBody struct {
 			PerCluster int `json:"per_cluster"`
 		}
-		// An empty body means one event per cluster. A body that does not
-		// decode is refused: a typo would otherwise inject the wrong load.
-		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil && !errors.Is(err, io.EOF) {
+		// An empty body means one event per cluster. A body that is not one
+		// JSON object with this key, or a count that is not a positive
+		// number, is refused: a typo would otherwise inject the wrong load.
+		if err := decodeJSONObject(r.Body, &reqBody); err != nil && !errors.Is(err, io.EOF) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if reqBody.PerCluster > 0 {
+		rawCount := r.URL.Query().Get(injectCountParam)
+		switch {
+		case reqBody.PerCluster < 0:
+			http.Error(w, injectCountMessage, http.StatusBadRequest)
+			return
+		case reqBody.PerCluster > 0:
 			perCluster = reqBody.PerCluster
-		} else if raw := r.URL.Query().Get("count"); raw != "" {
-			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-				perCluster = n
+		case rawCount != "":
+			n, err := strconv.Atoi(rawCount)
+			if err != nil || n < 1 {
+				http.Error(w, injectCountMessage, http.StatusBadRequest)
+				return
 			}
+			perCluster = n
 		}
 		n := p.farm.InjectEvents(perCluster)
 		w.Header().Set("Content-Type", contentTypeJSON)

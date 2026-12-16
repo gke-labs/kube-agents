@@ -61,6 +61,9 @@ const (
 	defaultRetryAfterSeconds  = 5
 	defaultPubSubBatchBytes   = 65536
 	defaultPubSubNoiseRatio   = 0.25
+	trailingJSONMessage       = "invalid body: data after the JSON object"
+	notJSONObjectMessage      = "invalid body: must be a JSON object"
+	jsonObjectOpen            = '{'
 )
 
 // FleetConfig holds the fleet shape, the GitHub history per repository and
@@ -196,25 +199,24 @@ func validateFleetConfig(cfg FleetConfig) error {
 	return nil
 }
 
-// decodeFleetConfig reads one JSON object over cfg. It refuses a value that
-// is not an object (a null would apply the defaults), a key it does not know
-// and anything after the object.
-func decodeFleetConfig(r io.Reader, cfg *FleetConfig) error {
+// decodeJSONObject reads one JSON object from r over into. It refuses a value
+// that is not an object (a null would leave into as it was), a key into does
+// not have and anything after the object.
+func decodeJSONObject(r io.Reader, into any) error {
 	dec := json.NewDecoder(r)
-	dec.DisallowUnknownFields()
 	var raw json.RawMessage
 	if err := dec.Decode(&raw); err != nil {
 		return err
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return errors.New("invalid config: data after the JSON object")
+		return errors.New(trailingJSONMessage)
 	}
-	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
-		return errors.New("invalid config: must be a JSON object")
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != jsonObjectOpen {
+		return errors.New(notJSONObjectMessage)
 	}
 	obj := json.NewDecoder(bytes.NewReader(raw))
 	obj.DisallowUnknownFields()
-	return obj.Decode(cfg)
+	return obj.Decode(into)
 }
 
 func loadFleetConfig(path string) (FleetConfig, error) {
@@ -228,7 +230,7 @@ func loadFleetConfig(path string) (FleetConfig, error) {
 	if err != nil {
 		return cfg, err
 	}
-	if err := decodeFleetConfig(bytes.NewReader(raw), &cfg); err != nil {
+	if err := decodeJSONObject(bytes.NewReader(raw), &cfg); err != nil {
 		return cfg, err
 	}
 	if err := validateFleetConfig(cfg); err != nil {

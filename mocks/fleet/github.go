@@ -207,6 +207,12 @@ func (gh *GitHubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	case len(parts) == githubInstallPartsLen && parts[0] == "app" && parts[1] == "installations" && parts[3] == "access_tokens":
+		// Minting an installation token is a POST, as the Google token
+		// exchange is.
+		if r.Method != http.MethodPost {
+			http.Error(w, methodNotAllowedMessage, http.StatusMethodNotAllowed)
+			return
+		}
 		gh.writeJSON(w, http.StatusCreated, map[string]any{
 			"token":      githubSyntheticInstallValue,
 			"expires_at": time.Now().Add(githubTokenTTL).UTC().Format(time.RFC3339),
