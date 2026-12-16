@@ -70,7 +70,7 @@ ZIP_MAGIC = b"PK\x03\x04"
 TAR_READ_ANY_MODE = "r:*"
 API_CATEGORY = "api"
 YAML_FIELD_INDENT = 2
-YAML_NESTED_LIST_INDENT = 4
+YAML_BLOCK_SCALAR_MARKERS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
 
 COLLECTED_NAME = re.compile(
     r"^((un)?licen[cs]e|copying|copyright|notice|authors|patents)",
@@ -129,8 +129,11 @@ FORBIDDEN_LICENSE_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Categories in bazel/deps.yaml that describe build/test-only dependencies not
-# linked into the shipped Envoy binary.
+# Categories in bazel/deps.yaml that mark build/toolchain/test-only dependencies
+# not linked into the shipped Envoy binary. Envoy's deps.yaml tags build
+# toolchains and Bazel rulesets (e.g. rules_cc, toolchains_llvm, fips_clang_*)
+# with `build` alongside the component categories they compile (`dataplane_core`,
+# `controlplane`), so any entry carrying a category in this set is excluded.
 NON_RUNTIME_CATEGORIES = frozenset({"build", "test_only"})
 
 # Dependencies declared in bazel/deps.yaml or api/bazel/deps.yaml that are NOT
@@ -260,40 +263,86 @@ def fetch_verified_archive(urls: list[str], expected_sha256: str) -> tuple[str, 
     raise NoticesError(f"all URLs failed for sha256={expected_sha256}: {'; '.join(errors)}")
 
 
+def strip_yaml_inline_comment(line: str) -> str:
+    """Strip an unquoted YAML `#` comment while preserving `#` inside quotes."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx]
+    return line
+
+
 def parse_simple_deps_yaml(text: str) -> dict[str, dict]:
-    """Parse Envoy's 2-level bazel/deps.yaml using stdlib only."""
+    """Parse Envoy's 2-level bazel/deps.yaml using stdlib only, failing closed on unsupported YAML."""
     deps: dict[str, dict] = {}
     current_key: str | None = None
     current_list_key: str | None = None
-    for raw in text.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
+    current_block_key: str | None = None
+    for line_no, raw in enumerate(text.splitlines(), start=1):
+        if current_key is not None and current_block_key is not None:
+            if not raw.strip():
+                continue
+            block_indent = len(raw) - len(raw.lstrip(" "))
+            if block_indent > YAML_FIELD_INDENT:
+                existing = deps[current_key][current_block_key]
+                deps[current_key][current_block_key] = f"{existing}\n{raw.strip()}" if existing else raw.strip()
+                continue
+            current_block_key = None
+        cleaned = strip_yaml_inline_comment(raw)
+        if not cleaned.strip():
             continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        stripped = raw.strip()
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        stripped = cleaned.strip()
         if indent == 0 and stripped.endswith(":"):
             current_key = stripped[:-1].strip()
+            if not current_key:
+                raise NoticesError(f"empty top-level key in deps.yaml at line {line_no}")
             deps[current_key] = {}
             current_list_key = None
-        elif current_key is not None and indent == YAML_FIELD_INDENT:
-            if stripped.startswith("- ") and current_list_key is not None:
-                deps[current_key][current_list_key].append(stripped[2:].strip().strip("\"'"))
-            elif ":" in stripped:
-                field, _, val = stripped.partition(":")
-                field = field.strip()
-                val = val.strip()
-                if not val:
-                    deps[current_key][field] = []
-                    current_list_key = field
-                else:
-                    deps[current_key][field] = val.strip("\"'")
-                    current_list_key = None
-        elif (
-            current_key is not None
-            and indent >= YAML_NESTED_LIST_INDENT
-            and stripped.startswith("- ")
-            and current_list_key is not None
-        ):
-            deps[current_key][current_list_key].append(stripped[2:].strip().strip("\"'"))
+        elif current_key is not None and indent >= YAML_FIELD_INDENT and stripped.startswith("- "):
+            if current_list_key is None:
+                raise NoticesError(f"unexpected list item in deps.yaml at line {line_no}: {raw!r}")
+            item = stripped[2:].strip()
+            if item.startswith(("[", "{")):
+                raise NoticesError(f"unsupported YAML flow collection in deps.yaml at line {line_no}: {raw!r}")
+            deps[current_key][current_list_key].append(item.strip("\"'"))
+        elif current_key is not None and indent == YAML_FIELD_INDENT and ":" in stripped:
+            field, _, val = stripped.partition(":")
+            field = field.strip()
+            val = val.strip()
+            if not val:
+                deps[current_key][field] = []
+                current_list_key = field
+            elif val in YAML_BLOCK_SCALAR_MARKERS:
+                deps[current_key][field] = ""
+                current_list_key = None
+                current_block_key = field
+            elif val.startswith(("[", "{")):
+                raise NoticesError(f"unsupported YAML flow collection in deps.yaml at line {line_no}: {raw!r}")
+            else:
+                deps[current_key][field] = val.strip("\"'")
+                current_list_key = None
+        else:
+            raise NoticesError(f"unrecognized YAML syntax in deps.yaml at line {line_no}: {raw!r}")
     return deps
 
 

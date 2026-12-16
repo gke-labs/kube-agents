@@ -37,7 +37,7 @@ readonly CLASS_PERMISSIVE=permissive
 readonly CLASS_UNVERIFIED=unverified
 readonly DISALLOWED_TEXT_RE='gnu (afferro |affero |lesser |library )?general public license|common development and distribution license|eclipse public license|server side public license|european union public licence|business source license|elastic license|commons clause|creative commons attribution-noncommercial'
 readonly PROPRIETARY_OR_NEGATED_RE='not in the public domain|commercial use prohibited|all other code is proprietary|proprietary|confidential'
-readonly VERIFIED_PERMISSIVE_CLAUSE_RE='licensed under the apache license, version 2\\.0|permission is hereby granted, free of charge|redistribution and use in source and binary forms|permission to use, copy, modify, and(/or)? distribute|this is free and unencumbered software released into the public domain|boost software license - version 1\\.0|cc0 1\\.0 universal'
+readonly VERIFIED_PERMISSIVE_CLAUSE_RE='apache license,?[[:space:]]+version 2\\.0|permission is hereby granted, free of charge|redistribution and use in source and binary forms|permission to use, copy, modify, and(/or)? distribute|this is free and unencumbered software released into the public domain|boost software license - version 1\\.0|cc0 1\\.0 universal'
 readonly GREP_NO_MATCH=1
 readonly SOURCE_PAGE='https://gke-labs.github.io/kube-agents/reference/third-party-software/'
 readonly DIR_MODE=0755
@@ -145,68 +145,25 @@ classify_unknown_file() {
       gsub(/\r/, "", line)
       trimmed = line
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed)
-      if (trimmed == "") {
-        in_sec_112 = 0
+      if (trimmed == "" || trimmed ~ /^[-=*_]+$/) {
         next
       }
-      if (pending_mpl_ver) {
-        if (trimmed ~ /^(version|v\.?)[[:space:]]*2\.0([^0-9]|$)/) {
-          mpl2_found = 1
-        } else {
-          mpl_non2_found = 1
-        }
-        pending_mpl_ver = 0
-      }
-      if (pending_apache_ver) {
-        if (trimmed ~ /^version[[:space:]]+2\.0([^0-9]|$)/) {
-          perm_found = 1
-        }
-        pending_apache_ver = 0
-      }
-      if (trimmed ~ /^1\.12\.[[:space:]]*"?secondary license"?[[:space:]]+means/) {
-        in_sec_112 = 1
-      }
-      if (line ~ /mozilla public license/) {
-        if (line ~ /mozilla public license[[:space:]]*,?[[:space:]]*(v\.?[[:space:]]*|version[[:space:]]*)?2\.0([^0-9]|$)/) {
-          mpl2_found = 1
-        } else if (line ~ /mozilla public license[[:space:]]*,?[[:space:]]*(v\.?[[:space:]]*|version[[:space:]]*)[0-9]/ && line !~ /2\.0/) {
-          mpl_non2_found = 1
-        } else {
-          pending_mpl_ver = 1
-        }
-      }
-      if (line ~ /apache license/) {
-        if (line ~ /apache license[[:space:]]*,?[[:space:]]*version[[:space:]]+2\.0([^0-9]|$)/) {
-          perm_found = 1
-        } else if (trimmed ~ /^apache license$/) {
-          pending_apache_ver = 1
-        }
-      }
-      if (line ~ neg_re) {
-        neg_found = 1
-      }
-      if (line ~ disallowed_re) {
-        if (in_sec_112) {
-          disallowed_in_112 = 1
-        } else {
-          disallowed_outside_112 = 1
-        }
-      }
-      if (line ~ perm_re) {
-        perm_found = 1
-      }
+      text = (text == "" ? trimmed : text " " trimmed)
     }
     END {
-      if (pending_mpl_ver) {
-        mpl_non2_found = 1
+      gsub(/[[:space:]]+/, " ", text)
+      mpl_scan = text
+      mpl2_count = gsub(/mozilla public license(,?[[:space:]]+\(?(version[[:space:]]+|v\.?[[:space:]]*)?)2\.0\)?([^0-9]|$)/, " ", mpl_scan)
+      mpl_non2 = (mpl_scan ~ /mozilla public license/)
+      scan_text = text
+      if (mpl2_count > 0 && !mpl_non2) {
+        gsub(/1\.12\.[[:space:]]*"?secondary license"?[[:space:]]+means either the gnu general public license, version 2\.0, the gnu lesser general public license, version 2\.1, the gnu affero general public license, version 3\.0, or any later versions of those licenses\./, " ", scan_text)
       }
-      if (disallowed_outside_112 || mpl_non2_found || neg_found) {
+      if (mpl_non2 || (scan_text ~ disallowed_re) || (text ~ neg_re)) {
         print cls_disallowed
-      } else if (disallowed_in_112 && !mpl2_found) {
-        print cls_disallowed
-      } else if (mpl2_found) {
+      } else if (mpl2_count > 0) {
         print cls_mpl2
-      } else if (perm_found) {
+      } else if (text ~ perm_re) {
         print cls_perm
       } else {
         print cls_unverified

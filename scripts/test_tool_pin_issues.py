@@ -58,6 +58,7 @@ ARG OPENTOFU_MODULE_SUM={OLD_MODULE_SUM}
 """
 DOCKER_TEXT = f"""FROM base
 ARG GH_VERSION=2.106.0
+ARG GH_MODULE_SUM={OLD_MODULE_SUM}
 ARG GH_SHA256_AMD64={"1" * 64}
 ARG GH_SHA256_ARM64={"2" * 64}
 RUN gh version
@@ -74,14 +75,16 @@ Exactly these lines of `deploy/docker/Dockerfile`:
 
 ```diff
 -ARG GH_VERSION=2.106.0
+-ARG GH_MODULE_SUM={OLD_MODULE_SUM}
 -ARG GH_SHA256_AMD64={"1" * 64}
 -ARG GH_SHA256_ARM64={"2" * 64}
 +ARG GH_VERSION=2.106.1
++ARG GH_MODULE_SUM={NEW_MODULE_SUM}
 +ARG GH_SHA256_AMD64={"a" * 64}
 +ARG GH_SHA256_ARM64={"b" * 64}
 ```
 
-Where the values come from: the release `v2.106.1` of `cli/cli`, published on 2026-11-20. The sum of each arch is the sha256 of `gh_2.106.1_linux_<arch>.deb` in `gh_2.106.1_checksums.txt` of that release. `2.106.1` is a patch release on the line of the pin.
+Where the values come from: the release `v2.106.1` of `cli/cli`, published on 2026-11-20. The sum of each arch is the sha256 of `gh_2.106.1_linux_<arch>.deb` in `gh_2.106.1_checksums.txt` of that release. `GH_MODULE_SUM` is the sum of the Go module `github.com/cli/cli/v2` at `v2.106.1`: the `h1:` hash of its `go.sum` line, computed from the zip file of the Go module proxy and present in the answer of the Go checksum database. `2.106.1` is a patch release on the line of the pin.
 
 ## Done when
 
@@ -121,7 +124,11 @@ def row(name, version=None, failed=False, license_sha256=OLD_LICENSE, published=
     move = None
     if version:
         t = tool(name)
-        sums = {report.MODULE_KEY: NEW_MODULE_SUM} if report.MODULE_KEY in t else NEW_SHA256
+        sums = {}
+        if report.MODULE_KEY in t:
+            sums[report.MODULE_KEY] = NEW_MODULE_SUM
+        if report.FILE_KEY in t:
+            sums.update(NEW_SHA256)
         values = report.pin_values(t, version, sums, license_sha256 if report.license_arg(t) else None)
         move = {"version": version, "values": values, "published": published}
     return {"tool": name, "move": move, "not_checked": ["releases: OSError: <b>busy</b>"] if failed else []}
@@ -360,8 +367,14 @@ class RowTest(IssuesCase):
         (issue,) = self.github.issues
         number = issue["number"]
         self.github.calls.clear()
-        # A merge moved the three lines of the issue. The report finds nothing that can move.
-        self.set_pins(DOCKER, GH_VERSION="2.106.1", GH_SHA256_AMD64="a" * 64, GH_SHA256_ARM64="b" * 64)
+        # A merge moved the four lines of the issue. The report finds nothing that can move.
+        self.set_pins(
+            DOCKER,
+            GH_VERSION="2.106.1",
+            GH_MODULE_SUM=NEW_MODULE_SUM,
+            GH_SHA256_AMD64="a" * 64,
+            GH_SHA256_ARM64="b" * 64,
+        )
         code, out, _ = self.run_issues(self.data())
         self.assertEqual(code, 0)
         self.assertEqual(self.github.writes(), [("POST", f"/issues/{number}/comments"), ("PATCH", f"/issues/{number}")])
@@ -720,7 +733,7 @@ class GuardTest(IssuesCase):
     def test_an_old_value_that_is_not_the_pin_of_the_checkout_writes_nothing(self):
         # The sum of the data agrees, and one old value of a tool does not.
         data = json.loads(self.data(self.gh))
-        data["tools"][0]["args"][1]["old"] = "3" * 64
+        data["tools"][0]["args"][2]["old"] = "3" * 64
         self.assert_nothing_written(json.dumps(data), "gh: the old value of GH_SHA256_AMD64 is not the pin of this checkout")
 
     def test_a_checkout_without_a_pin_line_writes_nothing(self):
@@ -803,7 +816,7 @@ class GuardTest(IssuesCase):
 
         def with_license(new):
             """The data with another new sum of the license text, and the words that name that line."""
-            return changed(args=arg(3, new=new), source=report.source_words(gh, "2.106.1", PUBLISHED, True))
+            return changed(args=arg(4, new=new), source=report.source_words(gh, "2.106.1", PUBLISHED, True))
 
         def on_day(published):
             """The data with another publish day, and the words that this checkout makes from that day."""
@@ -856,15 +869,15 @@ class GuardTest(IssuesCase):
             "ARG lines in another order": (changed(args=record["args"][::-1]), arg_names),
             "an ARG name of no line": (changed(args=arg(1, name="GH_SHA256_S390X")), arg_names),
             "an old version of another value": (changed(args=arg(0, old="2.105.0")), "gh: the old value of GH_VERSION is not the pin of this checkout"),
-            "an old sum of another value": (changed(args=arg(2, old="3" * 64)), "gh: the old value of GH_SHA256_ARM64 is not the pin of this checkout"),
+            "an old sum of another value": (changed(args=arg(3, old="3" * 64)), "gh: the old value of GH_SHA256_ARM64 is not the pin of this checkout"),
             "a new version with markup": (to_version("2.106.1 [x](https://example.com)"), version_form),
             "a new version with a line end": (to_version("2.106.1\n"), version_form),
             "a new version with a leading zero": (to_version("2.106.01"), version_form),
             "a new version with a letter": (to_version("2.106.1a"), version_form),
             "a new version that is a number": (changed(args=arg(0, new=2)), version_form),
-            "a new sum with an upper-case letter": (changed(args=arg(1, new="A" * 64)), "gh: the new value of GH_SHA256_AMD64 does not have its form"),
-            "a new sum that is short": (changed(args=arg(2, new="a" * 63)), "gh: the new value of GH_SHA256_ARM64 does not have its form"),
-            "a new sum of the form of a module sum": (changed(args=arg(1, new=NEW_MODULE_SUM)), "gh: the new value of GH_SHA256_AMD64 does not have its form"),
+            "a new sum with an upper-case letter": (changed(args=arg(2, new="A" * 64)), "gh: the new value of GH_SHA256_AMD64 does not have its form"),
+            "a new sum that is short": (changed(args=arg(3, new="a" * 63)), "gh: the new value of GH_SHA256_ARM64 does not have its form"),
+            "a new sum of the form of a module sum": (changed(args=arg(2, new=NEW_MODULE_SUM)), "gh: the new value of GH_SHA256_AMD64 does not have its form"),
             "a new license sum with a line end": (with_license("c" * 64 + "\n"), "gh: the new value of GH_LICENSE_SHA256 does not have its form"),
             "a new license sum that is no text": (with_license(None), "gh: the new value of GH_LICENSE_SHA256 does not have its form"),
             # The version, the tag and the words say 2.106.2, and the version line says 2.106.1.

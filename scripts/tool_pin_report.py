@@ -277,15 +277,16 @@ def in_patch(tool):
 
 
 def sum_keys(tool):
-    """The keys of the sums of a tool: each arch when it downloads release files,
-    MODULE_KEY when it pins a Go module, or both (gh). Empty for a bump by hand."""
+    """The keys of the sums of a tool: MODULE_KEY when it pins a Go module,
+    each arch when it downloads release files, or both (gh, in Dockerfile order).
+    Empty for a bump by hand."""
     if not in_patch(tool):
         return ()
     keys = []
-    if FILE_KEY in tool:
-        keys.extend(ARCHES)
     if MODULE_KEY in tool:
         keys.append(MODULE_KEY)
+    if FILE_KEY in tool:
+        keys.extend(ARCHES)
     return tuple(keys)
 
 
@@ -295,10 +296,10 @@ def arg_names(tool):
     if not in_patch(tool):
         return version, []
     names = []
-    if FILE_KEY in tool:
-        names.extend(SHA256_ARG.format(arg=tool["arg"], arch=arch.upper()) for arch in ARCHES)
     if MODULE_KEY in tool:
         names.append(MODULE_SUM_ARG.format(arg=tool["arg"]))
+    if FILE_KEY in tool:
+        names.extend(SHA256_ARG.format(arg=tool["arg"], arch=arch.upper()) for arch in ARCHES)
     return version, names
 
 

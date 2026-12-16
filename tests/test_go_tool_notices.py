@@ -12,6 +12,7 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "hack" / "licenses" / "go_tool_notices.sh"
 VENDORED_MPL2_TEXT = REPO_ROOT / "hack" / "licenses" / "texts" / "priority-queue" / "MPL-2.0.txt"
+MOZILLA_70COL_MPL2_SOURCE = REPO_ROOT / "hack" / "licenses" / "envoy" / "third_party" / "com_github_grpc_grpc" / "LICENSE"
 
 
 def write_executable(path: pathlib.Path, content: str) -> None:
@@ -239,6 +240,11 @@ cat "{report_file}"
                 "MPL-2.0 with appended GPL-3.0",
                 VENDORED_MPL2_TEXT.read_text(encoding="utf-8") + "\n\nGNU GENERAL PUBLIC LICENSE\nVersion 3\n",
             ),
+            (
+                "single-spaced MPL-2.0 with no blank lines and appended GPL-3.0",
+                "\n".join(line for line in VENDORED_MPL2_TEXT.read_text(encoding="utf-8").splitlines() if line.strip())
+                + "\nGNU GENERAL PUBLIC LICENSE\nVersion 3\n",
+            ),
         ):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
                 tmp = pathlib.Path(td)
@@ -254,21 +260,30 @@ cat "{report_file}"
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn("disallowed license text", res.stderr)
 
-        # Unknown module with the real full vendored MPL-2.0 text (including §1.12 Secondary Licenses)
-        # succeeds and bundles its verified zip.
-        with tempfile.TemporaryDirectory() as td:
-            tmp = pathlib.Path(td)
-            mpl20_dir = tmp / "mods" / "mpl20"
-            mpl20_dir.mkdir(parents=True)
-            (mpl20_dir / "LICENSE").write_text(VENDORED_MPL2_TEXT.read_text(encoding="utf-8"), encoding="utf-8")
-            res, _, out_src = self.run_script(
-                tmp,
-                deps_lines=[f"example.com/mpl20\texample.com/mpl20\tv1.0.0\t{mpl20_dir}\t{mpl20_dir}"],
-                report_lines=["example.com/mpl20,Unknown,Unknown"],
-                zip_files={"example.com/mpl20/@v/v1.0.0.zip": b"PK\x03\x04fakezip"},
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertTrue((out_src / "example.com-mpl20-v1.0.0.zip").is_file())
+        # Unknown module with real full MPL-2.0 texts (SPDX layout, Mozilla 70-column
+        # plain-text layout, underlined heading, and parenthesized Version 2.0) succeeds
+        # and bundles its verified zip.
+        grpc_license = MOZILLA_70COL_MPL2_SOURCE.read_text(encoding="utf-8")
+        mozilla_70col_mpl2 = grpc_license[grpc_license.index("Mozilla Public License Version 2.0") :]
+        for label, mpl_text in (
+            ("SPDX MPL-2.0", VENDORED_MPL2_TEXT.read_text(encoding="utf-8")),
+            ("Mozilla 70-col plain-text MPL-2.0", mozilla_70col_mpl2),
+            ("underlined MPL-2.0 heading", "Mozilla Public License\n======================\nVersion 2.0\n"),
+            ("parenthesized MPL-2.0 heading", "Mozilla Public License\n(Version 2.0)\n"),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                tmp = pathlib.Path(td)
+                mpl20_dir = tmp / "mods" / "mpl20"
+                mpl20_dir.mkdir(parents=True)
+                (mpl20_dir / "LICENSE").write_text(mpl_text, encoding="utf-8")
+                res, _, out_src = self.run_script(
+                    tmp,
+                    deps_lines=[f"example.com/mpl20\texample.com/mpl20\tv1.0.0\t{mpl20_dir}\t{mpl20_dir}"],
+                    report_lines=["example.com/mpl20,Unknown,Unknown"],
+                    zip_files={"example.com/mpl20/@v/v1.0.0.zip": b"PK\x03\x04fakezip"},
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue((out_src / "example.com-mpl20-v1.0.0.zip").is_file())
 
     def test_fails_when_module_missing_license_text(self):
         with tempfile.TemporaryDirectory() as td:

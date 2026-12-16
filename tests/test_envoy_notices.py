@@ -314,16 +314,30 @@ class EnvoyNoticesTest(unittest.TestCase):
     def test_parsers(self):
         parsed = envoy_notices.parse_simple_deps_yaml(
             """
-abseil_cpp:
-  project_name: "Abseil"
-  use_category:
-  - dataplane_core
-  - controlplane
-  license: "Apache-2.0"
+abseil_cpp: # trailing comment on top-level key
+  project_name: "Abseil # keep hash inside quotes"
+  project_desc: |
+    Line one # keep literal hash
+    Line two
+  use_category: # trailing comment on list header
+   - dataplane_core # 3-space indented list item with comment
+    - controlplane
+  license: "Apache-2.0" # trailing comment on scalar
 """
         )
+        self.assertEqual(parsed["abseil_cpp"]["project_name"], "Abseil # keep hash inside quotes")
+        self.assertEqual(parsed["abseil_cpp"]["project_desc"], "Line one # keep literal hash\nLine two")
         self.assertEqual(parsed["abseil_cpp"]["license"], "Apache-2.0")
         self.assertEqual(parsed["abseil_cpp"]["use_category"], ["dataplane_core", "controlplane"])
+
+        for bad_name, bad_yaml in (
+            ("flow list", "demo:\n  use_category: [test_only]\n"),
+            ("flow map", "demo:\n  meta: {a: b}\n"),
+            ("unrecognized line", "demo:\n  not a valid key or list item\n"),
+            ("stray list item", "demo:\n  license: MIT\n  - stray\n"),
+        ):
+            with self.subTest(case=bad_name), self.assertRaises(envoy_notices.NoticesError):
+                envoy_notices.parse_simple_deps_yaml(bad_yaml)
 
         locs = envoy_notices.parse_repository_locations(
             """
