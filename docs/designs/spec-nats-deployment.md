@@ -670,7 +670,8 @@ Eleven KV buckets ride the same JetStream deployment:
 - `SCHEDULE_THREADS` - the thread each schedule posts into for one UTC day, keyed
   `<jobKey>.<YYYY-MM-DD>` in the home channel and, in a schedule's destination, the same
   with a digest of the platform and channel after it, so a gateway failover keeps posting
-  into the day's thread. The first post of a day claims the key with a create before it posts, so two
+  into the day's thread. The thread of an alert route's run is keyed `<jobKey>` alone, with
+  no date. The first post of a key claims it with a create before it posts, so two
   replicas overlapping on it open one thread. The gateway is its only reader and writer
   by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_THREADS` and no consumer verb.
   A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and
@@ -693,7 +694,8 @@ Eleven KV buckets ride the same JetStream deployment:
   but schedule), the same record `SCHEDULED_REPORTS` holds, keyed `<jobKey>.<taskID>`. It is
   a separate bucket because both are discard=new: a burst of event runs fills this one and
   refuses its own later records, never a schedule's; full, it keeps its oldest records until they
-  age out. The gateway is its only reader and
+  age out. The delivery record of an alert route's run with a chat delivery is kept here too,
+  and the gateway updates it in place. The gateway is its only reader and
   writer by grant, with STREAM.INFO, DIRECT.GET, and CONSUMER.CREATE and CONSUMER.DELETE on
   `KV_EVENT_REPORTS`, for the console's `#alerts` read. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
   Provision and seed hold CREATE and INFO on it for the info-then-add guard.
