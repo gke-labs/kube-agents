@@ -423,6 +423,28 @@ func redactGeneratedPublicKeys(containers []corev1.Container) {
 	}
 }
 
+// keyIDAnnotationRe is a key fingerprint annotation the rotation engine
+// writes on a key's Secret (kubeagents.x-k8s.io/<component>-active-id, and
+// -next-id and -previous-id during a rotation): the first 12 hex digits of
+// the SHA-256 of a generated public key, so different on every run.
+var keyIDAnnotationRe = regexp.MustCompile(`^kubeagents\.x-k8s\.io/[a-z0-9-]+-(active|next|previous)-id$`)
+
+var keyIDRe = regexp.MustCompile(`^[0-9a-f]{12}$`)
+
+// redactKeyIDAnnotations replaces each key fingerprint annotation's value
+// with a placeholder, asserting first that it is one.
+func redactKeyIDAnnotations(t *testing.T, secret *corev1.Secret) {
+	for key, value := range secret.Annotations {
+		if !keyIDAnnotationRe.MatchString(key) {
+			continue
+		}
+		if !keyIDRe.MatchString(value) {
+			t.Errorf("Secret %s annotation %s = %q, want 12 hex digits", secret.Name, key, value)
+		}
+		secret.Annotations[key] = generatedPlaceholder
+	}
+}
+
 // latchTimePlaceholder replaces the profile supervisor cutoff in golden
 // files.
 const latchTimePlaceholder = "<LATCH_TIME_PLUS_MARGIN_FOR_TESTS>"
@@ -494,6 +516,7 @@ func CleanAndMarshalResources(t *testing.T, resources []client.Object) string {
 				}
 				break
 			}
+			redactKeyIDAnnotations(t, obj)
 			// Next mode generates its bus credentials, keys and CA on first
 			// reconcile: random on every run, and key material either way.
 			// The golden pins which keys each Secret carries, not their values,
