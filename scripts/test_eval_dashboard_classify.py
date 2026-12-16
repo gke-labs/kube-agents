@@ -1326,7 +1326,7 @@ class StormTextParityTest(unittest.TestCase):
 
 
 class CaseSpanTest(unittest.TestCase):
-    """The scorer marks what a case wrote in a reason; the collector reads the marks into
+    """A producer marks what a case wrote in a reason; the collector reads the marks into
     `case_spans`, and the storm read skips those spans without parsing wording (#9885)."""
 
     O, C = "⟦", "⟧"
@@ -1396,7 +1396,8 @@ class CaseSpanTest(unittest.TestCase):
 
     def test_a_forged_close_cannot_uncover_a_cases_storm_wording(self):
         # A case's own list stays inside its span whatever the agent's text holds,
-        # since a close with no open encloses nothing and a case's text is escaped.
+        # since a close with no open encloses nothing (a producer escapes the marks in a
+        # case's own text, so the case cannot close its span early either).
         kind, _ = self.kind(f"{self.GRADED}reply {self.C} forged: required phrases absent from the report: {self.O}['rate-limit']{self.C}")
         self.assertEqual(kind, classify.REP_FAIL)
 
@@ -1414,7 +1415,7 @@ class CaseSpanTest(unittest.TestCase):
         kind, rep = self.kind(f"{self.GRADED}{self.O}chk{self.C}: rate{self.O}x{self.C}limit")
         self.assertEqual(rep["reason"], f"{self.GRADED}chk: ratexlimit")
         self.assertEqual(kind, classify.REP_FAIL)
-        self.assertEqual(self.st.storm_text(rep["reason"], rep["case_spans"]), f"{self.GRADED}'': ratecase-textlimit")
+        self.assertEqual(self.st.storm_text(rep["reason"], rep["case_spans"]), f"{self.GRADED}case-text: ratecase-textlimit")
         for pattern in classify.STORM_REASON_RE.pattern.split("|"):
             words = re.sub(r"\.\?", " ", pattern).split()
             if len(words) > 1:
@@ -1422,21 +1423,43 @@ class CaseSpanTest(unittest.TestCase):
                 self.assertIsNone(classify.STORM_REASON_RE.search(joined), joined)
 
     def test_spans_and_the_label_parsing_both_apply_to_a_regrade_of_an_old_run(self):
-        # A re-grade of a stored run marks the check names the scorer writes, while the
-        # verifier's text, stored before the marks, is unmarked: the label parsing still
-        # drops its list.
+        # A reason that marks its check names and not the list after them: the label
+        # parsing still drops the list.
         kind, rep = self.kind(f"{self.GRADED}{self.O}cap{self.C}: required phrases absent from the report: ['rate-limit']")
         self.assertIn("case_spans", rep)
         self.assertEqual(kind, classify.REP_FAIL)
 
     def test_overlapping_spans_are_merged_so_none_of_the_outer_one_leaks(self):
-        reason = f"{self.GRADED}cap: the report lacked the expected line: 'pool p saw http 429'"
+        # Replaced one by one on the original offsets, each inner span would grow the
+        # text and push the outer one's end short, leaving its tail, `rate limit'`, read.
+        reason = f"{self.GRADED}cap: the report lacked the expected line: 'pool p saw a rate limit'"
         a = reason.index("'pool")
         b = len(reason)
-        rep = {"result": "fail", "reason": reason, "case_spans": [[a, b], [a + 1, a + 2]]}
+        rep = {"result": "fail", "reason": reason, "case_spans": [[a, b], [a + 1, a + 2], [a + 3, a + 4]]}
         self.assertEqual(classify.rep_kind(rep), classify.REP_FAIL)
-        self.assertNotIn("429", self.st.storm_text(reason, rep["case_spans"]))
+        self.assertNotIn("rate", self.st.storm_text(reason, rep["case_spans"]))
         self.assertEqual(self.st.clip_spans([[5, 9], [0, 3], [2, 6], [12, 14]], 13), [[0, 9], [12, 13]])
+
+    def test_a_forged_open_cannot_hide_a_clause_boundary_from_the_label_parsing(self):
+        # A reason that marks the check names and not the stored list after them (a
+        # re-grade of an old run): the agent's stray open in an echoed headline pairs with
+        # the next name's close and swallows the clause boundary. The label parsing reads
+        # the reason as it stands, so the unmarked list is still dropped.
+        reason = (
+            f"{self.GRADED}{self.O}chk1{self.C}: the answer's headline 'headline foo{self.O}', 2 choice(s); "
+            f"{self.O}chk2{self.C}: required phrases absent from the report: ['rate-limit-per-minute']"
+        )
+        kind, _ = self.kind(reason)
+        self.assertEqual(kind, classify.REP_FAIL)
+
+    def test_a_run_of_opens_with_no_text_between_is_split_in_linear_time(self):
+        import time
+
+        for text in (self.O * 200000, self.O * 200000 + self.C, (self.O + self.C) * 100000):
+            started = time.monotonic()
+            clean, spans = self.st.split_marks(text)
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual((clean, spans), (text, []), "marks that enclose nothing stay as they are")
 
     def test_a_long_marked_line_is_split_in_linear_time(self):
         import time
