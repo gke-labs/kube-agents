@@ -113,7 +113,7 @@ Chat-ingress and front-door plugins run on the Planning Agent profile rather tha
 
 ## Behavioral shape
 
-`SOUL.md §6` makes the Platform Agent the fleet coordinator rather than a single-cluster runtime debugger. Live workload debugging on one cluster (crash loops, OOM kills, scheduling failures) is delegated to that cluster's read-only [Cluster Agent](/kube-agents/concepts/cluster-agents/) over the kanban board. Exceptions stay inline on the Platform Agent: clusters without a Cluster Agent yet, and installed platform-scoped `AgentPlugin` skills such as `gke-stockout-investigator`. Fleet-wide audits, cluster lifecycle, and the GitOps write path also stay with the Platform Agent.
+`SOUL.md §6` makes the Platform Agent the fleet coordinator rather than a single-cluster runtime debugger. Live workload debugging on one cluster (crash loops, OOM kills, scheduling failures) is delegated to that cluster's read-only [Cluster Agent](/kube-agents/concepts/cluster-agents/) over the kanban board. Exceptions stay inline on the Platform Agent: clusters without a Cluster Agent yet, installed platform-scoped `AgentPlugin` skills such as `gke-stockout-investigator`, and the AI/TPU/GPU accelerator symptoms the `gke-ai-troubleshooting-*` skills cover, which ship only on the Platform Agent. Fleet-wide audits, cluster lifecycle, and the GitOps write path also stay with the Platform Agent.
 
 During incident triage (`SOUL.md §7`), responses lead with the finding and action and stay under a 2,000-character prose target (well inside Google Chat's 4,000-character message limit). They translate Kubernetes status codes in parentheses beside the raw signal and use at most three `##` sections (`What's wrong`, `Why`, and `What to do`).
 

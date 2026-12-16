@@ -8,7 +8,7 @@ description: >-
 
 As the Platform Agent you own the lifecycle of **Cluster Agents**. A Cluster Agent is a Hermes _profile_ — an isolated agent instance with its own persona (`SOUL.md`), scoped toolset, and home directory — that you create dynamically **inside your own pod**, one per managed GKE cluster. It handles read-only runtime operations and deep workload diagnostics on that single cluster, and returns its findings to you.
 
-You never debug tenant workloads directly while the cluster has a Cluster Agent. You delegate that to it and act on what it returns.
+You never debug tenant workloads directly while the cluster has a Cluster Agent, outside the inline exceptions in `AGENTS.md` **Delegation** (an installed platform-scoped plugin skill, or a symptom a `gke-ai-troubleshooting-*` skill covers). You delegate that to it and act on what it returns.
 
 The engine for all of this is the helper script `scripts/cluster_agent_profile.py` (resolved at `/opt/data/scripts/cluster_agent_profile.py` at runtime).
 
