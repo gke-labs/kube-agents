@@ -1705,9 +1705,11 @@ DRIFT_BACKLOG_CAUSE_TEXT = {
         "touched only kube-agents' own objects while a Helm upgrade by the same principal was under way",
     ),
 }
-# The causes a chat digest leaves out: kube-agents' own upgrade writes, which
-# ask nothing of anyone. Their rows are still marked digested, listed by the
-# feed, and kept in the board card that an install with no chat route files.
+# The causes a chat digest leaves out: writes to kube-agents' own CRDs, with or
+# without an upgrade seen (a principal with fewer than three in the digest is
+# still carded), and writes to its own objects inside the principal's Helm
+# upgrade. Their rows are still marked digested, listed by the feed, and kept in
+# the board card that an install with no chat route files.
 DRIFT_BACKLOG_CHAT_QUIET_CAUSES = frozenset({DRIFT_CAUSE_CRD, DRIFT_CAUSE_UPGRADE})
 # The order the causes are listed in when a digest holds more than one: the
 # cause that needs a person first.
@@ -7954,10 +7956,9 @@ def _drift_backlog_digest_text(rows: Sequence[Dict[str, Any]]) -> str:
     if len(others) > DRIFT_BACKLOG_MAX_OBJECTS:
         objects += f", and {len(others) - DRIFT_BACKLOG_MAX_OBJECTS} more"
     including = f"Including: {objects}\n" if others else ""
-    upgrades = "".join(f"{line}\n" for line in _drift_upgrade_lines(rows, shown))
+    # No upgrade line: the rows it would explain are left out of chat (DRIFT_BACKLOG_CHAT_QUIET_CAUSES).
     return (
         f"{DRIFT_BACKLOG_EMOJI} **Drift backlog:** {summary}\n"
-        f"{upgrades}"
         f"By principal: {principals}\n"
         f"{including}"
         f"Recorded {rows[0]['created_at']} to {rows[-1]['created_at']} UTC. The full list is the "
