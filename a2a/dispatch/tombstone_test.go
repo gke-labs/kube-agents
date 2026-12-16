@@ -340,7 +340,7 @@ func TestLeasedPodsReadsTheTombstonesInOnePass(t *testing.T) {
 	}
 	// Count what the read sends rather than time it: one pass sends a handful
 	// of requests; a round trip per record sends one per tombstone.
-	maxRequests := uint64(tombstones / 10)
+	maxRequests := uint64(tombstones / 100)
 	before := conn.Conn().Stats().OutMsgs
 	start := time.Now()
 	pods, err := d.leasedPods(b.ctx, "tse", "read", 0)
