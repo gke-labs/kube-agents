@@ -565,6 +565,86 @@
         "DEC-2026-001",
         "DEC-2026-002"
       ]
+    },
+    {
+      "name": "evidence.rejected_proposals as a list decodes",
+      "files": {
+        "knowledge/lessons/LES-2026-003.md": "---\ntype: lesson\nid: LES-2026-003\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nevidence:\n  rejected_proposals:\n  - acme/gitops#340\n  pull_request: acme/gitops#350\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "LES-2026-003": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "evidence.rejected_proposals as text fails the decode",
+      "files": {
+        "knowledge/lessons/LES-2026-003.md": "---\ntype: lesson\nid: LES-2026-003\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nevidence:\n  rejected_proposals: none\n  pull_request: acme/gitops#350\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {}
+    },
+    {
+      "name": "an evidence field holding a number decodes as its text",
+      "files": {
+        "knowledge/lessons/LES-2026-003.md": "---\ntype: lesson\nid: LES-2026-003\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nevidence:\n  pull_request: 0\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "LES-2026-003": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "an external doc's id of . is no id, so its file name's id is claimed",
+      "files": {
+        "docs/adr/DEC-2026-005-notes.md": "---\nid: \".\"\n---\n# Notes\n",
+        "docs/decisions/0002-x.md": "---\ntype: decision\nid: DEC-2026-005\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {}
+    },
+    {
+      "name": "a record in a file named .md",
+      "files": {
+        "knowledge/decision/.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "a record file in CRLF",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\r\ntype: decision\r\nid: DEC-2026-001\r\ntitle: Pin the base image\r\nstatus: active\r\ndate: '2026-12-01'\r\nscope:\r\n  paths:\r\n  - apps/**\r\nsources:\r\n- type: pr\r\n  ref: acme/gitops#297\r\n---\r\n\r\nBody.\r\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "a lone CR after the opening fence",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\rtype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {}
+    },
+    {
+      "name": "a CRLF file whose frontmatter opens with a second fence",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\r\n---\r\ntype: decision\r\nid: DEC-2026-001\r\ntitle: Pin the base image\r\nstatus: active\r\ndate: '2026-12-01'\r\nscope:\r\n  paths:\r\n  - apps/**\r\nsources:\r\n- type: pr\r\n  ref: acme/gitops#297\r\n---\r\n\r\nBody.\r\n"
+      },
+      "indexed": {}
+    },
+    {
+      "name": "an evidence field holding a list fails the decode",
+      "files": {
+        "knowledge/lessons/LES-2026-003.md": "---\ntype: lesson\nid: LES-2026-003\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nevidence:\n  pull_request: [acme/gitops#350]\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {}
     }
   ]
 }

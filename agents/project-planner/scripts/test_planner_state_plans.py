@@ -36,6 +36,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "persona" / "skills" / "project-review" / "scripts" / "planner_state.py"
 PLAN_ROWS = HERE.parents[2] / "tests" / "data" / "plan_records.json"
+RECORD_SET_ROWS = HERE.parents[2] / "tests" / "data" / "project_record_set.json"
 
 _spec = importlib.util.spec_from_file_location("planner_state_plans", SCRIPT)
 ps = importlib.util.module_from_spec(_spec)
@@ -868,9 +869,18 @@ class AnIntentRootTheCuratorMaySpellOtherwise(unittest.TestCase):
             return ps.record_roots(ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60))
 
     def test_a_number_bool_or_null_word_is_uncertain(self):
-        for entry in ("1", "0x10", "1e3", "017", ".5", ".inf", "-1", "yes", "On", "true", "'null'"):
+        for entry in ("1", "0x10", "1e3", "017", ".5", "-1", "yes", "On", "true", "'null'"):
             with self.subTest(entry=entry):
                 self.assertEqual(self.roots(f"paths:\n- {entry}\n- docs\n"), (["docs"], True))
+        # .inf has no JSON form: the curator's decode fails and it reads knowledge.
+        self.assertEqual(self.roots("paths:\n- .inf\n- docs\n"), (["knowledge"], True))
+
+    def test_an_intent_file_the_two_readers_may_read_apart_is_uncertain(self):
+        for text in ("paths: [knowledge]\n<<: {paths: [records]}\n", "paths: [docs]\nweight: .inf\n",
+                     "paths: [docs]\nnotes: {~: a}\n", "paths: !!seq [docs]\n", "paths: [docs]\nnote: caf\ufffd\n"):
+            with self.subTest(text=text):
+                self.assertEqual(self.roots(text), (["knowledge"], True))
+        self.assertEqual(self.roots('paths: [docs]\nnote: "a ! and << in text"\n'), (["docs"], False))
 
     def test_plain_path_text_is_certain(self):
         for entry in ("docs", "docs/v2", "'docs'", "knowledge/decisions", ".kube-agents", "a1"):
@@ -1044,11 +1054,6 @@ class TheCommandLine(PlanCase):
         self.assertEqual(forge.calls, [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-RECORD_SET_ROWS = HERE.parents[2] / "tests" / "data" / "project_record_set.json"
 
 
 class TheRecordSetMatchesTheCuratorsIndex(unittest.TestCase):
@@ -1091,15 +1096,37 @@ class TheRecordSetMatchesTheCuratorsIndex(unittest.TestCase):
             self.assertEqual(ps.record_set(ps.Git(repo.root)).active("DEC-2026-001"), ps.GATE_UNKNOWN)
 
     def test_a_tree_that_may_not_fit_one_snapshot_is_unknown(self):
-        # Past the broker's bound the curator narrows the snapshot or fails, so nothing is told; every
-        # file counts, with a tar entry's overhead and as base64 text.
+        # Past the broker's ceiling or the curator's read bound the curator narrows the snapshot or fails, so
+        # nothing is told. The bound that binds first is the answer: the tar as base64 text, in JSON.
         with tempfile.TemporaryDirectory() as tmp:
             repo = Repo(Path(tmp) / "repo")
             repo.commit({"knowledge/lesson/LES-2026-020.md": active_lesson(), "images/a.png": "x" * 3000}, NOW)
-            size = len(active_lesson()) + 3000 + 2 * ps._TAR_ENTRY_BYTES
-            for limit, want in ((size * 4 // 3, ps.GATE_MET), (size * 4 // 3 - 1, ps.GATE_UNKNOWN)):
+            git = ps.Git(repo.root)
+            tar, _ = ps.snapshot_measure(git._run("ls-tree", "-r", "-t", "-z", "--format=%(objectmode) %(objectsize) %(path)", git.rev))
+            body = -(-tar // 3) * 4 + ps._SNAPSHOT_JSON_BYTES  # the answer: base64 text in JSON
+            for limit, want in ((body, ps.GATE_MET), (body - 1, ps.GATE_UNKNOWN)):
                 with self.subTest(limit=limit), mock.patch.object(ps, "SNAPSHOT_BYTES_MAX", limit):
                     self.assertEqual(ps.record_set(ps.Git(repo.root)).active("LES-2026-020"), want)
+
+    def test_the_snapshot_measure_is_the_brokers(self):
+        sys.path.insert(0, str(HERE.parents[1] / "platform" / "scripts"))
+        write_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            import vcs_broker  # noqa: PLC0415
+        finally:
+            sys.path.pop(0)
+            sys.dont_write_bytecode = write_bytecode
+        long = "d/" + "n" * 140
+        listing = "\0".join([
+            "040000 - knowledge", "040000 - " + long, "040000 - " + "e" * 100, "040000 - " + "f" * 99, "100644 3000 knowledge/a.md", "100755 0 run.sh",
+            f"100644 511 {long}/x.md", "120000 150 knowledge/link", "120000 9 short-link", "160000 - vendor/sub",
+            "100644 513 \u00fcnicode-" + "\u00e9" * 60 + ".md"])
+        # The tar pads to a 10240-byte record, which can hide a difference: a filler file swept across a
+        # whole record makes any difference of a block cross a record boundary somewhere.
+        for filler in range(0, 10240 + 1, 128):
+            with self.subTest(filler=filler):
+                both = f"{listing}\x00100644 {filler} filler\x00"
+                self.assertEqual(ps.snapshot_measure(both), (vcs_broker._tar_bytes(both), vcs_broker._unpacked_bytes(both)))
 
     def test_records_the_proposal_template_writes_are_plain_and_read_as_written(self):
         # unknown has to stay the exception: a record record-proposal renders, once merged active, is in the
@@ -1126,3 +1153,7 @@ class TheRecordSetMatchesTheCuratorsIndex(unittest.TestCase):
             got = ps.record_set(ps.Git(repo.root))
             self.assertEqual((got.unknown, got.uncertain), (False, set()))
             self.assertEqual({record_id: got.active(record_id) for record_id in ids}, dict.fromkeys(ids, ps.GATE_MET))
+
+
+if __name__ == "__main__":
+    unittest.main()

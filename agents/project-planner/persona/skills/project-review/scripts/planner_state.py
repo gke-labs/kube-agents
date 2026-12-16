@@ -482,9 +482,11 @@ def proposal(kind: str, record_id: str, title: str, sources: list[dict], managed
 # The digest reports a plan only when that result changed since the last run,
 # by id, phase and gate items' refs: never the plan's own text.
 #
-# This version reads pr-merged and issue-closed items. A record-active or
-# quiet-for item is unknown: the project repository's records and history
-# aren't read here yet, so nothing they say can make a gate read met.
+# This version reads pr-merged, issue-closed and record-active items. A
+# record-active item reads the decisions and lessons the curator indexes from
+# the same revision (record_set). A quiet-for item is unknown: the project
+# repository's history isn't read here yet, so nothing it says can make a gate
+# read met.
 #
 # Everything is read from git objects at one revision of the clone (the
 # default branch the review cloned), never from its working tree: a link in
@@ -665,7 +667,8 @@ def record_meta(text: str | None, strict: bool = False) -> dict | str:
     end = rest.find("\n---")
     if end < 0:
         return NO_FRONTMATTER
-    meta = load_mapping(rest[:end])
+    # Nothing between the fences decodes to an empty record for the curator, which validation then refuses.
+    meta = {} if not rest[:end].strip() else load_mapping(rest[:end])
     if meta is None:
         return UNREADABLE
     if strict and (record_keys_merge(meta) or not _plain_frontmatter(rest[:end], meta)):
@@ -819,13 +822,14 @@ class Git:
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         try:
             done = subprocess.run(["git", "--literal-pathspecs", "-C", str(self.repo), *args], capture_output=True,
-                                  stdin=subprocess.DEVNULL, env=env, text=True, errors="replace", check=False,
-                                  timeout=min(60, left))
+                                  stdin=subprocess.DEVNULL, env=env, check=False, timeout=min(60, left))
         except (OSError, subprocess.SubprocessError, ValueError):
             # ValueError: a path from the clone's own files with a NUL or a lone surrogate, which no argv
             # can carry. git couldn't say, so the path is left out, as an unreadable one is.
             return None
-        return done.stdout if done.returncode == 0 else None
+        # Decoded from bytes, as the curator reads the snapshot's: text mode would turn CR and CRLF into LF,
+        # and a fence the curator refuses into one it takes.
+        return done.stdout.decode("utf-8", errors="replace") if done.returncode == 0 else None
 
     def _entries(self, spec: str) -> list[tuple[str, str, int | None]] | None:
         out = self._run("ls-tree", "-z", "--long", self.rev, "--", spec)
@@ -912,6 +916,10 @@ def record_roots(git: Git) -> tuple[list[str], bool]:
     intent = load_mapping(text)
     if text is not None and intent is None and text.strip():
         # The curator falls back to knowledge on a file it can't read too; this one may be one it can.
+        return ["knowledge"], True
+    if intent is not None and ("\ufffd" in text or not _untagged_and_unmerged(text) or not _json_shaped(intent)):
+        # Bytes that aren't UTF-8, a tag, a merge key (the curator lets it override paths), or a value with no
+        # JSON form (its decode fails, so it reads knowledge): the two readers may not agree on the roots.
         return ["knowledge"], True
     # intentRootsFromYAML's struct field has no json tag, so its JSON decode takes any case of "paths",
     # the last spelling in byte order winning.
@@ -1168,6 +1176,12 @@ RECORD_BYTES_MAX = 24 << 20
 _RECORD_TEXT_KEYS = ("type", "id", "title", "status", "date", "repo", "role", "superseded_by")
 
 
+def _go_ext(path: str) -> str:
+    """filepath.Ext: from the last dot in the last segment, so ".md" and "..md" end in ".md"."""
+    name = path.rsplit("/", 1)[-1]
+    return name[name.rfind("."):] if "." in name else ""
+
+
 def snapshot_admits(path: str, plan_dirs: frozenset = frozenset()) -> bool:
     """Whether the snapshot unpack keeps this file (curator.go isAllowedVerifiedArchivePath, then
     isAllowedVerifiedPlanPath): .kube-agents/intent.yaml, a .md, .yaml or .yml under knowledge/, a .md
@@ -1177,7 +1191,7 @@ def snapshot_admits(path: str, plan_dirs: frozenset = frozenset()) -> bool:
         return False
     if path == ".kube-agents/intent.yaml":
         return True
-    ext = posixpath.splitext(path)[1].lower()
+    ext = _go_ext(path).lower()
     if path.startswith("knowledge/") and ext in (".md", ".yaml", ".yml"):
         return True
     if ext != ".md":
@@ -1187,27 +1201,57 @@ def snapshot_admits(path: str, plan_dirs: frozenset = frozenset()) -> bool:
     return posixpath.dirname(path) in plan_dirs and not any(seg.startswith(".") for seg in segs)
 
 
-SNAPSHOT_BYTES_MAX = 32 << 20  # maxBrokerSnapshotBytes
-_TAR_ENTRY_BYTES = 1024  # a tar header and the padding after a file, at most
+SNAPSHOT_BYTES_MAX = 32 << 20  # maxBrokerSnapshotBytes, and the broker's default ceiling on the tar
+_SNAPSHOT_JSON_BYTES = 4096  # the snapshot answer's JSON around archiveBase64, generously
+# vcs_broker.py's tar measure (_tar_bytes), mirrored; a test holds the two equal.
+_TAR_BLOCK = 512
+_TAR_NAME_FIELD = 100
+_TAR_PAX_RECORD_OVERHEAD = 32
+_TAR_RECORD = 20 * _TAR_BLOCK
+_GIT_DIRECTORY_MODES = ("040000", "160000")
+
+
+def _tar_padded(size: int, unit: int) -> int:
+    return -(-size // unit) * unit
+
+
+def _tar_pax(length: int) -> int:
+    return 0 if length <= _TAR_NAME_FIELD else _TAR_BLOCK + _tar_padded(length + _TAR_PAX_RECORD_OVERHEAD, _TAR_BLOCK)
+
+
+def snapshot_measure(listing: str) -> tuple[int, int]:
+    """(the tar's bytes, the regular files' bytes) for `ls-tree -r -t -z` in the broker's listing format,
+    as vcs_broker.py's _tar_bytes and _unpacked_bytes count them."""
+    tar, unpacked = 2 * _TAR_BLOCK, 0
+    for entry in listing.split("\0"):
+        if not entry:
+            continue
+        mode, size, path = entry.split(" ", 2)
+        name_bytes = len(path.encode("utf-8", "surrogateescape")) + (mode in _GIT_DIRECTORY_MODES)
+        tar += _TAR_BLOCK + _tar_pax(name_bytes)
+        if mode == LINK_MODE:
+            tar += _tar_pax(int(size))
+        elif mode not in _GIT_DIRECTORY_MODES:
+            tar += _tar_padded(int(size), _TAR_BLOCK)
+            unpacked += int(size)
+    return _tar_padded(tar + 2 * _TAR_BLOCK, _TAR_RECORD), unpacked
 
 
 def tree_fits_snapshot(git: Git) -> bool | None:
-    """Whether the whole tree surely fits one broker snapshot, so the curator unpacks it whole. Past
-    the bound the broker refuses it and the curator asks again for some folders, or fails, which isn't
-    mirrored; how the broker measures the bound isn't in this repository either, so each file is
-    counted with a tar entry's overhead and the total as base64 text. None when git couldn't say."""
-    out = git._run("ls-tree", "-r", "-z", "--long", git.rev)
-    if out is None:
+    """Whether the whole tree surely comes back as one snapshot the curator unpacks whole: the broker
+    serves it (its tar within the default ceiling, its files within the curator's maxBytes) and the
+    answer, the tar as base64 text in JSON, is within the curator's read bound. Past any of those the
+    curator narrows the snapshot or fails, which isn't mirrored. None when git couldn't say."""
+    listing = git._run("ls-tree", "-r", "-t", "-z", "--format=%(objectmode) %(objectsize) %(path)", git.rev)
+    if listing is None:
         return None
-    total = 0
-    for entry in out.split("\0"):
-        meta, _, path = entry.partition("\t")
-        fields = meta.split()
-        if len(fields) == 4 and path and fields[3].isdigit():
-            total += int(fields[3]) + _TAR_ENTRY_BYTES
-            if total * 4 // 3 > SNAPSHOT_BYTES_MAX:
-                return False
-    return True
+    try:
+        tar, _ = snapshot_measure(listing)
+    except ValueError:
+        return None
+    # The answer is the bound that binds: it is longer than the tar, which is longer than its files, so within
+    # it the broker's ceiling and the curator's maxBytes hold too.
+    return -(-tar // 3) * 4 + _SNAPSHOT_JSON_BYTES <= SNAPSHOT_BYTES_MAX
 
 
 class RecordSet:
@@ -1263,6 +1307,11 @@ def _yaml_scalars(head: str) -> list[str] | None:
         return None
 
 
+# RecordEvidence's one []string field. Its other fields, and RecordGuard's rule and severity, are strings;
+# RecordScope's four are []string, and a key a struct doesn't name is ignored (a2a/memory/types.go).
+_STRING_LIST_FIELDS = (("evidence", "rejected_proposals"),)
+
+
 def _record_text_problem(meta: dict) -> str:
     """Why the curator's decode would drop this frontmatter, or "": a text field that isn't text, or a
     nested field of a type its struct doesn't take. "?" when the review can't tell."""
@@ -1280,10 +1329,13 @@ def _record_text_problem(meta: dict) -> str:
         if not isinstance(value, dict):
             return "type"
         for name, item in value.items():
-            if key == "scope" and name in fields and item is not None and not (isinstance(item, list) and not any(isinstance(v, (list, dict)) for v in item)):
-                return "type"
-            if key != "scope" and not (item is None or isinstance(item, str)) and not (key == "guard" and name == "expect"):
-                return "?"
+            if item is None or (key == "guard" and name == "expect"):
+                continue  # guard.expect is a struct, which record_problems leaves unsettled
+            if (key, name) in _STRING_LIST_FIELDS or (key == "scope" and name in fields):
+                if not (isinstance(item, list) and not any(isinstance(v, (list, dict)) for v in item)):
+                    return "type"  # a []string field: a list of scalars decodes, anything else fails
+            elif isinstance(item, (list, dict)) and key != "scope":
+                return "type"  # a string field takes a scalar as its text, never a list or mapping
     if meta.get("supersedes") is not None and not (isinstance(meta["supersedes"], list) and not any(isinstance(v, (list, dict)) for v in meta["supersedes"])):
         return "type"
     if meta.get("declares") is not None and not isinstance(meta["declares"], list):
@@ -1343,7 +1395,7 @@ def record_problems(meta: dict) -> list[str]:
         errs.append("guard")
     if guard.get("expect") is not None:
         errs.append("?")
-    if meta.get("type") == "lesson" and status == "active" and not (meta.get("evidence") or {}).get("pull_request"):
+    if meta.get("type") == "lesson" and status == "active" and not _go_has_text((meta.get("evidence") or {}).get("pull_request")):
         errs.append("evidence")
     if status == "superseded" and not _go_has_text(meta.get("superseded_by"), trim=False):
         errs.append("superseded_by")
@@ -1363,7 +1415,8 @@ _SAFE_DOC_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,80}")
 def _external_doc_claim(meta: dict | None, path: str) -> str:
     """The id parseExternalDocRecord gives a doc that isn't a full record: its frontmatter's, else
     the decision or lesson id in its file name."""
-    if meta and isinstance(meta.get("id"), str) and _SAFE_DOC_ID_RE.fullmatch(_go_trim(meta["id"])):
+    # isValidDocRecordID: the safe pattern, and never "." or "..".
+    if meta and isinstance(meta.get("id"), str) and _go_trim(meta["id"]) not in (".", "..") and _SAFE_DOC_ID_RE.fullmatch(_go_trim(meta["id"])):
         return _go_trim(meta["id"])
     found = _EXTERNAL_DOC_ID_RE.search(path.rsplit("/", 1)[-1].rsplit(".", 1)[0])
     return found.group(1).upper() if found else ""
