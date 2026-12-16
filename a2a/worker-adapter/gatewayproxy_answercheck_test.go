@@ -81,13 +81,16 @@ func TestAnAnswerThatEndsBadlyBreaksTheConnection(t *testing.T) {
 // first read still reaches the harness as a response whose body breaks (an
 // unexpected EOF), never as a connection closed before any response (a
 // plain EOF), which a client may read as a call that never got through.
-// ReverseProxy flushes the headers from a timer goroutine, which lost that
-// race about once in 300 calls (#10003); the proxy now flushes them before
-// the body is read. Many calls, since the race was rare.
+// ReverseProxy flushes the headers from a timer goroutine, which could
+// lose the race to an answer the check fails on its first read, before any
+// of it is passed on (#10003); the proxy now flushes them before the body is
+// read. Both answers here fail on the first read: an empty stream, which
+// lost the race most often, and an error in the same read as the text,
+// which lost it rarely, hence the many calls.
 func TestABrokenAnswerIsBrokenAfterItsHeaders(t *testing.T) {
 	for name, body := range map[string]string{
-		"cut before the finish": sseChunk,
-		"error object":          sseChunk + "data: {\"error\":{\"code\":500,\"message\":\"x\"}}\n\n",
+		"empty stream": "",
+		"error object": sseChunk + "data: {\"error\":{\"code\":500,\"message\":\"x\"}}\n\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
