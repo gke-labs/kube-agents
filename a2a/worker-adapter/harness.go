@@ -654,8 +654,11 @@ func truncate(s string, n int) string {
 		}
 		cut = i
 	}
-	return s[:cut] + "…"
+	return s[:cut] + truncateMark
 }
+
+// truncateMark is what truncate puts after a cut text.
+const truncateMark = "…"
 
 // removeUserSettings deletes the harness's user settings file before a turn
 // in a reused pod (Config.HarnessUserSettings). A file that is not there is

@@ -281,7 +281,12 @@ func (w *childWait) childDelivery(scrub func(string) string, roundsLeft int) str
 // script's wait alike: cut at lib.ChildResultTextCap, then scrubbed of the
 // values this task has seen.
 func childText(scrub func(string) string, text string) string {
-	return scrub(truncate(text, lib.ChildResultTextCap))
+	if len(text) > lib.ChildResultTextCap {
+		// truncate adds its ellipsis past the budget it is given, so the
+		// budget leaves room for it and the cut text is within the cap.
+		text = truncate(text, lib.ChildResultTextCap-len(truncateMark))
+	}
+	return scrub(text)
 }
 
 // sortedEnds is the counted ends in the order a parent gets them: a batch's

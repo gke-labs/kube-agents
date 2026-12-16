@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -638,6 +639,9 @@ func TestAScriptsWaitReturnsEachChildsEndCappedAndScrubbed(t *testing.T) {
 	done := r.run(context.Background(), sr, nil)
 	r.waitDelegations(t, 1)
 	r.replies(t, 1)
+	// The wire refuses a child end past the cap (lib.ChildResultOf), so the
+	// longest end a child can send is the cap; childText's own cut is held
+	// by TestChildTextCutsATextPastTheCap.
 	long := strings.Repeat("x", lib.ChildResultTextCap+1000)
 	// Entry 2 first: the wait still answers in entry order.
 	sendChildEnd(t, r.c, r.addressee, r.taskID, childPart(t, lib.ChildResult{ChildTaskID: "child-b", Addressee: "helpers-cluster", Entry: 2,
@@ -970,5 +974,74 @@ func TestThePythonClientDelegatesAndWaitsThroughTheWorker(t *testing.T) {
 	}
 	if want := []lib.ScriptChildResult{{Entry: 1, Target: "helpers-cluster", State: "completed", Text: "prod ok"}}; !slices.Equal(results, want) {
 		t.Errorf("the client's wait returned %+v, want %+v", results, want)
+	}
+}
+
+// childText cuts a text past the cap to the cap, for a script's wait and a
+// model parent's delivery alike, whatever the wire let through.
+func TestChildTextCutsATextPastTheCap(t *testing.T) {
+	same := func(s string) string { return s }
+	if got := childText(same, strings.Repeat("x", lib.ChildResultTextCap+1000)); len(got) != lib.ChildResultTextCap {
+		t.Errorf("childText kept %d bytes, want the cap, %d", len(got), lib.ChildResultTextCap)
+	}
+	if got := childText(same, "short"); got != "short" {
+		t.Errorf("childText changed a text under the cap: %q", got)
+	}
+}
+
+// serveOne runs serveScriptDelegateConn on one end of a pipe and gives the
+// other end, and a channel that is closed when the serve returns.
+func serveOne(t *testing.T, ch chan<- scriptAsk, done <-chan struct{}) (net.Conn, <-chan struct{}) {
+	t.Helper()
+	client, server := net.Pipe()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		serveScriptDelegateConn(server, ch, done, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	t.Cleanup(func() { client.Close(); <-served })
+	return client, served
+}
+
+// A wait lifts the connection's deadline: a round's children run for
+// minutes, far past the deadline that bounds every other answer, and the
+// wait's answer still arrives whole.
+func TestAScriptsWaitIsAnsweredPastTheConnectionDeadline(t *testing.T) {
+	old := scriptDelegateConnDeadline
+	scriptDelegateConnDeadline = 50 * time.Millisecond
+	t.Cleanup(func() { scriptDelegateConnDeadline = old })
+	ch := make(chan scriptAsk, 1)
+	client, _ := serveOne(t, ch, make(chan struct{}))
+	go func() {
+		ask := <-ch
+		time.Sleep(10 * scriptDelegateConnDeadline)
+		ask.reply <- lib.ScriptDelegateReply{OK: true, Message: "settled"}
+	}()
+	if err := json.NewEncoder(client).Encode(lib.ScriptDelegateRequest{Kind: lib.ScriptDelegateKindWait}); err != nil {
+		t.Fatalf("writing the wait: %v", err)
+	}
+	var got lib.ScriptDelegateReply
+	if err := json.NewDecoder(client).Decode(&got); err != nil {
+		t.Fatalf("the wait's answer did not arrive past the deadline: %v", err)
+	}
+	if !got.OK || got.Message != "settled" {
+		t.Errorf("the wait answered %+v", got)
+	}
+}
+
+// A request past scriptDelegateRequestMax is refused as unreadable, read no
+// further than the bound, even when it would parse whole.
+func TestARequestPastTheBoundIsRefusedUnreadable(t *testing.T) {
+	done := make(chan struct{})
+	close(done)
+	client, _ := serveOne(t, make(chan scriptAsk), done)
+	body := []byte(`{"kind":"` + lib.ScriptDelegateKindWait + `"` + strings.Repeat(" ", scriptDelegateRequestMax) + `}`)
+	go func() { _, _ = client.Write(body) }()
+	var got lib.ScriptDelegateReply
+	if err := json.NewDecoder(client).Decode(&got); err != nil {
+		t.Fatalf("reading the answer: %v", err)
+	}
+	if got.OK || got.Message != refuseScriptUnreadable {
+		t.Errorf("a request past the bound answered %+v, want %q", got, refuseScriptUnreadable)
 	}
 }

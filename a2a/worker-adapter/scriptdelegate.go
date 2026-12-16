@@ -69,6 +69,11 @@ const (
 	profileScriptsOnlyOn = "true"
 )
 
+// scriptDelegateConnDeadline bounds a delegate connection's read and every
+// answer but a wait's, which lifts it. A variable so a test can hold a wait
+// past it.
+var scriptDelegateConnDeadline = delegateConnDeadline
+
 // The socket's answers to a request it refuses.
 const (
 	refuseScriptEntryNotScript = "a script asks for script children only: each entry names a script and carries no text, so a model or text entry is refused"
@@ -186,7 +191,7 @@ func (d *scriptDelegateDir) close() error {
 // ends.
 func serveScriptDelegateConn(c net.Conn, ch chan<- scriptAsk, done <-chan struct{}, log *slog.Logger) {
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(delegateConnDeadline))
+	_ = c.SetDeadline(time.Now().Add(scriptDelegateConnDeadline))
 	enc := json.NewEncoder(c)
 	var req lib.ScriptDelegateRequest
 	if err := json.NewDecoder(io.LimitReader(c, scriptDelegateRequestMax)).Decode(&req); err != nil {
