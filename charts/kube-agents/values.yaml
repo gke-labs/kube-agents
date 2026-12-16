@@ -2661,12 +2661,16 @@ webConsole:
   # Send the console's turns to the A2A gateway on the bus instead of the
   # agent API door (#9346), with each person's login token. Off by default.
   # On, the web console pod gets the bus's address and CA, and the
-  # PlatformAgent's spec.integration.console.webConsoleBus, which admits that
-  # pod alone to the bus's client port; what it may do there is its bus
-  # identity's grants. A turn then goes on chat.console.<id>.in and its
-  # answer comes back on a reply subject the turn names, which needs the
-  # A2A gateway of this release: an older one doesn't answer there, and the
-  # page says the gateway isn't answering. Replies into the agent's own
+  # PlatformAgent's spec.integration.console.webConsoleBus, which admits pods
+  # in this namespace with the web console's name and release labels to the
+  # bus's client port; what one may do there is its bus identity's grants,
+  # and only the web console's ServiceAccount holds that identity. A turn
+  # then goes on chat.console.<id>.in and its answer comes back on a reply
+  # subject the turn names, which needs a gateway that answers there: an
+  # older one still runs the turn but answers where the console can't read,
+  # so the page says the gateway isn't answering and to check the
+  # conversation before sending again. Roll the gateway before turning this
+  # on. Replies into the agent's own
   # sessions (event triage, scheduled checks) stay on the agent API door.
   gatewayTurns: false
   # GET /api/environment and PlatformAgent state: versions, install and

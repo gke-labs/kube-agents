@@ -44,13 +44,33 @@ const (
 	// reply subscription before the turn is sent.
 	consoleDoorFlushTimeout = 5 * time.Second
 
+	// consoleDoorKeepalive is how often a waiting turn calls its tick, so a
+	// streamed page's connection carries something while the gateway is
+	// quiet (a turn whose cards are still running).
+	consoleDoorKeepalive = 15 * time.Second
+
 	consoleFrameKindResult = "result"
 	consoleFrameKindNotify = "notify"
+	// consoleFrameKindRefused and consoleFrameKindNotice end a turn that gets
+	// no result frame: a frame the gateway refused, and its answer to a stop
+	// or a status ask. A gateway names the frame they answer (inReplyTo) once
+	// it marks them (#TBD-FOLLOWUP); until then such a turn waits out its
+	// deadline.
+	consoleFrameKindRefused = "refused"
+	consoleFrameKindNotice  = "notice"
 )
 
 // errConsoleDoorSilent is a turn the gateway never answered on its reply
 // subject.
-var errConsoleDoorSilent = errors.New("the A2A gateway did not answer on the console door; it may be older than this console, or not running")
+var errConsoleDoorSilent = errors.New("the A2A gateway did not answer on the console door: it may be older than this console, which runs the turn but answers where the console can't read, or not running; check the conversation before sending the turn again")
+
+// errConsoleDoorDown is a turn not sent because the bus connection is down.
+var errConsoleDoorDown = errors.New("the web console is not connected to the A2A bus; the turn was not sent")
+
+// consoleDoorRefused is a turn the gateway refused, with its notice.
+type consoleDoorRefused struct{ notice string }
+
+func (e *consoleDoorRefused) Error() string { return "the A2A gateway refused the turn: " + e.notice }
 
 // consoleInFrame is the turn frame the gateway's console adapter reads.
 type consoleInFrame struct {
@@ -78,6 +98,8 @@ type consoleOutFrame struct {
 type consoleDoor struct {
 	nc         *nats.Conn
 	firstFrame time.Duration
+	// keepaliveEvery overrides consoleDoorKeepalive in tests.
+	keepaliveEvery time.Duration
 }
 
 // newConsoleDoorFromEnv dials the bus when WEB_CONSOLE_GATEWAY_TURNS is
@@ -95,12 +117,19 @@ func newConsoleDoorFromEnv() (*consoleDoor, error) {
 	if tokenFile == "" {
 		tokenFile = lib.BusTokenPath
 	}
-	opts, err := lib.KSATokenNATSOptions(tokenFile, consoleDoorBusUser)
+	user := os.Getenv(lib.EnvBusUser)
+	if user == "" {
+		user = consoleDoorBusUser
+	}
+	opts, err := lib.KSATokenNATSOptions(tokenFile, user)
 	if err != nil {
 		return nil, err
 	}
 	opts = append(opts, lib.TLSOptions()...)
-	opts = append(opts, nats.Name("web-console"), nats.MaxReconnects(-1))
+	// A bus that isn't reachable yet (the operator hasn't admitted this pod,
+	// or the bus is down) leaves the console up: it keeps dialing, and only
+	// console-door turns fail meanwhile (errConsoleDoorDown).
+	opts = append(opts, nats.Name("web-console"), nats.MaxReconnects(-1), nats.RetryOnFailedConnect(true))
 	nc, err := nats.Connect(url, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("console door: %w", err)
@@ -121,7 +150,12 @@ func randomHex(n int) (string, error) {
 // names, calls status with each line the gateway shows while it works, and
 // returns the answer: the terminal frame naming this turn's frame, or, when
 // that turn handed work to cards, the cards' report.
-func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken string, status func(string)) (string, error) {
+// tick, when not nil, is called every consoleDoorKeepalive the gateway is
+// quiet after its first frame.
+func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken string, status func(string), tick func()) (string, error) {
+	if !d.nc.IsConnected() {
+		return "", errConsoleDoorDown
+	}
 	messageID, err := randomHex(16)
 	if err != nil {
 		return "", err
@@ -156,7 +190,7 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 	for {
 		wait := d.firstFrame
 		if seen {
-			wait = time.Until(deadlineOr(ctx, time.Now().Add(time.Hour)))
+			wait = min(time.Until(deadlineOr(ctx, time.Now().Add(time.Hour))), d.keepalive())
 		}
 		waitCtx, cancel := context.WithTimeout(ctx, wait)
 		m, err := sub.NextMsgWithContext(waitCtx)
@@ -167,6 +201,12 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 			}
 			if !seen {
 				return "", errConsoleDoorSilent
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				if tick != nil {
+					tick()
+				}
+				continue
 			}
 			return "", fmt.Errorf("console door: %w", err)
 		}
@@ -189,12 +229,26 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 			return f.Text, nil
 		case f.Kind == consoleFrameKindNotify && f.Report && cardsTask != "" && f.ReplyTo == cardsTask:
 			return f.Text, nil
-		case f.Kind == "":
+		case f.Kind == consoleFrameKindRefused && f.InReplyTo == messageID:
+			return "", &consoleDoorRefused{notice: f.Text}
+		case f.Kind == consoleFrameKindNotice && f.InReplyTo == messageID:
+			return f.Text, nil
+		case f.Kind == "" && (f.InReplyTo == "" || f.InReplyTo == messageID):
+			// The conversation's output is mirrored to the newest turn's
+			// subject, so a line naming an earlier turn's frame is not this
+			// turn's progress.
 			if f.Text != "" {
 				status(f.Text)
 			}
 		}
 	}
+}
+
+func (d *consoleDoor) keepalive() time.Duration {
+	if d.keepaliveEvery > 0 {
+		return d.keepaliveEvery
+	}
+	return consoleDoorKeepalive
 }
 
 // deadlineOr is ctx's deadline, or fallback when it has none.
@@ -236,12 +290,9 @@ func (s *server) doorTurnStream(w http.ResponseWriter, r *http.Request, sid, msg
 	out.send(eventStatus, statusEvent{Text: statusSending})
 	reply, err := s.door.turn(ctx, strings.TrimPrefix(sid, sessionIDPrefix), msg, s.loginToken(r), func(line string) {
 		out.send(eventStatus, statusEvent{Text: clip(line, statusLineRunes)})
-	})
+	}, out.keepalive)
 	if err != nil {
-		code, detail := "turn_failed", err.Error()
-		if errors.Is(err, errConsoleDoorSilent) {
-			code = "gateway_not_answering"
-		}
+		code, detail := doorErrorCode(err), err.Error()
 		log.Printf(logPrefix+"session %s: console door turn failed: %v", sid, err)
 		out.send(eventError, errorResponse{Error: code, Detail: detail, SessionID: sid})
 		return
@@ -253,15 +304,25 @@ func (s *server) doorTurnStream(w http.ResponseWriter, r *http.Request, sid, msg
 func (s *server) doorTurn(w http.ResponseWriter, r *http.Request, sid, msg string) {
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
-	reply, err := s.door.turn(ctx, strings.TrimPrefix(sid, sessionIDPrefix), msg, s.loginToken(r), func(string) {})
+	reply, err := s.door.turn(ctx, strings.TrimPrefix(sid, sessionIDPrefix), msg, s.loginToken(r), func(string) {}, nil)
 	if err != nil {
 		log.Printf(logPrefix+"session %s: console door turn failed: %v", sid, err)
-		code := "turn_failed"
-		if errors.Is(err, errConsoleDoorSilent) {
-			code = "gateway_not_answering"
-		}
-		writeJSON(w, http.StatusBadGateway, errorResponse{Error: code, Detail: err.Error(), SessionID: sid})
+		writeJSON(w, http.StatusBadGateway, errorResponse{Error: doorErrorCode(err), Detail: err.Error(), SessionID: sid})
 		return
 	}
 	writeJSON(w, http.StatusOK, chatResponse{SessionID: sid, Reply: reply})
+}
+
+// doorErrorCode is the page's error code for a failed console-door turn.
+func doorErrorCode(err error) string {
+	var refused *consoleDoorRefused
+	switch {
+	case errors.As(err, &refused):
+		return "turn_refused"
+	case errors.Is(err, errConsoleDoorSilent):
+		return "gateway_not_answering"
+	case errors.Is(err, errConsoleDoorDown):
+		return "bus_not_connected"
+	}
+	return "turn_failed"
 }

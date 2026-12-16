@@ -172,7 +172,7 @@ spec:
             - name: WEB_CONSOLE_GATEWAY_TURNS
               value: "true"
             - name: NATS_URL
-              value: {{ printf "tls://%s-a2a-nats.%s.svc:4222" .Values.platformAgent.name .Release.Namespace | quote }}
+              value: {{ printf "tls://%s-a2a-nats.%s.svc:4222" $agentName .Release.Namespace | quote }}
             - name: NATS_CA_FILE
               value: /etc/a2a-nats-ca/ca.crt
             - name: A2A_BUS_USER
@@ -340,7 +340,7 @@ spec:
         {{- /* The bus's CA, the operator's bundle for its clients. */}}
         - name: a2a-nats-ca
           configMap:
-            name: {{ printf "%s-a2a-nats-ca-bundle" .Values.platformAgent.name }}
+            name: {{ printf "%s-a2a-nats-ca-bundle" $agentName }}
         {{- end }}
 ---
 apiVersion: v1

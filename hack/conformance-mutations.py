@@ -7561,6 +7561,16 @@ Mutation(
         "any pod labelled web-console",
     ),
     Mutation(
+        "A3-web-console-door-takes-any-result",
+        "a2a/cmd/web-console/consoledoor.go",
+        ("\t\tcase f.Kind == consoleFrameKindResult && f.InReplyTo == messageID:\n",
+         "\t\tcase f.Kind == consoleFrameKindResult:\n"),
+        "test_A3_a_door_turn_ends_only_on_a_frame_that_names_its_own",
+        "take the first result frame on the reply subject, since the subject "
+        "is this turn's -- the gateway mirrors the conversation's output to "
+        "it, so an earlier turn's answer is shown as this one's",
+    ),
+    Mutation(
         "A3-web-console-bus-peer-any-instance",
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
         ("\t\t\"app.kubernetes.io/instance\": in.Console.WebConsoleBus.Instance,\n", ""),

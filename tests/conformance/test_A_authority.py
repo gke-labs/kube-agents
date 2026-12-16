@@ -10967,6 +10967,20 @@ class A3TheWebConsoleReachesTheBusOnlyWithItsSwitchOn(unittest.TestCase):
         self.assertIn("{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(a2aNATSClientPort))},\n\t\t\t},\n\t\t\tFrom: []networkingv1.NetworkPolicyPeer{peer},", rule)
         self.assertEqual(policy.count("webConsoleBusPeer("), 1)
 
+    _DOOR = "a2a/cmd/web-console/consoledoor.go"
+
+    def test_A3_a_door_turn_ends_only_on_a_frame_that_names_its_own(self) -> None:
+        # The conversation's output is mirrored to the newest turn's reply
+        # subject, so a result, refusal or notice ends this turn only when it
+        # names this turn's frame: another turn's answer is never shown as
+        # this person's.
+        turn = h.go_function_body((h.REPO_ROOT / self._DOOR).read_text(), "turn")
+        self.assertIn("case f.Kind == consoleFrameKindResult && f.InReplyTo == messageID:", turn)
+        self.assertIn("case f.Kind == consoleFrameKindRefused && f.InReplyTo == messageID:", turn)
+        self.assertIn("case f.Kind == consoleFrameKindNotice && f.InReplyTo == messageID:", turn)
+        self.assertIn("case f.Kind == consoleFrameKindNotify && f.Report && cardsTask != \"\" && f.ReplyTo == cardsTask:", turn)
+        self.assertEqual(turn.count("return f.Text, nil"), 3)
+
 
 class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
     """The console's report channels (#9345), read as source.

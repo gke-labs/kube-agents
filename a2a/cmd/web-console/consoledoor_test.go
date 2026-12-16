@@ -86,7 +86,7 @@ func TestADoorTurnTakesTheResultThatAnswersItsFrame(t *testing.T) {
 	})
 	d := testDoor(t, s.ClientURL())
 	var lines []string
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "how is the fleet", "Bearer tok", func(l string) { lines = append(lines, l) })
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "how is the fleet", "Bearer tok", func(l string) { lines = append(lines, l) }, nil)
 	if err != nil || reply != "the fleet is green" {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
@@ -101,7 +101,7 @@ func TestADoorTurnTakesTheResultThatAnswersItsFrame(t *testing.T) {
 		t.Fatalf("status lines = %q", lines)
 	}
 	// Each turn names a new reply subject.
-	if _, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "again", "", func(string) {}); err != nil {
+	if _, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "again", "", func(string) {}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if (*got)[1].ReplySubject == in.ReplySubject || (*got)[1].MessageID == in.MessageID {
@@ -121,7 +121,7 @@ func TestADoorTurnThatFiledCardsWaitsForTheReport(t *testing.T) {
 		}
 	})
 	d := testDoor(t, s.ClientURL())
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit the fleet", "", func(string) {})
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit the fleet", "", func(string) {}, nil)
 	if err != nil || reply != "the cards' report" {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
@@ -133,7 +133,7 @@ func TestADoorTurnToASilentGatewayEndsWithAClearError(t *testing.T) {
 	s := startDoorServer(t)
 	d := testDoor(t, s.ClientURL())
 	start := time.Now()
-	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {})
+	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil)
 	if !errors.Is(err, errConsoleDoorSilent) {
 		t.Fatalf("err = %v, want errConsoleDoorSilent", err)
 	}
@@ -203,5 +203,117 @@ func TestAPlainTurnGoesThroughTheConsoleDoor(t *testing.T) {
 	rec := serve(srv2.routes(), chatReq(`{"message":"check pods"}`))
 	if rec.Code != 502 || !strings.Contains(rec.Body.String(), "gateway_not_answering") {
 		t.Fatalf("silent gateway: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// A frame the gateway refused ends the turn with its notice, and its answer
+// to a stop or a status ask is the turn's reply; one naming another turn's
+// frame is neither, and a status line naming another frame isn't this turn's
+// progress.
+func TestADoorTurnEndsOnItsRefusalOrNotice(t *testing.T) {
+	s := startDoorServer(t)
+	fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
+		switch in.Text {
+		case "refuse me":
+			return []consoleOutFrame{
+				{MessageID: "c-0", Text: "an earlier turn's line", InReplyTo: "someone-elses-frame"},
+				{MessageID: "x-0", Kind: "refused", InReplyTo: "someone-elses-frame", Text: "not yours"},
+				{MessageID: "x-1", Kind: "refused", InReplyTo: in.MessageID, Text: "This conversation belongs to someone else."},
+			}
+		default:
+			return []consoleOutFrame{
+				{MessageID: "x-2", Kind: "notice", InReplyTo: "someone-elses-frame", Text: "not yours"},
+				{MessageID: "x-3", Kind: "notice", InReplyTo: in.MessageID, Text: "Stopped."},
+			}
+		}
+	})
+	d := testDoor(t, s.ClientURL())
+	var lines []string
+	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "refuse me", "", func(l string) { lines = append(lines, l) }, nil)
+	var refused *consoleDoorRefused
+	if !errors.As(err, &refused) || refused.notice != "This conversation belongs to someone else." || doorErrorCode(err) != "turn_refused" {
+		t.Fatalf("err = %v, want the refusal with its notice", err)
+	}
+	if len(lines) != 0 {
+		t.Fatalf("another turn's line was shown as progress: %q", lines)
+	}
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "stop", "", func(string) {}, nil)
+	if err != nil || reply != "Stopped." {
+		t.Fatalf("turn = %q, %v", reply, err)
+	}
+}
+
+// While the gateway is quiet after its first frame, the turn ticks, so a
+// streamed page's connection carries a keepalive.
+func TestAQuietDoorTurnTicks(t *testing.T) {
+	s := startDoorServer(t)
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	if _, err := nc.Subscribe("chat.console.*.in", func(m *nats.Msg) {
+		var in consoleInFrame
+		_ = json.Unmarshal(m.Data, &in)
+		go func() {
+			first, _ := json.Marshal(consoleOutFrame{MessageID: "r-1", Kind: "result", TaskID: "task-1", InReplyTo: in.MessageID, CardsPending: true})
+			_ = nc.Publish(in.ReplySubject, first)
+			time.Sleep(400 * time.Millisecond)
+			report, _ := json.Marshal(consoleOutFrame{MessageID: "n-1", Kind: "notify", ReplyTo: "task-1", Report: true, Text: "done"})
+			_ = nc.Publish(in.ReplySubject, report)
+		}()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = nc.Flush()
+	d := testDoor(t, s.ClientURL())
+	d.keepaliveEvery = 50 * time.Millisecond
+	var ticks int
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit", "", func(string) {}, func() { ticks++ })
+	if err != nil || reply != "done" {
+		t.Fatalf("turn = %q, %v", reply, err)
+	}
+	if ticks < 2 {
+		t.Fatalf("ticks = %d during a 400ms quiet wait at 50ms", ticks)
+	}
+}
+
+// A bus the console can't reach leaves it running, and a door turn fails at
+// once saying it wasn't sent.
+func TestADoorTurnWithTheBusDownIsNotSent(t *testing.T) {
+	nc, err := nats.Connect("nats://127.0.0.1:1", nats.RetryOnFailedConnect(true), nats.MaxReconnects(-1))
+	if err != nil {
+		t.Fatalf("connect with retry on: %v", err)
+	}
+	t.Cleanup(nc.Close)
+	d := &consoleDoor{nc: nc, firstFrame: time.Second}
+	_, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil)
+	if !errors.Is(err, errConsoleDoorDown) || doorErrorCode(err) != "bus_not_connected" {
+		t.Fatalf("err = %v, want errConsoleDoorDown", err)
+	}
+}
+
+// A reply into an agent-owned session (event triage, a scheduled check)
+// stays on the agent API door with the console door on, streamed or not.
+func TestAnAgentSessionReplyStaysOnTheAgentAPIDoor(t *testing.T) {
+	s := startDoorServer(t)
+	got := fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
+		return []consoleOutFrame{{MessageID: "r", Kind: "result", InReplyTo: in.MessageID, Text: "from the gateway"}}
+	})
+	fake, srv := setupServer(t)
+	srv.door = testDoor(t, s.ClientURL())
+	fake.seed("k8s-evt-0000000a", "api_server", "Triage k8s-evt-0000000a")
+	fake.mu.Lock()
+	fake.stream = hermesTurnStream
+	fake.mu.Unlock()
+	if rec := serve(srv.routes(), chatReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)); rec.Code != 200 {
+		t.Fatalf("plain: status %d: %s", rec.Code, rec.Body.String())
+	}
+	events := readRelay(t, serve(srv.routes(), streamReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)).Body.String())
+	if last := events[len(events)-1]; last.name != eventReply || last.data["session_id"] != "k8s-evt-0000000a" {
+		t.Fatalf("stream: final event = %+v", last)
+	}
+	if len(*got) != 0 {
+		t.Fatalf("an agent-session reply went to the console door: %+v", *got)
 	}
 }
