@@ -71,6 +71,10 @@ type builtinSchedule struct {
 	// builtinStoredReportAnnotation on it, and the gateway records a completed run that stored
 	// none as failed (#7966).
 	StoredReport bool
+	// Pinned marks a row that runs a script the credential broker grants reads to: it renders
+	// only while its profile still matches the chart's admission policy pins, checked on every
+	// pass (withheldPinnedRows), and is deleted when it doesn't.
+	Pinned bool
 	// Spec is what the schedule runs. Its Suspend is the default for a row no override names.
 	Spec agentv1alpha1.AgentScheduleSpec
 }
@@ -202,7 +206,7 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Prompt:                upgradeRetroCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
-	}, feedbackPromptRow(agent)}
+	}, feedbackPromptRow(agent), saRoleWatchRow(agent)}
 }
 
 func ptrInt64(v int64) *int64 { return &v }
@@ -226,6 +230,10 @@ const (
 	// one of its platforms, is left out of the destinations table
 	// (platformagent_schedule_destinations.go).
 	builtinSchedulesReasonDestinationNotHonoured = "DestinationNotHonoured"
+	// builtinSchedulesReasonWithheld: a Pinned row's profile is installed but the row isn't
+	// rendered (withheldPinnedRows): the profile couldn't be read, fails a pin, or the
+	// PlatformAgent or the operator lacks what the row needs. The message says which.
+	builtinSchedulesReasonWithheld = "BuiltinWithheld"
 )
 
 // builtinSchedulesConditionReasons are the condition's reasons, for its docs row.
@@ -235,6 +243,7 @@ var builtinSchedulesConditionReasons = []string{
 	builtinSchedulesReasonOverrideRefused,
 	builtinSchedulesReasonReplaced,
 	builtinSchedulesReasonForbidden,
+	builtinSchedulesReasonWithheld,
 }
 
 // builtinScheduleRows is the reconciler's table: BuiltinSchedules when a test sets it, the
@@ -461,8 +470,15 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 		return builtinSchedulesCondition(agent, nil, nil, nil, shipped, destinations), 0, nil
 	}
 	log := logf.FromContext(ctx)
-	rows, err := r.installedProfileRows(ctx, agent, r.builtinScheduleRows(agent))
+	gated, withheld := r.withheldPinnedRows(ctx, agent, r.builtinScheduleRows(agent))
+	rows, err := r.installedProfileRows(ctx, agent, gated)
 	if err != nil {
+		// A pinned row withheld this pass is deleted even though the pass stops here: a read
+		// error on its profile withholds it, and the same read fails installedProfileRows
+		// for the profile's other rows.
+		if derr := r.deleteWithheldPinnedRows(ctx, agent, gated); derr != nil {
+			return nil, 0, fmt.Errorf("%w; and %w", err, derr)
+		}
 		return nil, 0, err
 	}
 	want := map[string]builtinSchedule{}
@@ -554,7 +570,32 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 			}
 		}
 	}
-	return builtinSchedulesCondition(agent, rows, replaced, forbidden, shipped, destinations), requeue, nil
+	return builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, withheld), requeue, nil
+}
+
+// deleteWithheldPinnedRows deletes the operator's own schedule for each Pinned row of the
+// table that kept doesn't hold, for a pass that stops before the list below does it.
+func (r *PlatformAgentReconciler) deleteWithheldPinnedRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, kept []builtinSchedule) error {
+	for _, row := range r.builtinScheduleRows(agent) {
+		if !row.Pinned || slices.ContainsFunc(kept, func(k builtinSchedule) bool { return k.Name == row.Name }) {
+			continue
+		}
+		var sched agentv1alpha1.AgentSchedule
+		if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: row.Name}, &sched); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return fmt.Errorf("read the withheld built-in schedule %s: %w", row.Name, err)
+		}
+		if !ownedBuiltinSchedule(&sched, agent) || sched.DeletionTimestamp != nil {
+			continue
+		}
+		if err := r.Delete(ctx, &sched); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete the withheld built-in schedule %s: %w", row.Name, err)
+		}
+		logf.FromContext(ctx).Info("deleted a built-in schedule whose profile couldn't be read", "schedule", row.Name)
+	}
+	return nil
 }
 
 func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule) error {
@@ -592,10 +633,16 @@ func (r *PlatformAgentReconciler) updateBuiltinSchedule(ctx context.Context, age
 
 // builtinSchedulesCondition is the BuiltinSchedules condition while something needs saying, and
 // nil otherwise. The reason is the most serious that holds: a refused write, a squatter
-// replaced, an override refused, an override naming nothing, a destination not honoured. The
-// message lists all of them. shipped is builtinOverrideProblems's, and destinations is
-// scheduleDestinations'.
+// replaced, a pinned row withheld, an override refused, an override naming nothing, a
+// destination not honoured. The message lists all of them. shipped is
+// builtinOverrideProblems's, and destinations is scheduleDestinations'.
 func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, replaced, forbidden, shipped []string, destinations scheduleDestinationProblems) *metav1.Condition {
+	return builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, nil)
+}
+
+// builtinSchedulesConditionWithheld is builtinSchedulesCondition with withheldPinnedRows'
+// reasons, ranked after a squatter replaced.
+func builtinSchedulesConditionWithheld(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, replaced, forbidden, shipped []string, destinations scheduleDestinationProblems, withheld []string) *metav1.Condition {
 	unknown, refused := builtinOverrideProblems(agent, rows, shipped)
 	var reason string
 	var parts []string
@@ -610,6 +657,9 @@ func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builti
 	}
 	if len(replaced) > 0 {
 		note(builtinSchedulesReasonReplaced, "replacing the unowned schedule on reserved name(s) "+strings.Join(replaced, ", "))
+	}
+	if len(withheld) > 0 {
+		note(builtinSchedulesReasonWithheld, strings.Join(withheld, "; "))
 	}
 	if len(refused) > 0 {
 		note(builtinSchedulesReasonOverrideRefused, "refused suspend: false for run-now-only schedule(s) "+strings.Join(refused, ", ")+", which would put them on their nominal cron")

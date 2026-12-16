@@ -828,13 +828,19 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 		"upgrade-retrospective-canary":   "0 18 * * 0",
 	}
 	rows := builtinSchedules(builtinTestAgent())
-	// The fleet-audit canaries, and the feedback-prompt canary on the helpers profile
-	// (TestFeedbackPromptCanaryRow holds its shape).
-	if len(rows) != len(want)+1 || !slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == feedbackPromptCanaryName }) {
-		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %s", builtinScheduleNames(rows), len(want), feedbackPromptCanaryName)
+	// The fleet-audit canaries, and the feedback-prompt and sa-role-watch canaries on the
+	// helpers profile (TestFeedbackPromptCanaryRow and TestSARoleWatchCanaryRow hold their shapes).
+	helpers := []string{feedbackPromptCanaryName, saRoleWatchCanaryName}
+	if len(rows) != len(want)+len(helpers) || !slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == feedbackPromptCanaryName }) ||
+		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == saRoleWatchCanaryName }) {
+		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %v", builtinScheduleNames(rows), len(want), helpers)
 	}
 	for _, row := range rows {
-		if row.Name == feedbackPromptCanaryName {
+		// Only sa-role-watch runs a script the broker grants reads to.
+		if row.Pinned != (row.Name == saRoleWatchCanaryName) {
+			t.Errorf("%s pinned %v", row.Name, row.Pinned)
+		}
+		if slices.Contains(helpers, row.Name) {
 			continue
 		}
 		schedule, ok := want[row.Name]
@@ -1114,7 +1120,9 @@ func TestAStoredReportRowIsNotRewrittenOncePut(t *testing.T) {
 // With the shipped table and none of its profiles (each is off by default), no built-in renders,
 // and a row renders once its own profile is installed and not before.
 func TestNoShippedBuiltinRendersWithoutItsProfile(t *testing.T) {
-	agent := builtinTestAgent()
+	// The sa-role-watch canary also needs what its pins check (TestSARoleWatchRendersOnAPinnedProfile).
+	withHelpersImageRepositories(t)
+	agent := saRoleWatchTestAgent()
 	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
 	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
 	rendered := func() map[string]bool {
@@ -1147,6 +1155,9 @@ func TestNoShippedBuiltinRendersWithoutItsProfile(t *testing.T) {
 	installed := map[string]bool{}
 	for _, name := range profiles {
 		profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}}
+		if name == helpersProfileName {
+			profile = passingHelpersProfile(agent.Namespace)
+		}
 		if err := c.Create(context.Background(), profile); err != nil {
 			t.Fatal(err)
 		}

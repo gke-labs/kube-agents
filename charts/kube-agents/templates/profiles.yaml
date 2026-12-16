@@ -200,8 +200,10 @@ The helpers profile (#5622): runs the install's deterministic helper scripts
 as script-run tasks, one script from spec.scripts per task, with no model turn.
 Its persona is agents/helpers/persona, published as the persona-helpers image,
 which grants no tools. Each helper's port adds its script to the worker image
-and its entry here, with the schedule that runs it (sa-role-watch's schedule
-comes with a later change). scriptsOnly is always set, so the gateway
+and its entry here, with the schedule that runs it. sa-role-watch-canary,
+which runs sa-role-watch, renders only while this profile passes the
+kube-agents-helpers-script-paths policy's pins (the operator checks it on
+every pass, #9905). scriptsOnly is always set, so the gateway
 refuses a prompt task (a chat turn, a delegation, a schedule's prompt run). It
 takes no target; its parameters are the persona's non-target set. Off by
 default.

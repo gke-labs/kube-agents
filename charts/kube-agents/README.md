@@ -2033,8 +2033,13 @@ script, which a built-in schedule runs. The first is `feedback-prompt`, run by
 the `feedback-prompt-canary` built-in at 13:00 UTC daily, a shadow run of the
 feedback request that records its decision in the report store and posts
 nothing. `sa-role-watch` is at the path the worker image puts that script (the
-`kube-agents-helpers-script-paths` admission policy pins it); no schedule runs
-it yet. Its persona is the `persona-helpers`
+`kube-agents-helpers-script-paths` admission policy pins it), run by the
+`sa-role-watch-canary` built-in at 25 minutes past each hour, a shadow run that
+posts nothing. The operator renders that built-in only while the live profile
+passes the policy's pins, checked on every pass against the repositories the
+chart passes it in `HELPERS_PROFILE_IMAGE_REPOSITORIES` (set where the policy
+ships); otherwise it removes it and says why on the PlatformAgent's
+`BuiltinSchedules` condition. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,

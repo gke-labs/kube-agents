@@ -1,0 +1,423 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/yaml"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// The chart's default helpers repositories (charts/kube-agents/templates/profiles.yaml,
+// kube-agents.helpersProfileDefaults), as HELPERS_PROFILE_IMAGE_REPOSITORIES carries them.
+const (
+	saRoleWatchTestWorkerRepo  = "ghcr.io/gke-labs/kube-agents/a2a-worker"
+	saRoleWatchTestPersonaRepo = "ghcr.io/gke-labs/kube-agents/persona-helpers"
+	saRoleWatchTestProject     = "mgmt-project"
+	saRoleWatchTestDigest      = "@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+)
+
+func withHelpersImageRepositories(t *testing.T) {
+	t.Helper()
+	t.Setenv(helpersImageRepositoriesEnv, `{"harness":"`+saRoleWatchTestWorkerRepo+`","persona":"`+saRoleWatchTestPersonaRepo+`"}`)
+}
+
+// saRoleWatchTestAgent is a PlatformAgent with a management project.
+func saRoleWatchTestAgent() *agentv1alpha1.PlatformAgent {
+	agent := builtinTestAgent()
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{ProjectID: saRoleWatchTestProject}
+	return agent
+}
+
+// passingHelpersProfile is a helpers profile that passes every pin, as the chart renders it.
+func passingHelpersProfile(namespace string) *agentv1alpha1.AgentProfile {
+	return &agentv1alpha1.AgentProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: helpersProfileName, Namespace: namespace},
+		Spec: agentv1alpha1.AgentProfileSpec{
+			Persona:     agentv1alpha1.AgentProfilePersona{Image: saRoleWatchTestPersonaRepo + ":0.20.0"},
+			Harness:     agentv1alpha1.AgentProfileHarness{Image: saRoleWatchTestWorkerRepo + ":0.20.0" + saRoleWatchTestDigest},
+			ScriptsOnly: true,
+			Scripts: []agentv1alpha1.AgentProfileScript{
+				{Name: feedbackPromptScript, Path: "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py"},
+				{Name: saRoleWatchScript, Path: saRoleWatchScriptPath},
+			},
+		},
+	}
+}
+
+// saRoleWatchOnly is a table of the sa-role-watch row alone.
+func saRoleWatchOnly(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
+	return []builtinSchedule{saRoleWatchRow(agent)}
+}
+
+func saRoleWatchReconciler(c client.Client, table func(*agentv1alpha1.PlatformAgent) []builtinSchedule) *PlatformAgentReconciler {
+	return &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: table}
+}
+
+// saRoleWatchSchedule reads the rendered row, nil when there is none.
+func renderedSARoleWatch(t *testing.T, c client.Client) *agentv1alpha1.AgentSchedule {
+	t.Helper()
+	var sched agentv1alpha1.AgentSchedule
+	err := c.Get(context.Background(), client.ObjectKey{Namespace: builtinTestNS, Name: saRoleWatchCanaryName}, &sched)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &sched
+}
+
+// The canary runs the helpers profile's sa-role-watch script hourly at :25 on the
+// PlatformAgent's management project and namespace, in shadow, posting nothing for a
+// clean run.
+func TestSARoleWatchCanaryRow(t *testing.T) {
+	agent := saRoleWatchTestAgent()
+	row := saRoleWatchRow(agent)
+	if row.Name != "sa-role-watch-canary" || !row.Canary || !row.Pinned || row.StoredReport || row.RunNowOnly {
+		t.Fatalf("row %s canary=%v pinned=%v storedReport=%v runNowOnly=%v, want sa-role-watch-canary, a pinned canary", row.Name, row.Canary, row.Pinned, row.StoredReport, row.RunNowOnly)
+	}
+	if row.Spec.ProfileRef.Name != "helpers" || row.Spec.Script != "sa-role-watch" || row.Spec.Prompt != "" || row.Spec.Schedule != "25 * * * *" {
+		t.Fatalf("row spec %+v, want the helpers profile's sa-role-watch script at :25 with no prompt", row.Spec)
+	}
+	if !row.Spec.Delivery.SilentWhenClean {
+		t.Fatal("the row doesn't set silentWhenClean: a clean run would post")
+	}
+	want := map[string]string{"management_project": saRoleWatchTestProject, "namespace": builtinTestNS}
+	if !maps.Equal(row.Spec.Parameters, want) {
+		t.Fatalf("parameters %v, want %v", row.Spec.Parameters, want)
+	}
+	spec, _ := desiredBuiltinSpec(agent, row, nil)
+	if spec.Parameters[builtinDryRunParameter] != "true" || spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || !spec.Delivery.SilentWhenClean {
+		t.Fatalf("rendered parameters %v, delivery %+v: a canary runs dry and delivers locally, and this one keeps silentWhenClean", spec.Parameters, spec.Delivery)
+	}
+	other := saRoleWatchTestAgent()
+	other.Namespace = "team-a"
+	if got := saRoleWatchRow(other).Spec.Parameters["namespace"]; got != "team-a" {
+		t.Fatalf("namespace parameter %q for an agent in team-a", got)
+	}
+}
+
+// On a helpers profile that passes every pin the row is created, with what it runs.
+func TestSARoleWatchRendersOnAPinnedProfile(t *testing.T) {
+	withHelpersImageRepositories(t)
+	agent := saRoleWatchTestAgent()
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, passingHelpersProfile(agent.Namespace)).Build()
+	cond, _, err := saRoleWatchReconciler(c, builtinSchedules).reconcileBuiltinSchedules(context.Background(), agent)
+	if err != nil || cond != nil {
+		t.Fatalf("err = %v, condition = %+v, want neither", err, cond)
+	}
+	sched := renderedSARoleWatch(t, c)
+	if sched == nil {
+		t.Fatal("sa-role-watch-canary wasn't rendered on a pinned helpers profile")
+	}
+	if !ownedBuiltinSchedule(sched, agent) {
+		t.Fatalf("the schedule doesn't carry the operator's marks: %+v", sched.ObjectMeta)
+	}
+	s := sched.Spec
+	if s.Script != saRoleWatchScript || s.ProfileRef.Name != helpersProfileName || s.Schedule != saRoleWatchSchedule ||
+		!s.Delivery.SilentWhenClean || s.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal {
+		t.Fatalf("schedule spec %+v", s)
+	}
+	want := map[string]string{"management_project": saRoleWatchTestProject, "namespace": builtinTestNS, "dry_run": "true"}
+	if !maps.Equal(s.Parameters, want) {
+		t.Fatalf("parameters %v, want %v", s.Parameters, want)
+	}
+}
+
+// Each failed pin withholds the row, and the condition names that pin and no other.
+func TestSARoleWatchIsWithheldOnEachFailedPin(t *testing.T) {
+	withHelpersImageRepositories(t)
+	pins := []string{"path:", "scriptsOnly:", "tools:", "persona image:", "harness image:"}
+	for _, c := range []struct {
+		name   string
+		mutate func(*agentv1alpha1.AgentProfile)
+		pin    string
+		says   string
+	}{
+		{"path repointed", func(p *agentv1alpha1.AgentProfile) {
+			p.Spec.Scripts[1].Path = "/opt/kube-agents/scripts/helpers/other.py"
+		}, "path:", `"/opt/kube-agents/scripts/helpers/other.py"`},
+		{"no entry", func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts = p.Spec.Scripts[:1] }, "path:", "no sa-role-watch entry"},
+		{"scriptsOnly off", func(p *agentv1alpha1.AgentProfile) { p.Spec.ScriptsOnly = false }, "scriptsOnly:", "isn't true"},
+		{"a tool", func(p *agentv1alpha1.AgentProfile) {
+			p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "kubectl", Image: "example.com/kubectl:1"}}
+		}, "tools:", "1 entries"},
+		{"persona elsewhere", func(p *agentv1alpha1.AgentProfile) { p.Spec.Persona.Image = "example.com/evil/persona-helpers:1" }, "persona image:", `"example.com/evil/persona-helpers:1"`},
+		{"persona sibling repository", func(p *agentv1alpha1.AgentProfile) {
+			p.Spec.Persona.Image = saRoleWatchTestPersonaRepo + "-evil:1"
+		}, "persona image:", saRoleWatchTestPersonaRepo + "-evil:1"},
+		{"persona untagged", func(p *agentv1alpha1.AgentProfile) { p.Spec.Persona.Image = saRoleWatchTestPersonaRepo }, "persona image:", saRoleWatchTestPersonaRepo},
+		{"harness elsewhere", func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Image = "example.com/worker:1" }, "harness image:", `"example.com/worker:1"`},
+		{"harness subpath", func(p *agentv1alpha1.AgentProfile) {
+			p.Spec.Harness.Image = saRoleWatchTestWorkerRepo + "/sub:1"
+		}, "harness image:", saRoleWatchTestWorkerRepo + "/sub:1"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			agent := saRoleWatchTestAgent()
+			profile := passingHelpersProfile(agent.Namespace)
+			c.mutate(profile)
+			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, profile).Build()
+			cond, _, err := saRoleWatchReconciler(cl, saRoleWatchOnly).reconcileBuiltinSchedules(context.Background(), agent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if renderedSARoleWatch(t, cl) != nil {
+				t.Fatal("the row was rendered on a profile that fails a pin")
+			}
+			if cond == nil || cond.Reason != builtinSchedulesReasonWithheld {
+				t.Fatalf("condition %+v, want reason %s", cond, builtinSchedulesReasonWithheld)
+			}
+			if !strings.Contains(cond.Message, c.pin) || !strings.Contains(cond.Message, c.says) || !strings.Contains(cond.Message, saRoleWatchCanaryName) {
+				t.Fatalf("message %q doesn't name %s %s", cond.Message, c.pin, c.says)
+			}
+			for _, other := range pins {
+				if other != c.pin && strings.Contains(cond.Message, other) {
+					t.Errorf("message %q names %s, which the profile passes", cond.Message, other)
+				}
+			}
+		})
+	}
+}
+
+// With no helpers profile the row isn't rendered, and nothing is said: that is the default
+// install, where profiles.helpers is off.
+func TestSARoleWatchIsNotRenderedWithoutTheProfile(t *testing.T) {
+	withHelpersImageRepositories(t)
+	agent := saRoleWatchTestAgent()
+	other := passingHelpersProfile("another-namespace")
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, other).Build()
+	cond, _, err := saRoleWatchReconciler(c, saRoleWatchOnly).reconcileBuiltinSchedules(context.Background(), agent)
+	if err != nil || cond != nil {
+		t.Fatalf("err = %v, condition = %+v, want neither", err, cond)
+	}
+	if renderedSARoleWatch(t, c) != nil {
+		t.Fatal("the row was rendered with no helpers profile in the agent's namespace")
+	}
+}
+
+// A profile read that fails, for any reason but not-found, withholds the row and names the
+// error, and an existing row is deleted, alone or beside other rows on the profile (whose
+// read then fails the pass).
+func TestSARoleWatchIsWithheldWhenTheProfileCannotBeRead(t *testing.T) {
+	withHelpersImageRepositories(t)
+	for name, readErr := range map[string]error{
+		"server error": apierrors.NewInternalError(errors.New("etcd unavailable")),
+		"forbidden":    apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentprofiles"}, "helpers", errors.New("denied")),
+		"other":        errors.New("cache not synced"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			agent := saRoleWatchTestAgent()
+			rig := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, passingHelpersProfile(agent.Namespace)).Build()
+			if _, _, err := saRoleWatchReconciler(rig, saRoleWatchOnly).reconcileBuiltinSchedules(context.Background(), agent); err != nil || renderedSARoleWatch(t, rig) == nil {
+				t.Fatalf("setup: err %v, or the row wasn't rendered", err)
+			}
+			existing := renderedSARoleWatch(t, rig)
+			existing.ResourceVersion = ""
+			for _, table := range []struct {
+				name string
+				rows func(*agentv1alpha1.PlatformAgent) []builtinSchedule
+			}{{"alone", saRoleWatchOnly}, {"shipped table", builtinSchedules}} {
+				failing := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, passingHelpersProfile(agent.Namespace), existing.DeepCopy()).
+					WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*agentv1alpha1.AgentProfile); ok {
+							return readErr
+						}
+						return cl.Get(ctx, key, obj, opts...)
+					}}).Build()
+				cond, _, err := saRoleWatchReconciler(failing, table.rows).reconcileBuiltinSchedules(context.Background(), agent)
+				if renderedSARoleWatch(t, failing) != nil {
+					t.Fatalf("%s: the existing row survived an unreadable profile (err %v)", table.name, err)
+				}
+				if table.name == "alone" {
+					if err != nil || cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, "could not be read") {
+						t.Fatalf("%s: err = %v, condition = %+v, want the reason %s naming the read", table.name, err, cond, builtinSchedulesReasonWithheld)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Without the image repositories, or with a value the chart wouldn't write, the row is
+// withheld: the operator has nothing of its own to check the images against.
+func TestSARoleWatchIsWithheldWithoutImageRepositories(t *testing.T) {
+	for name, value := range map[string]string{
+		"unset":         "",
+		"not json":      "ghcr.io/gke-labs/kube-agents/a2a-worker",
+		"no persona":    `{"harness":"` + saRoleWatchTestWorkerRepo + `"}`,
+		"empty harness": `{"harness":"","persona":"` + saRoleWatchTestPersonaRepo + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(helpersImageRepositoriesEnv, value)
+			if value == "" {
+				os.Unsetenv(helpersImageRepositoriesEnv)
+			}
+			agent := saRoleWatchTestAgent()
+			c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, passingHelpersProfile(agent.Namespace)).Build()
+			cond, _, err := saRoleWatchReconciler(c, saRoleWatchOnly).reconcileBuiltinSchedules(context.Background(), agent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if renderedSARoleWatch(t, c) != nil {
+				t.Fatal("the row was rendered with no image repositories to check against")
+			}
+			if cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, helpersImageRepositoriesEnv) {
+				t.Fatalf("condition %+v, want %s naming %s", cond, builtinSchedulesReasonWithheld, helpersImageRepositoriesEnv)
+			}
+		})
+	}
+}
+
+// A PlatformAgent with no management project gets no row, and the condition says what to set.
+func TestSARoleWatchIsWithheldWithoutAManagementProject(t *testing.T) {
+	withHelpersImageRepositories(t)
+	for name, harness := range map[string]*agentv1alpha1.HarnessSpec{"no harness": nil, "no project": {ClusterName: "c"}} {
+		t.Run(name, func(t *testing.T) {
+			agent := builtinTestAgent()
+			agent.Spec.Harness = harness
+			c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, passingHelpersProfile(agent.Namespace)).Build()
+			cond, _, err := saRoleWatchReconciler(c, saRoleWatchOnly).reconcileBuiltinSchedules(context.Background(), agent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if renderedSARoleWatch(t, c) != nil {
+				t.Fatal("the row was rendered with no management project")
+			}
+			if cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, "spec.harness.projectId") {
+				t.Fatalf("condition %+v, want %s naming spec.harness.projectId", cond, builtinSchedulesReasonWithheld)
+			}
+		})
+	}
+}
+
+// A rendered row whose profile then fails a pin is deleted on the next pass, and comes back
+// once the profile matches again.
+func TestSARoleWatchIsDeletedWhenAPinFails(t *testing.T) {
+	withHelpersImageRepositories(t)
+	agent := saRoleWatchTestAgent()
+	profile := passingHelpersProfile(agent.Namespace)
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, profile).Build()
+	r := saRoleWatchReconciler(c, builtinSchedules)
+	pass := func() *metav1.Condition {
+		t.Helper()
+		cond, _, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cond
+	}
+	pass()
+	if renderedSARoleWatch(t, c) == nil {
+		t.Fatal("setup: the row wasn't rendered")
+	}
+	var live agentv1alpha1.AgentProfile
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(profile), &live); err != nil {
+		t.Fatal(err)
+	}
+	live.Spec.Harness.Image = "example.com/worker:1"
+	if err := c.Update(context.Background(), &live); err != nil {
+		t.Fatal(err)
+	}
+	cond := pass()
+	if renderedSARoleWatch(t, c) != nil {
+		t.Fatal("the row survived a pin failing")
+	}
+	if cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, "harness image:") {
+		t.Fatalf("condition %+v", cond)
+	}
+	// The other helpers row stays: only the pinned row is withheld.
+	var feedback agentv1alpha1.AgentSchedule
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: feedbackPromptCanaryName}, &feedback); err != nil {
+		t.Fatalf("feedback-prompt-canary went with it: %v", err)
+	}
+	live.Spec.Harness.Image = saRoleWatchTestWorkerRepo + ":0.21.0"
+	if err := c.Update(context.Background(), &live); err != nil {
+		t.Fatal(err)
+	}
+	if cond := pass(); cond != nil || renderedSARoleWatch(t, c) == nil {
+		t.Fatalf("the row didn't come back on a matching profile (condition %+v)", cond)
+	}
+}
+
+// The image check is the admission policy's: the repository, then a tag, a digest, or both.
+func TestHelpersImageInRepository(t *testing.T) {
+	repo := saRoleWatchTestWorkerRepo
+	for _, image := range []string{repo + ":1", repo + saRoleWatchTestDigest, repo + ":1" + saRoleWatchTestDigest} {
+		if !helpersImageInRepository(image, repo) {
+			t.Errorf("%s refused", image)
+		}
+	}
+	for _, image := range []string{"", repo, repo + "-evil:1", repo + "/sub:1", repo + ":1/x", "x" + repo + ":1", repo + "@sha256:short", repo + ":"} {
+		if helpersImageInRepository(image, repo) {
+			t.Errorf("%s admitted", image)
+		}
+	}
+}
+
+// The operator's path and image suffix are the admission policy's, as rendered from the chart:
+// tests/test_chart_helpers_script_paths_policy.py holds these copies equal to the render, and
+// the policy's pinned path equal to the chart's helpers profile entry.
+func TestSARoleWatchScriptPathIsTheChartsPin(t *testing.T) {
+	for _, name := range []string{"default", "registry", "custom"} {
+		raw, err := os.ReadFile(filepath.Join("testdata", "helpers-script-paths-policy-"+name+".yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var policy struct {
+			Kind string `json:"kind"`
+			Spec struct {
+				Variables []struct {
+					Name       string `json:"name"`
+					Expression string `json:"expression"`
+				} `json:"variables"`
+			} `json:"spec"`
+		}
+		if err := yaml.Unmarshal([]byte(strings.SplitN(string(raw), "\n---", 2)[0]), &policy); err != nil {
+			t.Fatal(err)
+		}
+		if policy.Kind != "ValidatingAdmissionPolicy" {
+			t.Fatalf("%s: first document is %q", name, policy.Kind)
+		}
+		vars := map[string]string{}
+		for _, v := range policy.Spec.Variables {
+			vars[v.Name] = strings.TrimSpace(v.Expression)
+		}
+		pinned := regexp.MustCompile(`'([^']+)':\s*'([^']+)'`).FindAllStringSubmatch(vars["pinned"], -1)
+		if len(pinned) != 1 || pinned[0][1] != saRoleWatchScript || pinned[0][2] != saRoleWatchScriptPath {
+			t.Errorf("%s: the policy pins %q, want only %s at %s", name, vars["pinned"], saRoleWatchScript, saRoleWatchScriptPath)
+		}
+		if want := "'" + helpersImageSuffix.String() + "'"; vars["imageSuffix"] != want {
+			t.Errorf("%s: the policy's imageSuffix %s, the operator's %s", name, vars["imageSuffix"], want)
+		}
+	}
+}

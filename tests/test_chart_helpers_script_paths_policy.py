@@ -39,6 +39,9 @@ NO_HELM_ON_CI = "helm is not on PATH but CI is set: the policy would pass unread
 UPDATE_ENV = "UPDATE_HELPERS_POLICY_TESTDATA"
 POLICY = "kube-agents-helpers-script-paths"
 SWITCH = "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES"
+# The operator's copy of the repositories it checks the live profile against
+# before it renders sa-role-watch-canary (helpersImageRepositoriesEnv, #9905).
+OPERATOR_REPOS_ENV = "HELPERS_PROFILE_IMAGE_REPOSITORIES"
 TEMPLATE = "templates/helpers-script-paths-admission-policy.yaml"
 TESTDATA = REPO_ROOT / "k8s-operator" / "internal" / "controller" / "testdata"
 SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/sa_role_watch.py"
@@ -176,6 +179,50 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 self.assertEqual([{"name": SWITCH, "value": "1"}] if ships else [], env)
                 self.assertEqual(2 if ships else 0, len(policy))
 
+    def operator_env(self, docs: list) -> list:
+        deployments = [d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("controller-manager")]
+        self.assertEqual(1, len(deployments), [d["metadata"]["name"] for d in docs if d.get("kind") == "Deployment"])
+        containers = deployments[0]["spec"]["template"]["spec"]["containers"]
+        return [e for c in containers for e in c.get("env") or [] if e["name"] == OPERATOR_REPOS_ENV]
+
+    def test_the_operator_gets_the_policys_repositories(self) -> None:
+        """The operator checks the live helpers profile against the same
+        repositories the policy pins, rendered from the same helper, under
+        each set of values."""
+        for case, (sets, worker, persona) in CASES.items():
+            with self.subTest(case=case):
+                docs = rendered_chart(("profiles.helpers.enabled=true", *sets))
+                found = variables(named(docs, "ValidatingAdmissionPolicy", POLICY)[0])
+                env = self.operator_env(docs)
+                self.assertEqual(1, len(env), env)
+                self.assertEqual({"harness": worker, "persona": persona}, json.loads(env[0]["value"]))
+                self.assertEqual(
+                    (json.loads(found["harnessRepository"]), json.loads(found["personaRepository"])),
+                    (worker, persona),
+                )
+
+    def test_the_operator_gets_the_repositories_exactly_where_the_policy_ships(self) -> None:
+        for sets, kube, ships in (
+            ((), None, True),
+            (("admissionPolicy.enabled=false",), None, False),
+            ((), "1.29.0", False),
+            ((), "1.30.0", True),
+        ):
+            with self.subTest(sets=sets, kube=kube):
+                out = self.render(*sets, kube=kube)
+                self.assertEqual(0, out.returncode, out.stderr)
+                docs = [d for d in yaml.safe_load_all(out.stdout) if isinstance(d, dict)]
+                self.assertEqual(1 if ships else 0, len(self.operator_env(docs)))
+                self.assertEqual(1 if ships else 0, len(named(docs, "ValidatingAdmissionPolicy", POLICY)))
+
+    def test_the_operator_path_is_the_policys_pin(self) -> None:
+        """The operator's own path constant, which it checks the live profile's
+        entry against, is the path the policy pins."""
+        source = (REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_sa_role_watch.go").read_text()
+        found = re.findall(r'^\s*saRoleWatchScriptPath\s*=\s*"([^"]+)"', source, re.M)
+        self.assertEqual([SCRIPT_PATH], found)
+        self.assertEqual([OPERATOR_REPOS_ENV], re.findall(r'^\s*helpersImageRepositoriesEnv\s*=\s*"([^"]+)"', source, re.M))
+
     def test_deployment_env_cannot_set_the_switch(self) -> None:
         for entry in (
             (f"platformAgent.deployment.env[0].name={SWITCH}", "platformAgent.deployment.env[0].value=1"),
@@ -192,7 +239,7 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         callers = sorted(
             f.name for f in templates.iterdir() if f.is_file() and 'include "kube-agents.helpersScriptPinShips"' in f.read_text()
         )
-        self.assertEqual(["helpers-script-paths-admission-policy.yaml", "platform-agent-cr.yaml"], callers)
+        self.assertEqual(["helpers-script-paths-admission-policy.yaml", "operator-deployment.yaml", "platform-agent-cr.yaml"], callers)
         setters = sorted(f.name for f in templates.iterdir() if f.is_file() and f'"{SWITCH}"' in f.read_text())
         self.assertEqual(["platform-agent-cr.yaml"], setters)
         self.assertNotIn("admissionPolicy.enabled", (templates / "helpers-script-paths-admission-policy.yaml").read_text().split("*/}}", 1)[1])
