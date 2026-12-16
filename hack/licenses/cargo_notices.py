@@ -41,6 +41,7 @@ from pathlib import Path, PurePosixPath
 ENCODING = "utf-8"
 DECODE_ERRORS = "replace"
 THIRD_PARTY_DIR = "third_party"
+WORKSPACE_DIR = "workspace"
 README_NAME = "README"
 CARGO_TOML_NAME = "Cargo.toml"
 CRATE_SUFFIX = ".crate"
@@ -55,6 +56,8 @@ RETRY_BACKOFF_SECONDS = 0.75
 MAX_WORKERS = 16
 DIR_MODE = 0o755
 FILE_MODE = 0o644
+WORKSPACE_MANIFEST_FIELDS = 3
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMENT_PREFIX = "#"
 EXCEPTION_VERSION_SEPARATOR = "=="
 PATH_SEPARATORS = ("/", "\\")
@@ -401,6 +404,33 @@ def write_file_mode(path: Path, data: bytes) -> None:
     os.chmod(path, FILE_MODE)
 
 
+def load_workspace_licenses(path: Path) -> list[tuple[str, str, str]]:
+    """Load `<sha256> <repo-rel-path> <dest-rel-path>` workspace license entries."""
+    entries: list[tuple[str, str, str]] = []
+    seen_dests: set[str] = set()
+    for lineno, raw in enumerate(path.read_text(encoding=ENCODING).splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith(COMMENT_PREFIX):
+            continue
+        parts = line.split()
+        if len(parts) != WORKSPACE_MANIFEST_FIELDS:
+            raise NoticesError(f"{path}:{lineno}: expected `<sha256> <repo-path> <dest-path>`")
+        sha, rel, dest = parts
+        if not SHA256_RE.fullmatch(sha):
+            raise NoticesError(f"{path}:{lineno}: invalid sha256 {sha!r}")
+        for label, value in (("repo-path", rel), ("dest-path", dest)):
+            pure = PurePosixPath(value)
+            if not value or pure.is_absolute() or PARENT_DIRECTORY in pure.parts:
+                raise NoticesError(f"{path}:{lineno}: unsafe {label} {value!r}")
+        if dest in seen_dests:
+            raise NoticesError(f"{path}:{lineno}: duplicate dest-path {dest!r}")
+        seen_dests.add(dest)
+        entries.append((sha, rel, dest))
+    if not entries:
+        raise NoticesError(f"{path}: no workspace license entries found")
+    return entries
+
+
 def save_notices(
     lock_path: Path,
     out_dir: Path,
@@ -410,10 +440,14 @@ def save_notices(
     strict: bool,
     reciprocal_src_dir: Path | None,
     url_template: str,
+    workspace_licenses_path: Path | None = None,
+    workspace_base_url: str | None = None,
 ) -> tuple[int, int]:
     """Verify crates, validate exceptions before writing, and emit notices and reciprocal sources."""
     if strict and exceptions_path is None:
         raise NoticesError("--strict requires --exceptions")
+    if (workspace_licenses_path is None) != (not workspace_base_url):
+        raise NoticesError("--workspace-licenses and --workspace-base-url must be passed together")
 
     crates = load_reachable_crates(lock_path, root_package)
     if not crates:
@@ -480,6 +514,16 @@ def save_notices(
                 f"unused exception {exc_name}=={exc_ver} (--strict): crate not reachable in {lock_path}"
             )
 
+    planned_workspace: list[tuple[str, bytes]] = []
+    if workspace_licenses_path is not None and workspace_base_url:
+        base_url = workspace_base_url.rstrip("/")
+        ws_entries = load_workspace_licenses(workspace_licenses_path)
+        for sha, rel, dest in ws_entries:
+            content = fetch_crate_tarball(f"{base_url}/{rel}", sha)
+            if not content.strip():
+                raise NoticesError(f"workspace license {rel!r} is empty")
+            planned_workspace.append((dest, content))
+
     # All checks passed: replace output directories cleanly.
     third_party_root = out_dir / THIRD_PARTY_DIR
     if third_party_root.exists():
@@ -491,6 +535,14 @@ def save_notices(
         crate_dir.mkdir(parents=True, exist_ok=True)
         for fname, content in sorted(files_to_write.items()):
             write_file_mode(crate_dir / fname, content)
+
+    if workspace_licenses_path is not None:
+        workspace_root = out_dir / WORKSPACE_DIR
+        if workspace_root.exists():
+            shutil.rmtree(workspace_root)
+        workspace_root.mkdir(parents=True, exist_ok=True)
+        for dest, content in planned_workspace:
+            write_file_mode(workspace_root / dest, content)
 
     if reciprocal_src_dir is not None:
         if reciprocal_src_dir.exists():
@@ -566,6 +618,17 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_CRATE_URL_TEMPLATE,
         help="URL template for crate tarballs (default: static.crates.io)",
     )
+    save_p.add_argument(
+        "--workspace-licenses",
+        type=Path,
+        default=None,
+        help="manifest of `<sha256> <repo-path> <dest-path>` workspace crate licenses to verify and save under workspace/",
+    )
+    save_p.add_argument(
+        "--workspace-base-url",
+        default=None,
+        help="base URL prepended to each `<repo-path>` in --workspace-licenses",
+    )
     args = parser.parse_args(argv)
     try:
         total, reciprocal = save_notices(
@@ -576,6 +639,8 @@ def main(argv: list[str] | None = None) -> int:
             strict=args.strict,
             reciprocal_src_dir=args.reciprocal_src_dir,
             url_template=args.crate_url_template,
+            workspace_licenses_path=args.workspace_licenses,
+            workspace_base_url=args.workspace_base_url,
         )
     except NoticesError as exc:
         print(f"cargo_notices.py: {exc}", file=sys.stderr)

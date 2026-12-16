@@ -482,24 +482,80 @@ checksum = "{bench_sha}"
 
     def test_uv_workspace_licenses_manifest_is_valid(self):
         manifest = LICENSES_DIR / "uv-workspace-licenses.txt"
-        sha_re = re.compile(r"^[0-9a-f]{64}$")
-        entries = [
-            line.strip().split()
-            for line in manifest.read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.strip().startswith("#")
-        ]
+        entries = cargo_notices.load_workspace_licenses(manifest)
         self.assertGreaterEqual(len(entries), 9)
-        seen_dests: set[str] = set()
-        for parts in entries:
-            self.assertEqual(len(parts), 3, parts)
-            sha, rel, dest = parts
-            self.assertRegex(sha, sha_re)
+        for _sha, rel, _dest in entries:
             self.assertTrue(rel.startswith("crates/"), rel)
-            self.assertNotIn("..", pathlib.PurePosixPath(rel).parts)
-            self.assertFalse(dest.startswith("/"), dest)
-            self.assertNotIn("..", pathlib.PurePosixPath(dest).parts)
-            self.assertNotIn(dest, seen_dests)
-            seen_dests.add(dest)
+
+        # End-to-end: fetches/verifies all entries atomically; a digest mismatch on an earlier
+        # entry fails the whole save without writing any file to workspace/ or out_dir.
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            mirror = base / "crates"
+            url_template = f"file://{mirror}/{{name}}/{{name}}-{{version}}.crate"
+            _, perm_sha = make_crate(
+                mirror,
+                "solo",
+                "1.0.0",
+                {
+                    "Cargo.toml": b'[package]\nname = "solo"\nversion = "1.0.0"\nlicense = "MIT"\n',
+                    "LICENSE": b"MIT\n",
+                },
+            )
+            lock = base / "solo.lock"
+            lock.write_text(
+                f'[[package]]\nname = "solo"\nversion = "1.0.0"\n'
+                f'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{perm_sha}"\n',
+                encoding="utf-8",
+            )
+            upstream = base / "upstream"
+            (upstream / "crates" / "a").mkdir(parents=True)
+            (upstream / "crates" / "b").mkdir(parents=True)
+            a_bytes = b"MIT license A\n"
+            b_bytes = b"BSD license B\n"
+            (upstream / "crates" / "a" / "LICENSE").write_bytes(a_bytes)
+            (upstream / "crates" / "b" / "LICENSE").write_bytes(b_bytes)
+            a_sha = hashlib.sha256(a_bytes).hexdigest()
+            b_sha = hashlib.sha256(b_bytes).hexdigest()
+
+            good_mf = base / "ws.txt"
+            good_mf.write_text(f"{a_sha} crates/a/LICENSE a/LICENSE\n{b_sha} crates/b/LICENSE b/LICENSE\n", encoding="utf-8")
+            out_ok = base / "out_ok"
+            rc = cargo_notices.main(
+                [
+                    "save",
+                    str(lock),
+                    str(out_ok),
+                    "--crate-url-template",
+                    url_template,
+                    "--workspace-licenses",
+                    str(good_mf),
+                    "--workspace-base-url",
+                    f"file://{upstream}",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual((out_ok / "workspace" / "a" / "LICENSE").read_bytes(), a_bytes)
+            self.assertEqual((out_ok / "workspace" / "b" / "LICENSE").read_bytes(), b_bytes)
+
+            # First entry bad, second entry valid: must fail (never swallowed) and leave out_bad absent.
+            bad_mf = base / "ws_bad.txt"
+            bad_mf.write_text(f"{'0' * 64} crates/a/LICENSE a/LICENSE\n{b_sha} crates/b/LICENSE b/LICENSE\n", encoding="utf-8")
+            out_bad = base / "out_bad"
+            with self.assertRaisesRegex(cargo_notices.NoticesError, "SHA-256 mismatch"):
+                cargo_notices.save_notices(
+                    lock,
+                    out_bad,
+                    root_package=None,
+                    exceptions_path=None,
+                    strict=False,
+                    reciprocal_src_dir=None,
+                    url_template=url_template,
+                    workspace_licenses_path=bad_mf,
+                    workspace_base_url=f"file://{upstream}",
+                )
+            self.assertFalse(out_bad.exists())
 
 
 if __name__ == "__main__":

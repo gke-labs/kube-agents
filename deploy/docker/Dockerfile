@@ -3055,20 +3055,13 @@ RUN --mount=type=bind,source=hack/licenses,target=/mnt \
     echo "${UV_LICENSE_MIT_SHA256}  /usr/share/licenses/uv/LICENSE-MIT" | sha256sum -c - && \
     curl -fsSL --retry 8 --retry-all-errors -o /tmp/uv-Cargo.lock "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/Cargo.lock" && \
     echo "${UV_CARGO_LOCK_SHA256}  /tmp/uv-Cargo.lock" | sha256sum -c - && \
-    /opt/hermes/.venv/bin/python3 -B /mnt/cargo_notices.py save /tmp/uv-Cargo.lock /usr/share/licenses/uv --root-package uv --exceptions /mnt/cargo-notice-exceptions.txt --strict --reciprocal-src-dir /usr/share/src/uv && \
-    grep -v '^[[:space:]]*\(#\|$\)' /mnt/uv-workspace-licenses.txt > /tmp/uv-ws.list && \
-    while read -r sha rel dest; do \
-      curl -fsSL --retry 8 --retry-all-errors -o /tmp/uv-ws-lic "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/${rel}" && \
-      echo "${sha}  /tmp/uv-ws-lic" | sha256sum -c - && \
-      install -D -m 0644 /tmp/uv-ws-lic "/usr/share/licenses/uv/workspace/${dest}" && \
-      rm -f /tmp/uv-ws-lic || exit 1; \
-    done < /tmp/uv-ws.list && \
-    rm -f /tmp/uv-Cargo.lock /tmp/uv-ws.list /tmp/uv-ws-lic && \
+    /opt/hermes/.venv/bin/python3 -B /mnt/cargo_notices.py save /tmp/uv-Cargo.lock /usr/share/licenses/uv --root-package uv --exceptions /mnt/cargo-notice-exceptions.txt --strict --reciprocal-src-dir /usr/share/src/uv --workspace-licenses /mnt/uv-workspace-licenses.txt --workspace-base-url "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}" && \
+    rm -f /tmp/uv-Cargo.lock && \
     chmod -R u=rwX,go=rX /usr/share/licenses/uv && \
     chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv && \
     test -s /usr/share/licenses/uv/LICENSE-APACHE && test -s /usr/share/licenses/uv/LICENSE-MIT && \
     test -d /usr/share/licenses/uv/third_party && test -s /usr/share/licenses/uv/README && \
-    test -s /usr/share/src/uv/README && test ! -e /tmp/uv-Cargo.lock && test ! -e /tmp/uv-ws-lic && \
+    test -s /usr/share/src/uv/README && test ! -e /tmp/uv-Cargo.lock && \
     su -s /bin/sh hermes -c 'test -r /usr/share/licenses/uv/README && test -r /usr/share/licenses/uv/workspace/uv-netrc/LICENSE && test -r /usr/share/src/uv/README' && \
     test -s /usr/share/licenses/node/LICENSE && \
     test -s /usr/share/licenses/npm-packages/README && test -s /usr/share/licenses/python-packages/README && \

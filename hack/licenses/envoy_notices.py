@@ -175,9 +175,14 @@ FORBIDDEN_LICENSE_TEXT_RE = re.compile(
 NON_RUNTIME_CATEGORIES = frozenset({"build", "test_only"})
 
 # Dependencies declared in bazel/deps.yaml or api/bazel/deps.yaml that are NOT
-# compiled into the standard non-contrib envoyproxy/envoy release binary
-# (verified against source/extensions/extensions_build_config.bzl and binary
-# string scanning of /usr/local/bin/envoy via `envoy_notices.py check --binary`).
+# compiled into the standard non-contrib envoyproxy/envoy release binary.
+# Because /usr/local/bin/envoy is stripped, complete C/C++ coverage rests on
+# deps.yaml, api/bazel/deps.yaml, and this reviewed exclusion list (every
+# runtime entry is included unless listed here). `check --binary` adds a
+# best-effort string check against the shipped binary for C/C++ (reliably
+# covering repos that embed `external/<repo>/` paths, 9 of 67 in v1.39.6, plus
+# surviving runtime strings/RTTI) alongside path checks for Rust crates
+# (`envoy_rust_crate_index__`) and stdlib deps (`/rust/deps/`).
 EXCLUDED_NON_COMPILED_DEPS = {
     "aws_lc": "Alternate crypto backend; official envoyproxy/envoy release builds with BoringSSL.",
     "openssl": "Alternate crypto backend; official envoyproxy/envoy release builds with BoringSSL.",
@@ -218,9 +223,11 @@ BAZEL_RULESET_EXCLUDED_DEPS = frozenset(
     }
 )
 
-# Byte-regex markers checked against /usr/local/bin/envoy during
-# `envoy_notices.py check --binary` so a future Envoy release enabling any
-# excluded library fails the build instead of silently omitting its notice.
+# Best-effort byte-regex markers checked against /usr/local/bin/envoy during
+# `envoy_notices.py check --binary`. Because the release binary is stripped,
+# plain C symbol names do not survive stripping; these markers catch surviving
+# runtime strings (version/error/log strings, RTTI) and unstripped builds, but
+# are not a fail-closed linker check for C/C++.
 EXCLUDED_DEP_BINARY_MARKERS = {
     "aws_lc": re.compile(rb"AWS-LC|aws_lc|aws-lc"),
     "openssl": re.compile(rb"OpenSSL [0-9]|OPENSSL_init_ssl"),

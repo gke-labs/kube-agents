@@ -279,20 +279,12 @@ def uv_transitive_faults(text: str) -> list[str]:
     ordered_cmds = (
         'curl -fsSL --retry 8 --retry-all-errors -o /tmp/uv-Cargo.lock "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/Cargo.lock"',
         'echo "${UV_CARGO_LOCK_SHA256} /tmp/uv-Cargo.lock" | sha256sum -c -',
-        "/opt/hermes/.venv/bin/python3 -B /mnt/cargo_notices.py save /tmp/uv-Cargo.lock /usr/share/licenses/uv --root-package uv --exceptions /mnt/cargo-notice-exceptions.txt --strict --reciprocal-src-dir /usr/share/src/uv",
-        "rm -f /tmp/uv-Cargo.lock /tmp/uv-ws.list /tmp/uv-ws-lic",
+        '/opt/hermes/.venv/bin/python3 -B /mnt/cargo_notices.py save /tmp/uv-Cargo.lock /usr/share/licenses/uv --root-package uv --exceptions /mnt/cargo-notice-exceptions.txt --strict --reciprocal-src-dir /usr/share/src/uv --workspace-licenses /mnt/uv-workspace-licenses.txt --workspace-base-url "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}"',
+        "rm -f /tmp/uv-Cargo.lock",
         "chmod -R u=rwX,go=rX /usr/share/licenses/uv",
         "chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv",
         "test ! -e /tmp/uv-Cargo.lock",
-        "test ! -e /tmp/uv-ws-lic",
     )
-    if (
-        'curl -fsSL --retry 8 --retry-all-errors -o /tmp/uv-ws-lic "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/${rel}"'
-        not in run
-        or 'echo "${sha} /tmp/uv-ws-lic" | sha256sum -c -' not in run
-        or 'install -D -m 0644 /tmp/uv-ws-lic "/usr/share/licenses/uv/workspace/${dest}"' not in run
-    ):
-        faults.append("uv notices RUN missing SHA-256-verified uv-workspace-licenses.txt download loop")
     last_pos = -1
     for cmd in ordered_cmds:
         if not stops_the_run(run, cmd):
@@ -427,7 +419,8 @@ class DockerTransitiveNoticesTest(unittest.TestCase):
         cargo_line = (
             "    /opt/hermes/.venv/bin/python3 -B /mnt/cargo_notices.py save /tmp/uv-Cargo.lock "
             "/usr/share/licenses/uv --root-package uv --exceptions /mnt/cargo-notice-exceptions.txt "
-            "--strict --reciprocal-src-dir /usr/share/src/uv && \\\n"
+            "--strict --reciprocal-src-dir /usr/share/src/uv --workspace-licenses /mnt/uv-workspace-licenses.txt "
+            '--workspace-base-url "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}" && \\\n'
         )
         mutations = {
             "unpinned Cargo.lock sha": re.sub(r"(?m)^ARG UV_CARGO_LOCK_SHA256=.*$", "ARG UV_CARGO_LOCK_SHA256", text),
@@ -436,9 +429,9 @@ class DockerTransitiveNoticesTest(unittest.TestCase):
                 'echo "${UV_CARGO_LOCK_SHA256}  /tmp/uv-Cargo.lock" | sha256sum -c - || true &&',
             ),
             "sha256sum after cargo_notices": text.replace(sha_line + cargo_line, cargo_line + sha_line),
-            "lockfile left behind": text.replace("rm -f /tmp/uv-Cargo.lock /tmp/uv-ws.list /tmp/uv-ws-lic &&", "true &&"),
-            "missing uv workspace license digest check": text.replace(
-                'echo "${sha}  /tmp/uv-ws-lic" | sha256sum -c - &&', "true &&"
+            "lockfile left behind": text.replace("rm -f /tmp/uv-Cargo.lock &&", "true &&"),
+            "missing uv workspace licenses flag": text.replace(
+                " --workspace-licenses /mnt/uv-workspace-licenses.txt", ""
             ),
             "dropped uv 0755 chmod": text.replace(
                 "chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv &&",
@@ -453,14 +446,14 @@ class DockerTransitiveNoticesTest(unittest.TestCase):
                 "    chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv && \\\n"
                 "    test -s /usr/share/licenses/uv/LICENSE-APACHE && test -s /usr/share/licenses/uv/LICENSE-MIT && \\\n"
                 "    test -d /usr/share/licenses/uv/third_party && test -s /usr/share/licenses/uv/README && \\\n"
-                "    test -s /usr/share/src/uv/README && test ! -e /tmp/uv-Cargo.lock && test ! -e /tmp/uv-ws-lic && \\\n"
+                "    test -s /usr/share/src/uv/README && test ! -e /tmp/uv-Cargo.lock && \\\n"
                 "    su -s /bin/sh hermes -c 'test -r /usr/share/licenses/uv/README && test -r /usr/share/licenses/uv/workspace/uv-netrc/LICENSE && test -r /usr/share/src/uv/README' &&",
                 "    su -s /bin/sh hermes -c 'test -r /usr/share/licenses/uv/README && test -r /usr/share/licenses/uv/workspace/uv-netrc/LICENSE && test -r /usr/share/src/uv/README' && \\\n"
                 "    chmod -R u=rwX,go=rX /usr/share/licenses/uv && \\\n"
                 "    chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv && \\\n"
                 "    test -s /usr/share/licenses/uv/LICENSE-APACHE && test -s /usr/share/licenses/uv/LICENSE-MIT && \\\n"
                 "    test -d /usr/share/licenses/uv/third_party && test -s /usr/share/licenses/uv/README && \\\n"
-                "    test -s /usr/share/src/uv/README && test ! -e /tmp/uv-Cargo.lock && test ! -e /tmp/uv-ws-lic &&",
+                "    test -s /usr/share/src/uv/README && test ! -e /tmp/uv-Cargo.lock &&",
             ),
             "missing --strict": text.replace("--strict --reciprocal-src-dir /usr/share/src/uv", "--reciprocal-src-dir /usr/share/src/uv"),
             "bypassed hermes readability": text.replace(
