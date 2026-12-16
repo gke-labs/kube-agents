@@ -11,7 +11,7 @@ Repeated blocks live once in [README.md](README.md#shared-notes).
 
 ## post-kube-agents-eval-rc
 
-Shared notes: [s03](README.md#s03), [s04](README.md#s04), [s05](README.md#s05), [s01](README.md#s01), [s06](README.md#s06), [s07](README.md#s07), [s02](README.md#s02), [s08](README.md#s08), [s09](README.md#s09), [s10](README.md#s10), [s19](README.md#s19), [s14](README.md#s14), [s11](README.md#s11)
+Shared notes: [s01](README.md#s01), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s19](README.md#s19), [s14](README.md#s14), [s12](README.md#s12)
 
 ### `cluster: build-kube-agents`
 
@@ -334,8 +334,6 @@ REQUIRE_CACHE is absent for a different reason: it has no effect on
 this path. hack/ci-deploy.sh reads it only in the branch that submits
 a Cloud Build, and RC_COMMIT_SHA skips that branch whole. Carrying it
 here would look like configuration and be dead.
-─── Ensure boskosctl is available (pinned version) ─────────────────────────
-Named once, used by both the GCS fast path and the fallback below.
 ```
 
 ### `echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Leasing GCP Project from...`

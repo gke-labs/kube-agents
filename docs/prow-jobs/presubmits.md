@@ -16,7 +16,7 @@ Repeated blocks live once in [README.md](README.md#shared-notes).
 
 ## pull-kube-agents-smoke-test
 
-Shared notes: [s50](README.md#s50), [s51](README.md#s51), [s03](README.md#s03), [s41](README.md#s41), [s04](README.md#s04), [s05](README.md#s05), [s01](README.md#s01), [s06](README.md#s06), [s42](README.md#s42), [s12](README.md#s12), [s07](README.md#s07), [s02](README.md#s02), [s43](README.md#s43), [s08](README.md#s08), [s09](README.md#s09), [s10](README.md#s10), [s19](README.md#s19), [s44](README.md#s44), [s11](README.md#s11)
+Shared notes: [s50](README.md#s50), [s51](README.md#s51), [s52](README.md#s52), [s01](README.md#s01), [s41](README.md#s41), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s42](README.md#s42), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s43](README.md#s43), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s19](README.md#s19), [s44](README.md#s44), [s12](README.md#s12)
 
 ### `max_concurrency: 40`
 
@@ -122,36 +122,6 @@ bucket is overridden, as the nightlies do.
 ### `export EVAL_REVALIDATION_NOT_BEFORE="2026-10-21T18:49:00Z"`
 
 ```text
-─── Step 0, before the lease: reuse this head's earlier green verdict ──
-Trade, not equivalence: a reused verdict does not test this head on the
-current main (or a batch's pulls together). The nightly eval on main does.
-hack/ci-revalidate.sh (gke-labs/kube-agents) exits 0 when every pull
-request this job tests -- the one in PULL_NUMBER, or each of a Tide
-batch's in PULL_REFS -- already holds a green build of this job at
-its head, attested by the Prow-posted success status on that head,
-or one at an earlier head with only inert changes since. Tide
-credits a presubmit only against the base it ran on, so every merge
-to main retests or batches every other green pull request whose
-head has not changed: over the three weeks to 2026-10-05 that was
-150 Tide-started runs of this job against 831 merges, and batches
-held the pool for 53 hours with nothing merging while one was in
-flight (gke-labs/kube-agents#1202). Run here, ahead of the Boskos
-lease, the tool installs, the image build and the deploy, a reused
-verdict costs the pod and the clone; ci-eval-pr.sh runs the same
-script first as well, which is what carried this before the hoist
-and still covers it for a run that reaches that far. The script
-fails closed -- any doubt is exit 1 and the full run below -- and
-the guard keeps a branch that predates it on the full run too; it
-is run through bash rather than by mode so a lost executable bit
-cannot send every run full in silence. Only the App key's path is
-handed over early: the attestation is a GitHub API read, and the
-script mints its own one-hour token from that key, the way
-ci-eval-pr.sh does for grading, narrowed to metadata: read, which
-lists a public repository's statuses on the App's own rate limit
-rather than the build cluster's anonymous one. The PAT under
-/etc/bench-github-token is not read here; a mint that fails is a
-full run, not an anonymous read.
-EVAL_SKIP_REVALIDATION=1 in this env forces a full run.
 ─── Greens from before the swap to spec.mode next ──────────────────
 Every green this job posted before it graded spec.mode next graded
 today. Step 0 refuses a green whose first success status on GitHub
@@ -220,7 +190,7 @@ stays on the shared key.
 
 ## pull-kube-agents-smoke-test-gitlab
 
-Shared notes: [s50](README.md#s50), [s62](README.md#s62), [s51](README.md#s51), [s47](README.md#s47), [s63](README.md#s63), [s03](README.md#s03), [s41](README.md#s41), [s04](README.md#s04), [s05](README.md#s05), [s01](README.md#s01), [s06](README.md#s06), [s64](README.md#s64), [s65](README.md#s65), [s42](README.md#s42), [s12](README.md#s12), [s07](README.md#s07), [s02](README.md#s02), [s43](README.md#s43), [s08](README.md#s08), [s09](README.md#s09), [s10](README.md#s10), [s19](README.md#s19), [s44](README.md#s44), [s11](README.md#s11)
+Shared notes: [s50](README.md#s50), [s63](README.md#s63), [s51](README.md#s51), [s47](README.md#s47), [s52](README.md#s52), [s01](README.md#s01), [s41](README.md#s41), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s64](README.md#s64), [s65](README.md#s65), [s42](README.md#s42), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s43](README.md#s43), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s19](README.md#s19), [s44](README.md#s44), [s12](README.md#s12)
 
 ### `max_concurrency: 1`
 
@@ -266,7 +236,7 @@ this block sets no model, and a switch is one write to the Secret.
 
 ## pull-kube-agents-smoke-test-ghes
 
-Shared notes: [s50](README.md#s50), [s62](README.md#s62), [s51](README.md#s51), [s47](README.md#s47), [s63](README.md#s63), [s03](README.md#s03), [s41](README.md#s41), [s04](README.md#s04), [s05](README.md#s05), [s01](README.md#s01), [s06](README.md#s06), [s64](README.md#s64), [s65](README.md#s65), [s42](README.md#s42), [s12](README.md#s12), [s07](README.md#s07), [s02](README.md#s02), [s43](README.md#s43), [s08](README.md#s08), [s09](README.md#s09), [s10](README.md#s10), [s19](README.md#s19), [s44](README.md#s44), [s11](README.md#s11), [s80](README.md#s80)
+Shared notes: [s50](README.md#s50), [s63](README.md#s63), [s51](README.md#s51), [s47](README.md#s47), [s52](README.md#s52), [s01](README.md#s01), [s41](README.md#s41), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s64](README.md#s64), [s65](README.md#s65), [s42](README.md#s42), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s43](README.md#s43), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s19](README.md#s19), [s44](README.md#s44), [s12](README.md#s12), [s80](README.md#s80)
 
 ### `max_concurrency: 1`
 
@@ -312,7 +282,7 @@ this block sets no model, and a switch is one write to the Secret.
 
 ## pull-kube-agents-smoke-test-gitlab-ce
 
-Shared notes: [s50](README.md#s50), [s62](README.md#s62), [s51](README.md#s51), [s47](README.md#s47), [s63](README.md#s63), [s03](README.md#s03), [s41](README.md#s41), [s04](README.md#s04), [s05](README.md#s05), [s01](README.md#s01), [s06](README.md#s06), [s64](README.md#s64), [s65](README.md#s65), [s42](README.md#s42), [s12](README.md#s12), [s07](README.md#s07), [s02](README.md#s02), [s43](README.md#s43), [s08](README.md#s08), [s09](README.md#s09), [s10](README.md#s10), [s19](README.md#s19), [s44](README.md#s44), [s11](README.md#s11), [s81](README.md#s81)
+Shared notes: [s50](README.md#s50), [s63](README.md#s63), [s51](README.md#s51), [s47](README.md#s47), [s52](README.md#s52), [s01](README.md#s01), [s41](README.md#s41), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s64](README.md#s64), [s65](README.md#s65), [s42](README.md#s42), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s43](README.md#s43), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s19](README.md#s19), [s44](README.md#s44), [s12](README.md#s12), [s81](README.md#s81)
 
 ### `max_concurrency: 1`
 
@@ -359,7 +329,7 @@ this block sets no model, and a switch is one write to the Secret.
 
 ## pull-kube-agents-smoke-test-alt
 
-Shared notes: [s47](README.md#s47), [s82](README.md#s82), [s03](README.md#s03), [s41](README.md#s41), [s04](README.md#s04), [s05](README.md#s05), [s01](README.md#s01), [s06](README.md#s06), [s83](README.md#s83), [s42](README.md#s42), [s12](README.md#s12), [s07](README.md#s07), [s02](README.md#s02), [s43](README.md#s43), [s08](README.md#s08), [s09](README.md#s09), [s10](README.md#s10), [s19](README.md#s19), [s44](README.md#s44), [s11](README.md#s11)
+Shared notes: [s47](README.md#s47), [s82](README.md#s82), [s01](README.md#s01), [s41](README.md#s41), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s83](README.md#s83), [s42](README.md#s42), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s43](README.md#s43), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s19](README.md#s19), [s44](README.md#s44), [s12](README.md#s12)
 
 ### `max_concurrency: 1`
 
@@ -416,7 +386,7 @@ this block sets no model, and a switch is one write to the Secret.
 
 ## pull-kube-agents-smoke-test-flash
 
-Shared notes: [s47](README.md#s47), [s82](README.md#s82), [s03](README.md#s03), [s41](README.md#s41), [s04](README.md#s04), [s05](README.md#s05), [s01](README.md#s01), [s06](README.md#s06), [s83](README.md#s83), [s42](README.md#s42), [s12](README.md#s12), [s07](README.md#s07), [s02](README.md#s02), [s43](README.md#s43), [s08](README.md#s08), [s09](README.md#s09), [s10](README.md#s10), [s19](README.md#s19), [s44](README.md#s44), [s11](README.md#s11)
+Shared notes: [s47](README.md#s47), [s82](README.md#s82), [s01](README.md#s01), [s41](README.md#s41), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s83](README.md#s83), [s42](README.md#s42), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s43](README.md#s43), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s19](README.md#s19), [s44](README.md#s44), [s12](README.md#s12)
 
 ### `max_concurrency: 1`
 
@@ -471,7 +441,7 @@ this block sets no model, and a switch is one write to the Secret.
 
 ## pull-kube-agents-install-smoke
 
-Shared notes: [s03](README.md#s03), [s02](README.md#s02)
+Shared notes: [s01](README.md#s01), [s03](README.md#s03)
 
 ### `max_concurrency: 1`
 

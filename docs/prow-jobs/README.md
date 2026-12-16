@@ -9,7 +9,16 @@ Kubernetes ConfigMap capped at 1 MiB. Keeping long explanatory comments out of
 the job YAML keeps those files small while preserving operational context,
 contracts, and sizing history here.
 
-Each job YAML carries a one-line `# Notes:` pointer back to its section below.
+Each job YAML in the companion change (`GoogleCloudPlatform/oss-test-infra#2843`,
+not yet present at `dfbce025`) carries a one-line `# Notes:` pointer to its
+matching `#<job-name>` section in [periodics.md](periodics.md),
+[presubmits.md](presubmits.md), or [postsubmits.md](postsubmits.md).
+Three `# shellcheck source=/dev/null` directives stay in place in
+`kube-agents-periodics.yaml` and are omitted here.
+
+These notes are a verbatim snapshot of `dfbce025` and may reflect historical
+state (such as pre-merge wiring notes or retired references); `main` and
+[docs/ci-pool-projects.md](../ci-pool-projects.md) remain authoritative.
 When changing a job's behavior, budget, trigger, or credential contract, update
 the matching section here in the follow-up doc PR.
 
@@ -28,6 +37,17 @@ are stored once below and linked from each job that used them.
 
 ### s01
 
+**procps for pkill: cleanup() uses it to reap the heartbeat's** (near `apt-get update && apt-get install -y --no-install-recommends gettext-...`, 31 occurrences)
+
+Used by: [`ci-kube-agents-eval-nightly`](periodics.md#ci-kube-agents-eval-nightly), [`ci-kube-agents-eval-nightly-main-b`](periodics.md#ci-kube-agents-eval-nightly-main-b), [`ci-kube-agents-validated-capabilities-1`](periodics.md#ci-kube-agents-validated-capabilities-1), [`ci-kube-agents-validated-capabilities-2`](periodics.md#ci-kube-agents-validated-capabilities-2), [`ci-kube-agents-eval-nightly-main-c`](periodics.md#ci-kube-agents-eval-nightly-main-c), [`ci-kube-agents-eval-nightly-main-d`](periodics.md#ci-kube-agents-eval-nightly-main-d), [`ci-kube-agents-eval-nightly-main-e`](periodics.md#ci-kube-agents-eval-nightly-main-e), [`ci-kube-agents-eval-nightly-writers`](periodics.md#ci-kube-agents-eval-nightly-writers), [`ci-kube-agents-eval-nightly-writers-b`](periodics.md#ci-kube-agents-eval-nightly-writers-b), [`ci-kube-agents-eval-nightly-writers-c`](periodics.md#ci-kube-agents-eval-nightly-writers-c), [`ci-kube-agents-eval-nightly-session-front-door`](periodics.md#ci-kube-agents-eval-nightly-session-front-door), [`ci-kube-agents-eval-nightly-session-front-door-writers`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers), [`ci-kube-agents-eval-nightly-session-front-door-main-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-b), [`ci-kube-agents-eval-nightly-session-front-door-writers-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-b), [`ci-kube-agents-eval-nightly-session-front-door-main-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-c), [`ci-kube-agents-eval-nightly-session-front-door-main-d`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-d), [`ci-kube-agents-eval-nightly-session-front-door-main-e`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-e), [`ci-kube-agents-eval-nightly-session-front-door-writers-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-c), [`ci-kube-agents-eval-nightly-gitlab-next`](periodics.md#ci-kube-agents-eval-nightly-gitlab-next), [`ci-kube-agents-eval-weekly-ghes-next`](periodics.md#ci-kube-agents-eval-weekly-ghes-next), [`ci-kube-agents-eval-weekly-gitlab-ce-next`](periodics.md#ci-kube-agents-eval-weekly-gitlab-ce-next), [`ci-kube-agents-eval-replay-lane`](periodics.md#ci-kube-agents-eval-replay-lane), [`ci-kube-agents-eval-model-rotation-lane1-main-a`](periodics.md#ci-kube-agents-eval-model-rotation-lane1-main-a), [`pull-kube-agents-smoke-test`](presubmits.md#pull-kube-agents-smoke-test), [`pull-kube-agents-smoke-test-gitlab`](presubmits.md#pull-kube-agents-smoke-test-gitlab), [`pull-kube-agents-smoke-test-ghes`](presubmits.md#pull-kube-agents-smoke-test-ghes), [`pull-kube-agents-smoke-test-gitlab-ce`](presubmits.md#pull-kube-agents-smoke-test-gitlab-ce), [`pull-kube-agents-smoke-test-alt`](presubmits.md#pull-kube-agents-smoke-test-alt), [`pull-kube-agents-smoke-test-flash`](presubmits.md#pull-kube-agents-smoke-test-flash), [`pull-kube-agents-install-smoke`](presubmits.md#pull-kube-agents-install-smoke), [`post-kube-agents-eval-rc`](postsubmits.md#post-kube-agents-eval-rc)
+
+```text
+procps for pkill: cleanup() uses it to reap the heartbeat's
+boskosctl child, and its `|| true` would swallow a missing binary.
+```
+
+### s02
+
 **One key per ledger-reader App, in the row order of** (near `export EVAL_LEDGER_APP_KEY_FILES="/etc/ledger-app-key/key.pem /etc/le...`, 31 occurrences)
 
 Used by: [`ci-kube-agents-eval-nightly`](periodics.md#ci-kube-agents-eval-nightly), [`ci-kube-agents-eval-nightly-main-b`](periodics.md#ci-kube-agents-eval-nightly-main-b), [`ci-kube-agents-validated-capabilities-1`](periodics.md#ci-kube-agents-validated-capabilities-1), [`ci-kube-agents-validated-capabilities-2`](periodics.md#ci-kube-agents-validated-capabilities-2), [`ci-kube-agents-eval-nightly-main-c`](periodics.md#ci-kube-agents-eval-nightly-main-c), [`ci-kube-agents-eval-nightly-main-d`](periodics.md#ci-kube-agents-eval-nightly-main-d), [`ci-kube-agents-eval-nightly-main-e`](periodics.md#ci-kube-agents-eval-nightly-main-e), [`ci-kube-agents-eval-nightly-writers`](periodics.md#ci-kube-agents-eval-nightly-writers), [`ci-kube-agents-eval-nightly-slack`](periodics.md#ci-kube-agents-eval-nightly-slack), [`ci-kube-agents-eval-nightly-writers-b`](periodics.md#ci-kube-agents-eval-nightly-writers-b), [`ci-kube-agents-eval-nightly-writers-c`](periodics.md#ci-kube-agents-eval-nightly-writers-c), [`ci-kube-agents-eval-nightly-session-front-door`](periodics.md#ci-kube-agents-eval-nightly-session-front-door), [`ci-kube-agents-eval-nightly-session-front-door-writers`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers), [`ci-kube-agents-eval-nightly-session-front-door-main-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-b), [`ci-kube-agents-eval-nightly-session-front-door-writers-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-b), [`ci-kube-agents-eval-nightly-session-front-door-main-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-c), [`ci-kube-agents-eval-nightly-session-front-door-main-d`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-d), [`ci-kube-agents-eval-nightly-session-front-door-main-e`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-e), [`ci-kube-agents-eval-nightly-session-front-door-writers-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-c), [`ci-kube-agents-eval-nightly-gitlab-next`](periodics.md#ci-kube-agents-eval-nightly-gitlab-next), [`ci-kube-agents-eval-weekly-ghes-next`](periodics.md#ci-kube-agents-eval-weekly-ghes-next), [`ci-kube-agents-eval-weekly-gitlab-ce-next`](periodics.md#ci-kube-agents-eval-weekly-gitlab-ce-next), [`ci-kube-agents-eval-replay-lane`](periodics.md#ci-kube-agents-eval-replay-lane), [`ci-kube-agents-eval-model-rotation-lane1-main-a`](periodics.md#ci-kube-agents-eval-model-rotation-lane1-main-a), [`pull-kube-agents-smoke-test`](presubmits.md#pull-kube-agents-smoke-test), [`pull-kube-agents-smoke-test-gitlab`](presubmits.md#pull-kube-agents-smoke-test-gitlab), [`pull-kube-agents-smoke-test-ghes`](presubmits.md#pull-kube-agents-smoke-test-ghes), [`pull-kube-agents-smoke-test-gitlab-ce`](presubmits.md#pull-kube-agents-smoke-test-gitlab-ce), [`pull-kube-agents-smoke-test-alt`](presubmits.md#pull-kube-agents-smoke-test-alt), [`pull-kube-agents-smoke-test-flash`](presubmits.md#pull-kube-agents-smoke-test-flash), [`post-kube-agents-eval-rc`](postsubmits.md#post-kube-agents-eval-rc)
@@ -40,7 +60,7 @@ project whose key is not here through the first App with a warning. The
 first entry is the file above, which step 0 keeps using.
 ```
 
-### s02
+### s03
 
 **Boskos Lease, Heartbeat & Cleanup Handler** (near `BOSKOS_SERVER="http://boskos.boskos.svc.cluster.local"`, 31 occurrences)
 
@@ -48,17 +68,6 @@ Used by: [`ci-kube-agents-eval-nightly`](periodics.md#ci-kube-agents-eval-nightl
 
 ```text
 ─── Boskos Lease, Heartbeat & Cleanup Handler ──────────────────────────────
-```
-
-### s03
-
-**procps for pkill: cleanup() uses it to reap the heartbeat's** (near `apt-get update && apt-get install -y --no-install-recommends gettext-...`, 30 occurrences)
-
-Used by: [`ci-kube-agents-eval-nightly`](periodics.md#ci-kube-agents-eval-nightly), [`ci-kube-agents-eval-nightly-main-b`](periodics.md#ci-kube-agents-eval-nightly-main-b), [`ci-kube-agents-validated-capabilities-1`](periodics.md#ci-kube-agents-validated-capabilities-1), [`ci-kube-agents-validated-capabilities-2`](periodics.md#ci-kube-agents-validated-capabilities-2), [`ci-kube-agents-eval-nightly-main-c`](periodics.md#ci-kube-agents-eval-nightly-main-c), [`ci-kube-agents-eval-nightly-main-d`](periodics.md#ci-kube-agents-eval-nightly-main-d), [`ci-kube-agents-eval-nightly-main-e`](periodics.md#ci-kube-agents-eval-nightly-main-e), [`ci-kube-agents-eval-nightly-writers`](periodics.md#ci-kube-agents-eval-nightly-writers), [`ci-kube-agents-eval-nightly-writers-b`](periodics.md#ci-kube-agents-eval-nightly-writers-b), [`ci-kube-agents-eval-nightly-writers-c`](periodics.md#ci-kube-agents-eval-nightly-writers-c), [`ci-kube-agents-eval-nightly-session-front-door`](periodics.md#ci-kube-agents-eval-nightly-session-front-door), [`ci-kube-agents-eval-nightly-session-front-door-writers`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers), [`ci-kube-agents-eval-nightly-session-front-door-main-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-b), [`ci-kube-agents-eval-nightly-session-front-door-writers-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-b), [`ci-kube-agents-eval-nightly-session-front-door-main-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-c), [`ci-kube-agents-eval-nightly-session-front-door-main-d`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-d), [`ci-kube-agents-eval-nightly-session-front-door-main-e`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-e), [`ci-kube-agents-eval-nightly-session-front-door-writers-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-c), [`ci-kube-agents-eval-nightly-gitlab-next`](periodics.md#ci-kube-agents-eval-nightly-gitlab-next), [`ci-kube-agents-eval-weekly-ghes-next`](periodics.md#ci-kube-agents-eval-weekly-ghes-next), [`ci-kube-agents-eval-weekly-gitlab-ce-next`](periodics.md#ci-kube-agents-eval-weekly-gitlab-ce-next), [`ci-kube-agents-eval-replay-lane`](periodics.md#ci-kube-agents-eval-replay-lane), [`pull-kube-agents-smoke-test`](presubmits.md#pull-kube-agents-smoke-test), [`pull-kube-agents-smoke-test-gitlab`](presubmits.md#pull-kube-agents-smoke-test-gitlab), [`pull-kube-agents-smoke-test-ghes`](presubmits.md#pull-kube-agents-smoke-test-ghes), [`pull-kube-agents-smoke-test-gitlab-ce`](presubmits.md#pull-kube-agents-smoke-test-gitlab-ce), [`pull-kube-agents-smoke-test-alt`](presubmits.md#pull-kube-agents-smoke-test-alt), [`pull-kube-agents-smoke-test-flash`](presubmits.md#pull-kube-agents-smoke-test-flash), [`pull-kube-agents-install-smoke`](presubmits.md#pull-kube-agents-install-smoke), [`post-kube-agents-eval-rc`](postsubmits.md#post-kube-agents-eval-rc)
-
-```text
-procps for pkill: cleanup() uses it to reap the heartbeat's
-boskosctl child, and its `|| true` would swallow a missing binary.
 ```
 
 ### s04
@@ -105,6 +114,17 @@ which gke-labs/kube-agents already publishes.
 
 ### s07
 
+**Ensure boskosctl is available (pinned version)** (near `BOSKOSCTL_VERSION="v0.0.0-20260730151943-11fb0c84248b"`, 30 occurrences)
+
+Used by: [`ci-kube-agents-eval-nightly`](periodics.md#ci-kube-agents-eval-nightly), [`ci-kube-agents-eval-nightly-main-b`](periodics.md#ci-kube-agents-eval-nightly-main-b), [`ci-kube-agents-validated-capabilities-1`](periodics.md#ci-kube-agents-validated-capabilities-1), [`ci-kube-agents-validated-capabilities-2`](periodics.md#ci-kube-agents-validated-capabilities-2), [`ci-kube-agents-eval-nightly-main-c`](periodics.md#ci-kube-agents-eval-nightly-main-c), [`ci-kube-agents-eval-nightly-main-d`](periodics.md#ci-kube-agents-eval-nightly-main-d), [`ci-kube-agents-eval-nightly-main-e`](periodics.md#ci-kube-agents-eval-nightly-main-e), [`ci-kube-agents-eval-nightly-writers`](periodics.md#ci-kube-agents-eval-nightly-writers), [`ci-kube-agents-eval-nightly-writers-b`](periodics.md#ci-kube-agents-eval-nightly-writers-b), [`ci-kube-agents-eval-nightly-writers-c`](periodics.md#ci-kube-agents-eval-nightly-writers-c), [`ci-kube-agents-eval-nightly-session-front-door`](periodics.md#ci-kube-agents-eval-nightly-session-front-door), [`ci-kube-agents-eval-nightly-session-front-door-writers`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers), [`ci-kube-agents-eval-nightly-session-front-door-main-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-b), [`ci-kube-agents-eval-nightly-session-front-door-writers-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-b), [`ci-kube-agents-eval-nightly-session-front-door-main-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-c), [`ci-kube-agents-eval-nightly-session-front-door-main-d`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-d), [`ci-kube-agents-eval-nightly-session-front-door-main-e`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-e), [`ci-kube-agents-eval-nightly-session-front-door-writers-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-c), [`ci-kube-agents-eval-nightly-gitlab-next`](periodics.md#ci-kube-agents-eval-nightly-gitlab-next), [`ci-kube-agents-eval-weekly-ghes-next`](periodics.md#ci-kube-agents-eval-weekly-ghes-next), [`ci-kube-agents-eval-weekly-gitlab-ce-next`](periodics.md#ci-kube-agents-eval-weekly-gitlab-ce-next), [`ci-kube-agents-eval-replay-lane`](periodics.md#ci-kube-agents-eval-replay-lane), [`ci-kube-agents-eval-model-rotation-lane1-main-a`](periodics.md#ci-kube-agents-eval-model-rotation-lane1-main-a), [`pull-kube-agents-smoke-test`](presubmits.md#pull-kube-agents-smoke-test), [`pull-kube-agents-smoke-test-gitlab`](presubmits.md#pull-kube-agents-smoke-test-gitlab), [`pull-kube-agents-smoke-test-ghes`](presubmits.md#pull-kube-agents-smoke-test-ghes), [`pull-kube-agents-smoke-test-gitlab-ce`](presubmits.md#pull-kube-agents-smoke-test-gitlab-ce), [`pull-kube-agents-smoke-test-alt`](presubmits.md#pull-kube-agents-smoke-test-alt), [`pull-kube-agents-smoke-test-flash`](presubmits.md#pull-kube-agents-smoke-test-flash), [`post-kube-agents-eval-rc`](postsubmits.md#post-kube-agents-eval-rc)
+
+```text
+─── Ensure boskosctl is available (pinned version) ─────────────────────────
+Named once, used by both the GCS fast path and the fallback below.
+```
+
+### s08
+
 **Prefer a binary staged in a bucket we own. gke-labs/kube-agents#943** (near `if gsutil -q cp "gs://kube-agents-prow/tools/boskosctl-${BOSKOSCTL_VE...`, 30 occurrences)
 
 Used by: [`ci-kube-agents-eval-nightly`](periodics.md#ci-kube-agents-eval-nightly), [`ci-kube-agents-eval-nightly-main-b`](periodics.md#ci-kube-agents-eval-nightly-main-b), [`ci-kube-agents-validated-capabilities-1`](periodics.md#ci-kube-agents-validated-capabilities-1), [`ci-kube-agents-validated-capabilities-2`](periodics.md#ci-kube-agents-validated-capabilities-2), [`ci-kube-agents-eval-nightly-main-c`](periodics.md#ci-kube-agents-eval-nightly-main-c), [`ci-kube-agents-eval-nightly-main-d`](periodics.md#ci-kube-agents-eval-nightly-main-d), [`ci-kube-agents-eval-nightly-main-e`](periodics.md#ci-kube-agents-eval-nightly-main-e), [`ci-kube-agents-eval-nightly-writers`](periodics.md#ci-kube-agents-eval-nightly-writers), [`ci-kube-agents-eval-nightly-writers-b`](periodics.md#ci-kube-agents-eval-nightly-writers-b), [`ci-kube-agents-eval-nightly-writers-c`](periodics.md#ci-kube-agents-eval-nightly-writers-c), [`ci-kube-agents-eval-nightly-session-front-door`](periodics.md#ci-kube-agents-eval-nightly-session-front-door), [`ci-kube-agents-eval-nightly-session-front-door-writers`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers), [`ci-kube-agents-eval-nightly-session-front-door-main-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-b), [`ci-kube-agents-eval-nightly-session-front-door-writers-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-b), [`ci-kube-agents-eval-nightly-session-front-door-main-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-c), [`ci-kube-agents-eval-nightly-session-front-door-main-d`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-d), [`ci-kube-agents-eval-nightly-session-front-door-main-e`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-e), [`ci-kube-agents-eval-nightly-session-front-door-writers-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-c), [`ci-kube-agents-eval-nightly-gitlab-next`](periodics.md#ci-kube-agents-eval-nightly-gitlab-next), [`ci-kube-agents-eval-weekly-ghes-next`](periodics.md#ci-kube-agents-eval-weekly-ghes-next), [`ci-kube-agents-eval-weekly-gitlab-ce-next`](periodics.md#ci-kube-agents-eval-weekly-gitlab-ce-next), [`ci-kube-agents-eval-replay-lane`](periodics.md#ci-kube-agents-eval-replay-lane), [`ci-kube-agents-eval-model-rotation-lane1-main-a`](periodics.md#ci-kube-agents-eval-model-rotation-lane1-main-a), [`pull-kube-agents-smoke-test`](presubmits.md#pull-kube-agents-smoke-test), [`pull-kube-agents-smoke-test-gitlab`](presubmits.md#pull-kube-agents-smoke-test-gitlab), [`pull-kube-agents-smoke-test-ghes`](presubmits.md#pull-kube-agents-smoke-test-ghes), [`pull-kube-agents-smoke-test-gitlab-ce`](presubmits.md#pull-kube-agents-smoke-test-gitlab-ce), [`pull-kube-agents-smoke-test-alt`](presubmits.md#pull-kube-agents-smoke-test-alt), [`pull-kube-agents-smoke-test-flash`](presubmits.md#pull-kube-agents-smoke-test-flash), [`post-kube-agents-eval-rc`](postsubmits.md#post-kube-agents-eval-rc)
@@ -121,7 +141,7 @@ Until somebody stages it, this copy always misses and the fallback
 is the real path -- which is why the fallback is retried.
 ```
 
-### s08
+### s09
 
 **Marks "teardown has begun" for the heartbeat's abort fallback. Its** (near `TEARDOWN_DIR="$(mktemp -d)"`, 30 occurrences)
 
@@ -135,7 +155,7 @@ left behind by an earlier run and would silence the abort for the
 whole job.
 ```
 
-### s09
+### s10
 
 **Before the kills, and this ordering is the point. If the** (near `touch "${TEARDOWN_SENTINEL}"`, 30 occurrences)
 
@@ -153,7 +173,7 @@ fallback for an expiry during intentional teardown only; a
 heartbeat that dies mid-eval still aborts the run.
 ```
 
-### s10
+### s11
 
 **boskosctl is a child of the subshell, not the subshell itself:** (near `pkill -P "${HEARTBEAT_PID:-0}" 2>/dev/null || true`, 30 occurrences)
 
@@ -169,7 +189,7 @@ mismatch -- nine of them, matching --retries=8. That reads like a
 credential problem next to a Boskos release and is not one.
 ```
 
-### s11
+### s12
 
 **Clean up any leftover state if a previous job was hard-killed** (near `run_step ./hack/ci-teardown.sh || true`, 30 occurrences)
 
@@ -177,17 +197,6 @@ Used by: [`ci-kube-agents-eval-nightly`](periodics.md#ci-kube-agents-eval-nightl
 
 ```text
 Clean up any leftover state if a previous job was hard-killed
-```
-
-### s12
-
-**Ensure boskosctl is available (pinned version)** (near `BOSKOSCTL_VERSION="v0.0.0-20260730151943-11fb0c84248b"`, 28 occurrences)
-
-Used by: [`ci-kube-agents-eval-nightly`](periodics.md#ci-kube-agents-eval-nightly), [`ci-kube-agents-eval-nightly-main-b`](periodics.md#ci-kube-agents-eval-nightly-main-b), [`ci-kube-agents-validated-capabilities-1`](periodics.md#ci-kube-agents-validated-capabilities-1), [`ci-kube-agents-validated-capabilities-2`](periodics.md#ci-kube-agents-validated-capabilities-2), [`ci-kube-agents-eval-nightly-main-c`](periodics.md#ci-kube-agents-eval-nightly-main-c), [`ci-kube-agents-eval-nightly-main-d`](periodics.md#ci-kube-agents-eval-nightly-main-d), [`ci-kube-agents-eval-nightly-main-e`](periodics.md#ci-kube-agents-eval-nightly-main-e), [`ci-kube-agents-eval-nightly-writers`](periodics.md#ci-kube-agents-eval-nightly-writers), [`ci-kube-agents-eval-nightly-writers-b`](periodics.md#ci-kube-agents-eval-nightly-writers-b), [`ci-kube-agents-eval-nightly-writers-c`](periodics.md#ci-kube-agents-eval-nightly-writers-c), [`ci-kube-agents-eval-nightly-session-front-door`](periodics.md#ci-kube-agents-eval-nightly-session-front-door), [`ci-kube-agents-eval-nightly-session-front-door-writers`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers), [`ci-kube-agents-eval-nightly-session-front-door-main-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-b), [`ci-kube-agents-eval-nightly-session-front-door-writers-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-b), [`ci-kube-agents-eval-nightly-session-front-door-main-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-c), [`ci-kube-agents-eval-nightly-session-front-door-main-d`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-d), [`ci-kube-agents-eval-nightly-session-front-door-main-e`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-e), [`ci-kube-agents-eval-nightly-session-front-door-writers-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-c), [`ci-kube-agents-eval-nightly-gitlab-next`](periodics.md#ci-kube-agents-eval-nightly-gitlab-next), [`ci-kube-agents-eval-weekly-ghes-next`](periodics.md#ci-kube-agents-eval-weekly-ghes-next), [`ci-kube-agents-eval-weekly-gitlab-ce-next`](periodics.md#ci-kube-agents-eval-weekly-gitlab-ce-next), [`ci-kube-agents-eval-replay-lane`](periodics.md#ci-kube-agents-eval-replay-lane), [`pull-kube-agents-smoke-test`](presubmits.md#pull-kube-agents-smoke-test), [`pull-kube-agents-smoke-test-gitlab`](presubmits.md#pull-kube-agents-smoke-test-gitlab), [`pull-kube-agents-smoke-test-ghes`](presubmits.md#pull-kube-agents-smoke-test-ghes), [`pull-kube-agents-smoke-test-gitlab-ce`](presubmits.md#pull-kube-agents-smoke-test-gitlab-ce), [`pull-kube-agents-smoke-test-alt`](presubmits.md#pull-kube-agents-smoke-test-alt), [`pull-kube-agents-smoke-test-flash`](presubmits.md#pull-kube-agents-smoke-test-flash)
-
-```text
-─── Ensure boskosctl is available (pinned version) ─────────────────────────
-Named once, used by both the GCS fast path and the fallback below.
 ```
 
 ### s13
@@ -885,6 +894,45 @@ exist.
 
 ### s52
 
+**Step 0, before the lease: reuse this head's earlier green verdict** (near `export EVAL_REVALIDATION_NOT_BEFORE="2026-10-21T18:49:00Z"`, 4 occurrences)
+
+Used by: [`pull-kube-agents-smoke-test`](presubmits.md#pull-kube-agents-smoke-test), [`pull-kube-agents-smoke-test-gitlab`](presubmits.md#pull-kube-agents-smoke-test-gitlab), [`pull-kube-agents-smoke-test-ghes`](presubmits.md#pull-kube-agents-smoke-test-ghes), [`pull-kube-agents-smoke-test-gitlab-ce`](presubmits.md#pull-kube-agents-smoke-test-gitlab-ce)
+
+```text
+─── Step 0, before the lease: reuse this head's earlier green verdict ──
+Trade, not equivalence: a reused verdict does not test this head on the
+current main (or a batch's pulls together). The nightly eval on main does.
+hack/ci-revalidate.sh (gke-labs/kube-agents) exits 0 when every pull
+request this job tests -- the one in PULL_NUMBER, or each of a Tide
+batch's in PULL_REFS -- already holds a green build of this job at
+its head, attested by the Prow-posted success status on that head,
+or one at an earlier head with only inert changes since. Tide
+credits a presubmit only against the base it ran on, so every merge
+to main retests or batches every other green pull request whose
+head has not changed: over the three weeks to 2026-10-05 that was
+150 Tide-started runs of this job against 831 merges, and batches
+held the pool for 53 hours with nothing merging while one was in
+flight (gke-labs/kube-agents#1202). Run here, ahead of the Boskos
+lease, the tool installs, the image build and the deploy, a reused
+verdict costs the pod and the clone; ci-eval-pr.sh runs the same
+script first as well, which is what carried this before the hoist
+and still covers it for a run that reaches that far. The script
+fails closed -- any doubt is exit 1 and the full run below -- and
+the guard keeps a branch that predates it on the full run too; it
+is run through bash rather than by mode so a lost executable bit
+cannot send every run full in silence. Only the App key's path is
+handed over early: the attestation is a GitHub API read, and the
+script mints its own one-hour token from that key, the way
+ci-eval-pr.sh does for grading, narrowed to metadata: read, which
+lists a public repository's statuses on the App's own rate limit
+rather than the build cluster's anonymous one. The PAT under
+/etc/bench-github-token is not read here; a mint that fails is a
+full run, not an anonymous read.
+EVAL_SKIP_REVALIDATION=1 in this env forces a full run.
+```
+
+### s53
+
 **By URL: clonerefs builds the checkout with 'git init' and a fetch by** (near `git fetch --quiet --tags https://github.com/gke-labs/kube-agents.git`, 3 occurrences)
 
 Used by: [`ci-kube-agents-validated-capabilities-1`](periodics.md#ci-kube-agents-validated-capabilities-1), [`ci-kube-agents-validated-capabilities-2`](periodics.md#ci-kube-agents-validated-capabilities-2), [`ci-kube-agents-eval-model-rotation-lane1-main-a`](periodics.md#ci-kube-agents-eval-model-rotation-lane1-main-a)
@@ -894,13 +942,13 @@ By URL: clonerefs builds the checkout with `git init` and a fetch by
 URL, so it has no remote named origin.
 ```
 
-### s53
+### s54
 
 **The GitLab lane's nightly (gke-labs/kube-agents#2832): the GitHub nightly's** (near `- name: ci-kube-agents-eval-nightly-main-c`, 3 occurrences)
 
 Used by: [`ci-kube-agents-eval-nightly-main-c`](periodics.md#ci-kube-agents-eval-nightly-main-c), [`ci-kube-agents-eval-nightly-main-d`](periodics.md#ci-kube-agents-eval-nightly-main-d), [`ci-kube-agents-eval-nightly-main-e`](periodics.md#ci-kube-agents-eval-nightly-main-e)
 
-_Note: In `oss-test-infra` at `dfbce025`, this GitLab-lane comment sat directly above `- name: ci-kube-agents-eval-nightly-main-{c,d,e}` (stale copy-paste from when those shards were cloned from the GitLab nightly). Kept verbatim here to match the snapshot._
+_Note: In `oss-test-infra` commit `6d773be2`, `ci-kube-agents-eval-nightly-main-c` replaced `ci-kube-agents-eval-nightly-gitlab` directly below the pre-existing `a07508d3` GitLab comment, and `main-d`/`main-e` duplicated that block. Kept verbatim here to match the `dfbce025` snapshot._
 
 ```text
 The GitLab lane's nightly (gke-labs/kube-agents#2832): the GitHub nightly's
@@ -912,7 +960,7 @@ for the read, as on a presubmit, and the recorder's own guard refuses the
 write under this forge.
 ```
 
-### s54
+### s55
 
 **The presubmit's 360m budget, for a bigger matrix. Priced from the** (near `timeout: 840m`, 3 occurrences)
 
@@ -957,7 +1005,7 @@ the next-mode deploy) ran to 720m with about 20 cases finished. A run
 cut at 720m still ends by 12:00 UTC, before the 15:00 UTC digest (11 AM Toronto; gke-labs/kube-agents#4238).
 ```
 
-### s55
+### s56
 
 **Baseline evidence store: ARMED** (near `export EVAL_BASELINE_STORE="gs://kube-agents-evals-bench/evidence"`, 3 occurrences)
 
@@ -984,7 +1032,7 @@ third of the writers part fits this job's 360m at three with margin
 clock from the first nights, not on arithmetic.
 ```
 
-### s56
+### s57
 
 **The front-door A/B, after the release so that the wait for the** (near `python3 ./scripts/eval_front_door_nightly.py \`, 3 occurrences)
 
@@ -998,7 +1046,7 @@ against this job's timeout, so it gets what is left of the
 nothing left it reads once and returns.
 ```
 
-### s57
+### s58
 
 **The lane's record is not public: it goes to the eval nightlies' bucket,** (near `gcs_configuration:`, 3 occurrences)
 
@@ -1010,7 +1058,7 @@ as the main nightlies' does (gke-labs/kube-agents#5244). Only the bucket
 is overridden; path_strategy and credentials come from the cluster default.
 ```
 
-### s58
+### s59
 
 **No TestGrid tab, as the other next-lane jobs.** (near `testgrid-create-test-group: "false"`, 3 occurrences)
 
@@ -1020,7 +1068,7 @@ Used by: [`ci-kube-agents-eval-nightly-gitlab-next`](periodics.md#ci-kube-agents
 No TestGrid tab, as the other next-lane jobs.
 ```
 
-### s59
+### s60
 
 **As the nightlies' identity this lane would otherwise file its shadow** (near `export EVAL_REPLAY_SHADOW="false"`, 3 occurrences)
 
@@ -1032,7 +1080,7 @@ replay as a trusted night and record answers into the shared replay
 cache; a forge lane is neither, so both stay off (hack/ci-env.sh).
 ```
 
-### s60
+### s61
 
 **Baseline evidence store: read-only** (near `export EVAL_BASELINE_STORE="gs://kube-agents-evals-bench/evidence"`, 3 occurrences)
 
@@ -1044,7 +1092,7 @@ Read for the advisory comparison; a forge lane never appends
 (hack/ci-eval-pr.sh keeps EVAL_IS_MAIN_RUN false off the GitHub forge).
 ```
 
-### s61
+### s62
 
 **The abort fallback fires only while the eval is still running. Once** (near `( "${BOSKOSCTL[@]}" heartbeat --resource "${RESOURCE}" --period=30s -...`, 3 occurrences)
 
@@ -1067,7 +1115,7 @@ timeout is 480m, so a heartbeat that stops before then means the
 project is about to be taken away, whatever its exit status says.
 ```
 
-### s62
+### s63
 
 **Only paths that cannot change what the agent does at eval time belong** (near `optional: true`, 3 occurrences)
 
@@ -1101,45 +1149,6 @@ admitted case can red a PR on a graded failure, and demoting a flaky
 case is a same-day edit there, not a change here. Repetition collapse
 (a case fails only when all 3 repetitions fail) and the harness's infra
 classification absorb single-rep flake and endpoint saturation.
-```
-
-### s63
-
-**Step 0, before the lease: reuse this head's earlier green verdict** (near `if [ -f ./hack/ci-revalidate.sh ]; then`, 3 occurrences)
-
-Used by: [`pull-kube-agents-smoke-test-gitlab`](presubmits.md#pull-kube-agents-smoke-test-gitlab), [`pull-kube-agents-smoke-test-ghes`](presubmits.md#pull-kube-agents-smoke-test-ghes), [`pull-kube-agents-smoke-test-gitlab-ce`](presubmits.md#pull-kube-agents-smoke-test-gitlab-ce)
-
-```text
-─── Step 0, before the lease: reuse this head's earlier green verdict ──
-Trade, not equivalence: a reused verdict does not test this head on the
-current main (or a batch's pulls together). The nightly eval on main does.
-hack/ci-revalidate.sh (gke-labs/kube-agents) exits 0 when every pull
-request this job tests -- the one in PULL_NUMBER, or each of a Tide
-batch's in PULL_REFS -- already holds a green build of this job at
-its head, attested by the Prow-posted success status on that head,
-or one at an earlier head with only inert changes since. Tide
-credits a presubmit only against the base it ran on, so every merge
-to main retests or batches every other green pull request whose
-head has not changed: over the three weeks to 2026-10-05 that was
-150 Tide-started runs of this job against 831 merges, and batches
-held the pool for 53 hours with nothing merging while one was in
-flight (gke-labs/kube-agents#1202). Run here, ahead of the Boskos
-lease, the tool installs, the image build and the deploy, a reused
-verdict costs the pod and the clone; ci-eval-pr.sh runs the same
-script first as well, which is what carried this before the hoist
-and still covers it for a run that reaches that far. The script
-fails closed -- any doubt is exit 1 and the full run below -- and
-the guard keeps a branch that predates it on the full run too; it
-is run through bash rather than by mode so a lost executable bit
-cannot send every run full in silence. Only the App key's path is
-handed over early: the attestation is a GitHub API read, and the
-script mints its own one-hour token from that key, the way
-ci-eval-pr.sh does for grading, narrowed to metadata: read, which
-lists a public repository's statuses on the App's own rate limit
-rather than the build cluster's anonymous one. The PAT under
-/etc/bench-github-token is not read here; a mint that fails is a
-full run, not an anonymous read.
-EVAL_SKIP_REVALIDATION=1 in this env forces a full run.
 ```
 
 ### s64
