@@ -297,14 +297,18 @@ not, and not when `finish` wrote part of either note, other than the route notes
 and written again. The previous pair is also not kept when it would not pass validation (an unknown
 `kind`, a `note` that is not a string), or when one of its commands fails a rule in `CARRY_RULES`
 and this run's commands pass: a `gcloud container clusters update` for another cluster than the
-finding's, or a literal range for a flag whose value the SOP leaves to the cluster's owner
-(`OWNER_SUPPLIED_FLAGS`). A rule gives no verdict on a command it cannot read. After the carry,
-`withhold_rule_failing_remediations` holds the same rules to whatever the finding is about to
-publish, this run's pair or a kept one: each text with a failing command is replaced by the rule's
-note in words (`RULE_FAILED_NOTES`), and a `gcloud` remediation becomes `manual`. When this run's
-pair fails too, the note is published, not the previous pair. On a scheduled close that replays the
-stored document (§3.7), this run's pair is the stored pair, so a stored remediation that no rule
-judges wrong stays until the next full run. A carried note loses the route notes of the previous run, which `finish` writes
+finding's, a literal range for a flag whose value the SOP leaves to the cluster's owner
+(`OWNER_SUPPLIED_FLAGS`; for `public-control-plane`, a range its excerpt holds is the cluster's own),
+or a delete or update of a firewall rule that GKE wrote for a Service. A rule gives no verdict on a
+command it cannot read. After the carry, `withhold_rule_failing_remediations` holds the same rules
+to whatever the finding is about to publish, this run's pair or a kept one. It takes out each line
+whose command fails a rule and puts the rule's note in words (`RULE_FAILED_NOTES`) first: as a `#`
+comment in a `gcloud` note that still holds a command, and as the whole note of one that holds
+none, which becomes `manual`. A recommendation line left empty takes the rule's note, or a fixed
+risk sentence. When this run's pair fails too, the note is published, not the previous pair, and
+the next run does not carry the note. On a scheduled close that replays the stored document (§3.7),
+this run's pair is the stored pair, so a stored remediation that no rule judges wrong stays until
+the next full run. A carried note loses the route notes of the previous run, which `finish` writes
 again from this run's manifest (the issue-ledger design, §6). When the previous run cut the worker's
 note to give the route notes room, the stored `uncut_note` comes back as the note. So the check for
 text that `finish` wrote reads `uncut_note` as well as the note.

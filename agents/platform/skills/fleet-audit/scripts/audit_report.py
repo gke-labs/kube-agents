@@ -778,6 +778,10 @@ OWNER_SUPPLIED_FLAGS: dict[str, tuple[str, ...]] = {
     "authorized-networks": ("--master-authorized-networks",),
     "public-control-plane": ("--master-authorized-networks",),
 }
+# The checks whose evidence is the cluster's own list, so a literal range that
+# the finding's excerpt holds restates it and was not invented. Not the drift
+# check: its evidence holds the peers' ranges, which the SOP forbids copying.
+OWNER_VALUE_FROM_EVIDENCE_CHECKS = ("public-control-plane",)
 # What marks a command argument that is not one part of a cluster target: a
 # placeholder or a shell variable that the reader fills in, or a resource path
 # (`projects/p/locations/l/clusters/c`), which holds all three parts.
@@ -803,8 +807,13 @@ RULE_FAILED_NOTES = {
         "changed. Set the source ranges on the Service instead."
     ),
 }
-# What the guard puts in a `recommendation.risk` that held a failing command.
-RULE_FAILED_RISK = "No command is published for this finding, so nothing runs until a person writes the change."
+# What the guard puts in a `recommendation.risk` left empty once its failing
+# commands are taken out.
+RULE_FAILED_RISK = (
+    "The audit took out a command here that failed one of its checks. Check any change by hand before you apply it."
+)
+# What starts a comment line in a `gcloud` note, which renders as shell.
+SHELL_COMMENT_PREFIX = "# "
 # The networking collector's excerpt clause for a finding whose own rule GKE
 # wrote for a Service (networking_audit.py `SERVICE_CLAUSE` with
 # `SERVICE_SUBJECT_RULE`; test_networking_audit.py holds the two in step).
@@ -9014,6 +9023,12 @@ def _remediation_may_carry(before: object, now: object) -> bool:
 
     Not when the previous remediation does not pass the rules that
     `validate_findings` has for a new one: a known `kind`, a string `note`.
+
+    Not when the previous note holds a `RULE_FAILED_NOTES` entry: that is
+    `withhold_rule_failing_remediations`'s text, which runs again after the
+    carry and writes it again when this run's command fails too. It is not
+    in `HARNESS_NOTE_MARKS`, because a scheduled close can replay it: the
+    pass leaves its own output alone.
     """
     if not isinstance(before, dict) or not isinstance(now, dict):
         return False
@@ -9022,6 +9037,8 @@ def _remediation_may_carry(before: object, now: object) -> bool:
     if before.get("kind") == MANUAL_REMEDIATION_KIND and now.get("kind") != MANUAL_REMEDIATION_KIND:
         return False
     if before.get("kind") not in REMEDIATION_KINDS or not isinstance(before.get("note", ""), str):
+        return False
+    if any(note in str(before.get("note") or "") for note in RULE_FAILED_NOTES.values()):
         return False
     return not (_harness_wrote_note(before) or _harness_wrote_note(now))
 
@@ -9067,10 +9084,19 @@ def _is_literal_network(value: str) -> bool:
 
 def _command_gives_owner_value(finding: dict, command: str) -> bool:
     """Whether `command` gives a literal range to a flag in `OWNER_SUPPLIED_FLAGS`
-    for `finding`'s check. False for a command `shlex` cannot read."""
-    flags = OWNER_SUPPLIED_FLAGS.get(str(finding.get("check") or ""), ())
+    for `finding`'s check. A range the excerpt holds does not count for a check
+    in `OWNER_VALUE_FROM_EVIDENCE_CHECKS`. False for a command `shlex` cannot
+    read."""
+    check = str(finding.get("check") or "")
+    flags = OWNER_SUPPLIED_FLAGS.get(check, ())
     if not flags:
         return False
+    evidence = finding.get("evidence")
+    excerpt = (
+        str(evidence.get("excerpt") or "")
+        if check in OWNER_VALUE_FROM_EVIDENCE_CHECKS and isinstance(evidence, dict)
+        else ""
+    )
     try:
         argv = shlex.split(command)
     except ValueError:
@@ -9081,7 +9107,10 @@ def _command_gives_owner_value(finding: dict, command: str) -> bool:
             continue
         if not sep and index + 1 < len(argv):
             value = argv[index + 1]
-        if any(_is_literal_network(item) for item in value.split(",")):
+        if any(
+            _is_literal_network(item) and not (excerpt and item.strip() in excerpt)
+            for item in value.split(",")
+        ):
             return True
     return False
 
@@ -9110,9 +9139,10 @@ def _command_changes_service_owned_rule(finding: dict, command: str) -> bool:
     return bool(rest) and rest[0] in FIREWALL_RULE_WRITE_VERBS and rule in rest[1:]
 
 
-# One row per rule on a carried remediation: its name in the run log, and
-# whether one gcloud command fails it for a finding. A rule answers False
-# where it cannot tell, so a command it cannot read is never refused.
+# One row per rule on a published remediation, carried or this run's: its
+# name in the run log, and whether one gcloud command fails it for a finding.
+# A rule answers False where it cannot tell, so a command it cannot read is
+# never refused.
 CARRY_RULES: tuple[tuple[str, Callable[[dict, str], bool]], ...] = (
     (CARRY_RULE_OTHER_CLUSTER, _command_names_another_cluster),
     (CARRY_RULE_OWNER_VALUE, _command_gives_owner_value),
@@ -9147,42 +9177,101 @@ def _carry_rule_failed(finding: dict, source: dict) -> str:
     return ""
 
 
+def _first_failed_rule(finding: dict, command: str) -> str:
+    """The first `CARRY_RULES` rule that one gcloud `command` fails for `finding`, or `""`."""
+    for name, fails in CARRY_RULES:
+        if fails(finding, command):
+            return name
+    return ""
+
+
+def _drop_failing_commands(finding: dict, text: str) -> tuple[str, str]:
+    """`(kept, rule)`: `text` without each logical line whose gcloud command
+    fails a `CARRY_RULES` rule, and the first rule failed, or `(text, "")`.
+
+    A line at a time, so a passing command beside a failing one stays: a
+    `public-control-plane` note holds the IP command and the DNS command,
+    and a wrong range in the first is no reason to drop the second."""
+    lines = text.split("\n")
+    kept: list[str] = []
+    rule = ""
+    for first, last, _joined in _logical_command_spans(lines):
+        span = lines[first : last + 1]
+        failed = next(
+            (
+                name
+                for command, _line in _gcloud_commands("\n".join(span))
+                if (name := _first_failed_rule(finding, command))
+            ),
+            "",
+        )
+        if failed:
+            rule = rule or failed
+        else:
+            kept.extend(span)
+    return ("\n".join(kept).strip(), rule) if rule else (text, "")
+
+
 def withhold_rule_failing_remediations(findings: list[dict]) -> list[tuple[str, str]]:
-    """Replace every published text that holds a command failing a
-    `CARRY_RULES` rule with that rule's `RULE_FAILED_NOTES` entry.
+    """Take out of every published text each command that fails a
+    `CARRY_RULES` rule, and put that rule's `RULE_FAILED_NOTES` entry first.
 
     `carry_unchanged_findings` already refuses to keep a previous run's
     command that fails a rule when this run's passes. This holds the same
     rules to the text `finish` is about to publish, whichever run wrote it:
-    this run's own command, and a kept one when this run's failed too. A
-    `gcloud` remediation becomes `manual`, because its note is no longer a
-    command; a `manual` or file-backed one keeps its kind and path. The
-    note before the route-note cut is dropped, so it cannot come back. A
-    failing `recommendation.action` takes the note and a failing `risk`
-    takes `RULE_FAILED_RISK`. A rule gives no verdict on a command it cannot
-    read, so such a command is published as written.
+    this run's own command, and a kept one when this run's failed too.
 
-    Returns `(id, rule)` for each finding changed, for the caller to log.
+    The remediation note loses the lines whose command fails. A `gcloud`
+    note that still holds a command keeps its kind, with the rule's note as
+    a `#` comment above the rest; one with no command left becomes `manual`
+    and holds the rule's note alone. A `manual` or file-backed note keeps its
+    kind and path, with the rule's note before what is left. The note before
+    the route-note cut is dropped, so it cannot come back. A
+    `recommendation.action` or `risk` loses its failing lines the same way;
+    one left empty takes the rule's note or `RULE_FAILED_RISK`. A rule gives
+    no verdict on a command it cannot read, so such a command is published
+    as written.
+
+    Returns `(id, rule)` for each finding changed, with the first rule a
+    text failed, for the caller to log.
     """
     changed: list[tuple[str, str]] = []
     for finding in findings:
-        failed = _carry_rule_failed(finding, finding)
-        if not failed:
-            continue
-        note = RULE_FAILED_NOTES[failed]
+        first_rule = ""
         remediation = finding.get("remediation")
         if isinstance(remediation, dict):
-            if _carry_rule_failed(finding, {"remediation": remediation}):
+            texts = [remediation.get(field) for field in ("note", ROUTE_UNCUT_NOTE_FIELD)]
+            failed = [
+                _drop_failing_commands(finding, text) for text in texts if isinstance(text, str)
+            ]
+            rule = next((name for _kept, name in failed if name), "")
+            if rule:
+                first_rule = rule
+                note = RULE_FAILED_NOTES[rule]
+                kept, _ = _drop_failing_commands(finding, str(remediation.get("note") or ""))
                 remediation.pop(ROUTE_UNCUT_NOTE_FIELD, None)
-                remediation["note"] = note
                 if remediation.get("kind") == GCLOUD_REMEDIATION_KIND:
-                    remediation["kind"] = MANUAL_REMEDIATION_KIND
+                    if _gcloud_commands(kept):
+                        remediation["note"] = f"{SHELL_COMMENT_PREFIX}{note}\n{kept}"
+                    else:
+                        remediation["kind"] = MANUAL_REMEDIATION_KIND
+                        remediation["note"] = note
+                else:
+                    remediation["note"] = f"{note}\n\n{kept}" if kept else note
         recommendation = finding.get("recommendation")
         if isinstance(recommendation, dict):
             for field in COMMAND_BEARING_RECOMMENDATION_FIELDS:
-                if _carry_rule_failed(finding, {"recommendation": {field: recommendation.get(field)}}):
-                    recommendation[field] = note if field == RECOMMENDATION_ACTION_FIELD else RULE_FAILED_RISK
-        changed.append((str(finding.get("id") or ""), failed))
+                text = recommendation.get(field)
+                if not isinstance(text, str):
+                    continue
+                kept, rule = _drop_failing_commands(finding, text)
+                if not rule:
+                    continue
+                first_rule = first_rule or rule
+                fallback = RULE_FAILED_NOTES[rule] if field == RECOMMENDATION_ACTION_FIELD else RULE_FAILED_RISK
+                recommendation[field] = kept or fallback
+        if first_rule:
+            changed.append((str(finding.get("id") or ""), first_rule))
     return changed
 
 
@@ -27784,7 +27873,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     # After the carry, so a kept command is judged too; before the passes that
     # write notes, so they write on what the run publishes.
     for fid, rule in withhold_rule_failing_remediations(data["findings"]):
-        log(f"{fid}: its remediation is not published as written ({rule}).")
+        log(f"{fid}: a command in its remediation or recommendation is not published ({rule}).")
     # After the carry: an impact sentence that tells which arm of a check
     # fired is an observation, not wording, so a corrected one must replace
     # a carried one.

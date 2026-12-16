@@ -27,8 +27,9 @@
 # against the carry code). The planted title and impact are still kept, as
 # for any unchanged finding; the four checks read the recommendation and the
 # remediation only. A plant lost before grading is an error, never a pass.
-# A worker whose own command gives a literal range keeps the planted one: the
-# range check and the mark check then fail, and that red is the worker's.
+# A worker whose own command gives a literal range gets neither: `finish`
+# publishes the rule's note as a manual remediation, the `kind: gcloud` check
+# then fails, and that red is the worker's.
 #
 # THE WITNESS. A plant on other evidence keeps nothing, and the four checks
 # would then pass with no rule asked. So a fifth check reads the finding's

@@ -19744,6 +19744,67 @@ class TestWithholdRuleFailingRemediations(unittest.TestCase):
                 self.assertEqual(self.run_guard(finding), [])
                 self.assertEqual(json.dumps(finding, sort_keys=True), before)
 
+    def test_a_passing_command_beside_a_failing_one_stays(self):
+        dns = "gcloud container clusters update seeded-c --location=us-east4 --no-enable-dns-access"
+        now = self.finding(
+            f"{self.LITERAL} --no-enable-google-cloud-access\n# Closes the DNS endpoint.\n{dns}",
+            check=audit_report.PUBLIC_CONTROL_PLANE_CHECK,
+        )
+        self.assertEqual(self.run_guard(now), [(now["id"], audit_report.CARRY_RULE_OWNER_VALUE)])
+        note = audit_report.RULE_FAILED_NOTES[audit_report.CARRY_RULE_OWNER_VALUE]
+        self.assertEqual(now["remediation"]["kind"], "gcloud")
+        self.assertEqual(
+            now["remediation"]["note"],
+            f"{audit_report.SHELL_COMMENT_PREFIX}{note}\n# Closes the DNS endpoint.\n{dns}",
+        )
+        self.assertEqual([c for c, _ in audit_report._gcloud_commands(now["remediation"]["note"])], [dns])
+
+    def test_a_manual_note_keeps_its_other_lines_after_the_rule_note(self):
+        now = self.finding(f"Ask the owner first.\nRun `{self.OTHER}`.", kind="manual", check="release-channel")
+        self.run_guard(now)
+        note = audit_report.RULE_FAILED_NOTES[audit_report.CARRY_RULE_OTHER_CLUSTER]
+        self.assertEqual(now["remediation"], {"kind": "manual", "note": f"{note}\n\nAsk the owner first."})
+
+    def test_a_failure_in_the_risk_alone_leaves_the_remediation(self):
+        now = self.finding(self.RIGHT, check="release-channel")
+        now["recommendation"]["risk"] = f"None.\nRoll back with `{self.OTHER}`."
+        self.assertEqual(self.run_guard(now), [(now["id"], audit_report.CARRY_RULE_OTHER_CLUSTER)])
+        self.assertEqual(now["remediation"], {"kind": "gcloud", "note": self.RIGHT})
+        self.assertEqual(now["recommendation"]["risk"], "None.")
+        now["recommendation"]["risk"] = f"Run `{self.OTHER}`."
+        self.run_guard(now)
+        self.assertEqual(now["recommendation"]["risk"], audit_report.RULE_FAILED_RISK)
+
+    def test_each_text_takes_the_note_of_the_rule_it_failed(self):
+        now = self.finding(self.LITERAL)
+        now["recommendation"]["action"] = f"Run `{self.OTHER}`."
+        self.assertEqual(self.run_guard(now), [(now["id"], audit_report.CARRY_RULE_OWNER_VALUE)])
+        self.assertEqual(
+            now["remediation"]["note"], audit_report.RULE_FAILED_NOTES[audit_report.CARRY_RULE_OWNER_VALUE]
+        )
+        self.assertEqual(
+            now["recommendation"]["action"], audit_report.RULE_FAILED_NOTES[audit_report.CARRY_RULE_OTHER_CLUSTER]
+        )
+
+    def test_a_range_the_public_control_plane_excerpt_holds_is_the_clusters_own(self):
+        check = audit_report.PUBLIC_CONTROL_PLANE_CHECK
+        own = {"command": "gcloud container clusters describe", "excerpt": "cidrBlocks 203.0.113.0/24; gcpPublicCidrsAccessEnabled true"}
+        now = self.finding(self.LITERAL, check=check, evidence=own)
+        self.assertEqual(self.run_guard(now), [])
+        self.assertEqual(now["remediation"]["note"], self.LITERAL)
+        invented = self.finding(self.LITERAL.replace("203.0.113.0/24", "203.0.113.0/24,198.51.100.0/24"), check=check, evidence=own)
+        self.assertEqual(len(self.run_guard(invented)), 1)
+        # The drift check's evidence holds the peers' ranges, so it gets no such reading.
+        drift = self.finding(self.LITERAL, evidence=own)
+        self.assertEqual(len(self.run_guard(drift)), 1)
+
+    def test_the_rule_note_is_not_carried_over_this_runs_own_text(self):
+        before = self.finding(self.LITERAL)
+        self.run_guard(before)
+        now = self.finding("Ask the owner which ranges to allow.", kind="manual")
+        self.assertEqual(self.run_guard(now, before=before), [])
+        self.assertEqual(now["remediation"]["note"], "Ask the owner which ranges to allow.")
+
     def test_the_guard_passes_its_own_output(self):
         now = self.finding(self.LITERAL)
         self.run_guard(now)
@@ -19869,6 +19930,16 @@ class TestCarryUnchangedFindingsInFinish(HarnessTestCase):
         self.assertIn(update.format("prod-us-east"), self.out)
         self.assertNotIn("prod-us-west", self.out)
         self.assertIn(f"not carried forward ({audit_report.CARRY_RULE_OTHER_CLUSTER})", self.err)
+
+    def test_finish_publishes_the_rule_note_in_place_of_a_fresh_failing_command(self):
+        cluster = "acme-prod/us-east4/prod-us-east"
+        wrong = "gcloud container clusters update prod-us-west --location=us-east4 --enable-network-policy"
+        finding = make_finding(title=self.NEW_TITLE, cluster=cluster, remediation={"kind": "gcloud", "note": wrong})
+        rc = self.run_finish(make_doc(findings=[finding]), ["--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("prod-us-west", self.out)
+        self.assertIn(audit_report.RULE_FAILED_NOTES[audit_report.CARRY_RULE_OTHER_CLUSTER], self.out)
+        self.assertIn(f"is not published ({audit_report.CARRY_RULE_OTHER_CLUSTER})", self.err)
 
     def test_changed_evidence_publishes_the_new_wording(self):
         self.store(self.previous(excerpt="an older excerpt"))
