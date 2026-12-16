@@ -1442,6 +1442,83 @@ class NetworkingPlantSweepTest(unittest.TestCase):
             ["gcloud", "compute", "security-policies", "delete", "armor-regional",
              "--project=p", "--region=us-central1", "--quiet"]])
 
+    def vm(self, ts, *nics):
+        zone = "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a"
+        return {"name": "vm", "description": PLANT, "creationTimestamp": ts, "zone": zone,
+                "networkInterfaces": [dict(nic) for nic in nics]}
+
+    def deleted_names(self, listed, noun):
+        commands_run = []
+        sweep.sweep_project("p", runner=self.runner_for(listed, commands_run), now=self.now)
+        return [cmd[4] for cmd in commands_run if "delete" in cmd and cmd[2] == noun]
+
+    def test_a_young_vm_in_an_old_plant_subnet_on_a_standing_network_goes_before_it(self):
+        listed = {
+            "subnets": [{"name": "sub", "description": PLANT, "creationTimestamp": self.old_ts,
+                         "region": REGION, "network": NETWORK_URL + "default"}],
+            "instances": [self.vm(self.young_ts, {
+                "network": NETWORK_URL + "default", "subnetwork": REGION + "/subnetworks/sub"})],
+        }
+        commands_run = []
+        sweep.sweep_project("p", runner=self.runner_for(listed, commands_run), now=self.now)
+        deletes = [cmd[2:5] for cmd in commands_run if "delete" in cmd]
+        self.assertEqual(deletes, [["instances", "delete", "vm"], ["networks", "subnets", "delete"]])
+
+    def test_a_vm_in_a_young_plant_subnet_is_protected(self):
+        listed = {
+            "subnets": [{"name": "sub", "description": PLANT, "creationTimestamp": self.young_ts,
+                         "region": REGION, "network": NETWORK_URL + "default"}],
+            "instances": [self.vm(self.old_ts, {
+                "network": NETWORK_URL + "default", "subnetwork": REGION + "/subnetworks/sub"})],
+        }
+        self.assertEqual(self.deleted_names(listed, "instances"), [])
+
+    def test_every_interface_of_a_vm_counts(self):
+        old_net = {"name": "old-vpc", "description": PLANT, "creationTimestamp": self.old_ts}
+        young_net = {"name": "young-vpc", "description": PLANT, "creationTimestamp": self.young_ts}
+        listed = {"networks": [old_net, young_net]}
+        # nic1 on a selected plant network takes a young VM with it.
+        listed["instances"] = [self.vm(self.young_ts, {"network": NETWORK_URL + "default"},
+                                       {"network": NETWORK_URL + "old-vpc"})]
+        self.assertEqual(self.deleted_names(listed, "instances"), ["vm"])
+        # nic1 on a young plant network protects a VM whose nic0 is on a selected one.
+        listed["instances"] = [self.vm(self.old_ts, {"network": NETWORK_URL + "old-vpc"},
+                                       {"network": NETWORK_URL + "young-vpc"})]
+        self.assertEqual(self.deleted_names(listed, "instances"), [])
+
+    def holders(self, **policy_refs):
+        """Two backend services; `policy_refs` maps a name to its fields."""
+        return [{"name": name, "description": PLANT, "creationTimestamp": ts_, **fields}
+                for name, (ts_, fields) in policy_refs.items()]
+
+    def test_a_policy_two_backends_share_waits_for_the_younger_one(self):
+        ref = "https://www.googleapis.com/compute/v1/projects/p/global/securityPolicies/armor"
+        policy = [{"name": "armor", "description": PLANT, "creationTimestamp": self.old_ts}]
+        for order in ((self.old_ts, self.young_ts), (self.young_ts, self.old_ts)):
+            listed = {
+                "backend-services": self.holders(
+                    a=(order[0], {"securityPolicy": ref}), b=(order[1], {"securityPolicy": ref})),
+                "security-policies": policy}
+            self.assertEqual(self.deleted_names(listed, "security-policies"), [], order)
+        listed["backend-services"] = self.holders(
+            a=(self.old_ts, {"securityPolicy": ref}), b=(self.old_ts, {"securityPolicy": ref}))
+        self.assertEqual(self.deleted_names(listed, "security-policies"), ["armor"])
+
+    def test_an_edge_security_policy_goes_with_its_backend_service(self):
+        ref = "https://www.googleapis.com/compute/v1/projects/p/global/securityPolicies/edge"
+        listed = {
+            "backend-services": self.holders(bs=(self.old_ts, {"edgeSecurityPolicy": ref})),
+            "security-policies": [{"name": "edge", "description": PLANT, "creationTimestamp": self.young_ts}]}
+        self.assertEqual(self.deleted_names(listed, "security-policies"), ["edge"])
+
+    def test_a_global_holder_does_not_speak_for_a_regional_policy_of_the_same_name(self):
+        ref = "https://www.googleapis.com/compute/v1/projects/p/global/securityPolicies/armor"
+        listed = {
+            "backend-services": self.holders(bs=(self.old_ts, {"securityPolicy": ref})),
+            "security-policies": [
+                {"name": "armor", "description": PLANT, "creationTimestamp": self.young_ts, "region": REGION}]}
+        self.assertEqual(self.deleted_names(listed, "security-policies"), [])
+
     def test_the_half_another_network_holds_towards_a_swept_network_goes_too(self):
         other_project = "https://www.googleapis.com/compute/v1/projects/other/global/networks/"
         suffix_project = "https://www.googleapis.com/compute/v1/projects/x-p/global/networks/"

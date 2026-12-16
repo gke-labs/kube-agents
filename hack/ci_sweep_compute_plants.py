@@ -190,6 +190,10 @@ BACKEND_SERVICE_HEALTH_CHECKS_FIELD = "healthChecks"
 # field of a network that lists its peerings, of a peering its peer network, and
 # of a network interface its network.
 BACKEND_SERVICE_SECURITY_POLICY_FIELD = "securityPolicy"
+BACKEND_SERVICE_EDGE_SECURITY_POLICY_FIELD = "edgeSecurityPolicy"
+BACKEND_SERVICE_POLICY_FIELDS = (
+    BACKEND_SERVICE_SECURITY_POLICY_FIELD, BACKEND_SERVICE_EDGE_SECURITY_POLICY_FIELD)
+INSTANCE_INTERFACE_SUBNETWORK_FIELD = "subnetwork"
 INSTANCE_ZONE_FIELD = "zone"
 INSTANCE_INTERFACES_FIELD = "networkInterfaces"
 NETWORK_PEERINGS_FIELD = "peerings"
@@ -410,17 +414,22 @@ def select_chain(
     An object whose parent (per parent_of) is a selected plant object goes
     with it whatever its own age, one whose parent is a plant object that is
     still young is protected, and one with no plant parent is gated on its
-    own creationTimestamp.
+    own creationTimestamp. parent_of may return one parent or a collection of
+    them; with several, any young plant parent protects the object, otherwise
+    any selected one selects it.
     """
     selected = []
     for item in items:
         if not is_plant_object(item):
             continue
-        parent = parent_of(item)
-        if parent and parent in selected_parents:
+        found = parent_of(item)
+        parents = {found} if isinstance(found, str) else set(found or ())
+        parents.discard("")
+        young = sorted(parent if isinstance(parent, str) else parent[-1] for parent in parents & plant_parents - selected_parents)
+        if young:
+            print(f"  skipping {label} {item.get('name', '')}: parent plant {young[0]} is younger than {max_age_hours}h")
+        elif parents & selected_parents:
             selected.append(item)
-        elif parent and parent in plant_parents:
-            print(f"  skipping {label} {item.get('name', '')}: parent plant {parent} is younger than {max_age_hours}h")
         elif is_older_than(item.get("creationTimestamp"), max_age_hours, now=now):
             selected.append(item)
     return selected
@@ -668,10 +677,18 @@ def sweep_project(
 
     # A VM and a router sit on a network; a security policy's parent is the
     # plant backend service that names it.
-    def instance_network(item):
-        interfaces = item.get(INSTANCE_INTERFACES_FIELD) or []
-        first = interfaces[0] if interfaces and isinstance(interfaces[0], dict) else {}
-        return resource_name(first.get(INSTANCE_INTERFACE_NETWORK_FIELD))
+    # An instance's parents are every network and subnet its interfaces sit on:
+    # a network by name, a subnet by (region, name).
+    def instance_parents(item):
+        parents = set()
+        for nic in item.get(INSTANCE_INTERFACES_FIELD) or []:
+            if not isinstance(nic, dict):
+                continue
+            parents.add(resource_name(nic.get(INSTANCE_INTERFACE_NETWORK_FIELD)))
+            subnet_ref = nic.get(INSTANCE_INTERFACE_SUBNETWORK_FIELD)
+            if resource_name(subnet_ref):
+                parents.add((resource_region(subnet_ref), resource_name(subnet_ref)))
+        return parents
 
     # An instance is a plant by its description alone: a bench cluster's node
     # VMs carry the managed-by label too, and those go with their cluster.
@@ -680,21 +697,30 @@ def sweep_project(
         if matches_plant_description(item.get(COMPUTE_DESCRIPTION_FIELD))
     ]
     instances_to_delete = select_chain(
-        plant_instances, INSTANCE_KIND[2], instance_network,
-        selected_network_names, plant_network_names, max_age_hours, now)
+        plant_instances, INSTANCE_KIND[2], instance_parents,
+        selected_network_names | selected_subnet_keys, plant_network_names | plant_subnet_keys,
+        max_age_hours, now)
     routers_to_delete = select_chain(
         chain_list(ROUTER_KIND[0], ROUTER_KIND[1]), ROUTER_KIND[2], network_of,
         selected_network_names, plant_network_names, max_age_hours, now)
-    backend_of_policy = {
-        resource_name(backend.get(BACKEND_SERVICE_SECURITY_POLICY_FIELD)): backend.get(COMPUTE_NAME_FIELD)
-        for backend in plant_backends
-        if isinstance(backend.get(BACKEND_SERVICE_SECURITY_POLICY_FIELD), str)
-    }
+    # A policy's holders are the plant backend services that name it in either
+    # field, keyed by (region, name) so a global and a regional object of one
+    # name stay apart; a policy has none, one or several.
+    def backend_key(backend):
+        return (resource_name(backend.get(COMPUTE_REGION_FIELD)), backend.get(COMPUTE_NAME_FIELD))
+
+    holders_of_policy = {}
+    for backend in plant_backends:
+        for field in BACKEND_SERVICE_POLICY_FIELDS:
+            ref = backend.get(field)
+            if isinstance(ref, str) and resource_name(ref):
+                holders_of_policy.setdefault((resource_region(ref), resource_name(ref)), set()).add(backend_key(backend))
     policies_selected = select_chain(
         chain_list(SECURITY_POLICY_KIND[0], SECURITY_POLICY_KIND[1]), SECURITY_POLICY_KIND[2],
-        lambda item: backend_of_policy.get(item.get(COMPUTE_NAME_FIELD)),
-        {backend.get(COMPUTE_NAME_FIELD) for backend in backends_to_delete if backend.get(COMPUTE_NAME_FIELD)},
-        {backend.get(COMPUTE_NAME_FIELD) for backend in plant_backends if backend.get(COMPUTE_NAME_FIELD)},
+        lambda item: holders_of_policy.get(
+            (resource_name(item.get(COMPUTE_REGION_FIELD)), item.get(COMPUTE_NAME_FIELD))),
+        {backend_key(backend) for backend in backends_to_delete},
+        {backend_key(backend) for backend in plant_backends},
         max_age_hours, now)
     # A peering goes before the network that holds it: every peering a selected
     # network lists. The half a network that stays (a standing one such as
