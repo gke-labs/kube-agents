@@ -35,8 +35,8 @@ either way.
 
 A release carries the list in its assets as `validated-capabilities.json`, listed in the
 release's signed `checksums.txt`, when a graded list was published before the release was cut.
-Releases cannot change after they are published, and grading happens after a release ships, so a
-release carries the list of the newest release graded before it:
+A release's signed checksums are fixed when it is published, and grading happens after a release
+ships, so a release carries the list of the newest release graded before it:
 
 ```json
 {

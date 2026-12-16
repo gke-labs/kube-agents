@@ -11,8 +11,9 @@
         the build ends publishes then.
 
     carry --release R --commit C --out PATH
-        The release-publish workflow runs this before it signs a release's assets. GitHub releases
-        here are immutable, so no list can be added to the release it grades; each release instead
+        The release-publish workflow runs this before it signs a release's assets. A release's signed
+        checksums.txt is fixed when it is published, so a list added later to the release it grades
+        would not be covered by it; each release instead
         carries the newest list the publish periodic wrote, re-stamped with its own release and
         commit and keeping the graded release. It reads the newest successful publish build, checks
         the list's shape, and writes the carried list to PATH. It writes nothing, and exits 1, when no
@@ -51,12 +52,17 @@ LIST_FILE = "validated-capabilities.json"
 CASE_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 # The publish build a carry reads: one Prow recorded as passed.
 PUBLISHED_RESULT = "SUCCESS"
+# A release tag's parts, for ordering: X.Y.Z, then a release candidate before its GA.
+RELEASE_PARTS_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-rc\.([0-9]+))?")
 
 
 def publish(out: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT, runner=subprocess.run, git_runner=subprocess.run) -> int:
     """Write the list for the newest graded release to `out`; returns the exit code."""
     try:
         release, commit = vc.newest_graded_release(runner=runner)
+        # The commit comes from the lane's bucket; checked before git reads it as an argument.
+        if not vcl.FULL_COMMIT_RE.fullmatch(commit):
+            raise vcl.FetchError(f"the lane's release {release} names no full commit id: {commit!r}")
         not_before = vc.commit_time(commit, repo_root, git_runner)
     except vcl.FetchError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -69,6 +75,12 @@ def publish(out: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT, runner=subpr
             print(f"error: {exc}", file=sys.stderr)
             return 1
         return vcl.main(["write", "--lane-dir", str(lane_dir), "--release", release, "--out", str(out)], runner=runner)
+
+
+def _release_order(release: str) -> tuple[int, int, int, int, int]:
+    """A key that orders release tags: by version, and X.Y.Z-rc.N before X.Y.Z."""
+    major, minor, patch, rc = RELEASE_PARTS_RE.fullmatch(release).groups()
+    return (int(major), int(minor), int(patch), 0 if rc is not None else 1, int(rc or 0))
 
 
 def _published_list(scratch: pathlib.Path, logs_root: str, runner) -> dict:
@@ -128,6 +140,10 @@ def carry(release: str, commit: str, out: pathlib.Path, logs_root: str | None = 
         except (vcl.FetchError, ValueError) as exc:
             print(f"error: {exc}; nothing written", file=sys.stderr)
             return 1
+    # A patch on an older line must not carry a list graded on code it does not contain.
+    if _release_order(graded) >= _release_order(release):
+        print(f"error: the newest published list was graded on {graded}, not a release before {release}; nothing written", file=sys.stderr)
+        return 1
     doc = {
         vcl.OUT_SCHEMA: vcl.SCHEMA_VERSION,
         vcl.OUT_RELEASE: release,

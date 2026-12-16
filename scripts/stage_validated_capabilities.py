@@ -3,9 +3,10 @@
 
 The site's Validated Capabilities page shows the list the newest GA release carries
 (validated-capabilities.json in its assets), with each case's name from its task file. A release
-whose list is missing (the lane's publish job was red that week) is passed over for the newest one
-that has a list, and the page names that release. This script finds that release through the GitHub
-API (`gh`), reads its list, and writes the page's data file. With no release carrying a list yet, it
+whose list is missing (the lane's publish job was red that week) or malformed is passed over for the
+newest one that has a list, and the page names that release; a list that fails to download fails the
+run. This script finds that release through the GitHub API (`gh`), reads its list, and writes the
+page's data file. With no release carrying a list yet, it
 writes a file that says so, and the page says so too.
 
     stage_validated_capabilities.py --repo OWNER/NAME --out PATH [--tasks-dir DIR]
@@ -104,9 +105,10 @@ def stage(repo: str, out: pathlib.Path, tasks_dir: pathlib.Path = TASKS_DIR, run
     for release in _ga_releases_newest_first(repo, runner):
         if LIST_ASSET not in release["assets"]:
             continue
+        # A download that fails raises: passing over it would stage an older release's list as current.
         try:
             graded, cases = _cases(_carried_list(repo, release["tag"], runner), release["tag"])
-        except (RuntimeError, ValueError) as exc:
+        except ValueError as exc:
             print(f"warning: {exc}; trying an older release", file=sys.stderr)
             continue
         data = {

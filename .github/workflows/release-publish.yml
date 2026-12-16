@@ -349,18 +349,14 @@ jobs:
           go-version-file: "k8s-api-proxy/go.mod"
           cache: false
 
-      # The OpenVEX document (generate_release_vex.sh) is written beside the
-      # SBOMs, so checksums.txt lists it. The next step signs checksums.txt and
-      # the document itself, and the publish step attaches the document and its
-      # bundle. It reads each affected image's digest with the registry logins
-      # above. A release no statement applies to has no document.
       # The packaging step carries the newest Validated Capabilities list from the
       # lane's bucket into the release (scripts/eval_dashboard/publish_validated_list.py
       # carry), read as this job's own identity, the account the Artifact Registry
       # sign-in above uses and ci-health.yml collects the lane's records with; this
-      # step signs it in when no Artifact Registry host did. A failed sign-in only
-      # means no list: the release ships without one.
+      # step signs in as that account whether or not an Artifact Registry host
+      # did. A failed sign-in only means no list: the release ships without one.
       - name: Authenticate to Google Cloud for the Validated Capabilities list
+        id: auth-validated-list
         if: steps.verify-eligibility.outputs.skip_release != 'true'
         continue-on-error: true
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
@@ -368,6 +364,21 @@ jobs:
           workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
           service_account: github-actions@kube-agents-prow.iam.gserviceaccount.com
 
+      # The carry reads the bucket with `gcloud storage`; logging the credential
+      # in makes it gcloud's active account, as ci-health.yml and
+      # staging-promotion-pipeline.yml do for the same bucket, where reads
+      # without it ran anonymously and got 401. The `:?` guard keeps an empty
+      # path from starting the interactive browser flow.
+      - name: Make the Validated Capabilities credential the active account
+        if: steps.verify-eligibility.outputs.skip_release != 'true' && steps.auth-validated-list.outcome == 'success'
+        continue-on-error: true
+        run: gcloud auth login --cred-file="${GOOGLE_GHA_CREDS_PATH:?the auth step exported no credential file}" --quiet
+
+      # The OpenVEX document (generate_release_vex.sh) is written beside the
+      # SBOMs, so checksums.txt lists it. The next step signs checksums.txt and
+      # the document itself, and the publish step attaches the document and its
+      # bundle. It reads each affected image's digest with the registry logins
+      # above. A release no statement applies to has no document.
       - name: Package Release Bundle, Generate SBOMs & OpenVEX
         if: steps.verify-eligibility.outputs.skip_release != 'true'
         env:

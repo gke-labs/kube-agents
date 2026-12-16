@@ -108,9 +108,16 @@ class StageTest(unittest.TestCase):
         self.assertEqual((code, data["carried_by"], data["graded_release"]), (0, "0.9.0", "0.8.0"))
         self.assertFalse(any(c[1:3] == ["release", "download"] and c[3] == "0.10.0" for c in self.gh.calls))
 
-    def test_a_newer_list_that_fails_to_download_or_is_malformed_is_passed_over_with_a_warning(self):
+    def test_a_newer_list_that_fails_to_download_exits_1_and_writes_nothing(self):
+        self.gh.release("0.9.0", carried("0.9.0", graded="0.8.0"))
+        self.gh.release("0.10.0", "")
+        del self.gh.downloads["0.10.0"]
+        code, data = self.stage()
+        self.assertEqual((code, data), (1, None))
+        self.assertTrue(self.stderr.getvalue().startswith("error: "), self.stderr.getvalue())
+
+    def test_a_newer_list_that_is_malformed_is_passed_over_with_a_warning(self):
         for bad in (
-            False,
             '{"schema": 1, "rel',
             [carried("0.10.0")],
             carried("0.10.0", schema=2),
@@ -130,9 +137,7 @@ class StageTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.gh = FakeGh()
                 self.gh.release("0.9.0", carried("0.9.0", graded="0.8.0"))
-                self.gh.release("0.10.0", "" if bad is False else bad)
-                if bad is False:
-                    del self.gh.downloads["0.10.0"]
+                self.gh.release("0.10.0", bad)
                 code, data = self.stage()
                 self.assertEqual((code, data["carried_by"]), (0, "0.9.0"))
                 self.assertIn("warning: ", self.stderr.getvalue())

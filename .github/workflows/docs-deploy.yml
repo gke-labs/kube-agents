@@ -131,8 +131,8 @@ jobs:
 
       # The Validated Capabilities page shows the list the newest GA release
       # carries, falling back to the newest release that has one. A release
-      # listing that fails stops the deploy, as the scripts step above does,
-      # rather than publishing a page that silently shows no list.
+      # listing or list download that fails stops the deploy, as the scripts
+      # step above does, rather than publishing a page with a stale or no list.
       - name: Stage the Validated Capabilities list
         env:
           GH_TOKEN: ${{ github.token }}

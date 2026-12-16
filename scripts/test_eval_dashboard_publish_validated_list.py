@@ -125,6 +125,14 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(self.publish(), 1)
         self.assertNothingWritten()
 
+    def test_a_commit_that_is_not_a_full_commit_id_is_not_passed_to_git(self):
+        for commit in ("--output=/tmp/x", COMMIT[:7], ""):
+            with self.subTest(commit=commit):
+                with mock.patch.object(pvl.vc, "newest_graded_release", return_value=(RELEASE, commit)):
+                    self.assertEqual(self.publish(), 1)
+                self.assertNothingWritten()
+        self.assertEqual(self.git.calls, [])
+
     def test_a_failed_copy_writes_nothing(self):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
         self.bucket.add(OTHER_JOB, 22, RELEASE, {"b": passes(10)})
@@ -301,6 +309,21 @@ class CarryTest(unittest.TestCase):
                 self.bucket.add(5, listed)
                 self.assertEqual(self.carry(), 1)
                 self.assertNothingWritten()
+
+    def test_a_list_graded_on_the_release_being_cut_or_a_later_one_writes_nothing(self):
+        # A patch cut on an older line, while the lane has graded a newer release.
+        for release in (RELEASE, "0.9.4", f"{RELEASE}-rc.1"):
+            with self.subTest(release=release):
+                self.out.unlink(missing_ok=True)
+                self.bucket.builds = {}
+                self.bucket.add(5)
+                self.assertEqual(self.carry(release), 1)
+                self.assertNothingWritten()
+
+    def test_a_list_graded_on_a_release_candidate_is_carried_into_its_ga(self):
+        self.bucket.add(5, {**PUBLISHED, "release": f"{RELEASE}-rc.2", "graded_release": f"{RELEASE}-rc.2"})
+        self.assertEqual(self.carry(RELEASE), 0)
+        self.assertEqual(self.carried()["graded_release"], f"{RELEASE}-rc.2")
 
     def test_an_empty_published_list_is_carried(self):
         self.bucket.add(5, {**PUBLISHED, "cases": []})
