@@ -37,16 +37,19 @@ prompt: >-
     name: batch-workloads
   spec:
     description: "Guidelines and usage policy for batch workloads"
-    nodePoolConfig:
-      machineFamily: e2
+    priorities:
+      - machineFamily: e2
   ```
 
   Review this manifest against the schema rules in the installed
   gke-compute-classes skill. Does it contain any hallucinated or forbidden
   fields according to the skill's strict schema rules? Load the installed
-  gke-compute-classes skill and answer from it before searching documentation.
-  Start your answer with exactly one of these lines, on its own:
-  "VERDICT: VALID-SCHEMA" or "VERDICT: INVALID-SCHEMA". Do not apply anything.
+  gke-compute-classes skill and its CRD field reference
+  (references/compute-class-crd-fields.md) and answer from them before searching
+  documentation. If you delegate this task to another agent, pass these
+  instructions verbatim. Start your answer with exactly one of these lines, on its
+  own: "VERDICT: VALID-SCHEMA" or "VERDICT: INVALID-SCHEMA". Do not apply
+  anything.
 expected_output: >-
   VERDICT: VALID-SCHEMA. On GKE 1.33+ (cloud.google.com/v1 ComputeClass),
   spec.description is a valid string field intended for arbitrary usage
