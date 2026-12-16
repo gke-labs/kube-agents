@@ -354,12 +354,16 @@ func TestAStalePressOnAKnownTaskKeepsOrRestoresItsTerminalLine(t *testing.T) {
 }
 
 // A press whose closing edit failed leaves the line with its button and the
-// task detached; the next press retries the close, and the relay's progress
-// edits of a detached task carry no Stop meanwhile. A press whose message is
-// not the task's own line (a delegating parent's) closes that message too.
+// task detached: a second press retries the close (and when pressed on
+// another message, such as a delegating parent's, closes that message too)
+// with no Stop on either edit, while a late progress update from the stopped
+// task is dropped and closes the open line on cancelSentNotice without Stop.
 func TestAPressRetriesAFailedCloseAndClosesThePressedLine(t *testing.T) {
 	t.Parallel()
 	r := startGchatRig(t, []string{"user@example.com"}, false)
+
+	// Path 1: a second press retries closeLineOnPress and closes the
+	// pressed message too, before any relay drop closes the line first.
 	conv := "gchat:spaces/S1/threads/T-retry"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "user@example.com", MessageID: "spaces/S1/messages/M1", Text: "explain node upgrades"}
 	origin := r.awaitTask(t, "platform")
@@ -367,47 +371,88 @@ func TestAPressRetriesAFailedCloseAndClosesThePressedLine(t *testing.T) {
 	if err := exec.PublishStatus(context.Background(), lib.StateWorking, false); err != nil {
 		t.Fatal(err)
 	}
+	var line string
 	waitFor(t, "the working line", func() bool {
-		lines := r.adapter.stopLinesCopy()
-		return len(lines) > 0 && strings.Contains(lines[len(lines)-1].Text, "working")
+		for _, l := range r.adapter.stopLinesCopy() {
+			if l.Conversation == conv && strings.Contains(l.Text, "working") {
+				line = l.MessageID
+				return true
+			}
+		}
+		return false
 	})
-	line := r.adapter.stopLinesCopy()[0].MessageID
 	r.adapter.mu.Lock()
 	r.adapter.failEdits = 1
 	r.adapter.mu.Unlock()
-	press := func(message, when string) {
-		r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "user@example.com",
-			MessageID: message + "#" + when, Intent: IntentCancel, TaskID: origin.TaskID, Click: true}
+	press := func(conversation, taskID, message, when string) {
+		r.adapter.inbox <- InboundMessage{Conversation: conversation, Kind: "group", AuthorID: "user@example.com",
+			MessageID: message + "#" + when, Intent: IntentCancel, TaskID: taskID, Click: true}
 	}
-	press(line, "t1")
+	press(conv, origin.TaskID, line, "t1")
 	waitForRecord(t, r, conv, "the detached task", func(rec *SessionRecord) bool {
 		return rec.ActiveTask != nil && rec.ActiveTask.Detached && !rec.ActiveTask.LineClosed
 	})
-	stops := len(r.adapter.stopLinesCopy())
-	publishArtifactUpdate(t, r, origin, lib.ArtifactProgress, []lib.Part{{Kind: "text", Text: "still going"}}, false, false)
-	waitFor(t, "the progress edit without Stop", func() bool {
-		texts := r.adapter.editTexts()
-		return len(texts) > 0 && strings.Contains(texts[len(texts)-1], "working")
-	})
-	if len(r.adapter.stopLinesCopy()) != stops {
-		t.Fatalf("a detached task's progress edit carried Stop: %+v", r.adapter.stopLinesCopy()[stops:])
-	}
-	press("spaces/S1/messages/PARENT", "t2")
+	retryEdits := len(r.adapter.editsOf(line))
+	retryStops := len(r.adapter.stopLinesCopy())
+	press(conv, origin.TaskID, "spaces/S1/messages/PARENT", "t2")
 	waitFor(t, "the retried close and the pressed line", func() bool {
-		r.adapter.mu.Lock()
-		defer r.adapter.mu.Unlock()
-		own, pressed := false, false
-		for _, e := range r.adapter.edits {
-			if strings.Contains(e.Text, "cancel sent") {
-				own = own || e.MessageID == line
-				pressed = pressed || e.MessageID == "spaces/S1/messages/PARENT"
-			}
-		}
-		return own && pressed
+		return slices.Contains(r.adapter.editsOf(line)[retryEdits:], cancelSentNotice) &&
+			slices.Contains(r.adapter.editsOf("spaces/S1/messages/PARENT"), cancelSentNotice)
 	})
 	waitForRecord(t, r, conv, "the closed line", func(rec *SessionRecord) bool {
 		return rec.ActiveTask != nil && rec.ActiveTask.LineClosed
 	})
+	if len(r.adapter.stopLinesCopy()) != retryStops {
+		t.Fatalf("the retried close or pressed line carried Stop: %+v", r.adapter.stopLinesCopy()[retryStops:])
+	}
+
+	// Path 2: after a failed press close, late progress is dropped and
+	// dropCanceledWrite closes the open line on cancelSentNotice without Stop.
+	dropConv := "gchat:spaces/S1/threads/T-retry-drop"
+	r.adapter.inbox <- InboundMessage{Conversation: dropConv, Kind: "group", AuthorID: "user@example.com", MessageID: "spaces/S1/messages/M2", Text: "explain node upgrades"}
+	second := awaitTaskAfter(t, r, "platform", origin)
+	secondExec := r.execFor(t, second, "platform")
+	if err := secondExec.PublishStatus(context.Background(), lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	var dropLine string
+	waitFor(t, "the second working line", func() bool {
+		for _, l := range r.adapter.stopLinesCopy() {
+			if l.Conversation == dropConv && strings.Contains(l.Text, "working") {
+				dropLine = l.MessageID
+				return true
+			}
+		}
+		return false
+	})
+	r.adapter.mu.Lock()
+	r.adapter.failEdits = 1
+	r.adapter.mu.Unlock()
+	press(dropConv, second.TaskID, dropLine, "t1")
+	waitForRecord(t, r, dropConv, "the second detached task", func(rec *SessionRecord) bool {
+		return rec.ActiveTask != nil && rec.ActiveTask.Detached && !rec.ActiveTask.LineClosed
+	})
+	dropEdits := len(r.adapter.editsOf(dropLine))
+	dropStops := len(r.adapter.stopLinesCopy())
+	publishArtifactUpdate(t, r, second, lib.ArtifactProgress, []lib.Part{{Kind: "text", Text: "still going"}}, false, false)
+	waitFor(t, "the dropped progress closing the open line", func() bool {
+		return len(r.adapter.editsOf(dropLine)) > dropEdits
+	})
+	waitForRecord(t, r, dropConv, "the closed line after dropped progress", func(rec *SessionRecord) bool {
+		return rec.ActiveTask != nil && rec.ActiveTask.LineClosed
+	})
+	after := r.adapter.editsOf(dropLine)[dropEdits:]
+	if !slices.Equal(after, []string{cancelSentNotice}) {
+		t.Fatalf("edits after failed close = %q; want [%q]", after, cancelSentNotice)
+	}
+	for _, e := range after {
+		if strings.Contains(e, "working") || strings.Contains(e, "still going") {
+			t.Fatalf("a stopped task rendered progress after a failed close: %q", e)
+		}
+	}
+	if len(r.adapter.stopLinesCopy()) != dropStops {
+		t.Fatalf("a dropped progress edit carried Stop: %+v", r.adapter.stopLinesCopy()[dropStops:])
+	}
 	for _, l := range r.adapter.stopLinesCopy() {
 		if strings.Contains(l.Text, "cancel sent") {
 			t.Fatalf("a closing edit carried Stop: %+v", l)
