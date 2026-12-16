@@ -1035,6 +1035,29 @@ def _failed_checks(record: RunRecord) -> list[str]:
     return out
 
 
+def _run_now_wait_expiry(error: Any) -> str | None:
+    """The error line when a bench run-now wait expired while the scheduled run was working.
+
+    In the ``builtin-schedule-run-now`` stack, ``run_now wait`` sets the
+    run-now annotation, waits for the fired run to start, and raises
+    ``SystemExit(f"AgentSchedule {name}: the fired run did not end within {run_seconds}s of {state['fired_at']}")``
+    when the run does not end within its allotted wait time. Because this runs
+    inside the task's deployer command (``tofu apply``), devops-bench captures
+    it as a command failure. Unlike true provisioning deaths where the
+    environment failed before any agent ran, the run had been prepared and started;
+    an overrun is an agent failure, not an infrastructure preparation failure.
+    """
+    if isinstance(error, (list, tuple)):
+        error = error[0] if error else None
+    if error is None:
+        return None
+    for line in str(error).splitlines():
+        trimmed = line.strip()
+        if "the fired run did not end within" in trimmed:
+            return trimmed
+    return None
+
+
 def _provision_death(error: Any, deployer: str) -> str | None:
     """The first line of ``error`` when it is the deployer's own command
     failing, else None.
@@ -1049,6 +1072,8 @@ def _provision_death(error: Any, deployer: str) -> str | None:
     if isinstance(error, (list, tuple)):
         error = error[0] if error else None
     if error is None:
+        return None
+    if _run_now_wait_expiry(error) is not None:
         return None
     first_line = str(error).splitlines()[0] if str(error) else ""
     if not first_line.startswith(PROVISION_FAILURE_PREFIX):
@@ -2186,6 +2211,21 @@ def classify_rep(
     # Same noop carve-out as the missing record: a task that provisions
     # nothing has no provisioning to fail, so on ``noop`` this shape falls
     # through and blocks below.
+    run_now_expiry = _run_now_wait_expiry(record.error)
+    if (
+        has_infra
+        and not record.has_scores
+        and record.status == FAILED_RECORD_STATUS
+        and record.verification_status == VERIFICATION_NEVER_RAN
+        and not record.trajectory
+        and run_now_expiry is not None
+    ):
+        return rep(
+            "blocked",
+            f"the bench run-now wait expired while the scheduled run was working ({run_now_expiry})",
+            Rung.CHECK_DID_NOT_RUN,
+        )
+
     died_on = _provision_death(record.error, spec.deployer)
     if (
         has_infra

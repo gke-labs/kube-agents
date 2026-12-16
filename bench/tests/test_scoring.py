@@ -1782,6 +1782,38 @@ def test_the_errors_list_fallback_reaches_the_provision_branch(tofu_spec, make_r
     assert "tofu apply" in verdict.reps[0].reason
 
 
+def test_a_run_now_wait_expiry_blocks_and_is_not_classified_as_infra(tofu_spec, make_run):
+    """A bench run-now wait expiry is an overrun of a running scheduled task, not a provisioning death.
+
+    When `builtin-schedule-run-now` fires an AgentSchedule and waits for the run
+    to complete, `run_now wait` raises SystemExit("AgentSchedule <name>: the fired
+    run did not end within <N>s of <fired_at>") on timeout. Because this runs
+    inside tofu's local-exec provisioner, tofu exits with an error. Unlike
+    true provisioning deaths where the environment failed before any agent ran,
+    the run had been prepared and started; it must block at rung 2
+    (CHECK_DID_NOT_RUN) rather than being excused as Rung.INFRA
+    (RESOURCE_PREPARATION_FAILED).
+    """
+    def wait_expired(rec):
+        fail_the_provision(rec)
+        error = (
+            "command failed with exit code 1: tofu apply -auto-approve"
+            " -input=false -var schedule=compliance-audit-canary\n"
+            "stderr: AgentSchedule compliance-audit-canary: the fired run did not end within 2700s of 2026-12-16T09:00:00+00:00"
+        )
+        rec["error"] = error
+        rec["errors"] = [error]
+
+    verdict = grade_case(tofu_spec, [make_run(mutate=wait_expired)], admitted=True)
+    assert verdict.rung is Rung.CHECK_DID_NOT_RUN
+    assert verdict.blocking is True
+    assert "the bench run-now wait expired while the scheduled run was working" in verdict.reps[0].reason
+    assert "AgentSchedule compliance-audit-canary: the fired run did not end within 2700s" in verdict.reps[0].reason
+    suite = grade_suite([verdict.to_dict()])
+    assert suite.outcome == SUITE_OUTCOME_RED
+    assert suite.green is False
+
+
 def test_a_scoreless_record_whose_verification_ran_still_blocks(tofu_spec, make_run):
     """`verification_status="evaluated"` means infra was up: not the shape."""
     def verified_but_unscored(rec):

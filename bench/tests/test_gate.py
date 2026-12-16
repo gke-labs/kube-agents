@@ -153,6 +153,44 @@ def test_an_infra_case_gets_its_own_label(write_task, tmp_path, capsys):
     assert payload(out)["blocking"] is False
 
 
+def test_a_run_now_wait_expiry_is_labelled_failed_not_resource_prep_failed(
+    write_task, tmp_path, capsys
+):
+    task = write_task(
+        "fleet-audit-canary-shadow-run-stores-only",
+        {"id": "fleet-audit-canary-shadow-run-stores-only", "name": "x", "infrastructure": {"deployer": "tofu"}},
+    )
+    result_dir = tmp_path / "result"
+    result_dir.mkdir()
+    error_msg = (
+        "command failed with exit code 1: tofu apply -auto-approve\n"
+        "stderr: AgentSchedule compliance-audit-canary: the fired run did not end within 2700s of 2026-12-16T09:00:00+00:00"
+    )
+    (result_dir / "results.json").write_text(
+        json.dumps([
+            {
+                "status": "failed",
+                "verification_status": "not_evaluated",
+                "trajectory": [],
+                "scores": {},
+                "error": error_msg,
+                "errors": [error_msg],
+            }
+        ])
+    )
+    out = tmp_path / "case.json"
+    assert main(
+        [
+            "case", "--task", str(task), "--baseline-dir", str(BASELINES),
+            "--result", str(result_dir), "--json-out", str(out),
+        ]
+    ) == 0
+    captured = capsys.readouterr().out
+    assert "Result: [FAILED]" in captured
+    assert "[RESOURCE_PREPARATION_FAILED]" not in captured
+    assert payload(out)["blocking"] is True
+
+
 def test_a_case_that_failed_everything_without_collapsing_is_not_passed(
     kanban_task, tmp_path, capsys
 ):
