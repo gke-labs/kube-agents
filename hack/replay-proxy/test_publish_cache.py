@@ -867,6 +867,24 @@ class PublishTest(unittest.TestCase):
                 self.assertEqual(report["bundle"], P.BUNDLE_UPLOADED)
                 self.assertIn("bundle", self._records()[-1])
 
+    def test_the_time_writing_the_bundle_took_is_counted_before_its_upload(self):
+        # Time enough before the bundle is written; past the reserve once it is.
+        lefts = iter([1000.0, P.BUNDLE_RECORD_RESERVE_SECONDS + P.BUNDLE_MIN_UPLOAD_SECONDS - 1])
+        self.publisher.time_left = lambda: next(lefts)
+        self.graded_alternate_slot_variant_message()
+        report = self.publisher.publish(final=True)
+        self.assertNotIn("publish_bundle", [kind for kind, _ in self.bucket.calls])
+        self.assertNotIn("bundle", self._records()[-1])
+        self.assertEqual(report["bundle"], P.BUNDLE_SKIPPED_DEADLINE)
+
+    def test_a_bundle_upload_is_bound_by_the_time_left_after_it_was_written(self):
+        lefts = iter([1000.0, 55.0])
+        self.publisher.time_left = lambda: next(lefts)
+        self.graded_alternate_slot_variant_message()
+        self.publisher.publish(final=True)
+        self.assertEqual([t for kind, t in self.bucket.timeouts if kind == "publish_bundle"],
+                         [55.0 - P.BUNDLE_RECORD_RESERVE_SECONDS])
+
     def test_a_call_near_its_deadline_writes_its_record_without_a_bundle(self):
         self.publisher.time_left = lambda: P.BUNDLE_RECORD_RESERVE_SECONDS + P.BUNDLE_MIN_UPLOAD_SECONDS - 1
         self.graded_alternate_slot_variant_message()

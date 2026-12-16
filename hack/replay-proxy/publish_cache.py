@@ -660,13 +660,9 @@ class Publisher:
                    if name.partition("/")[0] in BUNDLED_KINDS and (version, name) in self.local]
         if not members:
             return None
-        timeout = BUNDLE_UPLOAD_TIMEOUT_SECONDS
-        left = self.time_left()
-        if left is not None:
-            timeout = min(timeout, left - BUNDLE_RECORD_RESERVE_SECONDS)
-            if timeout < BUNDLE_MIN_UPLOAD_SECONDS:
-                self.bundle_status = BUNDLE_SKIPPED_DEADLINE
-                return None
+        if self._upload_timeout() is None:
+            self.bundle_status = BUNDLE_SKIPPED_DEADLINE
+            return None
         name = f"{BUNDLE_PREFIX}{ms}{BUNDLE_SUFFIX}"
         path = os.path.join(stage, name)
         try:
@@ -678,6 +674,11 @@ class Publisher:
         except OSError:
             self.bundle_status = BUNDLE_FAILED
             return None
+        # Read again: writing the bundle took time the record may need.
+        timeout = self._upload_timeout()
+        if timeout is None:
+            self.bundle_status = BUNDLE_SKIPPED_DEADLINE
+            return None
         dest = f"gs://{self.bucket}/{CACHE_ROOT}/{BUNDLES_DIR}/{self.build}/{name}"
         if self.run("publish_bundle", ["gcloud", "storage", "cp", "--no-clobber", path, dest],
                     timeout, env=self.env) is None:
@@ -685,6 +686,17 @@ class Publisher:
             return None
         self.bundle_status = BUNDLE_UPLOADED
         return bundle
+
+    def _upload_timeout(self) -> Optional[float]:
+        """The bundle upload's bound now: BUNDLE_UPLOAD_TIMEOUT_SECONDS, less what the record needs before the deadline.
+
+        None when that leaves under BUNDLE_MIN_UPLOAD_SECONDS: no bundle then.
+        """
+        left = self.time_left()
+        if left is None:
+            return BUNDLE_UPLOAD_TIMEOUT_SECONDS
+        timeout = min(BUNDLE_UPLOAD_TIMEOUT_SECONDS, left - BUNDLE_RECORD_RESERVE_SECONDS)
+        return None if timeout < BUNDLE_MIN_UPLOAD_SECONDS else timeout
 
     def _produced_counts(self, selection: Selection) -> Dict[str, Dict[str, Dict[str, int]]]:
         """RECORD_PRODUCED_COUNTS: this call's count of every alternate this build has confirmed in the bucket."""

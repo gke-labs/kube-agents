@@ -130,10 +130,12 @@ whole, and refuses the whole download on a defect its writer made
 (scan_bundle_headers(), bundle_member_problem()): a metadata header over
 BUNDLE_META_MAX_BYTES, more members or more data than its record lists, a
 size not in octal, an archive that does not decompress or ends inside a
-member; a member that is a link, not a regular file, sparse, carries a PAX
-key but `path` and `size`, is absolute, has a `..` segment, is outside the
-cache layout under a normalizer version, is not in the record's list, is in
-the archive twice, or is another size than the record gives; or a record
+member; a tar header type publishing never writes (only a per-member PAX
+header carrying `path` alone, and regular files, pass); a member that is a
+link, not a regular file, sparse, carries a PAX key but `path`, is
+absolute, has a `..` segment, is outside the cache layout under a normalizer
+version, is not in the record's list, is in the archive twice, or is another
+size than the record gives; or a record
 listing a member it does not confirm. Only planned members are taken out,
 never over an existing file or through a link, and each is then costed and
 checked exactly as a single download is; a slot from a bundle that names
@@ -439,13 +441,20 @@ BUNDLE_MEMBER_RE = re.compile(rf"^([0-9a-f]{{16}}){re.escape(P.BUNDLE_MEMBER_SEP
 # The member types a bundle may hold: regular files alone.
 BUNDLE_FILE_TYPES = (tarfile.REGTYPE, tarfile.AREGTYPE)
 PARENT_SEGMENT = ".."
-# The only PAX keys a bundle member may carry: publish_cache.write_bundle's
-# names are longer than a tar header holds, so tarfile writes `path`.
-BUNDLE_PAX_KEYS = frozenset({"path", "size"})
-# A tar header block, and the header types that describe the next member
-# rather than being one: PAX (per member, global) and GNU long names.
+# The only PAX key a bundle member may carry: publish_cache.write_bundle's
+# names are longer than a tar header holds, so tarfile writes `path`. No
+# member nears 8 GiB, so none needs `size`, which would also override the
+# size its header gives.
+BUNDLE_PAX_KEYS = frozenset({"path"})
+# A tar header block, and the only header types write_bundle emits: a
+# per-member PAX header, and regular files.
 TAR_BLOCK_BYTES = 512
-TAR_META_TYPES = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
+TAR_PAX_TYPE = tarfile.XHDTYPE
+TAR_ALLOWED_TYPES = (tarfile.XHDTYPE, tarfile.REGTYPE, tarfile.AREGTYPE)
+# A PAX record: `<length> <key>=<value>\n`, the length counting the whole record.
+PAX_LENGTH_SEPARATOR = b" "
+PAX_KEY_SEPARATOR = b"="
+PAX_RECORD_END = b"\n"
 TAR_SIZE_FIELD = slice(124, 136)
 TAR_TYPE_FIELD = slice(156, 157)
 TAR_BASE256_FLAG = 0x80
@@ -572,14 +581,40 @@ class Bundle:
     members: Dict[str, Tuple[int, str]]
 
 
+def pax_keys(payload: bytes) -> Set[str]:
+    """The keys of a PAX header's records; Refused when a record is not in the format."""
+    keys: Set[str] = set()
+    pos = 0
+    while pos < len(payload):
+        space = payload.find(PAX_LENGTH_SEPARATOR, pos)
+        digits = payload[pos:space] if space > pos else b""
+        if not digits.isdigit():
+            raise Refused("a bundle's PAX header is not in the format")
+        length = int(digits)
+        record = payload[pos:pos + length]
+        if length <= space - pos + 1 or len(record) != length or not record.endswith(PAX_RECORD_END):
+            raise Refused("a bundle's PAX header is not in the format")
+        key, separator, _ = record[space - pos + 1:-1].partition(PAX_KEY_SEPARATOR)
+        if not separator or not key:
+            raise Refused("a bundle's PAX header is not in the format")
+        keys.add(key.decode(TEXT_ENCODING, "replace"))
+        pos += length
+    return keys
+
+
 def scan_bundle_headers(path: str, members: int, payload: int) -> None:
     """Read a bundle's raw tar headers before tarfile parses them; Refused on one tarfile should never see.
 
-    Refused on a metadata header (PAX, GNU long name) larger than
-    BUNDLE_META_MAX_BYTES, a size in base-256 or not in octal, more members than its record
-    lists, member data larger in sum than the sizes its record gives, or an
-    archive that ends inside a member: tarfile reads a metadata header whole
-    into memory and walks every member.
+    Only the header types write_bundle emits pass (a per-member PAX header,
+    regular files): a global PAX header, a GNU long name or sparse header, a
+    link or anything else is refused, as is a PAX header larger than
+    BUNDLE_META_MAX_BYTES, out of its format, or with a key other than
+    `path` (a `size` would make tarfile read the next member at another
+    size than this scan does). Refused too on a size in base-256 or not in
+    octal, more members than its record lists, member data larger in sum
+    than the sizes its record gives, or an archive that ends inside a header
+    or a member: tarfile reads a metadata header whole into memory and walks
+    every member.
     """
     count = total = 0
     with gzip.open(path, "rb") as stream:
@@ -589,6 +624,9 @@ def scan_bundle_headers(path: str, members: int, payload: int) -> None:
                 raise Refused("a bundle ends inside a tar header")
             if not header.strip(b"\0"):
                 return
+            kind = header[TAR_TYPE_FIELD]
+            if kind not in TAR_ALLOWED_TYPES:
+                raise Refused("a bundle holds a tar header type publishing never writes")
             field = header[TAR_SIZE_FIELD]
             if field[0] & TAR_BASE256_FLAG:
                 raise Refused("a bundle member's size is in base-256")
@@ -596,9 +634,15 @@ def scan_bundle_headers(path: str, members: int, payload: int) -> None:
                 size = int(field.strip(b"\0 ") or b"0", OCTAL)
             except ValueError as exc:
                 raise Refused("a bundle member's size is not octal") from exc
-            if header[TAR_TYPE_FIELD] in TAR_META_TYPES:
+            if kind == TAR_PAX_TYPE:
                 if size > BUNDLE_META_MAX_BYTES:
                     raise Refused("a bundle member's metadata header is too large")
+                data = stream.read(size)
+                if len(data) < size:
+                    raise Refused("a bundle ends inside a member")
+                if pax_keys(data) - BUNDLE_PAX_KEYS:
+                    raise Refused("a bundle's PAX header carries a key other than path")
+                size = -(-size // TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES - size
             else:
                 count += 1
                 total += size
@@ -606,7 +650,8 @@ def scan_bundle_headers(path: str, members: int, payload: int) -> None:
                     raise Refused("a bundle holds more members than its record lists")
                 if total > payload:
                     raise Refused("a bundle holds more data than its record gives")
-            left = -(-size // TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES
+                size = -(-size // TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES
+            left = size
             while left:
                 chunk = stream.read(min(left, SKIP_CHUNK_BYTES))
                 if not chunk:
@@ -618,7 +663,7 @@ def bundle_member_problem(member: tarfile.TarInfo, listed: Dict[str, Tuple[int, 
     """Why a bundle member refuses the download, or empty when it may be read.
 
     A member must be a regular file (no link, directory, device or sparse
-    file), carry no PAX key but `path` and `size`, be named relative and
+    file), carry no PAX key but `path`, be named relative and
     without a `..` segment, in the cache layout under a normalizer version,
     listed once in its record's bundle, and the size the record gives that
     object.
@@ -630,7 +675,7 @@ def bundle_member_problem(member: tarfile.TarInfo, listed: Dict[str, Tuple[int, 
     if member.issparse():
         return "a bundle member is a sparse file"
     if set(member.pax_headers) - BUNDLE_PAX_KEYS:
-        return "a bundle member carries a PAX key other than path and size"
+        return "a bundle member carries a PAX key other than path"
     if os.path.isabs(member.name):
         return "a bundle member is named by an absolute path"
     if PARENT_SEGMENT in member.name.split(P.BUNDLE_MEMBER_SEPARATOR):
@@ -1194,10 +1239,10 @@ class Fetcher:
         bundle_member_problem(), or one that does not decompress): its writer
         made it so.
         """
-        if os.path.getsize(path) != bundle.bytes or P.file_sha256(path) != bundle.sha256:
-            return None
         out: Dict[str, str] = {}
         try:
+            if os.path.getsize(path) != bundle.bytes or P.file_sha256(path) != bundle.sha256:
+                return None
             scan_bundle_headers(path, len(bundle.members), sum(size for size, _ in bundle.members.values()))
             with tarfile.open(path, mode="r:gz") as archive:
                 members = archive.getmembers()

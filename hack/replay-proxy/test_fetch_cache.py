@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import fetch_cache as FC
 
@@ -2011,14 +2012,16 @@ class BundleFetchTest(unittest.TestCase):
         import tarfile
         alt = f"{VERSION}/{self.ALT}"
         sparse = {"GNU.sparse.map": "0,2", "GNU.sparse.size": "2"}
+        never = "tar header type publishing never writes"
         cases = {
-            "a link": ([tar_member(alt, kind=tarfile.SYMTYPE, link="/etc/passwd")], "is a link"),
-            "a hard link": ([tar_member(alt, kind=tarfile.LNKTYPE, link="x")], "is a link"),
-            "a directory": ([tar_member(alt, kind=tarfile.DIRTYPE)], "not a regular file"),
-            "a fifo": ([tar_member(alt, kind=tarfile.FIFOTYPE)], "not a regular file"),
-            "sparse": ([tar_member(f"{VERSION}/{self.SLOT}", b"{}", pax=sparse)], "sparse file"),
+            # The header scan refuses what write_bundle never emits before tarfile reads it.
+            "a link": ([tar_member(alt, kind=tarfile.SYMTYPE, link="/etc/passwd")], never),
+            "a hard link": ([tar_member(alt, kind=tarfile.LNKTYPE, link="x")], never),
+            "a directory": ([tar_member(alt, kind=tarfile.DIRTYPE)], never),
+            "a fifo": ([tar_member(alt, kind=tarfile.FIFOTYPE)], never),
+            "sparse": ([tar_member(f"{VERSION}/{self.SLOT}", b"{}", pax=sparse)], "PAX header carries a key other"),
             "another pax key": ([tar_member(f"{VERSION}/{self.SLOT}", b"{}", pax={"comment": "x"})],
-                                "PAX key other than"),
+                                "PAX header carries a key other"),
             "absolute": ([tar_member(f"/{alt}", b"{}")], "absolute path"),
             "climbs": ([tar_member(f"{VERSION}/alts/../{self.ALT}", b"{}")], "climbs out"),
             "outside the layout": ([tar_member(f"{VERSION}/weights/{fp(1)}.json", b"{}")], "outside the cache layout"),
@@ -2039,6 +2042,99 @@ class BundleFetchTest(unittest.TestCase):
                     self.fetcher().fetch(self.dest)
                 self.assertFalse(FC.answers_arrived(self.dest), "nothing of the cache is written")
 
+    def test_a_member_tarfile_reads_is_checked_whatever_the_header_scan_let_through(self):
+        import tarfile
+        alt = f"{VERSION}/{self.ALT}"
+        listed = {alt: (10, "")}
+
+        def info(kind=None, size=10, sparse=None, pax=None):
+            member = tarfile.TarInfo(alt)
+            member.size = size
+            if kind is not None:
+                member.type = kind
+            member.sparse = sparse
+            member.pax_headers = pax or {}
+            return member
+
+        cases = {
+            "a link": (info(tarfile.SYMTYPE), "is a link"),
+            "a hard link": (info(tarfile.LNKTYPE), "is a link"),
+            "a directory": (info(tarfile.DIRTYPE), "not a regular file"),
+            "a fifo": (info(tarfile.FIFOTYPE), "not a regular file"),
+            "sparse": (info(sparse=[(0, 2)]), "sparse file"),
+            "a size key": (info(pax={"path": alt, "size": "10"}), "PAX key other than path"),
+            "another pax key": (info(pax={"path": alt, "comment": "x"}), "PAX key other than path"),
+        }
+        for case, (member, reason) in cases.items():
+            with self.subTest(case=case):
+                self.assertIn(reason, FC.bundle_member_problem(member, listed, set()))
+        self.assertEqual(FC.bundle_member_problem(info(pax={"path": alt}), listed, set()), "")
+
+    def test_a_pax_size_or_any_header_type_publishing_never_writes_refuses_the_download(self):
+        import tarfile
+        alt = f"{VERSION}/{self.ALT}"
+        listed = [f"{VERSION}/{n}" for n in (self.ALT, self.SLOT, self.VARIANT)]
+        end = b"\0" * (2 * tarfile.BLOCKSIZE)
+
+        def pax(headers, kind=tarfile.XHDTYPE):
+            return tarfile.TarInfo._create_pax_generic_header(headers, kind, "utf-8")
+
+        def ustar(name="x", size=0, kind=tarfile.REGTYPE):
+            member = tarfile.TarInfo(name)
+            member.size, member.type = size, kind
+            return member.tobuf(tarfile.USTAR_FORMAT)
+
+        def raw_pax(payload):
+            member = tarfile.TarInfo("p")
+            member.size, member.type = len(payload), tarfile.XHDTYPE
+            pad = -len(payload) % tarfile.BLOCKSIZE
+            return member.tobuf(tarfile.USTAR_FORMAT) + payload + b"\0" * pad
+
+        def with_type(block, kind):
+            block = bytearray(block)
+            block[156:157] = kind
+            return bytes(block)
+
+        def long_name():
+            member = tarfile.TarInfo(alt)
+            member.size = 0
+            return member.tobuf(tarfile.GNU_FORMAT)
+
+        def long_link():
+            member = tarfile.TarInfo("x")
+            member.type, member.linkname = tarfile.SYMTYPE, "y" * 200
+            return member.tobuf(tarfile.GNU_FORMAT)
+
+        cases = {
+            # The reviewer's reproduction: a PAX size makes tarfile read 1024 bytes the header calls 0.
+            "pax size": (pax({"path": alt, "size": "1024"}) + ustar() + b"\0" * 1024
+                         + pax({"comment": "y" * 65536}) + ustar("z") + end, "key other than path"),
+            "global pax": (pax({"path": alt}, tarfile.XGLTYPE) + ustar() + end, "never writes"),
+            "gnu long name": (long_name() + end, "never writes"),
+            "gnu long link": (long_link() + end, "never writes"),
+            "gnu sparse": (with_type(ustar(), tarfile.GNUTYPE_SPARSE) + end, "never writes"),
+            "pax record out of format": (raw_pax(b"garbage\n") + ustar() + end, "not in the format"),
+            "pax record length wrong": (raw_pax(b"99 path=x\n") + ustar() + end, "not in the format"),
+            "pax record without a key": (raw_pax(b"9 =value\n") + ustar() + end, "not in the format"),
+            "pax record without its newline": (raw_pax(b"9 path=xy") + ustar() + end, "not in the format"),
+            "pax record without =": (raw_pax(b"9 pathxy\n") + ustar() + end, "not in the format"),
+        }
+        for case, (raw, reason) in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                served = self.served()
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle([], listed=listed, tar=raw))
+                with self.assertRaisesRegex(FC.Refused, reason):
+                    self.fetcher().fetch(self.dest)
+        self.assertEqual(FC.pax_keys(b"12 path=abc\n"), {"path"})
+
+    def test_a_local_read_error_on_a_downloaded_bundle_leaves_it_unusable(self):
+        with mock.patch.object(FC.P, "file_sha256", side_effect=OSError("io")):
+            self.assertIsNone(self.open_bundle([self.ALT], self.dest + "-out"))
+        with mock.patch.object(FC.os.path, "getsize", side_effect=OSError("io")):
+            self.assertIsNone(self.open_bundle([self.ALT], self.dest + "-out2"))
+
     def test_a_bundle_whose_raw_headers_tarfile_should_not_read_refuses_the_download(self):
         alt = f"{VERSION}/{self.ALT}"
         listed = [f"{VERSION}/{n}" for n in (self.ALT, self.SLOT, self.VARIANT)]
@@ -2057,7 +2153,9 @@ class BundleFetchTest(unittest.TestCase):
                           "more data than its record gives"),
             "base-256 size": (lambda good: base256(self.tar_bytes([good])), "size is in base-256"),
             "not octal": (lambda good: b"9" * 124 + b"9" * 12 + self.tar_bytes([good])[136:], "size is not octal"),
-            "cut inside a member": (lambda good: self.tar_bytes([good])[:FC.TAR_BLOCK_BYTES + 1],
+            "cut inside a PAX header's data": (lambda good: self.tar_bytes([good])[:FC.TAR_BLOCK_BYTES + 1],
+                                               "ends inside a member"),
+            "cut inside a member": (lambda good: self.tar_bytes([good])[:3 * FC.TAR_BLOCK_BYTES + 10],
                                     "ends inside a member"),
             "cut inside a header": (lambda good: self.tar_bytes([good])[:2 * FC.TAR_BLOCK_BYTES + 100],
                                     "ends inside a tar header"),
