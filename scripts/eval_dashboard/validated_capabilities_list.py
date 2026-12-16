@@ -45,13 +45,14 @@ reads it yet (report-only).
                             started before TIME (no build can grade R before R
                             exists, so give R's commit time). A build of another
                             release, or a finished build of R that ended before
-                            grading began (no grading-started.json and no case
-                            file), is skipped, never a stop, so a build of R
-                            behind it is still read. It fails on any failed read,
-                            on a build of R that did not run to its end (no
-                            finished.json, a result other than SUCCESS or
-                            FAILURE such as ABORTED, or no suite verdict or a
-                            partial one, as when Prow's deadline cut it), on a
+                            grading began (no grading-started.json, no case file
+                            and no eval-verdict.json), is skipped, never a stop,
+                            so a build of R behind it is still read. It fails on
+                            any failed read, on any other build of R that did not
+                            run to its end (no finished.json, a result other
+                            than SUCCESS or FAILURE such as ABORTED, or no suite
+                            verdict or a partial one, as when Prow's deadline cut
+                            it), on a
                             build still running with no release file yet, and on
                             a job whose walk reads MAX_BUILDS_WALKED builds
                             without reaching TIME. DIR must be an empty or absent
@@ -416,8 +417,9 @@ def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path
                 raise FetchError(f"could not copy {VERDICT_FILE} of build {build} of {job}: {_first_error_line(proc)}")
             verdict = _read_json(dest / VERDICT_FILE)
             finished = isinstance(verdict, dict) and verdict.get(KEY_PARTIAL) is not True
-    if not finished and ended and GRADING_STARTED_FILE not in names and not cases:
-        # It ended before grading began, so it holds no repetition, and no veto, to miss.
+    if not finished and ended and GRADING_STARTED_FILE not in names and VERDICT_FILE not in names and not cases:
+        # It ended before grading began, so it holds no repetition, and no veto, to miss. A verdict
+        # means grading ran even if the best-effort marker was not written.
         return False
     if not finished:
         raise FetchError(f"build {build} of {job} has no completed finished.json or no full suite verdict (cut, stopped, or failed before grading), so its case files may be incomplete")
