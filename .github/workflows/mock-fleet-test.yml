@@ -1,8 +1,7 @@
 name: Mock Fleet Tests
 
 # Unit tests and gosec scan for mocks/fleet, the procedural multi-cluster
-# egress proxy and API stub behind the Mock Fleet Scale Twin
-# (docs/designs/mock-fleet-scale-twin.md).
+# egress proxy and API stub.
 on:
   pull_request:
     branches: [main, "release/**"]

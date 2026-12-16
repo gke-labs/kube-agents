@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -30,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -41,6 +43,8 @@ const (
 	missingAuthMessage      = "mock-egress-proxy: missing Authorization header"
 	invalidUpstreamRelayMsg = "mock-egress-proxy: invalid github_upstream_passthrough URL"
 	methodNotAllowedMessage = "method not allowed"
+	leafCertFailedMessage   = "mock-egress-proxy: cannot mint a certificate for this host"
+	connectHandshakeTimeout = 10 * time.Second
 	adminConfigPath         = "/admin/config"
 	adminExpirePath         = "/admin/expire"
 	adminInjectPath         = "/admin/inject-events"
@@ -223,16 +227,21 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
 		return
 	}
+	// The leaf is minted before the tunnel is promised, so a CA that can no
+	// longer sign (it lives for caValidity) answers 502 and not a 200
+	// followed by a bare close.
+	leafCert, err := p.ca.LeafCert(host)
+	if err != nil {
+		log.Printf("mock-fleet: CONNECT %q: no leaf certificate: %q", host, err) // #nosec G706 -- the host and the error are %q-quoted
+		http.Error(w, leafCertFailedMessage, http.StatusBadGateway)
+		return
+	}
 	clientConn, _, err := hj.Hijack()
 	if err != nil {
+		log.Printf("mock-fleet: CONNECT %q: hijack: %q", host, err) // #nosec G706 -- the host and the error are %q-quoted
 		return
 	}
 	if _, err := io.WriteString(clientConn, connectEstablishedLine); err != nil {
-		_ = clientConn.Close()
-		return
-	}
-	leafCert, err := p.ca.LeafCert(host)
-	if err != nil {
 		_ = clientConn.Close()
 		return
 	}
@@ -241,10 +250,15 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		Certificates: []tls.Certificate{*leafCert},
 		NextProtos:   []string{"http/1.1"},
 	})
+	// A hijacked connection is outside the server's timeouts, so a client
+	// that stalls in the handshake would hold the goroutine for good.
+	_ = tlsConn.SetDeadline(time.Now().Add(connectHandshakeTimeout))
 	if err := tlsConn.Handshake(); err != nil {
+		log.Printf("mock-fleet: CONNECT %q: TLS handshake: %q", host, err) // #nosec G706 -- the host and the error are %q-quoted
 		_ = tlsConn.Close()
 		return
 	}
+	_ = tlsConn.SetDeadline(time.Time{})
 	p.ensureTunnelServer()
 	if !p.tunnelLn.Enqueue(&taggedConn{Conn: tlsConn, targetHost: host}) {
 		_ = tlsConn.Close()
@@ -304,8 +318,9 @@ func (p *EgressProxy) serveMetadata(w http.ResponseWriter, r *http.Request) {
 	case metadataProjectPath:
 		_, _ = io.WriteString(w, p.store.Get().ProjectID)
 	default:
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "ok")
+		// The metadata server answers 404 for a path it does not have. A 200
+		// here would hand a caller a body to use as a token or a zone.
+		http.NotFound(w, r)
 	}
 }
 
@@ -384,6 +399,10 @@ func (p *EgressProxy) AdminHandler() http.Handler {
 			w.Header().Set("Content-Type", contentTypeJSON)
 			_ = json.NewEncoder(w).Encode(p.store.Get())
 		case http.MethodPost, http.MethodPut:
+			// A config is applied whole: the body is read over the defaults,
+			// not over the running config, so a profile that omits a chaos
+			// field turns that chaos off. The --profile baseline is replaced
+			// too. Only --require-auth survives, which the store pins.
 			next := defaultFleetConfig()
 			dec := json.NewDecoder(r.Body)
 			dec.DisallowUnknownFields()
@@ -395,7 +414,7 @@ func (p *EgressProxy) AdminHandler() http.Handler {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			p.store.Set(next)
+			next = p.store.Set(next)
 			p.farm.Reset()
 			p.unmockedRefusals.Store(0)
 			w.Header().Set("Content-Type", contentTypeJSON)

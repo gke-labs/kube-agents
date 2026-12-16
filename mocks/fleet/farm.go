@@ -118,6 +118,12 @@ func (f *ClusterFarm) handlerFor(index int) (*fakeapiserver.Handler, bool) {
 	if h, ok := f.handlers[index]; ok {
 		return h, true
 	}
+	// Read again under the lock Reset takes: a handler built from a config
+	// read before a config change must not land in the map after its Reset.
+	cfg = f.store.Get()
+	if index > cfg.Clusters {
+		return nil, false
+	}
 	h = fakeapiserver.NewHandler(fakeapiserver.Options{
 		Seed:                 int64(index),
 		Sizes:                cfg.clusterSizes(),

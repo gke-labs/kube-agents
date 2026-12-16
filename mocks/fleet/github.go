@@ -47,10 +47,15 @@ const (
 	githubMaxCommentsServed  = 5000
 	githubInstallPartsLen    = 4
 	githubRepoMinParts       = 3
+	githubLabelsSegment      = "labels"
 	githubIssueIDBase        = 100000
 	githubPullIDBase         = 200000
 	githubCommentIDStride    = 10000
 	githubCommentUserMod     = 2
+	githubMergedMod          = 2
+	githubFixBranchFormat    = "fix/finding-%05d"
+	githubCoreLimitWindow    = time.Hour
+	githubSearchLimitWindow  = time.Minute
 	githubDiffAdditions      = 3
 	githubDiffChanges        = 4
 	githubDefaultRepo        = "repo-0001"
@@ -160,8 +165,8 @@ func (gh *GitHubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "rate_limit":
 		gh.writeJSON(w, http.StatusOK, map[string]any{
 			"resources": map[string]any{
-				"core":   map[string]any{"limit": githubRateLimitCore, "remaining": githubRateLimitCore - githubRateLimitCoreUsed, "reset": time.Now().Add(time.Hour).Unix()},
-				"search": map[string]any{"limit": githubRateLimitSearch, "remaining": githubRateLimitSearch - 1, "reset": time.Now().Add(time.Minute).Unix()},
+				"core":   map[string]any{"limit": githubRateLimitCore, "remaining": githubRateLimitCore - githubRateLimitCoreUsed, "reset": time.Now().Add(githubCoreLimitWindow).Unix()},
+				"search": map[string]any{"limit": githubRateLimitSearch, "remaining": githubRateLimitSearch - 1, "reset": time.Now().Add(githubSearchLimitWindow).Unix()},
 			},
 		})
 		return
@@ -225,7 +230,7 @@ func (rl repoLayout) mergedOf(num int) bool {
 	}
 	// Half of historical closed PRs are merged, half closed-unmerged (exercises
 	// decision_memory.py's closed-unmerged N+1 diff/comment walk).
-	return num%githubCommentUserMod == 0
+	return num%githubMergedMod == 0
 }
 
 func (gh *GitHubHandler) layout() repoLayout {
@@ -362,7 +367,7 @@ func (gh *GitHubHandler) buildPullJSON(owner, repo string, rl repoLayout, num in
 		"user":       map[string]any{"login": githubBotAuthor, "id": 1},
 		"labels":     gh.labelsFor(rl, num),
 		"head": map[string]any{
-			"ref":  fmt.Sprintf("fix/finding-%05d", num),
+			"ref":  fmt.Sprintf(githubFixBranchFormat, num),
 			"sha":  fmt.Sprintf("%040x", num),
 			"repo": map[string]any{"full_name": fullName},
 		},
@@ -387,6 +392,14 @@ func (gh *GitHubHandler) commentCount(rl repoLayout, num int) int {
 }
 
 func (gh *GitHubHandler) serveRepo(w http.ResponseWriter, r *http.Request, owner, repo string, rest []string) {
+	// Labels are the one thing the stub lets a caller write. Any other write
+	// is refused: answering it from a read handler would give a 200 and a
+	// list to a client that then records an issue or a comment it never made.
+	isRead := r.Method == http.MethodGet || r.Method == http.MethodHead
+	if !isRead && !(len(rest) > 0 && rest[0] == githubLabelsSegment) {
+		http.Error(w, methodNotAllowedMessage, http.StatusMethodNotAllowed)
+		return
+	}
 	rl := gh.layout()
 	if len(rest) == 0 {
 		gh.writeJSON(w, http.StatusOK, map[string]any{
@@ -468,7 +481,7 @@ func (gh *GitHubHandler) serveRepo(w http.ResponseWriter, r *http.Request, owner
 			})
 			return
 		}
-	case "labels":
+	case githubLabelsSegment:
 		gh.serveLabels(w, r, rest)
 		return
 	}
@@ -616,7 +629,7 @@ func (gh *GitHubHandler) servePullsList(w http.ResponseWriter, r *http.Request, 
 				continue
 			}
 			if wantHead != "" {
-				ref := fmt.Sprintf("fix/finding-%05d", num)
+				ref := fmt.Sprintf(githubFixBranchFormat, num)
 				if wantHead != ref && wantHead != owner+":"+ref {
 					continue
 				}

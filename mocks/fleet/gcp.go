@@ -23,6 +23,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/pkg/fakeapiserver"
 )
 
 const (
@@ -74,22 +76,24 @@ const (
 	pubsubAckDeadlineSeconds = 60
 	pubsubLeasePrincipal     = "system:serviceaccount:kube-system:node-controller"
 	pubsubUserPrincipal      = "platform-eng@example.com"
-	pubsubAuditServiceName   = "k8s.io"
-	pubsubInsertIDFormat     = "mock-audit-%d"
-	pubsubMaxPullMsgs        = 100
-	pubsubBaseOverheadBytes  = 64
-	pubsubPctBase            = 100
-	pubsubLeaseModulo        = 1000
-	pubsubDefaultPadBytes    = 256
-	pubsubLargeBatchCutoff   = 1 << 20
-	pubsubLargePadDivisor    = 16
-	pubsubMaxPadBytes        = 512 << 10
-	pubsubMsgEnvelopeBytes   = 128
-	computeCPULimit          = 100000
-	computeVCPUsPerNode      = 8
-	computeIPAddressLimit    = 10000
-	crmDefaultProjectNumber  = "100000000001"
-	contentTypeJSON          = "application/json"
+	// pubsubDeploymentResourceFormat takes the namespace and the name.
+	pubsubDeploymentResourceFormat = "apps/v1/namespaces/%s/deployments/%s"
+	pubsubAuditServiceName         = "k8s.io"
+	pubsubInsertIDFormat           = "mock-audit-%d"
+	pubsubMaxPullMsgs              = 100
+	pubsubBaseOverheadBytes        = 64
+	pubsubPctBase                  = 100
+	pubsubLeaseModulo              = 1000
+	pubsubDefaultPadBytes          = 256
+	pubsubLargeBatchCutoff         = 1 << 20
+	pubsubLargePadDivisor          = 16
+	pubsubMaxPadBytes              = 512 << 10
+	pubsubMsgEnvelopeBytes         = 128
+	computeCPULimit                = 100000
+	computeVCPUsPerNode            = 8
+	computeIPAddressLimit          = 10000
+	crmDefaultProjectNumber        = "100000000001"
+	contentTypeJSON                = "application/json"
 	// #nosec G101 -- synthetic mock token, never a real credential
 	syntheticBearerValue = "mock-fleet-synthetic-bearer"
 )
@@ -507,7 +511,11 @@ func (g *GCPHandler) ServePubSub(w http.ResponseWriter, r *http.Request) {
 		targetBytes = defaultPubSubBatchBytes
 	}
 	// Construct receivedMessages up to min(maxMessages, pubsubMaxPullMsgs) and targetBytes.
-	var msgs []map[string]any
+	// Never nil: a batch too small for one message is an empty list on the
+	// wire, not a null a client would have to guard against.
+	msgs := []map[string]any{}
+	// One generator per cluster a pull names, not one per message.
+	generators := map[int]*fakeapiserver.Generator{}
 	approxBytes := pubsubBaseOverheadBytes
 	for i := 0; i < maxMsgs && approxBytes < targetBytes; i++ {
 		seq := g.pubsubSeq.Add(1)
@@ -525,17 +533,22 @@ func (g *GCPHandler) ServePubSub(w http.ResponseWriter, r *http.Request) {
 			clusterIdx = 1 + int(seq-1)%max(cfg.Clusters, 1)
 		} else {
 			driftSeq := g.pubsubDriftSeq.Add(1) - 1
-			deployCount := max(cfg.DeploymentsPerCluster, 1)
-			nsCount := cfg.NamespacesPerCluster
-			if nsCount <= 0 {
-				nsCount = defaultNamespaces
+			clusterIdx = 1 + int(driftSeq)%max(cfg.Clusters, 1)
+			// The name and the namespace come from the generator the
+			// cluster's own API server uses, so the Deployment a record
+			// names is one that cluster serves, whatever defaults apply.
+			// A cluster with no Deployments has none to name; index 0 is
+			// then a name its API server answers 404 for.
+			deployIdx := int(driftSeq) % max(cfg.DeploymentsPerCluster, 1)
+			gen, ok := generators[clusterIdx]
+			if !ok {
+				gen = fakeapiserver.NewGenerator(int64(clusterIdx), cfg.clusterSizes())
+				generators[clusterIdx] = gen
 			}
-			deployIdx := int(driftSeq) % deployCount
-			nsIdx := deployIdx % nsCount
+			deployment := gen.Deployment(deployIdx)
 			principal = pubsubUserPrincipal
 			method = "io.k8s.apps.v1.deployments.patch"
-			resource = fmt.Sprintf("apps/v1/namespaces/team-%d/deployments/deploy-%05d", nsIdx, deployIdx)
-			clusterIdx = 1 + int(driftSeq)%max(cfg.Clusters, 1)
+			resource = fmt.Sprintf(pubsubDeploymentResourceFormat, deployment.Namespace, deployment.Name)
 		}
 		padSize := pubsubDefaultPadBytes
 		if targetBytes > pubsubLargeBatchCutoff {

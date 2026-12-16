@@ -238,6 +238,10 @@ func (c FleetConfig) clusterSizes() fakeapiserver.Sizes {
 type ConfigStore struct {
 	mu  sync.RWMutex
 	cfg FleetConfig
+	// requireAuth is the --require-auth flag. It is process policy, not part
+	// of a profile, so a config applied through the admin API cannot turn it
+	// off.
+	requireAuth bool
 }
 
 func newConfigStore(initial FleetConfig) *ConfigStore {
@@ -250,8 +254,22 @@ func (s *ConfigStore) Get() FleetConfig {
 	return s.cfg
 }
 
-func (s *ConfigStore) Set(next FleetConfig) {
+// Set replaces the live config and returns what it stored, which carries the
+// pinned auth requirement whatever next asked for.
+func (s *ConfigStore) Set(next FleetConfig) FleetConfig {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.requireAuth {
+		next.RequireAuthHeader = true
+	}
 	s.cfg = next
+	return next
+}
+
+// PinRequireAuth makes the auth requirement hold for every later Set.
+func (s *ConfigStore) PinRequireAuth() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requireAuth = true
+	s.cfg.RequireAuthHeader = true
 }

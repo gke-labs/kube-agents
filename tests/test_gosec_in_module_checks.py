@@ -2,8 +2,8 @@
 
 The Go modules in this tree are k8s-operator/, k8s-api-proxy/, kube-proxy/, a2a/,
 mocks/fleet/, hack/ghes-proxy/ and hack/chart-release-size/. The scan runs as a step of each module's own test workflow,
-under the gate its test step runs under (three filter in a step, ghes-proxy-test.yml,
-kube-proxy-test.yml and chart-release-size-test.yml at the trigger), built from k8s-operator/go.mod's pin, the one gosec this
+under the gate its test step runs under (three filter in a step; ghes-proxy-test.yml,
+kube-proxy-test.yml, mock-fleet-test.yml and chart-release-size-test.yml at the trigger), built from k8s-operator/go.mod's pin, the one gosec this
 repository declares, so that go.mod and go.sum are inputs of every scan: a pin
 bump runs it where its new findings would land. `make gosec` runs the same
 scan over every module locally.

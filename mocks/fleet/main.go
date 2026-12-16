@@ -48,9 +48,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("mock-fleet: load config: %v", err)
 	}
-	if *requireAuth {
-		cfg.RequireAuthHeader = true
-	}
 
 	ca, err := newEphemeralCA()
 	if err != nil {
@@ -61,6 +58,9 @@ func main() {
 	}
 
 	store := newConfigStore(cfg)
+	if *requireAuth {
+		store.PinRequireAuth()
+	}
 	farm := newClusterFarm(store)
 	gcp := newGCPHandler(store, ca, farm)
 	gh := newGitHubHandler(store)

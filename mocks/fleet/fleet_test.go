@@ -32,11 +32,17 @@ import (
 
 func startTestProxy(t *testing.T, cfg FleetConfig) (*EgressProxy, *http.Client, *httptest.Server) {
 	t.Helper()
+	return startTestProxyOn(t, newConfigStore(cfg))
+}
+
+// startTestProxyOn starts the proxy on a store the caller built, for a test
+// that sets process policy on it first.
+func startTestProxyOn(t *testing.T, store *ConfigStore) (*EgressProxy, *http.Client, *httptest.Server) {
+	t.Helper()
 	ca, err := newEphemeralCA()
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := newConfigStore(cfg)
 	farm := newClusterFarm(store)
 	gcp := newGCPHandler(store, ca, farm)
 	gh := newGitHubHandler(store)
