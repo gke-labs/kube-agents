@@ -1,14 +1,17 @@
 // Package cronmigrate is the one-time import of hand-made Hermes cron jobs
 // into user AgentSchedules (scheduling-on-profiles.md section 6, "migration"):
 // each job in a profile's cron/jobs.json that is not a built-in becomes an
-// origin: user AgentSchedule that is suspended and names no creator, so it
-// reads NeedsAdoption and never runs until a person adopts it through the
-// schedule tool's confirm.
+// origin: user AgentSchedule that names no creator and carries the
+// migration's marks. It runs at its profile's unattended tier, as the job ran
+// on Hermes cron, while the provenance admission policy keeps the marks to
+// the operator; it is suspended only if the job was paused or its schedule
+// was read in another time zone (see Plan). A person may
+// adopt one through the schedule tool's confirm to run it at their own tier.
 //
 // A jobs.json is on the agent's own volume, which the agent can write, so
 // every field is untrusted input: nothing here runs it, a schedule is created
 // only where the reconciler would admit one, each object is held to a size,
-// and a person sees the whole job on the confirm card before it can run.
+// and it gets no more than the job had: its profile's unattended tier.
 // What the operator knows (which profiles exist, how many user schedules the
 // install already has) comes in as Inputs, never from the volume.
 package cronmigrate
@@ -33,14 +36,16 @@ import (
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
 )
 
-// Labels and annotations a migrated schedule carries. The annotations keep
-// what the CRD has no field for, so the person adopting it sees what the
-// Hermes job did (its time zone, its delivery target, that it was paused).
+// Labels and annotations a migrated schedule carries: the marks, which the
+// reconciler and the provenance policy key on (controller.MigratedFromLabel),
+// and annotations keeping what the CRD has no field for, so a person reading
+// or adopting it sees what the Hermes job did (its time zone, its delivery
+// target, that it was paused).
 const (
-	MigratedFromLabel      = "kubeagents.x-k8s.io/migrated-from"
-	MigratedFromHermesCron = "hermes-cron"
+	MigratedFromLabel      = controller.MigratedFromLabel
+	MigratedFromHermesCron = controller.MigratedFromHermesCron
 
-	JobIDAnnotation      = "kubeagents.x-k8s.io/migrated-job-id"
+	JobIDAnnotation      = controller.MigratedJobIDAnnotation
 	JobNameAnnotation    = "kubeagents.x-k8s.io/migrated-job-name"
 	TimezoneAnnotation   = "kubeagents.x-k8s.io/migrated-timezone"
 	DeliverAnnotation    = "kubeagents.x-k8s.io/migrated-deliver"
@@ -322,13 +327,18 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 	}
 
 	var notes []string
+	// A job is created suspended if it was paused, or if its schedule was
+	// read in another time zone: a schedule is read in UTC, so it would fire
+	// at another hour, and only adopting it can change its schedule.
+	suspend := false
 	annotations := map[string]string{JobIDAnnotation: id}
 	if name := strings.TrimSpace(j.Name); name != "" {
 		annotations[JobNameAnnotation] = name
 	}
 	if tz := in.Timezones[profile]; tz != "" && tz != "UTC" {
 		annotations[TimezoneAnnotation] = tz
-		notes = append(notes, "its schedule was read in "+tz+" and is now read in UTC: adjust it when adopting")
+		notes = append(notes, "its schedule was read in "+tz+" and would now be read in UTC, so it is suspended: adopt it to set the hours in UTC")
+		suspend = true
 	}
 	mode, deliverNote, original := deliveryMode(j.Deliver)
 	if deliverNote != "" {
@@ -337,7 +347,8 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 	}
 	if paused(j) {
 		annotations[PausedAnnotation] = "true"
-		notes = append(notes, "it was paused in Hermes")
+		notes = append(notes, "it was paused in Hermes, so it is suspended")
+		suspend = true
 	}
 	var dropped []string
 	for name, v := range map[string]json.RawMessage{"model": j.Model, "enabled_toolsets": j.EnabledToolset, "risk": j.Risk} {
@@ -373,7 +384,7 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 		},
 		Spec: agentv1alpha1.AgentScheduleSpec{
 			Schedule:   expr,
-			Suspend:    true,
+			Suspend:    suspend,
 			ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: profile},
 			Prompt:     prompt,
 			Skills:     skills,

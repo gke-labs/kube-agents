@@ -52,7 +52,7 @@ func Main(ctx context.Context, args []string, w io.Writer) int {
 	dir := fl.String("profiles-dir", "", "the profiles directory, mounted read-only")
 	ns := fl.String("namespace", "", "the namespace to create schedules in")
 	profiles := fl.String("profiles", "", "comma-separated AgentProfiles a user schedule may name")
-	live := fl.Int("live-user-schedules", -1, "user schedules the install already has with a creator stamped (not migrated ones awaiting adoption, so a run again counts the same)")
+	live := fl.Int("live-user-schedules", -1, "user schedules the install already has with a creator stamped (not migrated ones: this run counts each it creates or finds there, so a run again counts the same)")
 	tz := fl.String("default-timezone", "", "the agent's HERMES_TIMEZONE, if set")
 	resultFile := fl.String("result-file", "", "where to write the run's Result as JSON (the pod's termination message, say)")
 	if err := fl.Parse(args); err != nil {
@@ -160,7 +160,11 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		case err == nil:
 			room--
 			res.Created++
-			fmt.Fprintf(w, "created %s from %s (suspended, needs adoption)\n", o.Schedule.Name, where)
+			state := "runs at its profile's unattended tier"
+			if o.Schedule.Spec.Suspend {
+				state = "suspended: see its notes"
+			}
+			fmt.Fprintf(w, "created %s from %s (%s)\n", o.Schedule.Name, where, state)
 		case apierrors.IsAlreadyExists(err):
 			room--
 			res.Existed++
