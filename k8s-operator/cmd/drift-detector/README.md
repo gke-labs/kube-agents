@@ -751,7 +751,8 @@ and the daemon's, which cards every late row of a principal with fewer than thre
 digest. What is left without a card of its own is the late non-kubectl changes of a principal
 with three or more rows in the digest, late `kubectl` writes to the product's CRDs under the
 next section's rule, and late writes to the release's objects made inside that principal's Helm
-upgrade; the digest names them under that principal. On an install with no chat platform enabled
+upgrade; the digest names them under that principal (a chat digest leaves out the last two:
+[The install's own release](#the-installs-own-release)). On an install with no chat platform enabled
 the digest is one card on the
 task board, unassigned and blocked, so no agent acts on it and it stays in view. The daily board
 health report names it while it stays blocked; that report reaches a person once the install
@@ -805,7 +806,7 @@ update `own_release_revision_end`.
 The daemon digests a live `release` row only when its change was made inside an upgrade of its
 own principal: from the time of that create to the time of that revision's first update after it,
 two seconds either way, or for fifteen minutes when no update has been seen. It reads the two from
-the same digest or from the ledger, and the digest names the principal, the release and the
+the same digest or from the ledger, and the board card names the principal, the release and the
 revision. Outside an upgrade it cards each live `release` row, whatever the principal's count,
 when the digest closes: about a minute later than a card sent straight away. So a hand fix after
 an upgrade ended, failed or not, is carded. A late `release` row with no upgrade follows the rule
@@ -823,8 +824,11 @@ This chart has no upgrade hooks; if it gains one, check whether Helm updates the
 hook runs, because the window would then end at that update and the rows made after it would be
 carded.
 
-An upgrade is seldom one digest. The installer applies the CRDs before Helm starts, and a digest
-closes 60 seconds after its newest row, so the CRD rows and the Helm rows usually make a digest
+A chat digest leaves out the `crd` rows and the rows digested inside an upgrade, because they ask
+nothing of anyone, and posts nothing when no other row is left. The rows are still marked digested,
+and the feed lists them. On an install with no chat platform enabled the board card keeps every row.
+An upgrade is seldom one digest there: the installer applies the CRDs before Helm starts, and a
+digest closes 60 seconds after its newest row, so the CRD rows and the Helm rows usually make a card
 each, and a long upgrade can make more.
 
 Everything else is carded as before. The `DRIFT` line carries `own_release=<kind>`, on the

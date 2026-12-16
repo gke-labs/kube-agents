@@ -1705,6 +1705,10 @@ DRIFT_BACKLOG_CAUSE_TEXT = {
         "touched only kube-agents' own objects while a Helm upgrade by the same principal was under way",
     ),
 }
+# The causes a chat digest leaves out: kube-agents' own upgrade writes, which
+# ask nothing of anyone. Their rows are still marked digested, listed by the
+# feed, and kept in the board card that an install with no chat route files.
+DRIFT_BACKLOG_CHAT_QUIET_CAUSES = frozenset({DRIFT_CAUSE_CRD, DRIFT_CAUSE_UPGRADE})
 # The order the causes are listed in when a digest holds more than one: the
 # cause that needs a person first.
 DRIFT_BACKLOG_CAUSE_ORDER = (DRIFT_CAUSE_NO_UPGRADE, DRIFT_CAUSE_LATE, DRIFT_CAUSE_CRD, DRIFT_CAUSE_UPGRADE)
@@ -7877,6 +7881,11 @@ def _drift_backlog_summary(rows: Sequence[Dict[str, Any]], with_outcome: bool, r
     return "\n".join([first, cause_lines[0], *review, *cause_lines[1:]])
 
 
+def _drift_backlog_chat_rows(rows: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    """The rows a chat digest posts: all but those of DRIFT_BACKLOG_CHAT_QUIET_CAUSES."""
+    return [row for row in rows if row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE) not in DRIFT_BACKLOG_CHAT_QUIET_CAUSES]
+
+
 def _drift_review_rows(rows: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:
     """The rows that should have had an alert and did not: the ones a person has to look at."""
     return [row for row in rows if row.get(DRIFT_CAUSE_FIELD) == DRIFT_CAUSE_NO_UPGRADE]
@@ -8225,7 +8234,9 @@ def _post_drift_backlog_digest() -> bool:
 
     Returns False when the post failed or another holder has the lease, so the
     worker waits DRIFT_BACKLOG_RETRY_SECONDS. An install with no chat route
-    files the digest as one board card instead (_file_drift_backlog_card).
+    files the digest as one board card instead (_file_drift_backlog_card). A
+    chat digest leaves out the rows of DRIFT_BACKLOG_CHAT_QUIET_CAUSES, and
+    posts nothing when no other row is left; every claimed row is marked.
     """
     global _drift_backlog_unfinished
     if _drift_backlog_unfinished is not None:
@@ -8259,12 +8270,19 @@ def _post_drift_backlog_digest() -> bool:
             outcome = DRIFT_BACKLOG_HEADLESS
             logger.info(f"Drift backlog card {task_id} filed for {len(rows)} record(s) (no chat route)")
             return True
-        message = _drift_backlog_digest_text(rows)
+        posted = _drift_backlog_chat_rows(rows)
+        if not posted:
+            outcome = DRIFT_BACKLOG_DIGESTED
+            logger.info(f"Drift backlog: {len(rows)} upgrade or CRD record(s) marked digested with no chat post")
+            return True
+        message = _drift_backlog_digest_text(posted)
         active = get_active_platform(platforms)
         for candidate in [active] + [p for p in platforms if p != active]:
             if _send_drift_backlog_digest(candidate, message):
                 outcome = DRIFT_BACKLOG_DIGESTED
-                logger.info(f"Drift backlog digest for {len(rows)} record(s) posted to '{candidate}'")
+                logger.info(
+                    f"Drift backlog digest for {len(posted)} of {len(rows)} record(s) posted to '{candidate}'"
+                )
                 return True
         logger.error(
             f"Drift backlog digest for {len(rows)} record(s) was not delivered to any enabled platform "

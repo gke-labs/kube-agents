@@ -152,8 +152,11 @@ What the drift branch does differently:
   row carrying `own_release_revision_end` for that revision (Helm's update of it when the upgrade
   ends; Helm updates it again when the next upgrade supersedes it, and that one is not the end),
   by each payload's `timestamp`, or for 15 minutes when no end has been seen. The two rows are
-  read from the same digest or from the ledger, and the digest names that upgrade. Outside one,
+  read from the same digest or from the ledger, and the board card names that upgrade. Outside one,
   each live `release` row is carded whatever the count, and a late one follows the rule of three.
+  A chat digest leaves out the `crd` rows and the rows digested inside an upgrade
+  (`DRIFT_BACKLOG_CHAT_QUIET_CAUSES`), and posts nothing when no other row is left; every claimed
+  row is still marked `2`. The board card keeps every row.
   A payload over the stored size is stored without its `owners`, and one still over it keeps only
   the keys this decision reads. The post holds a lease row in `drift_backlog_lease` but no
   database lock. The daemon advertises the route as `drift-backlog` in `features` on `/healthz`,
