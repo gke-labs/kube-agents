@@ -127,7 +127,7 @@ func TestSubscribeDurable_WaitForStreamBindsAStreamThatAppearsAfterTheWindow(t *
 // until the caller's context ends: loud, not silent, and not an exit.
 func TestSubscribeDurable_WaitForStreamWarnsWhileTheStreamNeverComes(t *testing.T) {
 	shortenStreamWait(t, 100*time.Millisecond, 50*time.Millisecond, 400*time.Millisecond)
-	fixBindBackoff(t, 20 * time.Millisecond)
+	fixBindBackoff(t, 20*time.Millisecond)
 	s := startServer(t)
 	capture := &logCapture{}
 	c, err := Connect(context.Background(), clientURL(s), WithName("relay"), WithLogger(slog.New(capture)))
@@ -241,7 +241,7 @@ func TestSubscribeDurable_WithoutWaitForStreamAMissingStreamFailsAtTheWindow(t *
 // delivers there.
 func TestSubscribeDurable_WaitForStreamSurvivesARebuild(t *testing.T) {
 	shortenStreamWait(t, 300*time.Millisecond, time.Hour, time.Hour)
-	fixBindBackoff(t, 50 * time.Millisecond)
+	fixBindBackoff(t, 50*time.Millisecond)
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
 	port := serverPort(s1)
@@ -372,7 +372,7 @@ func TestSubscribeDurable_ABindOnAReplacedConnectionIsRetried(t *testing.T) {
 // attempt's timeout (about 10s), inside the 12s outage.
 func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *testing.T) {
 	shortenStreamWait(t, 8*time.Second, time.Hour, time.Hour)
-	fixBindBackoff(t, 50 * time.Millisecond)
+	fixBindBackoff(t, 50*time.Millisecond)
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
 	port := serverPort(s1)
@@ -487,7 +487,7 @@ func TestTheBindWindowOutlastsABackoffAndAnAPITimeout(t *testing.T) {
 // do not count against the window either (connectionLost).
 func TestSubscribeDurable_WaitForStreamOutlastsAnOutageLongerThanTheWindow(t *testing.T) {
 	shortenStreamWait(t, 50*time.Millisecond, time.Hour, time.Hour)
-	fixBindBackoff(t, 50 * time.Millisecond)
+	fixBindBackoff(t, 50*time.Millisecond)
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
 	port := serverPort(s1)
