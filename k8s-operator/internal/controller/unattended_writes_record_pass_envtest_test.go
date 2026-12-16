@@ -459,6 +459,10 @@ func TestUnattendedWritesRecordAnUncheckedEntrySentAgainByAnotherAccountStaysUnc
 	}
 	g.pass(t)
 	g.wantMarks(t, "the first pass", unchecked)
+	// The stored record is settled: an entry with a new digest would get
+	// checked at the next pass.
+	g.settle(t)
+	g.wantMarks(t, "after the settle time", unchecked)
 	before := g.record(t)
 
 	// The other account sends the list again, with an empty families list
@@ -683,6 +687,9 @@ func TestUnattendedWritesRecord10APolicyThatGoesAndComesBackInsideOnePass(t *tes
 		g := newUnattendedRecordRig(t, "unattended-record-10a", true)
 		g.create(t)
 		g.pass(t)
+		// The stored record is settled: an entry that arrives in a covered
+		// interval would get checked.
+		g.settle(t)
 		before := g.record(t)
 		stepped := false
 		g.stepped.onceBeforeTheReadOf(unattendedWritesPolicyKind, func() error {
@@ -715,6 +722,7 @@ func TestUnattendedWritesRecord10APolicyThatGoesAndComesBackInsideOnePass(t *tes
 		g := newUnattendedRecordRig(t, "unattended-record-10b", true)
 		g.create(t)
 		g.pass(t)
+		g.settle(t)
 		// An entry arrives, so the pass has a record to write.
 		g.set(t, g.first())
 		before := g.record(t)

@@ -67,6 +67,14 @@ const (
 	// unattendedWritesNotCopiedText ends the condition's text for the entries
 	// and the families that a row does not take.
 	unattendedWritesNotCopiedText = ". An entry or a family named here is not copied to the schedule's spec.writes"
+	// The parts of the condition's text for the entries and the families that a
+	// row does not take: what is wrong, then the names behind
+	// unattendedWritesProblemFormat.
+	unattendedWritesUnknownText   = "unattended write entr(ies) naming no built-in schedule"
+	unattendedWritesRosterText    = "unattended write entr(ies) naming a job in the Platform Agent's cron roster, which takes none"
+	unattendedWritesCanaryText    = "unattended write entr(ies) naming a canary, which takes no write family"
+	unattendedWritesCutText       = "write famil(ies) above the ceiling of the schedule's row"
+	unattendedWritesProblemFormat = "%s: %s"
 )
 
 // `get` on the unattended writes admission policy and its binding, by name:
@@ -111,13 +119,13 @@ func (p unattendedWriteProblems) message() string {
 	var parts []string
 	say := func(names []string, what string) {
 		if len(names) > 0 {
-			parts = append(parts, what+": "+strings.Join(names, ", "))
+			parts = append(parts, fmt.Sprintf(unattendedWritesProblemFormat, what, strings.Join(names, unattendedWritesNameSeparator)))
 		}
 	}
-	say(p.unknown, "unattended write entr(ies) naming no built-in schedule")
-	say(p.roster, "unattended write entr(ies) naming a job in the Platform Agent's cron roster, which takes none")
-	say(p.canary, "unattended write entr(ies) naming a canary, which takes no write family")
-	say(p.cut, "write famil(ies) above the ceiling of the schedule's row")
+	say(p.unknown, unattendedWritesUnknownText)
+	say(p.roster, unattendedWritesRosterText)
+	say(p.canary, unattendedWritesCanaryText)
+	say(p.cut, unattendedWritesCutText)
 	if len(parts) == 0 {
 		return unused
 	}
