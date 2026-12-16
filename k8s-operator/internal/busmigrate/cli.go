@@ -27,16 +27,18 @@ const (
 const DefaultTerminationLog = "/dev/termination-log"
 
 const (
-	streamErrWrapFmt        = "stream %s: %w"
-	streamAttemptLogFmt     = "stream %s: attempt %d: %v\n"
-	streamFreeNameLogFmt    = "stream %s: freeing the name: %v\n"
-	streamRaiseErrFmt       = "stream %s: raising to %d replicas: %w"
-	streamDeleteWipedErrFmt = "stream %s: deleting wiped stream: %w"
-	restoreWindowLogFmt     = "restore-window: %s R%d current and %d durables up after %s\n"
+	streamErrWrapFmt           = "stream %s: %w"
+	streamErrAndDeleteWipedFmt = "stream %s: %w, and deleting wiped stream failed: %w"
+	streamAttemptLogFmt        = "stream %s: attempt %d: %v\n"
+	streamFreeNameLogFmt       = "stream %s: freeing the name: %v\n"
+	streamRaiseErrFmt          = "stream %s: raising to %d replicas: %w"
+	streamDeleteWipedErrFmt    = "stream %s: deleting wiped stream: %w"
+	restoreWindowLogFmt        = "restore-window: %s R%d current and %d durables up after %s\n"
 )
 
-// restoreDeleteTimeout bounds, per retry, deleting a stream that settled with
-// ErrLostRestoredState (deleteWipedStream). A var so tests can shorten it.
+// restoreDeleteTimeout bounds deleting a wiped stream after a lost-state retry
+// or terminal settle failure (deleteWipedStream, deleteTerminalWipedStream). A
+// var so tests can shorten it.
 var restoreDeleteTimeout = time.Minute
 
 // connFlags are the bus connection the run's pod is given, the way the
@@ -390,7 +392,8 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 				break
 			}
 			wctx, cancel := context.WithTimeout(ctx, max(settleRemaining, 0))
-			took, err := WaitRestored(wctx, nc, s.name, replicas, s.meta.State.LastSeq, s.durables)
+			took, wiped, err := waitRestored(wctx, nc, s.name, replicas, s.meta.State.LastSeq, s.durables)
+			wctxErr := wctx.Err()
 			cancel()
 			settleRemaining -= took
 			settled += took
@@ -398,9 +401,9 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 				fmt.Fprintf(restoreLog, restoreWindowLogFmt, s.name, replicas, len(s.durables), took.Round(time.Millisecond))
 				break
 			}
-			if !errors.Is(err, ErrLostRestoredState) || s.attempts >= restoreRetries {
-				if errors.Is(err, ErrLostRestoredState) {
-					_ = deleteStream(ctx, nc, s.name)
+			if !errors.Is(err, ErrLostRestoredState) || wctxErr != nil || s.attempts >= restoreRetries {
+				if derr := deleteTerminalWipedStream(ctx, nc, s.name, replicas, s.meta.State.LastSeq, wiped); derr != nil {
+					return warnings, 0, fmt.Errorf(streamErrAndDeleteWipedFmt, s.name, err, derr)
 				}
 				return warnings, 0, fmt.Errorf(streamErrWrapFmt, s.name, err)
 			}
@@ -419,13 +422,18 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 	return warnings, settled, nil
 }
 
-// deleteWipedStream removes a stream that settled with ErrLostRestoredState,
-// retrying across transient API or timeout errors up to restoreDeleteTimeout
-// so a single meta-leader hiccup neither triggers a doomed restore attempt nor
-// arms abandonedRestoreWait.
+// deleteWipedStream removes a stream that settled below its snapshot's last
+// sequence, retrying across transient API or timeout errors up to
+// restoreDeleteTimeout so a single meta-leader hiccup neither triggers a
+// doomed restore attempt, arms abandonedRestoreWait, nor leaves a wiped stream
+// on the bus when a restore gives up.
 func deleteWipedStream(ctx context.Context, nc *nats.Conn, name string) error {
 	dctx, cancel := context.WithTimeout(ctx, restoreDeleteTimeout)
 	defer cancel()
+	return deleteWipedStreamUntil(ctx, dctx, nc, name)
+}
+
+func deleteWipedStreamUntil(ctx, dctx context.Context, nc *nats.Conn, name string) error {
 	var lastErr error
 	for {
 		err := deleteStream(dctx, nc, name)
@@ -443,6 +451,45 @@ func deleteWipedStream(ctx context.Context, nc *nats.Conn, name string) error {
 				return ctx.Err()
 			}
 			return lastErr
+		case <-t.C:
+		}
+	}
+}
+
+// deleteTerminalWipedStream deletes name when restoreAllDirected gives up on a
+// raised stream whose elected leader is known or observed to have settled
+// below lastSeq. When waitRestored timed out before observing a leader (for
+// example, after earlier streams exhausted restoreSettleTimeout), it checks
+// STREAM.INFO under ctx so a wiped leader is still deleted while an intact
+// stream is left in place.
+func deleteTerminalWipedStream(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, knownWiped bool) error {
+	if knownWiped {
+		return deleteWipedStream(ctx, nc, name)
+	}
+	if lastSeq == 0 || ctx.Err() != nil {
+		return nil
+	}
+	dctx, cancel := context.WithTimeout(ctx, restoreDeleteTimeout)
+	defer cancel()
+	for {
+		info, err := streamInfo(dctx, nc, name)
+		if isStreamNotFound(err) {
+			return nil
+		}
+		if err == nil {
+			if !streamLeaderLostState(info, replicas, lastSeq) {
+				return nil
+			}
+			return deleteWipedStreamUntil(ctx, dctx, nc, name)
+		}
+		t := time.NewTimer(restoreSettlePoll)
+		select {
+		case <-dctx.Done():
+			t.Stop()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return nil
 		case <-t.C:
 		}
 	}

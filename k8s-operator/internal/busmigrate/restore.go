@@ -32,6 +32,8 @@ const (
 	restoreOutsidePolicyWrapFmt = "stream %s: %w: %w"
 	errLostRestoredStateMsg     = "restored stream lost its sequence state"
 	waitRestoredLostStateFmt    = "%w: last sequence is %d, snapshot had %d"
+	waitRestoredNoAnswerYet     = "no answer yet"
+	waitRestoredTimeoutFmt      = "not at R%d with its consumers after %s: %s"
 )
 
 // snapshotChunkSize is the chunk the server is asked to send a snapshot in.
@@ -546,12 +548,34 @@ type DurableSpec struct {
 // how long the wait took, or an error naming what was still short when ctx
 // ended.
 func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, durables []DurableSpec) (time.Duration, error) {
+	took, _, err := waitRestored(ctx, nc, name, replicas, lastSeq, durables)
+	return took, err
+}
+
+// streamLeaderLostState reports a raised stream whose elected leader has a
+// sequence below the snapshot's lastSeq (an empty peer won leadership).
+func streamLeaderLostState(info *nats.StreamInfo, replicas int, lastSeq uint64) bool {
+	return info.Config.Replicas == replicas &&
+		info.Cluster != nil &&
+		info.Cluster.Leader != "" &&
+		info.State.LastSeq < lastSeq
+}
+
+// waitRestored is WaitRestored, also reporting whether the latest answer with
+// an elected stream leader at replicas had LastSeq < lastSeq so terminal
+// settle failures can delete a wiped stream even when a follower was still
+// catching up at timeout.
+func waitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, durables []DurableSpec) (time.Duration, bool, error) {
 	start := time.Now()
-	short := "no answer yet"
+	short := waitRestoredNoAnswerYet
+	wiped := false
 	pending := slices.Clone(durables)
 	for {
 		why := ""
 		info, err := streamInfo(ctx, nc, name)
+		if err == nil && info.Config.Replicas == replicas && info.Cluster != nil && info.Cluster.Leader != "" {
+			wiped = info.State.LastSeq < lastSeq
+		}
 		switch {
 		case err != nil:
 			why = err.Error()
@@ -564,21 +588,21 @@ func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 		case !allCurrent(info.Cluster.Replicas):
 			why = "a follower is not current"
 		case info.State.LastSeq < lastSeq:
-			return time.Since(start), fmt.Errorf(waitRestoredLostStateFmt, ErrLostRestoredState, info.State.LastSeq, lastSeq)
+			return time.Since(start), true, fmt.Errorf(waitRestoredLostStateFmt, ErrLostRestoredState, info.State.LastSeq, lastSeq)
 		default:
 			pending, why = consumersNotSettled(ctx, nc, name, pending)
 			if len(pending) == 0 {
-				return time.Since(start), nil
+				return time.Since(start), false, nil
 			}
 		}
 		// A request cut off by ctx's end says only that; keep what was
 		// short before it.
-		if ctx.Err() == nil || short == "no answer yet" {
+		if ctx.Err() == nil || short == waitRestoredNoAnswerYet {
 			short = why
 		}
 		select {
 		case <-ctx.Done():
-			return time.Since(start), fmt.Errorf("not at R%d with its consumers after %s: %s", replicas, time.Since(start).Round(time.Second), short)
+			return time.Since(start), wiped, fmt.Errorf(waitRestoredTimeoutFmt, replicas, time.Since(start).Round(time.Second), short)
 		case <-time.After(restoreSettlePoll):
 		}
 	}
