@@ -31,6 +31,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -202,6 +203,17 @@ _TEST_FILE_NAME = "test_chart_no_duplicate_keys.py"
 _VALUES_FILE = _CHART / "values.yaml"
 _DEFAULT_RENDER_DIGESTS = _REPO_ROOT / "tests" / "testdata" / "chart_default_render_digests.txt"
 _UPDATE_ENV = "UPDATE_CHART_DEFAULT_RENDER"
+# The release stamp (scripts/release/common.sh, create_stamped_release_commit)
+# rewrites Chart.yaml's version and appVersion and writes release-digests.yaml
+# on a release line. Both reach the render (the chart and version labels, the
+# default image tags, digest pins), so the record is taken from a copy of the
+# chart with the two versions fixed and no digests file: one record holds on
+# main and on every stamped release branch.
+_RECORD_CHART_VERSION = "0.0.0-record"
+_RECORD_APP_VERSION = "v0.0.0-record"
+_RELEASE_DIGESTS_NAME = "release-digests.yaml"
+_CHART_VERSION_LINE = re.compile(r"^version:.*$", re.MULTILINE)
+_CHART_APP_VERSION_LINE = re.compile(r"^appVersion:.*$", re.MULTILINE)
 _REGENERATE_COMMAND = (
     f"{_UPDATE_ENV}=1 python3 -m unittest discover -s tests -p '{_TEST_FILE_NAME}'"
 )
@@ -252,11 +264,15 @@ class _UniqueKeyLoader(yaml.SafeLoader):
 
 @functools.lru_cache(maxsize=None)
 def _render_cached(values):
+    return _helm_template(_CHART, values)
+
+
+def _helm_template(chart, values):
     proc = subprocess.run(
         # An explicit namespace: without one, helm takes Release.Namespace from
         # HELM_NAMESPACE or the kube context, and the render, the recorded
         # digests included, would follow whoever runs it.
-        [_HELM, "template", _RELEASE, str(_CHART), "--namespace", _NAMESPACE, *_REQUIRED, *values],
+        [_HELM, "template", _RELEASE, str(chart), "--namespace", _NAMESPACE, *_REQUIRED, *values],
         capture_output=True, text=True, check=False,
     )
     if proc.returncode != 0:
@@ -327,6 +343,19 @@ def _format_failure(name, err, rendered):
 
 def _load_strict(text):
     return [doc for doc in yaml.load_all(text, Loader=_UniqueKeyLoader) if doc]
+
+
+def _recorded_render(chart):
+    """The default render of `chart` as the record takes it: release-stamped fields fixed."""
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = pathlib.Path(tmp) / chart.name
+        shutil.copytree(chart, copy)
+        chart_yaml = copy / "Chart.yaml"
+        text = _CHART_VERSION_LINE.sub(f"version: {_RECORD_CHART_VERSION}", chart_yaml.read_text(), count=1)
+        text = _CHART_APP_VERSION_LINE.sub(f'appVersion: "{_RECORD_APP_VERSION}"', text, count=1)
+        chart_yaml.write_text(text)
+        (copy / _RELEASE_DIGESTS_NAME).unlink(missing_ok=True)
+        return _helm_template(copy, ())
 
 
 def _masked(text):
@@ -644,7 +673,7 @@ class DefaultRenderTest(unittest.TestCase):
         self.assertEqual(first, second)
 
     def test_the_default_render_matches_the_recorded_digests(self):
-        got = _render_digests(_render([]))
+        got = _render_digests(_recorded_render(_CHART))
         if os.environ.get(_UPDATE_ENV):
             _DEFAULT_RENDER_DIGESTS.parent.mkdir(parents=True, exist_ok=True)
             _DEFAULT_RENDER_DIGESTS.write_text("\n".join(_digest_header() + got) + "\n")
@@ -653,6 +682,26 @@ class DefaultRenderTest(unittest.TestCase):
             self.fail(
                 "the default render changed: " + " | ".join(_changed_documents(want, got))
                 + f". If the change is intended, regenerate the record with: {_REGENERATE_COMMAND}"
+            )
+
+    def test_a_release_stamp_leaves_the_record_as_it_is(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stamped = pathlib.Path(tmp) / _CHART.name
+            shutil.copytree(_CHART, stamped)
+            chart_yaml = stamped / "Chart.yaml"
+            text = _CHART_VERSION_LINE.sub("version: 1.2.3", chart_yaml.read_text(), count=1)
+            chart_yaml.write_text(_CHART_APP_VERSION_LINE.sub('appVersion: "v1.2.3"', text, count=1))
+            (stamped / _RELEASE_DIGESTS_NAME).write_text(
+                'appVersion: "v1.2.3"\nimages:\n  a2a-worker: "sha256:' + "a" * 64 + '"\n'
+            )
+            self.assertNotEqual(
+                _render_digests(_helm_template(stamped, ())), _render_digests(_render([])),
+                "precondition: the stamp should change the plain render, or this case proves nothing",
+            )
+            self.assertEqual(
+                _changed_documents(_render_digests(_recorded_render(_CHART)), _render_digests(_recorded_render(stamped))),
+                [],
+                "a release-stamped chart must match the same record as main",
             )
 
     def test_an_off_value_renders_the_same_unset(self):
