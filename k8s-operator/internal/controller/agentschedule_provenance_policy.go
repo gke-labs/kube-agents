@@ -153,6 +153,10 @@ func migratedSchedule(sched *agentv1alpha1.AgentSchedule) bool {
 // force, so its marks passed the policy and are the operator's. The policy
 // checks writes, not what is already stored: a schedule marked before it was
 // installed, or before its current copy, keeps marks anyone could have set.
+// A policy loosened and restored in place keeps its uid and creation time,
+// so marks set in between pass this: only a principal who may write
+// admission policies can open that window, and one who can could act as the
+// operator outright (the creator policy's provenance has the same bound).
 func migratedUnder(sched *agentv1alpha1.AgentSchedule, p provenancePolicyInForce) bool {
 	return p.uid != "" && sched.CreationTimestamp.Time.After(p.since.Add(provenancePolicyEnforcementLag))
 }
