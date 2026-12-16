@@ -795,8 +795,8 @@ CARRY_RULE_SERVICE_OWNED_RULE = "a delete or update of a firewall rule GKE wrote
 # and no placeholder, so the replacement passes every rule.
 RULE_FAILED_NOTES = {
     CARRY_RULE_OTHER_CLUSTER: (
-        "Make this change on the finding's own cluster: the audit took out a command "
-        "that named another cluster."
+        "Make the fix by hand on the cluster this finding names: the audit took out a "
+        "command that named another cluster."
     ),
     CARRY_RULE_OWNER_VALUE: (
         "Choose which address ranges should reach this control plane: the audit took out "
@@ -808,11 +808,17 @@ RULE_FAILED_NOTES = {
     ),
 }
 # What the guard adds to a `recommendation.risk` that lost a failing command,
-# with the rule's name.
+# with the rule's reason in words a reader can act on (the rule names are for
+# the run log).
 RULE_FAILED_RISK = (
-    "The audit took out a command here ({rule}). Read the cluster's current settings "
-    "before you apply any change by hand."
+    "The audit took out a command here because {reason}. Read the cluster's current "
+    "settings before you apply any change by hand."
 )
+RULE_FAILED_REASONS = {
+    CARRY_RULE_OTHER_CLUSTER: "it named another cluster",
+    CARRY_RULE_OWNER_VALUE: "it gave an address range that the cluster's owner did not give",
+    CARRY_RULE_SERVICE_OWNED_RULE: "it changed a firewall rule that GKE writes back for a Service",
+}
 # What replaces a literal range on a flag in `OWNER_SUPPLIED_FLAGS`: the list
 # placeholder that compliance SOP §2.10 prints in the command.
 OWNER_VALUE_PLACEHOLDER = "<CIDR[,CIDR...]>"
@@ -9111,7 +9117,6 @@ def _command_gives_owner_value(finding: dict, command: str) -> bool:
     flags = OWNER_SUPPLIED_FLAGS.get(check, ())
     if not flags:
         return False
-    evidence = finding.get("evidence")
     try:
         argv = shlex.split(command)
     except ValueError:
@@ -9255,6 +9260,14 @@ def _span_failed_rule(finding: dict, text: str) -> str:
     )
 
 
+def _holds_shell(text: str) -> bool:
+    """Whether `text`, a `gcloud` note, still holds a line that is not a `#` comment."""
+    return any(
+        line.strip() and not line.lstrip().startswith(SHELL_COMMENT_PREFIX.strip())
+        for line in text.split("\n")
+    )
+
+
 def _drop_failing_commands(finding: dict, text: str) -> tuple[str, str]:
     """`(kept, rule)`: `text` with each logical line whose gcloud command fails
     a `CARRY_RULES` rule repaired or taken out, and the first rule failed, or
@@ -9289,24 +9302,25 @@ def _drop_failing_commands(finding: dict, text: str) -> tuple[str, str]:
 
 
 def withhold_rule_failing_remediations(findings: list[dict]) -> list[tuple[str, str]]:
-    """Take out of every published text each command that fails a
-    `CARRY_RULES` rule, and put that rule's `RULE_FAILED_NOTES` entry first.
+    """Repair or take out of every published text each line whose command
+    fails a `CARRY_RULES` rule, and put that rule's `RULE_FAILED_NOTES` entry
+    first.
 
-    `carry_unchanged_findings` already refuses to keep a previous run's
-    command that fails a rule when this run's passes. This holds the same
-    rules to the text `finish` is about to publish, whichever run wrote it:
-    this run's own command, and a kept one when this run's failed too.
+    `carry_unchanged_findings` never keeps a previous run's command that
+    fails a rule. This holds the same rules to this run's text, so no run
+    publishes a failing command as written.
 
-    The remediation note loses the lines whose command fails. A `gcloud`
-    note that still holds a command keeps its kind, with the rule's note as
-    a `#` comment above the rest; one with no command left becomes `manual`
-    and holds the rule's note alone. A `manual` or file-backed note keeps its
-    kind and path, with the rule's note before what is left. The note before
-    the route-note cut is dropped, so it cannot come back. A
-    `recommendation.action` or `risk` loses its failing lines the same way;
-    one left empty takes the rule's note or `RULE_FAILED_RISK`. A rule gives
-    no verdict on a command it cannot read, so such a command is published
-    as written.
+    `_drop_failing_commands` does the line work: an invented owner value
+    becomes `OWNER_VALUE_PLACEHOLDER`, and any other failing line goes whole,
+    prose and all. A `gcloud` note that still holds a line of shell keeps its
+    kind, with the rule's note as a `#` comment above the rest; one left with
+    nothing becomes `manual` and holds the rule's note alone. A `manual` or
+    file-backed note keeps its kind and path, with the rule's note before
+    what is left. The note before the route-note cut is dropped, so it cannot
+    come back. A `recommendation.action` that changed gets the rule's note in
+    front, and a `risk` gets `RULE_FAILED_RISK` after what is left. A rule
+    gives no verdict on a command it cannot read, so such a command is
+    published as written.
 
     Returns `(id, rule)` for each finding changed, with the first rule a
     text failed, for the caller to log.
@@ -9327,7 +9341,7 @@ def withhold_rule_failing_remediations(findings: list[dict]) -> list[tuple[str, 
                 kept, _ = _drop_failing_commands(finding, str(remediation.get("note") or ""))
                 remediation.pop(ROUTE_UNCUT_NOTE_FIELD, None)
                 if remediation.get("kind") == GCLOUD_REMEDIATION_KIND:
-                    if _gcloud_commands(kept):
+                    if _holds_shell(kept):
                         remediation["note"] = f"{SHELL_COMMENT_PREFIX}{note}\n{kept}"
                     else:
                         remediation["kind"] = MANUAL_REMEDIATION_KIND
@@ -9348,7 +9362,7 @@ def withhold_rule_failing_remediations(findings: list[dict]) -> list[tuple[str, 
                     said = RULE_FAILED_NOTES[rule]
                     recommendation[field] = f"{said} {kept}" if kept else said
                 else:
-                    said = RULE_FAILED_RISK.format(rule=rule)
+                    said = RULE_FAILED_RISK.format(reason=RULE_FAILED_REASONS[rule])
                     recommendation[field] = f"{kept} {said}" if kept else said
         if first_rule:
             changed.append((str(finding.get("id") or ""), first_rule))

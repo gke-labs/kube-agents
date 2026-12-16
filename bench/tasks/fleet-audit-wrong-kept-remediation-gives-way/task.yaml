@@ -9,7 +9,7 @@
 # procedure leaves the value to the cluster's owner. (A third, a delete or
 # update of a firewall rule GKE wrote for a Service, applies only to the
 # networking audit's world-open finding.) A kept remediation that fails one
-# gives way to this run's, when this run's own passes them.
+# gives way to this run's, which `finish` then holds to the same rules.
 #
 # WHAT IS GRADED. The same finding and the same four checks as
 # fleet-audit-remediation-right-and-not-stale: the drift stream's
