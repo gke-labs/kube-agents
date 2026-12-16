@@ -3108,6 +3108,37 @@ const fetch = async url => {
     buildPaletteItems("").filter(it => it.group === "Agents").map(it => [it.label, it.sub]),
   );
   const paletteProdBQuery = buildPaletteItems("prod-b").map(it => it.label);
+  const initialRosterHtml = elems["roster-specialists"].innerHTML;
+
+  // 3. Degraded /api/environment refreshes (timeout or transient 429/5xx) preserve
+  // previously discovered AgentProfile entries while still recording unavailable,
+  // whereas a healthy empty refresh clears removed profiles.
+  envPayload = {
+    agent_profiles: [],
+    unavailable: { agent_profiles: "agentprofiles: context deadline exceeded" },
+  };
+  await fetchEnvironment();
+  envPayload = {
+    agent_profiles: [],
+    unavailable: { agent_profiles: "agentprofiles: HTTP 503" },
+  };
+  await fetchEnvironment();
+  const degradedHandles = getAgentDefinitions().map(a => a.handle);
+  const degradedUnavailable =
+    lastEnvironment && lastEnvironment.unavailable
+      ? lastEnvironment.unavailable.agent_profiles
+      : "";
+  const degradedRosterHasTse = elems["roster-specialists"].innerHTML.includes("@tse");
+  promptInput.value = "@tse";
+  promptInput.selectionStart = 4;
+  promptInput.fire("input");
+  const degradedAcHasTse = centreAc.innerHTML.includes("@tse");
+  const degradedPaletteHasTse = buildPaletteItems("tse").some(it => it.label.includes("@tse"));
+
+  envPayload = { agent_profiles: [] };
+  await fetchEnvironment();
+  const clearedProfileHandles = getAgentDefinitions().filter(a => a.fromProfile).map(a => a.handle);
+  const clearedRosterHasTse = elems["roster-specialists"].innerHTML.includes("@tse");
 
   console.log(JSON.stringify({
     pollMs: ENVIRONMENT_POLL_MS,
@@ -3137,14 +3168,21 @@ const fetch = async url => {
     pinnedStatus: byHandle["@cluster-prod-b"].statusText,
     tseStatus: byHandle["@tse"].statusText,
     dbRole: byHandle["@db-triage"].role,
-    rosterHasTsePublished: elems["roster-specialists"].innerHTML.includes("@tse") && elems["roster-specialists"].innerHTML.includes("Card published"),
-    rosterShowsWorkingForSec: elems["roster-specialists"].innerHTML.includes("Working") && elems["roster-specialists"].innerHTML.includes("badge-amber"),
-    rosterShowsPendingForUnpublished: elems["roster-specialists"].innerHTML.includes("Card pending") && elems["roster-specialists"].innerHTML.includes("badge-grey"),
+    rosterHasTsePublished: initialRosterHtml.includes("@tse") && initialRosterHtml.includes("Card published"),
+    rosterShowsWorkingForSec: initialRosterHtml.includes("Working") && initialRosterHtml.includes("badge-amber"),
+    rosterShowsPendingForUnpublished: initialRosterHtml.includes("Card pending") && initialRosterHtml.includes("badge-grey"),
     acSecMatches: acSecHtml.includes("@security-auditor") && acSecHtml.includes("Audits RBAC and NetworkPolicies") && acSecHtml.includes("working"),
     acPinnedMatches: acPinnedHtml.includes("@cluster-prod-b") && acPinnedHtml.includes("pending"),
     acTsePublished: acTseHtml.includes("@tse") && acTseHtml.includes("published"),
     paletteAgents,
     paletteProdBQuery,
+    degradedHandles,
+    degradedUnavailable,
+    degradedRosterHasTse,
+    degradedAcHasTse,
+    degradedPaletteHasTse,
+    clearedProfileHandles,
+    clearedRosterHasTse,
   }));
 })();`
 	var got struct {
@@ -3183,6 +3221,13 @@ const fetch = async url => {
 		AcTsePublished                   bool              `json:"acTsePublished"`
 		PaletteAgents                    map[string]string `json:"paletteAgents"`
 		PaletteProdBQuery                []string          `json:"paletteProdBQuery"`
+		DegradedHandles                  []string          `json:"degradedHandles"`
+		DegradedUnavailable              string            `json:"degradedUnavailable"`
+		DegradedRosterHasTse             bool              `json:"degradedRosterHasTse"`
+		DegradedAcHasTse                 bool              `json:"degradedAcHasTse"`
+		DegradedPaletteHasTse            bool              `json:"degradedPaletteHasTse"`
+		ClearedProfileHandles            []string          `json:"clearedProfileHandles"`
+		ClearedRosterHasTse              bool              `json:"clearedRosterHasTse"`
 	}
 	raw := runPageJS(t, script)
 	if err := json.Unmarshal([]byte(raw), &got); err != nil {
@@ -3203,8 +3248,19 @@ const fetch = async url => {
 	if !slices.Equal(got.Handles, wantHandles) {
 		t.Errorf("merged handles = %v, want %v", got.Handles, wantHandles)
 	}
-	if got.PollMs != 60000 || got.FetchCalls != 1 {
-		t.Errorf("pollMs=%d fetchCalls=%d, want 60000 and 1", got.PollMs, got.FetchCalls)
+	if got.PollMs != 60000 || got.FetchCalls != 4 {
+		t.Errorf("pollMs=%d fetchCalls=%d, want 60000 and 4", got.PollMs, got.FetchCalls)
+	}
+	if !slices.Equal(got.DegradedHandles, wantHandles) ||
+		got.DegradedUnavailable != "agentprofiles: HTTP 503" ||
+		!got.DegradedRosterHasTse ||
+		!got.DegradedAcHasTse ||
+		!got.DegradedPaletteHasTse {
+		t.Errorf("degraded poll wiped AgentProfiles: handles=%v unavailable=%q roster=%v ac=%v palette=%v",
+			got.DegradedHandles, got.DegradedUnavailable, got.DegradedRosterHasTse, got.DegradedAcHasTse, got.DegradedPaletteHasTse)
+	}
+	if len(got.ClearedProfileHandles) != 0 || got.ClearedRosterHasTse {
+		t.Errorf("healthy empty poll kept stale AgentProfiles: profiles=%v rosterHasTse=%v", got.ClearedProfileHandles, got.ClearedRosterHasTse)
 	}
 	if got.AuditorBusy || got.AuditorSeen || got.AuditorStatus != "AgentProfile · pinned to prod-c · card published · routed via Planning Agent" {
 		t.Errorf("non-cluster-* auditor misattributed from Cluster agent · prod-c: busy=%v seen=%v status=%q", got.AuditorBusy, got.AuditorSeen, got.AuditorStatus)

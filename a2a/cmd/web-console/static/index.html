@@ -9022,7 +9022,15 @@
         try {
           const resp = await fetch("/api/environment");
           const data = await readBody(resp);
-          if (resp.ok) {
+          if (resp.ok && data && typeof data === "object") {
+            if (
+              (!Array.isArray(data.agent_profiles) ||
+                (data.unavailable && data.unavailable.agent_profiles)) &&
+              lastEnvironment &&
+              Array.isArray(lastEnvironment.agent_profiles)
+            ) {
+              data.agent_profiles = lastEnvironment.agent_profiles;
+            }
             lastEnvironment = data;
             if (typeof pane === "object" && pane && pane.mode === "roster") {
               renderRoster();
