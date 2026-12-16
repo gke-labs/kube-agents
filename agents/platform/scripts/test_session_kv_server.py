@@ -16847,18 +16847,89 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(self._gate(payload).json(), first)
         self.assertEqual(len(self.posts), 1)
 
-    def test_a_budget_overrun_answers_503_and_releases_the_row(self):
+    def test_a_budget_overrun_queues_the_post_rather_than_answer_503(self):
         with patch.object(session_kv_server, "TRIAGE_GATE_BUDGET_S", 0.0):
             resp = self._gate(self._event(name="budget-svc"))
-        self.assertEqual(resp.status_code, 503)
-        self.assertEqual(self.posts, [])
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual((body["decision"], body["alert"]["status"]), ("allow", "queued"))
+        # Posted after the answer, unbounded, once.
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn("wait_seconds", self.posts[0][3])
+        self.assertTrue(self._row(body["ledger_row_id"])[3])
+
+    def test_a_pod_that_does_not_fold_is_still_replayed(self):
+        payload = self._event(kind_of_object="Pod", name="web-0")
+        first = self._gate(payload).json()
+        self.assertEqual(self._gate(payload).json(), first)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_the_replay_survives_the_startup_clear_of_fold_keys(self):
+        payload = self._event()
+        first = self._gate(payload).json()
         with closing_db() as conn:
-            row_id = conn.execute(
-                "SELECT MAX(id) FROM intercepted_events WHERE workload = 'budget-svc'"
-            ).fetchone()[0]
-        self.assertEqual(self._row(row_id)[3], "")
-        retry = self._gate(self._event(name="budget-svc")).json()
-        self.assertEqual(retry["decision"], "allow")
+            with conn:
+                conn.execute("UPDATE intercepted_events SET fold_key = '' WHERE id = ?", (int(first["ledger_row_id"]),))
+        self.assertEqual(self._gate(payload).json(), first)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_another_severity_on_the_same_workload_is_a_new_decision(self):
+        name = f"api-{uuid.uuid4().hex[:8]}"
+        first = self._gate(self._event(name=name)).json()
+        second = self._gate(self._event(name=name, reason="OOMKilled")).json()
+        if session_kv_server.get_severity_details("Warning", "OOMKilled")[1] == session_kv_server.get_severity_details("Warning", "ProgressDeadlineExceeded")[1]:
+            self.skipTest("both reasons grade alike here")
+        self.assertNotEqual(second.get("ledger_row_id"), first["ledger_row_id"])
+
+    def _pending_row(self, payload):
+        session_id = f"k8s-evt-{uuid.uuid4().hex[:8]}"
+        row = session_kv_server.record_intercepted_event(
+            cluster="c1", namespace="prod", workload=payload["name"], object_uid=payload["uid"],
+            object_kind="Deployment", reason=payload["reason"], message="m", severity="Warning",
+            occurrences=1, notified=True, session_id=session_id, fold_key=payload["name"],
+        )
+        alert = session_kv_server._AlertArgs("the alert", None, "title", "", row)
+        session_kv_server._record_gate_pending(row, session_kv_server._gate_fingerprint(payload), payload, alert)
+        return row
+
+    def test_a_retry_while_the_call_is_still_posting_is_told_to_come_back(self):
+        payload = self._event()
+        self._pending_row(payload)
+        resp = self._gate(payload)
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["detail"], {"reason": "deciding"})
+        self.assertEqual(resp.headers["Retry-After"], str(session_kv_server.TRIAGE_GATE_DECIDING_RETRY_AFTER_S))
+        self.assertEqual(self.posts, [])
+
+    def test_a_row_whose_call_died_before_answering_is_posted_once_at_expiry(self):
+        row = self._pending_row(self._event())
+        self._age(row, 16)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual([m for _p, m, _s, _k in self.posts], ["the alert"])
+        self.assertEqual(len(self.pool.starts), 1)
+        self.assertEqual(len(self.watchdogs), 1)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_an_answered_row_is_not_posted_again_at_expiry(self):
+        row = self._gate(self._event()).json()["ledger_row_id"]
+        self._age(row, 16)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(len(self.pool.starts), 1)
+
+    def test_a_failed_release_still_ends_in_a_triage(self):
+        with patch.object(session_kv_server, "_gate_post_alert", side_effect=RuntimeError("boom")), \
+                patch.object(session_kv_server, "mark_triage_not_started"), \
+                patch.object(session_kv_server, "mark_triage_state"):
+            resp = self._gate(self._event(name="stuck-svc"))
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["detail"], {"reason": "failed"})
+        with closing_db() as conn:
+            row = conn.execute("SELECT MAX(id) FROM intercepted_events WHERE workload = 'stuck-svc'").fetchone()[0]
+        self._age(row, 16)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(len(self.pool.starts), 1)
 
     def test_a_post_that_raises_answers_503_and_releases_the_row(self):
         with patch.object(session_kv_server, "_post_alert_for_row", side_effect=RuntimeError("boom")):

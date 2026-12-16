@@ -1975,6 +1975,10 @@ def init_db() -> None:
                 ("triage_route", "triage_route TEXT NOT NULL DEFAULT ''"),
                 ("triage_task_id", "triage_task_id TEXT NOT NULL DEFAULT ''"),
                 ("gate_record", "gate_record TEXT NOT NULL DEFAULT ''"),
+                # What a retry of the gate's event matches on (_gate_fingerprint),
+                # kept apart from fold_key, which start-up clears and which a
+                # pod that does not fold never has.
+                ("gate_fingerprint", "gate_fingerprint TEXT NOT NULL DEFAULT ''"),
             ):
                 if column in ledger_columns:
                     continue
@@ -8681,6 +8685,11 @@ TRIAGE_GATE_DECISIONS = (TRIAGE_DECISION_ALLOW, FEED_STATUS_FOLDED, "filtered", 
 # releases the row's fold anchor, so the watcher's retry is gated again rather
 # than folded into a row whose triage nobody starts.
 TRIAGE_GATE_BUDGET_S = 8.0
+# The `detail.reason` of the gate's 503s: still deciding (a retry while the
+# call it repeats is posting the alert; ask again after Retry-After), or failed.
+TRIAGE_GATE_DECIDING = "deciding"
+TRIAGE_GATE_FAILED = "failed"
+TRIAGE_GATE_DECIDING_RETRY_AFTER_S = 30
 # A routed send is not started with less than this left of the budget.
 TRIAGE_GATE_MIN_SEND_S = 2.0
 # How long an allowed row waits for /started or /legacy before the store hands
@@ -8693,10 +8702,6 @@ TRIAGE_GATE_SWEEP_SECONDS = 30
 # A task id is the gateway's run id; this bounds what is stored for it.
 TRIAGE_TASK_ID_MAX_CHARS = 200
 TRIAGE_GATE_SESSION_ID_MAX_CHARS = 200
-
-
-class _GateBudgetExceeded(Exception):
-    """The gate's budget ran out before the alert could be posted."""
 
 
 def _parse_inject_body(request_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -8713,62 +8718,59 @@ def _parse_inject_body(request_data: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
-# The replay's two lookups (`_gate_replay`), one per fingerprint: literals, so
-# check_sqlite_query_plans.py reads them, with `triage_route != ''` for the
-# gate's partial index.
-_GATE_REPLAY_EVENT_SQL = (
+# The replay's lookup (`_gate_replay`), a literal for check_sqlite_query_plans.py,
+# with `triage_route != ''` for the gate's partial index.
+_GATE_REPLAY_SQL = (
     "SELECT gate_record FROM intercepted_events WHERE triage_route != '' AND triage_route = ? "
-    "AND triage_state = ? AND cluster = ? AND namespace = ? AND object_kind = ? AND fold_key = ? "
-    "ORDER BY id DESC LIMIT 1"
-)
-_GATE_REPLAY_DRIFT_SQL = (
-    "SELECT gate_record FROM intercepted_events WHERE triage_route != '' AND triage_route = ? "
-    "AND triage_state = ? AND cluster = ? AND reason = ? AND object_uid = ? "
-    "ORDER BY id DESC LIMIT 1"
+    "AND triage_state = ? AND gate_fingerprint = ? ORDER BY id DESC LIMIT 1"
 )
 
 
-def _gate_fingerprint(payload: Dict[str, Any]) -> Optional[tuple[str, tuple[Any, ...]]]:
-    """What a retry of the same event matches on: its lookup and the fingerprint's values, or None.
+class _GateInFlight(Exception):
+    """A retry reached the gate while the call it repeats is still posting the alert."""
 
-    An event's is its fold: the cluster, namespace, kind and fold key the event
-    path writes (`_dispatch_inject`). A drift record's is its audit entry, the
-    `insert_id` the ledger keeps as `object_uid`. None when the payload has no
-    such identity, and then no retry is replayed.
+
+def _gate_fingerprint(payload: Dict[str, Any]) -> str:
+    """What a retry of the same event matches on, or "" when the payload has no identity to match.
+
+    An event's is its workload as the fold names it, or the object's own name
+    for one that does not fold, with its cluster, namespace, kind and severity:
+    the fold holds an event only under an anchor of its own severity, and so
+    does the replay. A drift record's is its audit entry's `insert_id`. The
+    values are the ones the inject paths write, defaults included.
     """
     cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
     if payload.get("kind") == INJECT_KIND_DRIFT:
         insert_id = payload.get("insert_id") or ""
-        if not insert_id:
-            return None
-        return _GATE_REPLAY_DRIFT_SQL, (cluster, DRIFT_LEDGER_REASON, insert_id)
+        return json.dumps(["drift", cluster, insert_id]) if insert_id else ""
     object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or "Pod"
-    fold_key = _fold_key(object_kind, payload.get("name") or "", _payload_controller_ref(payload))
-    if not fold_key:
-        return None
-    return _GATE_REPLAY_EVENT_SQL, (cluster, payload.get("namespace") or "default", object_kind, fold_key)
+    object_name = payload.get("name") or ""
+    workload = _fold_key(object_kind, object_name, _payload_controller_ref(payload)) or object_name
+    if not workload:
+        return ""
+    _emoji, severity = get_severity_details(payload.get("type") or "Warning", payload.get("reason") or "Unknown")
+    return json.dumps(["event", cluster, payload.get("namespace") or "default", object_kind, workload, severity])
 
 
-def _gate_replay(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _gate_replay(fingerprint: str) -> Optional[Dict[str, Any]]:
     """The stored answer of a row the gate allowed for this event and nobody has started, or None.
 
     A watcher whose call timed out never saw the answer, so it retries with the
     same payload; replaying the answer, rather than folding the retry into the
-    row, keeps the one alert and lets the triage start.
+    row, keeps the one alert and lets the triage start. Raises _GateInFlight
+    when that row's call has not finished posting, so the retry is told to come
+    back rather than folded.
     """
-    fingerprint = _gate_fingerprint(payload)
-    if fingerprint is None:
+    if not fingerprint:
         return None
-    sql, values = fingerprint
-    params = (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, *values)
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
-        if sql is _GATE_REPLAY_DRIFT_SQL:
-            row = conn.execute(_GATE_REPLAY_DRIFT_SQL, params).fetchone()
-        else:
-            row = conn.execute(_GATE_REPLAY_EVENT_SQL, params).fetchone()
+        row = conn.execute(_GATE_REPLAY_SQL, (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, fingerprint)).fetchone()
     if not row or not row[0]:
         return None
-    return json.loads(row[0])["answer"]
+    answer = json.loads(row[0]).get("answer")
+    if answer is None:
+        raise _GateInFlight()
+    return answer
 
 
 def _post_alert_queued(session_id: str, alert: "_AlertArgs", candidates: Optional[list[str]]) -> None:
@@ -8795,7 +8797,8 @@ def _gate_post_alert(
     left of the budget; a send with no answer reads as sent without a thread,
     and the walk stops there, as the inject path's does. A walk that starts on
     a platform the gateway does not route is queued whole, since its sends can
-    take minutes; so are the platforms a failed routed walk left out.
+    take minutes, and so is one the budget no longer has time for; so are the
+    platforms a failed routed walk left out.
     """
     platforms = enabled_chat_platforms()
     if platforms == [DEFAULT_CHAT_PLATFORM] and _chat_platforms_disabled():
@@ -8810,7 +8813,12 @@ def _gate_post_alert(
         background_tasks.add_task(_post_alert_queued, session_id, alert, None)
         return queued
     if deadline - time.monotonic() < TRIAGE_GATE_MIN_SEND_S:
-        raise _GateBudgetExceeded("no time left to post the alert")
+        # The gates before the post (the fix-pull-request lookup can take its
+        # own 8 s) left too little for a send: queue it, as for an unrouted
+        # platform, rather than answer 503 for a row already written and a
+        # quota already claimed.
+        background_tasks.add_task(_post_alert_queued, session_id, alert, None)
+        return queued
     outcome = _post_alert_for_row(
         session_id, alert.alert_msg, alert.event_row_id, slack_alert_msg=alert.slack_alert_msg,
         alert_title=alert.alert_title, alert_kind=alert.alert_kind, candidates=routed, deadline=deadline,
@@ -8822,15 +8830,31 @@ def _gate_post_alert(
     return outcome
 
 
-def _record_gate_allow(row_id: int, answer: Dict[str, Any], payload: Dict[str, Any], notice: Optional["_TriageNotice"]) -> None:
-    """Mark a row allowed by the gate, with what a replay and /legacy need. Raises on failure."""
-    record = {"answer": answer, "payload": payload, "notice": list(notice) if notice is not None else None}
+def _record_gate_pending(row_id: int, fingerprint: str, payload: Dict[str, Any], alert: "_AlertArgs") -> None:
+    """Mark a row allowed by the gate before its alert is posted. Raises on failure.
+
+    From here a retry is told to come back (_GateInFlight) rather than folded,
+    and the expiry sweep hands the row on even if the call dies before it
+    answers: a row whose release failed still gets a triage. The alert is kept
+    beside it, so a hand-off of a row with no answer can post it: no answer
+    means the call never finished the post (`_hand_gate_row_to_legacy`).
+    """
+    record = {"answer": None, "payload": payload, "notice": None, "alert": list(alert[:4])}
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
         with conn:
             conn.execute(
-                "UPDATE intercepted_events SET triage_route = ?, triage_state = ?, gate_record = ? WHERE id = ?",
-                (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, json.dumps(record), int(row_id)),
+                "UPDATE intercepted_events SET triage_route = ?, triage_state = ?, gate_fingerprint = ?, gate_record = ? "
+                "WHERE id = ?",
+                (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, fingerprint, json.dumps(record), int(row_id)),
             )
+
+
+def _record_gate_allow(row_id: int, answer: Dict[str, Any], payload: Dict[str, Any], notice: Optional["_TriageNotice"]) -> None:
+    """Store the answer a replay returns and the notice /legacy starts with. Raises on failure."""
+    record = {"answer": answer, "payload": payload, "notice": list(notice) if notice is not None else None}
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        with conn:
+            conn.execute("UPDATE intercepted_events SET gate_record = ? WHERE id = ?", (json.dumps(record), int(row_id)))
 
 
 def _expire_gate_row(row_id: int) -> None:
@@ -8887,7 +8911,7 @@ _GATE_CLAIM_STARTED_SQL = (
     "WHERE id = ? AND triage_route = ? AND triage_state = ?"
 )
 _GATE_CLAIM_LEGACY_SQL = (
-    "UPDATE intercepted_events SET triage_route = ? WHERE id = ? AND triage_route = ? AND triage_state = ?"
+    "UPDATE intercepted_events SET triage_route = ?, triage_state = ? WHERE id = ? AND triage_route = ? AND triage_state = ?"
 )
 
 
@@ -8900,7 +8924,7 @@ def _claim_gate_row(row_id: int, task_id: Optional[str]) -> str:
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
         with conn:
             if task_id is None:
-                cur = conn.execute(_GATE_CLAIM_LEGACY_SQL, (TRIAGE_ROUTE_LEGACY, *waiting))
+                cur = conn.execute(_GATE_CLAIM_LEGACY_SQL, (TRIAGE_ROUTE_LEGACY, TRIAGE_STATE_PENDING, *waiting))
             else:
                 cur = conn.execute(_GATE_CLAIM_STARTED_SQL, (TRIAGE_STATE_STARTED, task_id, *waiting))
             if cur.rowcount == 1:
@@ -8912,8 +8936,8 @@ def _claim_gate_row(row_id: int, task_id: Optional[str]) -> str:
 def _hand_gate_row_to_legacy(row_id: int) -> str:
     """Start an allowed row's triage here, as the inject path would have: /legacy and the expiry.
 
-    The alert is not posted again: it was posted, or queued, when the gate
-    allowed the row. The card watchdog is armed as the inject path arms it.
+    The alert is not posted again when the gate answered: it was posted, or
+    queued, then. The card watchdog is armed as the inject path arms it.
     """
     claimed = _claim_gate_row(row_id, None)
     if claimed != "ok":
@@ -8923,6 +8947,18 @@ def _hand_gate_row_to_legacy(row_id: int) -> str:
             "SELECT session_id, gate_record FROM intercepted_events WHERE id = ?", (int(row_id),)
         ).fetchone()
     record = json.loads(raw)
+    if record.get("answer") is None and record.get("alert"):
+        # The call that allowed the row died before it answered, so whether its
+        # alert went out is unknown: post it, as the inject path would have. A
+        # duplicate alert is preferred to an incident nobody was told about.
+        alert = _AlertArgs(*record["alert"], row_id)
+        outcome = _post_alert_for_row(
+            session_id, alert.alert_msg, row_id, slack_alert_msg=alert.slack_alert_msg,
+            alert_title=alert.alert_title, alert_kind=alert.alert_kind,
+        )
+        _arm_card_watchdog(session_id, outcome)
+        _queue_triage_start(session_id, record["payload"], row_id, outcome.notice)
+        return "ok"
     notice = _TriageNotice(*record["notice"]) if record.get("notice") else None
     if notice is None:
         # A queued alert's thread is known only once its post registered it.
@@ -8980,11 +9016,19 @@ def triage_gate(
     if kind not in (INJECT_KIND_EVENT, INJECT_KIND_DRIFT):
         raise HTTPException(status_code=400, detail=f"kind {kind!r} is not one the gate serves")
 
+    fingerprint = _gate_fingerprint(payload)
     try:
-        replayed = _gate_replay(payload)
+        replayed = _gate_replay(fingerprint)
+    except _GateInFlight:
+        # Not a failure: the watcher retries on its next sweep and does not
+        # count it against the store (its breaker counts every other 5xx).
+        raise HTTPException(
+            status_code=503, detail={"reason": TRIAGE_GATE_DECIDING},
+            headers={"Retry-After": str(TRIAGE_GATE_DECIDING_RETRY_AFTER_S)},
+        )
     except Exception as exc:
         logger.error(f"Triage gate could not check for a replay for session {session_id}: {exc}")
-        raise HTTPException(status_code=503, detail="the gate could not decide")
+        raise HTTPException(status_code=503, detail={"reason": TRIAGE_GATE_FAILED})
     if replayed is not None:
         logger.info(f"Triage gate replayed its answer for ledger row {replayed.get('ledger_row_id')}")
         return replayed
@@ -9008,7 +9052,7 @@ def triage_gate(
         raise
     except Exception as exc:
         logger.error(f"Triage gate failed for session {session_id}: {exc}")
-        raise HTTPException(status_code=503, detail="the gate could not decide")
+        raise HTTPException(status_code=503, detail={"reason": TRIAGE_GATE_FAILED})
 
     answer: Dict[str, Any] = {
         "decision": gated.get("status"),
@@ -9021,7 +9065,7 @@ def triage_gate(
     if not admitted:
         if answer["decision"] not in TRIAGE_GATE_DECISIONS:
             logger.error(f"Triage gate got an answer it does not serve for session {session_id}: {gated}")
-            raise HTTPException(status_code=503, detail="the gate could not decide")
+            raise HTTPException(status_code=503, detail={"reason": TRIAGE_GATE_FAILED})
         _stamp_watcher_session_origin(session_id, kind)
         return answer
 
@@ -9030,6 +9074,7 @@ def triage_gate(
     try:
         if not row_id:
             raise RuntimeError("the admitted event has no ledger row")
+        _record_gate_pending(row_id, fingerprint, payload, alert)
         outcome = _gate_post_alert(session_id, alert, deadline, background_tasks)
         answer["ledger_row_id"] = str(row_id)
         answer["alert"] = {"status": outcome.status, "gateway_held": outcome.gateway_held, "thread_id": outcome.thread_id}
@@ -9040,7 +9085,7 @@ def triage_gate(
         mark_triage_not_started(row_id)
         mark_triage_state(row_id, TRIAGE_STATE_ABORTED)
         logger.error(f"Triage gate could not finish allowing ledger row {row_id} for session {session_id}: {exc}")
-        raise HTTPException(status_code=503, detail="the gate could not decide")
+        raise HTTPException(status_code=503, detail={"reason": TRIAGE_GATE_FAILED})
     _stamp_watcher_session_origin(session_id, kind)
     return answer
 
