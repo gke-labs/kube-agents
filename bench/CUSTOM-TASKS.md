@@ -282,6 +282,12 @@ install's `cluster` AgentProfile into a `delegating-<hex>` profile that delegate
 to it, and deletes it afterwards. The case needs the inject transport; see
 [`kube_agents_bench/delegating_profile.py`](kube_agents_bench/delegating_profile.py).
 
+A task that needs a busier board than a pool install's (more done cards than one `kanban_list`
+page) declares `seed_done_cards: <n>` and `writes_alone: true`, and opens its prompt with
+`[bench:seed-done-cards count=<n>]`. The harness files n done cards under a tag for the run before
+the ask and deletes them after the grading; see
+[bench-case-format.md](../docs/designs/bench-case-format.md).
+
 A task may also carry a top-level `expected_fail: true`, which inverts the presubmit's verdict for
 it: failing is the declared outcome, and _passing_ every repetition is what reports. That is the
 eval-driven-development marker for a gap whose fix is not yours to make — land the case red and
