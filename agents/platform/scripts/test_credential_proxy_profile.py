@@ -4764,7 +4764,9 @@ class UnattendedPermitIsInertTest(unittest.TestCase):
     Until the gate reads the permit (docs/designs/unattended-write-permit.md,
     row 6), a credential that carries it reaches what the same credential
     reaches without it: no version-control write, and for a report credential
-    the audit-report routes alone.
+    the audit-report routes alone. Its caller's pod is read for each request
+    (test_credential_proxy_unattended_permit_pod), so here a pod binding that
+    finds the pod live stands in, and with none the permit is refused.
     """
 
     _restore = staticmethod(ProfileRouteTest._restore)
@@ -4774,6 +4776,8 @@ class UnattendedPermitIsInertTest(unittest.TestCase):
 
     def setUp(self):
         ProfileRouteTest.setUp(self)
+        self.live_pod_checks = []
+        CredentialProxyHandler.authenticator.pod_binding = _LivePodBinding(self.live_pod_checks)
 
     def admit(self, case, tier):
         self.identities = {PROFILE_SA: task_credential.ProfileIdentity("auditor", tier)}
@@ -4811,6 +4815,38 @@ class UnattendedPermitIsInertTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assert_report_refused(*self.request("POST", path, token=UNATTENDED_REPORT["token"]))
         self.assertEqual([], self.executor.calls)
+        self.assertTrue(self.live_pod_checks, "the permit's pod was never read")
+
+    def test_with_no_pod_binding_the_permit_is_refused_on_every_route(self):
+        self.admit(UNATTENDED_REPORT, "unattended")
+        CredentialProxyHandler.authenticator.pod_binding = None
+        gated = [f"/v1/vcs/{verb}" for verb in sorted(credential_proxy.PROFILE_PERMIT_GATED_VCS_VERBS)]
+        for path in broker_route_paths() + gated:
+            for method in ("GET", "POST"):
+                with self.subTest(method=method, path=path):
+                    status, body = self.request(method, path, token=UNATTENDED_REPORT["token"])
+                    self.assertEqual(403, status)
+                    # Where the report credential without the permit gets
+                    # past its credential, this one is refused at it.
+                    if credential_proxy.report_credential_permits(method, path):
+                        self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"))
+                        self.assertNotEqual(
+                            credential_proxy.RULE_TASK_CREDENTIAL, self.request(method, path, token=REPORT["token"])[1].get("rule")
+                        )
+        self.assertEqual([], self.executor.calls)
+
+
+class _LivePodBinding:
+    """A pod binding whose every pod is live; records each per-request read."""
+
+    def __init__(self, checks):
+        self.checks = checks
+
+    def check(self, principal, peer):
+        pass
+
+    def check_live(self, principal, peer):
+        self.checks.append((principal.pod, peer))
 
 
 def schedule_trigger(name, stream=None):
