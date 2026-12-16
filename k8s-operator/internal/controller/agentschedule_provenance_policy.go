@@ -27,7 +27,8 @@ const (
 // The import's annotations for a job that waits for a person: one paused in
 // Hermes, and one whose schedule was read in a time zone other than UTC
 // (AgentSchedule has none, #10035). Neither runs until adopted
-// (migratedWaitsForAdoption), whatever its spec.suspend says.
+// (migratedWaitsForAdoption), whatever its spec.suspend says; the provenance
+// policy lets only the operator set them, on create, and nobody change them.
 const (
 	MigratedPausedAnnotation   = "kubeagents.x-k8s.io/migrated-paused"
 	MigratedTimezoneAnnotation = "kubeagents.x-k8s.io/migrated-timezone"
@@ -74,13 +75,14 @@ var agentScheduleProvenancePolicyVariables = [][2]string{
 	{"oldAnnotations", "request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"},
 	{"fromLabel", "'" + MigratedFromLabel + "'"},
 	{"jobAnnotation", "'" + MigratedJobIDAnnotation + "'"},
+	{"waitAnnotations", "['" + MigratedPausedAnnotation + "', '" + MigratedTimezoneAnnotation + "']"},
 	{"marked", "variables.fromLabel in variables.newLabels || variables.jobAnnotation in variables.newAnnotations"},
 	{"wasMarked", "variables.fromLabel in variables.oldLabels || variables.jobAnnotation in variables.oldAnnotations"},
 	{"specChanged", "request.operation == 'UPDATE' && !(object.spec.all(k, k == 'suspend' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) && oldObject.spec.all(k, k == 'suspend' || k in object.spec))"},
 	{provenancePolicyOperatorVariable, ""},
 }
 
-// agentScheduleProvenancePolicyValidations are the policy's four rules, as
+// agentScheduleProvenancePolicyValidations are the policy's five rules, as
 // the source file spells them.
 var agentScheduleProvenancePolicyValidations = []string{
 	"request.operation != 'CREATE' || !variables.marked || variables.isOperator",
@@ -92,6 +94,9 @@ var agentScheduleProvenancePolicyValidations = []string{
 	"request.operation != 'UPDATE' || !variables.wasMarked || variables.isOperator || 'system:masters' in request.userInfo.groups || " +
 		"!('kubeagents.x-k8s.io/run-now' in variables.newAnnotations) || ('kubeagents.x-k8s.io/run-now' in variables.oldAnnotations && " +
 		"variables.newAnnotations['kubeagents.x-k8s.io/run-now'] == variables.oldAnnotations['kubeagents.x-k8s.io/run-now'])",
+	"request.operation == 'CREATE' ? (variables.isOperator || !variables.waitAnnotations.exists(k, k in variables.newAnnotations)) : " +
+		"variables.waitAnnotations.all(k, (k in variables.newAnnotations) == (k in variables.oldAnnotations) && " +
+		"(!(k in variables.newAnnotations) || variables.newAnnotations[k] == variables.oldAnnotations[k]))",
 }
 
 // provenancePolicyIsOperator is the shipped isOperator expression for an

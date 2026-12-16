@@ -34,11 +34,13 @@ import (
 var agentScheduleProvenancePolicyFile = filepath.Join("..", "..", "config", "admission", "agentschedule-provenance-policy.yaml")
 
 const (
-	migratedFromLabel      = "kubeagents.x-k8s.io/migrated-from"
-	migratedJobIDAnno      = "kubeagents.x-k8s.io/migrated-job-id"
-	provenanceImportSA     = "kube-agents-cron-migrate"
-	provenanceCreateRefuse = "only the operator may create an AgentSchedule carrying kubeagents.x-k8s.io/migrated-from"
-	provenanceUpdateRefuse = "are fixed when it is created"
+	migratedFromLabel                 = "kubeagents.x-k8s.io/migrated-from"
+	migratedJobIDAnno                 = "kubeagents.x-k8s.io/migrated-job-id"
+	agentScheduleMigratedPausedAnno   = "kubeagents.x-k8s.io/migrated-paused"
+	agentScheduleMigratedTimezoneAnno = "kubeagents.x-k8s.io/migrated-timezone"
+	provenanceImportSA                = "kube-agents-cron-migrate"
+	provenanceCreateRefuse            = "only the operator may create an AgentSchedule carrying kubeagents.x-k8s.io/migrated-from"
+	provenanceUpdateRefuse            = "are fixed when it is created"
 )
 
 // TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed runs the shipped
@@ -243,6 +245,39 @@ func TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed(t *testing.T) {
 	s = get(writer, "j-ok")
 	s.Spec.Suspend = !s.Spec.Suspend
 	allowed(writer.Update(ctx, s), "another writer pausing a migrated schedule that keeps its run-now as it is")
+	// The wait annotations (a job paused in Hermes, or read in another time
+	// zone): only the operator sets them, on create, and no update, the
+	// operator's included, adds, removes or changes them. A migrated schedule
+	// carrying one runs only once adopted, so stripping it must be refused.
+	const waitRefuse = "migrated-paused and migrated-timezone are set only by the operator"
+	for _, k := range []string{agentScheduleMigratedPausedAnno, agentScheduleMigratedTimezoneAnno} {
+		refused(writer.Create(ctx, schedule("w-wait", nil, map[string]string{k: "x"}, true)), waitRefuse, "another writer's create with "+k)
+		refused(importJob.Create(ctx, schedule("j-wait", nil, map[string]string{k: "x"}, true)), waitRefuse, "a ServiceAccount named like the import's creating with "+k)
+		l, a := both()
+		a[k] = "x"
+		allowed(operator.Create(ctx, schedule("o-wait-"+strings.TrimPrefix(k, "kubeagents.x-k8s.io/migrated-"), l, a, true)), "the operator's create with the marks and "+k)
+	}
+	for _, c := range []struct {
+		who    string
+		client client.Client
+	}{{"the operator", operator}, {"the import-named SA", importJob}, {"another writer", writer}, {"an admin", admin}} {
+		for _, name := range []string{"o-wait-paused", "o-wait-timezone"} {
+			k := map[string]string{"o-wait-paused": agentScheduleMigratedPausedAnno, "o-wait-timezone": agentScheduleMigratedTimezoneAnno}[name]
+			s := get(c.client, name)
+			delete(s.Annotations, k)
+			refused(c.client.Update(ctx, s), waitRefuse, c.who+" removing "+k)
+			s = get(c.client, name)
+			s.Annotations[k] = "changed"
+			refused(c.client.Update(ctx, s), waitRefuse, c.who+" changing "+k)
+		}
+		s := get(c.client, "j-ok")
+		s.Annotations[agentScheduleMigratedPausedAnno] = "true"
+		refused(c.client.Update(ctx, s), waitRefuse, c.who+" adding a wait annotation")
+	}
+	s = get(writer, "o-wait-paused")
+	s.Spec.Suspend = false
+	allowed(writer.Update(ctx, s), "another writer resuming a migrated schedule that keeps its wait annotation")
+
 	// An update that leaves the marks alone passes: pausing a migrated
 	// schedule, or editing one without marks.
 	s = get(operator, "o-ok")
