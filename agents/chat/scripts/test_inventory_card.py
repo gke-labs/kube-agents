@@ -462,7 +462,7 @@ class SameNamedClustersTest(unittest.TestCase):
     QUEUE_LINE = "5 more items are queued, 2 of them critical. I'll bring up to 2 critical a day."
     LINE = (
         "Two clusters in project onboarding-criticals-prod are named prod-central (europe-west1, us-central1). "
-        "Their findings may be combined until findings track location."
+        "I track them as one cluster, so a finding listed under prod-central may be from either location."
     )
 
     def card(self, clusters):
@@ -485,9 +485,20 @@ class SameNamedClustersTest(unittest.TestCase):
         blocks, _ = inventory_card.blocks(card)
         self.assertIn(self.LINE, json.dumps(blocks))
 
-    def test_a_location_the_audit_did_not_report_is_named_unknown(self):
-        card = self.card([self.entry(inventory_findings.COVERAGE_NO_VALUE), self.entry("us-central1")])
-        self.assertIn("(location unknown, us-central1)", card.after)
+    def test_a_location_nobody_reported_adds_no_line(self):
+        # It may be the same cluster: the mark is held, but the card does not say there are two.
+        card = self.card([self.entry(inventory_findings.COVERAGE_NO_VALUE, scanned=False), self.entry("us-central1")])
+        self.assertEqual(card.after, self.QUEUE_LINE)
+
+    def test_a_name_with_no_findings_adds_no_line(self):
+        card = self.card([self.entry("europe-west1", cluster="idle"), self.entry("us-central1", cluster="idle")])
+        self.assertEqual(card.after, self.QUEUE_LINE)
+
+    def test_a_held_mark_is_not_counted_as_scanned_in_full(self):
+        card = self.card([self.entry("europe-west1", scanned=False), self.entry("us-central1")])
+        self.assertEqual(card.detail, "9 configuration checks")
+        card = self.card([self.entry("europe-west1"), self.entry("us-central1")])
+        self.assertEqual(card.detail, "1 cluster scanned in full · 9 configuration checks")
 
     def test_unique_names_add_no_line(self):
         card = self.card([self.entry("us-central1"), self.entry("europe-west1", cluster="prod-east")])

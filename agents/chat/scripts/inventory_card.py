@@ -8,7 +8,7 @@ recomputes that choice with ``inventory_findings.select_items``, the function
 ``select`` ran, checks it against the shown file, and lays the result out as the
 card the issue mock draws: a headline counting the things to fix first, a
 counts line, one row per listed item with the scored recommendation under it,
-the queue line, a line for each cluster name held in more than one location,
+the queue line, a line for each cluster name with findings held in two locations,
 the scan's checks folded, and the buttons. Nothing here reads
 ``INVENTORY.md``; a problem with any input raises :class:`CardUnavailable`
 with its reason, and the caller posts the text instead.
@@ -73,16 +73,14 @@ QUEUED_CRITICAL = "{more} queued, {deferred} of them critical."
 QUEUED = "{more} queued."
 PACE_CRITICALS = "I'll bring up to {count} critical a day."
 PACE_CRITICALS_WAIT = "The critical ones wait until you ask."
-#: Under the queue line, one per project and cluster name held in more than one
-#: location: the findings queue keys a finding by project and cluster, so their
-#: findings may be stored as one cluster's.
+#: Under the queue line, one per project and cluster name that has findings and is
+#: held in two or more known locations: the findings queue keys a finding by
+#: project and cluster, so their findings are stored as one cluster's.
 SAME_NAMED = (
     "{count} clusters in project {project} are named {cluster} ({locations}). "
-    "Their findings may be combined until findings track location."
+    "I track them as one cluster, so a finding listed under {cluster} may be from either location."
 )
 LOCATION_JOIN = ", "
-#: How the line names a location the audit did not report.
-UNKNOWN_LOCATION = "location unknown"
 FOLD_TITLE = "What the scan checked"
 SEE_ALL = "See all {count}"
 ITEM_NOUN = ("item", "items")
@@ -248,18 +246,27 @@ def _queue_line(deferred: int, others: int, limits: fq.PacingLimits) -> str:
     return f"{queued} {pace}"
 
 
-def _same_named_lines(items: dict) -> list[str]:
-    """One line per project and cluster name the items file's cluster list holds in more than one location."""
+def _clusters(items: dict) -> list[dict]:
     try:
-        clusters = inventory_findings.items_clusters(items, ITEMS_FILE)
+        return inventory_findings.items_clusters(items, ITEMS_FILE)
     except inventory_findings.Failure as exc:
         raise CardUnavailable(ERROR_JOIN.join(exc.errors)) from None
+
+
+def _same_named_lines(item_list: list[dict], clusters: list[dict]) -> list[str]:
+    """One line per project and cluster name with findings that the cluster list holds in two or more known locations.
+
+    A location the audit or the fleet list did not report is left out of the
+    line: it may be the same cluster, and the line would say there are two.
+    The complete mark is held for it all the same (``held_complete_marks``).
+    """
+    with_findings = {(item["project"], item["cluster"]) for item in item_list}
+    known = [entry for entry in clusters if entry["location"] != inventory_findings.COVERAGE_NO_VALUE]
     lines = []
-    for (project, cluster), entries in inventory_findings.same_named(clusters).items():
-        locations = [
-            UNKNOWN_LOCATION if entry["location"] == inventory_findings.COVERAGE_NO_VALUE else entry["location"]
-            for entry in entries
-        ]
+    for (project, cluster), entries in inventory_findings.same_named(known).items():
+        if (project, cluster) not in with_findings:
+            continue
+        locations = [entry["location"] for entry in entries]
         count = COUNT_WORDS.get(len(entries), str(len(entries))).capitalize()
         lines.append(
             SAME_NAMED.format(count=count, project=project, cluster=cluster, locations=LOCATION_JOIN.join(locations))
@@ -284,6 +291,9 @@ def build(
     the recompute and what the rows and counts leave out.
     """
     item_list, score_map, complete, shown_ids = _inputs(items, scores, shown)
+    clusters = _clusters(items)
+    # The clusters scanned in full are the marks delivery sends, not the ones it holds.
+    complete = complete - inventory_findings.held_complete_marks(complete, clusters)
     listed, deferred, others = _listed(item_list, score_map, limits.first_report_criticals, shown_ids, suppressed)
     rows = [_row(members) for members in listed]
     total = len(rows) + deferred + others
@@ -299,7 +309,9 @@ def build(
         headline=_headline(len(rows), deferred),
         detail=_detail(len(rows), deferred, complete),
         rows=rows,
-        after=LINE.join(line for line in (_queue_line(deferred, others, limits), *_same_named_lines(items)) if line),
+        after=LINE.join(
+            line for line in (_queue_line(deferred, others, limits), *_same_named_lines(item_list, clusters)) if line
+        ),
         fold_title=FOLD_TITLE,
         fold_rows=[{"text": words} for _, words in inventory_findings.SCAN_CHECKS],
         choices=choices,
