@@ -12091,6 +12091,20 @@ class TestComplianceCollectCluster(unittest.TestCase):
         ):
             self.assertEqual(collect.paged_command_text(kinds.split(","), kubeconfig=kubeconfig), commands_by_slug[slug], slug)
 
+
+    def test_a_hostnetwork_candidate_on_a_workload_identity_cluster_is_impact_authoritative(self):
+        # finish adopts an authoritative candidate's impact verbatim, which is
+        # what lets a case grade the Workload Identity clause in the stored
+        # report as the collector's output rather than the model's prose.
+        pod = self.benign_pod()
+        pod["spec"]["hostNetwork"] = True
+        result = self.run_with(
+            workload_items=[pod],
+            describe={"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}},
+        )
+        hit = next(c for c in result["candidates"] if c["check"] == "host-namespace")
+        self.assertIs(hit["impact_authoritative"], True)
+        self.assertIn(collect._IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY, hit["impact"])
     def test_a_dirty_cluster_reports_across_multiple_sources(self):
         privileged_pod = compliance_pod("bad")
         privileged_pod["spec"]["containers"][0]["securityContext"] = {"privileged": True}
