@@ -93,23 +93,23 @@ func (g *Gateway) scriptScopeSweep(parent TaskRef, taskID string, at time.Time) 
 
 // scriptSweepParts is the scopeClustersSweep part a script run's submission
 // carries, when its profile delegates, built once: it records the rounds the
-// run may take and what it leaves out on entry, for its delegateTargets part
+// run may take and what it leaves out on ref, for its delegateTargets part
 // (profileDelegateTargets) and the delegation's checks (roundsFor). Any other
 // run gets none, and a sweep that can't be built is logged and left off: the
 // run then has the page and one round.
-func (g *Gateway) scriptSweepParts(entry *TaskRef, taskID string) []lib.Part {
-	if !g.profileDelegates(entry.Addressee) {
+func (g *Gateway) scriptSweepParts(ref *TaskRef, taskID string) []lib.Part {
+	if !g.profileDelegates(ref.Addressee) {
 		return nil
 	}
-	sweep, rounds, leftOut, ok := g.scriptScopeSweep(*entry, taskID, entry.StartedAt)
+	sweep, rounds, leftOut, ok := g.scriptScopeSweep(*ref, taskID, ref.StartedAt)
 	if !ok {
 		return nil
 	}
 	part, err := lib.ScopeClustersSweepPart(sweep)
 	if err != nil {
-		g.log.Warn("scope sweep not attached to a script run; it sweeps the page in one round", lib.LogKeyTask, taskID, correlationAttr(entry.CorrelationID), "err", err)
+		g.log.Warn("scope sweep not attached to a script run; it sweeps the page in one round", lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "err", err)
 		return nil
 	}
-	entry.ScriptRounds, entry.scriptLeftOut = rounds, leftOut
+	ref.ScriptRounds, ref.scriptLeftOut = rounds, leftOut
 	return []lib.Part{part}
 }
