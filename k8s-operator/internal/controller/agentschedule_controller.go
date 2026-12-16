@@ -85,19 +85,25 @@ const (
 	// agentScheduleEventRunNowIgnored: the Warning a not-admitted user
 	// schedule's run-now token gets (ignoreUserRunNow).
 	agentScheduleEventRunNowIgnored = "RunNowIgnored"
-	// agentScheduleEventRunStoredNoReport and
-	// agentScheduleEventRunHadNoClusterInScope: the Warnings a built-in run
-	// gets when the gateway fails it for storing no report (#9934), apart so
-	// they filter apart: the second is the install's scope holding no
-	// cluster, a configuration state rather than a run going wrong.
-	agentScheduleEventRunStoredNoReport      = "RunStoredNoReport"
-	agentScheduleEventRunHadNoClusterInScope = "RunHadNoClusterInScope"
-	// agentScheduleCauseNoStoredReport and agentScheduleCauseNoClusterInScope
-	// are the reasons the gateway fails such a run with (#7966, #9372). The
+	// agentScheduleEventRunStoredNoReport,
+	// agentScheduleEventRunHadNoClusterInScope and
+	// agentScheduleEventRunScopeListingUnavailable: the Warnings a built-in
+	// run gets when the gateway fails it for storing no report (#9934), one
+	// per cause so they filter apart: the second is the install's scope
+	// holding no cluster, a configuration state rather than a run going
+	// wrong; the third is the run's cluster listing being unavailable
+	// (#9652), so whether the scope held a cluster is not known.
+	agentScheduleEventRunStoredNoReport          = "RunStoredNoReport"
+	agentScheduleEventRunHadNoClusterInScope     = "RunHadNoClusterInScope"
+	agentScheduleEventRunScopeListingUnavailable = "RunScopeListingUnavailable"
+	// agentScheduleCauseNoStoredReport, agentScheduleCauseNoClusterInScope and
+	// agentScheduleCauseScopeListingUnavailable are the reasons the gateway
+	// fails such a run with (#7966, #9372, #9652). The
 	// modules can't import each other, so both hold their constants to
 	// a2a/lib/testdata/schedule-run-causes.json.
-	agentScheduleCauseNoStoredReport   = "no-stored-report"
-	agentScheduleCauseNoClusterInScope = "no-cluster-in-scope"
+	agentScheduleCauseNoStoredReport          = "no-stored-report"
+	agentScheduleCauseNoClusterInScope        = "no-cluster-in-scope"
+	agentScheduleCauseScopeListingUnavailable = "scope-listing-unavailable"
 	// agentScheduleReasonNeedsAdoption: a user schedule with no creator
 	// stamped on it (a migrated job, or one written around the broker), or a
 	// creator not written under the live creator policy (created-under-policy
@@ -1023,6 +1029,8 @@ func (r *AgentScheduleReconciler) warnNoReport(pass *schedulePass, sched *agentv
 		event, message = agentScheduleEventRunStoredNoReport, "run %s completed without storing its report, so it is recorded as Failed"
 	case agentScheduleCauseNoClusterInScope:
 		event, message = agentScheduleEventRunHadNoClusterInScope, "run %s stored no report because the install's scope holds no cluster; it is recorded as Failed"
+	case agentScheduleCauseScopeListingUnavailable:
+		event, message = agentScheduleEventRunScopeListingUnavailable, "run %s stored no report and its cluster listing was unavailable; it is recorded as Failed"
 	default:
 		return
 	}

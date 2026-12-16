@@ -28,7 +28,7 @@ func TestTheRunCausesAreTheGatewaysCauses(t *testing.T) {
 	if err := json.Unmarshal(raw, &want); err != nil {
 		t.Fatal(err)
 	}
-	if got := []string{agentScheduleCauseNoStoredReport, agentScheduleCauseNoClusterInScope}; strings.Join(got, ",") != strings.Join(want, ",") {
+	if got := []string{agentScheduleCauseNoStoredReport, agentScheduleCauseNoClusterInScope, agentScheduleCauseScopeListingUnavailable}; strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("the operator's no-report causes = %v, want the gateway's %v", got, want)
 	}
 	for _, cause := range want {
@@ -39,17 +39,18 @@ func TestTheRunCausesAreTheGatewaysCauses(t *testing.T) {
 }
 
 // A built-in run the gateway fails for storing no report gets a Warning
-// naming the run, one reason per cause so the two filter apart (#9934). A
+// naming the run, one reason per cause so they filter apart (#9934). A
 // run failed for anything else, or one that succeeded, gets none.
 func TestABuiltInRunFailedForNoReportIsWarnedAbout(t *testing.T) {
 	for name, tc := range map[string]struct {
 		outcome, reason, wantEvent string
 	}{
-		"no stored report":         {agentv1alpha1.AgentScheduleOutcomeFailed, agentScheduleCauseNoStoredReport, agentScheduleEventRunStoredNoReport},
-		"no cluster in scope":      {agentv1alpha1.AgentScheduleOutcomeFailed, agentScheduleCauseNoClusterInScope, agentScheduleEventRunHadNoClusterInScope},
-		"failed for another one":   {agentv1alpha1.AgentScheduleOutcomeFailed, "idle-cut", ""},
-		"succeeded":                {agentv1alpha1.AgentScheduleOutcomeSucceeded, "", ""},
-		"succeeded with the cause": {agentv1alpha1.AgentScheduleOutcomeSucceeded, agentScheduleCauseNoStoredReport, ""},
+		"no stored report":          {agentv1alpha1.AgentScheduleOutcomeFailed, agentScheduleCauseNoStoredReport, agentScheduleEventRunStoredNoReport},
+		"no cluster in scope":       {agentv1alpha1.AgentScheduleOutcomeFailed, agentScheduleCauseNoClusterInScope, agentScheduleEventRunHadNoClusterInScope},
+		"scope listing unavailable": {agentv1alpha1.AgentScheduleOutcomeFailed, agentScheduleCauseScopeListingUnavailable, agentScheduleEventRunScopeListingUnavailable},
+		"failed for another one":    {agentv1alpha1.AgentScheduleOutcomeFailed, "idle-cut", ""},
+		"succeeded":                 {agentv1alpha1.AgentScheduleOutcomeSucceeded, "", ""},
+		"succeeded with the cause":  {agentv1alpha1.AgentScheduleOutcomeSucceeded, agentScheduleCauseNoStoredReport, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newScheduleFixture(t, nil)
@@ -72,7 +73,7 @@ func TestABuiltInRunFailedForNoReportIsWarnedAbout(t *testing.T) {
 			}
 			var got []string
 			for _, e := range events {
-				if strings.Contains(e, agentScheduleEventRunStoredNoReport) || strings.Contains(e, agentScheduleEventRunHadNoClusterInScope) {
+				if strings.Contains(e, agentScheduleEventRunStoredNoReport) || strings.Contains(e, agentScheduleEventRunHadNoClusterInScope) || strings.Contains(e, agentScheduleEventRunScopeListingUnavailable) {
 					got = append(got, e)
 				}
 			}

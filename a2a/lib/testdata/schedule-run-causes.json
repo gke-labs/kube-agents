@@ -1,4 +1,5 @@
 [
   "no-stored-report",
-  "no-cluster-in-scope"
+  "no-cluster-in-scope",
+  "scope-listing-unavailable"
 ]
