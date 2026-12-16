@@ -299,8 +299,8 @@ Question 7 is open: another design owns it.
    include a task that runs with a repository-read credential, such as a read-tier task of the
    project planner with `spec.repositoryReads` set. The broker admits that credential to the
    seven reads of `REPO_READ_VCS_VERBS` and refuses it on `capabilities` (#9773).
-   Decided on 2026-12-16: no grant changes for that credential, and one line in the planner's
-   instructions names the reads of its credential
+   Decided on 2026-12-16: no grant changes for that credential, and the planner's instructions
+   get one line that names the reads of its credential
    ([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
 2. Each profile may call `snapshot` for a managed repository. Decided: yes, with the same
    condition. The condition holds for both verbs
@@ -344,7 +344,7 @@ Question 7 is open: another design owns it.
 9. Does a profile file feedback? Decided: no; it stays with the session
    ([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
 10. Do the six control-plane tools of the `gke` server get a grant? Decided: later; gcloud
-    gives a profile each of those reads but one
+    gives a profile each of those reads but one. The nine in-cluster tools stay out
     ([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
 11. The conformance suite takes `cryptography` as a dependency, so that rows can verify a task
     credential. Decided: yes, with a hash pin
