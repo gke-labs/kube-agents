@@ -753,10 +753,7 @@ anything the fetch or the write refuses, while a job's newest build of
 that release evaluated no case (not_evaluated), and on a validated case
 id the carry would refuse; a Rerun once the lane has caught up publishes
 then. A weekday lane Rerun grades the newest GA, so catching up takes the
-next weekend's builds or a Rerun of all six jobs. A release with a lane
-build that began grading and did not finish gets no list: tag the same
-commit as a new release, point NEWEST_GA_TAG at it, and Rerun all six on
-a weekday. The reads are the ones
+next weekend's builds or a Rerun of all six jobs. A release with a lane build that began grading and did not finish gets no list; the next release the lane grades gets one, and a new release tag on the same commit is enough (a weekday Rerun of all six grades it once it is the newest GA). The reads are the ones
 the lane jobs already make of the same bucket, and the only write is
 this build's own artifacts upload.
 ```

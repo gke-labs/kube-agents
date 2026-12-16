@@ -610,9 +610,7 @@ wait for the next weekend's builds, or Rerun all six, since a weekday Rerun grad
 also red while a lane build of that release is running, when a read failed, when a job's newest build of
 that release evaluated no case (suite verdict `not_evaluated`; a newer build of it that grades clears it),
 or when a validated case id is one the carry would refuse (outside `[a-z0-9][a-z0-9-]*`), which keeps it red
-until the lane grades a release in which the case is renamed. A release with a lane build that began grading
-and did not finish (cut, stopped or partial) gets no list: grade a new release string instead by tagging the
-same commit, pointing the jobs' release input (`NEWEST_GA_TAG`) at it, and Rerunning all six on a weekday. It fetches the tags first, so a release cut on a release line resolves. Until it runs green, releases carry the last list published. CI health watches it
+until the lane grades a release in which the case is renamed. A release with a lane build that began grading and did not finish gets no list; the next release the lane grades gets one, and a new release tag on the same commit is enough (a weekday Rerun of all six grades it once it is the newest GA). It fetches the tags first, so a release cut on a release line resolves. Until it runs green, releases carry the last list published. CI health watches it
 like the lane's jobs.
 
 When the note fires, read the build in Deck first. The reds that are the lane's own: a rung 1 to 3
