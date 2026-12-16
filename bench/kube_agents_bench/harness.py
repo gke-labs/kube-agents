@@ -233,7 +233,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
+from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -3701,7 +3701,9 @@ def expand_gitops_repo_placeholder(prompt: str) -> tuple[str, str | None]:
 # Every bench directive this harness acts on, as the first line of a prompt
 # opens with it (each module's own constant). A first line opening with
 # ``[bench:`` and none of these is a directive the harness would otherwise
-# send to the agent as text (_unknown_directive).
+# send to the agent as text (_unknown_directive). The seed directive
+# (board_seed.DIRECTIVE) is not here: run() takes that line off before any
+# reader below sees the prompt.
 _BENCH_DIRECTIVE_PREFIX = profile_hook.BENCH_DIRECTIVE
 _KNOWN_DIRECTIVES = (
     card_wake.QUESTION_DIRECTIVE,
@@ -4933,7 +4935,49 @@ class KubeAgentsHarness(AgentHarness):
         which is the only way to tell the artifact THIS run published from the
         one the previous run left at the same issue number. It must be read
         here and not at stash time, when the run is already over.
+
+        A prompt opening with ``[bench:seed-done-cards count=<n>]`` seeds the
+        board first (:meth:`_run_with_seeded_board`). Before anything else,
+        every run tears down the cards an earlier run in this process seeded,
+        which that run left on the board for its own grading.
         """
+        board_seed.teardown_pending(_log.warning)
+        if board_seed.is_seed_ask(prompt):
+            return self._run_with_seeded_board(prompt, workspace_path)
+        return self._run_prompt(prompt, workspace_path)
+
+    def _run_with_seeded_board(self, prompt: str, workspace_path: Path | None) -> AgentResult:
+        """:meth:`run` for a prompt asking for seeded done cards (:mod:`board_seed`, #9417).
+
+        Registers the run's cards for teardown, seeds them, then runs the ask
+        after the directive. The teardown is not in a ``finally`` here: a
+        check may count the board at grading time, which comes after this
+        returns, so the cards stay until the next run in this process, its
+        exit, or a SIGTERM (:func:`board_seed.teardown_pending`). A seed that
+        fails is infrastructure: what it filed is torn down at once, and
+        nothing is sent.
+        """
+        started_at = time.time()
+        try:
+            ask = board_seed.parse(prompt)
+        except ValueError as exc:
+            transcript.clear()
+            transcript.set("", [], prompt=prompt, started_at=started_at)
+            return AgentResult.errored(str(exc))
+        assert ask is not None
+        fixture = board_seed.Fixture(tag=board_seed.new_tag(), count=ask.count)
+        board_seed.register(fixture, _agent_shell)
+        try:
+            board_seed.setup(_agent_shell, fixture, log=_log.info)
+        except board_seed.SeedError as exc:
+            board_seed.teardown_pending(_log.error)
+            transcript.clear()
+            transcript.set("", [], prompt=prompt, started_at=started_at)
+            return _infra_failure(f"the board could not be seeded with {ask.count} done cards: {exc}")
+        return self._run_prompt(ask.prompt, workspace_path)
+
+    def _run_prompt(self, prompt: str, workspace_path: Path | None) -> AgentResult:
+        """The rest of :meth:`run`, on a prompt with no seed directive."""
         transcript.clear()
         started_at = time.time()
         prompt, setup_problem = expand_agent_cluster_placeholders(prompt, os.environ.get("AGENT_CLUSTER_CONTEXT"))

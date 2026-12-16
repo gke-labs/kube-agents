@@ -4021,39 +4021,97 @@ class NamespaceCredentialTest(unittest.TestCase):
 
 
 class UnattendedWriteForgeRulesTest(unittest.TestCase):
-    """The forge half of row 13 of docs/designs/unattended-write-permit.md.
+    """The forge rules of the unattended write permit: the forge half of row 13
+    of docs/designs/unattended-write-permit.md, and the broker's list of forge
+    kinds for the permit.
 
     ``unattended_write_forge_refusal`` reads the forge of a repository and
     nothing else. A forge here is an object of an adapter class with no
-    ``__init__`` run: the rule reads the class of the object and one attribute.
+    ``__init__`` run: the rule reads the class of the object, the name of that
+    class and one attribute.
     """
 
     refusal = staticmethod(credential_proxy.unattended_write_forge_refusal)
     providers = credential_proxy.providers
     unknown = credential_proxy.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL
     label_text = credential_proxy.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL
+    off_the_list = credential_proxy.UNATTENDED_WRITE_FORGE_KIND_REFUSAL
+    kinds = credential_proxy.UNATTENDED_WRITE_FORGE_KINDS
 
     def adapters(self):
         return [(cls, cls.__new__(cls)) for cls in self.providers.AVAILABLE]
 
-    def test_an_adapter_kind_passes_unless_text_sets_a_label_there(self):
-        refused = []
+    def test_each_adapter_kind_of_the_image_gets_its_answer(self):
+        # The five kinds, each by name. An adapter that joins the image is in
+        # no line here, so it changes this test on purpose.
+        answers = {
+            "github": None,
+            "gitea": self.off_the_list,
+            "gitlab": self.label_text,
+            "bitbucket": self.off_the_list,
+            "bitbucket-datacenter": self.off_the_list,
+        }
+        self.assertEqual(sorted(answers), sorted(cls.name for cls in self.providers.AVAILABLE))
         for cls, forge in self.adapters():
             with self.subTest(kind=cls.name):
-                want = self.label_text if cls.text_sets_labels else None
-                self.assertEqual(want, self.refusal(forge))
-                if want is not None:
-                    refused.append(cls.name)
-        # Today one adapter says that text sets a label there. A second one
-        # changes this line on purpose.
-        self.assertEqual(["gitlab"], refused)
-        self.assertNotEqual(self.unknown, self.label_text)
+                self.assertEqual(answers[cls.name], self.refusal(forge))
+        self.assertEqual(3, len({self.unknown, self.label_text, self.off_the_list}))
+
+    def test_the_list_is_github_only(self):
+        self.assertEqual(frozenset({"github"}), self.kinds)
+        # Each name of the list is the name of one adapter class of the image.
+        names = [cls.name for cls in self.providers.AVAILABLE]
+        for kind in sorted(self.kinds):
+            with self.subTest(kind=kind):
+                self.assertEqual(1, names.count(kind))
+
+    def test_an_adapter_kind_off_the_list_is_refused_with_a_plain_no_to_the_label_question(self):
+        refused = []
+        for cls, forge in self.adapters():
+            if cls.name in self.kinds:
+                continue
+            with self.subTest(kind=cls.name):
+                forge.text_sets_labels = False
+                self.assertEqual(self.off_the_list, self.refusal(forge))
+                refused.append(cls.name)
+        self.assertEqual(["gitlab", "gitea", "bitbucket", "bitbucket-datacenter"], refused)
+
+    def test_the_kind_is_the_name_of_the_class_and_not_of_the_object(self):
+        # An object can give itself a name; the stub of the registry does.
+        # The rule reads the class.
+        asked = []
+        for cls, forge in self.adapters():
+            if cls.name in self.kinds or cls.text_sets_labels is not False:
+                continue
+            asked.append(cls.name)
+            for kind in sorted(self.kinds):
+                with self.subTest(kind=cls.name, named=kind):
+                    forge.name = kind
+                    self.assertEqual(self.off_the_list, self.refusal(forge))
+        self.assertEqual(["gitea", "bitbucket", "bitbucket-datacenter"], asked)
+
+    def test_a_name_of_the_list_is_matched_whole(self):
+        # A kind whose name only starts like a name of the list, is a part of
+        # one, or differs in case, is another kind. The class of an adapter of
+        # the list gets such a name here for the time of one call.
+        asked = []
+        for cls, forge in self.adapters():
+            if cls.name not in self.kinds:
+                continue
+            asked.append(cls.name)
+            self.assertIsNone(self.refusal(forge))
+            for name in (f"{cls.name}-enterprise", cls.name[:3], cls.name.upper(), ""):
+                with self.subTest(kind=cls.name, named=name), mock.patch.object(cls, "name", name):
+                    self.assertEqual(self.off_the_list, self.refusal(forge))
+            self.assertIsNone(self.refusal(forge))
+        self.assertEqual(["github"], asked)
 
     def test_a_stub_is_a_forge_kind_that_the_broker_does_not_know(self):
         # The registry gives a stub for a host that it has a name for and no
         # credential. The stub has the base class's answer to the label
-        # question, so the label question alone would pass it.
-        for name in sorted(cls.name for cls in self.providers.AVAILABLE):
+        # question, so the label question alone would pass it. A name that
+        # no adapter has is the same case.
+        for name in [*sorted(cls.name for cls in self.providers.AVAILABLE), "sourcehut"]:
             with self.subTest(name=name):
                 stub = self.providers.StubForge(name, (f"{name}.example",), "pull request", ["a credential"])
                 self.assertIs(False, stub.text_sets_labels)
@@ -4111,20 +4169,23 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
         for cls, forge in self.adapters():
             if cls.text_sets_labels is not False:
                 continue
-            self.assertIsNone(self.refusal(forge))
+            # With a plain "no", a kind of the list passes and each other
+            # kind gets the answer of the list.
+            want = None if cls.name in self.kinds else self.off_the_list
+            self.assertEqual(want, self.refusal(forge))
             for answer in (True, None, 0, "", "no", mock.Mock()):
                 with self.subTest(kind=cls.name, answer=repr(answer)):
                     forge.text_sets_labels = answer
                     self.assertEqual(self.label_text, self.refusal(forge))
             forge.text_sets_labels = False
-            self.assertIsNone(self.refusal(forge))
+            self.assertEqual(want, self.refusal(forge))
 
     def test_nothing_calls_the_rule_yet(self):
         # A count of the call text in these two modules: a comment with that
         # text counts too. The change that makes the gate read the permit adds
         # the first call. It removes this test, and it changes the words "no
-        # route calls the rule yet" of the two conformance rows and of their
-        # README cells.
+        # route calls the rule yet" of each conformance row of the forge rule
+        # and of its README cell.
         call = "unattended_write_forge_refusal("
         self.assertEqual(1, inspect.getsource(credential_proxy).count(call))
         self.assertEqual(0, inspect.getsource(vcs_broker).count(call))

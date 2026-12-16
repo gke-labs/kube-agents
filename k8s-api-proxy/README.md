@@ -824,7 +824,8 @@ with `--auth-mode=none` and forwards to a local `--upstream-url`.
 runtime, Agent Substrate (and AX on it): the `--jwt-*` flags that match its actor token and the
 egress rule that injects it. `pkg/proxyserver/agent_substrate_test.go` checks it: it sends the
 handler built from that manifest's `args` the tokens Substrate documents, and holds the README's
-argument list and the manifest's RBAC to what the example states.
+argument list, the AX Gateway's atespace and the manifest's RBAC, ServiceAccount, ports, probes,
+selectors and issuer trust bundle to what the example states.
 `pkg/proxyserver/examples_test.go` builds the binary's handler from the container `args` in every
 manifest under `examples/`, from the fenced flag blocks in `examples/egress-gateway/README.md` and
 `examples/local-bridge/README.md` and from the two command blocks above, so an unknown flag or a
