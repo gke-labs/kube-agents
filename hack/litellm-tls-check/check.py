@@ -446,7 +446,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--chart", type=pathlib.Path, default=DEFAULT_CHART)
     parser.add_argument("--expect-gemini-tls-failure", action="store_true",
-                        help="expect the chart run to fail TLS on generateContent, as before #8637")
+                        help="expect the chart run to fail TLS on generateContent, as a chart without the server's CA in its trust file does")
     parser.add_argument("--summary", type=pathlib.Path, help="write the outcomes here as JSON")
     options = parser.parse_args(argv)
 

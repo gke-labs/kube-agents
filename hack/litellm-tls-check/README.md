@@ -1,7 +1,9 @@
 # LiteLLM TLS check
 
 This checks that core-agent's Gemini-native requests reach an `openai_compatible` model server behind
-a private CA through the chart's LiteLLM gateway (#8637). It runs in
+a private CA through the chart's LiteLLM gateway. LiteLLM's Gemini-native routes forward no
+per-deployment `ssl_verify`, so they reach such a server only through the gateway's combined trust
+file, which holds the server's CA beside the public roots. It runs in
 `.github/workflows/litellm-tls-check.yml`, on a GitHub-hosted runner, because it needs Docker.
 
 `check.py` renders the chart with `litellm.modelProvider=openai_compatible` and a CA Secret. It runs
@@ -26,7 +28,8 @@ names. The check asserts the call is still dropped. If a LiteLLM bump fixes it, 
 
 `--chart <dir>` runs against another chart directory, for example one extracted with
 `git archive <commit> charts | tar -x -C <dir>`. Add `--expect-gemini-tls-failure` to expect the
-`chart` run to fail the way the control does, as the chart before #8637 did.
+`chart` run to fail the way the control does, as a chart that leaves the server's CA out of the
+combined trust file does.
 
 `test_check.py` covers the parts that need no Docker: the fake server's answers, the certificates
 under Python's strict verification, and the pod-to-`docker run` translation. `make test-python` runs

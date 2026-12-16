@@ -3,8 +3,10 @@
 Some corporate proxies open every HTTPS call and answer it with a certificate signed by the
 company's own CA. A pod that trusts only the public CAs refuses that certificate, so behind such
 a proxy every outside call fails. `spec.proxy` gives the pods the proxy; nothing gives them its
-CA. A CA can be set today for one forge host (`caBundleRef`) and for one LiteLLM endpoint
-(`litellm.openaiCompatible.caBundleSecretRef`), and for nothing else.
+CA. When this was written, a CA could be set for one forge host (`caBundleRef`) and for one LiteLLM
+endpoint (`litellm.openaiCompatible.caBundleSecretRef`), and for nothing else. The LiteLLM endpoint's
+CA now also joins the gateway's combined trust file, beside the public roots and the proxy's bundle
+(see the open points below).
 
 This document decides how an install names that CA once, which pods trust it, and how each pod
 is made to.
@@ -161,7 +163,7 @@ Other options considered and not chosen:
 - A LiteLLM endpoint with both bundles: the endpoint bundle replaces the public CAs for its
   entries and the chart sets no process-wide TLS variable beside it today. The build decides what
   an endpoint that names its own CA and is reached through the proxy trusts. The site page and
-  the chart test that state today's rule are updated in the same change. Decided in #8637: the
+  the chart test that state today's rule are updated in the same change. Decided in #9973: the
   endpoint bundle keeps `ssl_verify` on its entries and is also appended to the gateway's combined
   file after the proxy's, because LiteLLM's Gemini-native routes read only the process-wide file.
 - The volume name: `outbound-ca` is not reserved against volumes an install adds itself. The build
