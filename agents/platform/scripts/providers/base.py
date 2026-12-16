@@ -439,6 +439,29 @@ def commit_status_unread(forge: str, revision: str) -> WorkspaceError:
     )
 
 
+def combined_status_rows(forge: str, revision: str, answer: Any) -> list[Any]:
+    """The `statuses` list of one page of a combined status, as the forge sent it.
+
+    The caller tells a full page from the last one by the length of this list,
+    before it drops any row: a count taken after would end the read early and
+    answer "none" for a status on a later page. No answer, or one that names no
+    statuses, is an empty list. An answer that is no object, or whose statuses
+    are no list, was not read, and is refused like a read past its bound.
+    """
+    if answer is None:
+        return []
+    rows = answer.get("statuses") if isinstance(answer, dict) else answer
+    if rows is None:
+        return []
+    if not isinstance(answer, dict) or not isinstance(rows, list):
+        raise WorkspaceError(
+            f"{forge}: the commit statuses of {revision} did not come back as a list",
+            status=STATUS_UNREAD_HTTP,
+            code=STATUS_UNREAD_CODE,
+        )
+    return rows
+
+
 def empty_repository(error: WorkspaceError) -> bool:
     """Whether a forge refused a commit listing because the repository has no commit.
 

@@ -48,6 +48,7 @@ from ..base import (
     STATUS_PENDING,
     STATUS_SUCCESS,
     commit_status_answer,
+    combined_status_rows,
     commit_status_unread,
 )
 from ..credentials import (
@@ -1254,14 +1255,15 @@ class GitHubForge(Forge):
                 "GET",
                 f"repos/{repo}/commits/{revision}/status",
                 params={"per_page": MAX_PAGE_SIZE, "page": page},
-            ) or {}
-            batch = [node for node in (answer.get("statuses") or []) if isinstance(node, dict)]
-            for node in batch:
-                if node.get("context") == context:
+            )
+            rows = combined_status_rows(self.name, revision, answer)
+            for node in rows:
+                if isinstance(node, dict) and node.get("context") == context:
                     return commit_status_answer(
                         revision, context, node.get("state"), STATUS_STATES, node.get("description")
                     )
-            if len(batch) < MAX_PAGE_SIZE:
+            # Counted as the forge sent them: a row dropped here is still a row of a full page.
+            if len(rows) < MAX_PAGE_SIZE:
                 return {"status": None}
         raise commit_status_unread(self.name, revision)
 

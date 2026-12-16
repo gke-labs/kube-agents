@@ -1309,9 +1309,18 @@ for each of these on every forge; `proposal-practice-label` does so for the last
 labels are the broker's alone. For these, where the proposal carries no `kube-agents:auto-merge`
 label, the broker reads the head's status first through the provider's `commit_status_get`. A head
 that was never green then gets no `pending`, and a read that fails or is incomplete takes nothing
-back. `proposal-practice-label` also reads first where the label is carried by a recipe's fix,
-which gets the label and no status. It reads first, too, where a comment can set the label, with
-the switch `off`, and on a schedule's proposal.
+back. Where labels are the broker's alone and the proposal carries the label, the refusal takes
+the label off, so the status is set to pending without the read: a failed read would leave the head
+green with no label. That holds for the refusals above, for a schedule's proposal, and for a base
+branch that could not be read. Both verbs read first where a comment can set the label.
+`proposal-practice-label` also reads first where a read answered that the broker never made the
+proposal green: it is not this credential's own, its head is in another repository, or it is a
+recipe's fix, which gets the label and no status. `proposal-risk-label` reads a recipe's fix first
+where it refuses the proposal for its base branch. When the read of who the credential is, or of
+the diff that tells a recipe's fix, fails, nothing was answered, and the status is set to pending
+without the read: a spare `pending` costs less than a green status left on a refused proposal. A
+call that names an `expected_head_sha` that is not the proposal's head takes a carried label off
+and leaves the status as it is.
 
 The chat announcement says "draft". The broker's `proposal-claim` answer carries the forge's
 `draft`, the `pr_opened` event carries it on, and the headline reads "I opened draft PR #N".

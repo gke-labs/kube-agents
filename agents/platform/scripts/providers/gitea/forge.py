@@ -43,6 +43,7 @@ from ..base import (
     STATUS_FAILURE,
     STATUS_PENDING,
     STATUS_SUCCESS,
+    combined_status_rows,
     commit_status_answer,
     commit_status_unread,
 )
@@ -997,12 +998,13 @@ class GiteaForge(Forge):
                 "GET",
                 f"repos/{repo}/commits/{revision}/status",
                 params={"page": page, "limit": FORGE_PAGE_SIZE},
-            ) or {}
-            batch = [node for node in (answer.get("statuses") or []) if isinstance(node, dict)]
-            if not batch:
+            )
+            rows = combined_status_rows(self.name, revision, answer)
+            # Counted as the forge sent them: a page of rows dropped here is not the empty page.
+            if not rows:
                 return {"status": None}
-            for node in batch:
-                if node.get("context") == context:
+            for node in rows:
+                if isinstance(node, dict) and node.get("context") == context:
                     return commit_status_answer(
                         revision, context, node.get(STATUS_STATE_KEY), STATUS_STATES, node.get("description")
                     )

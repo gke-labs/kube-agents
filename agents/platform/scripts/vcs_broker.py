@@ -74,7 +74,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 import yaml
 
@@ -693,6 +693,9 @@ AUTOMERGE_SWITCH_NOT_ON_REASON = "KUBEAGENTS_AUTOMERGE is {switch}, not on"
 INSTALL_MAX_RISK_OFF_REASON = f"{automation_rules.INSTALL_MAX_RISK_ENV} disables risk-based auto-merge"
 # Why none stands on a proposal the recipe checks refuse and the risk rules did not judge again.
 AUTOMERGE_NOT_REJUDGED_REASON = "the proposal was not judged eligible for risk-based auto-merge again"
+# How `_risk_proposal_provenance` opens its last refusal, the only one reached
+# by this credential's own open proposal from this repository.
+OFF_BASE_BRANCH_REASON_PREFIX = "the proposal does not target the repository's base branch"
 # How much of a revision id a log line about the auto-merge status read carries.
 _STATUS_LOG_REV_CHARS = 12
 
@@ -4471,9 +4474,11 @@ class VcsBroker:
         # Whether `reason` is the recipe checks' refusal of a proposal that is
         # no recipe's and that the risk rules did not judge.
         recipe_refusal_only = False
-        # Whether the proposal was judged here and is no recipe's fix, so an
-        # `on` label it carries came with a green auto-merge status.
-        risk_judged = False
+        # Whether a read answered that this credential never made the proposal
+        # green: it is someone else's, its head is in another repository, or it
+        # is a recipe's fix, which gets the label and no status. A read that
+        # failed answered nothing, and leaves this False.
+        never_green = False
         # A schedule's proposal is judged no further: no reserved label, and no
         # `success` auto-merge status from `_practice_risk_qualifies` either.
         held = schedule_label_refusal(proposal) if on else None
@@ -4481,8 +4486,10 @@ class VcsBroker:
             reason = held
         elif on:
             viewer = ""
+            viewer_read = False
             try:
                 viewer = self._viewer(bound)
+                viewer_read = True
                 reason = self._practice_refusal(bound, payload, viewer, proposal, view.get("diff"), checks)
             except Exception as exc:  # noqa: BLE001 -- a failed read is a reason not to label
                 LOGGER.warning("practice label: a read failed repo=%s number=%s type=%s: %s",
@@ -4496,7 +4503,7 @@ class VcsBroker:
                 (reason is not None and " is the " in reason and " recipe's," in reason)
                 or self._is_recognized_recipe_proposal(bound, payload, proposal, view.get("diff"))
             )
-            risk_judged = not is_recipe_pr
+            never_green = is_recipe_pr or (viewer_read and not self._own_proposal_of_this_repo(bound, proposal, viewer))
             if (
                 reason is not None
                 and not is_recipe_pr
@@ -4528,12 +4535,20 @@ class VcsBroker:
             reason, want = hold, None
         carried = _reserved_labels_on(proposal)
         labels_ok = self._risk_label_gate(bound)[0]
-        # Where labels are the broker's alone, the `on` label a risk-judged
-        # proposal carries is the mark an earlier judgement left, and is taken
-        # back without a status read, as `proposal_risk_label` does: the head
-        # may never have had a green status. A recipe's fix carries the label
-        # and no status, so its head is read.
-        carried_green = labels_ok and risk_judged and automerge_eligibility.AUTOMERGE_LABEL in carried
+        on_label_carried = self._carries_brokers_on_label(bound, carried)
+        if on_label_carried and (held is not None or not on):
+            # Off, and a schedule's proposal, are refused above before the
+            # viewer and the recipes are asked, and take the carried label off
+            # all the same.
+            never_green = self._carried_label_never_green(bound, payload, number, proposal, view.get("diff") if on else None)
+        # Where labels are the broker's alone, the `on` label a proposal carries
+        # is the mark an earlier judgement left, and its status is taken back
+        # without a status read, as `proposal_risk_label` does. Only a proposal
+        # a read showed was never made green here has its head read instead. A
+        # failed read of who owns it or of its diff showed nothing: the label
+        # comes off all the same, and a spare `pending` costs less than a green
+        # status left on a refused proposal.
+        carried_green = on_label_carried and not never_green
         after: dict[str, Any] | None = None
         added = False
         if want is not None and want not in carried:
@@ -6024,6 +6039,69 @@ class VcsBroker:
             )
             return False
 
+    def _carries_brokers_on_label(self, bound: Binding, carried: Iterable[str]) -> bool:
+        """Whether `carried` holds the `on` label on a forge where labels are the broker's alone.
+
+        There the label is the mark an earlier judgement left, and a judgement
+        that refuses takes it off. The green status it came with is then set
+        back without a status read: a read that fails would leave the head
+        green with no label to say so.
+        """
+        if not self._risk_label_gate(bound)[0]:
+            return False
+        on_label = automerge_eligibility.AUTOMERGE_LABEL.casefold()
+        return any(str(label).casefold() == on_label for label in carried)
+
+    @staticmethod
+    def _own_proposal_of_this_repo(bound: Binding, proposal: Mapping[str, Any], viewer: str) -> bool:
+        """Whether `proposal` is `viewer`'s own and its head is in this repository: the only kind granted a green status.
+
+        `viewer` is the answer of a read that succeeded; "" is a credential
+        that cannot say who it is, which owns nothing.
+        """
+        if not viewer or _login_key(str(proposal.get("author") or "")) != _login_key(viewer):
+            return False
+        source_repo = str(proposal.get("sourceRepo") or "")
+        return bool(source_repo) and source_repo.casefold() == bound.repo.casefold()
+
+    def _surely_a_recipes_fix(
+        self, bound: Binding, payload: dict[str, Any], number: int, proposal: dict[str, Any], diff: Any = None
+    ) -> bool:
+        """Whether a read answered that `proposal` is a registered recipe's fix.
+
+        `diff` is the proposal's diff, or None to read it. False when it is
+        none, and when a read fails: unread is not an answer.
+        """
+        try:
+            if diff is None:
+                diff = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}).get("diff")
+            return self._is_recognized_recipe_proposal(bound, payload, proposal, diff)
+        except Exception as exc:  # noqa: BLE001 -- unread is not an answer
+            LOGGER.info(
+                "auto-merge take-back: recipe check failed repo=%s number=%s type=%s: %s",
+                bound.repo, number, type(exc).__name__, str(exc)[:_MAX_DM_LOG_CHARS],
+            )
+            return False
+
+    def _carried_label_never_green(
+        self, bound: Binding, payload: dict[str, Any], number: int, proposal: dict[str, Any], diff: Any = None
+    ) -> bool:
+        """Whether a read answered that this credential never made `proposal` green.
+
+        True for someone else's proposal, one whose head is in another
+        repository, and a recipe's fix. False when a read fails: the caller
+        then takes the status back without reading it.
+        """
+        try:
+            if not self._own_proposal_of_this_repo(bound, proposal, self._viewer(bound)):
+                return True
+        except Exception as exc:  # noqa: BLE001 -- unread is not an answer
+            LOGGER.info(
+                "auto-merge take-back: viewer read failed repo=%s number=%s type=%s: %s",
+                bound.repo, number, type(exc).__name__, str(exc)[:_MAX_DM_LOG_CHARS],
+            )
+        return self._surely_a_recipes_fix(bound, payload, number, proposal, diff)
+
     def _take_back_green_automerge_status(self, bound: Binding, number: int, head_rev: str, reason: str) -> bool:
         """Post `pending` over a green auto-merge status on `head_rev`; True when posted.
 
@@ -6096,7 +6174,7 @@ class VcsBroker:
                 LOGGER.info("risk label: base lookup failed repo=%s: %s", bound.repo, str(exc)[:300])
                 base = ""
         if not base or proposal.get("target") != base:
-            return False, f"the proposal does not target the repository's base branch ({base or 'unknown'})", base
+            return False, f"{OFF_BASE_BRANCH_REASON_PREFIX} ({base or 'unknown'})", base
         return True, "", base
 
     def _risk_proposal_gate(
@@ -6357,10 +6435,7 @@ class VcsBroker:
                     # left on this head, label or no label: a status-only forge
                     # carries none, and the practice step may have removed it.
                     or eval_reason == DRAFT_MODE_AUTOMERGE_REASON
-                    or any(
-                        lbl.casefold() == automerge_eligibility.AUTOMERGE_LABEL.casefold()
-                        for lbl in carried_auto
-                    )
+                    or self._carries_brokers_on_label(bound, carried_auto)
                     # No label says a green status is on this head where the
                     # forge carries none or an earlier judgement took it off,
                     # so the status is read, last: what holds above needs no read.
@@ -6375,13 +6450,23 @@ class VcsBroker:
                     else AUTOMERGE_SWITCH_NOT_ON_REASON.format(switch=switch)
                 )
                 self._post_automerge_pending(bound, number, head_rev, held_reason)
-        elif not prov_ok and base and proposal.get("target") != base and not transient_mismatch:
-            # An open proposal retargeted off the base branch is refused before
-            # its rules are read and grants no merge either, so a green status
-            # an earlier judgement left on its head is taken back. A refusal
-            # carries `base` only once the proposal was found open and the base
-            # branch was read: a failed lookup takes nothing back.
-            self._take_back_green_automerge_status(bound, number, head_rev, prov_reason)
+        elif not prov_ok and not transient_mismatch and prov_reason.startswith(OFF_BASE_BRANCH_REASON_PREFIX):
+            # This credential's own open proposal, refused for its base branch
+            # before its rules are read, grants no merge either, so a green
+            # status an earlier judgement left on its head is taken back.
+            if self._carries_brokers_on_label(bound, carried_auto) and not self._surely_a_recipes_fix(
+                bound, payload, number, proposal
+            ):
+                # The carried label comes off below, so its status is not left
+                # to a read that can fail, whether the proposal was retargeted
+                # or the base branch could not be read. A recipe's fix carries
+                # the label and no status, so its head is read, below.
+                self._post_automerge_pending(bound, number, head_rev, prov_reason)
+            elif base and proposal.get("target") != base:
+                # No label says a green status is there, so the head is read. A
+                # refusal carries `base` only once the base branch was read: a
+                # failed lookup takes nothing back.
+                self._take_back_green_automerge_status(bound, number, head_rev, prov_reason)
 
         if not prov_ok:
             want_risk_apply: str | None = None
