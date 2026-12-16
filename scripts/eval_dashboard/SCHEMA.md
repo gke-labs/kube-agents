@@ -223,12 +223,23 @@ layout and are collected from the moment they start running.
 from the report: […]`, `… absent from <surface>: […]`), with the quoted
       check slugs in a ledger surface. A case can expect storm wording, which
       is not a storm. Everything else stays, so a reply relaying a model's 429,
-      quoted by a verifier, still counts. Other verifiers' expectation wording is not covered.
+      quoted by a verifier, still counts. When the bench marks what a case
+      wrote, the storm read first replaces the rep's `case_spans` (below) with a
+      word no storm pattern matches; the label parsing stays for reps recorded
+      before the marks, and for a re-grade of an old run.
     - `reason` — the free text after the first space-padded `--` separator
       (later separators belong to the reason — fail reasons contain the
       delimiter themselves), with the trailing `[OutcomeScore=…]` metrics
-      dump stripped, truncated to 300 chars. `null` for passing reps and
-      when nothing remains.
+      dump stripped and the case-span marks (`⟦` … `⟧`) taken out, truncated
+      to 300 chars. `null` for passing reps and when nothing remains.
+    - `case_spans` — **optional, additive**: `[[start, end], …]`, half-open
+      character offsets into `reason` of the parts the case wrote, which the
+      bench marks between `⟦` and `⟧` in the build-log line. A mark with no
+      close (a trim cut it) runs to the end; a mark that encloses nothing stays
+      in `reason` as it is; spans past the 300-char cut are clipped or dropped.
+      Absent when no span remains: every rep recorded before the marks, a pass,
+      and a reason whose marks enclose nothing or fall past the cut. Readers
+      that only show the reason ignore it.
     - `excerpt` — **optional, additive**: the agent's own words — the text
       of the `rep N report: <text>` line `bench-gate case` prints under the
       grading line of a repetition that did not pass, after its timing,
@@ -1793,7 +1804,8 @@ text; `checks errored rather than ran: […]` for a rung-2 block), cut at the
 (`build_id`, `pr`, `started`, `finished`, `result`, `duration_s`, `tier`
 when the run carries one, the how-it-ended fields — `has_build_log`, the
 `pod_*` trio, `merge_conflict`, `eval_verdict` — when the source had them,
-and per task `name`, `result`, `reps[].result` and `reps[].reason`); its
+and per task `name`, `result`, `reps[].result`, `reps[].reason` and
+`reps[].case_spans` when present); its
 `trimmed.source` says the file is synthetic. Six of its zero-task runs carry
 `result: "failure"` in lowercase, as Prow wrote them on 2026-09-05 — the one
 departure from the `result` vocabulary above seen in the wild, so consumers

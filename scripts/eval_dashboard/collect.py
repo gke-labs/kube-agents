@@ -221,11 +221,13 @@ from datetime import datetime, timedelta, timezone
 
 try:
     from . import links, nightly, tiers
+    from .storm_text import clip_spans, split_marks
 except ImportError:  # run as a script: python3 scripts/eval_dashboard/collect.py
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     import links
     import nightly
     import tiers
+    from storm_text import clip_spans, split_marks
 try:
     import eval_rosters
 except ImportError:  # run as a script: scripts/ is not on sys.path yet
@@ -725,11 +727,18 @@ def _rep_from_match(m: re.Match) -> dict:
         # even if the verdict token in front of it ever changes.
         result = "infra"
     reason = None
+    spans: list[list[int]] = []
     if result != "pass":
-        # The text after the first ` -- `, scores tail stripped, capped. A
-        # pass needs no reason and dropping it keeps data.json lean.
-        reason = _REP_SCORES_TAIL.sub("", rest).strip()[:REP_REASON_MAX_CHARS] or None
-    return {"n": int(m.group("n")), "result": result, "reason": reason}
+        # The text after the first ` -- `, scores tail stripped, the case-span
+        # marks read off into spans (#9885), capped. A pass needs no reason and
+        # dropping it keeps data.json lean.
+        text, spans = split_marks(_REP_SCORES_TAIL.sub("", rest).strip())
+        reason = text[:REP_REASON_MAX_CHARS] or None
+        spans = clip_spans(spans, len(reason or ""))
+    rep = {"n": int(m.group("n")), "result": result, "reason": reason}
+    if spans:
+        rep["case_spans"] = spans
+    return rep
 
 
 def _attach_excerpt(task: dict, n: int, text: str) -> None:

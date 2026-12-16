@@ -30,9 +30,10 @@ STORED_IDS_NOTE_RE = re.compile(r" \((?:its finding ids: [^)]*|its document hold
 # (`rate-limit-per-minute`, a check named `apiserver-429-rate-limit`), which is not
 # a storm (#9554). Nothing else is dropped: what a verifier echoes of the agent's own
 # output stays, so a reply that relays a model's 429 still reads as one. Other verifiers
-# that quote a case's expectations under other wording (stored-report id phrases,
-# worker-command patterns, the scorer's not-applicable check list) aren't covered
-# here; #9885 has the scorer mark those spans instead. A
+# that quote a case's expectations under other wording mark them instead
+# (`case_spans` below; SCHEMA.md lists which producers mark); this parsing stays
+# for reasons written before the marks, and for a re-grade of an old run, whose
+# verifier text is stored unmarked. A
 # literal a trim cut off runs to the end. One that is closed but doesn't parse is
 # left in, so the storm stays visible, and EXPECTATION_PARSE_FAILURES counts it.
 GRADED_REASON_RE = re.compile(r"^VerificationCorrectness=\S+ \(floor [^)]*\) -- ")
@@ -49,6 +50,72 @@ EXPECTATION_LABELS = (
     "none of the alternative patterns matched",
 )
 EXPECTATION_PARSE_FAILURES = {"count": 0}
+
+# The marks the bench puts around what a case wrote in a reason (#9885; the
+# bench's verifiers and scorer write them). The collector reads them off the
+# build log into `case_spans` (split_marks) and drops them from the reason it keeps.
+# The bench's own tests hold its two characters to these.
+CASE_SPAN_OPEN = "\u27e6"
+CASE_SPAN_CLOSE = "\u27e7"
+# What a dropped span becomes in the text the storm wording is read in. It is a
+# word, so text on either side never joins into a pattern (`rate.?limit` allows one
+# character between its words), and it reads as a check name (CHECK_NAME_RE), so a
+# marked name at a clause's start still lets the label parsing find the unmarked
+# list after it (a re-grade of an old run marks the names and not the stored lists).
+DROPPED_SPAN = "case-text"
+
+
+def split_marks(text: str) -> tuple[str, list[list[int]]]:
+    """`text` without the case-span marks, and the [start, end) spans the marks
+    enclosed, on the text without them. A mark opens at an OPEN and closes at the
+    first CLOSE after it; one with no CLOSE (a trim cut it) runs to the end. Only a
+    mark that encloses text is taken out: a CLOSE with no OPEN before it, and an OPEN
+    closed at once, stay in the text as they are, so taking a mark out never joins the
+    text on either side of it into storm wording (`http\u27e7 429` stays apart). An OPEN
+    inside a span is part of the span. So an agent's text that a verifier echoes can
+    only hide more of the reason from the storm read, never less, and never make it read
+    as more."""
+    out: list[str] = []
+    spans: list[list[int]] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == CASE_SPAN_OPEN:
+            close = text.find(CASE_SPAN_CLOSE, i + 1)
+            inner = text[i + 1 :] if close == -1 else text[i + 1 : close]
+            inner = inner.replace(CASE_SPAN_OPEN, "")
+            if inner:
+                at = len("".join(out))
+                out.append(inner)
+                spans.append([at, at + len(inner)])
+                i = n if close == -1 else close + 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out), spans
+
+
+def clip_spans(spans: list[list[int]] | None, limit: int) -> list[list[int]]:
+    """The spans that fall inside the first `limit` characters, cut at it."""
+    return [[a, min(b, limit)] for a, b in spans or [] if a < limit]
+
+
+def drop_spans(text: str, spans: list[list[int]] | None) -> str:
+    """`text` with each case span replaced by DROPPED_SPAN. A span that does not
+    fit the text (a record edited by hand, or cut without its spans) is cut at its end."""
+    for a, b in sorted(_valid_spans(spans, len(text)), reverse=True):
+        text = text[:a] + DROPPED_SPAN + text[b:]
+    return text
+
+
+def _valid_spans(spans, length: int) -> list[tuple[int, int]]:
+    valid = []
+    for span in spans or []:
+        if isinstance(span, (list, tuple)) and len(span) == 2 and all(isinstance(v, int) and not isinstance(v, bool) for v in span):
+            a, b = max(0, span[0]), min(length, span[1])
+            if a < b:
+                valid.append((a, b))
+    return valid
 
 
 def _literal_end(text: str, start: int) -> int | None:
@@ -157,7 +224,13 @@ def _drop_expectations(text: str, detail: int) -> str:
     return text
 
 
-def storm_text(reason: str) -> str:
-    text = STORED_IDS_NOTE_RE.sub("", reason)
+def storm_text(reason: str, case_spans: list[list[int]] | None = None) -> str:
+    """The reason the storm wording is read in: each span a producer marked as a case's
+    (`case_spans`, #9885) replaced by DROPPED_SPAN, a word no storm pattern matches;
+    then, for what older producers wrote unmarked, without the expectation lists and
+    check names the label parsing finds, and without a stored-report miss's id note. So a
+    reason that reads as a storm without the spans can stop reading as one, and never the
+    reverse."""
+    text = STORED_IDS_NOTE_RE.sub("", drop_spans(reason, case_spans))
     graded = GRADED_REASON_RE.match(text)
     return _drop_expectations(text, graded.end()) if graded else text

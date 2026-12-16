@@ -3980,5 +3980,26 @@ class StormFromHarnessTextTest(unittest.TestCase):
         self.assertEqual(self.kind(harness), "storm")
 
 
+
+class CaseSpanTest(unittest.TestCase):
+    """The adjudicator reads the case spans the collector recorded, as the run page does (#9885)."""
+
+    GRADED = "VerificationCorrectness=0.5 (floor 1.0) -- "
+
+    def test_a_marked_storm_worded_expectation_is_a_fail_and_the_agents_storm_still_a_storm(self):
+        case = f"{self.GRADED}cap: required phrases absent from the report: ['http 429 seen']"
+        spans = [[len(self.GRADED), len(self.GRADED) + 3], [len(case) - len("['http 429 seen']"), len(case)]]
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": case, "case_spans": spans}), "fail")
+        agent = f"{self.GRADED}reply: the gateway would post the reply: 'http 429'"
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": agent, "case_spans": [[len(self.GRADED), len(self.GRADED) + 5]]}), "storm")
+
+    def test_a_trimmed_fixture_keeps_the_spans_inside_its_cut(self):
+        reason = "x" * 120 + "['rate-limit']"
+        rep = health._trimmed_rep({"result": "fail", "reason": reason, "case_spans": [[0, 3], [120, len(reason)], [200, 210]]})
+        self.assertEqual(rep["reason"], reason[: health.TRIM_REASON_CHARS])
+        self.assertEqual(rep["case_spans"], [[0, 3], [120, health.TRIM_REASON_CHARS]])
+        self.assertNotIn("case_spans", health._trimmed_rep({"result": "fail", "reason": "plain"}))
+
+
 if __name__ == "__main__":
     unittest.main()

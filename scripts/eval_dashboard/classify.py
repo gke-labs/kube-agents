@@ -484,7 +484,7 @@ def rep_kind(rep: dict) -> str:
         return REP_STORM
     if RUNG_2_ERRORED_PHRASE in reason:
         return REP_FAIL
-    if STORM_REASON_RE.search(storm_text(reason)):
+    if STORM_REASON_RE.search(storm_text(reason, rep.get("case_spans"))):
         return REP_STORM
     return REP_FAIL
 
