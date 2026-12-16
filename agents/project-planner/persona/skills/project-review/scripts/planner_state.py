@@ -804,7 +804,7 @@ class Git:
 
 def linked_on_the_way(git: Git, path: str) -> bool | None:
     """Whether any directory on ``path``'s way, or ``path`` itself, is a link (None: git couldn't say).
-    The curator follows a link that stays in the clone; the review doesn't, so such a path is uncertain."""
+    The curator reads a broker snapshot, whose unpack drops every link, so a path behind one holds nothing."""
     parts = path.split("/")
     for i in range(1, len(parts) + 1):
         mode = git.mode("/".join(parts[:i]))
@@ -823,14 +823,18 @@ def record_roots(git: Git) -> tuple[list[str], bool]:
     couldn't be told for sure."""
     intent_path = ".kube-agents/intent.yaml"
     linked = linked_on_the_way(git, intent_path)
-    if linked is not False:
+    if linked is None:
         return ["knowledge"], True
+    if linked:
+        return ["knowledge"], False  # the snapshot drops it
     found = git.entry(intent_path)
     if found is None:
         return ["knowledge"], True
     mode, size = found
-    if mode in FILE_MODES and (size is None or size > RECORD_FILE_MAX_BYTES):
+    if mode in FILE_MODES and size is None:
         return ["knowledge"], True
+    if mode in FILE_MODES and size > RECORD_FILE_MAX_BYTES:
+        return ["knowledge"], False  # the snapshot drops it
     text = git.read(intent_path) if mode in FILE_MODES else None
     if mode in FILE_MODES and text is None:
         return ["knowledge"], True
@@ -890,27 +894,29 @@ def plan_folders(roots: list[str]) -> list[str]:
 
 def plan_files(git: Git) -> tuple[list[str], int]:
     """The plan files the curator reads, at most PLAN_FILES_MAX of them, and how
-    many the review left out: past a bound, behind a link, or unreadable."""
+    many the review left out: past the file count, or unreadable. A link or a file over 4 MiB holds
+    nothing: the snapshot drops it."""
     roots, uncertain = record_roots(git)
     found, left_out = [], int(uncertain)
     for folder in plan_folders(roots):
         linked = linked_on_the_way(git, folder)
-        if linked is not False:
+        if linked is None:
             left_out += 1
             continue
-        if git.entry(folder) == ("", None):
-            continue  # no such folder: nothing to list
+        if linked or git.entry(folder) == ("", None):
+            continue  # no such folder in the snapshot: nothing to list
         listed = git.files(folder)
         if listed is None:
             left_out += 1
             continue
-        files, links = listed
-        left_out += links
+        files, _links = listed
         for path, size in files:
             name = path.rsplit("/", 1)[-1]
             if not name.endswith(".md") or name.lower() in SKIP_RECORD_FILES or path in found:
                 continue
-            if size > RECORD_FILE_MAX_BYTES or len(found) >= PLAN_FILES_MAX:
+            if size > RECORD_FILE_MAX_BYTES:
+                continue  # the snapshot drops it
+            if len(found) >= PLAN_FILES_MAX:
                 left_out += 1
                 continue
             found.append(path)
@@ -1360,8 +1366,7 @@ def plan_results(repo: Path | None, managed: list[str], forge: Forge, rev: str =
             "unknown": sorted({ref for result, ref in items if result == GATE_UNKNOWN}),
         }
     if left_out:
-        _log(f"{left_out} plan files or folders past the bounds ({PLAN_FILES_MAX} files, {RECORD_FILE_MAX_BYTES} bytes each),"
-             " behind a link, or unreadable were not read")
+        _log(f"{left_out} plan files or folders past the bound of {PLAN_FILES_MAX} files, or unreadable, were not read")
     # Two files claiming one id: the review can't tell which the curator kept, so it reports neither.
     return {plan_id: result for plan_id, result in found.items() if seen[plan_id] == 1}
 

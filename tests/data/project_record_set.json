@@ -189,6 +189,21 @@
       "indexed": {}
     },
     {
+      "name": "an intent.yaml behind a link is dropped, so the root is knowledge",
+      "files": {
+        "intent-real.yaml": "paths: [records]\n",
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "links": {
+        ".kube-agents/intent.yaml": "../intent-real.yaml"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      }
+    },
+    {
       "name": "an intent root that is an external folder is read once",
       "intent": "paths: [docs/decisions]\n",
       "files": {

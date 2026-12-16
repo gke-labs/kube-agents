@@ -376,7 +376,7 @@ class TheOpenPhaseAndItsGate(PlanCase):
 class WhatTheCloneHolds(PlanCase):
     """Nothing in the clone can stop the run, and nothing unread reads as met."""
 
-    def test_a_linked_plan_file_or_folder_is_not_read(self):
+    def test_a_linked_plan_file_or_folder_holds_no_plan_as_the_snapshot_drops_it(self):
         outside = Path(self._tmp.name) / "outside"
         outside.mkdir()
         (outside / "PLN-2026-014.md").write_text(plan_text(), encoding="utf-8")
@@ -391,9 +391,9 @@ class WhatTheCloneHolds(PlanCase):
                 err = io.StringIO()
                 with redirect_stderr(err):
                     self.assertEqual(self.results(), {})
-                self.assertIn("behind a link", err.getvalue())
+                self.assertNotIn("plan files or folders", err.getvalue())
 
-    def test_a_linked_or_oversized_intent_file_is_logged(self):
+    def test_a_linked_or_oversized_intent_file_reads_as_knowledge_as_the_snapshot_drops_it(self):
         for name, setup in (("link", lambda r: (r / ".kube-agents").mkdir() or (r / ".kube-agents" / "intent.yaml").symlink_to("../x")),
                             ("big", lambda r: (r / ".kube-agents").mkdir() or (r / ".kube-agents" / "intent.yaml").write_text(
                                 "paths:\n- knowledge\n" + "#" * 600))):
@@ -407,7 +407,8 @@ class WhatTheCloneHolds(PlanCase):
                 err = io.StringIO()
                 with mock.patch.object(ps, "RECORD_FILE_MAX_BYTES", 600 if name == "big" else ps.RECORD_FILE_MAX_BYTES), redirect_stderr(err):
                     self.assertEqual(list(self.results(forge=FakeForge(BOTH_DONE))), ["PLN-2026-014"])
-                self.assertIn("1 plan files or folders", err.getvalue())
+                self.assertNotIn("plan files or folders", err.getvalue())
+                self.assertEqual(ps.record_roots(ps.Git(self.repo.root)), (["knowledge"], False))
 
     def test_an_oversized_intent_file_is_never_read(self):
         self.repo.commit({".kube-agents/intent.yaml": "paths:\n- knowledge\n" + "#" * 600, PLAN_PATH: plan_text(PR_ONLY)},
@@ -493,7 +494,7 @@ class WhatTheCloneHolds(PlanCase):
         err = io.StringIO()
         with mock.patch.object(ps, "PLAN_FILES_MAX", 1), mock.patch.object(ps, "RECORD_FILE_MAX_BYTES", 700), redirect_stderr(err):
             self.assertEqual(sorted(self.results()), ["PLN-2026-001"])
-        self.assertIn("2 plan files or folders past the bounds", err.getvalue())
+        self.assertIn("1 plan files or folders past the bound of 1 files", err.getvalue())
 
     def test_a_listing_or_read_git_couldnt_make_is_logged(self):
         self.repo.commit({PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
@@ -535,12 +536,12 @@ class WhatTheCloneHolds(PlanCase):
 
 
 class TheRunIsBounded(PlanCase):
-    def test_a_plan_file_past_the_size_bound_is_skipped(self):
+    def test_a_plan_file_the_snapshot_drops_for_size_is_skipped(self):
         self.repo.commit({PLAN_PATH: plan_text(PR_ONLY) + "x" * 2000}, NOW - timedelta(days=8))
         err = io.StringIO()
         with mock.patch.object(ps, "RECORD_FILE_MAX_BYTES", 1500), redirect_stderr(err):
             self.assertEqual(self.results(forge=FakeForge(BOTH_DONE)), {})
-        self.assertIn("1 plan files or folders", err.getvalue())
+        self.assertNotIn("plan files or folders", err.getvalue())
 
     def test_the_budget_running_out_mid_read_stops_the_reads_without_a_crash(self):
         self.repo.commit({"knowledge/plan/PLN-2026-001.md": plan_text(PR_ONLY, plan_id="PLN-2026-001"),
