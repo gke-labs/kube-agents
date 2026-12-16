@@ -87,6 +87,7 @@ class CiDeployMaxTokensTest(unittest.TestCase):
                 self.assertEqual(len(fatal), 1, proc.stderr)
                 self.assertLessEqual(len(fatal[0]), _FATAL_LINE_MAX_CHARS)
                 self.assertIn("EVAL_MAX_TOKENS", fatal[0])
+                self.assertNotIn(max_tokens.strip(), fatal[0])
 
 
 if __name__ == "__main__":
