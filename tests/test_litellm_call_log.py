@@ -163,6 +163,95 @@ class CallLogLineTest(unittest.TestCase):
         with redirect_stderr(Broken()):
             asyncio.run(self.mod.proxy_handler_instance.async_log_success_event(_kwargs(), _Response("stop"), None, None))
 
+    def test_a_streamed_call_where_client_disconnects_mid_stream_logs_cancelled(self):
+        start = dt.datetime(2026, 12, 15, 9, 29, 43, tzinfo=dt.timezone.utc)
+        first_chunk = dt.datetime(2026, 12, 15, 9, 29, 47, tzinfo=dt.timezone.utc)
+        kwargs = _kwargs(start_time=start, completion_start_time=first_chunk)
+
+        async def _run():
+            async def mock_stream():
+                yield {"choices": [{"delta": {"content": "hello"}}]}
+                yield {"choices": [{"delta": {"content": " world"}}]}
+
+            gen = self.mod.proxy_handler_instance.async_post_call_streaming_iterator_hook(None, mock_stream(), kwargs)
+            first = await gen.__anext__()
+            self.assertEqual({"choices": [{"delta": {"content": "hello"}}]}, first)
+            await gen.aclose()
+
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            asyncio.run(_run())
+
+        lines = [json.loads(line) for line in buf.getvalue().splitlines()]
+        self.assert_clean(lines)
+        (line,) = lines
+        self.assertEqual("litellm call finished", line["msg"])
+        self.assertEqual("9da8bda6-85a0-4b7e-b4f3-7ee2bc11bc0a", line["callId"])
+        self.assertEqual("cancelled", line["status"])
+        self.assertTrue(line["stream"])
+        self.assertIn("startMs", line)
+        self.assertIn("endMs", line)
+        self.assertIn("totalMs", line)
+        self.assertIn("firstChunkMs", line)
+        self.assertNotIn("finishReason", line)
+        self.assertNotIn("error", line)
+        self.assertNotIn("model", line)
+
+    def test_a_streamed_call_where_client_disconnects_before_first_chunk(self):
+        start = dt.datetime(2026, 12, 15, 9, 29, 43, tzinfo=dt.timezone.utc)
+        kwargs = _kwargs(start_time=start)
+        kwargs.pop("completion_start_time", None)
+
+        async def _run():
+            async def mock_stalled_stream():
+                await asyncio.sleep(5)
+                yield {"choices": [{"delta": {"content": "never reached"}}]}
+
+            gen = self.mod.proxy_handler_instance.async_post_call_streaming_iterator_hook(None, mock_stalled_stream(), kwargs)
+            task = asyncio.create_task(gen.__anext__())
+            await asyncio.sleep(0.01)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            await gen.aclose()
+
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            asyncio.run(_run())
+
+        lines = [json.loads(line) for line in buf.getvalue().splitlines()]
+        self.assert_clean(lines)
+        (line,) = lines
+        self.assertEqual("litellm call finished", line["msg"])
+        self.assertEqual("cancelled", line["status"])
+        self.assertNotIn("firstChunkMs", line)
+        self.assertIn("startMs", line)
+        self.assertIn("endMs", line)
+        self.assertIn("totalMs", line)
+
+    def test_a_stream_that_completes_normally_does_not_log_cancelled_from_iterator_hook(self):
+        kwargs = _kwargs()
+
+        async def _run():
+            async def mock_stream():
+                yield {"choices": [{"delta": {"content": "chunk"}}]}
+
+            gen = self.mod.proxy_handler_instance.async_post_call_streaming_iterator_hook(None, mock_stream(), kwargs)
+            items = []
+            async for item in gen:
+                items.append(item)
+            await gen.aclose()
+            return items
+
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            items = asyncio.run(_run())
+
+        self.assertEqual([{"choices": [{"delta": {"content": "chunk"}}]}], items)
+        self.assertEqual("", buf.getvalue())
+
 
 @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
 class CallLogRenderTest(unittest.TestCase):

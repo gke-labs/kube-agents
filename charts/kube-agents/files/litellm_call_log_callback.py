@@ -9,11 +9,13 @@ can be found here and its two ends compared:
 - `litellm call started` for each attempt LiteLLM prepares, its time as
   `upstreamMs`: one per attempt, so a retried call has more than one, and a
   request the gateway refuses before sending it has one too (then a failure);
-- `litellm call finished` when a call ends, with whether it succeeded, when it
-  started (`startMs`), when its first chunk came (`firstChunkMs`, left out
-  where LiteLLM only records it at the end, as on the Gemini-native streaming
-  route), when it ended, and the finish reason its answer carried. A streamed
-  call that never ends upstream has `started` lines and no `finished` line.
+- `litellm call finished` when a call ends, with whether it succeeded,
+  failed, or was cancelled (a client disconnect mid-stream), when it started
+  (`startMs`), when its first chunk came (`firstChunkMs`, left out where LiteLLM
+  only records it at the end, as on the Gemini-native streaming route, or where
+  the client disconnected before the first chunk), when it ended (`endMs`),
+  and the finish reason its answer carried. A streamed call that never ends
+  upstream has `started` lines and no `finished` line.
 
 Each line carries the call ID, whether the call streamed, timings, a status,
 the finish reason (an enum word) and, for a failure, the exception's class
@@ -32,6 +34,7 @@ can't build is dropped rather than breaking inference.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import re
@@ -80,6 +83,12 @@ def build_line(msg: str, kwargs: Any, response_obj: Any = None, start_time: Any 
     """The line for one event, or None when the call has no usable ID."""
     kwargs = kwargs if isinstance(kwargs, dict) else {}
     call_id = _str(kwargs.get("litellm_call_id"), _CALL_ID)
+    if not call_id and "litellm_call_id" not in kwargs:
+        call_id = (
+            _str((kwargs.get("litellm_params") or {}).get("metadata", {}).get("litellm_call_id"), _CALL_ID)
+            or _str((kwargs.get("litellm_params") or {}).get("litellm_call_id"), _CALL_ID)
+            or _str((kwargs.get("metadata") or {}).get("litellm_call_id"), _CALL_ID)
+        )
     if not call_id:
         return None
     line: dict[str, Any] = {"msg": msg, "callId": call_id, "stream": kwargs.get("stream") is True}
@@ -129,6 +138,39 @@ class CallLogger(CustomLogger):
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):  # noqa: ARG002
         _emit(build_line("litellm call finished", kwargs, None, start_time, end_time, "failure"))
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: Any, response: Any, request_data: dict[str, Any]
+    ) -> Any:
+        completed = False
+        first_chunk_time = None
+        logging_obj = request_data.get("litellm_logging_obj") if isinstance(request_data, dict) else None
+        start_time = getattr(logging_obj, "start_time", None) or (
+            request_data.get("start_time") if isinstance(request_data, dict) else None
+        )
+        if start_time is None:
+            start_time = dt.datetime.now(dt.timezone.utc)
+        first_chunk_time = getattr(logging_obj, "completion_start_time", None)
+        try:
+            async for item in response:
+                if first_chunk_time is None:
+                    first_chunk_time = dt.datetime.now(dt.timezone.utc)
+                yield item
+            completed = True
+        except (GeneratorExit, asyncio.CancelledError):
+            end_time = dt.datetime.now(dt.timezone.utc)
+            kwargs = dict(request_data) if isinstance(request_data, dict) else {}
+            kwargs.setdefault("stream", True)
+            if first_chunk_time is not None and "completion_start_time" not in kwargs:
+                kwargs["completion_start_time"] = first_chunk_time
+            _emit(build_line(
+                "litellm call finished",
+                kwargs,
+                start_time=start_time,
+                end_time=end_time,
+                status="cancelled",
+            ))
+            raise
 
 
 proxy_handler_instance = CallLogger()
