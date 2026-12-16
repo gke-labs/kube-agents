@@ -224,19 +224,10 @@ _GENERATED_VALUE = re.compile(r"^(\s*LITELLM_MASTER_KEY: ).*$", re.MULTILINE)
 _GENERATED_PLACEHOLDER = r"\1<generated>"
 # The values `_REQUIRED` sets: unsetting one fails the render by design.
 _REQUIRED_KEYS = frozenset(_REQUIRED[i + 1].split("=", 1)[0] for i in range(0, len(_REQUIRED), 2))
-# Off by default, but unset renders differently today. Each is a known gap,
-# not an exemption for new values: the test fails once an entry renders the
-# same unset, so the entry goes when its template is fixed.
-_UNSET_DIFFERS_FROM_OFF = {
-    # operator-deployment.yaml quotes the value into an env var: "false"
-    # when off, "" when unset.
-    "operator.webhooks.enabled": "quoted into the operator's env",
-    # litellm.yaml passes it to ternary, which refuses a nil condition.
-    "litellm.otel": "ternary refuses nil",
-    # platform-agent-cr.yaml reads .Values.telemetry.<field> with no guard,
-    # so a nil telemetry block fails the render.
-    "telemetry": "a nil block fails the render",
-}
+# Values off by default that render differently unset: known gaps, none
+# today. An entry is a recorded gap, not an exemption for a new value: the
+# test fails once an entry renders the same unset, so it goes with its fix.
+_UNSET_DIFFERS_FROM_OFF = {}
 
 
 class DuplicateKeyError(yaml.YAMLError):
@@ -779,6 +770,17 @@ class DefaultRenderTest(unittest.TestCase):
                         "value must render nothing until an install sets it: test it with `if`, not "
                         "by printing it."
                     )
+
+    def test_an_unset_telemetry_value_renders_as_off_with_otel_on(self):
+        # The unset-off check unsets one value on the defaults, where otel is
+        # off; with litellm.otel on, the collector namespace check reads
+        # telemetry too, and toString turns a nil into "<nil>" (#8637).
+        otel = ("--set", "litellm.otel=true")
+        want = _masked(_render(otel))
+        for unset in ("telemetry=null", "telemetry.collectorNamespace=null"):
+            with self.subTest(unset=unset):
+                got = _masked(_render_or_error(otel + ("--set", unset)))
+                self.assertEqual(got, want, f"{unset} with litellm.otel on renders differently: {got[:200]}")
 
     def test_every_known_gap_is_still_a_value(self):
         values = yaml.safe_load(_VALUES_FILE.read_text())
