@@ -9,6 +9,7 @@ import (
 // A usage part round-trips through UsagePart and UsageOf, and a text part
 // with the same bytes is not taken for one.
 func TestUsageRoundTrips(t *testing.T) {
+	t.Parallel()
 	in := Usage{Model: "claude-opus-5-5", InputTokens: 1200, OutputTokens: 80, CostUsd: 0.0123, DurationMs: 4500}
 	p, err := UsagePart(in)
 	if err != nil {
@@ -30,6 +31,7 @@ func TestUsageRoundTrips(t *testing.T) {
 // negative one, or an object that is not one is not usage. A key the reader
 // does not know is tolerated.
 func TestUsageOfRefusesEmptyAndNegative(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []string{
 		`{}`,
 		`{"model":"m"}`,
@@ -53,6 +55,7 @@ func TestUsageOfRefusesEmptyAndNegative(t *testing.T) {
 // UsagePart omits what the producer does not have: a zero cost is not a
 // figure, so a reader never mistakes "unknown" for "free".
 func TestUsagePartOmitsZeroes(t *testing.T) {
+	t.Parallel()
 	p, err := UsagePart(Usage{InputTokens: 10, OutputTokens: 2})
 	if err != nil {
 		t.Fatal(err)
@@ -71,6 +74,7 @@ func TestUsagePartOmitsZeroes(t *testing.T) {
 // A part with no figure at all is refused at the producer, so an empty
 // usage artifact never reaches the bus.
 func TestUsagePartRefusesNoFigures(t *testing.T) {
+	t.Parallel()
 	if _, err := UsagePart(Usage{Model: "m"}); err == nil {
 		t.Fatal("UsagePart accepted a usage with no figure")
 	}
@@ -80,6 +84,7 @@ func TestUsagePartRefusesNoFigures(t *testing.T) {
 // figure and refuses the rest, so a producer drops that field rather than
 // publish a wrapped value or lose the part.
 func TestUsageFigure(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		in   float64
 		want int64
@@ -95,6 +100,7 @@ func TestUsageFigure(t *testing.T) {
 // UsageTotal folds the turns of one task: figures sum, the model is the last
 // one named, and an absent figure stays absent rather than reading as zero.
 func TestUsageTotal(t *testing.T) {
+	t.Parallel()
 	got := UsageTotal([]Usage{
 		{Model: "a", InputTokens: 10, OutputTokens: 1, DurationMs: 100},
 		{Model: "b", InputTokens: 5, OutputTokens: 2, CostUsd: 0.5, DurationMs: 50},

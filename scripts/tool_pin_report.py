@@ -8,20 +8,21 @@ from the source repository at the tag of the version, and the sum of its Go
 module (`GH_MODULE_SUM`, the `h1:` hash of a go.sum line) used by `gh-notices`
 to collect transitive Go notices. helm, yq and tofu have two: a version and
 the sum of their Go module, because the image build downloads and compiles
-each from its Go module. Those four are the tools of the patch. node and
-gcloud (`NODE_VERSION` and `GCLOUD_VERSION` in `deploy/docker/Dockerfile`) and
-kubectl (`KUBECTL_VERSION` in `deploy/sandbox/Dockerfile`) are in the report
-and never in the patch: a person bumps them. The script reads their version
-line only. For each tool, the report shows:
+each from its Go module. Those four are the tools of the patch. node, npm, uv
+and gcloud (`NODE_VERSION`, `NPM_VERSION`, `UV_VERSION` and `GCLOUD_VERSION`
+in `deploy/docker/Dockerfile`) and kubectl (`KUBECTL_VERSION` in
+`deploy/sandbox/Dockerfile`) are in the report and never in the patch: a
+person bumps them. The script reads their version line only. For each tool,
+the report shows:
 
 - the pin;
 - the newest release on the line of the pin that can move now (`3.22.1`
   -> `3.22.2`); the line of a pin is each number but the last. The line of
-  node is its first number, so a release on its line can also have a newer
-  second number (`26.15.0` -> `26.16.0`). The line of gcloud holds no number:
-  its first number moves with each release, so each newer version is on its
-  line. For node, gcloud and kubectl that release shows with the words
-  "by hand";
+  node and of npm is its first number, so a release on its line can also have
+  a newer second number (`26.15.0` -> `26.16.0`). The line of gcloud holds no
+  number: its first number moves with each release, so each newer version is
+  on its line. For node, npm, uv, gcloud and kubectl that release shows with
+  the words "by hand";
 - a newer release on that line that is still in the cooldown (COOLDOWN_DAYS from its
   publish time), with the day on which it leaves the cooldown; with
   `--skip-cooldown` such a release moves, and its row keeps that mark;
@@ -58,8 +59,11 @@ The release list of a tool is `<tool>.json` in `--releases-dir`: a JSON list
 with `tag_name`, `draft`, `prerelease` and `published_at` for each release, the
 names of the release list of the GitHub REST API
 (`repos/<owner>/<repo>/releases`). A step of image-pin-report.yml writes it
-from one GraphQL read. This script calls no GitHub API and gets no credential.
-Its downloads are anonymous.
+from one GraphQL read. A tag counts when it is `v` and a version; the tags of
+uv are the version alone. The list of npm also holds the releases of its
+workspace packages, whose tags do not count, so it reaches fewer releases of
+npm; a pin that the list does not hold shows as "not checked". This script
+calls no GitHub API and gets no credential. Its downloads are anonymous.
 
 gcloud has no release list on GitHub. Its list is `gcloud.packages` in
 `--releases-dir`: the package index, for amd64, of the apt source that the
@@ -73,10 +77,12 @@ kubectl is not in the patch: it has three copies, and a version change needs a
 cost table that a person measures. The report reads the copy of
 `deploy/sandbox/Dockerfile` and not the copies of `deploy/docker/Dockerfile`
 and `a2a/Dockerfile.worker`. node is not in the patch: its line is a major,
-so a move can be a minor release, which a person reads first. gcloud is not
-in the patch: its list has no publish time, so no cooldown guards a move.
-leeway is not in the report. The pins of helm and tofu under `hack/` are also
-not in the report.
+so a move can be a minor release, which a person reads first. npm and uv are
+not in the patch: each pin is a floor, which the build installs only when the
+tool of the base image is older, so a person decides the move. The two sha256
+lines of uv are not read. gcloud is not in the patch: its list has no publish
+time, so no cooldown guards a move. leeway is not in the report. The pins of
+helm and tofu under `hack/` are also not in the report.
 
 `--issues-output FILE` appends the pins that can move to FILE as one line of
 JSON, the step output `issues`: for each tool, each `ARG` line with its old and
@@ -130,8 +136,10 @@ GITHUB_LICENSE_URL = "https://raw.githubusercontent.com/{repo}/v{version}/LICENS
 # the report shows a newer release of it, reads its version line only, downloads
 # nothing for it, and never has it in the patch. `line`, where a tool has it, is
 # the count of numbers that make the line of its pin; without it, the line is
-# each number but the last. A tool with `apt_package` has no `repo`: its release
-# list is the package index of an apt source, which has no publish time.
+# each number but the last. `tag_prefix`, where a tool has it, is what a release
+# tag has before the version; without it, that is TAG_PREFIX. A tool with
+# `apt_package` has no `repo`: its release list is the package index of an apt
+# source, which has no publish time.
 TOOLS = (
     {
         "name": "helm",
@@ -173,6 +181,23 @@ TOOLS = (
         "repo": "nodejs/node",
         "line": 1,
     },
+    # npm follows semantic versioning, so its line is its major, as for node. The pin is a
+    # floor: the build installs it only when the npm of the base image is older.
+    {
+        "name": "npm",
+        "dockerfile": "deploy/docker/Dockerfile",
+        "arg": "NPM",
+        "repo": "npm/cli",
+        "line": 1,
+    },
+    # The release tags of uv are the version alone. The pin is a floor, as for npm.
+    {
+        "name": "uv",
+        "dockerfile": "deploy/docker/Dockerfile",
+        "arg": "UV",
+        "repo": "astral-sh/uv",
+        "tag_prefix": "",
+    },
     # The image build installs gcloud as the apt package `apt_package`, and the release
     # list of this tool is the package index of that apt source, not a list of GitHub: it
     # has no `repo`. The first number of a gcloud version moves with each release, so the
@@ -207,6 +232,10 @@ MODULE_KEY = "module"
 FILE_KEY = "file"
 # The key of a tool that holds the count of numbers of the line of its pin.
 LINE_KEY = "line"
+# The key of a tool that holds what a release tag has before the version, and what
+# that is for a tool without the key.
+TAG_PREFIX_KEY = "tag_prefix"
+TAG_PREFIX = "v"
 # The key of a tool that holds the name of its apt package, and the file of
 # `--releases-dir` that holds the package index of its apt source.
 APT_PACKAGE_KEY = "apt_package"
@@ -241,9 +270,6 @@ COOLDOWN_DAYS = 7
 NUMBER = r"(?:0|[1-9][0-9]*)"
 # A version: numbers with dots, two numbers or more, so that a pin always has a line.
 VERSION_RE = re.compile(rf"{NUMBER}(?:\.{NUMBER})+")
-# The tag of a release that counts: `v` and a version. A tag of another form
-# (`v3.22.0-rc.1`, `helm-3.22.1`, `v3.22.02`) is not compared.
-TAG_RE = re.compile(rf"v(?P<version>{VERSION_RE.pattern})")
 # A sha256 as the Dockerfiles hold it.
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 # The sum of a Go module as a go.sum line and the Dockerfile hold it: the prefix
@@ -290,7 +316,7 @@ PATCH_ARTIFACT = "tool-pin-patch"
 ISSUES_OUTPUT = "issues"
 # The form of the time of the report in that data (UTC).
 ISSUES_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-# The tag of the release of a version, as TAG_RE reads it.
+# The tag of the release of a version of a tool of the patch: TAG_PREFIX and the version.
 RELEASE_TAG = "v{version}"
 # What stands for the arch in the name of a download in the text of an issue.
 ARCH_PLACEHOLDER = "<arch>"
@@ -380,23 +406,24 @@ def version_key(version):
     return tuple(int(number) for number in version.split("."))
 
 
-def load_releases(path):
-    """The releases of the list that count: not a draft, not a prerelease, with a tag `v<version>`.
+def load_releases(path, tag_prefix=TAG_PREFIX):
+    """The releases of the list that count: not a draft, not a prerelease, with a tag that is
+    `tag_prefix` and a version. A tag of another form (`v3.22.0-rc.1`, `helm-3.22.1`,
+    `v3.22.02`) is not compared.
     A file that is not the list of the API raises (a missing file, an error answer, other JSON)."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, list):
         raise ValueError("the file holds no list of releases")
     releases = []
     for item in data:
-        match = TAG_RE.fullmatch(item["tag_name"])
-        if item["draft"] or item["prerelease"] or not match:
+        tag = item["tag_name"]
+        version = tag[len(tag_prefix) :] if tag.startswith(tag_prefix) else ""
+        if item["draft"] or item["prerelease"] or not VERSION_RE.fullmatch(version):
             continue
         # Only a list with no publish time at all (`load_apt_versions`) has no cooldown.
         if not isinstance(item["published_at"], str):
             raise ValueError(f"the release {item['tag_name']} of the list has no publish time")
-        releases.append(
-            {"version": match["version"], "key": version_key(match["version"]), "published_at": item["published_at"]}
-        )
+        releases.append({"version": version, "key": version_key(version), "published_at": item["published_at"]})
     return releases
 
 
@@ -622,7 +649,9 @@ def assess(tool, pin, releases_dir, now, skip_cooldown, fetch):
             index = Path(releases_dir) / APT_INDEX_FILE.format(tool=tool["name"])
             releases = load_apt_versions(index, tool[APT_PACKAGE_KEY])
         else:
-            releases = load_releases(Path(releases_dir) / RELEASES_FILE.format(tool=tool["name"]))
+            releases = load_releases(
+                Path(releases_dir) / RELEASES_FILE.format(tool=tool["name"]), tool.get(TAG_PREFIX_KEY, TAG_PREFIX)
+            )
         version, row["cooling"], row["newer_line"] = choose(pin, releases, now, skip_cooldown, tool.get(LINE_KEY))
     except Exception as err:
         row["not_checked"].append(f"releases: {type(err).__name__}: {err}")

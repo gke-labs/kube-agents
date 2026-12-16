@@ -17,6 +17,7 @@ import (
 // has that mark (docs/designs/profile-namespace-bound.md, "Names for the
 // build").
 func TestTheDispatchConfigLoadsWithTheMarkAndWithAnUnknownMark(t *testing.T) {
+	t.Parallel()
 	const fixtureMark = `"targetShape": "namespace"`
 	raw, err := os.ReadFile(filepath.Join("testdata", "namespace-bound", "dispatch-config-with-the-mark.json"))
 	if err != nil {
