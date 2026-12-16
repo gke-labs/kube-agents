@@ -58,8 +58,13 @@ const (
 	replicatedReplayLaggingCommits = 2
 	replicatedReplayConsumerPoll   = time.Second
 	tasksConsumerPullPrefix        = "$JS.API.CONSUMER.MSG.NEXT.TASKS."
+	missTasksStreamInfoSubject     = "$JS.API.STREAM.INFO.TASKS"
+	missTasksSubjectPrefix         = "a2a.tasks."
+	missTasksProbeSubject          = "a2a.tasks.probe.miss"
+	missProbeWildcard              = "probe.>"
 	missProbePrefix                = "probe.miss."
 	missProbeSubject               = "probe.miss.target"
+	missFillerOnlySubject          = "______"
 	missProbeOtherSubject          = "probe.other.payload"
 	missProbeReply                 = "ok"
 	missProbeHeader                = "X-Probe"
@@ -514,15 +519,38 @@ func TestReplayEventsReadsCommittedEventsOnAReplicatedStream(t *testing.T) {
 			t.Fatalf("the stream holds %d terminal events after recovering from 503, want 1", got)
 		}
 
+		directNC, err := nats.Connect(busURL)
+		if err != nil {
+			t.Fatalf("direct connect: %v", err)
+		}
+		defer directNC.Close()
+		directJS, err := jetstream.New(directNC)
+		if err != nil {
+			t.Fatalf("direct jetstream: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), resendTestWait)
+		defer cancel()
+		stream, err := directJS.Stream(ctx, lib.TasksStream)
+		if err != nil {
+			t.Fatalf("direct stream: %v", err)
+		}
+
 		for _, tc := range []struct {
-			pattern    string
-			withHeader bool
+			pattern         string
+			subject         string
+			subSubject      string
+			withHeader      bool
+			wantReplySubstr string
+			checkStreamMsgs bool
 		}{
-			{pattern: missProbePrefix},
-			{pattern: missProbeSubject},
-			{pattern: missProbePUBPrefix + missProbePrefix},
-			{pattern: missProbePUBPrefix + missProbePrefix, withHeader: true},
-			{pattern: missProbeHPUBPrefix + missProbePrefix, withHeader: true},
+			{pattern: missProbePrefix, subject: missProbeSubject, subSubject: missProbeWildcard},
+			{pattern: missProbeSubject, subject: missProbeSubject, subSubject: missProbeWildcard},
+			{pattern: missProbePUBPrefix + missProbePrefix, subject: missProbeSubject, subSubject: missProbeWildcard},
+			{pattern: missProbePUBPrefix + missProbePrefix, subject: missProbeSubject, subSubject: missProbeWildcard, withHeader: true},
+			{pattern: missProbeHPUBPrefix + missProbePrefix, subject: missProbeSubject, subSubject: missProbeWildcard, withHeader: true},
+			{pattern: missFillerOnlySubject, subject: missFillerOnlySubject, subSubject: missFillerOnlySubject},
+			{pattern: missTasksStreamInfoSubject, subject: missTasksStreamInfoSubject, wantReplySubstr: lib.TasksStream},
+			{pattern: missProbePUBPrefix + missTasksSubjectPrefix, subject: missTasksProbeSubject, withHeader: true, wantReplySubstr: lib.TasksStream, checkStreamMsgs: true},
 		} {
 			func() {
 				p, pURL := startBusProxy(t, busURL)
@@ -532,14 +560,16 @@ func TestReplayEventsReadsCommittedEventsOnAReplicatedStream(t *testing.T) {
 					t.Fatalf("pattern %q connect: %v", tc.pattern, err)
 				}
 				defer nc.Close()
-				sub, err := nc.Subscribe(missProbeSubject, func(m *nats.Msg) {
-					_ = m.Respond([]byte(missProbeReply))
-				})
-				if err != nil {
-					t.Fatalf("pattern %q subscribe: %v", tc.pattern, err)
+				if tc.subSubject != "" {
+					sub, err := nc.Subscribe(tc.subSubject, func(m *nats.Msg) {
+						_ = m.Respond([]byte(missProbeReply))
+					})
+					if err != nil {
+						t.Fatalf("pattern %q subscribe: %v", tc.pattern, err)
+					}
+					defer func() { _ = sub.Unsubscribe() }()
 				}
-				defer func() { _ = sub.Unsubscribe() }()
-				if err := nc.Publish(missProbeOtherSubject, []byte(missProbePUBPrefix+missProbeSubject)); err != nil {
+				if err := nc.Publish(missProbeOtherSubject, []byte(missProbePUBPrefix+tc.subject)); err != nil {
 					t.Fatalf("pattern %q payload publish: %v", tc.pattern, err)
 				}
 				if err := nc.FlushTimeout(resendTestWait); err != nil {
@@ -548,13 +578,21 @@ func TestReplayEventsReadsCommittedEventsOnAReplicatedStream(t *testing.T) {
 				if p.MissedOnce.Load() != 0 {
 					t.Fatalf("pattern %q: non-publish SUB or payload consumed MissedOnce", tc.pattern)
 				}
+				var beforeMsgs uint64
+				if tc.checkStreamMsgs {
+					info, err := stream.Info(ctx)
+					if err != nil {
+						t.Fatalf("pattern %q stream info before miss: %v", tc.pattern, err)
+					}
+					beforeMsgs = info.State.Msgs
+				}
 				sendProbe := func() (*nats.Msg, error) {
 					if tc.withHeader {
-						msg := nats.NewMsg(missProbeSubject)
+						msg := nats.NewMsg(tc.subject)
 						msg.Header.Set(missProbeHeader, missProbeReply)
 						return nc.RequestMsg(msg, resendTestWait)
 					}
-					return nc.Request(missProbeSubject, nil, resendTestWait)
+					return nc.Request(tc.subject, nil, resendTestWait)
 				}
 				if _, err := sendProbe(); !errors.Is(err, nats.ErrNoResponders) {
 					t.Fatalf("pattern %q (hpub=%v) first request: got %v, want %v", tc.pattern, tc.withHeader, err, nats.ErrNoResponders)
@@ -562,12 +600,30 @@ func TestReplayEventsReadsCommittedEventsOnAReplicatedStream(t *testing.T) {
 				if p.MissedOnce.Load() != 1 {
 					t.Fatalf("pattern %q (hpub=%v): MissedOnce=%d after first request, want 1", tc.pattern, tc.withHeader, p.MissedOnce.Load())
 				}
+				if tc.checkStreamMsgs {
+					info, err := stream.Info(ctx)
+					if err != nil {
+						t.Fatalf("pattern %q stream info after miss: %v", tc.pattern, err)
+					}
+					if info.State.Msgs != beforeMsgs {
+						t.Fatalf("pattern %q stored %d stream messages on missed publish, want %d", tc.pattern, info.State.Msgs, beforeMsgs)
+					}
+				}
 				reply, err := sendProbe()
 				if err != nil {
 					t.Fatalf("pattern %q (hpub=%v) second request: %v", tc.pattern, tc.withHeader, err)
 				}
-				if string(reply.Data) != missProbeReply {
+				if tc.wantReplySubstr != "" {
+					if !strings.Contains(string(reply.Data), tc.wantReplySubstr) {
+						t.Fatalf("pattern %q (hpub=%v) second request reply=%q, want substring %q", tc.pattern, tc.withHeader, string(reply.Data), tc.wantReplySubstr)
+					}
+				} else if string(reply.Data) != missProbeReply {
 					t.Fatalf("pattern %q (hpub=%v) second request reply=%q, want %q", tc.pattern, tc.withHeader, string(reply.Data), missProbeReply)
+				}
+				if tc.checkStreamMsgs {
+					if err := stream.Purge(ctx, jetstream.WithPurgeSubject(tc.subject)); err != nil {
+						t.Fatalf("pattern %q purge probe subject: %v", tc.pattern, err)
+					}
 				}
 			}()
 		}
