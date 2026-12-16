@@ -4417,8 +4417,9 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
 
 
 class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
-    """The task keys on the audit record of each broker route that the profile role reaches (#6674).
+    """The task keys on the audit record of five broker routes that the profile role reaches (#6674).
 
+    The sixth route of the role, the Cloud API relay, writes no task keys.
     Real fixture credentials through the real gate, end to end over HTTP. Each
     record of a request is read: the one before the decision, where the route
     writes one, and the verdict. This server has no version control and the

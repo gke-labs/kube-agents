@@ -3,8 +3,8 @@
 > **STATUS: draft for a decision.** Five parts here ship: the adapter's per-tool line, with the
 > task id as its one task key ("The activity of a task"), the log read rule of "Who can read
 > these lines", the dispatcher's task counter ("The dispatcher's metrics port"), the task spans of the gateway and the dispatcher ("Task spans"), and the broker's
-> audit record with the task keys on each broker route that the profile role reaches (the row
-> "Credentialed calls"). This is the telemetry design for the epic
+> audit record with the task keys on five of the six broker routes that the profile role reaches
+> (the row "Credentialed calls"; the record of the Cloud API relay has no task keys). This is the telemetry design for the epic
 > [#6526](https://github.com/gke-labs/kube-agents/issues/6526), for its group
 > [#6674](https://github.com/gke-labs/kube-agents/issues/6674). Each network rule, port and record
 > below needs the decision of the security approver before any code, and the approver confirms
