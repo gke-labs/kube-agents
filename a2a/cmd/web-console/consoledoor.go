@@ -52,10 +52,11 @@ const (
 	consoleFrameKindResult = "result"
 	consoleFrameKindNotify = "notify"
 	// consoleFrameKindRefused and consoleFrameKindNotice end a turn that gets
-	// no result frame: a frame the gateway refused, and its answer to a stop
-	// or a status ask. A gateway names the frame they answer (inReplyTo) once
-	// it marks them (#9982); until then such a turn waits out its
-	// deadline.
+	// no result frame, naming the frame they answer (inReplyTo, #9982): a
+	// frame the gateway refused, with its notice, and one it handled without
+	// a task (a stop, a status ask, a command, a steer), after the notices
+	// that answer it. A gateway older than that marks neither, and such a
+	// turn waits out its deadline.
 	consoleFrameKindRefused = "refused"
 	consoleFrameKindNotice  = "notice"
 )
@@ -187,6 +188,7 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 
 	seen := false
 	cardsTask := ""
+	lastLine := ""
 	for {
 		wait := d.firstFrame
 		if seen {
@@ -232,12 +234,18 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 		case f.Kind == consoleFrameKindRefused && f.InReplyTo == messageID:
 			return "", &consoleDoorRefused{notice: f.Text}
 		case f.Kind == consoleFrameKindNotice && f.InReplyTo == messageID:
-			return f.Text, nil
+			// The turn's answer is the notice the gateway posted before
+			// this frame; one that carries text is its own answer.
+			if f.Text != "" {
+				return f.Text, nil
+			}
+			return lastLine, nil
 		case f.Kind == "" && (f.InReplyTo == "" || f.InReplyTo == messageID):
 			// The conversation's output is mirrored to the newest turn's
 			// subject, so a line naming an earlier turn's frame is not this
 			// turn's progress.
 			if f.Text != "" {
+				lastLine = f.Text
 				status(f.Text)
 			}
 		}

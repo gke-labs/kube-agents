@@ -220,10 +220,17 @@ func TestADoorTurnEndsOnItsRefusalOrNotice(t *testing.T) {
 				{MessageID: "x-0", Kind: "refused", InReplyTo: "someone-elses-frame", Text: "not yours"},
 				{MessageID: "x-1", Kind: "refused", InReplyTo: in.MessageID, Text: "This conversation belongs to someone else."},
 			}
-		default:
+		case "stop":
 			return []consoleOutFrame{
 				{MessageID: "x-2", Kind: "notice", InReplyTo: "someone-elses-frame", Text: "not yours"},
 				{MessageID: "x-3", Kind: "notice", InReplyTo: in.MessageID, Text: "Stopped."},
+			}
+		default:
+			// The gateway's turn end carries no text: the answer is the
+			// notice before it.
+			return []consoleOutFrame{
+				{MessageID: "c-4", Text: "🤷 nothing is running"},
+				{MessageID: "x-4", Kind: "notice", InReplyTo: in.MessageID},
 			}
 		}
 	})
@@ -240,6 +247,10 @@ func TestADoorTurnEndsOnItsRefusalOrNotice(t *testing.T) {
 	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "stop", "", func(string) {}, nil)
 	if err != nil || reply != "Stopped." {
 		t.Fatalf("turn = %q, %v", reply, err)
+	}
+	reply, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "any update?", "", func(string) {}, nil)
+	if err != nil || reply != "🤷 nothing is running" {
+		t.Fatalf("a text-less turn end: turn = %q, %v; want the notice before it", reply, err)
 	}
 }
 
