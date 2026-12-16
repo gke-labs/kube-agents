@@ -1091,6 +1091,24 @@ class DeliveryRegistersFindingsTest(unittest.TestCase):
             ],
         )
 
+    def _two_prods(self, eu_scanned):
+        # Two clusters named prod in one project are one batch in the queue (#5083).
+        clusters = [
+            {"project": "acme", "location": "europe-west1", "cluster": "prod", "scanned_in_full": eu_scanned},
+            {"project": "acme", "location": "us-central1", "cluster": "prod", "scanned_in_full": True},
+        ]
+        self._write(items={**EXTRACTED, inventory_findings.ITEMS_CLUSTERS: clusters})
+        self._run()
+        return self.sent[1][:2]
+
+    def test_a_name_in_two_locations_is_not_marked_complete_while_one_was_not_scanned(self):
+        self.assertEqual(self._two_prods(False), (["api", "web"], None))
+
+    def test_a_name_in_two_locations_is_marked_complete_once_both_were_scanned(self):
+        self.assertEqual(
+            self._two_prods(True), (["api", "web"], {"project": "acme", "cluster": "prod", "complete": True})
+        )
+
     def test_registration_records_that_the_fleet_was_checked(self):
         self._write()
         self._run()

@@ -109,6 +109,23 @@ ITEM_OPTIONAL_STRINGS = ("location", "namespace", "detail", "severity_hint")
 ITEM_OPTIONAL = ITEM_OPTIONAL_STRINGS + ("provider_managed",)
 ITEM_STRINGS = ITEM_REQUIRED + ITEM_OPTIONAL_STRINGS
 
+# The raw file's Coverage table, one row per audited cluster, as
+# bootstrap_handoff.py writes it: the columns read here by their header, and the
+# word a row scanned in full starts with.
+COVERAGE_HEADING_RE = re.compile(r"^#{2,3}[ \t]+Coverage[ \t]*$", re.MULTILINE)
+COVERAGE_CLUSTER = "cluster"
+COVERAGE_PROJECT = "project"
+COVERAGE_LOCATION = "location"
+COVERAGE_SCANNED = "scanned in full"
+COVERAGE_SCANNED_YES = "yes"
+COVERAGE_SEPARATOR_RE = re.compile(r"^:?-+:?$")
+# What bootstrap_handoff.py writes in a cell it has no value for.
+COVERAGE_NO_VALUE = "n/a"
+# `extract`'s list of the clusters the raw file names, one entry per
+# (project, location, cluster), in the items file beside `items`.
+ITEMS_CLUSTERS = "clusters"
+SCANNED_IN_FULL = "scanned_in_full"
+
 SCORE_REQUIRED = ("rubric", "recommendation", "remediation", "verification")
 SCORE_OPTIONAL = ("actionable", "provider_managed", "root_cause")
 
@@ -221,6 +238,105 @@ def _clean_item(raw: dict, lineno: int, errors: list[str]) -> dict | None:
     return item
 
 
+def parse_coverage(text: str) -> list[dict]:
+    """The raw file's Coverage rows as `{project, location, cluster, scanned_in_full}`.
+
+    Empty when the file has no Coverage table or the table lacks a column read
+    here: a raw file typed by hand names its clusters in the findings lines alone.
+    """
+    heading = COVERAGE_HEADING_RE.search(text)
+    if not heading:
+        return []
+    header: list[str] | None = None
+    rows: list[dict] = []
+    for line in text[heading.end():].lstrip("\n").splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            break
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if header is None:
+            header = [cell.lower() for cell in cells]
+            if not {COVERAGE_CLUSTER, COVERAGE_PROJECT, COVERAGE_LOCATION, COVERAGE_SCANNED} <= set(header):
+                return []
+            continue
+        if all(COVERAGE_SEPARATOR_RE.match(cell) for cell in cells) or len(cells) != len(header):
+            continue
+        row = dict(zip(header, cells))
+        rows.append(
+            {
+                "project": row[COVERAGE_PROJECT],
+                "location": row[COVERAGE_LOCATION],
+                "cluster": row[COVERAGE_CLUSTER],
+                SCANNED_IN_FULL: row[COVERAGE_SCANNED].lower().startswith(COVERAGE_SCANNED_YES),
+            }
+        )
+    return rows
+
+
+def cluster_list(items: list[dict], coverage: list[dict]) -> list[dict]:
+    """Every (project, location, cluster) the raw file names, sorted, with whether it was scanned in full.
+
+    The Coverage rows first; a findings line's location the table does not
+    list joins as not scanned in full, since nothing says it was. A cluster
+    with no location (`n/a`, or a line without one) is left out: it cannot be
+    told apart from a same-named cluster elsewhere.
+    """
+    found: dict[tuple[str, str, str], bool] = {}
+    for row in coverage:
+        key = (row["project"], row["location"], row["cluster"])
+        found[key] = found.get(key, True) and row[SCANNED_IN_FULL]
+    for item in items:
+        key = (item["project"], item.get("location", ""), item["cluster"])
+        found.setdefault(key, False)
+    return [
+        {"project": project, "location": location, "cluster": cluster, SCANNED_IN_FULL: scanned}
+        for (project, location, cluster), scanned in sorted(found.items())
+        if location and location != COVERAGE_NO_VALUE
+    ]
+
+
+def same_named(clusters: list[dict]) -> dict[tuple[str, str], list[dict]]:
+    """The (project, cluster) names the list holds in more than one location.
+
+    The findings queue keys a finding and a complete claim by project and
+    cluster, so the clusters under one of these names are one cluster there.
+    """
+    by_name: dict[tuple[str, str], list[dict]] = {}
+    for entry in clusters:
+        by_name.setdefault((entry["project"], entry["cluster"]), []).append(entry)
+    return {name: entries for name, entries in sorted(by_name.items()) if len(entries) > 1}
+
+
+def _and_list(words: list[str]) -> str:
+    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
+
+
+def coverage_notes(clusters: list[dict]) -> list[str]:
+    """One sentence per name held in more than one location, for the reader of the report."""
+    return [
+        f"Project {project} has {len(entries)} clusters named {cluster}, in "
+        f"{_and_list(sorted(entry['location'] for entry in entries))}; their findings may merge until a "
+        "finding's identity carries its location."
+        for (project, cluster), entries in same_named(clusters).items()
+    ]
+
+
+def held_complete_marks(complete: set[str], clusters: list[dict]) -> dict[str, list[str]]:
+    """`complete_clusters` entries not sent: '<project>/<cluster>' -> the locations not scanned in full.
+
+    A name held in several locations is one batch in the queue, and its
+    complete claim lowers every row under the name the batch did not carry;
+    the claim goes only when each location was scanned in full.
+    """
+    held = {}
+    for (project, cluster), entries in same_named(clusters).items():
+        where = f"{project}/{cluster}"
+        partial = [entry["location"] for entry in entries if not entry[SCANNED_IN_FULL]]
+        if where in complete and partial:
+            held[where] = partial
+    return held
+
+
 def describe_items(items: list[dict]) -> str:
     lines = []
     for item in items:
@@ -238,13 +354,16 @@ def cmd_extract(args: argparse.Namespace) -> int:
         raise Failure(EXIT_NO_BLOCK, [f"cannot read {raw_path}: {exc}"]) from None
 
     items = parse_block(text)
-    payload = {"raw": str(raw_path), "total": len(items), "items": items}
+    clusters = cluster_list(items, parse_coverage(text))
+    payload = {"raw": str(raw_path), "total": len(items), "items": items, ITEMS_CLUSTERS: clusters}
     out = Path(args.out)
     out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
     print(f"extracted {len(items)} findings from {raw_path}")
     if items:
         print(describe_items(items))
+    for note in coverage_notes(clusters):
+        print(f"coverage: {note}")
     print(f"\nitems written to {out}")
     if items:
         print(f"Score all {len(items)} ids. `register` rejects the batch if any is missing.")
@@ -372,15 +491,35 @@ def _read_json(path: str, what: str) -> dict:
         ) from None
 
 
-def _read_items(items_path: str) -> list:
-    """`extract`'s items, checked for their shape."""
-    items = _read_json(items_path, "items").get("items")
+def _read_items_file(items_path: str) -> tuple[list, list]:
+    """`extract`'s items and cluster list, checked for their shape.
+
+    An items file from before the cluster list carries none, which holds no mark.
+    """
+    doc = _read_json(items_path, "items")
+    items = doc.get("items") if isinstance(doc, dict) else None
     if not isinstance(items, list):
         raise Failure(
             EXIT_INCOMPLETE,
             [f"{items_path} has no `items` list -- run `extract` first, or point --items at its output"],
         )
-    return items
+    return items, items_clusters(doc, items_path)
+
+
+def items_clusters(doc: dict, items_path: str) -> list:
+    """The items file's cluster list, checked for its shape; empty in a file from before it."""
+    clusters = doc.get(ITEMS_CLUSTERS) or []
+    if not isinstance(clusters, list) or not all(
+        isinstance(entry, dict) and {"project", "location", "cluster", SCANNED_IN_FULL} <= set(entry)
+        for entry in clusters
+    ):
+        raise Failure(EXIT_INCOMPLETE, [f"{items_path} has a malformed `{ITEMS_CLUSTERS}` list -- run `extract` again"])
+    return clusters
+
+
+def _read_items(items_path: str) -> list:
+    """`extract`'s items, checked for their shape."""
+    return _read_items_file(items_path)[0]
 
 
 def _read_scores(scores_path: str) -> dict:
@@ -394,42 +533,52 @@ def _read_scores(scores_path: str) -> dict:
     return raw_scores
 
 
-def _read_batch(items_path: str, scores_path: str) -> tuple[list, dict]:
-    """`extract`'s items and the scores file, each checked for its shape."""
-    return _read_items(items_path), _read_scores(scores_path)
-
-
 def complete_clusters(raw_scores: dict) -> set[str]:
     """The scores file's `complete_clusters`, as '<project>/<cluster>' strings."""
     return {str(name) for name in raw_scores.get("complete_clusters") or []}
 
 
-def cluster_batches(payloads: list[dict], complete: set[str]) -> list[tuple[str, list[dict], dict | None]]:
+def cluster_batches(
+    payloads: list[dict], complete: set[str], clusters: list[dict] | None = None
+) -> list[tuple[str, list[dict], dict | None]]:
     """The payloads as one `(where, batch, scope)` per cluster, in sorted order.
 
     `where` is '<project>/<cluster>'; `scope` marks that cluster's sweep
-    complete when `complete` names it, and is None otherwise.
+    complete when `complete` names it and `held_complete_marks` does not hold
+    it over `clusters` (`extract`'s list), and is None otherwise.
     """
+    held = held_complete_marks(complete, clusters or [])
     by_cluster: dict[tuple[str, str], list[dict]] = {}
     for payload in payloads:
         by_cluster.setdefault((payload["project"], payload["cluster"]), []).append(payload)
     batches = []
     for (project, cluster), batch in sorted(by_cluster.items()):
         where = f"{project}/{cluster}"
-        scope = {"project": project, "cluster": cluster, "complete": True} if where in complete else None
+        marked = where in complete and where not in held
+        scope = {"project": project, "cluster": cluster, "complete": True} if marked else None
         batches.append((where, batch, scope))
     return batches
 
 
 def cmd_register(args: argparse.Namespace) -> int:
-    items, raw_scores = _read_batch(args.items, args.scores)
+    items, clusters = _read_items_file(args.items)
+    raw_scores = _read_scores(args.scores)
     complete = complete_clusters(raw_scores)
+    held = held_complete_marks(complete, clusters)
+    notes = coverage_notes(clusters)
     payloads = build_payloads(items, raw_scores["scores"])
     if not payloads:
         print("nothing to register: the sweep extracted no findings")
         return 0
 
-    batches = cluster_batches(payloads, complete)
+    batches = cluster_batches(payloads, complete, clusters)
+    for where, partial in sorted(held.items()):
+        print(
+            f"{where}: complete_clusters names it, but not every location under the name was scanned in full "
+            f"({', '.join(partial)}), so its scope is omitted"
+        )
+    for note in notes:
+        print(f"coverage: {note}")
     sent = 0
     failures: list[str] = []
     for where, batch, scope in batches:
@@ -554,7 +703,7 @@ def _plural(count: int, singular: str, plural: str) -> str:
 
 
 def describe_selection(
-    shown: list[list[dict]], deferred: int, others: int, limits: fq.PacingLimits
+    shown: list[list[dict]], deferred: int, others: int, limits: fq.PacingLimits, notes: list[str] | None = None
 ) -> str:
     if shown:
         out = [f"first report: list exactly {_plural(len(shown), 'critical item', 'critical items')}, in this order"]
@@ -562,7 +711,9 @@ def describe_selection(
         out = [f"first report: list no item; the limit is {limits.first_report_criticals}"]
     else:
         out = ["first report: list no item; there are no critical findings"]
-    out.append(f"posture: {SCAN_SCOPE_LINE}")
+    # The posture line is copied into the report as it stands, so a coverage
+    # note joins it there rather than relying on a line the report omits.
+    out.append(f"posture: {' '.join([SCAN_SCOPE_LINE, *(notes or [])])}")
     for index, members in enumerate(shown, 1):
         best = members[0]
         objects = _plural(len(members), "object", "objects")
@@ -598,7 +749,7 @@ def describe_selection(
 
 
 def cmd_select(args: argparse.Namespace) -> int:
-    items = _read_items(args.items)
+    items, clusters = _read_items_file(args.items)
     # A clean fleet has nothing to score, so the SOP writes no scores file for it.
     scores = _read_scores(args.scores)["scores"] if items else {}
     limits = read_limits(args.limits)
@@ -620,7 +771,7 @@ def cmd_select(args: argparse.Namespace) -> int:
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     tmp.replace(out)
 
-    print(describe_selection(shown, deferred, others, limits))
+    print(describe_selection(shown, deferred, others, limits, coverage_notes(clusters)))
     print(f"\nthe listed items are written to {out}")
     return 0
 

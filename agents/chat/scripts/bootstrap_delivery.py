@@ -1107,7 +1107,10 @@ def _register_findings(data_dir: Path, no_ranking: bool | None, files: SweepFile
             sys.stderr.write(f"bootstrap_delivery: no {SCORES_NAME}; registering nothing\n")
             return suppressed
         payloads = inventory_findings.build_payloads(items, raw_scores[SCORES_KEY])
-        batches = inventory_findings.cluster_batches(payloads, inventory_findings.complete_clusters(raw_scores))
+        clusters = inventory_findings.items_clusters(files.items, ITEMS_NAME)
+        batches = inventory_findings.cluster_batches(
+            payloads, inventory_findings.complete_clusters(raw_scores), clusters
+        )
     except Exception as e:
         detail = "; ".join(getattr(e, "errors", None) or [str(e)])
         sys.stderr.write(f"bootstrap_delivery: could not read the sweep's findings; registering nothing: {detail}\n")
