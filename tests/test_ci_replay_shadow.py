@@ -2445,13 +2445,20 @@ class BackgroundFetchFailurePathsTest(_BackgroundFetchBase):
     def test_an_eval_that_cannot_extract_the_base_stops_the_fetch_and_removes_its_directory(self):
         self._start(FAKE_FETCH_SLEEP="60")
         self._await(lambda: len(self._fetch_pids()) == 2, "the slow fetch never started")
-        before = set(self.tmp.iterdir())
+        made = self.tmp / "mktemp-made"
+        # Every directory the eval's mktemp makes, wherever the host puts it (macOS ignores TMPDIR here).
+        fake = self.tmp / "fake-bin"
+        fake.mkdir(exist_ok=True)
+        (fake / "mktemp").write_text(f'#!/bin/sh\nout="$({shutil.which("mktemp")} "$@")" || exit $?\n'
+                                     f'echo "$out" >> {str(made)!r}\necho "$out"\n')
+        (fake / "mktemp").chmod(0o755)
         git = f'#!/bin/sh\ncase " $* " in *" archive "*) exit 1 ;; esac\nexec {shutil.which("git")} "$@"\n'
         proc, _, _ = self._prepare_with("git", git, FAKE_FETCH_SLEEP="60")
         self.assertIn("could not extract", proc.stderr)
         self._assert_fetch_gone()
-        self.assertEqual([p.name for p in set(self.tmp.iterdir()) - before if p.name != "fake-bin"], [],
-                         "the eval's own directory is removed")
+        paths = made.read_text().split()
+        self.assertTrue(paths, "the eval made its directory")
+        self.assertEqual([p for p in paths if os.path.exists(p)], [], "the eval's own directory is removed")
 
 
 class BackgroundFetchEmptyListTest(BackgroundFetchTest):
