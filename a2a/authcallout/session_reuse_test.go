@@ -133,6 +133,7 @@ echo '{"type":"result","text":"answered"}'
 // never completes; the log line the adapter writes on a permission violation
 // is asserted absent too.
 func TestAReusedSessionPodTakesItsNextTaskUnderItsOwnGrants(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), reuseRunTimeout)
 	defer cancel()
@@ -164,6 +165,7 @@ func TestAReusedSessionPodTakesItsNextTaskUnderItsOwnGrants(t *testing.T) {
 // grant TTL is cut to seconds and the pod left idle past it twice; it must
 // still take the next turn, and run one through.
 func TestAReusedSessionPodTakesTurnsAcrossItsGrantExpiry(t *testing.T) {
+	t.Parallel()
 	var reviews atomic.Int64
 	// The re-authentications are counted as the TokenReviews they cause,
 	// and the validator would otherwise answer a second presentation of

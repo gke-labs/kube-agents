@@ -318,7 +318,9 @@ client library under it (envelopes, dedup, resilience contract) is stage 1's.
 **Discovery.** The operator publishes an agent card to `a2a.agents.{profile}` when a
 profile lands and a tombstone when it is deleted, rendered from `description`. Deletion
 is finalizer-ordered: the tombstone publish precedes finalizer removal, and reconcile
-republishes the card whenever a live CR's directory entry is missing or tombstoned -
+republishes the card whenever a live CR's directory entry is missing or tombstoned,
+or is not the card the profile renders, including a card with a key the operator
+doesn't render (a newer operator's, left by a rollback; #9485) -
 level-triggered, so a crash on either side of a delete converges instead of leaving a
 stale card routing traffic to a profile that no longer exists. The chat
 front door's roster becomes a read of the directory stream instead of a listing of
@@ -432,7 +434,7 @@ What the operator renders per profile, as built (amended 10/6):
   - Version control (#3993). `/v1/vcs/` admits the profile role, and every verb there needs a
     valid task credential: one with no credential is refused before the body is read, not
     run local-only. The reads (`clone`, `proposal-view`, `proposal-list`, `proposal-commits`,
-    `branch-view`, `identity`, `issue-list`, `issue-view`) need nothing more, except that an
+    `branch-view`, `identity`, `issue-list`, `issue-view`, `capabilities`) need nothing more, except that an
     `issue-list` whose `query` is not plain words (a `:`, quote, backslash or parenthesis,
     or `OR`, `AND` or `NOT` as a word), or whose label names hold a quote or a backslash, is
     refused (`PROFILE_QUERY_QUALIFIER`, rule `caller.vcs-query`): GitHub composes those
@@ -441,7 +443,9 @@ What the operator renders per profile, as built (amended 10/6):
     repository. An `identity` with no `repository` answers the install's managed
     repositories instead (`{managedRepositories: [host/path, …]}`), the names every verb is
     held to, with no repository resolved and no forge called, so a task that names none can
-    find the one it may use. `publish`,
+    find the one it may use. `capabilities` skips the managed list for every other caller;
+    for this role the dispatch resolves the repository and asks the list before the verb runs,
+    and refuses a project repository. `publish`,
     `proposal-create` and `proposal-update` also need the credential's `permits` claim to hold
     `vcs:proposal-create`, which the dispatcher mints only when the submission's
     `changeRequested` is true, and only the gateway sets that, for a structured confirm. The
@@ -476,8 +480,8 @@ What the operator renders per profile, as built (amended 10/6):
     name: `refs/heads/...` and `heads/...` are refused, because `publish` pushes the name as
     given. A credential that cannot name its login is refused where a login is compared: on
     `proposal-update`, and on a `publish` onto a branch that carries open proposals.
-    The shell keeps its own, weaker `advance` bar. Every other verb is refused: `snapshot` and
-    `capabilities`, which are not in the profile's set, and every other write, `branch-delete`
+    The shell keeps its own, weaker `advance` bar. Every other verb is refused: `snapshot`,
+    which is not in the profile's set, and every other write, `branch-delete`
     among them. The shim sends the credential on these calls as it does on an exec. Known
     limits: a task that names no cluster gets no targeted `proxyToken` (at most a report
     credential, which the broker refuses here unless its table lists the run's schedule on its

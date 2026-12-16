@@ -8798,11 +8798,16 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 	// be a window in which deleting the fence sticks. Keyed on the
 	// dispatcher's Deployment, read from the cache (an Owns() kind); on the
 	// first render it is absent here and reconcileA2ADispatcherHolding writes
-	// the fence ahead of the Deployment, only when this pass did not.
-	if err := r.Get(ctx, types.NamespacedName{Name: a2aDispatcherName(agent), Namespace: agent.Namespace}, &appsv1.Deployment{}); err == nil {
+	// the fence ahead of the Deployment, only when this pass did not. Only a
+	// dispatcher this agent controls, as for the gateway: fencing a Deployment
+	// of this name another agent controls would confine its pods with this
+	// one's dispatcher policy.
+	dispatcherDep := &appsv1.Deployment{}
+	switch err := r.Get(ctx, types.NamespacedName{Name: a2aDispatcherName(agent), Namespace: agent.Namespace}, dispatcherDep); {
+	case err == nil && metav1.IsControlledBy(dispatcherDep, agent):
 		fences = append(fences, buildA2ADispatcherNetworkPolicy(agent))
 		dispatcherFenced = true
-	} else if !errors.IsNotFound(err) {
+	case err != nil && !errors.IsNotFound(err):
 		return false, false, false, err
 	}
 	for _, np := range fences {
@@ -8896,8 +8901,9 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, fmt.Errorf("failed to ensure the A2A session-signing key: %w", err)
 	}
 	// Before the gateway, which mounts its seed, and the verifier, which is
-	// rendered with its public half.
-	capSigningKey, err := r.ensureA2ACapSigningKeySecret(ctx, agent)
+	// rendered with its public half (and a rotation's second key, when the
+	// Secret holds one).
+	capSigningKeys, err := r.a2aCapSigningVerifierKeys(ctx, agent)
 	if err != nil {
 		return state, fmt.Errorf("failed to ensure the A2A capability-signing key: %w", err)
 	}
@@ -9153,7 +9159,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// carries the reasoning. Applied before the Job rather than after it because
 	// ordering inside one reconcile buys nothing here: the Job takes seconds
 	// to schedule and complete either way.
-	if err := r.reconcileA2AVerifier(ctx, agent, capSigningKey.Public); err != nil {
+	if err := r.reconcileA2AVerifier(ctx, agent, capSigningKeys); err != nil {
 		return state, err
 	}
 

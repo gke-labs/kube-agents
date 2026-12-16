@@ -59,8 +59,10 @@ _CONTINUE_ON_ERROR = "continue-on-error"
 _FOREIGN_MODULE_DIRS = ("node_modules", ".claude", "testdata")
 #: Modules that only pin a build tool and hold no code of their own, so there
 #: is nothing for gosec to scan: hack/licenses pins go-licenses for the image
-#: builds' and the release archives' notices (hack/licenses/notices.sh).
-_TOOL_PIN_MODULES = ("hack/licenses",)
+#: builds' and the release archives' notices (hack/licenses/notices.sh), and
+#: deploy/github-token-minter pins the modules the GitHub token minter image is
+#: built with (the source is upstream's, from the Go module proxy).
+_TOOL_PIN_MODULES = ("hack/licenses", "deploy/github-token-minter")
 _MAKEFILE = REPO_ROOT / "Makefile"
 #: The Makefile lines the gosec target's module list is read from.
 _MAKE_TARGET = "gosec:"

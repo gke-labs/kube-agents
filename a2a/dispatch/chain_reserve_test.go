@@ -26,12 +26,14 @@ func chainEnv(t *testing.T, backend string) *lib.Envelope {
 }
 
 func TestAChildBelowATriggersRunIsAnUnattendedChains(t *testing.T) {
+	t.Parallel()
 	if !unattendedChainChild(lib.SubmitKindChild, chainEnv(t, capability.TriggerRequesterBackend)) {
 		t.Error("a child whose requester is the trigger's read as an interactive chain's")
 	}
 }
 
 func TestAPersonsChildAndEveryTopLevelTaskAreNot(t *testing.T) {
+	t.Parallel()
 	if unattendedChainChild(lib.SubmitKindChild, chainEnv(t, "slack")) {
 		t.Error("a person's child read as an unattended chain's")
 	}
@@ -53,6 +55,7 @@ func TestAPersonsChildAndEveryTopLevelTaskAreNot(t *testing.T) {
 
 // The gateway's trigger ingress writes the constant the dispatcher reads.
 func TestTheTriggerBackendIsTheGatewaysOwn(t *testing.T) {
+	t.Parallel()
 	backend, err := capability.RequesterBackendFromAuthority(chainEnv(t, capability.TriggerRequesterBackend).Authority)
 	if err != nil || backend != "trigger" {
 		t.Errorf("backend %q, err %v", backend, err)
@@ -62,6 +65,7 @@ func TestTheTriggerBackendIsTheGatewaysOwn(t *testing.T) {
 // The stall line names the cap that holds each durable and counts the slot
 // holders by kind and side, and claims no cycle.
 func TestTheOverCapReportNamesTheCapAndTheHolders(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(6)
 	fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 3)
@@ -89,6 +93,7 @@ func TestTheOverCapReportNamesTheCapAndTheHolders(t *testing.T) {
 // reaches into the interactive reserve, and those children never hold the
 // last shared slot.
 func TestTheReserveInvariantsHoldUnderAnyOrder(t *testing.T) {
+	t.Parallel()
 	type shape struct {
 		tier, kind      string
 		unattendedChain bool

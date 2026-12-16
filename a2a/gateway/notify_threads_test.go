@@ -511,9 +511,10 @@ func TestAnEventRunWithoutAThreadDeliveryPostsNothing(t *testing.T) {
 }
 
 // TestOnlyAScheduleOrAnEventThreadRunDeliversItsReport: the gate itself. A
-// schedule's conversation always delivers; an event trigger's delivers only a
-// thread delivery; any other conversation never does, whatever delivery its
-// task entry names.
+// schedule's conversation always delivers; an event trigger's delivers a
+// thread delivery, and the chat delivery of an alert route alone
+// (TestOnlyAnAlertRouteDeliversAnEventRunWithAChatDelivery); any other
+// conversation never does, whatever delivery its task entry names.
 func TestOnlyAScheduleOrAnEventThreadRunDeliversItsReport(t *testing.T) {
 	thread, chat := threadDelivery(), lib.ScheduleDelivery{Mode: lib.ScheduleDeliveryChat, JobKey: "k8s-event"}
 	for _, tc := range []struct {

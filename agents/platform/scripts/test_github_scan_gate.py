@@ -22,6 +22,7 @@ buys it back. If a raising sweep could abort the loop, the consolidation would
 have traded a token saving for a single point of failure.
 """
 
+import contextlib
 import importlib
 import inspect
 import dataclasses
@@ -430,23 +431,772 @@ class RunResolverPollTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 gate.run_resolver_poll()
 
-    def test_timeout_scales_linearly_with_managed_repositories(self):
+    def test_the_poll_walks_under_one_time_limit_whatever_the_number_of_repositories(self):
         payload = {"status": "NO_ISSUES"}
-        test_cases = [
-            ("single repo", ["org/r1"], 300),
-            ("multiple repos", ["org/r1", "org/r2", "org/r3"], 900),
-            ("empty repos defaults to 1", [], 300),
-        ]
-        for desc, repos, expected_timeout in test_cases:
+        for desc, repos in (("one", ["org/r1"]), ("three", ["org/r1", "org/r2", "org/r3"]), ("none", [])):
             with self.subTest(desc=desc):
                 with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
-                     mock.patch("gitops_workspace.get_managed_repos", return_value=repos), \
+                     mock.patch(
+                         "gitops_workspace.get_managed_repos", side_effect=AssertionError("the list is not read here")
+                     ), \
                      mock.patch.object(
                          subprocess, "run", return_value=_completed(json.dumps(payload), 0)
                      ) as mock_run:
                     gate.run_resolver_poll()
                     mock_run.assert_called_once()
-                    self.assertEqual(mock_run.call_args.kwargs.get("timeout"), expected_timeout)
+                    self.assertEqual(mock_run.call_args.kwargs.get("timeout"), gate.RESOLVER_TIMEOUT_S)
+                    self.assertEqual(
+                        mock_run.call_args.args[0][2:], ["poll", "--walk", "--run-seconds", "480"]
+                    )
+        self.assertEqual(gate.RESOLVER_TIMEOUT_S, 480 + 60 + 45)
+
+    def test_the_saved_repository_is_handed_to_the_poll(self):
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch.object(
+                 subprocess, "run", return_value=_completed(json.dumps({"status": "NO_ISSUES"}), 0)
+             ) as mock_run:
+            gate.run_resolver_poll("gitlab.com/group/sub/project")
+        self.assertEqual(
+            mock_run.call_args.args[0][2:],
+            ["poll", "--walk", "--run-seconds", "480", "--after=gitlab.com/group/sub/project"],
+        )
+
+    def test_a_saved_name_that_looks_like_an_option_is_still_one_argument_to_the_resolver(self):
+        import argparse
+
+        resolver_dir = Path(__file__).resolve().parent.parent / "skills/github-issue-resolver/scripts"
+        sys.path.insert(0, str(resolver_dir))
+        self.addCleanup(sys.path.remove, str(resolver_dir))
+        resolver = importlib.import_module("resolver")
+        for after in ("--walk", "-x/-y", "--run-seconds=1", "a b/c"):
+            with self.subTest(after=after):
+                with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+                     mock.patch.object(
+                         subprocess, "run", return_value=_completed(json.dumps({"status": "NO_ISSUES"}), 0)
+                     ) as mock_run:
+                    gate.run_resolver_poll(after)
+                argv = mock_run.call_args.args[0][2:]
+                seen = []
+                with mock.patch.object(sys, "argv", ["resolver.py", *argv]), \
+                     mock.patch.object(resolver.sandbox_exec, "sandbox_enabled", return_value=False), \
+                     mock.patch.object(resolver, "handle_poll", seen.append):
+                    resolver.main()
+                self.assertEqual(
+                    seen,
+                    [argparse.Namespace(subcommand="poll", walk=True, after=after, behind="", turn="", unfinished="", run_seconds=480)],
+                )
+                # And the hop is still sized by the gate's limit, not by the saved name.
+                self.assertEqual(resolver._forward_timeout(seen[0]), 480 + resolver.POLL_FINISH_SECONDS)
+
+
+    def test_the_quotas_left_behind_are_handed_to_the_poll_as_one_argument_it_reads_back(self):
+        resolver_dir = Path(__file__).resolve().parent.parent / "skills/github-issue-resolver/scripts"
+        sys.path.insert(0, str(resolver_dir))
+        self.addCleanup(sys.path.remove, str(resolver_dir))
+        resolver = importlib.import_module("resolver")
+        behind = {"--walk": ["--walk/a b", "-x/-y"], "acme": ["acme/r03", "beta/r06"]}
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch.object(
+                 subprocess, "run", return_value=_completed(json.dumps({"status": "NO_ISSUES"}), 0)
+             ) as mock_run:
+            gate.run_resolver_poll("beta/r06", behind)
+        argv = mock_run.call_args.args[0][2:]
+        self.assertEqual(len(argv), 6)
+        seen = []
+        with mock.patch.object(sys, "argv", ["resolver.py", *argv]), \
+             mock.patch.object(resolver.sandbox_exec, "sandbox_enabled", return_value=False), \
+             mock.patch.object(resolver, "handle_poll", seen.append):
+            resolver.main()
+        self.assertEqual(seen[0].after, "beta/r06")
+        self.assertEqual(resolver._saved_behind(seen[0].behind, {"--walk", "acme"}), behind)
+        self.assertEqual(seen[0].turn, "")
+
+    def test_the_repositories_left_unfinished_are_handed_to_the_poll_as_one_argument(self):
+        resolver_dir = Path(__file__).resolve().parent.parent / "skills/github-issue-resolver/scripts"
+        sys.path.insert(0, str(resolver_dir))
+        self.addCleanup(sys.path.remove, str(resolver_dir))
+        resolver = importlib.import_module("resolver")
+        unfinished = ["--walk", "a b/c", "git.corp.example/x/y"]
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch.object(
+                 subprocess, "run", return_value=_completed(json.dumps({"status": "NO_ISSUES"}), 0)
+             ) as mock_run:
+            gate.run_resolver_poll("beta/r06", None, "", unfinished)
+        argv = mock_run.call_args.args[0][2:]
+        self.assertEqual(argv[-1], "--unfinished=" + json.dumps(unfinished))
+        seen = []
+        with mock.patch.object(sys, "argv", ["resolver.py", *argv]), \
+             mock.patch.object(resolver.sandbox_exec, "sandbox_enabled", return_value=False), \
+             mock.patch.object(resolver, "handle_poll", seen.append):
+            resolver.main()
+        self.assertEqual((seen[0].after, resolver._saved_unfinished(seen[0].unfinished)), ("beta/r06", unfinished))
+        # The two bounds are one number, and so are the two names of the field.
+        self.assertEqual(gate.STATE_UNFINISHED_MOST, resolver.POLL_UNFINISHED_MOST)
+        self.assertEqual(gate.WALK_UNFINISHED_FIELD, resolver.WALK_UNFINISHED_FIELD)
+        self.assertEqual(gate.RESOLVER_UNFINISHED_FLAG, resolver.WALK_UNFINISHED_FLAG)
+
+    def test_the_quota_whose_turn_it_is_is_handed_to_the_poll_as_one_argument(self):
+        resolver_dir = Path(__file__).resolve().parent.parent / "skills/github-issue-resolver/scripts"
+        sys.path.insert(0, str(resolver_dir))
+        self.addCleanup(sys.path.remove, str(resolver_dir))
+        resolver = importlib.import_module("resolver")
+        behind = {"acme": ["acme/r03", "beta/r06"], "git.corp.example/b": ["git.corp.example/b/r1", "beta/r06"]}
+        for turn in ("git.corp.example/b", "--walk", "a b"):
+            with self.subTest(turn=turn):
+                with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+                     mock.patch.object(
+                         subprocess, "run", return_value=_completed(json.dumps({"status": "NO_ISSUES"}), 0)
+                     ) as mock_run:
+                    gate.run_resolver_poll("beta/r06", behind, turn)
+                argv = mock_run.call_args.args[0][2:]
+                self.assertEqual(argv[-1], f"--turn={turn}")
+                seen = []
+                with mock.patch.object(sys, "argv", ["resolver.py", *argv]), \
+                     mock.patch.object(resolver.sandbox_exec, "sandbox_enabled", return_value=False), \
+                     mock.patch.object(resolver, "handle_poll", seen.append):
+                    resolver.main()
+                self.assertEqual((seen[0].after, seen[0].turn), ("beta/r06", turn))
+        # With no quota left behind there is no turn to hand over.
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch.object(
+                 subprocess, "run", return_value=_completed(json.dumps({"status": "NO_ISSUES"}), 0)
+             ) as mock_run:
+            gate.run_resolver_poll("beta/r06", None, "acme")
+        self.assertEqual(mock_run.call_args.args[0][2:], ["poll", "--walk", "--run-seconds", "480", "--after=beta/r06"])
+        self.assertEqual(resolver._forward_timeout(seen[0]), 480 + resolver.POLL_FINISH_SECONDS)
+
+    # -- a resolver in the sandbox one release older than this file -----------------
+
+    OLD_RESOLVER_REFUSAL = (
+        "usage: resolver.py [-h] {poll,claim,transition} ...\n"
+        "resolver.py: error: unrecognized arguments: --walk --run-seconds 480 --after=acme/r01\n"
+    )
+
+    def test_a_resolver_that_cannot_walk_is_asked_for_its_plain_poll(self):
+        answers = [
+            _completed("", 2, self.OLD_RESOLVER_REFUSAL),
+            _completed(json.dumps({"status": "FOUND", "issue_number": 7, "repository": "acme/r01"}), 0),
+        ]
+        err = io.StringIO()
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/r01", "acme/r02", "acme/r03"]), \
+             mock.patch.object(subprocess, "run", side_effect=answers) as mock_run, \
+             contextlib.redirect_stderr(err):
+            payload = gate.run_resolver_poll("acme/r01")
+        self.assertEqual(payload["status"], "FOUND")
+        self.assertEqual([call.args[0][2:] for call in mock_run.call_args_list][1], ["poll"])
+        # The plain poll has no limit of its own: this job waits as it did before the walk.
+        self.assertEqual(mock_run.call_args_list[1].kwargs["timeout"], 3 * 300)
+        self.assertEqual(err.getvalue().count("\n"), 1)
+        self.assertIn("plain poll", err.getvalue())
+
+    def test_any_other_failure_of_the_walking_poll_is_not_retried(self):
+        for desc, answer in (
+            ("another usage error", _completed("", 2, "resolver.py: error: argument --run-seconds: invalid int value")),
+            ("exit 1", _completed("", 1, "unrecognized arguments in a traceback")),
+            ("an answer", _completed(json.dumps({"status": "NO_ISSUES"}), 2, "unrecognized arguments")),
+        ):
+            with self.subTest(desc=desc):
+                with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+                     mock.patch.object(subprocess, "run", return_value=answer) as mock_run, \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        gate.run_resolver_poll()
+                    except RuntimeError:
+                        pass
+                mock_run.assert_called_once()
+
+
+def _walk(after="", seen=0, stopped="", held_at="", finished=None, behind=None):
+    """The `walk` part of a poll's answer."""
+    return {
+        "after": after,
+        "behind": behind or {},
+        "finished": seen if finished is None else finished,
+        "seen": seen,
+        "of": 3,
+        "stopped": stopped,
+        "held_at": held_at,
+    }
+
+
+HELD_NOTICE_GITHUB = (
+    "⚠️ **The issue resolver is paused:** GitHub's request allowance is low, so new issues are "
+    "waiting. It resumes by itself when the allowance recovers."
+)
+
+
+class IssuePollWalkTest(unittest.TestCase):
+    """The gate's side of the walking poll: the saved position and the pause notice."""
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        env = mock.patch.dict("os.environ", {"HERMES_HOME": home.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.state_file = self.home / gate.ISSUE_POLL_STATE
+        self.now = 1_800_000_000.0
+
+    def sweep(self, payload, minutes=0, dry_run=False):
+        """One tick `minutes` after the first, answering `payload`; (result, the `after` handed over)."""
+        with mock.patch.object(gate, "run_resolver_poll", return_value=payload) as poll, \
+             mock.patch.object(gate.time, "time", return_value=self.now + 60 * minutes):
+            result = gate.sweep_issues(dry_run=dry_run)
+        return result, poll.call_args.args[0]
+
+    def saved(self):
+        return json.loads(self.state_file.read_text(encoding="utf-8"))
+
+    def held_every_run(self, payload, until, start=0):
+        """`payload` every ten minutes from `start` to `until`; the last tick's result."""
+        for minutes in range(start, until + 1, 10):
+            result, _ = self.sweep(payload, minutes=minutes)
+        return result
+
+    HELD = {"status": "NO_ISSUES", "walk": _walk(after="o/a", stopped="held", held_at="o/b")}
+    CLEAN = {"status": "NO_ISSUES", "walk": _walk(after="o/c", seen=3)}
+
+    # -- the position ---------------------------------------------------------
+
+    def test_a_first_run_starts_at_the_beginning_and_saves_where_it_stopped(self):
+        result, after = self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/b", seen=2, stopped="time")})
+        self.assertEqual(after, "")
+        self.assertEqual((result.cards, result.warnings), ([], []))
+        self.assertEqual(self.saved(), {"after": "o/b"})
+
+    def test_the_next_run_continues_after_the_saved_repository(self):
+        self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/b", seen=2, stopped="time")})
+        _, after = self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/a", seen=2)}, minutes=10)
+        self.assertEqual(after, "o/b")
+        self.assertEqual(self.saved(), {"after": "o/a"})
+
+    def test_a_found_issue_files_its_card_and_moves_the_position(self):
+        payload = {
+            "status": "FOUND",
+            "repository": "o/b",
+            "issue_number": 7,
+            "title_plain": "broken",
+            "walk": _walk(after="o/b", seen=2, stopped="held", held_at="o/c"),
+        }
+        result, _ = self.sweep(payload)
+        self.assertEqual(len(result.cards), 1)
+        self.assertEqual(result.warnings, [])
+        result.settle(True)
+        self.assertEqual(self.saved(), {"after": "o/b"})
+
+    def test_a_missing_or_unreadable_position_starts_at_the_beginning(self):
+        self.state_file.parent.mkdir(parents=True)
+        contents = (
+            "",
+            "{",
+            "null",
+            "[]",
+            '"o/a"',
+            "{}",
+            '{"after": 7}',
+            '{"after": ""}',
+            '{"after": ["o/a"]}',
+            '{"after": "o/a\\nb"}',
+            json.dumps({"after": "o/" + "a" * 600}),
+            "\x00\x01 not json",
+        )
+        for text in contents:
+            with self.subTest(text=text[:20]):
+                self.state_file.write_text(text, encoding="utf-8")
+                _, after = self.sweep({"status": "NO_ISSUES"})
+                self.assertEqual(after, "")
+        self.state_file.unlink()
+        self.state_file.mkdir()
+        _, after = self.sweep(self.CLEAN)
+        self.assertEqual(after, "")
+
+    def test_a_corrupt_position_is_replaced_by_the_next_run_s(self):
+        self.state_file.parent.mkdir(parents=True)
+        self.state_file.write_text("{not json", encoding="utf-8")
+        self.sweep(self.CLEAN)
+        self.assertEqual(self.saved(), {"after": "o/c"})
+
+    def test_a_pause_recorded_with_a_broken_time_is_no_pause(self):
+        self.state_file.parent.mkdir(parents=True)
+        for since in ("yesterday", -5, 0, True, None, [1]):
+            with self.subTest(since=since):
+                self.state_file.write_text(
+                    json.dumps({"after": "o/a", "held_since": since, "held_posted": True}), encoding="utf-8"
+                )
+                result, after = self.sweep(self.HELD)
+                self.assertEqual((after, result.warnings), ("o/a", []))
+                self.assertEqual(
+                    self.saved(),
+                    {"after": "o/a", "held_since": self.now, "held_last": self.now, "held_posted": False},
+                )
+
+    def test_a_pause_recorded_with_a_time_no_clock_gives_is_no_pause(self):
+        """A whole number too large for a float, an infinite one, and one past any date the gate could write."""
+        self.state_file.parent.mkdir(parents=True)
+        long_ago = self.now - 2 * gate.POLL_HELD_NOTICE_AFTER_S
+        for since in ("1" + "0" * 400, "Infinity", "1e309", "NaN", str(gate.STATE_TIME_MOST + 1)):
+            with self.subTest(since=since[:12]):
+                self.state_file.write_text(
+                    '{"after": "o/a", "held_since": %s, "held_posted": true}' % since, encoding="utf-8"
+                )
+                self.assertEqual(gate._load_issue_poll_state(), {"after": "o/a"})
+                result, after = self.sweep(self.HELD)
+                self.assertEqual((after, result.warnings), ("o/a", []))
+                self.assertEqual(
+                    self.saved(),
+                    {"after": "o/a", "held_since": self.now, "held_last": self.now, "held_posted": False},
+                )
+        for last in ("1" + "0" * 400, "Infinity", str(gate.STATE_TIME_MOST + 1)):
+            with self.subTest(last=last[:12]):
+                self.state_file.write_text(
+                    '{"after": "o/a", "held_since": %r, "held_last": %s, "held_posted": false}' % (long_ago, last),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    gate._load_issue_poll_state(), {"after": "o/a", "held_since": long_ago, "held_posted": False}
+                )
+                # With no time of a last stopped run, the gap since the pause began starts the hour again.
+                result, _ = self.sweep(self.HELD)
+                self.assertEqual(result.warnings, [])
+                self.assertEqual(self.saved()["held_since"], self.now)
+
+    def test_a_clock_set_back_during_a_pause_starts_the_hour_again(self):
+        self.state_file.parent.mkdir(parents=True)
+        ahead = self.now + 3600
+        long_ago = self.now - 2 * gate.POLL_HELD_NOTICE_AFTER_S
+        for since, last in ((ahead, ahead), (long_ago, ahead)):
+            with self.subTest(since=since, last=last):
+                self.state_file.write_text(
+                    json.dumps({"after": "o/a", "held_since": since, "held_last": last, "held_posted": False}),
+                    encoding="utf-8",
+                )
+                # No notice at once, and the pause counts from this run.
+                result, _ = self.sweep(self.HELD)
+                self.assertEqual(result.warnings, [])
+                self.assertEqual(
+                    self.saved(),
+                    {"after": "o/a", "held_since": self.now, "held_last": self.now, "held_posted": False},
+                )
+                # So the notice comes once the hour has passed, and not never.
+                result = self.held_every_run(self.HELD, start=10, until=70)
+                self.assertEqual(len(result.warnings), 1)
+
+    def test_an_answer_with_no_walk_leaves_the_position_and_a_pause_alone(self):
+        self.sweep(self.HELD)
+        before = self.saved()
+        for payload in (
+            {"status": "ERROR", "reason": "SANDBOX_UNREACHABLE"},
+            {"status": "NOT_CONFIGURED"},
+            {"status": "NO_ISSUES"},
+            {"status": "NO_ISSUES", "walk": "o/z"},
+            {"status": "NO_ISSUES", "walk": None},
+        ):
+            with self.subTest(payload=payload):
+                _, after = self.sweep(payload, minutes=10)
+                self.assertEqual(after, "o/a")
+                self.assertEqual(self.saved(), before)
+
+    def test_a_walk_that_names_no_usable_repository_keeps_the_saved_one(self):
+        self.sweep(self.CLEAN)
+        for after in ("", None, 7, "o/" + "a" * 600, "o/a\nb"):
+            with self.subTest(after=after):
+                self.sweep({"status": "NO_ISSUES", "walk": {**_walk(seen=1), "after": after}})
+                self.assertEqual(self.saved(), {"after": "o/c"})
+
+    def test_a_poll_that_raises_leaves_the_position(self):
+        self.sweep(self.CLEAN)
+        with mock.patch.object(gate, "run_resolver_poll", side_effect=RuntimeError("no output")):
+            with self.assertRaises(RuntimeError):
+                gate.sweep_issues()
+        self.assertEqual(self.saved(), {"after": "o/c"})
+
+    def test_a_position_that_cannot_be_written_does_not_fail_the_sweep(self):
+        self.state_file.parent.mkdir(parents=True)
+        self.state_file.mkdir()
+        result, _ = self.sweep(self.CLEAN)
+        self.assertEqual((result.cards, result.warnings), ([], []))
+
+    def test_a_dry_run_saves_nothing(self):
+        self.sweep(self.CLEAN, dry_run=True)
+        self.assertFalse(self.state_file.exists())
+
+    def test_an_unchanged_position_is_not_rewritten(self):
+        self.sweep(self.CLEAN)
+        with mock.patch.object(gate, "_save_issue_poll_state") as save:
+            self.sweep(self.CLEAN, minutes=10)
+        save.assert_not_called()
+
+    # -- a card that was not filed --------------------------------------------
+
+    FOUND = {
+        "status": "FOUND",
+        "repository": "o/b",
+        "issue_number": 7,
+        "title_plain": "t",
+        "walk": _walk(after="o/e", seen=5, stopped="time", behind={"p": ["p/a", "p/z"]}),
+    }
+
+    def tick(self, payload, card_id="t_1", minutes=0):
+        """One run of the whole gate with only the issue sweep; the place the poll was handed."""
+        with mock.patch.dict(gate.SWEEPS, {"issues": gate.sweep_issues}, clear=True), \
+             mock.patch.object(gate, "SWEEP_ORDER", ("issues",)), \
+             mock.patch.dict("os.environ", {gate.SWEEPS_ENV: ""}), \
+             mock.patch.object(gate, "run_resolver_poll", return_value=payload) as poll, \
+             mock.patch.object(gate, "file_card", return_value=card_id) as file_card, \
+             mock.patch.object(gate.time, "time", return_value=self.now + 60 * minutes), \
+             redirect_stdout(io.StringIO()):
+            gate.main([])
+        self.assertEqual(file_card.call_count, 1 if payload["status"] == "FOUND" else 0)
+        return poll.call_args.args
+
+    def test_the_position_is_saved_once_the_card_is_filed_and_not_before(self):
+        result, _ = self.sweep(self.FOUND)
+        self.assertEqual(len(result.cards), 1)
+        self.assertFalse(self.state_file.exists())
+        result.settle(True)
+        self.assertEqual(self.saved(), {"after": "o/e", "behind": {"p": ["p/a", "p/z"]}})
+
+    def test_a_card_that_was_not_filed_leaves_the_next_run_where_this_one_started(self):
+        self.tick({"status": "NO_ISSUES", "walk": _walk(after="o/a", seen=1, stopped="time")})
+        self.assertEqual(self.tick(self.FOUND, card_id=None, minutes=10)[0], "o/a")
+        self.assertEqual(self.saved(), {"after": "o/a", "unfiled": 1})
+        place = self.tick(self.FOUND, card_id="t_1", minutes=20)
+        self.assertEqual(place, ("o/a", None, "", None))
+        self.assertEqual(self.saved(), {"after": "o/e", "behind": {"p": ["p/a", "p/z"]}})
+
+    def test_a_card_that_is_never_filed_does_not_hold_the_position_for_good(self):
+        self.tick({"status": "NO_ISSUES", "walk": _walk(after="o/a", seen=1, stopped="time")})
+        handed = [self.tick(self.FOUND, card_id=None, minutes=10 * run)[0] for run in range(1, 6)]
+        self.assertEqual(handed, ["o/a"] * (gate.POLL_UNFILED_RUNS_MOST + 1) + ["o/e"])
+        self.assertEqual(self.saved(), {"after": "o/e", "behind": {"p": ["p/a", "p/z"]}, "unfiled": 1})
+
+    def test_a_run_with_no_card_ends_the_count_of_cards_not_filed(self):
+        self.tick(self.FOUND, card_id=None)
+        self.assertEqual(self.saved(), {"unfiled": 1})
+        self.tick(self.CLEAN, minutes=10)
+        self.assertEqual(self.saved(), {"after": "o/c"})
+
+    def test_a_card_that_was_not_filed_keeps_what_the_run_learned_about_a_pause(self):
+        self.held_every_run(self.HELD, until=20)
+        self.assertIn("held_since", self.saved())
+        self.tick(self.FOUND, card_id=None, minutes=30)
+        self.assertEqual(self.saved(), {"after": "o/a", "unfiled": 1})
+
+    def test_a_card_that_cannot_be_made_is_a_card_not_filed(self):
+        self.sweep(self.CLEAN)
+        with mock.patch.object(gate, "_issue_card", side_effect=KeyError("issue_number")):
+            with self.assertRaises(KeyError):
+                self.sweep(self.FOUND, minutes=10)
+        self.assertEqual(self.saved(), {"after": "o/c", "unfiled": 1})
+
+    def test_a_dry_run_that_finds_an_issue_saves_nothing(self):
+        result, _ = self.sweep(self.FOUND, dry_run=True)
+        result.settle(True)
+        result.settle(False)
+        self.assertFalse(self.state_file.exists())
+
+    def test_a_saved_count_that_is_not_one_the_gate_wrote_is_ignored(self):
+        for unfiled in (0, -1, True, "2", 1.0, gate.POLL_UNFILED_RUNS_MOST + 1, None):
+            with self.subTest(unfiled=unfiled):
+                self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                self.state_file.write_text(json.dumps({"after": "o/a", "unfiled": unfiled}), encoding="utf-8")
+                self.assertEqual(gate._load_issue_poll_state(), {"after": "o/a"})
+
+    # -- the pause notice -----------------------------------------------------
+
+    def test_a_held_run_is_quiet(self):
+        result, _ = self.sweep(self.HELD)
+        self.assertEqual((result.cards, result.warnings), ([], []))
+        self.assertEqual(
+            self.saved(), {"after": "o/a", "held_since": self.now, "held_last": self.now, "held_posted": False}
+        )
+
+    def test_no_notice_for_the_first_hour_then_exactly_one(self):
+        posted = {}
+        for minutes in range(0, 190, 10):
+            result, _ = self.sweep(self.HELD, minutes=minutes)
+            self.assertEqual(result.cards, [])
+            posted[minutes] = result.warnings
+        # Held from minute 0: nothing up to and including the hour, one notice
+        # at the first run past it, and nothing after for as long as it lasts.
+        self.assertEqual([minutes for minutes, lines in posted.items() if lines], [70])
+        self.assertEqual(posted[70], [HELD_NOTICE_GITHUB])
+        self.assertEqual(gate.POLL_HELD_NOTICE_AFTER_S, 3600)
+
+    def test_the_notice_names_the_forge_that_refused(self):
+        for held_at, forge_name in (
+            ("gitlab.com/group/project", "GitLab"),
+            ("owner/name", "GitHub"),
+            ("github.com/owner/name", "GitHub"),
+            ("", "GitHub"),
+        ):
+            with self.subTest(held_at=held_at):
+                self.state_file.unlink(missing_ok=True)
+                payload = {"status": "NO_ISSUES", "walk": _walk(stopped="held", held_at=held_at)}
+                result = self.held_every_run(payload, 70)
+                self.assertEqual(result.warnings, [HELD_NOTICE_GITHUB.replace("GitHub", forge_name)])
+
+    def test_the_notice_is_one_plain_line_with_no_plumbing(self):
+        notice = gate.POLL_HELD_NOTICE.format(forge="GitHub")
+        self.assertEqual(notice, HELD_NOTICE_GITHUB)
+        self.assertNotIn("\n", notice)
+        for plumbing in ("FORGE_RATE_LIMITED", "retry_at", "priority", "broker", "poll", "resolver.py", "{", "`"):
+            with self.subTest(plumbing=plumbing):
+                self.assertNotIn(plumbing, notice)
+
+    def test_a_clean_run_ends_the_pause_and_the_next_one_waits_its_own_hour(self):
+        result = self.held_every_run(self.HELD, 70)
+        self.assertEqual(len(result.warnings), 1)
+        self.sweep(self.CLEAN, minutes=80)
+        self.assertEqual(self.saved(), {"after": "o/c"})
+        # Held again from minute 90: quiet until more than an hour after that.
+        quiet = [self.sweep(self.HELD, minutes=minutes)[0].warnings for minutes in range(90, 160, 10)]
+        self.assertEqual(quiet, [[]] * len(quiet))
+        result, _ = self.sweep(self.HELD, minutes=160)
+        self.assertEqual(result.warnings, [HELD_NOTICE_GITHUB])
+
+    def test_a_pause_shorter_than_an_hour_posts_nothing_ever(self):
+        lines = []
+        for start in (0, 120, 240):
+            for minutes in range(start, start + 60, 10):
+                lines += self.sweep(self.HELD, minutes=minutes)[0].warnings
+            lines += self.sweep(self.CLEAN, minutes=start + 60)[0].warnings
+        self.assertEqual(lines, [])
+
+    def test_a_run_that_saw_a_repository_before_the_hold_ends_the_pause(self):
+        progressed = (
+            {"status": "NO_ISSUES", "walk": _walk(after="o/b", seen=1, stopped="held", held_at="o/c")},
+            # Answered, though not in an unbroken run from the start.
+            {"status": "NO_ISSUES", "walk": _walk(after="o/a", seen=2, finished=0, stopped="held", held_at="o/b")},
+            {"status": "NO_ISSUES", "walk": _walk(after="o/b", seen=2, stopped="time")},
+        )
+        for payload in progressed:
+            with self.subTest(walk=payload["walk"]):
+                self.state_file.unlink(missing_ok=True)
+                self.sweep(self.HELD)
+                self.sweep(payload, minutes=50)
+                self.assertNotIn("held_since", self.saved())
+                result, _ = self.sweep(self.HELD, minutes=70)
+                self.assertEqual(result.warnings, [])
+
+    def test_an_older_resolver_s_plain_answer_posts_nothing_and_keeps_the_place(self):
+        self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/b", seen=2, behind={"o": ["o/c", "o/b"]})})
+        saved = self.saved()
+        # What the fallback hands back: a plain poll's answer, with no walk in it.
+        result, _ = self.sweep({"status": "NO_ISSUES", "managed_repos": ["o/a"], "unreachable_repos": []}, minutes=10)
+        self.assertEqual(result.warnings, [])
+        self.assertEqual(self.saved(), saved)
+
+    def test_the_quotas_left_behind_are_saved_and_handed_to_the_next_run(self):
+        behind = {"acme": ["acme/r03", "beta/r06"]}
+        walk = _walk(after="beta/r06", seen=7, stopped="held", held_at="acme/r03", behind=behind)
+        self.sweep({"status": "NO_ISSUES", "walk": walk})
+        self.assertEqual(self.saved(), {"after": "beta/r06", "behind": behind})
+        with mock.patch.object(gate, "run_resolver_poll", return_value={"status": "NO_ISSUES"}) as poll:
+            gate.sweep_issues()
+        self.assertEqual(poll.call_args.args, ("beta/r06", behind, "", None))
+        # A run that reports none left behind clears them.
+        self.sweep({"status": "NO_ISSUES", "walk": _walk(after="beta/r06", seen=12)}, minutes=10)
+        self.assertEqual(self.saved(), {"after": "beta/r06"})
+
+    def test_the_quota_whose_turn_it_is_is_saved_and_handed_to_the_next_run(self):
+        behind = {"acme": ["acme/r03", "beta/r06"], "beta": ["beta/r01", "beta/r06"]}
+        walk = _walk(after="beta/r06", seen=2, stopped="time", held_at="acme/r03", behind=behind)
+        self.sweep({"status": "NO_ISSUES", "walk": {**walk, "turn": "beta"}})
+        self.assertEqual(self.saved(), {"after": "beta/r06", "behind": behind, "turn": "beta"})
+        with mock.patch.object(gate, "run_resolver_poll", return_value={"status": "NO_ISSUES"}) as poll:
+            gate.sweep_issues()
+        self.assertEqual(poll.call_args.args, ("beta/r06", behind, "beta", None))
+        # A run that names no turn clears it; one that is no name is none.
+        for turn in (None, 7, "", "be\nta"):
+            with self.subTest(turn=turn):
+                self.sweep({"status": "NO_ISSUES", "walk": {**walk, "turn": "beta"}})
+                self.sweep({"status": "NO_ISSUES", "walk": walk if turn is None else {**walk, "turn": turn}}, minutes=10)
+                self.assertEqual(self.saved(), {"after": "beta/r06", "behind": behind})
+                self.state_file.write_text(json.dumps({"after": "o/a", "turn": turn}), encoding="utf-8")
+                self.assertEqual(gate._load_issue_poll_state(), {"after": "o/a"})
+
+    def test_a_saved_place_no_run_could_have_written_is_no_place(self):
+        for behind in ("x", ["a"], {"o": "o/a"}, {"o": ["o/a"]}, {"o": ["o/a", 3]}, {"o": ["o/a", "o/b\n"]}, {"": ["o/a", "o/b"]}):
+            with self.subTest(behind=behind):
+                self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                self.state_file.write_text(json.dumps({"after": "o/a", "behind": behind}), encoding="utf-8")
+                self.assertEqual(gate._load_issue_poll_state(), {"after": "o/a"})
+        many = {f"q{index:02d}": ["o/a", "o/b"] for index in range(40)}
+        self.state_file.write_text(json.dumps({"behind": many}), encoding="utf-8")
+        self.assertEqual(len(gate._load_issue_poll_state()["behind"]), gate.STATE_BEHIND_MOST)
+
+    def test_one_quota_held_while_another_answers_is_no_pause(self):
+        """Two owners, one out of allowance for a day: the other's repositories answer every run."""
+        behind = {"acme": ["acme/r00", "beta/r06"]}
+        for minutes in range(0, 1440, 10):
+            walk = _walk(after="beta/r06", seen=7, stopped="held", held_at="acme/r00", behind=behind)
+            result, _ = self.sweep({"status": "NO_ISSUES", "walk": walk}, minutes=minutes)
+            self.assertEqual(result.warnings, [])
+
+    def test_a_run_the_rate_limit_answered_and_no_repository_did_is_a_pause_however_it_stopped(self):
+        held = {"status": "NO_ISSUES", "walk": _walk(after="o/a", stopped="time", held_at="o/b")}
+        result = self.held_every_run(held, 70)
+        self.assertEqual(result.warnings, [HELD_NOTICE_GITHUB])
+
+    def test_a_poll_that_holds_part_of_the_way_every_run_never_posts(self):
+        """A large list under a working budget: each run gets some way and is held."""
+        for minutes in range(0, 600, 10):
+            walk = _walk(after=f"o/r{minutes}", seen=40, stopped="held", held_at="o/next")
+            result, _ = self.sweep({"status": "NO_ISSUES", "walk": walk}, minutes=minutes)
+            self.assertEqual(result.warnings, [])
+
+    def test_a_fault_in_the_middle_of_a_pause_neither_ends_it_nor_resets_its_clock(self):
+        self.held_every_run(self.HELD, 20)
+        result, _ = self.sweep({"status": "ERROR", "reason": "SANDBOX_UNREACHABLE"}, minutes=30)
+        self.assertEqual(result.warnings, ["⚠️ **GitHub issue resolver is not running:** SANDBOX_UNREACHABLE"])
+        result = self.held_every_run(self.HELD, 60, start=40)
+        self.assertEqual(result.warnings, [])
+        result, _ = self.sweep(self.HELD, minutes=70)
+        self.assertEqual(result.warnings, [HELD_NOTICE_GITHUB])
+
+    def test_two_stopped_runs_far_apart_are_not_an_hour_of_stopped_runs(self):
+        """One stopped run, two hours in which the poll could not be asked, one more: no notice."""
+        self.sweep(self.HELD)
+        for minutes in range(10, 120, 10):
+            self.sweep({"status": "ERROR", "reason": "SANDBOX_UNREACHABLE"}, minutes=minutes)
+        result, _ = self.sweep(self.HELD, minutes=120)
+        self.assertEqual(result.warnings, [])
+        # The hour counts again from that run: stopped every run since, one notice past it.
+        posted = {m: self.sweep(self.HELD, minutes=m)[0].warnings for m in range(130, 220, 10)}
+        self.assertEqual([m for m, lines in posted.items() if lines], [190])
+        # Runs up to the gap apart are one stop; the constant is three ticks.
+        self.assertEqual(gate.POLL_HELD_RUN_GAP_S, 1800)
+
+    def test_stopped_runs_no_further_apart_than_the_gap_are_one_stop(self):
+        posted = {m: self.sweep(self.HELD, minutes=m)[0].warnings for m in range(0, 121, 30)}
+        self.assertEqual([m for m, lines in posted.items() if lines], [90])
+
+    def test_a_run_in_which_nothing_answered_and_nothing_was_held_neither_ends_the_pause_nor_posts_again(self):
+        """Every visit left unfinished: no repository answered, so the pause and its notice stand."""
+        unanswered = {"status": "NO_ISSUES", "walk": _walk(after="o/a", stopped="time")}
+        result = self.held_every_run(self.HELD, 70)
+        self.assertEqual(result.warnings, [HELD_NOTICE_GITHUB])
+        before = self.saved()
+        result, _ = self.sweep(unanswered, minutes=80)
+        self.assertEqual(result.warnings, [])
+        self.assertEqual(self.saved(), before)
+        # Stopped every run for two more hours: nothing more.
+        lines = [self.sweep(self.HELD, minutes=m)[0].warnings for m in range(90, 220, 10)]
+        self.assertEqual(lines, [[]] * len(lines))
+        # Before any notice it does not start a pause either.
+        self.state_file.unlink()
+        self.sweep(unanswered)
+        self.assertEqual(self.saved(), {"after": "o/a"})
+
+    def test_the_repositories_left_unfinished_are_saved_and_handed_to_the_next_run(self):
+        walk = {**_walk(after="o/a", seen=4, stopped="time"), "unfinished": ["o/b", "git.corp.example/x/y"]}
+        self.sweep({"status": "NO_ISSUES", "walk": walk})
+        self.assertEqual(self.saved(), {"after": "o/a", "unfinished": ["o/b", "git.corp.example/x/y"]})
+        with mock.patch.object(gate, "run_resolver_poll", return_value={"status": "NO_ISSUES"}) as poll:
+            gate.sweep_issues()
+        self.assertEqual(poll.call_args.args, ("o/a", None, "", ["o/b", "git.corp.example/x/y"]))
+        # A run that reports none clears them; what is no list of names is none.
+        self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/c", seen=3)}, minutes=10)
+        self.assertEqual(self.saved(), {"after": "o/c"})
+        for unfinished in ("o/b", {"o/b": 1}, [7], ["o/b\n"], [""], None):
+            with self.subTest(unfinished=unfinished):
+                self.state_file.write_text(json.dumps({"after": "o/a", "unfinished": unfinished}), encoding="utf-8")
+                self.assertEqual(gate._load_issue_poll_state(), {"after": "o/a"})
+        self.state_file.write_text(json.dumps({"unfinished": [f"o/r{n}" for n in range(40)]}), encoding="utf-8")
+        self.assertEqual(len(gate._load_issue_poll_state()["unfinished"]), gate.STATE_UNFINISHED_MOST)
+
+    def test_a_repository_the_walk_passed_is_named_unreachable_to_the_room(self):
+        payload = {"status": "NO_ISSUES", "unreachable_repos": ["o/b"], "walk": _walk(after="o/c", seen=2)}
+        result, _ = self.sweep(payload)
+        self.assertEqual(result.warnings, ["⚠️ **GitHub issue resolver:** repository unreachable: `o/b`"])
+
+    def test_a_restart_in_the_middle_of_a_pause_does_not_post_twice(self):
+        self.held_every_run(self.HELD, 70)
+        # The state on disk is all a later tick has.
+        self.assertEqual(
+            self.saved(),
+            {"after": "o/a", "held_since": self.now, "held_last": self.now + 70 * 60, "held_posted": True},
+        )
+        result, _ = self.sweep(self.HELD, minutes=80)
+        self.assertEqual(result.warnings, [])
+
+    def test_the_notice_stands_beside_an_unreachable_repository_warning(self):
+        payload = {
+            "status": "NO_ISSUES",
+            "unreachable_repos": ["o/x"],
+            "walk": _walk(after="o/a", stopped="held", held_at="o/b"),
+        }
+        result = self.held_every_run(payload, 70)
+        self.assertEqual(
+            result.warnings,
+            [HELD_NOTICE_GITHUB, "⚠️ **GitHub issue resolver:** repository unreachable: `o/x`"],
+        )
+
+    # -- real errors keep today's message -------------------------------------
+
+    def test_real_errors_post_today_s_message_every_run(self):
+        cases = (
+            ({"status": "ERROR", "reason": "FORGE_UNAUTHENTICATED"}, "FORGE_UNAUTHENTICATED"),
+            ({"status": "ERROR", "reason": "FORGE_RATE_LIMITED", "error": "the forge refused"},
+             "FORGE_RATE_LIMITED (the forge refused)"),
+            ({"status": "ERROR", "reason": "REPO_UNREACHABLE", "walk": _walk(after="o/c", seen=3, stopped="time")},
+             "REPO_UNREACHABLE"),
+            ({"status": "ERROR", "reason": "BROKER_UNREACHABLE", "error": "down", "walk": _walk(after="o/c", seen=3)},
+             "BROKER_UNREACHABLE (down)"),
+        )
+        for payload, detail in cases:
+            with self.subTest(reason=payload["reason"]):
+                for minutes in (0, 10, 20):
+                    result, _ = self.sweep(payload, minutes=minutes)
+                    self.assertEqual(result.cards, [])
+                    self.assertEqual(result.warnings, [f"⚠️ **GitHub issue resolver is not running:** {detail}"])
+
+    def test_a_fault_from_a_run_that_reached_part_of_the_list_is_not_called_not_running(self):
+        same = "the forge did not answer in time; 2 of 3 repositories checked"
+        differing = "2 of 3 repositories checked, all refused"
+        lead = "⚠️ **GitHub issue resolver could not list issues this run:**"
+        unreachable = [
+            "⚠️ **GitHub issue resolver:** repository unreachable: `o/a`",
+            "⚠️ **GitHub issue resolver:** repository unreachable: `o/b`",
+        ]
+        for reason, words in (("FORGE_UNAVAILABLE", same), ("REPO_UNREACHABLE", differing)):
+            with self.subTest(reason=reason):
+                payload = {
+                    "status": "ERROR",
+                    "reason": reason,
+                    "error": words,
+                    "unreachable_repos": ["o/a", "o/b"],
+                    "walk": _walk(after="o/b", seen=2, stopped="time"),
+                }
+                result, _ = self.sweep(payload)
+                self.assertEqual(result.cards, [])
+                self.assertEqual(result.warnings, [f"{lead} {reason} ({words})"] + unreachable)
+        # A run that reached the whole list, a plain poll's answer, and a
+        # report with no usable counts keep the whole pass's line.
+        whole = "⚠️ **GitHub issue resolver is not running:** REPO_UNREACHABLE (down)"
+        for walk in (_walk(after="o/c", seen=3), None, {"seen": True, "of": 3}, {"seen": "2", "of": 3}, {"seen": 2}):
+            with self.subTest(walk=walk):
+                payload = {"status": "ERROR", "reason": "REPO_UNREACHABLE", "error": "down"}
+                if walk is not None:
+                    payload["walk"] = walk
+                result, _ = self.sweep(payload)
+                self.assertEqual(result.warnings, [whole])
+        # The field's two names are one.
+        resolver_dir = Path(__file__).resolve().parent.parent / "skills/github-issue-resolver/scripts"
+        sys.path.insert(0, str(resolver_dir))
+        self.addCleanup(sys.path.remove, str(resolver_dir))
+        resolver = importlib.import_module("resolver")
+        self.assertEqual(
+            (gate.WALK_SEEN_FIELD, gate.WALK_OF_FIELD), (resolver.WALK_SEEN_FIELD, resolver.WALK_OF_FIELD)
+        )
+
+    def test_an_unrecognised_status_is_still_a_warning(self):
+        result, _ = self.sweep({"status": "HELD", "walk": _walk(stopped="held")})
+        self.assertEqual(len(result.warnings), 1)
+        self.assertIn("unrecognised status `HELD`", result.warnings[0])
 
 
 class MainTest(unittest.TestCase):

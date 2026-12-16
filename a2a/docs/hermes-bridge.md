@@ -344,13 +344,15 @@ in the bridge's log still means what it says.
 
 **Static is the answer here, not a residue.** `bridge` replaced the shared `worker` user
 rather than inheriting it, and it stays a password principal on purpose. The auth
-callout keys its map on the username TokenReview returns, which names a ServiceAccount;
-a sidecar shares its pod's ServiceAccount, so a projected token would resolve the bridge
-to the same map entry as the `agent` principal in the container beside it and hand each
-of them the union of the two grant sets — which is the `worker` user rebuilt under a new
-name. The callout cannot see which container opened a connection, and `Narrowing` is
-pod-scoped, so no map shape available today separates them. The bridge gets a token when
-it stops sharing a pod with the agent, which is the same event that retires it.
+callout resolves the username TokenReview returns, which names a ServiceAccount; a
+sidecar shares its pod's ServiceAccount, so a token for the `a2a-bus` audience would
+resolve the bridge to the same map entry as the `agent` principal in the container beside
+it and hand each of them the union of the two grant sets — which is the `worker` user
+rebuilt under a new name. The callout cannot see which container opened a connection, and
+`Narrowing` is pod-scoped. The one map shape that does separate two containers is an
+extra token audience projected into one of them alone, since the map is keyed on
+(ServiceAccount, audience); nothing renders one for the bridge, which retires when it
+stops sharing a pod with the agent.
 
 What the split bought, measured from this side: the bridge holds no grant on
 `TOPICS-STATE` or `TOPICS-JOURNAL` at all — not the reads and not the writes. The
@@ -377,8 +379,8 @@ migrated, and a reader checking whether an install has taken the split should re
 
 Both edits are in `env`, and that is the supported route on purpose. A `sidecarVolumes`
 entry that mounts `<agent>-a2a-nats-creds` — or the `<agent>-a2a-nats-config` or
-`<agent>-a2a-callout-keys` Secret, or a projection of the `a2a-bus` audience under any
-name — is refused at admission, and stripped from the render on an install running the
+`<agent>-a2a-callout-keys` Secret, or a projection of the `a2a-bus` or
+`a2a-bus-agent-api-auth` audience under any name — is refused at admission, and stripped from the render on an install running the
 A2A surface, because a volume hands a second container far more than the `bridge`
 principal's one password. `<agent>-a2a-nats-creds` and the `nats.conf` in
 `<agent>-a2a-nats-config` both carry `sys-password`, which is the `$SYS` account, and
@@ -537,8 +539,10 @@ every opening typed turn in the thread carries its newest report within the 14 d
 frames it once per context; a click there carries the report kept as its message, or none, but for a click on an incident option, which the gateway refuses there when it holds no report for the clicked message (`docs/designs/spec-chatops-gateway.md`, "Proactive posts"). The gateway also stores each report it keeps in its
 session-state bucket for 14 days (a thread's newest at the thread's `(chat_id, thread_id)`, a console report at
 `(key, key#root)`, the addresses below), so a gateway restart or failover does not lose it: the first opening typed turn in
-a thread after one carries the thread's newest report once more. A click reads the gateway's memory alone, since a
-stored report names no message, so a click after a restart carries no part. A report the inject door's eval-only plant route
+a thread after one carries the thread's newest report once more. A click in a chat thread reads the gateway's memory alone, since a
+stored report names no message, so a click after a restart carries no part. A click through the inject door names the clicked message in its request, and the door
+sets the root of that planted report as the turn's `replyTo`: the turn carries the report kept on that root, or none when the plant
+route no longer keeps it; on a session pod's route the gateway opens no turn for that click with none kept, as for the click on an incident option above. A report the inject door's eval-only plant route
 planted is kept in memory alone and never stored. Then, with no relayed part (the post was one
 the gateway does not keep, the thread's turn already carried it, a click was made on a message whose report the
 gateway's memory no longer holds, or the gateway could not read its bucket), the bridge asks session-kv for the row the poster stored

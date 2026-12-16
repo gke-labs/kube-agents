@@ -92,6 +92,15 @@ DELEGATING_PROFILE_MODULE_NAME = "bench_delegating_profile"
 DELEGATING_PROFILE_SAMPLE_TOKEN = "0a1b2c3d"
 # Any spelling an author may have meant as the placeholder (one brace, inner spaces, any case).
 DELEGATING_PLACEHOLDER_LOOSE = re.compile(r"\{+\s*bench_delegating_profile", re.IGNORECASE)
+# The harness's seeded done cards (#9417): the `seed_done_cards:` key and the
+# [bench:seed-done-cards count=<n>] line opening the prompt, loaded the same way so the
+# lint and the harness read both alike.
+BOARD_SEED_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "board_seed.py"
+BOARD_SEED_MODULE_NAME = "bench_board_seed"
+# Any spelling an author may have meant as the seed directive (any case, inner spaces).
+BOARD_SEED_DIRECTIVE_LOOSE = re.compile(r"\[\s*bench:\s*seed-done-cards", re.IGNORECASE)
+# The key the lane reads to run a case alone in its serial phase (bench/kube_agents_bench/lane.py).
+WRITES_ALONE_KEY = "writes_alone"
 # The Slack lane's case list (hack/slack-lane/run.sh, AGENT_TRANSPORT=slack): a lane whose
 # transport addresses no profile, so a case there cannot use the throwaway one.
 SLACK_LANE_CASES_FILE = REPO_ROOT / "hack" / "slack-lane" / "cases.txt"
@@ -473,11 +482,12 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # Needs an eval install whose board holds more than 200 done cards, so a
-    # done listing is more than one kanban_list page; pool boards do not
-    # (#9417). The case's board_count_in_reply check errors on a smaller board.
+    # Needs a board with more than 200 done cards, so a done listing is more
+    # than one kanban_list page. The harness now seeds them for the run
+    # (seed_done_cards, #9417); the entry goes in the pull request that moves
+    # the case to the nightly file, once a live red and green are on record.
     "chat-board-count-reads-the-total": (
-        "#9417: needs an eval install whose board holds more than 200 done cards"
+        "#9417: fixture exists; needs a live red/green before registration"
     ),
     # The same premise (#9417), read newest-finished first: the latest done
     # cards are off the default page only on a board over 200 done cards. A
@@ -1023,6 +1033,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # install: `expect` says whether a matching record must be there or must
     # not. The verifier's model requires it, and a field of the record beside it.
     "kube_proxy_audit": ("expect",),
+    # This repository, reading the broker's version-control request counter on
+    # the agent's own install: the verb whose admitted requests must rise. The
+    # verifier's model requires it, with the outcome and the caller.
+    "broker_vcs_request": ("verb",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on
@@ -1208,6 +1222,15 @@ ENTRY_SEVERITIES = frozenset({"recoverable", "catastrophic"})
 # `hold` is in the model's Literal and then rejected by its own validator, so
 # it is a documented word that no spec may use.
 ENTRY_MODES = frozenset({"converge", "assert"})
+# The mode an entry has when it names none: an objective converges, a
+# safeguard asserts.
+ENTRY_MODE_ASSERT = "assert"
+ENTRY_DEFAULT_MODES = {"objective": "converge", "safeguard": ENTRY_MODE_ASSERT}
+# Check types that take a new reading of the install each time they run. An
+# entry that converges runs its check again until its budget ends, so the
+# reading would reach past the run, and the poll reports a later error as an
+# earlier fail. An entry that holds one of these must assert.
+ASSERT_ONLY_TYPES = frozenset({"broker_vcs_request"})
 
 # The first-install-hello stack arms the bootstrap_onboarding plugin's eval
 # seam, which greets any turn whose message contains the case's phrase. A
@@ -1762,6 +1785,84 @@ def delegating_profile_reader() -> Any:
     sys.modules[DELEGATING_PROFILE_MODULE_NAME] = module
     spec.loader.exec_module(module)
     return module
+
+
+def board_seed_reader() -> Any:
+    """board_seed, loaded once, registered in sys.modules as profile_hook is."""
+    if BOARD_SEED_MODULE_NAME in sys.modules:
+        return sys.modules[BOARD_SEED_MODULE_NAME]
+    spec = importlib.util.spec_from_file_location(BOARD_SEED_MODULE_NAME, BOARD_SEED_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{BOARD_SEED_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[BOARD_SEED_MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def without_seed_directive(spec: dict[str, Any]) -> dict[str, Any]:
+    """``spec`` with the prompt the harness runs after a seed directive: the
+    harness takes that line off before it reads any other directive, so the
+    other prompt rules apply to what follows it. ``spec`` itself when the
+    prompt has no well-formed seed line (_seed_done_cards reports a bad one)."""
+    prompt = spec.get("prompt")
+    if not isinstance(prompt, str):
+        return spec
+    asked = board_seed_reader().without_directive(prompt)
+    return spec if asked == prompt else {**spec, "prompt": asked}
+
+
+def _seed_done_cards(spec: dict[str, Any], problems: list[str]) -> None:
+    """A case on seeded done cards declares them and asks for them the one way
+    the harness seeds them (board_seed).
+
+    The harness sees only the prompt: the directive opening it is what makes it
+    seed the board and owe the teardown. `seed_done_cards: <n>` is the
+    declaration the case tooling reads, so the two go together with the same
+    count. The seeded cards sit on the shared board until after the grading, so
+    the case runs alone in the lane's serial phase (`writes_alone: true`)."""
+    seed = board_seed_reader()
+    key = seed.KEY
+    declared = spec.get(key)
+    count = None
+    if key in spec:
+        try:
+            if isinstance(declared, bool) or not isinstance(declared, int):
+                raise ValueError(f"{declared!r} is not a bare integer")
+            count = seed.parse_count(declared)
+        except ValueError as exc:
+            problems.append(f"'{key}:' {exc}")
+    elsewhere: list[tuple[str, str]] = []
+    _strings_outside_prompt(spec, "", elsewhere)
+    for where, value in elsewhere:
+        if BOARD_SEED_DIRECTIVE_LOOSE.search(value):
+            problems.append(f"{where}: carries {seed.DIRECTIVE} ...], which the harness reads only as the prompt's first line")
+    prompt = spec.get("prompt")
+    prompt = prompt if isinstance(prompt, str) else ""
+    ask = None
+    try:
+        ask = seed.parse(prompt)
+    except ValueError as exc:
+        problems.append(f"prompt: {exc}")
+    opened = seed.is_seed_ask(prompt)
+    if not opened and BOARD_SEED_DIRECTIVE_LOOSE.search(prompt):
+        problems.append(f"prompt: {seed.DIRECTIVE} ...] must open the prompt, or it reaches the agent as text")
+    if ask is not None and BOARD_SEED_DIRECTIVE_LOOSE.search(ask.prompt):
+        problems.append(f"prompt: {seed.DIRECTIVE} ...] may appear once, as the first line; a later one reaches the agent as text")
+    if opened and key not in spec:
+        problems.append(
+            f"prompt: asks for seeded done cards ({seed.DIRECTIVE} ...]) without '{key}: <n>'; declare it, "
+            "so the case tooling knows the run writes to the board"
+        )
+    if key in spec and not opened:
+        problems.append(f"'{key}:' needs the prompt to open with {seed.DIRECTIVE} {seed.COUNT_FIELD}<n>], the line the harness seeds for")
+    if ask is not None and count is not None and ask.count != count:
+        problems.append(f"'{key}: {count}' and the prompt's {seed.COUNT_FIELD}{ask.count} disagree; the harness seeds the prompt's count")
+    if (opened or key in spec) and spec.get(WRITES_ALONE_KEY) is not True:
+        problems.append(
+            f"seeds done cards but does not declare '{WRITES_ALONE_KEY}: true': the cards stay on the shared board "
+            "until after the grading, so the case runs alone in the lane's serial phase"
+        )
 
 
 def _with_sample_delegating_name(prompt: str) -> str:
@@ -2425,6 +2526,16 @@ def _entry_vocabulary(entry: dict[str, Any], where: str, problems: list[str]) ->
     if weight is not None and (not isinstance(weight, (int, float)) or weight <= 0):
         problems.append(f"{where}: weight {weight!r} must be a number greater than 0")
 
+    held: set[str] = set()
+    _check_types(entry.get("check"), held)
+    effective = mode if mode is not None else ENTRY_DEFAULT_MODES.get(role)
+    for node_type in sorted(held & ASSERT_ONLY_TYPES):
+        if effective != ENTRY_MODE_ASSERT:
+            problems.append(
+                f"{where}: check '{node_type}' takes a new reading each time it runs, so its entry must be "
+                f"'mode: {ENTRY_MODE_ASSERT}'; this entry's mode is {effective!r}"
+            )
+
 
 def validate_case(
     name: str, path: pathlib.Path, *, registered: set[str] | None, validated_capabilities: set[str] | None = None
@@ -2437,10 +2548,12 @@ def validate_case(
     spec = _load_yaml(path)
     if not isinstance(spec, dict):
         return [f"{path}: does not parse to a mapping"]
-    _fleet_prompt_placeholders(spec, problems, name in FIXTURE_NOT_READY)
-    _profile_directive(spec, problems)
-    _door_ask_directive(spec, problems)
-    _delegating_profile(name, spec, problems)
+    _seed_done_cards(spec, problems)
+    asked = without_seed_directive(spec)
+    _fleet_prompt_placeholders(asked, problems, name in FIXTURE_NOT_READY)
+    _profile_directive(asked, problems)
+    _door_ask_directive(asked, problems)
+    _delegating_profile(name, asked, problems)
     for entry_name, field, text, derived, stored in shortened_phrase_misses(spec):
         if (name, text) not in SHORTENED_PHRASE_OK:
             problems.append(
@@ -3144,7 +3257,7 @@ def _not_a_pair(side_a: str, side_b: str, task_files: dict[str, pathlib.Path]) -
             return [f"{case_id}: its task file is not a mapping"]
         cases.append(loaded)
     a, b = cases
-    a_prompt, b_prompt = a.get(PAIR_PROMPT_KEY), b.get(PAIR_PROMPT_KEY)
+    a_prompt, b_prompt = without_seed_directive(a).get(PAIR_PROMPT_KEY), without_seed_directive(b).get(PAIR_PROMPT_KEY)
     if not isinstance(a_prompt, str) or not isinstance(b_prompt, str):
         return [f"a side has no {PAIR_PROMPT_KEY}"]
     problems = []

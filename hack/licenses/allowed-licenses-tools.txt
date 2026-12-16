@@ -1,0 +1,20 @@
+# Licenses a Go module of a third-party program may carry, where an image
+# compiles that program from source and ships it (yq, helm, leeway and tofu in
+# deploy/sandbox/Dockerfile), one SPDX ID per line. Read by
+# hack/licenses/notices.sh with NOTICES_FOR=tool, which
+# hack/licenses/binary_notices.sh runs to collect the notices of such a
+# program and to fail on any other license. It is not the list for this
+# repository's own Go modules: that is allowed-licenses.txt, and it has no
+# license with a source condition. MPL-2.0 is here because OpenTofu and the
+# HashiCorp libraries that helm and tofu link carry it; its section 3.2 has
+# conditions on a distribution in executable form. Unicode-DFS-2016 is here
+# for github.com/apparentlymart/go-textseg, whose LICENSE has that text for
+# the Unicode data files beside the MIT text for the code. Adding a license is
+# a reviewed change to this file.
+Apache-2.0
+BSD-2-Clause
+BSD-3-Clause
+ISC
+MIT
+MPL-2.0
+Unicode-DFS-2016

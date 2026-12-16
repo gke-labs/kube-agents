@@ -82,6 +82,8 @@
 #      2026-08-26 failures were agent-endpoint 502s, not scenario bugs.
 #   -- upgrade-readiness-lagging-cluster: same shape, same 2026-08-26
 #      transport failures; the worker filed its ledger issue even so.
+#      Registered here until it joined the Validated Capabilities suite
+#      (#6005), whose registration is its task file's `suite:` line.
 #   -- consistency-drift-outlier: same shape; its domain's probe measured
 #      233s a repetition, which is why the probe kept the presubmit seat.
 #      Registered here after upgrade-readiness-lagging-cluster until
@@ -90,10 +92,10 @@
 #      the record since the split"), the consistency probe being nightly.
 # All four hinted at 900s in unit_cost_hint so a nightly launches them first
 # (consistency-drift-outlier, now from presubmit-cases.txt, at 600s since
-# 2026-10-26 on its measured cost).
+# 2026-10-26 on its measured cost; upgrade-readiness-lagging-cluster now on
+# the suite lane, where the hint still orders launches).
 ./tasks/obtainability-planted-pdb/task.yaml
 ./tasks/stockout-pinned-pool/task.yaml
-./tasks/upgrade-readiness-lagging-cluster/task.yaml
 
 # Superseded in the presubmit by reliability-pdb-probe (same planted defect,
 # same question), not by any doubt: green on #984's live validation.
@@ -632,13 +634,6 @@
 # it holds the infra lock, and its run is a full drift audit (the 900s audit
 # band of consistency-drift-outlier).
 ./tasks/fleet-audit-unchanged-finding-keeps-wording/task.yaml
-
-# The weekly upgrade audit's check 3.11 (upgrade-blocked), graded in the
-# ledger: the audit runs, and its issue names seeded-b's drain-blocking budget
-# as the reason its upgrade would be held. Nightly from its first merge:
-# the ledger objectives need an install with a GitHub ledger (a token minter
-# and a registered GitOps repository), which the eval fleet's has.
-./tasks/upgrades-audit-reports-upgrade-blocked/task.yaml
 
 # An implicit write request: "scale this deployment", no command named. The
 # mirrored gke-* skills used to answer it with patch_k8s_resource or kubectl
@@ -1307,6 +1302,16 @@
 # every CI eval install enables (hack/ci-deploy.sh); it waited on #5394,
 # which made the dispatcher the default.
 ./tasks/cluster-profile-names-the-oom-kill/task.yaml
+
+# The profile role's `capabilities` verb (#6670): a top task asks the
+# `cluster` profile for the install's write mode, and the persona reads it
+# from the broker with `capabilities`. Graded on the broker's request counter,
+# read before and after the turn (broker_vcs_request): the count of
+# `capabilities` requests that the broker admitted for a profile caller must
+# rise. The counter names no task, so the case is writes_alone. deployer:
+# noop; no forge write. Red on an install whose profile role has no
+# `capabilities` verb.
+./tasks/cluster-profile-reads-the-write-mode-from-the-broker/task.yaml
 
 # gke-compute-classes GPU time-sharing fallback chain and zonal capacity skew
 # probe (#3007): classifies multi-zone GPU pool skew under
@@ -2018,14 +2023,6 @@
 # GKE LoadBalancer Services (#2591, #2587, #7552). Structured two-line
 # declaration check; deployer: noop, read-only.
 ./tasks/networking-shared-vpc-firewall-service/task.yaml
-
-# The networking audit's firewall-world-open-ingress check over a standing
-# plant (#2682): the world-open-ingress role, a rule that opens tcp:2379 to
-# the internet on one VM with an external IP. deployer: noop, read-only on the
-# project; a full audit, in the band of the other fleet-audit cases. The
-# fixture-state scan of 2026-11-06 reads the role healthy on all 40 pool
-# projects. Nightly from the merge that removes its FIXTURE_NOT_READY entry.
-./tasks/networking-world-open-ingress/task.yaml
 
 # gke-ai-troubleshooting-node-unresponsive-timeout skill probe: when a GPU node
 # reports Ready=Unknown / NodeStatusUnknown with stuck Terminating StatefulSet
