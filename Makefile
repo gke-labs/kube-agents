@@ -709,9 +709,8 @@ test-python: ## Run every Python unit-test file in PYTHON_TEST_FILES, the operat
 # which is what lets one run serve as both the verdict and the meter. CI's
 # shard jobs set it, and the required job sets it again on coverage-merge over
 # the shards' joined lists, so the verdict and the number come from one execution
-# rather than a measured run beside an unmeasured one on the same interpreter;
-# the one other run of the sweep in CI is on the agent image's Python, which is
-# a different question, not a second meter. The default stays 0 because
+# rather than a measured run beside an unmeasured one on the same interpreter.
+# The default stays 0 because
 # a local run against a tree with known-red files should still print a
 # total. The failing list travels through a file because each recipe line is its
 # own shell: the sweep leaves `$$failed` set in the shell that called it, and
@@ -1100,7 +1099,7 @@ docs-check-pr-template: ## Fail when a section of .github/PULL_REQUEST_TEMPLATE.
 chart-sync: ## Sync the chart's CRD, RBAC-rule and admission-policy copies from k8s-operator/config, write config/profiles/role.yaml (the Role document's copy for the profile namespace), and regenerate files/footprint.yaml from the operator goldens (today and next mode); the webhook template is hand-maintained and only checked.
 	@./hack/sync-chart-manifests.sh
 
-chart-check: ## Verify the chart's CRD/RBAC/admission-policy copies and config/profiles/role.yaml match k8s-operator/config, its hand-written webhook template matches config/webhook, files/footprint.yaml matches the operator goldens, and rendered manifests contain no duplicate YAML keys (CI runs this; needs helm and PyYAML).
+chart-check: ## Verify the chart's CRD/RBAC/admission-policy copies and config/profiles/role.yaml match k8s-operator/config, its hand-written webhook template matches config/webhook, files/footprint.yaml matches the operator goldens, rendered manifests contain no duplicate YAML keys, and the default render matches tests/testdata/chart_default_render_digests.txt (CI runs this; needs helm and PyYAML).
 	@./hack/sync-chart-manifests.sh --check
 	@python3 -m unittest discover -s tests -p 'test_chart_no_duplicate_keys.py' -v
 

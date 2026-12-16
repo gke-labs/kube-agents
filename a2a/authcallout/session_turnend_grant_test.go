@@ -19,6 +19,7 @@ import (
 // epic #4685, piece 4) and its own inbox, and subscribes to nothing beyond the
 // turn-end subject and the schedule answers.
 func TestOnlyTheGatewayReachesTheBrokerPrincipal(t *testing.T) {
+	t.Parallel()
 	h, others := connectEveryRenderedPrincipal(t)
 
 	var reader *scheduledReportsPrincipal

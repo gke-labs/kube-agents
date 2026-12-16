@@ -47,9 +47,22 @@ PUBLISHED_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 SANDBOX = "deploy/sandbox/Dockerfile"
 DOCKER = "deploy/docker/Dockerfile"
 # The pins of the Dockerfiles of the test.
-PINS = {"helm": "3.22.1", "yq": "4.54.3", "tofu": "1.13.11", "gh": "2.106.0", "node": "26.15.0", "gcloud": "595.0.0", "kubectl": "1.36.7"}
+PINS = {
+    "helm": "3.22.1",
+    "yq": "4.54.3",
+    "tofu": "1.13.11",
+    "gh": "2.106.0",
+    "node": "26.15.0",
+    "npm": "11.21.3",
+    "uv": "0.13.13",
+    "gcloud": "595.0.0",
+    "kubectl": "1.36.7",
+}
 # The tools that are a bump by hand: in the report, never in the patch. One version line each.
-BY_HAND_TOOLS = ("node", "gcloud", "kubectl")
+BY_HAND_TOOLS = ("node", "npm", "uv", "gcloud", "kubectl")
+# The tools whose release tags are the version alone. Each other tool with a release list
+# of GitHub has `v` and the version.
+BARE_TAG_TOOLS = ("uv",)
 # The tool whose release list is the package index of an apt source and not a list of
 # GitHub, and the package of that index that the image build installs.
 APT_TOOL = "gcloud"
@@ -58,8 +71,9 @@ APT_PACKAGE = "google-cloud-cli"
 APT_PLUGIN_PACKAGE = "google-cloud-cli-gke-gcloud-auth-plugin"
 # The apt source of the Dockerfile that installs the package: the address, the suite, the component.
 APT_SOURCE = "https://packages.cloud.google.com/apt cloud-sdk main"
-# The tools that the image build compiles from a Go module: one sum, of that module.
-MODULE_TOOLS = ("helm", "yq", "tofu")
+# The tools with a Go module sum pin (compiled from source, or whose notices
+# stage resolves the Go module).
+MODULE_TOOLS = ("helm", "yq", "tofu", "gh")
 # The sum of the module in the Dockerfiles of the test, in the form of a go.sum line.
 OLD_MODULE_SUM = "h1:" + "A" * 43 + "="
 # A module zip of three files, in an order that is not the order of the names, and its
@@ -93,6 +107,7 @@ RUN tofu version
 """
 DOCKER_TEXT = f"""FROM base
 ARG GH_VERSION=2.106.0
+ARG GH_MODULE_SUM={OLD_MODULE_SUM}
 ARG GH_SHA256_AMD64={"1" * 64}
 ARG GH_SHA256_ARM64={"2" * 64}
 RUN gh version
@@ -103,6 +118,10 @@ ARG GH_LICENSE_SHA256={"4" * 64}
 ARG NODE_VERSION=26.15.0
 ARG NODE_SHA256_AMD64={"5" * 64}
 ARG NODE_SHA256_ARM64={"6" * 64}
+ARG NPM_VERSION=11.21.3
+ARG UV_VERSION=0.13.13
+ARG UV_SHA256_AMD64={"7" * 64}
+ARG UV_SHA256_ARM64={"8" * 64}
 ARG GCLOUD_VERSION=595.0.0
 """
 # The tools with a pin of their license text, in the order of the report.
@@ -142,6 +161,11 @@ fi
 def release(tag, published=OLD, draft=False, prerelease=False):
     """One entry of a release list, with the fields that the script reads and one that it does not."""
     return {"tag_name": tag, "draft": draft, "prerelease": prerelease, "published_at": published, "assets": []}
+
+
+def release_tag(name, version):
+    """The tag of a release of a tool, written out here and not made from the table of the script."""
+    return version if name in BARE_TAG_TOOLS else f"v{version}"
 
 
 def before_now(**delta):
@@ -246,26 +270,27 @@ def publish(table, tool_name, version, wrong_sum_for=None):
     published sum is not the sum of its download. A tool with a Go module has the zip file
     of that module and the answer of the checksum database; its sum is by `module`, and
     `wrong_sum_for` with that name makes the answer hold another sum."""
-    if tool_name in MODULE_TOOLS:
+    sums = {}
+    if report.FILE_KEY in tool(tool_name):
+        files = release_files(tool_name, version)
+        for arch, (name, address, _) in files.items():
+            table[address] = f"{name} of the test".encode()
+            sums[arch] = hashlib.sha256(table[address]).hexdigest()
+        published = dict(sums)
+        if wrong_sum_for in ("amd64", "arm64"):
+            published[wrong_sum_for] = "0" * 64
+        for arch, (_, _, address) in files.items():
+            table[address] = checksum_file(tool_name, files, published, arch).encode()
+    if report.MODULE_KEY in tool(tool_name):
         mod = tool(tool_name)[report.MODULE_KEY]
         zip_address, lookup_address = module_addresses(tool_name, version)
         prefix = f"{mod}@v{version}/"
-        files = {prefix + "main.go": f"the source of {tool_name} {version} of the test".encode(), prefix + "LICENSE": b"the license"}
-        table[zip_address] = module_zip(files)
-        computed = go_module_sum(files)
+        mod_files = {prefix + "main.go": f"the source of {tool_name} {version} of the test".encode(), prefix + "LICENSE": b"the license"}
+        table[zip_address] = module_zip(mod_files)
+        computed = go_module_sum(mod_files)
         known = "h1:" + "0" * 43 + "=" if wrong_sum_for == "module" else computed
         table[lookup_address] = database_answer(mod, version, known)
-        return {"module": computed}
-    files = release_files(tool_name, version)
-    sums = {}
-    for arch, (name, address, _) in files.items():
-        table[address] = f"{name} of the test".encode()
-        sums[arch] = hashlib.sha256(table[address]).hexdigest()
-    published = dict(sums)
-    if wrong_sum_for:
-        published[wrong_sum_for] = "0" * 64
-    for arch, (_, _, address) in files.items():
-        table[address] = checksum_file(tool_name, files, published, arch).encode()
+        sums["module"] = computed
     if license_address(tool_name, version):
         table[license_address(tool_name, version)] = f"the license of {tool_name} {version}".encode()
         sums["license"] = hashlib.sha256(table[license_address(tool_name, version)]).hexdigest()
@@ -323,12 +348,12 @@ def tool(name):
 
 
 class LoadReleasesTest(unittest.TestCase):
-    def load(self, text):
+    def load(self, text, **kwargs):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "helm.json"
             if text is not None:
                 path.write_text(text, encoding="utf-8")
-            return report.load_releases(path)
+            return report.load_releases(path, **kwargs)
 
     def test_a_draft_and_a_prerelease_do_not_count(self):
         releases = self.load(
@@ -351,8 +376,8 @@ class LoadReleasesTest(unittest.TestCase):
         self.assertEqual([r["version"] for r in releases], ["3.22.1"])
 
     def test_a_tag_of_another_form_does_not_count(self):
-        # A suffix, no `v`, another prefix, one number, a line end, an empty tag.
-        tags = ["v3.22.2-rc.1", "3.22.2", "helm-v3.22.2", "v3", "v3.22.2\n", "v3.22.", "", "v3.22.2"]
+        # A suffix, no `v`, another first character, another prefix, one number, a line end, an empty tag.
+        tags = ["v3.22.2-rc.1", "3.22.2", "13.22.2", "x3.22.2", "helm-v3.22.2", "v3", "v3.22.2\n", "v3.22.", "", "v3.22.2"]
         releases = self.load(json.dumps([release(tag) for tag in tags]))
         self.assertEqual([r["version"] for r in releases], ["3.22.2"])
 
@@ -363,6 +388,21 @@ class LoadReleasesTest(unittest.TestCase):
         # A number that is zero alone is a number.
         releases = self.load(json.dumps([release("v0.9.0"), release("v1.0.10")]))
         self.assertEqual([r["key"] for r in releases], [(0, 9, 0), (1, 0, 10)])
+
+    def test_with_an_empty_prefix_a_tag_that_is_the_version_alone_counts_and_a_tag_with_v_does_not(self):
+        # The tags of uv. The other forms that do not count: a suffix, one number, a leading zero, an empty tag.
+        tags = ["0.13.16", "v0.13.15", "0.13.17-rc.1", "uv-0.13.17", "0", "0.13.017", "", "0.13.13"]
+        text = json.dumps([release(tag, published="2026-11-01T10:00:00Z") for tag in tags])
+        self.assertEqual(
+            self.load(text, tag_prefix=""),
+            [
+                {"version": "0.13.16", "key": (0, 13, 16), "published_at": "2026-11-01T10:00:00Z"},
+                {"version": "0.13.13", "key": (0, 13, 13), "published_at": "2026-11-01T10:00:00Z"},
+            ],
+        )
+        # Without the prefix of a tool, the old rule holds: `v` and a version.
+        self.assertEqual([r["version"] for r in self.load(text)], ["0.13.15"])
+        self.assertEqual(self.load(text), self.load(text, tag_prefix="v"))
 
     def test_a_file_that_is_not_the_list_of_the_api_raises(self):
         with self.assertRaises(FileNotFoundError):
@@ -517,7 +557,7 @@ class ChooseTest(unittest.TestCase):
         return report.choose(pin, releases, now, skip_cooldown, **kwargs)
 
     def test_a_line_of_one_number_takes_a_newer_second_number_and_not_a_newer_first_number(self):
-        # The line of node: its major. The other tools would show 26.16.1 as a newer line.
+        # The line of node and of npm: its major. A tool with the default line would show 26.16.1 as a newer line.
         tags = {v: OLD for v in ("26.15.0", "26.15.1", "26.16.1", "26.9.9", "27.1.0", "27.0.0", "24.99.0")}
         self.assertEqual(self.choose("26.15.0", tags, line_numbers=1), ("26.16.1", None, "27.1.0"))
         self.assertEqual(self.choose("26.15.0", tags), ("26.15.1", None, "27.1.0"))
@@ -529,6 +569,12 @@ class ChooseTest(unittest.TestCase):
     def test_the_line_of_kubectl_is_its_minor_and_a_newer_minor_is_a_newer_line(self):
         tags = {v: OLD for v in ("1.36.7", "1.36.8", "1.36.10", "1.37.4", "1.37.3", "1.35.12")}
         self.assertEqual(self.choose("1.36.7", tags, line_numbers=tool("kubectl").get(report.LINE_KEY)), ("1.36.10", None, "1.37.4"))
+
+    def test_the_line_of_npm_is_its_major_and_the_line_of_uv_is_each_number_but_the_last(self):
+        tags = {v: OLD for v in ("11.21.3", "11.21.4", "11.22.0", "12.0.0", "10.9.9")}
+        self.assertEqual(self.choose("11.21.3", tags, line_numbers=tool("npm").get(report.LINE_KEY)), ("11.22.0", None, "12.0.0"))
+        tags = {v: OLD for v in ("0.13.13", "0.13.15", "0.13.16", "0.14.0", "0.12.9")}
+        self.assertEqual(self.choose("0.13.13", tags, line_numbers=tool("uv").get(report.LINE_KEY)), ("0.13.16", None, "0.14.0"))
 
     def test_a_line_of_no_number_takes_each_newer_version_and_has_no_newer_line(self):
         # The line of gcloud: its first number moves with each release.
@@ -737,9 +783,10 @@ class ChecksumTest(unittest.TestCase):
 
     def test_each_address_is_fetched_one_time(self):
         # helm, yq and tofu each fetch the zip file of their module and the
-        # answer of the checksum database (2 addresses). gh has one checksum
-        # file for the two arches (3 addresses) plus its license text (1 more).
-        for name, addresses in (("helm", 2), ("yq", 2), ("tofu", 2), ("gh", 3 + 1)):
+        # answer of the checksum database (2 addresses). gh fetches its two
+        # arches and shared checksum file (3), its Go module zip and sumdb
+        # lookup (2), plus its license text (1).
+        for name, addresses in (("helm", 2), ("yq", 2), ("tofu", 2), ("gh", 3 + 2 + 1)):
             fetch = FakeFetch()
             publish(fetch.table, name, self.ALL_VERSIONS[name])
             report.verified_sums(tool(name), self.ALL_VERSIONS[name], fetch)
@@ -796,12 +843,18 @@ class ChecksumTest(unittest.TestCase):
 
 
 class PinValuesTest(unittest.TestCase):
-    SUMS = {"amd64": "a" * 64, "arm64": "b" * 64}
+    SUMS = {"amd64": "a" * 64, "arm64": "b" * 64, "module": GO_VECTOR_SUM}
 
     def test_the_values_go_to_the_three_arg_names_of_the_tool(self):
         self.assertEqual(
             report.pin_values(tool("gh"), "2.106.1", self.SUMS, "c" * 64),
-            {"GH_VERSION": "2.106.1", "GH_SHA256_AMD64": "a" * 64, "GH_SHA256_ARM64": "b" * 64, "GH_LICENSE_SHA256": "c" * 64},
+            {
+                "GH_VERSION": "2.106.1",
+                "GH_SHA256_AMD64": "a" * 64,
+                "GH_SHA256_ARM64": "b" * 64,
+                "GH_MODULE_SUM": GO_VECTOR_SUM,
+                "GH_LICENSE_SHA256": "c" * 64,
+            },
         )
 
     def test_the_values_of_a_module_tool_go_to_its_two_arg_names(self):
@@ -816,12 +869,18 @@ class PinValuesTest(unittest.TestCase):
                 report.pin_values(tool("yq"), "4.54.4", {"module": bad})
         # The sum of a download for an arch is still a sha256: a module sum is not one.
         with self.assertRaisesRegex(ValueError, "is no sha256"):
-            report.pin_values(tool("gh"), "2.106.1", {"amd64": GO_VECTOR_SUM, "arm64": "b" * 64}, "c" * 64)
+            report.pin_values(tool("gh"), "2.106.1", {"amd64": GO_VECTOR_SUM, "arm64": "b" * 64, "module": GO_VECTOR_SUM}, "c" * 64)
 
     def test_the_sum_of_the_license_text_goes_to_its_arg_name(self):
         self.assertEqual(
             report.pin_values(tool("gh"), "2.106.1", self.SUMS, "c" * 64),
-            {"GH_VERSION": "2.106.1", "GH_SHA256_AMD64": "a" * 64, "GH_SHA256_ARM64": "b" * 64, "GH_LICENSE_SHA256": "c" * 64},
+            {
+                "GH_VERSION": "2.106.1",
+                "GH_SHA256_AMD64": "a" * 64,
+                "GH_SHA256_ARM64": "b" * 64,
+                "GH_MODULE_SUM": GO_VECTOR_SUM,
+                "GH_LICENSE_SHA256": "c" * 64,
+            },
         )
         for bad in (None, "", "C" * 64, "c" * 63, "c" * 64 + "\n"):
             with self.assertRaisesRegex(ValueError, "is no sha256", msg=repr(bad)):
@@ -915,7 +974,7 @@ class ReportCase(unittest.TestCase):
             if name == APT_TOOL:
                 self.write_apt_index(pin)
             else:
-                self.write_releases(name, release(f"v{pin}"))
+                self.write_releases(name, release(release_tag(name, pin)))
         self.patch = Path(tmp.name) / "tool-pins.patch"
         self.fetch = FakeFetch()
 
@@ -968,12 +1027,17 @@ class ReportTest(ReportCase):
                 "`tofu`": ["`1.13.11`", "—", "—", "—", "—"],
                 "`gh`": ["`2.106.0`", "—", "—", "—", "—"],
                 "`node`": ["`26.15.0`", "—", "—", "—", "—"],
+                "`npm`": ["`11.21.3`", "—", "—", "—", "—"],
+                "`uv`": ["`0.13.13`", "—", "—", "—", "—"],
                 "`gcloud`": ["`595.0.0`", "—", "—", "—", "—"],
                 "`kubectl`": ["`1.36.7`", "—", "—", "—", "—"],
             },
         )
-        self.assertIn("7 tool pins of the image Dockerfiles: 0 can move now, 0 to bump by hand, ", text)
-        self.assertIn('These tools are never in the patch: `node`, `gcloud`, `kubectl`. A newer release on the line of such a pin shows with "by hand"', text)
+        self.assertIn("9 tool pins of the image Dockerfiles: 0 can move now, 0 to bump by hand, ", text)
+        self.assertIn(
+            'These tools are never in the patch: `node`, `npm`, `uv`, `gcloud`, `kubectl`. A newer release on the line of such a pin shows with "by hand"',
+            text,
+        )
         self.assertIn("In the patch: none. The run wrote no patch file.", text)
         self.assertFalse(self.patch.exists())
         # No pin moves, so nothing is downloaded.
@@ -1043,12 +1107,14 @@ class ReportTest(ReportCase):
  RUN tofu version
 --- a/deploy/docker/Dockerfile
 +++ b/deploy/docker/Dockerfile
-@@ -1,12 +1,12 @@
+@@ -1,13 +1,13 @@
  FROM base
 -ARG GH_VERSION=2.106.0
+-ARG GH_MODULE_SUM={OLD_MODULE_SUM}
 -ARG GH_SHA256_AMD64={"1" * 64}
 -ARG GH_SHA256_ARM64={"2" * 64}
 +ARG GH_VERSION=2.106.1
++ARG GH_MODULE_SUM={gh["module"]}
 +ARG GH_SHA256_AMD64={gh["amd64"]}
 +ARG GH_SHA256_ARM64={gh["arm64"]}
  RUN gh version
@@ -1198,13 +1264,22 @@ class ReportTest(ReportCase):
 
     def test_a_value_of_another_form_shows_as_not_checked_and_goes_into_no_file(self):
         self.add_release("gh", "2.106.1")
-        upper_case = {"amd64": "A" * 64, "arm64": "B" * 64}
+        upper_case = {"amd64": "A" * 64, "arm64": "B" * 64, "module": GO_VECTOR_SUM}
         with mock.patch.object(report, "verified_sums", return_value=upper_case):
             code, text = self.run_report()
         self.assertEqual(code, 0)
         row = self.rows(text)["`gh`"]
         self.assertEqual(row[1], "—")
         self.assertIn("is no sha256", row[4])
+        self.assertFalse(self.patch.exists())
+
+    def test_gh_module_sum_mismatch_keeps_gh_out_of_patch(self):
+        self.add_release("gh", "2.106.1", wrong_sum_for="module")
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        row = self.rows(text)["`gh`"]
+        self.assertEqual(row[:4], ["`2.106.0`", "—", "—", "—"])
+        self.assertIn("is not in the answer of the Go checksum database", row[4])
         self.assertFalse(self.patch.exists())
 
     def test_a_missing_or_bad_release_list_shows_as_not_checked_and_does_not_fail_the_run(self):
@@ -1307,6 +1382,29 @@ class ReportTest(ReportCase):
         self.assertEqual((self.root / SANDBOX).read_text(encoding="utf-8"), SANDBOX_TEXT)
         self.assertEqual((self.root / DOCKER).read_text(encoding="utf-8"), DOCKER_TEXT)
 
+    def test_a_newer_release_of_npm_and_of_uv_is_in_the_table_and_never_in_the_patch(self):
+        # npm: a newer second number is on its line. uv: a newer patch, and a newer minor beside it.
+        self.write_releases("npm", release("v12.0.0"), release("v11.22.0"), release("v11.21.4"), release("v11.21.3"))
+        # The tags of uv are the version alone: a tag with `v` in its list does not count.
+        self.write_releases("uv", release("v0.15.0"), release("0.14.0"), release("v0.13.17"), release("0.13.16"), release("0.13.13"))
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output.txt"
+            code, text = self.run_report("--github-output", str(output))
+            self.assertEqual(output.read_text(encoding="utf-8"), "has_patch=false\n")
+        self.assertEqual(code, 0)
+        rows = self.rows(text)
+        self.assertEqual(rows["`npm`"], ["`11.21.3`", "`11.22.0` by hand", "—", "`12.0.0`", "—"])
+        self.assertEqual(rows["`uv`"], ["`0.13.13`", "`0.13.16` by hand", "—", "`0.14.0`", "—"])
+        self.assertIn("0 can move now, 2 to bump by hand, 0 with a release in the cooldown, 2 with a newer line, 0 not checked", text)
+        self.assertIn("In the patch: none. The run wrote no patch file.", text)
+        self.assertFalse(self.patch.exists())
+        self.assertEqual(self.fetch.calls, [])
+        self.assertEqual((self.root / DOCKER).read_text(encoding="utf-8"), DOCKER_TEXT)
+        # A list of uv with `v` tags only does not hold the release of the pin.
+        self.write_releases("uv", release("v0.13.16"), release("v0.13.13"))
+        _, text = self.run_report()
+        self.assertEqual(self.rows(text)["`uv`"], ["`0.13.13`", "—", "—", "—", "releases: ValueError: the release list does not hold the pin 0.13.13"])
+
     def test_a_tool_by_hand_stays_out_of_the_patch_of_the_other_tools_with_the_cooldown_off_too(self):
         self.add_release("helm", "3.22.2")
         self.write_releases("node", release("v26.15.1", before_now(hours=1)), release("v26.15.0"))
@@ -1348,7 +1446,7 @@ class ReportTest(ReportCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(self.rows(text)["`gcloud`"], ["`595.0.0`", "`596.0.0` by hand", "—", "—", "—"])
                 self.assertIn(
-                    "7 tool pins of the image Dockerfiles: 0 can move now, 1 to bump by hand, "
+                    "9 tool pins of the image Dockerfiles: 0 can move now, 1 to bump by hand, "
                     "0 with a release in the cooldown, 0 with a newer line, 0 not checked.",
                     text,
                 )
@@ -1416,6 +1514,20 @@ class ReportTest(ReportCase):
         code, out = self.run_report()
         self.assertEqual((code, out), (1, ""))
         self.assertIn("deploy/sandbox/Dockerfile has 0 lines `ARG KUBECTL_VERSION=<value>`", self.stderr)
+
+    def test_a_missing_version_line_of_npm_or_of_uv_ends_the_run_and_the_sha256_lines_of_uv_are_not_read(self):
+        (self.root / DOCKER).write_text(re.sub(r"ARG UV_SHA256_\w+=\w+\n", "", DOCKER_TEXT), encoding="utf-8")
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.rows(text)["`uv`"], ["`0.13.13`", "—", "—", "—", "—"])
+        for line, reason in (
+            ("ARG NPM_VERSION=11.21.3\n", "deploy/docker/Dockerfile has 0 lines `ARG NPM_VERSION=<value>`"),
+            ("ARG UV_VERSION=0.13.13\n", "deploy/docker/Dockerfile has 0 lines `ARG UV_VERSION=<value>`"),
+        ):
+            (self.root / DOCKER).write_text(DOCKER_TEXT.replace(line, ""), encoding="utf-8")
+            code, out = self.run_report()
+            self.assertEqual((code, out), (1, ""), reason)
+            self.assertIn(reason, self.stderr)
 
     def test_a_pin_that_is_no_version_shows_as_not_checked(self):
         (self.root / DOCKER).write_text(DOCKER_TEXT.replace("GH_VERSION=2.106.0", "GH_VERSION=v2.106.0"), encoding="utf-8")
@@ -1493,14 +1605,17 @@ class IssueDataTest(ReportCase):
                     "published": "2026-11-21",
                     "args": [
                         {"name": "GH_VERSION", "old": "2.106.0", "new": "2.106.1"},
+                        {"name": "GH_MODULE_SUM", "old": OLD_MODULE_SUM, "new": gh["module"]},
                         {"name": "GH_SHA256_AMD64", "old": "1" * 64, "new": gh["amd64"]},
                         {"name": "GH_SHA256_ARM64", "old": "2" * 64, "new": gh["arm64"]},
                         {"name": "GH_LICENSE_SHA256", "old": "4" * 64, "new": gh["license"]},
                     ],
                     "source": "the release `v2.106.1` of `cli/cli`, published on 2026-11-21. The sum of each arch is the "
-                    "sha256 of `gh_2.106.1_linux_<arch>.deb` in `gh_2.106.1_checksums.txt` of that release. `GH_LICENSE_SHA256` is "
-                    "the sha256 of the license text of that repository at the tag `v2.106.1`. `2.106.1` is a patch "
-                    "release on the line of the pin.",
+                    "sha256 of `gh_2.106.1_linux_<arch>.deb` in `gh_2.106.1_checksums.txt` of that release. `GH_MODULE_SUM` is the "
+                    "sum of the Go module `github.com/cli/cli/v2` at `v2.106.1`: the `h1:` hash of its `go.sum` line, computed "
+                    "from the zip file of the Go module proxy and present in the answer of the Go checksum database. "
+                    "`GH_LICENSE_SHA256` is the sha256 of the license text of that repository at the tag `v2.106.1`. `2.106.1` "
+                    "is a patch release on the line of the pin.",
                 },
             ],
         )
@@ -1511,7 +1626,7 @@ class IssueDataTest(ReportCase):
         (self.root / DOCKER).write_text(DOCKER_TEXT.replace("4" * 64, gh["license"]), encoding="utf-8")
         data, _ = self.issue_data()
         (record,) = data["tools"]
-        self.assertEqual(record["args"][3], {"name": "GH_LICENSE_SHA256", "old": gh["license"], "new": gh["license"]})
+        self.assertEqual(record["args"][4], {"name": "GH_LICENSE_SHA256", "old": gh["license"], "new": gh["license"]})
         self.assertNotIn("license", record["source"])
 
     def test_the_arg_lines_are_in_the_order_of_the_file(self):
@@ -1519,7 +1634,10 @@ class IssueDataTest(ReportCase):
         license_line = f"ARG GH_LICENSE_SHA256={'4' * 64}\n"
         text = DOCKER_TEXT.replace(license_line, "").replace("ARG GH_VERSION=", license_line + "ARG GH_VERSION=")
         values = report.load_pin_values({SANDBOX: SANDBOX_TEXT, DOCKER: text})
-        self.assertEqual(list(values["gh"]), ["GH_LICENSE_SHA256", "GH_VERSION", "GH_SHA256_AMD64", "GH_SHA256_ARM64"])
+        self.assertEqual(
+            list(values["gh"]),
+            ["GH_LICENSE_SHA256", "GH_VERSION", "GH_MODULE_SUM", "GH_SHA256_AMD64", "GH_SHA256_ARM64"],
+        )
         self.assertEqual(list(values["helm"]), ["HELM_VERSION", "HELM_MODULE_SUM"])
         self.assertEqual(values["node"], {"NODE_VERSION": "26.15.0"})
         self.assertEqual(report.load_pins({SANDBOX: SANDBOX_TEXT, DOCKER: text}), PINS)
@@ -1531,11 +1649,14 @@ class IssueDataTest(ReportCase):
     def test_a_tool_of_the_patch_with_a_failed_read_is_named_and_the_text_of_the_fault_stays_out(self):
         self.add_release("helm", "3.22.2", wrong_sum_for="module")
         (self.releases / "gh.json").unlink()
-        (self.releases / "kubectl.json").unlink()
+        for name in BY_HAND_TOOLS:
+            if name != APT_TOOL:
+                (self.releases / f"{name}.json").unlink()
         # gcloud: first a newer version that a person can bump to, then a failed read.
         self.write_apt_index("595.0.0", "596.0.0")
         yq = self.add_release("yq", "4.54.4")
         data, text = self.issue_data()
+        self.assertIn("6 not checked", text)
         self.assertEqual(self.rows(text)["`gcloud`"][1], "`596.0.0` by hand")
         # A tool by hand is never in the data, also with a failed read.
         self.assertEqual(data["not_checked"], ["helm", "gh"])
@@ -1548,6 +1669,16 @@ class IssueDataTest(ReportCase):
         again, text = self.issue_data()
         self.assertTrue(self.rows(text)["`gcloud`"][4].startswith("releases: FileNotFoundError"), text)
         self.assertEqual(again, data)
+
+    def test_a_newer_release_of_a_tool_by_hand_is_never_in_the_data(self):
+        self.write_releases("node", release("v26.16.0"), release("v26.15.0"))
+        self.write_releases("npm", release("v11.22.0"), release("v11.21.3"))
+        self.write_releases("uv", release("0.13.16"), release("0.13.13"))
+        self.write_releases("kubectl", release("v1.36.8"), release("v1.36.7"))
+        self.write_apt_index("595.0.0", "596.0.0")
+        data, text = self.issue_data()
+        self.assertIn("0 can move now, 5 to bump by hand, ", text)
+        self.assertEqual((data["tools"], data["not_checked"]), ([], []))
 
     def test_the_data_says_that_the_cooldown_was_off(self):
         self.add_release("helm", "3.22.2", published=before_now(hours=1))
@@ -1575,14 +1706,18 @@ class RealTreeTest(unittest.TestCase):
             path: (REPO_ROOT / path).read_text(encoding="utf-8") for path in {t["dockerfile"] for t in report.TOOLS}
         }
 
-    def test_the_report_has_the_four_tools_of_the_patch_and_the_three_by_hand(self):
-        self.assertEqual([t["name"] for t in report.TOOLS], ["helm", "yq", "tofu", "gh", "node", "gcloud", "kubectl"])
+    def test_the_report_has_the_four_tools_of_the_patch_and_the_five_by_hand(self):
+        self.assertEqual(
+            [t["name"] for t in report.TOOLS], ["helm", "yq", "tofu", "gh", "node", "npm", "uv", "gcloud", "kubectl"]
+        )
         self.assertEqual(tuple(t["name"] for t in report.TOOLS if not report.in_patch(t)), BY_HAND_TOOLS)
         self.assertEqual(report.ARCHES, ("amd64", "arm64"))
         # A tool by hand has no key of a download: nothing of the script can put it into the patch.
-        # gcloud has the name of its apt package where the other two have a repository.
+        # gcloud has the name of its apt package where the other four have a repository.
         keys = {
             "node": ["arg", "dockerfile", "line", "name", "repo"],
+            "npm": ["arg", "dockerfile", "line", "name", "repo"],
+            "uv": ["arg", "dockerfile", "name", "repo", "tag_prefix"],
             "gcloud": ["apt_package", "arg", "dockerfile", "line", "name"],
             "kubectl": ["arg", "dockerfile", "name", "repo"],
         }
@@ -1590,11 +1725,17 @@ class RealTreeTest(unittest.TestCase):
         for name in BY_HAND_TOOLS:
             self.assertEqual(sorted(tool(name)), keys[name], name)
             self.assertEqual(report.arg_names(tool(name)), (f"{tool(name)['arg']}_VERSION", []))
-        # node moves on its major and gcloud on a line of no number; kubectl, as the tools of
-        # the patch, on each number but the last.
+        # node and npm move on their major and gcloud on a line of no number; uv and kubectl,
+        # as the tools of the patch, on each number but the last.
         self.assertEqual(
-            [(t["name"], t.get(report.LINE_KEY)) for t in report.TOOLS if report.LINE_KEY in t], [("node", 1), ("gcloud", 0)]
+            [(t["name"], t.get(report.LINE_KEY)) for t in report.TOOLS if report.LINE_KEY in t],
+            [("node", 1), ("npm", 1), ("gcloud", 0)],
         )
+        # The tags of uv are the version alone; each other tool with a release list of GitHub
+        # has the prefix of the script. gcloud has no tag: its list is the apt index.
+        self.assertEqual((report.TAG_PREFIX_KEY, report.TAG_PREFIX), ("tag_prefix", "v"))
+        self.assertEqual([(t["name"], t[report.TAG_PREFIX_KEY]) for t in report.TOOLS if report.TAG_PREFIX_KEY in t], [("uv", "")])
+        self.assertEqual([t["name"] for t in report.TOOLS if t.get(report.TAG_PREFIX_KEY, report.TAG_PREFIX) != "v"], list(BARE_TAG_TOOLS))
         # Each tool has one release list: of a repository of GitHub, or of an apt package.
         self.assertEqual([t["name"] for t in report.TOOLS if report.APT_PACKAGE_KEY in t], [APT_TOOL])
         for t in report.TOOLS:
@@ -1624,6 +1765,28 @@ class RealTreeTest(unittest.TestCase):
         self.assertIn('"https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"', self.texts[DOCKER])
         self.assertIn('"https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl"', self.texts[SANDBOX])
 
+    def test_the_release_list_of_npm_and_of_uv_is_of_the_repository_of_its_source(self):
+        text = self.texts[DOCKER]
+        # One version line each. The two sha256 lines of uv are beside its version line, and the script does not read them.
+        values = report.load_pin_values(self.texts)
+        for name, arg in (("npm", "NPM_VERSION"), ("uv", "UV_VERSION")):
+            (pin,) = re.findall(rf"(?m)^ARG {arg}=(\d+\.\d+\.\d+)$", text)
+            self.assertEqual(values[name], {arg: pin})
+        self.assertEqual(len(re.findall(r"(?m)^ARG UV_SHA256_(?:AMD64|ARM64)=[0-9a-f]{64}$", text)), 2)
+        # The Dockerfile installs npm from the npm registry by its version; `npm/cli` publishes
+        # the same versions as releases with the tag `v` and the version.
+        self.assertEqual((tool("npm")["dockerfile"], tool("npm")["repo"]), (DOCKER, "npm/cli"))
+        self.assertIn('npm install -g --no-audit --no-fund --fetch-retries=5 "npm@${NPM_VERSION}"', text)
+        self.assertNotIn(report.TAG_PREFIX_KEY, tool("npm"))
+        # The Dockerfile downloads uv from the release of that repository, and the tag in the
+        # address is the version alone.
+        self.assertEqual((tool("uv")["dockerfile"], tool("uv")["repo"]), (DOCKER, "astral-sh/uv"))
+        self.assertIn(
+            '"https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${uv_arch}-unknown-linux-musl.tar.gz"', text
+        )
+        self.assertNotIn("astral-sh/uv/releases/download/v", text)
+        self.assertEqual(tool("uv")[report.TAG_PREFIX_KEY], "")
+
     def test_each_tool_has_its_arg_lines_in_its_dockerfile(self):
         pins = report.load_pins(self.texts)
         self.assertEqual(sorted(pins), sorted(t["name"] for t in report.TOOLS))
@@ -1631,20 +1794,22 @@ class RealTreeTest(unittest.TestCase):
             self.assertRegex(pin, r"^\d+\.\d+\.\d+$", name)
         for t in report.TOOLS:
             version_arg, sha256_args = report.arg_names(t)
-            # One sha256 for each arch, or the one sum of the Go module.
+            # One sha256 per arch (for release downloads), the Go module sum (for Go modules), or both (gh).
             self.assertEqual((version_arg, len(sha256_args)), (f"{t['arg']}_VERSION", len(report.sum_keys(t))))
             if t["name"] in BY_HAND_TOOLS:
                 self.assertEqual(sha256_args, [], t["name"])
                 continue
-            self.assertEqual(len(sha256_args), 1 if t["name"] in MODULE_TOOLS else len(report.ARCHES), t["name"])
-            value = r"h1:[A-Za-z0-9+/]{43}=" if t["name"] in MODULE_TOOLS else r"[0-9a-f]{64}"
+            expected_count = (len(report.ARCHES) if report.FILE_KEY in t else 0) + (1 if report.MODULE_KEY in t else 0)
+            self.assertEqual(len(sha256_args), expected_count, t["name"])
+            module_arg = report.MODULE_SUM_ARG.format(arg=t["arg"])
             for arg in sha256_args:
+                value = r"h1:[A-Za-z0-9+/]{43}=" if arg == module_arg else r"[0-9a-f]{64}"
                 self.assertRegex(self.texts[t["dockerfile"]], rf"(?m)^ARG {arg}={value}$")
 
     def test_each_download_address_is_the_address_of_the_curl_line(self):
         for t in report.TOOLS:
             version = f"${{{t['arg']}_VERSION}}"
-            if report.MODULE_KEY in t or not report.in_patch(t):
+            if report.FILE_KEY not in t or not report.in_patch(t):
                 continue
             file_name = t["file"].format(version=version, arch="${ARCH}")
             address = t["url"].format(repo=t["repo"], version=version, file=file_name)
@@ -1657,7 +1822,11 @@ class RealTreeTest(unittest.TestCase):
                 continue
             text = self.texts[t["dockerfile"]]
             # The RUN names the module one time and downloads it at the version of the pin.
-            self.assertIn(f"RUN {t['arg']}_MODULE={t[report.MODULE_KEY]} && \\\n", text, t["name"])
+            self.assertRegex(
+                text,
+                rf"(?m)^(?:RUN |    ){t['arg']}_MODULE={re.escape(t[report.MODULE_KEY])}(?: && \\|; \\)$",
+                t["name"],
+            )
             self.assertIn(f'go mod download -json "${{{t["arg"]}_MODULE}}@v${{{t["arg"]}_VERSION}}"', text, t["name"])
             # The module is of the repository whose release list the report reads,
             # or a vanity module path (helm.sh/helm/v3).
@@ -1687,9 +1856,10 @@ class RealTreeTest(unittest.TestCase):
             )
 
     def test_no_dockerfile_reads_a_release_binary_of_a_module_tool(self):
-        # The pin of such a tool is its module; a release binary beside it would have no pin.
+        # A module-only tool pins its module and no release binary; a tool with
+        # both FILE_KEY and MODULE_KEY (gh) pins both its release binary and its module.
         for t in report.TOOLS:
-            if report.MODULE_KEY in t:
+            if report.MODULE_KEY in t and report.FILE_KEY not in t:
                 self.assertNotIn(f"github.com/{t['repo']}/releases/download", self.texts[t["dockerfile"]], t["name"])
 
     def test_the_cooldown_is_the_number_of_dependabot(self):

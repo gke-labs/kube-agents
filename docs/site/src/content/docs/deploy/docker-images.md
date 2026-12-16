@@ -279,11 +279,11 @@ Before the copy, the build upgrades every Debian package in the Hermes files to 
 
 The same step replaces the Node.js binary of the Hermes files, `/usr/local/bin/node`, with the one of a pinned release from `nodejs.org` (`NODE_VERSION` in the Dockerfile). The build checks the download against a SHA-256 digest that the Dockerfile pins for each platform. The pin is a floor: when the Hermes files hold that release or a newer one, the build keeps their binary and does not reach `nodejs.org`. It then stops at the license notices, because it has no license file for that binary. Move `NODE_VERSION` and the two digests in the Dockerfile to take a newer Node.js release.
 
-The build also downloads license files that the images ship, and checks each download against a SHA-256 digest that the Dockerfile pins. No build argument points these downloads at a mirror, so the build must reach `dl.k8s.io` and `raw.githubusercontent.com`:
+The build also downloads license files that the images ship, and checks each download against a SHA-256 digest that the Dockerfile pins. No build argument points these downloads at a mirror, so the build must reach `dl.k8s.io`, `raw.githubusercontent.com`, `proxy.golang.org` and `static.crates.io`:
 
-- `credential-proxy`: the license files of kubectl, in the `kubernetes.tar.gz` of its release on `dl.k8s.io`, and the license files of the GitHub CLI and of Envoy on `raw.githubusercontent.com`.
+- `credential-proxy`: the license files of kubectl, in the `kubernetes.tar.gz` of its release on `dl.k8s.io`, and the license files of the GitHub CLI and of Envoy on `raw.githubusercontent.com`. For transitive `gh` notices, the build fetches `gh` and its Go modules from `proxy.golang.org`, checked against `GH_MODULE_SUM` and `go.sum` with `GOSUMDB=off`. For Envoy, it fetches `Cargo.lock` from `raw.githubusercontent.com` (checked against `ENVOY_CARGO_LOCK_SHA256`) and its reachable `.crate` archives from `static.crates.io`, then removes `Cargo.lock`. It also verifies Envoy's committed C++, API proto, and Rust standard library notices under `hack/licenses/envoy/` against `ENVOY_VERSION` and `/usr/local/bin/envoy`.
 - `agent-sandbox`: the license files of kubectl, from the same archive on `dl.k8s.io`.
-- `platform-agent`: the two license files of `uv` on `raw.githubusercontent.com`, at the tag of the `uv` version in the image.
+- `platform-agent`: `uv`'s two license files, `Cargo.lock`, and the pinned third-party workspace crate licenses listed in `hack/licenses/uv-workspace-licenses.txt` on `raw.githubusercontent.com`, at the installed `uv` tag. The build also fetches each reachable external `.crate` archive from `static.crates.io`, verified against its `Cargo.lock` SHA-256, and removes temporary files in the same step.
 - `a2a-worker`: the license files of kubectl, from the same archive on `dl.k8s.io`.
 
 The image holds no lockfile, and it leaves out three sets of tests: Hermes' own, `mcp-remote`'s own, and this repository's test modules. The copy leaves out Hermes' `uv.lock`, its `package-lock.json` files, its `pyproject.toml` and its tests, and `mcp-remote` comes without its lockfiles and tests. The root `.dockerignore` keeps this repository's `test_*.py` modules and `testdata` directories under `agents/` out of every image built from the repository root, which includes the sandbox and worker images. Nothing in the image reads the files that are left out.
@@ -309,7 +309,8 @@ A bump can fail the build at the license notices, and each failure names its cau
 - A Python package in the new Hermes environment carries no license text and has no line in [`hack/licenses/python-notice-exceptions.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/python-notice-exceptions.txt). Add a line with the package, its version and its license text.
 - A line of that file is stale: the package is gone, has another version, or now carries its own text. Remove the line, or check the text for the new version and move the line to it.
 - An npm package of `mcp-remote` carries no license text and has no line in [`hack/licenses/npm-notice-exceptions.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/npm-notice-exceptions.txt), or a line of that file is stale. `mcp-remote` has no lockfile, so a rebuild with no bump can meet this too. Add, move or remove the line.
-- A newer `uv`, from the bump or from `UV_VERSION`, changes one of its two license files. Read the change, then move `UV_LICENSE_APACHE_SHA256` or `UV_LICENSE_MIT_SHA256` in the Dockerfile.
+- A newer `uv`, from the bump or from `UV_VERSION`, changes `Cargo.lock` or one of its two license files. Read the change, then move `UV_CARGO_LOCK_SHA256`, `UV_LICENSE_APACHE_SHA256`, or `UV_LICENSE_MIT_SHA256` in the Dockerfile.
+- A Rust crate in `uv`'s `Cargo.lock` carries no license text and has no line in [`hack/licenses/cargo-notice-exceptions.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/cargo-notice-exceptions.txt), or leaves a line of that file stale (`--strict`): add, move, or remove the line. A crate with a missing or disallowed SPDX license fails the build unconditionally.
 - The new Hermes image has a Node.js at `NODE_VERSION` or newer. The build keeps that binary and has no license file for it. Move `NODE_VERSION` and its two digests to a release that is newer than the Node.js of the Hermes image.
 
 The tool-call audit trail does not depend on Hermes' log line format: the `tool_call_audit` plugin and the `chat_message_audit` hook write their records to a file of their own that the `fluent-bit` sidecar tails as JSON ([Concepts → Observability](/kube-agents/concepts/observability/#tool-call-audit)). What a bump can still change is the plugin and hook interfaces the two emitters are loaded through. Once a bumped `platform-agent` is running, has made a tool call and has answered a chat turn, query `jsonPayload.audit_event:*` in Logs Explorer. A `tool_call_start` record with a `jsonPayload.file_path` ending in `audit.jsonl` means the plugin still loads and writes, and a `chat_message_start` record means the hook does. None means the plugin or the hook no longer registers, which the agent container's startup output and `agent.log` name.
@@ -352,7 +353,7 @@ they are the same word for almost every entry, but where they differ the name wi
 `docker.io/pgvector/pgvector` lands as `<prefix>/hindsight-postgresql`. Every consumer below
 assumes that flat layout.
 
-A copy in the mirror keeps the tag, and a mirrored install pulls it by tag alone.
+A copy in the mirror keeps the tag. A mirrored install pulls it by tag alone, except the release chart's shipped persona and worker images, which it pulls by digest under the conditions above (`global.imageRegistryKeepsDigest: false` turns that off).
 
 ### 2. Point the install at it
 
@@ -471,23 +472,56 @@ the mirror does not hold the new tag until then. A build with an older `GOLANG_V
 have the fixes of that patch.
 
 `make docker-build-sandbox` takes `PYTHON_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
-The sandbox build compiles `yq` from source in a builder stage, so that the binary has the Go of
-the builder image and not the Go of an upstream release. The binary records the `yq` module and
-its version in its Go build information, so a scanner can compare an advisory for `yq` with that
-version.
+The sandbox build compiles `yq`, `helm`, `leeway` and `tofu` from source, each in a builder stage
+of its own, so that each binary has the Go of the builder image and not the Go of an upstream
+release. Each binary records its module and its version in its Go build information, so a scanner
+can compare an advisory for the tool with that version.
 
-That stage downloads the Go module of the pinned `yq` version from `proxy.golang.org`, and checks
-its zip file against a module sum in the Dockerfile. It compares the `go.mod` file that the host
-gives beside the zip file with the `go.mod` file of that module. It downloads the Go modules that
-`yq` links from the same host and checks each against the `go.sum` file of that module. It does
-not read the Go checksum database.
+Each of those stages downloads the Go module of the pinned version of its tool from
+`proxy.golang.org`, and checks its zip file against a module sum in the Dockerfile. It compares
+the `go.mod` file that the host gives beside the zip file with the `go.mod` file of that module.
+The `yq` stage downloads the Go modules that `yq` links from the same host and checks each against
+the `go.sum` file of that module. It does not read the Go checksum database.
 
-The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION` in the
-Dockerfile. A mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
-`GOLANG_VERSION` at or above it. The other tools of the image are release downloads: `kubectl` from
-`dl.k8s.io`, `helm` from `get.helm.sh`, and `leeway` and `tofu` from `github.com` release assets, which redirect to
-`release-assets.githubusercontent.com`. The build also reads the Debian package archive and PyPI.
-The build needs BuildKit, which is the default builder of current Docker.
+The stages of `helm`, `leeway` and `tofu` raise some of the modules that the tool links to a version without a known
+vulnerability. They download the linked modules from the same host and check them against the Go
+checksum database (`sum.golang.org`).
+
+The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION`,
+`HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION` or `OPENTOFU_MIN_GO_VERSION` in the Dockerfile. A
+mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
+`GOLANG_VERSION` at or above it. One tool of the image is a release download: `kubectl` from
+`dl.k8s.io`. The build also reads the Debian package archive and PyPI. The build needs BuildKit,
+which is the default builder of current Docker.
+
+The sandbox build also collects the license files of the Go modules that `yq`, `helm`, `leeway` and
+`tofu` link. A build stage reads the modules from each compiled binary. It takes their source from
+the module cache of the stage that compiled the binary. For the steps that collect the files, the
+stage sets an HTTP proxy that nothing listens on, so `go-licenses` gets no answer from the network.
+Before those steps, the stage builds `go-licenses` at the version in
+`hack/licenses/go.mod`, and downloads the modules of that tool from `proxy.golang.org`.
+
+A new version of one of the four tools can fail the build at this stage. Each failure names its
+cause. Three causes are about a license:
+
+- A module has a license that is not in
+  [`hack/licenses/allowed-licenses-tools.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/allowed-licenses-tools.txt).
+  Add the license in a reviewed change, or keep the version that the image has.
+- `go-licenses` cannot identify the license of a module, and the module has no line in
+  [`hack/licenses/go-notice-exceptions.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/go-notice-exceptions.txt).
+  Read the license of the module, then add a line.
+- A line of that file is for another version of the module. Read the license file of the new
+  version, then move the line to it.
+
+The other causes are about the binary. The stage stops when the binary was built with another Go
+than the Go of the stage, with cgo, or with build tags. It also stops when the binary replaces a
+module with a directory, and when the modules that Go finds for the binary are not the modules
+that the binary names.
+
+For `tofu` the stage also saves the source: the zip file of the OpenTofu module, and the `go.mod`
+and `go.sum` that its builder stage compiled it with. The stage stops when the checksum of the zip
+file is not the one in the binary. It also stops when that `go.mod` does not require each module
+of the binary at the version in the binary.
 
 A rebuilt `platform-agent` image needs a `hermes-bridge` image at the same registry path and tag
 for the bridge sidecar. `make docker-build-hermes-bridge` with the same variables builds the bridge

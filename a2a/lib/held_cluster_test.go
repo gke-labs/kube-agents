@@ -210,6 +210,7 @@ func tryStartCluster(t *testing.T, pick func(*testing.T) int) ([]*natsserver.Ser
 // upgrade stops binding the client listener first, this test fails rather
 // than the flake coming back under another message.
 func TestStartClusterStartsAgainWhenARoutePortIsTaken(t *testing.T) {
+	t.Parallel()
 	held, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -284,6 +285,7 @@ func TestStartBusClusterStartsAgainWhenARoutePortIsTaken(t *testing.T) {
 }
 
 func TestHeldStopHandsBackAtOnceAcrossAClusterRoute(t *testing.T) {
+	t.Parallel()
 	servers := startBusCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), clusterTestTimeout)
 	t.Cleanup(cancel)

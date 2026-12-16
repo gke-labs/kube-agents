@@ -21,6 +21,7 @@ func goodTriggerSubmit() TriggerSubmit {
 }
 
 func TestTheTriggerSubmitSubjectRoundTrips(t *testing.T) {
+	t.Parallel()
 	subject := TriggerSubmitSubject(TriggerSourceSchedule)
 	if subject != "a2a.trigger.schedule.submit" {
 		t.Fatalf("subject = %q", subject)
@@ -36,6 +37,7 @@ func TestTheTriggerSubmitSubjectRoundTrips(t *testing.T) {
 }
 
 func TestAWellFormedTriggerSubmitPasses(t *testing.T) {
+	t.Parallel()
 	if err := ValidateTriggerSubmit(TriggerSourceSchedule, goodTriggerSubmit()); err != nil {
 		t.Fatal(err)
 	}
@@ -52,6 +54,7 @@ func TestAWellFormedTriggerSubmitPasses(t *testing.T) {
 }
 
 func TestAMalformedTriggerSubmitIsRefused(t *testing.T) {
+	t.Parallel()
 	for name, mutate := range map[string]func(*TriggerSubmit){
 		"another source's trigger":     func(s *TriggerSubmit) { s.Trigger.Name = "event-watcher/compliance-audit" },
 		"a user origin":                func(s *TriggerSubmit) { s.Trigger.Origin = "user" },
@@ -91,6 +94,7 @@ func TestAMalformedTriggerSubmitIsRefused(t *testing.T) {
 }
 
 func TestScheduleDeliveryIsChatOrLocalWithALabelKey(t *testing.T) {
+	t.Parallel()
 	for _, d := range []ScheduleDelivery{{Mode: "chat", JobKey: "a"}, {Mode: "local", JobKey: "compliance-audit"}} {
 		if err := ValidateScheduleDelivery(d); err != nil {
 			t.Errorf("%+v: %v", d, err)
@@ -114,6 +118,7 @@ func TestScheduleDeliveryIsChatOrLocalWithALabelKey(t *testing.T) {
 // platform, chat and thread, with an a2a- incident source or none; no other
 // mode names any of them.
 func TestAThreadDeliveryNamesItsThreadAndOnlyItDoes(t *testing.T) {
+	t.Parallel()
 	good := ScheduleDelivery{Mode: ScheduleDeliveryThread, JobKey: "cluster-triage", Platform: NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "1763100000.000100"}
 	withSource := good
 	withSource.IncidentSource = "a2a-triage"
@@ -154,6 +159,7 @@ func TestAThreadDeliveryNamesItsThreadAndOnlyItDoes(t *testing.T) {
 }
 
 func TestATriggerReplyIsOnlyInItsSourcesNamespace(t *testing.T) {
+	t.Parallel()
 	good := TriggerReplySubject("schedule", "abc123")
 	if good != "a2a.trigger.reply.schedule.abc123" || !ValidTriggerReplySubject("schedule", good) {
 		t.Fatalf("%q is not valid", good)
@@ -182,12 +188,14 @@ func goodEventTriggerSubmit() TriggerSubmit {
 }
 
 func TestAWellFormedEventTriggerSubmitPasses(t *testing.T) {
+	t.Parallel()
 	if err := ValidateTriggerSubmit("event-watcher", goodEventTriggerSubmit()); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestAMalformedEventTriggerSubmitIsRefused(t *testing.T) {
+	t.Parallel()
 	for name, mutate := range map[string]func(*TriggerSubmit){
 		"another source's trigger": func(s *TriggerSubmit) { s.Trigger.Name = "drift-detector/k8s-event" },
 		"a bare source as name":    func(s *TriggerSubmit) { s.Trigger.Name = "event-watcher" },
@@ -234,6 +242,7 @@ func TestAMalformedEventTriggerSubmitIsRefused(t *testing.T) {
 // The script run's fixture (rendered-trigger-submit-script.json) is held the
 // same way, and carries its script on the trigger.
 func TestTheOperatorsTriggerSubmissionIsALibTriggerSubmit(t *testing.T) {
+	t.Parallel()
 	for file, script := range map[string]string{
 		"testdata/rendered-trigger-submit.json":        "",
 		"testdata/rendered-trigger-submit-script.json": "compliance-audit",
@@ -251,6 +260,7 @@ func TestTheOperatorsTriggerSubmissionIsALibTriggerSubmit(t *testing.T) {
 // The operator's user-schedule submission (#5624) passes the gateway's
 // check as a user schedule's, creator and all.
 func TestTheOperatorsUserScheduleSubmissionIsALibTriggerSubmit(t *testing.T) {
+	t.Parallel()
 	s := readOperatorTriggerSubmit(t, "testdata/rendered-trigger-submit-user.json")
 	if err := ValidateTriggerSubmit(TriggerSourceSchedule, s); err != nil {
 		t.Fatalf("the operator's user-schedule submission fails the gateway's check: %v", err)
@@ -265,6 +275,7 @@ func TestTheOperatorsUserScheduleSubmissionIsALibTriggerSubmit(t *testing.T) {
 // prompt with no script: the gateway refuses that, so the rollback never runs
 // a script schedule as a model turn.
 func TestARolledBackOperatorsScriptScheduleIsRefused(t *testing.T) {
+	t.Parallel()
 	s := readOperatorTriggerSubmit(t, "testdata/rendered-trigger-submit-script.json")
 	s.Trigger.Script, s.Prompt = "", ""
 	if err := ValidateTriggerSubmit(TriggerSourceSchedule, s); err == nil || !strings.Contains(err.Error(), "prompt is empty") {
@@ -292,6 +303,7 @@ func readOperatorTriggerSubmit(t *testing.T, file string) TriggerSubmit {
 // The prompt bound counts characters, as the CRD's maxLength does: a prompt at
 // the bound in non-ASCII text passes, one character over is refused.
 func TestThePromptBoundCountsCharacters(t *testing.T) {
+	t.Parallel()
 	s := goodTriggerSubmit()
 	s.Prompt = strings.Repeat("監", TriggerSubmitPromptMaxLen)
 	if err := ValidateTriggerSubmit(TriggerSourceSchedule, s); err != nil {
@@ -305,6 +317,7 @@ func TestThePromptBoundCountsCharacters(t *testing.T) {
 
 // The stop subject parses back to its source, and anything else is refused.
 func TestTheTriggerStopSubjectParsesToItsSource(t *testing.T) {
+	t.Parallel()
 	if got, err := ParseTriggerStopSubject(TriggerStopSubject("schedule")); err != nil || got != "schedule" {
 		t.Fatalf("parse = %q, %v", got, err)
 	}
@@ -323,6 +336,7 @@ func TestTheTriggerStopSubjectParsesToItsSource(t *testing.T) {
 // TestTheDeliveryReasonsAreTheGatewaysTokens holds its own constants to,
 // since the modules can't import each other.
 func TestTheScheduleReportReasonsAreTheSharedList(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("testdata/schedule-report-reasons.json")
 	if err != nil {
 		t.Fatal(err)
@@ -342,6 +356,7 @@ func TestTheScheduleReportReasonsAreTheSharedList(t *testing.T) {
 // is none, and a reply from a gateway without the field decodes with it
 // empty.
 func TestATriggerStatusReplyCarriesTheDeliveryReason(t *testing.T) {
+	t.Parallel()
 	in := TriggerStatusReply{Found: true, State: StateCompleted, Terminal: true, Delivery: "post_failed", DeliveryReason: ScheduleReportChannelRefused}
 	raw, err := json.Marshal(in)
 	if err != nil {
@@ -377,6 +392,7 @@ func goodUserTriggerSubmit() TriggerSubmit {
 }
 
 func TestAWellFormedUserTriggerSubmitPasses(t *testing.T) {
+	t.Parallel()
 	if err := ValidateTriggerSubmit(TriggerSourceSchedule, goodUserTriggerSubmit()); err != nil {
 		t.Fatal(err)
 	}
@@ -391,6 +407,7 @@ func TestAWellFormedUserTriggerSubmitPasses(t *testing.T) {
 // nothing a built-in's trigger binds: no stream, no script. A built-in's run
 // names no creator.
 func TestAMalformedUserTriggerSubmitIsRefused(t *testing.T) {
+	t.Parallel()
 	for name, mutate := range map[string]func(*TriggerSubmit){
 		"no creator":                    func(s *TriggerSubmit) { s.Creator = nil },
 		"a creator backend not a token": func(s *TriggerSubmit) { s.Creator.Backend = "Slack.x" },
