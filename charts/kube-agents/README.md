@@ -516,9 +516,21 @@ including `/v1`) are required, and the render fails without them. Set
 - **Private CA.** `litellm.openaiCompatible.caBundleSecretRef` (`name`, and `key`,
   default `ca.crt`) names a Secret in the release namespace holding the PEM
   bundle that signs the server's certificate. It is mounted read-only at
-  `/etc/litellm/openai-compatible-ca/` and set as `ssl_verify` on this
-  provider's model entries only, so it replaces the public roots for this
-  endpoint and no other.
+  `/etc/litellm/openai-compatible-ca/` and trusted two ways. It is set as
+  `ssl_verify` on this provider's model entries, where it replaces the public
+  roots for the chat route. It is also appended to the gateway's combined
+  trust file (the `outbound-ca-trust` init container, named by
+  `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE`), after the image's public roots and
+  the proxy's bundle when one is set. LiteLLM's Gemini-native routes
+  (`generateContent`, which core-agent calls) forward no `ssl_verify` and
+  verify against that file alone. So the bundle is trusted for every upstream
+  the gateway calls, not only this endpoint.
+- **core-agent on this provider.** core-agent's Gemini-native requests reach
+  the server through LiteLLM's translation to chat completions. That
+  translation silently drops a streamed tool call whose arguments are not
+  valid JSON when the stream ends, so a turn can end without the call and
+  with no error. vLLM must run with `--enable-auto-tool-choice` and a
+  `--tool-call-parser` for tool calls to work at all.
 - **Egress.** The gateway's `litellm-policy` gets one rule derived from
   `apiBase`:
   - An in-cluster Service (`<svc>`, `<svc>.<ns>.svc`, or

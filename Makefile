@@ -251,6 +251,7 @@ PYTHON_TEST_FILES := $(sort \
 	$(wildcard deploy/docker/patches/test_*.py) \
 	$(wildcard deploy/docker/plugins/*/test_*.py) \
 	$(wildcard deploy/sandbox/test_*.py) \
+	$(wildcard hack/litellm-tls-check/test_*.py) \
 	$(wildcard hack/replay-proxy/test_*.py) \
 	$(wildcard k8s-operator/internal/controller/test_*.py) \
 	$(wildcard scripts/test_*.py) \

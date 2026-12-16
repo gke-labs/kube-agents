@@ -922,7 +922,7 @@ Flags for AI Agents & Automation:
   --openai-compatible-ca-secret-name=NAME
                                 openai_compatible only: Secret in the agent's namespace
                                 holding the PEM CA that signs the server's certificate,
-                                under the key ca.crt; trusted for this server only
+                                under the key ca.crt; the gateway trusts it beside the public roots
   --openai-compatible-api-key=KEY
                                 openai_compatible only: the server's API key (optional)
   --litellm-env-secret=NAME     Secret in the agent's namespace the gateway reads whole as

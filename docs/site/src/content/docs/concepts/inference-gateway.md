@@ -560,7 +560,12 @@ The gateway pod also sets `LITELLM_LOCAL_MODEL_COST_MAP=True` for this provider,
 
 ### A server behind a private CA
 
-`litellm.openaiCompatible.caBundleSecretRef` names a Secret in the release namespace that holds the PEM bundle signing the server's certificate (under `key`, default `ca.crt`). The chart mounts that key read-only into the gateway pod at `/etc/litellm/openai-compatible-ca/` and points `ssl_verify` on this provider's entries at it. The bundle replaces the public roots for those entries, so it must hold every CA the server's chain needs. Nothing else trusts it: no other entry, no other pod, and no global `SSL_CERT_FILE`; the one addition is the [OAuth2 hook](#oauth2-client-credentials), which trusts it beside the system roots for the token URL. Through the installer, create the Secret first and pass its name:
+`litellm.openaiCompatible.caBundleSecretRef` names a Secret in the release namespace that holds the PEM bundle signing the server's certificate (under `key`, default `ca.crt`). The chart mounts that key read-only into the gateway pod at `/etc/litellm/openai-compatible-ca/` and trusts it two ways:
+
+- `ssl_verify` on this provider's entries points at it. For the chat route the bundle replaces the public roots, so it must hold every CA the server's chain needs.
+- The gateway's combined trust file holds it too. An init container writes the image's public roots, the outbound proxy's bundle when one is set, and this bundle into one file, which `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` name. LiteLLM's Gemini-native routes (`generateContent` and `streamGenerateContent`, which core-agent calls) forward no `ssl_verify`, so they verify against this file alone.
+
+The second makes the bundle trusted for every upstream the gateway calls, not only the server. No other pod trusts it. The [OAuth2 hook](#oauth2-client-credentials) trusts it beside the system roots for the token URL. Through the installer, create the Secret first and pass its name:
 
 ```bash
 kubectl create secret generic model-server-ca -n kubeagents-system --from-file=ca.crt=./ca.pem
@@ -591,6 +596,7 @@ A self-hosted server refuses a request whose prompt and `max_tokens` do not fit 
 
 - The kustomize dev copy (`make -C k8s-operator deploy-litellm`) does not carry the provider, the credentials Secret or the OAuth2 hook, and the admin console's provider catalog does not list it. Install through `install.sh`, the Terraform example or the chart.
 - The installer does not deploy a model server. The [vLLM example](#vllm-local-models) is one you apply yourself.
+- core-agent's Gemini-native requests reach the server through LiteLLM's translation to chat completions. When a stream ends, that translation drops any tool call whose arguments are not valid JSON, with no error, so the turn ends without the call. vLLM needs `--enable-auto-tool-choice` and a `--tool-call-parser` for tool calls at all.
 - A self-hosted model does not make the install offline. The agent still needs Google APIs, and some of its tools reach the internet on their own. [Security and IAM](/kube-agents/reference/security-and-iam/#egress-when-model-data-must-stay-off-hosted-providers) lists each destination, which ones are required, and how to turn off the rest. A fully disconnected cluster is not supported.
 
 ## vLLM (local models)

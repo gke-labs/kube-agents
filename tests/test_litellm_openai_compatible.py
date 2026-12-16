@@ -4,7 +4,8 @@ The provider points the LiteLLM gateway at any server speaking the OpenAI
 chat-completions API. These tests drive `helm template` and assert on the rendered
 objects: the gateway config (LiteLLM's hosted_vllm handler, the server's api_base,
 and an ssl_verify path only with a CA), the gateway's environment (an optional
-HOSTED_VLLM_API_KEY and no SaaS key), the CA mount, every render-time refusal, the
+HOSTED_VLLM_API_KEY and no SaaS key), the CA mount and the combined trust file a CA
+also joins (SSL_CERT_FILE, for LiteLLM's generateContent routes), every render-time refusal, the
 egress rule in the static litellm-policy, and the annotation that carries the same
 rule to the operator's copy. The last class proves the existing providers render
 exactly what they rendered before the provider existed.
@@ -66,6 +67,15 @@ COST_MAP_ENV = "LITELLM_LOCAL_MODEL_COST_MAP"
 COST_MAP_VALUE = "True"
 SAAS_KEY_ENVS = ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
 GLOBAL_TLS_ENVS = ("SSL_CERT_FILE", "SSL_VERIFY", "REQUESTS_CA_BUNDLE")
+# The two the combined trust file is named by; SSL_VERIFY is never set.
+TRUST_FILE_ENVS = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE")
+TRUST_VOLUME = "outbound-ca-trust"
+TRUST_FILE = "/etc/kube-agents/outbound-ca-trust/ca-bundle.pem"
+SYSTEM_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+PROXY_BUNDLE = "/etc/kube-agents/outbound-ca/ca.crt"
+PROXY_VALUES = {
+    "platformAgent": {"proxy": {"httpsProxy": "http://proxy.corp.example:3128", "caBundleRef": {"name": "corp-proxy-ca"}}}
+}
 
 CA_OBJECT = "corp-ca"
 CA_KEY = "bundle.pem"
@@ -210,11 +220,24 @@ class GatewayEnvironmentTest(unittest.TestCase):
         env = _gateway_env(_render(SERVICE_VALUES).stdout)
         self.assertEqual(env[COST_MAP_ENV]["value"], COST_MAP_VALUE)
 
-    def test_no_saas_key_and_no_process_wide_tls_setting(self) -> None:
-        env = _gateway_env(_render({**SERVICE_VALUES, "caBundleSecretRef": {"name": CA_OBJECT}}).stdout)
+    def test_no_saas_key_and_no_process_wide_tls_setting_without_a_ca(self) -> None:
+        env = _gateway_env(_render(SERVICE_VALUES).stdout)
         for name in (*SAAS_KEY_ENVS, *GLOBAL_TLS_ENVS):
             with self.subTest(name):
                 self.assertNotIn(name, env)
+
+    def test_a_ca_is_trusted_process_wide_through_the_combined_file(self) -> None:
+        # LiteLLM's generateContent routes, which core-agent calls, forward no
+        # ssl_verify, so they verify against the process-wide file alone (#8637).
+        env = _gateway_env(_render({**SERVICE_VALUES, "caBundleSecretRef": {"name": CA_OBJECT}}).stdout)
+        for name in SAAS_KEY_ENVS:
+            with self.subTest(name):
+                self.assertNotIn(name, env)
+        for name in TRUST_FILE_ENVS:
+            with self.subTest(name):
+                self.assertEqual(env[name], {"name": name, "value": TRUST_FILE})
+        # The file, not a switch: SSL_VERIFY would set every upstream's trust to it or off.
+        self.assertNotIn("SSL_VERIFY", env)
 
     def test_other_providers_keep_their_keys_and_get_none_of_these(self) -> None:
         for provider in ("gemini", "openai"):
@@ -244,8 +267,98 @@ class CABundleMountTest(unittest.TestCase):
 
     def test_no_volume_without_a_ca(self) -> None:
         pod = _gateway_pod_spec(_render(SERVICE_VALUES).stdout)
-        self.assertNotIn(CA_VOLUME, {volume["name"] for volume in pod["volumes"]})
-        self.assertNotIn(CA_VOLUME, {mount["name"] for mount in pod["containers"][0]["volumeMounts"]})
+        for name in (CA_VOLUME, TRUST_VOLUME):
+            with self.subTest(name):
+                self.assertNotIn(name, {volume["name"] for volume in pod["volumes"]})
+                self.assertNotIn(name, {mount["name"] for mount in pod["containers"][0]["volumeMounts"]})
+        self.assertNotIn("initContainers", pod)
+
+
+def _run_trust_script(init: dict, root: pathlib.Path) -> tuple[subprocess.CompletedProcess, pathlib.Path]:
+    """Runs the init container's own command, its paths moved under root.
+
+    The script is the rendered one, so this checks what the pod would write: each
+    absolute path argument is rewritten to the same path under root.
+    """
+    command = list(init["command"])
+    script_at = command.index("-c") + 1
+    for index in range(script_at + 2, len(command)):
+        command[index] = str(root / command[index].lstrip("/"))
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    return result, root / TRUST_FILE.lstrip("/")
+
+
+@unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+class CombinedTrustFileTest(unittest.TestCase):
+    """The server's bundle joins the gateway's one trust file, beside the public roots."""
+
+    def _pod(self, values: dict | None = None) -> dict:
+        return _gateway_pod_spec(
+            _render({**SERVICE_VALUES, "caBundleSecretRef": {"name": CA_OBJECT, "key": CA_KEY}}, values=values).stdout
+        )
+
+    def test_the_init_container_appends_the_server_bundle_to_the_public_roots(self) -> None:
+        pod = self._pod()
+        self.assertEqual(len(pod["initContainers"]), 1)
+        init = pod["initContainers"][0]
+        gateway = pod["containers"][0]
+        self.assertEqual(init["name"], TRUST_VOLUME)
+        # The same image, so the public roots in the file are the ones the gateway ships.
+        self.assertEqual(init["image"], gateway["image"])
+        self.assertEqual(init["command"][-3:], [TRUST_FILE, SYSTEM_BUNDLE, f"{CA_DIR}/{CA_KEY}"])
+        self.assertNotIn(PROXY_BUNDLE, init["command"])
+        self.assertTrue(init["securityContext"]["readOnlyRootFilesystem"])
+        self.assertFalse(init["securityContext"]["allowPrivilegeEscalation"])
+        init_mounts = {mount["name"]: mount for mount in init["volumeMounts"]}
+        self.assertEqual(set(init_mounts), {CA_VOLUME, TRUST_VOLUME})
+        self.assertEqual(init_mounts[CA_VOLUME], {"name": CA_VOLUME, "mountPath": CA_DIR, "readOnly": True})
+        self.assertFalse(init_mounts[TRUST_VOLUME].get("readOnly", False))
+        mounts = {mount["name"]: mount for mount in gateway["volumeMounts"]}
+        self.assertEqual(
+            mounts[TRUST_VOLUME], {"name": TRUST_VOLUME, "mountPath": str(pathlib.Path(TRUST_FILE).parent), "readOnly": True}
+        )
+        volumes = {volume["name"]: volume for volume in pod["volumes"]}
+        self.assertIn("sizeLimit", volumes[TRUST_VOLUME]["emptyDir"])
+        # The per-endpoint setting stays: the chat route keeps verifying against the bundle alone.
+        self.assertIn(CA_VOLUME, mounts)
+
+    def test_with_a_proxy_bundle_both_follow_the_public_roots(self) -> None:
+        init = self._pod(PROXY_VALUES)["initContainers"][0]
+        self.assertEqual(init["command"][-4:], [TRUST_FILE, SYSTEM_BUNDLE, PROXY_BUNDLE, f"{CA_DIR}/{CA_KEY}"])
+        self.assertEqual({mount["name"] for mount in init["volumeMounts"]}, {"outbound-ca", CA_VOLUME, TRUST_VOLUME})
+
+    @unittest.skipUnless(shutil.which("sh"), "sh is not installed")
+    def test_the_rendered_script_writes_roots_then_each_bundle(self) -> None:
+        for values, bundles in (
+            (None, [f"{CA_DIR}/{CA_KEY}"]),
+            (PROXY_VALUES, [PROXY_BUNDLE, f"{CA_DIR}/{CA_KEY}"]),
+        ):
+            with self.subTest(proxy=values is not None), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                contents = {SYSTEM_BUNDLE: "public roots\n"}
+                contents.update({path: f"bundle {path}\n" for path in bundles})
+                for path, text in contents.items():
+                    (root / path.lstrip("/")).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path.lstrip("/")).write_text(text)
+                (root / TRUST_FILE.lstrip("/")).parent.mkdir(parents=True)
+                result, written = _run_trust_script(self._pod(values)["initContainers"][0], root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(written.read_text(), "\n".join(contents[path] for path in [SYSTEM_BUNDLE, *bundles]))
+                self.assertEqual(result.stderr, "")
+
+    @unittest.skipUnless(shutil.which("sh"), "sh is not installed")
+    def test_a_missing_proxy_bundle_is_left_out_and_logged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            server = f"{CA_DIR}/{CA_KEY}"
+            for path, text in ((SYSTEM_BUNDLE, "public roots\n"), (server, "server\n")):
+                (root / path.lstrip("/")).parent.mkdir(parents=True, exist_ok=True)
+                (root / path.lstrip("/")).write_text(text)
+            (root / TRUST_FILE.lstrip("/")).parent.mkdir(parents=True)
+            result, written = _run_trust_script(self._pod(PROXY_VALUES)["initContainers"][0], root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(written.read_text(), "public roots\n\nserver\n")
+            self.assertIn("ca.crt is missing or empty", result.stderr)
 
 
 @unittest.skipUnless(shutil.which("helm"), "helm is not installed")

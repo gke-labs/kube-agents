@@ -59,9 +59,14 @@
 {{- /*
   openai_compatible: any server speaking the OpenAI chat-completions API. Nothing
   about it has a default: the model is whatever the server serves, and the address
-  is the user's. The CA bundle, when named, is mounted below and trusted for this
-  endpoint only (ssl_verify on its model entries), never process-wide, so the
-  public roots every other upstream needs stay as they are.
+  is the user's. The CA bundle, when named, is mounted below and trusted two ways:
+  as ssl_verify on its model entries, which the chat route reads and which
+  replaces the public roots for this endpoint, and appended to the gateway's
+  combined trust file (outbound-ca-trust, SSL_CERT_FILE) beside the public roots.
+  The second is for LiteLLM's Gemini-native routes (generateContent, which
+  core-agent calls): their adapter forwards no ssl_verify, so they verify against
+  the process-wide file alone (#8637). The bundle is then trusted for every
+  upstream the gateway calls, not only this endpoint.
 */}}
 {{- $openaiCompatible := .Values.litellm.openaiCompatible | default dict }}
 {{- $openaiCompatibleCA := $openaiCompatible.caBundleSecretRef | default dict }}
@@ -93,6 +98,17 @@
 {{- end }}
 {{- end }}
 {{- end }}
+{{- /*
+  The gateway's combined trust file: the image's public roots, then the proxy's
+  bundle (platformAgent.proxy.caBundleRef) and the openai_compatible server's
+  (above), whichever are set. Empty when neither is, and nothing about it renders.
+*/}}
+{{- $openaiCompatibleCAFile := "" }}
+{{- if and (eq $provider "openai_compatible") $openaiCompatibleCA.name }}
+{{- $openaiCompatibleCAFile = printf "%s/%s" $openaiCompatibleCADir $openaiCompatibleCA.key }}
+{{- end }}
+{{- $outboundCARef := include "kube-agents.outboundCABundle" . }}
+{{- $combinedTrust := or $outboundCARef $openaiCompatibleCAFile }}
 {{- $redaction := .Values.litellm.redaction | default dict }}
 {{- /*
   On unless the operator sets it false (#8467). hasKey, not `default`:
@@ -510,21 +526,25 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
-      {{- if include "kube-agents.outboundCABundle" . }}
+      {{- if $combinedTrust }}
       initContainers:
-        # Writes the image's own CA bundle followed by the proxy's into one
-        # file, on a volume the gateway mounts read-only. Naming the proxy's
-        # bundle alone in SSL_CERT_FILE would replace the public roots, and
-        # the root filesystem is read-only. A missing bundle (the Secret is
-        # optional) leaves the public roots alone in the file and says so in
-        # this container's log; model calls through the proxy then fail on its
-        # certificate.
+        # Writes the image's own CA bundle followed by the proxy's and the
+        # openai_compatible server's, whichever are set, into one file, on a
+        # volume the gateway mounts read-only. Naming a private bundle alone in
+        # SSL_CERT_FILE would replace the public roots, and the root filesystem
+        # is read-only. A missing proxy bundle (that Secret is optional) leaves
+        # it out of the file and says so in this container's log; model calls
+        # through the proxy then fail on its certificate.
         - name: outbound-ca-trust
           image: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
           imagePullPolicy: {{ .Values.litellm.image.pullPolicy }}
           command:
             - sh
             - -c
+            {{- if not $openaiCompatibleCAFile }}
+            {{- /* The proxy's bundle alone: the operator's script and arguments
+                   (outboundCAInitScript), which tests/test_chart_outbound_ca_bundle.py
+                   holds the same, and the render this had before #8637. */}}
             - |
               set -eu
               cat "$1" > "$3"
@@ -538,6 +558,32 @@ spec:
             - /etc/ssl/certs/ca-certificates.crt
             - /etc/kube-agents/outbound-ca/ca.crt
             - /etc/kube-agents/outbound-ca-trust/ca-bundle.pem
+            {{- else }}
+            {{- /* With the openai_compatible server's bundle: the file to write,
+                   the image's bundle, then each private bundle in turn, the
+                   proxy's when it is set and the server's. */}}
+            - |
+              set -eu
+              out=$1
+              shift
+              cat "$1" > "$out"
+              shift
+              for bundle in "$@"; do
+                if [ -s "$bundle" ]; then
+                  echo >> "$out"
+                  cat "$bundle" >> "$out"
+                else
+                  echo "outbound-ca-trust: $bundle is missing or empty; left out of the trust file" >&2
+                fi
+              done
+            - outbound-ca-trust
+            - /etc/kube-agents/outbound-ca-trust/ca-bundle.pem
+            - /etc/ssl/certs/ca-certificates.crt
+            {{- if $outboundCARef }}
+            - /etc/kube-agents/outbound-ca/ca.crt
+            {{- end }}
+            - {{ $openaiCompatibleCAFile | quote }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -552,9 +598,16 @@ spec:
               cpu: 10m
               memory: 32Mi
           volumeMounts:
+            {{- if $outboundCARef }}
             - name: outbound-ca
               mountPath: /etc/kube-agents/outbound-ca
               readOnly: true
+            {{- end }}
+            {{- if $openaiCompatibleCAFile }}
+            - name: openai-compatible-ca
+              mountPath: {{ $openaiCompatibleCADir }}
+              readOnly: true
+            {{- end }}
             - name: outbound-ca-trust
               mountPath: /etc/kube-agents/outbound-ca-trust
       {{- end }}
@@ -593,13 +646,15 @@ spec:
             {{- with include "kube-agents.litellmProxyEnv" . }}
             {{- . | nindent 12 }}
             {{- end }}
-            {{- if include "kube-agents.outboundCABundle" . }}
-            # The proxy's CA bundle (platformAgent.proxy.caBundleRef), beside
-            # the public roots: the one file the outbound-ca-trust init
-            # container writes. Both names, measured in this image: httpx,
-            # aiohttp and the completion calls read SSL_CERT_FILE, which the
-            # image itself sets to its own bundle; requests, which google-auth
-            # uses, reads REQUESTS_CA_BUNDLE only.
+            {{- if $combinedTrust }}
+            # The proxy's CA bundle (platformAgent.proxy.caBundleRef) and the
+            # openai_compatible server's, beside the public roots: the one file
+            # the outbound-ca-trust init container writes. Both names, measured
+            # in this image: httpx, aiohttp and the completion calls read
+            # SSL_CERT_FILE, which the image itself sets to its own bundle;
+            # requests, which google-auth uses, reads REQUESTS_CA_BUNDLE only.
+            # LiteLLM's generateContent routes reach the server through this
+            # file, not ssl_verify (#8637).
             - name: SSL_CERT_FILE
               value: /etc/kube-agents/outbound-ca-trust/ca-bundle.pem
             - name: REQUESTS_CA_BUNDLE
@@ -833,7 +888,7 @@ spec:
             {{- end }}
             - name: tmp
               mountPath: /tmp
-            {{- if include "kube-agents.outboundCABundle" . }}
+            {{- if $combinedTrust }}
             - name: outbound-ca-trust
               mountPath: /etc/kube-agents/outbound-ca-trust
               readOnly: true
@@ -881,6 +936,8 @@ spec:
             items:
               - key: {{ $outboundCA.key | quote }}
                 path: ca.crt
+        {{- end }}
+        {{- if $combinedTrust }}
         - name: outbound-ca-trust
           emptyDir:
             sizeLimit: 8Mi
