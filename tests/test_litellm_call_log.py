@@ -155,6 +155,31 @@ class CallLogLineTest(unittest.TestCase):
                 self.assertEqual([], self.emitted(self.mod.proxy_handler_instance.async_log_success_event,
                                                   _kwargs(litellm_call_id=call_id), _Response("stop"), None, None))
 
+    def test_call_id_fallback_handles_malformed_and_nested_metadata(self):
+        malformed = [
+            {"litellm_params": {"metadata": None}},
+            {"litellm_params": "not-a-dict"},
+            {"litellm_params": [1, 2, 3]},
+            {"metadata": None},
+            {"metadata": "not-a-dict"},
+            {"litellm_params": {"metadata": "not-a-dict"}},
+        ]
+        for kwargs in malformed:
+            with self.subTest(kwargs=kwargs):
+                self.assertIsNone(self.mod.build_line("litellm call finished", kwargs))
+
+        valid_uuid = "9da8bda6-85a0-4b7e-b4f3-7ee2bc11bc0a"
+        nested_cases = [
+            ({"litellm_params": {"metadata": {"litellm_call_id": valid_uuid}}}, valid_uuid),
+            ({"litellm_params": {"litellm_call_id": valid_uuid, "metadata": None}}, valid_uuid),
+            ({"metadata": {"litellm_call_id": valid_uuid}, "litellm_params": None}, valid_uuid),
+        ]
+        for kwargs, expected_id in nested_cases:
+            with self.subTest(kwargs=kwargs):
+                line = self.mod.build_line("litellm call finished", kwargs)
+                self.assertIsNotNone(line)
+                self.assertEqual(expected_id, line["callId"])
+
     def test_a_write_that_fails_does_not_raise(self):
         class Broken(io.StringIO):
             def write(self, s):
@@ -196,6 +221,16 @@ class CallLogLineTest(unittest.TestCase):
         self.assertNotIn("finishReason", line)
         self.assertNotIn("error", line)
         self.assertNotIn("model", line)
+
+        # A deferred success or failure event from LiteLLM stream cleanup does not emit a duplicate line
+        subsequent_lines = self.emitted(
+            self.mod.proxy_handler_instance.async_log_success_event,
+            kwargs,
+            _Response("stop"),
+            start,
+            dt.datetime(2026, 12, 15, 9, 29, 50, tzinfo=dt.timezone.utc),
+        )
+        self.assertEqual([], subsequent_lines)
 
     def test_a_streamed_call_where_client_disconnects_before_first_chunk(self):
         start = dt.datetime(2026, 12, 15, 9, 29, 43, tzinfo=dt.timezone.utc)
