@@ -42,9 +42,10 @@ import (
 //     is the view a release before the shards wrote: planMinterPolicySync
 //     runs on it unchanged, so a rollback to such a release finds exactly
 //     what that release would have written, and withholds where it would.
-//   - Shards 1 to 8, github-token-minter-config-<n> (operator-created, not
-//     owned, so deleting the PlatformAgent removes no file the minter still
-//     serves), hold every active repository's policy at the shard its name
+//   - Shards 1 to 8, github-token-minter-config-<n> (chart-rendered empty,
+//     operator-filled, never created by the operator and not owned, so
+//     deleting the PlatformAgent removes no file the minter still serves),
+//     hold every active repository's policy at the shard its name
 //     hashes to (minterPolicyShardOf). A key never moves while the count is
 //     fixed, and a full shard withholds its new keys rather than spill.
 //
@@ -110,6 +111,9 @@ type minterShardsPlan struct {
 	// readerProjects is whether the live minter Deployment reads the hashed
 	// shards (minterReaderProjectsShards).
 	readerProjects bool
+	// absent[n] is how many repositories only hashed shard n would serve
+	// that get no policy because shard n's ConfigMap does not exist.
+	absent [minterPolicyShardCount + 1]int
 }
 
 // planMinterPolicyShards works out the sync across all nine ConfigMaps
@@ -197,6 +201,7 @@ func planMinterPolicyShards(logger logr.Logger, agent *agentv1alpha1.PlatformAge
 		}
 		home := minterPolicyShardOf(key)
 		if !plan.exists[home] {
+			plan.absent[home]++
 			continue
 		}
 		hashed := plan.shards[home].object
@@ -264,6 +269,14 @@ func (p minterShardsPlan) summary() minterPolicyPlan {
 	out.rewritesHeld = false
 	for _, s := range p.shards {
 		out.rewritesHeld = out.rewritesHeld || s.rewritesHeld
+	}
+	for n := 1; n <= minterPolicyShardCount; n++ {
+		if p.absent[n] > 0 {
+			out.missing += p.absent[n]
+			if out.missingShard == "" {
+				out.missingShard = minterPolicyShardName(n)
+			}
+		}
 	}
 	return out
 }
@@ -373,7 +386,11 @@ func shardOrderHashedFirst() []int {
 // logMinterShardsWithheld logs a sync that withholds anything.
 func logMinterShardsWithheld(ctx context.Context, plan minterShardsPlan) {
 	s := plan.summary()
-	if s.withheld == 0 && !s.rewritesHeld {
+	if s.missing > 0 {
+		logf.FromContext(ctx).Info("withholding minter policies: a hashed policy ConfigMap the minter reads does not exist, and the operator never creates one",
+			"configMap", s.missingShard, "repositories", s.repositories, "withheld", s.missing)
+	}
+	if s.withheld == s.missing && !s.rewritesHeld {
 		return
 	}
 	logf.FromContext(ctx).Info("withholding minter policy writes: a policy ConfigMap would pass the API server's size limits",

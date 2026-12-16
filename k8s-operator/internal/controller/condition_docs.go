@@ -38,6 +38,7 @@ var degradedConditionReasons = []string{
 	conditionReasonCorruptManagedRepos,
 	conditionReasonMinterPruningHeld,
 	conditionReasonMinterPolicyOverLimit,
+	conditionReasonMinterPolicyShardMissing,
 	conditionReasonA2ABusStreamsMissing,
 	conditionReasonA2AGatewayWaitingForTasks,
 	conditionReasonSlackConnectionFailed,

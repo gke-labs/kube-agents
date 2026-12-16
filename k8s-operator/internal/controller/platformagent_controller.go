@@ -580,6 +580,11 @@ const (
 	// policies, so the repositories it does not hold yet get none and cannot
 	// be minted for.
 	conditionReasonMinterPolicyOverLimit = "MinterPolicyOverLimit"
+	// conditionReasonMinterPolicyShardMissing: a hashed policy ConfigMap the
+	// minter reads does not exist (the chart and the Kustomize manifests
+	// render it; the operator never creates one), so the repositories only
+	// it would serve get no policy.
+	conditionReasonMinterPolicyShardMissing = "MinterPolicyShardMissing"
 	// minterPolicyNearLimitConditionType is present while the policy
 	// ConfigMap that bounds what the minter serves, with its share of the
 	// active repositories' policies, is past
@@ -3426,9 +3431,34 @@ func minterPolicyOverLimitMessage(plan minterPolicyPlan) string {
 	if plan.rewritesHeld {
 		held = "; the policies it holds keep their current content, since rewriting them from default.yaml would not fit either, and only removals are written"
 	}
+	missing := ""
+	if plan.missing > 0 {
+		missing = fmt.Sprintf("; %d more have none because ConfigMap %s does not exist", plan.missing, plan.missingShard)
+	}
 	return fmt.Sprintf("ConfigMap %s would hold %d bytes of data and %d bytes of annotations with its share of the policies for the %d active GitHub repositories, past the API server's limits (%d and %d); "+
-		"%d of them have no minter policy and cannot be minted for until repositories are removed from the lists%s",
-		plan.configMapName(), plan.dataBytes, plan.annotationBytes, plan.repositories, corev1.MaxSecretSize, apivalidation.TotalAnnotationSizeLimitB, plan.withheld, held)
+		"%d of them have no minter policy and cannot be minted for until repositories are removed from the lists%s%s",
+		plan.configMapName(), plan.dataBytes, plan.annotationBytes, plan.repositories, corev1.MaxSecretSize, apivalidation.TotalAnnotationSizeLimitB, plan.withheld-plan.missing, held, missing)
+}
+
+// minterPolicyDegraded is the Degraded reason and message for a sync plan
+// that withholds policies, or "" when it withholds none. A size limit is
+// named only where one is passed; repositories withheld only because their
+// hashed shard is gone read as MinterPolicyShardMissing.
+func minterPolicyDegraded(plan minterPolicyPlan) (string, string) {
+	if plan.withheld > plan.missing || plan.rewritesHeld {
+		return conditionReasonMinterPolicyOverLimit, minterPolicyOverLimitMessage(plan)
+	}
+	if plan.missing > 0 {
+		return conditionReasonMinterPolicyShardMissing, minterPolicyShardMissingMessage(plan)
+	}
+	return "", ""
+}
+
+// minterPolicyShardMissingMessage is the Degraded message for
+// MinterPolicyShardMissing: counts and the ConfigMap name only.
+func minterPolicyShardMissingMessage(plan minterPolicyPlan) string {
+	return fmt.Sprintf("ConfigMap %s, a hashed minter policy shard the minter reads, does not exist; %d of the %d active GitHub repositories have no minter policy and cannot be minted for until the chart or the Kustomize manifests (policy-shards.yaml) are applied again",
+		plan.missingShard, plan.missing, plan.repositories)
 }
 
 // minterPolicyNearLimitMessage is the MinterPolicyNearLimit condition's
@@ -3443,8 +3473,8 @@ func minterPolicyNearLimitMessage(plan minterPolicyPlan, ok bool) string {
 	if !dataNear && !annotationNear {
 		return ""
 	}
-	return fmt.Sprintf("ConfigMap %s holds %d bytes of data (limit %d) and %d bytes of annotations (limit %d) for %d active GitHub repositories, past %d%% of a limit; "+
-		"past the limit, new repositories get no minter policy",
+	return fmt.Sprintf("ConfigMap %s holds %d bytes of data (limit %d) and %d bytes of annotations (limit %d) with its share of the policies for the %d active GitHub repositories, past %d%% of a limit; "+
+		"past the limit, new repositories it would hold get no minter policy",
 		plan.configMapName(), plan.dataBytes, corev1.MaxSecretSize, plan.annotationBytes, apivalidation.TotalAnnotationSizeLimitB, plan.repositories, minterPolicyNearLimitPercent)
 }
 
@@ -3591,6 +3621,11 @@ type minterPolicyPlan struct {
 	rewritesHeld bool
 	// name is the ConfigMap the sizes are for; empty means shard 0.
 	name string
+	// missing is how many of the withheld get no policy because their hashed
+	// shard's ConfigMap does not exist (the chart renders it; the operator
+	// never creates one), and missingShard names the first such ConfigMap.
+	missing      int
+	missingShard string
 }
 
 // configMapName is the ConfigMap the plan's sizes are for.
@@ -6266,13 +6301,13 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		degradedStatus = metav1.ConditionTrue
 		degradedReason = conditionReasonMinterPruningHeld
 		degradedMsg = minterHeldMessage(agent.Name+gitopsStateConfigMapSuffix, minterHeld)
-	} else if minterPlanOK && (minterPlan.withheld > 0 || minterPlan.rewritesHeld) {
+	} else if reason, msg := minterPolicyDegraded(minterPlan); minterPlanOK && reason != "" {
 		// Degraded only, as the held minter entry above: every repository
 		// that has a policy still mints, and the ones withheld cannot, which
 		// is lost function, so it ranks with the held entries, below them.
 		degradedStatus = metav1.ConditionTrue
-		degradedReason = conditionReasonMinterPolicyOverLimit
-		degradedMsg = minterPolicyOverLimitMessage(minterPlan)
+		degradedReason = reason
+		degradedMsg = msg
 	} else if busStreams := busStreamsMissingCondition(agent); busStreams != nil {
 		// Degraded only, as the held minter entry above: the bus-stream
 		// poller owns BusStreamsPresent and the recovery

@@ -210,7 +210,7 @@ func TestTheMinterPolicyNearTheDataLimitWarnsAndWritesEverything(t *testing.T) {
 		t.Fatalf("fixture: %d data bytes is not between %d%% of the limit and the limit", plan.dataBytes, minterPolicyNearLimitPercent)
 	}
 	msg := minterPolicyNearLimitMessage(plan, ok)
-	if !strings.Contains(msg, fmt.Sprintf("%d bytes of data", plan.dataBytes)) || !strings.Contains(msg, fmt.Sprintf("for %d active", len(repos))) {
+	if !strings.Contains(msg, fmt.Sprintf("%d bytes of data", plan.dataBytes)) || !strings.Contains(msg, fmt.Sprintf("for the %d active", len(repos))) || !strings.Contains(msg, "new repositories it would hold") {
 		t.Fatalf("near-limit message does not give the size and count: %q", msg)
 	}
 	stored := minterLimitSync(t, minterLimitBase(policy), repos)

@@ -288,8 +288,16 @@ func TestTheMinterPolicySyncNeverCreatesAHashedShard(t *testing.T) {
 			want++
 		}
 	}
-	if s := plan.summary(); want == 0 || s.withheld != want {
-		t.Fatalf("with hashed shard %d absent, %d withheld, want %d", gone, s.withheld, want)
+	s := plan.summary()
+	if want == 0 || s.withheld != want || s.missing != want || s.missingShard != minterPolicyShardName(gone) {
+		t.Fatalf("with hashed shard %d absent, %d withheld, %d missing on %q, want %d on %s", gone, s.withheld, s.missing, s.missingShard, want, minterPolicyShardName(gone))
+	}
+	// The status names the missing ConfigMap, not a size limit no shard is past.
+	if msg := minterPolicyShardMissingMessage(s); !strings.Contains(msg, minterPolicyShardName(gone)+",") || !strings.Contains(msg, fmt.Sprintf("%d of the %d", want, len(held)+len(added))) {
+		t.Fatalf("shard-missing message %q", msg)
+	}
+	if s.withheld > s.missing || s.rewritesHeld {
+		t.Fatalf("an absent shard reads as over a size limit: withheld %d, missing %d, rewrites held %v", s.withheld, s.missing, s.rewritesHeld)
 	}
 }
 
@@ -504,8 +512,6 @@ func TestARepositoryRemovedWhileRolledBackIsNotMintedAfterTheReupgrade(t *testin
 	assertMinterShardsAgree(t, after)
 }
 
-// The minter counts as reading the hashed shards only with a projected
-// volume naming all nine and a finished rollout.
 // The pruning hold is reported where only the hashed shards track policies,
 // as after an install's first sync past shard 0's room.
 func TestThePruningHoldIsReportedWhenOnlyAHashedShardTracksAPolicy(t *testing.T) {
@@ -547,6 +553,8 @@ func TestTheStatusNamesShardZeroWhileItsRewritesAreHeld(t *testing.T) {
 	}
 }
 
+// The minter counts as reading the hashed shards only with a projected
+// volume naming all nine and a finished rollout.
 func TestTheMinterReadsTheHashedShardsOnlyOnceRolledOut(t *testing.T) {
 	if minterReaderProjectsShards(nil) {
 		t.Fatalf("no Deployment reads the shards")
@@ -652,4 +660,35 @@ func TestAHashedShardThatCannotRewriteACopyDropsIt(t *testing.T) {
 		t.Fatalf("shard 0 stopped serving the key its hashed copy dropped")
 	}
 	assertMinterShardsAgree(t, after)
+}
+
+// The Degraded reason names a size limit only where one is passed; policies
+// withheld only for a missing hashed shard name that shard instead.
+func TestTheMinterDegradedReasonNamesTheRealCause(t *testing.T) {
+	missing := minterPolicyShardName(4)
+	cases := []struct {
+		plan   minterPolicyPlan
+		reason string
+		has    []string
+	}{
+		{minterPolicyPlan{repositories: 100}, "", nil},
+		{minterPolicyPlan{repositories: 100, withheld: 5, missing: 5, missingShard: missing}, conditionReasonMinterPolicyShardMissing,
+			[]string{missing + ",", "5 of the 100"}},
+		{minterPolicyPlan{repositories: 100, withheld: 7, missing: 5, missingShard: missing, name: minterPolicyShardName(2)}, conditionReasonMinterPolicyOverLimit,
+			[]string{minterPolicyShardName(2) + " would hold", "; 2 of them have no minter policy", "; 5 more have none because ConfigMap " + missing + " does not exist"}},
+		{minterPolicyPlan{repositories: 100, withheld: 3, missing: 3, missingShard: missing, rewritesHeld: true}, conditionReasonMinterPolicyOverLimit,
+			[]string{"; 0 of them", "keep their current content", "3 more have none"}},
+		{minterPolicyPlan{repositories: 100, withheld: 2}, conditionReasonMinterPolicyOverLimit, []string{"; 2 of them"}},
+	}
+	for i, c := range cases {
+		reason, msg := minterPolicyDegraded(c.plan)
+		if reason != c.reason {
+			t.Errorf("case %d: reason %q, want %q (%s)", i, reason, c.reason, msg)
+		}
+		for _, want := range c.has {
+			if !strings.Contains(msg, want) {
+				t.Errorf("case %d: message %q lacks %q", i, msg, want)
+			}
+		}
+	}
 }
