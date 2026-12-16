@@ -129,7 +129,7 @@ days; pin a digest where that matters. The kind node image the installer matrix 
 named on the mirror: kind pairs that image with its own release, so naming one would also pin the
 Kubernetes version the matrix tests, and that is a separate decision. The daemon's registry mirror
 (above) covers it instead. `scripts/mirror_images.sh`
-in `mirror-third-party-images.yml` is the other: it reads each Docker Hub image from the mirror by
+in `mirror-third-party-images.yml` is an exception to naming the image on the mirror: it reads each Docker Hub image from the mirror by
 digest, and from Docker Hub when the mirror does not serve that digest. Cloud Build has no
 buildkitd mirror config: the smoke's `deploy/docker/cloudbuild-ci.yaml` passes each Dockerfile's
 Docker Hub base-image ARGs as `$_DOCKER_HUB_MIRROR/...` (#7033), checked by

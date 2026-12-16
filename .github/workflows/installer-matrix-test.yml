@@ -292,18 +292,22 @@ jobs:
       - name: Pull Docker Hub images through mirror.gcr.io (Linux)
         if: runner.os == 'Linux'
         run: |
-          set -uo pipefail
+          # Actions runs bash with -e; this step must end 0 on any setup failure.
+          set +e -uo pipefail
           conf=/etc/docker/daemon.json
           backup="$RUNNER_TEMP/daemon.json.orig"
           had_conf=false
-          if sudo test -e "$conf"; then sudo cp "$conf" "$backup"; had_conf=true; fi
-          echo "$had_conf" > "$RUNNER_TEMP/daemon.json.had"
           restore() {
             echo "::warning::could not point the Docker daemon at mirror.gcr.io; kind pulls from Docker Hub"
             if [ "$had_conf" = true ]; then sudo cp "$backup" "$conf"; else sudo rm -f "$conf"; fi
             sudo systemctl restart docker
             exit 0
           }
+          if sudo test -e "$conf"; then
+            sudo cp "$conf" "$backup" || { echo "::warning::could not back up $conf; leaving the daemon on Docker Hub"; exit 0; }
+            had_conf=true
+          fi
+          echo "$had_conf" > "$RUNNER_TEMP/daemon.json.had" || { echo "::warning::could not record the daemon config state; leaving the daemon on Docker Hub"; exit 0; }
           current='{}'
           if [ "$had_conf" = true ] && sudo test -s "$conf"; then current=$(sudo cat "$conf") || restore; fi
           echo "$current" \
