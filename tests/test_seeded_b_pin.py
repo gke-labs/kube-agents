@@ -137,6 +137,18 @@ def _run(gcloud, query=None):
 
 
 class ChooseTest(unittest.TestCase):
+    def test_a_withdrawn_patch_steps_uncapped_when_regular_lists_none_of_its_minor(self):
+        # REGULAR has dropped every 1.35 patch, so no REGULAR patch caps the
+        # step: it takes the newest patch of the minor another route offers.
+        chosen = pin.choose(
+            WITHDRAWN_REGULAR_DEFAULT,
+            [WITHDRAWN_REGULAR_DEFAULT],
+            WITHDRAWN_RUNNING,
+            WITHDRAWN_OFFERED_ELSEWHERE,
+            WITHDRAWN_MASTER_VALID,
+        )
+        self.assertEqual(chosen["pin"], "1.35.11-gke.1143000")
+
     def test_the_lag_target_is_regulars_newest_previous_minor_patch(self):
         chosen = pin.choose(REGULAR_DEFAULT, REGULAR_VALID, None)
         self.assertEqual(chosen["lag_target"], "1.35.8-gke.1626001", "REGULAR's own 1.35, not RAPID's 1.35.8-gke.1919000 that leads the all-channel list")
