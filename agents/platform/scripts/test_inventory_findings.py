@@ -665,10 +665,6 @@ class SelectCommandTests(unittest.TestCase):
         self.assertFalse(self.shown.exists())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def coverage_table(*rows: tuple[str, str, str, str]) -> str:
     """The raw file's Coverage section as bootstrap_handoff.py writes it, from (cluster, project, location, scanned)."""
     lines = [
@@ -820,3 +816,27 @@ class SameNamedClustersTests(unittest.TestCase):
         payloads = [{"project": "acme", "cluster": "prod", "object": "api"}]
         [(where, _, scope)] = inv.cluster_batches(payloads, {"acme/prod"})
         self.assertEqual((where, scope), ("acme/prod", {"project": "acme", "cluster": "prod", "complete": True}))
+
+    def test_a_twin_only_the_fleet_names_holds_the_mark(self):
+        # No audit reported on it, so it has no Coverage row, only a Gaps line.
+        gaps = f"## Gaps\n\n- prod (acme, {self.EU}): {inv.FLEET_UNAUDITED}\n\n"
+        self.write_raw(coverage_table(("prod", "acme", self.US, "yes")) + gaps, item_line(location=self.US, object="api"))
+        self.extract()
+        self.register({"complete_clusters": ["acme/prod"], "scores": {"f001": SCORE}})
+        [(_, scope)] = self.sent
+        self.assertIsNone(scope)
+
+    def test_a_twin_whose_audit_gave_no_location_holds_the_mark(self):
+        self.write_raw(
+            coverage_table(("prod", "acme", self.US, "yes"), ("prod", "acme", inv.COVERAGE_NO_VALUE, "no — see Gaps")),
+            item_line(location=self.US, object="api"),
+            item_line(object="web"),
+        )
+        self.extract()
+        self.register({"complete_clusters": ["acme/prod"], "scores": {"f001": SCORE, "f002": SCORE}})
+        [(_, scope)] = self.sent
+        self.assertIsNone(scope)
+
+
+if __name__ == "__main__":
+    unittest.main()

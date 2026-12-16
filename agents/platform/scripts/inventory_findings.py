@@ -119,8 +119,16 @@ COVERAGE_LOCATION = "location"
 COVERAGE_SCANNED = "scanned in full"
 COVERAGE_SCANNED_YES = "yes"
 COVERAGE_SEPARATOR_RE = re.compile(r"^:?-+:?$")
-# What bootstrap_handoff.py writes in a cell it has no value for.
+# What bootstrap_handoff.py writes in a cell it has no value for; a cluster
+# whose location is unknown is keyed under it, so it still counts as a location.
 COVERAGE_NO_VALUE = "n/a"
+# The Gaps line bootstrap_handoff.py writes for a fleet cluster no audit
+# reported on: a same-named cluster that has no Coverage row.
+FLEET_UNAUDITED = "listed in the fleet but no audit reported on it"
+FLEET_UNAUDITED_RE = re.compile(
+    r"^- (?P<cluster>[^()\n]+?) \((?P<project>[^,()\n]+), (?P<location>[^()\n]+)\): " + re.escape(FLEET_UNAUDITED) + r"[ \t]*$",
+    re.MULTILINE,
+)
 # `extract`'s list of the clusters the raw file names, one entry per
 # (project, location, cluster), in the items file beside `items`.
 ITEMS_CLUSTERS = "clusters"
@@ -273,25 +281,38 @@ def parse_coverage(text: str) -> list[dict]:
     return rows
 
 
+def unaudited_fleet(text: str) -> list[dict]:
+    """The fleet clusters the raw file's Gaps name as never audited, as Coverage-shaped rows not scanned in full."""
+    return [
+        {
+            "project": found["project"].strip(),
+            "location": found["location"].strip(),
+            "cluster": found["cluster"].strip(),
+            SCANNED_IN_FULL: False,
+        }
+        for found in FLEET_UNAUDITED_RE.finditer(text)
+    ]
+
+
 def cluster_list(items: list[dict], coverage: list[dict]) -> list[dict]:
     """Every (project, location, cluster) the raw file names, sorted, with whether it was scanned in full.
 
-    The Coverage rows first; a findings line's location the table does not
-    list joins as not scanned in full, since nothing says it was. A cluster
-    with no location (`n/a`, or a line without one) is left out: it cannot be
-    told apart from a same-named cluster elsewhere.
+    `coverage` is the Coverage rows and the unaudited fleet clusters; a
+    findings line's location none of them lists joins as not scanned in full,
+    since nothing says it was. A cluster with no location is keyed under
+    `COVERAGE_NO_VALUE`, as the Coverage table writes it, so a same-named
+    cluster whose audit gave no location still counts as another location.
     """
     found: dict[tuple[str, str, str], bool] = {}
     for row in coverage:
-        key = (row["project"], row["location"], row["cluster"])
+        key = (row["project"], row["location"] or COVERAGE_NO_VALUE, row["cluster"])
         found[key] = found.get(key, True) and row[SCANNED_IN_FULL]
     for item in items:
-        key = (item["project"], item.get("location", ""), item["cluster"])
+        key = (item["project"], item.get("location") or COVERAGE_NO_VALUE, item["cluster"])
         found.setdefault(key, False)
     return [
         {"project": project, "location": location, "cluster": cluster, SCANNED_IN_FULL: scanned}
         for (project, location, cluster), scanned in sorted(found.items())
-        if location and location != COVERAGE_NO_VALUE
     ]
 
 
@@ -354,7 +375,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         raise Failure(EXIT_NO_BLOCK, [f"cannot read {raw_path}: {exc}"]) from None
 
     items = parse_block(text)
-    clusters = cluster_list(items, parse_coverage(text))
+    clusters = cluster_list(items, parse_coverage(text) + unaudited_fleet(text))
     payload = {"raw": str(raw_path), "total": len(items), "items": items, ITEMS_CLUSTERS: clusters}
     out = Path(args.out)
     out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
