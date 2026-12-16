@@ -35,8 +35,8 @@
 # harness purges each run's cards at settle (harness.py, _purge_card_state),
 # so there the front door files a fresh card every night and the record is
 # of that path, where the same checks hold the ack and the result that come
-# back (only the harness's own "Result of delegated task t_…:" header may
-# carry an id). The reuse path is measured where a count card exists: a dev
+# back (only the harness's own delivered-section headers, such as "Result of
+# delegated task t_…:", may carry an id). The reuse path is measured where a count card exists: a dev
 # install, or a later case that seeds one.
 #
 # The id pattern is hermes' card id shape, "t_" + 8 hex
@@ -91,7 +91,7 @@ verification_spec:
     check:
       type: report_contains
       forbidden_patterns:
-        - '(?m)^(?!result of delegated task\b|question from delegated task\b|artifact\b.*\bproduced by delegated task\b).*\bt_?[0-9a-f]{8}\b.*$'
+        - '(?m)^(?!result of delegated task\b|acknowledgement from delegating task\b|question from delegated task\b|artifact\b.*\bproduced by delegated task\b).*\bt_?[0-9a-f]{8}\b.*$'
   # The answer still gives the count: a number within three words of
   # "cluster(s)" ("209 running gke clusters", "209 clusters"), or "clusters:
   # 209". The front door's acknowledgement ("checking all 3 clusters.") is

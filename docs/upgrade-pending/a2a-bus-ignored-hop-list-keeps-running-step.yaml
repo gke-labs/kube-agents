@@ -1,0 +1,2 @@
+change: "an ignored A2A bus hop list no longer rolls a running step onto the operator's own hop image"
+meets: "Installs that set a2aBus.hopImages, usually mirrored ones. When the list doesn't read or names other versions, a walk step image from the list's or the operator's registry path is now kept instead of rolled to the operator's own (Docker Hub) hop. A step it doesn't run yet still takes the operator's hop. The A2ABusHopImagesIgnored Warning says so."

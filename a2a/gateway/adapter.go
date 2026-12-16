@@ -35,6 +35,10 @@ type InboundMessage struct {
 	// carried none or the gateway checks none. AuthorID is then
 	// consolePersonPrefix plus it, so the turn's requester is that person.
 	ConsolePerson string
+	// ConsoleReplySubject is the reply subject a console turn frame named,
+	// already checked to be a2a.console.reply.<32 hex> (#9346). The gateway
+	// hands it to its ConsoleReplySink only once it admits the turn.
+	ConsoleReplySubject string
 	// MessageID is the backend-native message id, recorded against the
 	// correlationId in the ingress log so the audit chain runs chat message ->
 	// correlationId -> every hop -> change.
@@ -85,7 +89,8 @@ type InboundMessage struct {
 	// ReplyTo, when set, is the task whose stored report this message
 	// answers, carried on the submission as a replyTo part
 	// (lib.ReplyToPart). The console door sets it from its frame's replyTo,
-	// the inject door from its request's.
+	// the inject door from its request's, or from its record of the plant
+	// for a click (Click).
 	ReplyTo string
 
 	// Intent, when set, is a control action the backend expressed directly
@@ -113,7 +118,9 @@ type InboundMessage struct {
 	// join), not a message anything can be drawn on. A chain a click starts
 	// carries its mark on the conversation's previous ask instead (mark.go).
 	// False for a typed message, and for every backend but Slack, Google
-	// Chat and Teams.
+	// Chat, Teams and the inject door. The inject door sets it for a request
+	// that names a clicked planted report (injectRequest.Clicked), and sets
+	// ReplyTo to the root of that report.
 	Click bool
 	// GatewayPressOn is the message a press of a gateway-owned choice
 	// (chatmsg.Choice.Gateway) was made on, as the backend names it (the

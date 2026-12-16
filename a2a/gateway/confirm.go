@@ -329,7 +329,7 @@ func (g *Gateway) Propose(ctx context.Context, kind ProposalKind, requester Task
 	if replaced != nil && replaced.MessageID != "" {
 		g.editLine(conversation, replaced.MessageID, proposalReplacedLine, "")
 	}
-	g.log.Info("proposal recorded", "kind", kind, "proposal", id, "conversation", conversation, "task", taskID, "hash", p.Hash)
+	g.log.Info("proposal recorded", "kind", kind, "proposal", id, "conversation", conversation, lib.LogKeyTask, taskID, "hash", p.Hash)
 	return p.Hash, nil
 }
 

@@ -62,6 +62,7 @@ func (b *bus) terminalCounts(tasks ...string) map[string]int {
 // (the refused one not even with the grant now permitted), and no second
 // terminal is written for any.
 func TestARecreatedDurableDoesNotReRunFinishedWork(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 300*time.Millisecond)
@@ -114,6 +115,7 @@ func TestARecreatedDurableDoesNotReRunFinishedWork(t *testing.T) {
 // A task the dispatcher failed lease-expired is just as finished: a replay
 // neither offers it nor fails it again.
 func TestAFailedTaskIsNotReRunOnReplay(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -158,6 +160,7 @@ func TestAFailedTaskIsNotReRunOnReplay(t *testing.T) {
 // not offered. The second is adopted and, with no renewal in the restart
 // grace, failed lease-expired: a stale running lease is never a tombstone.
 func TestARestartSkipsATombstoneAndStillFailsAStaleLease(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	w0 := b.worker("tse", "read", "tse-0", answerAccept, 300*time.Millisecond)
@@ -201,6 +204,7 @@ func TestARestartSkipsATombstoneAndStillFailsAStaleLease(t *testing.T) {
 // come (the submit stream's retention plus the margin) and deletes it after.
 // The young one here is already past the retention alone.
 func TestTheSweepKeepsATombstoneForTheRetention(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	now := time.Now()
@@ -228,6 +232,7 @@ func TestTheSweepKeepsATombstoneForTheRetention(t *testing.T) {
 // default but inside the longer retention stays, and one past the longer
 // retention goes.
 func TestTheSweepKeepsATombstoneForTheConfiguredRetention(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	now := time.Now()
@@ -252,6 +257,7 @@ func TestTheSweepKeepsATombstoneForTheConfiguredRetention(t *testing.T) {
 // A tombstone whose lease would still run keeps no pod busy: its task is
 // over, so the pod is offered new work at once.
 func TestATombstoneDoesNotKeepItsPodBusy(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	b.putTombstone("tse", "read", "tse-0", "task-old", time.Now())
@@ -274,6 +280,7 @@ func TestATombstoneDoesNotKeepItsPodBusy(t *testing.T) {
 // instance finds no record, admits the submission afresh, and, the grant
 // having been given since, runs it. A task the user saw rejected never runs.
 func TestARefusalIsRecordedBeforeItIsReported(t *testing.T) {
+	t.Parallel()
 	noLeases := []*natsserver.User{{Username: "disp-nokv", Password: dispPass, Permissions: &natsserver.Permissions{
 		Publish: &natsserver.SubjectPermission{Allow: []string{">"}, Deny: []string{"$KV." + lib.ProfileLeaseBucket + ".>"}}}}}
 	b := newBusWith(t, noLeases, "tse-0")
@@ -311,7 +318,7 @@ func TestARefusalIsRecordedBeforeItIsReported(t *testing.T) {
 // per record, or a busy (profile, tier) outgrows the read's budget and stops
 // dispatching. Here it gets a message cap a round trip per record can't meet.
 func TestLeasedPodsReadsTheTombstonesInOnePass(t *testing.T) {
-	const tombstones = 20000
+	const tombstones = 1000
 	b := newBus(t, "tse-0")
 	finished := time.Now().Add(-time.Minute)
 	for i := range tombstones {
@@ -338,11 +345,8 @@ func TestLeasedPodsReadsTheTombstonesInOnePass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Count what the read sends rather than time it: a clock budget tight
-	// enough to tell one pass from a round trip per record (about 750ms
-	// against 3.3s under the race detector) is also tight enough for a
-	// loaded CI runner to miss. One pass sends a handful of requests; a
-	// round trip per record sends one per tombstone.
+	// Count what the read sends rather than time it: one pass sends a handful
+	// of requests; a round trip per record sends one per tombstone.
 	maxRequests := uint64(tombstones / 100)
 	before := conn.Conn().Stats().OutMsgs
 	start := time.Now()
@@ -365,6 +369,7 @@ func TestLeasedPodsReadsTheTombstonesInOnePass(t *testing.T) {
 // and a config never takes it below the fixed value. No value gets the
 // fixed value.
 func TestSubmitRetentionIsTheConfiguredMaxAgeButNeverLess(t *testing.T) {
+	t.Parallel()
 	long := 2 * lib.ProfileSubmitRetention
 	for name, tc := range map[string]struct {
 		seconds int

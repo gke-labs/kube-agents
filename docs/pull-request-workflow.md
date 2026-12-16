@@ -246,7 +246,7 @@ ensure compilation succeeds.
 **A2A module code.** If you modify `a2a/`, run `make gosec` from the repository root (it scans every
 module; the CI step scans `a2a/` alone, with the same binary built from `k8s-operator/go.mod`'s
 pin), then `go vet ./...` and `go test -race -timeout 20m ./...` inside that directory — what the
-`A2A Module Tests` CI job runs for this module (the dispatch package alone takes close to go test's
+`A2A Module Tests` CI job runs for this module (its slowest package has run close to go test's
 default 10 minutes under `-race`). Then run `go test -timeout 20m ./lib/answerscrub/` there, without
 `-race`: that package's large-input tests skip under `-race` (`largeInput` in
 `a2a/lib/answerscrub/large_input_test.go`), and the CI job runs this second pass too. The conformance suite starts an embedded
@@ -340,17 +340,17 @@ replaces its text and adds a comment when another pin becomes due. The run close
 pin is due; if a person closes it while a pin is due, the next run opens it again. The report cannot
 say whether some pins are due: a pin that is older than the cadence and whose registry read failed or whose pin is a platform digest,
 a `build-time` pin by digest whose digest the report could not compare, and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
-keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand is a dry run
-that prints the action and sends only reads, a run by hand with `dry_run` off writes, and the weekly
-run writes only while the repository variable `IMAGE_PIN_TRACKING` is `on`. A run that writes
-refuses a ref that is not `main`.
+keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand with `dry_run`
+left on prints the action for the tracking issue and sends only reads for it, a run by hand with
+`dry_run` off writes, and the weekly run writes only while the repository variable
+`IMAGE_PIN_TRACKING` is `on`. A run that writes refuses a ref that is not `main`.
 [`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
 the issue.
 
 **Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
 Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
-The report also has a row for Node and a row for kubectl, which stay a bump by hand; the next
-paragraph has their rules, and the rest of this one is about the four tools above.
+The report also has a row for Node, a row for gcloud and a row for kubectl, which stay a bump by
+hand; a later paragraph has their rules, and the rest of this one is about the four tools above.
 gh pins a version and the sha256 of the download for amd64 and for arm64, plus the sha256 of the
 license text that the image ships (`GH_LICENSE_SHA256`), read from the source repository at the tag
 of the version. helm, yq and tofu are compiled from their Go modules in builder stages, so each
@@ -378,14 +378,38 @@ the weekly run or for the cooldown: bump the pin by hand at once. A run by hand 
 on, and `dry_run` left on, gives the patch for a release that is younger than 7 days. That patch
 holds each of those four tools with a newer patch release; remove the part of a tool that must wait.
 
-Node, kubectl, leeway and gcloud stay a bump by hand. The report has a row for Node (`NODE_VERSION`
-in `deploy/docker/Dockerfile`) and a row for kubectl (`KUBECTL_VERSION` in
-`deploy/sandbox/Dockerfile`), and the patch never holds them. A newer release on the line of such a
-pin shows with the words `by hand`, and the cooldown applies to it. The line of Node is its major
-(`26`); the line of kubectl is its minor (`1.36`), and a newer minor shows as a newer line. kubectl
+The same run can file one issue for each of helm, yq and gh whose pin can move, so that a
+contributor opens the pull request. The issue has the label `ci:tool-pin` and no assignee. A
+contributor finds it by that label and claims it as
+[`agents/contributor/AGENTS.md`](../agents/contributor/AGENTS.md#claiming) says: it assigns itself.
+The text of the issue holds the `ARG` lines with their old and new values, the release, and where
+each sum comes from. A run opens at most one issue for a tool. It closes an issue as completed when
+its values are on `main`, also when the issue has an assignee or the label `needs-human`. It leaves
+each other issue that has an assignee or the label `needs-human`, and opens no issue for that tool.
+It closes an issue as not planned when the report finds another change for the tool, or none. It
+opens no second issue for a change whose issue is closed. tofu gets no issue:
+`hack/install-opentofu.sh` holds a second copy of its version, with two sums of the release
+archives that the report does not compute. Nothing writes until a maintainer starts it: a run by
+hand with `tool_pin_issues` set to `dry-run` prints each action and each text and sends only reads,
+a run by hand with `write` writes, and the weekly run writes only while the repository variable
+`TOOL_PIN_ISSUES` is `on`. A run that writes refuses a ref that is not `main`. A run with
+`skip_cooldown` on files no issue and prints no dry run of the issues. A person can still do the
+bump by hand, with the patch file or without it; the next run closes the issue of that bump.
+[`scripts/tool_pin_issues.py`](../scripts/tool_pin_issues.py) holds the rules and the text of the
+issue.
+
+Node, gcloud, kubectl and leeway stay a bump by hand. The report has a row for Node (`NODE_VERSION`
+in `deploy/docker/Dockerfile`), a row for gcloud (`GCLOUD_VERSION` in `deploy/docker/Dockerfile`)
+and a row for kubectl (`KUBECTL_VERSION` in `deploy/sandbox/Dockerfile`), and the patch never holds
+them. A newer release on the line of such a pin shows with the words `by hand`, and the cooldown
+applies to Node and kubectl. The line of Node is its major (`26`); the line of kubectl is its minor
+(`1.36`), and a newer minor shows as a newer line. The row of gcloud reads the package index of the
+apt source that the image build installs `google-cloud-cli` from. That index has no publish time,
+so the cooldown does not apply to this row, and its line holds no number, because the first number
+moves with each release. kubectl
 has a copy in each Dockerfile that installs it, and a version change measures its cost table again.
 The report reads the copy in `deploy/sandbox/Dockerfile` only. A Node bump moves `NODE_VERSION` and
-the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release. leeway and gcloud are not in the
+the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release. leeway is not in the
 report.
 
 The Go that compiles yq, helm, leeway and tofu is not
@@ -921,7 +945,8 @@ ruleset requires these checks — on the head for a pull request to enter the qu
 commit for it to merge: `cla/google`, `actionlint`, `build`, `prettier`, `validate`,
 `Run Controller Tests`, `Run Python Unit Tests`, `Documentation Checks`,
 `Validate Conventional Commit PR Title`, `Agent instructions cite assets that exist`,
-`Run A2A Module Tests`, `Run k8s-api-proxy Tests`, `Smoke gate`, and `Merge labels`. It also
+`Run A2A Module Tests`, `Run k8s-api-proxy Tests`, `Security invariants`, `Smoke gate`, and
+`Merge labels`. It also
 requires conversation resolution, but **zero** approving reviews, because approval is the labels' business, which `Merge labels`
 checks. A reader who checks the repository settings for the review requirement therefore finds
 nothing and concludes wrongly. Only these checks block a merge: a red or cancelled check outside
@@ -931,7 +956,8 @@ job is not in the list itself.
 
 `Run Python Unit Tests`, `Documentation Checks`, `Validate Conventional Commit PR Title` and
 `Agent instructions cite assets that exist` joined the set on 2026-09-02,
-`Run A2A Module Tests` on 2026-10-13, and `Run k8s-api-proxy Tests` on 2026-10-28; before its
+`Run A2A Module Tests` on 2026-10-13, `Run k8s-api-proxy Tests` on 2026-10-28, and
+`Security invariants` on 2026-12-15; before its
 date, a pull request one of them had not run on could merge without it. `Smoke gate` and `Merge labels` joined with the move to the merge queue. The ruleset holds the full set, so read it from the rules for the branch:
 
 ```bash

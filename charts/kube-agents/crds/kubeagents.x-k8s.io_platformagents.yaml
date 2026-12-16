@@ -7292,6 +7292,21 @@ spec:
                       x-kubernetes-list-map-keys:
                         - name
                       x-kubernetes-list-type: map
+                    hermesCron:
+                      description: |-
+                        HermesCron turns the agent image's Hermes cron off job by job (#5625):
+                        Enabled (the default; absent reads as Enabled) or Disabled. With
+                        Disabled in effect, every
+                        Hermes cron job that a live built-in AgentSchedule replaces yields to it;
+                        every other job, a person's own included, keeps running on Hermes cron.
+                        Disabled is refused until this release replaces the roster and this
+                        install runs the replacements; the HermesCron condition says what is
+                        missing. Once in effect it stays in effect. Enabled returns every job to
+                        Hermes cron, with its history intact.
+                      enum:
+                        - Enabled
+                        - Disabled
+                      type: string
                     overrides:
                       description: |-
                         Overrides sets spec.suspend on built-in schedules, keyed on the
@@ -7386,7 +7401,11 @@ spec:
                             more than one resource, is refused.
                             A session's
                             or profile task's gcloud container clusters list and operations list
-                            leave it out as well (by name, so a same-named cluster elsewhere too).
+                            leave it out as well (by name, so a same-named cluster elsewhere too),
+                            its compute instances, disks, managed instance groups, snapshots and
+                            sole-tenant nodes listings leave out its nodes, matched by node name,
+                            and its asset search leaves it out. The other Compute reads stay
+                            unfiltered; the security page names them.
                             Every other caller's project-wide reads stay allowed (the project's
                             cluster list, for one), and these still cover it through them only:
                             the daily upgrade-readiness watch's version table (its in-cluster
@@ -8280,11 +8299,10 @@ spec:
                       type: string
                     settleTime:
                       description: |-
-                        SettleTime is how long the one to three restore waited, from raising
-                        the last restored stream to three replicas, for every stream's replicas
-                        to be current and every restored durable consumer to answer from its
-                        leader, as a Go duration ("1.2s"). Set when a restore that succeeded
-                        reports it.
+                        SettleTime is the total post-raise wait across the one to three restore
+                        for each stream's replicas to be current at or above its snapshot's last
+                        sequence and its restored durable consumers to answer from their leaders,
+                        as a Go duration ("1.2s"). Set when a restore that succeeded reports it.
                       type: string
                     startedAt:
                       description: StartedAt is when the migration began.
@@ -8416,6 +8434,30 @@ spec:
                     Under a served CRD that drops this field no warm pod runs until the
                     CRD is updated.
                   type: integer
+                hermesCron:
+                  description: |-
+                    HermesCron is what the operator last observed of the agent image's
+                    Hermes cron (spec.schedules.hermesCron, #5625).
+                  properties:
+                    lastImage:
+                      description: |-
+                        LastImage is the platform agent image the operator last rendered for
+                        this agent while that image carried Hermes cron. The release that removes Hermes cron holds the agent on it
+                        while jobs still run there.
+                      type: string
+                    offSinceGeneration:
+                      description: |-
+                        OffSinceGeneration is the generation at which spec.schedules.hermesCron
+                        Disabled took effect, cleared when it is Enabled or removed.
+                      format: int64
+                      type: integer
+                    yielded:
+                      description:
+                        Yielded is how many Hermes cron jobs yield to a built-in
+                        AgentSchedule.
+                      format: int32
+                      type: integer
+                  type: object
                 inference:
                   description: |-
                     Inference reports the Platform Agent's default model, as the install's LiteLLM

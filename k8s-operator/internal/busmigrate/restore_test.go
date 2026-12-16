@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -120,44 +121,31 @@ func TestOneToThreeKeepsTheBus(t *testing.T) {
 		t.Fatal("a late-tampered snapshot created TASKS")
 	}
 
+	stageDir := t.TempDir()
+	var policies []StreamPolicy
 	for _, n := range streams {
-		var err error
-		var restored int
-		for i := 0; i < 30; i++ {
-			if restored, err = RestoreVerifiedCounting(ctx, nc, metas[n].Config, metas[n].State, metas[n].TakenAt, opener(data[n]), digests[n], policyOf(withReplicas(rendered[n], 1))); err == nil {
-				break
-			}
-			t.Logf("restore %s attempt %d: %v", n, i, err)
-			// As the migration Job does (cli.go): a restore that stalled
-			// mid-stream (a chunk with no responder) leaves its name held,
-			// and every later attempt is refused 10130 until it is freed;
-			// wait out the abandoned restore before reusing the name.
-			if isRestoreNameInUse(err) {
-				if derr := request(ctx, nc, fmt.Sprintf(streamDeleteSubject, n), nil, nil); derr != nil && !isStreamNotFound(derr) {
-					t.Logf("restore %s: freeing the name: %v", n, derr)
-				}
-			}
-			if werr := waitOutAbandonedRestore(ctx); werr != nil {
-				t.Fatal(werr)
-			}
+		sdir := filepath.Join(stageDir, n)
+		if err := os.MkdirAll(sdir, 0o700); err != nil {
+			t.Fatal(err)
 		}
+		if err := os.WriteFile(filepath.Join(sdir, SnapshotDataFile), data[n], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mb, err := json.Marshal(metas[n])
 		if err != nil {
-			t.Fatalf("restore %s: %v", n, err)
+			t.Fatal(err)
 		}
-		// As the restore pod does (cli.go's restoreAll): the server assigns
-		// the consumers a restore brought back only after it answers the
-		// restore, and a raise sent before then can bring a consumer up on
-		// the new replicas without its restored state (ack floor 0, every
-		// message pending; #6643). So wait for the assignments, then raise.
-		actx, cancel := context.WithTimeout(ctx, restoreAssignTimeout)
-		_, err = AssignedDurables(actx, nc, n, restored, metas[n].Config, 3)
-		cancel()
-		if err != nil {
-			t.Fatalf("%s: waiting for its restored consumers' assignments: %v", n, err)
+		if err := os.WriteFile(filepath.Join(sdir, SnapshotMetaFile), mb, 0o600); err != nil {
+			t.Fatal(err)
 		}
-		if err := RaiseReplicas(ctx, nc, n, 3); err != nil {
-			t.Fatalf("%s to R3: %v", n, err)
-		}
+		policies = append(policies, policyOf(withReplicas(rendered[n], 1)))
+	}
+	stagedDigests, err := HashStaged(stageDir, streams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := restoreAll(ctx, nc, streams, stageDir, RunFile{Digests: stagedDigests, Policies: policies}, 3); err != nil {
+		t.Fatalf("restoreAll: %v", err)
 	}
 	rc, err := nats.Connect(s2.ClientURL())
 	if err != nil {

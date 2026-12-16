@@ -186,9 +186,12 @@ const maxChildLineDepth = 8
 // (#9081): a line or notice past maxStatusTextRunes is cut, and past the
 // count the least recently written notice goes, and for lines the order
 // keepLineLocked gives (a line moved past waiting, then a delegated child's,
-// then any, with a child's line that another names as its parent passed over
-// while another of the same kind remains). Across every conversation they hold at most
-// maxStatusBytesTotal; past it a new one isn't kept.
+// then any; among child lines, one that another names as its parent, and
+// the children of a kept child line, are passed over while another child's
+// line can go). Across every conversation they hold at most
+// maxStatusBytesTotal; past it lines and notices across every log go to
+// make room, in the count bound's order (makeStatusRoomLocked), so one
+// conversation's lines never keep another's out (#9386).
 const (
 	maxStatusLines     = 32
 	maxLateNotices     = 16
@@ -484,11 +487,11 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 	switch {
 	case f.Edit && at >= 0:
 		// Rewritten, and moved last: the least recently written line is the
-		// one a full log drops. A rewrite past the total is not kept, and the
-		// line keeps its last text, so its later edits still find it.
+		// one a full log drops. A rewrite alone past the total is not kept, and the
+		// line keeps its last text, so its later edits still find it. A
+		// rewrite that fits makes room as a new line does (keepLineLocked).
 		sl := l.lines[at]
-		grown := len(text) - len(sl.text)
-		if e.statusBytes+grown > maxStatusBytesTotal {
+		if statusSize(sl)-len(sl.text)+len(text) > maxStatusBytesTotal {
 			return
 		}
 		e.dropLineLocked(l, at)
@@ -510,7 +513,7 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 		// like would only push out the ones that do.
 	default:
 		n := lateNotice{text: text}
-		if e.statusBytes+len(n.text) > maxStatusBytesTotal {
+		if len(n.text) > maxStatusBytesTotal {
 			return
 		}
 		e.statusSeq++
@@ -519,10 +522,9 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 		l.statusBytes += len(n.text)
 		e.statusBytes += len(n.text)
 		for len(l.notices) > maxLateNotices {
-			l.statusBytes -= len(l.notices[0].text)
-			e.statusBytes -= len(l.notices[0].text)
-			l.notices = slices.Delete(l.notices, 0, 1)
+			e.dropNoticeLocked(l, 0)
 		}
+		e.makeStatusRoomLocked()
 	}
 }
 
@@ -530,11 +532,13 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 // maxStatusLines one line other than sl goes, the least recently written of
 // the first kind present: a line an edit moved past waiting that isn't a
 // child's line some kept line names as its parent; a child's line no kept
-// line names as its parent; any child's line; any line. Past
-// maxStatusBytesTotal sl isn't kept.
+// line names as its parent, whose own parent isn't a kept child's line; a
+// child's line no kept line names as its parent; any child's line; any
+// line. Past maxStatusBytesTotal after that, older writes go to make room
+// (makeStatusRoomLocked); sl alone past it isn't kept.
 func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	size := statusSize(sl)
-	if e.statusBytes+size > maxStatusBytesTotal {
+	if size > maxStatusBytesTotal {
 		return
 	}
 	l.lines = append(l.lines, sl)
@@ -546,8 +550,9 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 		// (working or done) goes first, unless it's a child's line another
 		// kept line names as its parent. Then the least recently written
 		// child's line no kept line names as its parent, so delegated
-		// children's lines never push out a turn's own; then any child's
-		// line; then the least recently written line. sl itself, the
+		// children's lines never push out a turn's own, first among those
+		// whose parent isn't a kept child's line; then any child's line;
+		// then the least recently written line. sl itself, the
 		// last, is never the one: a new line in a full log would otherwise
 		// go as it arrives. A line no edit has rewritten yet isn't settled:
 		// its waiting edit may be coming, and an edit to a dropped line is
@@ -562,7 +567,16 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 		isParent := func(sl statusLine) bool {
 			return sl.child && slices.ContainsFunc(l.lines, func(c statusLine) bool { return c.parent == sl.taskID })
 		}
+		// Every child's parent line is passed over above, kept for its child,
+		// so that child is passed over too while another child's line can go:
+		// dropping it would keep the parent for nothing (#9771).
+		underKeptParent := func(sl statusLine) bool {
+			return sl.parent != "" && slices.ContainsFunc(l.lines, func(p statusLine) bool { return p.child && p.taskID == sl.parent })
+		}
 		at := slices.IndexFunc(older, func(sl statusLine) bool { return sl.edited && !waitingLine(sl.text) && !isParent(sl) })
+		if at < 0 {
+			at = slices.IndexFunc(older, func(sl statusLine) bool { return sl.child && !isParent(sl) && !underKeptParent(sl) })
+		}
 		if at < 0 {
 			at = slices.IndexFunc(older, func(sl statusLine) bool { return sl.child && !isParent(sl) })
 		}
@@ -574,6 +588,83 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 		}
 		e.dropLineLocked(l, at)
 	}
+	e.makeStatusRoomLocked()
+}
+
+// Who the total takes first (makeStatusRoomLocked), in the count bound's
+// order: a line an edit moved past waiting, then any line or notice, then any
+// line at all; a child's line another kept line in its log names as its
+// parent is passed over in the first two.
+const (
+	evictSettled = iota
+	evictAny
+	evictParents
+)
+
+// makeStatusRoomLocked drops lines and notices across every log until the
+// status bytes are within maxStatusBytesTotal, the least recently written of
+// the first kind present (evictSettled, evictAny, evictParents), so one
+// conversation's lines never keep another's out. Like the count bound it
+// takes a settled line before a waiting one, whose edits may be coming, and
+// passes over a parent child's line (#9395), which would leave its child out
+// of the turn's walk. It runs after a log's own count bound, so a log at its
+// cap frees its own entry first. The newest write never goes, as sl never
+// does in the count bound: each caller refuses a write past the total alone.
+func (e *Events) makeStatusRoomLocked() {
+	for e.statusBytes > maxStatusBytesTotal {
+		if !e.dropOldestStatusLocked(evictSettled) && !e.dropOldestStatusLocked(evictAny) &&
+			!e.dropOldestStatusLocked(evictParents) {
+			// Nothing left to drop: the count is off, so don't loop on it.
+			return
+		}
+	}
+}
+
+// dropOldestStatusLocked drops the lowest statusSeq line or notice of kind
+// across every log and reports whether it dropped one.
+func (e *Events) dropOldestStatusLocked(kind int) bool {
+	var oldest *eventLog
+	lineAt, noticeAt := -1, -1
+	var low uint64
+	for _, l := range e.logs {
+		for i, sl := range l.lines {
+			if sl.seq == e.statusSeq || (oldest != nil && sl.seq >= low) {
+				continue
+			}
+			if kind == evictSettled && (!sl.edited || waitingLine(sl.text)) {
+				continue
+			}
+			if kind != evictParents && sl.child && slices.ContainsFunc(l.lines, func(c statusLine) bool { return c.parent == sl.taskID }) {
+				continue
+			}
+			oldest, lineAt, noticeAt, low = l, i, -1, sl.seq
+		}
+		if kind == evictSettled {
+			continue
+		}
+		for i, n := range l.notices {
+			if n.seq != e.statusSeq && (oldest == nil || n.seq < low) {
+				oldest, lineAt, noticeAt, low = l, -1, i, n.seq
+			}
+		}
+	}
+	switch {
+	case lineAt >= 0:
+		e.dropLineLocked(oldest, lineAt)
+	case noticeAt >= 0:
+		e.dropNoticeLocked(oldest, noticeAt)
+	default:
+		return false
+	}
+	return true
+}
+
+// dropNoticeLocked removes l's notice at i.
+func (e *Events) dropNoticeLocked(l *eventLog, i int) {
+	size := len(l.notices[i].text)
+	l.statusBytes -= size
+	e.statusBytes -= size
+	l.notices = slices.Delete(l.notices, i, i+1)
 }
 
 // dropLineLocked removes l's line at i.

@@ -3565,8 +3565,10 @@ RUN set -eu; \
 # /opt outside the venv, mcp-remote's packages and the document skills' suites,
 # which stay. The comment above hermes-cleaned says why neither ships and where
 # each is left out; this is the check that sees this repository's own trees,
-# where a pattern dropped from .dockerignore would show. A `testdata` or
-# `fixtures` directory is not a test here: their files ship.
+# where a pattern dropped from .dockerignore would show. It does not look for
+# this repository's `testdata` directories, which .dockerignore also leaves
+# out: only tests/test_images_ship_no_tests_or_lockfiles.py holds that
+# pattern. A `fixtures` directory is not a test here: its files ship.
 #
 # The same --build-check also reads the terminal tool's default call timeout out
 # of this Hermes (TERMINAL_TIMEOUT in tools/terminal_tool.py) and fails the build
@@ -4010,9 +4012,7 @@ COPY --chown=root:root --chmod=0755 \
 # proxy-tools removes gsutil's tests and vendored `requirements*.txt`; this
 # fails the build if any are back. It writes nothing, so the layer is empty. The lockfile search is the whole filesystem. The test
 # searches are the two trees, each with its own names, because a `test`
-# directory elsewhere in the SDK or in the interpreter is not a test, and a
-# `testdata` directory under /opt/defaults holds this repository's fixtures,
-# which ship.
+# directory elsewhere in the SDK or in the interpreter is not a test.
 RUN leftover="$(find / -xdev \( -name uv.lock -o -name package-lock.json -o -name .package-lock.json -o -name npm-shrinkwrap.json -o -name pnpm-lock.yaml -o -name yarn.lock \) -print | head -n 5)" && \
     { test -z "${leftover}" || { echo "a lockfile is in the image: ${leftover}" >&2; exit 1; }; } && \
     leftover="$(find /opt/defaults \( -type d \( -name tests -o -name __tests__ \) -o -type f \( -name 'test_*.py' -o -name conftest.py \) \) -print | head -n 5)" && \

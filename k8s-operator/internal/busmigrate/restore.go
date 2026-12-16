@@ -30,6 +30,10 @@ const (
 	streamDeleteSubject  = "$JS.API.STREAM.DELETE.%s"
 
 	restoreOutsidePolicyWrapFmt = "stream %s: %w: %w"
+	errLostRestoredStateMsg     = "restored stream lost its sequence state"
+	waitRestoredLostStateFmt    = "%w: last sequence is %d, snapshot had %d"
+	waitRestoredNoAnswerYet     = "no answer yet"
+	waitRestoredTimeoutFmt      = "not at R%d with its consumers after %s: %s"
 )
 
 // snapshotChunkSize is the chunk the server is asked to send a snapshot in.
@@ -64,6 +68,11 @@ var listAssigned = consumerNames
 // jsConsumerNotFound is the JetStream API's error code for a consumer the
 // answering server does not hold.
 const jsConsumerNotFound = 10014
+
+// ErrLostRestoredState is a restored stream whose replicas settled below the
+// snapshot's last sequence, as happens on older servers when an empty peer
+// wins leadership during the replica raise.
+var ErrLostRestoredState = errors.New(errLostRestoredStateMsg)
 
 // Metadata is what a snapshot records beside its data: the stream's config
 // and state as the server reported them when the snapshot began.
@@ -516,8 +525,12 @@ type DurableSpec struct {
 
 // WaitRestored waits until a restored stream raised to replicas has settled:
 // its config reads replicas, it has a leader, every other replica is current,
-// and every durable in durables (AssignedDurables, before the raise) answers
-// from its own leader with its expected replicas, all current.
+// its last sequence is at least lastSeq (the snapshot's, which max_age and
+// max_bytes trimming preserve), and every durable in durables
+// (AssignedDurables, before the raise) answers from its own leader with its
+// expected replicas, all current. If the stream's replicas are all current
+// below lastSeq, an empty peer won leadership during the raise and wiped the
+// restored state, so WaitRestored returns ErrLostRestoredState at once.
 // RaiseReplicas only updates the config; the new replicas catch up, and the
 // restored consumers reappear on their leaders, some time after (#6174
 // measured more than 2 s on CI runners), so a run that moved on at once could
@@ -534,13 +547,26 @@ type DurableSpec struct {
 // with an inactivity threshold, idle), so it is not waited for. It returns
 // how long the wait took, or an error naming what was still short when ctx
 // ended.
-func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int, durables []DurableSpec) (time.Duration, error) {
+func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, durables []DurableSpec) (time.Duration, error) {
+	took, _, err := waitRestored(ctx, nc, name, replicas, lastSeq, durables)
+	return took, err
+}
+
+// waitRestored is WaitRestored, also reporting whether the latest answer with
+// an elected stream leader at replicas had LastSeq < lastSeq so terminal
+// settle failures can delete a wiped stream even when a follower was still
+// catching up at timeout.
+func waitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, durables []DurableSpec) (time.Duration, bool, error) {
 	start := time.Now()
-	short := "no answer yet"
+	short := waitRestoredNoAnswerYet
+	wiped := false
 	pending := slices.Clone(durables)
 	for {
 		why := ""
 		info, err := streamInfo(ctx, nc, name)
+		if err == nil && info.Config.Replicas == replicas && info.Cluster != nil && info.Cluster.Leader != "" {
+			wiped = info.State.LastSeq < lastSeq
+		}
 		switch {
 		case err != nil:
 			why = err.Error()
@@ -552,20 +578,22 @@ func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 			why = fmt.Sprintf("%d of %d followers known", len(info.Cluster.Replicas), replicas-1)
 		case !allCurrent(info.Cluster.Replicas):
 			why = "a follower is not current"
+		case info.State.LastSeq < lastSeq:
+			return time.Since(start), true, fmt.Errorf(waitRestoredLostStateFmt, ErrLostRestoredState, info.State.LastSeq, lastSeq)
 		default:
 			pending, why = consumersNotSettled(ctx, nc, name, pending)
 			if len(pending) == 0 {
-				return time.Since(start), nil
+				return time.Since(start), false, nil
 			}
 		}
 		// A request cut off by ctx's end says only that; keep what was
 		// short before it.
-		if ctx.Err() == nil || short == "no answer yet" {
+		if ctx.Err() == nil || short == waitRestoredNoAnswerYet {
 			short = why
 		}
 		select {
 		case <-ctx.Done():
-			return time.Since(start), fmt.Errorf("not at R%d with its consumers after %s: %s", replicas, time.Since(start).Round(time.Second), short)
+			return time.Since(start), wiped, fmt.Errorf(waitRestoredTimeoutFmt, replicas, time.Since(start).Round(time.Second), short)
 		case <-time.After(restoreSettlePoll):
 		}
 	}

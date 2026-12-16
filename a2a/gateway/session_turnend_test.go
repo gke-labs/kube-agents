@@ -204,7 +204,7 @@ func TestSessionTurnEnd_ATrimmedCredentialedEntryIsPublished(t *testing.T) {
 	if len(held) != 2 {
 		t.Fatalf("held %+v, want the two credentialed entries", held)
 	}
-	if failed := c.g.publishTrimmedSessionTurnEnds(held, []string{"dropped-held", "dropped-none"}, time.Now()); failed != nil {
+	if failed := c.g.publishTrimmedSessionTurnEnds(held, nil, []string{"dropped-held", "dropped-none"}, time.Now()); failed != nil {
 		t.Fatalf("failed %v", failed)
 	}
 	waitFor(t, "the trimmed turn end", func() bool {
@@ -277,7 +277,7 @@ func TestSessionTurnEnd_ATrimmedEntryWhosePublishFailsIsKept(t *testing.T) {
 	rec := &SessionRecord{Tasks: append([]TaskRef(nil), untrimmed[3:]...)}
 	held := sessionCredentialsHeld(&SessionRecord{Tasks: untrimmed})
 	dropped := []string{"a", "b", "c"}
-	failed := g.publishTrimmedSessionTurnEnds(held, dropped, now)
+	failed := g.publishTrimmedSessionTurnEnds(held, nil, dropped, now)
 	if len(failed) != 1 || !failed["a"] {
 		t.Fatalf("failed %v, want only a", failed)
 	}
