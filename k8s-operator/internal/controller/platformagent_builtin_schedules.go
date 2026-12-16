@@ -483,14 +483,24 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 			return false
 		}
 		log.Info("a built-in schedule write was refused; skipped", "verb", verb, "schedule", name, "err", err)
-		forbidden = append(forbidden, fmt.Sprintf("%s %s (%v)", verb, name, err))
+		forbidden = append(forbidden, builtinRefusedWriteEntry(verb, name, err))
 		return true
+	}
+	soon := func(d time.Duration) {
+		if requeue == 0 || d < requeue {
+			requeue = d
+		}
 	}
 	gated, withheld := r.withheldSARoleWatchRows(ctx, agent, r.builtinScheduleRows(agent))
 	// A withheld sa-role-watch row is deleted first, before any other read or write here
 	// can fail the pass and leave it in place.
-	if err := r.deleteWithheldSARoleWatchRows(ctx, agent, gated, refused); err != nil {
+	conflicted, err := r.deleteWithheldSARoleWatchRows(ctx, agent, gated, refused)
+	if err != nil {
 		return nil, 0, err
+	}
+	if conflicted {
+		// The schedule was replaced since the read; the next pass judges the new one.
+		soon(builtinSchedulesPendingRequeue)
 	}
 	rows, err := r.installedProfileRows(ctx, agent, gated)
 	if err != nil {
@@ -499,11 +509,6 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 	want := map[string]builtinSchedule{}
 	for _, row := range rows {
 		want[row.Name] = row
-	}
-	soon := func(d time.Duration) {
-		if requeue == 0 || d < requeue {
-			requeue = d
-		}
 	}
 
 	var list agentv1alpha1.AgentScheduleList
@@ -578,9 +583,10 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 
 // deleteWithheldSARoleWatchRows deletes the operator's own schedule for each SARoleWatchGate
 // row of the table that kept doesn't hold, ahead of every other read and write the renderer
-// makes. A delete refused with a 403 goes to refused and the pass goes on; any other failure
-// is returned.
-func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, kept []builtinSchedule, refused func(verb, name string, err error) bool) error {
+// makes. A delete refused with a 403 goes to refused and the pass goes on; one that fails its
+// UID precondition (the schedule was replaced since the read) is reported as conflicted, for
+// a requeue soon; any other failure is returned.
+func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, kept []builtinSchedule, refused func(verb, name string, err error) bool) (conflicted bool, err error) {
 	for _, row := range r.builtinScheduleRows(agent) {
 		if !row.SARoleWatchGate || slices.ContainsFunc(kept, func(k builtinSchedule) bool { return k.Name == row.Name }) {
 			continue
@@ -590,7 +596,7 @@ func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Cont
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			return fmt.Errorf("read the withheld built-in schedule %s: %w", row.Name, err)
+			return conflicted, fmt.Errorf("read the withheld built-in schedule %s: %w", row.Name, err)
 		}
 		if !ownedBuiltinSchedule(&sched, agent) || sched.DeletionTimestamp != nil {
 			continue
@@ -599,11 +605,28 @@ func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Cont
 			if refused("delete", row.Name, err) {
 				continue
 			}
-			return fmt.Errorf("delete the withheld built-in schedule %s: %w", row.Name, err)
+			if apierrors.IsConflict(err) {
+				logf.FromContext(ctx).Info("a withheld built-in schedule was replaced since it was read; looking again soon", "schedule", row.Name)
+				conflicted = true
+				continue
+			}
+			return conflicted, fmt.Errorf("delete the withheld built-in schedule %s: %w", row.Name, err)
 		}
 		logf.FromContext(ctx).Info("deleted a built-in schedule that is withheld this pass", "schedule", row.Name)
 	}
-	return nil
+	return conflicted, nil
+}
+
+// builtinRefusedWritePrefix opens the condition's entry for a write refused with a 403:
+// "<verb> <name> (". The renderer writes it (builtinRefusedWriteEntry) and
+// saRoleWatchConditionCovers matches it, so the two can't drift apart.
+func builtinRefusedWritePrefix(verb, name string) string {
+	return verb + " " + name + " ("
+}
+
+// builtinRefusedWriteEntry is the condition's entry for a write refused with a 403.
+func builtinRefusedWriteEntry(verb, name string, err error) string {
+	return builtinRefusedWritePrefix(verb, name) + fmt.Sprintf("%v)", err)
 }
 
 func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule) error {

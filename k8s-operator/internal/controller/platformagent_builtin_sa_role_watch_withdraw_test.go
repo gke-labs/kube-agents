@@ -442,7 +442,10 @@ func TestARefusedWithdrawalSettlesWithoutLooping(t *testing.T) {
 	pass := func(i int) {
 		t.Helper()
 		res, err := reconcileAgent(t, r, agent)
-		if err == nil && (res.RequeueAfter == 0 || res.RequeueAfter > saRoleWatchWithdrawRequeue) {
+		if err != nil {
+			t.Fatalf("pass %d: %v", i, err)
+		}
+		if res.RequeueAfter == 0 || res.RequeueAfter > saRoleWatchWithdrawRequeue {
 			t.Fatalf("pass %d: result %+v, want a requeue within %v", i, res, saRoleWatchWithdrawRequeue)
 		}
 	}
@@ -450,8 +453,17 @@ func TestARefusedWithdrawalSettlesWithoutLooping(t *testing.T) {
 	settled, _ := agentRV(t, cl, agent)
 	for i := 1; i <= 3; i++ {
 		pass(i)
-		if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != saRoleWatchWithdrawRequeue {
+		// The step alone, on the agent as stored, so its guard sees the stored condition:
+		// no write, and still the requeue.
+		var stored agentv1alpha1.PlatformAgent
+		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(agent), &stored); err != nil {
+			t.Fatal(err)
+		}
+		if d := r.withdrawSARoleWatchRow(context.Background(), &stored); d != saRoleWatchWithdrawRequeue {
 			t.Fatalf("pass %d: the step's requeue %v, want %v", i, d, saRoleWatchWithdrawRequeue)
+		}
+		if stored.ResourceVersion != settled {
+			t.Fatalf("pass %d: the step wrote the PlatformAgent (resourceVersion %s, settled at %s)", i, stored.ResourceVersion, settled)
 		}
 		rv, cond := agentRV(t, cl, agent)
 		if rv != settled {
@@ -477,30 +489,43 @@ func TestARefusedWithdrawalSettlesWithoutLooping(t *testing.T) {
 	}
 }
 
-// The step's guard is the stored reason and the row it names: a condition about another
-// row, or with another reason, is written over; one already naming this row is not.
-func TestTheWithdrawalConditionGuardIsReasonAndRow(t *testing.T) {
-	refusedDelete := func(op string, obj client.Object) error {
-		if op == "delete" && obj.GetName() == saRoleWatchCanaryName {
-			return apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, obj.GetName(), errors.New("no delete"))
-		}
-		return nil
+// The step's guard is exactly what this failure would produce: its own BuiltinWithheld for
+// the same op and status reason, or, for a 403, the renderer's WritesForbidden entry for
+// deleting this row. A stale condition about another failure, another row, or another
+// reason is written over; error text aside, a matching one is not.
+func TestTheWithdrawalConditionGuardIsTheFailureItself(t *testing.T) {
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, saRoleWatchCanaryName, errors.New("no delete"))
+	internal := apierrors.NewInternalError(errors.New("webhook said no"))
+	renderer := func(name string) string {
+		return "a built-in schedule write was refused: " + builtinRefusedWriteEntry("delete", name, errors.New("old text")) + ". If RBAC refused it, apply the chart's RBAC"
 	}
 	for _, c := range []struct {
-		name   string
-		stored metav1.Condition
-		writes bool
+		name      string
+		stored    metav1.Condition
+		deleteErr error
+		writes    bool
 	}{
-		{"another row withheld", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: "other-canary is not rendered: x"}, true},
-		{"another reason naming the row", metav1.Condition{Reason: builtinSchedulesReasonOverrideUnknown, Message: "override(s) naming no built-in schedule: " + saRoleWatchCanaryName + "x"}, true},
-		{"forbidden naming the row", metav1.Condition{Reason: builtinSchedulesReasonForbidden, Message: "a built-in schedule write was refused: delete " + saRoleWatchCanaryName + " (old text)"}, false},
-		{"withheld naming the row", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchCanaryName + " is withheld (old) but could not be deleted (old)"}, false},
+		{"another row withheld", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: "other-canary is not rendered: x"}, forbidden, true},
+		{"another reason naming the row", metav1.Condition{Reason: builtinSchedulesReasonOverrideUnknown, Message: "override(s) naming no built-in schedule: " + saRoleWatchCanaryName}, forbidden, true},
+		{"the renderer's 403, a 403 again", metav1.Condition{Reason: builtinSchedulesReasonForbidden, Message: renderer(saRoleWatchCanaryName)}, forbidden, false},
+		{"the step's own 403, a 403 again", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchWithdrawDelete, forbidden) + "old text"}, forbidden, false},
+		{"the step's own 500, a 500 again", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchWithdrawDelete, internal) + "old text"}, internal, false},
+		{"the renderer's 403, then a 500", metav1.Condition{Reason: builtinSchedulesReasonForbidden, Message: renderer(saRoleWatchCanaryName)}, internal, true},
+		{"the step's own 403, then a 500", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchWithdrawDelete, forbidden) + "old text"}, internal, true},
+		{"the step's read failure, then a delete failure", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchWithdrawRead, forbidden) + "old text"}, forbidden, true},
+		{"an override named after the row", metav1.Condition{Reason: builtinSchedulesReasonForbidden, Message: renderer(saRoleWatchCanaryName + "-x")}, forbidden, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			agent := brokerPodAgent()
 			c.stored.Type, c.stored.Status, c.stored.LastTransitionTime = builtinSchedulesConditionType, metav1.ConditionFalse, metav1.Now()
 			agent.Status.Conditions = []metav1.Condition{c.stored}
-			r, cl := withdrawRig(t, agent, refusedDelete)
+			failDelete := func(op string, obj client.Object) error {
+				if op == "delete" && obj.GetName() == saRoleWatchCanaryName {
+					return c.deleteErr
+				}
+				return nil
+			}
+			r, cl := withdrawRig(t, agent, failDelete)
 			before, _ := agentRV(t, cl, agent)
 			if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != saRoleWatchWithdrawRequeue {
 				t.Fatalf("requeue %v", d)
@@ -509,10 +534,47 @@ func TestTheWithdrawalConditionGuardIsReasonAndRow(t *testing.T) {
 			if wrote := after != before; wrote != c.writes {
 				t.Fatalf("wrote %v, want %v (condition now %+v)", wrote, c.writes, cond)
 			}
-			if c.writes && (cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, "could not be deleted")) {
-				t.Fatalf("condition %+v, want the refused delete", cond)
+			if c.writes && (cond.Reason != builtinSchedulesReasonWithheld || !strings.HasPrefix(cond.Message, saRoleWatchWithdrawPrefix(saRoleWatchWithdrawDelete, c.deleteErr))) {
+				t.Fatalf("condition %+v, want this delete failure", cond)
 			}
 		})
+	}
+}
+
+// A delete that fails its UID precondition (the schedule was replaced since the read) is
+// not a failure to report: the step writes no condition and looks again soon, and the
+// renderer goes on and asks for a pass soon rather than failing this one.
+func TestAReplacedScheduleIsLookedAtAgainNotReported(t *testing.T) {
+	// The rig's check doesn't see delete options, so the two deletes that carry the UID
+	// precondition (the step's, then the renderer's withheld delete) are the first two, and
+	// only they conflict. The renderer's later delete of an owned row not in the table carries
+	// no precondition and goes through.
+	conflicts := 0
+	conflict := func(op string, obj client.Object) error {
+		if op == "delete" && obj.GetName() == saRoleWatchCanaryName && conflicts < 2 {
+			conflicts++
+			return apierrors.NewConflict(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, obj.GetName(), errors.New("UID precondition failed"))
+		}
+		return nil
+	}
+	agent := brokerPodAgent()
+	r, cl := withdrawRig(t, agent, conflict)
+	before, _ := agentRV(t, cl, agent)
+	if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != builtinSchedulesPendingRequeue {
+		t.Fatalf("requeue %v, want %v", d, builtinSchedulesPendingRequeue)
+	}
+	if after, cond := agentRV(t, cl, agent); after != before || cond != nil {
+		t.Fatalf("the step wrote the PlatformAgent on a conflict (condition %+v)", cond)
+	}
+	cond, requeue, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+	if err != nil {
+		t.Fatalf("the renderer failed the pass on a conflict: %v", err)
+	}
+	if requeue == 0 || requeue > builtinSchedulesPendingRequeue {
+		t.Fatalf("renderer requeue %v, want within %v", requeue, builtinSchedulesPendingRequeue)
+	}
+	if cond != nil && strings.Contains(cond.Message, saRoleWatchCanaryName) {
+		t.Fatalf("condition %+v reports the conflict", cond)
 	}
 }
 
@@ -593,8 +655,8 @@ func TestTheWithdrawalDeletesOnlyTheScheduleItRead(t *testing.T) {
 		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
 		WithInterceptorFuncs(interceptor.Funcs{Delete: replaceThenDelete}).Build()
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, BuiltinSchedules: builtinSchedules, OperatorNamespace: agent.Namespace}
-	if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != saRoleWatchWithdrawRequeue {
-		t.Fatalf("requeue %v, want the conflict answered with a requeue", d)
+	if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != builtinSchedulesPendingRequeue {
+		t.Fatalf("requeue %v, want the conflict answered with a requeue soon", d)
 	}
 	left := scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName)
 	if left == nil || left.UID != "replacement-uid" {

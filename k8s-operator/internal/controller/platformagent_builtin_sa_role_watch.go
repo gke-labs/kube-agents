@@ -274,7 +274,7 @@ func (r *PlatformAgentReconciler) withdrawSARoleWatchRow(ctx context.Context, ag
 	case apierrors.IsNotFound(err):
 		return 0
 	case err != nil:
-		return r.saRoleWatchWithdrawFailed(ctx, agent, fmt.Sprintf("%s could not be read to check it (%v)", saRoleWatchCanaryName, err))
+		return r.saRoleWatchWithdrawFailed(ctx, agent, saRoleWatchWithdrawRead, "", err)
 	case !ownedBuiltinSchedule(&sched, agent) || sched.DeletionTimestamp != nil:
 		return 0
 	}
@@ -296,10 +296,16 @@ func (r *PlatformAgentReconciler) withdrawSARoleWatchRow(ctx context.Context, ag
 	// The UID precondition: a schedule deleted and created again under the name since the
 	// read is not this one, and is left for the next pass to judge.
 	if err := r.Delete(ctx, &sched, client.Preconditions{UID: &sched.UID}); err != nil && !apierrors.IsNotFound(err) {
+		if apierrors.IsConflict(err) {
+			// Replaced since the read: not a failure to report. The next pass judges the
+			// schedule now under the name.
+			log.Info("the built-in sa-role-watch schedule was replaced since it was read; looking again soon", "schedule", saRoleWatchCanaryName)
+			return builtinSchedulesPendingRequeue
+		}
 		if reason == "" {
 			reason = "it may not render here"
 		}
-		return r.saRoleWatchWithdrawFailed(ctx, agent, fmt.Sprintf("%s is withheld (%s) but could not be deleted (%v)", saRoleWatchCanaryName, reason, err))
+		return r.saRoleWatchWithdrawFailed(ctx, agent, saRoleWatchWithdrawDelete, reason, err)
 	}
 	log.Info("deleted the built-in sa-role-watch schedule, which may not render", "schedule", saRoleWatchCanaryName, "reason", reason)
 	return 0
@@ -312,7 +318,11 @@ func (r *PlatformAgentReconciler) withdrawSARoleWatchRow(ctx context.Context, ag
 // as WritesForbidden, and every status write enqueues another pass (the PlatformAgent watch
 // has no generation predicate), so writing over it would loop. A failed status write is
 // logged and goes no further.
-func (r *PlatformAgentReconciler) saRoleWatchWithdrawFailed(ctx context.Context, agent *agentv1alpha1.PlatformAgent, message string) time.Duration {
+func (r *PlatformAgentReconciler) saRoleWatchWithdrawFailed(ctx context.Context, agent *agentv1alpha1.PlatformAgent, op, why string, err error) time.Duration {
+	message := saRoleWatchWithdrawPrefix(op, err) + fmt.Sprintf("%v", err)
+	if why != "" {
+		message = saRoleWatchWithdrawPrefix(op, err) + fmt.Sprintf("it is withheld (%s); %v", why, err)
+	}
 	logf.FromContext(ctx).Info("could not withdraw the built-in sa-role-watch schedule; looking again", "message", message)
 	want := &metav1.Condition{
 		Type:               builtinSchedulesConditionType,
@@ -321,7 +331,7 @@ func (r *PlatformAgentReconciler) saRoleWatchWithdrawFailed(ctx context.Context,
 		Message:            message,
 		ObservedGeneration: agent.Generation,
 	}
-	if !saRoleWatchConditionCovers(agent) {
+	if !saRoleWatchConditionCovers(agent, op, err) {
 		setBuiltinSchedulesCondition(agent, want, metav1.Now())
 		if err := r.Status().Update(ctx, agent); err != nil {
 			logf.FromContext(ctx).Info("could not write the BuiltinSchedules condition", "err", err)
@@ -330,14 +340,39 @@ func (r *PlatformAgentReconciler) saRoleWatchWithdrawFailed(ctx context.Context,
 	return saRoleWatchWithdrawRequeue
 }
 
-// saRoleWatchConditionCovers reports a stored BuiltinSchedules condition that already says
-// something is wrong with the sa-role-watch row: reason WritesForbidden or BuiltinWithheld,
-// naming the row. It compares the reason and the name, never the whole message, whose error
-// text can change from one pass to the next.
-func saRoleWatchConditionCovers(agent *agentv1alpha1.PlatformAgent) bool {
-	existing := meta.FindStatusCondition(agent.Status.Conditions, builtinSchedulesConditionType)
-	if existing == nil || (existing.Reason != builtinSchedulesReasonForbidden && existing.Reason != builtinSchedulesReasonWithheld) {
-		return false
+// The operations withdrawSARoleWatchRow reports a failure of.
+const (
+	saRoleWatchWithdrawRead   = "read"
+	saRoleWatchWithdrawDelete = "deleted"
+)
+
+// saRoleWatchWithdrawPrefix opens the step's own BuiltinWithheld message for a failed op:
+// the row, the op, and the API status reason of err (Unknown for an error that carries
+// none). saRoleWatchWithdrawFailed writes it and saRoleWatchConditionCovers matches it, so
+// the two can't drift apart; the error text after it may change from pass to pass.
+func saRoleWatchWithdrawPrefix(op string, err error) string {
+	reason := string(apierrors.ReasonForError(err))
+	if reason == "" {
+		reason = string(metav1.StatusReasonUnknown)
 	}
-	return strings.Contains(existing.Message, saRoleWatchCanaryName)
+	return fmt.Sprintf("%s could not be %s (%s): ", saRoleWatchCanaryName, op, reason)
+}
+
+// saRoleWatchConditionCovers reports a stored BuiltinSchedules condition that is already
+// what this failure (op, err) would produce, its error text aside: the step's own
+// BuiltinWithheld for the same op and status reason, or, for a refused (403) delete, the
+// renderer's WritesForbidden entry for deleting this row. Anything else, a stale condition
+// about another failure included, is written over.
+func saRoleWatchConditionCovers(agent *agentv1alpha1.PlatformAgent, op string, err error) bool {
+	existing := meta.FindStatusCondition(agent.Status.Conditions, builtinSchedulesConditionType)
+	switch {
+	case existing == nil:
+		return false
+	case existing.Reason == builtinSchedulesReasonWithheld:
+		return strings.HasPrefix(existing.Message, saRoleWatchWithdrawPrefix(op, err))
+	case existing.Reason == builtinSchedulesReasonForbidden:
+		return op == saRoleWatchWithdrawDelete && apierrors.IsForbidden(err) &&
+			strings.Contains(existing.Message, builtinRefusedWritePrefix("delete", saRoleWatchCanaryName))
+	}
+	return false
 }
