@@ -192,8 +192,11 @@ func (r *PlatformAgentReconciler) reconcileA2AKeyRotation(ctx context.Context, a
 	if err := r.a2aReader().Get(ctx, types.NamespacedName{Name: k.key.name(agent), Namespace: agent.Namespace}, secret); err != nil {
 		return a2aKeyRotationState{}, err
 	}
-	// The ensure above is the only writer of a fresh key; a Secret it
-	// repaired has lost any rotation, and the read below finds none.
+	// The ensure above is the only writer of a fresh key. A read that
+	// doesn't match it is a Secret changed since; the next pass sees it.
+	// A Secret the ensure repaired keeps its annotations but loses its
+	// slots, so the pass after a repair stops a staged rotation (its key
+	// can't be read) or finishes a draining one (no previous key is left).
 	if p, ok := readA2AClusterKey(secret, k.key); !ok || p.Public != active.Public {
 		return a2aKeyRotationState{active: active, list: active.Public}, nil
 	}
@@ -312,12 +315,15 @@ func (r *PlatformAgentReconciler) stopA2AKeyRotation(ctx context.Context, agent 
 
 func (r *PlatformAgentReconciler) advanceStagedA2AKey(ctx context.Context, agent *agentv1alpha1.PlatformAgent, k a2aKeyRotation, secret *corev1.Secret, active *a2aClusterKey, now time.Time) (a2aKeyRotationState, error) {
 	ann := secret.Annotations
-	if ann[k.annotation(a2aKeySlotNext+"-type")] != a2aClusterKeyType {
-		return r.stopA2AKeyRotation(ctx, agent, k, secret, active, fmt.Sprintf("the staged key's type is %q, and this operator rotates only %q", ann[k.annotation(a2aKeySlotNext+"-type")], a2aClusterKeyType))
+	if t := ann[k.annotation(a2aKeySlotNext+"-type")]; t != a2aClusterKeyType {
+		// Perhaps a later operator's key, rolled back from: leave it staged
+		// and listed, and don't promote it.
+		return k.heldState(active, k.renderList(secret, active.Public),
+			fmt.Sprintf("the staged key's type is %q, and this operator rotates only %q", t, a2aClusterKeyType)), nil
 	}
 	next, ok := readA2AClusterKey(secret, k.slotSpec(a2aKeySlotNext))
 	if !ok {
-		return r.stopA2AKeyRotation(ctx, agent, k, secret, active, "the staged key in its Secret can't be read")
+		return r.stopA2AKeyRotation(ctx, agent, k, secret, active, "the staged key in its Secret can't be read, as after a repair of the Secret")
 	}
 	list := active.Public + "," + next.Public
 	converged, progress, err := r.a2aKeyReadersConverged(ctx, agent, k, list)
@@ -355,16 +361,35 @@ func (r *PlatformAgentReconciler) advanceStagedA2AKey(ctx context.Context, agent
 
 func (r *PlatformAgentReconciler) advanceDrainingA2AKey(ctx context.Context, agent *agentv1alpha1.PlatformAgent, k a2aKeyRotation, secret *corev1.Secret, active *a2aClusterKey, now time.Time) (a2aKeyRotationState, error) {
 	previous, ok := clusterPublic(secret.Data[k.dataKey(a2aKeySlotPrevious, "public")])
-	since, err := time.Parse(time.RFC3339, secret.Annotations[k.annotation(a2aKeyPhaseSince)])
-	if !ok || err != nil || secret.Annotations[k.annotation(a2aKeySlotPrevious+"-type")] != a2aClusterKeyType {
+	if !ok || previous == active.Public {
 		// Nothing readable to keep listed: the drain is over.
 		return r.finishA2AKeyRotation(ctx, agent, k, secret, active, "")
+	}
+	// A previous key that can still be read stays listed while the drain
+	// clock or the key's type can't be trusted: dropping it would refuse
+	// what it signed. A later operator, rolled back from, may write either
+	// differently; so may a hand edit.
+	list := previous + "," + active.Public
+	if t := secret.Annotations[k.annotation(a2aKeySlotPrevious+"-type")]; t != a2aClusterKeyType {
+		return k.heldState(active, list, fmt.Sprintf("the previous key's type is %q, and this operator rotates only %q", t, a2aClusterKeyType)), nil
+	}
+	raw := secret.Annotations[k.annotation(a2aKeyPhaseSince)]
+	since, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return k.heldState(active, list, fmt.Sprintf("the Secret's annotation %s is %q, not an RFC 3339 time, so the drain has no start", k.annotation(a2aKeyPhaseSince), raw)), nil
 	}
 	st, err := r.drainingA2AKeyState(ctx, agent, k, active, previous, since, now)
 	if err != nil || st.list != active.Public {
 		return st, err
 	}
 	return r.finishA2AKeyRotation(ctx, agent, k, secret, active, previous)
+}
+
+// heldState is a rotation this operator won't advance: the Secret's keys
+// stay listed as they are, and the condition says why.
+func (k a2aKeyRotation) heldState(active *a2aClusterKey, list, why string) a2aKeyRotationState {
+	return a2aKeyRotationState{active: active, list: list, reason: a2aKeyRotatingReasonHeld, requeue: a2aKeyRotationHeldRequeue,
+		message: fmt.Sprintf("Rotating the %s: held, because %s. The keys the Secret holds stay listed; fix the annotation, or delete the Secret to cut to a new key at once.", k.key.what, why)}
 }
 
 // drainingA2AKeyState asks the drain clock whether the previous key is due
@@ -406,6 +431,12 @@ func (r *PlatformAgentReconciler) finishA2AKeyRotation(ctx context.Context, agen
 // a2aKeyReadersConverged: every reader's Deployment has finished rolling out
 // a template whose list is `list`. progress says where the first one that
 // hasn't stands.
+//
+// A pod shutting down is counted from the Deployment's terminatingReplicas.
+// A server that doesn't report it (the field is beta) hides such a pod, so a
+// reader stuck shutting down on an unresponsive node, still subscribed with
+// the old list, doesn't hold the promotion. Listing the pods would close
+// that; the condition docs name the limit instead.
 func (r *PlatformAgentReconciler) a2aKeyReadersConverged(ctx context.Context, agent *agentv1alpha1.PlatformAgent, k a2aKeyRotation, list string) (bool, string, error) {
 	for _, reader := range k.readers {
 		name := reader.deployment(agent)

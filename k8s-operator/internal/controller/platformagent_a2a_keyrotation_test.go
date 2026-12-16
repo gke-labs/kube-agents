@@ -298,8 +298,12 @@ func TestAnOperatorBeforeRotationLeavesAMidRotationSecretAlone(t *testing.T) {
 		t.Helper()
 		rv := g.secret().ResourceVersion
 		key, err := g.r.ensureA2AClusterKeySecret(g.ctx, g.agent, a2aCapSigningKeySecret)
-		if err != nil || key.Public != wantActive || g.secret().ResourceVersion != rv {
-			t.Fatalf("%s: ensure returned %v (%v), want the active key with no write", phase, key, err)
+		if err != nil {
+			t.Fatalf("%s: ensure: %v", phase, err)
+		}
+		// Key IDs only: the key struct holds the seed.
+		if key.Public != wantActive || g.secret().ResourceVersion != rv {
+			t.Fatalf("%s: ensure returned key %s, want %s with no write", phase, a2aKeyID(key.Public), a2aKeyID(wantActive))
 		}
 	}
 	check("staged", staged.active.Public)
@@ -428,5 +432,111 @@ func TestBusCredentialsReadyIsUnchangedByTheSharedReader(t *testing.T) {
 	}
 	if stricterForRotation == 0 {
 		t.Error("the rotation's reader is no stricter than the callout's on any state")
+	}
+}
+
+// promoted drives a rig through staging and promotion, and returns the old
+// key, the new one and the time of the promotion.
+func (g *rotationRig) promoted() (string, string, time.Time) {
+	g.t.Helper()
+	a := g.pass().active.Public
+	g.annotate(capAnn("rotate"), "r1")
+	b := strings.TrimPrefix(g.pass().list, a+",")
+	g.verifier(a+","+b, converged())
+	if st := g.pass(); st.active.Public != b || st.reason != a2aKeyRotatingReasonDraining {
+		g.t.Fatalf("not promoted: %+v", st)
+	}
+	for len(g.events.Events) > 0 {
+		<-g.events.Events
+	}
+	return a, b, g.now
+}
+
+func bucketAged(age time.Duration) func() (map[string]a2aBusStream, error) {
+	return func() (map[string]a2aBusStream, error) {
+		return map[string]a2aBusStream{"KV_" + a2aCapBucket: {MaxAge: age}}, nil
+	}
+}
+
+// The old key stays listed for the drain plus the kubelet's sync window,
+// since the gateway may sign with it until its mounted file follows the
+// promotion; and the drain is the longer of the operator's bound and the
+// bucket's own age.
+func TestTheDrainCountsTheKubeletWindowAndTheLongerAge(t *testing.T) {
+	for name, tc := range map[string]struct {
+		bucket time.Duration
+		drain  time.Duration
+	}{
+		"a bucket aged as the bound":      {7 * 24 * time.Hour, 7 * 24 * time.Hour},
+		"a bucket shorter than the bound": {24 * time.Hour, 7 * 24 * time.Hour},
+		"a bucket longer than the bound":  {10 * 24 * time.Hour, 10 * 24 * time.Hour},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newRotationRig(t)
+			g.jsz = bucketAged(tc.bucket)
+			a, b, at := g.promoted()
+			due := at.Add(tc.drain + a2aBusKubeletSyncWindow)
+			g.now = due.Add(-time.Second)
+			if st := g.pass(); st.list != a+","+b || st.reason != a2aKeyRotatingReasonDraining || !strings.Contains(st.message, due.UTC().Format(time.RFC3339)) {
+				t.Fatalf("a second before %s: %+v", due, st)
+			}
+			g.wantNoEvent()
+			g.now = due
+			if st := g.pass(); st.list != b {
+				t.Fatalf("at %s: %+v", due, st)
+			}
+			g.wantEvent(a2aKeyRotationFinishedEvent)
+		})
+	}
+}
+
+// A rotation this operator can't read safely is held: the Secret's keys stay
+// listed, nothing is written, and the condition says why. A later operator,
+// rolled back from, may write a phase, a time or a key type this one
+// doesn't know.
+func TestARotationThisOperatorCantReadIsHeld(t *testing.T) {
+	for name, tc := range map[string]struct {
+		staged bool
+		ann    string
+		value  string
+		want   string
+	}{
+		"an unknown phase, staged":          {true, "rotation-phase", "rehearsing", "rehearsing"},
+		"an unknown phase, draining":        {false, "rotation-phase", "rehearsing", "rehearsing"},
+		"a staged key of another type":      {true, "next-type", "ml-dsa-65", "ml-dsa-65"},
+		"a staged key with no type":         {true, "next-type", "", `""`},
+		"a previous key of another type":    {false, "previous-type", "ml-dsa-65", "ml-dsa-65"},
+		"a drain start that isn't RFC 3339": {false, "rotation-phase-since", "2026-12-15 12:00", "not an RFC 3339 time"},
+		"a drain start that is a word":      {false, "rotation-phase-since", "yesterday", "not an RFC 3339 time"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newRotationRig(t)
+			g.jsz = bucketAged(time.Hour)
+			var want string
+			if tc.staged {
+				g.pass()
+				g.annotate(capAnn("rotate"), "r1")
+				want = g.pass().list
+				g.verifier(want, converged())
+			} else {
+				a, b, _ := g.promoted()
+				want = a + "," + b
+			}
+			for len(g.events.Events) > 0 {
+				<-g.events.Events
+			}
+			g.annotate(capAnn(tc.ann), tc.value)
+			rv := g.secret().ResourceVersion
+			// Long past any drain: still held.
+			g.now = g.now.Add(30 * 24 * time.Hour)
+			st := g.pass()
+			if st.list != want || st.reason != a2aKeyRotatingReasonHeld || !strings.Contains(st.message, tc.want) || st.requeue == 0 {
+				t.Fatalf("%+v, want held listing both", st)
+			}
+			if g.secret().ResourceVersion != rv {
+				t.Fatal("a held rotation wrote the Secret")
+			}
+			g.wantNoEvent()
+		})
 	}
 }
