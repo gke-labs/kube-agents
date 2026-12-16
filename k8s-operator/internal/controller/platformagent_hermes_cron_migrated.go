@@ -1,0 +1,244 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"sort"
+
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// A person's Hermes cron jobs, migrated into AgentSchedules by the Hermes
+// cron import (#9880), yield to their schedules profile by profile (#5625
+// piece 3). Ids are unique only within a profile's store, so they go under
+// the yield list's profiles map (version 2), which the agent applies to that
+// profile's store alone.
+
+// hermesCronProfilesSince is the first release whose agent image reads a
+// yield list's profiles map (version 2; cron_off_gate.py, piece 3a). Until
+// this release is at or after it, the operator renders version 1 with no
+// profile entries, so an agent with the version 1 reader never reads the
+// list as unreadable mid-rollout, and every migrated job runs on Hermes
+// cron alone (its schedule doesn't fire before #9880's fire path either).
+// "" until known: nothing migrated yields.
+var hermesCronProfilesSince = ""
+
+// hermesCronMigratedSince is the first release whose operator fires a
+// migrated schedule (#9880's fire path). A yielded migrated job is marked,
+// so a rollback keeps it off, only when that release and the profile reader
+// both precede this one: a rollback target then fires the schedule and
+// honours the mark. Earlier releases hold a migrated schedule without firing
+// it, so a mark would leave the job running nowhere; it yields in-process
+// only. "" until known: nothing migrated is marked.
+var hermesCronMigratedSince = ""
+
+// hermesCronMaxProfileIDs bounds each profile's entry and the number of
+// profiles, as the agent's reader does (MAX_IDS in cron_off_gate.py): a list
+// past either is one the agent reads as unreadable, which yields nothing at
+// all, so the operator never renders one. Jobs past the bound run on Hermes
+// cron and count as remaining.
+const hermesCronMaxProfileIDs = 1000
+
+// hermesCronMaxIDLen is the longest job id the agent's reader accepts
+// (MAX_ID_LEN in cron_off_gate.py).
+const hermesCronMaxIDLen = 253
+
+// hermesCronProfileName is the AgentProfile name rule the agent's reader
+// checks (a DNS-1123 label, AgentScheduleProfileRef.Name's bound): a profile
+// it would refuse makes the whole list unreadable, so such a schedule never
+// yields.
+var hermesCronProfileName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+
+// hermesCronMigrated is what the migrated schedules say for one pass.
+type hermesCronMigrated struct {
+	// yield is profile to the job ids whose schedule fires, each sorted.
+	yield map[string][]string
+	// yielded is how many jobs yield, across profiles.
+	yielded int
+	// running is how many distinct migrated jobs keep running on Hermes cron:
+	// untrusted, waiting for adoption, not firing, or past a bound.
+	running int
+	// nonUTC names the trusted schedules that wait for adoption because
+	// their Hermes time zone isn't UTC, sorted.
+	nonUTC []string
+	// untrusted is whether any migrated schedule isn't trusted because the
+	// provenance policy isn't in force.
+	untrusted bool
+	// total is how many distinct migrated jobs there are.
+	total int
+}
+
+// hermesCronScheduleFires is whether sched fires: Accepted True with the
+// reason a firing schedule carries, at its current generation, not suspended
+// and not being deleted. Every other state (deferred until the fire path
+// ships, waiting for adoption, the provenance policy missing, refused by its
+// profile or a limit, or a status from an older generation) doesn't fire, so
+// its Hermes job must keep running. Reading the schedule's own status, not
+// the PlatformAgent's ProvenancePolicy condition alone, means a policy that
+// has just come into force can't stand a job down before the schedule's own
+// reconcile admits it.
+func hermesCronScheduleFires(sched *agentv1alpha1.AgentSchedule) bool {
+	if sched.Spec.Suspend || sched.DeletionTimestamp != nil {
+		return false
+	}
+	c := apimeta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+	return c != nil && c.Status == metav1.ConditionTrue && c.Reason == agentScheduleReasonValid && c.ObservedGeneration == sched.Generation
+}
+
+// hermesCronMigratedJobs reads the migrated schedules among schedules. A job
+// yields only when a schedule carrying its marks is trusted (policyTrue, the
+// ProvenancePolicy condition this pass, and created under policy, by
+// migratedUnder), doesn't wait for adoption (migratedWaitsForAdoption, keyed
+// on the import's annotations, never on spec.suspend), and fires. Every
+// other migrated job keeps running on Hermes cron.
+func hermesCronMigratedJobs(schedules map[string]*agentv1alpha1.AgentSchedule, policyTrue bool, policy provenancePolicyInForce) hermesCronMigrated {
+	names := make([]string, 0, len(schedules))
+	for name, s := range schedules {
+		if migratedSchedule(s) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	type job struct{ profile, id string }
+	seen := map[job]bool{}
+	fires := map[job]bool{}
+	var out hermesCronMigrated
+	for _, name := range names {
+		s := schedules[name]
+		j := job{profile: s.Spec.ProfileRef.Name, id: s.Annotations[MigratedJobIDAnnotation]}
+		seen[j] = true
+		if !policyTrue || !migratedUnder(s, policy) {
+			out.untrusted = out.untrusted || !policyTrue
+			continue
+		}
+		if migratedWaitsForAdoption(s) != "" {
+			if s.Annotations[MigratedTimezoneAnnotation] != "" {
+				out.nonUTC = append(out.nonUTC, name)
+			}
+			continue
+		}
+		if hermesCronScheduleFires(s) && hermesCronProfileName.MatchString(j.profile) && len(j.id) <= hermesCronMaxIDLen {
+			fires[j] = true
+		}
+	}
+	out.total = len(seen)
+	byProfile := map[string][]string{}
+	for j := range fires {
+		byProfile[j.profile] = append(byProfile[j.profile], j.id)
+	}
+	profiles := make([]string, 0, len(byProfile))
+	for p := range byProfile {
+		profiles = append(profiles, p)
+	}
+	sort.Strings(profiles)
+	for _, p := range profiles {
+		if len(out.yield) >= hermesCronMaxProfileIDs {
+			break
+		}
+		ids := byProfile[p]
+		sort.Strings(ids)
+		if len(ids) > hermesCronMaxProfileIDs {
+			ids = ids[:hermesCronMaxProfileIDs]
+		}
+		if out.yield == nil {
+			out.yield = map[string][]string{}
+		}
+		out.yield[p] = ids
+		out.yielded += len(ids)
+	}
+	out.running = out.total - out.yielded
+	return out
+}
+
+// hermesCronProfilesWritable is whether this release renders the yield
+// list's profiles map: this release is known and at or after
+// hermesCronProfilesSince. The agent image is the operator's own whenever
+// anything yields (hermesCronAgentImageVerified), so it reads version 2.
+func hermesCronProfilesWritable() bool {
+	major, minor, _, ok := hermesCronRelease(hermesCronThisRelease())
+	if !ok {
+		return false
+	}
+	sinceMajor, sinceMinor, sinceOK := hermesCronRowRelease(hermesCronProfilesSince)
+	return sinceOK && !hermesCronBefore(major, minor, sinceMajor, sinceMinor)
+}
+
+// hermesCronMarkedProfiles is the profiles map's marks: every yielded id,
+// when the release before this one already fired migrated schedules, read
+// the profiles map and honoured the mark; none otherwise. Each mark list is
+// within its yield list and never null.
+func hermesCronMarkedProfiles(yield map[string][]string) map[string][]string {
+	major, minor, _, ok := hermesCronRelease(hermesCronThisRelease())
+	markable := ok &&
+		hermesCronLiveInReleaseBefore(hermesCronMarkerSince, major, minor) &&
+		hermesCronLiveInReleaseBefore(hermesCronProfilesSince, major, minor) &&
+		hermesCronLiveInReleaseBefore(hermesCronMigratedSince, major, minor)
+	out := make(map[string][]string, len(yield))
+	for p, ids := range yield {
+		if markable {
+			out[p] = append([]string{}, ids...)
+		} else {
+			out[p] = []string{}
+		}
+	}
+	return out
+}
+
+// hermesCronProvenancePolicy is the policy in force for this pass when the
+// PlatformAgent's ProvenancePolicy condition, written earlier in the same
+// pass, is True and there are migrated schedules to trust; empty otherwise
+// (nothing migrated is trusted). It reads the policy again, as the schedule
+// reconcile does, for the time it came into force.
+func (r *PlatformAgentReconciler) hermesCronProvenancePolicy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, schedules map[string]*agentv1alpha1.AgentSchedule) (bool, provenancePolicyInForce) {
+	if !apimeta.IsStatusConditionTrue(agent.Status.Conditions, platformAgentConditionProvenancePolicy) {
+		return false, provenancePolicyInForce{}
+	}
+	any := false
+	for _, s := range schedules {
+		if migratedSchedule(s) {
+			any = true
+			break
+		}
+	}
+	if !any {
+		return true, provenancePolicyInForce{}
+	}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	p, _, err := provenancePolicyInPlace(ctx, reader, r.operatorUsername, agent.Namespace)
+	if err != nil || p.uid == "" {
+		return false, provenancePolicyInForce{}
+	}
+	return true, p
+}
+
+// hermesCronMigratedClause is what the HermesCron condition adds about
+// migrated jobs, "" when there are none: how many yield, which wait for
+// adoption because their Hermes time zone isn't UTC (the import's own reason
+// text), and why none yield when that is the provenance policy or the agent
+// image's reader.
+func hermesCronMigratedClause(m hermesCronMigrated, profilesWritable bool) string {
+	if m.total == 0 {
+		return ""
+	}
+	out := ""
+	if m.yielded > 0 {
+		out += fmt.Sprintf("; %d migrated jobs yield to their AgentSchedules", m.yielded)
+	}
+	if len(m.nonUTC) > 0 {
+		out += fmt.Sprintf("; %d migrated AgentSchedules wait, so their jobs keep running on Hermes cron: %s (%s)", len(m.nonUTC), namedList(m.nonUTC), MigratedNonUTCReason)
+	}
+	switch {
+	case m.untrusted:
+		out += "; migrated jobs run on Hermes cron alone while the ProvenancePolicy condition isn't True (their AgentSchedules don't fire until it is)"
+	case !profilesWritable:
+		out += "; migrated jobs run on Hermes cron alone: this release's agent image doesn't take a profile's yield list"
+	}
+	return out
+}

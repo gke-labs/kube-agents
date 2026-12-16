@@ -4559,6 +4559,14 @@ type HermesCronStatus struct {
 	// remove.
 	// +optional
 	Remaining *int32 `json:"remaining,omitempty"`
+
+	// SuspendedMigrated is how many of a person's migrated Hermes cron jobs
+	// wait for adoption because their Hermes time zone isn't UTC: their
+	// AgentSchedules don't fire, so the jobs keep running on Hermes cron.
+	// Written while spec.schedules.hermesCron is Disabled; the HermesCron
+	// condition names them.
+	// +optional
+	SuspendedMigrated int32 `json:"suspendedMigrated,omitempty"`
 }
 
 // TierIdentityStatus is the per-tier identity switch's observed state.
