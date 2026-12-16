@@ -105,7 +105,7 @@ which gke-labs/kube-agents already publishes.
 
 ### s07
 
-**Prefer a binary staged in a bucket we own. gke-labs/kube-agents#943** (near `if gsutil -q cp "gs:`, 30 occurrences)
+**Prefer a binary staged in a bucket we own. gke-labs/kube-agents#943** (near `if gsutil -q cp "gs://kube-agents-prow/tools/boskosctl-${BOSKOSCTL_VE...`, 30 occurrences)
 
 Used by: [`ci-kube-agents-eval-nightly`](periodics.md#ci-kube-agents-eval-nightly), [`ci-kube-agents-eval-nightly-main-b`](periodics.md#ci-kube-agents-eval-nightly-main-b), [`ci-kube-agents-validated-capabilities-1`](periodics.md#ci-kube-agents-validated-capabilities-1), [`ci-kube-agents-validated-capabilities-2`](periodics.md#ci-kube-agents-validated-capabilities-2), [`ci-kube-agents-eval-nightly-main-c`](periodics.md#ci-kube-agents-eval-nightly-main-c), [`ci-kube-agents-eval-nightly-main-d`](periodics.md#ci-kube-agents-eval-nightly-main-d), [`ci-kube-agents-eval-nightly-main-e`](periodics.md#ci-kube-agents-eval-nightly-main-e), [`ci-kube-agents-eval-nightly-writers`](periodics.md#ci-kube-agents-eval-nightly-writers), [`ci-kube-agents-eval-nightly-writers-b`](periodics.md#ci-kube-agents-eval-nightly-writers-b), [`ci-kube-agents-eval-nightly-writers-c`](periodics.md#ci-kube-agents-eval-nightly-writers-c), [`ci-kube-agents-eval-nightly-session-front-door`](periodics.md#ci-kube-agents-eval-nightly-session-front-door), [`ci-kube-agents-eval-nightly-session-front-door-writers`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers), [`ci-kube-agents-eval-nightly-session-front-door-main-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-b), [`ci-kube-agents-eval-nightly-session-front-door-writers-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-b), [`ci-kube-agents-eval-nightly-session-front-door-main-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-c), [`ci-kube-agents-eval-nightly-session-front-door-main-d`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-d), [`ci-kube-agents-eval-nightly-session-front-door-main-e`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-e), [`ci-kube-agents-eval-nightly-session-front-door-writers-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-c), [`ci-kube-agents-eval-nightly-gitlab-next`](periodics.md#ci-kube-agents-eval-nightly-gitlab-next), [`ci-kube-agents-eval-weekly-ghes-next`](periodics.md#ci-kube-agents-eval-weekly-ghes-next), [`ci-kube-agents-eval-weekly-gitlab-ce-next`](periodics.md#ci-kube-agents-eval-weekly-gitlab-ce-next), [`ci-kube-agents-eval-replay-lane`](periodics.md#ci-kube-agents-eval-replay-lane), [`ci-kube-agents-eval-model-rotation-lane1-main-a`](periodics.md#ci-kube-agents-eval-model-rotation-lane1-main-a), [`pull-kube-agents-smoke-test`](presubmits.md#pull-kube-agents-smoke-test), [`pull-kube-agents-smoke-test-gitlab`](presubmits.md#pull-kube-agents-smoke-test-gitlab), [`pull-kube-agents-smoke-test-ghes`](presubmits.md#pull-kube-agents-smoke-test-ghes), [`pull-kube-agents-smoke-test-gitlab-ce`](presubmits.md#pull-kube-agents-smoke-test-gitlab-ce), [`pull-kube-agents-smoke-test-alt`](presubmits.md#pull-kube-agents-smoke-test-alt), [`pull-kube-agents-smoke-test-flash`](presubmits.md#pull-kube-agents-smoke-test-flash), [`post-kube-agents-eval-rc`](postsubmits.md#post-kube-agents-eval-rc)
 
@@ -702,7 +702,7 @@ and the rate-based rungs stay inert with no signal that they are.
 
 ### s43
 
-**ci-kube-agents-pool-pressure parses these banners out of build-log.txt** (near `echo "=== [$(date -u +'%Y-%m-%dT%H:`, 6 occurrences)
+**ci-kube-agents-pool-pressure parses these banners out of build-log.txt** (near `echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Leasing GCP Project from...`, 6 occurrences)
 
 Used by: [`pull-kube-agents-smoke-test`](presubmits.md#pull-kube-agents-smoke-test), [`pull-kube-agents-smoke-test-gitlab`](presubmits.md#pull-kube-agents-smoke-test-gitlab), [`pull-kube-agents-smoke-test-ghes`](presubmits.md#pull-kube-agents-smoke-test-ghes), [`pull-kube-agents-smoke-test-gitlab-ce`](presubmits.md#pull-kube-agents-smoke-test-gitlab-ce), [`pull-kube-agents-smoke-test-alt`](presubmits.md#pull-kube-agents-smoke-test-alt), [`pull-kube-agents-smoke-test-flash`](presubmits.md#pull-kube-agents-smoke-test-flash)
 
@@ -898,7 +898,9 @@ URL, so it has no remote named origin.
 
 **The GitLab lane's nightly (gke-labs/kube-agents#2832): the GitHub nightly's** (near `- name: ci-kube-agents-eval-nightly-main-c`, 3 occurrences)
 
-Used by: [`ci-kube-agents-validated-capabilities-2`](periodics.md#ci-kube-agents-validated-capabilities-2), [`ci-kube-agents-eval-nightly-main-c`](periodics.md#ci-kube-agents-eval-nightly-main-c), [`ci-kube-agents-eval-nightly-main-d`](periodics.md#ci-kube-agents-eval-nightly-main-d)
+Used by: [`ci-kube-agents-eval-nightly-main-c`](periodics.md#ci-kube-agents-eval-nightly-main-c), [`ci-kube-agents-eval-nightly-main-d`](periodics.md#ci-kube-agents-eval-nightly-main-d), [`ci-kube-agents-eval-nightly-main-e`](periodics.md#ci-kube-agents-eval-nightly-main-e)
+
+_Note: In `oss-test-infra` at `dfbce025`, this GitLab-lane comment sat directly above `- name: ci-kube-agents-eval-nightly-main-{c,d,e}` (stale copy-paste from when those shards were cloned from the GitLab nightly). Kept verbatim here to match the snapshot._
 
 ```text
 The GitLab lane's nightly (gke-labs/kube-agents#2832): the GitHub nightly's
@@ -1302,7 +1304,7 @@ hack/ci-deploy.sh install the published images at that commit.
 
 ### s75
 
-**A release carries the suite when its roster file lists a case or, once** (near `if git grep -q '^suite:`, 2 occurrences)
+**A release carries the suite when its roster file lists a case or, once** (near `if git grep -q '^suite: validated-capabilities$' "${RELEASE_COMMIT}" ...`, 2 occurrences)
 
 Used by: [`ci-kube-agents-validated-capabilities-1`](periodics.md#ci-kube-agents-validated-capabilities-1), [`ci-kube-agents-validated-capabilities-2`](periodics.md#ci-kube-agents-validated-capabilities-2)
 

@@ -338,7 +338,7 @@ here would look like configuration and be dead.
 Named once, used by both the GCS fast path and the fallback below.
 ```
 
-### `echo "=== [$(date -u +'%Y-%m-%dT%H:`
+### `echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Leasing GCP Project from...`
 
 ```text
 An unscheduled job cannot sequence itself around the other two, so
