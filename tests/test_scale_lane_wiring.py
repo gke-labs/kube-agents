@@ -194,7 +194,10 @@ _MATRIX_REFERENCE = re.compile(r"\bmatrix\.(?P<key>\w+)")
 #: The word in any spelling (`matrix['upstream']`, `toJSON(matrix)`): the dotted references and the one `matrix:` key.
 _MATRIX_WORD = re.compile(r"\bmatrix\b")
 _MATRIX_KEYS = 1
-_STRATEGY_REFERENCE = re.compile(r"\bstrategy\.")
+#: The word in any spelling (`strategy['job-index']`, `toJSON(strategy)`): the one `strategy:` key,
+#: and no read of the context.
+_STRATEGY_WORD = re.compile(r"\bstrategy\b")
+_STRATEGY_KEYS = 1
 _SWEEP_JOB_KEYS = ("env", "if", "name", "runs-on", "steps", "strategy", "timeout-minutes")
 _UPSTREAM_ENV = "SATURATION_UPSTREAM"
 #: The steps of the sweep job that may run on both legs, by name. Every other
@@ -2445,13 +2448,13 @@ class SaturationWiringTest(unittest.TestCase):
                     self.assertEqual(step["if"], kwok_only)
         # Every reference to the matrix, counted: the four keys once each, and the upstream once more per
         # cluster step. The word itself is counted too, so a reference in another spelling is not missed,
-        # and nothing reads the `strategy` context, which holds no leg's values.
+        # and so is `strategy`, whose one use is the job's key: nothing reads that context, in any spelling.
         references = [reference.group("key") for reference in _MATRIX_REFERENCE.finditer(code)]
         expected = {key: 1 for key in _LEG_KEYS}
         expected["upstream"] += len(_CLUSTER_STEPS)
         self.assertEqual({key: references.count(key) for key in set(references)}, expected)
         self.assertEqual(len(_MATRIX_WORD.findall(code)), len(references) + _MATRIX_KEYS)
-        self.assertIsNone(_STRATEGY_REFERENCE.search(code))
+        self.assertEqual(len(_STRATEGY_WORD.findall(code)), _STRATEGY_KEYS)
         self.assertEqual(sorted(sweep), sorted(_SWEEP_JOB_KEYS))
         # The baseline job has no legs and reads none.
         baseline = workflow["jobs"][_BASELINE_JOB]
