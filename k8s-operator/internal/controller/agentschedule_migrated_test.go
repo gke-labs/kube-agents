@@ -298,3 +298,47 @@ func TestTheCapDoesNotCountMigratedSchedulesNotAdmitted(t *testing.T) {
 		})
 	}
 }
+
+// A schedule marked before the provenance policy existed (an install from
+// before the policy shipped) stays unadmitted after the upgrade that installs
+// the policy: it reads NeedsAdoption at every pass, fires nothing at its
+// slots or on a run-now, and never resolves to its profile's unattended tier.
+func TestAScheduleMarkedBeforeAnUpgradeNeverResolvesToUnattended(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		migratedMut(s)
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
+	})
+	f.r.Recorder = record.NewFakeRecorder(16)
+	// Before the upgrade: no policy at all.
+	c := provenanceReader(t, f)
+	ctx := context.Background()
+	deleteProvenanceBinding(t, f)
+	if err := c.Delete(ctx, &admissionregistrationv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: agentScheduleProvenancePolicyName}}); err != nil {
+		t.Fatal(err)
+	}
+	f.at(t, hourAt(0, 45))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonProvenancePolicyMissing {
+		t.Fatalf("before the upgrade: Accepted = %+v, want %s", cond, agentScheduleReasonProvenancePolicyMissing)
+	}
+	// The upgrade installs the policy and its binding after the schedule.
+	installed := scheduleCreated.Add(2 * time.Hour)
+	p, b := shippedProvenancePolicy(t)
+	p.UID = testProvenancePolicyUID
+	p.CreationTimestamp, b.CreationTimestamp = metav1.NewTime(installed), metav1.NewTime(installed)
+	if err := c.Create(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []time.Time{hourAt(3, 0), hourAt(4, 0), hourAt(5, 0), hourAt(23, 0)} {
+		f.at(t, at)
+		cond := acceptedOf(t, f)
+		if cond == nil || cond.Reason != agentScheduleReasonNeedsAdoption || strings.Contains(cond.Message, "unattended") {
+			t.Fatalf("at %s after the upgrade: Accepted = %+v, want %s", at.Format(time.Kitchen), cond, agentScheduleReasonNeedsAdoption)
+		}
+	}
+	if len(f.gw.sends) != 0 {
+		t.Fatalf("sends = %v, want none", f.gw.sends)
+	}
+}
