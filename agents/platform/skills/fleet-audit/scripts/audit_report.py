@@ -28265,13 +28265,13 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     # The partial all-clear comment goes on the issue, which every run
     # writes to, so it compares with the last stored run of either kind.
     coverage_moved_on_issue = coverage_changed(gaps, memory)
-    # Whether the set of noted objects changed since the last scheduled run.
-    # Both silence verdicts below use it: the set speaks once when it changes
-    # (`noted_set_changed`) — a new noted object, or one whose note cleared —
-    # and an unchanged noted object does not wake the channel. The notes
+    # Whether the speak-once set (`speak_once_ids`: the noted objects and the
+    # set-aside keys) changed since the last scheduled run. Both silence
+    # verdicts below use it: the set speaks once when it changes
+    # (`noted_set_changed`) — a new noted object or set-aside, or one that
+    # cleared — and an unchanged one does not wake the channel. The notes
     # themselves stay on the JSON line, the ledger and the stored report on
     # every run.
-    noted = noted_ids(manifest)
     # Against the run's first read on a later `finish` of the same run or
     # its re-run after a death (`run_noted_baseline`): the earlier `finish`
     # stored this run's set, and reading it back would drop the change and
