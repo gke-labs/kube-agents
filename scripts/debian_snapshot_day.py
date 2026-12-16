@@ -20,10 +20,12 @@ the archive, and answers four questions:
   two package indexes, requires for each the sum that its `InRelease` file states, and finds
   the binary packages whose versions differ. It lists them by source package: one row for a
   source package, with the versions of those binary packages on the two days and their count.
-  One week of a security suite can change some hundred binary packages of some ten source
-  packages. The list is of the archive, not of the image: the image build upgrades only the
-  packages that the image has, and its log is the proof of that. The data holds each source
-  package; the report shows at most MAX_REPORT_ROWS of a suite, with the count of all.
+  The list is by source package because a list of binary packages is too long to read:
+  between `20261209T120000Z` and `20261215T120000Z`, `trixie-security` had 331 binary
+  packages of 22 source packages with other versions. The list is of the archive, not of the
+  image: the image build upgrades only the packages that the image has, and its log, which
+  names binary packages, is the proof of that. The data holds each source package; only the
+  report is cut, at MAX_REPORT_ROWS of a suite, with the count of all.
 
 It is a computation and not a gate. It changes no file, opens no pull request, and gets no
 credential: each read is an anonymous https GET. It does not verify the signature of an
