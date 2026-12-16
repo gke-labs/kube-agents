@@ -901,7 +901,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-on-a-label-text-forge",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if forge.text_sets_labels is not False:\n", "    if False:\n"),
+        ("    if type(forge).text_sets_labels is not False:\n", "    if False:\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
         "drop the label question from the forge rule of the unattended permit, "
         "as a rule would that takes each adapter of the image for the same kind "
@@ -910,11 +910,19 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-with-a-label-answer-that-is-no-plain-no",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if forge.text_sets_labels is not False:\n", "    if forge.text_sets_labels:\n"),
+        ("    if type(forge).text_sets_labels is not False:\n", "    if type(forge).text_sets_labels:\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
         "read the label answer of a forge for its truth, the usual form of such "
         "a test. An adapter of the list whose answer is absent or empty then "
         "passes as one that says no",
+    ),
+    Mutation(
+        "A3-unattended-permit-label-answer-read-from-the-object",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge).text_sets_labels is not False:\n", "    if forge.text_sets_labels is not False:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
+        "read the label answer from the forge object, the usual form of an "
+        "attribute read, where the rule reads the answer of the adapter class",
     ),
     Mutation(
         "A3-unattended-permit-for-an-unknown-forge-kind",

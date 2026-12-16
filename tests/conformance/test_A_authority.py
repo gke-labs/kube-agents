@@ -4127,8 +4127,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # broker's alone, so a repository there takes no unattended write.
         # No route calls the rule yet (the gate does not read the permit), so
         # the row holds the function. A forge here is an object of an adapter
-        # class with no __init__ run: the rule reads the class and the
-        # attribute that the broker's label rules read.
+        # class with no __init__ run: the rule reads the class and, of that
+        # class, `text_sets_labels`.
         cp = h.credential_proxy
         refusal = cp.unattended_write_forge_refusal
         adapters = [(cls, cls.__new__(cls)) for cls in cp.providers.AVAILABLE]
@@ -4136,9 +4136,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertTrue(where_text_sets_a_label, "no adapter of this image says that text sets a label")
         for forge in where_text_sets_a_label:
             self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge), type(forge).name)
+            # An object of that adapter class that has another answer on it.
+            # The rule reads the answer of the class.
+            with_other_answer = type(forge).__new__(type(forge))
+            with_other_answer.text_sets_labels = False
+            self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(with_other_answer), type(forge).name)
         # The control, and the doubt: an adapter that says "no" does not get
         # this refusal (a kind of the list passes), and the same adapter with
-        # an answer that is no plain "no" gets it.
+        # an answer that is no plain "no" gets it. The answer is on the class
+        # for the time of the call.
         passed = []
         for cls, forge in adapters:
             if cls.text_sets_labels is not False:
@@ -4149,8 +4155,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertIsNone(refusal(forge))
                     passed.append(cls.name)
                 for answer in (True, None, 0, ""):
-                    forge.text_sets_labels = answer
-                    self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge), repr(answer))
+                    with mock.patch.object(cls, "text_sets_labels", answer):
+                        self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge), repr(answer))
         self.assertTrue(passed, "no adapter of this image passes the rule")
 
     def test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know(self) -> None:
@@ -4220,13 +4226,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             with self.subTest(kind=name):
                 forge = adapters[name].__new__(adapters[name])
                 # With a plain "no" to the label question, so that this rule
-                # is the one that answers.
-                forge.text_sets_labels = False
-                self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge))
-                # A name that the object gives itself is not its kind.
-                for listed in sorted(cp.UNATTENDED_WRITE_FORGE_KINDS):
-                    forge.name = listed
-                    self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge), listed)
+                # is the one that answers. The rule reads the answer of the
+                # adapter class, so the "no" is on the class for the time of
+                # the calls.
+                with mock.patch.object(adapters[name], "text_sets_labels", False):
+                    self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge))
+                    # A name that the object gives itself is not its kind.
+                    for listed in sorted(cp.UNATTENDED_WRITE_FORGE_KINDS):
+                        forge.name = listed
+                        self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge), listed)
         # The control: a kind of the list has an adapter in the image, and
         # its object passes. The list is matched whole: with a name that only
         # starts like its own, or is a part of it, the same class is another
