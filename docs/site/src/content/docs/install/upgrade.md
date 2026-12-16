@@ -774,12 +774,15 @@ kubectl exec hindsight-postgresql-0 -n kubeagents-system -- sh -c '
   pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > hindsight.dump
 ```
 
-To restore the dump, run this while nothing writes to the database. It puts back each object of
-the dump and does not remove a table made after the dump:
+To restore the dump, stop the Hindsight API first: it is the one writer of the database. The
+restore puts back each object of the dump and does not remove a table made after the dump. Start
+the API again after it:
 
 ```bash
+kubectl scale deployment/hindsight-api -n kubeagents-system --replicas=0
 kubectl exec -i hindsight-postgresql-0 -n kubeagents-system -- sh -c '
   pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' < hindsight.dump
+kubectl scale deployment/hindsight-api -n kubeagents-system --replicas=1
 ```
 
 The `vector` line shows the extension version that the database was created or last updated with,
