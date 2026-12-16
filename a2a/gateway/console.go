@@ -195,7 +195,10 @@ type ConsoleInFrame struct {
 	// whose output any console reader already sees, so a no-token turn gets
 	// its answer this way), every frame it publishes on the conversation's
 	// .out is published there too, until the next admitted turn names another or
-	// none (a stop or a status ask included), or consoleReplyTTL passes.
+	// none (a stop or a status ask included), or consoleReplyTTL passes; a
+	// session-cap retry leaves it unless the retry claims the conversation.
+	// A frame the gateway refuses gets its notice on .out and its own reply
+	// subject alone (PostRefusal), never on the current one.
 	// Only a2a.console.reply.<32 hex> is taken
 	// (lib.ValidConsoleTurnReplySubject); anything else is ignored, logged,
 	// and the output goes to .out alone. The mapping is the leader's, in
@@ -539,8 +542,10 @@ func (a *ConsoleAdapter) Run(ctx context.Context, handler func(InboundMessage)) 
 	deliver := func(m *nats.Msg) {
 		msg, notice, ok := a.inbound(m)
 		if notice != "" {
-			// Best effort; the frame was already refused.
-			_, _ = a.Post(msg.Conversation, notice)
+			// Best effort; the frame was already refused. Its notice goes to
+			// .out and to the refused frame's own reply subject, not the
+			// conversation's current one, which is another turn's.
+			_, _ = a.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject)
 		}
 		if ok {
 			handler(msg)
@@ -848,6 +853,33 @@ func (a *ConsoleAdapter) mintID() string {
 	defer a.mu.Unlock()
 	a.nextID++
 	return fmt.Sprintf("c-%s-%d", a.bootID, a.nextID)
+}
+
+// PostRefusal publishes a refusal notice for a frame the gateway didn't
+// admit (ConsoleRefusalPoster): on .out, and on the refused frame's own reply
+// subject when it named a valid one, but never on the conversation's current
+// reply subject, which belongs to another turn (its owner's, on an owned
+// conversation). So the sender sees why, and the owner's stream doesn't
+// carry someone else's refusals.
+func (a *ConsoleAdapter) PostRefusal(conversation, text, replySubject string) (string, error) {
+	token, ok := consoleConversationToken(conversation)
+	if !ok {
+		return "", fmt.Errorf("console adapter: malformed conversation id %q", conversation)
+	}
+	id := a.mintID()
+	data, err := json.Marshal(ConsoleOutFrame{MessageID: id, Text: text})
+	if err != nil {
+		return "", err
+	}
+	if err := a.nc.Publish(consoleOutSubject(token), data); err != nil {
+		return "", err
+	}
+	if lib.ValidConsoleTurnReplySubject(replySubject) {
+		if err := a.nc.Publish(replySubject, data); err != nil {
+			a.log.Warn("console refusal notice to the frame's reply subject failed", "err", err)
+		}
+	}
+	return id, nil
 }
 
 // Post publishes a new notice frame and returns its id.

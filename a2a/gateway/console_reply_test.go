@@ -218,6 +218,13 @@ func TestOnlyAnAdmittedConsoleTurnSetsTheReplySubject(t *testing.T) {
 	if g := sink.got(); len(g) != 1 {
 		t.Fatalf("after bob's refused turn the sink got %v; want alice's alone", g)
 	}
+	// The refusal went to bob's own subject, not alice's mirror.
+	r.adapter.mu.Lock()
+	subjects := append([]string(nil), r.adapter.refusalSubjects...)
+	r.adapter.mu.Unlock()
+	if len(subjects) != 1 || subjects[0] != bobReply {
+		t.Fatalf("refusal subjects = %v, want bob's alone", subjects)
+	}
 }
 
 // The answer itself, a task's terminal frame and a card's notify frame,
@@ -343,5 +350,28 @@ func TestARetryThatClaimsTheConversationRetakesItsReplySubject(t *testing.T) {
 	admit(turn("alice", 2, ""))
 	if g := sink.got(); len(g) != 2 {
 		t.Fatalf("an ordinary retry changed the mapping: %v", g)
+	}
+}
+
+// A frame the adapter refuses (here, one too large) has its notice published
+// on .out and on that frame's own reply subject, never on the
+// conversation's current one, which is another turn's.
+func TestARefusedFramesNoticeReachesItsSenderNotTheMirror(t *testing.T) {
+	r := startConsoleRig(t)
+	const mine, others = "a2a.console.reply.0123456789abcdef0123456789abcdef", "a2a.console.reply.fedcba9876543210fedcba9876543210"
+	out, _ := r.browser.SubscribeSync("chat.console.tab-n.out")
+	own, _ := r.browser.SubscribeSync(mine)
+	current, _ := r.browser.SubscribeSync(others)
+	_ = r.browser.Flush()
+	r.adapter.AcceptReply("console:tab-n", others)
+	r.send(t, "tab-n", ConsoleInFrame{MessageID: "m1", Text: strings.Repeat("x", consoleTextCap+1), ReplySubject: mine})
+	if _, err := out.NextMsg(5 * time.Second); err != nil {
+		t.Fatalf(".out got no notice: %v", err)
+	}
+	if m, err := own.NextMsg(5 * time.Second); err != nil || !strings.Contains(string(m.Data), "not sent") {
+		t.Fatalf("the sender's subject got %v, %v", m, err)
+	}
+	if m, err := current.NextMsg(300 * time.Millisecond); err == nil {
+		t.Fatalf("the current mirror got the refusal: %s", m.Data)
 	}
 }

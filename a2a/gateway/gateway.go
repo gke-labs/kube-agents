@@ -1991,7 +1991,13 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	if backend == consoleBackend {
 		hadOwner := rec.Owner != nil
 		if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {
-			g.post(rec.Key, notice)
+			// To .out and the refused frame's own reply subject, never the
+			// owner's current one (ConsoleRefusalPoster).
+			if p, isPoster := g.adapter.(ConsoleRefusalPoster); isPoster {
+				_, _ = p.PostRefusal(rec.Key, notice, msg.ConsoleReplySubject)
+			} else {
+				g.post(rec.Key, notice)
+			}
 			return
 		}
 		g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)
@@ -5472,6 +5478,12 @@ func randHex(n int) string {
 		panic(fmt.Sprintf("crypto/rand: %v", err)) // process entropy failure; nothing sane to do
 	}
 	return hex.EncodeToString(b)
+}
+
+// ConsoleRefusalPoster posts a refused console frame's notice to .out and to
+// that frame's own reply subject alone (ConsoleAdapter.PostRefusal).
+type ConsoleRefusalPoster interface {
+	PostRefusal(conversation, text, replySubject string) (string, error)
 }
 
 // ConsoleReplySink takes the reply subject an admitted console turn named
