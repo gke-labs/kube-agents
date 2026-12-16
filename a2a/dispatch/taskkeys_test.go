@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"context"
 	"encoding/json"
 	"go/ast"
 	"go/parser"
@@ -16,6 +17,10 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
+
+// stopStreamFailedMsg is the line of a failed read of the stop stream
+// (stopStreamFailed), written one time for each connection slot.
+const stopStreamFailedMsg = "cannot read the stop stream; queued tasks are taken as not stopped, and a stop is honoured only if heard live"
 
 // taskLines runs one task for profile tse at tier on a keyed dispatcher with
 // a worker that accepts, from a submission that claims trigger ("" for
@@ -88,6 +93,9 @@ func lineKeys(t *testing.T, line string) map[string]any {
 // task id, the correlationId, the profile, the tier and the kind, each one
 // time; a task that a trigger started also carries the trigger's name and
 // origin from its admission on; the mint line carries the credential's jti.
+// The test bus has no stop stream, and the first read of it is the read of
+// the task's admission: the line of that failed read is on the submission's
+// logger too, before the trigger's keys join.
 func TestEachLineOfATaskCarriesTheTaskKeysOneTime(t *testing.T) {
 	for _, tc := range []struct {
 		name, tier, trigger string
@@ -120,6 +128,8 @@ func TestEachLineOfATaskCarriesTheTaskKeysOneTime(t *testing.T) {
 				}
 				name, origin := keys[lib.LogKeyTrigger], keys[lib.LogKeyTriggerOrigin]
 				switch {
+				case msg == stopStreamFailedMsg:
+					// Written inside admission, before the trigger is read.
 				case tc.trigger == "" && (name != nil || origin != nil):
 					t.Errorf("%q: trigger keys %v, %v on a task with no trigger", msg, name, origin)
 				case tc.trigger != "" && (name != scheduleTrigger.Name || origin != scheduleTrigger.Origin):
@@ -131,12 +141,79 @@ func TestEachLineOfATaskCarriesTheTaskKeysOneTime(t *testing.T) {
 					}
 				}
 			}
-			for _, msg := range []string{"task credential minted", "task confirmed to a worker", "task finished"} {
+			for _, msg := range []string{stopStreamFailedMsg, "task credential minted", "task confirmed to a worker", "task finished"} {
 				if !seen[msg] {
 					t.Errorf("no line %q with the task keys in the run's log", msg)
 				}
 			}
 		})
+	}
+}
+
+// The dispatcher reads the stop stream again for each task that it holds
+// (recheckStops). That read is for one task: its line carries the task id,
+// the profile and the tier of the holding, each one time. It carries no
+// correlationId and no kind: a holding has no envelope, and the line is not
+// on the logger of the submission.
+func TestTheStopRecheckOfAHeldTaskCarriesItsTaskKeys(t *testing.T) {
+	b := newBus(t, "tse-1")
+	b.ensure("tse", 2, 0, "read")
+	// The worker holds the task until the test lets it go.
+	release := make(chan struct{})
+	w := b.worker("tse", "read", "tse-1", answerAccept, 0)
+	w.run = func(ctx context.Context, _ lib.DispatchMessage) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+	ti := oneProfile("tse", 2)
+	ti.update(func(c *lib.DispatchConfig) { c.Profiles[0] = testProfile("tse", 2, "read") })
+	ti.pool.Set("tse", "read", "tse-1")
+	ti.pool.SetUID("tse", "read", "tse-1", "uid-tse-1")
+	kp, _ := signingKey(t)
+	logs := &syncBuffer{}
+	d, _, _ := b.runKeyedWith(ti, kp, 0, &fakeVerifier{}, func(d *Dispatcher) {
+		d.log = slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	})
+	if err := b.gateway.Publish(b.ctx, lib.TaskSubmitSubject("tse", "read", lib.SubmitKindTop, "task-1"), submissionEnv(t, "tse", "task-1", "cap-ok", nil)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, "the confirm line", func() bool {
+		return strings.Contains(logs.String(), `"msg":"task confirmed to a worker"`)
+	})
+	// The bus has no stop stream, so the read of the task's admission failed
+	// and wrote its line. Forget that failure: the next failed read writes
+	// the line again, and the dispatcher now holds the task.
+	d.mu.Lock()
+	d.stopStreamErr, d.stopReadRetry = nil, nil
+	d.mu.Unlock()
+	d.recheckStops(b.ctx)
+	close(release)
+	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
+		t.Fatalf("terminal %+v", ts)
+	}
+
+	rechecks := 0
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		keys := lineKeys(t, line)
+		// The line of the admission's read is on the submission's logger, the
+		// one logger with the kind.
+		if _, ofSubmission := keys[logKeyKind]; keys["msg"] != stopStreamFailedMsg || ofSubmission {
+			continue
+		}
+		rechecks++
+		for key, want := range map[string]any{lib.LogKeyTask: "task-1", lib.LogKeyProfile: "tse", lib.LogKeyTier: "read"} {
+			if keys[key] != want {
+				t.Errorf("the line of the recheck has %s = %v, want %v: %s", key, keys[key], want, line)
+			}
+		}
+		if _, has := keys[lib.LogKeyCorrelationID]; has {
+			t.Errorf("the line of the recheck has a correlationId: %s", line)
+		}
+	}
+	if rechecks == 0 {
+		t.Errorf("no line of a failed stop read outside a submission in the log:\n%s", logs.String())
 	}
 }
 
@@ -263,6 +340,9 @@ func TestTheTaskKeysOfALineComeFromItsLoggerOrAClosedList(t *testing.T) {
 	}
 	// Functions that make a logger with the task key and no correlationId.
 	wantLoggers := []string{
+		// A read of the stop stream for a task that this process holds; the
+		// holding has the task's subject and no envelope.
+		"recheckStops",
 		// A renewal for a task that this process does not hold; the subject and the payload.
 		"renewOrphan",
 	}

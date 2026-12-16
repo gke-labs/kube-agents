@@ -125,6 +125,26 @@ func applyHarnessGateway(cfg *workeradapter.Config, getenv func(string) string, 
 	return closer, nil
 }
 
+// proxyLogger is the logger of the gateway proxy, which lives as long as the
+// pod and holds no id of the running task. In a pod that takes one task and
+// no second one (no session reuse) each of its lines is that task's, so it
+// gets start, the logger with the task id that the pod started with
+// (startLogger); in a pod that takes more than one task it gets pod.
+func proxyLogger(pod, start *slog.Logger, reuse bool) *slog.Logger {
+	if reuse {
+		return pod
+	}
+	return start
+}
+
+// withProxyLogger is start with the proxy's logger fixed to log, whichever
+// logger the caller hands it for its own start lines.
+func withProxyLogger(start gatewayProxyStarter, log *slog.Logger) gatewayProxyStarter {
+	return func(gateway string, _ *slog.Logger) (*workeradapter.GatewayProxy, error) {
+		return start(gateway, log)
+	}
+}
+
 // gatewayProxyStarterFromEnv is the starter run() uses: the proxy with the
 // pod's stream idle bound, if it sets one.
 func gatewayProxyStarterFromEnv(getenv func(string) string, log *slog.Logger) gatewayProxyStarter {

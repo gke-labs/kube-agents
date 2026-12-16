@@ -116,18 +116,25 @@ func (d *Dispatcher) syncStops() {
 func (d *Dispatcher) recheckStops(ctx context.Context) {
 	type task struct{ profile, taskID string }
 	var tasks []task
-	seen := map[task]bool{}
+	// tiers is the tier of one holding of each task, for its logger.
+	tiers := map[task]string{}
 	d.mu.Lock()
 	for k, h := range d.active {
 		t := task{k.profile, k.taskID}
-		if !h.stopRequested && !seen[t] {
-			seen[t] = true
+		if _, seen := tiers[t]; !h.stopRequested && !seen {
+			tiers[t] = k.tier
 			tasks = append(tasks, t)
 		}
 	}
 	d.mu.Unlock()
 	for _, t := range tasks {
-		if ctx.Err() != nil || !d.stopRequested(ctx, d.log, t.profile, t.taskID) {
+		if ctx.Err() != nil {
+			continue
+		}
+		// The read is for one task, so its lines carry the task keys. A
+		// holding has no envelope: no correlationId.
+		log := d.log.With(lib.LogKeyTask, t.taskID, lib.LogKeyProfile, t.profile, lib.LogKeyTier, tiers[t])
+		if !d.stopRequested(ctx, log, t.profile, t.taskID) {
 			continue
 		}
 		d.mu.Lock()

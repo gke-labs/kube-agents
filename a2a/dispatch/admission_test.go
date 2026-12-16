@@ -153,7 +153,7 @@ func TestAdmissionRefusesATierTheProfileDoesNotAllow(t *testing.T) {
 	snap := lib.DispatchConfig{Namespace: "kubeagents-system", Profiles: []lib.DispatchProfile{prof}}
 	hk := holdKey{"tse", "unattended", lib.SubmitKindTop, "task-tier"}
 	del := &envDelivery{env: submissionEnv(t, "tse", "task-tier", "cap-ok", map[string]string{"repo": "r"})}
-	_, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+	_, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 	if err != nil || ref == nil || ref.reason != ReasonTierNotAllowed {
 		t.Fatalf("refusal %+v, err %v; want %s", ref, err, ReasonTierNotAllowed)
 	}

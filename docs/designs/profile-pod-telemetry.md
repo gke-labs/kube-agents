@@ -150,17 +150,24 @@ line, and `post` is the id of a rated post of the agent, which is no task.
 Not each line carries the `correlationId`. The places in the code that write `task` and no
 `correlationId` are a closed list, by part and by reason. The counts are of `main` at `adbfd8cfc`:
 
-- The adapter, 6 lines and the lines of 2 functions. One line is a confirm that the worker does
+- The adapter, 6 lines and the lines of 4 functions. One line is a confirm that the worker does
   not wait for; it is on the pod's logger, with the id of the confirm. 4 lines of a session pod's
   loop name the task that ended, and the loop has the pod's logger. One line is the failed run of
-  a pod in `main`, which has the pod's logger and the id that the pod started with. The 2
+  a pod in `main`, which has the pod's logger and the id that the pod started with. The 4
   functions write on a logger with the task id and no key of an envelope: `loop`, for an offer
-  that the worker declines, and `Run`, for a one-task pod and the first task of a session pod,
-  before the fetch of the envelope.
-- The dispatcher, 11 lines outside a submission, where it has a subject, a payload or a lease key
+  that the worker declines; `Run`, for a one-task pod and the first task of a session pod, before
+  the fetch of the envelope; `subjectLog`, for a message that the task watcher of a session pod
+  skips, with the id of the task that the subject names (the line of a submission for another
+  session adds the keys of its envelope); and `startLogger`, for a pod that starts with a task:
+  the lines that `main` writes before `Run`, and the lines of the model gateway proxy in a pod
+  that takes no second task. The count of this part is of `main` at `581568654` and the change
+  that added `subjectLog` and `startLogger`.
+- The dispatcher, 13 lines outside a submission, where it has a subject, a payload or a lease key
   and no envelope: an accept that no live offer waits on, a renewal for a task that is not
-  confirmed to this pod, 4 lines of the lease sweep, and the 5 lines of a renewal for a task that
-  this process does not hold. Each carries the task id, the profile and the tier.
+  confirmed to this pod, 4 lines of the lease sweep, the 5 lines of a renewal for a task that
+  this process does not hold, and the 2 lines of a read of the stop stream for a task that this
+  process holds. Each carries the task id, the profile and the tier. The count of this part is of
+  `main` at `581568654` and the change that added the 2 lines of the stop read.
 - The gateway, 28 lines. On 5 lines the read or the lookup of the conversation's record failed, or
   the record is retired. 3 lines of the relay hold one inbound event and no record; the
   correlation id of an inbound envelope is the sender's word and is never logged as the task's.
@@ -175,6 +182,13 @@ Not each line carries the `correlationId`. The places in the code that write `ta
 
 The source test of each part (`taskkeys_test.go` in `a2a/worker-adapter`, `a2a/dispatch` and
 `a2a/gateway`) holds these lines as closed lists, and it is the home of the single lines.
+
+A line of the adapter or the dispatcher with no id to read is not for a task and has no `task`: a
+dispatch message that the adapter cannot decode, and a subject or a payload that the dispatcher
+cannot parse. The three lines of the adapter's model gateway proxy (a model call, a call that
+failed, an answer that sent nothing for too long) carry `task` only in a pod that was started for
+one task and takes no second one. In a session pod with reuse, a warm pod and a profile worker,
+the proxy holds no id of the running task.
 
 The write-permit design ([`unattended-write-permit.md`](unattended-write-permit.md)) has a row for
 the broker's line of an admitted unattended write. That line and the record of this document must

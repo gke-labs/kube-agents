@@ -48,7 +48,7 @@ func childScriptAdmission(t *testing.T) (*Dispatcher, *fakeVerifier, lib.Dispatc
 func TestAScriptChildRunsTheScriptItsGrantNames(t *testing.T) {
 	d, v, snap, prof, hk := childScriptAdmission(t)
 	del := &envDelivery{env: childScriptEnv(t, "cap-a", `"stall-watch"`, clusterParams)}
-	adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+	adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 	if err != nil || ref != nil {
 		t.Fatalf("admit: refusal %+v, err %v", ref, err)
 	}
@@ -70,7 +70,7 @@ func TestAScriptChildTheVerifierDidNotCompareIsRefused(t *testing.T) {
 	d, v, snap, prof, hk := childScriptAdmission(t)
 	v.uncheckedScript = true
 	del := &envDelivery{env: childScriptEnv(t, "cap-a", `"stall-watch"`, clusterParams)}
-	adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+	adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 	if err != nil || ref == nil || ref.reason != ReasonVerifierRefused {
 		t.Fatalf("refusal %+v, err %v; want %s", ref, err, ReasonVerifierRefused)
 	}
@@ -78,7 +78,7 @@ func TestAScriptChildTheVerifierDidNotCompareIsRefused(t *testing.T) {
 		t.Errorf("admitted child script %q, script %+v", adm.childScript, adm.script)
 	}
 	// The retry reuses the cached answer, and is refused the same way.
-	if _, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now()); err != nil || ref == nil || ref.reason != ReasonVerifierRefused {
+	if _, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now()); err != nil || ref == nil || ref.reason != ReasonVerifierRefused {
 		t.Errorf("retry: refusal %+v, err %v; want %s", ref, err, ReasonVerifierRefused)
 	}
 }
@@ -109,7 +109,7 @@ func TestNoClaimMeansNoChildScriptAndNoScript(t *testing.T) {
 	del := &envDelivery{env: childScriptEnv(t, "cap-a", "", params)}
 	// The grant names no script, so the verifier permits the plain run.
 	v.grantScript = nil
-	adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+	adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 	if err != nil || ref != nil {
 		t.Fatalf("admit: refusal %+v, err %v", ref, err)
 	}
@@ -155,7 +155,7 @@ func TestAdmissionRefusesAChildScriptOutsideItsShape(t *testing.T) {
 			snap.Profiles = []lib.DispatchProfile{prof}
 		}
 		del := &envDelivery{env: childScriptEnv(t, "cap-a", tc.raw, tc.params)}
-		adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+		adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 		if err != nil || ref == nil || ref.reason != tc.reason || !strings.Contains(ref.detail, tc.detail) {
 			t.Errorf("%s: refusal %+v, err %v; want %s (%q)", name, ref, err, tc.reason, tc.detail)
 		}
@@ -176,10 +176,10 @@ func TestAChildScriptIsTheGrantsOrRefused(t *testing.T) {
 	prof.Scripts = append(prof.Scripts, lib.DispatchScript{Name: "compliance-audit", Path: lib.ScriptRoot + "compliance_audit.py", TimeoutSeconds: 60})
 	snap.Profiles = []lib.DispatchProfile{prof}
 	now := time.Now()
-	if _, ref, err := d.admit(context.Background(), &envDelivery{env: childScriptEnv(t, "cap-a", `"stall-watch"`, clusterParams)}, snap, prof, hk, now); err != nil || ref != nil {
+	if _, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: childScriptEnv(t, "cap-a", `"stall-watch"`, clusterParams)}, snap, prof, hk, now); err != nil || ref != nil {
 		t.Fatalf("admit: refusal %+v, err %v", ref, err)
 	}
-	_, ref, err := d.admit(context.Background(), &envDelivery{env: childScriptEnv(t, "cap-a", `"compliance-audit"`, clusterParams)}, snap, prof, hk, now)
+	_, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: childScriptEnv(t, "cap-a", `"compliance-audit"`, clusterParams)}, snap, prof, hk, now)
 	if err != nil || ref == nil || ref.reason != ReasonVerifierRefused {
 		t.Errorf("another script: refusal %+v, err %v; want the verifier's refusal", ref, err)
 	}
@@ -294,7 +294,7 @@ func TestAScriptsOnlyProfileTakesAScriptChildAndNothingElse(t *testing.T) {
 	d, _, snap, prof, hk := childScriptAdmission(t)
 	prof.ScriptsOnly = true
 	del := &envDelivery{env: childScriptEnv(t, "cap-a", `"stall-watch"`, clusterParams)}
-	adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+	adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 	if err != nil || ref != nil || adm.childScript != "stall-watch" {
 		t.Fatalf("a script child of a scriptsOnly profile: refusal %+v, err %v, child script %q", ref, err, adm.childScript)
 	}
@@ -302,7 +302,7 @@ func TestAScriptsOnlyProfileTakesAScriptChildAndNothingElse(t *testing.T) {
 	d, _, snap, prof, hk = childScriptAdmission(t)
 	prof.ScriptsOnly = true
 	del = &envDelivery{env: childScriptEnv(t, "cap-a", "", clusterParams)}
-	if _, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now()); err != nil || ref == nil || ref.reason != ReasonScriptsOnly {
+	if _, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now()); err != nil || ref == nil || ref.reason != ReasonScriptsOnly {
 		t.Errorf("a child with no claim: refusal %+v, err %v; want %s", ref, err, ReasonScriptsOnly)
 	}
 
@@ -312,7 +312,7 @@ func TestAScriptsOnlyProfileTakesAScriptChildAndNothingElse(t *testing.T) {
 	prof.ScriptsOnly = true
 	v.grantScript["cap-a"] = "not-listed"
 	del = &envDelivery{env: childScriptEnv(t, "cap-a", `"not-listed"`, clusterParams)}
-	if _, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now()); err != nil || ref == nil || ref.reason != ReasonScriptNotAllowed {
+	if _, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now()); err != nil || ref == nil || ref.reason != ReasonScriptNotAllowed {
 		t.Errorf("an unlisted script child: refusal %+v, err %v; want %s", ref, err, ReasonScriptNotAllowed)
 	}
 }

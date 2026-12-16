@@ -449,7 +449,13 @@ func StartKubeProxyLoopback(cfg KubeProxyLoopbackConfig, log *slog.Logger) (*Kub
 			if errors.Is(err, context.Canceled) {
 				level = slog.LevelDebug
 			}
-			log.Log(r.Context(), level, "kube-proxy loopback: the request to kube-proxy failed", "path", r.URL.Path, "err", err)
+			// The request was admitted under a task: the line is that
+			// task's, on its logger.
+			taskLog := log
+			if adm, ok := r.Context().Value(kubeProxyAdmissionKey{}).(*kubeProxyAdmission); ok {
+				taskLog = adm.task.log
+			}
+			taskLog.Log(r.Context(), level, "kube-proxy loopback: the request to kube-proxy failed", "path", r.URL.Path, "err", err)
 			writeKubeProxyStatus(w, http.StatusBadGateway, kubeProxyUpstreamMessage)
 		},
 		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn),
@@ -510,7 +516,9 @@ func (p *KubeProxyLoopback) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	podToken, err := p.podToken()
 	if err != nil {
-		p.log.Warn("kube-proxy loopback: the pod's token can't be read", "file", p.podTokenFile, "err", err)
+		// The token is the pod's; the request that could not get it is the
+		// task's, so the line is on the task's logger.
+		task.log.Warn("kube-proxy loopback: the pod's token can't be read", "file", p.podTokenFile, "err", err)
 		writeKubeProxyStatus(w, http.StatusServiceUnavailable, kubeProxyCallerUnknownMessage)
 		return
 	}
