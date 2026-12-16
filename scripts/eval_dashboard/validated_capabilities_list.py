@@ -138,8 +138,8 @@ COMPLETED_RESULTS = frozenset({"SUCCESS", "FAILURE"})
 VERDICT_FILE = "eval-verdict.json"
 # Written by hack/ci-eval-pr.sh when the suite's fan-out starts, before the first case runs: a
 # finished build without it, with no case file and no verdict, ended at its lease or deploy and
-# graded nothing, provided the release's own copy of the script writes it. The lane runs the
-# release's tree, and releases cut before the writer have none.
+# graded nothing, provided the release's own copy of the script stops a build whose marker write
+# failed. The lane runs the release's tree, and earlier releases do not.
 GRADING_STARTED_FILE = "grading-started.json"
 # The script the lane runs from the release's tree, and the name only its fatal marker write uses: a
 # release commit whose copy of the script holds it stops any build whose marker write failed. A
@@ -450,8 +450,8 @@ def _copy_build(
             verdict = _read_json(dest / VERDICT_FILE)
             finished = isinstance(verdict, dict) and verdict.get(KEY_PARTIAL) is not True
     if not finished and ended and GRADING_STARTED_FILE not in names and VERDICT_FILE not in names and not cases:
-        # No marker means no grading only where the release's script writes one: a release cut before
-        # the writer leaves none even when a build was cut inside its first case, with a veto unwritten.
+        # No marker means no grading only where the release's script stops a build whose marker write
+        # failed: an earlier release leaves none even when a build was cut inside its first case.
         commit = release_doc.get(KEY_COMMIT)
         if not isinstance(commit, str) or not commit:
             raise FetchError(f"build {build} of {job} ended with no grading marker and its {RELEASE_FILE} names no commit, so it may have graded")

@@ -133,7 +133,6 @@ class GradingStartedTest(unittest.TestCase):
                 [
                     lift_constant(CONSTANT, text, SCRIPT),
                     lift_constant(EXIT_CONSTANT, text, SCRIPT),
-                lift_constant(EXIT_CONSTANT, text, SCRIPT),
                     lift_function(FUNCTION, text, SCRIPT),
                     "TASK_NAMES=(a)",
                     "EVAL_REPETITIONS=2",
