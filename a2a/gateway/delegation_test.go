@@ -1815,6 +1815,7 @@ func TestAnOffListSteerIntoTheChildIsRefusedAndNotSent(t *testing.T) {
 			_, _, child := delegated(t, r, spawn, conv, "")
 			waitParentTerminalRelayed(t, r, "delegated to platform")
 			_ = r.execFor(t, child, targetPlatform).PublishStatus(ctx, lib.StateWorking, false)
+			since := lastUserMessage(t, r, conv)
 			steerAs(r, conv, "cs-1", tc.author, "include costs")
 			if tc.sent {
 				waitFor(t, "steer on the child's in subject", func() bool { return childSteers(t, r, child) == 1 })
@@ -1823,10 +1824,12 @@ func TestAnOffListSteerIntoTheChildIsRefusedAndNotSent(t *testing.T) {
 			}
 			waitFor(t, "the notice", postedContaining(r, fmt.Sprintf(noticeDelegationNotAllowed, targetPlatform)))
 			waitFor(t, "the audit line", loggedContaining(r, "steer refused", "rule="+ruleDelegationChildSteer, child.TaskID))
+			// The record the steer's turn wrote, so a steer it sent or an
+			// author it recorded would be in by then (#9988).
+			rec := waitForTurnWritten(t, r, conv, since, "the steer's turn on the record")
 			if n := childSteers(t, r, child); n != 0 {
 				t.Fatalf("a refused steer reached the child: %d", n)
 			}
-			rec, _ := r.g.reg.Get(ctx, conv)
 			if cref, _ := rec.TaskRefFor(child.TaskID); len(cref.SteerAuthors) != 0 {
 				t.Fatalf("a refused steer recorded its author: %+v", cref.SteerAuthors)
 			}
