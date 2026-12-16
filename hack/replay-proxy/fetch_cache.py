@@ -113,6 +113,24 @@ the weights files before it, leave no room for it. A slot whose
 key has no answer that arrived (left out, expired, or never written) is
 removed too, so no pointer names a key the pod has no answer for.
 
+Once the plan is made, the served objects it chose (answers, alternates,
+slots, variants) come from bundles where one holds them
+(publish_cache.RECORD_BUNDLE): the bundles of the records the objects were
+taken from, newest record first, each downloaded only when it holds a planned
+object no bundle before it holds. A bundle is checked whole before anything
+in it is used, and refuses the whole download when its size or sha256 is not
+its record's, when its record lists a member the record does not confirm, or
+when any member is a link, not a regular file, absolute, has a `..` segment,
+is outside the cache layout under a normalizer version, is not in the
+record's list, is in the archive twice, or is another size than the record
+gives (bundle_member_problem()). Only planned members are taken out, and each
+is then costed and checked (a slot's answer) exactly as a single download
+is. An object no bundle holds (a record written before bundles, a member left
+out, a bundle that did not arrive) and every stored message is downloaded on
+its own. The summary's `bundles` counts the bundles fetched, their bytes, the
+objects taken from them, the planned served objects downloaded on their own
+(`fallback_objects`) and the bundles that did not arrive (`missing`).
+
 Only the nightly runner can create objects in the bucket (docs/ci-pool-projects.md,
 "The replay cache bucket"). Object keys are still checked before anything
 becomes a local path: every listed key must be a record at
@@ -229,6 +247,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -383,6 +402,25 @@ ANCHOR_PREFERRED = "anchor_preferred"
 SUMMARY_ANCHOR_MISSING_RESTORED = "anchor_missing_restored"
 # Where those are staged on download, apart from the planned alternates.
 RESTORED_DIR = "restored"
+# Bundles (publish_cache.RECORD_BUNDLE): where they are downloaded, and where
+# their planned members are taken out before land() moves them into the cache.
+BUNDLES_STAGE_DIR = "bundles"
+BUNDLED_STAGE_DIR = "bundled"
+# Summary field: the bundles downloaded and their bytes, the objects taken
+# from them, the planned served objects no bundle covered and so downloaded
+# one by one, and the bundles chosen that did not arrive (their objects then
+# downloaded one by one too).
+SUMMARY_BUNDLES = "bundles"
+BUNDLES_FETCHED = "fetched"
+BUNDLES_BYTES = "bytes"
+BUNDLES_OBJECTS = "objects"
+BUNDLES_FALLBACK = "fallback_objects"
+BUNDLES_MISSING = "missing"
+# A bundle member's name: `<normalizer version>/<object name>`.
+BUNDLE_MEMBER_RE = re.compile(rf"^([0-9a-f]{{16}}){re.escape(P.BUNDLE_MEMBER_SEPARATOR)}(.+)\Z", re.DOTALL)
+# The member types a bundle may hold: regular files alone.
+BUNDLE_FILE_TYPES = (tarfile.REGTYPE, tarfile.AREGTYPE)
+PARENT_SEGMENT = ".."
 
 Run = Callable[..., Optional[subprocess.CompletedProcess]]
 
@@ -485,6 +523,45 @@ class Refused(Exception):
     """A key or name outside the layout: the download stops whole."""
 
 
+@dataclass
+class Bundle:
+    """One record's bundle (publish_cache.RECORD_BUNDLE), as the fetch checks it against the record."""
+
+    key: str
+    sha256: str
+    bytes: int
+    # Member name -> the size the record gives that object.
+    members: Dict[str, int]
+
+
+def bundle_member_problem(member: tarfile.TarInfo, listed: Dict[str, int], seen: Set[str]) -> str:
+    """Why a bundle member refuses the download, or empty when it may be read.
+
+    A member must be a regular file (no link, directory or device), named
+    relative and without a `..` segment, in the cache layout under a
+    normalizer version, listed once in its record's bundle, and the size the
+    record gives that object.
+    """
+    if member.issym() or member.islnk():
+        return "a bundle member is a link"
+    if member.type not in BUNDLE_FILE_TYPES:
+        return "a bundle member is not a regular file"
+    if os.path.isabs(member.name):
+        return "a bundle member is named by an absolute path"
+    if PARENT_SEGMENT in member.name.split(P.BUNDLE_MEMBER_SEPARATOR):
+        return "a bundle member's name climbs out of the cache"
+    match = BUNDLE_MEMBER_RE.match(member.name)
+    if not match or not P.OBJECT_NAME_RE.match(match.group(2)):
+        return "a bundle member is outside the cache layout"
+    if member.name not in listed:
+        return "a bundle member is not in its record's list"
+    if member.name in seen:
+        return "a bundle member is in the bundle twice"
+    if member.size != listed[member.name]:
+        return "a bundle member is not the size its record gives"
+    return ""
+
+
 class ListFailed(Exception):
     """The records could not be listed; `args[0]` is the failure's class, never gcloud's own text."""
 
@@ -525,6 +602,13 @@ class Fetched:
     night_rules: List[NightRule] = field(default_factory=list)
     # Alternates the rule left out that arrived after all, their key having no other (_restore_missing).
     restored: int = 0
+    # Bundles (SUMMARY_BUNDLES): downloaded, their bytes, the objects taken from them, chosen but absent.
+    bundles_fetched: int = 0
+    bundle_bytes: int = 0
+    bundled_objects: int = 0
+    bundles_missing: int = 0
+    # Planned served objects (publish_cache.BUNDLED_KINDS) downloaded one by one: no bundle had them.
+    fallback_objects: int = 0
 
     def count(self, table: Dict[str, int], kind: str, n: int = 1) -> None:
         table[kind] = table.get(kind, 0) + n
@@ -954,7 +1038,15 @@ class Fetcher:
         A copy lands every object in one directory by its base name, which is
         unique within a build only, so keys whose names collide go in later copies.
         """
-        out: Dict[str, object] = {}
+        return {key: P.read_json(path) for key, path in self._download_keys("fetch_records", keys, stage).items()}
+
+    def _download_keys(self, kind: str, keys: Sequence[str], stage: str) -> Dict[str, str]:
+        """Download keys under replay-cache/ into `stage`; returns where each would land (it may not have).
+
+        A copy lands every object in one directory by its base name, so keys
+        whose base names collide go in later copies.
+        """
+        out: Dict[str, str] = {}
         pending = list(keys)
         copy = 0
         while pending:
@@ -969,10 +1061,108 @@ class Fetcher:
                     names.add(name)
                     batch.append(key)
             into = os.path.join(stage, str(copy))
-            self._download("fetch_records", [f"gs://{self.bucket}/{CACHE_ROOT}/{k}" for k in batch], into)
+            self._download(kind, [f"gs://{self.bucket}/{CACHE_ROOT}/{k}" for k in batch], into)
             for key in batch:
-                out[key] = P.read_json(os.path.join(into, os.path.basename(key)))
+                out[key] = os.path.join(into, os.path.basename(key))
             pending, copy = rest, copy + 1
+        return out
+
+    def _bundle(self, record: Dict[str, object], build: str) -> Optional[Bundle]:
+        """A record's bundle (publish_cache.RECORD_BUNDLE), or None for a record without one.
+
+        Refused when the field is there but not in its shape, or lists a
+        member its record does not confirm: the writer is then not the code
+        this reads. The key is built from the record's own build, never read.
+        """
+        bundle = record.get(P.RECORD_BUNDLE)
+        if bundle is None:
+            return None
+        if not isinstance(bundle, dict):
+            raise Refused("a record's bundle is not a map")
+        name, sha, size, members = (bundle.get(P.BUNDLE_NAME), bundle.get(P.BUNDLE_SHA256),
+                                    bundle.get(P.BUNDLE_BYTES), bundle.get(P.BUNDLE_MEMBERS))
+        if not isinstance(name, str) or not P.BUNDLE_NAME_RE.match(name) or not isinstance(sha, str) \
+                or not P.SHA256_RE.match(sha) or not isinstance(size, int) or isinstance(size, bool) or size < 0 \
+                or not isinstance(members, list):
+            raise Refused("a record's bundle is not in its shape")
+        objects = record.get(P.RECORD_OBJECTS)
+        sizes = {P.bundle_member(version, item_name): item_size
+                 for version in (objects if isinstance(objects, dict) else {})
+                 for item_name, item_size, _ in self._confirmed(record, version)}
+        listed: Dict[str, int] = {}
+        for member in members:
+            if not isinstance(member, str) or member not in sizes:
+                raise Refused("a record's bundle lists an object the record does not confirm")
+            listed[member] = sizes[member]
+        return Bundle(key=f"{P.BUNDLES_DIR}/{build}/{name}", sha256=sha, bytes=size, members=listed)
+
+    def _open_bundle(self, path: str, bundle: Bundle, wanted: Set[str], into: str) -> Dict[str, str]:
+        """Check a downloaded bundle whole, then take out the members in `wanted`; returns member -> local path.
+
+        Refused when its size or sha256 is not its record's, or any member
+        fails bundle_member_problem(): nothing of it is used.
+        """
+        if os.path.getsize(path) != bundle.bytes or P.file_sha256(path) != bundle.sha256:
+            raise Refused("a bundle is not the one its record describes")
+        out: Dict[str, str] = {}
+        try:
+            with tarfile.open(path, mode="r:gz") as archive:
+                members = archive.getmembers()
+                seen: Set[str] = set()
+                for member in members:
+                    problem = bundle_member_problem(member, bundle.members, seen)
+                    if problem:
+                        raise Refused(problem)
+                    seen.add(member.name)
+                for member in members:
+                    if member.name not in wanted:
+                        continue
+                    target = os.path.join(into, member.name)
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    source = archive.extractfile(member)
+                    if source is None:
+                        continue
+                    with source, os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                                   P.BUNDLE_MEMBER_MODE), "wb") as handle:
+                        shutil.copyfileobj(source, handle)
+                    out[member.name] = target
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            raise Refused("a bundle could not be read") from exc
+        return out
+
+    def _fetch_bundles(self, bundles: Sequence[Bundle], planned: Set[str], also: Set[str], stage: str,
+                       result: Fetched) -> Dict[str, str]:
+        """Download the bundles covering `planned` and take out their members in it or in `also`.
+
+        `bundles` are the selected records', newest first, and `planned` and
+        `also` object names at this version: a bundle is taken when it holds a
+        planned object no bundle taken before it holds. Returns object name ->
+        local path for every member taken out; an object no bundle gave is
+        downloaded on its own. A bundle that does not arrive is counted
+        (`missing`).
+        """
+        uncovered = {P.bundle_member(self.version, name) for name in planned}
+        wanted = uncovered | {P.bundle_member(self.version, name) for name in also}
+        chosen: List[Bundle] = []
+        for bundle in bundles:
+            if uncovered & bundle.members.keys():
+                chosen.append(bundle)
+                uncovered -= bundle.members.keys()
+        if not chosen:
+            return {}
+        paths = self._download_keys("fetch_bundles", [b.key for b in chosen], os.path.join(stage, BUNDLES_STAGE_DIR))
+        out: Dict[str, str] = {}
+        into = os.path.join(stage, BUNDLED_STAGE_DIR)
+        for bundle in chosen:
+            path = paths[bundle.key]
+            if not os.path.isfile(path) or os.path.islink(path):
+                result.bundles_missing += 1
+                continue
+            result.bundles_fetched += 1
+            result.bundle_bytes += bundle.bytes
+            for member, local in self._open_bundle(path, bundle, wanted, into).items():
+                wanted.discard(member)
+                out[BUNDLE_MEMBER_RE.match(member).group(2)] = local  # type: ignore[union-attr]
         return out
 
     def _checked(self, record: Dict[str, object]) -> str:
@@ -1267,6 +1457,8 @@ class Fetcher:
             counted: Dict[str, Dict[Tuple[str, str], int]] = {}
             # Every alternate an in-window record confirmed, decided once all are read.
             alternates: Dict[str, Tuple[str, int, str]] = {}
+            # The bundles of the records whose objects are taken, newest first.
+            bundles: List[Bundle] = []
             # Newest first, so what the bound leaves out is the oldest.
             for key in reversed(keys):
                 build = RECORD_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
@@ -1285,6 +1477,7 @@ class Fetcher:
                 produced = self._produced(record)
                 counts = self._produced_counts(record)
                 self._root_counts(record)
+                bundle = self._bundle(record, build)
                 if not self._same_job(record):
                     result.other_job_records += 1
                     continue
@@ -1307,6 +1500,8 @@ class Fetcher:
                 if self.cases is not None and build not in kept:
                     result.other_case_records += 1
                     continue
+                if bundle is not None:
+                    bundles.append(bundle)
                 for item in items:
                     if P.alternate_parts(item[0]) is not None:
                         alternates.setdefault(item[0], item)
@@ -1358,6 +1553,13 @@ class Fetcher:
                     admit((fingerprint, answer), (name, UNKNOWN_SIZE, ""))
             result.objects = len(confirmed)
             chosen = self._plan(list(confirmed.values()), result, produced_by, counted)
+            # What replay serves comes from the bundles that hold it where one
+            # does (publish_cache.RECORD_BUNDLE), each object costed and
+            # checked by land() as a single download would be; the rest, and
+            # every stored message, one by one.
+            bundled = self._fetch_bundles(
+                bundles, {name for kind in P.BUNDLED_KINDS for name, _, _ in chosen[kind]},
+                {name for items in left_out_by_key.values() for name, _, _ in items}, stage, result)
             prefix = P.cache_prefix(self.bucket, self.version)
             # Per budget (budget_of), at the real sizes.
             used: Dict[str, int] = {BUDGET_SERVED: 0, BUDGET_MESSAGES: 0}
@@ -1372,7 +1574,18 @@ class Fetcher:
                 Returns the names moved, and every name that arrived (moved, or removed for room or a wrong target).
                 """
                 budget = budget_of(kind)
-                self._download("fetch_objects", [f"{prefix}/{name}" for name, _, _ in items], into)
+                os.makedirs(into, exist_ok=True)
+                single = []
+                for name, _, _ in items:
+                    if name in bundled:
+                        shutil.move(bundled.pop(name), os.path.join(into, os.path.basename(name)))
+                        result.bundled_objects += 1
+                    else:
+                        single.append(name)
+                if kind in P.BUNDLED_KINDS:
+                    result.fallback_objects += len(single)
+                if single:
+                    self._download("fetch_objects", [f"{prefix}/{name}" for name in single], into)
                 moved: List[str] = []
                 arrived: List[str] = []
                 for name, _, target in items:
@@ -1484,7 +1697,7 @@ def default_run(kind: str, cmd: Sequence[str], timeout: float, input: Optional[b
     # `cp --continue-on-error` exits non-zero when it skipped an object, and
     # `ls` when it matched nothing; the caller reads both from the status and
     # stderr (Fetcher.listed tells an empty bucket from a failed listing).
-    if proc.returncode != 0 and kind not in ("fetch_records", "fetch_objects", "list_records"):
+    if proc.returncode != 0 and kind not in ("fetch_records", "fetch_objects", "fetch_bundles", "list_records"):
         return None
     return proc
 
@@ -1624,6 +1837,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                        other_case_records=result.other_case_records)
     summary[SUMMARY_NIGHTS] = nights_summary(result)
     summary[SUMMARY_ANCHOR_MISSING_RESTORED] = result.restored
+    summary[SUMMARY_BUNDLES] = {BUNDLES_FETCHED: result.bundles_fetched, BUNDLES_BYTES: result.bundle_bytes,
+                                BUNDLES_OBJECTS: result.bundled_objects, BUNDLES_FALLBACK: result.fallback_objects,
+                                BUNDLES_MISSING: result.bundles_missing}
     print(json.dumps(summary, sort_keys=True))
     return 0 if answers_arrived(args.dest) else 1
 
