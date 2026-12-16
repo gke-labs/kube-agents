@@ -614,9 +614,16 @@ func TestTheListenerDrainsABurst(t *testing.T) {
 	go func() { answered <- s.CallTool(context.Background(), ToolSendMessage, args) }()
 	select {
 	case d := <-drained:
-		if !d.kept {
+		switch {
+		case !d.kept:
 			t.Errorf("during a turn the listener hadn't kept the report after %s (cursor %d)", d.took, d.cursor)
-		} else {
+		case d.cursor < burst+1:
+			// The report decides when the result goes out; this checks the
+			// listener also heard the burst before it, frames kept in order
+			// (#10023). At least burst+1: the burst and the report, whatever
+			// else the fake gateway posted first.
+			t.Errorf("during a turn the listener heard %d of at least %d frames in %s", d.cursor, burst+1, d.took)
+		default:
 			t.Logf("during a turn, published %d frames and the listener kept the report in %s", burst+1, d.took)
 		}
 	case <-time.After(MaxTurnWait):
