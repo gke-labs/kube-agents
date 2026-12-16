@@ -490,8 +490,8 @@ class RepeatUnderLoadTest(unittest.TestCase):
                 preexec_fn=sigint_at_its_default,
             )
             try:
-                # Wait until the first run's child has entered `try` and armed its own
-                # SIGINT handling; by then the script's traps and run pid are live too.
+                # Wait until the first run's child has entered `try` with Python's
+                # default SIGINT handler live; the script armed its traps before run 1.
                 self.assertTrue(
                     wait_until(lambda: (Path(tmp) / READY_FILE).exists()
                                and proc.poll() is None),
