@@ -76,6 +76,7 @@ func (l *logCapture) String() string {
 // transient path (NR-1): the same client object rides it out, nothing is
 // rebuilt. NR-3's log evidence is asserted on the way.
 func TestAssertion19_SurvivesServerRestart(t *testing.T) {
+	t.Parallel()
 	// A port below the ephemeral range, so no outgoing socket takes it
 	// while the server is down.
 	o := bustest.Options{Name: "r19", StoreDir: t.TempDir(), Port: bustest.FreePorts(t, 1)[0]}
@@ -140,6 +141,7 @@ func TestAssertion19_SurvivesServerRestart(t *testing.T) {
 // the restarted server accepts it, racing the consumer's reconnect; whichever
 // side wins the race, the consumer must deliver it.
 func TestAssertion20_ReconnectNoGapDedupHolds(t *testing.T) {
+	t.Parallel()
 	// A port below the ephemeral range, so no outgoing socket takes it
 	// while the server is down.
 	o := bustest.Options{Name: "a20", StoreDir: t.TempDir(), Port: bustest.FreePorts(t, 1)[0]}
@@ -240,6 +242,7 @@ func TestAssertion20_ReconnectNoGapDedupHolds(t *testing.T) {
 // from their specs — and never issues a call against the dead connection's
 // objects.
 func TestNR2_TerminalCloseRebuild(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
 	port := serverPort(s1)
@@ -322,6 +325,7 @@ func TestNR2_TerminalCloseRebuild(t *testing.T) {
 // error — are registered at construction, and a forced disconnect produces
 // the log line carrying the server error.
 func TestNR3_CallbacksRegisteredAndLogged(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	capture := &logCapture{}
 	ctx := testCtx(t)
@@ -371,6 +375,7 @@ func TestNR3_CallbacksRegisteredAndLogged(t *testing.T) {
 // restarted server here comes up with an empty store - no TASKS stream - so
 // re-subscribe fails until the stream is provisioned again.
 func TestNR2_RebuildRetriesSubscribe(t *testing.T) {
+	t.Parallel()
 	s1 := runJetStreamServer(t, -1, t.TempDir(), nil)
 	port := serverPort(s1)
 	url := clientURL(s1)
@@ -436,6 +441,7 @@ func TestNR2_RebuildRetriesSubscribe(t *testing.T) {
 // reconnection attempts - a restart must not turn every client into one
 // synchronized thundering herd.
 func TestNR6_JitteredBackoff(t *testing.T) {
+	t.Parallel()
 	t.Run("registered_on_connection", func(t *testing.T) {
 		s := startServer(t)
 		ctx := testCtx(t)
@@ -482,6 +488,7 @@ func TestNR6_JitteredBackoff(t *testing.T) {
 // so a caller's option that sets them fails Connect before it connects,
 // rather than being accepted and silently never used (#8353).
 func TestNR6_ReconnectTimingOptionsAreRefused(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	for name, opt := range map[string]ClientOption{
 		"wait":                  WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)),

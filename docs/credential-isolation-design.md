@@ -1475,7 +1475,8 @@ the `tool_execution_audit` fields the site's
 as an `audit` mapping in `extra` and merged in at the top level. A new audit site passes the same
 mapping; it never adds argv, a path, stdin or output to it, which is what keeps a `--token` on the
 command line out of the record by construction rather than by scrubbing. The exec route, the
-version-control route, the MCP relay, the audit-report store and the schedule tool's route add
+Cloud API relay, the version-control route, the MCP relay, the audit-report store and the
+schedule tool's route add
 the task keys to it (`task_audit_keys`): each value is a claim of the caller's verified task
 credential, never a value of the request. A caller with no task gets none: one with no
 credential, and one whose credential is claims-only, which the broker admits as no task. A

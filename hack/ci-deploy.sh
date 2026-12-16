@@ -326,6 +326,13 @@ readonly EVAL_AGENT_GEMINI_KEY_SECRET="${EVAL_AGENT_GEMINI_KEY_SECRET:-kube-agen
 readonly MODEL_PROVIDER_GEMINI="gemini"
 readonly MODEL_PROVIDER_OPENAI_COMPATIBLE="openai_compatible"
 readonly MAX_TCP_PORT=65535
+# EVAL_MAX_TOKENS: the output budget the gateway asks the model for on each
+# request that names none, the chart's litellm.maxTokens. The model rotation's job reads it
+# from a rotation.endpoints line (max_tokens=<n>, 1 to 9999999) and checks
+# that this script names the variable before it leases a project. A positive
+# integer of at most this many digits, without leading zeros.
+readonly EVAL_MAX_TOKENS_MAX_DIGITS=7
+readonly EVAL_MAX_TOKENS_FORM="^[1-9][0-9]{0,$((EVAL_MAX_TOKENS_MAX_DIGITS - 1))}\$"
 # Both reach `helm --set` and the chart's schema, which refuses anything but a
 # boolean and a positive integer only at step 5c, after the image build. This
 # check is stricter than Helm: lowercase true/false, at most three digits.
@@ -1329,6 +1336,19 @@ case "${EVAL_REASONING_EFFORT}" in
 esac
 echo "Agent model for this install: ${MODEL_PROVIDER}/${MODEL_DEFAULT_NAME}, reasoning effort: ${EVAL_REASONING_EFFORT:-model default}"
 # --- reasoning effort: end
+# --- max tokens: begin
+# Checked here, before the image build, like the effort above; unset or empty leaves
+# the chart's default (no budget). The FATAL line does not quote the value.
+MAX_TOKENS_HELM_ARGS=()
+if [ -n "${EVAL_MAX_TOKENS:-}" ]; then
+  if [[ ! "${EVAL_MAX_TOKENS}" =~ ${EVAL_MAX_TOKENS_FORM} ]]; then
+    echo "FATAL: EVAL_MAX_TOKENS must be a positive integer of at most ${EVAL_MAX_TOKENS_MAX_DIGITS} digits, without leading zeros." >&2
+    exit 1
+  fi
+  MAX_TOKENS_HELM_ARGS=(--set "litellm.maxTokens=${EVAL_MAX_TOKENS}")
+fi
+echo "Agent output budget: ${EVAL_MAX_TOKENS:-chart default}"
+# --- max tokens: end
 # --- openai_compatible endpoint: begin
 OPENAI_COMPATIBLE_HELM_ARGS=()
 if [ "${MODEL_PROVIDER}" = "${MODEL_PROVIDER_OPENAI_COMPATIBLE}" ]; then
@@ -2911,6 +2931,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "litellm.modelProvider=${MODEL_PROVIDER}" \
     --set-string "litellm.modelDefaultName=${MODEL_DEFAULT_NAME}" \
     --set-string "litellm.reasoningEffort=${EVAL_REASONING_EFFORT:-}" \
+    ${MAX_TOKENS_HELM_ARGS[@]+"${MAX_TOKENS_HELM_ARGS[@]}"} \
     ${OPENAI_COMPATIBLE_HELM_ARGS[@]+"${OPENAI_COMPATIBLE_HELM_ARGS[@]}"} \
     --set "litellm.fallback.numRetries=${EVAL_LITELLM_NUM_RETRIES}" \
     --set "litellm.fallback.retryAfterSeconds=${EVAL_LITELLM_RETRY_AFTER_SECONDS}" \
