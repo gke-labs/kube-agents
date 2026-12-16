@@ -19922,6 +19922,9 @@ class TestWithholdRuleFailingRemediations(unittest.TestCase):
         ("--master-authorized-networks  203.0.113.0/24", "two spaces before the value"),
         ("--master-authorized-networks \\\n    203.0.113.0/24", "a continuation before the value"),
         ('--master-authorized-networks="198.51.100.0/24","203.0.113.0/24"', "quoted list items"),
+        ("--master-authorized-networks=198.51.100.0/24, 203.0.113.0/24", "a space after a list comma"),
+        ("--master-authorized-networks 198.51.100.0/24, 203.0.113.0/24", "a space value with a comma space"),
+        ("--master-authorized-networks=<A>, 203.0.113.0/24", "an invented range after a placeholder and a comma space"),
     )
 
     def test_an_invented_range_is_found_however_shlex_reads_it(self):
@@ -20007,13 +20010,44 @@ class TestWithholdRuleFailingRemediations(unittest.TestCase):
         )
         self.assertEqual(removed["recommendation"]["risk"], f"None. {said}")
         # One line repaired and one taken out: a command was taken out.
+        # The reason is the removed line's rule, not the repaired line's.
         both = self.finding(self.RIGHT)
         both["recommendation"]["risk"] = f"Run `{self.LITERAL}`.\nRoll back with `{self.OTHER}`."
         self.run_guard(both)
         said = audit_report.RULE_FAILED_RISK.format(
-            reason=audit_report.RULE_FAILED_REASONS[audit_report.CARRY_RULE_OWNER_VALUE]
+            reason=audit_report.RULE_FAILED_REASONS[audit_report.CARRY_RULE_OTHER_CLUSTER]
         )
         self.assertEqual(both["recommendation"]["risk"], f"Run `{placeholder}`. {said}")
+
+    def test_a_repaired_risk_sentence_stops_the_carry(self):
+        before = self.finding(self.RIGHT)
+        before["recommendation"]["risk"] = f"Run `{self.LITERAL}`."
+        self.run_guard(before)
+        self.assertIn(audit_report.RULE_REPAIRED_RISK, before["recommendation"]["risk"])
+        now = self.finding(self.REWORDED)
+        self.assertEqual(self.run_guard(now, before=before), [])
+        self.assertEqual(now["recommendation"]["risk"], "None.")
+        self.assertEqual(now["remediation"]["note"], self.REWORDED)
+
+    def test_a_repair_that_would_change_another_word_takes_the_line_out(self):
+        substituted = self.LITERAL.replace(
+            "--location=us-east4", '--location=us-east4 --project="$(gcloud config get-value project)"'
+        )
+        now = self.finding(substituted)
+        self.run_guard(now)
+        self.assert_noted(now, audit_report.CARRY_RULE_OWNER_VALUE)
+        commented = self.finding(self.RIGHT)
+        commented["recommendation"]["risk"] = f"Run `{self.LITERAL} # pick yours`."
+        self.run_guard(commented)
+        said = audit_report.RULE_FAILED_RISK.format(
+            reason=audit_report.RULE_FAILED_REASONS[audit_report.CARRY_RULE_OWNER_VALUE]
+        )
+        self.assertEqual(commented["recommendation"]["risk"], said)
+
+    def test_a_gcloud_note_left_with_a_bare_fence_line_becomes_manual(self):
+        now = self.finding(f"```bash\n{self.OTHER}", check="release-channel")
+        self.run_guard(now)
+        self.assert_noted(now, audit_report.CARRY_RULE_OTHER_CLUSTER)
 
     def test_every_rule_has_a_note_and_no_note_holds_a_command(self):
         self.assertEqual(

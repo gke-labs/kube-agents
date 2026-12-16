@@ -831,6 +831,9 @@ RULE_FAILED_REASONS = {
 OWNER_VALUE_PLACEHOLDER = "<CIDR[,CIDR...]>"
 # A token in an excerpt that may be an address range.
 EXCERPT_NETWORK_PATTERN = re.compile(r"[0-9A-Fa-f:.]+/\d+")
+# What makes a quoted word expand in the shell, so quoting it again in
+# single quotes would change it.
+SHELL_EXPANSION_MARKS = ("$", "`")
 # The characters a CommonMark code fence is made of, and the fewest that
 # make one.
 FENCE_CHARS = ("`", "~")
@@ -9040,7 +9043,7 @@ def _holds_rule_failed_text(finding: dict) -> bool:
     texts = [remediation.get("note") if isinstance(remediation, dict) else None]
     if isinstance(recommendation, dict):
         texts += [recommendation.get(field) for field in COMMAND_BEARING_RECOMMENDATION_FIELDS]
-    marks = [*RULE_FAILED_NOTES.values(), RULE_FAILED_RISK.split("{", 1)[0]]
+    marks = [*RULE_FAILED_NOTES.values(), RULE_FAILED_RISK.split("{", 1)[0], RULE_REPAIRED_RISK]
     return any(isinstance(text, str) and mark in text for text in texts for mark in marks)
 
 
@@ -9130,15 +9133,26 @@ def _command_gives_owner_value(finding: dict, command: str) -> bool:
         # Fail closed: a command the shell cannot read either is not
         # published with a value on the owner's flag.
         return any(_mentions_flag(command, flag) for flag in flags)
-    for index, token in enumerate(argv):
-        key, sep, value = token.partition("=")
-        if key not in flags:
-            continue
-        if not sep and index + 1 < len(argv):
-            value = argv[index + 1]
+    for index in range(len(argv)):
+        value, _end = _owner_flag_value(argv, index, flags)
         if _value_has_invented_range(finding, value):
             return True
     return False
+
+
+def _owner_flag_value(argv: list[str], index: int, flags: tuple[str, ...]) -> tuple[str, int]:
+    """`(value, end)` for an owner flag at `argv[index]`: its value, with the
+    list items a space after a comma split off joined back on, and the index
+    after the last token read; `("", index + 1)` for any other token."""
+    key, sep, value = argv[index].partition("=")
+    end = index + 1
+    if key not in flags:
+        return "", end
+    if not sep and end < len(argv):
+        value, end = argv[end], end + 1
+    while value.endswith(",") and end < len(argv):
+        value, end = value + argv[end], end + 1
+    return value, end
 
 
 def _excerpt_networks(finding: dict) -> set:
@@ -9181,8 +9195,10 @@ def _shell_word(token: str) -> str:
 def _repaired_owner_command(finding: dict, command: str) -> str:
     """`command`, read as `shlex` reads it, with each `OWNER_SUPPLIED_FLAGS`
     value that holds an invented range written `flag=OWNER_VALUE_PLACEHOLDER`
-    (the shape the SOP prints), or `""` when nothing changed or `shlex`
-    cannot read it. The indent and prompt before the command stay."""
+    (the shape the SOP prints), or `""` when nothing changed, `shlex` cannot
+    read it, or writing its other words back would change what one means: a
+    comment, or a quoted word holding a substitution. The indent and prompt
+    before the command stay."""
     flags = OWNER_SUPPLIED_FLAGS.get(str(finding.get("check") or ""), ())
     body = command.lstrip()
     lead = command[: len(command) - len(body)]
@@ -9196,18 +9212,20 @@ def _repaired_owner_command(finding: dict, command: str) -> str:
     changed = False
     index = 0
     while index < len(argv):
-        key, sep, value = argv[index].partition("=")
-        step = 1
-        if key in flags and not sep and index + 1 < len(argv):
-            value, step = argv[index + 1], 2
-        if key in flags and _value_has_invented_range(finding, value):
-            words.append(f"{key}={OWNER_VALUE_PLACEHOLDER}")
+        value, end = _owner_flag_value(argv, index, flags)
+        if _value_has_invented_range(finding, value):
+            words.append(f"{argv[index].partition('=')[0]}={OWNER_VALUE_PLACEHOLDER}")
             changed = True
-            index += step
+            index = end
             continue
-        words.append(_shell_word(argv[index]))
+        word = _shell_word(argv[index])
+        if word != argv[index] and any(mark in word for mark in SHELL_EXPANSION_MARKS):
+            return ""
+        words.append(word)
         index += 1
-    return lead + " ".join(words) if changed else ""
+    if not changed or SHELL_COMMENT_PREFIX.strip() in body:
+        return ""
+    return lead + " ".join(words)
 
 
 def _replace_owner_values(finding: dict, text: str) -> str:
@@ -9328,9 +9346,12 @@ def _span_failed_rule(finding: dict, text: str) -> str:
 
 
 def _holds_shell(text: str) -> bool:
-    """Whether `text`, a `gcloud` note, still holds a line that is not a `#` comment."""
+    """Whether `text`, a `gcloud` note, still holds a line that is neither a
+    `#` comment nor a fence line."""
     return any(
-        line.strip() and not line.lstrip().startswith(SHELL_COMMENT_PREFIX.strip())
+        line.strip()
+        and not line.lstrip().startswith(SHELL_COMMENT_PREFIX.strip())
+        and not _fence_marker(line)
         for line in text.split("\n")
     )
 
@@ -9384,11 +9405,11 @@ def _join_guard_text(first: str, second: str) -> str:
     return (ROUTE_PARAGRAPH_BREAK if at_fence else NOTE_SEPARATOR).join((first, second))
 
 
-def _drop_failing_commands(finding: dict, text: str) -> tuple[str, str, bool]:
+def _drop_failing_commands(finding: dict, text: str) -> tuple[str, str, str]:
     """`(kept, rule, removed)`: `text` with each logical line whose gcloud
     command fails a `CARRY_RULES` rule repaired or taken out, the first rule
-    failed, and whether a line was taken out rather than repaired; or
-    `(text, "", False)`.
+    failed, and the first rule of a line taken out rather than repaired
+    (`""` when every line was repaired); or `(text, "", "")`.
 
     A line at a time, so a passing command beside a failing one stays: a
     `public-control-plane` note holds the IP command and the DNS command, and
@@ -9400,7 +9421,7 @@ def _drop_failing_commands(finding: dict, text: str) -> tuple[str, str, bool]:
     lines = text.split("\n")
     kept: list[str] = []
     rule = ""
-    removed = False
+    removed = ""
     for first, last, _joined in _logical_command_spans(lines):
         span = "\n".join(lines[first : last + 1])
         failed = _span_failed_rule(finding, span)
@@ -9412,11 +9433,11 @@ def _drop_failing_commands(finding: dict, text: str) -> tuple[str, str, bool]:
         if repaired != span and not _span_failed_rule(finding, repaired):
             kept.extend(repaired.split("\n"))
             continue
-        removed = True
+        removed = removed or failed
         while kept and kept[-1].lstrip().startswith(SHELL_COMMENT_PREFIX.strip()):
             kept.pop()
     if not rule:
-        return text, "", False
+        return text, "", ""
     return _drop_empty_fences("\n".join(kept)).strip(), rule, removed
 
 
@@ -9438,7 +9459,8 @@ def withhold_rule_failing_remediations(findings: list[dict]) -> list[tuple[str, 
     what is left. The note before the route-note cut is dropped, so it cannot
     come back. A `recommendation.action` that changed gets the rule's note in
     front, and a `risk` gets `RULE_FAILED_RISK` after what is left, or
-    `RULE_REPAIRED_RISK` when every failing line was repaired. Where a
+    `RULE_REPAIRED_RISK` when every failing line was repaired; the reason is
+    that of a rule whose line was taken out. Where a
     fence line meets the join, the two are a paragraph apart. A command `shlex`
     cannot read is published as written unless it names an owner's flag.
 
@@ -9481,7 +9503,7 @@ def withhold_rule_failing_remediations(findings: list[dict]) -> list[tuple[str, 
                 if field == RECOMMENDATION_ACTION_FIELD:
                     recommendation[field] = _join_guard_text(RULE_FAILED_NOTES[rule], kept)
                 elif removed:
-                    said = RULE_FAILED_RISK.format(reason=RULE_FAILED_REASONS[rule])
+                    said = RULE_FAILED_RISK.format(reason=RULE_FAILED_REASONS[removed])
                     recommendation[field] = _join_guard_text(kept, said)
                 else:
                     recommendation[field] = _join_guard_text(kept, RULE_REPAIRED_RISK)
