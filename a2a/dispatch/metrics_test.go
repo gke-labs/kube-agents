@@ -13,6 +13,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/spans"
 )
 
 // series finds the series of family name with exactly these label values
@@ -422,6 +423,7 @@ func noTombstoneUser(profile, tier, taskID string) []*natsserver.User {
 // dispatcher stops has no tombstone, so it has no counted end, and no
 // terminal either: the end is decided at the next delivery's attempt.
 func TestAnUnstartedEndIsNotCountedBeforeItsTombstoneIsWritten(t *testing.T) {
+	recorder := recordSpans(t)
 	b := newBusWith(t, noTombstoneUser("tse", "read", "task-refused"), "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	var g grantSwitch
@@ -451,5 +453,47 @@ func TestAnUnstartedEndIsNotCountedBeforeItsTombstoneIsWritten(t *testing.T) {
 	}
 	if n := len(b.terminalsOf("task-refused")); n != 0 {
 		t.Errorf("%d terminals with no tombstone written, want none", n)
+	}
+	// Nor is it on its delivery span: endOnSpan follows the tombstone as the
+	// count does.
+	var delivery []string
+	for _, s := range endedNamed(recorder, deliverySpanName) {
+		attrs := attrsOf(s)
+		if attrs[spans.AttrTask] != "task-refused" {
+			continue
+		}
+		delivery = append(delivery, s.Name())
+		if end, ok := attrs[spans.AttrEnd]; ok {
+			t.Errorf("the delivery span carries end %q with no tombstone written, want none", end)
+		}
+	}
+	if len(delivery) == 0 {
+		t.Error("no delivery span recorded for the refused submission")
+	}
+}
+
+// metricsWorkerStateLabels names every terminal state among the states lib
+// names today, and no other: a state made terminal without a label here would
+// be counted as "other", and a label here for a state that isn't terminal
+// would be seeded but never counted. A state added to lib must be added to
+// the list below too.
+func TestWorkerStateLabelsAreTheTerminalStates(t *testing.T) {
+	labels := map[string]bool{}
+	for _, label := range metricsWorkerStateLabels {
+		labels[label] = true
+	}
+	all := []lib.TaskState{
+		lib.StateSubmitted, lib.StateWorking, lib.StateInputRequired, lib.StateCompleted,
+		lib.StateFailed, lib.StateCanceled, lib.StateRejected, lib.StateAuthRequired,
+	}
+	for _, state := range all {
+		if state.Terminal() != labels[string(state)] {
+			t.Errorf("state %q: Terminal() is %v, but a worker_state label: %v", state, state.Terminal(), labels[string(state)])
+		}
+	}
+	for label := range labels {
+		if label != metricsLabelOther && label != workerStateUnstated && !lib.TaskState(label).Terminal() {
+			t.Errorf("worker_state label %q is not a terminal state", label)
+		}
 	}
 }

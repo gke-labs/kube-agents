@@ -545,6 +545,9 @@ class Forge:
     # does to the text it posts itself. Where it
     # can, no label is the broker's alone, so the broker applies none it
     # reserves (`vcs_broker.VcsBroker.proposal_practice_label`).
+    # `credential_proxy.unattended_write_forge_refusal` reads this attribute
+    # of the adapter class of a forge; it does not read a value that one
+    # object sets.
     text_sets_labels = False
     # The commands this forge runs from a line of a proposal's description or
     # of a comment on it, under the credential that posted the text, that can
@@ -573,7 +576,8 @@ class Forge:
     # The paths at which this kind of forge reads a CODEOWNERS file, by the
     # forge's own documentation. Empty for a kind that the broker has no
     # paths for, which `vcs_broker.unattended_write_codeowners_refusal`
-    # refuses.
+    # refuses. That rule reads this attribute of the class; it does not
+    # read a value that one object sets.
     codeowners_paths: tuple[str, ...] = ()
 
     def __init__(self) -> None:
