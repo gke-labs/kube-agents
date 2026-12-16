@@ -69,31 +69,33 @@ def split_marks(text: str) -> tuple[str, list[list[int]]]:
     mark that encloses text is taken out: a CLOSE with no OPEN before it, and an OPEN
     with nothing but OPENs before its CLOSE, stay in the text as they are, so taking a
     mark out never joins the text on either side of it into storm wording
-    (`http\u27e7 429` stays apart). An OPEN inside a span is dropped from it. One pass,
-    each character read a fixed number of times, so a long run of marks in text an agent
-    wrote cannot stall the collector."""
+    (`http\u27e7 429` stays apart). An OPEN inside a span is dropped from it. Both
+    look-aheads only move forward, so the pass is linear with no copy of the line beyond
+    its output, and a long run of marks in text an agent wrote cannot stall the collector."""
     n = len(text)
-    # For each position, where the next CLOSE and the next character that is not an
-    # OPEN sit (n when there is none), read right to left once.
-    next_close = [n] * (n + 1)
-    next_other = [n] * (n + 1)
-    for k in range(n - 1, -1, -1):
-        next_close[k] = k if text[k] == CASE_SPAN_CLOSE else next_close[k + 1]
-        next_other[k] = k if text[k] != CASE_SPAN_OPEN else next_other[k + 1]
     out: list[str] = []
     spans: list[list[int]] = []
     length = 0
+    next_close = -1  # the first CLOSE at or after the cursor, once looked up
+    next_other = -1  # the first character that is not an OPEN at or after the cursor
     i = 0
     while i < n:
         ch = text[i]
         if ch == CASE_SPAN_OPEN:
-            close = next_close[i + 1]
-            if next_other[i + 1] < close:
-                inner = text[i + 1 : close].replace(CASE_SPAN_OPEN, "")
+            if next_close <= i:
+                found = text.find(CASE_SPAN_CLOSE, i + 1)
+                next_close = n if found == -1 else found
+            if next_other <= i:
+                k = i + 1
+                while k < n and text[k] == CASE_SPAN_OPEN:
+                    k += 1
+                next_other = k
+            if next_other < next_close:
+                inner = text[i + 1 : next_close].replace(CASE_SPAN_OPEN, "")
                 out.append(inner)
                 spans.append([length, length + len(inner)])
                 length += len(inner)
-                i = close + 1
+                i = next_close + 1
                 continue
         out.append(ch)
         length += 1
@@ -256,20 +258,32 @@ def storm_text(reason: str, case_spans: list[list[int]] | None = None) -> str:
     miss's id note, and, in a graded reason, without the check names and expectation lists
     the label parsing finds, as before the marks.
 
-    With case spans (#9885): the label parsing reads the reason as it stands, so a mark an
-    agent forged in text a verifier echoes cannot move a clause or literal boundary out of
-    its sight; what it finds, the id note and every span are then replaced together by
-    DROPPED_SPAN, a word no storm pattern matches. The spans only ever add to what is taken
-    out, so a reason that reads as a storm without them can stop reading as one, and never
-    the reverse."""
+    With case spans (#9885): the same id note and the same label parsing, on the same text
+    without the note, so neither a mark an agent forged nor the note's ids can move a clause
+    or literal boundary out of the parsing's sight. What it finds, mapped back onto the
+    reason, the note and every span are then replaced together by DROPPED_SPAN, a word no
+    storm pattern matches. The spans only add to what the no-spans path takes out, so a
+    reason that reads as a storm without them can stop reading as one, and never the
+    reverse."""
     spans = _valid_spans(case_spans, len(reason))
     if not spans:
         text = STORED_IDS_NOTE_RE.sub("", reason)
         graded = GRADED_REASON_RE.match(text)
         return _drop_expectations(text, graded.end()) if graded else text
-    ranges = [list(span) for span in spans]
-    ranges += [list(m.span()) for m in STORED_IDS_NOTE_RE.finditer(reason)]
-    graded = GRADED_REASON_RE.match(reason)
+    notes = [m.span() for m in STORED_IDS_NOTE_RE.finditer(reason)]
+    # The reason without its notes, and where each of its characters sits in the reason.
+    kept: list[str] = []
+    where: list[int] = []
+    at = 0
+    for a, b in notes + [(len(reason), len(reason))]:
+        kept.append(reason[at:a])
+        where.extend(range(at, a))
+        at = b
+    text = "".join(kept)
+    ranges = [list(span) for span in spans] + [list(span) for span in notes]
+    graded = GRADED_REASON_RE.match(text)
     if graded:
-        ranges += [list(span) for span in _expectation_ranges(reason, graded.end())]
+        for a, b in _expectation_ranges(text, graded.end()):
+            if a < b:
+                ranges.append([where[a], where[b - 1] + 1])
     return drop_spans(reason, ranges)

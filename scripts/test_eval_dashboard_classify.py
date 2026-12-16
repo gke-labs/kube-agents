@@ -1452,6 +1452,38 @@ class CaseSpanTest(unittest.TestCase):
         kind, _ = self.kind(reason)
         self.assertEqual(kind, classify.REP_FAIL)
 
+    def test_an_id_note_the_agent_wrote_cannot_hide_a_later_clause_from_the_label_parsing(self):
+        # The stored-report note lists the agent's own finding ids, unquoted: one that
+        # opens with a quote would read as a literal running into the next clause. The
+        # label parsing reads the reason without the note, with spans as without.
+        reason = (
+            f"{self.GRADED}stored: acme/repo: no finding in its document has an id containing ['cve-1'] "
+            "(its finding ids: a, 'b); cap: required phrases absent from the report: ['rate-limit-per-minute']"
+        )
+        start = len(self.GRADED)
+        self.assertEqual(classify.rep_kind({"result": "fail", "reason": reason}), classify.REP_FAIL)
+        self.assertEqual(classify.rep_kind({"result": "fail", "reason": reason, "case_spans": [[start, start + 6]]}), classify.REP_FAIL)
+
+    def test_spans_never_make_a_reason_read_as_more_storm_than_without_them(self):
+        # Property: for any reason and any spans, the spans path takes out at least what
+        # the no-spans path does, so storm wording it finds the no-spans path finds too.
+        import random
+
+        rng = random.Random(9885)
+        pieces = [
+            "chk: ", "cap: ", "; ", "'", '"', "[", "]", ": [", "x", " ", "rate", "limit", "rate-limit", "http 429",
+            "required phrases absent from the report: ", "none of the alternative phrasings present: ",
+            " (its finding ids: a, 'b", ")", " (its document holds no finding)", "\\",
+        ]
+        for _ in range(4000):
+            body = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 14)))
+            reason = (self.GRADED if rng.random() < 0.8 else "") + body
+            n = len(reason)
+            spans = [sorted(rng.sample(range(n + 1), 2)) for _ in range(rng.randint(1, 3))] if n > 1 else []
+            plain = bool(classify.STORM_REASON_RE.search(self.st.storm_text(reason)))
+            marked = bool(classify.STORM_REASON_RE.search(self.st.storm_text(reason, spans)))
+            self.assertFalse(marked and not plain, (reason, spans))
+
     def test_a_run_of_opens_with_no_text_between_is_split_in_linear_time(self):
         import time
 
