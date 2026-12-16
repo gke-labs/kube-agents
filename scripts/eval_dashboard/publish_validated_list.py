@@ -12,8 +12,7 @@
         finish, a failed read, a malformed release or commit; while a job's newest build of the release
         evaluated no case (its suite verdict is not_evaluated) until a newer build of it grades; and on
         a validated case id the carry would refuse. A release with a lane build that began grading and
-        did not finish gets no list: grade a new release string instead (a new release tag on the same
-        commit is enough).
+        did not finish gets no list: the next release the lane grades gets one.
 
     carry --release R --commit C --out PATH
         The release-publish workflow runs this before it signs a release's assets. A release's signed
