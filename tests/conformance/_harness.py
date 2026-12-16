@@ -891,14 +891,17 @@ SOURCES: dict[str, Source] = {
             "a2aBridgeUser",
         ),
     ),
-    # The broker's one bus identity is built in its own file too: the session
-    # revocation process and the schedule relay (cron epic #4685, piece 4)
-    # share it, since the callout allows one identity per ServiceAccount.
+    # The broker's one bus identity, `broker` (#9149), is built in its own file
+    # too: the session revocation process and the schedule relay (cron epic
+    # #4685, piece 4) share it, since the callout allows one identity per
+    # ServiceAccount. The broker container carries the identity's user in
+    # A2A_BUS_USER, its inbox owner.
     "a2a_session_revocations": Source(
         "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
         (
-            "func sessionRevocationsIdentity(",
-            "a2aSessionRevocationsUser",
+            "func brokerBusIdentity(",
+            "func credentialProxySessionRevocationsEnv(",
+            "a2aBrokerBusUser",
             "a2aScheduleAskWildcard",
             "a2aScheduleReplyWildcard",
         ),
