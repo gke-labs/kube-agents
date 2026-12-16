@@ -1890,7 +1890,7 @@ class PreferAnchorTest(unittest.TestCase):
 
 
 
-def tar_member(name, data=b"", kind=None, link=""):
+def tar_member(name, data=b"", kind=None, link="", pax=None):
     """A TarInfo for a crafted bundle: a regular file unless `kind` says otherwise."""
     import tarfile
     info = tarfile.TarInfo(name)
@@ -1898,6 +1898,8 @@ def tar_member(name, data=b"", kind=None, link=""):
     if kind is not None:
         info.type = kind
         info.linkname = link
+    if pax:
+        info.pax_headers = dict(pax)
     return info, data
 
 
@@ -1912,22 +1914,26 @@ class BundleFetchTest(unittest.TestCase):
 
     ALT, SLOT, VARIANT = f"alts/{fp(1)}-{fp(7)}.json", f"slots/{fp(2)}.json", f"variants/{fp(3)}-{'a' * 16}.json"
     MESSAGE = f"messages/{'b' * 16}.json"
+    PRODUCED = {VERSION: {fp(1): [fp(7)]}}
 
     def served(self):
         self.targets[self.SLOT] = fp(1)
         self.objects(VERSION, self.ALT, self.SLOT, self.VARIANT, self.MESSAGE)
         return [self.ALT, self.SLOT, self.VARIANT]
 
-    def bundle(self, members, build="101", ms=1, listed=None, sha=None, size=None):
-        """Put a bundle of `members` ((TarInfo, bytes) pairs) in the bucket; returns its record field."""
-        import gzip
-        import hashlib
+    def tar_bytes(self, members):
         import tarfile
         raw = io.BytesIO()
-        with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as packed, tarfile.open(fileobj=packed, mode="w") as tar:
+        with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
             for info, data in members:
                 tar.addfile(info, io.BytesIO(data) if info.isreg() else None)
-        body = raw.getvalue()
+        return raw.getvalue()
+
+    def bundle(self, members, build="101", ms=1, listed=None, sha=None, size=None, tar=None):
+        """Put a bundle of `members` ((TarInfo, bytes) pairs), or of raw `tar` bytes, in the bucket; returns its record field."""
+        import gzip
+        import hashlib
+        body = gzip.compress(tar if tar is not None else self.tar_bytes(members), mtime=0)
         name = f"bundle-{ms}.tar.gz"
         self.bucket.put(f"replay-cache/bundles/{build}/{name}", body)
         return {"name": name, "sha256": sha or hashlib.sha256(body).hexdigest(),
@@ -1942,23 +1948,29 @@ class BundleFetchTest(unittest.TestCase):
         """The objects downloaded one by one, by name under the version."""
         return sorted(key.split("/", 2)[2] for key in self.bucket.copied if key.startswith(f"replay-cache/{VERSION}/"))
 
+    def bundles_copied(self):
+        return sorted(key for key in self.bucket.copied if key.startswith("replay-cache/bundles/"))
+
+    def counts(self, result):
+        return {"fetched": result.bundles_fetched, "objects": result.bundled_objects,
+                "fallback": result.fallback_objects, "missing": result.bundles_missing,
+                "unusable": result.bundles_unusable}
+
     def test_a_bundle_brings_every_served_object_and_messages_still_come_one_by_one(self):
         served = self.served()
-        self.record("101", 1, {VERSION: served + [self.MESSAGE]}, produced={VERSION: {fp(1): [fp(7)]}},
+        self.record("101", 1, {VERSION: served + [self.MESSAGE]}, produced=self.PRODUCED,
                     bundle=self.bundle([self.member(n) for n in served]))
         result = self.fetcher().fetch(self.dest)
         self.assertEqual(self.single(), [self.MESSAGE], "nothing a bundle held was downloaded on its own")
         self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1, "messages": 1})
         self.assertTrue(os.path.isfile(os.path.join(self.dest, "alts", fp(1), f"{fp(7)}.json")))
         self.assertTrue(os.path.isfile(os.path.join(self.dest, "variants", fp(3), f"{'a' * 16}.json")))
-        self.assertEqual((result.bundles_fetched, result.bundled_objects, result.fallback_objects,
-                          result.bundles_missing), (1, 3, 0, 0))
+        self.assertEqual(self.counts(result), {"fetched": 1, "objects": 3, "fallback": 0, "missing": 0, "unusable": 0})
         self.assertGreater(result.bundle_bytes, 0)
 
     def test_an_object_no_bundle_holds_is_downloaded_on_its_own(self):
         served = self.served()
-        self.record("101", 1, {VERSION: served}, produced={VERSION: {fp(1): [fp(7)]}},
-                    bundle=self.bundle([self.member(self.ALT)]))
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED, bundle=self.bundle([self.member(self.ALT)]))
         result = self.fetcher().fetch(self.dest)
         self.assertEqual(self.single(), sorted([self.SLOT, self.VARIANT]))
         self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1})
@@ -1966,7 +1978,7 @@ class BundleFetchTest(unittest.TestCase):
 
     def test_a_record_written_before_bundles_is_fetched_one_by_one(self):
         served = self.served()
-        self.record("101", 1, {VERSION: served}, produced={VERSION: {fp(1): [fp(7)]}})
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED)
         result = self.fetcher().fetch(self.dest)
         self.assertEqual(self.single(), sorted(served))
         self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1})
@@ -1976,61 +1988,104 @@ class BundleFetchTest(unittest.TestCase):
         served = self.served()
         bundle = self.bundle([self.member(n) for n in served])
         os.remove(os.path.join(self.bucket.root, "replay-cache/bundles/101/bundle-1.tar.gz"))
-        self.record("101", 1, {VERSION: served}, produced={VERSION: {fp(1): [fp(7)]}}, bundle=bundle)
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED, bundle=bundle)
         result = self.fetcher().fetch(self.dest)
         self.assertEqual(self.single(), sorted(served))
-        self.assertEqual((result.bundles_fetched, result.bundles_missing, result.fallback_objects), (0, 1, 3))
+        self.assertEqual(self.counts(result), {"fetched": 0, "objects": 0, "fallback": 3, "missing": 1, "unusable": 0})
 
-    def test_a_bundle_whose_sha256_or_size_is_not_its_records_refuses_the_download(self):
+    def test_a_bundle_not_the_size_or_sha256_its_record_gives_is_unusable_and_its_objects_come_one_by_one(self):
+        # Innocent cause: a write-once copy found the name taken, so the record describes the recorder's own file.
         for field, value in (("sha", "0" * 64), ("size", 1)):
             with self.subTest(field=field):
                 self.setUp()
                 served = self.served()
-                self.record("101", 1, {VERSION: served}, produced={VERSION: {fp(1): [fp(7)]}},
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
                             bundle=self.bundle([self.member(n) for n in served], **{field: value}))
-                with self.assertRaisesRegex(FC.Refused, "not the one its record describes"):
-                    self.fetcher().fetch(self.dest)
-                self.assertFalse(FC.answers_arrived(self.dest))
+                result = self.fetcher().fetch(self.dest)
+                self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1})
+                self.assertEqual(self.single(), sorted(served))
+                self.assertEqual(self.counts(result),
+                                 {"fetched": 0, "objects": 0, "fallback": 3, "missing": 0, "unusable": 1})
 
     def test_each_member_a_bundle_must_not_hold_refuses_the_download(self):
         import tarfile
         alt = f"{VERSION}/{self.ALT}"
+        sparse = {"GNU.sparse.map": "0,2", "GNU.sparse.size": "2"}
         cases = {
-            "a link": [tar_member(alt, kind=tarfile.SYMTYPE, link="/etc/passwd")],
-            "a hard link": [tar_member(alt, kind=tarfile.LNKTYPE, link="x")],
-            "not a regular file": [tar_member(alt, kind=tarfile.DIRTYPE)],
-            "a fifo": [tar_member(alt, kind=tarfile.FIFOTYPE)],
-            "absolute": [tar_member(f"/{alt}", b"{}")],
-            "climbs": [tar_member(f"{VERSION}/alts/../{self.ALT}", b"{}")],
-            "outside the layout": [tar_member(f"{VERSION}/weights/{fp(1)}.json", b"{}")],
-            "no version": [tar_member(self.ALT, b"{}")],
-            "unlisted": [tar_member(f"{VERSION}/{self.SLOT}", b"{}")],
-            "twice": "twice",
-            "wrong size": [tar_member(alt, b"{}")],
+            "a link": ([tar_member(alt, kind=tarfile.SYMTYPE, link="/etc/passwd")], "is a link"),
+            "a hard link": ([tar_member(alt, kind=tarfile.LNKTYPE, link="x")], "is a link"),
+            "a directory": ([tar_member(alt, kind=tarfile.DIRTYPE)], "not a regular file"),
+            "a fifo": ([tar_member(alt, kind=tarfile.FIFOTYPE)], "not a regular file"),
+            "sparse": ([tar_member(f"{VERSION}/{self.SLOT}", b"{}", pax=sparse)], "sparse file"),
+            "another pax key": ([tar_member(f"{VERSION}/{self.SLOT}", b"{}", pax={"comment": "x"})],
+                                "PAX key other than"),
+            "absolute": ([tar_member(f"/{alt}", b"{}")], "absolute path"),
+            "climbs": ([tar_member(f"{VERSION}/alts/../{self.ALT}", b"{}")], "climbs out"),
+            "outside the layout": ([tar_member(f"{VERSION}/weights/{fp(1)}.json", b"{}")], "outside the cache layout"),
+            "no version": ([tar_member(self.ALT, b"{}")], "outside the cache layout"),
+            "unlisted": ([tar_member(f"{VERSION}/alts/{fp(1)}-{fp(8)}.json", b"{}")], "not in its record's list"),
+            "twice": (None, "in the bundle twice"),
+            "wrong size": (None, "not the size its record gives"),
         }
-        reasons = {"a link": "is a link", "a hard link": "is a link", "not a regular file": "not a regular file",
-                   "a fifo": "not a regular file", "absolute": "absolute path", "climbs": "climbs out",
-                   "outside the layout": "outside the cache layout", "no version": "outside the cache layout",
-                   "unlisted": "not in its record's list", "twice": "in the bundle twice",
-                   "wrong size": "not the size its record gives"}
-        for case, members in cases.items():
+        for case, (bad, reason) in cases.items():
             with self.subTest(case=case):
                 self.setUp()
                 served = self.served()
                 good = self.member(self.ALT)
-                members = [good, good] if members == "twice" else members
-                listed = [alt]
-                self.record("101", 1, {VERSION: served}, produced={VERSION: {fp(1): [fp(7)]}},
-                            bundle=self.bundle(members if case in ("twice", "wrong size") else [good, *members],
-                                               listed=listed))
-                with self.assertRaisesRegex(FC.Refused, reasons[case]):
+                members = {"twice": [good, good], "wrong size": [tar_member(alt, b"{}")]}.get(case) or [good, *bad]
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle(members, listed=[f"{VERSION}/{n}" for n in served]))
+                with self.assertRaisesRegex(FC.Refused, reason):
                     self.fetcher().fetch(self.dest)
                 self.assertFalse(FC.answers_arrived(self.dest), "nothing of the cache is written")
+
+    def test_a_bundle_whose_raw_headers_tarfile_should_not_read_refuses_the_download(self):
+        alt = f"{VERSION}/{self.ALT}"
+        listed = [f"{VERSION}/{n}" for n in (self.ALT, self.SLOT, self.VARIANT)]
+
+        def base256(raw):
+            raw = bytearray(raw)
+            raw[124] = 0x80
+            return bytes(raw)
+
+        cases = {
+            "metadata header": (lambda good: self.tar_bytes([tar_member(alt, good[1], pax={"x" * 8: "y" * 5000})]),
+                                "metadata header is too large"),
+            "more members": (lambda good: self.tar_bytes([good] + [tar_member(f"{VERSION}/{self.SLOT}", b"")] * 3),
+                             "more members than its record lists"),
+            "more data": (lambda good: self.tar_bytes([tar_member(alt, b"x" * 100_000)]),
+                          "more data than its record gives"),
+            "base-256 size": (lambda good: base256(self.tar_bytes([good])), "size is in base-256"),
+            "not octal": (lambda good: b"9" * 124 + b"9" * 12 + self.tar_bytes([good])[136:], "size is not octal"),
+            "cut inside a member": (lambda good: self.tar_bytes([good])[:FC.TAR_BLOCK_BYTES + 1],
+                                    "ends inside a member"),
+            "cut inside a header": (lambda good: self.tar_bytes([good])[:2 * FC.TAR_BLOCK_BYTES + 100],
+                                    "ends inside a tar header"),
+        }
+        for case, (make, reason) in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                served = self.served()
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle([], listed=listed, tar=make(self.member(self.ALT))))
+                with self.assertRaisesRegex(FC.Refused, reason):
+                    self.fetcher().fetch(self.dest)
+
+    def test_an_archive_that_matches_its_sha256_but_does_not_decompress_refuses_the_download(self):
+        import hashlib
+        served = self.served()
+        body = b"not gzip at all"
+        self.bucket.put("replay-cache/bundles/101/bundle-1.tar.gz", body)
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                    bundle={"name": "bundle-1.tar.gz", "sha256": hashlib.sha256(body).hexdigest(),
+                            "bytes": len(body), "members": [f"{VERSION}/{self.ALT}"]})
+        with self.assertRaisesRegex(FC.Refused, "could not be read"):
+            self.fetcher().fetch(self.dest)
 
     def test_a_record_whose_bundle_lists_an_object_it_does_not_confirm_is_refused(self):
         served = self.served()
         bundle = self.bundle([self.member(n) for n in served])
-        self.record("101", 1, {VERSION: served[:1]}, produced={VERSION: {fp(1): [fp(7)]}}, bundle=bundle)
+        self.record("101", 1, {VERSION: served[:1]}, produced=self.PRODUCED, bundle=bundle)
         with self.assertRaisesRegex(FC.Refused, "does not confirm"):
             self.fetcher().fetch(self.dest)
 
@@ -2040,8 +2095,7 @@ class BundleFetchTest(unittest.TestCase):
         for field, value in (("name", "../bundle-1.tar.gz"), ("name", "bundle-1.tar.gz/x"), ("sha256", "z" * 64),
                              ("bytes", -1), ("bytes", True), ("members", "x")):
             with self.subTest(field=field, value=value):
-                self.record("101", 1, {VERSION: served}, produced={VERSION: {fp(1): [fp(7)]}},
-                            bundle={**good, field: value})
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED, bundle={**good, field: value})
                 with self.assertRaisesRegex(FC.Refused, "bundle is not in its shape"):
                     self.fetcher().fetch(self.dest)
 
@@ -2049,7 +2103,7 @@ class BundleFetchTest(unittest.TestCase):
         served = self.served()
         other = f"answers/{fp(9)}.json"
         self.objects(OTHER_VERSION, other)
-        self.record("101", 1, {VERSION: served, OTHER_VERSION: [other]}, produced={VERSION: {fp(1): [fp(7)]}},
+        self.record("101", 1, {VERSION: served, OTHER_VERSION: [other]}, produced=self.PRODUCED,
                     bundle=self.bundle([self.member(n) for n in served] + [self.member(other, OTHER_VERSION)]))
         # Room for the alternate and its key's directory, not the slot or variant after it.
         result = self.fetcher(max_bytes=FC.disk_cost(self.sizes[self.ALT]) + FC.DISK_BLOCK_BYTES).fetch(self.dest)
@@ -2057,42 +2111,135 @@ class BundleFetchTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.dest, "answers")), "another version's member stays in")
         self.assertEqual(self.single(), [], "what the plan left out is not downloaded either")
 
-    def test_a_checked_bundle_gives_up_only_the_members_asked_for(self):
+    def open_bundle(self, wanted, into):
         served = self.served()
         field = self.bundle([self.member(n) for n in served])
-        bundle = FC.Bundle(key="bundles/101/bundle-1.tar.gz", sha256=field["sha256"], bytes=field["bytes"],
-                           members={f"{VERSION}/{n}": self.sizes[n] for n in served})
-        into = os.path.join(self.dest + "-out")
-        out = self.fetcher()._open_bundle(os.path.join(self.bucket.root, "replay-cache", bundle.key), bundle,
-                                          {f"{VERSION}/{self.ALT}"}, into)
+        bundle = FC.Bundle(key="bundles/101/bundle-1.tar.gz", build="101", sha256=field["sha256"],
+                           bytes=field["bytes"], members={f"{VERSION}/{n}": (self.sizes[n], self.targets.get(n, ""))
+                                                          for n in served})
+        return self.fetcher()._open_bundle(os.path.join(self.bucket.root, "replay-cache", bundle.key), bundle,
+                                           {f"{VERSION}/{n}" for n in wanted}, into)
+
+    def test_a_checked_bundle_gives_up_only_the_members_asked_for(self):
+        into = self.dest + "-out"
+        out = self.open_bundle([self.ALT], into)
         self.assertEqual(list(out), [f"{VERSION}/{self.ALT}"])
         on_disk = sorted(os.path.relpath(os.path.join(d, f), into) for d, _, fs in os.walk(into) for f in fs)
         self.assertEqual(on_disk, [f"{VERSION}/{self.ALT}"], "no other member is written")
 
-    def test_a_slot_from_a_bundle_still_has_to_name_its_records_answer(self):
+    def test_a_member_is_never_written_over_an_existing_file_or_through_a_link(self):
+        for case in ("file", "link"):
+            with self.subTest(case=case):
+                self.setUp()
+                into = self.dest + "-out"
+                outside = self.dest + "-outside"
+                with open(outside, "w") as handle:
+                    handle.write("untouched")
+                # The variant sorts after the alternate: the alternate is written, then the variant can't be.
+                target = os.path.join(into, VERSION, self.VARIANT)
+                os.makedirs(os.path.dirname(target))
+                if case == "file":
+                    shutil.copyfile(outside, target)
+                else:
+                    os.symlink(outside, target)
+                self.assertIsNone(self.open_bundle([self.ALT, self.VARIANT], into),
+                                  "a local write that fails leaves the bundle unusable, not the fetch refused")
+                with open(outside) as handle:
+                    self.assertEqual(handle.read(), "untouched")
+                self.assertFalse(os.path.exists(os.path.join(into, VERSION, self.ALT)), "what it wrote is removed")
+
+    def test_a_slot_comes_from_no_bundle_of_a_build_the_plan_did_not_take_it_from(self):
+        # 101 graded the case and gives the slot; 102, newer, graded nothing, and
+        # its bundle holds the slot pointing elsewhere, or even at the same answer.
+        for target in (fp(5), fp(1)):
+            with self.subTest(target=target):
+                self.setUp()
+                served = self.served()
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED, created=NOW - HOUR)
+                other = tar_member(f"{VERSION}/{self.SLOT}", json.dumps(target).encode())
+                self.record("102", 1, {VERSION: [(self.SLOT, len(other[1]), target)]}, runs=[],
+                            bundle=self.bundle([other], build="102"))
+                result = self.fetcher().fetch(self.dest)
+                self.assertEqual(self.bundles_copied(), [])
+                self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1})
+                with open(os.path.join(self.dest, self.SLOT)) as handle:
+                    self.assertEqual(json.load(handle), fp(1))
+
+    def test_a_bundle_gives_an_object_only_at_the_size_and_target_the_plan_took_it_at(self):
+        served = self.served()
+        other = tar_member(f"{VERSION}/{self.SLOT}", json.dumps(fp(5)).encode())
+        # The older record's bundle points the slot elsewhere; the newer, which the plan takes it from, has no bundle.
+        self.record("101", 1, {VERSION: [(self.SLOT, len(other[1]), fp(5))]}, created=NOW - HOUR,
+                    bundle=self.bundle([other]))
+        self.record("101", 2, {VERSION: served}, produced=self.PRODUCED)
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.bundles_copied(), [])
+        with open(os.path.join(self.dest, self.SLOT)) as handle:
+            self.assertEqual(json.load(handle), fp(1))
+        self.assertEqual(result.removed, {})
+
+    def test_a_bundled_slot_naming_another_answer_is_downloaded_on_its_own(self):
         served = self.served()
         wrong = tar_member(f"{VERSION}/{self.SLOT}", json.dumps(fp(5)).encode())
-        self.sizes[self.SLOT] = len(wrong[1])
-        self.record("101", 1, {VERSION: served}, produced={VERSION: {fp(1): [fp(7)]}},
+        self.assertEqual(len(wrong[1]), self.sizes[self.SLOT], "the same size as the record gives")
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
                     bundle=self.bundle([self.member(self.ALT), wrong, self.member(self.VARIANT)]))
         result = self.fetcher().fetch(self.dest)
-        self.assertEqual(result.removed, {"slots": 1})
-        self.assertNotIn("slots", result.by_kind)
+        self.assertEqual(result.removed, {})
+        self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1})
+        with open(os.path.join(self.dest, self.SLOT)) as handle:
+            self.assertEqual(json.load(handle), fp(1))
+        self.assertEqual(self.single(), [self.SLOT])
+        self.assertEqual((result.bundled_objects, result.fallback_objects), (2, 1))
+
+    def test_the_newest_bundle_that_covers_an_object_is_the_one_downloaded(self):
+        served = self.served()
+        self.record("101", 1, {VERSION: [self.ALT]}, created=NOW - HOUR, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(self.ALT)], ms=1))
+        self.record("101", 2, {VERSION: served}, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(n) for n in served], ms=2))
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.bundles_copied(), ["replay-cache/bundles/101/bundle-2.tar.gz"],
+                         "the older bundle holds nothing the newer does not")
+        self.assertEqual(self.counts(result), {"fetched": 1, "objects": 3, "fallback": 0, "missing": 0, "unusable": 0})
+
+    def test_two_bundles_holding_one_object_each_give_what_the_other_does_not(self):
+        served = self.served()
+        self.record("101", 1, {VERSION: [self.ALT, self.VARIANT]}, created=NOW - HOUR, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(self.ALT), self.member(self.VARIANT)], ms=1))
+        self.record("101", 2, {VERSION: [self.ALT, self.SLOT]}, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(self.ALT), self.member(self.SLOT)], ms=2))
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(len(self.bundles_copied()), 2)
+        self.assertEqual(self.counts(result), {"fetched": 2, "objects": 3, "fallback": 0, "missing": 0, "unusable": 0})
+        self.assertEqual(self.single(), [])
+
+    def test_a_left_out_alternate_comes_out_of_a_chosen_bundle_for_its_restore(self):
+        served = self.served()
+        left_out = f"alts/{fp(1)}-{fp(8)}.json"
+        self.objects(VERSION, left_out)
+        self.record("101", 1, {VERSION: served + [left_out]}, produced={VERSION: {fp(1): [fp(7), fp(8)]}},
+                    bundle=self.bundle([self.member(n) for n in served + [left_out]]))
+        bundle = self.fetcher()._bundle(json.loads(self.bundle_record()), "101")
+        out = self.fetcher()._fetch_bundles([bundle], {self.SLOT: (self.sizes[self.SLOT], fp(1))},
+                                            {left_out: (self.sizes[left_out], "")}, {"101"},
+                                            self.dest + "-stage", FC.Fetched())
+        self.assertEqual(sorted(out), sorted([self.SLOT, left_out]))
 
     def test_a_build_the_case_filter_leaves_out_brings_no_bundle(self):
         served = self.served()
-        self.record("101", 1, {VERSION: served}, produced={VERSION: {fp(1): [fp(7)]}},
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
                     runs=[{"case": "other", "rep": 1, "outcome": "pass"}],
                     bundle=self.bundle([self.member(n) for n in served]))
-        self.record("102", 1, {VERSION: served}, produced={VERSION: {fp(1): [fp(7)]}},
+        self.record("102", 1, {VERSION: served}, produced=self.PRODUCED,
                     runs=[{"case": "a", "rep": 1, "outcome": "pass"}])
         result = self.fetcher(cases=["a"]).fetch(self.dest)
-        self.assertNotIn("replay-cache/bundles/101/bundle-1.tar.gz", self.bucket.copied)
+        self.assertEqual(self.bundles_copied(), [])
         self.assertEqual((result.bundles_fetched, result.fallback_objects), (0, 3))
 
     def test_the_summary_reports_bundles(self):
         served = self.served()
-        self.record("101", 1, {VERSION: served}, produced={VERSION: {fp(1): [fp(7)]}},
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
                     bundle=self.bundle([self.member(n) for n in served[:2]]))
         out = io.StringIO()
         original = FC.default_run
@@ -2104,7 +2251,7 @@ class BundleFetchTest(unittest.TestCase):
             FC.default_run = original
         self.assertEqual(json.loads(out.getvalue())["bundles"],
                          {"fetched": 1, "bytes": json.loads(self.bundle_record())["bundle"]["bytes"], "objects": 2,
-                          "fallback_objects": 1, "missing": 0})
+                          "fallback_objects": 1, "missing": 0, "unusable": 0})
 
     def bundle_record(self):
         with open(os.path.join(self.bucket.root, "replay-cache/builds/101/publish-1.json")) as handle:

@@ -114,22 +114,34 @@ key has no answer that arrived (left out, expired, or never written) is
 removed too, so no pointer names a key the pod has no answer for.
 
 Once the plan is made, the served objects it chose (answers, alternates,
-slots, variants) come from bundles where one holds them
-(publish_cache.RECORD_BUNDLE): the bundles of the records the objects were
-taken from, newest record first, each downloaded only when it holds a planned
-object no bundle before it holds. A bundle is checked whole before anything
-in it is used, and refuses the whole download when its size or sha256 is not
-its record's, when its record lists a member the record does not confirm, or
-when any member is a link, not a regular file, absolute, has a `..` segment,
-is outside the cache layout under a normalizer version, is not in the
-record's list, is in the archive twice, or is another size than the record
-gives (bundle_member_problem()). Only planned members are taken out, and each
-is then costed and checked (a slot's answer) exactly as a single download
-is. An object no bundle holds (a record written before bundles, a member left
-out, a bundle that did not arrive) and every stored message is downloaded on
-its own. The summary's `bundles` counts the bundles fetched, their bytes, the
-objects taken from them, the planned served objects downloaded on their own
-(`fallback_objects`) and the bundles that did not arrive (`missing`).
+slots, variants) come from bundles where one may give them
+(publish_cache.RECORD_BUNDLE). Only the bundles of the records the plan reads
+are candidates, newest record first, and a bundle may give an object only
+when its record gives it the same size and slot target the plan took it at,
+and, for anything but an alternate, only when its build is a graded one, as
+the plan takes those objects from graded builds alone. A bundle is
+downloaded only when it may give a planned object no bundle before it gives.
+One that does not arrive is `missing`. One that arrives but is not the size
+or sha256 its record gives (an innocent cause: a write-once copy found its
+name taken, so the record describes the recorder's own file), or that a
+local write fails while taking apart, is `unusable`. Either way its objects
+are downloaded one by one. A bundle that matches its sha256 is then checked
+whole, and refuses the whole download on a defect its writer made
+(scan_bundle_headers(), bundle_member_problem()): a metadata header over
+BUNDLE_META_MAX_BYTES, more members or more data than its record lists, a
+size not in octal, an archive that does not decompress or ends inside a
+member; a member that is a link, not a regular file, sparse, carries a PAX
+key but `path` and `size`, is absolute, has a `..` segment, is outside the
+cache layout under a normalizer version, is not in the record's list, is in
+the archive twice, or is another size than the record gives; or a record
+listing a member it does not confirm. Only planned members are taken out,
+never over an existing file or through a link, and each is then costed and
+checked exactly as a single download is; a slot from a bundle that names
+another answer than its record's is downloaded on its own instead. An object
+no bundle may give and every stored message is downloaded on its own. The
+summary's `bundles` counts the bundles fetched, their bytes, the objects
+taken from them, the planned served objects downloaded on their own
+(`fallback_objects`), and the bundles `missing` and `unusable`.
 
 Only the nightly runner can create objects in the bucket (docs/ci-pool-projects.md,
 "The replay cache bucket"). Object keys are still checked before anything
@@ -241,6 +253,8 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import contextlib
+import gzip
 import json
 import os
 import re
@@ -250,6 +264,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -408,19 +423,40 @@ BUNDLES_STAGE_DIR = "bundles"
 BUNDLED_STAGE_DIR = "bundled"
 # Summary field: the bundles downloaded and their bytes, the objects taken
 # from them, the planned served objects no bundle covered and so downloaded
-# one by one, and the bundles chosen that did not arrive (their objects then
-# downloaded one by one too).
+# one by one, the bundles chosen that did not arrive, and those that arrived
+# unusable: not the size or sha256 their record gives (a write-once copy that
+# found the name taken), or a local write that failed while taking them apart.
+# The objects of a missing or unusable bundle are downloaded one by one.
 SUMMARY_BUNDLES = "bundles"
 BUNDLES_FETCHED = "fetched"
 BUNDLES_BYTES = "bytes"
 BUNDLES_OBJECTS = "objects"
 BUNDLES_FALLBACK = "fallback_objects"
 BUNDLES_MISSING = "missing"
+BUNDLES_UNUSABLE = "unusable"
 # A bundle member's name: `<normalizer version>/<object name>`.
 BUNDLE_MEMBER_RE = re.compile(rf"^([0-9a-f]{{16}}){re.escape(P.BUNDLE_MEMBER_SEPARATOR)}(.+)\Z", re.DOTALL)
 # The member types a bundle may hold: regular files alone.
 BUNDLE_FILE_TYPES = (tarfile.REGTYPE, tarfile.AREGTYPE)
 PARENT_SEGMENT = ".."
+# The only PAX keys a bundle member may carry: publish_cache.write_bundle's
+# names are longer than a tar header holds, so tarfile writes `path`.
+BUNDLE_PAX_KEYS = frozenset({"path", "size"})
+# A tar header block, and the header types that describe the next member
+# rather than being one: PAX (per member, global) and GNU long names.
+TAR_BLOCK_BYTES = 512
+TAR_META_TYPES = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
+TAR_SIZE_FIELD = slice(124, 136)
+TAR_TYPE_FIELD = slice(156, 157)
+TAR_BASE256_FLAG = 0x80
+OCTAL = 8
+# The largest metadata header a bundle may carry: a PAX `path` for the
+# longest cache name is under 300 bytes.
+BUNDLE_META_MAX_BYTES = 4096
+SKIP_CHUNK_BYTES = 1024 * 1024
+# A failure reading a downloaded bundle that says the archive itself is
+# broken (it matched its sha256, so its writer made it so), not a local fault.
+ARCHIVE_ERRORS = (gzip.BadGzipFile, EOFError, zlib.error, tarfile.TarError)
 
 Run = Callable[..., Optional[subprocess.CompletedProcess]]
 
@@ -528,24 +564,73 @@ class Bundle:
     """One record's bundle (publish_cache.RECORD_BUNDLE), as the fetch checks it against the record."""
 
     key: str
+    # The build whose record names it: objects other than alternates come only from the plan's graded builds.
+    build: str
     sha256: str
     bytes: int
-    # Member name -> the size the record gives that object.
-    members: Dict[str, int]
+    # Member name -> (size, slot target) as the record gives that object.
+    members: Dict[str, Tuple[int, str]]
 
 
-def bundle_member_problem(member: tarfile.TarInfo, listed: Dict[str, int], seen: Set[str]) -> str:
+def scan_bundle_headers(path: str, members: int, payload: int) -> None:
+    """Read a bundle's raw tar headers before tarfile parses them; Refused on one tarfile should never see.
+
+    Refused on a metadata header (PAX, GNU long name) larger than
+    BUNDLE_META_MAX_BYTES, a size in base-256 or not in octal, more members than its record
+    lists, member data larger in sum than the sizes its record gives, or an
+    archive that ends inside a member: tarfile reads a metadata header whole
+    into memory and walks every member.
+    """
+    count = total = 0
+    with gzip.open(path, "rb") as stream:
+        while True:
+            header = stream.read(TAR_BLOCK_BYTES)
+            if len(header) < TAR_BLOCK_BYTES:
+                raise Refused("a bundle ends inside a tar header")
+            if not header.strip(b"\0"):
+                return
+            field = header[TAR_SIZE_FIELD]
+            if field[0] & TAR_BASE256_FLAG:
+                raise Refused("a bundle member's size is in base-256")
+            try:
+                size = int(field.strip(b"\0 ") or b"0", OCTAL)
+            except ValueError as exc:
+                raise Refused("a bundle member's size is not octal") from exc
+            if header[TAR_TYPE_FIELD] in TAR_META_TYPES:
+                if size > BUNDLE_META_MAX_BYTES:
+                    raise Refused("a bundle member's metadata header is too large")
+            else:
+                count += 1
+                total += size
+                if count > members:
+                    raise Refused("a bundle holds more members than its record lists")
+                if total > payload:
+                    raise Refused("a bundle holds more data than its record gives")
+            left = -(-size // TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES
+            while left:
+                chunk = stream.read(min(left, SKIP_CHUNK_BYTES))
+                if not chunk:
+                    raise Refused("a bundle ends inside a member")
+                left -= len(chunk)
+
+
+def bundle_member_problem(member: tarfile.TarInfo, listed: Dict[str, Tuple[int, str]], seen: Set[str]) -> str:
     """Why a bundle member refuses the download, or empty when it may be read.
 
-    A member must be a regular file (no link, directory or device), named
-    relative and without a `..` segment, in the cache layout under a
-    normalizer version, listed once in its record's bundle, and the size the
-    record gives that object.
+    A member must be a regular file (no link, directory, device or sparse
+    file), carry no PAX key but `path` and `size`, be named relative and
+    without a `..` segment, in the cache layout under a normalizer version,
+    listed once in its record's bundle, and the size the record gives that
+    object.
     """
     if member.issym() or member.islnk():
         return "a bundle member is a link"
     if member.type not in BUNDLE_FILE_TYPES:
         return "a bundle member is not a regular file"
+    if member.issparse():
+        return "a bundle member is a sparse file"
+    if set(member.pax_headers) - BUNDLE_PAX_KEYS:
+        return "a bundle member carries a PAX key other than path and size"
     if os.path.isabs(member.name):
         return "a bundle member is named by an absolute path"
     if PARENT_SEGMENT in member.name.split(P.BUNDLE_MEMBER_SEPARATOR):
@@ -557,7 +642,7 @@ def bundle_member_problem(member: tarfile.TarInfo, listed: Dict[str, int], seen:
         return "a bundle member is not in its record's list"
     if member.name in seen:
         return "a bundle member is in the bundle twice"
-    if member.size != listed[member.name]:
+    if member.size != listed[member.name][0]:
         return "a bundle member is not the size its record gives"
     return ""
 
@@ -607,6 +692,7 @@ class Fetched:
     bundle_bytes: int = 0
     bundled_objects: int = 0
     bundles_missing: int = 0
+    bundles_unusable: int = 0
     # Planned served objects (publish_cache.BUNDLED_KINDS) downloaded one by one: no bundle had them.
     fallback_objects: int = 0
 
@@ -1086,26 +1172,33 @@ class Fetcher:
                 or not isinstance(members, list):
             raise Refused("a record's bundle is not in its shape")
         objects = record.get(P.RECORD_OBJECTS)
-        sizes = {P.bundle_member(version, item_name): item_size
-                 for version in (objects if isinstance(objects, dict) else {})
-                 for item_name, item_size, _ in self._confirmed(record, version)}
-        listed: Dict[str, int] = {}
+        described = {P.bundle_member(version, item_name): (item_size, target)
+                     for version in (objects if isinstance(objects, dict) else {})
+                     for item_name, item_size, target in self._confirmed(record, version)}
+        listed: Dict[str, Tuple[int, str]] = {}
         for member in members:
-            if not isinstance(member, str) or member not in sizes:
+            if not isinstance(member, str) or member not in described:
                 raise Refused("a record's bundle lists an object the record does not confirm")
-            listed[member] = sizes[member]
-        return Bundle(key=f"{P.BUNDLES_DIR}/{build}/{name}", sha256=sha, bytes=size, members=listed)
+            listed[member] = described[member]
+        return Bundle(key=f"{P.BUNDLES_DIR}/{build}/{name}", build=build, sha256=sha, bytes=size, members=listed)
 
-    def _open_bundle(self, path: str, bundle: Bundle, wanted: Set[str], into: str) -> Dict[str, str]:
+    def _open_bundle(self, path: str, bundle: Bundle, wanted: Set[str], into: str) -> Optional[Dict[str, str]]:
         """Check a downloaded bundle whole, then take out the members in `wanted`; returns member -> local path.
 
-        Refused when its size or sha256 is not its record's, or any member
-        fails bundle_member_problem(): nothing of it is used.
+        None when the bundle is unusable: not the size or sha256 its record
+        gives (an innocent cause: a write-once copy that found its name taken
+        left another file there), or a local write failing while taking it
+        apart; whatever it wrote is removed, and its objects are then
+        downloaded one by one. Refused only for a defect inside an archive
+        that matches its sha256 (scan_bundle_headers(),
+        bundle_member_problem(), or one that does not decompress): its writer
+        made it so.
         """
         if os.path.getsize(path) != bundle.bytes or P.file_sha256(path) != bundle.sha256:
-            raise Refused("a bundle is not the one its record describes")
+            return None
         out: Dict[str, str] = {}
         try:
+            scan_bundle_headers(path, len(bundle.members), sum(size for size, _ in bundle.members.values()))
             with tarfile.open(path, mode="r:gz") as archive:
                 members = archive.getmembers()
                 seen: Set[str] = set()
@@ -1124,45 +1217,69 @@ class Fetcher:
                         continue
                     with source, os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                                    P.BUNDLE_MEMBER_MODE), "wb") as handle:
+                        out[member.name] = target
                         shutil.copyfileobj(source, handle)
-                    out[member.name] = target
-        except (tarfile.TarError, EOFError, OSError) as exc:
+        except ARCHIVE_ERRORS as exc:
             raise Refused("a bundle could not be read") from exc
+        except OSError:
+            for written in out.values():
+                with contextlib.suppress(OSError):
+                    os.remove(written)
+            return None
         return out
 
-    def _fetch_bundles(self, bundles: Sequence[Bundle], planned: Set[str], also: Set[str], stage: str,
+    def _fetch_bundles(self, bundles: Sequence[Bundle], planned: Dict[str, Tuple[int, str]],
+                       also: Dict[str, Tuple[int, str]], graded_builds: Set[str], stage: str,
                        result: Fetched) -> Dict[str, str]:
-        """Download the bundles covering `planned` and take out their members in it or in `also`.
+        """Download the bundles covering `planned` and take out the members they may give.
 
-        `bundles` are the selected records', newest first, and `planned` and
-        `also` object names at this version: a bundle is taken when it holds a
-        planned object no bundle taken before it holds. Returns object name ->
-        local path for every member taken out; an object no bundle gave is
-        downloaded on its own. A bundle that does not arrive is counted
-        (`missing`).
+        `bundles` are the selected records', newest first; `planned` and
+        `also` (alternates prefer_anchor() left out, which may be restored)
+        map object names at this version to the (size, slot target) the plan
+        took them at. A bundle may give an object only when its record gives
+        the same size and target, and, for anything but an alternate, only
+        when its build is one the plan takes such objects from (a graded
+        build). A bundle is downloaded when it may give a planned object no
+        bundle before it gives. Returns object name -> local path for every
+        member taken out; the rest are downloaded one by one. A bundle that
+        does not arrive is counted `missing`, one that arrives unusable
+        (_open_bundle()) `unusable`.
         """
-        uncovered = {P.bundle_member(self.version, name) for name in planned}
-        wanted = uncovered | {P.bundle_member(self.version, name) for name in also}
+        def gives(bundle: Bundle, name: str, want: Tuple[int, str]) -> bool:
+            if P.alternate_parts(name) is None and bundle.build not in graded_builds:
+                return False
+            return bundle.members.get(P.bundle_member(self.version, name)) == want
+
+        uncovered = dict(planned)
         chosen: List[Bundle] = []
         for bundle in bundles:
-            if uncovered & bundle.members.keys():
+            covers = [name for name, want in uncovered.items() if gives(bundle, name, want)]
+            if covers:
                 chosen.append(bundle)
-                uncovered -= bundle.members.keys()
+                for name in covers:
+                    del uncovered[name]
         if not chosen:
             return {}
         paths = self._download_keys("fetch_bundles", [b.key for b in chosen], os.path.join(stage, BUNDLES_STAGE_DIR))
         out: Dict[str, str] = {}
-        into = os.path.join(stage, BUNDLED_STAGE_DIR)
+        remaining = {**also, **planned}
         for bundle in chosen:
             path = paths[bundle.key]
             if not os.path.isfile(path) or os.path.islink(path):
                 result.bundles_missing += 1
                 continue
+            wanted = {P.bundle_member(self.version, name) for name, want in remaining.items()
+                      if gives(bundle, name, want)}
+            taken = self._open_bundle(path, bundle, wanted, os.path.join(stage, BUNDLED_STAGE_DIR))
+            if taken is None:
+                result.bundles_unusable += 1
+                continue
             result.bundles_fetched += 1
             result.bundle_bytes += bundle.bytes
-            for member, local in self._open_bundle(path, bundle, wanted, into).items():
-                wanted.discard(member)
-                out[BUNDLE_MEMBER_RE.match(member).group(2)] = local  # type: ignore[union-attr]
+            for member, local in taken.items():
+                name = BUNDLE_MEMBER_RE.match(member).group(2)  # type: ignore[union-attr]
+                remaining.pop(name, None)
+                out[name] = local
         return out
 
     def _checked(self, record: Dict[str, object]) -> str:
@@ -1558,8 +1675,9 @@ class Fetcher:
             # checked by land() as a single download would be; the rest, and
             # every stored message, one by one.
             bundled = self._fetch_bundles(
-                bundles, {name for kind in P.BUNDLED_KINDS for name, _, _ in chosen[kind]},
-                {name for items in left_out_by_key.values() for name, _, _ in items}, stage, result)
+                bundles, {name: (size, target) for kind in P.BUNDLED_KINDS for name, size, target in chosen[kind]},
+                {name: (size, target) for items in left_out_by_key.values() for name, size, target in items},
+                graded_builds, stage, result)
             prefix = P.cache_prefix(self.bucket, self.version)
             # Per budget (budget_of), at the real sizes.
             used: Dict[str, int] = {BUDGET_SERVED: 0, BUDGET_MESSAGES: 0}
@@ -1571,21 +1689,37 @@ class Fetcher:
             def land(kind: str, items: Sequence[Tuple[str, int, str]], into: str) -> Tuple[List[str], List[str]]:
                 """Download `items` of `kind` into `into` and move each that fits into the cache.
 
-                Returns the names moved, and every name that arrived (moved, or removed for room or a wrong target).
+                An item a bundle gave is taken from it; one that then fails a
+                check of its content (a slot naming another answer than its
+                record's) is downloaded on its own instead. Returns the names
+                moved, and every name that arrived (moved, or removed for room
+                or a wrong target).
                 """
                 budget = budget_of(kind)
                 os.makedirs(into, exist_ok=True)
                 single = []
+                from_bundle: Set[str] = set()
                 for name, _, _ in items:
                     if name in bundled:
                         shutil.move(bundled.pop(name), os.path.join(into, os.path.basename(name)))
-                        result.bundled_objects += 1
+                        from_bundle.add(name)
                     else:
                         single.append(name)
-                if kind in P.BUNDLED_KINDS:
-                    result.fallback_objects += len(single)
                 if single:
                     self._download("fetch_objects", [f"{prefix}/{name}" for name in single], into)
+                retry = []
+                for name, _, target in items:
+                    got = os.path.join(into, os.path.basename(name))
+                    if name in from_bundle and kind == P.SLOTS and os.path.isfile(got) \
+                            and P.read_json(got) != target:
+                        os.remove(got)
+                        from_bundle.discard(name)
+                        retry.append(name)
+                if retry:
+                    self._download("fetch_objects", [f"{prefix}/{name}" for name in retry], into)
+                result.bundled_objects += len(from_bundle)
+                if kind in P.BUNDLED_KINDS:
+                    result.fallback_objects += len(single) + len(retry)
                 moved: List[str] = []
                 arrived: List[str] = []
                 for name, _, target in items:
@@ -1839,7 +1973,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     summary[SUMMARY_ANCHOR_MISSING_RESTORED] = result.restored
     summary[SUMMARY_BUNDLES] = {BUNDLES_FETCHED: result.bundles_fetched, BUNDLES_BYTES: result.bundle_bytes,
                                 BUNDLES_OBJECTS: result.bundled_objects, BUNDLES_FALLBACK: result.fallback_objects,
-                                BUNDLES_MISSING: result.bundles_missing}
+                                BUNDLES_MISSING: result.bundles_missing, BUNDLES_UNUSABLE: result.bundles_unusable}
     print(json.dumps(summary, sort_keys=True))
     return 0 if answers_arrived(args.dest) else 1
 
