@@ -79,6 +79,35 @@ CHECK_NO_AUTOUPGRADE = "no-autoupgrade"
 CHECK_STATIC_SA_KEY = "static-sa-key"
 # Step 4.1's "no collector is reachable at all"; the SOP's table gives it no slug.
 CHECK_NO_OTEL_COLLECTOR = "no-otel-collector"
+# Every check this collector decides, in the SOP's table order: the roster a
+# profile record accounts for, each check run, not applicable or unevaluated.
+ROSTER = (
+    CHECK_PROBES_STARTUP, CHECK_NO_RESOURCEQUOTA, CHECK_READONLY_ROOT_FS, CHECK_SHIELDED_NODES,
+    CHECK_DATAPATH_PROVIDER, CHECK_MANAGED_PROMETHEUS, CHECK_NO_AUTOUPGRADE, CHECK_STATIC_SA_KEY,
+    CHECK_ADDED_CAPABILITIES, CHECK_NO_OTEL_COLLECTOR,
+)
+# The three reads, and which each check needs: a check runs only when every
+# read it needs answered, and its evidence is the last read named, the one
+# whose output decides it.
+READ_TOPOLOGY = "topology"
+READ_WORKLOADS = "workloads"
+READ_GOVERNANCE = "governance"
+CHECK_READS = {
+    CHECK_PROBES_STARTUP: (READ_WORKLOADS,),
+    CHECK_NO_RESOURCEQUOTA: (READ_GOVERNANCE,),
+    CHECK_READONLY_ROOT_FS: (READ_WORKLOADS,),
+    CHECK_SHIELDED_NODES: (READ_TOPOLOGY,),
+    CHECK_DATAPATH_PROVIDER: (READ_TOPOLOGY,),
+    CHECK_MANAGED_PROMETHEUS: (READ_TOPOLOGY,),
+    CHECK_NO_AUTOUPGRADE: (READ_TOPOLOGY,),
+    CHECK_STATIC_SA_KEY: (READ_WORKLOADS,),
+    CHECK_ADDED_CAPABILITIES: (READ_WORKLOADS,),
+    CHECK_NO_OTEL_COLLECTOR: (READ_TOPOLOGY, READ_WORKLOADS),
+}
+# Checks cluster_findings skips on Autopilot, where the node settings are Google's.
+STANDARD_ONLY_CHECKS = (CHECK_SHIELDED_NODES, CHECK_NO_AUTOUPGRADE)
+AUTOPILOT_NOT_APPLICABLE = "an Autopilot cluster's nodes are managed by Google Cloud"
+READ_DID_NOT_ANSWER = "the {read} read did not answer (see the gaps)"
 
 AREA_SECURITY = "security"
 AREA_RELIABILITY = "reliability"
@@ -518,14 +547,23 @@ def _run_within(budget: "_Budget", run: RunFn) -> RunFn:
 
 
 def collect_cluster_inventory(
-    project: str, location: str, cluster: str, *, run: RunFn = default_run, budget: "_Budget | None" = None
+    project: str, location: str, cluster: str, *, run: RunFn = default_run, budget: "_Budget | None" = None,
+    reads: dict | None = None,
 ) -> dict:
+    """The Step 5 object. ``reads``, when given, gets each read that ran: its
+    command line, its exit code and whether its output passed the gate, by
+    READ_TOPOLOGY, READ_WORKLOADS and READ_GOVERNANCE; a read that never ran
+    is not in it. Plus ``autopilot``, when the description says."""
+    reads = {} if reads is None else reads
     budget = budget or _Budget()
     paced = _run_within(budget, run)
     gaps: list[str] = []
     describe_argv = _describe_argv(project, location, cluster)
     kubeconfig, cred = collect.fetch_credentials(project, cluster, location, run=paced)
     describe, result = collect.run_and_gate(describe_argv, kubeconfig, run=paced)
+    reads[READ_TOPOLOGY] = {"command": shlex.join(describe_argv), "rc": result.rc, "ok": isinstance(describe, dict)}
+    if isinstance(describe, dict):
+        reads["autopilot"] = bool((describe.get("autopilot") or {}).get("enabled"))
     if describe is None:
         gaps.append(_gap(STEP_TOPOLOGY, describe_argv, result))
     elif not isinstance(describe, dict):
@@ -541,6 +579,11 @@ def collect_cluster_inventory(
             gaps.append(f"{STEP_WORKLOADS}: `kubectl get {resources}`: " + BUDGET_EXHAUSTED.format(budget=budget.seconds))
             continue
         dump, result = collect.paged_and_gate(resources, kubeconfig, run=paced, timeout=max(1, budget.left()))
+        reads[READ_WORKLOADS if resources == WORKLOAD_RESOURCES else READ_GOVERNANCE] = {
+            "command": collect.paged_command_text(resources.split(","), kubeconfig=kubeconfig),
+            "rc": result.rc,
+            "ok": dump is not None,
+        }
         dumps[resources] = dump
         if dump is None:
             gaps.append(_gap(STEP_WORKLOADS, result.argv, result))
@@ -631,7 +674,8 @@ RECORD_PREFIX = "CLUSTER_INVENTORY_RECORD "
 RECORD_MAX_BYTES = 48 * 1024
 # Room for the record's own keys around the inventory when it is cut to fit.
 RECORD_WRAPPER_BYTES = 1024
-RECORD_KEYS = frozenset({"kind", "version", "target", "inventory"})
+RECORD_KEYS = frozenset({"kind", "version", "target", "inventory", "coverage"})
+COVERAGE_KEYS = ("run", "not_applicable", "unevaluated")
 # The Step 5 object's keys (build_metadata); a record's inventory holds no other.
 INVENTORY_KEYS = frozenset({"cluster", "location", "project", "topology", "workloads", "namespace_governance", "findings", "gaps"})
 # A record's findings go in by severity, so a cut takes the least severe
@@ -639,7 +683,16 @@ INVENTORY_KEYS = frozenset({"cluster", "location", "project", "topology", "workl
 SEVERITY_ORDER = (SEVERITY_HIGH, SEVERITY_MEDIUM, SEVERITY_LOW)
 RECORD_TOO_LONG = "the record is {size} bytes even with its lists cut, over the {cap}-byte cap a child's result carries; no record printed"
 RECORD_TARGET_RE = re.compile(rf"{IDENTITY_COMPONENT_RE.pattern}/{IDENTITY_COMPONENT_RE.pattern}/{IDENTITY_COMPONENT_RE.pattern}")
-MERGE_KIND = "cluster-inventory-merge"
+# The merge's manifest: the onboarding stream's (audit_report.AUDITS), in the
+# collectors' manifest vocabulary (audit_report's MANIFEST_OUTCOME_COLLECTED).
+MANIFEST_AUDIT = "onboarding"
+MANIFEST_COLLECTED = "collected"
+MANIFEST_GATE_FAILED = "gate-failed"
+# The findings document's severities (audit_report.SEVERITIES). A pod on a
+# static Google Cloud key is the compliance audit's critical class (an
+# exposed long-lived credential); the SOP's other high is major, the rest minor.
+DOCUMENT_CRITICAL, DOCUMENT_MAJOR, DOCUMENT_MINOR = "critical", "major", "minor"
+CRITICAL_CHECKS = (CHECK_STATIC_SA_KEY,)
 
 
 def _canonical(value: object) -> str:
@@ -664,8 +717,31 @@ def _publishable(value: object) -> object:
     return value
 
 
-def inventory_record(metadata: dict) -> dict:
-    """The record for one cluster's Step 5 object: redacted, then cut to fit."""
+def check_coverage(reads: dict) -> dict:
+    """What each roster check came to on this cluster, from the reads that ran
+    (`collect_cluster_inventory`'s ``reads``): ``run`` with the real command
+    and exit code of the read that decided it, ``not_applicable`` with why, or
+    ``unevaluated`` naming the read that did not answer. Every roster check is
+    in exactly one."""
+    run: list[dict] = []
+    not_applicable: list[dict] = []
+    unevaluated: list[dict] = []
+    for check in ROSTER:
+        if check in STANDARD_ONLY_CHECKS and reads.get("autopilot"):
+            not_applicable.append({"check": check, "reason": AUTOPILOT_NOT_APPLICABLE})
+            continue
+        missing = [name for name in CHECK_READS[check] if not (reads.get(name) or {}).get("ok")]
+        if missing:
+            unevaluated.append({"check": check, "reason": READ_DID_NOT_ANSWER.format(read=missing[0])})
+            continue
+        deciding = reads[CHECK_READS[check][-1]]
+        run.append({"check": check, "command": deciding["command"], "rc": deciding["rc"]})
+    return {"run": run, "not_applicable": not_applicable, "unevaluated": unevaluated}
+
+
+def inventory_record(metadata: dict, coverage: dict | None = None) -> dict:
+    """The record for one cluster's Step 5 object, redacted, then cut to fit,
+    with what each roster check came to (`check_coverage`)."""
     project, location, cluster = metadata["project"], metadata["location"], metadata["cluster"]
     inventory = _publishable(metadata)
     # The identity is the delegated one, as the argument guard took it.
@@ -682,6 +758,7 @@ def inventory_record(metadata: dict) -> dict:
         "version": RECORD_VERSION,
         "target": f"{project}/{location}/{cluster}",
         "inventory": inventory,
+        "coverage": _publishable(coverage if coverage is not None else check_coverage({})),
     }
 
 
@@ -731,23 +808,51 @@ def _parse_record(text: str, target: str) -> tuple[dict | None, str]:
         return None, "the record's topology is not an object"
     if not isinstance(inventory["gaps"], list) or not all(isinstance(g, str) for g in inventory["gaps"]):
         return None, "the record's gaps are not text"
-    return inventory, ""
+    problem = _coverage_problem(body["coverage"])
+    if problem:
+        return None, problem
+    return {**inventory, "coverage": body["coverage"]}, ""
+
+
+def _coverage_problem(coverage: object) -> str:
+    if not isinstance(coverage, dict) or set(coverage) != set(COVERAGE_KEYS):
+        return "the record's coverage is not run, not_applicable and unevaluated"
+    seen: list[str] = []
+    for part in COVERAGE_KEYS:
+        entries = coverage[part]
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            return f"the record's coverage {part} is not a list of objects"
+        for entry in entries:
+            want = {"check", "command", "rc"} if part == "run" else {"check", "reason"}
+            if set(entry) != want or not all(isinstance(entry[k], str) for k in want - {"rc"}):
+                return f"the record's coverage {part} holds an entry of the wrong shape"
+            if part == "run" and (type(entry["rc"]) is not int or entry["rc"] != 0):
+                return "the record's coverage counts a check as run on a read that failed"
+            seen.append(entry["check"])
+    if sorted(seen) != sorted(ROSTER):
+        return "the record's coverage does not account for each check once"
+    return ""
 
 
 def merge_records(results: list[tuple[str, str]]) -> dict:
-    """What the parent reads from its children's results: each delegated
-    cluster's inventory, or why that cluster has none.
+    """The onboarding stream's collector manifest, from the parent's children's
+    results: `audit_report.py assemble --manifest-file` drafts the findings
+    document from it, and `finish --manifest-file` checks the document against
+    it, as for any collector's.
 
     ``results`` pairs each cluster the parent delegated with that child's
-    result text. A cluster counts only when its child's result holds exactly
-    one record, readable and naming that cluster; anything else is that
-    cluster's gap and touches no other, so one child can't speak for, or knock
-    out, a peer."""
-    clusters: dict[str, dict] = {}
+    result text. A cluster is collected only when its child's result holds
+    exactly one record, readable and naming that cluster; anything else is
+    that cluster's gate-failed entry, with why, and touches no other, so one
+    child can't speak for, or knock out, a peer. A collected entry's
+    ``commands`` are the reads that decided each check that ran, with their
+    real exit codes, never one made up per check."""
+    started = time.strftime(collect.TIMESTAMP_FORMAT, time.gmtime())
+    inventories: dict[str, dict] = {}
     gaps: dict[str, str] = {}
     for target, text in results:
-        if target in clusters or target in gaps:
-            clusters.pop(target, None)
+        if target in inventories or target in gaps:
+            inventories.pop(target, None)
             gaps[target] = "the parent holds two results for this cluster"
             continue
         lines = record_lines(text)
@@ -758,8 +863,71 @@ def merge_records(results: list[tuple[str, str]]) -> dict:
         if inventory is None:
             gaps[target] = reason
         else:
-            clusters[target] = inventory
-    return {"kind": MERGE_KIND, "clusters": clusters, "gaps": gaps}
+            inventories[target] = inventory
+    clusters = [manifest_entry(target, inventory) for target, inventory in inventories.items()]
+    clusters += [{"name": target, "outcome": MANIFEST_GATE_FAILED, "error": reason} for target, reason in gaps.items()]
+    return {
+        "audit": MANIFEST_AUDIT,
+        "collector": Path(__file__).name,
+        "started_at": started,
+        "finished_at": time.strftime(collect.TIMESTAMP_FORMAT, time.gmtime()),
+        "clusters": sorted(clusters, key=lambda e: e["name"]),
+    }
+
+
+def candidate_severity(finding: dict) -> str:
+    """A finding's severity on the findings document's scale (SEVERITIES):
+    the compliance audit's for the same class where it has one, so one
+    problem isn't graded two ways."""
+    if finding.get("check") in CRITICAL_CHECKS:
+        return DOCUMENT_CRITICAL
+    return DOCUMENT_MAJOR if finding.get("severity") == SEVERITY_HIGH else DOCUMENT_MINOR
+
+
+def topology_note(topology: dict) -> str:
+    """The cluster's topology in one line, for its scope entry's notes."""
+    pools = topology.get("node_pools") or []
+    parts = [
+        f"GKE {topology.get('k8s_version') or 'version unread'}",
+        f"{len(pools)} node pool(s)" if isinstance(pools, list) else "",
+        f"observability: {topology.get('observability') or 'unread'}",
+        f"deployment toolchain: {topology.get('deployment_toolchain') or 'unread'}",
+    ]
+    return "; ".join(p for p in parts if p)
+
+
+def manifest_entry(target: str, inventory: dict) -> dict:
+    """One collected cluster's manifest entry."""
+    coverage = inventory["coverage"]
+    commands = {e["check"]: e["command"] for e in coverage["run"]}
+    _, _, cluster = target.split("/")
+    entry: dict = {
+        "name": target,
+        "outcome": MANIFEST_COLLECTED,
+        "commands": [{"check": e["check"], "command": e["command"], "rc": e["rc"]} for e in coverage["run"]],
+        "checks_not_applicable": [dict(e) for e in coverage["not_applicable"]],
+        "checks_unevaluated": [dict(e) for e in coverage["unevaluated"]],
+        "notes": topology_note(inventory["topology"]),
+        "candidates": [],
+    }
+    if inventory["gaps"]:
+        entry["limitations"] = "; ".join(inventory["gaps"])
+    for finding in inventory["findings"]:
+        check = finding.get("check")
+        if check not in commands:
+            continue  # a check that did not run vouches for nothing
+        issue = str(finding.get("issue") or "")
+        entry["candidates"].append({
+            "check": check,
+            "cluster": target,
+            "namespace": str(finding.get("namespace") or ""),
+            "object": str(finding.get("workload") or finding.get("namespace") or cluster),
+            "severity": candidate_severity(finding),
+            "excerpt": issue,
+            "impact": issue,
+            "command": commands[check],
+        })
+    return entry
 
 
 def _bare_name(value: str) -> str:
@@ -786,8 +954,9 @@ def _print_merge(pairs: list[tuple[str, str]]) -> int:
         results.append((target, text))
     merged = merge_records(results)
     sys.stdout.write(json.dumps(merged, indent=2, sort_keys=True) + "\n")
-    for target, reason in sorted(merged["gaps"].items()):
-        collect.log(f"{target}: no inventory: {reason}")
+    for entry in merged["clusters"]:
+        if entry["outcome"] != MANIFEST_COLLECTED:
+            collect.log(f"{entry['name']}: no inventory: {entry['error']}")
     return EXIT_OK
 
 
@@ -824,10 +993,11 @@ def main(argv: list[str] | None = None) -> int:
         # The record goes to stdout alone, where the worker takes it from.
         if args.out or args.sweep_dir or args.sweep_id:
             parser.error("--record prints its record and writes no file: --out, --sweep-dir and --sweep-id don't go with it")
-        metadata = collect_cluster_inventory(args.project, args.location, args.cluster, run=default_run)
+        reads: dict = {}
+        metadata = collect_cluster_inventory(args.project, args.location, args.cluster, run=default_run, reads=reads)
         for gap in metadata["gaps"]:
             collect.log(f"{args.project}/{args.location}/{args.cluster}: {gap}")
-        line = seal_record(inventory_record(metadata))
+        line = seal_record(inventory_record(metadata, check_coverage(reads)))
         size = _size(line[len(RECORD_PREFIX):])
         if size > RECORD_MAX_BYTES:
             # Only the topology is left uncut, and the parent would refuse the
