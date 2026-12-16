@@ -962,9 +962,10 @@ class TestScalesLinearly(unittest.TestCase):
         return sum(text.count(text[i]) for i in range(len(text)))
 
     def test_a_linear_call_passes_and_a_quadratic_one_fails(self):
-        # Big enough that each timing is a tenth of a second or more, so
-        # scheduler noise on a loaded runner doesn't decide the ratio.
-        self.assertTrue(scales_linearly(self.linear, "ab" * 2_000_000))
+        # Big enough that the quarter's reading is tens of milliseconds, more
+        # than one scheduler slice, so noise on a loaded runner doesn't decide
+        # the ratio; the quadratic case's short readings only push it up.
+        self.assertTrue(scales_linearly(self.linear, "ab" * 8_000_000))
         self.assertFalse(scales_linearly(self.quadratic, "ab" * 2_000))
 
 
@@ -1072,7 +1073,7 @@ class TestLinearSecretKv(unittest.TestCase):
         # than the 8 s a bound in seconds gave this scan (#9879).
         for unit in ("a.token=v ", "a" * 65 + "token="):
             with self.subTest(unit=unit[:12]):
-                copies = -(-self.SIZE // len(unit) // 4) * 4
+                copies = 4 * -(-self.SIZE // (4 * len(unit)))
                 self.assertTrue(scales_linearly(AuditRedactor._redact_kv_pairs, unit * copies), "not linear")
 
 
