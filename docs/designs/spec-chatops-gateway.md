@@ -1027,11 +1027,12 @@ pinned to it: its tier, its `unattended` listing and its allow-lists) wait for t
 still refuses there. A scheduled run of a delegating profile carries the list too, built
 the same way when the trigger ingress submits it. Beside the list, under the same gate, rides the
 `scopeClusters` part (`spec-a2a-payloads.md`): one page of the clusters a `cluster` child would be
-accepted for, from the resolved scope's `clusters` map, each held to the delegation's own scope check
+accepted for, from the resolved scope's cluster listings (the listing ConfigMap its `clustersRef` points to,
+`A2A_SCOPE_CLUSTERS_CONFIGMAP`, when its digest matches, else the document's own `clusters` map), each held to the delegation's own scope check
 and the parent's scope (a profile's tiers and pins are left to the delegation), with the count, a
 reserved empty cursor, the projects in scope whose clusters are listed elsewhere (explicit and
 management projects, members not yet listed), and `unknown` with `truncated` when the document
-isn't `ok` or carries no map (dropped for its 900 KiB budget, or absent), or when the scope draws no boundary. The
+isn't `ok` or neither source has a listing (the map dropped for its 900 KiB budget and no usable listing ConfigMap, or absent), or when the scope draws no boundary. The
 delegate tool names the page once in its own description when an agent on the list takes a cluster. Any other profile submission is unchanged. The
 tool offers `parameters`, a map of names to values, and the adapter holds a call's set only to the
 bounds every reader holds it to. The gateway holds the names to the resolved profile's card, on a
@@ -3777,7 +3778,7 @@ task runs is not steered into it: the console's human and its MCP server publish
 author, so the gateway refuses every steer into a change-requested task and tells the tab to stop
 it and confirm again. The adapter posts the gateway's
 own notices back as `{"messageId","text","edit"}` on
-`chat.console.<token>.out`. A profile task's status line also names its task and profile
+`chat.console.<token>.out`. A turn frame may also name `replySubject`, `a2a.console.reply.<32 lowercase hex>` and nothing else (#9346). Once the gateway admits the turn (after the conversation's owner check, so on an owned conversation only the owner's turns count), the adapter publishes every frame of that conversation to it as well as to `.out`, until the next admitted turn names another or none (a stop or a status ask included), or two hours pass; a session-cap retry leaves it unless the retry claims the conversation. A refused frame's notice goes to `.out` and to that frame's own reply subject, never to the current one, so an owner's stream carries no one else's refusals. An unowned conversation is the shared read-tier principal's, whose output any console reader already sees on `.out`; a reply subject there is a mirror that hides nothing, and it is how a turn with no login token (a port-forward) gets its answer. Anything other than that shape is ignored and logged. The mapping is the leader's, in memory: a restart or a lease handover drops it. The web console, whose bus identity can't read `.out`, names a random one on every frame and reads anything it missed through the read route; only it subscribes to `a2a.console.reply.>`. A chain's one terminal frame (`kind: result`) also names the inbound frame whose turn started it (`inReplyTo`, the root's recorded `messageId`, never caller text), so a client takes the one result that answers its own frame whatever the chain's shape: a delegation, a wake carrying the answer, or cards. An older gateway leaves it off. A profile task's status line also names its task and profile
 (`taskId`, `addressee`), since a console client can't see the profile's submission on
 `a2a.submit`. A top-level profile task's line also names the inbound frame whose turn started it
 (`inReplyTo`), and a client takes only the line that answers its own frame as its turn's task. A

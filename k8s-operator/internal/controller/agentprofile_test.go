@@ -722,6 +722,94 @@ func TestADirectoryEntryIsCurrentOnlyWhenItIsTheSameCard(t *testing.T) {
 	}
 }
 
+// A card carrying a key this operator doesn't render, as a newer operator
+// writes one before a rollback, is stale even when every key it does render
+// matches, at the top level or nested: republishing it clears the field, which
+// a newer gateway would otherwise go on reading (#9485). The same card without
+// the key is current, so nothing republishes in a loop.
+func TestACardWithAKeyThisOperatorDoesNotRenderIsStale(t *testing.T) {
+	p := testAgentProfile("ns", "auditor", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+	})
+	want := desiredAgentCard(&p)
+	rendered, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withKey := func(key string, value any) []byte {
+		var card map[string]any
+		if err := json.Unmarshal(rendered, &card); err != nil {
+			t.Fatal(err)
+		}
+		if parent, field, nested := strings.Cut(key, "."); nested {
+			card[parent].(map[string]any)[field] = value
+		} else {
+			card[key] = value
+		}
+		payload, err := json.Marshal(card)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(a2aCardEnvelope{Kind: a2aKindAgentCard, Payload: payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	plain, err := json.Marshal(a2aCardEnvelope{Kind: a2aKindAgentCard, Payload: rendered})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		raw  []byte
+		want bool
+	}{
+		"the rendered card":          {plain, true},
+		"a top-level unrendered key": {withKey("scheduledChildren", "Accept"), false},
+		"an unrendered key, as null": {withKey("scheduledChildren", nil), false},
+		"a nested unrendered key":    {withKey("clusterRef.zone", "us-east1-b"), false},
+	} {
+		entry, err := parseDirectoryEntry(tc.raw)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := entry.current(want); got != tc.want {
+			t.Errorf("%s: current = %v, want %v", name, got, tc.want)
+		}
+	}
+
+	withOperatorBusPrincipal(t)
+	agent := a2aTestAgent()
+	q := testAgentProfile(agent.Namespace, "auditor")
+	h := newProfileHarness(t, agent, &q)
+	h.reconcile(agent.Namespace, "auditor")
+	stale, err := json.Marshal(desiredAgentCard(&q))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card map[string]any
+	if err := json.Unmarshal(stale, &card); err != nil {
+		t.Fatal(err)
+	}
+	card["scheduledChildren"] = "Accept"
+	payload, _ := json.Marshal(card)
+	raw, _ := json.Marshal(a2aCardEnvelope{Kind: a2aKindAgentCard, Payload: payload})
+	entry, err := parseDirectoryEntry(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.dir.entries["auditor"] = entry
+	before := len(h.dir.publishes)
+	h.reconcile(agent.Namespace, "auditor")
+	if len(h.dir.publishes) != before+1 || !h.dir.entries["auditor"].current(desiredAgentCard(&q)) {
+		t.Fatalf("the card with an unrendered key was not republished (publishes %v)", h.dir.publishes)
+	}
+	h.reconcile(agent.Namespace, "auditor")
+	if len(h.dir.publishes) != before+1 {
+		t.Errorf("the republished card was published again: publishes %v", h.dir.publishes)
+	}
+}
+
 // A profile with scripts: the card it publishes reads back as current, so a
 // reconcile doesn't republish it, and a card without them (an operator from
 // before the field) is stale, so the upgraded operator republishes it with

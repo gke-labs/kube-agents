@@ -33,6 +33,7 @@ from ..base import (
     BATCH_PROPOSALS_OPEN,
     COLLABORATION_VERBS,
     Forge,
+    ProposalStateUnread,
     QUOTA_RESOURCE_CORE,
     QuotaReading,
     WorkspaceError,
@@ -55,6 +56,7 @@ from ..validate import (
     MAX_PAGE_SIZE,
     MAX_STATUS_DESCRIPTION,
     repo_segments,
+    short_branch,
     validate_branch,
     validate_comment_limit,
     validate_labels,
@@ -158,6 +160,25 @@ BYPASS_ALLOWANCE_KEYS = ("users", "teams", "apps")
 HTTP_FORBIDDEN = 403
 HTTP_NOT_FOUND = 404
 MAX_RULESET_LOOKUPS = 10
+
+# The reads of the proposal rule of an unattended write (`branch_proposals`,
+# `proposal_armed_states`).
+#
+# What `branch_proposals` asks of the pull request list beside the head: each
+# state in one walk, so that a pull request that changes its state during the
+# read is not between two lists. The order is fixed, oldest first: a pull
+# request keeps its place when its state changes, and a new one comes at the
+# end of the walk.
+BRANCH_PROPOSALS_QUERY = {"state": "all", "sort": "created", "direction": "asc"}
+# What each read names when it raises `ProposalStateUnread`, in the words of
+# that refusal: "github cannot read <this>". The strict translations have
+# their own names in `translate`.
+UNREAD_BRANCH_PROPOSALS = "the list of the proposals of a branch"
+UNREAD_BRANCH_PROPOSALS_CUT = "the whole list of the proposals of a branch"
+UNREAD_PROPOSAL = "the proposal"
+UNREAD_REVIEWS = "the reviews of a proposal"
+UNREAD_REVIEWS_CUT = "the whole list of the reviews of a proposal"
+UNREAD_MERGE_QUEUE = "the merge queue state of a proposal"
 
 
 #: The hosts the github.com forge resolves: github.com and the spelling of it a
@@ -1318,3 +1339,122 @@ class GitHubForge(Forge):
                 "rulesetsReason": rulesets_reason,
             },
         }
+
+    # -- the reads of the proposal rule of an unattended write -------------------
+    #
+    # Not verbs: no route serves them (see `Forge.branch_proposals`). Each read
+    # is strict. An answer that is not in the expected form raises
+    # `ProposalStateUnread`, and no state has a default. A forge call that
+    # fails is not caught: its error passes with the status of the forge.
+
+    def branch_proposals(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """The proposals of `repo` whose head is `payload["branch"]`.
+
+        `proposals`: each open pull request and each closed one that is not
+        merged, as `number` and `state`, oldest first. One list with each
+        state is read to its end. The head filter carries the owner of this
+        repository, as in `proposal_list`: a pull request from a fork of
+        another owner is not asked for, and a row of a fork of the same owner
+        raises. A branch name in the `refs/heads/` form is read as its short
+        name.
+        """
+        # The short name is validated again: `refs/heads/` alone leaves none.
+        branch = validate_branch(short_branch(validate_branch(payload.get("branch"), "branch")), "branch")
+        owner = repo.split("/")[0]
+        proposals: list[dict[str, Any]] = []
+        numbers: set[int] = set()
+        for node in self._branch_proposal_rows(api, repo, f"{owner}:{branch}"):
+            proposal = translate.strict_branch_proposal(node, branch, repo)
+            # A number that comes two times: the pages are not one list.
+            if proposal["number"] in numbers:
+                raise ProposalStateUnread(self.name, UNREAD_BRANCH_PROPOSALS_CUT)
+            numbers.add(proposal["number"])
+            if proposal["state"] != translate.STRICT_STATE_MERGED:
+                proposals.append(proposal)
+        return {"proposals": proposals}
+
+    def _branch_proposal_rows(self, api: Callable, repo: str, head: str) -> list:
+        """Each row of the pull request list of one head, read to its end.
+
+        It raises for a page that is no list: an empty answer is not an empty
+        list. It raises for a list that is cut: its rows reach
+        `MAX_CONVERSATION_SIZE` and no page was short, so GitHub can hold more.
+        The limit counts the merged rows too.
+        """
+        rows: list = []
+        page = 1
+        while True:
+            batch = api(
+                "GET",
+                f"repos/{repo}/pulls",
+                params={**BRANCH_PROPOSALS_QUERY, "head": head, "per_page": MAX_PAGE_SIZE, "page": page},
+            )
+            if not isinstance(batch, list):
+                raise ProposalStateUnread(self.name, UNREAD_BRANCH_PROPOSALS)
+            rows += batch
+            if len(batch) < MAX_PAGE_SIZE:
+                return rows
+            if len(rows) >= MAX_CONVERSATION_SIZE:
+                raise ProposalStateUnread(self.name, UNREAD_BRANCH_PROPOSALS_CUT)
+            page += 1
+
+    def proposal_armed_states(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """Four states of proposal `payload["number"]`, each read from GitHub.
+
+        The pull request gives its labels and its auto-merge request. Its
+        reviews give `approvingReview`. The read of the merge queue comes
+        last, behind the three other reads. That read is not built, so today
+        this method raises on each call.
+        """
+        number = validate_number(payload.get("number"))
+        node = api("GET", f"repos/{repo}/pulls/{number}")
+        # The answer must be the pull request that was asked for. A boolean is
+        # an `int` to Python, so the type is compared exactly.
+        found = node.get("number") if isinstance(node, dict) else None
+        if type(found) is not int or found != number:
+            raise ProposalStateUnread(self.name, UNREAD_PROPOSAL)
+        labels = translate.strict_label_names(node)
+        auto_merge = translate.strict_auto_merge(node)
+        approving_review = self._approving_review(api, repo, number)
+        return {
+            "labels": labels,
+            "approvingReview": approving_review,
+            "autoMerge": auto_merge,
+            "mergeQueue": self._merge_queue(api, repo, number),
+        }
+
+    def _approving_review(self, api: Callable, repo: str, number: int) -> bool:
+        """Whether one review of the full list of a pull request is an approval.
+
+        Each page and each review is read strictly, also behind an approval.
+        It raises for a page that is no list, and for a list with more than
+        `MAX_CONVERSATION_SIZE` reviews. The head that a review was made on is
+        not compared: an approval of an older head counts.
+        """
+        reviews: list = []
+        page = 1
+        while True:
+            batch = api(
+                "GET",
+                f"repos/{repo}/pulls/{number}/reviews",
+                params={"per_page": MAX_PAGE_SIZE, "page": page},
+            )
+            if not isinstance(batch, list):
+                raise ProposalStateUnread(self.name, UNREAD_REVIEWS)
+            reviews += batch
+            if len(reviews) > MAX_CONVERSATION_SIZE:
+                raise ProposalStateUnread(self.name, UNREAD_REVIEWS_CUT)
+            if len(batch) < MAX_PAGE_SIZE:
+                break
+            page += 1
+        # A list first, and `any` behind it: `any` over the reviews themselves
+        # would stop at the first approval and leave the rest not read.
+        approvals = [translate.strict_review_approves(node) for node in reviews]
+        return any(approvals)
+
+    def _merge_queue(self, api: Callable, repo: str, number: int) -> bool:
+        """Whether a pull request is in GitHub's merge queue. Not built: it raises.
+
+        No state is a constant, so this is no plain "no".
+        """
+        raise ProposalStateUnread(self.name, UNREAD_MERGE_QUEUE)

@@ -67,6 +67,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/profilepod"
 )
 
 // PlatformAgentControllerName is the name this controller records Events
@@ -1307,6 +1308,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The pass's profile-namespace failures, for the ProfileNamespaceReady
 	// condition the status writers set (profile_namespace_condition.go).
 	ctx = withProfileNamespaceFailures(ctx)
+	// The cluster's other PlatformAgents, for the SinglePlatformAgent
+	// condition the status writers set (platformagent_single.go).
+	ctx = r.withPlatformAgentPeers(ctx, instance)
 	// The pass's foreign pod-template fields, for the ForeignPodTemplateFields
 	// condition the status writers set (foreign_template_fields.go).
 	ctx = withForeignTemplateFields(ctx)
@@ -1402,7 +1406,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// (schedule_runners.go), before any step that can fail or park the pass:
 	// a schedule reconcile reads it, and must not find a list that left out a
 	// gateway, or kept one whose agent is gone.
-	if err := r.reconcileScheduleRunners(ctx, instance.Namespace); err != nil {
+	if err := r.syncScheduleRunners(ctx, instance); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -1677,6 +1681,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
+	// The agent image's Hermes cron off-switch, before the render copy: the
+	// agent container's builder reads what it records
+	// (platformagent_hermes_cron.go).
+	if err := r.reconcileHermesCron(ctx, instance, resolveAgentImage(instance.Spec.Deployment, defaultPlatformAgentImage())); err != nil {
+		return ctrl.Result{}, err
+	}
 	// The per-tier identity switch, before the render copy: the gateway, broker
 	// and kube-proxy builders read the activation it records
 	// (platformagent_tier_identity.go).
@@ -2259,13 +2269,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // usageStatusRequeue is how soon the steady-state requeue has to fire for the
 // pruned-status probe: the interval while a record is held for this CR, the
 // whole usage block's, status.busReplicas', status.inference's,
-// status.observedVersion's, status.universeDomain's, status.sizing's, or, on
-// the session route, status.effectiveSessionCap's (sessionCapStatusPruned) or
+// status.observedVersion's, status.universeDomain's, status.sizing's,
+// status.hermesCron's (hermesCronPruned), or, on the session route,
+// status.effectiveSessionCap's (sessionCapStatusPruned) or
 // status.effectiveWarmSessions' (sessionWarmStatusPruned). With no record it
 // returns the secret re-read's interval, the ceiling the caller already
 // applies, so the min it feeds leaves the caller's value alone.
 func (r *PlatformAgentReconciler) usageStatusRequeue(agent *agentv1alpha1.PlatformAgent) time.Duration {
-	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) {
+	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) {
 		return usageStatusReprobeInterval
 	}
 	return secretEnvReprobeInterval
@@ -2299,7 +2310,13 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		// first (its deletion timestamp leaves it out), so no run-now
 		// exemption outlives the agent; the last agent's pass deletes it.
 		if err := r.reconcileScheduleRunners(ctx, agent.Namespace); err != nil {
-			return ctrl.Result{}, err
+			// The CRD unserved or the grant missing never holds a deletion:
+			// there is no list to keep in place.
+			var blocked *scheduleRunnersBlockedError
+			if !goerrors.As(err, &blocked) {
+				return ctrl.Result{}, err
+			}
+			logf.FromContext(ctx).Error(err, "the ScheduleRunners list can't be written; deletion carries on")
 		}
 		// The self-check stops probing this agent's namespace and its profile
 		// namespace: once the agent is gone their RoleBindings may go too, and
@@ -3820,7 +3837,7 @@ func (r *PlatformAgentReconciler) reconcileWorkload(ctx context.Context, agent *
 	}
 	r.updatePluginStatuses(ctx, agent, agentPlugins, imageVolumeSupported)
 
-	opts := renderOptions{imageVolumeSupported: imageVolumeSupported, otlpEndpoint: otlpEndpoint, otlpDisabled: otlpDisabled,
+	opts := renderOptions{imageVolumeSupported: imageVolumeSupported, stagerImage: stagerImageRef(), otlpEndpoint: otlpEndpoint, otlpDisabled: otlpDisabled,
 		inferenceKeys: inferenceKeyCallersFrom(ctx)}
 	held, err := r.heldGitHubOrg(ctx, agent)
 	if err != nil {
@@ -3980,6 +3997,39 @@ func (r *PlatformAgentReconciler) heldGitHubOrg(ctx context.Context, agent *agen
 		return "", nil
 	}
 	return r.heldGatewayEnvValue(ctx, agent, "GITHUB_ORG", " while the git declaration is refused")
+}
+
+// heldBrokerGitHubOrg returns the GITHUB_ORG the live broker carries, read
+// only while the minter policy sync skips (minterPrimaryOrg), as heldGitHubOrg
+// does for the gateway. The sync leaves the minter's policies as they were in
+// that state, and the broker names owners to the minter as bound to it, so it
+// keeps the organization too rather than rolling without it. A read that fails
+// is returned and the pass retried; no broker yet holds nothing.
+func (r *PlatformAgentReconciler) heldBrokerGitHubOrg(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (string, error) {
+	if agent.Spec.Integration == nil || r.Client == nil {
+		return "", nil
+	}
+	if _, skip := minterPrimaryOrg(agent); skip == "" {
+		return "", nil
+	}
+	live := &appsv1.Deployment{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: credentialProxyName(agent)}, live); err != nil {
+		if errors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("reading the live broker's GITHUB_ORG to hold it while the git declaration is refused: %w", err)
+	}
+	for _, container := range live.Spec.Template.Spec.Containers {
+		if container.Name != credentialProxyContainerName {
+			continue
+		}
+		for _, env := range container.Env {
+			if env.Name == "GITHUB_ORG" && env.ValueFrom == nil {
+				return env.Value, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 // heldEnabledProfiles returns the KUBE_AGENTS_ENABLED_PROFILES value the live
@@ -4568,6 +4618,11 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 		return 0, profileRead.err
 	}
 	profiles := profileRead.config
+	heldOrg, err := r.heldBrokerGitHubOrg(ctx, agent)
+	if err != nil {
+		return 0, err
+	}
+	profiles.HeldGitHubOrg = heldOrg
 	autopilot, recorded, err := r.credentialProxyAutopilot(ctx, agent)
 	if err != nil {
 		return 0, err
@@ -5785,6 +5840,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 		a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap) &&
 		scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
 		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition) &&
+		tierPermissionsConditionCurrent(agent, a2a.tierPermissions) &&
 		builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
 		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
 		gatewayElectedConditionCurrent(agent, gatewayElectedImage(agent, a2a.gatewayElected)) {
@@ -5808,6 +5864,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			a2aIdentityMapAppliedConditionCurrent(live, a2a.calloutMap) &&
 			scopeResolvedConditionCurrent(live, a2a.scopeCondition) &&
 			scopeClustersListedConditionCurrent(live, a2a.scopeClustersCondition) &&
+			tierPermissionsConditionCurrent(live, a2a.tierPermissions) &&
 			builtinSchedulesConditionCurrent(live, a2a.builtinSchedulesCondition) &&
 			(r.busReplicasStatusPruned(agent) || live.Status.BusReplicas == agent.Status.BusReplicas) &&
 			gatewayElectedConditionCurrent(live, gatewayElectedImage(live, a2a.gatewayElected))
@@ -5833,6 +5890,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
+	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
 	setGatewayElectedCondition(agent, gatewayElectedImage(agent, a2a.gatewayElected), now)
 	writtenBusReplicas, wroteBusMigration := agent.Status.BusReplicas, agent.Status.BusMigration != nil
@@ -6326,6 +6384,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	r.recheckUnappliedForeignTemplateFields(ctx, agent)
 	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
 	foreignFieldsUnchanged := foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, true)
+	// The cluster's other PlatformAgents, as this pass read them.
+	peers := platformAgentPeersFrom(ctx)
+	singlePlatformAgentUnchanged := singlePlatformAgentConditionCurrent(agent, peers)
 	// A held broker handoff, on the same terms: what this pass held, cleared
 	// by a full pass that held nothing.
 	handoffHeldMsg := credentialProxyHandoffHeldFrom(ctx).message()
@@ -6394,6 +6455,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	identityMapAppliedUnchanged := a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap)
 	scopeResolvedUnchanged := scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
 		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition)
+	tierPermissionsUnchanged := tierPermissionsConditionCurrent(agent, a2a.tierPermissions)
 	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition)
 	gatewayElected := gatewayElectedImage(agent, a2a.gatewayElected)
 	gatewayElectedUnchanged := gatewayElectedConditionCurrent(agent, gatewayElected)
@@ -6480,6 +6542,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		containersDroppedUnchanged &&
 		profileNamespaceUnchanged &&
 		foreignFieldsUnchanged &&
+		singlePlatformAgentUnchanged &&
 		handoffHeldUnchanged &&
 		replicasLimitedUnchanged &&
 		minterNearLimitUnchanged &&
@@ -6487,7 +6550,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		a2aGatewayUnchanged &&
 		busProvisionedUnchanged && profileSupervisorFormUnchanged &&
 		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
-		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aBusImageHeldUnchanged && a2aBusVersionUnchanged && a2aProvisionRetryingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && builtinSchedulesUnchanged &&
+		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aBusImageHeldUnchanged && a2aBusVersionUnchanged && a2aProvisionRetryingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && tierPermissionsUnchanged && builtinSchedulesUnchanged &&
 		gatewayElectedUnchanged &&
 		dataVolumeExpansionUnchanged &&
 		existingCond != nil && existingCond.Status == condStatus && existingCond.Reason == condReason && existingCond.Message == condMsg &&
@@ -6571,6 +6634,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
 	setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
+	setSinglePlatformAgentCondition(agent, peers, now)
 	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, true, now)
 	setCredentialProxyHandoffHeldCondition(agent, handoffHeldMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
@@ -6592,6 +6656,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
+	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
 	setGatewayElectedCondition(agent, gatewayElected, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
@@ -7711,11 +7776,11 @@ func (r *PlatformAgentReconciler) getDeploymentStatusDetails(ctx context.Context
 				if isPluginStagingContainer(cs.Name) {
 					if cs.LastTerminationState.Terminated != nil {
 						term := cs.LastTerminationState.Terminated
-						if isMissingShellFailure(term.ExitCode, term.Message) {
-							message = fmt.Sprintf("Container '%s' in pod %s is waiting: %s - staging failed (exit code %d): plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Waiting.Reason, term.ExitCode)
+						if stagesWithShell(pod.Spec, cs.Name) && isMissingShellFailure(term.ExitCode, term.Message) {
+							message = fmt.Sprintf("Container '%s' in pod %s is waiting: %s - staging failed (exit code %d): plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Waiting.Reason, term.ExitCode) + stagerFallbackNote()
 						}
-					} else if isMissingShellFailure(0, cs.State.Waiting.Message) {
-						message = fmt.Sprintf("Container '%s' in pod %s is waiting: %s - staging failed: plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Waiting.Reason)
+					} else if stagesWithShell(pod.Spec, cs.Name) && isMissingShellFailure(0, cs.State.Waiting.Message) {
+						message = fmt.Sprintf("Container '%s' in pod %s is waiting: %s - staging failed: plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Waiting.Reason) + stagerFallbackNote()
 					}
 				}
 				return phase, reason, message
@@ -7727,8 +7792,8 @@ func (r *PlatformAgentReconciler) getDeploymentStatusDetails(ctx context.Context
 					reason = reasonContainerError
 				}
 				message = fmt.Sprintf("Container '%s' in pod %s terminated with exit code %d: %s", cs.Name, pod.Name, cs.State.Terminated.ExitCode, cs.State.Terminated.Message)
-				if isMissingShellFailure(cs.State.Terminated.ExitCode, cs.State.Terminated.Message) {
-					message = fmt.Sprintf("Container '%s' in pod %s failed to stage plugin (exit code %d): plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Terminated.ExitCode)
+				if stagesWithShell(pod.Spec, cs.Name) && isMissingShellFailure(cs.State.Terminated.ExitCode, cs.State.Terminated.Message) {
+					message = fmt.Sprintf("Container '%s' in pod %s failed to stage plugin (exit code %d): plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Terminated.ExitCode) + stagerFallbackNote()
 				}
 				return phase, reason, message
 			}
@@ -8003,12 +8068,14 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// Deployments' findings would replace the condition and drop the rest.
 	r.recheckUnappliedForeignTemplateFields(ctx, agent)
 	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
+	peers := platformAgentPeersFrom(ctx)
 	// A held broker handoff, the same: a park writes it and never clears.
 	handoffHeldMsg := credentialProxyHandoffHeldFrom(ctx).message()
 	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
 		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) &&
 		foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, false) &&
-		credentialProxyHandoffHeldConditionCurrent(agent, handoffHeldMsg, false) {
+		credentialProxyHandoffHeldConditionCurrent(agent, handoffHeldMsg, false) &&
+		singlePlatformAgentConditionCurrent(agent, peers) {
 		return nil
 	}
 
@@ -8018,7 +8085,8 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
 			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false) &&
 			foreignTemplateFieldsConditionCurrent(live, foreignFieldsMsg, false) &&
-			credentialProxyHandoffHeldConditionCurrent(live, handoffHeldMsg, false)
+			credentialProxyHandoffHeldConditionCurrent(live, handoffHeldMsg, false) &&
+			singlePlatformAgentConditionCurrent(live, peers)
 	}) {
 		return nil
 	}
@@ -8047,6 +8115,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
 	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, false, now)
 	setCredentialProxyHandoffHeldCondition(agent, handoffHeldMsg, false, now)
+	setSinglePlatformAgentCondition(agent, peers, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
 	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
 	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
@@ -8167,7 +8236,11 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// The A2A gateway's Lease, so a deletion is seen and the Lease
 		// recreated (ensureA2AGatewayLease). The cache holds only Leases
 		// carrying a2aGatewayLeaseLabel (ManagerCacheOptions).
-		Owns(&coordinationv1.Lease{}, builder.WithPredicates(a2aGatewayLeaseEvents))
+		Owns(&coordinationv1.Lease{}, builder.WithPredicates(a2aGatewayLeaseEvents)).
+		// Every other PlatformAgent, on a create, a delete or the start of a
+		// deletion, so each rewrites its SinglePlatformAgent condition.
+		Watches(&agentv1alpha1.PlatformAgent{}, handler.EnqueueRequestsFromMapFunc(enqueueOtherPlatformAgents(mgr.GetClient())),
+			builder.WithPredicates(platformAgentPeerEvents))
 
 	enqueueAgentsInNamespace := func(ctx context.Context, namespace string) []reconcile.Request {
 		var list agentv1alpha1.PlatformAgentList
@@ -8860,10 +8933,26 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 		// in this pod. A CR init container under a staging name is not the
 		// plugin's, and its failure is not the plugin's either (#9120).
 		staging := map[string]bool{}
+		stager := ""
 		for _, c := range pod.Spec.InitContainers {
+			if isOperatorStagerContainer(c) {
+				stager = c.Image
+			}
 			for _, plugin := range plugins {
 				if isOperatorStagingContainer(c, plugin) {
 					staging[c.Name] = true
+				}
+			}
+		}
+		// The stager runs ahead of every staging container, so while it fails
+		// none of them starts and each plugin staged here waits on it: each is
+		// reported with the stager's failure, not left looking healthy (#9327).
+		if stager != "" {
+			if f, failed := stagerFailure(pod.Status.InitContainerStatuses, stager); failed {
+				for _, plugin := range plugins {
+					if staging[buildPluginStagingContainerName(plugin.Name)] {
+						failures[plugin.Name] = f
+					}
 				}
 			}
 		}
@@ -8882,9 +8971,9 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 						msg := w.Message
 						if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.ExitCode != 0 {
 							term := cs.LastTerminationState.Terminated
-							msg = formatStagingFailureMessage(term.ExitCode, term.Message, plugin.Spec.Image)
-						} else if isMissingShellFailure(0, w.Message) {
-							msg = fmt.Sprintf("staging init container failed (%s): plugin image '%s' may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", w.Reason, plugin.Spec.Image)
+							msg = formatStagingFailureMessage(term.ExitCode, term.Message, plugin.Spec.Image, stagesWithShell(pod.Spec, cs.Name))
+						} else if stagesWithShell(pod.Spec, cs.Name) && isMissingShellFailure(0, w.Message) {
+							msg = fmt.Sprintf("staging init container failed (%s): plugin image '%s' may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", w.Reason, plugin.Spec.Image) + stagerFallbackNote()
 						} else if msg == "" {
 							msg = fmt.Sprintf("staging init container failed: %s", w.Reason)
 						}
@@ -8896,7 +8985,7 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 				} else if t := cs.State.Terminated; t != nil && t.ExitCode != 0 {
 					failures[plugin.Name] = pluginFailure{
 						reason:  pluginFailureReasonStaging,
-						message: formatStagingFailureMessage(t.ExitCode, t.Message, plugin.Spec.Image),
+						message: formatStagingFailureMessage(t.ExitCode, t.Message, plugin.Spec.Image, stagesWithShell(pod.Spec, cs.Name)),
 					}
 				}
 			}
@@ -8921,8 +9010,59 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 	return failures, nil
 }
 
+// stagerFailure is the plugins' failure when the stager's init container
+// status shows it cannot run: its image (the operator's own) not pulled, or
+// the install exiting non-zero. A stager still being created or started is
+// not a failure.
+func stagerFailure(statuses []corev1.ContainerStatus, image string) (pluginFailure, bool) {
+	for _, cs := range statuses {
+		if cs.Name != profilepod.StagerName {
+			continue
+		}
+		prefix := fmt.Sprintf("the staging copier init container %s (operator image %s) did not run, so no plugin was staged", profilepod.StagerName, image)
+		if w := cs.State.Waiting; w != nil {
+			if w.Reason == "ImagePullBackOff" || w.Reason == "ErrImagePull" {
+				return pluginFailure{reason: pluginFailureReasonImagePull, message: fmt.Sprintf("%s: %s", prefix, w.Message)}, true
+			}
+			if w.Reason == reasonContainerCreating || w.Reason == reasonPodInitializing {
+				return pluginFailure{}, false
+			}
+			msg := w.Reason
+			if t := cs.LastTerminationState.Terminated; t != nil && t.ExitCode != 0 {
+				msg = fmt.Sprintf("exited with code %d", t.ExitCode)
+				if t.Message != "" {
+					msg += fmt.Sprintf(" (%s)", t.Message)
+				}
+			} else if w.Message != "" {
+				msg = fmt.Sprintf("%s: %s", w.Reason, w.Message)
+			}
+			return pluginFailure{reason: pluginFailureReasonStaging, message: fmt.Sprintf("%s: %s", prefix, msg)}, true
+		}
+		if t := cs.State.Terminated; t != nil && t.ExitCode != 0 {
+			msg := fmt.Sprintf("exited with code %d", t.ExitCode)
+			if t.Message != "" {
+				msg += fmt.Sprintf(" (%s)", t.Message)
+			}
+			return pluginFailure{reason: pluginFailureReasonStaging, message: fmt.Sprintf("%s: %s", prefix, msg)}, true
+		}
+	}
+	return pluginFailure{}, false
+}
+
 func isPluginStagingContainer(name string) bool {
 	return strings.HasPrefix(name, pluginStagingContainerPrefix)
+}
+
+// stagesWithShell is whether the pod's init container of that name runs the
+// /bin/sh staging script, the only shape a missing shell can fail. The
+// copier shape runs the operator-supplied static copier instead (#9327).
+func stagesWithShell(spec corev1.PodSpec, name string) bool {
+	for _, c := range spec.InitContainers {
+		if c.Name == name {
+			return len(c.Command) > 0 && (c.Command[0] == "/bin/sh" || c.Command[0] == "sh")
+		}
+	}
+	return false
 }
 
 func isMissingShellFailure(exitCode int32, msg string) bool {
@@ -8940,13 +9080,16 @@ func isMissingShellFailure(exitCode int32, msg string) bool {
 // formatStagingFailureMessage constructs an informative error message when a staging init container fails.
 // If the container exited with code 127 or the failure indicates a missing shell, it clarifies that
 // the plugin image may be outdated or missing /bin/sh (required on clusters using init container staging).
-func formatStagingFailureMessage(exitCode int32, termMsg string, pluginImage string) string {
+// The missing-shell explanation is given only when the container ran the
+// shell script: on the copier shape (#9327) an ENOENT from the copier says
+// nothing about a shell, and blaming one would send the user the wrong way.
+func formatStagingFailureMessage(exitCode int32, termMsg string, pluginImage string, ranShell bool) string {
 	baseMsg := fmt.Sprintf("staging init container exited with code %d", exitCode)
 	if termMsg != "" {
 		baseMsg = fmt.Sprintf("%s (%s)", baseMsg, termMsg)
 	}
-	if isMissingShellFailure(exitCode, termMsg) {
-		return fmt.Sprintf("%s: plugin image '%s' may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", baseMsg, pluginImage)
+	if ranShell && isMissingShellFailure(exitCode, termMsg) {
+		return fmt.Sprintf("%s: plugin image '%s' may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", baseMsg, pluginImage) + stagerFallbackNote()
 	}
 	return baseMsg
 }

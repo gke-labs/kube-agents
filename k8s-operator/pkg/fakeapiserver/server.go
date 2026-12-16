@@ -13,25 +13,45 @@
 // limitations under the License.
 
 // Package fakeapiserver is a Kubernetes API server for tests at fleet scale:
-// one httptest.Server per fake cluster, serving core Nodes, Pods and Events
-// from a seeded generator rather than a stored dataset, over the wire a real
-// client-go sees. It paginates with limit and continue, streams watches with
-// bookmarks and watch-list initial events, answers in JSON or protobuf as the
-// Accept header asks, keeps a compaction floor below which a resource version
-// is 410 Gone, and injects the faults a reflector has to live through: 429s
-// with Retry-After on the first requests, and the expiry of every open watch.
+// either a standalone httptest.Server (Start) or a socketless http.Handler
+// (NewHandler) per fake cluster, serving core Nodes, Pods, Events, Namespaces,
+// Services, and workload/autoscaling/policy resources (Deployments,
+// ReplicaSets, StatefulSets, DaemonSets, Jobs, CronJobs, HPAs, PDBs,
+// ResourceQuotas) plus discovery from a seeded generator rather than a stored
+// dataset, over the wire a real client-go sees. It paginates with limit and
+// continue, streams watches with bookmarks and watch-list initial events,
+// answers in JSON or protobuf as the Accept header asks, keeps a compaction
+// floor below which a resource version is 410 Gone, and injects the faults a
+// reflector has to live through: 429s with Retry-After on the first requests
+// (or every N-th resource read), and the expiry of every open watch.
 //
-// The event watcher reads Events, and one named Pod's metadata for its owner
-// lookup, which this fake answers 404 (the Pod reads as having no owner);
-// Nodes and Pods are served, at the sizes the issue of fleet scale names, for
-// the collectors that page through them, which have no Go consumer here yet.
-// The generator has one more consumer: cmd/kwok-seed creates its Nodes, Pods
-// and Events on a real API server for the scale lane under tests/scale/kwok.
+// The event watcher reads Events and looks up named Pods (including as
+// PartialObjectMetadata) to resolve ReplicaSet→Deployment owners. Every kind
+// serves list, watch, and single-object get at the sizes the issue of fleet
+// scale names, for the collectors and multi-cluster routers that page through
+// them: a namespaced kind at its cluster-wide and namespaced paths, with a
+// named get at the namespaced path only, and a cluster-scoped kind (Nodes,
+// Namespaces) at its cluster path only. The generator has one more consumer: cmd/kwok-seed
+// creates its Nodes, Pods and Events on a real API server for the scale lane
+// under tests/scale/kwok. The handler has one outside the tests:
+// cmd/kwok-fake-upstream serves one NewHandler on a loopback port as the
+// upstream of the k8s-api-proxy that lane's saturation sweep loads. That
+// command replays encoded pages from a cache of its own; this package keeps
+// none and compresses nothing, and every answer here is generated for its
+// request.
 //
-// What it does not do: selectors beyond `reason=<value>` on Events (every other request sees every object), namespaced
-// paths (the three resources are served at the cluster scope only), writes
-// (AddEvent is the one way an object appears after start), and any resource
-// beyond the three and the SelfSubjectAccessReview the event watcher's
+// What it does not do: a watch as PartialObjectMetadata (a list or a get
+// honours it; a watch sends full objects, which a metadata client refuses), a
+// get of a generated Event by name (only an Event AddEvent appended is found),
+// edges between the kinds (a Pod's owner ReplicaSet is not among the served
+// ReplicaSets, and no Service or PodDisruptionBudget selector matches a Pod),
+// field selectors on a list beyond `reason=<value>` on Events and
+// `metadata.name!=<value>` on any kind, at its cluster-wide or its namespaced
+// path, which leaves out the objects of that name (any other is refused with
+// a 400; label selectors, and a watch's field selector, are ignored and see
+// every object in scope), writes (AddEvent is the one way an
+// object appears after start), and any resource outside the registered kinds,
+// discovery endpoints, and the SelfSubjectAccessReview the event watcher's
 // preflight asks for, which is always allowed. Unlike the API server, `limit`
 // is honoured for every request, resourceVersion="0" included, so a paging
 // client pages.
@@ -47,6 +67,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -82,12 +103,20 @@ const (
 	paramTimeoutSeconds       = "timeoutSeconds"
 	paramTrue                 = "true"
 	paramFieldSelector        = "fieldSelector"
-	// fieldSelectorReason is the one field the fake's Events list selects on,
+	// fieldSelectorReason is the field the fake's Events list selects on,
 	// `reason`, with `=` or `==`, which the API server serves for Events and
 	// the watcher uses to put the autoscaler marks on record ahead of a paged
-	// list. Any other field, operator or compound selector is refused as the
-	// API server refuses an unsupported field label.
-	fieldSelectorReason  = "reason"
+	// list. Any other field but fieldSelectorName, and any other operator or
+	// compound selector, is refused as the API server refuses an unsupported
+	// field label.
+	fieldSelectorReason = "reason"
+	// fieldSelectorName is the other field a list selects on, for every
+	// kind and with `!=` alone: `metadata.name!=<value>` leaves out the
+	// objects of that name, as the API server does, and so every object when
+	// none has it. The scale lane's saturation sweep sends that form with a
+	// name of its own per caller, to keep the proxy from answering two
+	// callers out of one fetch.
+	fieldSelectorName    = "metadata.name"
 	retryAfterHeader     = "Retry-After"
 	resourceVersionBase  = 10
 	resourceVersionBits  = 64
@@ -117,6 +146,15 @@ const (
 	unsupportedFieldSelectorFormat = "field label not supported: %s"
 	throttledMessage               = "the server has received too many requests and has asked the client to try again later"
 	notFoundMessage                = "the server could not find the requested resource"
+	apiPrefixParts                 = 2
+	apisPrefixParts                = 3
+	tailCollectionParts            = 1
+	tailClusterGetParts            = 2
+	tailNamespacedListParts        = 3
+	tailNamespacedGetParts         = 4
+	pathSegmentAPI                 = "api"
+	pathSegmentAPIs                = "apis"
+	pathSegmentNamespaces          = "namespaces"
 	reviewDecodeMessageFormat      = "the request body is not a SelfSubjectAccessReview: %v"
 	initialEventsEndValue          = "true"
 )
@@ -127,8 +165,8 @@ const (
 var listOptionsKind = schema.GroupKind{Group: metav1.GroupName, Kind: "ListOptions"}
 
 // reasonSelector parses a list's field selector the way the API server does
-// and admits the one form the fake serves: a single requirement on the
-// Events `reason` field with `=` or `==`. It returns the value and true for
+// and admits the form the fake serves on a field of the object: a single
+// requirement on the Events `reason` field with `=` or `==`. It returns the value and true for
 // that form, false for no selector, and an error for anything else.
 func reasonSelector(res *kind, selector string) (string, bool, error) {
 	if selector == "" {
@@ -146,12 +184,54 @@ func reasonSelector(res *kind, selector string) (string, bool, error) {
 	return reqs[0].Value, true, nil
 }
 
+// nameExclusion reports whether selector is the one form the fake serves on
+// the name: a single `metadata.name!=<value>` requirement. It returns the
+// value and true for that form, and false for anything else, an unparsable
+// selector included, which reasonSelector then refuses.
+func nameExclusion(selector string) (string, bool) {
+	if selector == "" {
+		return "", false
+	}
+	parsed, err := fields.ParseSelector(selector)
+	if err != nil {
+		return "", false
+	}
+	reqs := parsed.Requirements()
+	if len(reqs) != 1 || reqs[0].Field != fieldSelectorName || reqs[0].Operator != selection.NotEquals {
+		return "", false
+	}
+	return reqs[0].Value, true
+}
+
+// listFilter is what a list's field selector keeps: nil for no selector,
+// else the test an object must pass to be in a page, for the two forms the
+// fake serves. Any other selector is an error.
+func listFilter(res *kind, selector string) (func(runtime.Object) bool, error) {
+	if excluded, ok := nameExclusion(selector); ok {
+		return func(obj runtime.Object) bool {
+			accessor, err := meta.Accessor(obj)
+			if err != nil {
+				panic(err)
+			}
+			return accessor.GetName() != excluded
+		}, nil
+	}
+	want, selected, err := reasonSelector(res, selector)
+	if err != nil || !selected {
+		return nil, err
+	}
+	return func(obj runtime.Object) bool {
+		ev, ok := obj.(*corev1.Event)
+		return ok && ev.Reason == want
+	}, nil
+}
+
 // Options configures a fake cluster.
 type Options struct {
 	// Seed drives the generator; two servers with one seed hold the same
 	// objects. Give each cluster of a fleet its own.
 	Seed int64
-	// Sizes is how many Nodes, Pods and Events the cluster starts with.
+	// Sizes is how many objects of each served resource the cluster starts with.
 	Sizes Sizes
 	// OnBacklog, when set, is called with true as a request starts handing
 	// out a backlog (a list page's body, or a watch-list stream's initial
@@ -194,10 +274,10 @@ type Counts struct {
 	Connections int64
 }
 
-// Server is one fake cluster. Its embedded httptest.Server's URL is the API
-// server's address; Config returns it as a rest.Config.
-type Server struct {
-	*httptest.Server
+// Handler is a socketless fake Kubernetes API server implementing http.Handler,
+// so a multi-cluster router can serve thousands of
+// virtual clusters over one listener without opening a socket per cluster.
+type Handler struct {
 	gen       *Generator
 	onBacklog func(bool)
 	resources map[string]*kind
@@ -216,13 +296,25 @@ type Server struct {
 	// throttleLeft is how many more Event requests get a 429, with the
 	// Retry-After they carry.
 	throttleLeft      int
+	throttleEveryN    int64
+	throttleSeq       int64
 	retryAfterSeconds int
+	// everyNRetryAfterSeconds is ThrottleEveryN's Retry-After, kept apart
+	// from ThrottleFirst's so arming one leaves the other's value alone.
+	everyNRetryAfterSeconds int
 
 	requests, lists, watches, watchLists, throttled, expired atomic.Int64
 	watchListsRefused, connections                           atomic.Int64
 }
 
-// kind is one of the three served resources: its path, the generator for its
+// Server is one fake cluster. Its embedded httptest.Server's URL is the API
+// server's address; Config returns it as a rest.Config.
+type Server struct {
+	*httptest.Server
+	*Handler
+}
+
+// kind is one served resource: its path, the generator for its
 // i-th object, the versions it occupies and the typed list and bookmark
 // objects client-go decodes it into.
 type kind struct {
@@ -232,21 +324,25 @@ type kind struct {
 	// generated object is at base+i+1.
 	base  int64
 	count int
+	// namespaced reports whether this resource lives in a namespace.
+	namespaced bool
 	// live says whether the kind receives AddEvent objects.
 	live     bool
+	indexOf  func(name string) (int, bool)
 	generate func(i int) runtime.Object
 	newList  func(items []runtime.Object, lm metav1.ListMeta) runtime.Object
 	newEmpty func() runtime.Object
 }
 
 // stream is one open watch: the live objects waiting to be written to it and
-// whether Expire has ended it, both guarded by Server.mu; wake is signalled
+// whether Expire has ended it, both guarded by Handler.mu; wake is signalled
 // after either changes.
 type stream struct {
-	kind    *kind
-	pending []*corev1.Event
-	expired bool
-	wake    chan struct{}
+	kind      *kind
+	namespace string
+	pending   []*corev1.Event
+	expired   bool
+	wake      chan struct{}
 }
 
 // continueToken is what the fake puts in a list's continue field: the
@@ -257,10 +353,10 @@ type continueToken struct {
 	Start           int64 `json:"start"`
 }
 
-// Start runs a fake cluster of opts and returns it listening. Close stops it.
-func Start(opts Options) *Server {
+// NewHandler returns a socketless fake cluster handler configured by opts.
+func NewHandler(opts Options) *Handler {
 	gen := NewGenerator(opts.Seed, opts.Sizes)
-	s := &Server{
+	h := &Handler{
 		gen:                  gen,
 		onBacklog:            opts.OnBacklog,
 		watchListUnsupported: opts.WatchListUnsupported,
@@ -269,9 +365,10 @@ func Start(opts Options) *Server {
 		resources:            map[string]*kind{},
 	}
 	var base int64
-	for _, r := range []*kind{
+	kinds := []*kind{
 		{
 			path: nodesPath, gv: corev1.SchemeGroupVersion, count: opts.Sizes.Nodes,
+			namespaced: false, indexOf: gen.NodeIndex,
 			generate: func(i int) runtime.Object { return gen.Node(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &corev1.NodeList{ListMeta: lm, Items: make([]corev1.Node, len(items))}
@@ -284,6 +381,7 @@ func Start(opts Options) *Server {
 		},
 		{
 			path: podsPath, gv: corev1.SchemeGroupVersion, count: opts.Sizes.Pods,
+			namespaced: true, indexOf: gen.PodIndex,
 			generate: func(i int) runtime.Object { return gen.Pod(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &corev1.PodList{ListMeta: lm, Items: make([]corev1.Pod, len(items))}
@@ -295,7 +393,8 @@ func Start(opts Options) *Server {
 			newEmpty: func() runtime.Object { return &corev1.Pod{} },
 		},
 		{
-			path: eventsPath, gv: corev1.SchemeGroupVersion, count: opts.Sizes.Events, live: true,
+			path: eventsPath, gv: corev1.SchemeGroupVersion, count: opts.Sizes.Events,
+			namespaced: true, live: true,
 			generate: func(i int) runtime.Object { return gen.Event(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &corev1.EventList{ListMeta: lm, Items: make([]corev1.Event, len(items))}
@@ -306,19 +405,28 @@ func Start(opts Options) *Server {
 			},
 			newEmpty: func() runtime.Object { return &corev1.Event{} },
 		},
-	} {
+	}
+	kinds = append(kinds, extendedKinds(gen, opts.Sizes)...)
+	for _, r := range kinds {
 		r.base = base
 		base += int64(r.count)
-		s.resources[r.path] = r
+		h.resources[r.path] = r
 	}
-	s.rv = base
-	if s.rv < firstResourceVersion {
-		s.rv = firstResourceVersion
+	h.rv = base
+	if h.rv < firstResourceVersion {
+		h.rv = firstResourceVersion
 	}
-	s.Server = httptest.NewUnstartedServer(http.HandlerFunc(s.serveHTTP))
+	return h
+}
+
+// Start runs a fake cluster of opts and returns it listening. Close stops it.
+func Start(opts Options) *Server {
+	h := NewHandler(opts)
+	s := &Server{Handler: h}
+	s.Server = httptest.NewUnstartedServer(h)
 	s.Server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		if state == http.StateNew {
-			s.connections.Add(1)
+			h.connections.Add(1)
 		}
 	}
 	s.Server.Start()
@@ -358,7 +466,7 @@ func (s *Server) Config() *rest.Config {
 
 // Generator is the generator the server serves from, for a test that wants
 // to know what the i-th object is.
-func (s *Server) Generator() *Generator { return s.gen }
+func (s *Handler) Generator() *Generator { return s.gen }
 
 // Close ends every open watch and stops the server. httptest's Close waits
 // for the handlers, and a watch handler returns when its connection does, so
@@ -369,7 +477,7 @@ func (s *Server) Close() {
 }
 
 // Counts is what the server has been asked so far.
-func (s *Server) Counts() Counts {
+func (s *Handler) Counts() Counts {
 	return Counts{
 		Requests:   s.requests.Load(),
 		Lists:      s.lists.Load(),
@@ -385,7 +493,7 @@ func (s *Server) Counts() Counts {
 
 // ResourceVersion is the newest version the server holds, as a list would
 // report it.
-func (s *Server) ResourceVersion() string {
+func (s *Handler) ResourceVersion() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return strconv.FormatInt(s.rv, resourceVersionBase)
@@ -397,7 +505,7 @@ func (s *Server) ResourceVersion() string {
 // lands on the reflector's requests and not on the preflight's reviews, and
 // a client-go request without a body retries a 429 on its own after the
 // Retry-After, so a reflector sees the throttle as latency.
-func (s *Server) ThrottleFirst(k int, retryAfter time.Duration) {
+func (s *Handler) ThrottleFirst(k int, retryAfter time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.throttleLeft = k
@@ -407,9 +515,26 @@ func (s *Server) ThrottleFirst(k int, retryAfter time.Duration) {
 	}
 }
 
+// ThrottleEveryN answers every N-th resource read (when N > 0) with 429 and
+// Retry-After, for steady chaos fault injection. It counts a GET on a
+// registered kind that ThrottleFirst did not take: discovery, the access
+// review, a not-found path and any other method are in Counts.Requests and
+// not in this sequence. Pass 0 to disable; the sequence is not reset.
+func (s *Handler) ThrottleEveryN(n int64, retryAfter time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.throttleEveryN = n
+	if n > 0 {
+		s.everyNRetryAfterSeconds = int(math.Ceil(retryAfter.Seconds()))
+		if s.everyNRetryAfterSeconds < 1 {
+			s.everyNRetryAfterSeconds = 1
+		}
+	}
+}
+
 // AddEvent appends ev to the cluster at the next resource version and
 // delivers it to every open Event watch. It returns the version assigned.
-func (s *Server) AddEvent(ev corev1.Event) string {
+func (s *Handler) AddEvent(ev corev1.Event) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rv++
@@ -417,7 +542,7 @@ func (s *Server) AddEvent(ev corev1.Event) string {
 	stored := &ev
 	s.added = append(s.added, stored)
 	for st := range s.streams {
-		if st.kind.live {
+		if st.kind.live && (st.namespace == "" || st.namespace == ev.Namespace) {
 			st.pending = append(st.pending, stored)
 			st.signal()
 		}
@@ -431,7 +556,7 @@ func (s *Server) AddEvent(ev corev1.Event) string {
 // last saw included, is answered 410 too, and the client has to start again
 // from the newest state. That is the sequence a reflector sees when the API
 // server's watch cache drops its window.
-func (s *Server) Expire() {
+func (s *Handler) Expire() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rv++
@@ -449,15 +574,92 @@ func (st *stream) signal() {
 	}
 }
 
-func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+// parsedRoute is one matched Kubernetes API resource route:
+// {prefix}/[namespaces/{ns}/]{resource}[/{name}].
+type parsedRoute struct {
+	collectionPath string
+	namespace      string
+	hasNamespace   bool
+	resourceName   string
+	objectName     string
+}
+
+func parseResourcePath(path string) (parsedRoute, bool) {
+	trimmed := strings.Trim(path, "/")
+	if trimmed == "" {
+		return parsedRoute{}, false
+	}
+	parts := strings.Split(trimmed, "/")
+	var prefix string
+	var tail []string
+	switch {
+	case len(parts) > apiPrefixParts && parts[0] == pathSegmentAPI:
+		prefix = "/" + parts[0] + "/" + parts[1]
+		tail = parts[apiPrefixParts:]
+	case len(parts) > apisPrefixParts && parts[0] == pathSegmentAPIs:
+		prefix = "/" + parts[0] + "/" + parts[1] + "/" + parts[2]
+		tail = parts[apisPrefixParts:]
+	default:
+		return parsedRoute{}, false
+	}
+	switch len(tail) {
+	case tailCollectionParts:
+		return parsedRoute{
+			collectionPath: prefix + "/" + tail[0],
+			resourceName:   tail[0],
+		}, true
+	case tailClusterGetParts:
+		return parsedRoute{
+			collectionPath: prefix + "/" + tail[0],
+			resourceName:   tail[0],
+			objectName:     tail[1],
+		}, true
+	case tailNamespacedListParts:
+		// An empty namespace segment is no namespace, not every namespace.
+		if tail[0] != pathSegmentNamespaces || tail[1] == "" {
+			return parsedRoute{}, false
+		}
+		return parsedRoute{
+			collectionPath: prefix + "/" + tail[2],
+			namespace:      tail[1],
+			hasNamespace:   true,
+			resourceName:   tail[2],
+		}, true
+	case tailNamespacedGetParts:
+		// An empty namespace segment is no namespace, not every namespace.
+		if tail[0] != pathSegmentNamespaces || tail[1] == "" {
+			return parsedRoute{}, false
+		}
+		return parsedRoute{
+			collectionPath: prefix + "/" + tail[2],
+			namespace:      tail[1],
+			hasNamespace:   true,
+			resourceName:   tail[2],
+			objectName:     tail[3],
+		}, true
+	default:
+		return parsedRoute{}, false
+	}
+}
+
+// ServeHTTP serves one Kubernetes API request against this virtual cluster.
+func (s *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.requests.Add(1)
+	if s.serveDiscovery(w, r) {
+		return
+	}
 	format := negotiate(r.Header.Get(acceptHeader))
 	if r.URL.Path == selfSubjectAccessReviewPath {
 		s.serveAccessReview(format, w, r)
 		return
 	}
-	res, ok := s.resources[r.URL.Path]
+	route, ok := parseResourcePath(r.URL.Path)
 	if !ok {
+		format.writeStatus(w, &metav1.Status{Status: metav1.StatusFailure, Code: http.StatusNotFound, Reason: metav1.StatusReasonNotFound, Message: notFoundMessage})
+		return
+	}
+	res, exists := s.resources[route.collectionPath]
+	if !exists || (route.hasNamespace && !res.namespaced) || (!route.hasNamespace && route.objectName != "" && res.namespaced) {
 		format.writeStatus(w, &metav1.Status{Status: metav1.StatusFailure, Code: http.StatusNotFound, Reason: metav1.StatusReasonNotFound, Message: notFoundMessage})
 		return
 	}
@@ -465,27 +667,80 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		format.writeStatus(w, &apierrors.NewMethodNotSupported(schema.GroupResource{Resource: r.URL.Path}, r.Method).ErrStatus)
 		return
 	}
-	if res.live && s.takeThrottle(w, format) {
+	if s.takeThrottle(w, format, res.live) {
+		return
+	}
+	if route.objectName != "" {
+		s.serveGet(res, route.namespace, route.resourceName, route.objectName, format, w, r)
 		return
 	}
 	if r.URL.Query().Get(paramWatch) == paramTrue {
-		s.serveWatch(res, format, w, r)
+		s.serveWatch(res, route.namespace, format, w, r)
 		return
 	}
-	s.serveList(res, format, w, r)
+	s.serveList(res, route.namespace, format, w, r)
+}
+
+// serveGet handles single-object GETs for both cluster-scoped and namespaced
+// resources, honouring each kind's name decoder and Accept: PartialObjectMetadata.
+func (s *Handler) serveGet(res *kind, ns, resourceName, objName string, format wireFormat, w http.ResponseWriter, r *http.Request) {
+	if res.indexOf != nil {
+		if idx, ok := res.indexOf(objName); ok && idx >= 0 && idx < res.count {
+			obj := res.generate(idx)
+			if acc, err := meta.Accessor(obj); err == nil && acc.GetName() == objName && (!res.namespaced || acc.GetNamespace() == ns) {
+				acc.SetResourceVersion(strconv.FormatInt(res.base+int64(idx)+1, resourceVersionBase))
+				if wantsPartialMetadata(r.Header.Get(acceptHeader)) {
+					_ = writePartialMetadata(w, obj)
+					return
+				}
+				_ = format.writeObject(w, http.StatusOK, res.gv, obj)
+				return
+			}
+		}
+	}
+	if res.live {
+		s.mu.Lock()
+		var found *corev1.Event
+		for i := len(s.added) - 1; i >= 0; i-- {
+			ev := s.added[i]
+			if ev.Name == objName && ev.Namespace == ns {
+				found = ev.DeepCopy()
+				break
+			}
+		}
+		s.mu.Unlock()
+		if found != nil {
+			if wantsPartialMetadata(r.Header.Get(acceptHeader)) {
+				_ = writePartialMetadata(w, found)
+				return
+			}
+			_ = format.writeObject(w, http.StatusOK, res.gv, found)
+			return
+		}
+	}
+	format.writeStatus(w, &apierrors.NewNotFound(schema.GroupResource{Group: res.gv.Group, Resource: resourceName}, objName).ErrStatus)
 }
 
 // takeThrottle answers the request 429 and reports true while a throttle is
 // armed.
-func (s *Server) takeThrottle(w http.ResponseWriter, format wireFormat) bool {
+func (s *Handler) takeThrottle(w http.ResponseWriter, format wireFormat, isLive bool) bool {
 	s.mu.Lock()
-	if s.throttleLeft <= 0 {
-		s.mu.Unlock()
+	var fire bool
+	seconds := s.retryAfterSeconds
+	if isLive && s.throttleLeft > 0 {
+		s.throttleLeft--
+		fire = true
+	} else if s.throttleEveryN > 0 {
+		s.throttleSeq++
+		if s.throttleSeq%s.throttleEveryN == 0 {
+			fire = true
+			seconds = s.everyNRetryAfterSeconds
+		}
+	}
+	s.mu.Unlock()
+	if !fire {
 		return false
 	}
-	s.throttleLeft--
-	seconds := s.retryAfterSeconds
-	s.mu.Unlock()
 	s.throttled.Add(1)
 	w.Header().Set(retryAfterHeader, strconv.Itoa(seconds))
 	format.writeStatus(w, &apierrors.NewTooManyRequests(throttledMessage, seconds).ErrStatus)
@@ -495,7 +750,7 @@ func (s *Server) takeThrottle(w http.ResponseWriter, format wireFormat) bool {
 // serveAccessReview allows every SelfSubjectAccessReview, echoing the review
 // it was sent with status.allowed set, as a cluster whose identity holds the
 // permission does.
-func (s *Server) serveAccessReview(format wireFormat, w http.ResponseWriter, r *http.Request) {
+func (s *Handler) serveAccessReview(format wireFormat, w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		format.writeStatus(w, &apierrors.NewMethodNotSupported(schema.GroupResource{Group: authorizationv1.GroupName, Resource: r.URL.Path}, r.Method).ErrStatus)
 		return
@@ -536,7 +791,7 @@ func parseResourceVersion(raw string) (int64, error) {
 
 // expiredStatus is the 410 the API server returns for a version below its
 // compaction floor, counted.
-func (s *Server) expiredStatus(requested, floor int64) *metav1.Status {
+func (s *Handler) expiredStatus(requested, floor int64) *metav1.Status {
 	s.expired.Add(1)
 	return &apierrors.NewResourceExpired(fmt.Sprintf(expiredMessageFormat, requested, floor)).ErrStatus
 }
@@ -551,7 +806,7 @@ type snapshot struct {
 }
 
 // snapshotLocked takes the state at version for res. Caller holds s.mu.
-func (s *Server) snapshotLocked(res *kind, version int64) snapshot {
+func (s *Handler) snapshotLocked(res *kind, version int64) snapshot {
 	snap := snapshot{version: version}
 	snap.generated = version - res.base
 	if snap.generated < 0 {
@@ -589,7 +844,7 @@ func (snap snapshot) object(res *kind, j int64) runtime.Object {
 	return snap.added[j-snap.generated].DeepCopy()
 }
 
-func (s *Server) serveList(res *kind, format wireFormat, w http.ResponseWriter, r *http.Request) {
+func (s *Handler) serveList(res *kind, ns string, format wireFormat, w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	var limit int64
 	if raw := q.Get(paramLimit); raw != "" {
@@ -646,7 +901,7 @@ func (s *Server) serveList(res *kind, format wireFormat, w http.ResponseWriter, 
 	}
 
 	selector := q.Get(paramFieldSelector)
-	want, selected, err := reasonSelector(res, selector)
+	keep, err := listFilter(res, selector)
 	if err != nil {
 		// Refused before the count, as every other refusal is: Counts.Lists
 		// is the pages served.
@@ -657,7 +912,7 @@ func (s *Server) serveList(res *kind, format wireFormat, w http.ResponseWriter, 
 	s.lists.Add(1)
 	lm := metav1.ListMeta{ResourceVersion: strconv.FormatInt(snap.version, resourceVersionBase)}
 	var items []runtime.Object
-	if selected {
+	if keep != nil || ns != "" {
 		// The page walks the snapshot from the token's start and keeps the
 		// matches, up to the limit; the next token starts after the last
 		// object examined, and a walk that reaches the end without filling
@@ -666,9 +921,15 @@ func (s *Server) serveList(res *kind, format wireFormat, w http.ResponseWriter, 
 		next := snap.total()
 		for j := start; j < snap.total(); j++ {
 			obj := snap.object(res, j)
-			if ev, ok := obj.(*corev1.Event); ok && ev.Reason == want {
-				items = append(items, obj)
+			if ns != "" {
+				if acc, err := meta.Accessor(obj); err != nil || acc.GetNamespace() != ns {
+					continue
+				}
 			}
+			if keep != nil && !keep(obj) {
+				continue
+			}
+			items = append(items, obj)
 			if limit > 0 && int64(len(items)) == limit {
 				next = j + 1
 				break
@@ -694,10 +955,14 @@ func (s *Server) serveList(res *kind, format wireFormat, w http.ResponseWriter, 
 	}
 	s.backlog(true)
 	defer s.backlog(false)
+	if wantsPartialMetadataList(r.Header.Get(acceptHeader)) {
+		_ = writePartialMetadataList(w, items, lm)
+		return
+	}
 	_ = format.writeObject(w, http.StatusOK, res.gv, res.newList(items, lm))
 }
 
-func (s *Server) backlog(inFlight bool) {
+func (s *Handler) backlog(inFlight bool) {
 	if s.onBacklog != nil {
 		s.onBacklog(inFlight)
 	}
@@ -732,7 +997,7 @@ func decodeContinue(token string) (continueToken, error) {
 // goes on with whatever is added, until the client leaves, the timeout
 // passes or Expire ends it. From a resource version, it begins with the
 // Events added since that version.
-func (s *Server) serveWatch(res *kind, format wireFormat, w http.ResponseWriter, r *http.Request) {
+func (s *Handler) serveWatch(res *kind, ns string, format wireFormat, w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	requested, err := parseResourceVersion(q.Get(paramResourceVersion))
 	if err != nil {
@@ -775,7 +1040,7 @@ func (s *Server) serveWatch(res *kind, format wireFormat, w http.ResponseWriter,
 	}
 	initial := sendInitial || requested == 0
 	snap := s.snapshotLocked(res, s.rv)
-	st := &stream{kind: res, wake: make(chan struct{}, 1)}
+	st := &stream{kind: res, namespace: ns, wake: make(chan struct{}, 1)}
 	if !initial && res.live {
 		// Catch up: everything added after the requested version is the
 		// stream's first content, then what arrives from here on. Added
@@ -783,6 +1048,9 @@ func (s *Server) serveWatch(res *kind, format wireFormat, w http.ResponseWriter,
 		// has nothing to catch up on and begins with what arrives, as the
 		// snapshot and AddEvent keep Events off those streams too.
 		for _, ev := range s.added {
+			if ns != "" && ev.Namespace != ns {
+				continue
+			}
 			if rv, _ := strconv.ParseInt(ev.ResourceVersion, resourceVersionBase, resourceVersionBits); rv > requested {
 				st.pending = append(st.pending, ev)
 			}
@@ -802,7 +1070,13 @@ func (s *Server) serveWatch(res *kind, format wireFormat, w http.ResponseWriter,
 	if initial {
 		s.backlog(true)
 		for j := int64(0); j < snap.total(); j++ {
-			if err := ww.send(watch.Added, snap.object(res, j)); err != nil {
+			obj := snap.object(res, j)
+			if ns != "" {
+				if acc, err := meta.Accessor(obj); err != nil || acc.GetNamespace() != ns {
+					continue
+				}
+			}
+			if err := ww.send(watch.Added, obj); err != nil {
 				s.backlog(false)
 				return
 			}

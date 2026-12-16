@@ -1173,3 +1173,25 @@ func TestAParkedAgentLeavesTheProfileNamespacesJobsAndTemplates(t *testing.T) {
 		t.Error("the parked agent deleted the active agent's Jobs Role")
 	}
 }
+
+// A parked agent's pass still sets SinglePlatformAgent from the pass's read
+// of the cluster's agents, so its status names the active agent among its
+// peers rather than keeping whatever it said before the park.
+func TestAParkedAgentsStatusNamesItsPeers(t *testing.T) {
+	older, newer := parkPair("b-agent")
+	r, cl := newSplitReconciler(t, newer, older, shellSandboxKeysSecret(older))
+	if _, err := reconcileAgent(t, r, newer); err != nil {
+		t.Fatalf("a park is a status, not an error: %v", err)
+	}
+	if ready := readyOf(t, cl, newer); ready == nil || ready.Reason != reasonAnotherPlatformAgent {
+		t.Fatalf("Ready = %+v, want the park", ready)
+	}
+	got := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(newer), got); err != nil {
+		t.Fatal(err)
+	}
+	c := meta.FindStatusCondition(got.Status.Conditions, singlePlatformAgentConditionType)
+	if c == nil || c.Status != metav1.ConditionFalse || !strings.Contains(c.Message, older.Name) {
+		t.Fatalf("SinglePlatformAgent on the parked agent = %+v, want False naming %s", c, older.Name)
+	}
+}
