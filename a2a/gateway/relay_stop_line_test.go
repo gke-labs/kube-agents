@@ -11,6 +11,12 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
+// retryFailedClosingEdits fails the initial Stop press's closing edit
+// (closeLineOnPress) and the dropped late progress event's closing edit
+// (dropCanceledWrite) so ActiveTask.LineClosed stays false for the retry press
+// in TestAPressRetriesAFailedCloseAndClosesThePressedLine.
+const retryFailedClosingEdits = 2
+
 // A task's live message carries OutMessage.Stop from the placeholder through
 // every live edit, text or laid out, and the terminal edit arrives without
 // it: a backend that draws a Stop control draws it while the task runs and
@@ -354,9 +360,11 @@ func TestAStalePressOnAKnownTaskKeepsOrRestoresItsTerminalLine(t *testing.T) {
 }
 
 // A press whose closing edit failed leaves the line with its button and the
-// task detached; the next press retries the close, and the relay's progress
-// edits of a detached task carry no Stop meanwhile. A press whose message is
-// not the task's own line (a delegating parent's) closes that message too.
+// task detached; late progress on the canceled task is dropped without
+// rendering progress or re-attaching Stop (and if its closing edit fails too,
+// the line stays open), and the next press retries the close. A press whose
+// message is not the task's own line (a delegating parent's) closes that
+// message too.
 func TestAPressRetriesAFailedCloseAndClosesThePressedLine(t *testing.T) {
 	t.Parallel()
 	r := startGchatRig(t, []string{"user@example.com"}, false)
@@ -373,22 +381,33 @@ func TestAPressRetriesAFailedCloseAndClosesThePressedLine(t *testing.T) {
 	})
 	line := r.adapter.stopLinesCopy()[0].MessageID
 	r.adapter.mu.Lock()
-	r.adapter.failEdits = 1
+	r.adapter.failEdits = retryFailedClosingEdits
 	r.adapter.mu.Unlock()
 	press := func(message, when string) {
 		r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "user@example.com",
 			MessageID: message + "#" + when, Intent: IntentCancel, TaskID: origin.TaskID, Click: true}
 	}
 	press(line, "t1")
-	waitForRecord(t, r, conv, "the detached task", func(rec *SessionRecord) bool {
+	first := waitForRecord(t, r, conv, "the detached task", func(rec *SessionRecord) bool {
 		return rec.ActiveTask != nil && rec.ActiveTask.Detached && !rec.ActiveTask.LineClosed
 	})
+	firstRef, ok := first.TaskRefFor(origin.TaskID)
+	if !ok {
+		t.Fatalf("missing task ref for %s in %+v", origin.TaskID, first)
+	}
+	edits := len(r.adapter.editTexts())
 	stops := len(r.adapter.stopLinesCopy())
 	publishArtifactUpdate(t, r, origin, lib.ArtifactProgress, []lib.Part{{Kind: "text", Text: "still going"}}, false, false)
-	waitFor(t, "the progress edit without Stop", func() bool {
-		texts := r.adapter.editTexts()
-		return len(texts) > 0 && strings.Contains(texts[len(texts)-1], "working")
+	afterProgress := waitForRecord(t, r, conv, "the dropped progress event relayed", func(rec *SessionRecord) bool {
+		ref, ok := rec.TaskRefFor(origin.TaskID)
+		return ok && len(ref.RelayedSeqs) > len(firstRef.RelayedSeqs)
 	})
+	if afterProgress.ActiveTask == nil || afterProgress.ActiveTask.LineClosed {
+		t.Fatalf("active task after failed progress drop = %+v; want open line", afterProgress.ActiveTask)
+	}
+	if got := r.adapter.editTexts(); len(got) != edits {
+		t.Fatalf("edits after dropped progress = %q; want unchanged (%d)", got, edits)
+	}
 	if len(r.adapter.stopLinesCopy()) != stops {
 		t.Fatalf("a detached task's progress edit carried Stop: %+v", r.adapter.stopLinesCopy()[stops:])
 	}
