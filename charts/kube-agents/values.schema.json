@@ -1840,6 +1840,15 @@
                   "minimum": 0,
                   "maximum": 100
                 },
+                "triage": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "watcherSubmit": {
+                      "type": "boolean"
+                    }
+                  }
+                },
                 "admission": {
                   "type": "object",
                   "additionalProperties": false,

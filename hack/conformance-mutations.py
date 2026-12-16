@@ -9955,6 +9955,55 @@ Mutation(
         "test_A3_every_gitlab_text_write_is_covered",
         "add a verb that edits a note, posting the caller's text as written",
     ),
+    Mutation(
+        "A3-triage-profile-renders-without-the-switch",
+        "charts/kube-agents/templates/profiles.yaml",
+        ('{{- if and .Values.platformAgent.enabled (eq ($triageTuning.watcherSubmit | toString) "true") }}',
+         "{{- if .Values.platformAgent.enabled }}"),
+        "test_A3_the_triage_profile_renders_only_with_the_watchers_switch",
+        "ship the triage profile on every install, since nothing submits to it "
+        "until the watchers do",
+    ),
+    Mutation(
+        "A3-triage-profile-forks-the-persona",
+        "charts/kube-agents/templates/profiles.yaml",
+        ('"repository" $cluster.persona.image.repository "tag" $cluster.persona.image.tag "name" "persona-cluster"',
+         '"repository" "ghcr.io/gke-labs/kube-agents/persona-triage" "tag" $cluster.persona.image.tag "name" "persona-triage"'),
+        "test_A3_the_triage_profile_runs_the_cluster_persona_with_its_parameters",
+        "give the triage profile a persona image of its own",
+    ),
+    Mutation(
+        "A3-triage-profile-takes-the-read-tier",
+        "charts/kube-agents/templates/profiles.yaml",
+        ("  allowedTiers:\n    - unattended\n  parameters:\n",
+         "  allowedTiers:\n    - read\n    - unattended\n  parameters:\n"),
+        "test_A3_the_triage_profile_takes_only_the_unattended_tier_whose_rules_read",
+        "let a person ask the triage profile for a triage too",
+    ),
+    Mutation(
+        "A3-unattended-tier-rules-patch",
+        "charts/kube-agents/files/builtin-tier-read-rules.yaml",
+        ("    verbs: [get, list, watch]\n", "    verbs: [get, list, watch, patch]\n"),
+        "test_A3_the_triage_profile_takes_only_the_unattended_tier_whose_rules_read",
+        "let the built-in tiers patch the core resources a triage most often "
+        "finds wrong",
+    ),
+    Mutation(
+        "A3-triage-gate-removed",
+        "a2a/gateway/trigger_ingress.go",
+        ("\tif s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {\n",
+         "\tif false && s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {\n"),
+        "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
+        "leave the triage profile to its card's tiers, as every other profile is",
+    ),
+    Mutation(
+        "A3-triage-triggers-take-an-alert-route",
+        "a2a/gateway/trigger_ingress.go",
+        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift"}',
+         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
+        "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
+        "let an alert route's triage run on the triage profile as well",
+    ),
 ]
 
 

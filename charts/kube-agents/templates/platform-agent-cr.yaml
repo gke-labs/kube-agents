@@ -275,7 +275,7 @@ spec:
       dropped (kube-agents.resourcesOverrideQuantities). */}}
     {{- include "kube-agents.sessionResourcesCheck" (dict "resources" $tuning.sessionResources "prefix" "platformAgent.harness.tuning.sessionResources") }}
     {{- $sessionQuantities := include "kube-agents.resourcesOverrideQuantities" $tuning.sessionResources | fromJson }}
-    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") (hasKey $tuning "runClaims") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission }}
+    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") (hasKey $tuning "runClaims") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission $tuning.triage }}
     tuning:
       {{- if hasKey $tuning "maxInProgress" }}
       maxInProgress: {{ $tuning.maxInProgress }}
@@ -425,6 +425,19 @@ spec:
       {{- end }}
       profiles:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- /*
+        The watchers' own triage submissions (spec.harness.tuning.triage.watcherSubmit).
+        The same value renders the triage AgentProfile (templates/profiles.yaml), so
+        the profile and the principal that submits to it come and go together. A CRD
+        that predates the field prunes it on write, as for the idle times above.
+      */}}
+      {{- with $tuning.triage }}
+      {{- if hasKey . "watcherSubmit" }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.harness.tuning.triage.watcherSubmit" "path" (list "harness" "tuning" "triage") "field" "watcherSubmit") }}
+      triage:
+        watcherSubmit: {{ .watcherSubmit | toString | eq "true" }}
+      {{- end }}
       {{- end }}
       {{- with $tuning.admission }}
       {{- $defaultBudgetMiB := 4096 -}}

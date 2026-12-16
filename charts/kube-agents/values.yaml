@@ -1656,6 +1656,16 @@ platformAgent:
       # server and three, keeping its data; one to three freezes writes for its
       # window.
       # busReplicas: 3
+      # triage.watcherSubmit (spec.harness.tuning.triage.watcherSubmit; default
+      # off) gives the event watcher and the drift detector a bus principal of
+      # their own that may submit their triage runs to the A2A gateway, and
+      # renders the triage AgentProfile those runs go to: the cluster profile's
+      # persona and images (profiles.cluster), the unattended tier only, and
+      # taking runs from those two watchers alone. The watchers in this release
+      # don't submit yet. Against a PlatformAgent CRD that predates the field
+      # the chart fails; apply crds/ first (upgrade.sh does).
+      # triage:
+      #   watcherSubmit: true
       # admission is the memory admission the kanban dispatcher applies to its
       # own workers, board-wide: past the budget it refuses a card rather than
       # spawn a worker, blocking the card with kind "capacity" and telling its

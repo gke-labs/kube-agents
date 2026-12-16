@@ -11463,5 +11463,96 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
         self.assertNotIn("Tier", body)
 
 
+
+class A3TheTriageProfileIsReadOnlyAndTakesOnlyTheWatchersRuns(unittest.TestCase):
+    """The triage AgentProfile, where the event watcher's and the drift
+    detector's own triage runs go. The chart renders it only with
+    platformAgent.harness.tuning.triage.watcherSubmit, the value that also turns
+    on the watchers' bus principal. It runs the cluster persona, at the
+    unattended tier alone, whose built-in rules read and never write; and the
+    gateway's trigger ingress takes a run on it only from the watchers' two
+    triggers, the kinds the operator admits for them."""
+
+    SWITCH_ON = "platformAgent.harness.tuning.triage.watcherSubmit=true"
+    SWITCH_OFF = "platformAgent.harness.tuning.triage.watcherSubmit=false"
+    CLUSTER_ON = "profiles.cluster.enabled=true"
+    TIER_API = "kubeagents.x-k8s.io/v1alpha1/Tier"
+    TIER_IDENTITY_ON = "platformAgent.security.tierIdentity=Enabled"
+    READ_VERBS = {"get", "list", "watch"}
+
+    @staticmethod
+    def _profiles(documents: tuple[dict, ...]) -> dict[str, dict]:
+        return {d["metadata"]["name"]: d for d in h.objects_of_kind(documents, "AgentProfile")}
+
+    def test_A3_the_triage_profile_renders_only_with_the_watchers_switch(self) -> None:
+        for sets in ((), (self.SWITCH_OFF,), (self.CLUSTER_ON,), (self.CLUSTER_ON, self.SWITCH_OFF)):
+            with self.subTest(sets=sets):
+                self.assertNotIn("triage", self._profiles(h.helm_rendered(*sets)), "the triage profile renders with the switch off")
+        documents = h.helm_rendered(self.SWITCH_ON)
+        self.assertIn("triage", self._profiles(documents), "the switch on renders no triage profile")
+        (agent,) = h.objects_of_kind(documents, "PlatformAgent")
+        triage = (((agent.get("spec") or {}).get("harness") or {}).get("tuning") or {}).get("triage")
+        self.assertEqual(triage, {"watcherSubmit": True}, "the profile renders without the switch it goes with on the PlatformAgent")
+
+    def test_A3_the_triage_profile_runs_the_cluster_persona_with_its_parameters(self) -> None:
+        mirror = "profiles.cluster.persona.image.repository=registry.example/mirror/persona-cluster"
+        for sets in ((self.SWITCH_ON, self.CLUSTER_ON), (self.SWITCH_ON, self.CLUSTER_ON, mirror)):
+            with self.subTest(sets=sets):
+                profiles = self._profiles(h.helm_rendered(*sets))
+                triage, cluster = profiles["triage"]["spec"], profiles["cluster"]["spec"]
+                self.assertEqual(triage["persona"], cluster["persona"], "the triage profile runs a persona other than the cluster profile's")
+                for key in ("image", "model", "maxTurns"):
+                    self.assertEqual(triage["harness"][key], cluster["harness"][key], f"the triage profile's harness {key} is not the cluster profile's")
+        persona = yaml.safe_load(h.text("cluster_persona"))
+        want = [{"name": p["name"], "required": bool(p.get("required", False))} for p in persona["parameters"]]
+        triage = self._profiles(h.helm_rendered(self.SWITCH_ON))["triage"]["spec"]
+        self.assertEqual(triage.get("parameters"), want, "the triage profile's parameters are not the cluster persona's")
+
+    def test_A3_the_triage_profile_takes_only_the_unattended_tier_whose_rules_read(self) -> None:
+        # A cluster profile set to more tiers changes nothing here: the
+        # triage profile's tier is no value.
+        widened = ("profiles.cluster.allowedTiers={read,unattended}",)
+        for sets in ((self.SWITCH_ON,), (self.SWITCH_ON, self.CLUSTER_ON) + widened):
+            with self.subTest(sets=sets):
+                spec = self._profiles(h.helm_rendered(*sets))["triage"]["spec"]
+                self.assertEqual(spec.get("allowedTiers"), ["unattended"], "the triage profile lists a tier other than unattended")
+                for field in ("yieldToPinned", "delegates", "clusterRef", "scripts", "scriptsOnly", "repositoryReads", "targetShape"):
+                    self.assertFalse(spec.get(field), f"the triage profile sets {field}")
+        documents = h.helm_rendered(self.SWITCH_ON, self.TIER_IDENTITY_ON, api_versions=(self.TIER_API,))
+        tiers = {d["metadata"]["name"]: d["spec"] for d in h.objects_of_kind(documents, "Tier")}
+        self.assertIn("unattended", tiers, "the chart rendered no unattended Tier")
+        unattended = tiers["unattended"]
+        self.assertEqual(unattended.get("mode"), "unattended")
+        self.assertEqual(unattended.get("writeMode"), "propose")
+        rules = ((unattended.get("permissions") or {}).get("kubernetes") or {}).get("rules") or []
+        self.assertTrue(rules, "the unattended Tier carries no rules with the tier identity on, so this reads nothing")
+        for rule in rules:
+            verbs = set(rule.get("verbs") or [])
+            self.assertTrue(verbs and verbs <= self.READ_VERBS, f"the unattended Tier grants {sorted(verbs - self.READ_VERBS)} on {rule.get('resources')}")
+            self.assertNotIn("*", rule.get("resources") or [], f"the unattended Tier grants every resource of {rule.get('apiGroups')}")
+
+    def test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers(self) -> None:
+        gateway = h.text("a2a_trigger_grant")
+        name = re.search(r'^\ttriageProfileName = "([^"]+)"$', gateway, re.M)
+        self.assertIsNotNone(name, "the gateway names no triage profile")
+        self.assertEqual(name.group(1), "triage")
+        self.assertIn(name.group(1), self._profiles(h.helm_rendered(self.SWITCH_ON)), "the gateway's triage profile is not the one the chart renders")
+        listed = re.search(r"^var triageProfileTriggers = \[\]string\{([^}]*)\}$", gateway, re.M)
+        self.assertIsNotNone(listed, "the gateway lists no triage triggers")
+        operator = h.text("operator_triage_watchers")
+        const = {k: v for k, v in re.findall(r'^\t(triage\w+(?:Source|Kind))\s+= "([^"]+)"$', operator, re.M)}
+        admitted = {
+            const["triageEventWatcherSource"] + "/" + const["triageEventWatcherKind"],
+            const["triageDriftDetectorSource"] + "/" + const["triageDriftDetectorKind"],
+        }
+        self.assertEqual(set(re.findall(r'"([^"]+)"', listed.group(1))), admitted,
+                         "the triage profile's triggers are not the event kinds the operator admits for the watchers")
+        body = h.go_function_body(gateway, "handleTriggerSubmit")
+        gate = "if s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {"
+        self.assertIn(gate, body, "the trigger ingress no longer holds the triage profile to its triggers")
+        refused = body[body.index(gate):].split("\n", 2)[1]
+        self.assertIn("return g.triggerRefused(", refused, "the triage gate does not refuse")
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

@@ -641,8 +641,18 @@ SOURCES: dict[str, Source] = {
     "a2a_trigger_grant": Source(
         "a2a/gateway/trigger_ingress.go",
         ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant(", "func triggerScript(",
-         "func (g *Gateway) publishTriggerRun("),
+         "func (g *Gateway) publishTriggerRun(", "var triageProfileTriggers = ", "triageProfileName = "),
     ),
+    # The watchers' own trigger principal and the event kinds the operator
+    # admits for them: the triage profile takes runs from those two alone.
+    "operator_triage_watchers": Source(
+        "k8s-operator/internal/controller/platformagent_triage_watchers.go",
+        ("triageEventWatcherSource  = ", "triageDriftDetectorSource = ", "triageEventWatcherKind    = ",
+         "triageDriftDetectorKind   = ", "func triageWatchersGatewayEnv("),
+    ),
+    # The cluster persona, which the cluster and triage profiles both run:
+    # its parameters are the ones each profile declares.
+    "cluster_persona": Source("agents/cluster/persona/persona.yaml", ("parameters:",)),
     "a2a_plain_root": Source(
         "a2a/gateway/authority.go",
         ("func (g *Gateway) mintCapability(", "func (a Authority) Attribution("),
@@ -1430,8 +1440,11 @@ def helm_documents(name: str) -> tuple[dict, ...]:
 
 
 @functools.lru_cache(maxsize=None)
-def helm_rendered(*sets: str) -> tuple[dict, ...]:
+def helm_rendered(*sets: str, api_versions: tuple[str, ...] = ()) -> tuple[dict, ...]:
     """Every object `helm template` renders for the chart, with `sets` as extra `--set` values.
+
+    `api_versions` are passed as `--api-versions`, for a template gated on
+    the API server serving a kind (the Tiers are).
 
     The rendered form, where the text reader above cannot see: a Role rendered
     once per namespace from a `range`, or rules that come through an `include`.
@@ -1441,6 +1454,8 @@ def helm_rendered(*sets: str) -> tuple[dict, ...]:
     command = ["helm", "template", HELM_RELEASE_NAME, str(REPO_ROOT / HELM_CHART_DIR), "-n", HELM_RENDER_NAMESPACE]
     for value in (*HELM_REQUIRED_SETS, *sets):
         command += ["--set", value]
+    for version in api_versions:
+        command += ["--api-versions", version]
     proc = subprocess.run(command, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise AssertionError(f"helm template failed ({proc.returncode}): {proc.stderr.strip()}")

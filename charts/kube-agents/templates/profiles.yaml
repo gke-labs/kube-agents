@@ -106,6 +106,76 @@ spec:
     {{- toYaml $cluster.resources | nindent 4 }}
 {{- end }}
 {{- /*
+The triage profile: where the event watcher's and the drift detector's own
+triage runs go. Rendered by the switch that gives the watchers their bus
+principal, platformAgent.harness.tuning.triage.watcherSubmit (the PlatformAgent's
+spec.harness.tuning.triage.watcherSubmit, rendered by platform-agent-cr.yaml),
+and by nothing else: not profiles.cluster.enabled, and no value of its own.
+
+It is the cluster profile run another way. Its persona, worker image, model, turn
+cap, lifetime, concurrency and resources are profiles.cluster's, so the content
+is never forked, and its parameters are that persona's own, as the cluster
+profile's are. What differs is fixed here and is no value:
+
+  - allowedTiers is unattended alone. No person's tier reaches it, and a child
+    of an unattended run (minted at read) is refused by its card.
+  - No yieldToPinned: a profile pinned to the cluster would take the run, and the
+    gateway refuses a trigger whose target routes to another profile.
+  - The gateway's trigger ingress takes a run on it only from the event-watcher
+    and drift-detector sources, each with its own kind
+    (triageProfileTriggers in a2a/gateway/trigger_ingress.go); a schedule or
+    any other event source naming it is refused.
+
+Its tier is the built-in unattended Tier (tiers.yaml), whose cluster rules are
+the read rules; it is no built-in schedule's profile, so no unattended-write
+opt-in can name it, and an event trigger carries no write permit
+(a2a/taskcred, unattendedWriteTrigger).
+*/}}
+{{- $triageTuning := ((((.Values.platformAgent | default dict).harness | default dict).tuning | default dict).triage | default dict) }}
+{{- if and .Values.platformAgent.enabled (eq ($triageTuning.watcherSubmit | toString) "true") }}
+{{- $cluster := required "platformAgent.harness.tuning.triage.watcherSubmit renders the triage profile from profiles.cluster, which these values don't carry" (.Values.profiles | default dict).cluster -}}
+{{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" $cluster.persona.image.repository "tag" $cluster.persona.image.tag "name" "persona-cluster") | fromJson -}}
+{{- $workerImage := include "kube-agents.profileImage" (dict "root" . "repository" $cluster.harness.image.repository "tag" $cluster.harness.image.tag "name" "a2a-worker") | fromJson }}
+---
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: {{ "triage" | quote }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" . | nindent 4 }}
+  annotations:
+    kubeagents.x-k8s.io/image-pin: {{ include "kube-agents.profileImagePin" (dict "images" (dict "persona" $personaImage "worker" $workerImage)) | quote }}
+spec:
+  description: >-
+    Triage of one alert on one GKE cluster, started by the install's event
+    watcher or drift detector with no person in the loop: reads the cluster's
+    live state and returns a grounded root cause analysis. Read-only on that
+    cluster; takes no task from a person, a schedule or another agent.
+  persona:
+    image: {{ $personaImage.ref | quote }}
+  harness:
+    image: {{ $workerImage.ref | quote }}
+    model: {{ $cluster.harness.model | quote }}
+    maxTurns: {{ $cluster.harness.maxTurns }}
+  identity: {}
+  allowedTiers:
+    - unattended
+  parameters:
+    - name: project
+      required: true
+    - name: cluster
+      required: true
+    - name: location
+      required: true
+  lifecycle:
+    activeDeadlineSeconds: {{ $cluster.lifecycle.activeDeadlineSeconds }}
+    ttlSecondsAfterFinished: {{ $cluster.lifecycle.ttlSecondsAfterFinished }}
+  concurrency: {{ $cluster.concurrency }}
+  resources:
+    {{- toYaml $cluster.resources | nindent 4 }}
+{{- end }}
+{{- /*
 The fleet-audit profile (#5623, #5620): the parent of the install's fleet-wide
 scheduled audits and of onboarding's first inventory. Its persona is
 agents/fleet-audit/persona, published as the persona-fleet-audit image; its
@@ -452,7 +522,7 @@ resources:
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.custom }}
 {{- $root := . -}}
-{{- $reserved := list "tse" "cluster" "fleet-audit" "helpers" "helpers-cluster" "project-planner" "platform" "session" -}}
+{{- $reserved := list "tse" "cluster" "fleet-audit" "helpers" "helpers-cluster" "project-planner" "triage" "platform" "session" -}}
 {{- $defaultTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString -}}
 {{- $seen := dict -}}
 {{- range $entry := .Values.profiles.custom }}

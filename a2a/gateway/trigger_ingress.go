@@ -78,7 +78,22 @@ const (
 	// triggerTaskIDHex is the hex width of a task id derived from an
 	// idempotency key, the width lib.NewTaskID mints.
 	triggerTaskIDHex = 16
+
+	// triageProfileName is the AgentProfile the event watcher's and the
+	// drift detector's own triage runs go to: rendered by the chart only
+	// with spec.harness.tuning.triage.watcherSubmit on
+	// (charts/kube-agents/templates/profiles.yaml), and a name the chart
+	// refuses for an install's own profile.
+	triageProfileName = "triage"
 )
+
+// triageProfileTriggers are the only triggers a run on triageProfileName is
+// taken from: each watcher's source with its own kind, as the operator
+// admits them (A2A_TRIGGER_EVENT_KINDS, platformagent_triage_watchers.go).
+// An AgentProfile has no field that says which triggers it takes, so this is
+// the one profile the ingress holds to a list: a schedule, an alert route or
+// any other event source naming it is refused, whatever its card's tiers say.
+var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift"}
 
 // startTriggerIngress subscribes the elected gateway to every source's
 // submission subject, retrying a failed subscribe as the directory does, for
@@ -280,6 +295,12 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "event trigger "+s.Trigger.Name+" is not one this install admits")
 	case !event && (g.cfg.Namespace == "" || s.Schedule.Namespace != g.cfg.Namespace):
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "schedule "+s.Schedule.Namespace+"/"+s.Schedule.Name+" is not in the install's namespace")
+	}
+	// The triage profile takes its two watchers' runs and nothing else.
+	// Checked before the key's record is read: no other trigger's run on it
+	// was ever admitted, so there is no earlier run to answer.
+	if s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {
+		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "profile "+triageProfileName+" takes runs only from the "+strings.Join(triageProfileTriggers, " and ")+" triggers")
 	}
 	key := triggerConversationKey(source, s.Schedule)
 	bucket := key
