@@ -65,6 +65,41 @@ class Mutation:
 MUTATIONS: list[Mutation] = [
     # ---- A. Authority ---------------------------------------------------
     Mutation(
+        "A3-creator-stamp-on-update-too",
+        "k8s-operator/config/admission/agentschedule-creator-policy.yaml",
+        ("          request.operation == 'CREATE')\n", "          true)\n"),
+        "test_A3_a_listed_gateway_stamps_a_creator_on_create_alone",
+        "let the schedule tool's writer re-stamp a creator on update too, as "
+        "an adoption -- it could then change created-by-subject and move "
+        "anyone's schedule to another person",
+    ),
+    Mutation(
+        "A3-creator-spec-change-drops-the-equality",
+        "k8s-operator/config/admission/agentschedule-creator-policy.yaml",
+        ("          variables.creatorKeys.all(k, k in variables.newAnnotations && k in variables.oldAnnotations &&\n"
+         "            variables.newAnnotations[k] == variables.oldAnnotations[k]))\n",
+         "          variables.creatorKeys.all(k, k in variables.newAnnotations))\n"),
+        "test_A3_a_listed_gateway_changes_a_spec_only_with_the_creator_unchanged",
+        "require only that a gateway's spec change keeps a creator, not the "
+        "same one -- a rewrite could then name someone else as its creator",
+    ),
+    Mutation(
+        "A3-creator-policy-allows-a-missing-list",
+        "k8s-operator/config/admission/agentschedule-creator-policy.yaml",
+        ("    parameterNotFoundAction: Deny\n", "    parameterNotFoundAction: Allow\n"),
+        "test_A3_the_binding_asks_for_its_own_namespaces_list_and_denies_without_it",
+        "let schedules be written in a namespace before the operator writes "
+        "its runner list -- a missing list then switches the creator rules off",
+    ),
+    Mutation(
+        "A3-creator-policy-reads-one-namespaces-list",
+        "k8s-operator/config/admission/agentschedule-creator-policy.yaml",
+        ("    name: kube-agents-schedule-runners\n", "    name: kube-agents-schedule-runners\n    namespace: kubeagents-system\n"),
+        "test_A3_the_binding_asks_for_its_own_namespaces_list_and_denies_without_it",
+        "point every namespace at the release namespace's runner list, so it "
+        "is written once -- one namespace's gateways would then run everyone's",
+    ),
+    Mutation(
         "A3-schedule-runners-wildcard-in-a-chart-role",
         "charts/kube-agents/templates/platform-agent-cr-cleanup.yaml",
         ('    resources: ["platformagents", "agentprofiles"]\n', '    resources: ["*"]\n'),
@@ -561,6 +596,15 @@ MUTATIONS: list[Mutation] = [
         "reaches the risk verb's label write with no label verb",
     ),
     Mutation(
+        "A3-risk-label-gate-reads-the-label-answer-from-the-object",
+        "agents/platform/scripts/vcs_broker.py",
+        ('        if type(bound.forge).text_sets_labels:\n            return False, "on this forge',
+         '        if bound.forge.text_sets_labels:\n            return False, "on this forge'),
+        "test_A3_the_label_rules_put_no_reserved_label_where_text_can_set_a_label",
+        "read the label answer from the forge object, the usual form of an "
+        "attribute read, where the label rules read the answer of the class",
+    ),
+    Mutation(
         "A3-a-schedules-label-on-an-unread-head-branch",
         "agents/platform/scripts/vcs_broker.py",
         ("    if not name or name.startswith(FULL_REF_PREFIX):\n        return SCHEDULE_HEAD_UNREAD_REASON\n",
@@ -789,8 +833,8 @@ MUTATIONS: list[Mutation] = [
         ('        if unlisted:\n            raise ValueError(\n',
          '        if False:\n            raise ValueError(\n'),
         "test_A3_the_import_checks_refuse_a_table_that_widens_the_profile_role",
-        "let snapshot into the profile verb set, and snapshot or capabilities "
-        "into the MCP one, since both are reads",
+        "let snapshot or capabilities into the MCP verb set, since both are "
+        "reads",
     ),
     Mutation(
         "A3-profile-ungated-verb-needs-no-hold",
@@ -804,6 +848,17 @@ MUTATIONS: list[Mutation] = [
         "function says no",
     ),
     Mutation(
+        "A3-profile-role-selected-verb-needs-no-hold",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if unheld_selected:\n        raise ValueError(\n',
+         '    if False:\n        raise ValueError(\n'),
+        "test_A3_the_import_checks_refuse_a_table_that_widens_the_profile_role",
+        "stop asking at import whether vcs_snapshot_is_managed_only says yes "
+        "for a role-selected verb of the profile set, since the dispatch has "
+        "its own row -- snapshot can then be in the profile set after the "
+        "function says no",
+    ),
+    Mutation(
         "A3-profile-capabilities-skips-the-managed-list",
         "agents/platform/scripts/credential_proxy.py",
         ('                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch and not every_managed\n',
@@ -813,6 +868,17 @@ MUTATIONS: list[Mutation] = [
         "did before, since capabilities spends no credential -- with the verb "
         "in the profile set, a profile task then learns what the install "
         "serves for any repository the registry knows",
+    ),
+    Mutation(
+        "A3-profile-snapshot-reads-a-repository-nobody-registered",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                managed_only = vcs_snapshot_is_managed_only(role, verb)\n',
+         '                managed_only = verb == SNAPSHOT_VERB and role == CALLER_ROLE_CURATOR\n'),
+        "test_A3_a_profile_callers_snapshot_is_held_to_a_managed_repository",
+        "hold snapshot for the curator alone again, as the dispatch did "
+        "before, since snapshot is a read -- with the verb in the profile "
+        "set, a profile task then reads a repository that nobody registered, "
+        "and one outside the host table",
     ),
     Mutation(
         "A3-route-roles-as-a-string",
@@ -847,16 +913,18 @@ MUTATIONS: list[Mutation] = [
         ("    if forge.text_sets_labels is not False:\n", "    if forge.text_sets_labels:\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
         "read the label answer of a forge for its truth, the usual form of such "
-        "a test. An adapter whose answer is absent or empty then passes as one "
-        "that says no",
+        "a test. An adapter of the list whose answer is absent or empty then "
+        "passes as one that says no",
     ),
     Mutation(
         "A3-unattended-permit-for-an-unknown-forge-kind",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not any(type(forge) is cls for cls in providers.AVAILABLE):\n", "    if False:\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
-        "leave the kind of the forge to the label question alone. A stub for a "
-        "host with no credential has the base class's answer to it, and passes",
+        "leave the kind of the forge to the two later rules. A subclass of an "
+        "adapter of the list then passes with its own answer to the label "
+        "question, and a stub for a host with no credential gets the answer of "
+        "the list, not of this rule",
     ),
     Mutation(
         "A3-unattended-permit-for-a-subclass-of-a-known-forge",
@@ -876,6 +944,44 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
         "compare the class of the forge with `in`, the short form of a "
         "membership test, where the rule compares by identity",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-a-forge-kind-off-the-list",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge).name not in UNATTENDED_WRITE_FORGE_KINDS:\n", "    if False:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list",
+        "drop the list from the forge rule of the unattended permit, as it was "
+        "when each adapter with a plain no to the label question passed. A "
+        "kind that nobody has shown the rules of the design to hold on passes",
+    ),
+    Mutation(
+        "A3-unattended-permit-list-with-one-more-forge-kind",
+        "agents/platform/scripts/credential_proxy.py",
+        ('UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github"})\n',
+         'UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github", "gitea"})\n'),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list",
+        "put a second kind on the list of the unattended permit, as a change "
+        "would that takes an adapter of the image for a kind that is shown",
+    ),
+    Mutation(
+        "A3-unattended-permit-kind-read-from-the-object",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge).name not in UNATTENDED_WRITE_FORGE_KINDS:\n",
+         "    if forge.name not in UNATTENDED_WRITE_FORGE_KINDS:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list",
+        "read the kind from the forge object, the usual form of an attribute "
+        "read. An object that gives itself the name of a kind of the list "
+        "then passes as that kind",
+    ),
+    Mutation(
+        "A3-unattended-permit-kind-matched-by-its-start",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge).name not in UNATTENDED_WRITE_FORGE_KINDS:\n",
+         "    if not type(forge).name.startswith(tuple(UNATTENDED_WRITE_FORGE_KINDS)):\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list",
+        "match the kind by the start of its name, as a rule would that takes "
+        "each adapter with a name of one family for one kind. A later adapter "
+        "whose name starts like a name of the list then passes",
     ),
     Mutation(
         "A3-unattended-permit-codeowners-names-the-login",
@@ -946,10 +1052,18 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-codeowners-forge-class-compared-with-in",
         "agents/platform/scripts/vcs_broker.py",
-        ("        not any(type(forge) is cls for cls in AVAILABLE)\n", "        type(forge) not in AVAILABLE\n"),
+        ("    if not any(forge_class is cls for cls in AVAILABLE):\n", "    if forge_class not in AVAILABLE:\n"),
         "test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login",
         "compare the class of the forge with `in`, the short form of a "
         "membership test, where the rule compares by identity",
+    ),
+    Mutation(
+        "A3-unattended-permit-codeowners-paths-read-from-the-object",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    paths = forge_class.codeowners_paths\n", '    paths = getattr(forge, "codeowners_paths", None)\n'),
+        "test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login",
+        "read the paths from the forge object with `getattr` and a default, "
+        "where the rule reads the paths of the adapter class",
     ),
     Mutation(
         "A3-no-merge-sender-a-merge-verb",
