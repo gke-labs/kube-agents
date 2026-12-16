@@ -270,6 +270,30 @@ jobs:
             exit 1
           fi
 
+      # kind pulls its node image (kindest/node, from Docker Hub) on the runner's
+      # own daemon, anonymously. Docker Hub's anonymous limit is per source IP,
+      # which GitHub-hosted runners share, so under load the pull dies on a 429
+      # from auth.docker.io with nothing changed in the tree (#10112). As in
+      # docker-build.yml (#2870), Docker Hub pulls go through mirror.gcr.io,
+      # which serves public Docker Hub images without that limit and takes no
+      # credential, so a fork gets the same path. Here the setting is the
+      # daemon's registry mirror: a reference the mirror doesn't hold falls
+      # through to Docker Hub as before, and a pull by digest (kind pins the
+      # node image by digest) gets the same bytes from either.
+      - name: Pull Docker Hub images through mirror.gcr.io (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          conf=/etc/docker/daemon.json
+          current='{}'
+          if [ -s "$conf" ]; then current=$(sudo cat "$conf"); fi
+          echo "$current" \
+            | jq '.["registry-mirrors"] = ((.["registry-mirrors"] // []) + ["https://mirror.gcr.io"] | unique)' \
+            | sudo tee "$conf.new" >/dev/null
+          sudo mv "$conf.new" "$conf"
+          sudo systemctl restart docker
+          docker info --format '{{json .RegistryConfig.Mirrors}}' | grep -q 'mirror.gcr.io'
+
       - name: Create Ephemeral Kind Kubernetes Cluster (Linux)
         if: runner.os == 'Linux'
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
