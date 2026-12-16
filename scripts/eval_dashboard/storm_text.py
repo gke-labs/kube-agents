@@ -32,7 +32,7 @@ STORED_IDS_NOTE_RE = re.compile(r" \((?:its finding ids: [^)]*|its document hold
 # output stays, so a reply that relays a model's 429 still reads as one. Other verifiers
 # that quote a case's expectations under other wording are not covered here. A producer
 # that marks what a case wrote (`case_spans` below, #9885) has it skipped without any
-# parsing; this parsing stays for every reason with no marks. A
+# parsing; this parsing still runs on every graded reason, marked or not. A
 # literal a trim cut off runs to the end. One that is closed but doesn't parse is
 # left in, so the storm stays visible, and EXPECTATION_PARSE_FAILURES counts it.
 GRADED_REASON_RE = re.compile(r"^VerificationCorrectness=\S+ \(floor [^)]*\) -- ")
@@ -58,9 +58,7 @@ CASE_SPAN_OPEN = "\u27e6"
 CASE_SPAN_CLOSE = "\u27e7"
 # What a dropped span becomes in the text the storm wording is read in. It is a
 # word, so text on either side never joins into a pattern (`rate.?limit` allows one
-# character between its words), and it reads as a check name (CHECK_NAME_RE), so a
-# marked name at a clause's start still lets the label parsing find an unmarked list
-# after it (a reason can mark the check names and not every list it quotes).
+# character between its words).
 DROPPED_SPAN = "case-text"
 
 
@@ -69,24 +67,33 @@ def split_marks(text: str) -> tuple[str, list[list[int]]]:
     enclosed, on the text without them. A mark opens at an OPEN and closes at the
     first CLOSE after it; one with no CLOSE (a trim cut it) runs to the end. Only a
     mark that encloses text is taken out: a CLOSE with no OPEN before it, and an OPEN
-    closed at once, stay in the text as they are, so taking a mark out never joins the
-    text on either side of it into storm wording (`http\u27e7 429` stays apart). An OPEN
-    inside a span is dropped from it. So text an agent wrote, echoed by a verifier, can
-    only hide more of the reason from the storm read, never make it read as more."""
+    with nothing but OPENs before its CLOSE, stay in the text as they are, so taking a
+    mark out never joins the text on either side of it into storm wording
+    (`http\u27e7 429` stays apart). An OPEN inside a span is dropped from it. One pass,
+    each character read a fixed number of times, so a long run of marks in text an agent
+    wrote cannot stall the collector."""
+    n = len(text)
+    # For each position, where the next CLOSE and the next character that is not an
+    # OPEN sit (n when there is none), read right to left once.
+    next_close = [n] * (n + 1)
+    next_other = [n] * (n + 1)
+    for k in range(n - 1, -1, -1):
+        next_close[k] = k if text[k] == CASE_SPAN_CLOSE else next_close[k + 1]
+        next_other[k] = k if text[k] != CASE_SPAN_OPEN else next_other[k + 1]
     out: list[str] = []
     spans: list[list[int]] = []
     length = 0
-    i, n = 0, len(text)
+    i = 0
     while i < n:
         ch = text[i]
         if ch == CASE_SPAN_OPEN:
-            close = text.find(CASE_SPAN_CLOSE, i + 1)
-            inner = (text[i + 1 :] if close == -1 else text[i + 1 : close]).replace(CASE_SPAN_OPEN, "")
-            if inner:
+            close = next_close[i + 1]
+            if next_other[i + 1] < close:
+                inner = text[i + 1 : close].replace(CASE_SPAN_OPEN, "")
                 out.append(inner)
                 spans.append([length, length + len(inner)])
                 length += len(inner)
-                i = n if close == -1 else close + 1
+                i = close + 1
                 continue
         out.append(ch)
         length += 1
@@ -224,25 +231,45 @@ def _expectation_spans(text: str, at: int) -> tuple[list[tuple[int, int]], int |
     return spans, end
 
 
-def _drop_expectations(text: str, detail: int) -> str:
+def _expectation_ranges(text: str, detail: int) -> list[tuple[int, int]]:
+    """The [start, end) ranges of the check names and expectation lists the label
+    parsing finds in a graded reason's detail, which starts at `detail`."""
     spans: list[tuple[int, int]] = []
     at: int | None = detail
     while at is not None and at < len(text):
         found, cursor = _expectation_spans(text, at)
         spans.extend(found)
         at = None if cursor is None else _next_clause(text, cursor)
-    for start, end in sorted(spans, reverse=True):
+    return spans
+
+
+def _drop_expectations(text: str, detail: int) -> str:
+    for start, end in sorted(_expectation_ranges(text, detail), reverse=True):
         text = text[:start] + "''" + text[end:]
     return text
 
 
 def storm_text(reason: str, case_spans: list[list[int]] | None = None) -> str:
-    """The reason the storm wording is read in: each span a producer marked as a case's
-    (`case_spans`, #9885) replaced by DROPPED_SPAN, a word no storm pattern matches;
-    then, for what older producers wrote unmarked, without the expectation lists and
-    check names the label parsing finds, and without a stored-report miss's id note. So a
-    reason that reads as a storm without the spans can stop reading as one, and never the
-    reverse."""
-    text = STORED_IDS_NOTE_RE.sub("", drop_spans(reason, case_spans))
-    graded = GRADED_REASON_RE.match(text)
-    return _drop_expectations(text, graded.end()) if graded else text
+    """The reason the storm wording is read in.
+
+    With no case spans (every reason written before the marks): without a stored-report
+    miss's id note, and, in a graded reason, without the check names and expectation lists
+    the label parsing finds, as before the marks.
+
+    With case spans (#9885): the label parsing reads the reason as it stands, so a mark an
+    agent forged in text a verifier echoes cannot move a clause or literal boundary out of
+    its sight; what it finds, the id note and every span are then replaced together by
+    DROPPED_SPAN, a word no storm pattern matches. The spans only ever add to what is taken
+    out, so a reason that reads as a storm without them can stop reading as one, and never
+    the reverse."""
+    spans = _valid_spans(case_spans, len(reason))
+    if not spans:
+        text = STORED_IDS_NOTE_RE.sub("", reason)
+        graded = GRADED_REASON_RE.match(text)
+        return _drop_expectations(text, graded.end()) if graded else text
+    ranges = [list(span) for span in spans]
+    ranges += [list(m.span()) for m in STORED_IDS_NOTE_RE.finditer(reason)]
+    graded = GRADED_REASON_RE.match(reason)
+    if graded:
+        ranges += [list(span) for span in _expectation_ranges(reason, graded.end())]
+    return drop_spans(reason, ranges)
