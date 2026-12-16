@@ -4287,11 +4287,19 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                         refusal(forge, login_of_no_name, reader({})),
                         repr(login_of_no_name),
                     )
-                # An adapter object whose paths are no tuple of texts.
+                # An adapter class whose paths the rule does not take (an
+                # empty tuple, a list, a tuple with an empty text): the
+                # answer is on the class for the time of the call.
                 for answer in ((), list(paths), (*paths, "")):
                     odd = cls.__new__(cls)
-                    odd.codeowners_paths = answer
-                    self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(odd, login, reader({})), repr(answer))
+                    with mock.patch.object(cls, "codeowners_paths", answer):
+                        self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(odd, login, reader({})), repr(answer))
+                # An object of the adapter class that has other paths on it.
+                # The rule reads the paths of the class: a file there that
+                # names the login refuses.
+                with_other_paths = cls.__new__(cls)
+                with_other_paths.codeowners_paths = ("other/CODEOWNERS",)
+                self.assertEqual(named.format(path=first), refusal(with_other_paths, login, reader({first: f"* @{login}\n"})))
         # What is no object of an adapter class of the image, also where it
         # has paths: a stub of the registry (it has the base class's empty
         # answer), an object of the base class, a subclass and a stand-in.
@@ -4322,10 +4330,11 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             self.assertIn(other, providers.AVAILABLE)
             self.assertIn(other, frozenset(providers.AVAILABLE))
             self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(other(), login, reader({})), cls.name)
-            # An object of the base class of the adapters, with the adapter's paths.
+            # An object of the base class of the adapters, with the adapter's
+            # paths on that class for the time of the call.
             base = providers.Forge.__new__(providers.Forge)
-            base.codeowners_paths = cls.codeowners_paths
-            self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(base, login, reader({})), cls.name)
+            with mock.patch.object(providers.Forge, "codeowners_paths", cls.codeowners_paths):
+                self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(base, login, reader({})), cls.name)
 
     def test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review(self) -> None:
         # A pin of the state of today, for "never send an approving review or
