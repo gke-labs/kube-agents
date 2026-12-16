@@ -1262,9 +1262,14 @@ It warns too for each of `cpu` and `memory` set under `limits` without the same 
 
     The list is keyed on `projectId` so a duplicate project is rejected at `kubectl apply` rather than crashlooping the broker at startup; both fields are pattern-validated, and there is no entry cap — the Terraform module's `scoped_pool_max_accounts` is the bound declared on the pool from the host project's free service-account quota, and the plan holds the derived set to it before any entry reaches this list.
 
-- `tierIdentity` — `Disabled` or `Enabled`; absent reads as `Disabled`. A preview, not for production yet: see [Per-tier identity](#per-tier-identity) below.
+- `tierIdentity` — `Disabled` or `Enabled`; absent reads as `Disabled`. A [preview](/kube-agents/reference/preview-features/), not for production yet: see [Per-tier identity](#per-tier-identity-preview) below.
 
-### Per-tier identity
+### Per-tier identity (preview)
+
+:::caution[Preview]
+This feature is off unless you turn it on, and it can change or be removed in any release. See
+[Preview features](/kube-agents/reference/preview-features/).
+:::
 
 With `spec.security.tierIdentity: Enabled`, cluster commands run as each tier's own Kubernetes ServiceAccount on the target cluster, minted per command, instead of the broker's shared identity. The chart sets the field from `platformAgent.security.tierIdentity`.
 
