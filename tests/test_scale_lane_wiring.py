@@ -171,17 +171,17 @@ _SEEDER_DIR = _REPO_ROOT / "k8s-operator" / "cmd" / "kwok-seed"
 _OPERATOR_MODULE = _REPO_ROOT / "k8s-operator"
 _FAKEAPISERVER_DIR = _OPERATOR_MODULE / "pkg" / "fakeapiserver"
 _GO_TEST_SUFFIX = "_test.go"
-#: Every call or definition of the padding function outside tests, per file: defined once, called by
-#: the generator for a fake cluster and by the seeder for the Pods it creates.
-_PADDING_CALL = re.compile(r"\bAddPodPayload\(")
+#: Every mention of the padding function outside tests, a call or not, per file: defined once, called
+#: by the generator for a fake cluster and by the seeder for the Pods it creates.
+_PADDING_CALL = re.compile(r"\bAddPodPayload\b")
 _PADDING_USES = {
     "pkg/fakeapiserver/payload.go": 1,
     "pkg/fakeapiserver/generator.go": 1,
     "cmd/kwok-seed/main.go": 1,
 }
-#: Every call or definition of the function that makes the padding's text, per file: the one way a
-#: padding value is made, reached from the padding function alone.
-_PADDING_TEXT_CALL = re.compile(r"\bpayloadText\(")
+#: Every mention of the function that makes the padding's text, a call or not, per file: the one way
+#: a padding value is made, reached from the padding function alone.
+_PADDING_TEXT_CALL = re.compile(r"\bpayloadText\b")
 _PADDING_TEXT_USES = {"pkg/fakeapiserver/payload.go": 3}
 #: The calibration read behind the fake names the header and gives it no value, which is how curl is
 #: told to send none; the generator sets these headers and no other; the fake's page key reads the
@@ -190,6 +190,9 @@ _CALIBRATION_ACCEPT_HEADER = "Accept:"
 _CALIBRATION_ACCEPT_USE = '-H "$FAKE_CALIBRATION_ACCEPT_HEADER"'
 _GENERATOR_HEADER_SET = re.compile(r"req\.Header\.(?:Set|Add)\((?P<name>\w+),")
 _GENERATOR_HEADERS = ["headerUserAgent", "headerAuthorization", "headerAcceptEncoding"]
+#: Every mention of the request's headers in the generator, in any spelling (a name as a string, an
+#: index, an assignment): as many as the headers above, so a write the pattern cannot read fails.
+_GENERATOR_HEADER_MENTION = "req.Header"
 _FAKE_PAGE_KEY_ACCEPT = "r.Header.Get(headerAccept)}, keySeparator)"
 #: Every mention of the payload's field outside tests, per file: the generator's field, test and
 #: argument; the fake upstream's profile field, hand-over and range check; the seeder's profile field
@@ -1086,14 +1089,18 @@ def _go_shift_constant(path: pathlib.Path, name: str) -> int:
     return int(match.group("base")) << int(match.group("shift"))
 
 
+def _go_code(path: pathlib.Path) -> str:
+    """A Go source without its comment lines; a comment after code on a line stays."""
+    return "".join(line for line in path.read_text().splitlines(keepends=True) if not line.lstrip().startswith("//"))
+
+
 def _go_uses(pattern: re.Pattern) -> dict:
     """How often `pattern` matches in each Go source of the operator's module, tests and comment lines left out."""
     uses = {}
     for path in sorted(_OPERATOR_MODULE.rglob("*.go")):
         if path.name.endswith(_GO_TEST_SUFFIX):
             continue
-        code = "".join(line for line in path.read_text().splitlines(keepends=True) if not line.lstrip().startswith("//"))
-        count = len(pattern.findall(code))
+        count = len(pattern.findall(_go_code(path)))
         if count:
             uses[path.relative_to(_OPERATOR_MODULE).as_posix()] = count
     return uses
@@ -2281,9 +2288,9 @@ class SaturationWiringTest(unittest.TestCase):
     def test_memory_axis_pads_pods_in_one_place_and_the_sweep_takes_the_profile_whole(self):
         """A `fake` sweep on a profile with padded pods is the memory axis; nothing here runs it.
 
-        Counted, across the operator's Go sources outside tests: every call
-        and the definition of the padding function and of the function that
-        makes its text, and every mention of the payload's field, per file,
+        Counted, across the operator's Go sources outside tests: every
+        mention, a call or not, of the padding function and of the function
+        that makes its text, and every mention of the payload's field, per file,
         so a second padding or a reader of the payload that is not listed
         fails here. Also a pin: the calibration read behind the fake sends
         no Accept header, as the generator sends none, since the fake keeps
@@ -2316,7 +2323,9 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertEqual(text.count(_CALIBRATION_ACCEPT_USE), 1)
         self.assertIn(_CALIBRATION_ACCEPT_USE, _CALIBRATION_READ_BODY.split("  else\n")[0])
         self.assertEqual(len(re.findall(r"FAKE_CALIBRATION_ACCEPT_HEADER\b", text)), 2)
-        self.assertEqual([use.group("name") for use in _GENERATOR_HEADER_SET.finditer(_LOAD_GENERATOR.read_text())], _GENERATOR_HEADERS)
+        generator = _go_code(_LOAD_GENERATOR)
+        self.assertEqual([use.group("name") for use in _GENERATOR_HEADER_SET.finditer(generator)], _GENERATOR_HEADERS)
+        self.assertEqual(generator.count(_GENERATOR_HEADER_MENTION), len(_GENERATOR_HEADERS))
         self.assertEqual((_FAKE_UPSTREAM_DIR / "pagecache.go").read_text().count(_FAKE_PAGE_KEY_ACCEPT), 1)
 
         profiles = _LANE / "profiles"
