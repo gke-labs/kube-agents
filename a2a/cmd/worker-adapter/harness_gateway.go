@@ -115,32 +115,28 @@ func startHarnessGateway(harness persona.Harness, env []string, getenv func(stri
 
 // applyHarnessGateway is run()'s step: startHarnessGateway on cfg's harness
 // and env, with the result written back to cfg.HarnessEnv, which every
-// turn's harness process gets. The closer is nil for other harnesses.
+// turn's harness process gets, and the proxy to cfg.GatewayProxy, where each
+// task names its logger to it. The closer is nil for other harnesses.
 func applyHarnessGateway(cfg *workeradapter.Config, getenv func(string) string, start gatewayProxyStarter, log *slog.Logger) (io.Closer, error) {
 	env, closer, err := startHarnessGateway(cfg.Driver.Harness(), cfg.HarnessEnv, getenv, start, log)
 	if err != nil {
 		return nil, err
 	}
 	cfg.HarnessEnv = env
+	if proxy, ok := closer.(*workeradapter.GatewayProxy); ok {
+		cfg.GatewayProxy = proxy
+	}
 	return closer, nil
 }
 
-// proxyLogger is the logger of the gateway proxy, which lives as long as the
-// pod and holds no id of the running task. In a pod that the gateway started
-// for one task, with no session reuse, each of its lines is that task's, so
-// it gets start, the logger with the task id that the pod started with
-// (startLogger); in a pod with session reuse it gets pod. A profile worker
-// has no session reuse and takes more than one task: it starts with no
-// TASK_ID, so start is the pod's logger there.
-func proxyLogger(pod, start *slog.Logger, reuse bool) *slog.Logger {
-	if reuse {
-		return pod
-	}
-	return start
-}
-
 // withProxyLogger is start with the proxy's logger fixed to log, whichever
-// logger the caller hands it for its own start lines.
+// logger the caller hands it for its own start lines. The proxy gets the
+// pod's logger, with no task key, in each kind of pod: a model call takes
+// the logger of the task that runs when it starts
+// (workeradapter.GatewayProxy.BeginTask). A logger with the id that the pod
+// started with would write that id on a call that starts while no task
+// runs, on the proxy's stop line and on the lines of its HTTP server, also
+// after that task ended.
 func withProxyLogger(start gatewayProxyStarter, log *slog.Logger) gatewayProxyStarter {
 	return func(gateway string, _ *slog.Logger) (*workeradapter.GatewayProxy, error) {
 		return start(gateway, log)

@@ -159,9 +159,8 @@ Not each line carries the `correlationId`. The places in the code that write `ta
   fetch of the envelope; `subjectLog`, for a message that the task watcher of a session pod
   skips, with the id of the task that the subject names (the line of a submission for another
   session adds the keys of its envelope); and `startLogger`, for a pod that starts with a task:
-  the lines that `main` writes before `Run`, and the lines of the model gateway proxy in a pod
-  with no session reuse. The count of this part is of `main` at `581568654` and the change that
-  added `subjectLog` and `startLogger`.
+  the lines that `main` writes before `Run`. The count of this part is of `main` at `581568654`
+  and the change that added `subjectLog` and `startLogger`.
 - The dispatcher, 13 lines outside a submission, where it has a subject, a payload, a lease key
   or a holding, and no envelope: an accept that no live offer waits on, a renewal for a task that
   is not confirmed to this pod, 4 lines of the lease sweep, the 5 lines of a renewal for a task
@@ -188,11 +187,14 @@ The source test of each part (`taskkeys_test.go` in `a2a/worker-adapter`, `a2a/d
 
 A line of the adapter or the dispatcher for a message that it cannot read is not for a task and
 has no `task`: a dispatch message that the adapter cannot decode or refuses as malformed, and a
-subject or a payload that the dispatcher cannot parse. The lines of the adapter's model gateway
-proxy (for a model call: the call, a call that failed, an answer that sent nothing for too long)
-carry `task` only in a pod that the gateway started for one task, with no session reuse. In a
-session pod with reuse, a warm pod and a profile worker, the proxy holds no id of the running
-task, and its lines for a model call of a task have no `task`.
+subject or a payload that the dispatcher cannot parse. The adapter's model gateway proxy lives as
+long as the pod. It writes the lines of a model call (the call, a call that failed, an answer
+that sent nothing for too long, and the line of its HTTP library for a read of the answer that
+failed) on the logger of the task that runs when the call starts, in each kind of pod: a pod of
+one task, a session pod with reuse, a warm pod and a profile worker. So these lines carry `task`
+and the `correlationId`, also when the call ends after its task. A model call that starts while
+no task runs is not for a task and has no `task`. The proxy's stop line and the lines of its HTTP
+server, which holds no call of a task, are lines of the pod and have no `task`.
 
 The write-permit design ([`unattended-write-permit.md`](unattended-write-permit.md)) has a row for
 the broker's line of an admitted unattended write. That line and the record of this document must

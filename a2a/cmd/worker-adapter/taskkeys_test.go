@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
-	"github.com/gke-labs/kube-agents/a2a/lib/persona"
+	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	workeradapter "github.com/gke-labs/kube-agents/a2a/worker-adapter"
 )
 
@@ -177,12 +177,15 @@ func TestTheLinesOfMainOnThePodsLoggerAreAClosedList(t *testing.T) {
 	}
 }
 
-// The gateway proxy lives as long as the pod. In a pod that takes one task
-// and no second one, its line for a model call carries the id of the task
-// that the pod started with. In a pod with session reuse the line has no
-// task key: the proxy holds no id of the running task. In both, the start
-// line of main about the proxy carries the id.
-func TestTheGatewayProxysLinesCarryTheTaskOnlyInAPodOfOneTask(t *testing.T) {
+// The gateway proxy lives as long as the pod, and it gets the pod's logger
+// in each kind of pod: a model call writes on the logger of the task that
+// runs when it starts (workeradapter.GatewayProxy.BeginTask), and the
+// adapter names that logger for each task through Config.GatewayProxy. So
+// with no task begun the line of a model call has no task key, also in a pod
+// that started with a task, and the line of a call under a task has the key
+// of that task. The start line of main about the proxy carries the id that
+// the pod started with.
+func TestTheGatewayProxyGetsThePodsLoggerAndTheConfigGetsTheProxy(t *testing.T) {
 	const (
 		task      = "task-proxy-keys"
 		modelCall = "gateway proxy: model call"
@@ -196,57 +199,67 @@ func TestTheGatewayProxysLinesCarryTheTaskOnlyInAPodOfOneTask(t *testing.T) {
 		}
 		return ""
 	}
-	for _, tc := range []struct {
-		name  string
-		reuse bool
-	}{{"a pod of one task", false}, {"a pod with session reuse", true}} {
-		t.Run(tc.name, func(t *testing.T) {
-			var logged lockedLog
-			pod := slog.New(slog.NewJSONHandler(&logged, nil))
-			start := startLogger(pod, task)
-			env, closer, err := startHarnessGateway(persona.CoreAgent, nil, getenv,
-				withProxyLogger(workeradapter.StartGatewayProxy, proxyLogger(pod, start, tc.reuse)), start)
-			if err != nil {
-				t.Fatal(err)
+	var logged lockedLog
+	pod := slog.New(slog.NewJSONHandler(&logged, nil))
+	start := startLogger(pod, task)
+	cfg := workeradapter.Config{Driver: workeradapter.NewCoreAgentDriver(coreagentwire.Policy{}, nil)}
+	// As run does: the proxy's logger is the pod's, and the start line is on
+	// the start logger.
+	closer, err := applyHarnessGateway(&cfg, getenv, withProxyLogger(workeradapter.StartGatewayProxy, pod), start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, ok := closer.(*workeradapter.GatewayProxy)
+	if !ok {
+		t.Fatalf("the closer is %T, want the proxy", closer)
+	}
+	t.Cleanup(func() { _ = proxy.Close() })
+	if cfg.GatewayProxy != proxy {
+		t.Fatalf("the Config has the proxy %p, want the one that was started, %p", cfg.GatewayProxy, proxy)
+	}
+	if got := envValue(cfg.HarnessEnv, coreAgentGatewayURLEnv); got != proxy.URL {
+		t.Fatalf("%s=%q, want the proxy's URL %q", coreAgentGatewayURLEnv, got, proxy.URL)
+	}
+	// callAndWait makes one model call and waits for its line, the nth of
+	// the log: the proxy writes it when its handler returns, after the
+	// client has read the end.
+	callAndWait := func(n int) map[string]any {
+		t.Helper()
+		resp, err := http.Post(proxy.URL+"/v1beta/models/gemini-default:streamGenerateContent?alt=sse", "application/json", strings.NewReader(`{"contents":[]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("the model call through the proxy: status %d, want 200", resp.StatusCode)
+		}
+		deadline := time.Now().Add(startLineBackstop)
+		for len(linesOf(t, logged.String(), modelCall)) < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("no line %d with %q:\n%s", n, modelCall, logged.String())
 			}
-			proxy := closer.(*workeradapter.GatewayProxy)
-			t.Cleanup(func() { _ = proxy.Close() })
-			if got := envValue(env, coreAgentGatewayURLEnv); got != proxy.URL {
-				t.Fatalf("%s=%q, want the proxy's URL %q", coreAgentGatewayURLEnv, got, proxy.URL)
-			}
-			resp, err := http.Post(proxy.URL+"/v1beta/models/gemini-default:streamGenerateContent?alt=sse", "application/json", strings.NewReader(`{"contents":[]}`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("the model call through the proxy: status %d, want 200", resp.StatusCode)
-			}
-			// The proxy writes the call's line when its handler returns,
-			// after the client has read the end.
-			deadline := time.Now().Add(startLineBackstop)
-			for len(linesOf(t, logged.String(), modelCall)) == 0 {
-				if time.Now().After(deadline) {
-					t.Fatalf("no line %q:\n%s", modelCall, logged.String())
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
-			calls := linesOf(t, logged.String(), modelCall)
-			if len(calls) != 1 {
-				t.Fatalf("%d lines %q, want 1:\n%s", len(calls), modelCall, logged.String())
-			}
-			got, has := calls[0][lib.LogKeyTask]
-			switch {
-			case !tc.reuse && got != task:
-				t.Errorf("the model call line has the task %v, want %s: %v", got, task, calls[0])
-			case tc.reuse && has:
-				t.Errorf("the model call line of a pod with session reuse has the task %v: %v", got, calls[0])
-			}
-			starts := linesOf(t, logged.String(), startLine)
-			if len(starts) != 1 || starts[0][lib.LogKeyTask] != task {
-				t.Errorf("the lines %q are %v, want one with the task %s", startLine, starts, task)
-			}
-		})
+			time.Sleep(20 * time.Millisecond)
+		}
+		calls := linesOf(t, logged.String(), modelCall)
+		if len(calls) != n {
+			t.Fatalf("%d lines %q, want %d:\n%s", len(calls), modelCall, n, logged.String())
+		}
+		return calls[n-1]
+	}
+	if line := callAndWait(1); line[lib.LogKeyTask] != nil {
+		t.Errorf("the model call line with no task begun has the task %v: %v", line[lib.LogKeyTask], line)
+	}
+	// Under a task the line has the key of that task: the call writes on the
+	// task's logger, not on the proxy's own.
+	end := cfg.GatewayProxy.BeginTask(pod.With(lib.LogKeyTask, task))
+	line := callAndWait(2)
+	end()
+	if line[lib.LogKeyTask] != task {
+		t.Errorf("the model call line under a task has the task %v, want %s: %v", line[lib.LogKeyTask], task, line)
+	}
+	starts := linesOf(t, logged.String(), startLine)
+	if len(starts) != 1 || starts[0][lib.LogKeyTask] != task {
+		t.Errorf("the lines %q are %v, want one with the task %s", startLine, starts, task)
 	}
 }

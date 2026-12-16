@@ -256,7 +256,7 @@ func run() int {
 	// (startHarnessGateway). A proxy that can't start refuses the worker:
 	// the harness never runs pointed at anything else.
 	gatewayProxy, err := applyHarnessGateway(&cfg, os.Getenv,
-		withProxyLogger(gatewayProxyStarterFromEnv(os.Getenv, startLog), proxyLogger(log, startLog, cfg.SessionReuse)), startLog)
+		withProxyLogger(gatewayProxyStarterFromEnv(os.Getenv, startLog), log), startLog)
 	if err != nil {
 		startLog.Error("worker refused", "err", err)
 		return 1
