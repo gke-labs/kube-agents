@@ -773,10 +773,12 @@ func lastUserMessage(t *testing.T, r *rig, conv string) time.Time {
 	return rec.LastUserMessage
 }
 
-// waitForTurnWritten waits until an inbound turn after since has written
-// conv's record: every verified turn stamps LastUserMessage and saves it
-// with whatever else the turn changed. A check for something a turn must
-// not write is made on this record, not on the turn's log line (#9988).
+// waitForTurnWritten waits for the first write of an inbound turn after
+// since: every verified turn stamps LastUserMessage, and the turn saves it
+// with what it changed by then, at the latest in its final write. A heal
+// that writes earlier in the turn would also satisfy it, so a test using it
+// has no heal that writes. A check for something a turn must not write is
+// made on this record, not on the turn's log line (#9988).
 func waitForTurnWritten(t *testing.T, r *rig, conv string, since time.Time, what string) *SessionRecord {
 	t.Helper()
 	return waitForRecord(t, r, conv, what, func(rec *SessionRecord) bool {

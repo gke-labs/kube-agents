@@ -1824,8 +1824,9 @@ func TestAnOffListSteerIntoTheChildIsRefusedAndNotSent(t *testing.T) {
 			}
 			waitFor(t, "the notice", postedContaining(r, fmt.Sprintf(noticeDelegationNotAllowed, targetPlatform)))
 			waitFor(t, "the audit line", loggedContaining(r, "steer refused", "rule="+ruleDelegationChildSteer, child.TaskID))
-			// The record the steer's turn wrote, so a steer it sent or an
-			// author it recorded would be in by then (#9988).
+			// The record the steer's turn wrote, so an author it recorded
+			// would be in by then; a steer that went out records its
+			// author in that same write (#9988).
 			rec := waitForTurnWritten(t, r, conv, since, "the steer's turn on the record")
 			if n := childSteers(t, r, child); n != 0 {
 				t.Fatalf("a refused steer reached the child: %d", n)
