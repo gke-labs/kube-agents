@@ -850,8 +850,11 @@ anchor produced too, unless none of those arrives ([`hack/replay-proxy/README.md
 Each publish call also uploads one compressed archive of the served objects its record lists, and
 the record names it with its checksum and members. A fetch takes what it planned from those
 archives and downloads on its own only what none holds, so its time grows with the bytes it
-fetches rather than with the tens of thousands of small objects a window holds. It trusts an
-archive only when it matches its record exactly, member by member.
+fetches rather than with the tens of thousands of small objects a window holds. It takes an
+object from an archive only when the archive matches its record's checksum, the object's record
+gives the size and slot target the fetch planned it at, and every member is a plain file the record
+lists, at the size the record gives; an archive that fails its checksum is set aside and its objects
+downloaded one by one.
 
 ### Prompts change often
 
