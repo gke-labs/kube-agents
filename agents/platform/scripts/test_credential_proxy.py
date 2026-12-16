@@ -10325,7 +10325,7 @@ class KeepAliveTest(_CredentialedUnixServer):
         cases = {
             "401 unknown token": ("POST", "/v1/exec", "not-a-token", body),
             "403 wrong role": ("POST", "/v1/exec", self.WATCHER, body),
-            "404 unknown route": ("POST", "/v1/findings", self.SHELL, body),
+            "404 unknown route": ("POST", "/v1/a-route-nobody-serves", self.SHELL, body),
             "501 unsupported method": ("PUT", "/v1/exec", self.SHELL, body),
             "413 over the cap": ("POST", "/v1/exec", self.SHELL, b"x" * (self.MAX_REQUEST_BYTES + 1)),
             "200 GET carrying a body": ("GET", "/healthz", None, body),
@@ -10349,7 +10349,7 @@ class KeepAliveTest(_CredentialedUnixServer):
         cases = {
             "401 unknown token": ("POST", "/v1/exec", "not-a-token"),
             "403 wrong role": ("POST", "/v1/exec", self.WATCHER),
-            "404 unknown route": ("POST", "/v1/findings", self.SHELL),
+            "404 unknown route": ("POST", "/v1/a-route-nobody-serves", self.SHELL),
             "501 unsupported PUT": ("PUT", "/v1/exec", self.SHELL),
             "501 unsupported DELETE": ("DELETE", "/v1/exec", self.SHELL),
             "501 unsupported PATCH": ("PATCH", "/v1/exec", self.SHELL),
@@ -10399,7 +10399,7 @@ class KeepAliveTest(_CredentialedUnixServer):
                 # immediately. Exercise a kept-open connection after an
                 # authenticated request so self.principal from the first request
                 # cannot leak into the second request's drain limit.
-                self.send(sock, "GET", "/v1/findings", self.SHELL)
+                self.send(sock, "GET", "/v1/a-route-nobody-serves", self.SHELL)
                 self.assertEqual(404, self.response(sock)[0])
                 sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
                 status, headers, _ = self.response(sock)

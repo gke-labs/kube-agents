@@ -26,6 +26,7 @@ import email.message
 import io
 import json
 import types
+import os
 import re
 import sys
 import tempfile
@@ -34,7 +35,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 from pathlib import Path
@@ -1744,6 +1745,89 @@ def _forge_write_calls() -> list[tuple[str, str, int, tuple[str, ...], str]]:
     return calls
 
 
+# The findings read rows (docs/designs/platform-as-profile-state-homes.md, "How
+# the broker holds a read"). A stand-in for the claims of a report credential
+# whose trigger is a built-in schedule's, on the profile `fleet-audit`.
+_FINDINGS_READS = ("/v1/findings/ranked", "/v1/findings", "/v1/findings/additions", "/v1/findings/publication/findings-nudge")
+_FINDINGS_ALLOWLIST = frozenset({"fleet-audit"})
+
+
+def _findings_trigger(stream: str = "findings-nudge", origin: str = "builtin", name: str | None = None):
+    return types.SimpleNamespace(origin=origin, stream=stream, name=f"schedule/{stream}" if name is None else name)
+
+
+def _findings_claims(**changes):
+    claims = {
+        "report_only": True, "repo_read_only": False, "claims_only": False, "target": None,
+        "profile": "fleet-audit", "trigger": _findings_trigger(),
+    }
+    claims.update(changes)
+    return types.SimpleNamespace(**claims)
+
+
+class _FindingsGate:
+    """Admits a request with a credential as the principal with the changes given, and one with none as it is."""
+
+    def __init__(self, **changes):
+        self.changes = changes
+
+    def admit(self, principal, token):
+        return principal if token is None else dataclasses.replace(principal, **self.changes)
+
+
+class _FindingsRelayStandIn:
+    """A relay that records each read and answers as told."""
+
+    def __init__(self, answer: tuple[int, bytes] = (200, b'{"findings":[]}')):
+        self.calls: list[str] = []
+        self.answer = answer
+
+    def read(self, target: str) -> tuple[int, bytes]:
+        self.calls.append(target)
+        return self.answer
+
+
+_FINDINGS_STAND_IN = "a stand-in relay"
+
+
+def _findings_request(method: str, path: str, *, role: str | None = None, gate=None, credential: bool = True,
+                      relay=_FINDINGS_STAND_IN, allowlist=_FINDINGS_ALLOWLIST, report_profiles=None,
+                      broker_role: str | None = None, route_alone: bool = False):
+    """One request through the handler: authentication, the role table, the gate, then the route.
+
+    The answers, each as (status, body), and the relay. The gate default is
+    the full-read form; the relay default is a stand-in that records each
+    read, and None is a broker with no relay. With ``route_alone`` the
+    request starts at the findings route, as the principal that the gate
+    admits: for a row that holds a rule of the route and not the gate.
+    """
+    cp = h.credential_proxy
+    handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+    handler.headers = email.message.Message()
+    if credential:
+        handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-task-credential"
+    handler.command, handler.path = method, path
+    principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE if role is None else role, pod="p", pod_uid="u")
+    handler.authenticator = types.SimpleNamespace(authenticate=lambda headers: principal, authenticates=True)
+    handler.profile_gate = _FindingsGate(task=_findings_claims(), task_target=None) if gate is None else gate
+    handler.session_gate = None
+    handler.findings_relay = _FindingsRelayStandIn() if relay is _FINDINGS_STAND_IN else relay
+    handler.findings_read_profiles = allowlist
+    handler.report_profiles = allowlist if report_profiles is None else report_profiles
+    if broker_role is not None:
+        handler.broker_role = broker_role
+    replies: list = []
+    handler._json = lambda status, body, headers=None: replies.append((int(status), body))
+    handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append((int(status), payload))
+    handler.send_error = lambda status, message=None: replies.append((int(status), message))
+    if route_alone:
+        handler.principal = handler.profile_gate.admit(principal, "a-task-credential" if credential else None)
+        handler._handle_findings_read()
+    else:
+        getattr(handler, "do_" + method)()
+    return replies, handler.findings_relay
+
+
 class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     """A3: a profile worker's cluster and project come from its signed task credential.
 
@@ -1893,13 +1977,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # answers every verb with SCHEDULE_NOT_AVAILABLE and reads nothing
         # (schedule_tool, scheduling-on-profiles.md §6). The Cloud API relay
         # holds a profile caller to PROFILE_API_RELAY_RULES on the project of
-        # its task (the relay rows below).
+        # its task (the relay rows below). The findings read routes hold it to
+        # the findings read rule (the findings rows below).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
         reached = sorted(prefix for prefix, roles in h.credential_proxy.ROUTE_ROLES if profile in roles)
         self.assertEqual(
             sorted([
                 "/v1/exec", h.mcp_policy.MCP_RELAY_PREFIX + "schedule", h.mcp_policy.MCP_RELAY_PREFIX, "/v1/vcs/",
                 h.credential_proxy.AUDIT_REPORTS_PREFIX, h.credential_proxy.API_RELAY_PREFIX,
+                h.credential_proxy.FINDINGS_PREFIX,
             ]),
             reached,
         )
@@ -3961,8 +4047,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # run": the stream of a canary row is the row's own name, which ends in
         # the canary suffix, and the broker refuses each queue write of such a
         # stream, whatever the table says. The rule is one function on the
-        # trigger of the verified credential. The broker has no route to the
-        # findings queue yet, so no request reaches the function: this row
+        # trigger of the verified credential. The broker has no write route to
+        # the findings queue yet, so no request reaches the function: this row
         # holds the function and no refused write. The change that adds the
         # write route owes the row at the route.
         import inspect
@@ -4897,6 +4983,418 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         ):
             with self.subTest(name):
                 self.assertIsNotNone(rule)
+
+    def test_A3_a_builtin_scheduled_run_on_a_listed_profile_reads_the_whole_findings_queue(self) -> None:
+        # The full read (docs/designs/platform-as-profile-state-homes.md, "How
+        # the broker holds a read"): a report credential, the trigger of a
+        # built-in schedule, a profile on the read allowlist. The gate of a
+        # report credential and the rule admit each of the four read routes,
+        # and the relay gets the read.
+        cp = h.credential_proxy
+        self.assertIsNone(cp.findings_read_permitted(cp.CALLER_ROLE_PROFILE, _findings_claims(), _FINDINGS_ALLOWLIST))
+        for stream in ("findings-nudge", "weekly-review"):
+            with self.subTest(stream=stream):
+                claims = _findings_claims(trigger=_findings_trigger(stream))
+                self.assertIsNone(cp.findings_read_permitted(cp.CALLER_ROLE_PROFILE, claims, _FINDINGS_ALLOWLIST))
+        for path in _FINDINGS_READS + ("/v1/findings?cluster=cluster-a",):
+            with self.subTest(path=path):
+                replies, relay = _findings_request("GET", path)
+                self.assertEqual([(200, b'{"findings":[]}')], replies)
+                self.assertEqual([path], relay.calls)
+
+    def test_A3_a_report_credential_without_a_builtin_schedule_trigger_reads_no_findings(self) -> None:
+        # A report credential can carry a trigger that is no built-in
+        # schedule's (an event trigger, a bare source). It gets no findings
+        # read: the origin must be builtin, with a stream, and the name
+        # `schedule/<stream>`.
+        cp = h.credential_proxy
+        for name, trigger, rule in (
+            ("no trigger", None, cp.RULE_FINDINGS_TRIGGER_ORIGIN),
+            ("an origin that is not builtin", _findings_trigger(origin="user"), cp.RULE_FINDINGS_TRIGGER_ORIGIN),
+            ("no origin", types.SimpleNamespace(stream="s", name="schedule/s"), cp.RULE_FINDINGS_TRIGGER_ORIGIN),
+            ("an event trigger", _findings_trigger(stream="", name="alerts/firing"), cp.RULE_FINDINGS_TRIGGER_STREAM),
+            ("an event name beside a stream", _findings_trigger(name="alerts/firing"), cp.RULE_FINDINGS_TRIGGER_STREAM),
+            ("a bare source", _findings_trigger(name="schedule"), cp.RULE_FINDINGS_TRIGGER_STREAM),
+            ("the name of another stream", _findings_trigger(name="schedule/other"), cp.RULE_FINDINGS_TRIGGER_STREAM),
+            ("no stream", _findings_trigger(stream=""), cp.RULE_FINDINGS_TRIGGER_STREAM),
+        ):
+            with self.subTest(name):
+                claims = _findings_claims(trigger=trigger)
+                self.assertEqual(rule, cp.findings_read_permitted(cp.CALLER_ROLE_PROFILE, claims, _FINDINGS_ALLOWLIST))
+
+    def test_A3_a_claims_only_credential_reads_no_findings(self) -> None:
+        # The gate admits a claims-only credential as a principal with no
+        # task (ProfileTaskGate.admit). The rule refuses a caller with no
+        # task, whatever the allowlist names.
+        cp = h.credential_proxy
+        for allowlist in (_FINDINGS_ALLOWLIST, frozenset()):
+            with self.subTest(allowlist=sorted(allowlist)):
+                self.assertEqual(
+                    cp.RULE_FINDINGS_NO_TASK, cp.findings_read_permitted(cp.CALLER_ROLE_PROFILE, None, allowlist)
+                )
+
+    def test_A3_a_profile_caller_with_no_task_credential_reads_no_findings(self) -> None:
+        # No credential header: the gate admits the caller with no task, and
+        # the handler asks the rule with that. Nothing reaches the relay.
+        cp = h.credential_proxy
+        for path in _FINDINGS_READS + ("/v1/findings?cluster=cluster-a",):
+            with self.subTest(path=path):
+                replies, relay = _findings_request("GET", path, credential=False)
+                self.assertEqual([403], [status for status, _ in replies])
+                self.assertEqual(cp.RULE_FINDINGS_NO_TASK, replies[0][1]["rule"])
+                self.assertEqual([], relay.calls)
+
+    def test_A3_a_repo_read_credential_reads_no_findings(self) -> None:
+        # A repository-read credential is refused at the gate, with the id
+        # that the gate has for it, ahead of the findings rule.
+        cp = h.credential_proxy
+        gate = _FindingsGate(task=_findings_claims(report_only=False, repo_read_only=True), task_target=None)
+        for path in _FINDINGS_READS + ("/v1/findings?cluster=cluster-a",):
+            with self.subTest(path=path):
+                replies, relay = _findings_request("GET", path, gate=gate)
+                self.assertEqual([403], [status for status, _ in replies])
+                self.assertEqual(cp.RULE_REPO_READ_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+                self.assertEqual([], relay.calls)
+
+    def test_A3_a_project_target_reads_no_findings(self) -> None:
+        # A task with a target has no full read. The rule asks for a report
+        # credential and for no target, each alone: claims with a project
+        # target are refused also when they say that they are a report
+        # credential, and claims with no target that are no report credential
+        # are refused too. The request of a task that the gate admits with a
+        # project target gets the rule's id.
+        cp = h.credential_proxy
+        project = types.SimpleNamespace(project="proj-a", is_project=True, is_cluster=False)
+        # Claims with no target field: the rule cannot read the claim, and
+        # refuses.
+        no_target_field = _findings_claims()
+        del no_target_field.target
+        for name, claims in (
+            ("a project target", _findings_claims(report_only=False, target=project)),
+            ("a project target on claims that say report", _findings_claims(target=project)),
+            ("no target and no report credential", _findings_claims(report_only=False)),
+            ("a report claim that is no bool", _findings_claims(report_only="true")),
+            ("no target field", no_target_field),
+        ):
+            with self.subTest(name):
+                self.assertEqual(
+                    cp.RULE_FINDINGS_TASK_TARGET,
+                    cp.findings_read_permitted(cp.CALLER_ROLE_PROFILE, claims, _FINDINGS_ALLOWLIST),
+                )
+        gate = _FindingsGate(task=_findings_claims(report_only=False, target=project), task_target=object())
+        replies, relay = _findings_request("GET", "/v1/findings/ranked", gate=gate)
+        self.assertEqual(cp.RULE_FINDINGS_TASK_TARGET, replies[0][1]["rule"])
+        self.assertEqual([], relay.calls)
+
+    def test_A3_a_profile_off_the_findings_read_list_reads_no_findings(self) -> None:
+        # The read allowlist is a list of its own: a full-read credential on a
+        # profile that it does not name is refused, also when the report list
+        # names that profile.
+        cp = h.credential_proxy
+        for name, profile in (("another profile", "auditor"), ("no profile", None), ("an empty profile", ""), ("no text", 7)):
+            with self.subTest(name):
+                claims = _findings_claims(profile=profile)
+                self.assertEqual(
+                    cp.RULE_FINDINGS_PROFILE,
+                    cp.findings_read_permitted(cp.CALLER_ROLE_PROFILE, claims, _FINDINGS_ALLOWLIST),
+                )
+        gate = _FindingsGate(task=_findings_claims(profile="auditor"), task_target=None)
+        replies, relay = _findings_request(
+            "GET", "/v1/findings/ranked", gate=gate, report_profiles=frozenset({"auditor", "fleet-audit"}),
+            route_alone=True,
+        )
+        self.assertEqual(cp.RULE_FINDINGS_PROFILE, replies[0][1]["rule"])
+        self.assertEqual([], relay.calls)
+
+    def test_A3_an_unset_or_empty_findings_read_list_admits_no_read(self) -> None:
+        # Unset or empty, no profile task reads findings. The parse is the
+        # parse of the report list: a name that is no DNS-1123 label is
+        # dropped, so a list of only such names is empty.
+        cp = h.credential_proxy
+        self.assertEqual(
+            cp.RULE_FINDINGS_PROFILE, cp.findings_read_permitted(cp.CALLER_ROLE_PROFILE, _findings_claims(), frozenset())
+        )
+
+        def parse(value: str | None) -> frozenset:
+            with mock.patch.dict(os.environ):
+                os.environ.pop(cp.FINDINGS_READ_PROFILES_ENV, None)
+                if value is not None:
+                    os.environ[cp.FINDINGS_READ_PROFILES_ENV] = value
+                with mock.patch.object(cp.LOGGER, "warning"):
+                    return cp.findings_read_profiles_from_env()
+
+        for value in (None, "", " , ", "Fleet_Audit", "-fleet-audit,fleet-audit-," + "a" * 64):
+            with self.subTest(value=value):
+                self.assertEqual(frozenset(), parse(value))
+        self.assertEqual(frozenset({"fleet-audit", "platform"}), parse(" fleet-audit,Not_A_Label, platform ,"))
+        self.assertEqual("CREDENTIAL_PROXY_FINDINGS_READ_PROFILES", cp.FINDINGS_READ_PROFILES_ENV)
+
+    def test_A3_a_task_with_a_cluster_target_reads_no_findings(self) -> None:
+        # A task with a cluster target passes the gate with no route list and
+        # reaches the rule, which refuses it on each read route. A task with a
+        # cluster target and a namespace is refused at the gate, with the id
+        # that the gate has for it.
+        cp = h.credential_proxy
+        cluster = types.SimpleNamespace(project="proj-a", location="us-central1", cluster="cluster-a", namespace=None)
+        cluster_task = _FindingsGate(task=_findings_claims(report_only=False, target=cluster), task_target=object())
+        namespaced = types.SimpleNamespace(project="proj-a", location="us-central1", cluster="cluster-a", namespace="team-a")
+        namespace_task = _FindingsGate(
+            task=_findings_claims(report_only=False, target=namespaced), task_target=None, task_namespace="team-a"
+        )
+        for path in _FINDINGS_READS + ("/v1/findings?cluster=cluster-a&project=proj-a",):
+            for name, gate, rule in (
+                ("a cluster target", cluster_task, cp.RULE_FINDINGS_TASK_TARGET),
+                ("a cluster target and a namespace", namespace_task, cp.RULE_NAMESPACE_CREDENTIAL_ROUTE),
+            ):
+                with self.subTest(name, path=path):
+                    replies, relay = _findings_request("GET", path, gate=gate)
+                    self.assertEqual([403], [status for status, _ in replies])
+                    self.assertEqual(rule, replies[0][1]["rule"])
+                    self.assertEqual([], relay.calls)
+
+    def test_A3_no_findings_write_route_reaches_a_profile_task(self) -> None:
+        # The read list is exactly four GET pairs. A write pair of the queue
+        # reaches no relay for any form: a POST gets what an unknown route
+        # gets behind the role table and the gate, and PUT, PATCH and DELETE
+        # are not served on the prefix.
+        cp = h.credential_proxy
+        self.assertEqual(
+            [
+                ("GET", "/v1/findings/ranked"),
+                ("GET", "/v1/findings"),
+                ("GET", "/v1/findings/additions"),
+                ("GET", "/v1/findings/publication/[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?"),
+            ],
+            [(method, pattern.pattern.replace("\\", "")) for method, pattern in cp.FINDINGS_READ_ROUTES],
+        )
+        posts = ("/v1/findings", "/v1/findings/expire-snoozes", "/v1/findings/finding-1/surfaced", "/v1/findings/finding-1/verified")
+        for path in posts:
+            with self.subTest("the full-read form", path=path):
+                self.assertFalse(cp.findings_read_permits("POST", path))
+                replies, relay = _findings_request("POST", path)
+                self.assertEqual([403], [status for status, _ in replies])
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+                self.assertEqual([], relay.calls)
+            with self.subTest("no task credential", path=path):
+                replies, relay = _findings_request("POST", path, credential=False)
+                self.assertEqual([(404, {"status": "not_found"})], replies)
+                self.assertEqual([], relay.calls)
+        for method, path in (("PUT", "/v1/findings/publication/findings-nudge"), ("DELETE", "/v1/findings/finding-1")):
+            with self.subTest(method=method, path=path):
+                self.assertFalse(cp.findings_read_permits(method, path))
+                replies, relay = _findings_request(method, path)
+                self.assertEqual([501], [status for status, _ in replies])
+                self.assertEqual([], relay.calls)
+        # A read route is matched whole: a GET on another path below the
+        # prefix, a path of a write route among them, is no read route. The
+        # gate refuses it for the full-read form, and the route answers a
+        # caller with no task as an unknown route.
+        for path in (
+            "/v1/findings/", "/v1/findings/ranked/more", "/v1/findings/finding-1", "/v1/findings/expire-snoozes",
+            "/v1/findings/finding-1/surfaced", "/v1/findings/publication", "/v1/findings/publication/a/b",
+        ):
+            with self.subTest("no read route", path=path):
+                self.assertFalse(cp.findings_read_permits("GET", path))
+                replies, relay = _findings_request("GET", path)
+                self.assertEqual([403], [status for status, _ in replies])
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+                self.assertEqual([], relay.calls)
+                replies, relay = _findings_request("GET", path, credential=False)
+                self.assertEqual([(404, {"status": "not_found"})], replies)
+                self.assertEqual([], relay.calls)
+        # The handler has no do_PATCH, so the server answers a PATCH 501 ahead
+        # of authentication.
+        self.assertFalse(hasattr(cp.CredentialProxyHandler, "do_PATCH"))
+        self.assertFalse(cp.findings_read_permits("PATCH", "/v1/findings/finding-1"))
+
+    def test_A3_the_findings_routes_admit_the_profile_role_alone(self) -> None:
+        # The role entry of the findings prefix matches the path part of a
+        # request, so the list route with a query is under it too: a miss in
+        # the role table lets each role pass. A path beside the prefix is no
+        # findings path.
+        cp = h.credential_proxy
+        paths = _FINDINGS_READS + ("/v1/findings?cluster=cluster-a", "/v1/findings/", "/v1/findings/no-such-route", "/v1/findings/ranked?x=1")
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertEqual((cp.CALLER_ROLE_PROFILE,), cp.required_roles(path))
+        for role in sorted(set(cp.CALLER_ROLES) - {cp.CALLER_ROLE_PROFILE}) + [""]:
+            for path in paths:
+                with self.subTest(role=role or "no role", path=path):
+                    replies, relay = _findings_request("GET", path, role=role, credential=False)
+                    self.assertEqual([403], [status for status, _ in replies])
+                    self.assertEqual("CALLER_ROLE_FORBIDDEN", replies[0][1]["code"])
+                    self.assertEqual([], relay.calls)
+            self.assertEqual(cp.RULE_FINDINGS_ROLE, cp.findings_read_permitted(role, _findings_claims(), _FINDINGS_ALLOWLIST))
+        for path in ("/v1/findingsx", "/v1/findings-old/ranked", "/v1/finding", "/v1/findings.json"):
+            with self.subTest(beside=path):
+                self.assertFalse(cp.is_findings_path(path))
+                self.assertEqual((), cp.required_roles(path))
+
+    def test_A3_a_findings_read_takes_only_the_parameters_of_its_route(self) -> None:
+        # The broker admits only the query parameters of the route, each one
+        # time, and builds the query again for the relay.
+        cp = h.credential_proxy
+        for path in (
+            "/v1/findings?namespace=team-a",
+            "/v1/findings?cluster=a&cluster=b",
+            "/v1/findings?cluster=a&day=2026-12-15",
+            "/v1/findings?cluster",
+            "/v1/findings/ranked?cluster=a",
+            "/v1/findings/additions?cluster=a",
+            "/v1/findings/additions?day=2026-12-15&day=2026-12-14",
+            "/v1/findings/publication/findings-nudge?day=2026-12-15",
+            "/v1/findings?cluster=" + "a" * cp.FINDINGS_QUERY_MAX_BYTES,
+        ):
+            with self.subTest(path=path[:80]):
+                replies, relay = _findings_request("GET", path, route_alone=True)
+                self.assertEqual([400], [status for status, _ in replies])
+                self.assertEqual([], relay.calls)
+        replies, relay = _findings_request("GET", "/v1/findings?cluster=a%26state%3Dopen&limit=5", route_alone=True)
+        self.assertEqual([200], [status for status, _ in replies])
+        self.assertEqual(["/v1/findings?cluster=a%26state%3Dopen&limit=5"], relay.calls)
+        # The relay gets the query as the broker builds it, not as it came.
+        replies, relay = _findings_request("GET", "/v1/findings?project=p%20q&cluster=a,b", route_alone=True)
+        self.assertEqual([200], [status for status, _ in replies])
+        self.assertEqual(["/v1/findings?project=p+q&cluster=a%2Cb"], relay.calls)
+
+    def test_A3_a_findings_read_with_no_relay_gives_no_data(self) -> None:
+        # The three rules of the relay. The path of the token file is a
+        # constant of the broker code. The relay sends only a token of the
+        # listener's audience. The address has one form. When one does not
+        # hold, the relay is not configured and sends nothing, for the
+        # full-read form too. An exec pod serves no findings path.
+        cp = h.credential_proxy
+        seen: list[str] = []
+
+        class Listener(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                seen.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args) -> None:
+                pass
+
+        def token(audience) -> str:
+            def part(document) -> str:
+                return base64.urlsafe_b64encode(json.dumps(document).encode()).decode().rstrip("=")
+
+            return ".".join((part({"alg": "RS256"}), part({"aud": audience}), "signature"))
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Listener)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with tempfile.TemporaryDirectory() as folder:
+            token_file = Path(folder) / "token"
+            relay = cp.FindingsRelay("127.0.0.1", server.server_port, token_file=str(token_file))
+
+            def read() -> list:
+                replies, _ = _findings_request("GET", "/v1/findings/ranked", relay=relay, route_alone=True)
+                return [status for status, _ in replies]
+
+            # Rule 2. A token of the listener's audience is sent (the control).
+            token_file.write_text(token([cp.FINDINGS_LISTENER_AUDIENCE]), encoding="utf-8")
+            self.assertEqual([200], read())
+            self.assertEqual(["/v1/findings/ranked"], seen)
+            del seen[:]
+            for name, text in (
+                ("the audience of the report store", token(["kubeagents-audit-report-store"])),
+                ("the audience of the API server", token(["https://kubernetes.default.svc"])),
+                ("a second audience", token([cp.FINDINGS_LISTENER_AUDIENCE, "another"])),
+                ("no audience", token([])),
+                ("an opaque token", "an-opaque-token"),
+                ("no token", ""),
+                # One token and nothing else: a file with a second line holds
+                # no token to send, also when its first line is a token of
+                # the listener's audience.
+                ("a second line", token([cp.FINDINGS_LISTENER_AUDIENCE]) + "\nsecond-line"),
+            ):
+                with self.subTest(name):
+                    token_file.write_text(text, encoding="utf-8")
+                    self.assertEqual([503], read())
+                    self.assertEqual([], seen)
+            # No file at the path.
+            token_file.unlink()
+            self.assertEqual([503], read())
+            self.assertEqual([], seen)
+            # A broker with no relay (no address, or an address of another
+            # form) answers a permitted read "not configured"; the handler
+            # has no relay until serve() sets one.
+            self.assertIsNone(cp.CredentialProxyHandler.findings_relay)
+            replies, _ = _findings_request("GET", "/v1/findings/ranked", relay=None, route_alone=True)
+            self.assertEqual([503], [status for status, _ in replies])
+            self.assertEqual(cp.FINDINGS_LISTENER_UNCONFIGURED_CODE, replies[0][1]["code"])
+
+            # Rule 1. The broker builds the relay with the constant path, and
+            # the environment gives the address and nothing else.
+            namespace_file = Path(folder) / "namespace"
+            namespace_file.write_text("kubeagents-system\n", encoding="utf-8")
+            url = "http://platform-agent-findings-listener.kubeagents-system.svc:8701"
+            with mock.patch.object(cp, "BROKER_NAMESPACE_FILE", str(namespace_file)), mock.patch.dict(os.environ):
+                os.environ[cp.FINDINGS_LISTENER_URL_ENV] = url
+                for name in ("FINDINGS_LISTENER_TOKEN_FILE", "FINDINGS_LISTENER_TOKEN_PATH", "AUDIT_REPORT_STORE_TOKEN_FILE"):
+                    os.environ[name] = str(Path(folder) / "another-token")
+                built = cp.findings_relay_from_env(cp.ROLE_COMBINED)
+                self.assertEqual(
+                    ("platform-agent-findings-listener.kubeagents-system.svc", 8701, cp.FINDINGS_LISTENER_TOKEN_FILE),
+                    (built.host, built.port, built.token_file),
+                )
+                # An exec pod gets no relay.
+                self.assertIsNone(cp.findings_relay_from_env(cp.EXEC_ROLE))
+                # Rule 3. An address of another form is not used.
+                for other in (
+                    "https://listener.kubeagents-system.svc:8701",
+                    "http://listener.kubeagents-system.svc:8700",
+                    "http://listener.kubeagents-system.svc:8701/v1",
+                    "http://listener.another-namespace.svc:8701",
+                    "http://listener.kubeagents-system.svc.example.com:8701",
+                    "http://user@listener.kubeagents-system.svc:8701",
+                    "http://127.0.0.1:8701",
+                    "",
+                ):
+                    with self.subTest(address=other):
+                        os.environ[cp.FINDINGS_LISTENER_URL_ENV] = other
+                        with mock.patch.object(cp.LOGGER, "warning"):
+                            self.assertIsNone(cp.findings_relay_from_env(cp.ROLE_COMBINED))
+        self.assertEqual("/var/run/secrets/kubeagents/findings-listener/token", cp.FINDINGS_LISTENER_TOKEN_FILE)
+        self.assertEqual(cp.FINDINGS_LISTENER_TOKEN_FILE, dataclasses.fields(cp.FindingsRelay)[2].default)
+        self.assertEqual("token_file", dataclasses.fields(cp.FindingsRelay)[2].name)
+        source = h.text("credential_proxy")
+        build = source[source.index("def findings_relay_from_env("):]
+        build = build[: build.index("\ndef ", 1)]
+        self.assertEqual(1, build.count("os.environ"), build)
+        self.assertIn("os.environ.get(FINDINGS_LISTENER_URL_ENV", build)
+        self.assertNotIn("token_file", build)
+        self.assertEqual(1, source.count("FindingsRelay(*"), "the broker builds the relay in one place")
+        # An exec pod answers each findings path as an unknown route.
+        for path in _FINDINGS_READS:
+            with self.subTest(exec_pod=path):
+                self.assertFalse(cp.exec_pod_serves("GET", path))
+                replies, relay = _findings_request("GET", path, broker_role=cp.EXEC_ROLE, credential=False)
+                self.assertEqual([(404, {"status": "not_found"})], replies)
+                self.assertEqual([], relay.calls)
+
+    def test_A3_a_findings_answer_passes_the_redaction_of_a_report_read(self) -> None:
+        # A finding holds text that a profile caller reads back as tool
+        # output. The answer passes the redaction that a report read passes: a
+        # text in the form of a token does not come back, and the answer keeps
+        # its JSON form.
+        token_shape = "ghp_" + "Z" * 36
+        for path, document in (
+            ("/v1/findings/ranked", {"findings": [{"id": "finding-1", "title": f"a key {token_shape} in a ConfigMap"}]}),
+            ("/v1/findings", {"findings": [{"id": "finding-2", "detail": {"evidence": [f"token: {token_shape}"]}}]}),
+            ("/v1/findings/additions", {"day": "2026-12-15", "new": 1, "lines": [f"cost.idle|proj-a|cluster-a {token_shape}"]}),
+            ("/v1/findings/publication/findings-nudge", {"kind": "issue", "reference": f"https://example.com/?t={token_shape}"}),
+        ):
+            with self.subTest(path=path):
+                relay = _FindingsRelayStandIn((200, json.dumps(document).encode()))
+                replies, _ = _findings_request("GET", path, relay=relay, route_alone=True)
+                self.assertEqual([200], [status for status, _ in replies])
+                self.assertNotIn(token_shape.encode(), replies[0][1])
+                self.assertEqual(json.loads(json.dumps(document).replace(token_shape, "[REDACTED]")), json.loads(replies[0][1]))
 
     def test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream(self) -> None:
         # #5622: a profile not on the reports allowlist (helpers), holding its
