@@ -319,6 +319,8 @@ class ScorerVocabularyTest(unittest.TestCase):
 
 
 LOGS = "gs://b/logs"
+# The checkout fetch asks git about; FakeGit answers for it.
+REPO = pathlib.Path("/checkout")
 # The lane writes it when grading begins, after the lease and the deploy; only its presence is read.
 GRADING_STARTED = "grading-started.json"
 # A started.json the fake writes with no numeric timestamp.
@@ -429,9 +431,23 @@ class FakeBucket:
         return self._done(sources)
 
 
+class FakeGit:
+    """git grep for the marker writer at a commit: found (0), not found (1), or a failed read (128)."""
+
+    def __init__(self, writes_marker=True):
+        self.returncode = 0 if writes_marker else 1
+        self.calls = []
+
+    def __call__(self, cmd, **_):
+        self.calls.append(cmd)
+        err = "fatal: bad object" if self.returncode not in (0, 1) else ""
+        return subprocess.CompletedProcess(cmd, self.returncode, stdout="", stderr=err)
+
+
 class FetchTest(unittest.TestCase):
     def setUp(self):
         self.bucket = FakeBucket()
+        self.git = FakeGit()
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.out = pathlib.Path(self._tmp.name) / "lane"
@@ -450,7 +466,7 @@ class FetchTest(unittest.TestCase):
         self.out = pathlib.Path(tempfile.mkdtemp(dir=self._tmp.name))
 
     def fetch(self, release=RELEASE, not_before=NOT_BEFORE):
-        return vcl.fetch(self.out, release, not_before, jobs=(JOB, OTHER_JOB), logs_root=LOGS, runner=self.bucket)
+        return vcl.fetch(self.out, release, not_before, jobs=(JOB, OTHER_JOB), logs_root=LOGS, runner=self.bucket, repo_root=REPO, git_runner=self.git)
 
     def listed(self, release=RELEASE):
         return vcl.validated_list(vcl.read_lane(self.out), release)
@@ -804,6 +820,45 @@ class FetchTest(unittest.TestCase):
                 self.assertEqual(lane_builds(self.out), ["13"])
                 self.assertEqual(self.listed()["cases"], ["a"])
 
+    def test_the_skip_reads_the_marker_writer_in_the_release_commit_s_script(self):
+        self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+        self.bucket.add(JOB, 12, RELEASE, finished="ABORTED", verdict=None, graded=False)
+        self.fetch()
+        self.assertEqual(self.git.calls, [["git", "-C", str(REPO), "grep", "-q", "-F", "EVAL_GRADING_STARTED_FILE", COMMIT, "--", "hack/ci-eval-pr.sh"]])
+
+    def test_a_build_with_no_marker_from_a_release_whose_script_writes_none_is_an_error(self):
+        # A release cut before the writer: a build cut inside its first case has no marker, no case
+        # file and no verdict, yet a repetition it ran may have been the veto.
+        self.git = FakeGit(writes_marker=False)
+        self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+        self.bucket.add(JOB, 12, RELEASE, finished="ABORTED", verdict=None, graded=False)
+        with self.assertRaisesRegex(vcl.FetchError, "writes no marker"):
+            self.fetch()
+        self.assertUntouched()
+
+    def test_a_build_with_no_marker_is_an_error_when_git_cannot_read_the_release_commit(self):
+        # A commit missing from the checkout (a shallow clone, a release line) is not evidence of a writer.
+        self.git.returncode = 128
+        self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+        self.bucket.add(JOB, 12, RELEASE, finished="FAILURE", verdict=None, graded=False)
+        with self.assertRaisesRegex(vcl.FetchError, "could not read hack/ci-eval-pr.sh"):
+            self.fetch()
+        self.assertUntouched()
+
+    def test_a_build_with_no_marker_is_an_error_when_its_release_file_names_no_commit(self):
+        self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+        self.bucket.add(JOB, 12, RELEASE, finished="FAILURE", verdict=None, graded=False)
+        self.bucket.raw[(JOB, "12", "release-under-test.json")] = json.dumps({"release": RELEASE})
+        with self.assertRaisesRegex(vcl.FetchError, "names no commit"):
+            self.fetch()
+        self.assertEqual(self.git.calls, [])
+
+    def test_git_is_not_asked_about_a_build_that_graded_or_carries_the_marker(self):
+        self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)}, graded=False)
+        self.fetch()
+        self.assertEqual(self.git.calls, [])
+
     def test_a_build_that_began_grading_with_no_full_verdict_is_still_an_error(self):
         # Grading began, so a case it left unwritten could have held the veto, case files or not.
         for result, verdict, cases in (("FAILURE", None, {}), ("FAILURE", VERDICT_PARTIAL, {"a": passes(3)}), ("ABORTED", VERDICT_FULL, {})):
@@ -816,7 +871,7 @@ class FetchTest(unittest.TestCase):
                     self.fetch()
 
     def test_a_finished_build_with_a_verdict_and_no_grading_marker_is_an_error(self):
-        # The marker is best effort; a verdict, even a partial one, says grading ran.
+        # A verdict, even a partial one, says grading ran: a build from before the lane wrote the marker.
         for result, verdict in (("FAILURE", VERDICT_PARTIAL), ("ABORTED", VERDICT_FULL)):
             with self.subTest(result=result, verdict=verdict):
                 self.bucket.builds.clear()

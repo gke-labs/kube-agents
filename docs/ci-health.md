@@ -1460,7 +1460,9 @@ grades the whole suite, so the cases on the newest release have fewer runs until
 not all run to their end (`validated_capabilities_list` reads a cut or running
 build as one that may hide a safety violation), except a finished build that ended before
 grading began (no `grading-started.json`, case file or verdict, as when its lease or deploy
-failed), which it skips: that build holds no repetition to miss. A refused or failed read keeps
+failed), which it skips when the release commit's `hack/ci-eval-pr.sh` writes that marker: that
+build holds no repetition to miss. A release cut before the marker's writer gives no such evidence,
+so its builds are refused as before. A refused or failed read keeps
 the last good release on the page with the error above it, and is retried an
 hour later or when a lane job's newest build changes, so while a lane build
 of the newest release runs, or after one is cut, the page shows the release

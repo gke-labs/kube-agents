@@ -213,7 +213,7 @@ def read_field(newest: dict, now: datetime.datetime, repo_root: pathlib.Path, ru
     not_before = commit_time(commit, repo_root, git_runner)
     with tempfile.TemporaryDirectory() as scratch:
         lane_dir = pathlib.Path(scratch) / LANE_COPY_DIR
-        vcl.fetch(lane_dir, release, not_before, runner=runner)
+        vcl.fetch(lane_dir, release, not_before, runner=runner, repo_root=repo_root, git_runner=git_runner)
         builds = vcl.read_lane(lane_dir)
     listed = vcl.validated_list(builds, release)
     of_release = vcl.builds_of(builds, release)

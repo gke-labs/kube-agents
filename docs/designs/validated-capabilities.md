@@ -187,9 +187,10 @@ item with its cost.
   (`{release, commit, registry}`) written before the first lease. `artifacts/grading-started.json`
   (`{started_at, cases, repetitions}`) is written by `hack/ci-eval-pr.sh` just before its
   fan-out launches the first unit, so a build that wrote the release file and died before grading (a
-  lease, a deploy) reads apart from one cut mid-grading. A failed write stops the build before
-  grading, so a build without the marker graded nothing; one with case files or a verdict and no
-  marker is from before the lane wrote it. A Sunday build that skips writes
+  lease, a deploy) reads apart from one cut mid-grading. The lane runs the release's own script,
+  so this holds only for a release whose `hack/ci-eval-pr.sh` writes the marker: there a failed
+  write stops the build before grading, and a build without the marker graded nothing. A build
+  with case files or a verdict and no marker, or any build of an earlier release, may have graded. A Sunday build that skips writes
   `artifacts/lane-skip.json` (`{saturday_build}`) and grades nothing. Nothing goes to the
   evidence store or the nightly dashboard.
 - **What the reader consumes.** The release artifact keys every repetition of the build to a
