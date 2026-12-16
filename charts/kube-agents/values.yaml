@@ -674,7 +674,13 @@ litellm:
     # Optional Secret holding a CA bundle (PEM) that signs the server's TLS
     # certificate. Set as ssl_verify on this provider's entries and appended to
     # the gateway's combined trust file beside the public roots, so every
-    # upstream the gateway calls trusts it (#8637). Restart the gateway after
+    # upstream the gateway calls trusts it: LiteLLM's Gemini-native routes read
+    # only that file. The gateway's egress rule for HTTPS to public addresses
+    # is not narrowed for this provider, and with litellm.networkPolicy: false
+    # there is no egress limit at all, so this CA can vouch for any host the
+    # gateway reaches. Use a dedicated issuing CA whose certificate carries
+    # X.509 nameConstraints limited to the server's names, which OpenSSL
+    # enforces, rather than a broad corporate root. Restart the gateway after
     # changing the Secret.
     caBundleSecretRef:
       name: ""

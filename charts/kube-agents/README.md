@@ -524,8 +524,13 @@ including `/v1`) are required, and the render fails without them. Set
   the proxy's bundle when one is set. LiteLLM's Gemini-native routes
   (`generateContent`, which core-agent calls) forward no `ssl_verify` and
   verify against that file alone. So the bundle is trusted for every upstream
-  the gateway calls, not only this endpoint. The file is written when the pod
-  starts: restart the gateway after changing the Secret.
+  the gateway calls, not only this endpoint. The gateway's egress rule for
+  HTTPS to public addresses is not narrowed for this provider, and with
+  `litellm.networkPolicy: false` there is no egress limit, so the CA can vouch
+  for any host the gateway reaches. Use a dedicated issuing CA whose
+  certificate carries X.509 `nameConstraints` limited to the server's names,
+  which OpenSSL enforces, rather than a broad corporate root. The file is
+  written when the pod starts: restart the gateway after changing the Secret.
 - **core-agent on this provider.** core-agent's Gemini-native requests reach
   the server through LiteLLM's translation to chat completions. That
   translation silently drops a streamed tool call whose arguments are not

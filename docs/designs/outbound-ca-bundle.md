@@ -134,9 +134,10 @@ Other options considered and not chosen:
 
 ## What stays as it is
 
-- Per-forge `caBundleRef` and the LiteLLM endpoint bundle keep their meaning: a CA for one host.
-  A forge behind the proxy needs only the new bundle; a forge on `noProxy` with its own CA still
-  needs its own field.
+- Per-forge `caBundleRef` keeps its meaning: a CA for one host. A forge behind the proxy needs
+  only the new bundle; a forge on `noProxy` with its own CA still needs its own field. The
+  LiteLLM endpoint bundle still names the server's CA, but it is no longer trusted for that host
+  alone: the gateway's combined trust file holds it too (see the open points below).
 - Calls that check their own CA are untouched: the Kubernetes API, the bus, a fleet cluster
   reached by address.
 - A private CA with no proxy (a network that intercepts silently, or internal services alone) is
