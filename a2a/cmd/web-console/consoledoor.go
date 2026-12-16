@@ -54,7 +54,7 @@ const (
 	// consoleFrameKindRefused and consoleFrameKindNotice end a turn that gets
 	// no result frame: a frame the gateway refused, and its answer to a stop
 	// or a status ask. A gateway names the frame they answer (inReplyTo) once
-	// it marks them (#TBD-FOLLOWUP); until then such a turn waits out its
+	// it marks them (#9982); until then such a turn waits out its
 	// deadline.
 	consoleFrameKindRefused = "refused"
 	consoleFrameKindNotice  = "notice"
