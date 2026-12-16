@@ -124,19 +124,23 @@ jobs:
             echo "ga_tag=${ga_tag}" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+
       # The Validated Capabilities page shows the list the newest GA release
-      # carries, falling back to the newest release that has one. A failed read
-      # leaves the page saying the build did not stage it, rather than holding
-      # the whole site back.
+      # carries, falling back to the newest release that has one. A release
+      # listing that fails stops the deploy, as the scripts step above does,
+      # rather than publishing a page that silently shows no list.
       - name: Stage the Validated Capabilities list
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           REPO_NAME: ${{ github.repository }}
         run: |
           set -euo pipefail
-          python3 -m pip install --disable-pip-version-check --quiet pyyaml
-          python3 scripts/stage_validated_capabilities.py --repo "${REPO_NAME}" \
+          python -m pip install --disable-pip-version-check --quiet pyyaml
+          python scripts/stage_validated_capabilities.py --repo "${REPO_NAME}" \
             --out docs/site/src/data/validated-capabilities.json
 
       - name: Build site

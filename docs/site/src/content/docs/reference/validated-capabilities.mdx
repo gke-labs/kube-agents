@@ -9,8 +9,9 @@ import ValidatedCapabilities from "../../../components/ValidatedCapabilities.ast
 
 A validated capability is an operational scenario the Platform Agent handled reliably on a specific
 kube-agents release. Each scenario is an evaluation case: a defect planted in a test cluster, or a
-request the agent must carry out or refuse. Its checks read the cluster and the repository after
-the run, not the agent's own report.
+request the agent must carry out or refuse. Most of its checks read what the run left behind: the
+cluster's objects, the issues the agent filed, and the commands it ran. A few cases also check the
+agent's written answer for the finding it has to name.
 
 ## What validated means
 
