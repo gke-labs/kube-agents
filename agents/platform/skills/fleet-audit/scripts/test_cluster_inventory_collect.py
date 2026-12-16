@@ -644,6 +644,17 @@ class ProfileRecord(unittest.TestCase):
                 self.assertIsNone(inventory)
                 self.assertIn("coverage", reason)
 
+    def test_a_cut_record_counts_its_coverage_in_the_budget(self):
+        meta, _ = _collect()
+        row = dict(meta["workloads"][0])
+        meta["workloads"] = [dict(row, name=f"job-{i:05d}") for i in range(2000)]
+        long_command = "kubectl get --raw /apis/apps/v1/deployments?limit=500 " + "x" * 600
+        reads = {n: {"command": long_command, "rc": 0, "ok": True} for n in (cic.READ_TOPOLOGY, cic.READ_WORKLOADS, cic.READ_GOVERNANCE)}
+        line = cic.seal_record(cic.inventory_record(meta, cic.check_coverage(reads)))
+        self.assertLessEqual(len(line[len(cic.RECORD_PREFIX):].encode()), cic.RECORD_MAX_BYTES)
+        inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+
     def test_an_unreachable_cluster_is_a_record_with_its_gap(self):
         text, rc, _, _ = _record_main(RECORD_ARGV, FakeRun(credentials_rc=1))
         self.assertEqual(rc, 0)

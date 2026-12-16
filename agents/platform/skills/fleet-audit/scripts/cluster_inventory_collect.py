@@ -750,15 +750,19 @@ def inventory_record(metadata: dict, coverage: dict | None = None) -> dict:
     inventory["findings"] = sorted(
         inventory["findings"], key=lambda f: rank.get(f.get("severity") if isinstance(f, dict) else None, len(rank))
     )
+    coverage = _publishable(coverage if coverage is not None else check_coverage({}))
+    # The coverage repeats a read's command line per check it decided, so it
+    # is counted in the inventory's budget rather than assumed into the wrapper's.
     inventory = json.loads(fit_to_cap(
-        inventory, cap=RECORD_MAX_BYTES - RECORD_WRAPPER_BYTES, fits=CUT_TO_FIT_RECORD, lists=CUT_TO_FIT_RECORD_LISTS,
+        inventory, cap=RECORD_MAX_BYTES - RECORD_WRAPPER_BYTES - _size(_canonical(coverage)),
+        fits=CUT_TO_FIT_RECORD, lists=CUT_TO_FIT_RECORD_LISTS,
     ))
     return {
         "kind": RECORD_KIND,
         "version": RECORD_VERSION,
         "target": f"{project}/{location}/{cluster}",
         "inventory": inventory,
-        "coverage": _publishable(coverage if coverage is not None else check_coverage({})),
+        "coverage": coverage,
     }
 
 
