@@ -3474,6 +3474,13 @@ ALERT_SENT_WITHOUT_THREAD = "\x00alert-sent-without-thread"
 # of a home channel and kept it for the digest it posts once one is set
 # (chat_notify.kept). Nothing posted now; the caller must not re-send.
 ALERT_KEPT_FOR_DIGEST = "\x00alert-kept-for-digest"
+# What became of a row's alert, as `_post_alert_for_row` reports it and the
+# triage gate answers it (`alert.status`).
+ALERT_STATUS_POSTED = "posted"
+ALERT_STATUS_SENT_WITHOUT_THREAD = "sent_without_thread"
+ALERT_STATUS_KEPT_FOR_DIGEST = "kept_for_digest"
+ALERT_STATUS_FAILED = "failed"
+ALERT_STATUS_HEADLESS = "headless"
 # How long a chat send may run before it is killed, when its caller sets no
 # shorter deadline: the initial alert, and every _send_to_chat call that passes
 # no timeout. `hermes send` under gVisor spends over a minute on Python startup
@@ -5520,6 +5527,40 @@ def _trigger_agent_troubleshooter(
     alert_kind: str = "",
 ) -> None:
     """trigger_agent_troubleshooter's work, without the release on an exception."""
+    outcome = _post_alert_for_row(
+        session_id, alert_msg, event_row_id, slack_alert_msg=slack_alert_msg, alert_title=alert_title,
+        alert_kind=alert_kind,
+    )
+    _arm_card_watchdog(session_id, outcome)
+    _queue_triage_start(session_id, payload, event_row_id, outcome.notice)
+
+
+class _AlertOutcome(NamedTuple):
+    """What became of a row's alert post (`_post_alert_for_row`).
+
+    ``status`` is one of the ``ALERT_STATUS_*`` values the triage gate answers.
+    ``thread_id`` is set on ``posted`` alone. ``gateway_held`` says the post went
+    through the gateway's chat.notify route, which records the thread, so the
+    gateway will deliver into it. ``notice`` is where a "triage did not start"
+    line goes, as `_queue_triage_start` takes it.
+    """
+
+    status: str
+    platform: str
+    thread_id: str
+    gateway_held: bool
+    notice: Optional["_TriageNotice"]
+
+
+def _post_alert_for_row(
+    session_id: str,
+    alert_msg: str,
+    event_row_id: Optional[int] = None,
+    slack_alert_msg: Optional[str] = None,
+    alert_title: Optional[str] = None,
+    alert_kind: str = "",
+) -> _AlertOutcome:
+    """Post a ledger row's alert and register its thread: steps 1 and 2 of `_trigger_agent_troubleshooter`."""
     # 1. Post initial warning notification to Google Chat or Slack.
     #
     #    One destination, but the first one is not the only one tried. This path
@@ -5547,7 +5588,8 @@ def _trigger_agent_troubleshooter(
     # platform alone (with the alert quoted) when the alert has no thread. None
     # when no alert reached chat, since a notice about it would refer to nothing.
     notice: Optional[_TriageNotice] = None
-    if platforms == [DEFAULT_CHAT_PLATFORM] and _chat_platforms_disabled():
+    headless = platforms == [DEFAULT_CHAT_PLATFORM] and _chat_platforms_disabled()
+    if headless:
         mark_delivery_headless(event_row_id)
     else:
         active_platform = get_active_platform(platforms)
@@ -5589,12 +5631,6 @@ def _trigger_agent_troubleshooter(
                 # The title heads the plan the cards draw: on Slack, and on the
                 # platform the gateway lays the plan out for.
                 _record_alert_title(session_id, alert_title, alert_kind)
-            # Armed here, before the gateway is contacted: an alert whose turn
-            # never starts (session creation refused, the turn's POST failing)
-            # is the case the watchdog exists for, and the steps below return
-            # early on exactly those failures.
-            routed_platform, routed_chat, routed_thread = _lookup_session_routing(session_id)
-            _schedule_triage_watchdog(session_id, routed_platform, routed_chat, routed_thread)
         else:
             # The ledger row already says this alert was announced; it was written
             # before the post was attempted. Correct it now, or the daily recap
@@ -5620,6 +5656,34 @@ def _trigger_agent_troubleshooter(
                 f"({', '.join(platforms)}); the daily recap will report it as undelivered"
             )
 
+    if headless:
+        return _AlertOutcome(ALERT_STATUS_HEADLESS, "", "", False, None)
+    if thread_id:
+        return _AlertOutcome(ALERT_STATUS_POSTED, active_platform, thread_id, chat_notify.routes(active_platform), notice)
+    if kept:
+        return _AlertOutcome(ALERT_STATUS_KEPT_FOR_DIGEST, active_platform, "", False, None)
+    if notice is not None:
+        return _AlertOutcome(ALERT_STATUS_SENT_WITHOUT_THREAD, active_platform, "", False, notice)
+    return _AlertOutcome(ALERT_STATUS_FAILED, active_platform, "", False, None)
+
+
+def _arm_card_watchdog(session_id: str, outcome: _AlertOutcome) -> None:
+    """Arm the card watchdog for an alert that reached a thread.
+
+    Armed before the start is queued: an alert whose turn never starts (session
+    creation refused, the turn's POST failing) is the case the watchdog exists
+    for, and the start returns early on exactly those failures.
+    """
+    if not outcome.thread_id:
+        return
+    routed_platform, routed_chat, routed_thread = _lookup_session_routing(session_id)
+    _schedule_triage_watchdog(session_id, routed_platform, routed_chat, routed_thread)
+
+
+def _queue_triage_start(
+    session_id: str, payload: Dict[str, Any], event_row_id: Optional[int], notice: Optional["_TriageNotice"],
+) -> None:
+    """Queue a row's triage start: step 3 of `_trigger_agent_troubleshooter`."""
     # 3. Queue the start (session create, then the turn) on the triage pool and
     #    return; this task runs on Starlette's request pool and must not wait.
     #    The marker comes first, so a start a restart loses stays `pending`.
