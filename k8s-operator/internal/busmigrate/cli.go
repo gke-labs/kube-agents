@@ -27,11 +27,12 @@ const (
 const DefaultTerminationLog = "/dev/termination-log"
 
 const (
-	streamErrWrapFmt     = "stream %s: %w"
-	streamAttemptLogFmt  = "stream %s: attempt %d: %v\n"
-	streamFreeNameLogFmt = "stream %s: freeing the name: %v\n"
-	streamRaiseErrFmt    = "stream %s: raising to %d replicas: %w"
-	restoreWindowLogFmt  = "restore-window: %s R%d current and %d durables up after %s\n"
+	streamErrWrapFmt        = "stream %s: %w"
+	streamAttemptLogFmt     = "stream %s: attempt %d: %v\n"
+	streamFreeNameLogFmt    = "stream %s: freeing the name: %v\n"
+	streamRaiseErrFmt       = "stream %s: raising to %d replicas: %w"
+	streamDeleteWipedErrFmt = "stream %s: deleting wiped stream: %w"
+	restoreWindowLogFmt     = "restore-window: %s R%d current and %d durables up after %s\n"
 )
 
 // connFlags are the bus connection the run's pod is given, the way the
@@ -229,9 +230,10 @@ type Report struct {
 	// Cleared lists the streams a clear deleted, or found already gone.
 	Cleared  []string `json:"cleared,omitempty"`
 	Warnings []string `json:"warnings,omitempty"`
-	// SettleSeconds is how long the forward restore waited, from raising the
-	// last stream to three replicas, for every stream to settle
-	// (WaitRestored); zero on the way back to one server and on a failure.
+	// SettleSeconds is the total post-raise wait across a multi-replica
+	// restore's streams for each stream to settle (WaitRestored), excluding
+	// restore, delete, consumer-assignment, and raise calls; zero into one
+	// server and on a failure.
 	SettleSeconds float64 `json:"settleSeconds,omitempty"`
 	Error         string  `json:"error,omitempty"`
 }
@@ -316,10 +318,14 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 		policies[p.Name] = p
 	}
 	var warnings []string
-	var staged []*stagedStream
 	// When a restore attempt last failed: its server-side restore may still
 	// be open, and its cleanup can delete a later attempt's stream.
 	var lastAbandoned time.Time
+	// One post-raise settle budget across all streams; restore, delete,
+	// consumer-assignment, and raise work run under ctx so a re-restore does
+	// not cap restoreFinishTimeout or drain remaining streams' settle wait.
+	settleRemaining := restoreSettleTimeout
+	var settled time.Duration
 	for _, name := range streams {
 		want, ok := run.Digests[name]
 		policy, hasPolicy := policies[name]
@@ -368,47 +374,74 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 			meta:   meta,
 			open:   open,
 		}
-		if err := restoreAndRaise(ctx, nc, s, replicas, forward, &lastAbandoned); err != nil {
-			return warnings, 0, err
-		}
-		staged = append(staged, s)
-	}
-	if replicas <= 1 {
-		return warnings, 0, verifyRestored(ctx, nc, streams, abandonedUntil(lastAbandoned))
-	}
-	// Into three servers: the raised streams settle (replicas current, the
-	// restored durables up on their leaders) before the run releases the
-	// freeze. One budget for all of them; a stream that doesn't settle fails
-	// the restore, which takes the run's way back (the snapshot is kept).
-	settleCtx, cancel := context.WithTimeout(ctx, restoreSettleTimeout)
-	defer cancel()
-	// The settle time is from the last raise to every stream settled; a
-	// restore that fails reports none.
-	start := time.Now()
-	for _, s := range staged {
+		// Each stream settles at replicas with its snapshot's last sequence
+		// intact before the next stream in migration order is restored, so a
+		// restore that stops partway never leaves PROFILE_SUBMITS on the bus
+		// beside a wiped or deleted index stream (#6287).
 		for {
-			took, err := WaitRestored(settleCtx, nc, s.name, replicas, s.meta.State.LastSeq, s.durables)
+			if err := restoreAndRaise(ctx, nc, s, replicas, forward, &lastAbandoned); err != nil {
+				return warnings, 0, err
+			}
+			if replicas <= 1 {
+				break
+			}
+			wctx, cancel := context.WithTimeout(ctx, max(settleRemaining, 0))
+			took, err := WaitRestored(wctx, nc, s.name, replicas, s.meta.State.LastSeq, s.durables)
+			cancel()
+			settleRemaining -= took
+			settled += took
 			if err == nil {
 				fmt.Fprintf(restoreLog, restoreWindowLogFmt, s.name, replicas, len(s.durables), took.Round(time.Millisecond))
 				break
 			}
 			if !errors.Is(err, ErrLostRestoredState) || s.attempts >= restoreRetries {
+				if errors.Is(err, ErrLostRestoredState) {
+					_ = deleteStream(ctx, nc, s.name)
+				}
 				return warnings, 0, fmt.Errorf(streamErrWrapFmt, s.name, err)
 			}
 			fmt.Fprintf(restoreLog, streamAttemptLogFmt, s.name, s.attempts, err)
-			if derr := deleteStream(settleCtx, nc, s.name); derr != nil && !isStreamNotFound(derr) {
-				if settleCtx.Err() != nil {
-					return warnings, 0, fmt.Errorf(streamErrWrapFmt, s.name, err)
-				}
-				fmt.Fprintf(restoreLog, streamFreeNameLogFmt, s.name, derr)
-			}
-			if rerr := restoreAndRaise(settleCtx, nc, s, replicas, forward, &lastAbandoned); rerr != nil {
-				return warnings, 0, rerr
+			if derr := deleteWipedStream(ctx, nc, s.name); derr != nil {
+				return warnings, 0, fmt.Errorf(streamDeleteWipedErrFmt, s.name, derr)
 			}
 		}
 	}
-	took := time.Since(start)
-	return warnings, took, verifyRestored(ctx, nc, streams, abandonedUntil(lastAbandoned))
+	if err := verifyRestored(ctx, nc, streams, abandonedUntil(lastAbandoned)); err != nil {
+		return warnings, 0, err
+	}
+	if replicas <= 1 {
+		return warnings, 0, nil
+	}
+	return warnings, settled, nil
+}
+
+// deleteWipedStream removes a stream that settled with ErrLostRestoredState,
+// retrying across transient API or timeout errors up to restoreRaiseTimeout so
+// a single meta-leader hiccup neither triggers a doomed restore attempt nor
+// arms abandonedRestoreWait.
+func deleteWipedStream(ctx context.Context, nc *nats.Conn, name string) error {
+	dctx, cancel := context.WithTimeout(ctx, restoreRaiseTimeout)
+	defer cancel()
+	var lastErr error
+	for {
+		err := deleteStream(dctx, nc, name)
+		if err == nil || isStreamNotFound(err) {
+			return nil
+		}
+		if dctx.Err() == nil || lastErr == nil {
+			lastErr = err
+		}
+		t := time.NewTimer(restoreSettlePoll)
+		select {
+		case <-dctx.Done():
+			t.Stop()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return lastErr
+		case <-t.C:
+		}
+	}
 }
 
 // stagedStream holds one stream's verified metadata, policy, snapshot opener,
