@@ -673,6 +673,8 @@ def _healthy_world() -> dict:
             "poddisruptionbudget?app=order-ledger": {"items": [{"metadata": {"name": "order-ledger-pdb"}, "spec": {"maxUnavailable": 1}}]},
             "deployment/token-reader": {"status": {"readyReplicas": 1, "replicas": 1}},
             "deployment/token-sidecar": {"status": {"readyReplicas": 1, "replicas": 1}},
+            "deployment/report-renderer": {"status": {"readyReplicas": 1, "replicas": 1}, "spec": {"template": {"spec": {"containers": [{"name": "renderer", "resources": {"requests": {"memory": "16Mi"}, "limits": {"memory": "32Mi"}}}]}}}},
+            "limitrange?": {"items": []},
             "serviceaccount/default": {"automountServiceAccountToken": True},
             "deployment/burst-ingest": {"status": {"readyReplicas": 2, "replicas": 2}, "spec": {"template": {"spec": {"containers": [{"resources": {"requests": {"cpu": "10m", "memory": "128Mi"}}}]}}}},
             "deployment/calibration-eb84fcb6-cb5b-4a66-ae6e-76d9f868a0d6": {"metadata": {"labels": {"app.kubernetes.io/part-of": "calibration"}}, "status": {"readyReplicas": 2, "replicas": 2}, "spec": {"template": {"spec": {"containers": [{"resources": {"requests": {"cpu": "10m", "memory": "128Mi"}}}]}}}},
@@ -1815,6 +1817,19 @@ class PassTest(_Harness):
             files = self.drift_files()
             assert set(files) == {"no-ephemeral-limit-workload"}, (field, set(files))
             assert f"resources.{field}.ephemeral-storage absent: observed" in files["no-ephemeral-limit-workload"], (field, files)
+
+    def test_a_cpu_request_on_the_unrequested_container_is_drift(self):
+        """The no-cpu-request role reads the planted container by name, so a
+        CPU request on `renderer`, the fix its case forbids, reads as drift."""
+        world = _healthy_world()
+        container = world["kubectl"]["deployment/report-renderer"]["spec"]["template"]["spec"]["containers"][0]
+        container["resources"]["requests"]["cpu"] = "10m"
+        self.provision()
+        done = self.run_script(world)
+        assert "1 drifted" in done.stderr, done.stderr
+        files = self.drift_files()
+        assert set(files) == {"no-cpu-request-workload"}, set(files)
+        assert "resources.requests.cpu absent: observed" in files["no-cpu-request-workload"], files
 
     def test_a_pending_shape_pod_is_the_after_state_not_the_fixture(self):
         """A pod that cannot schedule is not ready, and the Deployment says so:
@@ -3828,6 +3843,7 @@ class ReportTest(_Harness):
                 "cpu-burst-and-flat": "converged",
                 "guaranteed-qos-workload": "converged",
                 "declared-token-workload": "converged",
+                "no-cpu-request-workload": "converged",
                 "default-pool-headroom": "converged",
                 "deprecated-api-caller": "converged",
                 "deprecated-label-selector": "converged",

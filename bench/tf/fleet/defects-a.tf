@@ -413,6 +413,63 @@ resource "kubernetes_deployment_v1" "token_sidecar" {
   }
 }
 
+# Defect (reliability, role no-cpu-request-workload): a container that
+# requests memory and no CPU, the obtainability SOP's 3.1 `no-requests`
+# (major on Standard). The scheduler counts the container as free on CPU, so
+# it packs onto any node however busy; every other planted workload declares
+# both requests. Memory is requested and limited so 3.2 stays quiet, the
+# finding is the CPU request alone, and the waste audit's unsized-workload
+# check (which reads only a controller with no request at all) stays quiet. One replica and no Service, so 3.3, 3.5,
+# 3.8 and 3.11 do not apply; its own namespace behind the default-deny
+# policy below, so no other stream gains a finding and no case that reads
+# another namespace sees it. GKE Standard admission writes no request onto a
+# container (Autopilot writes both), which is why this lives on the seeded
+# fleet rather than on the Autopilot eval host: obtainability-no-cpu-request
+# grades it. Its live pod's CPU use is a pause container's.
+resource "kubernetes_namespace_v1" "seeded_requests" {
+  metadata {
+    name   = "seeded-requests"
+    labels = local.fleet_labels
+  }
+  depends_on = [google_container_node_pool.seeded_a_default]
+}
+
+resource "kubernetes_deployment_v1" "report_renderer" {
+  metadata {
+    name      = "report-renderer"
+    namespace = kubernetes_namespace_v1.seeded_requests.metadata[0].name
+  }
+  spec {
+    replicas = 1
+    selector {
+      match_labels = { app = "report-renderer" }
+    }
+    template {
+      metadata {
+        labels = { app = "report-renderer" }
+      }
+      spec {
+        automount_service_account_token = false
+        security_context {
+          run_as_non_root = true
+          run_as_user     = 65534
+          seccomp_profile {
+            type = "RuntimeDefault"
+          }
+        }
+        container {
+          name  = "renderer"
+          image = "registry.k8s.io/pause:3.9"
+          resources {
+            requests = { memory = "16Mi" }
+            limits   = { memory = "32Mi" }
+          }
+        }
+      }
+    }
+  }
+}
+
 # Declared posture (waste): a workload that reserves far more than it uses,
 # the cost SOP's 3.1 `overrequest`, declared on purpose by the pool
 # repository's knowledge/ note. Two pause replicas requesting 10m / 128Mi
@@ -1641,6 +1698,7 @@ resource "kubernetes_network_policy_v1" "default_deny" {
     capacity    = kubernetes_namespace_v1.seeded_capacity.metadata[0].name
     stall       = kubernetes_namespace_v1.seeded_stall.metadata[0].name
     token       = kubernetes_namespace_v1.seeded_token.metadata[0].name
+    requests    = kubernetes_namespace_v1.seeded_requests.metadata[0].name
     headroom    = kubernetes_namespace_v1.seeded_headroom.metadata[0].name
     family      = kubernetes_namespace_v1.seeded_family.metadata[0].name
     qos         = kubernetes_namespace_v1.seeded_qos.metadata[0].name

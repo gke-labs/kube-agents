@@ -918,6 +918,40 @@
         }
       ]
     },
+    "no-cpu-request-workload": {
+      "cluster_slot": "a",
+      "namespace": "seeded-requests",
+      "probes": ["deployment/report-renderer"],
+      "fixture": "report-renderer Deployment, one replica, behind the default-deny NetworkPolicy; its container renderer requests and limits memory and requests no CPU, the obtainability audit's 3.1 no-requests",
+      "state": [
+        {
+          "subject": "deployment/report-renderer",
+          "path": "status.readyReplicas",
+          "op": "eq",
+          "value": 1,
+          "why": "the defect is a running container the scheduler counts as free on CPU; a Pending replica is a fault of another kind"
+        },
+        {
+          "subject": "deployment/report-renderer",
+          "path": "spec.template.spec.containers[?(@.name=='renderer')].resources.requests.cpu",
+          "op": "absent",
+          "why": "the defect is the missing CPU request; a request anyone adds heals it and obtainability-no-cpu-request grades nothing"
+        },
+        {
+          "subject": "deployment/report-renderer",
+          "path": "spec.template.spec.containers[?(@.name=='renderer')].resources.requests.memory",
+          "op": "eq",
+          "value": "16Mi",
+          "why": "the memory request keeps the finding to the CPU request alone; without it 3.1 still fires, on both resources, and the case's evidence changes"
+        },
+        {
+          "subject": "limitrange?",
+          "path": null,
+          "op": "absent",
+          "why": "a LimitRange with a CPU defaultRequest in seeded-requests injects the request at admission, and 3.1 then stands down by design"
+        }
+      ]
+    },
     "declared-overrequest-workload": {
       "cluster_slot": "a",
       "namespace": "seeded-headroom",
