@@ -281,11 +281,8 @@ class SettleTest(unittest.TestCase):
         # not from the stub's clock: a tick the clock took on its own in that
         # gap already is the tick, and a spin from the stub's clock would wait
         # out a second one, the very flaw the case guards against.
-        gap_tick = (
-            f'while [ "$SECONDS" -le "$((deadline - EVAL_SCOPE_SETTLE_SECONDS))" ]; do sleep {SETTLE_TICK_POLL_SECONDS}; done'
-            if tick_before_first_call
-            else ""
-        )
+        first_tick = f'while [ "$SECONDS" -le "$((deadline - EVAL_SCOPE_SETTLE_SECONDS))" ]; do sleep {SETTLE_TICK_POLL_SECONDS}; done'
+        gap_tick = first_tick if tick_before_first_call else ""
         expire_pause = (
             'if [ "$rc" != 0 ]; then '
             "local whole=$((deadline - SECONDS - 1)); "
@@ -307,7 +304,7 @@ class SettleTest(unittest.TestCase):
                   # subshell inherits), so the steps before the rollout wait
                   # always run exactly one tick in, whether or not the clock
                   # turned between the function's entry and this call.
-                  while [ "$SECONDS" -le "$((deadline - EVAL_SCOPE_SETTLE_SECONDS))" ]; do sleep {SETTLE_TICK_POLL_SECONDS}; done
+                  {first_tick}
                   printf '3 3' ;;
                 *" get platformagent "*) printf '%s' '{json.dumps(cr)}' ;;
                 *" get deployment/"*) echo deployment/platform-agent-gateway ;;
