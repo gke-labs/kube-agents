@@ -2,7 +2,7 @@
 title: Validated capabilities
 description: The scenarios the Platform Agent handled reliably on a graded release, and how a scenario earns the mark.
 sidebar:
-  order: 15
+  order: 16
 ---
 
 import ValidatedCapabilities from "../../../components/ValidatedCapabilities.astro";
@@ -34,9 +34,10 @@ either way.
 ## The machine-readable record
 
 A release carries the list in its assets as `validated-capabilities.json`, listed in the
-release's signed `checksums.txt`, when a graded list was published before the release was cut.
-A release's signed checksums are fixed when it is published, and grading happens after a release
-ships, so a release carries the list of the newest release graded before it:
+release's signed `checksums.txt`. A release's signed checksums are fixed when it is published, and
+grading happens after a release ships, so a release carries the list most recently published before
+it was cut, graded on an earlier release. A patch on an older release line, whose version is below
+that graded release's, carries none:
 
 ```json
 {

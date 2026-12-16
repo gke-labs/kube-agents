@@ -140,6 +140,12 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(self.publish(), 1)
         self.assertNothingWritten()
 
+    def test_a_validated_case_id_a_carry_would_refuse_writes_nothing(self):
+        # Every release's packaging would refuse the list, so the publish job goes red instead.
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10), "Bad_Case": passes(10)})
+        self.assertEqual(self.publish(), 1)
+        self.assertNothingWritten()
+
     def test_a_failed_listing_writes_nothing(self):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
         self.bucket.fail_ls.add(f"{LOGS}/{OTHER_JOB}/")

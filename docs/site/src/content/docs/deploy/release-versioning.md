@@ -94,7 +94,7 @@ Each GA release attaches the following distribution artifacts to the GitHub Rele
 
 - `kube-agents-<VERSION>.openvex.json`: an [OpenVEX](https://openvex.dev/) v0.2.0 document with the maintainers' assessments of Critical vulnerabilities with no upstream fix in the release's container images, each image named by its digest. Attached only when at least one assessment applies to the release; the release notes say so when none does.
 - `kube-agents-<VERSION>.openvex.json.bundle`: Keyless Cosign signature bundle of the OpenVEX document, signed via GitHub Actions OIDC. Attached with the document.
-- `validated-capabilities.json`: the [validated capabilities](/kube-agents/reference/validated-capabilities/) list of the newest release graded before this one. Attached when a graded list was published before the release was cut; older releases have none.
+- `validated-capabilities.json`: the [validated capabilities](/kube-agents/reference/validated-capabilities/) list most recently published before the release was cut, graded on an earlier release. A patch on an older release line, whose version is below the graded release's, carries none, and so do releases from before the list.
 - `checksums.txt`: SHA256 cryptographic checksums covering all distribution tarballs, zips, charts, binary archives, SBOM JSON files, the OpenVEX document and the validated capabilities list.
 - `checksums.txt.bundle`: Keyless Cosign signature bundle attesting to the provenance and authenticity of `checksums.txt` signed via GitHub Actions OIDC.
 

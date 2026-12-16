@@ -10,6 +10,8 @@ import tempfile
 import unittest
 
 import stage_validated_capabilities as svc
+from eval_dashboard import publish_validated_list as pvl
+from eval_dashboard import validated_capabilities_list as vcl
 
 REPO = "gke-labs/kube-agents"
 ASSET = "validated-capabilities.json"
@@ -189,6 +191,29 @@ class StageTest(unittest.TestCase):
             names,
             {"named": "A named case", "gone": "gone", "nameless": "nameless", "blank": "blank", "broken": "broken", "listy": "listy", "spaced": "Padded name"},
         )
+
+
+# The site page that states the list's bar in words.
+PAGE = pathlib.Path(__file__).resolve().parents[1] / "docs/site/src/content/docs/reference/validated-capabilities.mdx"
+
+
+class ContractTest(unittest.TestCase):
+    """The staging script keeps its own copy of the list's contract; it must match the writer's."""
+
+    def test_the_list_contract_matches_the_writer_and_the_carry(self):
+        self.assertEqual(svc.LIST_ASSET, pvl.LIST_FILE)
+        self.assertEqual(svc.SCHEMA_VERSION, vcl.SCHEMA_VERSION)
+        self.assertEqual(
+            (svc.KEY_SCHEMA, svc.KEY_RELEASE, svc.KEY_GRADED_RELEASE, svc.KEY_CASES),
+            (vcl.OUT_SCHEMA, vcl.OUT_RELEASE, vcl.OUT_GRADED_RELEASE, vcl.OUT_CASES),
+        )
+        self.assertEqual(svc.CASE_ID_RE.pattern, pvl.CASE_ID_RE.pattern)
+
+    def test_the_site_page_states_the_bar_the_list_applies(self):
+        numerator, denominator = vcl.PASS_FRACTION
+        text = PAGE.read_text(encoding="utf-8")
+        self.assertIn(f"at least {vcl.RUNS_REQUIRED} of its runs were scored", text)
+        self.assertIn(f"at least {100 * numerator // denominator}% of the scored runs passed", text)
 
 
 if __name__ == "__main__":

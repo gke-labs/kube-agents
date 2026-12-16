@@ -570,6 +570,10 @@ else:
     script.chmod(0o755)
 
 
+# A commit id the checkout need not hold, for the release tag to name.
+_UNPACKAGED_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
 def _write_tag_resolving_git(bin_dir, version, commit):
     """git as it is, except that refs/tags/<version> names `commit`: the checkout need hold no such tag."""
     real = pathlib.Path(bin_dir) / "git"
@@ -600,7 +604,8 @@ class CarryValidatedListTest(unittest.TestCase):
         self.gcloud_log = self.root / "gcloud.log"
         self.head = subprocess.check_output(["git", "-C", str(_REPO_ROOT), "rev-parse", "HEAD"], text=True).strip()
         # The tag names another commit than the one packaged, so the list's commit shows which was used.
-        self.tagged = subprocess.check_output(["git", "-C", str(_REPO_ROOT), "rev-parse", "HEAD~1"], text=True).strip()
+        # A made-up one: CI's checkout has depth 1, so HEAD has no parent to name.
+        self.tagged = _UNPACKAGED_COMMIT
         self.bin_dir = link_python3(create_minimal_tools_bin(self.root))
         create_mock_helm_binary(self.bin_dir)
         create_mock_syft_binary(self.bin_dir)

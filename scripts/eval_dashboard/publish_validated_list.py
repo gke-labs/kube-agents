@@ -74,7 +74,17 @@ def publish(out: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT, runner=subpr
         except vcl.FetchError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
-        return vcl.main(["write", "--lane-dir", str(lane_dir), "--release", release, "--out", str(out)], runner=runner)
+        code = vcl.main(["write", "--lane-dir", str(lane_dir), "--release", release, "--out", str(out)], runner=runner)
+    if code != 0:
+        return code
+    # The list a carry would refuse goes red here, where CI health sees it, not at the next release's packaging.
+    try:
+        _graded(json.loads(out.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        out.unlink(missing_ok=True)
+        print(f"error: {exc}; nothing written", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _release_order(release: str) -> tuple[int, int, int, int, int]:

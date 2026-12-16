@@ -553,7 +553,7 @@ rule existed they reported nowhere but TestGrid: `ci-kube-agents-pull-sweep`
 reconcile, as a postsubmit on every merge that changes the stack and as a
 daily pass over every project. Six more, `ci-kube-agents-validated-capabilities-1` to `-6`, are
 not pool jobs but the validated-capabilities lane's weekly jobs, each grading the whole suite, watched here because
-their record is their logs bucket and nothing else reads a failed build of them. A seventh,
+their record is their logs bucket and nothing else reads a failed build of them. The lane's publish job,
 `ci-kube-agents-validated-capabilities-publish`, writes the lane's list; its only reader is the next
 release's packaging, which warns and ships without it. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
