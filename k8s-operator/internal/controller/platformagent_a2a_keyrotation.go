@@ -64,10 +64,12 @@ import (
 // The keys are data entries, and the phase, its start, each slot's key ID
 // (a2aKeyID) and its key type are annotations, so an operator that predates
 // rotation reads the active seed from the entry it always has and leaves the
-// rest alone. That operator renders one key, though: rolled back while
-// draining, it drops the previous key from the readers' list, and whatever
-// that key signed is refused until it ages out. The upgrade note says not to
-// roll the operator back during a rotation.
+// rest alone. The release before this one also lists the previous or next
+// slot's key (#9889), so an operator rolled back to it mid-rotation keeps
+// both keys listed; it doesn't advance the rotation, which resumes from the
+// annotations when this one is back. An operator older than that renders one
+// key, and refuses what the previous key signed until it ages out; the
+// upgrade note says not to roll back that far during a rotation.
 
 const (
 	// a2aKeyPhaseStaged and a2aKeyPhaseDraining are the phase annotation's
@@ -193,17 +195,23 @@ func (r *PlatformAgentReconciler) reconcileA2AKeyRotation(ctx context.Context, a
 		return a2aKeyRotationState{}, err
 	}
 	// The ensure above is the only writer of a fresh key. A read that
-	// doesn't match it is a Secret changed since; the next pass sees it.
-	// A Secret the ensure repaired keeps its annotations but loses its
-	// slots, so the pass after a repair stops a staged rotation (its key
-	// can't be read) or finishes a draining one (no previous key is left).
+	// doesn't match it is a Secret changed between the two reads: fail the
+	// pass and requeue rather than render from either. A Secret the ensure
+	// repaired keeps its annotations but loses its slots, so this same pass
+	// stops a staged rotation (its key can't be read) or finishes a draining
+	// one (no previous key is left).
 	if p, ok := readA2AClusterKey(secret, k.key); !ok || p.Public != active.Public {
-		return a2aKeyRotationState{active: active, list: active.Public}, nil
+		return a2aKeyRotationState{}, fmt.Errorf("the %s's Secret changed while it was read; retrying", k.key.what)
 	}
 	ann := secret.Annotations
 	now := r.clockNow()
 	switch ann[k.annotation(a2aKeyPhase)] {
 	case "":
+		// A type this operator doesn't know, perhaps from a later one, is
+		// never overwritten: the Secret stays as it is, held.
+		if t := ann[k.annotation(a2aKeySlotActive+"-type")]; t != "" && t != a2aClusterKeyType {
+			return k.heldState(active, k.renderList(secret, active.Public), fmt.Sprintf("the active key's type is %.64q, and this operator rotates only %q", t, a2aClusterKeyType)), nil
+		}
 		if want := ann[k.annotation(a2aKeyRotateRequest)]; want != "" && want != ann[k.annotation(a2aKeyRotateHandled)] {
 			return r.stageA2AKey(ctx, agent, k, secret, active, want, now)
 		}
@@ -224,7 +232,7 @@ func (r *PlatformAgentReconciler) reconcileA2AKeyRotation(ctx context.Context, a
 		// keys the Secret holds and leave it alone.
 		list := k.renderList(secret, active.Public)
 		return a2aKeyRotationState{active: active, list: list, reason: a2aKeyRotatingReasonHeld, requeue: a2aKeyRotationHeldRequeue,
-			message: fmt.Sprintf("The %s's Secret is in rotation phase %q, which this operator doesn't know; it renders the keys the Secret holds and leaves the rotation as it is.", k.key.what, ann[k.annotation(a2aKeyPhase)])}, nil
+			message: fmt.Sprintf("The %s's Secret is in rotation phase %s, which this operator doesn't know; it renders the keys the Secret holds and leaves the rotation as it is.", k.key.what, truncatedValue(ann[k.annotation(a2aKeyPhase)]))}, nil
 	}
 }
 
@@ -319,7 +327,7 @@ func (r *PlatformAgentReconciler) advanceStagedA2AKey(ctx context.Context, agent
 		// Perhaps a later operator's key, rolled back from: leave it staged
 		// and listed, and don't promote it.
 		return k.heldState(active, k.renderList(secret, active.Public),
-			fmt.Sprintf("the staged key's type is %q, and this operator rotates only %q", t, a2aClusterKeyType)), nil
+			fmt.Sprintf("the staged key's type is %.64q, and this operator rotates only %q", t, a2aClusterKeyType)), nil
 	}
 	next, ok := readA2AClusterKey(secret, k.slotSpec(a2aKeySlotNext))
 	if !ok {
@@ -360,29 +368,43 @@ func (r *PlatformAgentReconciler) advanceStagedA2AKey(ctx context.Context, agent
 }
 
 func (r *PlatformAgentReconciler) advanceDrainingA2AKey(ctx context.Context, agent *agentv1alpha1.PlatformAgent, k a2aKeyRotation, secret *corev1.Secret, active *a2aClusterKey, now time.Time) (a2aKeyRotationState, error) {
+	// The type first: a previous key of a type this operator doesn't know,
+	// perhaps a later one's, is neither read nor deleted. A later operator,
+	// rolled back from, may write a type or a drain start differently; so
+	// may a hand edit.
+	t := secret.Annotations[k.annotation(a2aKeySlotPrevious+"-type")]
+	if t != "" && t != a2aClusterKeyType {
+		return k.heldState(active, k.renderList(secret, active.Public), fmt.Sprintf("the previous key's type is %.64q, and this operator rotates only %q", t, a2aClusterKeyType)), nil
+	}
 	previous, ok := clusterPublic(secret.Data[k.dataKey(a2aKeySlotPrevious, "public")])
 	if !ok || previous == active.Public {
 		// Nothing readable to keep listed: the drain is over.
 		return r.finishA2AKeyRotation(ctx, agent, k, secret, active, "")
 	}
-	// A previous key that can still be read stays listed while the drain
-	// clock or the key's type can't be trusted: dropping it would refuse
-	// what it signed. A later operator, rolled back from, may write either
-	// differently; so may a hand edit.
+	// A previous key that can still be read stays listed while its type or
+	// the drain clock can't be trusted: dropping it would refuse what it
+	// signed.
 	list := previous + "," + active.Public
-	if t := secret.Annotations[k.annotation(a2aKeySlotPrevious+"-type")]; t != a2aClusterKeyType {
-		return k.heldState(active, list, fmt.Sprintf("the previous key's type is %q, and this operator rotates only %q", t, a2aClusterKeyType)), nil
+	if t == "" {
+		return k.heldState(active, list, "the previous key's type isn't recorded"), nil
 	}
 	raw := secret.Annotations[k.annotation(a2aKeyPhaseSince)]
 	since, err := time.Parse(time.RFC3339, raw)
 	if err != nil {
-		return k.heldState(active, list, fmt.Sprintf("the Secret's annotation %s is %q, not an RFC 3339 time, so the drain has no start", k.annotation(a2aKeyPhaseSince), raw)), nil
+		return k.heldState(active, list, fmt.Sprintf("the Secret's annotation %s is %s, not an RFC 3339 time, so the drain has no start", k.annotation(a2aKeyPhaseSince), truncatedValue(raw))), nil
 	}
 	st, err := r.drainingA2AKeyState(ctx, agent, k, active, previous, since, now)
 	if err != nil || st.list != active.Public {
 		return st, err
 	}
 	return r.finishA2AKeyRotation(ctx, agent, k, secret, active, previous)
+}
+
+// truncatedValue quotes an annotation's value for a condition message,
+// cut to 64 bytes: whoever can write the Secret sets it, and a condition
+// message has a size limit every status write must stay under.
+func truncatedValue(v string) string {
+	return fmt.Sprintf("%.64q", v)
 }
 
 // heldState is a rotation this operator won't advance: the Secret's keys

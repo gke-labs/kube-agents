@@ -22,6 +22,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -110,7 +111,9 @@ var a2aCapSigningRotation = a2aKeyRotation{
 func a2aCapSigningDrain(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent, from time.Time) (time.Time, string, error) {
 	bound, _, err := r.a2aCapBucketAgeFor(ctx, agent)
 	if err != nil {
-		return time.Time{}, "", err
+		// No bound, no drain: hold, never drop on a failed read.
+		logf.FromContext(ctx).Info("the cap bucket's age bound can't be read; holding the capability-signing key's drain", "err", err.Error())
+		return time.Time{}, "the operator's bound for the cap bucket's age can't be read", nil
 	}
 	if r.clockNow().Before(from.Add(bound)) {
 		return from.Add(bound), "", nil

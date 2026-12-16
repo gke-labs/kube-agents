@@ -357,8 +357,12 @@ func TestTheVerifierAndTheConditionFollowARotation(t *testing.T) {
 	if err := cl.Update(ctx, secret); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Reconcile(ctx, req); err != nil {
+	// Staged: the pass comes back to check the verifier's rollout, since the
+	// operator doesn't watch the Secret.
+	if res, err := r.Reconcile(ctx, req); err != nil {
 		t.Fatal(err)
+	} else if res.RequeueAfter <= 0 || res.RequeueAfter > a2aKeyRotationStagedRequeue {
+		t.Fatalf("staged pass requeues after %v, want within %v", res.RequeueAfter, a2aKeyRotationStagedRequeue)
 	}
 	if err := cl.Get(ctx, key, secret); err != nil {
 		t.Fatal(err)
@@ -379,6 +383,88 @@ func TestTheVerifierAndTheConditionFollowARotation(t *testing.T) {
 	cond := meta.FindStatusCondition(live.Status.Conditions, a2aKeyRotatingConditionType)
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != a2aKeyRotatingReasonStaged {
 		t.Fatalf("A2AKeyRotating = %+v, want True/Staged", cond)
+	}
+
+	// The verifier's rollout completes: the pass promotes, the condition
+	// moves to Draining, and the pass requeues no later than the drop.
+	verifier.Status = appsv1.DeploymentStatus{ObservedGeneration: verifier.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1}
+	if verifier.Spec.Replicas != nil {
+		n := *verifier.Spec.Replicas
+		verifier.Status.Replicas, verifier.Status.UpdatedReplicas, verifier.Status.ReadyReplicas = n, n, n
+	}
+	if err := cl.Status().Update(ctx, verifier); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	r.nowFn = func() time.Time { return now }
+	r.busStreamState = func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
+		return map[string]a2aBusStream{"KV_" + a2aCapBucket: {MaxAge: time.Hour}}, nil
+	}
+	res, err := r.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	condition := func() *metav1.Condition {
+		t.Helper()
+		if err := cl.Get(ctx, req.NamespacedName, live); err != nil {
+			t.Fatal(err)
+		}
+		return meta.FindStatusCondition(live.Status.Conditions, a2aKeyRotatingConditionType)
+	}
+	if cond = condition(); cond == nil || cond.Reason != a2aKeyRotatingReasonDraining {
+		t.Fatalf("after the rollout, A2AKeyRotating = %+v, want Draining", cond)
+	}
+	bound, _, err := r.a2aCapBucketAgeFor(ctx, agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := now.Add(bound + a2aBusKubeletSyncWindow)
+	if res.RequeueAfter <= 0 || res.RequeueAfter > due.Sub(now) {
+		t.Fatalf("draining pass requeues after %v, want within %v", res.RequeueAfter, due.Sub(now))
+	}
+	if !strings.Contains(cond.Message, due.Format(time.RFC3339)) {
+		t.Fatalf("Draining message %q doesn't give the drop time %s", cond.Message, due.Format(time.RFC3339))
+	}
+
+	// Two seconds before the drop, the pass comes back at the drop.
+	now = due.Add(-2 * time.Second)
+	if res, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	} else if res.RequeueAfter <= 0 || res.RequeueAfter > 2*time.Second {
+		t.Fatalf("two seconds before the drop, the pass requeues after %v", res.RequeueAfter)
+	}
+
+	// At the drop time, a bus that can't be read holds the drain. Nothing
+	// but the condition changes in this pass, so only its own check gets
+	// it written.
+	now = due
+	r.busStreamState = func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
+		return nil, errors.New("no bus report")
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if cond = condition(); cond == nil || cond.Reason != a2aKeyRotatingReasonHeld {
+		t.Fatalf("with no bus report, A2AKeyRotating = %+v, want Held", cond)
+	}
+
+	// Past the drop: the verifier lists the new key alone and the
+	// condition is removed.
+	r.busStreamState = func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
+		return map[string]a2aBusStream{"KV_" + a2aCapBucket: {MaxAge: time.Hour}}, nil
+	}
+	now = due
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if cond = condition(); cond != nil {
+		t.Fatalf("after the drop, A2AKeyRotating = %+v, want it removed", cond)
+	}
+	if err := cl.Get(ctx, types.NamespacedName{Name: a2aVerifierName(agent), Namespace: agent.Namespace}, verifier); err != nil {
+		t.Fatal(err)
+	}
+	if got := a2aKeyReaderList(verifier.Spec.Template.Spec, a2aVerifierContainerName, a2aCapSigningKeysEnvVar); got != string(secret.Data["cap-signing-next-public"]) {
+		t.Fatalf("after the drop the verifier lists %d bytes, want the new key alone", len(got))
 	}
 }
 
@@ -477,8 +563,8 @@ func TestTheDrainCountsTheKubeletWindowAndTheLongerAge(t *testing.T) {
 			a, b, at := g.promoted()
 			due := at.Add(tc.drain + a2aBusKubeletSyncWindow)
 			g.now = due.Add(-time.Second)
-			if st := g.pass(); st.list != a+","+b || st.reason != a2aKeyRotatingReasonDraining || !strings.Contains(st.message, due.UTC().Format(time.RFC3339)) {
-				t.Fatalf("a second before %s: %+v", due, st)
+			if st := g.pass(); st.list != a+","+b || st.reason != a2aKeyRotatingReasonDraining || !strings.Contains(st.message, due.UTC().Format(time.RFC3339)) || st.requeue <= 0 || st.requeue > time.Second {
+				t.Fatalf("a second before %s: %+v, want a requeue at the drop", due, st)
 			}
 			g.wantNoEvent()
 			g.now = due
@@ -538,5 +624,115 @@ func TestARotationThisOperatorCantReadIsHeld(t *testing.T) {
 			}
 			g.wantNoEvent()
 		})
+	}
+}
+
+// A previous key of a type this operator doesn't know is held even when its
+// public half isn't a key this operator can read, as a later operator's key
+// of another algorithm wouldn't be: it is neither listed nor deleted.
+func TestAForeignPreviousKeyIsHeldNotDeleted(t *testing.T) {
+	g := newRotationRig(t)
+	g.jsz = bucketAged(time.Hour)
+	_, b, _ := g.promoted()
+	s := g.secret()
+	s.Data["cap-signing-previous-public"] = []byte("mldsa65:not-an-nkey")
+	setAnnotation(s, capAnn("previous-type"), "ml-dsa-65")
+	if err := g.cl.Update(g.ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	rv := g.secret().ResourceVersion
+	g.now = g.now.Add(30 * 24 * time.Hour)
+	st := g.pass()
+	if st.list != b || st.reason != a2aKeyRotatingReasonHeld || !strings.Contains(st.message, "ml-dsa-65") {
+		t.Fatalf("%+v, want held listing the active key", st)
+	}
+	s = g.secret()
+	if s.ResourceVersion != rv || string(s.Data["cap-signing-previous-public"]) != "mldsa65:not-an-nkey" {
+		t.Fatal("the foreign previous key was written over")
+	}
+	g.wantNoEvent()
+}
+
+// An active key whose recorded type this operator doesn't know is never
+// overwritten, and no rotation starts from it: held, as the slots of a
+// rotation are.
+func TestAForeignActiveKeyTypeIsHeld(t *testing.T) {
+	g := newRotationRig(t)
+	a := g.pass().active.Public
+	g.annotate(capAnn("active-type"), "ml-dsa-65")
+	g.annotate(capAnn("rotate"), "r1")
+	rv := g.secret().ResourceVersion
+	st := g.pass()
+	if st.list != a || st.reason != a2aKeyRotatingReasonHeld || !strings.Contains(st.message, "ml-dsa-65") {
+		t.Fatalf("%+v, want held", st)
+	}
+	s := g.secret()
+	if s.ResourceVersion != rv || s.Annotations[capAnn("active-type")] != "ml-dsa-65" || s.Data["cap-signing-next-seed"] != nil {
+		t.Fatalf("the Secret was written: annotations %v, data %v", s.Annotations, secretDataKeys(s.Data))
+	}
+	g.wantNoEvent()
+}
+
+// listFailer fails every List, as an API server that can't list
+// AgentProfiles would.
+type listFailer struct{ client.Client }
+
+func (listFailer) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return errors.New("the API server is unavailable")
+}
+
+// The drain holds, and the pass doesn't fail, when the operator's bound for
+// the bucket's age can't be read: a failed read never lets the drop through.
+func TestTheDrainHoldsWhenItsBoundCantBeRead(t *testing.T) {
+	g := newRotationRig(t)
+	g.jsz = bucketAged(time.Hour)
+	a, b, _ := g.promoted()
+	g.r.Client = listFailer{g.cl}
+	g.now = g.now.Add(30 * 24 * time.Hour)
+	st := g.pass()
+	if st.list != a+","+b || st.reason != a2aKeyRotatingReasonHeld || !strings.Contains(st.message, "bound") {
+		t.Fatalf("%+v, want held listing both", st)
+	}
+	g.wantNoEvent()
+}
+
+// An annotation value goes into the condition message cut short: whoever
+// can write the Secret sets it, and the message has a size limit.
+func TestAnAnnotationValueInTheMessageIsCutShort(t *testing.T) {
+	g := newRotationRig(t)
+	g.pass()
+	g.annotate(capAnn("rotation-phase"), strings.Repeat("x", 40000))
+	st := g.pass()
+	if st.reason != a2aKeyRotatingReasonHeld || len(st.message) > 1024 {
+		t.Fatalf("held message of %d bytes, reason %q", len(st.message), st.reason)
+	}
+}
+
+// The Ready status writer writes A2AKeyRotating when it is the only thing
+// that changed: each phase, a hold, and its removal.
+func TestTheReadyWriterFollowsTheRotationCondition(t *testing.T) {
+	r, stored, state := settledA2AInstall(t)
+	ctx := context.Background()
+	for _, st := range []a2aKeyRotationState{
+		{reason: a2aKeyRotatingReasonDraining, message: "draining"},
+		{reason: a2aKeyRotatingReasonHeld, message: "held"},
+		{},
+	} {
+		state.keyRotation = st
+		if _, _, err := r.updateStatusReady(ctx, stored, "", otlpSourceNone, r.resolveNetpolProfile(ctx, stored), state); err != nil {
+			t.Fatal(err)
+		}
+		live := &agentv1alpha1.PlatformAgent{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(stored), live); err != nil {
+			t.Fatal(err)
+		}
+		cond := meta.FindStatusCondition(live.Status.Conditions, a2aKeyRotatingConditionType)
+		switch {
+		case st.message == "" && cond != nil:
+			t.Fatalf("A2AKeyRotating = %+v, want it removed", cond)
+		case st.message != "" && (cond == nil || cond.Reason != st.reason || cond.Message != st.message):
+			t.Fatalf("A2AKeyRotating = %+v, want %s %q", cond, st.reason, st.message)
+		}
+		stored = live
 	}
 }
