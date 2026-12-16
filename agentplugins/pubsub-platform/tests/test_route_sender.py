@@ -353,6 +353,15 @@ class SameSenderWarningTest(unittest.TestCase):
         self.assertIn(f"routes 'a_alerts', 'd_alerts', 'e_alerts' name the same sender '{SENDER}'", lines[0])
         self.assertIn("routes 'b_alerts', 'c_alerts' name the same sender 'grafana'", lines[1])
 
+    def test_a_line_names_its_routes_in_the_order_of_the_configuration(self):
+        lines = self.warnings_for({
+            "e_alerts": {"sender": SENDER},
+            "a_alerts": {"sender": SENDER},
+            "d_alerts": {"sender": SENDER},
+        })
+        self.assertEqual(len(lines), 1)
+        self.assertIn(f"routes 'e_alerts', 'a_alerts', 'd_alerts' name the same sender '{SENDER}'", lines[0])
+
     def test_routes_with_different_senders_get_no_warning(self):
         self.assertEqual(self.warnings_for({}), [])
         self.assertEqual(self.warnings_for({ADMIN_ROUTE: {"sender": SENDER}}), [])
