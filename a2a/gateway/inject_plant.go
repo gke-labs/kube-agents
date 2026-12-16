@@ -119,7 +119,10 @@ func (a *InjectAdapter) handlePlantReport(w http.ResponseWriter, r *http.Request
 	}
 	root := plantRootPrefix + randHex(messageIDHexWidth)
 	// Kept and recorded first, then the entry: a reader that sees the entry
-	// can send the turn under it, or the click on it, at once.
+	// can send the turn under it, or the click on it, at once. notePlant
+	// runs as an argument of the post. This adapter's post returns no error
+	// today; if it did, the plant would stay kept and recorded with no
+	// transcript entry, and the record would drop it at its bound.
 	keeper.KeepPlantedReport(key, root, req.Text)
 	messageID, err := a.PostNotifyFrame(key, a.notePlant(key, root), req.Text, root, true, false)
 	if err != nil {
