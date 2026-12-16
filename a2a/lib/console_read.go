@@ -35,6 +35,12 @@ const (
 
 	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
 	ConsoleReadMaxBytes = 32 << 10
+	// ConsoleTurnReplyTokenLen is the length of a console turn's reply
+	// token: 32 lowercase hex digits, 128 random bits the web console mints
+	// per turn, so no other process can predict a turn's reply subject
+	// (#9346).
+	ConsoleTurnReplyTokenLen = 32
+
 	// ConsoleReadListMax bounds one page of conversations.
 	ConsoleReadListMax = 100
 	// ConsoleReadReportMax bounds one page of reports, and
@@ -59,6 +65,28 @@ func ParseConsoleReadSubject(subject string) (string, error) {
 		}
 	}
 	return "", errors.New("not a console read op")
+}
+
+// ConsoleTurnReplySubject is the reply subject a console turn names:
+// a2a.console.reply.<token>.
+func ConsoleTurnReplySubject(token string) string { return ConsoleReadReplyPrefix + token }
+
+// ValidConsoleTurnReplySubject reports whether subject is a console turn's
+// reply subject: the console reply namespace, then exactly one token of
+// ConsoleTurnReplyTokenLen lowercase hex digits. Nothing else is accepted: no
+// wildcard, no further segment, no other length or prefix.
+func ValidConsoleTurnReplySubject(subject string) bool {
+	token, ok := strings.CutPrefix(subject, ConsoleReadReplyPrefix)
+	if !ok || len(token) != ConsoleTurnReplyTokenLen {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidConsoleReadReplySubject reports whether reply is in the console reply

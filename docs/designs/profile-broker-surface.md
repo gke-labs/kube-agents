@@ -1,13 +1,14 @@
 # The Broker Surface of a Profile
 
-Status: draft for review. Each grant is a proposal for the security approver, and no grant merges
-before that decision. One grant is built, the Cloud API relay (step 2 of "Order of the Work"): the
-route table admits the profile role on `/v1/gcp/`, with the holds of its row in [Routes](#routes).
+Status: draft for review. Two grants are built. The Cloud API relay (step 2 of "Order of the
+Work"): the route table admits the profile role on `/v1/gcp/`, with the holds of its row in
+[Routes](#routes). `capabilities`: held to the managed list (question 1 of "Open Questions"). Each
+other grant is a proposal for the security approver, and no grant merges before that decision.
 
 ## Summary
 
 A profile worker reaches the credential broker under one role, `profile`. That role reaches five
-routes, 11 of the 32 version-control verbs and two MCP tools. The platform agent's shell role, and
+routes, 12 of the 32 version-control verbs and two MCP tools. The platform agent's shell role, and
 for the MCP relay its chat role, reach more, and the platform's work uses the difference:
 [the platform-as-profile inventory](platform-as-profile-inventory.md), blocker 7.
 
@@ -33,8 +34,8 @@ The recommendation in short:
 
 [The profile specification](spec-subagent-profiles.md#how-a-profile-becomes-a-pod) owns the
 statement of what a profile pod reaches. This table is the short form that the rows below refer to,
-read from `agents/platform/scripts/` at commit `b5f4f11f2`. The `/v1/gcp/` line is later: it came
-with the grant of that route.
+read from `agents/platform/scripts/` at commit `b5f4f11f2`. The row of `capabilities` and the
+`/v1/gcp/` line are newer than that commit: each one came with its grant.
 
 | Surface              | What the profile role gets                                                                           | What holds it                                                                                                                                                   | Where                                                                                      |
 | -------------------- | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
@@ -42,6 +43,7 @@ with the grant of that route.
 | `/v1/mcp/`           | `developer_knowledge`: `get_documents`, `search_documents`                                           | A task in hand                                                                                                                                                  | `PROFILE_SERVER_TOOLS` in `mcp_policy.py`                                                  |
 | `/v1/audit-reports`  | Read; write of one stream                                                                            | Read: the profile's name is on the operator's allowlist, or (allowlist set) the stream is its own schedule's. Write: also the trigger of that stream's schedule | `report_read_permitted`, `report_write_permitted`                                          |
 | `/v1/vcs/`, 8 reads  | `clone`, `proposal-view`, `-list`, `-commits`, `branch-view`, `identity`, `issue-list`, `issue-view` | A task credential; the managed list; plain words in an `issue-list` query                                                                                       | `ROLE_VCS_VERBS`, `profile_vcs_refusal`, `profile_issue_query_refusal`                     |
+| `/v1/vcs/`, 1 read   | `capabilities`                                                                                       | A task credential; the managed list, which the dispatch asks for this verb for the profile role alone                                                           | `vcs_verb_asks_managed_list`, `_validate_role_vcs_verbs`                                   |
 | `/v1/vcs/`, 3 writes | `publish`, `proposal-create`, `proposal-update`                                                      | Three bars: the `vcs:proposal-create` permit; the install's own branch and proposals; the branch and proposals of this task                                     | `PROFILE_PERMIT_GATED_VCS_VERBS`, `PROFILE_OWNERSHIP_GATED_VCS_VERBS`, `_profile_task_bar` |
 | `/v1/gcp/`, 6 reads  | The Monitoring, Managed Prometheus, Trace and Logging reads of the Cloud API relay                   | The project of the task credential; a target that is not excluded or held; no Monitoring or Trace read while a cluster is excluded                              | `ROUTE_ROLES`, `PROFILE_API_RELAY_RULES`, `profile_api_relay_refusal`                      |
 
@@ -58,8 +60,8 @@ Three checks run at import and refuse a table that widens the profile role
   before it resolves a repository, says yes for the profile role and the verb. `snapshot`, which
   reads a repository that nobody registered for the shell, may be there only while
   `vcs_snapshot_is_managed_only`, the function that the dispatch asks before it reads a
-  snapshot's source, says yes. Neither verb is in the profile set, and the conformance row of
-  the exact verb set holds that.
+  snapshot's source, says yes. `capabilities` is in the profile set, and the conformance row of
+  the exact verb set names it. `snapshot` is not in the profile set, and that row holds that.
 
 The same function refuses a verb that the route table does not serve. Questions 1 and 2 of
 [Open Questions](#open-questions) state the condition of the two assertions.
@@ -79,7 +81,7 @@ pod, such as `gitops_preflight.py`, needs a change of the script and no new gran
 3. **One grant, one pull request.** Each has a conformance row in `tests/conformance/` and a
    mutation in `hack/conformance-mutations.py` that removes the hold and must go red.
 4. **A read is still a grant.** A read verb reads each managed repository, not only the one of the
-   task. That is true for the eight reads of today, and it stays true for a new read.
+   task. That is true for the nine reads of today, and it stays true for a new read.
 5. **A write of a version-control verb needs a permit and an ownership rule.** The import check
    keeps this true. This document does not relax it. The report and findings routes have their own
    write rule, which the state homes design owns.
@@ -98,13 +100,15 @@ work has a reason to pass. D where the work does not need the model. Not B.
 
 ## Version-Control Verbs
 
-The broker serves 32 verbs: 11 are in the profile set and 21 are outside it. "Work" names the main
-platform code that calls the verb today. `vcs.py`, the model's version-control tool, offers 10 of
-the 21 (`capabilities`, the four issue writes, `label-ensure`, `proposal-comment`, `proposal-close`,
-`proposal-acknowledge`, `branch-delete`), and a copy of it ships in the `cluster` persona. The other
-eleven (`snapshot`, `proposal-reviews`, `proposal-closer`, `proposal-listing`, `revision-contains`,
-`proposal-claim`, `proposal-practice-label`, `branch-protection`, `proposal-classify-risk`,
-`proposal-risk-label`, `batch-list`) are library verbs that only scripts call.
+The broker serves 32 verbs: 12 are in the profile set and 20 are outside it. The row of
+`capabilities` stays in the table of reads as the record of its grant. "Work" names the main
+platform code that calls the verb today. `vcs.py`, the model's version-control tool, offers
+`capabilities` and 9 of the 20 (the four issue writes, `label-ensure`, `proposal-comment`,
+`proposal-close`, `proposal-acknowledge`, `branch-delete`), and a copy of it ships in the `cluster`
+persona. The other eleven (`snapshot`, `proposal-reviews`, `proposal-closer`, `proposal-listing`,
+`revision-contains`, `proposal-claim`, `proposal-practice-label`, `branch-protection`,
+`proposal-classify-risk`, `proposal-risk-label`, `batch-list`) are library verbs that only scripts
+call.
 
 ### Reads
 
@@ -117,7 +121,7 @@ eleven (`snapshot`, `proposal-reviews`, `proposal-closer`, `proposal-listing`, `
 | `batch-list`             | Nothing yet. The timer jobs of the repository scale design will list several managed repositories in one request with it                          | None         | No grant in this document. It is served to the shell role alone, and it has no caller yet. Decide with the first job that calls it                                                                                                                                                                                                                                                                  | None                                                                                                                                                                                |
 | `branch-protection`      | The auto-merge switch reads branch protection, rulesets and the repository's auto-merge setting to find what blocks an unattended merge           | None         | No grant in this document, for the same reason                                                                                                                                                                                                                                                                                                                                                      | None                                                                                                                                                                                |
 | `proposal-classify-risk` | The post-merge check classifies a merged proposal's risk from git state                                                                           | None         | No grant in this document, for the same reason                                                                                                                                                                                                                                                                                                                                                      | None                                                                                                                                                                                |
-| `capabilities`           | `submit-suggestion` reads the install's write mode before a publish; the audit ledger, the chat-delivery watch and the issue resolver call it too | Each profile | Grant only with a new hold: for the profile role the broker's dispatch (`_dispatch_vcs_post`) resolves the repository and asks the managed list, as for each other verb. Decided: yes, with the condition of question 1                                                                                                                                                                             | The import check, as the condition of question 1 says; the row that holds the exact verb set; a new row: a profile's `capabilities` for a repository that is not managed is refused |
+| `capabilities`           | `submit-suggestion` reads the install's write mode before a publish; the audit ledger, the chat-delivery watch and the issue resolver call it too | Each profile | Granted with a new hold: for the profile role the broker's dispatch (`_dispatch_vcs_post`) resolves the repository and asks the managed list, as for each other verb. Decided: yes, with the condition of question 1                                                                                                                                                                                | The import check, as the condition of question 1 says; the row that holds the exact verb set; a new row: a profile's `capabilities` for a repository that is not managed is refused |
 | `snapshot`               | `inspect-repository`, the audit collectors and the API deprecation scan read one revision as a tar                                                | Each profile | Grant for a managed repository only, the rule that the `curator` role has today. That serves the collectors' reads of the GitOps repository. It does not serve the audit's declared-intent search, which reads each context repository through `inspect_repository.py clone`, and it does not serve the `inspect-repository` skill. Decided: yes, with the condition of question 2. Open question 3 | The import check, as the condition of question 2 says; the row that holds the exact verb set; a new row: a profile's `snapshot` passes only the project gate or the managed list    |
 | `proposal-claim`         | The `pr_opened` plugin claims a proposal with the token of its `proposal-create` answer                                                           | None         | No grant in this document. A profile's `proposal-create` answer carries no token: by row 7 of the hooks design (#7253) the broker itself logs each write of a profile task that succeeds                                                                                                                                                                                                            | None                                                                                                                                                                                |
 
@@ -239,7 +243,7 @@ row of gap 4 verify a signed credential in the suite, with the dependency of que
    This step is built: the route table admits the profile role.
 3. `capabilities` and `snapshot`, with the condition of questions 1 and 2 on the import check.
    The hold and the assertion are built for each of the two verbs; the grant of `capabilities`
-   is not built, and the grant of `snapshot` is not built.
+   is built, and the grant of `snapshot` is not built.
 4. The issue verbs and `label-ensure`, after the unattended write permit. The ledger also calls
    `capabilities`, so this step depends on the grant of that verb in step 3.
 5. The proposal verbs and `branch-delete`, after open question 6.
@@ -300,7 +304,7 @@ recommendation follows it. Question 7 is the exception: another design owns it.
    the plain refusal in the third import check of
    [What a Profile Reaches Today](#what-a-profile-reaches-today), and the hold has its
    conformance row. The hold and the assertion are built, and the assertion runs at import
-   (`_validate_role_vcs_verbs`); the grant of `capabilities` is not built, and the grant of
+   (`_validate_role_vcs_verbs`); the grant of `capabilities` is built, and the grant of
    `snapshot` is not built.
 3. May a profile call `snapshot` for a context repository, which the operator registered for
    reading? The audit's declared-intent search and the `inspect-repository` skill need it.
@@ -309,7 +313,7 @@ recommendation follows it. Question 7 is the exception: another design owns it.
    may `clone` and `snapshot` a repository in `project_repos`, read-only, and no other profile
    may (the project planner design, epic #8279).
 4. Does a new read verb go to a named profile from an operator list, and not to each profile as
-   the eight reads of today? Recommendation: yes, when one kind of work needs the verb.
+   the nine reads of today? Recommendation: yes, when one kind of work needs the verb.
 5. For a ledger issue of an earlier run, is this bar sufficient: opened by the credential's login,
    with the stream label of the trigger, in the publish repository? Recommendation: yes.
 6. For a proposal or a branch of an earlier run, which has no stream label and whose caller can be

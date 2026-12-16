@@ -233,7 +233,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
+from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -508,6 +508,8 @@ class _InjectFollowUp:
     conversation and identity triple, and the suffix its message id takes.
     ``reply_to``, when set, is the root of the kept report the message
     answers, sent as the POST's ``replyTo`` (:data:`inject.REPLY_TO_FIELD`).
+    ``clicked``, when set, is the ``messageId`` of the planted report that the
+    message clicks, sent as the POST's ``clicked`` (:data:`inject.CLICKED_FIELD`).
 
     ``opening`` marks the conversation's first turn sent this way (a
     planted-report reply): it is handled as any opening -- a budget below
@@ -521,6 +523,7 @@ class _InjectFollowUp:
     suffix: str
     reply_to: str = ""
     opening: bool = False
+    clicked: str = ""
 # The three budgets both transports share, named here rather than spelled at
 # each _numeric_env call: one default per knob, or the two doors disagree
 # about how long a case may take.
@@ -3719,6 +3722,7 @@ _KNOWN_DIRECTIVES = (
     session_cap.DIRECTIVE,
     burst_reads.DIRECTIVE,
     planted_report.DIRECTIVE,
+    option_click.DIRECTIVE,
 )
 # Directives this harness once acted on and no longer does, each with what the
 # case should say instead: still refused as unknown, but with a reason that
@@ -3809,6 +3813,14 @@ _KEPT_REPORT_WAIT_SECONDS = 1800
 _INJECT_KEY_PREFIX = "inject:"
 #: The opening turn's message-id suffix, so it never shares the reply's id.
 _OPENING_SUFFIX = "-opening"
+#: The suffix of an option click's message id (:mod:`option_click`), so the
+#: click never shares the id of the ask that runs before it.
+_OPTION_CLICK_SUFFIX = "/click"
+#: Why a click POST with no reply ends the run as infrastructure. The door may
+#: have the click. It answers a second POST of it with the whole transcript,
+#: or it delivers the click again (``answerDuplicate`` and ``handleInject`` in
+#: ``a2a/gateway/inject.go``). Neither is its first answer to the click.
+_CLICK_REPLY_LOST = "the reply to the click was lost, so the first answer of the door is not known; the click was not sent again"
 _KEPT_REPORT_POLL_SECONDS = 5
 #: How long the inject door may take to answer after the restart.
 _DOOR_BACK_WAIT_SECONDS = 120
@@ -5043,6 +5055,15 @@ class KubeAgentsHarness(AgentHarness):
         self._pod_floor_asked = time.monotonic()
         self._pod_floor, pending = _pod_start()
         owed = _retry_pending_purges(_EXEC_TIMEOUT) if pending else None
+        # Before the prompt goes out: the broker's version-control counts, which
+        # the `broker_vcs_request` check compares with its own reading. Only a
+        # profile ask pays for the read. A read that fails is kept as a reading
+        # with a gap and fails nothing here.
+        broker_vcs_first = None
+        if profile_hook.is_profile_ask(prompt):
+            from kube_agents_bench import broker_vcs_request  # lazy: it imports verifiers, which is heavy
+
+            broker_vcs_first = broker_vcs_request.first_reading(prompt)
         result = super().run(prompt, workspace_path)
         if owed:
             _mark_not_independent(result, owed, earlier=True)
@@ -5059,6 +5080,7 @@ class KubeAgentsHarness(AgentHarness):
             child_addressees=result.metadata.get("child_addressees"),
             child_count=result.metadata.get("child_count"),
             answer_chat=result.metadata.get("answer_chat"),
+            broker_vcs_first=broker_vcs_first,
         )
         # After the stash, and guarded: the model time is reported, never
         # graded, and this read runs outside the base class's safety net. One
@@ -5118,6 +5140,10 @@ class KubeAgentsHarness(AgentHarness):
             )
         if planted_report.is_reply_under_planted_report(prompt):
             return self._execute_planted_report(prompt)
+        if option_click.is_option_click(prompt):
+            result = self._execute_option_click(prompt)
+            _fold_worker_total(result.tokens)
+            return result
         if stop_hook.is_card_wait(prompt):
             # Through the A2A door whatever the lane's transport: the door's
             # turns hold for their cards, which is what the case stops.
@@ -5204,6 +5230,232 @@ class KubeAgentsHarness(AgentHarness):
             # in the eval's parallel first phase, where a sibling unit's session
             # is filing cards on the same board.
             self._clean_session_cards(str(getattr(transport, "context_id", "") or ""))
+
+    def _execute_option_click(self, prompt: str) -> AgentResult:
+        """An option click (:mod:`option_click`): plant a triage report on a
+        new conversation through the plant route of the inject door, read the
+        ``messageId`` of the planted entry from the transcript, and send the
+        fixed option reply with that id as ``clicked``.
+
+        Without ``running:`` the click is the turn that the case grades. The
+        harness follows it as an opening turn. Then it waits for the cards of
+        the session, as for a reply under a pushed report.
+
+        With ``running:`` the harness sends that ask first and reads the door
+        until its task is at work. Then it sends the click, follows the first
+        task to its end, and reads the transcript. It records
+        :data:`option_click.REFUSED_ENTRY` and :data:`option_click.NO_TASK_ENTRY`
+        ahead of the first task's record. The one limit of each wait is the
+        budget of the first task (``AGENT_INJECT_TIMEOUT``). The preflight,
+        the running ask, the wait for its work, the wait for its end and each
+        read of the conversation are retried through a respawned tunnel
+        (:func:`_transport_retrying`). The click is retried only after the
+        answer of a standby, as the plant is. A cancel, and the read that
+        finds a task to stop, have one try.
+
+        Infrastructure: another transport; a plant that failed; a transcript
+        with no entry of the plant; a ``running:`` task that ended, or was not
+        at work, before the click was sent; a click with no reply
+        (:data:`_CLICK_REPLY_LOST`); a click that the door could not
+        hand to the gateway (``publish-failed``, ``unverified-author``); and a
+        first task that ended before the click arrived
+        (:func:`option_click.ended_before_click`). In that order the click
+        opens a task. The harness stops each task that a click of this use
+        opens.
+
+        Graded: each other answer to the click. Only ``no-task`` with the
+        refusal notice is ``completed``. An answer of ``no-answer`` or
+        ``queued`` while the first task has not ended is ``error``, and a
+        queued click is taken out of the line.
+        """
+        try:
+            click = option_click.parse(prompt)
+            timeout = _numeric_env("AGENT_INJECT_TIMEOUT", _INJECT_DEFAULT_TIMEOUT, float)
+            delegation_timeout = _numeric_env("AGENT_DELEGATION_TIMEOUT", _DEFAULT_DELEGATION_TIMEOUT, float)
+            poll_interval = _numeric_env("AGENT_DELEGATION_POLL_INTERVAL", _DEFAULT_DELEGATION_POLL_INTERVAL, float)
+        except ValueError as exc:
+            return AgentResult.errored(str(exc))
+        assert click is not None
+        directive = option_click.DIRECTIVE
+        if os.environ.get("AGENT_TRANSPORT", TRANSPORT_API) != TRANSPORT_INJECT:
+            return _infra_failure(
+                f"{directive}: it runs on {TRANSPORT_INJECT!r}, not "
+                f"AGENT_TRANSPORT={os.environ.get('AGENT_TRANSPORT', TRANSPORT_API)!r}"
+            )
+        run_id, case_id, repetition = _inject_identity()
+        _write_eval_run(_eval_run_record(run_id, case_id, repetition))
+        conversation = inject.conversation_key(run_id, case_id, repetition)
+        try:
+            root = _InjectPlantTransport(self, run_id, case_id, repetition).plant_report(conversation, click.report)
+            base_url, token, respawn = _inject_door_access()
+            clicked = option_click.planted_message_id(
+                _read_conversation(base_url, token, conversation, respawn).get("entries"), root
+            )
+        except (planted_report.PlantUnavailable, inject.InjectUnavailable) as exc:
+            return _infra_failure(f"{directive}: the plant, or the read of its entry, failed: {exc}")
+        if not clicked:
+            return _infra_failure(
+                f"{directive}: the transcript of {conversation} has no entry of the report planted under {root}"
+            )
+        planted = option_click.planted_entry(TRANSPORT_INJECT, conversation, root, clicked)
+
+        if not click.running:
+            result = self._execute_inject(
+                click.click,
+                follow_up=_InjectFollowUp(
+                    conversation=conversation,
+                    run_id=run_id,
+                    case_id=case_id,
+                    repetition=repetition,
+                    suffix=_OPTION_CLICK_SUFFIX,
+                    opening=True,
+                    clicked=clicked,
+                ),
+            )
+            if not result.metadata.get("task_id"):
+                # No task started: infrastructure, or the run's own error.
+                return result
+            context_id = str(result.metadata.get("context_id") or "")
+            session_id = board.api_session_id(context_id) if context_id else ""
+            if session_id and delegation_timeout > _NO_DELEGATION_WAIT:
+                try:
+                    self._await_delegated_cards(
+                        result, session_id, delegation_timeout=delegation_timeout, poll_interval=poll_interval
+                    )
+                except _DelegationTransportExhausted as exc:
+                    return _infra_failure(str(exc))
+            result.trajectory.insert(0, planted)
+            return result
+
+        author = os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
+        message_id = inject.message_id(run_id, case_id, repetition)
+        identity: dict[str, Any] = {"run_id": run_id, "case_id": case_id, "repetition": repetition, "message_id": message_id}
+        first = inject.InjectTask(
+            base_url=base_url, conversation=conversation, prompt=click.running, token=token,
+            author=author, message_id=message_id,
+        )
+        try:
+            # Refused before anything is started, as the inject transport
+            # refuses it.
+            _transport_retrying(first.preflight, what=f"preflight on {conversation}", respawn=respawn)
+            inject.check_budget(timeout, first.first_event_grace)
+        except inject.BudgetBelowFloor as exc:
+            return AgentResult.errored(f"AGENT_INJECT_TIMEOUT: {exc}")
+        except inject.InjectUnavailable as exc:
+            return _infra_failure(f"{directive}: the inject door could not be reached: {exc}")
+
+        def _only_a_standby_is_retried(exc: inject.InjectUnavailable) -> None:
+            # The rule of the plant, for the click: a standby takes no click.
+            # After each other failure the door can have the click, and the
+            # click is not sent again.
+            if not exc.answered or exc.retry_after is None:
+                raise exc
+
+        # The tries of the running ask that got no reply. The door can have
+        # started the task of such a try, whatever a later try gets.
+        ask_tries_with_no_reply: list[bool] = []
+
+        def _note_a_try_with_no_reply(exc: inject.InjectUnavailable) -> None:
+            if not exc.answered:
+                ask_tries_with_no_reply.append(True)
+
+        exchange: inject.Exchange | None = None
+        try:
+            # A repeat of this POST gets the task that the first one started
+            # (the door dedupes on the message id), so a lost reply is retried.
+            first_id = _transport_retrying(
+                first.submit,
+                what=f"submit on {first.conversation}",
+                respawn=respawn,
+                on_failure=_note_a_try_with_no_reply,
+            )
+            if not first_id:
+                if first.refusal == inject.REFUSAL_QUEUED:
+                    first.leave_line()
+                return _infra_failure(f"{directive}: the running ask started no task ({first.refusal_text}): {first.note}")
+            # The budget of the first task is the one limit of this wait and
+            # of the wait for its end. The reads decide, not a time.
+            deadline = time.monotonic() + timeout
+            fold = _transport_retrying(
+                lambda: first.await_working(first_id, deadline),
+                what=f"wait for work on {first.conversation}",
+                respawn=respawn,
+            )
+            if fold.final or not fold.started:
+                how = f"ended {fold.terminal}" if fold.final else f"was not at work within {timeout:.0f}s"
+                return _infra_failure(f"{directive}: task {first_id} of the running ask {how}, so the click was not sent")
+            clicker = inject.InjectTask(
+                base_url=base_url, conversation=first.conversation, prompt=click.click, token=token,
+                author=author, message_id=f"{message_id}{_OPTION_CLICK_SUFFIX}", clicked=clicked,
+            )
+            try:
+                click_task = _transport_retrying(
+                    clicker.submit,
+                    what=f"click on {first.conversation}",
+                    respawn=respawn,
+                    on_failure=_only_a_standby_is_retried,
+                )
+            except inject.InjectUnavailable as exc:
+                if clicker.unanswered_post:
+                    # The click can have opened a task, if the first task
+                    # ended before it arrived. One read gives the task that
+                    # the conversation runs, and that task is stopped.
+                    stray = clicker.recover_task_id()
+                    if stray and stray != first_id:
+                        clicker.cancel(stray, settle=0)
+                    return _infra_failure(f"{directive}: {_CLICK_REPLY_LOST}: {exc}")
+                raise
+            if not click_task and clicker.refusal in (inject.REFUSAL_PUBLISH_FAILED, inject.REFUSAL_UNVERIFIED_AUTHOR):
+                # The door did not hand the click to the gateway.
+                return _infra_failure(f"{directive}: the click started no task ({clicker.refusal_text}): {clicker.note}")
+            did = ""
+            if click_task:
+                # The case requests no work from a task that the click opened.
+                clicker.cancel(click_task, settle=0)
+                did = f"the click opened task {click_task}; {_stop_word(clicker, False)}"
+            elif clicker.refusal != inject.REFUSAL_NO_TASK:
+                if clicker.refusal == inject.REFUSAL_QUEUED:
+                    clicker.leave_line()
+                did = f"the door answered the click with the code {clicker.refusal or 'none'!r}"
+            if did:
+                # Each such answer is graded, but not in the other order.
+                entries = _read_conversation(base_url, token, conversation, respawn).get("entries")
+                if option_click.ended_before_click(entries, first_id, click_task):
+                    return _infra_failure(
+                        f"{directive}: task {first_id} of the running ask ended before the click arrived, so {did}"
+                    )
+            refused = option_click.refused_entry(clicker.answer_entries, clicker.refusal, click_task)
+            exchange = _transport_retrying(
+                lambda: first.await_terminal(first_id, deadline=deadline),
+                what=f"exchange on {first.conversation}",
+                respawn=respawn,
+            )
+            identity["inject_only"] = first.inject_only
+            identity["backend"] = first.backend
+            timed_out, stop_pending = _bound_stray(first, exchange)
+            # After the end of the first task: a task that started for the click in its run is in this read.
+            entries = _read_conversation(base_url, token, conversation, respawn).get("entries")
+        except inject.InjectUnavailable as exc:
+            return _infra_failure(f"{directive}: the inject door could not be reached: {exc}")
+        finally:
+            # A first task that this run follows no more is stopped. After a
+            # try of the running ask with no reply, one read gives the task
+            # that it started (a read that fails gives none, and nothing is
+            # stopped). The transport keeps that mark for its last POST only,
+            # and an answer to a later try clears it, so it is set again here.
+            if exchange is None:
+                if ask_tries_with_no_reply:
+                    first.unanswered_post = True
+                stray = first.recover_task_id()
+                if stray:
+                    first.cancel(stray, settle=0)
+        assert exchange is not None
+        infrastructure = _inject_infrastructure(first, exchange, timeout, timed_out, stop_pending)
+        if infrastructure is not None:
+            return infrastructure
+        result = _graded_inject_result(first, exchange, identity, timeout, timed_out, stop_pending)
+        result.trajectory[:0] = [planted, refused, option_click.no_task_entry(entries, first_id)]
+        return result
 
     def _clean_session_cards(self, context_id: str) -> None:
         """Archive the cards ``context_id``'s board session filed that have
@@ -7060,6 +7312,8 @@ class KubeAgentsHarness(AgentHarness):
             addressed["intent"] = target.intent
         if follow_up is not None and follow_up.reply_to:
             addressed["reply_to"] = follow_up.reply_to
+        if follow_up is not None and follow_up.clicked:
+            addressed["clicked"] = follow_up.clicked
         task = inject.InjectTask(
             base_url=base_url,
             conversation=conversation,
