@@ -1899,6 +1899,39 @@ def test_a_run_now_wait_expiry_multi_rep_pass_rate(tofu_spec, make_run):
     assert "passed 2 of 3 repetitions" in verdict.reason
 
 
+def test_a_run_now_start_timeout_is_classified_as_infra(tofu_spec, make_run):
+    """When the fired run never started, wait expiry is an infra failure (Rung.INFRA), not an overrun."""
+    def start_timed_out(rec):
+        fail_the_provision(rec)
+        error = (
+            "command failed with exit code 1: tofu apply -auto-approve\n"
+            "stderr: AgentSchedule compliance-audit-canary: the fired run did not start within 2700s of 2026-12-16T09:00:00+00:00"
+        )
+        rec["error"] = error
+        rec["errors"] = [error]
+
+    verdict = grade_case(tofu_spec, [make_run(mutate=start_timed_out)], admitted=True)
+    assert verdict.rung is Rung.INFRA
+    assert verdict.blocking is False
+    assert "the run died provisioning, before any agent ran" in verdict.reps[0].reason
+
+
+def test_a_run_now_wait_expiry_outside_deployer_fails_closed(tofu_spec, make_run):
+    """A non-deployer error containing the expiry phrase fails closed as CHECK_DID_NOT_RUN."""
+    def non_deployer_error(rec):
+        fail_the_provision(rec)
+        error = (
+            "command failed with exit code 1: gcloud container clusters get-credentials ...\n"
+            "stderr: AgentSchedule compliance-audit-canary: the fired run did not end within 2700s of 2026-12-16T09:00:00+00:00"
+        )
+        rec["error"] = error
+        rec["errors"] = [error]
+
+    verdict = grade_case(tofu_spec, [make_run(mutate=non_deployer_error)], admitted=False)
+    assert verdict.rung is Rung.CHECK_DID_NOT_RUN
+    assert verdict.blocking is True
+
+
 def test_a_scoreless_record_whose_verification_ran_still_blocks(tofu_spec, make_run):
     """`verification_status="evaluated"` means infra was up: not the shape."""
     def verified_but_unscored(rec):

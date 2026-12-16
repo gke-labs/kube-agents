@@ -353,6 +353,10 @@ def wait(kubectl, name, state_path, run_seconds, delivery_seconds):
             raise SystemExit(f"AgentSchedule {name} handled the run-now and started no run ({_submitted_message(status)})")
         if ended is None:
             if _clock() > deadline:
+                if task is None:
+                    raise SystemExit(
+                        f"AgentSchedule {name}: the fired run did not start within {run_seconds}s of {state['fired_at']}"
+                    )
                 raise SystemExit(f"AgentSchedule {name}: {WAIT_EXPIRY_PHRASE} {run_seconds}s of {state['fired_at']}")
             _sleep(POLL_S)
     deadline = _clock() + float(delivery_seconds)

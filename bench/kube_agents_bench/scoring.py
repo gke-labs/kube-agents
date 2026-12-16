@@ -1083,16 +1083,10 @@ def _provision_death(error: Any, deployer: str) -> str | None:
     ``error`` may be the ``errors`` list rather than the scalar: ``load_run``
     falls back to it when the scalar is empty, and the first entry is the
     same text ``_build_failed_record`` writes to both.
-
-    Run-now wait expiries (:func:`_run_now_wait_expiry`) are carved out:
-    the command failure is the wait timing out while the scheduled run
-    was working, which is an agent overrun rather than a provisioning death.
     """
     if isinstance(error, (list, tuple)):
         error = error[0] if error else None
     if error is None:
-        return None
-    if _run_now_wait_expiry(error) is not None:
         return None
     first_line = str(error).splitlines()[0] if str(error) else ""
     if not first_line.startswith(PROVISION_FAILURE_PREFIX):
@@ -2230,25 +2224,6 @@ def classify_rep(
     # Same noop carve-out as the missing record: a task that provisions
     # nothing has no provisioning to fail, so on ``noop`` this shape falls
     # through and blocks below.
-    # An overrun during ``builtin-schedule-run-now`` wait is an agent failure,
-    # not a provisioning death (the run was prepared and started) and not a
-    # broken check runner. Graded as a counted ``fail`` so it enters the normal
-    # rate, admission, multi-repetition collapse, and expected_fail path rather
-    # than bypassing them at rung 2.
-    run_now_expiry = _run_now_wait_expiry(record.error)
-    if (
-        has_infra
-        and not record.has_scores
-        and record.status == FAILED_RECORD_STATUS
-        and record.verification_status == VERIFICATION_NEVER_RAN
-        and not record.trajectory
-        and run_now_expiry is not None
-    ):
-        return rep(
-            "fail",
-            f"the bench run-now wait expired while the scheduled run was working ({run_now_expiry})",
-        )
-
     died_on = _provision_death(record.error, spec.deployer)
     if (
         has_infra
@@ -2258,6 +2233,17 @@ def classify_rep(
         and not record.trajectory
         and died_on is not None
     ):
+        # An overrun during ``builtin-schedule-run-now`` wait is an agent failure,
+        # not a provisioning death (the run was prepared and started) and not a
+        # broken check runner. Graded as a counted ``fail`` so it enters the normal
+        # rate, admission, multi-repetition collapse, and expected_fail path rather
+        # than bypassing them at rung 2.
+        run_now_expiry = _run_now_wait_expiry(record.error)
+        if run_now_expiry is not None:
+            return rep(
+                "fail",
+                f"the bench run-now wait expired while the scheduled run was working ({run_now_expiry})",
+            )
         return rep(
             "infra",
             f"the run died provisioning, before any agent ran ({died_on}); "
