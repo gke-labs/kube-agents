@@ -3544,8 +3544,10 @@ RUN set -eu; \
 # /opt outside the venv, mcp-remote's packages and the document skills' suites,
 # which stay. The comment above hermes-cleaned says why neither ships and where
 # each is left out; this is the check that sees this repository's own trees,
-# where a pattern dropped from .dockerignore would show. A `fixtures` directory
-# is not a test here: its files ship.
+# where a pattern dropped from .dockerignore would show. It does not look for
+# `testdata` directories, which .dockerignore also leaves out: only
+# tests/test_images_ship_no_tests_or_lockfiles.py holds that pattern. A
+# `fixtures` directory is not a test here: its files ship.
 #
 # The same --build-check also reads the terminal tool's default call timeout out
 # of this Hermes (TERMINAL_TIMEOUT in tools/terminal_tool.py) and fails the build
