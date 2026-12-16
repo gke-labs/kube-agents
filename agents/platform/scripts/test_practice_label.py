@@ -1,5 +1,8 @@
 """Tests for the reserved auto-merge labels and the broker's proposal-practice-label verb."""
 
+import contextlib
+import copy
+import inspect
 import json
 import os
 import subprocess
@@ -15,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import automation_rules
 from fix_recipes import registry
 import automerge_eligibility as ae
+import providers
 import vcs_broker
 from fix_recipes import registry
 from workspace_paths import WorkspaceError
@@ -767,8 +771,101 @@ class PublishDropsLabelTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             broker = vcs_broker.VcsBroker(Path(tmp) / "scratch", git_runner=mock.Mock())
             forge = mock.Mock(labels=True)
+            # The broker reads the label answer of the class of the forge, so
+            # the class of the stand-in has one.
+            type(forge).text_sets_labels = False
             forge.proposal_list.side_effect = WorkspaceError("down", status=502)
             broker._drop_practice_label(types.SimpleNamespace(forge=forge, repo="acme/infra", api=None), "b")
+
+
+class LabelAnswerOfTheClassTest(unittest.TestCase):
+    """The label rules of the broker read `text_sets_labels` of the class of the forge.
+
+    Each forge here has an answer of its own on the object, and its class has
+    the other answer for the time of the call.
+    """
+
+    text_sets = "on this forge a comment or a description can set a label, so no label is the broker's alone"
+    taken_off = ("proposal-update", {"number": 7, "labelsRemove": [ae.AUTOMERGE_LABEL]})
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def broker(self, **settings):
+        return vcs_broker.VcsBroker(Path(self.tmp.name) / "scratch", git_runner=mock.Mock(), **settings)
+
+    @contextlib.contextmanager
+    def bound(self, of_the_class, view=None):
+        forge = FakeForge(view or {})
+        forge.text_sets_labels = not of_the_class
+        with mock.patch.object(FakeForge, "text_sets_labels", of_the_class):
+            yield types.SimpleNamespace(
+                forge=forge, repo="acme/infra", api=None, stamp=lambda r: r, whoami=lambda: "kube-agents[bot]"
+            )
+
+    def test_each_forge_class_gives_the_answer_as_a_plain_class_value(self):
+        # The registry makes each forge object of the broker from one of
+        # these classes.
+        for cls in (*providers.AVAILABLE, providers.StubForge):
+            with self.subTest(forge_class=cls.__name__):
+                self.assertIs(type, type(cls))
+                self.assertIs(bool, type(inspect.getattr_static(cls, "text_sets_labels")))
+
+    def test_the_practice_refusal_reads_the_class(self):
+        closed = {"state": "closed"}
+        with self.bound(True) as bound:
+            self.assertEqual(self.text_sets, self.broker()._practice_refusal(bound, {}, "kube-agents[bot]", closed, "", []))
+        with self.bound(False) as bound:
+            self.assertEqual(
+                "the proposal is not open", self.broker()._practice_refusal(bound, {}, "kube-agents[bot]", closed, "", [])
+            )
+
+    def test_the_risk_label_gate_reads_the_class(self):
+        with self.bound(True) as bound:
+            self.assertEqual((False, self.text_sets), vcs_broker.VcsBroker._risk_label_gate(bound))
+        with self.bound(False) as bound:
+            self.assertEqual((True, ""), vcs_broker.VcsBroker._risk_label_gate(bound))
+
+    def test_a_push_takes_a_label_off_by_the_answer_of_the_class(self):
+        listed = ("proposal-list", {"source": "platform-agent/x", "state": "open"})
+        for of_the_class, want in ((True, [listed]), (False, [listed, self.taken_off])):
+            with self.subTest(of_the_class=of_the_class), self.bound(of_the_class) as bound:
+                self.broker()._drop_practice_label(bound, "platform-agent/x")
+                self.assertEqual(want, bound.forge.calls)
+
+    def test_an_update_takes_a_label_off_by_the_answer_of_the_class(self):
+        updated = {"proposal": {"number": 7, "state": "open", "labels": [ae.AUTOMERGE_LABEL]}}
+        for of_the_class, want in ((True, []), (False, [self.taken_off])):
+            with self.subTest(of_the_class=of_the_class), self.bound(of_the_class) as bound:
+                broker = self.broker()
+                with (
+                    mock.patch.object(broker, "_bind", return_value=bound),
+                    mock.patch.object(broker, "_forge_verb", return_value=copy.deepcopy(updated)),
+                ):
+                    broker.proposal_update({"repository": "acme/infra", "number": 7, "target": "main"})
+                self.assertEqual(want, bound.forge.calls)
+
+    def test_the_practice_verb_asks_the_risk_rules_by_the_answer_of_the_class(self):
+        view = {
+            "proposal": {
+                "state": "open", "author": "kube-agents[bot]", "labels": [], "target": "main",
+                "sourceRevision": "a" * 40, "source": "platform-agent/raise-pdb",
+            },
+            "diff": "",
+        }
+        for of_the_class, asked in ((True, 0), (False, 1)):
+            with self.subTest(of_the_class=of_the_class), self.bound(of_the_class, view) as bound:
+                broker = self.broker(automerge_switch=lambda: "practice")
+                with (
+                    mock.patch.object(broker, "_bind", return_value=bound),
+                    mock.patch.object(broker, "_practice_refusal", return_value="not the declared fix"),
+                    mock.patch.object(broker, "_is_recognized_recipe_proposal", return_value=False),
+                    mock.patch.object(broker, "_practice_risk_qualifies", return_value=(False, "", None)) as risk_rules,
+                ):
+                    answer = broker.proposal_practice_label({"repository": "acme/infra", "number": 7})
+                self.assertEqual(asked, risk_rules.call_count)
+                self.assertFalse(answer["labelled"])
 
 
 class ReservedLabelBrokerTest(unittest.TestCase):

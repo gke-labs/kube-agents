@@ -206,12 +206,26 @@ An estate that grants cloud access to in-cluster workloads as `principal://` mem
 
 Two routes reach one. The default is the GKE Workload Identity binding on the broker's ServiceAccount (`kubeagents-platform-agent` by default), which `kube-agents-iam` creates, with the `iam.gke.io/gcp-service-account` annotation the operator applies ([Security and IAM](/kube-agents/reference/security-and-iam/)). The other is `spec.security.workloadIdentityFederation`, under which the broker exchanges its projected token through a Workload Identity pool and impersonates the same GSA. That route adds a second `roles/iam.workloadIdentityUser` binding on the GSA, for the `principal://` member of the broker's ServiceAccount; the default binding and the annotation stay ([Credential isolation](/kube-agents/reference/credential-isolation/#running-the-shell-in-its-own-pod)). On either route the GSA needs no project role for minting: the rule checks its email, and Minty signs with its own identity.
 
+## The minter image
+
+The minter runs `github-token-minter`, an image this project builds and publishes with each release. It holds one binary, `/minty`, compiled from the source of [`abcxyz/github-token-minter`](https://github.com/abcxyz/github-token-minter) at the upstream tag `v2.7.1`. The source is upstream's, unchanged.
+
+The build differs from upstream's own image in two ways. It compiles with the Go toolchain the other images of the release use, and it links newer versions of the Go modules that minty depends on than upstream's `go.mod` names. A release therefore carries the security fixes of that toolchain and of those modules without a new upstream tag. The image build runs upstream's tests against the newer modules and fails when one does not pass.
+
+The image follows the rules of the other images this project builds:
+
+- The chart's `githubMinter.image.tag` is empty by default, which takes the operator image's tag, then the agent image's tag, and then the chart's `appVersion`. A digest in one of those two tags does not come across, because it names another image. Set `githubMinter.image.repository` and `githubMinter.image.tag` to pull another build.
+- `global.imageRegistry` moves it to a mirror, where `make mirror-images` copies it as `github-token-minter`. `global.thirdPartyImageRegistry` does not apply to it.
+- The image is published for `linux/amd64` only.
+
+`minty -version` prints the upstream version, `2.7.1`. The commit of the tag is in the Go build information of the binary (`go version -m /minty`), beside the version of each module it links.
+
 ## Deployment details
 
 Names and values baked into the deployment templates ([`k8s-operator/config/integrations/github/`](https://github.com/gke-labs/kube-agents/tree/main/k8s-operator/config/integrations/github)):
 
 - **Kubernetes Service / Deployment:** `github-token-minter` (namespace `kubeagents-system`), listening on port `8080` with a `/version` health endpoint.
-- **Image:** substituted from `GITHUB_MINTER_IMAGE`, run as `/minty server run`. The upstream reference and pin live in `images.json`; see the [Docker images](docker-images.md) inventory.
+- **Image:** substituted from `GITHUB_MINTER_IMAGE`, run as `/minty server run`. `make deploy-github` defaults it to the `github-token-minter` repository in `images.json` at the tag `VERSION`, and refuses a floating tag such as `latest`, so name a release in `VERSION` or in `GITHUB_MINTER_IMAGE`; see [The minter image](#the-minter-image) and the [Docker images](docker-images.md) inventory.
 - **Kubernetes SA:** `<cluster>-github-minter` on a new install and `kubeagents-github-minter` on an older one (the chart's `githubMinter.ksaName`), Workload-Identity-bound to the minter GSA, `<cluster>-minter` on a new install and `kubeagents-github-minter-gsa` on an older one (which holds `roles/cloudkms.signerVerifier` on the KMS key).
 - **Scopes:** the ConfigMap rule exposes three. `platform-agent-scope` grants `contents: write`, `pull_requests: write`, and `issues: write`, and is what the agent's managed repositories ride. `platform-agent-read-scope` grants `contents: read` alone, and is what the credential broker requests for its clone of a context or project repository. `platform-agent-sweep-scope` grants `contents`, `pull_requests` and `issues` read, and is what the broker requests per managed repository to read the outcome of the agent's own proposals; context repository policies do not carry it. A request names one in its `scope` field.
 - An install from the Kustomize bases re-applies the minter ConfigMap when it upgrades to this release: a rule without `platform-agent-sweep-scope` refuses the broker's sweep mint, and the install has no proposal readings until it carries the scope.

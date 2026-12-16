@@ -234,6 +234,8 @@ type KubeProxyLoopback struct {
 // everything opened under it.
 type kubeProxyTask struct {
 	id string
+	// log is the task's logger, for the loopback's lines about the task.
+	log *slog.Logger
 	// credential is the task's cluster credential, "" when it holds none.
 	credential string
 	// target is the kubeconfig context of the cluster the credential names:
@@ -742,13 +744,17 @@ func (p *KubeProxyLoopback) newTask(id, credential, target, refusal string) *kub
 // never by credential, and its requests are told the cluster can't be
 // addressed. Either way the answer is a local 403. The returned function
 // closes everything the task opened and waits for its requests to return;
-// it is safe to call more than once.
-func (p *KubeProxyLoopback) BeginTask(id, credential string) (string, func()) {
+// it is safe to call more than once. log is the task's logger, for the
+// loopback's lines about the task; with none, they go to the loopback's own.
+func (p *KubeProxyLoopback) BeginTask(log *slog.Logger, id, credential string) (string, func()) {
+	if log == nil {
+		log = p.log
+	}
 	target, refusal := "", kubeProxyNoClusterMessage
 	switch {
 	case credential == "":
 	case len(credential) > maxTaskCredentialBytes || !taskCredentialShape.MatchString(credential):
-		p.log.Warn("kube-proxy loopback: the task's cluster credential isn't shaped like one; the task's kubectl will be refused", "task", id)
+		log.Warn("kube-proxy loopback: the task's cluster credential isn't shaped like one; the task's kubectl will be refused")
 		refusal = kubeProxyUnaddressedMessage
 	case taskTargetsProject(credential):
 		// A project target (#6667) has no cluster: its kubectl is told so,
@@ -757,7 +763,7 @@ func (p *KubeProxyLoopback) BeginTask(id, credential string) (string, func()) {
 	default:
 		var targeted bool
 		if target, targeted = taskTargetContext(credential); target == "" && targeted {
-			p.log.Warn("kube-proxy loopback: the task's cluster credential names a cluster this path can't address (its claims can't be read, or its project, location or cluster doesn't fit a context name); the task's kubectl will be refused", "task", id)
+			log.Warn("kube-proxy loopback: the task's cluster credential names a cluster this path can't address (its claims can't be read, or its project, location or cluster doesn't fit a context name); the task's kubectl will be refused")
 			refusal = kubeProxyUnaddressedMessage
 		}
 	}
@@ -767,6 +773,7 @@ func (p *KubeProxyLoopback) BeginTask(id, credential string) (string, func()) {
 		credential = ""
 	}
 	t := p.newTask(id, credential, target, refusal)
+	t.log = log
 	p.mu.Lock()
 	previous := p.task
 	p.task = t
@@ -774,7 +781,7 @@ func (p *KubeProxyLoopback) BeginTask(id, credential string) (string, func()) {
 	if previous != nil {
 		// The worker ends each task before the next begins; one still here
 		// is ended now rather than left running beside its successor.
-		p.log.Warn("kube-proxy loopback: a task began while another was active; ending the earlier one", "task", id, "earlier", previous.id)
+		log.Warn("kube-proxy loopback: a task began while another was active; ending the earlier one", "earlier", previous.id)
 		p.shut(previous)
 	}
 	return target, func() { p.endTask(t) }
@@ -822,7 +829,7 @@ func (p *KubeProxyLoopback) shut(t *kubeProxyTask) {
 		select {
 		case <-drained:
 		case <-timer.C:
-			p.log.Warn("kube-proxy loopback: a task's requests were still returning when the wait ended; their connections to kube-proxy are closed", "task", t.id)
+			t.log.Warn("kube-proxy loopback: a task's requests were still returning when the wait ended; their connections to kube-proxy are closed")
 		}
 	})
 }

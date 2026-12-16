@@ -78,7 +78,8 @@ on:
       # startup test reads too (kube-proxy-test.yml runs on kube-proxy/**).
       - "kube-proxy/testdata/**"
       # kwok-seed's payload_test.go holds the scale lane's profile files to
-      # the shapes the seeder documents (smoke-heavy is smoke plus a payload).
+      # the shapes the seeder documents (smoke-heavy is smoke plus a payload),
+      # and kwok-fake-upstream's main_test.go reads every one of them too.
       - "tests/scale/kwok/profiles/**"
       # `make manifests` trims the CRDs from gen_crd_docs.go's field model
       # (cmd/crd-trim), and cmd/crd-trim's kinds test reads generate_docs.py's
@@ -216,6 +217,22 @@ jobs:
         with:
           path: k8s-operator/bin/k8s
           key: envtest-${{ runner.os }}-${{ steps.envtest.outputs.k8s-version }}
+
+      # gofmt rewrites doc comments, kubebuilder markers included: it once
+      # turned the '' in a CEL marker into a typographic quote (#9822). `make
+      # test` runs go fmt, and the next `make manifests` would regenerate the
+      # CRD from the rewritten marker. Failing on any file gofmt would rewrite
+      # keeps the committed sources, and so the manifests check below, honest.
+      - name: Verify the operator module is gofmt-clean
+        if: steps.filter.outputs.operator == 'true'
+        working-directory: k8s-operator
+        run: |
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt would rewrite these files; run 'gofmt -w' on them and commit the result (check any kubebuilder marker it touches):"
+            echo "$unformatted"
+            exit 1
+          fi
 
       # The deployment targets apply the committed manifests rather than
       # regenerating them, so nothing at deploy time would notice config/
