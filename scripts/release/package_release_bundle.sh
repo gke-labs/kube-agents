@@ -266,7 +266,6 @@ remove_stale_vex() {
 # Releases are immutable, so the list for the release the lane grades rides in the next one's
 # assets. Never blocks the release: when no list can be carried, the release ships without one.
 carry_validated_list() {
-  rm -f "${DIST_DIR}/${VALIDATED_LIST_FILENAME}"
   local source_commit=""
   if ! source_commit="$(resolve_source_image_commit "${TAG_NAME}")"; then
     echo "::warning::No Validated Capabilities list carried into ${TAG_NAME}: its source commit did not resolve."
@@ -318,6 +317,7 @@ promote_artifacts() {
   echo "🚀 Promoting verified release artifacts to ${DIST_DIR}..."
   mkdir -p "${DIST_DIR}"
   remove_stale_vex
+  rm -f "${DIST_DIR}/${VALIDATED_LIST_FILENAME}"
   for artifact in "${TMP_DIST_DIR}"/*; do
     [ -e "${artifact}" ] || continue
     mv -f "${artifact}" "${DIST_DIR}/"

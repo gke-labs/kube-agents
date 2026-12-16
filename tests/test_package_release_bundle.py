@@ -689,5 +689,31 @@ class CarryValidatedListTest(unittest.TestCase):
         self.assertFalse((self.dist / _LIST_ASSET).exists(), "the earlier run's list should be removed")
         self.assertNotIn(_LIST_ASSET, self.checksummed())
 
+    def test_a_run_failing_after_the_carry_leaves_the_earlier_runs_list_in_place(self):
+        self.publish_build(7)
+        self.package()
+        earlier = (self.dist / _LIST_ASSET).read_bytes()
+        create_mock_go_binary(self.bin_dir, fail_build=True)
+        env = {
+            "VEX_STATEMENTS_FILE": empty_vex_statements_file(self),
+            "PATH": str(self.bin_dir),
+            "DIST_DIR": str(self.dist),
+            "CI": "true",
+            "REGISTRY_PREFIX": MOCK_DEFAULT_REGISTRY_PREFIX,
+            "TARGET_COMMIT": self.head,
+        }
+        proc = subprocess.run(
+            ["bash", str(_PACKAGE_SCRIPT), MOCK_RELEASE_BUNDLE_VERSION],
+            capture_output=True,
+            text=True,
+            env=get_isolated_test_env(overrides=env),
+            cwd=str(_REPO_ROOT),
+        )
+        self.assertNotEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        listed = self.dist / _LIST_ASSET
+        self.assertTrue(listed.exists(), "a run that failed before promotion removed the earlier run's list")
+        self.assertEqual(listed.read_bytes(), earlier)
+
+
 if __name__ == "__main__":
     unittest.main()
