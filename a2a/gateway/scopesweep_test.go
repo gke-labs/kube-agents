@@ -131,3 +131,15 @@ func TestPublishesEitherSideOfMidnightGiveConsecutiveWindows(t *testing.T) {
 		t.Fatalf("before %d, after %d: want consecutive windows", before.Offset, after.Offset)
 	}
 }
+
+// Under an unknown count, NotListed is still what the window is known to
+// leave out, so a run never reports fewer clusters unchecked than that.
+func TestAnUnknownCountSweepCountsWhatItKnowsIsLeftOut(t *testing.T) {
+	s := scopeSweepWindow(sweepClusters(1500), 1500, true, dayAt(2))
+	if s.NotListed != 1500-lib.ScopeClustersSweepMaxNames || !s.Truncated || !s.Unknown {
+		t.Fatalf("unknown sweep = %d not listed, truncated %t; want %d", s.NotListed, s.Truncated, 1500-lib.ScopeClustersSweepMaxNames)
+	}
+	if _, err := lib.ScopeClustersSweepPart(s); err != nil {
+		t.Fatal(err)
+	}
+}

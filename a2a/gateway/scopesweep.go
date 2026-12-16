@@ -40,9 +40,9 @@ func scopeSweepWindow(all []lib.ScopeCluster, count int, unknown bool, at time.T
 			out.Clusters = append(out.Clusters, all[(out.Offset+i)%n])
 		}
 	}
-	if !unknown {
-		out.NotListed = out.Count - w
-	}
+	// Under an unknown count this is a lower bound, never more than is
+	// known to be left out.
+	out.NotListed = out.Count - w
 	out.Truncated = unknown || out.NotListed > 0
 	return out
 }
