@@ -56,10 +56,13 @@ same pair on it.
 A route is one subscription plus the rules for what to do with its messages. Consumers
 configure them under `platforms.pubsub.extra.subscriptions.<route>` in their own
 `AgentPlugin` — see [the stockout investigator's chart](../gke-stockout-investigator/templates/agentplugin.yaml)
-for a worked example.
+for a worked example. A route of your own also names its `sender`: with none it still runs in
+this release and gets a warning at startup, and a later release starts no run for it (see
+[the sender of a route](files/platforms/pubsub/README.md#the-sender-of-a-route)).
 
 | Key                  | Effect                                                                        |
 | -------------------- | ----------------------------------------------------------------------------- |
+| `sender`             | Name of the system that sends the route's alerts                              |
 | `filter`             | Boolean expression over payload paths; a message that fails it is dropped     |
 | `threshold_count`    | Ignore until this many matching messages arrive inside the window             |
 | `deduplicate_fields` | Paths whose values identify one incident; repeats are suppressed              |
