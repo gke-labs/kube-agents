@@ -1758,6 +1758,27 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
         self.assertEqual(self.published("clusters/a/infra/web.yaml"), ATTRIBUTION_DEPLOYMENT)
 
+    def test_an_object_without_a_namespace_moved_between_kustomizations_is_new_there(self):
+        """Each kustomization file can set its own `namespace:`, so an object that
+        states none is another object in another kustomization directory."""
+        bare = ATTRIBUTION_DEPLOYMENT.replace("  namespace: shop\n", "")
+        payments = self.origin / "clusters" / "a" / "payments"
+        payments.mkdir(parents=True)
+        (payments / "web.yaml").write_text(bare)
+        (payments / "kustomization.yaml").write_text("namespace: payments\nresources:\n  - web.yaml\n")
+        git(self.origin, "add", "clusters")
+        git(self.origin, "commit", "--quiet", "-m", "clusters/a/payments")
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"]) / "clusters" / "a"
+        (workspace / "payments" / "web.yaml").unlink()
+        (workspace / "payments" / "kustomization.yaml").write_text("namespace: payments\nresources: []\n")
+        (workspace / "checkout").mkdir()
+        (workspace / "checkout" / "web.yaml").write_text(bare)
+        (workspace / "checkout" / "kustomization.yaml").write_text("namespace: checkout\nresources:\n  - web.yaml\n")
+        self.stage("clusters")
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertIn("app.kubernetes.io/created-by: kube-agents", self.published("clusters/a/checkout/web.yaml"))
+
     def test_a_change_with_no_manifest_reads_no_kustomization_file(self):
         prepared = self.prepare()
         workspace = Path(prepared["workspace"])
@@ -1776,6 +1797,18 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.stage("overlay")
         self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
         self.assertEqual(self.published("overlay/pdb.yaml"), ATTRIBUTION_PDB)
+
+    def test_a_file_outside_a_kustomization_it_cannot_read_gets_no_key(self):
+        """An unreadable kustomization file may list `../patches/pdb.yaml`."""
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"])
+        (workspace / "overlays" / "prod").mkdir(parents=True)
+        (workspace / "overlays" / "prod" / "kustomization.yaml").write_text("patches:\n  - path: ../patches/pdb.yaml\n---\n")
+        (workspace / "overlays" / "patches").mkdir()
+        (workspace / "overlays" / "patches" / "pdb.yaml").write_text(ATTRIBUTION_PDB)
+        self.stage("overlays")
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertEqual(self.published("overlays/patches/pdb.yaml"), ATTRIBUTION_PDB)
 
     def test_submit_goes_on_past_a_manifest_it_cannot_read(self):
         prepared = self.prepare()

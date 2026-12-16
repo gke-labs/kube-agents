@@ -166,6 +166,18 @@ class EditedObjects(unittest.TestCase):
     def test_an_object_moved_unchanged_from_another_file_is_left_alone(self):
         self.assertEqual(m.stamp(PDB, m.objects_in(PDB + "---\n" + KCC)), PDB)
 
+    def test_an_object_left_after_a_deleted_neighbour_is_left_alone(self):
+        """Deleting the first document leaves `---` and a blank line above the
+        next one, which are the file's, not the object's."""
+        self.assertEqual(m.stamp("---\n\n" + PDB, m.objects_in(KCC + "---\n" + PDB)), "---\n\n" + PDB)
+
+    def test_the_module_imports_without_pyyaml(self):
+        import subprocess
+
+        probe = "import sys; sys.modules['yaml'] = None; import manifest_attribution; print(manifest_attribution.enabled())"
+        done = subprocess.run([sys.executable, "-c", probe], cwd=os.path.dirname(os.path.abspath(m.__file__)), capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_an_annotation_already_there_is_never_rewritten(self):
         text = STATEFULSET.replace("    owner: team-data\n", "    owner: team-data\n    attribution.kubeagents.x-k8s.io/assisted-by: someone\n")
         edited = text.replace("image: db:1", "image: db:2")

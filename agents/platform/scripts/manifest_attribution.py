@@ -33,8 +33,6 @@ import re
 from collections.abc import Callable
 from pathlib import PurePosixPath
 
-import yaml
-
 from fix_recipes import yaml_edit
 
 ATTRIBUTION_VALUE = "kube-agents"
@@ -146,14 +144,19 @@ def _documents(text: str) -> list[tuple[tuple[str, str, str, str] | None, str]] 
     identities = [_identity(root, lines) for root in roots]
     if UNREADABLE in identities:
         return None
-    # Trailing blank lines are the file's, not the object's: an object moved to
-    # the end of another file is the same object.
-    return [(identity, "\n".join(lines[start:end]).rstrip()) for identity, (start, end) in zip(identities, spans)]
+    # Blank lines around a document are the file's, not the object's: an object
+    # moved to the end of another file, or left after a deleted neighbour's
+    # `---`, is the same object.
+    return [(identity, "\n".join(lines[start:end]).strip("\n").rstrip()) for identity, (start, end) in zip(identities, spans)]
 
 
 def kustomize_patch_paths(text: str) -> set[str] | None:
     """The file paths, as written, that the kustomization file `text` lists as
     patches; None for one that does not read as a kustomization."""
+    # Imported here: callers that only ask `enabled()` (audit_report) must not
+    # need PyYAML.
+    import yaml
+
     try:
         document = yaml.safe_load(text)
     except yaml.YAMLError:

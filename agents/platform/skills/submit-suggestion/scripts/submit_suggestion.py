@@ -100,17 +100,15 @@ class KustomizeLayout(NamedTuple):
 
     # Every file a kustomization file lists as a patch.
     patches: frozenset
-    # Directories holding a kustomization file this cannot read: a file at or
-    # under one may be a patch.
+    # Directories holding a kustomization file this cannot read. Such a file
+    # may list a patch anywhere (`../patches/web.yaml`), so any file may be one.
     unreadable: frozenset
     # Directories holding a kustomization file.
     roots: frozenset
 
     def is_patch(self, path: str) -> bool:
         """Whether `path` is, or may be, a patch file."""
-        return path in self.patches or any(
-            not directory or path.startswith(directory + "/") for directory in self.unreadable
-        )
+        return bool(self.unreadable) or path in self.patches
 
     def tree_of(self, path: str) -> str:
         """The tree an object in `path` belongs to: `clusters/<name>` inside the
@@ -120,6 +118,17 @@ class KustomizeLayout(NamedTuple):
         parts = PurePosixPath(path).parts
         if len(parts) > CLUSTER_ROOT_DEPTH and parts[0] == CLUSTER_TREE_ROOT:
             return "/".join(parts[:CLUSTER_ROOT_DEPTH])
+        return self.nearest_root(path)
+
+    def scope_of(self, path: str, identity: tuple) -> str:
+        """Where an object of `identity` in `path` can move without becoming
+        another object. One that states no namespace takes its kustomization
+        file's `namespace:`, so it stays inside that file's directory."""
+        return self.tree_of(path) if identity[2] else self.nearest_root(path)
+
+    def nearest_root(self, path: str) -> str:
+        """The nearest directory above `path` holding a kustomization file,
+        else its first two directories."""
         directory = posixpath.dirname(path)
         while directory:
             if directory in self.roots:
@@ -144,7 +153,7 @@ def _kustomize_layout(tree: Path, against: str, base_side: list[str]) -> Kustomi
         roots.add(directory)
         listed = None if text is None else manifest_attribution.kustomize_patch_paths(text)
         if listed is None:
-            log(f"Attribution keys not added under {directory or '.'}: cannot read the kustomization file {where}")
+            log(f"Attribution keys not added: cannot read the kustomization file in {directory or '.'} {where}")
             unreadable.add(directory)
             return
         patches.update(posixpath.normpath(posixpath.join(directory, patch)) for patch in listed)
@@ -746,8 +755,9 @@ def attribute_changes(session: dict, base: str) -> list[str]:
     an earlier round created already carries the created-by label. Each object is compared with the base of its own file; one
     the base declared in another changed file and the change removed there is
     a move, compared with its old text, not a creation, when both files sit
-    in one tree (`KustomizeLayout.tree_of`). A file a kustomization file, in
-    the working copy or the base, lists as a patch gets no key. Off when the install sets `KUBEAGENTS_GITOPS_ATTRIBUTION=false`.
+    in one scope (`KustomizeLayout.scope_of`). A file a kustomization file, in
+    the working copy or the base, lists as a patch gets no key, and none does
+    when a kustomization file cannot be read. Off when the install sets `KUBEAGENTS_GITOPS_ATTRIBUTION=false`.
     """
     if not manifest_attribution.enabled():
         return []
@@ -806,15 +816,16 @@ def attribute_changes(session: dict, base: str) -> list[str]:
         if heads.get(path) and manifest_attribution.refuses(heads[path]):
             continue
         still = manifest_attribution.objects_in(heads.get(path))
-        moved.setdefault(layout.tree_of(path), {}).update(
-            {identity: doc for identity, doc in objects.items() if identity not in still}
+        moved.update(
+            {(layout.scope_of(path, identity), identity): doc for identity, doc in objects.items() if identity not in still}
         )
     stamped = []
     for status, path in manifests:
         if path not in heads or (status in BASE_SIDE_STATUSES and path not in bases):
             continue
         text = heads[path]
-        existing = {**moved.get(layout.tree_of(path), {}), **bases.get(path, {})}
+        arrived = {identity: doc for (scope, identity), doc in moved.items() if scope == layout.scope_of(path, identity)}
+        existing = {**arrived, **bases.get(path, {})}
         attributed = manifest_attribution.stamp(text, existing, log=lambda line, path=path: log(f"{path}: {line}"))
         if attributed != text:
             (tree / path).write_bytes(attributed.encode("utf-8"))
