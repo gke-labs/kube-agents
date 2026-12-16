@@ -796,15 +796,13 @@ class HardeningTests(StoreTestCase):
     # must answer on the pod IP. A bind narrowed to loopback would start cleanly
     # and leave the broker with a refused connection.
     def test_the_listener_binds_every_interface_for_the_broker_in_another_pod(self) -> None:
-        import socket
-
         self.assertEqual("0.0.0.0", store.LISTEN_HOST)
-        with socket.socket() as free:
-            free.bind(("127.0.0.1", 0))
-            port = free.getsockname()[1]
-        sock = store.bind_listener(port)
+        # Port 0: the kernel finds and binds a free port in one step, on the address of the listener.
+        sock = store.bind_listener(0)
         self.addCleanup(sock.close)
-        self.assertEqual((store.LISTEN_HOST, port), sock.getsockname())
+        host, port = sock.getsockname()
+        self.assertEqual(store.LISTEN_HOST, host)
+        self.assertGreater(port, 0)
 
 
 class JWKSFailureHoldTests(unittest.TestCase):
