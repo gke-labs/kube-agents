@@ -157,7 +157,7 @@ FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 # --graded-release, no lane build has to name it, so a blank, padded or v-prefixed one is refused here.
 RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?")
 
-# The lane's jobs, one per suite part.
+# The lane's jobs, each grading the whole suite.
 LANE_JOBS = tuple(periodics.VALIDATED_CAPABILITIES_SLICE_JOBS.values())
 LOGS_ROOT = periodics.EVAL_NIGHTLY_LOGS_ROOT
 # A listing or copy of small files takes seconds; a call that takes a minute is hung.
