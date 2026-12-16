@@ -1289,9 +1289,12 @@ server and the exact tools it may call; each server in the table today is a Goog
 proposal to add servers that are not Google's, with a credential that only this runtime mounts, is
 in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md). Of it, `mcp_policy.py` has the
 form of such an entry, and the operator part is built: `spec.integration.mcpServers` mounts one key
-of a Secret into this runtime and gives it the list of the servers that are on. The table holds no
-such entry. In this tree, no code outside the operator, the chart, the tests and the docs names the
-variable `EXTERNAL_MCP_SERVERS_CONFIG`, the list key `external-mcp-servers.json` or the mount folder
+of a Secret into this runtime and gives it the list of the servers that are on. The gate for a
+persona is built too: the operator gives each profile worker the names of the code entries that
+are off for its profile (`A2A_PROFILE_MCP_SERVERS_OFF`), and the worker leaves a persona's server
+with such a `broker` out of its turns. The table holds no such entry. In this tree, no code outside
+the operator, the chart, the tests and the docs names the variable `EXTERNAL_MCP_SERVERS_CONFIG`,
+the list key `external-mcp-servers.json` or the mount folder
 `/var/run/kube-agents/external-mcp-credentials`.
 
 ### Chat
