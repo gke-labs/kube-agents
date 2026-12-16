@@ -7418,10 +7418,13 @@ done <<<"${SCOPE_HOLD_CASES:-}"
 SCOPE_TOTAL=$(( (${#SCOPE_EXCLUDE_LINES[@]} + ${#SCOPE_HOLD_LINES[@]}) * EVAL_REPETITIONS ))
 
 # write_grading_started: EVAL_GRADING_STARTED_FILE, just before the fan-out launches
-# its first unit: the time, the cases in the matrix and the repetitions each. The
-# marker only informs a reader of the build, so it is best effort: with no artifact
-# directory it writes nothing (only a harness that lifts this block runs without one),
-# and a failed write is a warning, never a stopped eval.
+# its first unit: the time, the cases in the matrix and the repetitions each. With no
+# artifact directory it writes nothing (only a harness that lifts this block runs
+# without one). A failed write stops the eval: the validated list's fetch skips a
+# finished lane build with no marker, no case file and no verdict as one that never
+# began grading, so a build that graded without the marker could hide a veto. Only a
+# build whose artifact directory cannot be written fails here, and its record is
+# already broken.
 # awk prints the repetitions as JSON's plain integer for every spelling the
 # EVAL_REPETITIONS check accepts (02, +3).
 write_grading_started() {
@@ -7430,7 +7433,7 @@ write_grading_started() {
     "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "${#TASK_NAMES[@]}" \
     "$(awk -v r="${EVAL_REPETITIONS}" 'BEGIN { printf "%d", r }')" \
     > "${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" \
-    || echo "WARNING: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" >&2
+    || { echo "ERROR: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}; stopping before grading, since a build that grades without it can read as one that never began" >&2; exit 1; }
 }
 
 profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL + DEFERRED_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}${DEFERRED_CASES:+, deferred until the first-run stage of the install is done: ${DEFERRED_CASES}}"

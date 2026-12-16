@@ -419,7 +419,7 @@ def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path
             finished = isinstance(verdict, dict) and verdict.get(KEY_PARTIAL) is not True
     if not finished and ended and GRADING_STARTED_FILE not in names and VERDICT_FILE not in names and not cases:
         # It ended before grading began, so it holds no repetition, and no veto, to miss. A verdict
-        # means grading ran even if the best-effort marker was not written.
+        # means grading ran: a build from before the lane wrote the marker.
         return False
     if not finished:
         raise FetchError(f"build {build} of {job} has no completed finished.json or no full suite verdict (cut, stopped, or failed before grading), so its case files may be incomplete")

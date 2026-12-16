@@ -9,9 +9,10 @@ cut mid-grading.
 This runs the real `write_grading_started` out of the real file with the
 script's own constant, and checks that the top-level call comes once the
 fan-out begins and before the first unit can launch: the replay lane's live
-arm, the deferred launcher and the main queue. The marker only informs a reader,
-so it never stops the eval: with no artifact directory it writes nothing, and a
-write that fails is a warning.
+arm, the deferred launcher and the main queue. With no artifact directory it
+writes nothing and the eval goes on; a write that fails stops the eval before
+any unit launches, since the validated list's fetch skips a finished build with
+no marker, no case file and no verdict.
 
 Run:
   python3 -m unittest discover -s tests -p 'test_ci_eval_grading_started.py' -v
@@ -108,14 +109,34 @@ class GradingStartedTest(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), "after-the-marker")
             self.assertEqual(list(pathlib.Path(cwd).iterdir()), [])
 
-    def test_a_failed_write_is_a_warning_and_the_eval_goes_on(self):
+    def test_a_failed_write_stops_the_eval_before_grading(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing = pathlib.Path(tmp) / "no-such-dir"
             result = self.run_program(["a"], 2, missing, tmp)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.strip(), "after-the-marker")
-            self.assertIn("WARNING", result.stderr)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout.strip(), "", "nothing after the marker runs")
+            self.assertIn("ERROR: could not write", result.stderr)
+            self.assertIn(str(missing / "grading-started.json"), result.stderr)
             self.assertFalse(missing.exists())
+
+    def test_a_failed_write_stops_the_eval_without_set_e(self):
+        # The exit is the function's own, not set -e's: a caller under `if` or `||` still stops.
+        with tempfile.TemporaryDirectory() as tmp:
+            text = source()
+            program = "\n".join(
+                [
+                    lift_constant(CONSTANT, text, SCRIPT),
+                    lift_function(FUNCTION, text, SCRIPT),
+                    "TASK_NAMES=(a)",
+                    "EVAL_REPETITIONS=2",
+                    f"{FUNCTION} || true",
+                    "echo after-the-marker",
+                ]
+            )
+            env = {"PATH": "/usr/bin:/bin", "ARTIFACT_DIR": str(pathlib.Path(tmp) / "no-such-dir")}
+            result = subprocess.run(["bash", "-c", program], env=env, cwd=tmp, capture_output=True, text=True, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("after-the-marker", result.stdout)
 
     def test_the_call_comes_as_the_fanout_begins_and_before_any_unit_launches(self):
         text = source()
