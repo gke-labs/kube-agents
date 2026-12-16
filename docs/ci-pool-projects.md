@@ -642,7 +642,10 @@ server is, `EVAL_OPENAI_COMPATIBLE_TARGET_PORT` or `EVAL_OPENAI_COMPATIBLE_EGRES
 says which the chart needs, if either. `hack/ci-deploy.sh` refuses a missing base URL and a
 malformed port or CIDR list before the image build, and passes the three to the chart's
 `litellm.openaiCompatible` values. So a switch to this provider takes more than a write to the
-Secret: the job's environment must name the server too.
+Secret: the job's environment must name the server too. A job may also set `EVAL_MAX_TOKENS`,
+the output budget the gateway asks the model for on each request; `hack/ci-deploy.sh` refuses a
+value that is not a positive integer of at most seven digits before the image build and passes it
+as `litellm.maxTokens`.
 
 Switching a model is one write to the Secret by a project owner or editor, which GKE's
 audit log records; a job that starts after the write uses it. The pairs that must agree
