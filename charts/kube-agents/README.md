@@ -2246,7 +2246,12 @@ helm uninstall kube-agents -n kubeagents-system
   (`hack/check_chart_webhooks.py`); fix that one by editing the template. It
   also renders the chart across its feature-toggle value sets and fails if any
   rendered YAML document repeats a mapping key
-  (`tests/test_chart_no_duplicate_keys.py`).
+  (`tests/test_chart_no_duplicate_keys.py`). The same test holds the default
+  render still: `tests/testdata/chart_default_render_digests.txt` records one
+  digest per document of a default install, and a value that is off by default
+  must render the same unset. A change meant to alter the default render
+  regenerates the record with
+  `UPDATE_CHART_DEFAULT_RENDER=1 python3 -m unittest discover -s tests -p 'test_chart_no_duplicate_keys.py'`.
 - `files/flagged-pods.yaml` is hand-kept: the pods the operator renders only behind an
   operator flag, which no golden renders. `TestTheChartCountsEveryFlaggedPod`
   (`k8s-operator/internal/controller`) fails when it and the operator's `a2aFlaggedPods`
