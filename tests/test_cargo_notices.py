@@ -254,16 +254,16 @@ checksum = "{bench_sha}"
                     url_template=url_template,
                 )
 
-            # Redundant exception for a crate carrying its own license must fail.
+            # Redundant exception for a crate carrying its own license must fail with the exact guard message.
             redundant_exc = base / "redundant.txt"
             redundant_exc.write_text(f"beta==2.1.0 {exc_text}\nalpha==1.0.0 {exc_text}\n", encoding="utf-8")
-            with self.assertRaises(cargo_notices.NoticesError):
+            with self.assertRaisesRegex(cargo_notices.NoticesError, "already carries license files"):
                 cargo_notices.save_notices(
                     lock,
                     base / "out_red",
                     root_package="uv",
                     exceptions_path=redundant_exc,
-                    strict=True,
+                    strict=False,
                     reciprocal_src_dir=base / "src_red",
                     url_template=url_template,
                 )
@@ -359,6 +359,72 @@ checksum = "{bench_sha}"
                     url_template=url_template,
                 )
 
+    def test_directory_name_fault_and_zero_reciprocal_crates(self):
+        for bad, expected in (
+            ("", "empty"),
+            (".", "empty"),
+            ("..", "`..`"),
+            ("a..b", "`..`"),
+            ("a/b", "path separator"),
+            ("a\\b", "path separator"),
+        ):
+            with self.subTest(bad=bad):
+                fault = cargo_notices.directory_name_fault(bad)
+                self.assertIsNotNone(fault)
+                assert fault is not None
+                self.assertIn(expected, fault)
+        self.assertIsNone(cargo_notices.directory_name_fault("wasip2-1.0.2+wasi-0.2.9"))
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            mirror = base / "crates"
+            url_template = f"file://{mirror}/{{name}}/{{name}}-{{version}}.crate"
+
+            traversal_lock = base / "trav.lock"
+            traversal_lock.write_text(
+                f'[[package]]\nname = "bad..crate"\nversion = "0.1.0"\n'
+                f'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{"a" * 64}"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(cargo_notices.NoticesError, r"`\.\.`"):
+                cargo_notices.load_reachable_crates(traversal_lock, None)
+
+            # A lockfile with zero MPL-2.0 crates still creates reciprocal_src_dir and README
+            # while clearing any stale .crate archive from a prior run.
+            _, perm_sha = make_crate(
+                mirror,
+                "solo",
+                "1.0.0",
+                {
+                    "Cargo.toml": b'[package]\nname = "solo"\nversion = "1.0.0"\nlicense = "MIT"\n',
+                    "LICENSE": b"MIT\n",
+                },
+            )
+            solo_lock = base / "solo.lock"
+            solo_lock.write_text(
+                f'[[package]]\nname = "solo"\nversion = "1.0.0"\n'
+                f'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{perm_sha}"\n',
+                encoding="utf-8",
+            )
+            out_dir = base / "out_solo"
+            src_dir = base / "src_solo"
+            src_dir.mkdir(parents=True)
+            (src_dir / "old-0.1.0.crate").write_bytes(b"stale")
+            count, recip = cargo_notices.save_notices(
+                solo_lock,
+                out_dir,
+                root_package=None,
+                exceptions_path=None,
+                strict=False,
+                reciprocal_src_dir=src_dir,
+                url_template=url_template,
+            )
+            self.assertEqual((count, recip), (1, 0))
+            self.assertFalse((src_dir / "old-0.1.0.crate").exists())
+            self.assertIn("No reciprocal-licensed", (src_dir / "README").read_text(encoding="utf-8"))
+
     def test_committed_cargo_exceptions_file_loads_cleanly(self):
         exc_path = LICENSES_DIR / "cargo-notice-exceptions.txt"
         loaded = cargo_notices.load_exceptions(exc_path)
@@ -370,41 +436,70 @@ checksum = "{bench_sha}"
         self.assertEqual([p.name for p in tde_files], ["Cargo.toml"])
         self.assertIn("MIT OR Apache-2.0", tde_files[0].read_text(encoding="utf-8"))
 
-    def test_each_vendored_cargo_exception_text_matches_its_sha256_comment(self):
-        exc_path = LICENSES_DIR / "cargo-notice-exceptions.txt"
-        sha_re = re.compile(r"^#\s*sha256\s+([0-9a-f]{64})\s*$")
-        stanzas: list[tuple[list[str], list[str]]] = []
-        comments: list[str] = []
-        entries: list[str] = []
-        for raw in exc_path.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line:
-                if entries:
-                    stanzas.append((comments, entries))
-                    comments, entries = [], []
-                else:
-                    comments = []
-                continue
-            if line.startswith("#"):
-                comments.append(line)
-            else:
-                entries.append(line)
-        if entries:
-            stanzas.append((comments, entries))
+        envoy_exc = cargo_notices.load_exceptions(LICENSES_DIR / "envoy-cargo-notice-exceptions.txt")
+        self.assertGreaterEqual(len(envoy_exc), 10)
+        self.assertIn(("ndk-context", "0.1.1"), envoy_exc)
+        self.assertIn(("wasmparser", "0.244.0"), envoy_exc)
 
-        self.assertTrue(stanzas)
-        for stanza_comments, stanza_entries in stanzas:
-            unique_rel_paths: list[str] = []
-            for entry in stanza_entries:
-                rel = entry.split(None, 1)[1]
-                if rel not in unique_rel_paths:
-                    unique_rel_paths.append(rel)
-            digests = [m.group(1) for c in stanza_comments if (m := sha_re.match(c))]
-            urls = [c for c in stanza_comments if "https://" in c]
-            with self.subTest(files=unique_rel_paths):
-                self.assertEqual(len(urls), len(unique_rel_paths), "each vendored text needs an upstream source URL")
-                actual_digests = [hashlib.sha256((LICENSES_DIR / rel).read_bytes()).hexdigest() for rel in unique_rel_paths]
-                self.assertEqual(digests, actual_digests, "vendored text bytes must match pinned # sha256 comments")
+    def test_each_vendored_cargo_exception_text_matches_its_sha256_comment(self):
+        sha_re = re.compile(r"^#\s*sha256\s+([0-9a-f]{64})\s*$")
+        for filename in ("cargo-notice-exceptions.txt", "envoy-cargo-notice-exceptions.txt"):
+            exc_path = LICENSES_DIR / filename
+            stanzas: list[tuple[list[str], list[str]]] = []
+            comments: list[str] = []
+            entries: list[str] = []
+            for raw in exc_path.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line:
+                    if entries:
+                        stanzas.append((comments, entries))
+                        comments, entries = [], []
+                    else:
+                        comments = []
+                    continue
+                if line.startswith("#"):
+                    comments.append(line)
+                else:
+                    entries.append(line)
+            if entries:
+                stanzas.append((comments, entries))
+
+            self.assertTrue(stanzas, filename)
+            for stanza_comments, stanza_entries in stanzas:
+                unique_rel_paths: list[str] = []
+                for entry in stanza_entries:
+                    rel = entry.split(None, 1)[1]
+                    if rel not in unique_rel_paths:
+                        unique_rel_paths.append(rel)
+                digests = [m.group(1) for c in stanza_comments if (m := sha_re.match(c))]
+                urls = [c for c in stanza_comments if "https://" in c]
+                with self.subTest(file=filename, files=unique_rel_paths):
+                    self.assertEqual(len(urls), len(unique_rel_paths), "each vendored text needs an upstream source URL")
+                    actual_digests = [
+                        hashlib.sha256((LICENSES_DIR / rel).read_bytes()).hexdigest() for rel in unique_rel_paths
+                    ]
+                    self.assertEqual(digests, actual_digests, "vendored text bytes must match pinned # sha256 comments")
+
+    def test_uv_workspace_licenses_manifest_is_valid(self):
+        manifest = LICENSES_DIR / "uv-workspace-licenses.txt"
+        sha_re = re.compile(r"^[0-9a-f]{64}$")
+        entries = [
+            line.strip().split()
+            for line in manifest.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertGreaterEqual(len(entries), 9)
+        seen_dests: set[str] = set()
+        for parts in entries:
+            self.assertEqual(len(parts), 3, parts)
+            sha, rel, dest = parts
+            self.assertRegex(sha, sha_re)
+            self.assertTrue(rel.startswith("crates/"), rel)
+            self.assertNotIn("..", pathlib.PurePosixPath(rel).parts)
+            self.assertFalse(dest.startswith("/"), dest)
+            self.assertNotIn("..", pathlib.PurePosixPath(dest).parts)
+            self.assertNotIn(dest, seen_dests)
+            seen_dests.add(dest)
 
 
 if __name__ == "__main__":

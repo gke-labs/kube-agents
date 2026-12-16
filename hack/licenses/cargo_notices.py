@@ -495,10 +495,9 @@ def save_notices(
     if reciprocal_src_dir is not None:
         if reciprocal_src_dir.exists():
             shutil.rmtree(reciprocal_src_dir)
-        if planned_reciprocal:
-            reciprocal_src_dir.mkdir(parents=True, exist_ok=True)
-            for _, _, _, archive_name, raw_bytes in planned_reciprocal:
-                write_file_mode(reciprocal_src_dir / archive_name, raw_bytes)
+        reciprocal_src_dir.mkdir(parents=True, exist_ok=True)
+        for _, _, _, archive_name, raw_bytes in planned_reciprocal:
+            write_file_mode(reciprocal_src_dir / archive_name, raw_bytes)
 
     readme_lines = [
         f"Third-party Rust crate license notices generated from {lock_path.name}.",
@@ -517,14 +516,19 @@ def save_notices(
             readme_lines.append(f"  - {name} {version} ({lic}): {archive_name}")
     write_file_mode(out_dir / README_NAME, ("\n".join(readme_lines) + "\n").encode(ENCODING))
 
-    if planned_reciprocal and reciprocal_src_dir is not None:
-        src_readme_lines = [
-            f"Reciprocal-licensed (MPL-2.0) Rust crate source archives for {root_package or 'this tool'}.",
-            "",
-            "Each .crate file is the SHA-256-verified source archive from crates.io matching Cargo.lock:",
-        ]
-        for name, version, lic, archive_name, _ in planned_reciprocal:
-            src_readme_lines.append(f"  - {name} {version} ({lic}): {archive_name}")
+    if reciprocal_src_dir is not None:
+        if planned_reciprocal:
+            src_readme_lines = [
+                f"Reciprocal-licensed (MPL-2.0) Rust crate source archives for {root_package or 'this tool'}.",
+                "",
+                "Each .crate file is the SHA-256-verified source archive from crates.io matching Cargo.lock:",
+            ]
+            for name, version, lic, archive_name, _ in planned_reciprocal:
+                src_readme_lines.append(f"  - {name} {version} ({lic}): {archive_name}")
+        else:
+            src_readme_lines = [
+                f"No reciprocal-licensed (MPL-2.0) Rust crates are linked into {root_package or 'this tool'}.",
+            ]
         write_file_mode(
             reciprocal_src_dir / README_NAME,
             ("\n".join(src_readme_lines) + "\n").encode(ENCODING),

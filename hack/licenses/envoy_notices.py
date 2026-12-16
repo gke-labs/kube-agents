@@ -37,6 +37,7 @@ import shutil
 import sys
 import tarfile
 import time
+import tomllib
 import urllib.error
 import urllib.request
 import zipfile
@@ -49,6 +50,42 @@ DEPS_YAML_PATH = "bazel/deps.yaml"
 API_DEPS_YAML_PATH = "api/bazel/deps.yaml"
 MAIN_LOCATIONS_PATH = "bazel/repository_locations.bzl"
 API_LOCATIONS_PATH = "api/bazel/repository_locations.bzl"
+DEPENDENCY_IMPORTS_PATH = "bazel/dependency_imports.bzl"
+RUST_RAW_URL_TEMPLATE = "https://raw.githubusercontent.com/rust-lang/rust/{version}/{path}"
+CRATE_URL_TEMPLATE = "https://static.crates.io/crates/{name}/{name}-{version}.crate"
+RUST_STDLIB_DEP = "rust_stdlib"
+RUST_STDLIB_LICENSE = "Apache-2.0 OR MIT"
+RUST_STDLIB_ROOT_FILES = ("COPYRIGHT", "LICENSE-APACHE", "LICENSE-MIT")
+RUST_STDLIB_LOCK_PATH = "library/Cargo.lock"
+RUST_STDLIB_LINUX_CRATES = frozenset(
+    {
+        "addr2line",
+        "adler2",
+        "cfg-if",
+        "compiler_builtins",
+        "gimli",
+        "hashbrown",
+        "libc",
+        "memchr",
+        "miniz_oxide",
+        "object",
+        "rand",
+        "rand_core",
+        "rand_xorshift",
+        "rustc-demangle",
+        "unwinding",
+    }
+)
+RUST_TOOLCHAIN_VERSION_RE = re.compile(
+    r"rust_register_toolchains\s*\(.*?versions\s*=\s*\[\s*\"([0-9]+\.[0-9]+\.[0-9]+)\"",
+    re.DOTALL,
+)
+BINARY_SCAN_CHUNK_BYTES = 8 * 1024 * 1024
+BINARY_SCAN_OVERLAP_BYTES = 4096
+BINARY_EXTERNAL_REPO_RE = re.compile(rb"external/([A-Za-z0-9_.-]+)/")
+BINARY_RUST_CRATE_RE = re.compile(rb"envoy_rust_crate_index__([A-Za-z0-9_.+-]+)/")
+BINARY_RUST_STDLIB_DEP_RE = re.compile(rb"/rust/deps/([A-Za-z0-9_.+-]+)/")
+RUST_CRATE_INDEX_PREFIX = "envoy_rust_crate_index__"
 REPO_SPEC_NAME = "REPOSITORY_LOCATIONS_SPEC"
 MANIFEST_NAME = "MANIFEST.json"
 MANIFEST_JSON_INDENT = 2
@@ -113,6 +150,7 @@ VERIFIED_DEP_LICENSE_MAP = {
     "c_ares": "c-ares",
     "com_google_protobuf": "Protocol Buffers",
     "fmt": "fmt",
+    "liburing": "MIT (elected over dual LGPL-2.1 / GPL-2.0)",
     "zstd": "BSD-3-Clause (elected over dual GPL-2.0)",
 }
 FORBIDDEN_LICENSE_TEXT_RE = re.compile(
@@ -139,7 +177,7 @@ NON_RUNTIME_CATEGORIES = frozenset({"build", "test_only"})
 # Dependencies declared in bazel/deps.yaml or api/bazel/deps.yaml that are NOT
 # compiled into the standard non-contrib envoyproxy/envoy release binary
 # (verified against source/extensions/extensions_build_config.bzl and binary
-# inspection of envoyproxy/envoy:v1.39.6 `Clean/RELEASE/BoringSSL`).
+# string scanning of /usr/local/bin/envoy via `envoy_notices.py check --binary`).
 EXCLUDED_NON_COMPILED_DEPS = {
     "aws_lc": "Alternate crypto backend; official envoyproxy/envoy release builds with BoringSSL.",
     "openssl": "Alternate crypto backend; official envoyproxy/envoy release builds with BoringSSL.",
@@ -152,7 +190,6 @@ EXCLUDED_NON_COMPILED_DEPS = {
     "qatzip": "Hardware-specific Intel QAT contrib extension; not enabled in standard Envoy release.",
     "uadk": "Hardware-specific UADK contrib extension; not enabled in standard Envoy release.",
     "intel_ittapi": "Intel VTune profiler instrumentation; disabled in release builds and absent from repository_locations.bzl.",
-    "liburing": "Optional io_uring backend; disabled in standard Envoy release.",
     "lz4": "Optional contrib compressor; not linked in standard Envoy release.",
     "vpp_vcl": "Optional VPP contrib transport; not enabled in standard Envoy release.",
     "confluentinc_librdkafka": "Optional Kafka contrib extension; not enabled in standard Envoy release.",
@@ -165,7 +202,42 @@ EXCLUDED_NON_COMPILED_DEPS = {
     "rules_proto": "Bazel build ruleset in api/bazel/deps.yaml, not linked into Envoy.",
     "com_github_chrusty_protoc_gen_jsonschema": "Build-time protoc plugin in api/bazel/deps.yaml, not linked into Envoy.",
     "su_exec": "Container entrypoint helper binary, not linked into /usr/local/bin/envoy.",
-    "tclap": "Command-line parser used by benchmark/helper tools, not linked into /usr/local/bin/envoy.",
+}
+
+# Build-time Bazel rulesets and protoc plugins in EXCLUDED_NON_COMPILED_DEPS that
+# have no linked C/C++ library representation to scan for in the Envoy binary.
+BAZEL_RULESET_EXCLUDED_DEPS = frozenset(
+    {
+        "rules_proto_grpc",
+        "rules_rust",
+        "bazel_skylib",
+        "rules_buf",
+        "rules_jvm_external",
+        "rules_proto",
+        "com_github_chrusty_protoc_gen_jsonschema",
+    }
+)
+
+# Byte-regex markers checked against /usr/local/bin/envoy during
+# `envoy_notices.py check --binary` so a future Envoy release enabling any
+# excluded library fails the build instead of silently omitting its notice.
+EXCLUDED_DEP_BINARY_MARKERS = {
+    "aws_lc": re.compile(rb"AWS-LC|aws_lc|aws-lc"),
+    "openssl": re.compile(rb"OpenSSL [0-9]|OPENSSL_init_ssl"),
+    "elfutils": re.compile(rb"libdw\.so|dwarf_begin_elf|elfutils"),
+    "libbpf": re.compile(rb"libbpf:|bpf_object__open"),
+    "numactl": re.compile(rb"libnuma|numa_alloc_onnode|mbind_nodes"),
+    "dlb": re.compile(rb"dlb_open|intel_dlb"),
+    "qat_zstd": re.compile(rb"qat_zstd|cpaDcCompressData"),
+    "qatlib": re.compile(rb"icp_sal_userStart|libqat"),
+    "qatzip": re.compile(rb"qzCompress|libqatzip"),
+    "uadk": re.compile(rb"wd_request_queue|libwd"),
+    "intel_ittapi": re.compile(rb"__itt_task_begin|ittnotify"),
+    "lz4": re.compile(rb"LZ4_compress_default|LZ4_decompress_safe|LZ4F_create"),
+    "vpp_vcl": re.compile(rb"vppcom_app_create|libvppcom"),
+    "confluentinc_librdkafka": re.compile(rb"rd_kafka_new|librdkafka"),
+    "kafka_source": re.compile(rb"envoy\.extensions\.filters\.network\.kafka_broker"),
+    "su_exec": re.compile(rb"su-exec"),
 }
 
 # Verified permissive licenses for Envoy runtime dependencies whose bazel/deps.yaml
@@ -176,6 +248,7 @@ VERIFIED_MISSING_LICENSE_MAP = {
     "fast_float": "Apache-2.0 OR MIT OR BSL-1.0",
     "fp16": "MIT",
     "highway": "Apache-2.0 OR BSD-3-Clause",
+    "liburing": "MIT (elected over dual LGPL-2.1 / GPL-2.0)",
     "simdutf": "Apache-2.0 OR MIT",
     "v8": "BSD-3-Clause",
     "zstd": "BSD-3-Clause (elected over dual GPL-2.0)",
@@ -202,6 +275,7 @@ EXTRA_LICENSE_SUBPATHS = {
 # Dual-licensed dependencies where we elect the permissive license and omit the
 # un-elected copyleft file (e.g. zstd is BSD-3-Clause OR GPL-2.0).
 DUAL_LICENSE_EXCLUDED_FILES = {
+    "liburing": frozenset({"COPYING", "COPYING.GPL"}),
     "zstd": frozenset({"COPYING"}),
 }
 
@@ -516,6 +590,139 @@ def check_notice_text_allowed(rel_path: str, content: bytes) -> None:
         )
 
 
+def collect_rust_stdlib_notices(envoy_version: str) -> tuple[dict, str]:
+    """Fetch Rust stdlib notices for the toolchain version pinned in Envoy's dependency_imports.bzl."""
+    imports_bytes = fetch_bytes(ENVOY_RAW_URL_TEMPLATE.format(tag=envoy_version, path=DEPENDENCY_IMPORTS_PATH))
+    match = RUST_TOOLCHAIN_VERSION_RE.search(imports_bytes.decode(ENCODING, errors=DECODE_ERRORS))
+    if match is None:
+        raise NoticesError(
+            f"could not find rust_register_toolchains version in {DEPENDENCY_IMPORTS_PATH} for {envoy_version}"
+        )
+    rust_version = match.group(1)
+    files: dict[str, bytes] = {}
+    source_urls: list[str] = []
+    for fname in RUST_STDLIB_ROOT_FILES:
+        url = RUST_RAW_URL_TEMPLATE.format(version=rust_version, path=fname)
+        content = fetch_bytes(url)
+        if not content.strip():
+            raise NoticesError(f"empty Rust stdlib license file: {url}")
+        check_notice_text_allowed(f"{THIRD_PARTY_DIR}/{RUST_STDLIB_DEP}/{fname}", content)
+        files[fname] = content
+        source_urls.append(url)
+
+    lock_url = RUST_RAW_URL_TEMPLATE.format(version=rust_version, path=RUST_STDLIB_LOCK_PATH)
+    lock_bytes = fetch_bytes(lock_url)
+    lock_doc = tomllib.loads(lock_bytes.decode(ENCODING))
+    selected_crates = [
+        pkg
+        for pkg in lock_doc.get("package", [])
+        if pkg.get("name") in RUST_STDLIB_LINUX_CRATES and pkg.get("source") and pkg.get("checksum")
+    ]
+    found_names = {pkg["name"] for pkg in selected_crates}
+    missing_crates = sorted(RUST_STDLIB_LINUX_CRATES - found_names)
+    if missing_crates:
+        raise NoticesError(
+            f"Rust {rust_version} {RUST_STDLIB_LOCK_PATH} missing expected Linux stdlib crates: {missing_crates}"
+        )
+
+    for pkg in sorted(selected_crates, key=lambda p: (p["name"], p["version"])):
+        cname = pkg["name"]
+        cver = pkg["version"]
+        csha = pkg["checksum"]
+        curl = CRATE_URL_TEMPLATE.format(name=cname, version=cver)
+        _, cdata = fetch_verified_archive([curl], csha)
+        cfiles = extract_licenses_from_archive(cname, curl, cdata, f"{cname}-{cver}")
+        if not any(not NOT_A_LICENSE_NAME.match(fn) for fn in cfiles):
+            raise NoticesError(f"Rust stdlib crate {cname}=={cver} yielded no license text file")
+        for fn, content in sorted(cfiles.items()):
+            rel = f"{cname}-{cver}/{fn}"
+            check_notice_text_allowed(f"{THIRD_PARTY_DIR}/{RUST_STDLIB_DEP}/{rel}", content)
+            files[rel] = content
+
+    record = {
+        "name": RUST_STDLIB_DEP,
+        "version": rust_version,
+        "license": RUST_STDLIB_LICENSE,
+        "tarball_url": lock_url,
+        "tarball_sha256": hashlib.sha256(lock_bytes).hexdigest(),
+        "fallback_urls": source_urls,
+        "files": files,
+    }
+    return record, hashlib.sha256(imports_bytes).hexdigest()
+
+
+def check_binary_against_notices(
+    binary_path: Path,
+    manifest_deps: dict[str, dict],
+    rust_notices_dir: Path | None,
+) -> None:
+    """Scan a shipped Envoy binary to verify excluded deps are absent and linked repos/crates are covered."""
+    if not binary_path.is_file():
+        raise NoticesError(f"Envoy binary not found: {binary_path}")
+    excluded_hits: dict[str, str] = {}
+    external_repos: set[str] = set()
+    rust_crates: set[str] = set()
+    rust_stdlib_deps: set[str] = set()
+
+    tail = b""
+    with binary_path.open("rb") as handle:
+        while True:
+            chunk = handle.read(BINARY_SCAN_CHUNK_BYTES)
+            if not chunk:
+                break
+            window = tail + chunk
+            for dep_name, pattern in EXCLUDED_DEP_BINARY_MARKERS.items():
+                if dep_name in excluded_hits:
+                    continue
+                hit = pattern.search(window)
+                if hit is not None:
+                    excluded_hits[dep_name] = hit.group(0).decode(ENCODING, errors=DECODE_ERRORS)
+            for match in BINARY_EXTERNAL_REPO_RE.finditer(window):
+                repo = match.group(1).decode(ENCODING, errors=DECODE_ERRORS)
+                if not repo.startswith(RUST_CRATE_INDEX_PREFIX):
+                    external_repos.add(repo)
+            for match in BINARY_RUST_CRATE_RE.finditer(window):
+                rust_crates.add(match.group(1).decode(ENCODING, errors=DECODE_ERRORS))
+            for match in BINARY_RUST_STDLIB_DEP_RE.finditer(window):
+                rust_stdlib_deps.add(match.group(1).decode(ENCODING, errors=DECODE_ERRORS))
+            tail = window[-BINARY_SCAN_OVERLAP_BYTES:] if len(window) > BINARY_SCAN_OVERLAP_BYTES else window
+
+    if excluded_hits:
+        details = ", ".join(f"{dep}={sample!r}" for dep, sample in sorted(excluded_hits.items()))
+        raise NoticesError(f"excluded Envoy dependency marker(s) found in {binary_path}: {details}")
+
+    missing_repos = sorted(repo for repo in external_repos if repo.replace("-", "_") not in manifest_deps)
+    if missing_repos:
+        raise NoticesError(
+            f"Envoy binary {binary_path} references external repo(s) missing from MANIFEST.json: {missing_repos}"
+        )
+
+    if rust_crates:
+        if rust_notices_dir is None:
+            raise NoticesError(
+                f"Envoy binary {binary_path} links {len(rust_crates)} Rust crate(s), but --rust-notices-dir was not passed"
+            )
+        rust_tp = rust_notices_dir / THIRD_PARTY_DIR
+        missing_crates = sorted(crate for crate in rust_crates if not (rust_tp / crate).is_dir())
+        if missing_crates:
+            raise NoticesError(
+                f"Envoy binary {binary_path} links Rust crate(s) missing from {rust_tp}: {missing_crates}"
+            )
+
+    if rust_stdlib_deps:
+        stdlib_files = manifest_deps.get(RUST_STDLIB_DEP, {}).get("files", {})
+        missing_stdlib = sorted(
+            dep
+            for dep in rust_stdlib_deps
+            if not any(path.startswith(f"{THIRD_PARTY_DIR}/{RUST_STDLIB_DEP}/{dep}/") for path in stdlib_files)
+        )
+        if missing_stdlib:
+            raise NoticesError(
+                f"Envoy binary {binary_path} links Rust stdlib crate(s) missing from "
+                f"{THIRD_PARTY_DIR}/{RUST_STDLIB_DEP}/: {missing_stdlib}"
+            )
+
+
 def generate_notices(version: str, out_dir: Path) -> int:
     """Generate version-pinned Envoy third-party notices into out_dir."""
     deps_yaml_bytes = fetch_bytes(ENVOY_RAW_URL_TEMPLATE.format(tag=version, path=DEPS_YAML_PATH))
@@ -603,6 +810,9 @@ def generate_notices(version: str, out_dir: Path) -> int:
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         results = list(executor.map(process_one, selected))
 
+    rust_stdlib_record, dep_imports_sha = collect_rust_stdlib_notices(version)
+    results.append(rust_stdlib_record)
+
     third_party = out_dir / THIRD_PARTY_DIR
     if third_party.exists():
         shutil.rmtree(third_party)
@@ -615,6 +825,7 @@ def generate_notices(version: str, out_dir: Path) -> int:
         file_hashes: dict[str, str] = {}
         for fname, content in sorted(res["files"].items()):
             dest = dep_dir / fname
+            dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(content)
             os.chmod(dest, FILE_MODE)
             file_hashes[f"{THIRD_PARTY_DIR}/{res['name']}/{fname}"] = hashlib.sha256(content).hexdigest()
@@ -635,6 +846,7 @@ def generate_notices(version: str, out_dir: Path) -> int:
             API_DEPS_YAML_PATH: hashlib.sha256(api_deps_yaml_bytes).hexdigest(),
             MAIN_LOCATIONS_PATH: hashlib.sha256(main_loc_bytes).hexdigest(),
             API_LOCATIONS_PATH: hashlib.sha256(api_loc_bytes).hexdigest(),
+            DEPENDENCY_IMPORTS_PATH: dep_imports_sha,
         },
         "excluded_non_compiled": EXCLUDED_NON_COMPILED_DEPS,
         "dependencies": manifest_deps,
@@ -647,14 +859,17 @@ def generate_notices(version: str, out_dir: Path) -> int:
     os.chmod(manifest_path, FILE_MODE)
 
     readme_text = (
-        f"Third-party C++ license notices for Envoy ({version}).\n\n"
+        f"Third-party C++, API proto, and Rust standard library license notices for Envoy ({version}).\n\n"
         "LICENSE and NOTICE: Envoy's own license and notice files.\n"
         "third_party/: license and notice files extracted from the SHA-256-verified\n"
         "upstream archives pinned in Envoy's bazel/repository_locations.bzl and\n"
         "api/bazel/repository_locations.bzl (or fetched from the dependency's upstream\n"
         "release tag where the archive omits them, with every committed file verified\n"
         "by SHA-256 in MANIFEST.json) for the runtime libraries and API protos linked\n"
-        "into the standard non-contrib Envoy release binary.\n"
+        "into the standard non-contrib Envoy release binary, plus third_party/rust_stdlib/\n"
+        "for the Rust standard library and its Linux runtime dependency crates.\n"
+        "rust/: license and notice files of the Rust crates linked into Envoy's builtin\n"
+        "dynamic-module extensions, generated from Envoy's Cargo.lock during image build.\n"
     )
     readme_path = out_dir / README_NAME
     readme_path.write_text(readme_text, encoding=ENCODING)
@@ -672,7 +887,13 @@ def generate_notices(version: str, out_dir: Path) -> int:
     return 0
 
 
-def check_notices(envoy_version: str, notices_dir: Path) -> int:
+def check_notices(
+    envoy_version: str,
+    notices_dir: Path,
+    *,
+    binary_path: Path | None = None,
+    rust_notices_dir: Path | None = None,
+) -> int:
     """Verify committed Envoy notices offline against ENVOY_VERSION and MANIFEST.json."""
     tag = envoy_version.split("@", 1)[0].strip()
     notices_root = notices_dir.resolve()
@@ -743,6 +964,9 @@ def check_notices(envoy_version: str, notices_dir: Path) -> int:
     if stray:
         raise NoticesError(f"unlisted files under {tp_root}: {stray}")
 
+    if binary_path is not None:
+        check_binary_against_notices(binary_path, deps, rust_notices_dir)
+
     print(
         f"envoy_notices.py: verified {len(deps)} Envoy {tag} dependency notice sets "
         f"({len(expected_rel_paths)} files)"
@@ -761,12 +985,24 @@ def main(argv: list[str] | None = None) -> int:
     chk = sub.add_parser("check", help="verify committed Envoy notices against ENVOY_VERSION")
     chk.add_argument("--envoy-version", required=True, help="ENVOY_VERSION ARG (tag or tag@sha256:...)")
     chk.add_argument("--dir", type=Path, required=True, help="committed notices directory")
+    chk.add_argument("--binary", type=Path, default=None, help="optional Envoy binary to verify against notices")
+    chk.add_argument(
+        "--rust-notices-dir",
+        type=Path,
+        default=None,
+        help="directory holding Envoy's Rust crate notices (checked when --binary links Rust crates)",
+    )
 
     args = parser.parse_args(argv)
     try:
         if args.command == "generate":
             return generate_notices(args.version, args.out)
-        return check_notices(args.envoy_version, args.dir)
+        return check_notices(
+            args.envoy_version,
+            args.dir,
+            binary_path=args.binary,
+            rust_notices_dir=args.rust_notices_dir,
+        )
     except NoticesError as exc:
         print(f"envoy_notices.py: {exc}", file=sys.stderr)
         return 1

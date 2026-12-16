@@ -295,7 +295,7 @@ digest. So: bump the pin in
 version before opening the pull request. A bump of a tag reads its digest again with
 `crane digest <repository>:<tag>`: `make images-check` holds the form of a pin and does not compare
 the digest with the tag, so a new tag beside the old digest passes it. The weekly pin report
-(below) reads the digest of each tag from its registry and marks a pin whose tag has another one. Any Envoy tag bump fails the `credential-proxy` build until `hack/licenses/envoy/` is regenerated with `python3 hack/licenses/envoy_notices.py generate --version <tag> --out hack/licenses/envoy` (digest-only refreshes of the same tag pass with the existing notices); if Envoy's own `LICENSE` or `NOTICE` also changed, move `ENVOY_LICENSE_SHA256` or `ENVOY_NOTICE_SHA256` in `deploy/docker/Dockerfile` too.
+(below) reads the digest of each tag from its registry and marks a pin whose tag has another one. Any Envoy tag bump fails the `credential-proxy` build until `hack/licenses/envoy/` is regenerated with `python3 hack/licenses/envoy_notices.py generate --version <tag> --out hack/licenses/envoy` (digest-only refreshes of the same tag pass with the existing notices); if Envoy's `LICENSE`, `NOTICE`, or `Cargo.lock` changed, move `ENVOY_LICENSE_SHA256`, `ENVOY_NOTICE_SHA256`, or `ENVOY_CARGO_LOCK_SHA256` in `deploy/docker/Dockerfile` too (and update `hack/licenses/envoy-cargo-notice-exceptions.txt` if a new Envoy Rust crate omits its license file).
 
 **Refresh cadence.** The owners of the area "Container images and runtime assets" in
 [`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins

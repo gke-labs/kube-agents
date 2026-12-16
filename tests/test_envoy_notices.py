@@ -38,9 +38,14 @@ class EnvoyNoticesTest(unittest.TestCase):
     def test_committed_envoy_notices_match_dockerfile_pin(self):
         envoy_version = dockerfile_envoy_version()
         self.assertEqual(envoy_notices.check_notices(envoy_version, ENVOY_DIR), 0)
-        # Dual-licensed zstd elects BSD-3-Clause (LICENSE) and excludes GPL-2.0 COPYING.
+        # Dual-licensed zstd and liburing elect permissive LICENSE and exclude copyleft files.
         self.assertTrue((ENVOY_DIR / "third_party" / "zstd" / "LICENSE").is_file())
         self.assertFalse((ENVOY_DIR / "third_party" / "zstd" / "COPYING").exists())
+        self.assertTrue((ENVOY_DIR / "third_party" / "liburing" / "LICENSE").is_file())
+        self.assertFalse((ENVOY_DIR / "third_party" / "liburing" / "COPYING").exists())
+        self.assertFalse((ENVOY_DIR / "third_party" / "liburing" / "COPYING.GPL").exists())
+        self.assertTrue((ENVOY_DIR / "third_party" / "tclap" / "COPYING").is_file())
+        self.assertTrue((ENVOY_DIR / "third_party" / "rust_stdlib" / "COPYRIGHT").is_file())
         # API runtime proto dependencies from api/bazel/deps.yaml are included.
         manifest = json.loads((ENVOY_DIR / envoy_notices.MANIFEST_NAME).read_text(encoding="utf-8"))
         for api_dep in (
@@ -50,10 +55,70 @@ class EnvoyNoticesTest(unittest.TestCase):
             "prometheus_metrics_model",
             "xds",
             "zipkin_api",
+            "liburing",
+            "tclap",
+            "rust_stdlib",
         ):
             self.assertIn(api_dep, manifest["dependencies"])
         # Release-tag fallbacks are recorded in MANIFEST.json.
         self.assertTrue(manifest["dependencies"]["perfetto"].get("fallback_urls"))
+
+    def test_binary_check_and_marker_coverage(self):
+        # Every non-Bazel-ruleset excluded dep must have a binary marker regex (and vice versa).
+        self.assertEqual(
+            set(envoy_notices.EXCLUDED_DEP_BINARY_MARKERS) | set(envoy_notices.BAZEL_RULESET_EXCLUDED_DEPS),
+            set(envoy_notices.EXCLUDED_NON_COMPILED_DEPS),
+        )
+        self.assertEqual(
+            set(envoy_notices.EXCLUDED_DEP_BINARY_MARKERS) & set(envoy_notices.BAZEL_RULESET_EXCLUDED_DEPS),
+            set(),
+        )
+
+        envoy_version = dockerfile_envoy_version()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            rust_dir = tmp / "rust"
+            (rust_dir / "third_party" / "tokio-1.50.0").mkdir(parents=True)
+            bin_path = tmp / "envoy"
+
+            # Clean binary passes (including external repo with dash normalized to underscore).
+            bin_path.write_bytes(
+                b"\x00external/abseil-cpp/absl/base.cc\x00"
+                b"external/envoy_rust_crate_index__tokio-1.50.0/src/lib.rs\x00"
+                b"/rust/deps/addr2line-0.24.2/src/lib.rs\x00"
+            )
+            self.assertEqual(
+                envoy_notices.check_notices(envoy_version, ENVOY_DIR, binary_path=bin_path, rust_notices_dir=rust_dir),
+                0,
+            )
+
+            # Omitting --rust-notices-dir when binary links a Rust crate fails closed.
+            with self.assertRaisesRegex(envoy_notices.NoticesError, "--rust-notices-dir"):
+                envoy_notices.check_notices(envoy_version, ENVOY_DIR, binary_path=bin_path)
+
+            # Missing Rust crate notice directory fails closed.
+            bin_path.write_bytes(b"external/envoy_rust_crate_index__missing-0.1.0/src/lib.rs\x00")
+            with self.assertRaisesRegex(envoy_notices.NoticesError, "missing-0.1.0"):
+                envoy_notices.check_notices(envoy_version, ENVOY_DIR, binary_path=bin_path, rust_notices_dir=rust_dir)
+
+            # Excluded dependency marker triggers failure even when split across a chunk boundary.
+            bin_path.write_bytes(b"LZ4_compress_default")
+            with (
+                mock.patch.object(envoy_notices, "BINARY_SCAN_CHUNK_BYTES", 8),
+                mock.patch.object(envoy_notices, "BINARY_SCAN_OVERLAP_BYTES", 64),
+                self.assertRaisesRegex(envoy_notices.NoticesError, "lz4"),
+            ):
+                envoy_notices.check_notices(envoy_version, ENVOY_DIR, binary_path=bin_path, rust_notices_dir=rust_dir)
+
+            # Unknown external C++ repo fails closed.
+            bin_path.write_bytes(b"external/unlisted_cpp_lib/foo.cc\x00")
+            with self.assertRaisesRegex(envoy_notices.NoticesError, "unlisted_cpp_lib"):
+                envoy_notices.check_notices(envoy_version, ENVOY_DIR, binary_path=bin_path, rust_notices_dir=rust_dir)
+
+            # Missing Rust stdlib crate fails closed.
+            bin_path.write_bytes(b"/rust/deps/unlisted_std-0.1.0/src/lib.rs\x00")
+            with self.assertRaisesRegex(envoy_notices.NoticesError, "unlisted_std-0.1.0"):
+                envoy_notices.check_notices(envoy_version, ENVOY_DIR, binary_path=bin_path, rust_notices_dir=rust_dir)
 
     def test_check_fails_on_drift_tampering_symlinks_copyleft_or_stray_files(self):
         envoy_version = dockerfile_envoy_version()

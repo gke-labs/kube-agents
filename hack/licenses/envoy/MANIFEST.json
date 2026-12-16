@@ -281,6 +281,14 @@
       "tarball_sha256": "082bf844047a9aeec0d388283d5edc68bd22bcf4d32eb5a566654ae89956ad1f",
       "version": "beaa3939b76f8644f6833267e9f2462760838f18"
     },
+    "liburing": {
+      "files": {
+        "third_party/liburing/LICENSE": "2ec12f7934cdfce25ff72b0557738989d79fc7a496d1cf9b2d3f9464fd61edbe"
+      },
+      "license": "MIT (elected over dual LGPL-2.1 / GPL-2.0)",
+      "tarball_sha256": "5f80964108981c6ad979c735f0b4877d5f49914c2a062f8e88282f26bf61de0c",
+      "version": "2.14"
+    },
     "luajit": {
       "files": {
         "third_party/luajit/COPYRIGHT": "5b79fb4754728487cf43d55b213bb68369912484f2dd7ab68380435e994bce39"
@@ -424,6 +432,57 @@
       "tarball_sha256": "a835fe55fbdcd8e80f38584ab22d0840662c67f2feb36bd679402da9641dc71e",
       "version": "2024-07-02"
     },
+    "rust_stdlib": {
+      "fallback_urls": [
+        "https://raw.githubusercontent.com/rust-lang/rust/1.88.0/COPYRIGHT",
+        "https://raw.githubusercontent.com/rust-lang/rust/1.88.0/LICENSE-APACHE",
+        "https://raw.githubusercontent.com/rust-lang/rust/1.88.0/LICENSE-MIT"
+      ],
+      "files": {
+        "third_party/rust_stdlib/COPYRIGHT": "172020dbfd5b53a226dfde77616190a48dcff519b0bc0e6deb91a8450782c4af",
+        "third_party/rust_stdlib/LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "third_party/rust_stdlib/LICENSE-MIT": "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1",
+        "third_party/rust_stdlib/addr2line-0.24.2/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "third_party/rust_stdlib/addr2line-0.24.2/LICENSE-MIT": "e99d88d232bf57d70f0fb87f6b496d44b6653f99f8a63d250a54c61ea4bcde40",
+        "third_party/rust_stdlib/adler2-2.0.0/LICENSE-0BSD": "861399f8c21c042b110517e76dc6b63a2b334276c8cf17412fc3c8908ca8dc17",
+        "third_party/rust_stdlib/adler2-2.0.0/LICENSE-APACHE": "8ada45cd9f843acf64e4722ae262c622a2b3b3007c7310ef36ac1061a30f6adb",
+        "third_party/rust_stdlib/adler2-2.0.0/LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "third_party/rust_stdlib/cfg-if-1.0.0/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "third_party/rust_stdlib/cfg-if-1.0.0/LICENSE-MIT": "378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397",
+        "third_party/rust_stdlib/compiler_builtins-0.1.158/LICENSE.txt": "ab6eec6caf0fa5775e411c7a8bc6a45c4ef2956b0980b157ab74fc5cd62a928b",
+        "third_party/rust_stdlib/gimli-0.31.1/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "third_party/rust_stdlib/gimli-0.31.1/LICENSE-MIT": "7b63ecd5f1902af1b63729947373683c32745c16a10e8e6292e2e2dcd7e90ae0",
+        "third_party/rust_stdlib/hashbrown-0.15.3/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "third_party/rust_stdlib/hashbrown-0.15.3/LICENSE-MIT": "ff8f68cb076caf8cefe7a6430d4ac086ce6af2ca8ce2c4e5a2004d4552ef52a2",
+        "third_party/rust_stdlib/libc-0.2.172/LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "third_party/rust_stdlib/libc-0.2.172/LICENSE-MIT": "a8d47ff51ca256f56a8932dba07660672dbfe3004257ca8de708aac1415937a1",
+        "third_party/rust_stdlib/memchr-2.7.4/COPYING": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f",
+        "third_party/rust_stdlib/memchr-2.7.4/LICENSE-MIT": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f",
+        "third_party/rust_stdlib/memchr-2.7.4/UNLICENSE": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c",
+        "third_party/rust_stdlib/miniz_oxide-0.8.8/LICENSE": "4108245a1f2df9d4e94df8abed5b4ba0759bb2f9b40a6b939f1be141077ae50b",
+        "third_party/rust_stdlib/miniz_oxide-0.8.8/LICENSE-APACHE.md": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
+        "third_party/rust_stdlib/miniz_oxide-0.8.8/LICENSE-MIT.md": "799e9ca9d179295ef372f25d3769cdda7d25bb2668add6a6a1e22d1e4c678b8d",
+        "third_party/rust_stdlib/miniz_oxide-0.8.8/LICENSE-ZLIB.md": "0a54e647fe54104658b5e563c04c6f9edf251710e47bce692e0bd990a4ddaa39",
+        "third_party/rust_stdlib/object-0.36.7/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "third_party/rust_stdlib/object-0.36.7/LICENSE-MIT": "0b74dfa0bcee5c420c6b7f67b4b2658f9ab8388c97b8e733975f2cecbdd668a6",
+        "third_party/rust_stdlib/rand-0.9.1/COPYRIGHT": "90eb64f0279b0d9432accfa6023ff803bc4965212383697eee27a0f426d5f8d5",
+        "third_party/rust_stdlib/rand-0.9.1/LICENSE-APACHE": "35242e7a83f69875e6edeff02291e688c97caafe2f8902e4e19b49d3e78b4cab",
+        "third_party/rust_stdlib/rand-0.9.1/LICENSE-MIT": "209fbbe0ad52d9235e37badf9cadfe4dbdc87203179c0899e738b39ade42177b",
+        "third_party/rust_stdlib/rand_core-0.9.3/COPYRIGHT": "90eb64f0279b0d9432accfa6023ff803bc4965212383697eee27a0f426d5f8d5",
+        "third_party/rust_stdlib/rand_core-0.9.3/LICENSE-APACHE": "6df43f6f4b5d4587f3d8d71e45532c688fd168afa5fe89d571cb32fa09c4ef51",
+        "third_party/rust_stdlib/rand_core-0.9.3/LICENSE-MIT": "209fbbe0ad52d9235e37badf9cadfe4dbdc87203179c0899e738b39ade42177b",
+        "third_party/rust_stdlib/rand_xorshift-0.4.0/COPYRIGHT": "90eb64f0279b0d9432accfa6023ff803bc4965212383697eee27a0f426d5f8d5",
+        "third_party/rust_stdlib/rand_xorshift-0.4.0/LICENSE-APACHE": "35242e7a83f69875e6edeff02291e688c97caafe2f8902e4e19b49d3e78b4cab",
+        "third_party/rust_stdlib/rand_xorshift-0.4.0/LICENSE-MIT": "209fbbe0ad52d9235e37badf9cadfe4dbdc87203179c0899e738b39ade42177b",
+        "third_party/rust_stdlib/rustc-demangle-0.1.24/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "third_party/rust_stdlib/rustc-demangle-0.1.24/LICENSE-MIT": "378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397",
+        "third_party/rust_stdlib/unwinding-0.2.6/LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "third_party/rust_stdlib/unwinding-0.2.6/LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+      },
+      "license": "Apache-2.0 OR MIT",
+      "tarball_sha256": "7268d3fb5ef43bb35d9d59a54ddf9f31c2aa43de0e664cfe203c655c4154b7aa",
+      "version": "1.88.0"
+    },
     "simdutf": {
       "fallback_urls": [
         "https://raw.githubusercontent.com/simdutf/simdutf/v8.1.0/LICENSE-APACHE",
@@ -465,6 +524,15 @@
       "license": "MIT",
       "tarball_sha256": "96c10c8e950a141a32034f19b19cdeb1da48fe859cf96ae5e19f894f36c62c71",
       "version": "3b40ba2d106587bdf053a292f7e3bb17e818a57f"
+    },
+    "tclap": {
+      "files": {
+        "third_party/tclap/AUTHORS": "18e3046d8d2d8e37857055d5dd1cf9f6f5eb8ffeb174c34d5c052ab3827e34d9",
+        "third_party/tclap/COPYING": "cd81a61d47aeb1ed63036ca260baee37719923bbd7ebd988ec4edae128f3b6eb"
+      },
+      "license": "MIT",
+      "tarball_sha256": "7e87d13734076fa4f626f6144ce9a02717198b3f054341a6886e2107b048b235",
+      "version": "1.2.5"
     },
     "tcmalloc": {
       "files": {
@@ -581,7 +649,6 @@
     "intel_ittapi": "Intel VTune profiler instrumentation; disabled in release builds and absent from repository_locations.bzl.",
     "kafka_source": "Optional Kafka contrib protocol fixtures; not enabled in standard Envoy release.",
     "libbpf": "LGPL/BSD optional eBPF extension; not enabled in standard non-contrib Envoy release.",
-    "liburing": "Optional io_uring backend; disabled in standard Envoy release.",
     "lz4": "Optional contrib compressor; not linked in standard Envoy release.",
     "numactl": "LGPL optional NUMA/DLB extension; not enabled in standard non-contrib Envoy release.",
     "openssl": "Alternate crypto backend; official envoyproxy/envoy release builds with BoringSSL.",
@@ -594,13 +661,13 @@
     "rules_proto_grpc": "Bazel build ruleset, not linked into the Envoy binary.",
     "rules_rust": "Bazel build ruleset, not linked into the Envoy binary.",
     "su_exec": "Container entrypoint helper binary, not linked into /usr/local/bin/envoy.",
-    "tclap": "Command-line parser used by benchmark/helper tools, not linked into /usr/local/bin/envoy.",
     "uadk": "Hardware-specific UADK contrib extension; not enabled in standard Envoy release.",
     "vpp_vcl": "Optional VPP contrib transport; not enabled in standard Envoy release."
   },
   "sources": {
     "api/bazel/deps.yaml": "d2e6fd1eeac680f3e0f3aabad850bf1a1802eca2315092c71df9a4ddb31c95c9",
     "api/bazel/repository_locations.bzl": "bd6f4933e9c1854edbe69a95643428051f851aeb8c7a1a7f51e4cb3578cd00ac",
+    "bazel/dependency_imports.bzl": "cbd60725bda9febd9b27333c546bbc3f4b2ea0dc988aee83ca3c991ff4e073b5",
     "bazel/deps.yaml": "2498b8e18d978a539022051cdb28966de66d3a666d09bb28b2852144b828c467",
     "bazel/repository_locations.bzl": "75fe5929c38f1f686ad138d9ea56932239f4bf74f3ef36fc8a4b016687da6c4a"
   }

@@ -160,7 +160,14 @@ def gh_and_envoy_faults(text: str) -> list[str]:
     if proxy_stage is None:
         return [*faults, "expected exactly 1 proxy-tools stage"]
 
+    envoy_lock_sums = [
+        line.split("=", 1)[1] for line in proxy_stage if line.startswith("ARG ENVOY_CARGO_LOCK_SHA256=")
+    ]
+    if len(envoy_lock_sums) != 1 or not SHA256_RE.fullmatch(envoy_lock_sums[0]):
+        faults.append("proxy-tools missing pinned ARG ENVOY_CARGO_LOCK_SHA256=<sha256>")
+
     for copy_line in (
+        "COPY --from=envoy-bin --chmod=0755 /usr/local/bin/envoy /usr/local/bin/envoy",
         "COPY --from=gh-notices /out/licenses/ /usr/share/licenses/gh/",
         "COPY --from=gh-notices /out/src/ /usr/share/src/gh/",
         "COPY hack/licenses/envoy/third_party/ /usr/share/licenses/envoy/third_party/",
@@ -169,11 +176,21 @@ def gh_and_envoy_faults(text: str) -> list[str]:
         if copy_line not in proxy_stage:
             faults.append(f"proxy-tools missing: {copy_line}")
 
-    envoy_checks = [line for line in proxy_stage if line.startswith("RUN ") and "/mnt/envoy_notices.py check" in line]
-    if len(envoy_checks) != 1 or not stops_the_run(
-        envoy_checks[0], 'python3 -B /mnt/envoy_notices.py check --envoy-version "${ENVOY_VERSION}" --dir /mnt/envoy'
-    ):
-        faults.append("proxy-tools missing failing envoy_notices.py check")
+    envoy_check_cmd = (
+        'python3 -B /mnt/envoy_notices.py check --envoy-version "${ENVOY_VERSION}" '
+        "--dir /mnt/envoy --binary /usr/local/bin/envoy --rust-notices-dir /usr/share/licenses/envoy/rust"
+    )
+    envoy_checks = [
+        (idx, line)
+        for idx, line in enumerate(proxy_stage)
+        if line.startswith("RUN ") and "/mnt/envoy_notices.py check" in line
+    ]
+    if len(envoy_checks) != 1 or not stops_the_run(envoy_checks[0][1], envoy_check_cmd):
+        faults.append("proxy-tools missing failing envoy_notices.py check --binary")
+    elif "COPY --from=envoy-bin --chmod=0755 /usr/local/bin/envoy /usr/local/bin/envoy" in proxy_stage:
+        envoy_copy_idx = proxy_stage.index("COPY --from=envoy-bin --chmod=0755 /usr/local/bin/envoy /usr/local/bin/envoy")
+        if envoy_checks[0][0] <= envoy_copy_idx:
+            faults.append("proxy-tools envoy_notices.py check --binary must run after COPY --from=envoy-bin")
 
     read_runs = [
         line
@@ -184,12 +201,33 @@ def gh_and_envoy_faults(text: str) -> list[str]:
         faults.append("proxy-tools missing gh/envoy readability verification RUN")
     else:
         run = read_runs[0]
-        chmod_dir_cmd = "chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh"
-        chmod_rec_cmd = "chmod -R u=rwX,go=rX /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src/gh"
+        envoy_ordered = (
+            'curl -fsSL --retry 8 --retry-all-errors -o /tmp/envoy-Cargo.lock "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION%%@*}/Cargo.lock"',
+            'echo "${ENVOY_CARGO_LOCK_SHA256} /tmp/envoy-Cargo.lock" | sha256sum -c -',
+            "python3 -B /mnt/cargo_notices.py save /tmp/envoy-Cargo.lock /usr/share/licenses/envoy/rust --root-package envoy-dynamic-modules-builtin-extensions --exceptions /mnt/envoy-cargo-notice-exceptions.txt --strict --reciprocal-src-dir /usr/share/src/envoy",
+            "rm -f /tmp/envoy-Cargo.lock",
+            envoy_check_cmd,
+        )
+        last_envoy_pos = -1
+        for cmd in envoy_ordered:
+            if not stops_the_run(run, cmd):
+                faults.append(f"proxy-tools missing failing Envoy Rust notice command: {cmd}")
+                continue
+            pos = run.find(cmd)
+            if pos <= last_envoy_pos:
+                faults.append(f"proxy-tools Envoy Rust notice command out of order: {cmd}")
+            last_envoy_pos = pos
+        chmod_dir_cmd = "chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh /usr/share/src/envoy"
+        chmod_rec_cmd = (
+            "chmod -R u=rwX,go=rX /usr/share/licenses/gh /usr/share/licenses/envoy "
+            "/usr/share/src/gh /usr/share/src/envoy"
+        )
         if not stops_the_run(run, chmod_dir_cmd):
             faults.append("proxy-tools missing non-recursive 0755 directory traversal chmod")
         if not stops_the_run(run, chmod_rec_cmd):
             faults.append("proxy-tools missing recursive notice/source chmod")
+        if not stops_the_run(run, "test ! -e /tmp/envoy-Cargo.lock"):
+            faults.append("proxy-tools missing test ! -e /tmp/envoy-Cargo.lock")
         if not has_strict_hermes_check(
             run,
             (
@@ -201,6 +239,11 @@ def gh_and_envoy_faults(text: str) -> list[str]:
                 "/usr/share/licenses/envoy/NOTICE",
                 "/usr/share/licenses/envoy/README",
                 "/usr/share/licenses/envoy/third_party/boringssl/LICENSE",
+                "/usr/share/licenses/envoy/third_party/liburing/LICENSE",
+                "/usr/share/licenses/envoy/third_party/tclap/COPYING",
+                "/usr/share/licenses/envoy/third_party/rust_stdlib/COPYRIGHT",
+                "/usr/share/licenses/envoy/rust/README",
+                "/usr/share/src/envoy/README",
             ),
         ):
             faults.append("proxy-tools readability check does not strictly verify all gh/envoy paths as hermes")
@@ -210,9 +253,9 @@ def gh_and_envoy_faults(text: str) -> list[str]:
         ):
             faults.append("proxy-tools chmod commands must precede su -s /bin/sh hermes readability check")
         zip_cmd = (
-            'python3 -c \'import glob, zipfile; zips = sorted(glob.glob("/usr/share/src/gh/*.zip")); '
-            'assert zips, "no gh reciprocal source zip bundled"; '
-            'bad = [z for z in zips if zipfile.ZipFile(z).testzip() is not None]; assert not bad, bad\''
+            'python3 -c \'import glob, zipfile; '
+            'bad = [z for z in sorted(glob.glob("/usr/share/src/gh/*.zip")) if zipfile.ZipFile(z).testzip() is not None]; '
+            "assert not bad, bad'"
         )
         if not stops_the_run(run, zip_cmd):
             faults.append("proxy-tools missing failing zip integrity assertion for /usr/share/src/gh/*.zip")
@@ -237,11 +280,19 @@ def uv_transitive_faults(text: str) -> list[str]:
         'curl -fsSL --retry 8 --retry-all-errors -o /tmp/uv-Cargo.lock "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/Cargo.lock"',
         'echo "${UV_CARGO_LOCK_SHA256} /tmp/uv-Cargo.lock" | sha256sum -c -',
         "/opt/hermes/.venv/bin/python3 -B /mnt/cargo_notices.py save /tmp/uv-Cargo.lock /usr/share/licenses/uv --root-package uv --exceptions /mnt/cargo-notice-exceptions.txt --strict --reciprocal-src-dir /usr/share/src/uv",
-        "rm -f /tmp/uv-Cargo.lock",
+        "rm -f /tmp/uv-Cargo.lock /tmp/uv-ws.list /tmp/uv-ws-lic",
         "chmod -R u=rwX,go=rX /usr/share/licenses/uv",
         "chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv",
         "test ! -e /tmp/uv-Cargo.lock",
+        "test ! -e /tmp/uv-ws-lic",
     )
+    if (
+        'curl -fsSL --retry 8 --retry-all-errors -o /tmp/uv-ws-lic "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/${rel}"'
+        not in run
+        or 'echo "${sha} /tmp/uv-ws-lic" | sha256sum -c -' not in run
+        or 'install -D -m 0644 /tmp/uv-ws-lic "/usr/share/licenses/uv/workspace/${dest}"' not in run
+    ):
+        faults.append("uv notices RUN missing SHA-256-verified uv-workspace-licenses.txt download loop")
     last_pos = -1
     for cmd in ordered_cmds:
         if not stops_the_run(run, cmd):
@@ -251,7 +302,14 @@ def uv_transitive_faults(text: str) -> list[str]:
         if pos <= last_pos:
             faults.append(f"uv notices RUN command out of order: {cmd}")
         last_pos = pos
-    if not has_strict_hermes_check(run, ("/usr/share/licenses/uv/README", "/usr/share/src/uv/README")):
+    if not has_strict_hermes_check(
+        run,
+        (
+            "/usr/share/licenses/uv/README",
+            "/usr/share/licenses/uv/workspace/uv-netrc/LICENSE",
+            "/usr/share/src/uv/README",
+        ),
+    ):
         faults.append("uv notices RUN missing strict non-root hermes readability check")
     su_pos = run.find("su -s /bin/sh hermes -c '")
     if su_pos != -1 and su_pos <= last_pos:
@@ -308,28 +366,44 @@ class DockerTransitiveNoticesTest(unittest.TestCase):
             ),
             "bad GH_MODULE_SUM": re.sub(r"(?m)^ARG GH_MODULE_SUM=.*$", "ARG GH_MODULE_SUM=bad", text),
             "missing envoy check": text.replace(
-                'python3 -B /mnt/envoy_notices.py check --envoy-version "${ENVOY_VERSION}" --dir /mnt/envoy &&',
-                'python3 -B /mnt/envoy_notices.py check --envoy-version "${ENVOY_VERSION}" --dir /mnt/envoy || true &&',
+                'python3 -B /mnt/envoy_notices.py check --envoy-version "${ENVOY_VERSION}" --dir /mnt/envoy --binary /usr/local/bin/envoy --rust-notices-dir /usr/share/licenses/envoy/rust &&',
+                'python3 -B /mnt/envoy_notices.py check --envoy-version "${ENVOY_VERSION}" --dir /mnt/envoy --binary /usr/local/bin/envoy --rust-notices-dir /usr/share/licenses/envoy/rust || true &&',
+            ),
+            "missing envoy binary flag": text.replace(
+                "--binary /usr/local/bin/envoy --rust-notices-dir /usr/share/licenses/envoy/rust",
+                "--rust-notices-dir /usr/share/licenses/envoy/rust",
+            ),
+            "unpinned Envoy Cargo.lock sha": re.sub(
+                r"(?m)^ARG ENVOY_CARGO_LOCK_SHA256=.*$", "ARG ENVOY_CARGO_LOCK_SHA256", text
+            ),
+            "dropped Envoy Cargo.lock --strict": text.replace(
+                "--exceptions /mnt/envoy-cargo-notice-exceptions.txt --strict",
+                "--exceptions /mnt/envoy-cargo-notice-exceptions.txt",
             ),
             "dropped proxy 0755 chmod": text.replace(
-                "RUN chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh &&",
-                "RUN true &&",
+                "chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh /usr/share/src/envoy &&",
+                "true &&",
             ),
             "dropped proxy recursive chmod": text.replace(
-                "chmod -R u=rwX,go=rX /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src/gh &&",
+                "chmod -R u=rwX,go=rX /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src/gh /usr/share/src/envoy &&",
                 "true &&",
             ),
             "proxy chmod after su hermes": text.replace(
-                "RUN chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh && \\\n"
-                "    chmod -R u=rwX,go=rX /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src/gh && \\\n"
-                "    su -s /bin/sh hermes -c 'test -r /usr/share/licenses/gh/LICENSE && test -r /usr/share/licenses/gh/README && test -r /usr/share/licenses/gh/third_party/go/LICENSE && test -r /usr/share/src/gh/README && test -r /usr/share/licenses/envoy/LICENSE && test -r /usr/share/licenses/envoy/NOTICE && test -r /usr/share/licenses/envoy/README && test -r /usr/share/licenses/envoy/third_party/boringssl/LICENSE' &&",
-                "RUN su -s /bin/sh hermes -c 'test -r /usr/share/licenses/gh/LICENSE && test -r /usr/share/licenses/gh/README && test -r /usr/share/licenses/gh/third_party/go/LICENSE && test -r /usr/share/src/gh/README && test -r /usr/share/licenses/envoy/LICENSE && test -r /usr/share/licenses/envoy/NOTICE && test -r /usr/share/licenses/envoy/README && test -r /usr/share/licenses/envoy/third_party/boringssl/LICENSE' && \\\n"
-                "    chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh && \\\n"
-                "    chmod -R u=rwX,go=rX /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src/gh &&",
+                "    chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh /usr/share/src/envoy && \\\n"
+                "    chmod -R u=rwX,go=rX /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src/gh /usr/share/src/envoy && \\\n"
+                "    test ! -e /tmp/envoy-Cargo.lock && \\\n"
+                "    su -s /bin/sh hermes -c '",
+                "    test ! -e /tmp/envoy-Cargo.lock && \\\n"
+                "    su -s /bin/sh hermes -c '",
+            ).replace(
+                "test -r /usr/share/src/envoy/README' &&",
+                "test -r /usr/share/src/envoy/README' && \\\n"
+                "    chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh /usr/share/src/envoy && \\\n"
+                "    chmod -R u=rwX,go=rX /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src/gh /usr/share/src/envoy &&",
             ),
             "negated hermes test": text.replace(
-                "test -r /usr/share/licenses/envoy/third_party/boringssl/LICENSE'",
-                "! test -r /usr/share/licenses/envoy/third_party/boringssl/LICENSE'",
+                "test -r /usr/share/src/envoy/README'",
+                "! test -r /usr/share/src/envoy/README'",
             ),
             "negated su command": text.replace(
                 "su -s /bin/sh hermes -c 'test -r /usr/share/licenses/gh/LICENSE",
@@ -362,7 +436,10 @@ class DockerTransitiveNoticesTest(unittest.TestCase):
                 'echo "${UV_CARGO_LOCK_SHA256}  /tmp/uv-Cargo.lock" | sha256sum -c - || true &&',
             ),
             "sha256sum after cargo_notices": text.replace(sha_line + cargo_line, cargo_line + sha_line),
-            "lockfile left behind": text.replace("rm -f /tmp/uv-Cargo.lock &&", "true &&"),
+            "lockfile left behind": text.replace("rm -f /tmp/uv-Cargo.lock /tmp/uv-ws.list /tmp/uv-ws-lic &&", "true &&"),
+            "missing uv workspace license digest check": text.replace(
+                'echo "${sha}  /tmp/uv-ws-lic" | sha256sum -c - &&', "true &&"
+            ),
             "dropped uv 0755 chmod": text.replace(
                 "chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv &&",
                 "true &&",
@@ -376,18 +453,18 @@ class DockerTransitiveNoticesTest(unittest.TestCase):
                 "    chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv && \\\n"
                 "    test -s /usr/share/licenses/uv/LICENSE-APACHE && test -s /usr/share/licenses/uv/LICENSE-MIT && \\\n"
                 "    test -d /usr/share/licenses/uv/third_party && test -s /usr/share/licenses/uv/README && \\\n"
-                "    test -s /usr/share/src/uv/README && test ! -e /tmp/uv-Cargo.lock && \\\n"
-                "    su -s /bin/sh hermes -c 'test -r /usr/share/licenses/uv/README && test -r /usr/share/src/uv/README' &&",
-                "    su -s /bin/sh hermes -c 'test -r /usr/share/licenses/uv/README && test -r /usr/share/src/uv/README' && \\\n"
+                "    test -s /usr/share/src/uv/README && test ! -e /tmp/uv-Cargo.lock && test ! -e /tmp/uv-ws-lic && \\\n"
+                "    su -s /bin/sh hermes -c 'test -r /usr/share/licenses/uv/README && test -r /usr/share/licenses/uv/workspace/uv-netrc/LICENSE && test -r /usr/share/src/uv/README' &&",
+                "    su -s /bin/sh hermes -c 'test -r /usr/share/licenses/uv/README && test -r /usr/share/licenses/uv/workspace/uv-netrc/LICENSE && test -r /usr/share/src/uv/README' && \\\n"
                 "    chmod -R u=rwX,go=rX /usr/share/licenses/uv && \\\n"
                 "    chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv && \\\n"
                 "    test -s /usr/share/licenses/uv/LICENSE-APACHE && test -s /usr/share/licenses/uv/LICENSE-MIT && \\\n"
                 "    test -d /usr/share/licenses/uv/third_party && test -s /usr/share/licenses/uv/README && \\\n"
-                "    test -s /usr/share/src/uv/README && test ! -e /tmp/uv-Cargo.lock &&",
+                "    test -s /usr/share/src/uv/README && test ! -e /tmp/uv-Cargo.lock && test ! -e /tmp/uv-ws-lic &&",
             ),
             "missing --strict": text.replace("--strict --reciprocal-src-dir /usr/share/src/uv", "--reciprocal-src-dir /usr/share/src/uv"),
             "bypassed hermes readability": text.replace(
-                "su -s /bin/sh hermes -c 'test -r /usr/share/licenses/uv/README && test -r /usr/share/src/uv/README'",
+                "su -s /bin/sh hermes -c 'test -r /usr/share/licenses/uv/README && test -r /usr/share/licenses/uv/workspace/uv-netrc/LICENSE && test -r /usr/share/src/uv/README'",
                 "su -s /bin/sh hermes -c 'test -r /usr/share/licenses/uv/README || true'",
             ),
             "negated hermes readability": text.replace(

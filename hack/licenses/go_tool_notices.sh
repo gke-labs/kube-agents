@@ -482,6 +482,8 @@ if [ -s "$bundled_list" ]; then
     echo "resolve the dependencies of $tool_name:"
     sed 's/^/  - /' "$bundled_list"
   } > "$out_src/$README_NAME"
+else
+  echo "No reciprocal-licensed Go module dependencies are linked into $tool_name ($self_module)." > "$out_src/$README_NAME"
 fi
 
 find "$out_licenses" "$out_src" -type d -exec chmod "$DIR_MODE" {} +

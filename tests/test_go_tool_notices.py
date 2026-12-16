@@ -210,7 +210,8 @@ esac
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertTrue((out_lic / "third_party" / "example.com/unk/LICENSE").is_file())
-            self.assertFalse((out_src / "README").exists())
+            self.assertIn("No reciprocal-licensed", (out_src / "README").read_text(encoding="utf-8"))
+            self.assertEqual(list(out_src.glob("*.zip")), [])
 
         # 2. Single uncovered substantive line after an allowed match fails closed.
         with tempfile.TemporaryDirectory() as td:
@@ -454,7 +455,8 @@ class GoToolNoticesTest(unittest.TestCase):
                 ],
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertFalse((out_src / "README").exists())
+            self.assertIn("No reciprocal-licensed", (out_src / "README").read_text(encoding="utf-8"))
+            self.assertEqual(list(out_src.glob("*.zip")), [])
 
         # Unknown module with one MIT LICENSE + one custom/unverified LICENSE.extra must fail closed.
         with tempfile.TemporaryDirectory() as td:
