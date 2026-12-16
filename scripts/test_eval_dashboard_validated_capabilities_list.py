@@ -983,7 +983,6 @@ class CliTest(unittest.TestCase):
         self.assertEqual(json.loads(self.out.read_text())["cases"], ["a"])
 
 
-
 class ReleaseOrderTest(unittest.TestCase):
     def test_versions_order_by_number_and_a_candidate_before_its_ga(self):
         tags = ["1.0.0", "0.10.0", "1.0.0-rc.10", "0.9.0", "1.0.0-rc.2", "1.0.1-rc.1"]
@@ -996,6 +995,7 @@ class ReleaseOrderTest(unittest.TestCase):
         for name in ("v1.0.0", "1.0", "1.0.0-beta.1", "1.0.0-rc.", " 1.0.0", None, 100):
             with self.subTest(name=name), self.assertRaises(vcl.FetchError):
                 vcl.release_order(name)
+
 
 if __name__ == "__main__":
     unittest.main()

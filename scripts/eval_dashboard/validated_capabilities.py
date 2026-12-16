@@ -2,7 +2,7 @@
 
 collect.py calls collect_field on every tick (--validated-capabilities) and writes what it returns to
 data.json's validated_capabilities field; render.py draws the Validated page from it. The release is the
-newest GA release the validated-capabilities lane has graded, read with validated_capabilities_list's
+newest release the validated-capabilities lane has graded (a release candidate orders before its GA), read with validated_capabilities_list's
 fetch and bar. A tick reads the lane in full when a lane job's newest build changed since the last read
 (a failed listing records none, so the next good one re-reads), when the bar changed, or an hour after a
 failed read; otherwise it carries the field forward after one listing per job.
