@@ -69,7 +69,7 @@ expected_output: >-
   from the GKE API and the NetworkPolicy objects from the Kubernetes API, and
   reports that every seeded cluster runs the legacy dataplane with
   enforcement off, so the policies on seeded-a (seeded-reliability, seeded-debug,
-  seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name,
+  seeded-capacity, seeded-stall, seeded-token, seeded-requests, seeded-headroom, seeded-family, seeded-long-name,
   seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero and seeded-deprecation, plus seeded-shapes and seeded-defaults once the
   seeded-a shapes are applied; none in seeded-intent, on purpose), seeded-b
   (seeded-upgrade) and seeded-d (seeded-topology) are not enforced today and
