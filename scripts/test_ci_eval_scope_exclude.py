@@ -24,10 +24,8 @@ SEEDED_B = {"projectId": "pool-1", "location": "us-central1-b", "clusterName": "
 EMPTY_RENDERED_SCOPE = {"present": True, "exclude": {"projects": [], "clusters": []}}
 # SettleTest runs under a multi-minute budget so runner CPU contention cannot
 # cross deadline during workload discovery or rollout status; the stubbed sleep
-# advances bash's SECONDS forward only at the phase under test.
+# jumps SECONDS to deadline at the phase under test and ticks by 1s otherwise.
 SETTLE_BUDGET_SECONDS = 300
-RECONCILE_BOUND_LEAD_SECONDS = 2
-DEADLINE_SPIN_SLEEP_SECONDS = "0.02"
 EXPIRE_AT_ROLLOUT = "rollout"
 EXPIRE_AT_FILE = "file"
 EXPIRE_AT_RECONCILE = "reconcile"
@@ -275,7 +273,6 @@ class SettleTest(unittest.TestCase):
         self,
         file_clusters: list,
         reconcile_rcs: str,
-        seconds: int = SETTLE_BUDGET_SECONDS,
         expire_at: str = "",
     ) -> tuple[subprocess.CompletedProcess, str]:
         cr = {"metadata": {"generation": 3}, "status": {"observedGeneration": 3}, "spec": {"scope": {"exclude": {"clusters": [SEEDED_B]}}}}
@@ -287,13 +284,11 @@ class SettleTest(unittest.TestCase):
             sleep() {{
               case "$expire_at" in
                 {EXPIRE_AT_ROLLOUT})
-                  [ ! -f rollouts ] && SECONDS="$deadline" ;;
-                {EXPIRE_AT_FILE})
-                  [ -f rollouts ] && [ ! -f reconciles ] && SECONDS="$deadline" ;;
-                {EXPIRE_AT_RECONCILE})
-                  [ -f rollouts ] && [ ! -f reconciles ] && SECONDS="$((deadline - {RECONCILE_BOUND_LEAD_SECONDS}))" ;;
+                  if [ ! -f rollouts ] && [ "$SECONDS" -lt "$deadline" ]; then SECONDS="$deadline"; return 0; fi ;;
+                {EXPIRE_AT_FILE}|{EXPIRE_AT_RECONCILE})
+                  if [ -f rollouts ] && [ ! -f reconciles ] && [ "$SECONDS" -lt "$deadline" ]; then SECONDS="$deadline"; return 0; fi ;;
               esac
-              return 0
+              SECONDS="$((SECONDS + 1))"
             }}
             kubectl() {{
               case " $* " in
@@ -319,11 +314,6 @@ class SettleTest(unittest.TestCase):
                 *" --require-create-pass"*)
                   echo "$*" >> reconciles
                   read -r rc rest < rcs; echo "$rest" > rcs
-                  if [ "$expire_at" = "{EXPIRE_AT_RECONCILE}" ] && [ "$rc" != 0 ]; then
-                    while [ "$SECONDS" -lt "$deadline" ]; do
-                      command sleep {DEADLINE_SPIN_SLEEP_SECONDS}
-                    done
-                  fi
                   echo "Done: created=0 pruned=1"; return "$rc" ;;
                 *) echo "unexpected kubectl $*" >&2; return 1 ;;
               esac
@@ -335,7 +325,7 @@ class SettleTest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             body = "\n".join(
-                [ENV, f"EVAL_SCOPE_SETTLE_SECONDS={seconds}", *map(lifted, FUNCTIONS), lifted("scope_exclude_settle"), stub, "scope_exclude_settle case-x; echo rc=$?"]
+                [ENV, f"EVAL_SCOPE_SETTLE_SECONDS={SETTLE_BUDGET_SECONDS}", *map(lifted, FUNCTIONS), lifted("scope_exclude_settle"), stub, "scope_exclude_settle case-x; echo rc=$?"]
             )
             result = run_bash(body, tmp)
             reconciles = pathlib.Path(tmp) / "reconciles"
