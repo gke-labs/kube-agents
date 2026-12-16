@@ -618,6 +618,8 @@ var (
 // PlatformAgentReconciler reconciles a PlatformAgent object
 type PlatformAgentReconciler struct {
 	client.Client
+	// self is the operator's own username, asked once (operatorUsername).
+	self            platformAgentSelf
 	Scheme          *runtime.Scheme
 	DiscoveryClient discovery.DiscoveryInterface
 
@@ -1681,6 +1683,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
+	// Whether the provenance admission policy holds, before the Hermes cron
+	// step, which trusts the migration's marks only while it does
+	// (platformagent_provenance_policy.go).
+	r.reconcileProvenancePolicy(ctx, instance)
 	// The agent image's Hermes cron off-switch, before the render copy: the
 	// agent container's builder reads what it records
 	// (platformagent_hermes_cron.go).
