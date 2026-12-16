@@ -219,9 +219,97 @@ def stops_the_run(run: str, command: str) -> bool:
     return bool(ends) and all(THEN_OR_END.match(run, end) and not later_takes_the_status(run[end:]) for end in ends)
 
 
-#: The shell's operators and grouping, and a word: a quoted string, an escaped character, or a redirection's `&` stays
-#: inside the word it belongs to (`2>&1`, `&>/dev/null`), so only an operator of the shell is a token of its own.
-SHELL_TOKEN = re.compile(r"""&&|\|\||&>|[;&|()]|(?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[<>]&|&>|[^\s;&|()'"\\])+""")
+def shell_tokens(text: str) -> list[str]:
+    """The shell's operators and words in `text`, as `/bin/sh` (dash) reads them.
+
+    Quoted strings, `$(…)` and `$((…))` with any quotes or parentheses inside them, backticks and escapes stay inside
+    the word they belong to, as does the `&` of a redirection to or from a descriptor (`2>&1`, `>&2`). `&>` is not one
+    operator in dash: it is `&` (to the background), then `>`. A `}` or `)` before a redirection is its own token
+    (`}>file`).
+    """
+    tokens: list[str] = []
+    word = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char in " \t":
+            tokens, word = (tokens + [word], "") if word else (tokens, word)
+            index += 1
+        elif char == "\\":
+            word, index = word + text[index : index + 2], index + 2
+        elif char in "'`":
+            end = text.find(char, index + 1)
+            end = len(text) - 1 if end < 0 else end
+            word, index = word + text[index : end + 1], end + 1
+        elif char == '"':
+            end = _end_of_double_quotes(text, index)
+            word, index = word + text[index : end + 1], end + 1
+        elif text.startswith("$(", index):
+            end = _end_of_substitution(text, index + 2)
+            word, index = word + text[index : end + 1], end + 1
+        elif text.startswith(("&&", "||"), index):
+            tokens, word = (tokens + [word], "") if word else (tokens, word)
+            tokens.append(text[index : index + 2])
+            index += 2
+        elif char == "&" and word.endswith((">", "<")):
+            word, index = word + char, index + 1
+        elif char in ";&|()":
+            tokens, word = (tokens + [word], "") if word else (tokens, word)
+            tokens.append(char)
+            index += 1
+        elif char in "<>" and word in ("}", ")"):
+            tokens, word = tokens + [word], char
+            index += 1
+        else:
+            word, index = word + char, index + 1
+    return tokens + [word] if word else tokens
+
+
+def _end_of_double_quotes(text: str, start: int) -> int:
+    """The index of the `"` that closes the double-quoted string opening at start, past any `$(…)` or backticks in it."""
+    index = start + 1
+    while index < len(text):
+        if text[index] == "\\":
+            index += 2
+        elif text[index] == '"':
+            return index
+        elif text.startswith("$(", index):
+            index = _end_of_substitution(text, index + 2) + 1
+        elif text[index] == "`":
+            end = text.find("`", index + 1)
+            index = len(text) if end < 0 else end + 1
+        else:
+            index += 1
+    return len(text) - 1
+
+
+def _end_of_substitution(text: str, start: int) -> int:
+    """The index of the `)` that closes a `$(` whose contents start at start, past quotes and nested parentheses."""
+    depth, index = 1, start
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "'":
+            end = text.find("'", index + 1)
+            index = len(text) if end < 0 else end + 1
+            continue
+        if char == '"':
+            index = _end_of_double_quotes(text, index) + 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return len(text) - 1
+
+
+#: A word that only redirects (`>file`, `2>&1`, `<in`): it can sit between a group's end and a `|` after it.
+REDIRECTION = re.compile(r"\d*[<>]")
 
 
 def later_takes_the_status(rest: str) -> bool:
@@ -230,13 +318,15 @@ def later_takes_the_status(rest: str) -> bool:
     The rest is read at the outermost level reached so far: the proof's own level, then each level around it as a
     group around the proof closes, never inside a group opened later (`&& (a || b)` is one command of the list).
     There, `||` runs on when the list fails; `;` with a command after it makes that command's status the RUN's; a
-    background `&` returns at once, whatever follows; and after a group around the proof closes, `|` makes the next
-    command's status the group's. A `;` just before the `}` or `)` that closes a group is the group's syntax, and a
-    `|` at the proof's own level binds two later commands (`proof && a | b`), so neither of those hides the proof.
-    Shell keywords (`if`, `case`), backticks and comments are not read; no notices RUN uses them.
+    background `&` returns at once, whatever follows; and a `|` right after a group around the proof closes makes
+    the next command's status the group's. A `;` just before the `}` or `)` that closes a group is the group's
+    syntax, and a `|` between two later commands (`proof && a | b`, or after the group: `{ proof; } && a | b`) binds
+    those two, so neither hides the proof. Shell keywords (`if`, `case`) and comments are not read; no notices RUN
+    uses them.
     """
-    tokens = SHELL_TOKEN.findall(rest)
+    tokens = shell_tokens(rest)
     depth = floor = 0
+    group_just_closed = False
     for index, token in enumerate(tokens):
         after = tokens[index + 1] if index + 1 < len(tokens) else None
         if token in ("(", "{"):
@@ -244,14 +334,19 @@ def later_takes_the_status(rest: str) -> bool:
         elif token in (")", "}"):
             depth -= 1
             floor = min(floor, depth)
+            group_just_closed = depth <= floor
+            continue
         elif depth > floor:
             continue
         elif token in ("||", "&"):
             return True
         elif token == ";" and after not in (None, ")", "}"):
             return True
-        elif token == "|" and depth < 0:
+        elif token == "|" and group_just_closed and depth < 0:
             return True
+        elif REDIRECTION.match(token):
+            continue
+        group_just_closed = False
     return False
 
 
@@ -488,14 +583,16 @@ class ImageToolNoticesTest(unittest.TestCase):
         for kept in (
             "proof", "proof && a", "proof && a;", "proof && a | b", "proof && (a || b)", "proof && { a || b; }",
             "proof && x $(a || b)", "proof && echo 'a || b'", 'proof && echo "x; y"', "proof && a 2>&1 && b",
-            "proof && a >&2", "proof && a &>/dev/null", "{ proof && x; }", "{ proof && x; } && { a || b; }",
+            "proof && a >&2", "{ proof && x; }", "{ proof && x; } && a | b", 'proof && x="$(grep "(" f)"',
+            "proof && x=`a || b`", "{ proof && x; } >/dev/null", "{ proof && x; } && { a || b; }",
             "( cd d && proof && x ) && ( a ; b )",
         ):
             with self.subTest(kept):
                 self.assertTrue(stops_the_run(kept, "proof"))
         for refused in (
             "proof && echo later || true", "proof && echo later ; true", "proof && a & b", "proof && a 2>&1 & b",
-            "proof && a >&2 ; b", "proof && a &>/dev/null || true", "{ proof && x; } || true", "{ proof && x; } | cat",
+            "proof && a >&2 ; b", "proof && a &>/dev/null || true", "proof && a &>/dev/null",
+            'proof && x="$(grep "(" f)" || true', "{ proof && x; }>/dev/null || true", "{ proof && x; } 2>&1 | cat", "{ proof && x; } || true", "{ proof && x; } | cat",
             "( proof && x ) ; true", "proof || true", "proof ; true", "proof | cat", "proof && a &", "{ proof && x; } &",
         ):
             with self.subTest(refused):
