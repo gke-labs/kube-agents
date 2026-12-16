@@ -362,6 +362,32 @@ steps:
           --build-arg GOLANG_IMAGE="$_DOCKER_HUB_MIRROR/library/golang" a2a
         docker push "$_WEB_CONSOLE_URI"
 
+  # The GitHub token minter (deploy/github-token-minter/Dockerfile): minty
+  # compiled from upstream's source. hack/ci-deploy.sh turns the minter on when
+  # the lane has a GitOps repository, and the chart then pulls this image at
+  # the tag of the build, so the pull-request path builds it here. Empty URI,
+  # no-op, and it pushes from inside itself, as the web-console step does. It
+  # shares no stage with the other images, so it starts immediately. The
+  # release-candidate path builds nothing and installs the candidate's
+  # published image (REQUIRED_RELEASE_IMAGES in scripts/release/common.sh).
+  - id: github-token-minter
+    name: "gcr.io/cloud-builders/docker"
+    entrypoint: "bash"
+    waitFor: ["-"]
+    env:
+      - "DOCKER_BUILDKIT=1"
+    args:
+      - "-c"
+      - |
+        set -euo pipefail
+        if [ -z "$_GITHUB_TOKEN_MINTER_URI" ]; then
+          echo "github-token-minter: _GITHUB_TOKEN_MINTER_URI is empty; the GitHub token minter image is not built"
+          exit 0
+        fi
+        docker build --platform linux/amd64 -t "$_GITHUB_TOKEN_MINTER_URI" -f deploy/github-token-minter/Dockerfile \
+          --build-arg GOLANG_IMAGE="$_DOCKER_HUB_MIRROR/library/golang" .
+        docker push "$_GITHUB_TOKEN_MINTER_URI"
+
   # The shadow-mode replay proxy (hack/replay-proxy/Dockerfile), an eval
   # fixture, built only when hack/ci-deploy.sh runs under
   # EVAL_REPLAY_SHADOW=true and passes its URI. With the substitution at its
@@ -448,6 +474,9 @@ substitutions:
   # Empty means the web-console step is a no-op; hack/ci-deploy.sh sets it on
   # the pull-request path.
   _WEB_CONSOLE_URI: ""
+  # Empty means the github-token-minter step is a no-op; hack/ci-deploy.sh
+  # sets it on the pull-request path.
+  _GITHUB_TOKEN_MINTER_URI: ""
   _A2A_WORKER_URI: ""
   _A2A_VERIFIER_URI: ""
   _A2A_TOOLS_URI: ""

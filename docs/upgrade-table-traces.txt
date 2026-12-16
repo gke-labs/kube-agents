@@ -114,3 +114,20 @@ dfaef77e29242af19374abe65bb9be58c1290917 a Pub/Sub platform plugin route that na
 63bfbd9bcb4d320a2b2b3a284c73717c12d58fe3 a PlatformAgent whose `spec.security.serviceAccountName` names `cluster-admin` or `system:admin` parks Degraded under `RestrictedServiceAccountName`
 6a0e71f9353ac6145197c5fb52cf010cd162430f the MCP servers' stderr log and the session store's log are written masked
 c0fecfa33e9b87734cf80e7bc2debe071469eb08 the upgrade retrospective files its ledger issue in the `role: gitops` repository
+4790bf5cf555c1594dd2e7d54773f4496033f1f8 the A2A bus gains the `EVENT_REPORTS` bucket, and the gateway records each event trigger's finished run there
+f27f8d4ddf0890daa91246d4e8b445c8ae61ddbc a corrected A2A bus hop image reaches a walk step whose image never pulled, and an ignored hop list is reported
+6391e45ae6d2f4081127f9876dbfcc631be9c8e2 existing A2A capability buckets get their max age
+3cc4747957bf70121fda0bf6c4b4fe2c77bb2cf6 the operator owns Secret `<agent>-a2a-cap-signing-key`
+e6b63391cd0138a7b8d8408739904c778e946ca3 Broker reads of the Config Connector kinds that hold VM instance metadata leave out its values
+4da002d31beedeced232d7938e99d8190b8d3022 a built-in fleet-audit run on an install whose scope holds no cluster reads Failed, reason no-cluster-in-scope
+d867d9f3a04c0ea391f211ab55e268830076dc31 the credential broker admits a profile worker to six Cloud API reads
+86468019b51dd3faa3b940f6b8801b5792db822e the A2A gateway can list the report buckets for the web console's #scheduled and #alerts reads
+2937b8ef4c6bc9494ea8f7bd9567057632fda499 hindsight's Postgres image moves from pgvector 0.8.7 to 1.0.0, and its base from Debian 12 to Debian 13
+0cc78d2ab6fc68fead73fa24651db2dc17afcd7a the operator runs one PlatformAgent per namespace: the oldest is active, and each newer one is parked with Ready reason AnotherPlatformAgentInNamespace
+24198b88694032ea70bdbfb8407abbc592a9540c a click on an incident option with no kept report starts nothing in a thread on the session route
+827ea80e099c91a3d6150b3c2c2cf7fd23861f51 the PlatformAgent reports a `ScopeClustersListed` condition, and says when the resolved scope's cluster listings were dropped for size
+c4e5ec86135934b5e83f6a404a88136339f516d2 with tier identities on, a session pod is reused only at the tier it ran at (preview)
+e3a7ad2e7467b23ee31cd4127e365186093d34b3 with tier identities on, a session thread runs at one tier (preview)
+5c9b45611cf5a091d8560222a06f9a6fb9419781 The PlatformAgent takes spec.security.tierIdentity (Disabled or Enabled) and reports a TierIdentityReady condition and status.tierIdentity while it is set (preview)
+c5889746ca0dc87fb6df347e3ad68f575df3c970 the volume refusals of `spec.deployment` read the form of an operator Secret's name
+8ec1cc0b9b3a16700f95b3dc2e94e79bc5c87376 the worker sends a scheduled run's report credential on the three proposal write verbs

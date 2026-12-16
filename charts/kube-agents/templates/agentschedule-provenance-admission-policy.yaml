@@ -1,0 +1,133 @@
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+# GENERATED from k8s-operator/config/admission/agentschedule-provenance-policy.yaml — do not edit by hand; run `make chart-sync`.
+# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,
+# where ValidatingAdmissionPolicy is not v1 yet, installable.
+# Admission control on where a migrated AgentSchedule came from: one ValidatingAdmissionPolicy and
+# its binding.
+#
+# This file is the source of truth. charts/kube-agents/templates/agentschedule-provenance-admission-policy.yaml
+# holds a generated copy (`make chart-sync`, verified by `make chart-check`), and the chart is what
+# the install engine applies. Edit it here. It is not in config/default's kustomization, like the
+# other policies under config/admission.
+#
+# WHY. The one-time import of hand-made Hermes cron jobs (internal/cronmigrate, not shipped yet)
+# is to mark each schedule it makes with the job it came from: the label `kubeagents.x-k8s.io/migrated-from` and the
+# annotation `kubeagents.x-k8s.io/migrated-job-id` (with spec.profileRef). Retiring Hermes cron
+# job by job stops a job's Hermes copy once a schedule carries its marks (docs/designs/
+# scheduling-on-profiles.md, section 6). So whoever can write those marks could stop a Hermes job
+# by naming it, and a creatorless schedule carrying them runs at its profile's unattended tier
+# (decided on #5624, 2026-12-15). So only the operator may set them, and nobody may change them
+# afterwards.
+#
+# WHAT IT CHECKS, for a CREATE or UPDATE of an AgentSchedule:
+#
+#   1. A create that carries either mark comes from the operator's ServiceAccount. The import
+#      reads the agent's volume in a Job with no API access, and the operator itself creates
+#      the schedules from what it read. No other identity is trusted with the marks: a
+#      ServiceAccount is only a name in a namespace, and anyone who can run a pod there under
+#      that name would be it.
+#   2. An update neither adds, removes nor changes either mark, whoever writes it, the operator
+#      included: a schedule's origin is fixed when it is made.
+#   3. On a schedule that carries either mark (before the write), anyone but the operator may
+#      change nothing in the spec but spec.suspend, and may not add or change
+#      kubeagents.x-k8s.io/run-now unless they are in system:masters (an admin). A migrated
+#      schedule names no creator, so the creator policy leaves its spec to anyone who can write
+#      it; without this, they could keep the marks and swap in their own prompt or profile, to run
+#      at the profile's unattended tier and stop another profile's Hermes job.
+#
+# Anything else passes: a schedule without the marks is untouched. Adopting a migrated schedule,
+# to run it at a person's tier (a later change), creates a new schedule through the schedule
+# tool's confirm, carrying the marks from the one it replaces; that writer gets its own exception
+# here when it ships.
+#
+# The operator's identity is listed below: the kustomize path's here, and the release's in the
+# chart's copy (hack/sync-chart-manifests.sh). DELETE is not matched: deleting a schedule sets no
+# mark.
+#
+# agentschedule_provenance_policy_envtest_test.go runs this file in a real API server.
+#
+# Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-agentschedule-provenance
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["agentschedules"]
+  variables:
+    - name: newLabels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: oldLabels
+      expression: >-
+        request.operation == 'UPDATE' && has(oldObject.metadata.labels) ?
+        oldObject.metadata.labels : {}
+    - name: newAnnotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldAnnotations
+      expression: >-
+        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ?
+        oldObject.metadata.annotations : {}
+    - name: fromLabel
+      expression: "'kubeagents.x-k8s.io/migrated-from'"
+    - name: jobAnnotation
+      expression: "'kubeagents.x-k8s.io/migrated-job-id'"
+    - name: marked
+      expression: >-
+        variables.fromLabel in variables.newLabels || variables.jobAnnotation in variables.newAnnotations
+    - name: wasMarked
+      expression: >-
+        variables.fromLabel in variables.oldLabels || variables.jobAnnotation in variables.oldAnnotations
+    - name: specChanged
+      expression: >-
+        request.operation == 'UPDATE' &&
+        !(object.spec.all(k, k == 'suspend' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
+          oldObject.spec.all(k, k == 'suspend' || k in object.spec))
+    - name: isOperator
+      expression: >-
+        request.userInfo.username in [
+          'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa']
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' || !variables.marked || variables.isOperator
+      message: "only the operator may create an AgentSchedule carrying kubeagents.x-k8s.io/migrated-from or migrated-job-id"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' ||
+          ((variables.fromLabel in variables.newLabels) == (variables.fromLabel in variables.oldLabels) &&
+            (!(variables.fromLabel in variables.newLabels) || variables.newLabels[variables.fromLabel] == variables.oldLabels[variables.fromLabel]) &&
+            (variables.jobAnnotation in variables.newAnnotations) == (variables.jobAnnotation in variables.oldAnnotations) &&
+            (!(variables.jobAnnotation in variables.newAnnotations) || variables.newAnnotations[variables.jobAnnotation] == variables.oldAnnotations[variables.jobAnnotation]))
+      message: "an AgentSchedule's kubeagents.x-k8s.io/migrated-from label and migrated-job-id annotation are fixed when it is created: no update may add, remove or change them"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' || !variables.wasMarked || variables.isOperator || !variables.specChanged
+      message: "only the operator may change the spec of a migrated AgentSchedule (one carrying kubeagents.x-k8s.io/migrated-from or migrated-job-id), spec.suspend excepted"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' || !variables.wasMarked || variables.isOperator ||
+          'system:masters' in request.userInfo.groups ||
+          !('kubeagents.x-k8s.io/run-now' in variables.newAnnotations) ||
+          ('kubeagents.x-k8s.io/run-now' in variables.oldAnnotations &&
+            variables.newAnnotations['kubeagents.x-k8s.io/run-now'] == variables.oldAnnotations['kubeagents.x-k8s.io/run-now'])
+      message: "only the operator or an admin may add or change kubeagents.x-k8s.io/run-now on a migrated AgentSchedule"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-agentschedule-provenance
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-agentschedule-provenance
+  validationActions: ["Deny"]
+{{- end }}
