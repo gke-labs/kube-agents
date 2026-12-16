@@ -129,7 +129,7 @@ def fleet_age(path: Path, now: datetime | None = None) -> FleetAge:
     a list that is half wrong says nothing trustworthy about the oldest."""
     try:
         lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise Unusable(f"the leased fleet's cluster creation times at {path} do not read ({exc})") from exc
     if not lines:
         raise Unusable(f"no seeded cluster creation time was listed for the leased project ({path} is empty)")
@@ -151,7 +151,7 @@ def load_gates(path: Path) -> dict[str, int]:
 
     try:
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise Unusable(f"the fleet fixture catalogue {path} does not read ({exc})") from exc
     entries = doc.get(CATALOG_FIXTURES_KEY) if isinstance(doc, dict) else None
     if not isinstance(entries, list):
@@ -185,8 +185,8 @@ def _check_roles(node: Any, found: set[str]) -> None:
 
 
 def case_roles(task_yaml: Path) -> set[str]:
-    """Every fixture role one case names. Raises ``OSError`` or
-    ``yaml.YAMLError`` on a file that will not read."""
+    """Every fixture role one case names. Raises ``OSError``,
+    ``UnicodeDecodeError`` or ``yaml.YAMLError`` on a file that will not read."""
     import yaml
 
     doc = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
@@ -226,7 +226,7 @@ def mark(tasks: list[Path], gates: dict[str, int], age: FleetAge, project: str, 
         name = task.parent.name
         try:
             roles = case_roles(task)
-        except (OSError, yaml.YAMLError) as exc:
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
             print(f"WARNING: fixture age: {task} does not read ({exc}); {name} is graded as usual", file=sys.stderr)
             continue
         reason = age_reason(roles, gates, age, project)
@@ -265,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.changed_files:
         try:
             changed = {line.strip() for line in Path(args.changed_files).read_text(encoding="utf-8").splitlines() if line.strip()}
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             print(f"Fixture age: the change's file list {args.changed_files} does not read ({exc}); every case is graded as usual.", file=sys.stderr)
             return 0
     deciding = sorted(changed & AGE_DECIDING_PATHS)

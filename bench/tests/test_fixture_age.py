@@ -213,3 +213,41 @@ def test_a_failed_write_takes_back_every_mark_it_made(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         fixture_age.mark([IDLE_POOL, other], fixture_age.load_gates(CATALOG), age(16), PROJECT, out)
     assert not any(out.iterdir())
+
+
+# --- Bytes that are not UTF-8 ------------------------------------------------------
+
+BAD_BYTES = b"\xff\xfe not utf-8\n"
+
+
+def test_a_clock_that_is_not_utf8_is_unusable(tmp_path):
+    path = tmp_path / "fleet-created.txt"
+    path.write_bytes(BAD_BYTES)
+    with pytest.raises(fixture_age.Unusable):
+        fixture_age.fleet_age(path, now=NOW)
+
+
+def test_a_catalogue_that_is_not_utf8_is_unusable(tmp_path):
+    path = tmp_path / "catalog.yaml"
+    path.write_bytes(BAD_BYTES)
+    with pytest.raises(fixture_age.Unusable):
+        fixture_age.load_gates(path)
+
+
+def test_a_case_that_is_not_utf8_is_graded_as_usual_and_the_rest_are_marked(tmp_path):
+    bad = tmp_path / "bad-case" / "task.yaml"
+    bad.parent.mkdir()
+    bad.write_bytes(BAD_BYTES)
+    out = tmp_path / "marks"
+    marked = fixture_age.mark([bad, IDLE_POOL], fixture_age.load_gates(CATALOG), age(16), PROJECT, out)
+    assert sorted(marked) == ["fleet-cost-idle-pool"]
+
+
+def test_a_change_list_that_is_not_utf8_excuses_nothing(tmp_path, capsys):
+    out = tmp_path / "marks"
+    changes = tmp_path / "changed.txt"
+    changes.write_bytes(BAD_BYTES)
+    argv = ["--catalog", str(CATALOG), "--fleet-created", str(created(tmp_path, timedelta(days=16), now=datetime.now(timezone.utc))), "--out-dir", str(out), "--changed-files", str(changes), str(IDLE_POOL)]
+    assert fixture_age.main(argv) == 0
+    assert not out.exists() or not any(out.iterdir())
+    assert "every case is graded as usual" in capsys.readouterr().err
