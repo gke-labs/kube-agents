@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -410,5 +411,215 @@ func TestTheRendererDeletesAWithheldRowBeforeItsOtherWrites(t *testing.T) {
 				t.Fatalf("the withheld row survived a renderer pass where %s", name)
 			}
 		})
+	}
+}
+
+// agentRV is the stored PlatformAgent's resourceVersion and BuiltinSchedules condition.
+func agentRV(t *testing.T, c client.Client, agent *agentv1alpha1.PlatformAgent) (string, *metav1.Condition) {
+	t.Helper()
+	var stored agentv1alpha1.PlatformAgent
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(agent), &stored); err != nil {
+		t.Fatal(err)
+	}
+	return stored.ResourceVersion, meta.FindStatusCondition(stored.Status.Conditions, builtinSchedulesConditionType)
+}
+
+// A delete refused for good settles: after the first pass the PlatformAgent isn't written
+// again (each write would enqueue another pass), the step still asks to look again, and the
+// condition names the row. Once the delete is allowed, the next pass deletes the row and the
+// condition no longer names it.
+func TestARefusedWithdrawalSettlesWithoutLooping(t *testing.T) {
+	refusing := true
+	refusedDelete := func(op string, obj client.Object) error {
+		if refusing && op == "delete" && obj.GetName() == saRoleWatchCanaryName {
+			return apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, obj.GetName(), errors.New("no delete"))
+		}
+		return nil
+	}
+	// No helpers profile: the row is withheld silently, so once it is gone nothing need be said.
+	agent := brokerPodAgent()
+	r, cl := withdrawRig(t, agent, refusedDelete)
+	pass := func(i int) {
+		t.Helper()
+		res, err := reconcileAgent(t, r, agent)
+		if err == nil && (res.RequeueAfter == 0 || res.RequeueAfter > saRoleWatchWithdrawRequeue) {
+			t.Fatalf("pass %d: result %+v, want a requeue within %v", i, res, saRoleWatchWithdrawRequeue)
+		}
+	}
+	pass(0)
+	settled, _ := agentRV(t, cl, agent)
+	for i := 1; i <= 3; i++ {
+		pass(i)
+		if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != saRoleWatchWithdrawRequeue {
+			t.Fatalf("pass %d: the step's requeue %v, want %v", i, d, saRoleWatchWithdrawRequeue)
+		}
+		rv, cond := agentRV(t, cl, agent)
+		if rv != settled {
+			t.Fatalf("pass %d: the PlatformAgent was written again (resourceVersion %s, settled at %s): each write enqueues a pass", i, rv, settled)
+		}
+		if cond == nil || !strings.Contains(cond.Message, saRoleWatchCanaryName) ||
+			(cond.Reason != builtinSchedulesReasonForbidden && cond.Reason != builtinSchedulesReasonWithheld) {
+			t.Fatalf("pass %d: condition %+v, want one naming %s", i, cond, saRoleWatchCanaryName)
+		}
+		if scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName) == nil {
+			t.Fatal("setup: the row went under a refused delete")
+		}
+	}
+	refusing = false
+	if _, err := reconcileAgent(t, r, agent); err != nil {
+		t.Fatal(err)
+	}
+	if scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName) != nil {
+		t.Fatal("the row survived once the delete was allowed")
+	}
+	if _, cond := agentRV(t, cl, agent); cond != nil && strings.Contains(cond.Message, saRoleWatchCanaryName) {
+		t.Fatalf("condition %+v still names the row after it was deleted", cond)
+	}
+}
+
+// The step's guard is the stored reason and the row it names: a condition about another
+// row, or with another reason, is written over; one already naming this row is not.
+func TestTheWithdrawalConditionGuardIsReasonAndRow(t *testing.T) {
+	refusedDelete := func(op string, obj client.Object) error {
+		if op == "delete" && obj.GetName() == saRoleWatchCanaryName {
+			return apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, obj.GetName(), errors.New("no delete"))
+		}
+		return nil
+	}
+	for _, c := range []struct {
+		name   string
+		stored metav1.Condition
+		writes bool
+	}{
+		{"another row withheld", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: "other-canary is not rendered: x"}, true},
+		{"another reason naming the row", metav1.Condition{Reason: builtinSchedulesReasonOverrideUnknown, Message: "override(s) naming no built-in schedule: " + saRoleWatchCanaryName + "x"}, true},
+		{"forbidden naming the row", metav1.Condition{Reason: builtinSchedulesReasonForbidden, Message: "a built-in schedule write was refused: delete " + saRoleWatchCanaryName + " (old text)"}, false},
+		{"withheld naming the row", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchCanaryName + " is withheld (old) but could not be deleted (old)"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			agent := brokerPodAgent()
+			c.stored.Type, c.stored.Status, c.stored.LastTransitionTime = builtinSchedulesConditionType, metav1.ConditionFalse, metav1.Now()
+			agent.Status.Conditions = []metav1.Condition{c.stored}
+			r, cl := withdrawRig(t, agent, refusedDelete)
+			before, _ := agentRV(t, cl, agent)
+			if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != saRoleWatchWithdrawRequeue {
+				t.Fatalf("requeue %v", d)
+			}
+			after, cond := agentRV(t, cl, agent)
+			if wrote := after != before; wrote != c.writes {
+				t.Fatalf("wrote %v, want %v (condition now %+v)", wrote, c.writes, cond)
+			}
+			if c.writes && (cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, "could not be deleted")) {
+				t.Fatalf("condition %+v, want the refused delete", cond)
+			}
+		})
+	}
+}
+
+// With no image repositories (no admission policy) the row is withheld silently, whatever a
+// profile read would say: no row, and no condition, on a 403 or a server error.
+func TestNoImageRepositoriesIsSilentEvenWhenTheProfileReadFails(t *testing.T) {
+	for name, readErr := range map[string]error{
+		"forbidden":    apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentprofiles"}, helpersProfileName, errors.New("denied")),
+		"server error": apierrors.NewInternalError(errors.New("etcd")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			agent := brokerPodAgent()
+			failRead := func(op string, obj client.Object) error {
+				if _, ok := obj.(*agentv1alpha1.AgentProfile); ok && op == "get" && obj.GetName() == helpersProfileName {
+					return readErr
+				}
+				return nil
+			}
+			r, cl := withdrawRig(t, agent, failRead, passingHelpersProfile(agent.Namespace))
+			t.Setenv(helpersImageRepositoriesEnv, "")
+			if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != 0 {
+				t.Fatalf("requeue %v", d)
+			}
+			if scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName) != nil {
+				t.Fatal("the row stayed with no image repositories")
+			}
+			r.BuiltinSchedules = saRoleWatchOnly
+			cond, _, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+			if err != nil || cond != nil {
+				t.Fatalf("err = %v, condition = %+v, want neither", err, cond)
+			}
+			if _, stored := agentRV(t, cl, agent); stored != nil {
+				t.Fatalf("stored condition %+v, want none", stored)
+			}
+		})
+	}
+}
+
+// The step's delete carries the UID it read: a schedule deleted and created again under the
+// name in between is a different object, and stays. The fake client doesn't check a UID
+// precondition, so the interceptor does what the API server does.
+func TestTheWithdrawalDeletesOnlyTheScheduleItRead(t *testing.T) {
+	agent := brokerPodAgent()
+	var uids []types.UID
+	replaceThenDelete := func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+		if obj.GetName() != saRoleWatchCanaryName {
+			return c.Delete(ctx, obj, opts...)
+		}
+		// Someone replaces the schedule after the read.
+		var live agentv1alpha1.AgentSchedule
+		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), &live); err != nil {
+			return err
+		}
+		if err := c.Delete(ctx, &live); err != nil {
+			return err
+		}
+		replacement := ownedSARoleWatchSchedule(t, agent)
+		replacement.UID = "replacement-uid"
+		if err := c.Create(ctx, replacement); err != nil {
+			return err
+		}
+		var del client.DeleteOptions
+		del.ApplyOptions(opts)
+		if del.Preconditions == nil || del.Preconditions.UID == nil {
+			return c.Delete(ctx, replacement)
+		}
+		uids = append(uids, *del.Preconditions.UID)
+		if *del.Preconditions.UID != replacement.UID {
+			return apierrors.NewConflict(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, obj.GetName(), errors.New("UID precondition failed"))
+		}
+		return c.Delete(ctx, replacement)
+	}
+	withHelpersImageRepositories(t)
+	scheme := setupScheme()
+	original := ownedSARoleWatchSchedule(t, agent)
+	original.UID = "original-uid"
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, original, failingHelpersProfile(agent.Namespace)).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(interceptor.Funcs{Delete: replaceThenDelete}).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, BuiltinSchedules: builtinSchedules, OperatorNamespace: agent.Namespace}
+	if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != saRoleWatchWithdrawRequeue {
+		t.Fatalf("requeue %v, want the conflict answered with a requeue", d)
+	}
+	left := scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName)
+	if left == nil || left.UID != "replacement-uid" {
+		t.Fatalf("schedule left %+v, want the replacement untouched", left)
+	}
+	if len(uids) != 1 || uids[0] != "original-uid" {
+		t.Fatalf("delete preconditions %v, want the UID read", uids)
+	}
+
+	// The renderer's withheld delete carries one too.
+	var renderer []types.UID
+	cl2 := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, original.DeepCopy(), failingHelpersProfile(agent.Namespace)).
+		WithInterceptorFuncs(interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			var del client.DeleteOptions
+			del.ApplyOptions(opts)
+			if obj.GetName() == saRoleWatchCanaryName && del.Preconditions != nil && del.Preconditions.UID != nil {
+				renderer = append(renderer, *del.Preconditions.UID)
+			}
+			return c.Delete(ctx, obj, opts...)
+		}}).Build()
+	r2 := &PlatformAgentReconciler{Client: cl2, Scheme: scheme, BuiltinSchedules: saRoleWatchOnly, OperatorNamespace: agent.Namespace}
+	if _, _, err := r2.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	if len(renderer) != 1 || renderer[0] != "original-uid" {
+		t.Fatalf("renderer delete preconditions %v, want the UID read", renderer)
 	}
 }

@@ -201,8 +201,9 @@ func (r *PlatformAgentReconciler) withheldSARoleWatchRows(ctx context.Context, a
 //   - the profile reads. Any other read error, a 403 included, withholds it with the error;
 //   - the operator has the image repositories (helpersImageRepositoriesEnv). Unset, as on an
 //     install without the admission policy (where the broker serves no sa-role-watch
-//     routes either), withholds it silently; set to something the chart wouldn't write
-//     withholds it with the reason;
+//     routes either), withholds it silently, checked before the profile is read so a read
+//     error there says nothing either; set to something the chart wouldn't write withholds
+//     it with the reason;
 //   - the PlatformAgent names a management project. sa_role_watch.py requires it and exits
 //     with an error without one, so a row without it would only fail every hour; withheld
 //     with the reason instead, so the condition says what to set;
@@ -212,6 +213,12 @@ func (r *PlatformAgentReconciler) saRoleWatchVerdict(ctx context.Context, agent 
 		return "it sets the sa-role-watch gate but is not the sa-role-watch row", false
 	}
 	if r.OperatorNamespace == "" || agent.Namespace != r.OperatorNamespace {
+		return "", false
+	}
+	// No image repositories: an install without the admission policy, where the broker
+	// serves no sa-role-watch routes either. Silent, whatever a profile read would say.
+	harnessRepo, personaRepo, set, ok := helpersImageRepositories()
+	if !set {
 		return "", false
 	}
 	name := row.Spec.ProfileRef.Name
@@ -230,11 +237,7 @@ func (r *PlatformAgentReconciler) saRoleWatchVerdict(ctx context.Context, agent 
 	case profile.DeletionTimestamp != nil:
 		return "", false
 	}
-	harnessRepo, personaRepo, set, ok := helpersImageRepositories()
-	switch {
-	case !set:
-		return "", false
-	case !ok:
+	if !ok {
 		return fmt.Sprintf("%s is not the {\"harness\": ..., \"persona\": ...} the chart writes, so there is nothing to check the %s profile's images against", helpersImageRepositoriesEnv, name), false
 	}
 	if row.Spec.Parameters[saRoleWatchManagementProjectParameter] == "" {
@@ -247,7 +250,9 @@ func (r *PlatformAgentReconciler) saRoleWatchVerdict(ctx context.Context, agent 
 }
 
 // saRoleWatchWithdrawRequeue is how soon a pass looks again after withdrawSARoleWatchRow
-// could not finish: a read or delete that failed.
+// could not finish: a read or delete that failed. The retry comes from this requeue alone,
+// never from a status write: the condition is written once per fault (saRoleWatchWithdrawFailed),
+// so a delete refused for good costs one pass a minute, not a loop.
 const saRoleWatchWithdrawRequeue = time.Minute
 
 // withdrawSARoleWatchRow runs first in every PlatformAgent pass, before any stage that can
@@ -288,7 +293,9 @@ func (r *PlatformAgentReconciler) withdrawSARoleWatchRow(ctx context.Context, ag
 		}
 		reason = why
 	}
-	if err := r.Delete(ctx, &sched); err != nil && !apierrors.IsNotFound(err) {
+	// The UID precondition: a schedule deleted and created again under the name since the
+	// read is not this one, and is left for the next pass to judge.
+	if err := r.Delete(ctx, &sched, client.Preconditions{UID: &sched.UID}); err != nil && !apierrors.IsNotFound(err) {
 		if reason == "" {
 			reason = "it may not render here"
 		}
@@ -298,9 +305,13 @@ func (r *PlatformAgentReconciler) withdrawSARoleWatchRow(ctx context.Context, ag
 	return 0
 }
 
-// saRoleWatchWithdrawFailed logs what withdrawSARoleWatchRow could not do, writes it to the
-// BuiltinSchedules condition at once (the pass may stop before the status write at its end),
-// and asks for another look. A failed status write is logged and goes no further.
+// saRoleWatchWithdrawFailed logs what withdrawSARoleWatchRow could not do, and asks for
+// another look. It writes the BuiltinSchedules condition at once, since the pass may stop
+// before the status write at its end, but only when the stored condition doesn't already
+// cover the row (saRoleWatchConditionCovers): the renderer reports the same refused delete
+// as WritesForbidden, and every status write enqueues another pass (the PlatformAgent watch
+// has no generation predicate), so writing over it would loop. A failed status write is
+// logged and goes no further.
 func (r *PlatformAgentReconciler) saRoleWatchWithdrawFailed(ctx context.Context, agent *agentv1alpha1.PlatformAgent, message string) time.Duration {
 	logf.FromContext(ctx).Info("could not withdraw the built-in sa-role-watch schedule; looking again", "message", message)
 	want := &metav1.Condition{
@@ -310,11 +321,23 @@ func (r *PlatformAgentReconciler) saRoleWatchWithdrawFailed(ctx context.Context,
 		Message:            message,
 		ObservedGeneration: agent.Generation,
 	}
-	if !builtinSchedulesConditionCurrent(agent, want) {
+	if !saRoleWatchConditionCovers(agent) {
 		setBuiltinSchedulesCondition(agent, want, metav1.Now())
 		if err := r.Status().Update(ctx, agent); err != nil {
 			logf.FromContext(ctx).Info("could not write the BuiltinSchedules condition", "err", err)
 		}
 	}
 	return saRoleWatchWithdrawRequeue
+}
+
+// saRoleWatchConditionCovers reports a stored BuiltinSchedules condition that already says
+// something is wrong with the sa-role-watch row: reason WritesForbidden or BuiltinWithheld,
+// naming the row. It compares the reason and the name, never the whole message, whose error
+// text can change from one pass to the next.
+func saRoleWatchConditionCovers(agent *agentv1alpha1.PlatformAgent) bool {
+	existing := meta.FindStatusCondition(agent.Status.Conditions, builtinSchedulesConditionType)
+	if existing == nil || (existing.Reason != builtinSchedulesReasonForbidden && existing.Reason != builtinSchedulesReasonWithheld) {
+		return false
+	}
+	return strings.Contains(existing.Message, saRoleWatchCanaryName)
 }

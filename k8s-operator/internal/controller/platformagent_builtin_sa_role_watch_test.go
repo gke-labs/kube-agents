@@ -104,7 +104,7 @@ func TestSARoleWatchCanaryRow(t *testing.T) {
 	agent := saRoleWatchTestAgent()
 	row := saRoleWatchRow(agent)
 	if row.Name != "sa-role-watch-canary" || !row.Canary || !row.SARoleWatchGate || row.StoredReport || row.RunNowOnly {
-		t.Fatalf("row %s canary=%v pinned=%v storedReport=%v runNowOnly=%v, want sa-role-watch-canary, a pinned canary", row.Name, row.Canary, row.SARoleWatchGate, row.StoredReport, row.RunNowOnly)
+		t.Fatalf("row %s canary=%v saRoleWatchGate=%v storedReport=%v runNowOnly=%v, want sa-role-watch-canary, a gated canary", row.Name, row.Canary, row.SARoleWatchGate, row.StoredReport, row.RunNowOnly)
 	}
 	if row.Spec.ProfileRef.Name != "helpers" || row.Spec.Script != "sa-role-watch" || row.Spec.Prompt != "" || row.Spec.Schedule != "25 * * * *" {
 		t.Fatalf("row spec %+v, want the helpers profile's sa-role-watch script at :25 with no prompt", row.Spec)

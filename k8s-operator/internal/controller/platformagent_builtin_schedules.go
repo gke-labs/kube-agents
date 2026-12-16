@@ -595,7 +595,7 @@ func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Cont
 		if !ownedBuiltinSchedule(&sched, agent) || sched.DeletionTimestamp != nil {
 			continue
 		}
-		if err := r.Delete(ctx, &sched); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Delete(ctx, &sched, client.Preconditions{UID: &sched.UID}); err != nil && !apierrors.IsNotFound(err) {
 			if refused("delete", row.Name, err) {
 				continue
 			}
