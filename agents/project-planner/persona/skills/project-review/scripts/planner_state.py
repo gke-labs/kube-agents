@@ -498,7 +498,7 @@ SKIP_RECORD_FILES = frozenset({"index.md", "log.md", "readme.md", "state_of_bein
 # Bounds, so a large knowledge tree can't stall the weekly run. A plan file
 # past them is skipped and counted; a gate item past them is unknown.
 PLAN_FILES_MAX = 100
-RECORD_FILE_MAX_BYTES = 1 << 20
+RECORD_FILE_MAX_BYTES = 4 << 20  # the curator's maxRecordFileBytes
 # Every git read one run makes, and every pull request or issue it reads.
 GIT_CALLS_MAX = 1000
 FORGE_READS_MAX = 50
@@ -1006,6 +1006,20 @@ class Evidence:
     def __init__(self, managed: dict[str, str], forge: Forge, deadline: float):
         self.managed, self.forge, self.deadline = managed, forge, deadline
         self._states: dict[tuple[str, str], str | None] = {}
+        self.git: Git | None = None
+        self._records: RecordSet | None = None
+
+    def records(self) -> RecordSet:
+        """The indexed decisions and lessons, read once a run and only when a record-active item asks."""
+        if self._records is None:
+            try:
+                self._records = record_set(self.git) if self.git is not None else None
+            except TooMany as exc:
+                _log(f"{exc}; record-active items are unknown")
+            if self._records is None:
+                self._records = RecordSet()
+                self._records.unknown = True
+        return self._records
 
     def state(self, kind: str, ref: str, repo: str) -> str | None:
         if (kind, ref) not in self._states:
@@ -1024,7 +1038,9 @@ class Evidence:
         """One gate item's result and the ref the digest names it by."""
         kind = _plain(item.get("kind"))
         ref = _plain(item.get("cites") if kind == GATE_QUIET_FOR else item.get("ref"))
-        # Not read here yet: the records and history they need come in their own change.
+        if kind == GATE_RECORD_ACTIVE:
+            return self.records().active(ref), ref
+        # quiet-for is not read here yet: the history it needs comes in its own change.
         repo = self.managed.get(ref.partition("#")[0].lower())
         if kind not in (GATE_PR_MERGED, GATE_ISSUE_CLOSED) or repo is None:
             return GATE_UNKNOWN, ref
@@ -1048,6 +1064,255 @@ def plan_line(plan_id: str, result: dict) -> str:
     return head + "unknown: " + refs + " can't be read here."
 
 
+# --- the project records the curator indexes (record-active) -------------------------
+#
+# The curator indexes a project repository from a broker snapshot (curator.go indexProjectRepo):
+# links and files past 4 MiB dropped, only the paths isAllowedVerifiedArchivePath admits, then
+# LoadRecords and the external doc folders, each record checked by ValidateRecord and, as a project
+# record, SourcesRefusal (projectRecords). tests/data/project_record_set.json holds this reading
+# and the curator's to the same rows.
+
+# types.go externalDocDirs, in its order.
+EXTERNAL_DOC_DIRS = (
+    "knowledge/runbook", "knowledge/runbooks", "knowledge/cluster-blueprint", "knowledge/cluster-blueprints",
+    "knowledge/blueprints", "knowledge/tenancy-model", "knowledge/tenancy-models", "knowledge/tenancy",
+    "knowledge/metric-definition", "knowledge/metric-definitions", "knowledge/metrics", "knowledge/escalation",
+    "knowledge/escalations", "knowledge/observation", "knowledge/observations", "docs/adr", "docs/adrs",
+    "docs/decisions", "docs/rfcs", "docs/runbooks", "docs/playbooks", "adr", "decisions", "rfcs", "runbooks",
+    "playbooks",
+)
+RECORD_ID_IN_TEXT_RE = re.compile(r"(?:DEC|LES)-[0-9]{4}-[0-9]{3,}")
+RECORD_STATUSES = ("proposed", "active", "rejected", "superseded", "retired")
+# Below the snapshot's 32 MiB, with room for what else it carries: past it, nothing is certain.
+RECORD_BYTES_MAX = 24 << 20
+# RecordMeta's text fields, which a value of another type fails to decode, dropping the file.
+_RECORD_TEXT_KEYS = ("type", "id", "title", "status", "date", "repo", "role", "superseded_by")
+
+
+def snapshot_admits(path: str) -> bool:
+    """isAllowedVerifiedArchivePath for a record file: under knowledge/, or a .md under an external doc folder."""
+    if any(seg in ("..", ".git") for seg in path.split("/")):
+        return False
+    if path.startswith("knowledge/"):
+        return True
+    return path.lower().endswith(".md") and any(path.startswith(d + "/") for d in EXTERNAL_DOC_DIRS)
+
+
+class RecordSet:
+    """Each indexed record id's statuses (a duplicated id keeps every copy), the ids a file the review
+    couldn't settle may carry, and whether nothing at all can be told."""
+
+    def __init__(self):
+        self.statuses: dict[str, list[str]] = {}
+        self.uncertain: set[str] = set()
+        self.unknown = False
+
+    def unsure(self, text: str | None) -> None:
+        """A file the review can't read as the curator does: the ids it names are uncertain, and if it
+        could spell one some other way (an escape, a tag), every id is."""
+        head = None if text is None else text.split("\n---", 1)[0]
+        if head is None or "\\" in head or "!" in head:
+            self.unknown = True
+            return
+        self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall(head))
+
+    def active(self, ref: str) -> str:
+        """record-active for ref: met while every copy is active, not met while none is or there's none."""
+        if self.unknown or ref in self.uncertain:
+            return GATE_UNKNOWN
+        found = self.statuses.get(ref, [])
+        if found and all(status == "active" for status in found):
+            return GATE_MET
+        if any(status == "active" for status in found):
+            return GATE_UNKNOWN  # the curator keeps one copy, and which one isn't fixed
+        return GATE_NOT_MET
+
+
+def _record_text_problem(meta: dict) -> str:
+    """Why the curator's decode would drop this frontmatter, or "": a text field that isn't text, or a
+    nested field of a type its struct doesn't take. "?" when the review can't tell."""
+    for key in _RECORD_TEXT_KEYS:
+        if isinstance(meta.get(key), (list, dict)):
+            return "type"  # a scalar decodes as its text (sigs.k8s.io/yaml reads the target type), a list or mapping doesn't
+    if meta.get("untrusted") is not None and not isinstance(meta.get("untrusted"), bool):
+        return "type"
+    for key, fields in (("scope", ("paths", "resources", "clusters", "checks")), ("evidence", None), ("guard", None)):
+        value = meta.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, dict):
+            return "type"
+        for name, item in value.items():
+            if key == "scope" and name in fields and item is not None and not (isinstance(item, list) and not any(isinstance(v, (list, dict)) for v in item)):
+                return "type"
+            if key != "scope" and not (item is None or isinstance(item, str)) and not (key == "guard" and name == "expect"):
+                return "?"
+    if meta.get("supersedes") is not None and not (isinstance(meta["supersedes"], list) and not any(isinstance(v, (list, dict)) for v in meta["supersedes"])):
+        return "type"
+    if meta.get("declares") is not None and not isinstance(meta["declares"], list):
+        return "type"
+    return ""
+
+
+def _go_has_text(value: Any, trim: bool = True) -> bool:
+    """Whether a string field the curator decodes value into is non-empty: a number, bool or date
+    becomes its text, which never is."""
+    if value is None:
+        return False
+    if not isinstance(value, str):
+        return True
+    return bool(_go_trim(value) if trim else value)
+
+
+def record_problems(meta: dict) -> list[str]:
+    """ValidateRecord for a decision or lesson as a project record (types.go), the source check included.
+    "?" means a check the review doesn't mirror."""
+    errs = []
+    raw_status = meta.get("status")
+    status = "active" if raw_status in (None, "") else raw_status
+    if meta.get("type") not in ("decision", "lesson"):
+        errs.append("type")
+    if not (isinstance(meta.get("id"), str) and RECORD_ID_RE.fullmatch(meta["id"])):
+        errs.append("id")
+    if status not in RECORD_STATUSES:
+        errs.append("status")
+    if not _go_has_text(meta.get("title")):
+        errs.append("title")
+    scope = meta.get("scope") or {}
+    if not any(scope.get(k) for k in ("paths", "resources", "checks")):
+        errs.append("scope")
+    guard = meta.get("guard") or {}
+    if guard.get("severity") not in (None, "", "block", "warn", "info"):
+        errs.append("guard")
+    if guard.get("expect") is not None:
+        errs.append("?")
+    if meta.get("type") == "lesson" and status == "active" and not (meta.get("evidence") or {}).get("pull_request"):
+        errs.append("evidence")
+    if status == "superseded" and not _go_has_text(meta.get("superseded_by"), trim=False):
+        errs.append("superseded_by")
+    sources = meta.get("sources")
+    sources = [] if sources is None else sources if isinstance(sources, list) else [sources]
+    if not sources or any(source_refusal(src, None) for src in sources):
+        errs.append("sources")
+    return errs
+
+
+# reExternalDocID, the id a doc's file name gives it when its frontmatter gives none.
+_EXTERNAL_DOC_ID_RE = re.compile(r"(?i)\b(DEC-[0-9]{4}-[0-9]{3,}|LES-[0-9]{4}-[0-9]{3,}|ADR-[0-9]{1,5}|RFC-[0-9]{1,5}|RUN-[0-9]{1,5}"
+                                 r"|BP-[0-9]{1,5}|TEN-[0-9]{1,5}|MET-[0-9]{1,5}|ESC-[0-9]{1,5}|OBS-[0-9]{1,5})\b", re.ASCII)
+_SAFE_DOC_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,80}")
+
+
+def _external_doc_claim(meta: dict | None, path: str) -> str:
+    """The id parseExternalDocRecord gives a doc that isn't a full record: its frontmatter's, else
+    the decision or lesson id in its file name."""
+    if meta and isinstance(meta.get("id"), str) and _SAFE_DOC_ID_RE.fullmatch(meta["id"].strip()):
+        return meta["id"].strip()
+    found = _EXTERNAL_DOC_ID_RE.search(path.rsplit("/", 1)[-1].rsplit(".", 1)[0])
+    return found.group(1).upper() if found else ""
+
+
+def record_set(git: Git) -> RecordSet:
+    """The decisions and lessons the curator indexes from this revision, by id."""
+    found = RecordSet()
+    roots, uncertain = record_roots(git)
+    if uncertain:
+        found.unknown = True
+        return found
+    dirs: list[str] = []
+    for root in roots:
+        base = strip_knowledge_leaf(root)
+        for d in (root, base, *(f"{base}/{leaf}" for leaf in ("decision", "lesson", "decisions", "lessons"))):
+            d = d.strip("/")
+            if d and d not in dirs:
+                dirs.append(d)
+    loaded_ids: set[str] = set()
+    total = 0
+
+    def read_dir(folder: str, external: bool) -> list[tuple[str, str]]:
+        nonlocal total
+        linked = linked_on_the_way(git, folder)
+        if linked is None:
+            found.unknown = True
+            return []
+        if linked or git.entry(folder) == ("", None):
+            return []  # a link is dropped from the snapshot, as a missing folder holds nothing
+        listed = git.files(folder)
+        if listed is None:
+            found.unknown = True
+            return []
+        out = []
+        for path, size in sorted(listed[0]):
+            name = path.rsplit("/", 1)[-1].lower()
+            if not name.endswith(".md") or name in SKIP_RECORD_FILES or not snapshot_admits(path):
+                continue
+            if external and (name == "template.md" or name.startswith("0000-")):
+                continue
+            if size > RECORD_FILE_MAX_BYTES:
+                continue  # the snapshot drops it
+            total += size
+            if total > RECORD_BYTES_MAX:
+                found.unknown = True
+                return []
+            text = git.read(path)
+            if text is None:
+                found.unknown = True
+                return []
+            out.append((path, text))
+        return out
+
+    def index(meta: dict) -> None:
+        status = "active" if meta.get("status") in (None, "") else meta["status"]
+        found.statuses.setdefault(meta["id"], []).append(status)
+
+    for folder in dirs:
+        for _, text in read_dir(folder, False):
+            meta = record_meta(text)
+            if meta == NO_FRONTMATTER:
+                continue  # ParseRecord refuses it
+            if not isinstance(meta, dict):
+                found.unsure(text)
+                continue
+            problem = _record_text_problem(meta)
+            if problem == "type":
+                continue  # the curator's decode fails, and LoadRecords skips the file
+            if isinstance(meta.get("id"), str):
+                loaded_ids.add(meta["id"])
+            errs = record_problems(meta) if not problem else ["?"]
+            if "?" in errs:
+                found.unsure(text)
+            elif not errs:
+                index(meta)
+    # loadExternalDocRecordsFromRoots: a doc that reads as a full record keeps its id, and is skipped
+    # when an earlier record or doc has it; any other doc takes an id from its frontmatter or file
+    # name and is never indexed (it has no sources), but it still holds that id against later docs.
+    for folder in EXTERNAL_DOC_DIRS:
+        for path, text in read_dir(folder, True):
+            meta = record_meta(text)
+            if meta == UNREADABLE or (isinstance(meta, dict) and _record_text_problem(meta) == "?"):
+                found.unsure(text)
+                continue
+            full = isinstance(meta, dict) and not _record_text_problem(meta)
+            errs = record_problems(meta) if full else ["not a record"]
+            if "?" in errs:
+                found.unsure(text)
+                continue
+            project = full and isinstance(meta.get("role"), str) and meta["role"] == "project"
+            if full and not [e for e in errs if e != "sources" or project]:
+                if meta["id"] in loaded_ids:
+                    continue
+                loaded_ids.add(meta["id"])
+                if not errs:
+                    index(meta)
+                continue
+            claimed = _external_doc_claim(meta if isinstance(meta, dict) else None, path)
+            if claimed and isinstance(meta, dict) and meta.get("id") is not None and not isinstance(meta["id"], str):
+                found.uncertain.add(claimed)  # the curator claims the id's text, which the review doesn't spell
+            if claimed:
+                loaded_ids.add(claimed)  # a frontmatter id already held is skipped, which holds it all the same
+    return found
+
+
 def plan_results(repo: Path | None, managed: list[str], forge: Forge, rev: str = "HEAD", git_for=Git) -> dict:
     """Each active, valid plan's open phase and gate result, by plan id. No project repository: no plans."""
     if repo is None or not repo.is_dir():
@@ -1056,6 +1321,7 @@ def plan_results(repo: Path | None, managed: list[str], forge: Forge, rev: str =
     evidence = Evidence(managed_names(managed), forge, deadline)
     try:
         git = git_for(repo, rev, deadline)
+        evidence.git = git
         paths, left_out = plan_files(git)
     except TooMany as exc:
         _log(f"{exc}; no plan was read")

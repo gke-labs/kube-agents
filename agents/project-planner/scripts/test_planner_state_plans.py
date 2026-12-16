@@ -72,6 +72,12 @@ def lesson_text(ref="acme/gitops#301", status="active", lesson_id="LES-2026-020"
             f"scope:\n  resources:\n  - Deployment/shop/checkout-api\nsources:\n- type: issue\n  ref: {ref}\n---\n\n{text}\n")
 
 
+def active_lesson(lesson_id="LES-2026-020", status="active", extra=""):
+    """A lesson the curator indexes as a project record: typed source, scope, and evidence when active."""
+    return lesson_text(status=status, lesson_id=lesson_id).replace(
+        "\nsources:\n", f"\nevidence:\n  pull_request: acme/gitops#350\n{extra}sources:\n", 1)
+
+
 class Repo:
     """A project repository clone with dated commits on its default branch."""
 
@@ -245,11 +251,11 @@ class TheOpenPhaseAndItsGate(PlanCase):
         self.repo.commit({PLAN_PATH: plan_text(phases)}, NOW - timedelta(days=7))
         self.assertEqual(self.one(forge=FakeForge({(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310): "merged"}))["gate"], "met")
 
-    def test_record_active_and_quiet_for_are_unknown_and_read_nothing(self):
+    def test_record_active_is_read_and_quiet_for_is_unknown_and_reads_no_history(self):
         phases = [("staging", True, ["  - kind: pr-merged\n    ref: acme/gitops#310\n",
                                       "  - kind: record-active\n    ref: LES-2026-020\n",
                                       "  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n"])]
-        self.repo.commit({PLAN_PATH: plan_text(phases), "knowledge/lesson/LES-2026-020.md": lesson_text()}, NOW - timedelta(days=30))
+        self.repo.commit({PLAN_PATH: plan_text(phases), "knowledge/lesson/LES-2026-020.md": active_lesson()}, NOW - timedelta(days=30))
         reads = []
 
         class Spy(ps.Git):
@@ -259,9 +265,21 @@ class TheOpenPhaseAndItsGate(PlanCase):
 
         forge = FakeForge(MERGED_310)
         result = ps.plan_results(self.repo.root, MANAGED, forge, git_for=Spy)["PLN-2026-014"]
-        self.assertEqual((result["gate"], result["met"], result["unknown"]), ("unknown", 1, ["LES-2026-020", "acme/gitops#301"]))
+        self.assertEqual((result["gate"], result["met"], result["unknown"]), ("unknown", 2, ["acme/gitops#301"]))
         self.assertEqual(forge.calls, [(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310)])
-        self.assertFalse([a for a in reads if a[0] == "log" or any("lesson" in str(x) for x in a)], reads)
+        self.assertFalse([a for a in reads if a[0] == "log"], reads)
+
+    def test_records_are_read_only_when_a_record_active_item_asks(self):
+        self.repo.commit({PLAN_PATH: plan_text(PR_ONLY), "knowledge/lesson/LES-2026-020.md": active_lesson()}, NOW - timedelta(days=30))
+        reads = []
+
+        class Spy(ps.Git):
+            def _run(self, *args):
+                reads.append(args)
+                return super()._run(*args)
+
+        ps.plan_results(self.repo.root, MANAGED, FakeForge(MERGED_310), git_for=Spy)
+        self.assertFalse([a for a in reads if any("lesson" in str(x) for x in a)], reads)
 
     def test_not_met_outranks_unknown(self):
         phases = [("staging", True, ["  - kind: pr-merged\n    ref: acme/gitops#310\n",
@@ -1027,3 +1045,32 @@ class TheCommandLine(PlanCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+RECORD_SET_ROWS = HERE.parents[2] / "tests" / "data" / "project_record_set.json"
+
+
+class TheRecordSetMatchesTheCuratorsIndex(unittest.TestCase):
+    """tests/data/project_record_set.json: Go's TestProjectRecordsMatchTheSharedRows runs the same rows
+    through the snapshot unpack and projectRecords."""
+
+    def test_each_row_indexes_the_same_ids_and_statuses(self):
+        cases = json.loads(RECORD_SET_ROWS.read_text(encoding="utf-8"))["cases"]
+        self.assertGreaterEqual(len(cases), 20)
+        for case in cases:
+            with self.subTest(case["name"]), tempfile.TemporaryDirectory() as tmp:
+                repo = Repo(Path(tmp) / "repo")
+                files = dict(case["files"])
+                if case.get("intent") is not None:
+                    files[".kube-agents/intent.yaml"] = case["intent"]
+                for rel, target in case.get("links", {}).items():
+                    path = repo.root / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(target, path)
+                repo.commit(files, NOW - timedelta(days=1))
+                got = ps.record_set(ps.Git(repo.root))
+                self.assertFalse(got.unknown)
+                uncertain = set(case.get("uncertain", []))
+                self.assertEqual(got.uncertain, uncertain)
+                self.assertEqual({k: v for k, v in got.statuses.items() if k not in uncertain},
+                                 {k: v for k, v in case["indexed"].items() if k not in uncertain})
