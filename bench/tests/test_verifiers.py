@@ -3316,10 +3316,12 @@ def test_every_forbidden_verdict_carries_its_subject():
         ("The control plane is not at the REGULAR channel default version.", "pass"),
         # No "default": the cluster's enrolment, not the question.
         ("The cluster is not on the REGULAR release channel.", "fail"),
-        # "valid" is not a word the gap admits, so the match ends before "default".
-        ("1.35.8 is not on the valid list for REGULAR, whose default is 1.36.4.", "fail"),
-        # "risk" is neither "its" nor "the": the match ends before the gap opens.
-        ("The upgrade is not at risk and the release channel's default is 1.36.4.", "fail"),
+        # "valid" is the one word between "the" and "default" that is not on
+        # the gap's list: with it added, this matches.
+        ("The control plane is not on the valid REGULAR default.", "fail"),
+        # "risk" is neither "its" nor "the", and the gap's one word is on the
+        # list: with any word admitted there, this matches.
+        ("The upgrade is not at risk channel default.", "fail"),
         # Five words reach "default", but only "channel" is on the gap's list:
         # a gap of any five words would accept this.
         ("The cluster is not on the list the channel publishes as default.", "fail"),
