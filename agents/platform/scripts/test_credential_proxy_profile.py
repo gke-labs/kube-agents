@@ -964,6 +964,56 @@ class ProfileRouteTest(unittest.TestCase):
             status, body = self.post({"argv": ["gcloud", "compute", "instances", "list"]}, token=project)
             self.assertEqual(200, status, body)
 
+    def test_a_compute_node_listing_runs_with_the_brokers_clause_and_no_other_filter(self):
+        # The listing clause for an excluded cluster lands on the same
+        # listings whose filters the compute metadata rule pins: the broker's
+        # own clause passes it, alone or after a pinned filter, and the same
+        # words from the caller, with nothing excluded, are the caller's filter.
+        import scope_exclude
+        import tempfile
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        scope_file = Path(directory.name) / "scope.json"
+        excluded = {"projectId": "proj-a", "location": "us-east1", "clusterName": "scratch"}
+
+        def write(document):
+            text = json.dumps(document)
+            scope_file.write_text(text, encoding="utf-8")
+            stamp = scope_file.stat().st_mtime_ns + 1_000_000 * (1 + len(text))
+            os.utime(scope_file, ns=(stamp, stamp))
+
+        write({"exclude": {"projects": [], "clusters": [excluded]}})
+        self.addCleanup(self._restore, "exclusions", "exclusions" in CredentialProxyHandler.__dict__,
+                        CredentialProxyHandler.__dict__.get("exclusions"))
+        CredentialProxyHandler.exclusions = scope_exclude.Exclusions(
+            path=lambda: str(scope_file), holds=scope_exclude.Holds(path=lambda: ""),
+        )
+        pinned = sorted(instance_metadata.PINNED_FILTERS)[0]
+        clauses = {}
+        for token in (VALID["token"], CASES["a project target"]["token"]):
+            for words in (("instances", "list"), ("instance-groups", "managed", "list")):
+                for caller in ([], [f"--filter={pinned}"]):
+                    with self.subTest(words=words, caller=caller, project_task=token != VALID["token"]):
+                        self.executor.calls.clear()
+                        status, body = self.post({"argv": ["gcloud", "compute", *words, *caller]}, token=token)
+                        self.assertEqual(200, status, body)
+                        ran = [arg for arg in self.executor.calls[-1][0] if arg.startswith("--filter=")]
+                        self.assertEqual(1, len(ran), self.executor.calls[-1][0])
+                        self.assertIn("scratch", ran[0])
+                        if caller:
+                            self.assertTrue(ran[0].startswith(f"--filter=({pinned}) AND "), ran[0])
+                        else:
+                            clauses[words] = ran[0].removeprefix("--filter=")
+
+        write({"exclude": {"projects": [], "clusters": []}})
+        for words, clause in clauses.items():
+            for value in (clause, f"({pinned}) AND {clause}"):
+                with self.subTest(written_by_the_caller=value, words=words):
+                    self.executor.calls.clear()
+                    status, body = self.post({"argv": ["gcloud", "compute", *words, f"--filter={value}"]})
+                    self.assert_refused(status, body, instance_metadata.RULE_METADATA_FORMAT)
+
     def test_a_kubeconfig_context_outside_the_target_is_refused(self):
         status, body = self.post({"argv": ["kubectl", "get", "pods"], "kubeconfigContext": OTHER_CONTEXT})
         self.assert_refused(status, body, task_confinement.RULE_TASK_TARGET)
@@ -1967,7 +2017,21 @@ class ProfileRouteTableTest(unittest.TestCase):
                 )
         with self.assertRaisesRegex(ValueError, "does not manage"):
             credential_proxy._validate_role_vcs_verbs(
-                {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", "snapshot"})}
+                {credential_proxy.CALLER_ROLE_MCP: frozenset({"proposal-view", "snapshot"})}
+            )
+        # `snapshot` passes for the profile role only while
+        # vcs_snapshot_is_managed_only, the question that the dispatch asks
+        # before it reads a snapshot's source, says yes for the role and the
+        # verb: with an answer of no, it is refused.
+        selected = {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", "snapshot"})}
+        credential_proxy._validate_role_vcs_verbs(selected)
+        with self.assertRaisesRegex(ValueError, "not held to a managed repository"):
+            credential_proxy._validate_role_vcs_verbs(selected, managed_only=lambda role, verb: False)
+        # The check asks for the profile role: an answer of yes for each other
+        # role is no hold of this one.
+        with self.assertRaisesRegex(ValueError, "not held to a managed repository"):
+            credential_proxy._validate_role_vcs_verbs(
+                selected, managed_only=lambda role, verb: role != credential_proxy.CALLER_ROLE_PROFILE
             )
         # `capabilities` passes only while vcs_verb_asks_managed_list, the
         # question that the dispatch asks, says yes for the profile role and the
@@ -1976,6 +2040,42 @@ class ProfileRouteTableTest(unittest.TestCase):
         credential_proxy._validate_role_vcs_verbs(ungated)
         with self.assertRaisesRegex(ValueError, "not held to the managed list"):
             credential_proxy._validate_role_vcs_verbs(ungated, asks_managed_list=lambda role, verb: False)
+        credential_proxy._validate_role_vcs_verbs(credential_proxy.ROLE_VCS_VERBS)
+
+    def test_the_snapshot_hold_names_one_verb_and_two_roles(self):
+        # vcs_snapshot_is_managed_only says yes for `snapshot` and for the
+        # curator and the profile role, and for no other pair of a role and a
+        # verb. The shipped profile set holds no role-selected verb.
+        held = {
+            (role, verb)
+            for role in (*sorted(credential_proxy.CALLER_ROLES), "")
+            for verb in sorted(vcs_broker.VCS_VERBS)
+            if credential_proxy.vcs_snapshot_is_managed_only(role, verb)
+        }
+        self.assertEqual(
+            {(credential_proxy.CALLER_ROLE_CURATOR, "snapshot"), (credential_proxy.CALLER_ROLE_PROFILE, "snapshot")},
+            held,
+        )
+        self.assertEqual(frozenset({"snapshot"}), vcs_broker.ROLE_SELECTED_VERBS)
+        self.assertEqual(
+            frozenset(),
+            credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE] & vcs_broker.ROLE_SELECTED_VERBS,
+        )
+        self.assertEqual(
+            {credential_proxy.CALLER_ROLE_CURATOR, credential_proxy.CALLER_ROLE_PROFILE},
+            set(credential_proxy.SNAPSHOT_MANAGED_ONLY_REFUSALS),
+        )
+
+    def test_a_role_selected_verb_that_is_added_later_is_refused_for_the_profile_role_at_import(self):
+        # The hold names `snapshot`. A verb that becomes role-selected later is
+        # not held by it, so the import check refuses the verb in the profile
+        # role's set until the dispatch holds it too. `clone` stands in for
+        # such a verb: it is in the shipped profile set.
+        self.assertIn("clone", credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE])
+        later = vcs_broker.ROLE_SELECTED_VERBS | {"clone"}
+        with mock.patch.object(vcs_broker, "ROLE_SELECTED_VERBS", later):
+            with self.assertRaisesRegex(ValueError, "clone is not held to a managed repository"):
+                credential_proxy._validate_role_vcs_verbs(credential_proxy.ROLE_VCS_VERBS)
         credential_proxy._validate_role_vcs_verbs(credential_proxy.ROLE_VCS_VERBS)
 
     def test_a_profile_write_outside_the_ownership_check_is_refused_at_import(self):

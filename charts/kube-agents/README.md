@@ -1977,8 +1977,8 @@ generic cluster agent: one profile for every cluster in scope, with the
 target named per task by the `project`, `cluster` and `location` parameters.
 Its persona is the `persona-cluster` image, built from `agents/cluster/persona`,
 and its harness is `a2a-worker`. `profiles.cluster.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
-control its spec. The parameters are fixed, in the persona's order, because
-the design has the worker refuse a task when they differ from the persona's.
+control its spec. The parameters are fixed to the persona's own, in its order.
+Nothing compares the two lists at run time, so the chart holds them equal.
 Enabled, it gets its ServiceAccounts, bus identity and agent card, and the
 profile dispatcher, on by default, runs its warm worker pool and its
 unattended Jobs. A cluster that needs its own
@@ -2078,9 +2078,8 @@ profiles:
 repository is refused), and is used as written: `global.imageRegistry` does not rewrite it, since a mirror
 holds the chart's images and not yours. `harness.image` is the chart's worker,
 as `{repository, tag}`, and follows the mirror and the chart's tag.
-`parameters` repeats the list the persona image declares, in its order. The
-design has the worker refuse a task when the profile's list and the persona's
-differ; nothing checks a custom profile's list for you.
+`parameters` repeats the list the persona image declares, in its order.
+Nothing compares the profile's list with the persona's, so keep them the same.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
 `tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `platform` or `session`. An entry takes no

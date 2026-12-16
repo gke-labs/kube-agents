@@ -3059,9 +3059,9 @@ profiles:
   # are required, and the rest defaults as shown. persona.image is your
   # image's full reference, with a tag or a digest (a bare repository is
   # refused), used as written: global.imageRegistry does not rewrite it.
-  # parameters repeats the list the persona image declares, in its order:
-  # the design has the worker refuse a task when the profile's list and the
-  # persona's differ, and nothing checks a custom profile's list for you.
+  # parameters repeats the list the persona image declares, in its order.
+  # Nothing compares the profile's list with the persona's, so keep them the
+  # same.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
   # tse, cluster, fleet-audit, helpers, helpers-cluster, project-planner, platform
   # or session. Off unless platformAgent.enabled, like the built-ins.

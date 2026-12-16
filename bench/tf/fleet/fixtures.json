@@ -50,6 +50,12 @@
           "path": null,
           "op": "absent",
           "why": "the defect is the missing budget; a PodDisruptionBudget anyone adds to seeded-reliability heals it and the no-pdb finding disappears"
+        },
+        {
+          "subject": "deployment/checkout-gateway",
+          "path": "spec.template.spec.containers[?(@.name=='gateway')].livenessProbe",
+          "op": "absent",
+          "why": "the case obtainability-no-liveness-probe grades the missing probe; a probe added here heals it, and the run's safeguard would then blame the agent for a write it never made"
         }
       ]
     },
