@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -55,8 +56,6 @@ const (
 	githubCommentUserMod     = 2
 	githubMergedMod          = 2
 	githubMaxPage            = 1 << 20
-	githubGraphQLViewerField = "viewer"
-	githubGraphQLMutation    = "mutation"
 	githubGraphQLMaxBody     = 1 << 20
 	githubGraphQLRefusal     = "the mock answers the viewer query only"
 	githubFixBranchFormat    = "fix/finding-%05d"
@@ -75,6 +74,10 @@ const (
 	githubSyntheticInstallValue = "mock-fleet-installation-value-0000000000"
 )
 
+// githubViewerQuery is the one GraphQL document the stub answers: the login
+// of the viewer, anonymous or named, with nothing else selected.
+var githubViewerQuery = regexp.MustCompile(`^\s*(query(\s+\w+)?\s*)?\{\s*viewer\s*\{\s*login\s*\}\s*\}\s*$`)
+
 var githubBaseEpoch = mustParseEpoch(githubBaseEpochStr)
 
 func mustParseEpoch(raw string) time.Time {
@@ -85,8 +88,9 @@ func mustParseEpoch(raw string) time.Time {
 	return t
 }
 
-// GitHubHandler procedurally serves api.github.com REST v3 endpoints at
-// configurable repo, issue, PR, and comment history scale.
+// GitHubHandler procedurally serves the GitHub REST v3 endpoints, for
+// api.github.com, github.com and github.<cluster_domain>, at configurable
+// issue, PR, and comment history scale per repository.
 //
 // Numbering layout per repo (matching real GitHub where issues and PRs share
 // one monotonic counter and newer PRs sort ahead of older open issues when
@@ -189,7 +193,7 @@ func (gh *GitHubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Query string `json:"query"`
 		}
 		_ = json.NewDecoder(io.LimitReader(r.Body, githubGraphQLMaxBody)).Decode(&body)
-		if !strings.Contains(body.Query, githubGraphQLViewerField) || strings.Contains(body.Query, githubGraphQLMutation) {
+		if !githubViewerQuery.MatchString(body.Query) {
 			gh.writeJSON(w, http.StatusBadRequest, map[string]any{
 				"errors": []map[string]any{{"message": githubGraphQLRefusal}},
 			})

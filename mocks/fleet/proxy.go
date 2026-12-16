@@ -125,7 +125,7 @@ func (l *tunnelListener) Close() error {
 func (l *tunnelListener) Addr() net.Addr { return l.addr }
 
 // EgressProxy intercepts HTTPS CONNECT and HTTP proxy calls, routes known
-// GCP, GitHub, and *.mock-fleet.internal hosts to in-process handlers, and
+// GCP, GitHub, and cluster (c-NNNN.<cluster_domain>) hosts to in-process handlers, and
 // fails closed with HTTP 502 on any unmocked external host.
 type EgressProxy struct {
 	store  *ConfigStore
@@ -226,7 +226,7 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The leaf is minted before the tunnel is promised, so a CA that can no
-	// longer sign (it lives for caValidity) answers 502 and not a 200
+	// longer sign (it lives for caValidityDuration) answers 502 and not a 200
 	// followed by a bare close.
 	leafCert, err := p.ca.LeafCert(host)
 	if err != nil {
@@ -359,7 +359,8 @@ func (p *EgressProxy) dispatchHost(host string, w http.ResponseWriter, r *http.R
 }
 
 // AdminHandler serves runtime profile mutation, fault triggers, CA retrieval,
-// GCE metadata, healthz, and Prometheus metrics on the internal admin port (:8090).
+// GCE metadata, healthz, and Prometheus metrics on the internal admin port
+// (-admin-addr, :8090 by default).
 func (p *EgressProxy) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(healthzPath, func(w http.ResponseWriter, _ *http.Request) {
@@ -422,8 +423,11 @@ func (p *EgressProxy) AdminHandler() http.Handler {
 		var reqBody struct {
 			PerCluster int `json:"per_cluster"`
 		}
-		if r.Body != nil {
-			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		// An empty body means one event per cluster. A body that does not
+		// decode is refused: a typo would otherwise inject the wrong load.
+		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil && !errors.Is(err, io.EOF) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
 		if reqBody.PerCluster > 0 {
 			perCluster = reqBody.PerCluster

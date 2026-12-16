@@ -496,6 +496,20 @@ func (g *GCPHandler) buildNodePools(cfg FleetConfig, project, location, cluster 
 
 func (g *GCPHandler) ServePubSub(w http.ResponseWriter, r *http.Request) {
 	cfg := g.store.Get()
+	// The stub models a subscriber: pull, acknowledge and modifyAckDeadline,
+	// which the API takes as POST, and the read of a subscription. Any other
+	// method on those, and any other write (publish, create, delete), is
+	// refused, as the other Google Cloud stubs refuse a write.
+	isAction := strings.HasSuffix(r.URL.Path, pubsubAckSuffix) ||
+		strings.HasSuffix(r.URL.Path, pubsubModifyAckSuffix) ||
+		strings.HasSuffix(r.URL.Path, pubsubPullSuffix)
+	if isAction && r.Method != http.MethodPost {
+		http.Error(w, methodNotAllowedMessage, http.StatusMethodNotAllowed)
+		return
+	}
+	if !isAction && refuseWrite(w, r) {
+		return
+	}
 	if strings.HasSuffix(r.URL.Path, pubsubAckSuffix) {
 		g.pubsubAckCalls.Add(1)
 		g.writeJSON(w, http.StatusOK, map[string]any{})
@@ -670,7 +684,13 @@ func (g *GCPHandler) ServeObservability(w http.ResponseWriter, r *http.Request) 
 	g.writeJSON(w, http.StatusOK, map[string]any{"entries": []any{}})
 }
 
-func (g *GCPHandler) ServeTokenEndpoint(w http.ResponseWriter, _ *http.Request) {
+func (g *GCPHandler) ServeTokenEndpoint(w http.ResponseWriter, r *http.Request) {
+	// A token exchange is a POST. A token body for a DELETE or a GET would
+	// read as a revoke that worked or a page that is a credential.
+	if r.Method != http.MethodPost {
+		http.Error(w, methodNotAllowedMessage, http.StatusMethodNotAllowed)
+		return
+	}
 	g.writeJSON(w, http.StatusOK, map[string]any{
 		"access_token": syntheticBearerValue,
 		"expires_in":   metadataTokenSeconds,

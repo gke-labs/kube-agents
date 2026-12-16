@@ -196,18 +196,25 @@ func validateFleetConfig(cfg FleetConfig) error {
 	return nil
 }
 
-// decodeFleetConfig reads one JSON FleetConfig over cfg. It refuses a key it
-// does not know and anything after the object.
+// decodeFleetConfig reads one JSON object over cfg. It refuses a value that
+// is not an object (a null would apply the defaults), a key it does not know
+// and anything after the object.
 func decodeFleetConfig(r io.Reader, cfg *FleetConfig) error {
 	dec := json.NewDecoder(r)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(cfg); err != nil {
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
 		return err
 	}
-	if dec.More() {
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return errors.New("invalid config: data after the JSON object")
 	}
-	return nil
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("invalid config: must be a JSON object")
+	}
+	obj := json.NewDecoder(bytes.NewReader(raw))
+	obj.DisallowUnknownFields()
+	return obj.Decode(cfg)
 }
 
 func loadFleetConfig(path string) (FleetConfig, error) {

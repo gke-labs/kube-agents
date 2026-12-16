@@ -171,7 +171,8 @@ func (f *ClusterFarm) ExpireAll() int {
 	return len(list)
 }
 
-// InjectEvents pushes n synthetic Warning events to every active cluster handler.
+// InjectEvents pushes perCluster synthetic Warning events to every active
+// cluster handler and returns how many it pushed.
 func (f *ClusterFarm) InjectEvents(perCluster int) int {
 	f.mu.RLock()
 	list := make([]*fakeapiserver.Handler, 0, len(f.handlers))

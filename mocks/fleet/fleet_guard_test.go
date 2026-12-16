@@ -370,14 +370,18 @@ func TestGitHubGraphQL_AnswersTheViewerQueryOnly(t *testing.T) {
 		resp, err := client.Post("https://api.github.com/graphql", jsonContentType, strings.NewReader(string(body)))
 		return status(t, resp, err)
 	}
-	if got := post(`{ viewer { login } }`); got != http.StatusOK {
-		t.Errorf("viewer query: status %d, want 200", got)
+	for _, query := range []string{`{ viewer { login } }`, `query { viewer { login } }`, `query UserCurrent{viewer{login}}`} {
+		if got := post(query); got != http.StatusOK {
+			t.Errorf("viewer query %q: status %d, want 200", query, got)
+		}
 	}
 	for what, query := range map[string]string{
-		"a mutation":                 `mutation { createIssue(input: {repositoryId: "r", title: "t"}) { issue { id } } }`,
-		"a mutation with a viewer":   `mutation { addStar(input: {starrableId: "r"}) { starrable { viewerHasStarred } } }`,
-		"a repository query":         `{ repository(owner: "o", name: "r") { pullRequests(first: 10) { nodes { number } } } }`,
-		"a body that is not a query": ``,
+		"a mutation":                                      `mutation { createIssue(input: {repositoryId: "r", title: "t"}) { issue { id } } }`,
+		"a mutation with a viewer":                        `mutation { addStar(input: {starrableId: "r"}) { starrable { viewerHasStarred } } }`,
+		"a repository query":                              `{ repository(owner: "o", name: "r") { pullRequests(first: 10) { nodes { number } } } }`,
+		"a body that is not a query":                      ``,
+		"a repository query that names a viewer field":    `query { repository(owner: "o", name: "r") { viewerPermission } }`,
+		"a viewer query that selects more than the login": `{ viewer { login repositories(first: 5) { nodes { name } } } }`,
 	} {
 		if got := post(query); got != http.StatusBadRequest {
 			t.Errorf("%s: status %d, want 400", what, got)
@@ -407,10 +411,14 @@ func TestClusterHost_OnlyTheCanonicalNameIsACluster(t *testing.T) {
 func TestAdminConfig_RefusesAConfigItCannotServe(t *testing.T) {
 	_, client, adminSrv := startTestProxy(t, defaultFleetConfig())
 	for what, body := range map[string]string{
-		"an empty cluster domain":      `{"cluster_domain": ""}`,
-		"a mixed-case cluster domain":  `{"cluster_domain": "Mock.Internal"}`,
-		"an empty project":             `{"project_id": ""}`,
-		"data after the config object": `{"clusters": 2} {"garbage": 1}`,
+		"an empty cluster domain":           `{"cluster_domain": ""}`,
+		"a mixed-case cluster domain":       `{"cluster_domain": "Mock.Internal"}`,
+		"an empty project":                  `{"project_id": ""}`,
+		"data after the config object":      `{"clusters": 2} {"garbage": 1}`,
+		"a brace after the config object":   `{"clusters": 2}}`,
+		"a bracket after the config object": `{"clusters": 2}]`,
+		"a null":                            `null`,
+		"a list":                            `[{"clusters": 2}]`,
 		// The stub has no relay to a real GitHub: no config makes it one.
 		"an upstream to relay GitHub to": `{"github_upstream_passthrough": "https://api.github.com"}`,
 	} {
@@ -496,5 +504,121 @@ func TestAdminExpire_EndsAWatchThroughTheTunnel(t *testing.T) {
 	}
 	if !strings.Contains(last, `"code":410`) {
 		t.Errorf("last watch event %.200q; want a 410 status", last)
+	}
+}
+
+// The Pub/Sub stub models a subscriber. Its three calls take POST only, the
+// subscription read takes GET, and any other write is refused.
+func TestPubSub_RefusesWhatASubscriberDoesNotDo(t *testing.T) {
+	_, client, _ := startTestProxy(t, defaultFleetConfig())
+	sub := strings.TrimSuffix(pubsubPullURL, ":pull")
+	topic := "https://pubsub.googleapis.com/v1/projects/mock-fleet-project/topics/audit"
+	send := func(method, url string) int {
+		t.Helper()
+		req, err := http.NewRequest(method, url, strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		return status(t, resp, err)
+	}
+	for what, c := range map[string]struct {
+		method, url string
+		want        int
+	}{
+		"a pull":                         {http.MethodPost, sub + ":pull", http.StatusOK},
+		"an acknowledge":                 {http.MethodPost, sub + ":acknowledge", http.StatusOK},
+		"a deadline change":              {http.MethodPost, sub + ":modifyAckDeadline", http.StatusOK},
+		"a subscription read":            {http.MethodGet, sub, http.StatusOK},
+		"a publish":                      {http.MethodPost, topic + ":publish", http.StatusMethodNotAllowed},
+		"a subscription delete":          {http.MethodDelete, sub, http.StatusMethodNotAllowed},
+		"a subscription create":          {http.MethodPut, sub, http.StatusMethodNotAllowed},
+		"an acknowledge sent as DELETE":  {http.MethodDelete, sub + ":acknowledge", http.StatusMethodNotAllowed},
+		"a pull sent as GET":             {http.MethodGet, sub + ":pull", http.StatusMethodNotAllowed},
+		"a read the stub does not model": {http.MethodGet, topic, http.StatusNotFound},
+	} {
+		if got := send(c.method, c.url); got != c.want {
+			t.Errorf("%s (%s %s): status %d, want %d", what, c.method, c.url, got, c.want)
+		}
+	}
+}
+
+// A token exchange is a POST; the endpoints answer no other method.
+func TestTokenEndpoint_TakesPostOnly(t *testing.T) {
+	_, client, _ := startTestProxy(t, defaultFleetConfig())
+	for _, url := range []string{"https://oauth2.googleapis.com/token", "https://sts.googleapis.com/v1/token"} {
+		resp, err := client.Post(url, "application/x-www-form-urlencoded", strings.NewReader("grant_type=refresh_token"))
+		if got := status(t, resp, err); got != http.StatusOK {
+			t.Errorf("POST %s: status %d, want 200", url, got)
+		}
+		for _, method := range []string{http.MethodGet, http.MethodDelete} {
+			req, err := http.NewRequest(method, url, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Do(req)
+			if got := status(t, resp, err); got != http.StatusMethodNotAllowed {
+				t.Errorf("%s %s: status %d, want 405", method, url, got)
+			}
+		}
+	}
+}
+
+// With the auth requirement on, a header counts only when it carries a
+// token: a bearer token on any host, or the token scheme on a GitHub host.
+func TestRequireAuth_AcceptsOnlyAHeaderWithAToken(t *testing.T) {
+	cfg := defaultFleetConfig()
+	cfg.RequireAuthHeader = true
+	_, client, _ := startTestProxy(t, cfg)
+	clusters := "https://container.googleapis.com/v1/projects/" + cfg.ProjectID + "/locations/-/clusters"
+	for what, c := range map[string]struct {
+		url, header string
+		want        int
+	}{
+		"a bearer token":                         {clusters, "Bearer abc", http.StatusOK},
+		"a bearer token in lower case":           {clusters, "bearer abc", http.StatusOK},
+		"the token scheme on GitHub":             {githubUserURL, "token abc", http.StatusOK},
+		"no header":                              {clusters, "", http.StatusUnauthorized},
+		"a bearer scheme with no token":          {clusters, "Bearer ", http.StatusUnauthorized},
+		"a basic scheme":                         {clusters, "Basic dXNlcjpwYXNz", http.StatusUnauthorized},
+		"the token scheme on a Google Cloud API": {clusters, "token abc", http.StatusUnauthorized},
+		"the token scheme with no token":         {githubUserURL, "token", http.StatusUnauthorized},
+	} {
+		req, err := http.NewRequest(http.MethodGet, c.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.header != "" {
+			req.Header.Set("Authorization", c.header)
+		}
+		resp, err := client.Do(req)
+		if got := status(t, resp, err); got != c.want {
+			t.Errorf("%s (%q on %s): status %d, want %d", what, c.header, c.url, got, c.want)
+		}
+	}
+	// The token endpoints are where a client gets the token, so they are exempt.
+	resp, err := client.Post("https://oauth2.googleapis.com/token", jsonContentType, nil)
+	if got := status(t, resp, err); got != http.StatusOK {
+		t.Errorf("token endpoint without a header: status %d, want 200", got)
+	}
+}
+
+// /admin/inject-events takes an empty body as one event per cluster and
+// refuses a body it cannot decode.
+func TestAdminInjectEvents_RefusesABodyItCannotDecode(t *testing.T) {
+	_, _, adminSrv := startTestProxy(t, defaultFleetConfig())
+	for what, c := range map[string]struct {
+		body string
+		want int
+	}{
+		"no body":                   {``, http.StatusOK},
+		"a count":                   {`{"per_cluster": 3}`, http.StatusOK},
+		"a count of the wrong type": {`{"per_cluster": "3"}`, http.StatusBadRequest},
+		"a body not in JSON":        {`per_cluster=3`, http.StatusBadRequest},
+	} {
+		resp, err := http.Post(adminSrv.URL+adminInjectPath, jsonContentType, strings.NewReader(c.body))
+		if got := status(t, resp, err); got != c.want {
+			t.Errorf("%s: status %d, want %d", what, got, c.want)
+		}
 	}
 }

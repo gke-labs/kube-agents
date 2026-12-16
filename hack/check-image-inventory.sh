@@ -309,7 +309,7 @@ check_base_image distroless-static a2a/Dockerfile.hermes-bridge DISTROLESS_IMAGE
 check_base_image golang hack/ghes-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static hack/ghes-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
 # The mock fleet, a scale-test fixture (mocks/fleet/README.md): built and
-# deployed by hand or by a scale run, never by an install.
+# deployed by hand, never by an install.
 check_base_image golang mocks/fleet/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static mocks/fleet/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
 # The shadow-mode replay proxy, an eval fixture (hack/replay-proxy/README.md):

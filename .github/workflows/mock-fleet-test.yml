@@ -1,6 +1,6 @@
 name: Mock Fleet Tests
 
-# Unit tests and gosec scan for mocks/fleet, the procedural multi-cluster
+# Format check, vet, unit tests and gosec scan for mocks/fleet, the procedural multi-cluster
 # egress proxy and API stub (mocks/fleet/README.md). Its tests run local
 # servers, so the job needs no cluster, no network past the module download
 # and no credential.

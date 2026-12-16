@@ -41,7 +41,7 @@ func main() {
 	adminAddr := flag.String("admin-addr", defaultAdminAddr, "listen address for the internal /admin and /metrics API")
 	profilePath := flag.String("profile", "", "optional JSON FleetConfig profile path")
 	caCertOut := flag.String("ca-cert-out", "", "path to write the generated ephemeral CA PEM certificate")
-	requireAuth := flag.Bool("require-auth", false, "require a non-empty Authorization Bearer header on proxied calls")
+	requireAuth := flag.Bool("require-auth", false, "require an Authorization header with a token on proxied calls; the token endpoints and the metadata server are exempt")
 	flag.Parse()
 
 	cfg, err := loadFleetConfig(*profilePath)

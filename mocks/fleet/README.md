@@ -7,8 +7,9 @@ deploys it.
 
 ## What it serves
 
-The process is an HTTPS `CONNECT` proxy. A client that uses it as its egress proxy, and trusts its
-certificate authority, reaches these hosts:
+The process is an egress proxy: it terminates HTTPS `CONNECT` tunnels and also takes plain HTTP
+proxy requests. A client that uses it as its proxy, and trusts its certificate authority, reaches
+these hosts:
 
 - `c-NNNN.<cluster_domain>`: one Kubernetes API server per cluster, built on
   [`k8s-operator/pkg/fakeapiserver`](../../k8s-operator/pkg/fakeapiserver). Objects are generated
@@ -18,7 +19,8 @@ certificate authority, reaches these hosts:
 - `api.github.com`, `github.com` and `github.<cluster_domain>`: the GitHub REST API for issues,
   pull requests, comments, labels and search.
 
-A `CONNECT` to any other host gets `502`, and `mock_egress_unmocked_total` counts it.
+A `CONNECT` to any other host gets `502`, and `mock_egress_unmocked_total` counts it. Applying a
+config through the admin API sets that count back to zero.
 
 ## Run it
 
@@ -27,8 +29,11 @@ go -C mocks/fleet run . -profile profile.json -ca-cert-out /tmp/mock-fleet-ca.pe
 ```
 
 `go -C mocks/fleet run . -h` lists the flags. The proxy listens on `:3128` and the admin API on
-`:8090`. `-require-auth` makes every proxied call carry a bearer token; a config applied later
-through the admin API cannot turn that off.
+`:8090`. `-require-auth` refuses a proxied call that has no `Authorization` header with a token: a
+bearer token on any host, or the `token` scheme on a GitHub host. The token endpoints and the
+metadata server are exempt. A config applied later through the admin API cannot turn the flag off.
+The profile key `require_auth_header` turns the same check on without the flag, and a later config
+can clear it.
 
 The profile is a JSON object read over the defaults. Its keys are the JSON tags of `FleetConfig` in
 [`config.go`](config.go): the fleet shape (clusters, and objects per cluster), the GitHub history
@@ -43,23 +48,34 @@ its clients the new certificate, before then.
 
 The admin port has no authentication. Do not expose it outside the test namespace.
 
-| Path                        | What it does                                                                     |
-| --------------------------- | -------------------------------------------------------------------------------- |
-| `GET /admin/ca.crt`         | Returns the certificate authority as PEM.                                        |
-| `GET`, `POST /admin/config` | Reads the live config, or replaces it with the posted profile over the defaults. |
-| `POST /admin/expire`        | Ends every open watch with a `410` status event.                                 |
-| `POST /admin/inject-events` | Adds watch events to each cluster a request has already reached.                 |
-| `GET /admin/stats`          | Returns the request counters as JSON.                                            |
-| `GET /metrics`              | Returns the same counters in the Prometheus text format.                         |
+| Path                        | What it does                                                                                                      |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `GET /admin/ca.crt`         | Returns the certificate authority as PEM.                                                                         |
+| `GET`, `POST /admin/config` | Reads the live config, or replaces it with the posted profile over the defaults. A replace ends every open watch. |
+| `POST /admin/expire`        | Ends every open watch with a `410` status event.                                                                  |
+| `POST /admin/inject-events` | Adds watch events to each cluster a request has already reached.                                                  |
+| `GET /admin/stats`          | Returns the request counters as JSON.                                                                             |
+| `GET /metrics`              | Returns six series in the Prometheus text format.                                                                 |
+| `GET /healthz`              | Answers `200` when the process is up.                                                                             |
+| `GET /computeMetadata/…`    | Serves the GCE metadata paths, for a client that sets `GCE_METADATA_HOST` to the admin address.                   |
 
 ## Limits
 
-The mock models reads. It refuses a write it does not model with `405`: every Google Cloud write
-except the Pub/Sub pull and acknowledge calls and the token endpoints, and every GitHub repository
-write except labels. GraphQL answers the
-`viewer` query only. The tunnel offers HTTP/1.1, so a gRPC client cannot connect.
+The mock models reads, and refuses a write it does not model with `405`:
 
-The three APIs do not share one identity for a cluster. The Container API ignores the project in
+- Google Cloud: every write. Pub/Sub takes the three subscriber calls (`:pull`, `:acknowledge`,
+  `:modifyAckDeadline`) as `POST`, and the token endpoints take `POST`.
+- GitHub: every write under `/repos/` except `/repos/{owner}/{repo}/labels`. A label write
+  answers with success but the stub does not keep the label.
+- GraphQL answers the query for the login of the `viewer` and refuses any other document with
+  `400`.
+
+The Compute, Resource Manager, Monitoring and Logging stubs answer `200` with a fixed body for any
+path they are read on, so a read they do not model does not fail. On the cluster list of the
+Container API, the field mask `clusters` returns empty objects; name the fields
+(`clusters(name,location)`). The tunnel offers HTTP/1.1, so a gRPC client cannot connect.
+
+The three APIs do not share one identity for a cluster. The Container API does not check the project in
 the path, and the objects a cluster serves carry the generator's own project and region. A pull
 request has different text on `/issues/N` and `/pulls/N`, and search matches the issue text.
 
@@ -69,6 +85,6 @@ request has different text on `/issues/N` and `/pulls/N`, and search matches the
 go -C mocks/fleet test -race ./...
 ```
 
-`make verify` and `make gosec` cover the module, and
-[`mock-fleet-test.yml`](../../.github/workflows/mock-fleet-test.yml) runs both checks on a pull
-request that touches it.
+`make verify` runs `go vet` and the tests of the module, and `make gosec` scans it.
+[`mock-fleet-test.yml`](../../.github/workflows/mock-fleet-test.yml) runs `gofmt`, `go vet`, gosec
+and the tests with the race detector on a pull request that touches the module.
