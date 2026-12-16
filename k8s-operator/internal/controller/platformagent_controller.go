@@ -1325,6 +1325,20 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			result.RequeueAfter = d
 		}
 	}()
+	// 0. The sa-role-watch row, before every other stage: a withheld one is deleted
+	// here, so a stage below that fails or parks the pass cannot leave it in place to
+	// fire (withdrawSARoleWatchRow). It never stops the pass; a failure asks for another
+	// look, which an error or a sooner requeue below takes precedence over.
+	if d := r.withdrawSARoleWatchRow(ctx, instance); d > 0 {
+		defer func() {
+			if retErr != nil || result.Requeue {
+				return
+			}
+			if result.RequeueAfter == 0 || result.RequeueAfter > d {
+				result.RequeueAfter = d
+			}
+		}()
+	}
 	// The gauges carry the CR as read, on every reconcile: an operator restart
 	// serves the fleet on its first pass, and a status write by any writer is
 	// published on the reconcile it re-enqueues, so no writer publishes itself.

@@ -80,7 +80,7 @@ func saRoleWatchOnly(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 }
 
 func saRoleWatchReconciler(c client.Client, table func(*agentv1alpha1.PlatformAgent) []builtinSchedule) *PlatformAgentReconciler {
-	return &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: table}
+	return &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: table, OperatorNamespace: builtinTestNS}
 }
 
 // saRoleWatchSchedule reads the rendered row, nil when there is none.
@@ -103,8 +103,8 @@ func renderedSARoleWatch(t *testing.T, c client.Client) *agentv1alpha1.AgentSche
 func TestSARoleWatchCanaryRow(t *testing.T) {
 	agent := saRoleWatchTestAgent()
 	row := saRoleWatchRow(agent)
-	if row.Name != "sa-role-watch-canary" || !row.Canary || !row.Pinned || row.StoredReport || row.RunNowOnly {
-		t.Fatalf("row %s canary=%v pinned=%v storedReport=%v runNowOnly=%v, want sa-role-watch-canary, a pinned canary", row.Name, row.Canary, row.Pinned, row.StoredReport, row.RunNowOnly)
+	if row.Name != "sa-role-watch-canary" || !row.Canary || !row.SARoleWatchGate || row.StoredReport || row.RunNowOnly {
+		t.Fatalf("row %s canary=%v pinned=%v storedReport=%v runNowOnly=%v, want sa-role-watch-canary, a pinned canary", row.Name, row.Canary, row.SARoleWatchGate, row.StoredReport, row.RunNowOnly)
 	}
 	if row.Spec.ProfileRef.Name != "helpers" || row.Spec.Script != "sa-role-watch" || row.Spec.Prompt != "" || row.Spec.Schedule != "25 * * * *" {
 		t.Fatalf("row spec %+v, want the helpers profile's sa-role-watch script at :25 with no prompt", row.Spec)
@@ -258,10 +258,15 @@ func TestSARoleWatchIsWithheldWhenTheProfileCannotBeRead(t *testing.T) {
 				if renderedSARoleWatch(t, failing) != nil {
 					t.Fatalf("%s: the existing row survived an unreadable profile (err %v)", table.name, err)
 				}
-				if table.name == "alone" {
-					if err != nil || cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, "could not be read") {
-						t.Fatalf("%s: err = %v, condition = %+v, want the reason %s naming the read", table.name, err, cond, builtinSchedulesReasonWithheld)
-					}
+				// Alone, nothing else reads the profile, so the pass ends with the reason. With
+				// the shipped table, feedback-prompt-canary's read of the same profile fails the
+				// pass, except on a 403, which installedProfileRows reads as not installed.
+				passes := table.name == "alone" || apierrors.IsForbidden(readErr)
+				switch {
+				case passes && (err != nil || cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, "could not be read")):
+					t.Fatalf("%s: err = %v, condition = %+v, want the reason %s naming the read", table.name, err, cond, builtinSchedulesReasonWithheld)
+				case !passes && (err == nil || cond != nil || !strings.Contains(err.Error(), "read AgentProfile")):
+					t.Fatalf("%s: err = %v, condition = %+v, want the profile read's error and no condition", table.name, err, cond)
 				}
 			}
 		})
@@ -269,10 +274,13 @@ func TestSARoleWatchIsWithheldWhenTheProfileCannotBeRead(t *testing.T) {
 }
 
 // Without the image repositories, or with a value the chart wouldn't write, the row is
-// withheld: the operator has nothing of its own to check the images against.
+// withheld: the operator has nothing of its own to check the images against. Unset, as on an
+// install without the admission policy, nothing is said; a value the chart wouldn't write is
+// named.
 func TestSARoleWatchIsWithheldWithoutImageRepositories(t *testing.T) {
 	for name, value := range map[string]string{
 		"unset":         "",
+		"blank":         "  ",
 		"not json":      "ghcr.io/gke-labs/kube-agents/a2a-worker",
 		"no persona":    `{"harness":"` + saRoleWatchTestWorkerRepo + `"}`,
 		"empty harness": `{"harness":"","persona":"` + saRoleWatchTestPersonaRepo + `"}`,
@@ -290,6 +298,12 @@ func TestSARoleWatchIsWithheldWithoutImageRepositories(t *testing.T) {
 			}
 			if renderedSARoleWatch(t, c) != nil {
 				t.Fatal("the row was rendered with no image repositories to check against")
+			}
+			if strings.TrimSpace(value) == "" {
+				if cond != nil {
+					t.Fatalf("condition %+v with the variable unset, want none", cond)
+				}
+				return
 			}
 			if cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, helpersImageRepositoriesEnv) {
 				t.Fatalf("condition %+v, want %s naming %s", cond, builtinSchedulesReasonWithheld, helpersImageRepositoriesEnv)

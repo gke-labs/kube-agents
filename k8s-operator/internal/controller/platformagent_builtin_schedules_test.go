@@ -837,8 +837,8 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 	}
 	for _, row := range rows {
 		// Only sa-role-watch runs a script the broker grants reads to.
-		if row.Pinned != (row.Name == saRoleWatchCanaryName) {
-			t.Errorf("%s pinned %v", row.Name, row.Pinned)
+		if row.SARoleWatchGate != (row.Name == saRoleWatchCanaryName) {
+			t.Errorf("%s pinned %v", row.Name, row.SARoleWatchGate)
 		}
 		if slices.Contains(helpers, row.Name) {
 			continue
@@ -1124,7 +1124,7 @@ func TestNoShippedBuiltinRendersWithoutItsProfile(t *testing.T) {
 	withHelpersImageRepositories(t)
 	agent := saRoleWatchTestAgent()
 	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
-	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules, OperatorNamespace: builtinTestNS}
 	rendered := func() map[string]bool {
 		t.Helper()
 		if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {

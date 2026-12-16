@@ -223,6 +223,27 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         self.assertEqual([SCRIPT_PATH], found)
         self.assertEqual([OPERATOR_REPOS_ENV], re.findall(r'^\s*helpersImageRepositoriesEnv\s*=\s*"([^"]+)"', source, re.M))
 
+    def test_operator_extra_env_cannot_set_the_repositories(self) -> None:
+        """operator.extraEnv comes last in the operator's env, so an entry
+        there would override the chart's repositories: the render fails
+        instead, whether or not the policy ships."""
+        for policy_on in ("true", "false"):
+            with self.subTest(policy_on=policy_on):
+                out = self.render(
+                    f"operator.extraEnv[0].name={OPERATOR_REPOS_ENV}",
+                    'operator.extraEnv[0].value={"harness":"x"\\,"persona":"y"}',
+                    f"admissionPolicy.enabled={policy_on}",
+                )
+                self.assertNotEqual(0, out.returncode)
+                self.assertIn(f"operator.extraEnv sets {OPERATOR_REPOS_ENV}", out.stderr)
+        # Another extraEnv entry still renders, with the chart's value.
+        out = self.render("operator.extraEnv[0].name=SOMETHING_ELSE", "operator.extraEnv[0].value=1")
+        self.assertEqual(0, out.returncode, out.stderr)
+        docs = [d for d in yaml.safe_load_all(out.stdout) if isinstance(d, dict)]
+        self.assertEqual(
+            {"harness": DEFAULT_WORKER, "persona": DEFAULT_PERSONA}, json.loads(self.operator_env(docs)[0]["value"])
+        )
+
     def test_deployment_env_cannot_set_the_switch(self) -> None:
         for entry in (
             (f"platformAgent.deployment.env[0].name={SWITCH}", "platformAgent.deployment.env[0].value=1"),

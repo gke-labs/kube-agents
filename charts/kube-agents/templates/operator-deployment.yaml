@@ -244,7 +244,14 @@ spec:
                    its repositories from, and under the same guard, so the
                    operator checks the live profile against exactly what the
                    policy pins before it renders sa-role-watch-canary (#9905).
-                   Unset, that row never renders. */}}
+                   Unset, that row never renders. operator.extraEnv may not name
+                   it: an entry there comes last and would win, so the render
+                   fails rather than let a value set what the operator checks. */}}
+            {{- range $e := (.Values.operator.extraEnv | default list) }}
+            {{- if eq (toString (index ($e | default dict) "name")) "HELPERS_PROFILE_IMAGE_REPOSITORIES" }}
+            {{- fail "operator.extraEnv sets HELPERS_PROFILE_IMAGE_REPOSITORIES. The chart sets it itself, from the helpers profile's image values, where the kube-agents-helpers-script-paths admission policy ships. Remove the entry." }}
+            {{- end }}
+            {{- end }}
             {{- if include "kube-agents.helpersScriptPinShips" . }}
             - name: HELPERS_PROFILE_IMAGE_REPOSITORIES
               value: {{ include "kube-agents.helpersProfileImageRepositories" . | quote }}
