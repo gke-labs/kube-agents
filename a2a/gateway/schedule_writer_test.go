@@ -183,7 +183,7 @@ type scheduleRig struct {
 	store                 *fakeScheduleStore
 }
 
-var otherRequester = TaskRequester{Backend: "discord", Subject: "hmac:ffffffffffffffffffffffffffffffff"}
+var otherScheduleRequester = TaskRequester{Backend: "discord", Subject: "hmac:ffffffffffffffffffffffffffffffff"}
 
 func startScheduleRig(t *testing.T, key, pod string, items ...*unstructured.Unstructured) *scheduleRig {
 	t.Helper()
@@ -210,7 +210,7 @@ func TestScheduleAsk_ActsOnTheRequestersOwnScheduleAlone(t *testing.T) {
 	t.Parallel()
 	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
 	r := startScheduleRig(t, "discord:g1/t-sched-own", "chat-otter-0201",
-		schedule("mine", &mine, false), schedule("theirs", &otherRequester, false),
+		schedule("mine", &mine, false), schedule("theirs", &otherScheduleRequester, false),
 		schedule("builtin", &mine, true), schedule("nobodys", nil, false))
 
 	if ans := r.call(t, r.pod, "list", ""); ans.Code != lib.ScheduleCodeOK || !strings.Contains(string(ans.Result), `"mine"`) ||
@@ -319,7 +319,7 @@ func TestScheduleAsk_ATurnThatIsNotLiveIsRefused(t *testing.T) {
 		{"another requester", func(rec *SessionRecord, task string) {
 			for i := range rec.Tasks {
 				if rec.Tasks[i].ID == task {
-					rec.Tasks[i].Requester = &otherRequester
+					rec.Tasks[i].Requester = &otherScheduleRequester
 				}
 			}
 		}, "isn't live"},
@@ -400,7 +400,7 @@ func TestScheduleCapRefusal_NamesTheLimit(t *testing.T) {
 	for i := 0; i < ScheduleCapPerRequester-1; i++ {
 		items = append(items, *schedule(fmt.Sprintf("s%d", i), &mine, false))
 	}
-	items = append(items, *schedule("theirs", &otherRequester, false), *schedule("builtin", &mine, true))
+	items = append(items, *schedule("theirs", &otherScheduleRequester, false), *schedule("builtin", &mine, true))
 	if r := scheduleCapRefusal(items, mine); r != "" {
 		t.Fatalf("one under the cap = %q", r)
 	}
@@ -553,7 +553,7 @@ func TestScheduleAsk_ATaskCredentialIsServedOnlyForItsLiveTask(t *testing.T) {
 		{"another requester", func(rec *SessionRecord, task string) {
 			for i := range rec.Tasks {
 				if rec.Tasks[i].ID == task {
-					rec.Tasks[i].Requester = &otherRequester
+					rec.Tasks[i].Requester = &otherScheduleRequester
 				}
 			}
 		}},

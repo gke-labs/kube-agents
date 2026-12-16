@@ -76,7 +76,7 @@ func TestScheduleCreate_ProposesThenTheConfirmCreatesItStampedFromTheRecord(t *t
 	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-create", "chat-otter-0301")
 	args := newScheduleArgs("weekly-drift")
 	// A field naming a creator is not an argument the tool reads.
-	args["createdBySubject"] = otherRequester.Subject
+	args["createdBySubject"] = otherScheduleRequester.Subject
 	ans := r.callWith(t, "create", args)
 	if ans.Code != lib.ScheduleCodeOK || ans.Text != scheduleProposedText {
 		t.Fatalf("create = %+v, want the proposed answer", ans)
@@ -123,12 +123,12 @@ func TestScheduleCommit_StampsTheRequesterTheRecordNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := r.g.commitScheduleProposal(context.Background(), Proposal{ID: "schedule-x", Canonical: canonical, Requester: otherRequester})
+	out := r.g.commitScheduleProposal(context.Background(), Proposal{ID: "schedule-x", Canonical: canonical, Requester: otherScheduleRequester})
 	if !out.Done {
 		t.Fatalf("commit = %+v", out)
 	}
 	u, _ := r.store.Get(context.Background(), "theirs-new")
-	if b, s, _ := ownedAnnotations(u); b != otherRequester.Backend || s != otherRequester.Subject {
+	if b, s, _ := ownedAnnotations(u); b != otherScheduleRequester.Backend || s != otherScheduleRequester.Subject {
 		t.Fatalf("stamped %s/%s, want the record's requester", b, s)
 	}
 }
@@ -144,13 +144,13 @@ func TestScheduleCommit_CreateNeverOverwrites(t *testing.T) {
 		t.Fatalf("create = %+v", ans)
 	}
 	p := r.openProposal(t)
-	_ = r.store.Create(context.Background(), schedule("taken", &otherRequester, false))
+	_ = r.store.Create(context.Background(), schedule("taken", &otherScheduleRequester, false))
 	out := r.g.commitScheduleProposal(context.Background(), p)
 	if out.Done || !strings.HasPrefix(out.Line, "Not created: ") {
 		t.Fatalf("commit over a taken name = %+v, want not created", out)
 	}
 	u, _ := r.store.Get(context.Background(), "taken")
-	if _, s, _ := ownedAnnotations(u); s != otherRequester.Subject {
+	if _, s, _ := ownedAnnotations(u); s != otherScheduleRequester.Subject {
 		t.Fatal("the commit overwrote another person's schedule")
 	}
 }
@@ -440,7 +440,7 @@ func TestScheduleUpdate_OwnershipLostBeforeTheConfirmIsRefused(t *testing.T) {
 	r.store.mu.Lock()
 	cur := r.store.items["mine"]
 	a := cur.GetAnnotations()
-	a[agentScheduleCreatedBySubjectAnnotation] = otherRequester.Subject
+	a[agentScheduleCreatedBySubjectAnnotation] = otherScheduleRequester.Subject
 	cur.SetAnnotations(a)
 	r.store.mu.Unlock()
 	if out := r.g.commitScheduleProposal(context.Background(), p); out.Done {
