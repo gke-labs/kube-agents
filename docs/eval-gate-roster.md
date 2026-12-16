@@ -1079,7 +1079,8 @@ Secret, `rotation.endpoints`, lists for each model on the inference servers its 
 path and its count of cases at once for each part (the servers get up to that count times the number of parts), and is
 read only when a lane 1 line names the provider `openai_compatible`. A line may also name, with
 `address_key=`, a key `rotation.address.<label>` that holds the address of a server outside the pool
-projects, and, with `max_tokens=`, the output budget the install asks the model for on each request that names none.
+projects, and, with `max_tokens=`, the output budget the install asks the model for on each request that names none; a night on such
+a line stops before the lease unless the cycle's release's `hack/ci-deploy.sh` reads `EVAL_MAX_TOKENS`.
 The key `rotation.release` holds one line `X.Y.Z` and names the cycle's release in place of the rule
 for as long as it is there.
 

@@ -87,6 +87,7 @@ func renderedDispatcherMap(t *testing.T) string {
 // The map parses with the dispatcher in it, as a plain callout principal in the
 // control-plane account.
 func TestTheOperatorsDispatcherMapParses(t *testing.T) {
+	t.Parallel()
 	m, err := ParseIdentityMap([]byte(renderedDispatcherMap(t)))
 	if err != nil {
 		t.Fatalf("the operator's map with the dispatcher does not parse: %v", err)
@@ -121,6 +122,7 @@ func TestTheOperatorsDispatcherMapParses(t *testing.T) {
 // across the account boundary, while the exported worker and console paths
 // cross the boundary cleanly.
 func TestAccountBoundaryIsolatesControlPlaneSubjects(t *testing.T) {
+	t.Parallel()
 	hooks := map[string]Attested{
 		tokenDispatcher:  {ServiceAccount: renderedDispatcherSA},
 		tokenVerifier:    {ServiceAccount: verifierSA},
@@ -461,6 +463,7 @@ func TestAccountBoundaryIsolatesControlPlaneSubjects(t *testing.T) {
 // submissions only through its durables, never a task's subjects; it writes
 // only PROFILE_LEASES among the buckets; it asks the verifier only as itself.
 func TestTheRenderedDispatcherReachesItsContractAndNothingNear(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, renderedDispatcherMap(t), map[string]Attested{
 		tokenDispatcher: {ServiceAccount: renderedDispatcherSA},
 	})
@@ -518,6 +521,7 @@ func TestTheRenderedDispatcherReachesItsContractAndNothingNear(t *testing.T) {
 // nothing on TASKS. A create carries its filter in the subject, which is
 // what holds it there.
 func TestTheRenderedOperatorMakesOnlySubmitDurables(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, renderedDispatcherMap(t), map[string]Attested{
 		tokenRenderedOperator: {ServiceAccount: renderedOperatorSA},
 	})
@@ -576,6 +580,7 @@ func TestTheRenderedOperatorMakesOnlySubmitDurables(t *testing.T) {
 // make no consumer on PROFILE_SUBMITS: it shows a profile task's prompt, and
 // holds nothing that could pull a profile's queue.
 func TestTheRenderedConsoleReadsSubmissionsOnly(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, renderedDispatcherMap(t), nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -628,6 +633,7 @@ func TestTheRenderedConsoleReadsSubmissionsOnly(t *testing.T) {
 // The dispatcher lists a (profile, tier)'s leases after a restart, through
 // the ordered consumer KV key listing runs, flow control and all.
 func TestTheRenderedDispatcherListsItsLeases(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, renderedDispatcherMap(t), map[string]Attested{
 		tokenDispatcher: {ServiceAccount: renderedDispatcherSA},
 	})

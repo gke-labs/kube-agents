@@ -19,6 +19,7 @@ import (
 // MCP server's task and directory reads among them): re-measure it, and
 // change this test with the reason, in the same pull request.
 func TestEphemeralCreateDefaultsArePinned(t *testing.T) {
+	t.Parallel()
 	if EphemeralCreateMaxAttempts != 3 {
 		t.Errorf("EphemeralCreateMaxAttempts = %d, want 3", EphemeralCreateMaxAttempts)
 	}
@@ -49,6 +50,7 @@ func (d *deadlineCreator) CreateConsumer(ctx context.Context, _ jetstream.Consum
 // caller's deadline leaves room, and an even share of the caller's deadline
 // across three attempts when it doesn't.
 func TestZeroOptionsTakeTheProductionBudget(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		deadline time.Duration // zero: no caller deadline
