@@ -233,6 +233,9 @@ _UNSET_DIFFERS_FROM_OFF = {
     "operator.webhooks.enabled": "quoted into the operator's env",
     # litellm.yaml passes it to ternary, which refuses a nil condition.
     "litellm.otel": "ternary refuses nil",
+    # platform-agent-cr.yaml reads .Values.telemetry.<field> with no guard,
+    # so a nil telemetry block fails the render.
+    "telemetry": "a nil block fails the render",
 }
 
 
@@ -345,15 +348,23 @@ def _load_strict(text):
     return [doc for doc in yaml.load_all(text, Loader=_UniqueKeyLoader) if doc]
 
 
+def _stamp_chart_yaml(chart_yaml, version, app_version):
+    """Set Chart.yaml's version and appVersion lines, failing if either line is not found once."""
+    text, n = _CHART_VERSION_LINE.subn(f"version: {version}", chart_yaml.read_text(), count=1)
+    if n != 1:
+        raise AssertionError(f"no version line in {chart_yaml}")
+    text, n = _CHART_APP_VERSION_LINE.subn(f'appVersion: "{app_version}"', text, count=1)
+    if n != 1:
+        raise AssertionError(f"no appVersion line in {chart_yaml}")
+    chart_yaml.write_text(text)
+
+
 def _recorded_render(chart):
     """The default render of `chart` as the record takes it: release-stamped fields fixed."""
     with tempfile.TemporaryDirectory() as tmp:
         copy = pathlib.Path(tmp) / chart.name
         shutil.copytree(chart, copy)
-        chart_yaml = copy / "Chart.yaml"
-        text = _CHART_VERSION_LINE.sub(f"version: {_RECORD_CHART_VERSION}", chart_yaml.read_text(), count=1)
-        text = _CHART_APP_VERSION_LINE.sub(f'appVersion: "{_RECORD_APP_VERSION}"', text, count=1)
-        chart_yaml.write_text(text)
+        _stamp_chart_yaml(copy / "Chart.yaml", _RECORD_CHART_VERSION, _RECORD_APP_VERSION)
         (copy / _RELEASE_DIGESTS_NAME).unlink(missing_ok=True)
         return _helm_template(copy, ())
 
@@ -465,6 +476,31 @@ def _off_leaves(values, path=()):
     if off and path:
         leaves.append(path)
     return leaves
+
+
+def _off_blocks(values, path=()):
+    """Dotted keys of values.yaml maps whose every leaf is off by default, at any depth.
+
+    An install can unset a whole block as it can a leaf, and a template that
+    reads `.Values.a.b.enabled` fails on a nil `.Values.a.b` that a missing
+    `enabled` alone would not show.
+    """
+    blocks = []
+    if not isinstance(values, dict) or not values:
+        return blocks
+    for key, value in values.items():
+        child = path + (str(key),)
+        if isinstance(value, dict) and value:
+            if _off_leaves(value) and len(_off_leaves(value)) == _leaf_count(value):
+                blocks.append(child)
+            blocks.extend(_off_blocks(value, child))
+    return blocks
+
+
+def _leaf_count(values):
+    if isinstance(values, dict) and values:
+        return sum(_leaf_count(v) for v in values.values())
+    return 1
 
 
 def _set_path(path):
@@ -655,6 +691,17 @@ class DefaultRenderHelpersTest(unittest.TestCase):
             ["a.l", "a.m", "a.n", "a.off", "a.s"],
         )
 
+    def test_the_chart_stamp_refuses_a_chart_yaml_it_cannot_stamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            chart_yaml = pathlib.Path(tmp) / "Chart.yaml"
+            chart_yaml.write_text("apiVersion: v2\nversion: 0.1.0\n")
+            with self.assertRaises(AssertionError):
+                _stamp_chart_yaml(chart_yaml, "1.2.3", "1.2.3")
+
+    def test_off_blocks_are_maps_whose_every_leaf_is_off(self):
+        values = {"a": {"x": False, "y": ""}, "b": {"x": False, "y": True}, "c": {"d": {"e": 0}, "f": []}, "g": {}}
+        self.assertEqual(sorted(".".join(p) for p in _off_blocks(values)), ["a", "c", "c.d"])
+
     def test_a_key_with_a_dot_is_escaped_for_set(self):
         self.assertEqual(_set_path(("annotations", "iam.gke.io/x")), "annotations.iam\\.gke\\.io/x")
 
@@ -674,7 +721,7 @@ class DefaultRenderTest(unittest.TestCase):
 
     def test_the_default_render_matches_the_recorded_digests(self):
         got = _render_digests(_recorded_render(_CHART))
-        if os.environ.get(_UPDATE_ENV):
+        if os.environ.get(_UPDATE_ENV) == "1":
             _DEFAULT_RENDER_DIGESTS.parent.mkdir(parents=True, exist_ok=True)
             _DEFAULT_RENDER_DIGESTS.write_text("\n".join(_digest_header() + got) + "\n")
         want = _read_digests(_DEFAULT_RENDER_DIGESTS)
@@ -688,11 +735,11 @@ class DefaultRenderTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stamped = pathlib.Path(tmp) / _CHART.name
             shutil.copytree(_CHART, stamped)
-            chart_yaml = stamped / "Chart.yaml"
-            text = _CHART_VERSION_LINE.sub("version: 1.2.3", chart_yaml.read_text(), count=1)
-            chart_yaml.write_text(_CHART_APP_VERSION_LINE.sub('appVersion: "v1.2.3"', text, count=1))
+            # The stamp's own shape: the bare SemVer release tag in both
+            # (scripts/release/common.sh, stamp_helm_chart_versions).
+            _stamp_chart_yaml(stamped / "Chart.yaml", "1.2.3", "1.2.3")
             (stamped / _RELEASE_DIGESTS_NAME).write_text(
-                'appVersion: "v1.2.3"\nimages:\n  a2a-worker: "sha256:' + "a" * 64 + '"\n'
+                'appVersion: "1.2.3"\nimages:\n  a2a-worker: "sha256:' + "a" * 64 + '"\n'
             )
             self.assertNotEqual(
                 _render_digests(_helm_template(stamped, ())), _render_digests(_render([])),
@@ -710,7 +757,7 @@ class DefaultRenderTest(unittest.TestCase):
             self.fail("the default render is not deterministic, so no unset value can be compared with it: "
                       "see test_the_default_render_is_deterministic_apart_from_the_master_key")
         values = yaml.safe_load(_VALUES_FILE.read_text())
-        leaves = [p for p in _off_leaves(values) if ".".join(p) not in _REQUIRED_KEYS]
+        leaves = [p for p in _off_leaves(values) + _off_blocks(values) if ".".join(p) not in _REQUIRED_KEYS]
         self.assertGreater(len(leaves), 50, "found too few off-by-default values: is values.yaml read?")
         unset = {p: ("--set", f"{_set_path(p)}=null") for p in leaves}
         with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
@@ -735,7 +782,7 @@ class DefaultRenderTest(unittest.TestCase):
 
     def test_every_known_gap_is_still_a_value(self):
         values = yaml.safe_load(_VALUES_FILE.read_text())
-        leaves = {".".join(p) for p in _off_leaves(values)}
+        leaves = {".".join(p) for p in _off_leaves(values) + _off_blocks(values)}
         self.assertEqual(set(_UNSET_DIFFERS_FROM_OFF) - leaves, set())
 
 
