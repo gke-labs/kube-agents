@@ -4159,3 +4159,406 @@ func TestInjectANoticesChatEntryIsNotTaggedAsTheAnswer(t *testing.T) {
 		t.Fatalf("chat entries %+v, want the notice's alone, untagged", chats)
 	}
 }
+
+// A click through the door (injectRequest.Clicked). The tests on a clickDoor
+// read what the door itself refuses and sets. The tests on a rig read what
+// the gateway then does with the turn.
+
+// clickTestReport is the planted report of these tests, and
+// clickTestOptionReply the fixed option reply of a click on it.
+const (
+	clickTestReport      = "triage: Option A restarts the pool (recommended), Option B drains it"
+	clickTestOptionReply = "apply Option B"
+)
+
+// noKeeper is a ReportKeeper that keeps nothing.
+type noKeeper struct{}
+
+func (noKeeper) KeepPlantedReport(string, string, string) {}
+
+// clickDoor is a door with the plant route armed, over a handler that
+// records each message that the door delivers and ends its turn. It is an
+// injectRig for the helpers that post to a door (plant, clickRefusal).
+type clickDoor struct {
+	*injectRig
+	mu        sync.Mutex
+	delivered []InboundMessage
+}
+
+func startClickDoor(t *testing.T) *clickDoor {
+	t.Helper()
+	d := &clickDoor{}
+	var f *fakeDoor
+	ready := make(chan struct{})
+	f = startFakeDoor(t, func(msg InboundMessage) {
+		<-ready
+		d.mu.Lock()
+		d.delivered = append(d.delivered, msg)
+		d.mu.Unlock()
+		f.door.TurnFinished(msg.Conversation)
+	})
+	close(ready)
+	f.door.SetReportKeeper(noKeeper{})
+	d.injectRig = &injectRig{adapter: f.door, base: "http://" + f.addr}
+	return d
+}
+
+// messages is each message that the door delivered, in order.
+func (d *clickDoor) messages() []InboundMessage {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]InboundMessage(nil), d.delivered...)
+}
+
+// clickRefusal POSTs req to the door and returns the status and, for a
+// refusal, its reason.
+func clickRefusal(t *testing.T, r *injectRig, req injectRequest) (int, string) {
+	t.Helper()
+	body, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := r.do(t, http.MethodPost, r.base+injectPath, body, injectTestToken)
+	if err != nil {
+		t.Fatalf("POST %s: %v", injectPath, err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decoding the reply: %v", err)
+	}
+	return resp.StatusCode, out.Error
+}
+
+// A click through the door is a turn with the three things that the door
+// sets: the click mark, the clicked message, and the root of the planted
+// report as replyTo. The text is the fixed option reply as it came. A typed
+// turn with the same text has none of the three.
+func TestAClickThroughTheDoorCarriesTheMarkTheClickedMessageAndTheRoot(t *testing.T) {
+	t.Parallel()
+	d := startClickDoor(t)
+	_, planted := plant(t, d.injectRig, "click-sets", plantBody(t, clickTestReport), injectTestToken)
+	if planted.MessageID == "" || planted.Root == "" {
+		t.Fatalf("plant = %+v, want a message id and a root", planted)
+	}
+	if status, reason := clickRefusal(t, d.injectRig, injectRequest{Conversation: "click-sets", Author: injectTestAuthor,
+		Text: clickTestOptionReply, MessageID: "click-1", Clicked: planted.MessageID}); status != http.StatusOK {
+		t.Fatalf("the click: status %d (%s), want 200", status, reason)
+	}
+	if status, reason := clickRefusal(t, d.injectRig, injectRequest{Conversation: "click-sets", Author: injectTestAuthor,
+		Text: clickTestOptionReply}); status != http.StatusOK {
+		t.Fatalf("the typed turn: status %d (%s), want 200", status, reason)
+	}
+	got := d.messages()
+	if len(got) != 2 {
+		t.Fatalf("the door delivered %d message(s), want the click and the typed turn", len(got))
+	}
+	click, typed := got[0], got[1]
+	if !click.Click {
+		t.Error("the click has no click mark")
+	}
+	if click.Clicked != planted.MessageID {
+		t.Errorf("the click names %q as the clicked message, want %q", click.Clicked, planted.MessageID)
+	}
+	if click.ReplyTo != planted.Root {
+		t.Errorf("the click's replyTo = %q, want the root %q of the planted report", click.ReplyTo, planted.Root)
+	}
+	if click.Text != clickTestOptionReply || click.MessageID != "click-1" {
+		t.Errorf("the click's text and id = %q, %q, want them as they came", click.Text, click.MessageID)
+	}
+	if typed.Click || typed.Clicked != "" || typed.ReplyTo != "" {
+		t.Errorf("the typed turn = %+v, want no click mark, no clicked message and no replyTo", typed)
+	}
+}
+
+// A plant can be clicked more than one time: the door keeps no claim on it,
+// and each click carries the same root. The single fix's reply is a fixed
+// option reply too.
+func TestAPlantCanBeClickedMoreThanOneTime(t *testing.T) {
+	t.Parallel()
+	d := startClickDoor(t)
+	_, planted := plant(t, d.injectRig, "click-twice", plantBody(t, clickTestReport), injectTestToken)
+	for _, click := range []injectRequest{
+		{Text: clickTestOptionReply, MessageID: "click-1"},
+		{Text: clickTestOptionReply, MessageID: "click-2"},
+		{Text: "apply"},
+	} {
+		click.Conversation, click.Author, click.Clicked = "click-twice", injectTestAuthor, planted.MessageID
+		if status, reason := clickRefusal(t, d.injectRig, click); status != http.StatusOK {
+			t.Fatalf("click %q: status %d (%s), want 200", click.MessageID, status, reason)
+		}
+	}
+	got := d.messages()
+	if len(got) != 3 {
+		t.Fatalf("the door delivered %d click(s), want 3", len(got))
+	}
+	for _, msg := range got {
+		if !msg.Click || msg.Clicked != planted.MessageID || msg.ReplyTo != planted.Root {
+			t.Errorf("click %q = %+v, want the mark, the clicked message and the root", msg.MessageID, msg)
+		}
+	}
+}
+
+// The door refuses a clicked that names no report that the plant route
+// planted on the conversation. It knows a plant from its own record, not
+// from the form of a root. Nothing of a refused click reaches the gateway,
+// and a refused click claims no message id and makes no conversation: each
+// refused click has the id of the accepted click after them.
+func TestTheDoorRefusesAClickedThatNamesNoPlantOfTheConversation(t *testing.T) {
+	t.Parallel()
+	d := startClickDoor(t)
+	const key = injectKeyPrefix + "click-here"
+	_, here := plant(t, d.injectRig, "click-here", plantBody(t, clickTestReport), injectTestToken)
+	_, other := plant(t, d.injectRig, "click-other", plantBody(t, clickTestReport), injectTestToken)
+	turnPost, err := d.adapter.Post(key, "⏳ submitted…")
+	if err != nil {
+		t.Fatal(err)
+	}
+	notifyKept, err := d.adapter.PostNotifyFrame(key, "", "card report", "task-7", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notifyLine, err := d.adapter.PostNotifyFrame(key, "", "card started", "task-7", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notifyPlantForm, err := d.adapter.PostNotifyFrame(key, "", "card report", plantRootPrefix+"0123abcd", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		clicked string
+	}{
+		{"an id that the door does not hold", "inj-0"},
+		{"a plant of another conversation", other.MessageID},
+		{"a post of a turn", turnPost},
+		{"a kept post of the notify route", notifyKept},
+		{"a post of the notify route that is not kept", notifyLine},
+		{"a kept post of the notify route under a root of the plant form", notifyPlantForm},
+		{"the root of a plant in place of its message id", here.Root},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, reason := clickRefusal(t, d.injectRig, injectRequest{Conversation: "click-here", Author: injectTestAuthor,
+				Text: clickTestOptionReply, MessageID: "click-1", Clicked: tc.clicked})
+			if status != http.StatusBadRequest || reason != injectClickNoPlantError {
+				t.Fatalf("status %d (%s), want 400 (%s)", status, reason, injectClickNoPlantError)
+			}
+		})
+	}
+	// A refused click on a conversation that the door does not hold makes
+	// no conversation.
+	if status, reason := clickRefusal(t, d.injectRig, injectRequest{Conversation: "click-none", Author: injectTestAuthor,
+		Text: clickTestOptionReply, MessageID: "click-none-1", Clicked: here.MessageID}); status != http.StatusBadRequest {
+		t.Fatalf("a click on a conversation with no plant: status %d (%s), want 400", status, reason)
+	}
+	d.adapter.mu.Lock()
+	_, minted := d.adapter.conversations[injectKeyPrefix+"click-none"]
+	d.adapter.mu.Unlock()
+	if minted {
+		t.Fatal("a refused click made its conversation")
+	}
+	if got := d.messages(); len(got) != 0 {
+		t.Fatalf("the door delivered %d refused click(s): %+v", len(got), got)
+	}
+	// The plant of this conversation is in the record: its click goes on,
+	// with the message id of the refused clicks. A refusal that claimed the
+	// id would make this click a duplicate, and the door would deliver none.
+	if status, reason := clickRefusal(t, d.injectRig, injectRequest{Conversation: "click-here", Author: injectTestAuthor,
+		Text: clickTestOptionReply, MessageID: "click-1", Clicked: here.MessageID}); status != http.StatusOK {
+		t.Fatalf("the click on the conversation's own plant: status %d (%s), want 200", status, reason)
+	}
+	if got := d.messages(); len(got) != 1 || got[0].MessageID != "click-1" || got[0].ReplyTo != here.Root {
+		t.Fatalf("the door delivered %+v, want the one accepted click with the id of the refused clicks", got)
+	}
+}
+
+// The door refuses a click with a field that a click does not take, with a
+// text that is not a fixed option reply, and with a malformed id. Each is a
+// 400 with its reason, and nothing reaches the gateway. The door takes
+// intent "confirm" here, so the click's rule alone refuses it. A refused
+// click claims no message id: each refused click has the id of the accepted
+// click after them.
+func TestTheDoorRefusesAClickWithAnotherFieldOrAnotherText(t *testing.T) {
+	t.Parallel()
+	d := startClickDoor(t)
+	d.adapter.AllowConfirm()
+	_, planted := plant(t, d.injectRig, "click-refused", plantBody(t, clickTestReport), injectTestToken)
+	click := func(change func(*injectRequest)) injectRequest {
+		req := injectRequest{Conversation: "click-refused", Author: injectTestAuthor, Text: clickTestOptionReply,
+			MessageID: "click-1", Clicked: planted.MessageID}
+		change(&req)
+		return req
+	}
+	for _, tc := range []struct {
+		name string
+		req  injectRequest
+		want string
+	}{
+		{"with replyTo", click(func(r *injectRequest) { r.ReplyTo = planted.Root }), injectClickReplyToError},
+		{"with intent", click(func(r *injectRequest) { r.Intent = IntentConfirm }), injectClickIntentError},
+		{"with profile", click(func(r *injectRequest) { r.Profile = "cluster" }), injectClickProfileError},
+		{"with parameters", click(func(r *injectRequest) { r.Parameters = map[string]string{"cluster": "prod"} }), injectClickProfileError},
+		{"with more text after the reply", click(func(r *injectRequest) { r.Text = clickTestOptionReply + " please" }), injectClickTextError},
+		{"with the reply in another case", click(func(r *injectRequest) { r.Text = "Apply option b" }), injectClickTextError},
+		{"with a space before the reply", click(func(r *injectRequest) { r.Text = " " + clickTestOptionReply }), injectClickTextError},
+		{"with the text of another choice", click(func(r *injectRequest) { r.Text = "yes" }), injectClickTextError},
+		{"with a control character in the id", click(func(r *injectRequest) { r.Clicked = "inj-\n1" }), "clicked contains a control character"},
+		{"with an id past the bound", click(func(r *injectRequest) { r.Clicked = strings.Repeat("m", injectMaxMessageIDRunes+1) }),
+			fmt.Sprintf("clicked is longer than %d runes", injectMaxMessageIDRunes)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, reason := clickRefusal(t, d.injectRig, tc.req)
+			if status != http.StatusBadRequest || reason != tc.want {
+				t.Fatalf("status %d (%s), want 400 (%s)", status, reason, tc.want)
+			}
+		})
+	}
+	if got := d.messages(); len(got) != 0 {
+		t.Fatalf("the door delivered %d refused click(s): %+v", len(got), got)
+	}
+	// The same click with no other field goes on, with the message id of
+	// the refused clicks. A refusal that claimed the id would make this
+	// click a duplicate, and the door would deliver none.
+	if status, reason := clickRefusal(t, d.injectRig, click(func(*injectRequest) {})); status != http.StatusOK {
+		t.Fatalf("the click with no other field: status %d (%s), want 200", status, reason)
+	}
+	if got := d.messages(); len(got) != 1 || got[0].MessageID != "click-1" || got[0].ReplyTo != planted.Root {
+		t.Fatalf("the door delivered %+v, want the one accepted click with the id of the refused clicks", got)
+	}
+}
+
+// The door's record of a conversation's plants holds injectMaxEntries plants,
+// the oldest dropped first, and ends with the conversation: a click on a
+// plant that the record dropped, or on a plant of an evicted conversation,
+// names an id that the door does not hold.
+func TestTheDoorsRecordOfItsPlantsIsBounded(t *testing.T) {
+	t.Parallel()
+	d := startClickDoor(t)
+	const key = injectKeyPrefix + "click-bound"
+	click := func(clicked string) (int, string) {
+		return clickRefusal(t, d.injectRig, injectRequest{Conversation: "click-bound", Author: injectTestAuthor,
+			Text: clickTestOptionReply, Clicked: clicked})
+	}
+	first := d.adapter.notePlant(key, plantRootPrefix+"first")
+	second := d.adapter.notePlant(key, plantRootPrefix+"second")
+	for i := range injectMaxEntries - 1 {
+		d.adapter.notePlant(key, fmt.Sprintf("%sfiller%d", plantRootPrefix, i))
+	}
+	if status, reason := click(first); status != http.StatusBadRequest || reason != injectClickNoPlantError {
+		t.Fatalf("a click on the plant that the record dropped: status %d (%s), want 400 (%s)", status, reason, injectClickNoPlantError)
+	}
+	if status, reason := click(second); status != http.StatusOK {
+		t.Fatalf("a click on the oldest plant in the record: status %d (%s), want 200", status, reason)
+	}
+	if got := d.messages(); len(got) != 1 || got[0].ReplyTo != plantRootPrefix+"second" {
+		t.Fatalf("the door delivered %+v, want the one click with the root of its plant", got)
+	}
+
+	// More conversations than the door retains: this one is evicted.
+	for i := range injectMaxConversations {
+		if _, err := d.adapter.Post(fmt.Sprintf("click-bound-filler-%d", i), "filler"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status, reason := click(second); status != http.StatusBadRequest || reason != injectClickNoPlantError {
+		t.Fatalf("a click on a plant of an evicted conversation: status %d (%s), want 400 (%s)", status, reason, injectClickNoPlantError)
+	}
+}
+
+// A click through the door opens a turn that carries the planted report of
+// the clicked message, under its root, as a typed turn naming that root
+// does.
+func TestAClickThroughTheDoorCarriesThePlantedReport(t *testing.T) {
+	t.Parallel()
+	r := startInjectRig(t)
+	armPlant(t, r)
+	_, planted := plant(t, r, "eval-click-1", plantBody(t, clickTestReport), injectTestToken)
+	parts := injectTurnParts(t, r, injectRequest{Conversation: "eval-click-1", Author: injectTestAuthor,
+		Text: clickTestOptionReply, Clicked: planted.MessageID})
+	got, found, err := lib.PushedReportOf(parts)
+	if err != nil || !found || got != (lib.PushedReport{TaskID: planted.Root, Text: clickTestReport}) {
+		t.Fatalf("pushedReport part = %+v found=%v err=%v, want the planted report", got, found, err)
+	}
+	if rt, found, _ := lib.ReplyToOf(parts); !found || rt.TaskID != planted.Root {
+		t.Fatalf("replyTo part = %+v found=%v, want the root %s", rt, found, planted.Root)
+	}
+}
+
+// A click through the door while a task runs on the conversation is refused
+// by the gateway and is no steer: the door answers no-task with the
+// gateway's notice, and nothing joins the running task. This is the effect
+// of the click mark: a typed turn with the same text steers the task.
+func TestAClickThroughTheDoorWhileATaskRunsIsRefusedNotSteered(t *testing.T) {
+	t.Parallel()
+	r := startInjectRig(t)
+	armPlant(t, r)
+	_, planted := plant(t, r, "eval-click-2", plantBody(t, clickTestReport), injectTestToken)
+	first := r.inject(t, "eval-click-2", injectTestAuthor, "check each node pool of the fleet")
+	origin := r.awaitTask(t, "platform")
+	r.awaitRecordedTask(t, first.Conversation)
+
+	status, out := r.postInject(t, injectRequest{Conversation: "eval-click-2", Author: injectTestAuthor,
+		Text: clickTestOptionReply, Clicked: planted.MessageID})
+	if status != http.StatusOK || out.Refusal != injectRefusalNoTask || out.TaskID != "" {
+		t.Fatalf("the click = %d %+v, want 200 with %s and no task id", status, out, injectRefusalNoTask)
+	}
+	notice := noticeTurnNotStarted + noticeOptionClickWhileRunning
+	if posts := entryTexts(out.Entries, InjectEntryPost); len(posts) != 1 || posts[0] != notice {
+		t.Fatalf("the click's entries hold the posts %q, want the refusal notice alone", posts)
+	}
+	for _, e := range inSubjectEnvelopes(t, r.url, "platform") {
+		if e.TaskID == origin.TaskID && e.EnvelopeID != origin.EnvelopeID && e.Kind == lib.KindMessage {
+			t.Fatal("the click was steered into the running task")
+		}
+	}
+}
+
+// The plant route keeps a bounded number of reports for a conversation. A
+// click on a plant that it forgot is not refused: the door's record still
+// holds the plant, and the turn carries the root and no report.
+func TestAClickOnAPlantThatTheKeepForgotIsNotRefused(t *testing.T) {
+	t.Parallel()
+	r := startInjectRig(t)
+	armPlant(t, r)
+	_, first := plant(t, r, "eval-click-3", plantBody(t, clickTestReport), injectTestToken)
+	for i := range pushedReportsPerConversation {
+		if status, _ := plant(t, r, "eval-click-3", plantBody(t, fmt.Sprintf("report %d", i)), injectTestToken); status != http.StatusOK {
+			t.Fatalf("plant %d: status %d", i, status)
+		}
+	}
+	if _, ok := r.g.planted.byRoot(injectKeyPrefix+"eval-click-3", first.Root); ok {
+		t.Fatal("the plant route still keeps the first report; the test needs it forgotten")
+	}
+	parts := injectTurnParts(t, r, injectRequest{Conversation: "eval-click-3", Author: injectTestAuthor,
+		Text: clickTestOptionReply, Clicked: first.MessageID})
+	if got, found, _ := lib.PushedReportOf(parts); found {
+		t.Fatalf("the click carried %+v, want no report: the plant route forgot it", got)
+	}
+	if rt, found, _ := lib.ReplyToOf(parts); !found || rt.TaskID != first.Root {
+		t.Fatalf("replyTo part = %+v found=%v, want the root %s", rt, found, first.Root)
+	}
+}
+
+// The door does not rebuild its record of plants. After a handover the next
+// gateway rebuilds the conversation from its tasks alone, so a click on a
+// plant of before names an id that the door does not hold.
+func TestAClickOnAPlantOfBeforeAHandoverIsRefused(t *testing.T) {
+	t.Parallel()
+	before := startInjectRig(t)
+	armPlant(t, before)
+	_, planted := plant(t, before, "eval-click-4", plantBody(t, clickTestReport), injectTestToken)
+	reply, _ := finishedConversation(t, before, "eval-click-4", "how is the fleet?", "", "all green")
+
+	after := handOverInject(t, before)
+	if page := after.conversation(t, reply.Conversation, 0, reply.TaskID, 0); page.Terminal != string(lib.StateCompleted) {
+		t.Fatalf("the rebuilt conversation's terminal = %q, want completed", page.Terminal)
+	}
+	status, reason := clickRefusal(t, after, injectRequest{Conversation: "eval-click-4", Author: injectTestAuthor,
+		Text: clickTestOptionReply, Clicked: planted.MessageID})
+	if status != http.StatusBadRequest || reason != injectClickNoPlantError {
+		t.Fatalf("status %d (%s), want 400 (%s)", status, reason, injectClickNoPlantError)
+	}
+}

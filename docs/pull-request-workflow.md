@@ -347,8 +347,8 @@ the issue.
 
 **Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
 Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
-The report also has a row for Node and a row for kubectl, which stay a bump by hand; the next
-paragraph has their rules, and the rest of this one is about the four tools above.
+The report also has a row for Node, a row for gcloud and a row for kubectl, which stay a bump by
+hand; a later paragraph has their rules, and the rest of this one is about the four tools above.
 gh pins a version, the sha256 of its `.deb` download for amd64 and for arm64, the sha256 of its
 license text (`GH_LICENSE_SHA256`, read from the source repository at the tag of the version), and
 its Go module sum (`GH_MODULE_SUM`, verified against `proxy.golang.org` and `sum.golang.org` for
@@ -397,14 +397,18 @@ bump by hand, with the patch file or without it; the next run closes the issue o
 [`scripts/tool_pin_issues.py`](../scripts/tool_pin_issues.py) holds the rules and the text of the
 issue.
 
-Node, kubectl, leeway and gcloud stay a bump by hand. The report has a row for Node (`NODE_VERSION`
-in `deploy/docker/Dockerfile`) and a row for kubectl (`KUBECTL_VERSION` in
-`deploy/sandbox/Dockerfile`), and the patch never holds them. A newer release on the line of such a
-pin shows with the words `by hand`, and the cooldown applies to it. The line of Node is its major
-(`26`); the line of kubectl is its minor (`1.36`), and a newer minor shows as a newer line. kubectl
+Node, gcloud, kubectl and leeway stay a bump by hand. The report has a row for Node (`NODE_VERSION`
+in `deploy/docker/Dockerfile`), a row for gcloud (`GCLOUD_VERSION` in `deploy/docker/Dockerfile`)
+and a row for kubectl (`KUBECTL_VERSION` in `deploy/sandbox/Dockerfile`), and the patch never holds
+them. A newer release on the line of such a pin shows with the words `by hand`, and the cooldown
+applies to Node and kubectl. The line of Node is its major (`26`); the line of kubectl is its minor
+(`1.36`), and a newer minor shows as a newer line. The row of gcloud reads the package index of the
+apt source that the image build installs `google-cloud-cli` from. That index has no publish time,
+so the cooldown does not apply to this row, and its line holds no number, because the first number
+moves with each release. kubectl
 has a copy in each Dockerfile that installs it, and a version change measures its cost table again.
 The report reads the copy in `deploy/sandbox/Dockerfile` only. A Node bump moves `NODE_VERSION` and
-the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release. leeway and gcloud are not in the
+the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release. leeway is not in the
 report.
 
 The Go that compiles yq, helm, leeway and tofu is not

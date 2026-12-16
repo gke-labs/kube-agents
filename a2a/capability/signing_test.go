@@ -194,6 +194,15 @@ func TestASignatureFromAnyListedKeyIsAccepted(t *testing.T) {
 	}
 }
 
+// Three keys is one more than any rotation overlaps, so the list is refused
+// rather than trusting a key the operator never meant to keep.
+func TestParseEntryKeysRefusesMoreThanTwo(t *testing.T) {
+	pub := func() string { _, ks := signingKey(t); p, _ := ks.keys[0].PublicKey(); return p }
+	if _, err := ParseEntryKeys(pub() + "," + pub() + "," + pub()); err == nil {
+		t.Fatal("three keys were accepted")
+	}
+}
+
 func TestParseEntryKeysRefusesAKeyThatIsNotAClusterPublicKey(t *testing.T) {
 	user, _ := nkeys.CreateUser()
 	upub, _ := user.PublicKey()

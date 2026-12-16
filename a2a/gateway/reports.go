@@ -46,9 +46,10 @@ import (
 // back. A new process has no such note, so the first turn in a thread after
 // a restart carries the thread's newest report once, as the bridge's own
 // lookup serves it to every reply there. A Slack DM thread has no thread
-// address, so its reports stay in memory alone, as before. A click reads
-// memory alone (byMessage): a stored row names no message, so it is never
-// the report of a click.
+// address, so its reports stay in memory alone, as before. A click in a
+// chat thread reads memory alone (byMessage): a stored row names no message,
+// so it is never the report of such a click. A click of the inject door
+// names a root (replyTo) and is read as a turn that names a task.
 //
 // A thread on the session-pod route (SessionRecord.SessionRouted) is the
 // exception to the once: every opening typed turn there carries the
@@ -686,8 +687,9 @@ func (p *pushedReports) byRootOrStored(conversation, root string) (string, bool)
 }
 
 // relayedReport is the kept report a human turn on rec's conversation is
-// under, when there is one. A turn that names a task (replyTo, the console
-// and MCP doors) is under the report on that task, read as the root of its
+// under, when there is one. A turn that names a task (replyTo: the console
+// and MCP doors, and the inject door, also for its click on a planted
+// report) is under the report on that task, read as the root of its
 // chain (observedAs), which is what a console report is kept under. A turn
 // in a chat thread names no task: it is under the newest report kept for
 // the thread's key, and the number returned is that report's, through
