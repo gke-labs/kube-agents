@@ -782,6 +782,18 @@ class DefaultRenderTest(unittest.TestCase):
                 got = _masked(_render_or_error(otel + ("--set", unset)))
                 self.assertEqual(got, want, f"{unset} with litellm.otel on renders differently: {got[:200]}")
 
+    def test_an_unset_telemetry_value_renders_as_off_in_the_static_litellm_policy(self):
+        # Without platformAgent the static litellm-policy renders, and it
+        # names the collector's namespace through kube-agents.otlpCollectorNamespace,
+        # a path no default render reaches (#8637).
+        base = (*_VERTEX_WITHOUT_PLATFORM_AGENT, "--set", "litellm.otel=true")
+        want = _masked(_render(base))
+        self.assertIn("litellm-policy", want, "precondition: the static litellm-policy did not render")
+        for unset in ("telemetry=null", "telemetry.collectorNamespace=null", "telemetry.otlpEndpoint=null"):
+            with self.subTest(unset=unset):
+                got = _masked(_render_or_error((*base, "--set", unset)))
+                self.assertEqual(got, want, f"{unset} without platformAgent renders differently: {got[:200]}")
+
     def test_every_known_gap_is_still_a_value(self):
         values = yaml.safe_load(_VALUES_FILE.read_text())
         leaves = {".".join(p) for p in _off_leaves(values) + _off_blocks(values)}
