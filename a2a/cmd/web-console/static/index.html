@@ -6442,12 +6442,15 @@
           const statusParts = ["AgentProfile"];
           if (cluster) statusParts.push(`pinned to ${cluster}`);
           statusParts.push(ready ? "card published" : "card pending");
+          statusParts.push("routed via Planning Agent");
           list.push({
             handle,
             name: displayName,
+            cluster,
             role,
             defaultAgent: false,
             fromProfile: true,
+            seenInKanban: false,
             hasProfileDescription: Boolean(desc),
             ready,
             busy: false,
@@ -6456,22 +6459,50 @@
           });
         });
         seenSpecialists.forEach((info, name) => {
-          const handle = name.startsWith("@")
-            ? name
-            : `@${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+          const clusterLabelMatch = String(name || "").match(
+            /^cluster\s+agent\s*(?:·\s*([^\s()]+)|\(([^()]+)\))\s*$/i,
+          );
+          const targetCluster = clusterLabelMatch
+            ? String(clusterLabelMatch[1] || clusterLabelMatch[2] || "")
+                .trim()
+                .toLowerCase()
+            : "";
+          const handle = targetCluster
+            ? `@cluster-${targetCluster.replace(/[^a-z0-9._-]+/g, "-")}`
+            : name.startsWith("@")
+              ? name
+              : `@${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
           const key = normAgent(name);
           const handleKey = normAgent(handle);
-          const existing = list.find(
-            (a) =>
-              a.name === name ||
-              a.handle === name ||
-              a.handle === handle ||
-              normAgent(a.name) === key ||
-              normAgent(a.handle) === key ||
-              normAgent(a.handle) === handleKey,
-          );
+          let existing = null;
+          if (targetCluster) {
+            existing =
+              list.find(
+                (a) =>
+                  a.fromProfile &&
+                  ((a.cluster && a.cluster.toLowerCase() === targetCluster) ||
+                    a.handle.toLowerCase() === handle ||
+                    normAgent(a.handle) === handleKey),
+              ) ||
+              list.find(
+                (a) =>
+                  a.handle.toLowerCase() === handle ||
+                  normAgent(a.handle) === handleKey,
+              );
+          } else {
+            existing = list.find(
+              (a) =>
+                a.name === name ||
+                a.handle === name ||
+                a.handle === handle ||
+                normAgent(a.name) === key ||
+                normAgent(a.handle) === key ||
+                normAgent(a.handle) === handleKey,
+            );
+          }
           if (existing) {
             if (existing.fromProfile) {
+              existing.seenInKanban = true;
               existing.busy = info.lastStatus === "in_progress";
               existing.statusText = `Last task ${info.lastTask || "completed"} (${info.lastStatus || "done"})`;
               if (!existing.hasProfileDescription) {
@@ -6505,8 +6536,8 @@
             ${
               a.untracked
                 ? ""
-                : `<span class="badge ${a.busy ? "badge-amber" : a.ready === false ? "badge-grey" : "badge-green"}" style="font-size:10.5px;padding:2px 8px;">
-              <span class="badge-dot"></span>${a.busy ? "Working" : a.ready === false ? "Pending" : "Ready"}
+                : `<span class="badge ${a.busy ? "badge-amber" : a.ready === false || (a.fromProfile && !a.seenInKanban) ? "badge-grey" : "badge-green"}" style="font-size:10.5px;padding:2px 8px;">
+              <span class="badge-dot"></span>${a.busy ? "Working" : a.ready === false ? "Card pending" : a.fromProfile && !a.seenInKanban ? "Card published" : "Ready"}
             </span>`
             }
           </div>
@@ -10844,7 +10875,9 @@
                     ? "default"
                     : a.ready === false
                       ? "pending"
-                      : "ready",
+                      : a.fromProfile && !a.seenInKanban
+                        ? "published"
+                        : "ready",
               }));
             activeIdx = 0;
             replaceRange = { start, end: pos };
@@ -11083,8 +11116,10 @@
               sub: a.busy
                 ? "Working"
                 : a.ready === false
-                  ? "Pending · Message agent"
-                  : "Message agent",
+                  ? "Card pending · Message agent"
+                  : a.fromProfile && !a.seenInKanban
+                    ? "Card published · Message agent"
+                    : "Message agent",
               run: () => {
                 newChat();
                 $("prompt-input").value = `${a.handle} `;

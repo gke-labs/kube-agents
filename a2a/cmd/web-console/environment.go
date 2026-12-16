@@ -28,7 +28,7 @@ limitations under the License.
 // only those anonymized fields. Two blocks carry install-local names for the
 // console UI itself and are omitted from feedback reports: the install block's
 // ownership fields (Helm release, release namespace, owning Argo CD
-// Application) for the upgrade dialog, and agent_profiles (prompt-accepting
+// Application) for the upgrade dialog, and agent_profiles (interactive
 // AgentProfile resources in POD_NAMESPACE) for @-mention suggestions and the
 // Agents drawer. Counts come from list calls whose items are discarded here,
 // read with the console's own service account, which the chart grants list on
@@ -45,12 +45,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 )
 
 const (
@@ -88,14 +88,16 @@ const (
 	replicaSetsAPIPath       = "/apis/apps/v1/namespaces/%s/replicasets"
 	agentProfilesAPIPath     = "/apis/kubeagents.x-k8s.io/v1alpha1/namespaces/%s/agentprofiles"
 	listLimitQueryFmt        = "?limit=%d"
+	continueQueryParam       = "&continue="
 
-	// agentProfileListLimit bounds how many AgentProfile definitions one
-	// environment refresh requests and returns; agentProfileMaxDescRunes bounds
-	// each single-line routing blurb sent to the browser.
+	// agentProfileListLimit bounds both each list page and how many interactive
+	// AgentProfile definitions one environment refresh returns;
+	// agentProfileMaxPages bounds continuation walks, and
+	// agentProfileMaxDescRunes bounds each single-line routing blurb via clip.
 	agentProfileListLimit          = 200
+	agentProfileMaxPages           = 10
 	agentProfileMaxDescRunes       = 240
-	agentProfileEllipsis           = "…"
-	singleSpace                    = " "
+	agentProfileTierUnattended     = "unattended"
 	agentProfileCardCondition      = "CardPublished"
 	conditionStatusTrue            = "True"
 	unavailableKubernetesKey       = "kubernetes"
@@ -586,71 +588,90 @@ func (s *server) readEnvironment(ctx context.Context) environmentResponse {
 	return out
 }
 
-// singleLineDescription collapses runs of whitespace onto one line and caps
-// the result at agentProfileMaxDescRunes runes.
-func singleLineDescription(raw string) string {
-	desc := strings.Join(strings.Fields(raw), singleSpace)
-	runes := []rune(desc)
-	if len(runes) <= agentProfileMaxDescRunes {
-		return desc
+// hasInteractiveTier reports whether allowedTiers permits an interactive turn.
+// An omitted or empty list defaults to the read tier on AgentProfile; a list
+// naming only "unattended" (such as fleet-audit) refuses interactive turns.
+func hasInteractiveTier(allowedTiers []string) bool {
+	if len(allowedTiers) == 0 {
+		return true
 	}
-	trimmed := strings.TrimRightFunc(string(runes[:agentProfileMaxDescRunes-1]), unicode.IsSpace)
-	return trimmed + agentProfileEllipsis
+	for _, tier := range allowedTiers {
+		if t := strings.TrimSpace(tier); t != "" && t != agentProfileTierUnattended {
+			return true
+		}
+	}
+	return false
 }
 
-// readAgentProfiles lists prompt-accepting AgentProfile objects in ns, sorted
-// by name and bounded to agentProfileListLimit entries. Terminating profiles
-// and script-only runners (spec.scriptsOnly) are skipped because they refuse
-// chat and delegation prompts.
+// readAgentProfiles lists interactive, prompt-accepting AgentProfile objects
+// in ns across up to agentProfileMaxPages pages, sorted by name and bounded to
+// agentProfileListLimit entries. Terminating profiles, script-only runners
+// (spec.scriptsOnly), and unattended-only profiles are skipped because they
+// refuse interactive turns.
 func readAgentProfiles(ctx context.Context, k *kubeClient, ns string) ([]environmentAgentProfile, error) {
-	var raw struct {
-		Items []struct {
-			Metadata struct {
-				Name              string `json:"name"`
-				DeletionTimestamp string `json:"deletionTimestamp"`
-			} `json:"metadata"`
-			Spec struct {
-				Description string `json:"description"`
-				ScriptsOnly bool   `json:"scriptsOnly"`
-				ClusterRef  *struct {
-					Cluster string `json:"cluster"`
-				} `json:"clusterRef"`
-			} `json:"spec"`
-			Status struct {
-				Conditions []struct {
-					Type   string `json:"type"`
-					Status string `json:"status"`
-				} `json:"conditions"`
-			} `json:"status"`
-		} `json:"items"`
-	}
-	path := fmt.Sprintf(agentProfilesAPIPath, ns) + fmt.Sprintf(listLimitQueryFmt, agentProfileListLimit)
-	if err := k.get(ctx, path, &raw); err != nil {
-		return []environmentAgentProfile{}, err
-	}
 	profiles := []environmentAgentProfile{}
-	for _, item := range raw.Items {
-		name := strings.TrimSpace(item.Metadata.Name)
-		if name == "" || strings.TrimSpace(item.Metadata.DeletionTimestamp) != "" || item.Spec.ScriptsOnly {
-			continue
+	cont := ""
+	basePath := fmt.Sprintf(agentProfilesAPIPath, ns)
+	for page := 0; page < agentProfileMaxPages; page++ {
+		var raw struct {
+			Metadata struct {
+				Continue string `json:"continue"`
+			} `json:"metadata"`
+			Items []struct {
+				Metadata struct {
+					Name              string `json:"name"`
+					DeletionTimestamp string `json:"deletionTimestamp"`
+				} `json:"metadata"`
+				Spec struct {
+					Description  string   `json:"description"`
+					ScriptsOnly  bool     `json:"scriptsOnly"`
+					AllowedTiers []string `json:"allowedTiers"`
+					ClusterRef   *struct {
+						Cluster string `json:"cluster"`
+					} `json:"clusterRef"`
+				} `json:"spec"`
+				Status struct {
+					Conditions []struct {
+						Type   string `json:"type"`
+						Status string `json:"status"`
+					} `json:"conditions"`
+				} `json:"status"`
+			} `json:"items"`
 		}
-		var cluster string
-		if item.Spec.ClusterRef != nil {
-			cluster = strings.TrimSpace(item.Spec.ClusterRef.Cluster)
+		q := fmt.Sprintf(listLimitQueryFmt, agentProfileListLimit)
+		if cont != "" {
+			q += continueQueryParam + url.QueryEscape(cont)
 		}
-		ready := false
-		for _, cond := range item.Status.Conditions {
-			if cond.Type == agentProfileCardCondition && cond.Status == conditionStatusTrue {
-				ready = true
-				break
+		if err := k.get(ctx, basePath+q, &raw); err != nil {
+			return []environmentAgentProfile{}, err
+		}
+		for _, item := range raw.Items {
+			name := strings.TrimSpace(item.Metadata.Name)
+			if name == "" || strings.TrimSpace(item.Metadata.DeletionTimestamp) != "" || item.Spec.ScriptsOnly || !hasInteractiveTier(item.Spec.AllowedTiers) {
+				continue
 			}
+			var cluster string
+			if item.Spec.ClusterRef != nil {
+				cluster = strings.TrimSpace(item.Spec.ClusterRef.Cluster)
+			}
+			ready := false
+			for _, cond := range item.Status.Conditions {
+				if cond.Type == agentProfileCardCondition && cond.Status == conditionStatusTrue {
+					ready = true
+					break
+				}
+			}
+			profiles = append(profiles, environmentAgentProfile{
+				Name:        name,
+				Description: clip(item.Spec.Description, agentProfileMaxDescRunes),
+				Cluster:     cluster,
+				Ready:       ready,
+			})
 		}
-		profiles = append(profiles, environmentAgentProfile{
-			Name:        name,
-			Description: singleLineDescription(item.Spec.Description),
-			Cluster:     cluster,
-			Ready:       ready,
-		})
+		if raw.Metadata.Continue == "" {
+			break
+		}
+		cont = raw.Metadata.Continue
 	}
 	sort.Slice(profiles, func(i, j int) bool {
 		return profiles[i].Name < profiles[j].Name

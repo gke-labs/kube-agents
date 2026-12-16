@@ -2974,6 +2974,10 @@ console.log(JSON.stringify({
 }
 
 func TestPageAgentDefinitionsMergesProfilesAndSeenSpecialists(t *testing.T) {
+	srv := newServer(config{ProjectID: "proj-b", Location: "us-central1", ClusterName: "prod-a"})
+	shortenedProdA := srv.shortenAssignee("cluster-prod-a", "")
+	shortenedProdC := srv.shortenAssignee("cluster-proj-b-prod-c-us-central1", "")
+
 	script := `const makeInput = id => {
   const listeners = {};
   return {
@@ -2996,8 +3000,11 @@ const elems = {
 };
 const $ = id => elems[id] || null;
 const inflight = {};
+const CHANNEL_NAMES = ["alerts", "scheduled"];
+const CHANNELS = { alerts: { title: "# alerts", sub: "incidents" }, scheduled: { title: "# scheduled", sub: "checks" } };
 const channelPosts = { alerts: [], scheduled: [] };
-let lastInsights = { cluster: { name: "prod-a" } };
+const threads = [], artifactStore = {}, skillUsage = new Map(), PALETTE_STREAM_COMMANDS = new Set();
+let lastInsights = { cluster: { name: "prod-a" }, repositories: [] };
 let paneToken = 0;
 const pane = { mode: "closed", id: "" };
 const openSide = mode => { pane.mode = mode; };
@@ -3009,6 +3016,9 @@ const findThread = () => ({ id: "t1" });
 const isLocalSlashCommand = () => false;
 const updateComposer = () => {};
 const syncComposerButton = () => {};
+const newChat = () => {}, selectChannel = () => {}, selectThread = () => {}, openPost = () => {};
+const openSkillModal = () => {}, openAbout = () => {}, openArtifactModal = () => {}, handleSlashCommand = () => {};
+const postSubject = () => "", relativeTime = () => "now";
 const SLASH_COMMANDS = [], SKILL_CATALOG = [], SKILL_CATEGORIES = {};
 let envPayload = { agent_profiles: [] };
 let fetchCalls = 0;
@@ -3023,11 +3033,13 @@ const fetch = async url => {
 		"escapeHtml",
 		"readBody",
 		"insideCodeFence",
+		"recordSpecialistFromCard",
 		"fetchEnvironment",
 		"getAgentDefinitions",
 		"renderRoster",
 		"openRoster",
 		"wireAutocomplete",
+		"buildPaletteItems",
 	) + `
 (async () => {
   // 1. Null and empty agent_profiles fallback cleanly to the four built-in entries.
@@ -3036,7 +3048,8 @@ const fetch = async url => {
   const zeroHandles = getAgentDefinitions().map(a => a.handle);
 
   // 2. Deployed AgentProfiles merge without duplicating hardcoded handles, and
-  // seenSpecialists enriches task status while keeping the AgentProfile description.
+  // seenSpecialists enriches task status (including cluster-* cards shortened
+  // by activity.go:shortenAssignee) while keeping AgentProfile descriptions.
   envPayload = {
     agent_profiles: [
       { name: "platform", description: "duplicate hardcoded default", ready: true },
@@ -3045,13 +3058,16 @@ const fetch = async url => {
       { name: "scheduler", description: "duplicate scheduler", ready: true },
       { name: "cluster", description: "Generic cluster diagnostics", ready: true },
       { name: "cluster-prod-b", description: "Pinned cluster diagnostics", cluster: "prod-b", ready: false },
+      { name: "cluster-proj-b-prod-c-us-central1", description: "Pinned prod-c specialist", cluster: "prod-c", ready: true },
       { name: "security-auditor", description: "Audits RBAC and NetworkPolicies", ready: true },
       { name: "security-auditor", description: "duplicate profile entry", ready: true },
       { name: "tse", description: "GKE Support diagnostics", ready: true },
     ],
   };
-  seenSpecialists.set("security-auditor", { count: 2, lastTask: "task-7", lastStatus: "in_progress" });
-  seenSpecialists.set("db-triage", { count: 1, lastTask: "task-9", lastStatus: "completed" });
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdA) + `, task_id: "task-a", status: "completed" });
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdC) + `, task_id: "task-c", status: "in_progress" });
+  recordSpecialistFromCard({ assignee: "security-auditor", task_id: "task-7", status: "in_progress" });
+  recordSpecialistFromCard({ assignee: "db-triage", task_id: "task-9", status: "completed" });
 
   // openRoster calls fetchEnvironment() and refreshes the open roster when it resolves.
   openRoster();
@@ -3071,6 +3087,16 @@ const fetch = async url => {
   promptInput.fire("input");
   const acPinnedHtml = centreAc.innerHTML;
 
+  promptInput.value = "@tse";
+  promptInput.selectionStart = 4;
+  promptInput.fire("input");
+  const acTseHtml = centreAc.innerHTML;
+
+  const paletteAgents = Object.fromEntries(
+    buildPaletteItems("").filter(it => it.group === "Agents").map(it => [it.label, it.sub]),
+  );
+  const paletteProdBQuery = buildPaletteItems("prod-b").map(it => it.label);
+
   console.log(JSON.stringify({
     pollMs: ENVIRONMENT_POLL_MS,
     emptyHandles,
@@ -3080,35 +3106,49 @@ const fetch = async url => {
     secRole: byHandle["@security-auditor"].role,
     secBusy: byHandle["@security-auditor"].busy,
     secStatus: byHandle["@security-auditor"].statusText,
+    prodCRole: byHandle["@cluster-proj-b-prod-c-us-central1"].role,
+    prodCBusy: byHandle["@cluster-proj-b-prod-c-us-central1"].busy,
+    prodCStatus: byHandle["@cluster-proj-b-prod-c-us-central1"].statusText,
     pinnedName: byHandle["@cluster-prod-b"].name,
     pinnedReady: byHandle["@cluster-prod-b"].ready,
     pinnedStatus: byHandle["@cluster-prod-b"].statusText,
+    tseStatus: byHandle["@tse"].statusText,
     dbRole: byHandle["@db-triage"].role,
-    rosterHasTse: elems["roster-specialists"].innerHTML.includes("@tse") && elems["roster-specialists"].innerHTML.includes("GKE Support diagnostics"),
+    rosterHasTsePublished: elems["roster-specialists"].innerHTML.includes("@tse") && elems["roster-specialists"].innerHTML.includes("Card published"),
     rosterShowsWorkingForSec: elems["roster-specialists"].innerHTML.includes("Working") && elems["roster-specialists"].innerHTML.includes("badge-amber"),
-    rosterShowsPendingForUnpublished: elems["roster-specialists"].innerHTML.includes("Pending") && elems["roster-specialists"].innerHTML.includes("badge-grey"),
+    rosterShowsPendingForUnpublished: elems["roster-specialists"].innerHTML.includes("Card pending") && elems["roster-specialists"].innerHTML.includes("badge-grey"),
     acSecMatches: acSecHtml.includes("@security-auditor") && acSecHtml.includes("Audits RBAC and NetworkPolicies") && acSecHtml.includes("working"),
     acPinnedMatches: acPinnedHtml.includes("@cluster-prod-b") && acPinnedHtml.includes("pending"),
+    acTsePublished: acTseHtml.includes("@tse") && acTseHtml.includes("published"),
+    paletteAgents,
+    paletteProdBQuery,
   }));
 })();`
 	var got struct {
-		PollMs                           int      `json:"pollMs"`
-		EmptyHandles                     []string `json:"emptyHandles"`
-		ZeroHandles                      []string `json:"zeroHandles"`
-		Handles                          []string `json:"handles"`
-		FetchCalls                       int      `json:"fetchCalls"`
-		SecRole                          string   `json:"secRole"`
-		SecBusy                          bool     `json:"secBusy"`
-		SecStatus                        string   `json:"secStatus"`
-		PinnedName                       string   `json:"pinnedName"`
-		PinnedReady                      bool     `json:"pinnedReady"`
-		PinnedStatus                     string   `json:"pinnedStatus"`
-		DbRole                           string   `json:"dbRole"`
-		RosterHasTse                     bool     `json:"rosterHasTse"`
-		RosterShowsWorkingForSec         bool     `json:"rosterShowsWorkingForSec"`
-		RosterShowsPendingForUnpublished bool     `json:"rosterShowsPendingForUnpublished"`
-		AcSecMatches                     bool     `json:"acSecMatches"`
-		AcPinnedMatches                  bool     `json:"acPinnedMatches"`
+		PollMs                           int               `json:"pollMs"`
+		EmptyHandles                     []string          `json:"emptyHandles"`
+		ZeroHandles                      []string          `json:"zeroHandles"`
+		Handles                          []string          `json:"handles"`
+		FetchCalls                       int               `json:"fetchCalls"`
+		SecRole                          string            `json:"secRole"`
+		SecBusy                          bool              `json:"secBusy"`
+		SecStatus                        string            `json:"secStatus"`
+		ProdCRole                        string            `json:"prodCRole"`
+		ProdCBusy                        bool              `json:"prodCBusy"`
+		ProdCStatus                      string            `json:"prodCStatus"`
+		PinnedName                       string            `json:"pinnedName"`
+		PinnedReady                      bool              `json:"pinnedReady"`
+		PinnedStatus                     string            `json:"pinnedStatus"`
+		TseStatus                        string            `json:"tseStatus"`
+		DbRole                           string            `json:"dbRole"`
+		RosterHasTsePublished            bool              `json:"rosterHasTsePublished"`
+		RosterShowsWorkingForSec         bool              `json:"rosterShowsWorkingForSec"`
+		RosterShowsPendingForUnpublished bool              `json:"rosterShowsPendingForUnpublished"`
+		AcSecMatches                     bool              `json:"acSecMatches"`
+		AcPinnedMatches                  bool              `json:"acPinnedMatches"`
+		AcTsePublished                   bool              `json:"acTsePublished"`
+		PaletteAgents                    map[string]string `json:"paletteAgents"`
+		PaletteProdBQuery                []string          `json:"paletteProdBQuery"`
 	}
 	raw := runPageJS(t, script)
 	if err := json.Unmarshal([]byte(raw), &got); err != nil {
@@ -3120,7 +3160,7 @@ const fetch = async url => {
 	}
 	wantHandles := []string{
 		"@platform", "@cluster-prod-a", "@event-watcher", "@scheduler",
-		"@cluster", "@cluster-prod-b", "@security-auditor", "@tse", "@db-triage",
+		"@cluster", "@cluster-prod-b", "@cluster-proj-b-prod-c-us-central1", "@security-auditor", "@tse", "@db-triage",
 	}
 	if !slices.Equal(got.Handles, wantHandles) {
 		t.Errorf("merged handles = %v, want %v", got.Handles, wantHandles)
@@ -3131,14 +3171,26 @@ const fetch = async url => {
 	if got.SecRole != "Audits RBAC and NetworkPolicies" || !got.SecBusy || got.SecStatus != "Last task task-7 (in_progress)" {
 		t.Errorf("security-auditor merged = role=%q busy=%v status=%q", got.SecRole, got.SecBusy, got.SecStatus)
 	}
-	if got.PinnedName != "cluster-prod-b (prod-b)" || got.PinnedReady || got.PinnedStatus != "AgentProfile · pinned to prod-b · card pending" {
+	if got.ProdCRole != "Pinned prod-c specialist" || !got.ProdCBusy || got.ProdCStatus != "Last task task-c (in_progress)" {
+		t.Errorf("shortenAssignee cluster-* merged = role=%q busy=%v status=%q", got.ProdCRole, got.ProdCBusy, got.ProdCStatus)
+	}
+	if got.PinnedName != "cluster-prod-b (prod-b)" || got.PinnedReady || got.PinnedStatus != "AgentProfile · pinned to prod-b · card pending · routed via Planning Agent" {
 		t.Errorf("pinned profile = name=%q ready=%v status=%q", got.PinnedName, got.PinnedReady, got.PinnedStatus)
+	}
+	if got.TseStatus != "AgentProfile · card published · routed via Planning Agent" {
+		t.Errorf("unworked published profile status = %q", got.TseStatus)
 	}
 	if got.DbRole != "Kanban specialist (1 report)" {
 		t.Errorf("db-triage role = %q", got.DbRole)
 	}
-	if !got.RosterHasTse || !got.RosterShowsWorkingForSec || !got.RosterShowsPendingForUnpublished || !got.AcSecMatches || !got.AcPinnedMatches {
+	if !got.RosterHasTsePublished || !got.RosterShowsWorkingForSec || !got.RosterShowsPendingForUnpublished || !got.AcSecMatches || !got.AcPinnedMatches || !got.AcTsePublished {
 		t.Errorf("roster/autocomplete flags = %+v", got)
+	}
+	if got.PaletteAgents["@security-auditor — security-auditor"] != "Working" ||
+		got.PaletteAgents["@cluster-prod-b — cluster-prod-b (prod-b)"] != "Card pending · Message agent" ||
+		got.PaletteAgents["@tse — tse"] != "Card published · Message agent" ||
+		!slices.Equal(got.PaletteProdBQuery, []string{"@cluster-prod-b — cluster-prod-b (prod-b)"}) {
+		t.Errorf("palette agents = %v query=%v", got.PaletteAgents, got.PaletteProdBQuery)
 	}
 	if !strings.Contains(pageSource(t), "setInterval(fetchEnvironment, ENVIRONMENT_POLL_MS);") {
 		t.Errorf("index.html does not schedule periodic fetchEnvironment polling")

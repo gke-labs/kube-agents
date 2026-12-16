@@ -2662,7 +2662,7 @@ webConsole:
   # last-rollout dates, and counts of nodes, namespaces, pods and controllers
   # for feedback reports, the PlatformAgent's status.usage block (counters,
   # top tools and token totals, for the feedback attachment and the banner's
-  # since-install figures), deployed prompt-accepting AgentProfile resources
+  # since-install figures), deployed interactive AgentProfile resources
   # in the install namespace (for @-mention suggestions and the Agents drawer,
   # omitted from feedback reports), plus reading and patching the PlatformAgent
   # resource for repository topology, preferred model annotations, and applied

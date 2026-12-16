@@ -397,10 +397,11 @@ func TestEnvironmentDiscoversAndFiltersAgentProfiles(t *testing.T) {
 		case fmt.Sprintf(agentProfilesAPIPath, "kubeagents-system"):
 			gotLimit = r.URL.Query().Get("limit")
 			fmt.Fprintf(w, `{"items":[
-				{"metadata":{"name":"tse"},"spec":{"description":"GKE Support\n  specialist\tfor runtime diagnostics"},"status":{"conditions":[{"type":"IdentityReady","status":"True"},{"type":"CardPublished","status":"True"}]}},
-				{"metadata":{"name":"helpers"},"spec":{"description":"Deterministic helper-script runner","scriptsOnly":true},"status":{"conditions":[{"type":"CardPublished","status":"True"}]}},
+				{"metadata":{"name":"tse"},"spec":{"description":"GKE Support\n  specialist\tfor runtime diagnostics","allowedTiers":["read","unattended"]},"status":{"conditions":[{"type":"IdentityReady","status":"True"},{"type":"CardPublished","status":"True"}]}},
+				{"metadata":{"name":"fleet-audit"},"spec":{"description":"Fleet-wide unattended audit runner","allowedTiers":["unattended"]},"status":{"conditions":[{"type":"CardPublished","status":"True"}]}},
+				{"metadata":{"name":"helpers"},"spec":{"description":"Deterministic helper-script runner","scriptsOnly":true,"allowedTiers":["read","unattended"]},"status":{"conditions":[{"type":"CardPublished","status":"True"}]}},
 				{"metadata":{"name":"terminating-profile","deletionTimestamp":"2026-10-09T10:00:00Z"},"spec":{"description":"Going away"},"status":{"conditions":[{"type":"CardPublished","status":"True"}]}},
-				{"metadata":{"name":"cluster-prod-b"},"spec":{"description":"Pinned cluster specialist","clusterRef":{"projectId":"secret-customer-proj","cluster":"prod-b","location":"us-central1"}},"status":{"conditions":[{"type":"CardPublished","status":"False"}]}},
+				{"metadata":{"name":"cluster-prod-b"},"spec":{"description":"Pinned cluster specialist","allowedTiers":["sre"],"clusterRef":{"projectId":"secret-customer-proj","cluster":"prod-b","location":"us-central1"}},"status":{"conditions":[{"type":"CardPublished","status":"False"}]}},
 				{"metadata":{"name":"auditor-long"},"spec":{"description":%s},"status":{}}
 			]}`, strconv.Quote(longDesc))
 		case fmt.Sprintf(platformAgentsAPIPath, "kubeagents-system", "platform-agent"):
@@ -422,6 +423,9 @@ func TestEnvironmentDiscoversAndFiltersAgentProfiles(t *testing.T) {
 	if strings.Contains(body, "secret-customer-proj") {
 		t.Errorf("environment response leaked clusterRef.projectId: %s", body)
 	}
+	if strings.Contains(body, "fleet-audit") || strings.Contains(body, "helpers") || strings.Contains(body, "terminating-profile") {
+		t.Errorf("environment response included non-interactive or terminating profile: %s", body)
+	}
 	if gotLimit != strconv.Itoa(agentProfileListLimit) {
 		t.Errorf("agentprofiles query limit = %q, want %d", gotLimit, agentProfileListLimit)
 	}
@@ -430,12 +434,12 @@ func TestEnvironmentDiscoversAndFiltersAgentProfiles(t *testing.T) {
 		t.Errorf("agent_profiles reported unavailable after 200 read: %v", got.Unavailable)
 	}
 	if len(got.AgentProfiles) != 3 {
-		t.Fatalf("agent_profiles = %+v, want 3 sorted prompt-accepting profiles", got.AgentProfiles)
+		t.Fatalf("agent_profiles = %+v, want 3 sorted interactive profiles", got.AgentProfiles)
 	}
 	if got.AgentProfiles[0].Name != "auditor-long" || got.AgentProfiles[0].Ready || got.AgentProfiles[0].Cluster != "" {
 		t.Errorf("profile[0] = %+v", got.AgentProfiles[0])
 	}
-	if n := utf8.RuneCountInString(got.AgentProfiles[0].Description); n != agentProfileMaxDescRunes || !strings.HasSuffix(got.AgentProfiles[0].Description, "…") || strings.ContainsAny(got.AgentProfiles[0].Description, "\n\t") {
+	if n := utf8.RuneCountInString(got.AgentProfiles[0].Description); n > agentProfileMaxDescRunes+1 || !strings.HasSuffix(got.AgentProfiles[0].Description, "…") || strings.ContainsAny(got.AgentProfiles[0].Description, "\n\t") {
 		t.Errorf("profile[0] description runes=%d value=%q", n, got.AgentProfiles[0].Description)
 	}
 	if got.AgentProfiles[1] != (environmentAgentProfile{
@@ -456,35 +460,93 @@ func TestEnvironmentDiscoversAndFiltersAgentProfiles(t *testing.T) {
 }
 
 func TestEnvironmentAgentProfilesBoundsListSize(t *testing.T) {
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", contentTypeJSON)
-		if r.URL.Path == fmt.Sprintf(agentProfilesAPIPath, "kubeagents-system") {
-			var b strings.Builder
-			b.WriteString(`{"items":[`)
-			total := agentProfileListLimit + 10
-			for i := total - 1; i >= 0; i-- {
-				fmt.Fprintf(&b, `{"metadata":{"name":"p-%03d"},"spec":{"description":"Profile %d"}}`, i, i)
-				if i > 0 {
-					b.WriteString(",")
-				}
-			}
-			b.WriteString(`]}`)
-			fmt.Fprint(w, b.String())
-			return
-		}
-		fmt.Fprint(w, `{"metadata":{},"items":[]}`)
-	}))
-	defer api.Close()
-
-	_, s := setupServer(t)
-	s.cfg.PodNamespace, s.cfg.PlatformAgentName = "kubeagents-system", "platform-agent"
-	s.kube = &kubeClient{base: api.URL, client: api.Client()}
-	got := decode[environmentResponse](t, serve(s.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/environment", nil)))
-	if len(got.AgentProfiles) != agentProfileListLimit {
-		t.Fatalf("len(agent_profiles) = %d, want %d", len(got.AgentProfiles), agentProfileListLimit)
+	// Build a paginated list that honors ?limit and metadata.continue, placing
+	// scriptsOnly/unattended/terminating entries on page 1 and interactive
+	// profiles (including tse at the end of the alphabet) on page 2.
+	var allItems []string
+	for i := 0; i < 6; i++ {
+		allItems = append(allItems, fmt.Sprintf(`{"metadata":{"name":"helper-%02d"},"spec":{"description":"Script runner","scriptsOnly":true}}`, i))
 	}
-	if got.AgentProfiles[0].Name != "p-000" || got.AgentProfiles[agentProfileListLimit-1].Name != fmt.Sprintf("p-%03d", agentProfileListLimit-1) {
-		t.Errorf("sorted bounds = %q..%q", got.AgentProfiles[0].Name, got.AgentProfiles[len(got.AgentProfiles)-1].Name)
+	allItems = append(allItems, `{"metadata":{"name":"fleet-audit"},"spec":{"description":"Unattended runner","allowedTiers":["unattended"]}}`)
+	for i := agentProfileListLimit + 4; i >= 0; i-- {
+		name := fmt.Sprintf("p-%03d", i)
+		if i == agentProfileListLimit+4 {
+			name = "tse"
+		}
+		allItems = append(allItems, fmt.Sprintf(`{"metadata":{"name":%q},"spec":{"description":"Profile %d"}}`, name, i))
+	}
+
+	servePaginated := func(items []string, failSecondPage bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", contentTypeJSON)
+			if r.URL.Path != fmt.Sprintf(agentProfilesAPIPath, "kubeagents-system") {
+				fmt.Fprint(w, `{"metadata":{},"items":[]}`)
+				return
+			}
+			limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+			if err != nil || limit <= 0 {
+				limit = len(items)
+			}
+			start := 0
+			if cont := r.URL.Query().Get("continue"); cont != "" {
+				if failSecondPage {
+					w.WriteHeader(http.StatusGone)
+					return
+				}
+				rawIdx, ok := strings.CutPrefix(cont, "idx=")
+				if !ok {
+					t.Errorf("unexpected continue token %q", cont)
+				}
+				start, _ = strconv.Atoi(rawIdx)
+			}
+			end := min(start+limit, len(items))
+			nextCont := ""
+			if end < len(items) {
+				nextCont = fmt.Sprintf("idx=%d", end)
+			}
+			fmt.Fprintf(w, `{"metadata":{"continue":%q},"items":[%s]}`, nextCont, strings.Join(items[start:end], ","))
+		}))
+	}
+
+	// 1. Over-cap interactive profiles across two pages are collected, sorted, and capped at agentProfileListLimit.
+	apiCap := servePaginated(allItems, false)
+	defer apiCap.Close()
+	_, sCap := setupServer(t)
+	sCap.cfg.PodNamespace, sCap.cfg.PlatformAgentName = "kubeagents-system", "platform-agent"
+	sCap.kube = &kubeClient{base: apiCap.URL, client: apiCap.Client()}
+	gotCap := decode[environmentResponse](t, serve(sCap.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/environment", nil)))
+	if len(gotCap.AgentProfiles) != agentProfileListLimit {
+		t.Fatalf("len(agent_profiles) = %d, want %d", len(gotCap.AgentProfiles), agentProfileListLimit)
+	}
+	if gotCap.AgentProfiles[0].Name != "p-000" || gotCap.AgentProfiles[agentProfileListLimit-1].Name != fmt.Sprintf("p-%03d", agentProfileListLimit-1) {
+		t.Errorf("sorted bounds = %q..%q", gotCap.AgentProfiles[0].Name, gotCap.AgentProfiles[len(gotCap.AgentProfiles)-1].Name)
+	}
+
+	// 2. When page 1 holds 195 interactive + 7 skipped (202 total > limit=200), page 2's tse is still returned (196 total).
+	underCap := append([]string(nil), allItems[:7]...)
+	for i := 0; i < 195; i++ {
+		underCap = append(underCap, fmt.Sprintf(`{"metadata":{"name":"p-%03d"},"spec":{"description":"Profile %d"}}`, i, i))
+	}
+	underCap = append(underCap, `{"metadata":{"name":"tse"},"spec":{"description":"GKE Support"}}`)
+	apiPage2 := servePaginated(underCap, false)
+	defer apiPage2.Close()
+	_, sPage2 := setupServer(t)
+	sPage2.cfg.PodNamespace, sPage2.cfg.PlatformAgentName = "kubeagents-system", "platform-agent"
+	sPage2.kube = &kubeClient{base: apiPage2.URL, client: apiPage2.Client()}
+	gotPage2 := decode[environmentResponse](t, serve(sPage2.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/environment", nil)))
+	if len(gotPage2.AgentProfiles) != 196 || gotPage2.AgentProfiles[len(gotPage2.AgentProfiles)-1].Name != "tse" {
+		t.Errorf("paginated under-cap len=%d last=%+v, want 196 ending with tse", len(gotPage2.AgentProfiles), gotPage2.AgentProfiles[len(gotPage2.AgentProfiles)-1])
+	}
+
+	// 3. A continuation page failure reports agent_profiles unavailable rather than returning a partial page.
+	apiFail := servePaginated(underCap, true)
+	defer apiFail.Close()
+	_, sFail := setupServer(t)
+	sFail.cfg.PodNamespace, sFail.cfg.PlatformAgentName = "kubeagents-system", "platform-agent"
+	sFail.kube = &kubeClient{base: apiFail.URL, client: apiFail.Client()}
+	gotFail := decode[environmentResponse](t, serve(sFail.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/environment", nil)))
+	if len(gotFail.AgentProfiles) != 0 || !strings.Contains(gotFail.Unavailable["agent_profiles"], "HTTP 410") {
+		t.Errorf("failed continuation walk: profiles=%+v unavailable=%v", gotFail.AgentProfiles, gotFail.Unavailable)
 	}
 }
 
