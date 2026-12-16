@@ -577,7 +577,7 @@ whole difference between this job and the nightly's eval step.
 
 ## ci-kube-agents-eval-nightly-main-c
 
-Shared notes: [s54](README.md#s54), [s17](README.md#s17), [s18](README.md#s18), [s55](README.md#s55), [s15](README.md#s15), [s22](README.md#s22), [s16](README.md#s16), [s01](README.md#s01), [s13](README.md#s13), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s23](README.md#s23), [s20](README.md#s20), [s49](README.md#s49), [s45](README.md#s45), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s24](README.md#s24), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s21](README.md#s21), [s14](README.md#s14), [s12](README.md#s12)
+Shared notes: [s54](README.md#s54), [s17](README.md#s17), [s18](README.md#s18), [s37](README.md#s37), [s15](README.md#s15), [s22](README.md#s22), [s16](README.md#s16), [s01](README.md#s01), [s13](README.md#s13), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s23](README.md#s23), [s20](README.md#s20), [s49](README.md#s49), [s45](README.md#s45), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s24](README.md#s24), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s21](README.md#s21), [s14](README.md#s14), [s12](README.md#s12)
 
 ### `cluster: build-kube-agents`
 
@@ -642,7 +642,7 @@ ci-kube-agents-eval-nightly runs main-a and -main-b, -main-d and
 
 ## ci-kube-agents-eval-nightly-main-d
 
-Shared notes: [s54](README.md#s54), [s17](README.md#s17), [s18](README.md#s18), [s55](README.md#s55), [s15](README.md#s15), [s22](README.md#s22), [s16](README.md#s16), [s01](README.md#s01), [s13](README.md#s13), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s23](README.md#s23), [s20](README.md#s20), [s49](README.md#s49), [s45](README.md#s45), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s24](README.md#s24), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s21](README.md#s21), [s14](README.md#s14), [s12](README.md#s12)
+Shared notes: [s54](README.md#s54), [s17](README.md#s17), [s18](README.md#s18), [s37](README.md#s37), [s15](README.md#s15), [s22](README.md#s22), [s16](README.md#s16), [s01](README.md#s01), [s13](README.md#s13), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s23](README.md#s23), [s20](README.md#s20), [s49](README.md#s49), [s45](README.md#s45), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s24](README.md#s24), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s21](README.md#s21), [s14](README.md#s14), [s12](README.md#s12)
 
 ### `cluster: build-kube-agents`
 
@@ -707,7 +707,7 @@ other shards.
 
 ## ci-kube-agents-eval-nightly-main-e
 
-Shared notes: [s54](README.md#s54), [s17](README.md#s17), [s18](README.md#s18), [s55](README.md#s55), [s15](README.md#s15), [s22](README.md#s22), [s16](README.md#s16), [s01](README.md#s01), [s13](README.md#s13), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s23](README.md#s23), [s20](README.md#s20), [s49](README.md#s49), [s45](README.md#s45), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s24](README.md#s24), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s21](README.md#s21), [s14](README.md#s14), [s12](README.md#s12)
+Shared notes: [s54](README.md#s54), [s17](README.md#s17), [s18](README.md#s18), [s37](README.md#s37), [s15](README.md#s15), [s22](README.md#s22), [s16](README.md#s16), [s01](README.md#s01), [s13](README.md#s13), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s23](README.md#s23), [s20](README.md#s20), [s49](README.md#s49), [s45](README.md#s45), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s24](README.md#s24), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s21](README.md#s21), [s14](README.md#s14), [s12](README.md#s12)
 
 ### `cluster: build-kube-agents`
 

@@ -580,9 +580,9 @@ script's two opt-outs were edited away.
 
 ### s37
 
-**The presubmit's 360m budget, for a bigger matrix. Priced from the** (near `timeout: 840m`, 7 occurrences)
+**The presubmit's 360m budget, for a bigger matrix (build 2094442155576659968...** (near `timeout: 840m`, 10 occurrences)
 
-Used by: [`ci-kube-agents-eval-nightly`](periodics.md#ci-kube-agents-eval-nightly), [`ci-kube-agents-eval-nightly-main-b`](periodics.md#ci-kube-agents-eval-nightly-main-b), [`ci-kube-agents-eval-nightly-session-front-door`](periodics.md#ci-kube-agents-eval-nightly-session-front-door), [`ci-kube-agents-eval-nightly-session-front-door-main-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-b), [`ci-kube-agents-eval-nightly-session-front-door-main-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-c), [`ci-kube-agents-eval-nightly-session-front-door-main-d`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-d), [`ci-kube-agents-eval-nightly-session-front-door-main-e`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-e)
+Used by: [`ci-kube-agents-eval-nightly`](periodics.md#ci-kube-agents-eval-nightly), [`ci-kube-agents-eval-nightly-main-b`](periodics.md#ci-kube-agents-eval-nightly-main-b), [`ci-kube-agents-eval-nightly-main-c`](periodics.md#ci-kube-agents-eval-nightly-main-c), [`ci-kube-agents-eval-nightly-main-d`](periodics.md#ci-kube-agents-eval-nightly-main-d), [`ci-kube-agents-eval-nightly-main-e`](periodics.md#ci-kube-agents-eval-nightly-main-e), [`ci-kube-agents-eval-nightly-session-front-door`](periodics.md#ci-kube-agents-eval-nightly-session-front-door), [`ci-kube-agents-eval-nightly-session-front-door-main-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-b), [`ci-kube-agents-eval-nightly-session-front-door-main-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-c), [`ci-kube-agents-eval-nightly-session-front-door-main-d`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-d), [`ci-kube-agents-eval-nightly-session-front-door-main-e`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-main-e)
 
 ```text
 The presubmit's 360m budget, for a bigger matrix (build 2094442155576659968
@@ -625,7 +625,7 @@ deadline keeps the cases it already recorded.
 
 ### s39
 
-**One unit at a time, about 1.5-2h a night for the five such cases at** (near `timeout: 360m`, 6 occurrences)
+**One unit at a time at three repetitions; 240m -> 360m (oss-test-infra#2758).** (near `timeout: 360m`, 6 occurrences)
 
 Used by: [`ci-kube-agents-eval-nightly-writers`](periodics.md#ci-kube-agents-eval-nightly-writers), [`ci-kube-agents-eval-nightly-writers-b`](periodics.md#ci-kube-agents-eval-nightly-writers-b), [`ci-kube-agents-eval-nightly-writers-c`](periodics.md#ci-kube-agents-eval-nightly-writers-c), [`ci-kube-agents-eval-nightly-session-front-door-writers`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers), [`ci-kube-agents-eval-nightly-session-front-door-writers-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-b), [`ci-kube-agents-eval-nightly-session-front-door-writers-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-c)
 
@@ -905,29 +905,6 @@ list (hack/eval/gitlab-cases.txt), not the catalogue, with no part split,
 and records nothing in the evidence store; EVAL_BASELINE_STORE stays set
 for the read, as on a presubmit, and the recorder's own guard refuses the
 write under this forge.
-```
-
-### s55
-
-**The presubmit's 360m budget, for a bigger matrix. Priced from the** (near `timeout: 840m`, 3 occurrences)
-
-Used by: [`ci-kube-agents-eval-nightly-main-c`](periodics.md#ci-kube-agents-eval-nightly-main-c), [`ci-kube-agents-eval-nightly-main-d`](periodics.md#ci-kube-agents-eval-nightly-main-d), [`ci-kube-agents-eval-nightly-main-e`](periodics.md#ci-kube-agents-eval-nightly-main-e)
-
-```text
-The presubmit's 360m budget, for a bigger matrix (build 2094442155576659968
-and later nightly runs; gke-labs/kube-agents#1491). 480m fits with margin,
-and this job is non-gating, so a long night costs a lease and nothing else.
-The nightly ran at EVAL_TASK_PARALLELISM=8 before moving back to 6 under
-spec.mode next (see the export below).
-720m -> 840m (oss-test-infra#2758): a run cut at 840m ends by 14:06 UTC;
-the ci-health digest moves to 11 AM Toronto to stay after that, and the
-dashboard's running window to 14h30m (gke-labs/kube-agents#4238).
-Before that, 480m -> 720m after a model change (gke-labs/kube-agents#3384),
-and the main part was split across two leased projects and later five shards
-(gke-labs/kube-agents#4238) after build 2113782591592075264 ran to 720m
-under spec.mode next. A run cut at 720m still ends by 12:00 UTC, before the
-15:00 UTC digest (11 AM Toronto; gke-labs/kube-agents#4238).
-[Model names and per-run counts/timings scrubbed per public_surfaces.md.]
 ```
 
 ### s56
