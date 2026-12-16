@@ -4296,12 +4296,15 @@ func isOptionClick(msg InboundMessage) bool {
 // unreportedOptionClick reports whether msg is an option click whose turn
 // would run on a session pod and carry no report: the conversation is on
 // the session-pod route, or the turn this message opens would move it there
-// (opensOnSessionRoute), and the gateway holds no report kept as the clicked
-// message (relayedReport, which reads memory alone for a click). Such a turn
-// would carry the fixed option reply alone, and a session pod has no lookup
-// for the report, so routeTurn refuses the click. On the platform route the
-// click goes on: the executor's own lookup reads the report stored for the
-// thread (a2a/docs/hermes-bridge.md).
+// (opensOnSessionRoute), and the gateway holds no report for the click
+// (relayedReport). A click in a chat thread is looked up by the clicked
+// message, in memory alone. A click through the inject door carries the root
+// of its plant as its replyTo (clickedRoot) and is looked up by that root,
+// in the plant cache alone. A turn with no report would carry the fixed
+// option reply alone, and a session pod has no lookup for the report, so
+// routeTurn refuses the click. On the platform route the click goes on: for
+// a click in a chat thread, the executor's own lookup reads the report
+// stored for the thread (a2a/docs/hermes-bridge.md).
 func (g *Gateway) unreportedOptionClick(rec *SessionRecord, msg InboundMessage) bool {
 	if !isOptionClick(msg) || !g.opensOnSessionRoute(rec) {
 		return false
@@ -4476,8 +4479,9 @@ type taskStart struct {
 	// names no message of its own; an answer with no earlier chain marks
 	// itself.
 	Click, Answer bool
-	// Clicked is InboundMessage's: the message a click was made on, which
-	// names the kept report the click's turn is under (relayedReport).
+	// Clicked is InboundMessage's: the message a click was made on, which in
+	// a chat thread names the kept report the click's turn is under
+	// (relayedReport).
 	Clicked string
 	// ArrivedAt is InboundMessage's: when the adapter received the turn, the
 	// start of the first-ack time; zero where the adapter does not set it.

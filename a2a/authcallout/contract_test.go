@@ -26,6 +26,7 @@ import (
 const fixturePath = "testdata/rendered-identity-map.json"
 
 func TestTheOperatorsRenderedMapParses(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatalf("reading the operator's rendered map: %v", err)
@@ -115,6 +116,7 @@ func TestTheOperatorsRenderedMapParses(t *testing.T) {
 // actually looks up — the TokenReview username — and must carry the inbox grant
 // its client will set a prefix for.
 func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatalf("reading the operator's rendered map: %v", err)
@@ -190,6 +192,7 @@ func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
 // implement is refused wholesale at parse — correct, and it takes the whole bus
 // dark to new connections, so it is worth failing in CI instead.
 func TestEveryRenderedNarrowingIsOneThisCalloutImplements(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatalf("reading the operator's rendered map: %v", err)
@@ -228,6 +231,7 @@ func contains(list []string, want string) bool {
 // callout grants carry deny lists at all; an entry that lost it would mint a
 // gateway able to create over, or delete, the relay it binds.
 func TestTheGatewaysTokenEntryKeepsItsDurableDeny(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatal(err)

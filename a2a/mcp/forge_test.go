@@ -103,6 +103,7 @@ func newTestClient(t *testing.T, url, tokenFile string, mod func(*BrokerConfig))
 var testViewRequest = ProposalViewRequest{Repository: "acme/widgets", Number: 12, Diff: true, Comments: true, Limit: brokerCommentLimit}
 
 func TestBrokerClientReadsAProposal(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, body, forge, repo, title string
 		comments                       int
@@ -141,6 +142,7 @@ func TestBrokerClientReadsAProposal(t *testing.T) {
 // A projected token is rewritten in place before it expires; the next call
 // presents the new one without a restart.
 func TestBrokerClientRereadsTheTokenOnEveryCall(t *testing.T) {
+	t.Parallel()
 	srv, seen := fakeBroker(t, answer(http.StatusOK, githubViewJSON))
 	path := writeToken(t, "first-token")
 	c := newTestClient(t, srv.URL, path, nil)
@@ -160,6 +162,7 @@ func TestBrokerClientRereadsTheTokenOnEveryCall(t *testing.T) {
 }
 
 func TestBrokerClientMakesNoRequestWithoutAToken(t *testing.T) {
+	t.Parallel()
 	for name, path := range map[string]string{
 		"missing": filepath.Join(t.TempDir(), "absent"),
 		"empty":   writeToken(t, " \n"),
@@ -181,6 +184,7 @@ func TestBrokerClientMakesNoRequestWithoutAToken(t *testing.T) {
 // broker's free text (outside the statuses where it says what to fix) and
 // never the token, even when the broker echoes it.
 func TestBrokerClientMapsRefusals(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, body string
 		status     int
@@ -227,6 +231,7 @@ func TestBrokerClientMapsRefusals(t *testing.T) {
 }
 
 func TestBrokerClientRefusesAnOversizedAnswer(t *testing.T) {
+	t.Parallel()
 	big := strings.Replace(githubViewJSON, `"Fixes the thing."`, `"`+strings.Repeat("x", 4096)+`"`, 1)
 	srv, _ := fakeBroker(t, answer(http.StatusOK, big))
 	c := newTestClient(t, srv.URL, writeToken(t, testToken), func(cfg *BrokerConfig) { cfg.MaxResponseBytes = 2048 })
@@ -242,6 +247,7 @@ func TestBrokerClientRefusesAnOversizedAnswer(t *testing.T) {
 // An answer that declares a length past the cap is refused before any of
 // it is read.
 func TestBrokerClientRefusesADeclaredOversizedAnswerUnread(t *testing.T) {
+	t.Parallel()
 	srv, _ := fakeBroker(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", "1073741824")
 		w.WriteHeader(http.StatusOK)
@@ -254,6 +260,7 @@ func TestBrokerClientRefusesADeclaredOversizedAnswerUnread(t *testing.T) {
 }
 
 func TestBrokerClientTimesOut(t *testing.T) {
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	release := make(chan struct{})
 	srv, _ := fakeBroker(t, func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -275,6 +282,7 @@ func TestBrokerClientTimesOut(t *testing.T) {
 
 // A redirect would hand the bearer token to wherever it points.
 func TestBrokerClientDoesNotFollowRedirects(t *testing.T) {
+	t.Parallel()
 	var elsewhereHits int
 	var mu sync.Mutex
 	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -301,6 +309,7 @@ func TestBrokerClientDoesNotFollowRedirects(t *testing.T) {
 }
 
 func TestNewBrokerClientValidatesItsConfig(t *testing.T) {
+	t.Parallel()
 	token := writeToken(t, testToken)
 	for name, cfg := range map[string]BrokerConfig{
 		"no URL":                     {TokenFile: token},
@@ -343,6 +352,7 @@ const envProxyChild = "MCP_TEST_PROXY_CHILD"
 // recording proxy must see nothing. (A loopback broker would prove nothing:
 // Go never proxies a request to loopback.)
 func TestBrokerClientIgnoresHTTPProxy(t *testing.T) {
+	t.Parallel()
 	if os.Getenv(envProxyChild) == "1" {
 		c := newTestClient(t, "http://broker.invalid:8080", writeToken(t, testToken), func(cfg *BrokerConfig) { cfg.Timeout = 10 * time.Second })
 		_, err := c.ProposalView(context.Background(), testViewRequest)
