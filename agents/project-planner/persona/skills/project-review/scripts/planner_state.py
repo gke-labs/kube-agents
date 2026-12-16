@@ -289,7 +289,8 @@ def prune(table: dict, done: set[str], now: datetime, max_age_days: int) -> dict
     return kept
 
 
-def next_state(previous: dict, given: dict, digest: str | None, now: datetime, plans: dict | None = None) -> dict:
+def next_state(previous: dict, given: dict, digest: str | None, now: datetime, plans: dict | None = None,
+               plans_complete: bool = True) -> dict:
     """The state to save: ``given`` checked against ``previous`` and the digest, pruned. Refuses on a broken rule.
 
     ``plans`` is plan_results' answer for this run, computed by `save` itself
@@ -319,7 +320,9 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
         if parse_time(named[key]) is None or abs(parse_time(named[key]) - now) > timedelta(days=1):
             raise Refused(f"a newly named candidate is stamped with this run's time: {key[:120]!r}")
     previous_plans = previous.get("plans") if isinstance(previous.get("plans"), dict) else {}
-    report = plans_report(plans or {}, previous_plans)
+    # Without a project repository the plans weren't read: nothing about them changes, and a state that has
+    # no plans key gets none, so a state saved here still loads in a script from before plans (rollback).
+    report = plans_report(plans, previous_plans, plans_complete)
     changed = report["changed"]
     if "plans" in given and given["plans"] != report["plans"]:
         raise Refused("the state's plans differ from what the plans check reads now; run plans again and use its answer")
@@ -338,7 +341,8 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
             raise Refused("the candidates the digest names must be exactly the state's newly named ones")
     out = {key: value for key, value in given.items() if key not in PRUNE_KEYS}
     out["named"] = named
-    out["plans"] = report["plans"]
+    if plans is not None or "plans" in previous:
+        out["plans"] = report["plans"]
     out["reported"] = prune(given.get("reported", {}), set(given.get("closed", [])), now, REPORTED_MAX_AGE_DAYS)
     data = record_bytes(out)
     if len(data) > STATE_MAX_BYTES:
@@ -1034,8 +1038,14 @@ def plan_line(plan_id: str, result: dict) -> str:
 
 def plan_results(repo: Path | None, managed: list[str], forge: Forge, rev: str = "HEAD", git_for=Git) -> dict:
     """Each active, valid plan's open phase and gate result, by plan id. No project repository: no plans."""
+    return plan_read(repo, managed, forge, rev, git_for)[0]
+
+
+def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "HEAD", git_for=Git) -> tuple[dict, bool]:
+    """plan_results, and whether every plan file was read: a file left out or unreadable, a bound or the
+    deadline reached, or a --repo that isn't a directory, and a plan missing here may only be unread."""
     if repo is None or not repo.is_dir():
-        return {}
+        return {}, False
     deadline = time.monotonic() + RUN_SECONDS_MAX
     evidence = Evidence(managed_names(managed), forge, deadline)
     try:
@@ -1043,14 +1053,16 @@ def plan_results(repo: Path | None, managed: list[str], forge: Forge, rev: str =
         paths, left_out = plan_files(git)
     except TooMany as exc:
         _log(f"{exc}; no plan was read")
-        return {}
+        return {}, False
     seen: dict[str, int] = {}
     found = {}
+    complete = True
     for path in paths:
         try:
             meta = record_meta(git.read(path))
         except TooMany as exc:
             _log(f"{exc}; the plans left were not read")
+            complete = False
             break
         if meta == UNREADABLE:
             left_out += 1
@@ -1081,7 +1093,7 @@ def plan_results(repo: Path | None, managed: list[str], forge: Forge, rev: str =
         _log(f"{left_out} plan files or folders past the bounds ({PLAN_FILES_MAX} files, {RECORD_FILE_MAX_BYTES} bytes each),"
              " behind a link, or unreadable were not read")
     # Two files claiming one id: the review can't tell which the curator kept, so it reports neither.
-    return {plan_id: result for plan_id, result in found.items() if seen[plan_id] == 1}
+    return {plan_id: result for plan_id, result in found.items() if seen[plan_id] == 1}, complete and not left_out
 
 
 def changed_plans(previous: dict, current: dict) -> list[str]:
@@ -1089,9 +1101,16 @@ def changed_plans(previous: dict, current: dict) -> list[str]:
     return sorted(plan_id for plan_id, now in current.items() if previous.get(plan_id) != now)
 
 
-def plans_report(results: dict, previous: dict) -> dict:
+def plans_report(results: dict | None, previous: dict, complete: bool = True) -> dict:
+    """The plans to save and the digest's plan lines. results None: the plans weren't read, and nothing about
+    them changes. An incomplete read keeps the last review's entry for each plan it didn't see, so the next
+    complete read doesn't report it again as new; a kept entry is only that, never reported or a line."""
+    if results is None:
+        return {"plans": dict(previous), "changed": [], "lines": []}
     state = {plan_id: {"phase": r["phase"], "gate": r["gate"]} for plan_id, r in results.items()}
     changed = changed_plans(previous, state)
+    if not complete:
+        state = {**{plan_id: entry for plan_id, entry in previous.items() if plan_id not in state}, **state}
     # The plan lines stay a small part of the digest, whatever the plans hold: past
     # the bounds, a changed plan is counted in one last line instead of named.
     lines, size, more = [], 0, 0
@@ -1511,7 +1530,8 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now,
                 except ValueError:
                     raise Refused(f"{args.last} is not JSON") from None
             previous = last.get("plans") if isinstance(last, dict) and isinstance(last.get("plans"), dict) else {}
-            return 0, plans_report(read_plans(args, forge_factory), previous)
+            found, complete = read_plans(args, forge_factory) if args.repo else (None, True)
+            return 0, plans_report(found, previous, complete)
         if args.command == "window":
             text = _read(args.config) if args.config and os.path.exists(args.config) else None
             days, note = stall_days(text)
@@ -1534,8 +1554,8 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now,
         digest = _read(args.digest) if args.digest else None
         when = now()
         previous = store.current()
-        found = read_plans(args, forge_factory) if args.repo else None
-        state = next_state(previous, given, digest, when, found)
+        found, complete = read_plans(args, forge_factory) if args.repo else (None, True)
+        state = next_state(previous, given, digest, when, found, complete)
         return 0, {"saved": store.save(state, digest, when), "named": len(state["named"])}
     except Refused as exc:
         return 2, {"error": str(exc)}
@@ -1543,15 +1563,10 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now,
         return 1, {"error": str(exc)}
 
 
-def read_plans(args: argparse.Namespace, forge_factory) -> dict:
-    """plan_results for --repo at --rev, with the managed repositories the broker answers.
-
-    No --repo: no plans, and no forge call at all.
-    """
-    if not args.repo:
-        return {}
+def read_plans(args: argparse.Namespace, forge_factory) -> tuple[dict, bool]:
+    """plan_read for --repo at --rev, with the managed repositories the broker answers. Called only with --repo."""
     forge = forge_factory()
-    return plan_results(Path(args.repo), forge.managed(), forge, args.rev)
+    return plan_read(Path(args.repo), forge.managed(), forge, args.rev)
 
 
 def main() -> int:

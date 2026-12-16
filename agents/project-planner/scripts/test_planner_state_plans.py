@@ -391,6 +391,17 @@ class WhatTheCloneHolds(PlanCase):
                     self.assertEqual(list(self.results(forge=FakeForge(BOTH_DONE))), ["PLN-2026-014"])
                 self.assertIn("1 plan files or folders", err.getvalue())
 
+    def test_an_intent_file_that_doesnt_load_is_knowledge_and_uncertain(self):
+        # The curator falls back to knowledge on a file it can't decode; one this loader can't read may be one it can.
+        self.repo.commit({".kube-agents/intent.yaml": "paths: [docs\n", PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
+        git = ps.Git(self.repo.root, "HEAD", ps.time.monotonic() + 60)
+        self.assertEqual(ps.record_roots(git), (["knowledge"], True))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            found, complete = ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE))
+        self.assertEqual((list(found), complete), (["PLN-2026-014"], False))
+        self.assertIn("1 plan files or folders", err.getvalue())
+
     def test_an_oversized_intent_file_is_never_read(self):
         self.repo.commit({".kube-agents/intent.yaml": "paths:\n- knowledge\n" + "#" * 600, PLAN_PATH: plan_text(PR_ONLY)},
                          NOW - timedelta(days=8))
@@ -795,7 +806,42 @@ class TheSaveRules(unittest.TestCase):
                       ("- stalled: acme/datapln-2#7 (PLN-2026-014 names it).",)):
             with self.subTest(lines=lines):
                 self.assertEqual(ps.next_state({}, given(), digest(*lines), NOW, found())["plans"], MET)
-                self.assertEqual(ps.next_state({}, given(), digest(*lines), NOW)["plans"], {})
+                self.assertNotIn("plans", ps.next_state({}, given(), digest(*lines), NOW))
+
+    # The state keys a script from before plans accepts (main's STATE_KEYS before this change; its check_state
+    # refuses any other key). Frozen here on purpose: rolling back to that script must load what this one saves.
+    PRE_PLANS_STATE_KEYS = frozenset({"v", "window_end", "digest_fingerprint", "reported", "named", "config_note", "recorded", "closed"})
+
+    def test_a_state_saved_without_the_repository_loads_in_the_script_from_before_plans(self):
+        self.assertEqual(ps.STATE_KEYS - {"plans"}, self.PRE_PLANS_STATE_KEYS)
+        for digest_text in (None, digest()):
+            with self.subTest(digest=digest_text is not None):
+                out = ps.next_state({}, given(), digest_text, NOW)
+                self.assertLessEqual(set(out), self.PRE_PLANS_STATE_KEYS)
+                # A second run, from that state, still writes none.
+                self.assertLessEqual(set(ps.next_state(out, given(), digest_text, NOW)), self.PRE_PLANS_STATE_KEYS)
+
+    def test_a_save_without_the_repository_keeps_the_plans_it_had_and_reports_none(self):
+        previous = given(MET)
+        out = ps.next_state(previous, given(MET), None, NOW)
+        self.assertEqual(out["plans"], MET)
+
+    def test_an_incomplete_read_keeps_the_plans_it_didnt_see_and_never_reports_them(self):
+        other = {"PLN-2026-015": {"phase": 2, "gate": "met"}}
+        previous = given({**MET, **other})
+        # The read saw neither plan: both are kept, nothing is reported, and a silent run is accepted.
+        out = ps.next_state(previous, given({**MET, **other}), None, NOW, {}, plans_complete=False)
+        self.assertEqual(out["plans"], {**MET, **other})
+        report = ps.plans_report({}, {**MET, **other}, complete=False)
+        self.assertEqual((report["changed"], report["lines"]), ([], []))
+        # It saw one, now not met: that one is reported and saved as read; the unseen one is kept, never a line.
+        report = ps.plans_report(found(gate="not met", met=1), {**MET, **other}, complete=False)
+        self.assertEqual(report["changed"], ["PLN-2026-014"])
+        self.assertEqual(report["plans"], {"PLN-2026-014": {"phase": 1, "gate": "not met"}, **other})
+        self.assertEqual(len(report["lines"]), 1)
+        self.assertNotIn("PLN-2026-015", report["lines"][0])
+        # A complete read drops a plan it didn't see.
+        self.assertEqual(ps.plans_report({}, {**MET, **other})["plans"], {})
 
     def test_ordinary_text_about_plans_without_an_id_is_ordinary(self):
         ps.next_state({}, given(), digest("Plans: none changed.", "- stalled: acme/gitops#7, a planned change, no activity."), NOW)
@@ -990,14 +1036,61 @@ class TheCommandLine(PlanCase):
                                  store=store, forge=FakeForge())
         self.assertEqual(code, 0, out)
         self.assertEqual(store.saved[0]["plans"], {"PLN-2026-014": {"phase": 1, "gate": "unknown"}})
-        # Without the repository, save reads no plans and calls no forge; the digest is saved as before.
+        # Without the repository, save reads no plans, calls no forge and writes no plans key; the digest is saved as before.
         forge = FakeForge(BOTH_DONE)
         store = FakeStore()
         code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), store=store,
                                  forge=forge)
         self.assertEqual(code, 0, out)
-        self.assertEqual(store.saved[0]["plans"], {})
+        self.assertNotIn("plans", store.saved[0])
         self.assertEqual(forge.calls, [])
+
+
+class AnUnreadPlanIsNotReportedAgain(PlanCase):
+    def test_a_run_that_cant_read_a_plan_keeps_it_and_the_next_full_run_reports_nothing(self):
+        self.repo.commit({PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
+        first, complete = ps.plan_read(self.repo.root, MANAGED, FakeForge(MERGED_310))
+        self.assertTrue(complete)
+        saved = ps.plans_report(first, {})
+        self.assertEqual(saved["changed"], ["PLN-2026-014"])
+
+        class Unreadable(ps.Git):
+            def read(self, path):
+                return None if path == PLAN_PATH else super().read(path)
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            second, complete = ps.plan_read(self.repo.root, MANAGED, FakeForge(MERGED_310), git_for=Unreadable)
+        self.assertEqual((second, complete), ({}, False))
+        kept = ps.plans_report(second, saved["plans"], complete)
+        self.assertEqual((kept["plans"], kept["changed"]), (saved["plans"], []))
+        third, complete = ps.plan_read(self.repo.root, MANAGED, FakeForge(MERGED_310))
+        self.assertEqual(ps.plans_report(third, kept["plans"], complete)["changed"], [])
+
+    def test_a_repository_path_that_isnt_a_directory_is_an_incomplete_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(ps.plan_read(Path(tmp) / "not-cloned", MANAGED, FakeForge()), ({}, False))
+
+    def test_a_bound_reached_mid_read_is_an_incomplete_read(self):
+        second = "knowledge/plan/PLN-2026-015.md"
+        self.repo.commit({PLAN_PATH: plan_text(PR_ONLY), second: plan_text(PR_ONLY, plan_id="PLN-2026-015")}, NOW - timedelta(days=8))
+
+        class Budget(ps.Git):
+            def read(self, path):
+                if path == second:
+                    raise ps.TooMany("the git budget")
+                return super().read(path)
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            found, complete = ps.plan_read(self.repo.root, MANAGED, FakeForge(MERGED_310), git_for=Budget)
+        self.assertEqual((list(found), complete), (["PLN-2026-014"], False))
+
+    def test_too_many_plan_files_is_an_incomplete_read(self):
+        self.repo.commit({PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
+        err = io.StringIO()
+        with mock.patch.object(ps, "GIT_CALLS_MAX", 1), redirect_stderr(err):
+            self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(MERGED_310)), ({}, False))
 
 
 if __name__ == "__main__":
