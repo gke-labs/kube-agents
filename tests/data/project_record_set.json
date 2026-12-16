@@ -504,6 +504,50 @@
       },
       "indexed": {},
       "unknown": true
+    },
+    {
+      "name": "a record in the proposal template's shape, with ! and << in its quoted title, is plain",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: \"Use ! sparingly, keep ratio << 1\"\nstatus: active\ndate: 2026-12-16\nscope:\n  resources:\n    - \"Deployment/shop/checkout-api\"\nsources:\n  - type: pr\n    ref: acme/gitops#297\n---\n\nBody.\n",
+        "knowledge/decision/DEC-2026-002.md": "---\ntype: decision\nid: DEC-2026-002\ntitle: \"Use ! sparingly, keep ratio << 1\"\nstatus: retired\ndate: 2026-12-16\nscope:\n  resources:\n    - \"Deployment/shop/checkout-api\"\nsources:\n  - type: pr\n    ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ],
+        "DEC-2026-002": [
+          "retired"
+        ]
+      }
+    },
+    {
+      "name": "a merge key that brings in another id",
+      "files": {
+        "knowledge/decision/x.md": "---\ntype: decision\nid: DEC-2026-001\n<<: {id: DEC-2026-002}\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-002": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001",
+        "DEC-2026-002"
+      ]
+    },
+    {
+      "name": "an escaped id in a file outside the plain form",
+      "files": {
+        "knowledge/decision/x.md": "---\ntype: decision\nid: \"DEC-2026-\\x30\\x30\\x31\"\n<<: {}\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
     }
   ]
 }

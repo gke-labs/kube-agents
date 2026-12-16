@@ -1100,3 +1100,29 @@ class TheRecordSetMatchesTheCuratorsIndex(unittest.TestCase):
             for limit, want in ((size * 4 // 3, ps.GATE_MET), (size * 4 // 3 - 1, ps.GATE_UNKNOWN)):
                 with self.subTest(limit=limit), mock.patch.object(ps, "SNAPSHOT_BYTES_MAX", limit):
                     self.assertEqual(ps.record_set(ps.Git(repo.root)).active("LES-2026-020"), want)
+
+    def test_records_the_proposal_template_writes_are_plain_and_read_as_written(self):
+        # unknown has to stay the exception: a record record-proposal renders, once merged active, is in the
+        # plain form, whatever its title holds.
+        titles = ["checkout-api: start-up probe before liveness", "Don't scale prod below 3 replicas!", "Use ! sparingly",
+                  "ratio << 1", 'Use `kubectl rollout` - not "edit"', "50% of nodes # drained", "Ünïcode tïtle ✓",
+                  "a: b: c", "- leading dash", "[bracketed] {braced}", "Retire LES-2026-001's advice"]
+        scopes = [{"resources": ["Deployment/shop/checkout-api"]}, {"paths": ["apps/checkout/**"]}, {"checks": ["probe-order"]}]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp) / "repo")
+            files, ids = {}, []
+            for n, title in enumerate(titles):
+                for kind, prefix in (("lesson", "LES"), ("decision", "DEC")):
+                    record_id = f"{prefix}-2026-{100 + 2 * n + (kind == 'decision'):03d}"
+                    out = ps.proposal(kind=kind, record_id=record_id, title=title, sources=[{"type": "pr", "ref": "acme/infra#56"}],
+                                      managed=["acme/infra"], project_repo="acme/records", branch="main", body="Body.\n",
+                                      today="2026-12-07", scope=scopes[n % 3])
+                    text = out["file"].replace("status: proposed", "status: active")
+                    if kind == "lesson":
+                        text = text.replace("\nsources:\n", "\nevidence:\n  pull_request: acme/infra#56\nsources:\n", 1)
+                    files[out["path"]] = text
+                    ids.append(record_id)
+            repo.commit(files, NOW)
+            got = ps.record_set(ps.Git(repo.root))
+            self.assertEqual((got.unknown, got.uncertain), (False, set()))
+            self.assertEqual({record_id: got.active(record_id) for record_id in ids}, dict.fromkeys(ids, ps.GATE_MET))

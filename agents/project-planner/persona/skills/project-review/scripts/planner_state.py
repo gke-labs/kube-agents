@@ -680,7 +680,6 @@ def _frontmatter_head(text: str) -> str:
 
 
 MERGED = "merged"  # frontmatter outside the plain form the review reads as the curator does (_plain_frontmatter)
-_YAML_TAG_RE = re.compile(r"(?:^|[\s\[{,:-])!")
 RECORD_ID_TEXT_MAX = 80  # reSafeDocRecordID: a longer id is renamed by the loaders
 _MAPPING_FIELDS = ("scope", "guard", "evidence")
 
@@ -691,7 +690,7 @@ def _plain_frontmatter(head: str, meta: dict) -> bool:
     (sigs.k8s.io/yaml lets it override earlier keys), a tag, a null key or an infinite or NaN
     number (no JSON form, so the curator's decode fails), a top-level field in another case (the
     external doc fallback matches keys exactly), and an id too long for the loaders to keep."""
-    if "<<" in head or _YAML_TAG_RE.search(head):
+    if not _untagged_and_unmerged(head):
         return False
     for key in meta:
         folded = go_fold(key)
@@ -700,6 +699,26 @@ def _plain_frontmatter(head: str, meta: dict) -> bool:
     if isinstance(meta.get("id"), str) and len(meta["id"]) > RECORD_ID_TEXT_MAX:
         return False
     return _json_shaped(meta)
+
+
+def _untagged_and_unmerged(head: str) -> bool:
+    """No explicit tag and no plain << merge key, read from the YAML events: a "!" or "<<" inside
+    quoted text is text."""
+    return _yaml_marks(head) == (False, False)
+
+
+def _yaml_marks(head: str) -> tuple[bool, bool]:
+    """(an explicit tag, a plain << key) in the YAML events; (True, True) when it won't parse."""
+    import yaml  # noqa: PLC0415
+
+    tagged = merged = False
+    try:
+        for event in yaml.parse(head, Loader=_no_alias_loader()):
+            tagged = tagged or getattr(event, "tag", None) is not None
+            merged = merged or (isinstance(event, yaml.ScalarEvent) and event.style is None and event.value == "<<")
+    except Exception:  # noqa: BLE001 -- what won't parse is neither plain nor settled
+        return True, True
+    return tagged, merged
 
 
 def _json_shaped(value: Any, depth: int = 0) -> bool:
@@ -1205,7 +1224,16 @@ class RecordSet:
         name are uncertain (a loader may give it either), and if it could spell one some other way (an
         escape), every id is."""
         self.uncertain.update(id_.upper() for id_ in re.findall(RECORD_ID_IN_TEXT_RE.pattern, path.rsplit("/", 1)[-1], re.I))
+        parsed = record_meta(text)
+        if isinstance(parsed, dict) and not _yaml_marks(_frontmatter_head(text))[0]:
+            # It loads: the ids are in its values as the loader decoded them (escapes and all), or in its
+            # text (a value a merge key brought in, which the loader drops where the curator keeps it).
+            self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall(" ".join(_strings_in(parsed))))
+            self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall(_frontmatter_head(text)))
+            return
         head = None if text is None else text.split("\n---", 1)[0]
+        # It doesn't load, or it is tagged (a tag such as !!binary spells an id the loader shows otherwise):
+        # with an escape or a tag, any id may be in it.
         if head is None or "\\" in head or "!" in head or "\ufffd" in head:
             self.unknown = True
             return
@@ -1221,6 +1249,16 @@ class RecordSet:
         if any(status == "active" for status in found):
             return GATE_UNKNOWN  # the curator keeps one copy, and which one isn't fixed
         return GATE_NOT_MET
+
+
+def _strings_in(value: Any, depth: int = 0) -> list[str]:
+    if depth > 32:
+        return []
+    if isinstance(value, dict):
+        return [t for key, v in value.items() for t in (*_strings_in(key, depth + 1), *_strings_in(v, depth + 1))]
+    if isinstance(value, list):
+        return [t for v in value for t in _strings_in(v, depth + 1)]
+    return [value] if isinstance(value, str) else [str(value)] if isinstance(value, (bytes, int, float)) else []
 
 
 def _record_text_problem(meta: dict) -> str:
