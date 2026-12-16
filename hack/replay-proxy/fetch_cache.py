@@ -126,8 +126,15 @@ or sha256 its record gives (an innocent cause: a write-once copy found its
 name taken, so the record describes the recorder's own file), or that a
 local write fails while taking apart, is `unusable`. Either way its objects
 are downloaded one by one. A bundle that matches its sha256 is then checked
-whole, and refuses the whole download on a defect its writer made
-(scan_bundle_headers(), bundle_member_problem()): a metadata header over
+whole, and refuses the whole download on a defect its writer made. It is
+first decompressed into a file, and refused the moment it passes the most
+write_bundle could write for the members its record lists
+(decompressed_cap(): per member a header, a PAX header and its data in
+whole blocks, then the end blocks, padded to tar's record size); the header
+scan and tarfile read only that bounded file, so what they hold in memory is
+bounded whatever a header claims. Then (scan_bundle_headers(),
+bundle_member_problem()): anything but NUL after a PAX header's records, a
+metadata header over
 BUNDLE_META_MAX_BYTES, more members or more data than its record lists, a
 size not in octal, an archive that does not decompress or ends inside a
 member; a tar header type publishing never writes (only a per-member PAX
@@ -463,6 +470,15 @@ OCTAL = 8
 # longest cache name is under 300 bytes.
 BUNDLE_META_MAX_BYTES = 4096
 SKIP_CHUNK_BYTES = 1024 * 1024
+# The most a bundle can decompress to as publish_cache.write_bundle writes it:
+# per member its header, a PAX header for its long name (a header block and
+# one block of records), and its data in whole blocks; then the end-of-archive
+# blocks, the whole padded to tarfile's record size.
+TAR_PAX_HEADER_BYTES = 2 * TAR_BLOCK_BYTES
+TAR_END_BYTES = 2 * TAR_BLOCK_BYTES
+TAR_RECORD_BYTES = tarfile.RECORDSIZE
+# Where a bundle is decompressed to, beside the download, before anything parses it.
+DECOMPRESSED_SUFFIX = ".tar"
 # A failure reading a downloaded bundle that says the archive itself is
 # broken (it matched its sha256, so its writer made it so), not a local fault.
 ARCHIVE_ERRORS = (gzip.BadGzipFile, EOFError, zlib.error, tarfile.TarError)
@@ -581,6 +597,32 @@ class Bundle:
     members: Dict[str, Tuple[int, str]]
 
 
+def decompressed_cap(sizes: Sequence[int]) -> int:
+    """The most a bundle of members of these sizes decompresses to, as write_bundle writes it."""
+    body = sum(TAR_BLOCK_BYTES + TAR_PAX_HEADER_BYTES + -(-size // TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES
+               for size in sizes) + TAR_END_BYTES
+    return -(-body // TAR_RECORD_BYTES) * TAR_RECORD_BYTES
+
+
+def decompress_bounded(path: str, into: str, cap: int) -> None:
+    """Decompress the gzip at `path` into `into`; Refused the moment it passes `cap` bytes.
+
+    The header scan and tarfile then read only this bounded file, so neither
+    can be made to hold more than the record allows in memory, whatever a
+    header claims.
+    """
+    written = 0
+    with gzip.open(path, "rb") as stream, open(into, "wb") as out:
+        while True:
+            chunk = stream.read(min(SKIP_CHUNK_BYTES, cap - written + 1))
+            if not chunk:
+                return
+            written += len(chunk)
+            if written > cap:
+                raise Refused("a bundle decompresses past what its record allows")
+            out.write(chunk)
+
+
 def pax_keys(payload: bytes) -> Set[str]:
     """The keys of a PAX header's records; Refused when a record is not in the format."""
     keys: Set[str] = set()
@@ -614,10 +656,12 @@ def scan_bundle_headers(path: str, members: int, payload: int) -> None:
     octal, more members than its record lists, member data larger in sum
     than the sizes its record gives, or an archive that ends inside a header
     or a member: tarfile reads a metadata header whole into memory and walks
-    every member.
+    every member. A PAX header's block must be NUL after its records, since
+    tarfile reads the whole block and would apply a record hidden there.
+    `path` is the decompressed tar (decompress_bounded()).
     """
     count = total = 0
-    with gzip.open(path, "rb") as stream:
+    with open(path, "rb") as stream:
         while True:
             header = stream.read(TAR_BLOCK_BYTES)
             if len(header) < TAR_BLOCK_BYTES:
@@ -642,7 +686,12 @@ def scan_bundle_headers(path: str, members: int, payload: int) -> None:
                     raise Refused("a bundle ends inside a member")
                 if pax_keys(data) - BUNDLE_PAX_KEYS:
                     raise Refused("a bundle's PAX header carries a key other than path")
-                size = -(-size // TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES - size
+                padding = stream.read(-size % TAR_BLOCK_BYTES)
+                if len(padding) < -size % TAR_BLOCK_BYTES:
+                    raise Refused("a bundle ends inside a member")
+                if padding.strip(b"\0"):
+                    raise Refused("a bundle's PAX header has more than NUL after its records")
+                size = 0
             else:
                 count += 1
                 total += size
@@ -1243,8 +1292,10 @@ class Fetcher:
         try:
             if os.path.getsize(path) != bundle.bytes or P.file_sha256(path) != bundle.sha256:
                 return None
-            scan_bundle_headers(path, len(bundle.members), sum(size for size, _ in bundle.members.values()))
-            with tarfile.open(path, mode="r:gz") as archive:
+            tar = path + DECOMPRESSED_SUFFIX
+            decompress_bounded(path, tar, decompressed_cap([size for size, _ in bundle.members.values()]))
+            scan_bundle_headers(tar, len(bundle.members), sum(size for size, _ in bundle.members.values()))
+            with tarfile.open(tar, mode="r:") as archive:
                 members = archive.getmembers()
                 seen: Set[str] = set()
                 for member in members:

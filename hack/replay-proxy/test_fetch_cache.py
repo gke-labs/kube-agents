@@ -2090,6 +2090,17 @@ class BundleFetchTest(unittest.TestCase):
             pad = -len(payload) % tarfile.BLOCKSIZE
             return member.tobuf(tarfile.USTAR_FORMAT) + payload + b"\0" * pad
 
+        def pad_record(name):
+            record = f"path={name}\n"
+            record = f"{len(record) + 4} {record}"
+            assert len(record) == int(record.split()[0])
+            payload = record.encode()
+            member = tarfile.TarInfo("p")
+            member.size, member.type = len(payload), tarfile.XHDTYPE
+            hidden = b"15 size=1024\n"
+            return (member.tobuf(tarfile.USTAR_FORMAT) + payload + hidden
+                    + b"\0" * (tarfile.BLOCKSIZE - len(payload) - len(hidden)))
+
         def with_type(block, kind):
             block = bytearray(block)
             block[156:157] = kind
@@ -2108,7 +2119,14 @@ class BundleFetchTest(unittest.TestCase):
         cases = {
             # The reviewer's reproduction: a PAX size makes tarfile read 1024 bytes the header calls 0.
             "pax size": (pax({"path": alt, "size": "1024"}) + ustar() + b"\0" * 1024
-                         + pax({"comment": "y" * 65536}) + ustar("z") + end, "key other than path"),
+                         + pax({"comment": "y" * 2000}) + ustar("z") + end, "key other than path"),
+            # As reproduced, with a 64 KiB header after it: the decompression bound stops it first.
+            "pax size, 64 KiB after": (pax({"path": alt, "size": "1024"}) + ustar() + b"\0" * 1024
+                                       + pax({"comment": "y" * 65536}) + ustar("z") + end,
+                                       "decompresses past what its record allows"),
+            # A record in the PAX block's padding, which tarfile would apply and the scan would not read.
+            "pax padding": (pad_record(alt) + ustar() + b"\0" * 1024 + pax({"comment": "y" * 2000})
+                            + ustar("z") + end, "more than NUL after its records"),
             "global pax": (pax({"path": alt}, tarfile.XGLTYPE) + ustar() + end, "never writes"),
             "gnu long name": (long_name() + end, "never writes"),
             "gnu long link": (long_link() + end, "never writes"),
@@ -2128,6 +2146,85 @@ class BundleFetchTest(unittest.TestCase):
                 with self.assertRaisesRegex(FC.Refused, reason):
                     self.fetcher().fetch(self.dest)
         self.assertEqual(FC.pax_keys(b"12 path=abc\n"), {"path"})
+
+    def test_a_bundle_decompressing_past_its_records_bound_is_refused_before_anything_parses_it(self):
+        served = self.served()
+        listed = [f"{VERSION}/{n}" for n in served]
+        cap = FC.decompressed_cap([self.sizes[n] for n in served])
+        alt = f"{VERSION}/{self.ALT}"
+        raw = self.tar_bytes([tar_member(alt, b"x" * cap)])
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED, bundle=self.bundle([], listed=listed, tar=raw))
+        with mock.patch.object(FC, "scan_bundle_headers"), \
+                self.assertRaisesRegex(FC.Refused, "decompresses past what its record allows"):
+            self.fetcher().fetch(self.dest)
+
+    def test_a_bundle_exactly_as_large_as_its_bound_is_taken(self):
+        # One member whose PAX header, header, data and end blocks fill one tar record exactly.
+        size = FC.TAR_RECORD_BYTES - FC.TAR_PAX_HEADER_BYTES - FC.TAR_BLOCK_BYTES - FC.TAR_END_BYTES
+        self.objects(VERSION, self.ALT, content="x" * size)
+        self.assertEqual(FC.decompressed_cap([size]), FC.TAR_RECORD_BYTES)
+        stage = self.dest + "-stage"
+        os.makedirs(stage)
+        built = os.path.join(stage, "bundle-1.tar.gz")
+        local = os.path.join(self.bucket.root, f"replay-cache/{VERSION}/{self.ALT}")
+        self.assertEqual(FC.P.write_bundle(built, [(f"{VERSION}/{self.ALT}", local, size)]), [f"{VERSION}/{self.ALT}"])
+        import gzip
+        with gzip.open(built, "rb") as handle:
+            self.assertEqual(len(handle.read()), FC.TAR_RECORD_BYTES, "write_bundle fills the bound exactly")
+        with open(built, "rb") as handle:
+            body = handle.read()
+        self.bucket.put("replay-cache/bundles/101/bundle-1.tar.gz", body)
+        import hashlib
+        self.record("101", 1, {VERSION: [self.ALT]}, produced=self.PRODUCED,
+                    bundle={"name": "bundle-1.tar.gz", "sha256": hashlib.sha256(body).hexdigest(),
+                            "bytes": len(body), "members": [f"{VERSION}/{self.ALT}"]})
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.counts(result), {"fetched": 1, "objects": 1, "fallback": 0, "missing": 0, "unusable": 0})
+
+    def test_the_scan_and_tarfile_read_only_the_bounded_decompressed_file(self):
+        import tarfile
+        opened, scanned = [], []
+        real_open, real_scan = tarfile.open, FC.scan_bundle_headers
+
+        def spy_open(name=None, mode="r", *args, **kwargs):
+            opened.append((name, mode))
+            return real_open(name, mode, *args, **kwargs)
+
+        def spy_scan(path, *args):
+            scanned.append(path)
+            return real_scan(path, *args)
+
+        with mock.patch.object(FC.tarfile, "open", spy_open), mock.patch.object(FC, "scan_bundle_headers", spy_scan):
+            self.assertIsNotNone(self.open_bundle([self.ALT], self.dest + "-out"))
+        opened = [(name, mode) for name, mode in opened if mode.startswith("r")]  # the test's own writes aside
+        self.assertEqual([mode for _, mode in opened], ["r:"])
+        self.assertTrue(opened[0][0].endswith(FC.DECOMPRESSED_SUFFIX))
+        self.assertEqual(scanned, [opened[0][0]])
+
+    def test_the_bound_counts_every_members_header_and_whole_blocks(self):
+        # Five one-byte members: each takes a PAX header, a header and a whole
+        # data block, so the archive passes one tar record by two blocks and the
+        # bound is two records; a bound short by any member's header or partial
+        # block would be one.
+        stage = self.dest + "-stage"
+        os.makedirs(stage)
+        names = [f"alts/{fp(1)}-{fp(n)}.json" for n in range(10, 15)]
+        members = []
+        for name in names:
+            local = os.path.join(stage, os.path.basename(name))
+            with open(local, "w") as handle:
+                handle.write("x")
+            members.append((f"{VERSION}/{name}", local, 1))
+        built = os.path.join(stage, "bundle-1.tar.gz")
+        self.assertEqual(len(FC.P.write_bundle(built, members)), 5)
+        import gzip
+        with gzip.open(built, "rb") as handle:
+            self.assertEqual(len(handle.read()), 2 * FC.TAR_RECORD_BYTES)
+        self.assertEqual(FC.decompressed_cap([1] * 5), 2 * FC.TAR_RECORD_BYTES)
+        bundle = FC.Bundle(key="bundles/101/bundle-1.tar.gz", build="101", sha256=FC.P.file_sha256(built),
+                           bytes=os.path.getsize(built), members={m: (1, "") for m, _, _ in members})
+        out = self.fetcher()._open_bundle(built, bundle, {m for m, _, _ in members}, self.dest + "-out")
+        self.assertEqual(sorted(out), sorted(m for m, _, _ in members))
 
     def test_a_local_read_error_on_a_downloaded_bundle_leaves_it_unusable(self):
         with mock.patch.object(FC.P, "file_sha256", side_effect=OSError("io")):
@@ -2149,12 +2246,16 @@ class BundleFetchTest(unittest.TestCase):
                                 "metadata header is too large"),
             "more members": (lambda good: self.tar_bytes([good] + [tar_member(f"{VERSION}/{self.SLOT}", b"")] * 3),
                              "more members than its record lists"),
-            "more data": (lambda good: self.tar_bytes([tar_member(alt, b"x" * 100_000)]),
+            # Within the decompression bound (its slack for PAX headers and padding), past the record's sizes.
+            "more data": (lambda good: self.tar_bytes([tar_member(alt, b"x" * 3000)]),
                           "more data than its record gives"),
             "base-256 size": (lambda good: base256(self.tar_bytes([good])), "size is in base-256"),
             "not octal": (lambda good: b"9" * 124 + b"9" * 12 + self.tar_bytes([good])[136:], "size is not octal"),
             "cut inside a PAX header's data": (lambda good: self.tar_bytes([good])[:FC.TAR_BLOCK_BYTES + 1],
                                                "ends inside a member"),
+            "cut inside a PAX header's padding": (
+                lambda good: self.tar_bytes([good])[:FC.TAR_BLOCK_BYTES + len(f"000 path={alt}\n") + 5],
+                "ends inside a member"),
             "cut inside a member": (lambda good: self.tar_bytes([good])[:3 * FC.TAR_BLOCK_BYTES + 10],
                                     "ends inside a member"),
             "cut inside a header": (lambda good: self.tar_bytes([good])[:2 * FC.TAR_BLOCK_BYTES + 100],
