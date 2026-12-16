@@ -207,9 +207,15 @@ LINE_KEY = "line"
 # `--releases-dir` that holds the package index of its apt source.
 APT_PACKAGE_KEY = "apt_package"
 APT_INDEX_FILE = "{tool}.packages"
-# The fields of a stanza of a package index that the script reads.
-APT_PACKAGE_FIELD = "Package: "
-APT_VERSION_FIELD = "Version: "
+# The fields of a stanza of a package index that the script reads, in small letters:
+# the name of a field has no case.
+APT_PACKAGE_FIELD = "package"
+APT_VERSION_FIELD = "version"
+# What stands between the name of a field and its value.
+APT_FIELD_SEPARATOR = ":"
+# The characters that can stand around the value of a field. A line of only these ends a
+# stanza, and a line that starts with one continues the field in front of it.
+APT_BLANKS = " \t"
 # The Debian revision that the install line of deploy/docker/Dockerfile names behind the
 # version of the pin (`google-cloud-cli=${GCLOUD_VERSION}-0`). A package version with
 # another revision is not compared.
@@ -383,20 +389,35 @@ def load_releases(path):
 
 def load_apt_versions(path, package):
     """The versions of `package` in a package index of apt, in the form of `load_releases`.
-    A stanza counts when its version is a version and APT_REVISION. The index has no
-    publish time, so `published_at` is None. A file with no stanza of the package gives
-    an empty list (an error page, an index of another source)."""
-    releases, in_package = [], False
+    A stanza counts when its package is `package` and its version is a version and
+    APT_REVISION. The fields of a stanza have no order, and the name of a field has no
+    case. The index has no publish time, so `published_at` is None. A file with no stanza
+    of the package gives an empty list (an error page, an index of another source)."""
+    stanzas = [{}]
     # A line ends at a line feed, as apt reads it, with or without a carriage return in front.
     for line in Path(path).read_bytes().decode("utf-8").split("\n"):
         line = line.removesuffix("\r")
-        # A stanza starts at its `Package:` line and ends at a blank line or at the next one.
-        if line.startswith(APT_PACKAGE_FIELD) or not line.strip():
-            in_package = line == APT_PACKAGE_FIELD + package
-        elif in_package and line.startswith(APT_VERSION_FIELD) and line.endswith(APT_REVISION):
-            version = line[len(APT_VERSION_FIELD) : -len(APT_REVISION)]
-            if VERSION_RE.fullmatch(version):
-                releases.append({"version": version, "key": version_key(version), "published_at": None})
+        if not line.strip(APT_BLANKS):
+            stanzas.append({})
+            continue
+        name, separator, value = line.partition(APT_FIELD_SEPARATOR)
+        # A line that continues the field in front of it, or a line that is no field.
+        if line[0] in APT_BLANKS or not separator:
+            continue
+        name = name.lower()
+        # A stanza ends at a blank line, or at a field that it holds already: a stanza
+        # holds a field one time, so that field starts the next stanza.
+        if name in stanzas[-1]:
+            stanzas.append({})
+        stanzas[-1][name] = value.strip(APT_BLANKS)
+    releases = []
+    for stanza in stanzas:
+        version = stanza.get(APT_VERSION_FIELD, "")
+        if stanza.get(APT_PACKAGE_FIELD) != package or not version.endswith(APT_REVISION):
+            continue
+        version = version.removesuffix(APT_REVISION)
+        if VERSION_RE.fullmatch(version):
+            releases.append({"version": version, "key": version_key(version), "published_at": None})
     return releases
 
 

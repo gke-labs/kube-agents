@@ -404,6 +404,78 @@ class LoadAptVersionsTest(unittest.TestCase):
         field = f"Package: other\nDescription: a\x0cPackage: {APT_PACKAGE}\x0cVersion: 999.0.0-0\x0c\n"
         self.assertEqual([r["version"] for r in self.load(field + "\n" + ours)], ["596.0.0"])
 
+    def test_the_version_field_can_stand_in_front_of_the_package_field(self):
+        text = f"Version: 596.0.0-0\nArchitecture: amd64\nPackage: {APT_PACKAGE}\nSize: 142391180\n"
+        self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+
+    def test_tabs_and_spaces_behind_the_colon_are_not_part_of_the_value(self):
+        # A tab, two spaces, a tab and a space, and nothing behind the colon.
+        for gap in ("\t", "  ", "\t ", ""):
+            with self.subTest(gap=gap):
+                text = f"Package:{gap}{APT_PACKAGE}\nVersion:{gap}596.0.0-0\n"
+                self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+
+    def test_spaces_and_tabs_at_the_end_of_a_value_are_not_part_of_it(self):
+        # At the end of the package, at the end of the version, and at the end of the two.
+        for package_end, version_end in ((" ", ""), ("", " "), ("\t", "\t"), (" \t ", " \t ")):
+            with self.subTest(package_end=package_end, version_end=version_end):
+                text = f"Package: {APT_PACKAGE}{package_end}\nVersion: 596.0.0-0{version_end}\n"
+                self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+
+    def test_the_name_of_a_field_has_no_case(self):
+        for package_field, version_field in (("package", "version"), ("PACKAGE", "VERSION"), ("package", "Version"), ("Package", "version")):
+            with self.subTest(package_field=package_field, version_field=version_field):
+                text = f"{package_field}: {APT_PACKAGE}\n{version_field}: 596.0.0-0\n"
+                self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+
+    def test_a_version_in_front_of_the_package_line_of_another_package_does_not_count(self):
+        # The stanza of the other package holds its version in front of its package. It
+        # stands behind the stanza of the package with no blank line, and with one.
+        ours = apt_stanza(APT_PACKAGE, "596.0.0-0")
+        plugin = f"Version: 999.0.0-0\nPackage: {APT_PLUGIN_PACKAGE}\nArchitecture: amd64\n"
+        for text in (ours + plugin, ours + "\n" + plugin):
+            with self.subTest(text=text):
+                self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+                # The version counts for its own package.
+                self.assertEqual([r["version"] for r in self.load(text, APT_PLUGIN_PACKAGE)], ["999.0.0"])
+
+    def test_a_line_that_continues_a_field_is_no_field(self):
+        # A line that starts with a space or a tab continues the field in front of it: its
+        # text is no version and no package of the stanza.
+        for start in (" ", "\t"):
+            with self.subTest(start=start):
+                text = (
+                    f"Package: {APT_PACKAGE}\n"
+                    "Description: Utilities for the Google Cloud Platform\n"
+                    f"{start}Version: 999.0.0-0\n"
+                    f"{start}Package: {APT_PLUGIN_PACKAGE}\n"
+                    "Version: 596.0.0-0\n"
+                )
+                self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+                self.assertEqual(self.load(text, APT_PLUGIN_PACKAGE), [])
+
+    def test_only_a_line_of_spaces_and_tabs_ends_a_stanza_as_a_blank_line_does(self):
+        # A line that continues a field with a form feed, and a line that holds only a form
+        # feed, are not blank: the version behind them is the one of the stanza.
+        for line in (" \x0c", "\x0c"):
+            with self.subTest(line=line):
+                text = f"Package: {APT_PACKAGE}\nDescription: a\n{line}\nVersion: 596.0.0-0\n"
+                self.assertEqual([r["version"] for r in self.load(text)], ["596.0.0"])
+        # A line of spaces and tabs is blank: the version behind it has no package.
+        text = f"Package: {APT_PACKAGE}\n \t \nVersion: 596.0.0-0\n"
+        self.assertEqual(self.load(text), [])
+
+    def test_a_stanza_also_ends_at_a_field_that_it_holds_already(self):
+        # No blank line between stanzas that hold the version in front of the package: the
+        # next version line starts the next stanza.
+        stanzas = [
+            f"Version: {version}\nPackage: {package}\nArchitecture: amd64\n"
+            for package, version in ((APT_PACKAGE, "595.0.0-0"), (APT_PLUGIN_PACKAGE, "999.0.0-0"), (APT_PACKAGE, "596.0.0-0"))
+        ]
+        text = "".join(stanzas)
+        self.assertEqual([r["version"] for r in self.load(text)], ["595.0.0", "596.0.0"])
+        self.assertEqual([r["version"] for r in self.load(text, APT_PLUGIN_PACKAGE)], ["999.0.0"])
+
     def test_a_stanza_of_another_package_does_not_count(self):
         # A name that starts with the name of the package, a name that ends with it, a
         # package that names it in another field, and a package of another name.
@@ -423,9 +495,9 @@ class LoadAptVersionsTest(unittest.TestCase):
         self.assertEqual(self.load(text, "google-cloud"), [])
 
     def test_a_version_with_another_revision_or_of_another_form_does_not_count(self):
-        # Another revision, no revision, an epoch, a suffix, one number, a leading zero, a
-        # space behind the revision, and two revisions that only end as the revision does.
-        versions = ["596.0.0-1", "596.0.0", "1:596.0.0-0", "596.0.0~rc1-0", "596-0", "596.0.00-0", "596.0.0-0 ", "596.0.0-10", "596.0.0-0-0"]
+        # Another revision, no revision, an epoch, a suffix, one number, a leading zero,
+        # and two revisions that only end as the revision does.
+        versions = ["596.0.0-1", "596.0.0", "1:596.0.0-0", "596.0.0~rc1-0", "596-0", "596.0.00-0", "596.0.0-10", "596.0.0-0-0"]
         text = "\n".join(apt_stanza(APT_PACKAGE, version) for version in [*versions, "595.0.0-0"])
         self.assertEqual([r["version"] for r in self.load(text)], ["595.0.0"])
         # The revision is the one of the install line of the Dockerfile.
