@@ -261,8 +261,10 @@ class C1IsolationIsStructural(unittest.TestCase):
         mounting the projected volume (a mount is per container, the volume
         per pod), and a shared process namespace, through which a neighbour
         reads /proc/<pid>/root of the container that holds it. Checked on
-        every golden. Until the operator projects the audience the first holds
-        because nothing mounts it; the process namespace holds regardless.
+        every golden. The operator projects the audience only with
+        spec.harness.tuning.triage.watcherSubmit on (golden_triage_watchers);
+        elsewhere the first holds because nothing mounts it, and the process
+        namespace holds regardless.
         Minting a token instead is the next test's.
         """
         for fixture, documents in h.golden_documents().items():

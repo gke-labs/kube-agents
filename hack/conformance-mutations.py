@@ -4331,6 +4331,19 @@ Mutation(
         "agent-api-auth's own bus principal",
     ),
     Mutation(
+        "C1-agent-api-auth-bus-token-mounted-in-platform-agent",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-triage-watchers.yaml",
+        ('              name: agent-credential-proxy-token\n              readOnly: true\n',
+         '              name: agent-credential-proxy-token\n              readOnly: true\n'
+         '            - mountPath: /var/run/secrets/a2a-bus-agent-api-auth\n'
+         '              name: a2a-bus-agent-api-auth-token\n'
+         '              readOnly: true\n'),
+        "test_C1_the_agent_api_auth_bus_token_stays_out_of_the_agent_container",
+        "mount the watchers' bus token beside the chat token in platform-agent so "
+        "a skill can submit a triage run itself -- the model's container then "
+        "authenticates as triage-watchers",
+    ),
+    Mutation(
         "C1-rendered-role-grants-token-create",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
