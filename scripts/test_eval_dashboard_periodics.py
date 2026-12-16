@@ -1176,8 +1176,14 @@ class WorkflowWiring(unittest.TestCase):
         self.assertEqual(
             [p.job for p in periodics.WATCHED],
             ["ci-kube-agents-pull-sweep", "ci-kube-agents-fleet-reconcile-daily", "post-kube-agents-fleet-reconcile", "ci-kube-agents-validated-capabilities-1",
-             "ci-kube-agents-validated-capabilities-2", "ci-kube-agents-eval-replay-lane"],
+             "ci-kube-agents-validated-capabilities-2", "ci-kube-agents-validated-capabilities-publish", "ci-kube-agents-eval-replay-lane"],
         )
+        # The publish job runs weekly after the lane and reads the lane's bucket: late, or red, on the lane's terms.
+        publish = periodics.WATCHED_BY_JOB[periodics.VALIDATED_CAPABILITIES_PUBLISH_JOB]
+        lane_slice = periodics.WATCHED_BY_JOB["ci-kube-agents-validated-capabilities-1"]
+        self.assertEqual(publish.stale_after, timedelta(days=8))
+        self.assertEqual(publish.stale_after, lane_slice.stale_after)
+        self.assertEqual(publish.logs_root, periodics.EVAL_NIGHTLY_LOGS_ROOT)
         for periodic in periodics.WATCHED:
             self.assertTrue(periodic.stale_after is None or periodic.stale_after >= timedelta(hours=1))
         self.assertIsNone(POST.stale_after, "a job that runs on merges has no cadence to be late against")
