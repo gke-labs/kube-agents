@@ -113,10 +113,11 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS watcher-buil
 ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
-# go-licenses at the version hack/licenses/go.mod pins, ahead of the sources
-# so its layer caches.
+# go-licenses and identify_license at the versions hack/licenses/go.mod pins,
+# ahead of the sources so the layer caches.
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
-RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
+RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2 && \
+    go -C /licenses build -o /usr/local/bin/identify_license github.com/google/licenseclassifier/v2/tools/identify_license
 WORKDIR /workspace
 COPY k8s-operator/ /workspace/k8s-operator/
 WORKDIR /workspace/k8s-operator
@@ -185,7 +186,7 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG GH_VERSION
 ARG GH_MODULE_SUM=h1:DNKcQos5qj6y9pe9RcRvevnlBZEm0kThOoThZ2TW1S8=
-COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/go-licenses
+COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/identify_license /usr/local/bin/
 RUN --mount=type=bind,source=hack/licenses,target=/mnt \
     set -eu; \
     GH_MODULE=github.com/cli/cli/v2; \
@@ -202,6 +203,7 @@ RUN --mount=type=bind,source=hack/licenses,target=/mnt \
     fi; \
     (cd "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" && GOFLAGS=-mod=readonly go list -deps ./cmd/gh >/dev/null); \
     GO_LICENSES_BIN=/usr/local/bin/go-licenses \
+      IDENTIFY_LICENSE_BIN=/usr/local/bin/identify_license \
       /mnt/go_tool_notices.sh save "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" /out/licenses /out/src gh "${GH_MODULE}" ./cmd/gh; \
     test -s /out/licenses/README && test -s /out/licenses/third_party/go/LICENSE && test -s /out/src/README
 

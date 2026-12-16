@@ -101,6 +101,18 @@ def gh_and_envoy_faults(text: str) -> list[str]:
         faults.append("gh-notices missing ENV GOTOOLCHAIN=local")
     if "ENV GOSUMDB=off" not in gh_stage:
         faults.append("gh-notices missing ENV GOSUMDB=off")
+    if (
+        "COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/identify_license /usr/local/bin/"
+        not in gh_stage
+    ):
+        faults.append("gh-notices missing COPY of go-licenses and identify_license from watcher-builder")
+    watcher_stage = stage_slice(found, "watcher-builder")
+    if watcher_stage is None or not any(
+        line.startswith("RUN ")
+        and "github.com/google/licenseclassifier/v2/tools/identify_license" in line
+        for line in watcher_stage
+    ):
+        faults.append("watcher-builder missing identify_license build")
     if "ARG GH_VERSION" not in gh_stage:
         faults.append("gh-notices missing ARG GH_VERSION")
     sums = [line.split("=", 1)[1] for line in gh_stage if line.startswith("ARG GH_MODULE_SUM=")]
@@ -125,7 +137,7 @@ def gh_and_envoy_faults(text: str) -> list[str]:
         )
         if cmp_guard is None:
             faults.append("gh-notices RUN missing proxy go.mod cmp exit 1 guard")
-        go_tool_cmd = 'GO_LICENSES_BIN=/usr/local/bin/go-licenses /mnt/go_tool_notices.sh save "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" /out/licenses /out/src gh "${GH_MODULE}" ./cmd/gh'
+        go_tool_cmd = 'GO_LICENSES_BIN=/usr/local/bin/go-licenses IDENTIFY_LICENSE_BIN=/usr/local/bin/identify_license /mnt/go_tool_notices.sh save "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" /out/licenses /out/src gh "${GH_MODULE}" ./cmd/gh'
         go_tool_pos = run.find(go_tool_cmd)
         if (
             sum_guard is not None
@@ -253,6 +265,16 @@ class DockerTransitiveNoticesTest(unittest.TestCase):
         self.assertEqual(gh_and_envoy_faults(text), [])
         mutations = {
             "missing GOSUMDB=off": text.replace("ENV GOSUMDB=off\n", "", 1),
+            "missing identify_license build in watcher-builder": text.replace(
+                "    go -C /licenses build -o /usr/local/bin/identify_license github.com/google/licenseclassifier/v2/tools/identify_license\n",
+                "    true\n",
+                1,
+            ),
+            "missing identify_license copy in gh-notices": text.replace(
+                "COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/identify_license /usr/local/bin/\n",
+                "COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/go-licenses\n",
+                1,
+            ),
             "missing set -eu": text.replace("    set -eu; \\\n    GH_MODULE=", "    GH_MODULE=", 1),
             "dropped GH_MODULE_SUM exit 1": text.replace(
                 '      echo "the module ${GH_MODULE}@v${GH_VERSION} has sum \'${MODULE_SUM}\', not GH_MODULE_SUM (${GH_MODULE_SUM})" >&2; \\\n'

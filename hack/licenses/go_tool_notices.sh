@@ -12,9 +12,11 @@
 # Also runs `go-licenses report` (from GO_LICENSES_BIN, or built from
 # hack/licenses/go.mod) with a fail-closed license allowlist: permissive
 # licenses pass, reciprocal (MPL-2.0) modules have their verified module cache
-# zip copied into <out-src-dir>, Unknown-classified modules must carry verified
-# permissive (or MPL-2.0) license text in their own collected files, and any
-# other license fails the build.
+# zip copied into <out-src-dir>, Unknown-classified modules are classified via
+# Google's pinned `licenseclassifier/v2` (`identify_license -headers`, from
+# IDENTIFY_LICENSE_BIN or built from hack/licenses/go.mod) against the same
+# SPDX allowlist with zero uncovered substantive lines, and any other license
+# fails the build.
 set -eu
 
 readonly SAVE_MODE=save
@@ -23,21 +25,24 @@ readonly SHIFT_ARGS=6
 readonly DEPS_FIELD_COUNT=5
 readonly DEFAULT_GOOS=linux
 readonly GO_LICENSES_PKG=github.com/google/go-licenses/v2
+readonly IDENTIFY_LICENSE_PKG=github.com/google/licenseclassifier/v2/tools/identify_license
 readonly THIRD_PARTY_DIR=third_party
 readonly GO_STDLIB_DIR=go
 readonly README_NAME=README
 readonly GO_LIST_DEPS_FORMAT='{{with .Module}}{{$.ImportPath}}{{"\t"}}{{.Path}}{{"\t"}}{{.Version}}{{"\t"}}{{.Dir}}{{"\t"}}{{$.Dir}}{{end}}'
 readonly LICENSE_FILE_NAME='^((un)?licen[cs]e|copying|copyright|notice|authors|patents)'
 readonly NOT_TEXT_SUFFIX='\.(go|s|c|h|js|cjs|mjs|ts|json|html|htm|css|xml|yml|yaml|toml)$'
+readonly ALLOWED_PERMISSIVE_SPDX_LIST='0BSD Apache-2.0 BSD-2-Clause BSD-3-Clause BSL-1.0 CC0-1.0 ISC MIT MIT-0 OFL-1.1 Unlicense Zlib'
 readonly MPL_2_0_SPDX='MPL-2.0'
 readonly UNKNOWN_LICENSE=Unknown
 readonly CLASS_DISALLOWED=disallowed
 readonly CLASS_MPL2=mpl2
 readonly CLASS_PERMISSIVE=permissive
 readonly CLASS_UNVERIFIED=unverified
-readonly DISALLOWED_TEXT_RE='gnu (afferro |affero |lesser |library )?general public license|common development and distribution license|eclipse public license|server side public license|european union public licence|business source license|elastic license|commons clause|creative commons attribution-noncommercial'
-readonly PROPRIETARY_OR_NEGATED_RE='not in the public domain|commercial use prohibited|all other code is proprietary|proprietary|confidential'
-readonly VERIFIED_PERMISSIVE_CLAUSE_RE='apache license,?[[:space:]]+version 2\\.0|permission is hereby granted, free of charge|redistribution and use in source and binary forms|permission to use, copy, modify, and(/or)? distribute|this is free and unencumbered software released into the public domain|boost software license - version 1\\.0|cc0 1\\.0 universal'
+readonly COPYRIGHT_MATCH_PREFIX='Copyright:'
+readonly START_LINE_MARKER='start: '
+readonly END_LINE_MARKER=', end: '
+readonly NO_MATCH_ERR="Couldn't classify license(s)"
 readonly GREP_NO_MATCH=1
 readonly SOURCE_PAGE='https://gke-labs.github.io/kube-agents/reference/third-party-software/'
 readonly DIR_MODE=0755
@@ -72,6 +77,12 @@ bin=${GO_LICENSES_BIN:-}
 if [ -z "$bin" ]; then
   bin=$tmp/go-licenses
   GOOS="" GOARCH="" go -C "$here" build -o "$bin" "$GO_LICENSES_PKG"
+fi
+
+identify_bin=${IDENTIFY_LICENSE_BIN:-}
+if [ -z "$identify_bin" ]; then
+  identify_bin=$tmp/identify_license
+  GOOS="" GOARCH="" go -C "$here" build -o "$identify_bin" "$IDENTIFY_LICENSE_PKG"
 fi
 
 export CGO_ENABLED=0 GOOS="${GOOS:-$DEFAULT_GOOS}"
@@ -131,45 +142,136 @@ is_non_license_filename() {
   esac
 }
 
+is_allowed_permissive_spdx() {
+  case " $ALLOWED_PERMISSIVE_SPDX_LIST " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 classify_unknown_file() {
+  c_is_lic=$1
+  c_file=$2
+  c_matches=$tmp/identify_matches.txt
+  c_err=$tmp/identify_err.txt
+  if ! "$identify_bin" -headers "$c_file" > "$c_matches" 2> "$c_err"; then
+    if [ ! -s "$c_matches" ] && grep -F -q "$NO_MATCH_ERR" "$c_err"; then
+      if [ "$c_is_lic" = "1" ]; then
+        echo "$CLASS_UNVERIFIED"
+      else
+        echo "$CLASS_PERMISSIVE"
+      fi
+    else
+      echo "$CLASS_DISALLOWED"
+    fi
+    return 0
+  fi
   awk \
-    -v disallowed_re="$DISALLOWED_TEXT_RE" \
-    -v neg_re="$PROPRIETARY_OR_NEGATED_RE" \
-    -v perm_re="$VERIFIED_PERMISSIVE_CLAUSE_RE" \
+    -v is_lic="$c_is_lic" \
+    -v target_path="$c_file" \
+    -v allowed_list="$ALLOWED_PERMISSIVE_SPDX_LIST" \
+    -v mpl2_spdx="$MPL_2_0_SPDX" \
+    -v copyright_pfx="$COPYRIGHT_MATCH_PREFIX" \
+    -v start_marker="$START_LINE_MARKER" \
+    -v end_marker="$END_LINE_MARKER" \
     -v cls_disallowed="$CLASS_DISALLOWED" \
     -v cls_mpl2="$CLASS_MPL2" \
     -v cls_perm="$CLASS_PERMISSIVE" \
     -v cls_unverified="$CLASS_UNVERIFIED" '
-    {
-      line = tolower($0)
-      gsub(/\r/, "", line)
-      trimmed = line
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed)
-      if (trimmed == "" || trimmed ~ /^[-=*_]+$/) {
+    BEGIN {
+      n = split(allowed_list, arr, " ")
+      for (i = 1; i <= n; i++) {
+        allowed[arr[i]] = 1
+      }
+      pfx = target_path " "
+      pfx_len = length(pfx)
+      start_len = length(start_marker)
+      end_len = length(end_marker)
+    }
+    NR == FNR {
+      if ($0 == "") {
         next
       }
-      text = (text == "" ? trimmed : text " " trimmed)
+      if (substr($0, 1, pfx_len) != pfx) {
+        disallowed = 1
+        next
+      }
+      rest = substr($0, pfx_len + 1)
+      sp = index(rest, " (")
+      if (sp == 0) {
+        disallowed = 1
+        next
+      }
+      name = substr(rest, 1, sp - 1)
+      meta = substr(rest, sp + 2)
+      s_line = 0
+      e_line = 0
+      s_idx = index(meta, start_marker)
+      e_idx = index(meta, end_marker)
+      if (s_idx > 0 && e_idx > s_idx) {
+        s_line = substr(meta, s_idx + start_len, e_idx - (s_idx + start_len)) + 0
+        e_rest = substr(meta, e_idx + end_len)
+        sub(/\).*/, "", e_rest)
+        e_line = e_rest + 0
+      }
+      if (index(name, copyright_pfx) == 1) {
+        for (l = s_line; l > 0 && l <= e_line; l++) {
+          covered[l] = 1
+        }
+        next
+      }
+      if (name == mpl2_spdx) {
+        has_mpl2 = 1
+        lic_matches++
+        for (l = s_line; l > 0 && l <= e_line; l++) {
+          covered[l] = 1
+          lic_covered[l] = 1
+        }
+      } else if (name in allowed) {
+        lic_matches++
+        for (l = s_line; l > 0 && l <= e_line; l++) {
+          covered[l] = 1
+          lic_covered[l] = 1
+        }
+      } else {
+        disallowed = 1
+      }
+      next
+    }
+    is_lic == "1" {
+      line = tolower($0)
+      gsub(/\r/, "", line)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+      if (line == "" || line ~ /^[-=*_]+$/ || line ~ /^(the[[:space:]]+)?(mit|isc|bsd([[:space:]]+[23]-clause)?|apache|mozilla public)[[:space:]]+license([[:space:]]*\(mit\)|([[:space:]]*,)?[[:space:]]+(v\.?[[:space:]]*|version[[:space:]]+)[0-9.]+)?$/) {
+        next
+      }
+      if (FNR in lic_covered) {
+        lic_subst++
+      }
+      if (!(FNR in covered)) {
+        uncovered_subst++
+      }
     }
     END {
-      gsub(/[[:space:]]+/, " ", text)
-      mpl_scan = text
-      mpl2_count = gsub(/mozilla public license(,?[[:space:]]+\(?(version[[:space:]]+|v\.?[[:space:]]*)?)2\.0\)?([^0-9]|$)/, " ", mpl_scan)
-      mpl_non2 = (mpl_scan ~ /mozilla public license/)
-      scan_text = text
-      if (mpl2_count > 0 && !mpl_non2) {
-        gsub(/1\.12\.[[:space:]]*"?secondary license"?[[:space:]]+means either the gnu general public license, version 2\.0, the gnu lesser general public license, version 2\.1, the gnu affero general public license, version 3\.0, or any later versions of those licenses\./, " ", scan_text)
-      }
-      if (mpl_non2 || (scan_text ~ disallowed_re) || (text ~ neg_re)) {
+      if (disallowed) {
         print cls_disallowed
-      } else if (mpl2_count > 0) {
-        print cls_mpl2
-      } else if (text ~ perm_re) {
-        print cls_perm
+      } else if (is_lic == "1") {
+        if (lic_matches == 0 || lic_subst == 0 || uncovered_subst > 0) {
+          print cls_unverified
+        } else if (has_mpl2) {
+          print cls_mpl2
+        } else {
+          print cls_perm
+        }
       } else {
-        print cls_unverified
+        if (has_mpl2) {
+          print cls_mpl2
+        } else {
+          print cls_perm
+        }
       }
     }
-  ' "$1"
+  ' "$c_matches" "$c_file"
 }
 
 while IFS="$tab" read -r mod_path _mod_ver mdir scan_dir; do
@@ -262,20 +364,18 @@ while IFS=',' read -r rep_pkg _rep_url rep_lic; do
   if [ "$rep_pkg" = "$self_module" ]; then
     continue
   fi
-  case "$rep_lic" in
-    0BSD | Apache-2.0 | BSD-2-Clause | BSD-3-Clause | BSL-1.0 | CC0-1.0 | ISC | MIT | MIT-0 | OFL-1.1 | Unlicense | Zlib)
-      continue
-      ;;
-    "$MPL_2_0_SPDX")
-      resolved=$(resolve_module_for_pkg "$rep_pkg")
-      if [ -z "$resolved" ]; then
-        echo "go_tool_notices.sh: could not resolve module for reciprocal package $rep_pkg ($rep_lic)" >&2
-        exit 1
-      fi
-      printf '%s\t%s\n' "$resolved" "$rep_lic" >> "$reciprocal_mods"
-      continue
-      ;;
-  esac
+  if is_allowed_permissive_spdx "$rep_lic"; then
+    continue
+  fi
+  if [ "$rep_lic" = "$MPL_2_0_SPDX" ]; then
+    resolved=$(resolve_module_for_pkg "$rep_pkg")
+    if [ -z "$resolved" ]; then
+      echo "go_tool_notices.sh: could not resolve module for reciprocal package $rep_pkg ($rep_lic)" >&2
+      exit 1
+    fi
+    printf '%s\t%s\n' "$resolved" "$rep_lic" >> "$reciprocal_mods"
+    continue
+  fi
   if [ "$rep_lic" = "$UNKNOWN_LICENSE" ]; then
     resolved=$(resolve_module_for_pkg "$rep_pkg")
     if [ -z "$resolved" ]; then
@@ -298,7 +398,7 @@ while IFS=',' read -r rep_pkg _rep_url rep_lic; do
     lic_file_count=0
     unverified_lic_count=0
     while IFS="$tab" read -r is_lic uf; do
-      verdict=$(classify_unknown_file "$uf")
+      verdict=$(classify_unknown_file "$is_lic" "$uf")
       case "$verdict" in
         "$CLASS_DISALLOWED")
           has_disallowed=1
