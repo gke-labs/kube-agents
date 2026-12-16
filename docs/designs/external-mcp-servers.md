@@ -117,7 +117,7 @@ the cell names no other file.
 | Callers                | 2 of the 11 caller roles: `chat` (the token of the Hermes container) and `profile` (an AgentProfile worker). Session pods and the sandbox are not admitted                                                                                                                                                                                                                                                                 | `CALLER_ROLES`, `ROUTE_ROLES`                                                                                                                                  |
 | The `profile` role     | Needs a task credential. Gets only `developer_knowledge` with two tools; this set is also "Widened only by pull request". `gke` stays out: the relay has no check of the task's target                                                                                                                                                                                                                                     | `PROFILE_SERVER_TOOLS`, `mcp_relay_decision`                                                                                                                   |
 | The offer              | A Hermes profile names a relay server in its image config with a `tools.include` list. A persona names it in `mcp.yaml` with `broker:`. The persona format refuses `url:`                                                                                                                                                                                                                                                  | `deploy/shared/defaults/config.yaml`, `a2a/lib/persona/README.md`                                                                                              |
-| The core-agent harness | It starts each MCP server of the turn envelope for each turn. It fails the whole turn if a server lists no tool or does not list a granted tool. Today the CRD admits only the harness type `claude-code`; #7158 plans core-agent as the default                                                                                                                                                                           | `checkStarted` in `a2a/cmd/core-agent-harness/mcp.go`                                                                                                          |
+| The core-agent harness | It starts each MCP server of the turn envelope for each turn. It fails the whole turn if a server lists no tool or does not list a granted tool. The harness type of an AgentProfile is `core-agent` when it is absent. The CRD also admits `claude-code`, but the operator renders workers for `core-agent` only and refuses a profile with another type                                                                  | `checkStarted` in `a2a/cmd/core-agent-harness/mcp.go`                                                                                                          |
 | The operator           | It renders no `mcp_servers` key in the managed scope: that scope is one file that all Hermes profiles of the pod share, and its merge replaces lists. A second path merges an overlay into one profile                                                                                                                                                                                                                     | `agents/chat/config.yaml`, `deploy/shared/profile_overlay.py`                                                                                                  |
 | A forge                | The nearest model: the admin writes the host name of a forge in the PlatformAgent (no port, no path), with a Secret reference and an optional CA reference. Only the broker mounts both                                                                                                                                                                                                                                    | `ForgeSpec` in `k8s-operator/api/v1alpha1/common_types.go`                                                                                                     |
 
@@ -668,6 +668,11 @@ Checked on `main` at `0575b61f0` on 2026-12-02: that `redact_reply_body` parses 
 only for a role of `REDACTED_OUTPUT_ROLES`, which is the `profile` role on the relay; that #7833
 merged on that day and gives the proxy setting and the CA bundle to kube-proxy.
 
+Checked on `main` at `d99c20ac7` on 2026-12-16, for the line on the core-agent harness: that an
+absent harness type of an AgentProfile is `core-agent`; that the CRD admits `core-agent` and
+`claude-code`; that the operator renders workers for `core-agent` only and refuses a profile with
+another type.
+
 Checked in the documents on `main` at `ed5b32e4e` on 2026-11-30, and not in the code
 (`spec-chatops-gateway.md`, the site pages `concepts/chatops.md` and `operator/agentprofile-crd.md`,
 `charts/kube-agents/values.yaml`): that a chat message names no AgentProfile and goes to the
@@ -702,9 +707,10 @@ Not checked:
   `omit_tools` query applies to a connection with a token.
 - The form of a Datadog Service Access Token, and so if the Datadog entry adds a token shape (row
   22).
-- A relay call through a proxy, with and without the CA bundle: no code for it exists, and no
-  reader ran one (row 21). The same applies to a proxy URL of the scheme `https`, which the CRD
-  admits.
+- A relay call through a proxy, with and without the CA bundle: the tunnel code for an external
+  host has unit tests with a fake proxy, and no reader ran a call through a real proxy (row 21).
+  That code refuses a proxy URL of the scheme `https`, which the CRD admits: it makes no TLS
+  connection to a proxy.
 - The exact read tool names against a live `tools/list`.
 - Each Wiz fact.
 - That a job whose list has `no_mcp` and a server name keeps that server (row 16); no shipped job

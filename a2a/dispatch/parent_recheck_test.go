@@ -35,6 +35,7 @@ func envWithVia(t *testing.T, via string) *lib.Envelope {
 }
 
 func TestAProfileParentsChildIsReCheckedAgainstItsParentsChainAndScope(t *testing.T) {
+	t.Parallel()
 	snap := testDispatchConfig(6, testProfile("a", 2), testProfile("b", 2), testProfile("c", 2))
 	nsScope := capability.NamespaceScope(recheckNS)
 	via := func(session string, chain []string, scope capability.Scope) string {
@@ -87,6 +88,7 @@ func TestAProfileParentsChildIsReCheckedAgainstItsParentsChainAndScope(t *testin
 }
 
 func TestViaFromAuthorityReadsTheParentsChainAndScope(t *testing.T) {
+	t.Parallel()
 	v, err := capability.ViaFromAuthority(json.RawMessage(`{"via":{"taskId":"t","session":"a","profileChain":["x"],"scope":"namespace/n"}}`))
 	if err != nil || v == nil || v.Session != "a" || len(v.ProfileChain) != 1 || v.Scope != "namespace/n" {
 		t.Fatalf("via %+v, err %v", v, err)
@@ -103,6 +105,7 @@ func TestViaFromAuthorityReadsTheParentsChainAndScope(t *testing.T) {
 // (via names the profile, no parent scope) is rejected, visibly and once,
 // and never offered.
 func TestAnUncheckedProfileParentChildIsRejectedAtAdmission(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 200*time.Millisecond)

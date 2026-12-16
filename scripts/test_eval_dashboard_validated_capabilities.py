@@ -679,15 +679,18 @@ class ValidatedPageTest(unittest.TestCase):
                 with self.subTest(case=cells[0][1], column=column):
                     self.assertRegex(cells[column][0], r'class="[^"]*\bvcase\b')
 
-    def test_the_lede_states_both_weekly_runs(self):
-        # Each run grades the newest GA release at its time, so Sunday is a run of its own, not a backup.
-        text = self.page_text(RenderTest.FIELD, now=FRIDAY_EARLY)
-        for words in ("Saturday and Sunday", "14:00 UTC", "each time the newest GA release", "next scheduled run"):
+    def test_the_lede_states_the_first_run_and_its_backup(self):
+        # Saturday grades the newest GA release; Sunday is its backup, which runs only when
+        # Saturday's build graded nothing.
+        lede = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", self.page_text(RenderTest.FIELD, now=FRIDAY_EARLY))).lower()
+        for words in ("Saturday and Sunday at 14:00 UTC", "the first grades the newest GA release",
+                      "the next is a backup, which runs only when the first build graded nothing",
+                      "next scheduled run"):
             with self.subTest(words=words):
-                self.assertIn(words.lower(), text.lower())
-        for words in ("once a week", "backup"):
+                self.assertIn(words.lower(), lede)
+        for words in ("once a week", "each time the newest ga release"):
             with self.subTest(absent=words):
-                self.assertNotIn(words, text.lower())
+                self.assertNotIn(words, lede)
 
     def test_the_next_scheduled_run_is_the_next_saturday_or_sunday_at_14_utc(self):
         for now, expected, other in ((FRIDAY_EARLY, SATURDAY_RUN_ET, SUNDAY_RUN_ET),
@@ -699,12 +702,34 @@ class ValidatedPageTest(unittest.TestCase):
                 self.assertIn(expected, tail[:300])
                 self.assertNotIn(other, tail[:300])
 
+    def banner(self, parts):
+        text = re.sub(r"<[^>]+>", "", self.page_text({**RenderTest.FIELD, "parts": parts}))
+        return re.sub(r"\s+", " ", text)
+
     def test_a_job_left_on_an_older_release_is_named_on_the_page(self):
-        text = self.page_text({**RenderTest.FIELD, "parts": {JOB: RELEASE, OTHER_JOB: OLDER_RELEASE}})
-        lede = re.sub(r"<[^>]+>", "", text)
-        at = lede.find(OTHER_JOB)
+        text = self.banner({JOB: RELEASE, OTHER_JOB: OLDER_RELEASE})
+        at = text.find(OTHER_JOB)
         self.assertGreaterEqual(at, 0, "the job left behind is not named")
-        self.assertIn(OLDER_RELEASE, lede[at:at + 200])
+        self.assertIn(OLDER_RELEASE, text[at:at + 200])
+
+    def test_a_job_behind_means_fewer_runs_not_missing_cases(self):
+        # Every job grades the whole suite, so a job behind thins the runs; no case is missing.
+        # A job whose parts value is null has graded no release yet, as a newly added job shows.
+        for name, parts, verb in (
+            ("one job on an older release", {JOB: RELEASE, OTHER_JOB: OLDER_RELEASE}, "until it grades it"),
+            ("one job with no release", {JOB: RELEASE, OTHER_JOB: None}, "until it grades it"),
+            ("several jobs behind", {JOB: None, OTHER_JOB: OLDER_RELEASE}, "until they grade it"),
+        ):
+            with self.subTest(name):
+                text = self.banner(parts)
+                self.assertIn("Fewer runs:", text)
+                self.assertIn(f"so the cases on {RELEASE} have fewer runs {verb}", text)
+                self.assertNotIn("missing", text.lower())
+                for job, release in parts.items():
+                    if release != RELEASE:
+                        self.assertIn(job, text)
+                if None in parts.values():
+                    self.assertIn("has graded no release", text)
 
     def test_jobs_on_the_same_release_are_not_called_out(self):
         text = self.page_text({**RenderTest.FIELD, "parts": {JOB: RELEASE, OTHER_JOB: RELEASE}})

@@ -47,6 +47,7 @@ func renderedFixtureAddressees(t *testing.T) []string {
 // pinned against the addressee the gap was reported with. A fixture that lost
 // it would shrink the set the refusal tests iterate, silently.
 func TestTheRenderedReservedAddresseesIncludeTheBridgesAddressee(t *testing.T) {
+	t.Parallel()
 	if got := renderedFixtureAddressees(t); !slices.Contains(got, "platform") {
 		t.Errorf("the rendered reserved addressees %v have no %q; the bridge's task subjects would be open to a pod of that name", got, "platform")
 	}
@@ -71,6 +72,7 @@ func addresseePodTokens(names []string) map[string]Attested {
 // the same harness a narrowed pod with an ordinary name is admitted, so the
 // refusal is the name and not the harness.
 func TestANarrowedPodNamedAfterAnAddresseeIsRefusedAtConnect(t *testing.T) {
+	t.Parallel()
 	names := renderedFixtureAddressees(t)
 	h := startHarness(t, sessionMap, addresseePodTokens(names))
 
@@ -127,6 +129,7 @@ func authorizeAddresseeToken(svc *Service, token string) (string, error) {
 // Asserted in-process because the client sees only "Authorization Violation";
 // the reason exists in the callout's log and nowhere else.
 func TestTheRefusalNamesTheAddressee(t *testing.T) {
+	t.Parallel()
 	names := renderedFixtureAddressees(t)
 	svc := newAddresseeTestService(t, addresseePodTokens(names), names)
 
@@ -155,6 +158,7 @@ func TestTheRefusalNamesTheAddressee(t *testing.T) {
 // reserved addressee is a different addressee with subjects of its own, and is
 // admitted; so is a mapped principal, whose user does not come from a pod name.
 func TestTheReservedAddresseesRefuseOnlyTheExactPodName(t *testing.T) {
+	t.Parallel()
 	names := renderedFixtureAddressees(t)
 	tokens := addresseePodTokens(names)
 	var lookalikes []string
@@ -187,6 +191,7 @@ func TestTheReservedAddresseesRefuseOnlyTheExactPodName(t *testing.T) {
 }
 
 func TestParseReservedAddressees(t *testing.T) {
+	t.Parallel()
 	got, err := ParseReservedAddressees("platform, planner ,chat")
 	if err != nil {
 		t.Fatalf("a well-formed list was refused: %v", err)
@@ -218,6 +223,7 @@ func TestParseReservedAddressees(t *testing.T) {
 // NewService refuses to build a callout that reserves no addressee, so a
 // caller that skips the parser cannot get one either.
 func TestNewServiceRefusesAnEmptyReservedAddresseeSet(t *testing.T) {
+	t.Parallel()
 	issuerKP, _ := nkeys.CreateAccount()
 	issuerSeed, _ := issuerKP.Seed()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))

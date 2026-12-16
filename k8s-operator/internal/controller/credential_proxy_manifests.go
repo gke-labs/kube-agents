@@ -964,10 +964,9 @@ func buildCredentialProxyFederationVolume(agent *agentv1alpha1.PlatformAgent) []
 //
 // The session-pod peer admitted under the session pods' cluster view is the bare
 // part-of/component pair, because the spawner stamps no instance label. The
-// webhook admits one PlatformAgent per cluster, so no other agent's session
-// pods share this namespace; were that rule relaxed, this fence would admit
-// them too, and what refuses them is the broker itself: TokenReview against
-// CREDENTIAL_PROXY_ALLOWED_CALLERS and the session-callers binding.
+// fence admits session pods by label; the broker authenticates each caller
+// with TokenReview against CREDENTIAL_PROXY_ALLOWED_CALLERS and the
+// session-callers binding, which is the gate.
 //
 // Inert on a cluster whose CNI does not implement NetworkPolicy. It is a control
 // where it is enforced and a statement of intent where it is not.

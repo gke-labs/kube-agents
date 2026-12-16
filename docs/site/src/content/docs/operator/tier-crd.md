@@ -73,7 +73,7 @@ If `tier-permissions.json` would still pass 960 KiB, nothing is rendered and the
 
 ### The built-in tiers
 
-The chart's built-in `read` and `unattended` tiers carry no `permissions` by default. The preview switch `platformAgent.security.tierIdentity: Enabled` gives them the rules in `charts/kube-agents/files/builtin-tier-read-rules.yaml`. It isn't for production yet, and it's only partly wired.
+The chart's built-in `read` and `unattended` tiers carry no `permissions` by default. The [preview](/kube-agents/reference/preview-features/) switch `platformAgent.security.tierIdentity: Enabled` gives them the rules in `charts/kube-agents/files/builtin-tier-read-rules.yaml`. It isn't for production yet, and it's only partly wired.
 
 Those rules allow get, list and watch on every built-in Kubernetes resource but Secrets. They also cover metrics, kube-agents' own resources, and the Argo CD, Flux and Config Sync resources it reads. Other CustomResourceDefinitions aren't listed. Once tier identity is wired, a task at a built-in tier can't read them until you add their groups in `platformAgent.security.builtinTierExtraReadRules`.
 
