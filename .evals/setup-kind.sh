@@ -52,7 +52,8 @@ if [ -n "${EVAL_KIND_TRUST_SCRIPT:-}" ] && [ -f "${EVAL_KIND_TRUST_SCRIPT}" ]; t
 fi
 
 [ -n "${EVAL_IMAGE_REGISTRY:-}" ] || { echo "ERROR: EVAL_IMAGE_REGISTRY is not set" >&2; exit 1; }
-SRC_TAG="src-$(git -c safe.directory='*' ls-tree -r HEAD -- deploy/ k8s-operator/ a2a/ agents/ charts/ kube-proxy/ k8s-api-proxy/ tags.env | sha256sum | cut -c1-16)"
+TAG="${EVAL_PREBUILD_INPUT_HASH:+src-${EVAL_PREBUILD_INPUT_HASH:0:16}}"
+TAG="${TAG:-$(git -c safe.directory='*' rev-parse --short HEAD)}"
 
 KEY_DIR="$(umask 077 && mktemp -d)"
 API_SERVER_KEY="$(openssl rand -hex 32)"
@@ -62,15 +63,15 @@ EXTRA_HELM_ARGS=()
 [ -f /etc/service-portal/ca/tls.crt ] && EXTRA_HELM_ARGS+=(--set "litellm.networkPolicy=false")
 [ -n "${EVAL_MAX_SESSIONS:-}" ] && EXTRA_HELM_ARGS+=(--set "platformAgent.harness.tuning.maxSessions=${EVAL_MAX_SESSIONS}")
 
-echo "==> [t=${SECONDS}s] installing kube-agents chart (registry=${EVAL_IMAGE_REGISTRY}/kube-agents, tag=${SRC_TAG})" | tee -a "${LOG_FILE}"
+echo "==> [t=${SECONDS}s] installing kube-agents chart (registry=${EVAL_IMAGE_REGISTRY}/kube-agents, tag=${TAG})" | tee -a "${LOG_FILE}"
 helm --kube-context "${CTX}" upgrade --install kube-agents ./charts/kube-agents \
   --namespace "${NS}" --create-namespace \
   --set-string "global.imageRegistry=${EVAL_IMAGE_REGISTRY}/kube-agents" \
   --set "global.imageRegistryKeepsDigest=false" \
-  --set-string "operator.image.tag=${SRC_TAG}" \
-  --set-string "platformAgent.deployment.image.tag=${SRC_TAG}" \
+  --set-string "operator.image.tag=${TAG}" \
+  --set-string "platformAgent.deployment.image.tag=${TAG}" \
   --set-string "platformAgent.deployment.image.pullPolicy=IfNotPresent" \
-  --set-string "agentSandbox.image.tag=${SRC_TAG}" \
+  --set-string "agentSandbox.image.tag=${TAG}" \
   --set-string "platformAgent.harness.projectId=kind" \
   --set-string "platformAgent.harness.location=kind" \
   --set-string "platformAgent.harness.clusterName=${CLUSTER}" \

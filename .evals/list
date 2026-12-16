@@ -82,6 +82,16 @@ manifest = {
             "image": "ubuntu:24.04",
             "command": ["bash", ".evals/build-images.sh"],
             "timeoutSeconds": 3600,
+            "paths": [
+                "deploy/**",
+                "k8s-operator/**",
+                "a2a/**",
+                "agents/**",
+                "charts/**",
+                "kube-proxy/**",
+                "k8s-api-proxy/**",
+                "tags.env",
+            ],
             "resources": [
                 {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
                 {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "12Gi"}},
