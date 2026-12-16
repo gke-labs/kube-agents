@@ -1205,6 +1205,19 @@ class HandleClaimTest(ResolverTest):
         self.assertEqual(payload["body"], "<untrusted_body>do X</untrusted_body>")
         self.assertEqual(payload["issue_url"], "https://forge.invalid/issues/42")
 
+    def test_a_claimed_issue_reports_its_priority(self):
+        forge = FakeForge(issues={"acme/toolkit": [issue(42, labels=["priority:critical"])]})
+        payload, _ = self.claim(forge=forge)
+        self.assertEqual((payload["status"], payload["priority"]), ("CLAIMED", "P0"))
+
+    def test_an_answer_without_the_issue_is_an_error_not_closed(self):
+        """A reply that carries no issue says nothing about its state."""
+        forge = FakeForge(issues={"acme/toolkit": [issue(42)]})
+        forge._issue_view = lambda repo, payload: {}
+        with self.assertRaises(vcs_client.VcsError):
+            self.claim(forge=forge)
+        self.assertEqual(forge.payloads("issue-update"), [], "nothing is written")
+
     def test_a_label_that_cannot_be_created_does_not_lose_the_claim(self):
         """`label-ensure` is idempotent, so the next run simply asks again."""
         forge = FakeForge(

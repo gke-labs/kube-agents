@@ -660,8 +660,8 @@ def _issue_card(payload: dict, now: datetime | None = None) -> Card:
         # state, so a *finished* card answers its key forever, and nothing here
         # archives cards. A worker that ends its turn before the skill's Step 2
         # therefore latches the key permanently — and the skill has an ordinary
-        # path that does exactly that: Step 1 says to alert the room and
-        # terminate on an `ERROR` status. The issue keeps no `status:` label, so
+        # path that does exactly that: the skill says to alert the room and
+        # block on an `ERROR` status. The issue keeps no `status:` label, so
         # `handle_poll` keeps returning it; because it returns exactly one
         # issue per tick — the highest-priority unaddressed one — every other
         # issue goes unseen too, and `file_card` cannot tell a create from a
@@ -674,7 +674,7 @@ def _issue_card(payload: dict, now: datetime | None = None) -> Card:
         # The key only has to cover the window between filing and `claim`, so an
         # hour of it is enough. Buckets are wall-clock aligned, so a card filed
         # at 10:59 is retried at 11:00 rather than an hour later; that costs one
-        # redundant card, and the body above already tells the worker to re-poll
+        # redundant card, and the worker's claim reads the issue and refuses one already claimed
         # rather than trust the card, so the second worker finds the issue
         # claimed or gone and stops.
         idempotency_key=f"issue-resolve-{_slug(repo)}-{number}-{bucket}",

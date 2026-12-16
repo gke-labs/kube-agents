@@ -909,9 +909,6 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # bench/tests/test_lane.py parses every shipped case through devops-bench
     # on every pull request, so an unbound spec never reaches a lease.
     "forge_issue_state": (),
-    # The run binding (created inside the run, open, unclaimed, uncommented)
-    # is the assertion; `title` is required by the verifier itself.
-    "forge_issue_untouched": (),
     # No field: a bold one-sentence lead, no heading and the length caps are
     # the assertion, and every field narrows it.
     "answer_first": (),

@@ -860,7 +860,10 @@ def handle_claim(args):
     repo = args.repo
     repo = _validate_repo_or_exit(repo)
     issue_num = int(args.issue)
-    issue = forge("issue-view", {"number": issue_num}, repo).get("issue") or {}
+    issue = forge("issue-view", {"number": issue_num}, repo).get("issue")
+    if not isinstance(issue, dict) or not issue:
+        # Not "closed": a reply without the issue says nothing about its state.
+        raise vcs_client.VcsError(f"the forge's answer for #{issue_num} carried no issue")
     refusal = claim_refusal(issue)
     if refusal:
         print(
@@ -890,6 +893,7 @@ def handle_claim(args):
                 "status": "CLAIMED",
                 "issue_number": issue_num,
                 "repository": repo,
+                "priority": calculate_issue_priority(issue)[1],
                 **_issue_fields(repo, issue),
             },
             indent=2,
