@@ -230,10 +230,10 @@ func TestReconcileHermesCron(t *testing.T) {
 	}
 
 	// Unset: lastImage only, no condition, no list.
-	if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
-	if got := live(); got.Status.HermesCron == nil || got.Status.HermesCron.LastImage != "img:1" || apimeta.FindStatusCondition(got.Status.Conditions, hermesCronConditionType) != nil {
+	if got := live(); got.Status.HermesCron == nil || got.Status.HermesCron.LastImage != hermesCronTestImage() || apimeta.FindStatusCondition(got.Status.Conditions, hermesCronConditionType) != nil {
 		t.Fatalf("unset: status %+v", got.Status.HermesCron)
 	}
 	if _, ok := yieldFile(); ok {
@@ -252,7 +252,7 @@ func TestReconcileHermesCron(t *testing.T) {
 
 	// Off: takes effect, yields both.
 	setSpec(hermesCronOff)
-	if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	c := apimeta.FindStatusCondition(live().Status.Conditions, hermesCronConditionType)
@@ -272,7 +272,7 @@ func TestReconcileHermesCron(t *testing.T) {
 	if err := cl.Update(ctx, sw); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	c = apimeta.FindStatusCondition(live().Status.Conditions, hermesCronConditionType)
@@ -293,7 +293,7 @@ func TestReconcileHermesCron(t *testing.T) {
 
 	// On: the condition and the list go, history kept.
 	setSpec("Enabled")
-	if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	got := live()
@@ -336,7 +336,7 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 				return c.List(ctx, l, o...)
 			}}).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows, schedulesUnreadable: true}
-		if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+		if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 			t.Fatal(err)
 		}
 		c := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
@@ -358,7 +358,7 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 				return c.Patch(ctx, o, p, opts...)
 			}}).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: rec, BuiltinSchedules: rows}
-		if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+		if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 			t.Fatal(err)
 		}
 		c := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
@@ -386,7 +386,7 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 				return c.Patch(ctx, o, p, opts...)
 			}}).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows}
-		if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+		if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 			t.Fatal(err)
 		}
 		if hermesCronInEffect(agent) || hermesCronEnv(agent) != nil {
@@ -405,7 +405,7 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 			}}).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows}
 		for range 3 {
-			if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+			if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -491,7 +491,7 @@ func TestAnOlderCRDPrunesHermesCronEnvtest(t *testing.T) {
 	}
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4),
 		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return nil }}
-	if err := r.reconcileHermesCron(ctx, stored, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, stored, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	if apimeta.FindStatusCondition(stored.Status.Conditions, hermesCronConditionType) != nil || hermesCronInEffect(stored) || hermesCronEnv(stored) != nil {
@@ -512,7 +512,7 @@ func TestAnOlderCRDPrunesHermesCronEnvtest(t *testing.T) {
 	if statusWrites != 1 {
 		t.Fatalf("the first pass sent %d status writes, want 1", statusWrites)
 	}
-	if err := r.reconcileHermesCron(ctx, first, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, first, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	if statusWrites != 1 {

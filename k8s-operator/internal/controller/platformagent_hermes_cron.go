@@ -56,11 +56,12 @@ const (
 	// cron off ("Disabled": not "Off", which YAML 1.1 reads as a boolean).
 	hermesCronOff = "Disabled"
 
-	reasonHermesCronGatesUnmet      = "GatesUnmet"
-	reasonHermesCronInstallNotReady = "InstallNotReady"
-	reasonHermesCronReplacementLost = "ReplacementLost"
-	reasonHermesCronYieldNotApplied = "YieldNotApplied"
-	reasonHermesCronYieldUnreadable = "YieldUnreadable"
+	reasonHermesCronGatesUnmet       = "GatesUnmet"
+	reasonHermesCronInstallNotReady  = "InstallNotReady"
+	reasonHermesCronReplacementLost  = "ReplacementLost"
+	reasonHermesCronYieldNotApplied  = "YieldNotApplied"
+	reasonHermesCronYieldUnreadable  = "YieldUnreadable"
+	reasonHermesCronImagesOverridden = "ImagesOverridden"
 	// hermesCronTickJob runs the profiles' own jobs and carries no work of its
 	// own; remaining leaves it out, as the agent's gauge does.
 	hermesCronTickJob   = "profile-cron-tick"
@@ -253,6 +254,26 @@ func hermesCronMarked(yield []string) []string {
 		}
 	}
 	return marked
+}
+
+// hermesCronAgentImageVerified reports whether the agent image the operator
+// renders (rendered, resolveAgentImage's answer) is the one this operator
+// ships: the platform agent image derived from OPERATOR_IMAGE, which
+// checkOperatorImage confirms is the image the operator's own pod runs. Only
+// that image is known to skip the yield list, honour the mark and read sweeps;
+// an older or custom one pinned through spec.deployment.image (or
+// PLATFORM_AGENT_IMAGE) may do none of it. The derivation keeps the registry
+// prefix, so a mirrored install, whose chart rewrites both, still matches.
+// The yield, the mark and #9951's sweeps all gate on it.
+func hermesCronAgentImageVerified(rendered string) (bool, string) {
+	opImg, _, check := checkOperatorImage()
+	if check != operatorImageVerified {
+		return false, "the operator can't confirm its own image (OPERATOR_IMAGE must be tagged and be the image its pod runs), so it can't confirm the agent image " + rendered + " skips yielded jobs"
+	}
+	if expected := deriveAgentImageFromOperator(opImg); rendered != expected {
+		return false, "the agent image is " + rendered + ", not " + expected + ", the one this operator ships"
+	}
+	return true, ""
 }
 
 // hermesCronReplacingRow is the one predicate for a built-in row that replaces
@@ -511,6 +532,10 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 			}
 		}
 		yielding, lost := hermesCronYield(agent, rows, schedules)
+		imageVerified, imageWhy := hermesCronAgentImageVerified(lastImage)
+		if !imageVerified {
+			installMissing = append(installMissing, imageWhy)
+		}
 		if !runClaimsDecide(agent).on {
 			installMissing = append(installMissing, "run claims (spec.harness.tuning.runClaims true, and the RunClaims condition Enabled), so migrated user schedules can run")
 		}
@@ -518,6 +543,16 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 			installMissing = append(installMissing, "the built-in AgentSchedule "+name)
 		}
 		v := decideHermesCron(st.OffSinceGeneration > 0, unmet, installMissing, yielding, lost)
+		if v.inEffect && !imageVerified {
+			// In effect, then an override: the agent image may not skip the
+			// list at all, so a yielded job would run on Hermes and as its
+			// schedule. Empty the list: every job runs on Hermes once (a job
+			// a mark holds off is lifted by a readable empty list), never
+			// twice, and the switch stays on, degraded, until the image is
+			// the operator's again.
+			v.status, v.reason, v.yield = metav1.ConditionFalse, reasonHermesCronImagesOverridden, nil
+			v.message = imageWhy + ", so no job yields: every job runs on Hermes cron until the agent image is the one this operator ships"
+		}
 		if v.inEffect && st.OffSinceGeneration == 0 {
 			st.OffSinceGeneration = agent.Generation
 		}
@@ -699,7 +734,7 @@ func (r *PlatformAgentReconciler) recordHermesCronWarning(agent *agentv1alpha1.P
 	}
 	prior := apimeta.FindStatusCondition(before.Conditions, hermesCronConditionType)
 	switch final.Reason {
-	case reasonHermesCronReplacementLost, reasonHermesCronYieldUnreadable:
+	case reasonHermesCronReplacementLost, reasonHermesCronYieldUnreadable, reasonHermesCronImagesOverridden:
 		if prior == nil || prior.Reason != final.Reason || prior.Message != final.Message {
 			r.recordEvent(agent, corev1.EventTypeWarning, final.Reason, final.Message)
 		}

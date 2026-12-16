@@ -271,7 +271,7 @@ func TestReconcileHermesCronRemainingAndYieldUnreadable(t *testing.T) {
 		if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), got); err != nil {
 			t.Fatal(err)
 		}
-		if err := r.reconcileHermesCron(ctx, got, "img:1"); err != nil {
+		if err := r.reconcileHermesCron(ctx, got, hermesCronTestImage()); err != nil {
 			t.Fatal(err)
 		}
 		return got
@@ -518,8 +518,8 @@ func TestACRDWithoutRemainingStillGetsTheRestOfTheBlockEnvtest(t *testing.T) {
 		}
 		return got
 	}
-	first := pass("img:1")
-	if first.Status.HermesCron == nil || first.Status.HermesCron.LastImage != "img:1" || first.Status.HermesCron.Remaining != nil {
+	first := pass(hermesCronTestImage())
+	if first.Status.HermesCron == nil || first.Status.HermesCron.LastImage != hermesCronTestImage() || first.Status.HermesCron.Remaining != nil {
 		t.Fatalf("first pass stored %+v; want lastImage kept and remaining pruned", first.Status.HermesCron)
 	}
 	if !r.hermesCronRemainingPruned(first) || r.hermesCronPruned(first) {
@@ -560,7 +560,7 @@ func TestTwoHermesCronFaultsWarnOnce(t *testing.T) {
 		if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), got); err != nil {
 			t.Fatal(err)
 		}
-		if err := r.reconcileHermesCron(ctx, got, "img:1"); err != nil {
+		if err := r.reconcileHermesCron(ctx, got, hermesCronTestImage()); err != nil {
 			t.Fatal(err)
 		}
 		return got
@@ -632,5 +632,106 @@ func TestOnlyAReplacingRowStandsTheHermesJobDown(t *testing.T) {
 				t.Errorf("table rule %q, want one containing %q", got, tc.problem)
 			}
 		})
+	}
+}
+
+// hermesCronTestImage is the agent image this operator ships, derived from the
+// test environment's OPERATOR_IMAGE (runClaimsTestEnv), so the off-switch's
+// image check passes; tests of the check itself pass other images.
+func hermesCronTestImage() string {
+	return deriveAgentImageFromOperator(os.Getenv(operatorImageEnvVar))
+}
+
+// The off-switch holds only for the agent image this operator ships, derived
+// from the verified OPERATOR_IMAGE: a mirrored install whose chart rewrote both
+// passes; an older pinned tag, a custom image or an unverifiable operator image
+// fails.
+func TestHermesCronAgentImageVerified(t *testing.T) {
+	saved := runningOperatorImageRef()
+	t.Cleanup(func() { SetRunningOperatorImage(saved) })
+	for _, tc := range []struct {
+		name, operator, running, agent string
+		want                           bool
+	}{
+		{"the derived image", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0", "ghcr.io/gke-labs/kube-agents/platform-agent:0.70.0", true},
+		{"a mirrored install", "mirror.example.com/team/kube-agents/k8s-operator:0.70.0", "mirror.example.com/team/kube-agents/k8s-operator:0.70.0", "mirror.example.com/team/kube-agents/platform-agent:0.70.0", true},
+		{"an older agent tag pinned", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0", "ghcr.io/gke-labs/kube-agents/platform-agent:0.65.0", false},
+		{"a custom agent image", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0", "example.com/me/agent:dev", false},
+		{"the mirror's agent on the default registry", "mirror.example.com/team/kube-agents/k8s-operator:0.70.0", "mirror.example.com/team/kube-agents/k8s-operator:0.70.0", "ghcr.io/gke-labs/kube-agents/platform-agent:0.70.0", false},
+		{"an operator image left behind", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.69.0", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0", "ghcr.io/gke-labs/kube-agents/platform-agent:0.69.0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(operatorImageEnvVar, tc.operator)
+			SetRunningOperatorImage(tc.running)
+			if got, why := hermesCronAgentImageVerified(tc.agent); got != tc.want || (!got && why == "") {
+				t.Fatalf("verified %v (%q), want %v", got, why, tc.want)
+			}
+		})
+	}
+}
+
+// An override before Off takes effect refuses it; one that appears after
+// empties the yield list (every job back on Hermes, none twice, none nowhere)
+// and turns the condition to ImagesOverridden with a Warning, until the image
+// is the operator's again.
+func TestReconcileHermesCronAgentImageOverride(t *testing.T) {
+	ctx := context.Background()
+	savedRoster, savedMig := hermesCronRoster, hermesCronMigrationInRelease
+	t.Cleanup(func() { hermesCronRoster, hermesCronMigrationInRelease = savedRoster, savedMig })
+	hermesCronRoster, hermesCronMigrationInRelease = []string{"compliance-audit"}, true
+	runClaimsTestEnv(t, runClaimsTestOperator)
+	agent := hermesCronAgent(hermesCronOff, 0)
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{RunClaims: ptr.To(true)}}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(ownedBuiltin(agent, "compliance-audit", "fleet-audit", false), agent).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+	rec := record.NewFakeRecorder(16)
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: rec,
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule {
+			return []builtinSchedule{liveRow("compliance-audit")}
+		},
+		HermesCronGauge: func(context.Context, *agentv1alpha1.PlatformAgent) (*hermesCronGauge, string) { return nil, "none" }}
+	pass := func(image string) (*agentv1alpha1.PlatformAgent, *metav1.Condition) {
+		t.Helper()
+		got := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), got); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.reconcileHermesCron(ctx, got, image); err != nil {
+			t.Fatal(err)
+		}
+		return got, apimeta.FindStatusCondition(got.Status.Conditions, hermesCronConditionType)
+	}
+	yieldDoc := func() string {
+		t.Helper()
+		cm := &corev1.ConfigMap{}
+		if err := cl.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: hermesCronYieldConfigMapName(agent)}, cm); err != nil {
+			t.Fatal(err)
+		}
+		return cm.Data[hermesCronYieldKey]
+	}
+	pinned := "ghcr.io/gke-labs/kube-agents/platform-agent:0.40.0"
+	got, cond := pass(pinned)
+	if hermesCronInEffect(got) || cond == nil || cond.Reason != reasonHermesCronInstallNotReady || !strings.Contains(cond.Message, pinned) {
+		t.Fatalf("an override before Off: in effect %v, condition %+v; want InstallNotReady naming the image", hermesCronInEffect(got), cond)
+	}
+	got, cond = pass(hermesCronTestImage())
+	if !hermesCronInEffect(got) || !strings.Contains(yieldDoc(), `"yield":["compliance-audit"]`) {
+		t.Fatalf("with the operator's image: in effect %v, list %s", hermesCronInEffect(got), yieldDoc())
+	}
+	drainEvents(rec)
+	got, cond = pass(pinned)
+	if !hermesCronInEffect(got) || cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != reasonHermesCronImagesOverridden {
+		t.Fatalf("an override after Off: in effect %v, condition %+v; want still on, False ImagesOverridden", hermesCronInEffect(got), cond)
+	}
+	if doc := yieldDoc(); !strings.Contains(doc, `"yield":[]`) || !strings.Contains(doc, `"mark":[]`) {
+		t.Fatalf("the list after an override must be empty, so Hermes runs every job and lifts any mark: %s", doc)
+	}
+	if ev := strings.Join(drainEvents(rec), "\n"); !strings.Contains(ev, reasonHermesCronImagesOverridden) {
+		t.Fatalf("no ImagesOverridden Warning: %q", ev)
+	}
+	if got, cond = pass(hermesCronTestImage()); cond == nil || cond.Reason != reasonHermesCronOff || !strings.Contains(yieldDoc(), `"yield":["compliance-audit"]`) {
+		t.Fatalf("the operator's image again: condition %+v, list %s", cond, yieldDoc())
 	}
 }
