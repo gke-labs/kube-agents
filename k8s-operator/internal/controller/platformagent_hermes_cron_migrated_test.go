@@ -161,13 +161,27 @@ func TestTheProfilesMapStaysWithinTheReadersBounds(t *testing.T) {
 		t.Fatalf("one profile past the bound: %d yield, %d running", len(got.yield["alice"]), got.running)
 	}
 	scheds = map[string]*agentv1alpha1.AgentSchedule{}
-	for i := 0; i < hermesCronMaxProfileIDs+3; i++ {
+	for i := 0; i < hermesCronMaxProfiles+3; i++ {
 		s := migratedSched("s"+strconv.Itoa(i), "p"+strconv.Itoa(i), "j", nil)
 		scheds[s.Name] = s
 	}
 	got = hermesCronMigratedJobs(scheds, true, inForce)
-	if len(got.yield) != hermesCronMaxProfileIDs || got.running != 3 {
+	if len(got.yield) != hermesCronMaxProfiles || got.running != 3 {
 		t.Fatalf("profiles past the bound: %d profiles, %d running", len(got.yield), got.running)
+	}
+	// The id bound is across every profile, as the reader counts it.
+	scheds = map[string]*agentv1alpha1.AgentSchedule{}
+	for i := 0; i < hermesCronMaxProfileIDs-10; i++ {
+		s := migratedSched("a"+strconv.Itoa(i), "alice", "j"+strconv.Itoa(i), nil)
+		scheds[s.Name] = s
+	}
+	for i := 0; i < 20; i++ {
+		s := migratedSched("b"+strconv.Itoa(i), "bob", "j"+strconv.Itoa(i), nil)
+		scheds[s.Name] = s
+	}
+	got = hermesCronMigratedJobs(scheds, true, inForce)
+	if got.yielded != hermesCronMaxProfileIDs || len(got.yield["bob"]) != 10 || got.running != 10 {
+		t.Fatalf("ids past the bound across profiles: %d yielded, bob %d, %d running", got.yielded, len(got.yield["bob"]), got.running)
 	}
 }
 

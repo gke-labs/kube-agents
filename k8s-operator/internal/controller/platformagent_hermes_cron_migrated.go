@@ -36,12 +36,15 @@ var hermesCronProfilesSince = ""
 // only. "" until known: nothing migrated is marked.
 var hermesCronMigratedSince = ""
 
-// hermesCronMaxProfileIDs bounds each profile's entry and the number of
-// profiles, as the agent's reader does (MAX_IDS in cron_off_gate.py): a list
-// past either is one the agent reads as unreadable, which yields nothing at
-// all, so the operator never renders one. Jobs past the bound run on Hermes
-// cron and count as remaining.
-const hermesCronMaxProfileIDs = 1000
+// hermesCronMaxProfileIDs and hermesCronMaxProfiles bound the profiles map
+// as the agent's reader does (MAX_IDS, across every profile's yield, and
+// MAX_PROFILES in cron_off_gate.py): a list past either is one the agent
+// reads as unreadable, which yields nothing at all, so the operator never
+// renders one. Jobs past a bound run on Hermes cron and count as remaining.
+const (
+	hermesCronMaxProfileIDs = 1000
+	hermesCronMaxProfiles   = 256
+)
 
 // hermesCronMaxIDLen is the longest job id the agent's reader accepts
 // (MAX_ID_LEN in cron_off_gate.py).
@@ -136,13 +139,14 @@ func hermesCronMigratedJobs(schedules map[string]*agentv1alpha1.AgentSchedule, p
 	}
 	sort.Strings(profiles)
 	for _, p := range profiles {
-		if len(out.yield) >= hermesCronMaxProfileIDs {
+		room := hermesCronMaxProfileIDs - out.yielded
+		if len(out.yield) >= hermesCronMaxProfiles || room <= 0 {
 			break
 		}
 		ids := byProfile[p]
 		sort.Strings(ids)
-		if len(ids) > hermesCronMaxProfileIDs {
-			ids = ids[:hermesCronMaxProfileIDs]
+		if len(ids) > room {
+			ids = ids[:room]
 		}
 		if out.yield == nil {
 			out.yield = map[string][]string{}
