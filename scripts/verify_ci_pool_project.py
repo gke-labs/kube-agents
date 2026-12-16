@@ -1197,10 +1197,10 @@ RUNNER_SLUGS = {PROW_RUNNER_MEMBER: "prow-runner", NIGHTLY_RUNNER_MEMBER: "night
 # routers.update. Both runners hold it as one project-level custom role. It is
 # custom because roles/compute.networkAdmin holds almost a thousand
 # permissions. What it creates the plant sweep deletes (COMPUTE_SWEEP_PERMISSIONS,
-# below, once the sweeper's Cloud Router deletion has landed), by the plant
-# description prefix. The runners already hold roles/viewer, so the gets
-# are redundant; they are listed so the role is the whole of what a plant needs
-# read. A project without the grant fails only a case that plants a network, so
+# below), by the plant description prefix; a project gets this role only
+# after the sweeper role on that project can delete routers. The runners
+# already hold roles/viewer, so the gets are redundant; they are listed so
+# the role is the whole of what a plant needs read. A project without the grant fails only a case that plants a network, so
 # the check names the commands that add it; the provisioning script must not be
 # re-run on a registered project (docs/ci-pool-projects.md section 8). Kept
 # equal to scripts/provision_ci_pool_project.sh and the repair block in

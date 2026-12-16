@@ -131,8 +131,8 @@ readonly COMPUTE_SWEEP_PERMISSIONS="compute.addresses.delete,compute.addresses.d
 # here. A custom role, not roles/compute.networkAdmin: that role holds about a
 # thousand permissions. The plant carries the description the plant sweep
 # matches (hack/ci_sweep_compute_plants.py), and COMPUTE_SWEEP_PERMISSIONS
-# deletes it (its Cloud Router deletion comes from the sweeper change that
-# merges before this role). Kept equal to RUNNER_NETWORK_PERMISSIONS in
+# deletes it; grant this role on a project only after the sweeper role on
+# that project can delete routers. Kept equal to RUNNER_NETWORK_PERMISSIONS in
 # scripts/verify_ci_pool_project.py by its tests.
 readonly RUNNER_NETWORK_ROLE_ID="kubeAgentsRunnerNetworkPlanter"
 readonly RUNNER_NETWORK_ROLE_TITLE="kube-agents runner network planter"
