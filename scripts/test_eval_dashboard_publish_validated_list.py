@@ -145,6 +145,7 @@ class PublishTest(unittest.TestCase):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10), "Bad_Case": passes(10)})
         self.assertEqual(self.publish(), 1)
         self.assertNothingWritten()
+        self.assertIn("Bad_Case", self.stderr.getvalue())
 
     def test_a_failed_listing_writes_nothing(self):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})

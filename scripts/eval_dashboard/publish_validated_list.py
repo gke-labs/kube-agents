@@ -7,8 +7,8 @@
         (validated_capabilities_list fetch, from the release's commit time), and writes the list for
         it (validated_capabilities_list write) to PATH, the job's artifacts directory. It writes
         nothing, and exits 1, on everything fetch or write refuses: a lane build of the release that
-        began grading and did not finish, a failed read, a malformed release or commit. A rerun after
-        the build ends publishes then.
+        began grading and did not finish, a failed read, a malformed release or commit; and on a
+        validated case id the carry would refuse. A rerun after the build ends publishes then.
 
     carry --release R --commit C --out PATH
         The release-publish workflow runs this before it signs a release's assets. A release's signed
@@ -79,8 +79,12 @@ def publish(out: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT, runner=subpr
         return code
     # The list a carry would refuse goes red here, where CI health sees it, not at the next release's packaging.
     try:
-        _graded(json.loads(out.read_text(encoding="utf-8")))
-    except (OSError, ValueError) as exc:
+        listed = json.loads(out.read_text(encoding="utf-8"))
+        bad = [case for case in listed.get(vcl.OUT_CASES, []) if not (isinstance(case, str) and CASE_ID_RE.fullmatch(case))]
+        if bad:
+            raise ValueError(f"validated case ids {bad} are not ones a release's carry accepts ({CASE_ID_RE.pattern})")
+        _graded(listed)
+    except (OSError, ValueError, AttributeError) as exc:
         out.unlink(missing_ok=True)
         print(f"error: {exc}; nothing written", file=sys.stderr)
         return 1

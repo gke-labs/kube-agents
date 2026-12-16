@@ -456,7 +456,7 @@ ci-kube-agents-eval-nightly runs main-a and -main-c, -main-d and
 
 ## ci-kube-agents-validated-capabilities-1
 
-Shared notes: [s68](README.md#s68), [s15](README.md#s15), [s69](README.md#s69), [s16](README.md#s16), [s53](README.md#s53), [s01](README.md#s01), [s13](README.md#s13), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s71](README.md#s71), [s20](README.md#s20), [s73](README.md#s73), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s75](README.md#s75), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s14](README.md#s14), [s12](README.md#s12)
+Shared notes: [s15](README.md#s15), [s16](README.md#s16), [s53](README.md#s53), [s01](README.md#s01), [s13](README.md#s13), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s20](README.md#s20), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s14](README.md#s14), [s12](README.md#s12)
 
 ### `cluster: build-kube-agents`
 
@@ -514,6 +514,13 @@ Rerun on Sunday follows the backup rule and may exit 0 having graded
 nothing.
 ```
 
+### `max_concurrency: 1`
+
+```text
+A Rerun pressed while the weekly run is still going must queue, not
+stack a second lease and a second full provisioning behind the first.
+```
+
 ### `timeout: 1200m`
 
 ```text
@@ -525,7 +532,16 @@ Monday morning, over Monday's nightlies and first presubmits.
 [Per-repetition timing details scrubbed per public_surfaces.md.]
 ```
 
-### `# shellcheck source=/dev/null`
+### `testgrid-create-test-group: "false"`
+
+```text
+No TestGrid tab on purpose: the team reads this run through the
+Validated Capabilities page and the eval dashboard
+(gke-labs/kube-agents#1335) rather than a second UI, so the
+googleoss-kube-agents dashboard keeps only the pool-pressure tab.
+```
+
+### `source scripts/release/common.sh`
 
 ```text
 The release under test: the newest GA version tag, resolved to the
@@ -594,6 +610,21 @@ jobs by name; it stays for releases older than that. bench-gate
 reads the inject transport as the version key's next mode.
 ```
 
+### `export REGISTRY_PREFIX="us-docker.pkg.dev/kube-agents-prow/kube-agents-candidates"`
+
+```text
+─── Where the release's commit images are ───────────────────────────
+The release's images by commit tag, which hack/ci-deploy.sh checks
+(check_commit_images_exist) and installs from: since
+gke-labs/kube-agents#7411 (first release 0.53.0) CI no longer pushes
+commit-tagged images to GHCR, so unset, the check reads
+ghcr.io/gke-labs/kube-agents and fails. The candidate repository
+holds the releases' commit images, as post-kube-agents-eval-rc
+reads them. Needs this job's identity (eval-baseline-recorder) to
+hold roles/artifactregistry.reader on that repository; the leased
+pool projects' nodes already pull from it.
+```
+
 ### `export EVAL_TASK_PARALLELISM="1"`
 
 ```text
@@ -601,6 +632,28 @@ reads the inject transport as the version key's next mode.
 harness runs stack-bearing units one at a time under its
 infrastructure lock, so a wider fan-out buys nothing here. 2
 repetitions per build, six jobs a week (the job comment above).
+```
+
+### `export EVAL_BASELINE_STORE="gs://kube-agents-evals-bench/evidence"`
+
+```text
+─── Baseline evidence store: read only ─────────────────────────────
+Exported for the read, like a presubmit. hack/ci-eval-pr.sh sets
+EVAL_IS_MAIN_RUN=false under EVAL_TIER=certification, so this lane
+appends nothing to the store; its record is the logs bucket above,
+which the certified-capabilities page reads. The identity still
+holds objectCreator because the spec is the nightly's, copied; the
+script's opt-out is what keeps the write from happening.
+```
+
+### `if git grep -q '^suite: validated-capabilities$' "${RELEASE_COMMIT}" -- 'bench/tasks/*/task.yaml'; then`
+
+```text
+A release carries the suite when its roster file lists a case or, once
+the roster is generated from the task files, when any task.yaml carries
+the suite line; either form admits the release. A release that names
+the suite `validated-capabilities` reads the tier and the part under
+that name, so the job hands its own scripts the names its tree uses.
 ```
 
 ### `( "${BOSKOSCTL[@]}" heartbeat --resource "${RESOURCE}" --period=30s --retries=8 --timeout=1220m || true`
@@ -695,9 +748,10 @@ every lane build of it, and writes validated-capabilities.json into this
 build's artifacts. Each release's packaging (release-publish.yml, through
 package_release_bundle.sh) carries the newest passed build's list into its
 signed assets. It goes red, and writes nothing, on anything the fetch or
-the write refuses; a Rerun after the lane build ends publishes then. The
-reads are the ones the lane jobs already make of the same bucket, and the
-only write is this build's own artifacts upload.
+the write refuses, and on a validated case id the carry would refuse; a
+Rerun after the lane build ends publishes then. The reads are the ones
+the lane jobs already make of the same bucket, and the only write is
+this build's own artifacts upload.
 ```
 
 ### `cron: "0 12 * * 1"`
@@ -705,6 +759,16 @@ only write is this build's own artifacts upload.
 ```text
 Monday 12:00 UTC: after the latest a Sunday backup build can end, so the
 week's grading is in the bucket before it is read.
+```
+
+### `git fetch --quiet --tags https://github.com/gke-labs/kube-agents.git`
+
+```text
+The graded release's commit is read for its commit time. A patch cut on
+a release line has its commit off main, reachable only through its tag,
+so the job fetches the tags as the lane jobs do. By URL: clonerefs builds
+the checkout with `git init` and a fetch by URL, so it has no remote
+named origin.
 ```
 
 ## ci-kube-agents-eval-nightly-main-c
