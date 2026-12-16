@@ -101,6 +101,14 @@ const (
 	profileWorkerTmpPath          = "/tmp"
 	profileWorkerHomeTmpSizeLimit = "1Gi"
 
+	// The worker's /dev/shm is a memory-backed volume of the pod spec, so it
+	// is on the list of writable emptyDir mounts that the worker empties
+	// after a task and at its start. 64Mi is containerd's default size for
+	// the /dev/shm of a pod.
+	profileWorkerShmVolume    = "shm"
+	profileWorkerShmPath      = "/dev/shm"
+	profileWorkerShmSizeLimit = "64Mi"
+
 	// The harness's per-task config directories (its CLAUDE_CONFIG_DIR):
 	// an emptyDir of their own, apart from the working directory, which the
 	// worker renders the persona into read-only (lib.ProfileConfigRoot).
@@ -632,6 +640,7 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 		{Name: profileWorkerScratchVolume, MountPath: profileWorkerScratchPath},
 		{Name: profileWorkerHomeVolume, MountPath: profileWorkerHomePath},
 		{Name: profileWorkerTmpVolume, MountPath: profileWorkerTmpPath},
+		{Name: profileWorkerShmVolume, MountPath: profileWorkerShmPath},
 		{Name: profileWorkerConfigVolume, MountPath: profileWorkerConfigPath},
 		{Name: profileWorkerTaskTokenVolume, MountPath: profileWorkerTaskTokenPath},
 		a2aBusTokenVolumeMount(),
@@ -649,6 +658,9 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 		}}},
 		{Name: profileWorkerTmpVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
 			SizeLimit: ptr.To(resource.MustParse(profileWorkerHomeTmpSizeLimit)),
+		}}},
+		{Name: profileWorkerShmVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
+			Medium: corev1.StorageMediumMemory, SizeLimit: ptr.To(resource.MustParse(profileWorkerShmSizeLimit)),
 		}}},
 		{Name: profileWorkerConfigVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
 			SizeLimit: ptr.To(resource.MustParse("256Mi")),

@@ -14,7 +14,7 @@
     },
     "annotations": {
       "kubeagents.x-k8s.io/dispatch-profile": "tse",
-      "kubeagents.x-k8s.io/dispatch-template-hash": "dcd84f64a6b1845a",
+      "kubeagents.x-k8s.io/dispatch-template-hash": "d059eb64e33b6f43",
       "kubeagents.x-k8s.io/dispatch-tier": "read"
     }
   },
@@ -45,6 +45,13 @@
             "name": "tmp",
             "emptyDir": {
               "sizeLimit": "1Gi"
+            }
+          },
+          {
+            "name": "shm",
+            "emptyDir": {
+              "medium": "Memory",
+              "sizeLimit": "64Mi"
             }
           },
           {
@@ -324,7 +331,7 @@
               },
               {
                 "name": "A2A_PROFILE_RESET_PATHS",
-                "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+                "value": "/scratch:/home/node:/tmp:/dev/shm:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
               },
               {
                 "name": "A2A_TASK_SIGNING_PUBLIC_KEYS",
@@ -355,6 +362,10 @@
               {
                 "name": "tmp",
                 "mountPath": "/tmp"
+              },
+              {
+                "name": "shm",
+                "mountPath": "/dev/shm"
               },
               {
                 "name": "harness-config",
