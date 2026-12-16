@@ -552,15 +552,6 @@ func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 	return took, err
 }
 
-// streamLeaderLostState reports a raised stream whose elected leader has a
-// sequence below the snapshot's lastSeq (an empty peer won leadership).
-func streamLeaderLostState(info *nats.StreamInfo, replicas int, lastSeq uint64) bool {
-	return info.Config.Replicas == replicas &&
-		info.Cluster != nil &&
-		info.Cluster.Leader != "" &&
-		info.State.LastSeq < lastSeq
-}
-
 // waitRestored is WaitRestored, also reporting whether the latest answer with
 // an elected stream leader at replicas had LastSeq < lastSeq so terminal
 // settle failures can delete a wiped stream even when a follower was still

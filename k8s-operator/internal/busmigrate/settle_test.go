@@ -680,6 +680,7 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 		wipeRaises         int
 		failDeletes        int
 		failTerminalDelete int
+		leaderlessInfos    int
 		laggingFollower    bool
 		retryRestoreLag    time.Duration
 	}
@@ -692,7 +693,7 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 		exists := false
 		var curCfg nats.StreamConfig
 		var curMsgs, curLastSeq uint64
-		restores, raises, deletes, terminalDeletes := 0, 0, 0, 0
+		restores, raises, deletes, terminalDeletes, raisedInfos := 0, 0, 0, 0, 0
 
 		notFoundResp, _ := json.Marshal(map[string]any{
 			"error": map[string]any{"code": 404, "err_code": jsStreamNotFound, "description": "stream not found"},
@@ -758,6 +759,11 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 			present := exists
 			cfg := curCfg
 			msgs, lastSeq := curMsgs, curLastSeq
+			raisedCall := 0
+			if present && cfg.Replicas > 1 {
+				raisedInfos++
+				raisedCall = raisedInfos
+			}
 			mu.Unlock()
 			if !present {
 				_ = m.Respond(notFoundResp)
@@ -772,7 +778,11 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 				if opts.laggingFollower {
 					peers = laggingPeers
 				}
-				resp["cluster"] = map[string]any{"leader": "a2a-nats-0", "replicas": peers}
+				leader := "a2a-nats-0"
+				if raisedCall <= opts.leaderlessInfos {
+					leader = ""
+				}
+				resp["cluster"] = map[string]any{"leader": leader, "replicas": peers}
 			}
 			b, _ := json.Marshal(resp)
 			_ = m.Respond(b)
@@ -1012,6 +1022,42 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 		}
 		if present || restores != 1 || raises != 1 || deletes != 2 {
 			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=false restores=1 raises=1 deletes=2",
+				present, restores, raises, deletes)
+		}
+	})
+
+	t.Run("polls across leaderless STREAM.INFO answers before deleting wiped stream on settle timeout", func(t *testing.T) {
+		oldSettleTimeout := restoreSettleTimeout
+		restoreSettleTimeout = 0
+		t.Cleanup(func() { restoreSettleTimeout = oldSettleTimeout })
+
+		_, _, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			wipeRaises:      1,
+			leaderlessInfos: 4,
+			failDeletes:     1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not at R3 with its consumers") {
+			t.Fatalf("restoreAllDirected with leaderless post-raise polls = %v, want settle timeout error", err)
+		}
+		if present || restores != 1 || raises != 1 || deletes != 2 {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=false restores=1 raises=1 deletes=2",
+				present, restores, raises, deletes)
+		}
+	})
+
+	t.Run("polls across leaderless STREAM.INFO answers and keeps intact stream once leader is elected", func(t *testing.T) {
+		oldSettleTimeout := restoreSettleTimeout
+		restoreSettleTimeout = 0
+		t.Cleanup(func() { restoreSettleTimeout = oldSettleTimeout })
+
+		_, _, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			leaderlessInfos: 4,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not at R3 with its consumers") {
+			t.Fatalf("restoreAllDirected on intact stream after leaderless polls = %v, want settle timeout error", err)
+		}
+		if !present || restores != 1 || raises != 1 || deletes != 0 {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=true restores=1 raises=1 deletes=0",
 				present, restores, raises, deletes)
 		}
 	})

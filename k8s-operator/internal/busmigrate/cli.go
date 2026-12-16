@@ -459,9 +459,9 @@ func deleteWipedStreamUntil(ctx, dctx context.Context, nc *nats.Conn, name strin
 // deleteTerminalWipedStream deletes name when restoreAllDirected gives up on a
 // raised stream whose elected leader is known or observed to have settled
 // below lastSeq. When waitRestored timed out before observing a leader (for
-// example, after earlier streams exhausted restoreSettleTimeout), it checks
-// STREAM.INFO under ctx so a wiped leader is still deleted while an intact
-// stream is left in place.
+// example, after earlier streams exhausted restoreSettleTimeout), it polls
+// STREAM.INFO up to restoreDeleteTimeout until a raised leader is reported so
+// a wiped leader is still deleted while an intact stream is left in place.
 func deleteTerminalWipedStream(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, knownWiped bool) error {
 	if knownWiped {
 		return deleteWipedStream(ctx, nc, name)
@@ -476,8 +476,8 @@ func deleteTerminalWipedStream(ctx context.Context, nc *nats.Conn, name string, 
 		if isStreamNotFound(err) {
 			return nil
 		}
-		if err == nil {
-			if !streamLeaderLostState(info, replicas, lastSeq) {
+		if err == nil && info.Config.Replicas == replicas && info.Cluster != nil && info.Cluster.Leader != "" {
+			if info.State.LastSeq >= lastSeq {
 				return nil
 			}
 			return deleteWipedStreamUntil(ctx, dctx, nc, name)
