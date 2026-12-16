@@ -105,7 +105,7 @@ func TestHermesCronMarkedNeedsTheReleaseBeforeToCarryRowAndMarker(t *testing.T) 
 }
 
 func TestHermesCronLiveRowProblems(t *testing.T) {
-	live := []builtinSchedule{{Name: "compliance-audit"}}
+	live := []builtinSchedule{{Name: "compliance-audit", ReplacesHermes: true}}
 	canary := []builtinSchedule{{Name: "compliance-audit", Canary: true}}
 	for _, tc := range []struct {
 		name, marker, liveSince string
@@ -131,7 +131,7 @@ func TestHermesCronLiveRowProblems(t *testing.T) {
 		})
 	}
 	t.Run("a live row whose gate retires", func(t *testing.T) {
-		if got := strings.Join(hermesCronLiveRowProblems([]builtinSchedule{{Name: "github-repo-watcher"}}), ""); !strings.Contains(got, "isn't a replaced one") {
+		if got := strings.Join(hermesCronLiveRowProblems([]builtinSchedule{{Name: "github-repo-watcher", ReplacesHermes: true}}), ""); !strings.Contains(got, "isn't a replaced one") {
 			t.Fatalf("problems %q", got)
 		}
 	})
@@ -593,4 +593,44 @@ func withFailingConfigMapPatch(funcs interceptor.Funcs, fail *bool) interceptor.
 		return c.Patch(ctx, o, p, opts...)
 	}
 	return funcs
+}
+
+// Only a row that sets ReplacesHermes replaces the Hermes job of its name, in
+// the release gate, the yield and the table rule alike: a live store-only row
+// (dev-9's A/B compliance row) never stands a posting job down.
+func TestOnlyAReplacingRowStandsTheHermesJobDown(t *testing.T) {
+	saved := hermesCronGates["compliance-audit"]
+	t.Cleanup(func() { hermesCronGates["compliance-audit"] = saved })
+	agent := hermesCronAgent(hermesCronOff, 3)
+	storeOnly := builtinSchedule{Name: "compliance-audit"}
+	replacing := builtinSchedule{Name: "compliance-audit", ReplacesHermes: true}
+	schedules := map[string]*agentv1alpha1.AgentSchedule{"compliance-audit": ownedBuiltin(agent, "compliance-audit", "fleet-audit", false)}
+	for _, tc := range []struct {
+		name      string
+		row       builtinSchedule
+		yields    bool
+		gateMet   bool
+		liveSince string
+		problem   string
+	}{
+		{"a store-only row", storeOnly, false, false, "", ""},
+		{"a store-only row whose gate names a liveSince", storeOnly, false, false, "0.70.0", "doesn't set ReplacesHermes"},
+		{"a replacing row", replacing, true, true, "", "names no release"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hermesCronGates["compliance-audit"] = hermesCronGate{replaced: true, liveSince: tc.liveSince}
+			yield, _ := hermesCronYield(agent, []builtinSchedule{tc.row}, schedules)
+			if got := slices.Contains(yield, "compliance-audit"); got != tc.yields {
+				t.Errorf("yields %v, want %v", got, tc.yields)
+			}
+			unmet := hermesCronUnmetInRelease([]builtinSchedule{tc.row}, []string{"compliance-audit"})
+			if got := !slices.Contains(unmet, "compliance-audit"); got != tc.gateMet {
+				t.Errorf("gate met %v, want %v (unmet %v)", got, tc.gateMet, unmet)
+			}
+			got := strings.Join(hermesCronLiveRowProblems([]builtinSchedule{tc.row}), "\n")
+			if (tc.problem == "") != (got == "") || !strings.Contains(got, tc.problem) {
+				t.Errorf("table rule %q, want one containing %q", got, tc.problem)
+			}
+		})
+	}
 }

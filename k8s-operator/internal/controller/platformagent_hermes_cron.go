@@ -255,6 +255,16 @@ func hermesCronMarked(yield []string) []string {
 	return marked
 }
 
+// hermesCronReplacingRow is the one predicate for a built-in row that replaces
+// the Hermes cron job of its name: live (not a canary) and delivering what the
+// job delivers, to the same place. The release gate (hermesCronUnmetInRelease),
+// the yield (hermesCronYield) and the table rule (hermesCronLiveRowProblems)
+// all read it, so a store-only row is never a replacement in one and not
+// another.
+func hermesCronReplacingRow(row builtinSchedule) bool {
+	return !row.Canary && row.ReplacesHermes
+}
+
 // hermesCronLiveRowProblems is the rule a live (non-canary) built-in row that
 // takes a Hermes cron job's name must meet: its gate row is a replaced one that
 // names the release it went live in, at or after the first release whose image
@@ -268,6 +278,14 @@ func hermesCronLiveRowProblems(rows []builtinSchedule) []string {
 			continue
 		}
 		gate := hermesCronGates[row.Name]
+		if !row.ReplacesHermes {
+			// A live row beside the job it doesn't replace (a store-only A/B
+			// row) is fine; a liveSince for it says it does, and it doesn't.
+			if gate.liveSince != "" {
+				problems = append(problems, row.Name+": its gate row names a liveSince but the row doesn't set ReplacesHermes")
+			}
+			continue
+		}
 		markerMajor, markerMinor, markerOK := hermesCronRowRelease(hermesCronMarkerSince)
 		liveMajor, liveMinor, liveOK := hermesCronRowRelease(gate.liveSince)
 		switch {
@@ -299,7 +317,7 @@ func hermesCronSetting(agent *agentv1alpha1.PlatformAgent) string {
 func hermesCronUnmetInRelease(rows []builtinSchedule, roster []string) []string {
 	live := map[string]bool{}
 	for _, row := range rows {
-		if !row.Canary {
+		if hermesCronReplacingRow(row) {
 			live[row.Name] = true
 		}
 	}
@@ -330,7 +348,7 @@ func hermesCronUnmetInRelease(rows []builtinSchedule, roster []string) []string 
 func hermesCronYield(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, schedules map[string]*agentv1alpha1.AgentSchedule) (yield, lost []string) {
 	for _, row := range rows {
 		gate, known := hermesCronGates[row.Name]
-		if row.Canary || !known || !gate.replaced {
+		if !hermesCronReplacingRow(row) || !known || !gate.replaced {
 			continue
 		}
 		s, ok := schedules[row.Name]

@@ -60,6 +60,14 @@ type builtinSchedule struct {
 	// Canary marks a shadow row: delivery is forced to local and the dry-run parameter is set,
 	// whatever Spec says.
 	Canary bool
+	// ReplacesHermes marks a live row that replaces the Hermes cron job of its name: it delivers
+	// what that job delivers, to the same place (a chat post where the job posts). Set it only
+	// then, together with the gate row's liveSince (hermesCronLiveRowProblems requires both): a
+	// row that stores its report without posting never stands in for a job that posts, whatever
+	// its write authority. False by default, so a row that forgets it leaves the Hermes job
+	// running, a visible double run, never a job standing down for a row that doesn't deliver
+	// (hermesCronReplacingRow).
+	ReplacesHermes bool
 	// RunNowOnly marks a row that runs only when the operator sets its run-now annotation, such
 	// as onboarding. spec.schedule is required, so it renders suspended on a nominal schedule;
 	// the schedule reconciler handles run-now before it skips a suspended slot

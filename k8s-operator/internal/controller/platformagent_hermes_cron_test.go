@@ -105,7 +105,7 @@ func ownedBuiltin(agent *agentv1alpha1.PlatformAgent, name, profile string, susp
 }
 
 func liveRow(name string) builtinSchedule {
-	return builtinSchedule{Name: name, Spec: agentv1alpha1.AgentScheduleSpec{ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Schedule: "0 6 * * *"}}
+	return builtinSchedule{Name: name, ReplacesHermes: true, Spec: agentv1alpha1.AgentScheduleSpec{ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Schedule: "0 6 * * *"}}
 }
 
 func TestHermesCronYieldAndDecide(t *testing.T) {
