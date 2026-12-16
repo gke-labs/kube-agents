@@ -2109,18 +2109,39 @@ def init_db() -> None:
             )
             # The fleet-audit run whose report each audit job last posted, so a
             # run's report is posted once and a later run that never reached
-            # `finish` gets the not-finished notice instead of it.
+            # `finish` gets the not-finished notice instead of it. `run` and
+            # `posted_at` are the last post of either kind, a failure notice
+            # included; `report_run` and `report_posted_at` are the last report
+            # post, which a failure notice leaves in place, so a reader
+            # (bootstrap_delivery._relay_posts) can still tell that it posted.
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS audit_report_runs (
-                    profile   TEXT NOT NULL,
-                    job_id    TEXT NOT NULL,
-                    run       TEXT NOT NULL,
-                    posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    profile          TEXT NOT NULL,
+                    job_id           TEXT NOT NULL,
+                    run              TEXT NOT NULL,
+                    posted_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    report_run       TEXT,
+                    report_posted_at TIMESTAMP,
                     PRIMARY KEY (profile, job_id)
                 )
                 """
             )
+            # A database from before the report columns gains them NULL: its
+            # row's post cannot be told a report from a failure notice.
+            report_columns = {row[1] for row in conn.execute("PRAGMA table_info(audit_report_runs)")}
+            if "report_run" not in report_columns:
+                try:
+                    conn.execute("ALTER TABLE audit_report_runs ADD COLUMN report_run TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "report_posted_at" not in report_columns:
+                try:
+                    conn.execute("ALTER TABLE audit_report_runs ADD COLUMN report_posted_at TIMESTAMP")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # The failure each job last posted, and when, so a failure that
             # repeats is posted once: the next post is a different failure, or
             # the same one after a run that finished cleanly.
@@ -6574,14 +6595,31 @@ def _last_posted_run(profile: str, job_id: str) -> str:
         return ""
 
 
-def _mark_run_posted(profile: str, job_id: str, run: str) -> None:
+def _mark_run_posted(profile: str, job_id: str, run: str, report: bool) -> None:
+    """Record that `run`'s record is posted: by its report when `report`, else by a failure notice.
+
+    A failure notice updates `run` and `posted_at` alone, keeping the last report post's columns.
+    """
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=AUDIT_RUNS_DB_TIMEOUT_S)) as conn:
             with conn:
-                conn.execute(
-                    "INSERT OR REPLACE INTO audit_report_runs (profile, job_id, run) VALUES (?, ?, ?)",
-                    (profile, job_id, run),
-                )
+                if report:
+                    conn.execute(
+                        "INSERT INTO audit_report_runs (profile, job_id, run, posted_at, report_run, report_posted_at) "
+                        "VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP) "
+                        "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, "
+                        "posted_at = excluded.posted_at, report_run = excluded.report_run, "
+                        "report_posted_at = excluded.report_posted_at",
+                        (profile, job_id, run, run),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO audit_report_runs (profile, job_id, run, posted_at) "
+                        "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
+                        "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, "
+                        "posted_at = excluded.posted_at",
+                        (profile, job_id, run),
+                    )
     except Exception as exc:
         logger.error(f"Relay for {profile}/{job_id}: run {run} not marked posted: {exc!r}")
 
@@ -7216,7 +7254,7 @@ def submit_cron_report(request_data: Dict[str, Any]) -> Dict[str, str]:
         if _failure_already_posted(profile, job_id, failure.reason):
             # Posted once already, with no clean run since: the channel knows.
             if failure_run:
-                _mark_run_posted(profile, audit_job, failure_run)
+                _mark_run_posted(profile, audit_job, failure_run, report=False)
             logger.info(f"Relay for {profile}/{job_id}: the same failure was posted already; not posting it again")
             return {
                 "status": CRON_REPORT_SUPPRESSED,
@@ -7247,7 +7285,7 @@ def submit_cron_report(request_data: Dict[str, Any]) -> Dict[str, str]:
         raise HTTPException(status_code=502, detail=f"chat relay failed: {error}")
     if audit_run or failure_run:
         # Keyed by the same string `audit_chat_report` reads it back under.
-        _mark_run_posted(profile, audit_job, audit_run or failure_run)
+        _mark_run_posted(profile, audit_job, audit_run or failure_run, report=bool(audit_run))
     if failure is not None:
         _record_failure_posted(profile, job_id, failure.reason)
     # 200, because the report is in the channel and the run did its job. `relay`

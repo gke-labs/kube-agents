@@ -399,6 +399,17 @@ DEFAULT_SESSION_KV_DB_PATH = "/var/lib/kube-agents/session/session_kv.db"
 # SQLite's CURRENT_TIMESTAMP, which is UTC.
 RELAY_POSTED_AT_FORMAT = "%Y-%m-%d %H:%M:%S"
 
+
+class RelayPost(NamedTuple):
+    """One audit job's row in ``audit_report_runs``, as epoch seconds.
+
+    ``last`` is the relay's newest post of either kind, a failure notice included; ``report`` is its newest
+    report post, which a failure notice does not overwrite. None where the row has no readable time.
+    """
+
+    last: float | None
+    report: float | None
+
 # One ended run: (claimed_at, finished_at, delivery_outcome, status).
 AuditRun = tuple[float, float | None, str | None, str]
 
@@ -1524,8 +1535,8 @@ def _audit_runs(data_dir: Path, jobs: tuple[str, ...]) -> dict[str, list[AuditRu
     return runs
 
 
-def _relay_posts(data_dir: Path) -> dict[str, float] | None:
-    """``job -> when the chat relay last posted for it``.
+def _relay_posts(data_dir: Path) -> dict[str, RelayPost] | None:
+    """``job -> when the chat relay last posted for it, and last posted a report``.
 
     From session-kv's database; None when unreadable, which leaves each run's delivery outcome to
     decide alone, and the stage log says why.
@@ -1538,25 +1549,28 @@ def _relay_posts(data_dir: Path) -> dict[str, float] | None:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=bootstrap_handoff.SQLITE_BUSY_TIMEOUT_SECONDS)
         try:
             rows = conn.execute(
-                "SELECT job_id, posted_at FROM audit_report_runs WHERE profile = ?", (oobe.PLATFORM_PROFILE,)
+                "SELECT job_id, posted_at, report_posted_at FROM audit_report_runs WHERE profile = ?",
+                (oobe.PLATFORM_PROFILE,),
             ).fetchall()
         finally:
             conn.close()
     except sqlite3.Error as e:
         _stage_note(data_dir, f"cannot read {db}, so the audits note takes each run's delivery outcome as it is: {e}")
         return None
-    posts = {}
-    for job_id, posted_at in rows:
-        try:
-            posted = datetime.strptime(posted_at, RELAY_POSTED_AT_FORMAT).replace(tzinfo=timezone.utc)
-        except (TypeError, ValueError):
-            continue
-        posts[job_id] = posted.timestamp()
-    return posts
+    return {job_id: RelayPost(_relay_time(posted_at), _relay_time(report_posted_at))
+            for job_id, posted_at, report_posted_at in rows}
+
+
+def _relay_time(stamp: object) -> float | None:
+    """A relay row's ``CURRENT_TIMESTAMP`` as epoch seconds; None when absent or unreadable."""
+    try:
+        return datetime.strptime(stamp, RELAY_POSTED_AT_FORMAT).replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
 
 
 def _lost_audits(audits: tuple[str, ...], runs: dict[str, list[AuditRun]], windows: dict[str, float],
-                 posts: dict[str, float] | None) -> list[LostRun]:
+                 posts: dict[str, RelayPost] | None) -> list[LostRun]:
     """A ``LostRun`` for each audit whose newest run in its window with something to post did not post it.
 
     A run that ends before anyone has opened the chat finds no home channel, the relay refuses
@@ -1566,15 +1580,18 @@ def _lost_audits(audits: tuple[str, ...], runs: dict[str, list[AuditRun]], windo
     means a ``failed`` outcome or one the table does not know. A run the scheduler counts as delivered
     that the relay has no post for posted nothing, and is passed over too; with no relay record to ask,
     its outcome stands. A run that crashed wrote no report, so it does not stand in for an earlier run
-    whose report is in the store: the audit is named for both. Its posted failure notice replaces the
-    relay's one row per job, so the post is read as the crashed run's, and nothing left in the row says
-    whether an earlier run posted: the walk goes on, and each earlier run is judged by its outcome.
-    Where that names a summary that did post, the user asks one question instead of missing a report.
+    whose report is in the store: the audit is named for both. Only a report post settles a run and
+    every run before it; the relay keeps its time apart from a later failure notice's. The relay's
+    newest post, when it is a failure notice at or after a crashed run's claim, settles that crash's
+    notice as posted, and the walk goes on to judge the earlier runs by the report post.
     """
     lost = []
     for audit in audits:
         since = windows.get(audit, 0)
-        posted = posts.get(audit) if posts is not None else None
+        post = posts.get(audit) if posts is not None else None
+        report = post.report if post is not None else None
+        # The newest post was a failure notice when it is later than the newest report post.
+        notice = post.last if post is not None and (report is None or (post.last or 0) > report) else None
         crashed = False
         for claimed, ended, outcome, status in reversed(runs.get(audit, ())):
             if (ended if ended is not None else claimed) < since:
@@ -1582,12 +1599,11 @@ def _lost_audits(audits: tuple[str, ...], runs: dict[str, list[AuditRun]], windo
             kind = DELIVERY_OUTCOME_CLASS.get(outcome, OUTCOME_LOST)
             if kind == OUTCOME_SILENT:
                 continue
-            if posted is not None and posted >= claimed:
-                # The relay keeps one row per job, so the post is this run's; a posted failure notice is
-                # not an earlier run's report.
-                if status != RUN_FAILED_STATUS:
-                    break
-                posted = None
+            if report is not None and report >= claimed:
+                break
+            if status == RUN_FAILED_STATUS and notice is not None and notice >= claimed:
+                # One notice, so it settles the newest crash it follows and no earlier one.
+                notice = None
                 continue
             if kind == OUTCOME_LOST and status == RUN_FAILED_STATUS:
                 if not crashed:
@@ -1646,9 +1662,8 @@ def pending_resends(data_dir: Path, state: dict, now: float) -> list[LostRun]:
 
     ``_lost_audits`` over the first-run chain, less the crashed runs (a failure notice is not a report), the
     runs claimed more than ``RESEND_WINDOW_SECONDS`` ago, and the audits tried ``RESEND_MAX_ATTEMPTS`` times.
-    Less the audits the relay answered for (``RESENT_POSTED_KEY``): a relay row settles the audit in
-    ``_lost_audits`` only until a later run of it fails, after which the earlier run reads as lost again, and
-    a relay that could not tell the job posted the request text and wrote no row. Nothing when the run records
+    Less the audits the relay answered for (``RESENT_POSTED_KEY``): a relay that could not tell the job
+    posted the request text and wrote no row. Nothing when the run records
     or the relay's cannot be read: without the relay's record a post whose answer was lost cannot be told from
     a lost one, and a second copy is what the record guards against.
     """
