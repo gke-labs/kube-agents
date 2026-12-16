@@ -54,6 +54,13 @@ func TestScopeClustersSweepBounds(t *testing.T) {
 		{"an offset past the count", func(s *ScopeClustersSweep) { s.Offset = s.Count }},
 		{"a negative offset", func(s *ScopeClustersSweep) { s.Offset = -1 }},
 		{"a count under the window", func(s *ScopeClustersSweep) { s.Count, s.NotListed, s.Truncated = 2, 0, false }},
+		{"an offset on a zero count", func(s *ScopeClustersSweep) { *s = ScopeClustersSweep{Clusters: []ScopeCluster{}, Offset: 1} }},
+		{"a negative not listed", func(s *ScopeClustersSweep) { s.Unknown, s.NotListed = true, -1 }},
+		{"an unknown count not flagged truncated", func(s *ScopeClustersSweep) { s.Unknown, s.Truncated, s.NotListed = true, false, 20 }},
+		{"an unknown count reporting fewer left out than it knows", func(s *ScopeClustersSweep) { s.Unknown, s.NotListed = true, 0 }},
+		{"a count past the ceiling", func(s *ScopeClustersSweep) {
+			s.Count, s.NotListed = ScopeClustersSweepCountMax+1, ScopeClustersSweepCountMax+1-len(s.Clusters)
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -64,10 +71,10 @@ func TestScopeClustersSweepBounds(t *testing.T) {
 			}
 		})
 	}
-	// An unknown count is a lower bound: NotListed isn't checked against it,
-	// and the part is flagged truncated.
-	u := sweepOf(10, 10)
-	u.Unknown, u.Truncated, u.NotListed = true, true, 0
+	// An unknown count is a lower bound: NotListed is at least what it
+	// knows is left out, and the part is flagged truncated.
+	u := sweepOf(10, 30)
+	u.Unknown, u.Truncated, u.NotListed = true, true, 25
 	if _, err := ScopeClustersSweepPart(u); err != nil {
 		t.Fatalf("an unknown count: %v", err)
 	}
@@ -145,5 +152,47 @@ func TestDelegateTargetsCarryTheLeftOutClusters(t *testing.T) {
 		if err := validateDelegateTargets(in); err == nil {
 			t.Fatalf("left out %+v accepted", bad)
 		}
+	}
+}
+
+// A nil clusters list is written as an empty one, and a part read back
+// without a clusters list is refused.
+func TestASweepsClustersListIsAlwaysPresent(t *testing.T) {
+	p, err := ScopeClustersSweepPart(ScopeClustersSweep{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := ScopeClustersSweepOf([]Part{p}); err != nil || !ok || got.Clusters == nil {
+		t.Fatalf("an empty sweep read back as %+v, %v, %v", got, ok, err)
+	}
+	bare := Part{Kind: "data", Data: json.RawMessage(`{"scopeClustersSweep":{"count":0,"offset":0,"truncated":false,"notListed":0}}`)}
+	if _, _, err := ScopeClustersSweepOf([]Part{bare}); err == nil {
+		t.Fatal("a sweep with no clusters list was accepted")
+	}
+}
+
+// A part read back over the byte cap is refused before it is decoded.
+func TestASweepReadOverTheByteCapIsRefused(t *testing.T) {
+	big := Part{Kind: "data", Data: json.RawMessage(`{"scopeClustersSweep":{"clusters":[],"pad":"` + strings.Repeat("x", ScopeClustersSweepMaxBytes) + `"}}`)}
+	if _, _, err := ScopeClustersSweepOf([]Part{big}); err == nil {
+		t.Fatal("a sweep over the byte cap was accepted")
+	}
+}
+
+// leftOut survives a round trip through the delegateTargets part, and a
+// cluster named twice is refused.
+func TestLeftOutRoundTripsAndRefusesADuplicate(t *testing.T) {
+	in := DelegateTargets{Targets: []DelegateTarget{}, LeftOut: &DelegateLeftOut{Count: 9, Clusters: []ScopeCluster{sweepCluster(1)}}}
+	p, err := DelegateTargetsPart(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := DelegateTargetsOf([]Part{p})
+	if err != nil || !ok || got.LeftOut == nil || got.LeftOut.Count != 9 || len(got.LeftOut.Clusters) != 1 {
+		t.Fatalf("leftOut read back as %+v (%v, %v)", got.LeftOut, ok, err)
+	}
+	in.LeftOut = &DelegateLeftOut{Count: 2, Clusters: []ScopeCluster{sweepCluster(1), sweepCluster(1)}}
+	if err := validateDelegateTargets(in); err == nil {
+		t.Fatal("a left-out cluster named twice was accepted")
 	}
 }

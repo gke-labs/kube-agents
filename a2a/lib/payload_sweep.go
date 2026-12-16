@@ -13,7 +13,8 @@ import (
 // run gets it; a reader that predates it passes over the part, so that run
 // gets the page and one round.
 //
-// Count is every cluster accepted (a lower bound when Unknown). Clusters is a
+// Count is every cluster accepted (a lower bound when Unknown, and then
+// NotListed is at least Count less the window). Clusters is a
 // window of them starting at Offset in that order, wrapping, so a run lists at
 // most ScopeClustersSweepMaxNames. The window moves from run to run (the
 // gateway picks Offset), so every cluster is listed within a bounded number of
@@ -41,6 +42,9 @@ const (
 	// the window a constant width (TestAFullWindowOfTheLongestTargetsFitsTheByteCap),
 	// and leaves the message far under the bus's 1 MiB per-message ceiling.
 	ScopeClustersSweepMaxBytes = 256 * 1024
+	// ScopeClustersSweepCountMax bounds a sweep's Count: far past any install,
+	// and small enough that offset arithmetic on it can't overflow.
+	ScopeClustersSweepCountMax = 1 << 20
 	// DelegateLeftOutNamesMax bounds the clusters a delegateTargets part
 	// names as left out; the count covers the rest.
 	DelegateLeftOutNamesMax = 32
@@ -58,16 +62,21 @@ type DelegateLeftOut struct {
 }
 
 func validateDelegateLeftOut(l DelegateLeftOut) error {
-	if l.Count < 0 || l.Count < len(l.Clusters) {
+	if l.Count < len(l.Clusters) {
 		return fmt.Errorf("delegate targets: left out count %d is under the %d named", l.Count, len(l.Clusters))
 	}
 	if len(l.Clusters) > DelegateLeftOutNamesMax {
 		return fmt.Errorf("delegate targets: %d left-out clusters named, at most %d", len(l.Clusters), DelegateLeftOutNamesMax)
 	}
+	seen := make(map[ScopeCluster]bool, len(l.Clusters))
 	for _, c := range l.Clusters {
 		if !validClusterTarget(c) {
 			return fmt.Errorf("delegate targets: left out %q/%q/%q is not a cluster target", c.Project, c.Location, c.Cluster)
 		}
+		if seen[c] {
+			return fmt.Errorf("delegate targets: left out %q/%q/%q is named twice", c.Project, c.Location, c.Cluster)
+		}
+		seen[c] = true
 	}
 	return nil
 }
@@ -80,6 +89,9 @@ func validateScopeClustersSweep(s ScopeClustersSweep) error {
 	if len(s.Clusters) > ScopeClustersSweepMaxNames {
 		return fmt.Errorf("scope clusters sweep: a window of %d, at most %d", len(s.Clusters), ScopeClustersSweepMaxNames)
 	}
+	if s.Count > ScopeClustersSweepCountMax {
+		return fmt.Errorf("scope clusters sweep: count %d, at most %d", s.Count, ScopeClustersSweepCountMax)
+	}
 	if s.Count < len(s.Clusters) {
 		return fmt.Errorf("scope clusters sweep: count %d is under the window's %d", s.Count, len(s.Clusters))
 	}
@@ -91,9 +103,13 @@ func validateScopeClustersSweep(s ScopeClustersSweep) error {
 	}
 	if s.Unknown {
 		// The count is only a lower bound, so the window can't be shown to
-		// be complete.
+		// be complete, and NotListed is at least what is known to be left
+		// out: never fewer, so a reader never reports less than that.
 		if !s.Truncated {
 			return errors.New("scope clusters sweep: an unknown count is always truncated")
+		}
+		if s.NotListed < s.Count-len(s.Clusters) {
+			return fmt.Errorf("scope clusters sweep: not listed %d, under the %d an unknown count of %d already leaves out", s.NotListed, s.Count-len(s.Clusters), s.Count)
 		}
 	} else {
 		if s.NotListed != s.Count-len(s.Clusters) {
