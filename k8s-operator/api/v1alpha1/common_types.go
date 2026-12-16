@@ -1444,11 +1444,12 @@ type TuningSpec struct {
 
 // TriageTuning carries the event-triage switches on the PlatformAgent.
 type TriageTuning struct {
-	// WatcherSubmit has the k8s-event-watcher and the drift-detector, in the
-	// gateway pod's agent-api-auth container, submit their triage runs to the
-	// A2A gateway's trigger ingress under a bus principal of their own,
-	// triage-watchers. Off when unset or false, which renders the install as
-	// before.
+	// WatcherSubmit provisions what the k8s-event-watcher and the
+	// drift-detector, in the gateway pod's agent-api-auth container, need to
+	// submit their triage runs to the A2A gateway's trigger ingress under a bus
+	// principal of their own, triage-watchers. The watchers in this release do
+	// not submit yet, so turning it on changes no triage behaviour. Off when
+	// unset or false, which renders the install as before.
 	//
 	// On, the operator projects a ServiceAccount token for the bus audience
 	// a2a-bus-agent-api-auth into agent-api-auth and no other container, maps

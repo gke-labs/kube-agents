@@ -1253,7 +1253,7 @@ keyed on the agent's own ServiceAccount and carries the blackboard grants and no
 else. The bridge sidecar is **not** among them and cannot be, for the ServiceAccount
 reason in the status section above: it would key to the agent's entry (**amended 12/15:**
 on the bus audience; an extra audience mounted into the bridge alone would not, but
-nothing renders one). Nor is the
+nothing renders one for the bridge). Nor is the
 gateway - also a static `nats.conf` user for now - and there is no audit exporter or
 janitor yet. **Amended 11/16 (#5301):** the gateway has an entry too, keyed on its own
 ServiceAccount. Its grants carry deny lists, a shape the map gained for it: the only thing
