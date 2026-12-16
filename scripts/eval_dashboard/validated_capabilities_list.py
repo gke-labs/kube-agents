@@ -154,6 +154,8 @@ FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 # The written release is a kube-agents release tag (0.60.0) or a release candidate's (1.0.0-rc.1): with
 # --graded-release, no lane build has to name it, so a blank, padded or v-prefixed one is refused here.
 RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?")
+# What separates a release candidate's number from its version (1.0.0-rc.2).
+RC_SEPARATOR = "-rc."
 
 # The lane's jobs, each grading the whole suite.
 LANE_JOBS = tuple(periodics.VALIDATED_CAPABILITIES_SLICE_JOBS.values())
@@ -319,6 +321,15 @@ def validated_list(builds: list[Build], release: str, graded_release: str | None
 
 class FetchError(Exception):
     """A read of the lane's bucket failed, so the copy may be missing a build or its cases."""
+
+
+def release_order(release) -> tuple[int, int, int, int, int]:
+    """A key that orders release tags by version, X.Y.Z-rc.N before X.Y.Z; FetchError for any other name."""
+    if not isinstance(release, str) or not RELEASE_RE.fullmatch(release):
+        raise FetchError(f"the lane names {release!r}, which is not a release tag (X.Y.Z or X.Y.Z-rc.N)")
+    version, _, rc = release.partition(RC_SEPARATOR)
+    major, minor, patch = (int(part) for part in version.split("."))
+    return (major, minor, patch, 0 if rc else 1, int(rc or 0))
 
 
 def _gcloud(args: list[str], runner) -> subprocess.CompletedProcess:

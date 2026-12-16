@@ -120,12 +120,31 @@ class NewestGradedReleaseTest(unittest.TestCase):
         self.bucket.add(OTHER_JOB, 5, "0.10.0", {"b": passes(3)})
         self.assertEqual(self.newest()[0], "0.10.0")
 
-    def test_a_release_name_that_is_not_dotted_decimal_is_an_error(self):
-        # The lane grades GA releases only; a name it cannot order must not be passed over in silence.
-        self.bucket.add(JOB, 12, RELEASE, {"a": passes(3)})
-        self.bucket.add(OTHER_JOB, 7, "0.48.0-rc.1", {"b": passes(3)})
-        with self.assertRaises(vcl.FetchError):
-            self.newest()
+    def test_a_release_name_that_is_not_a_release_tag_is_an_error(self):
+        # A name the lane cannot order must not be passed over in silence.
+        for name in ("0.48.0-beta.1", "v0.48.0", "0.48", "0.48.0-rc.", "0.48.0-rc.1 "):
+            with self.subTest(name=name):
+                bucket = lane.FakeBucket()
+                bucket.add(JOB, 12, RELEASE, {"a": passes(3)})
+                bucket.add(OTHER_JOB, 7, name, {"b": passes(3)})
+                with self.assertRaises(vcl.FetchError):
+                    vc.newest_graded_release(jobs=(JOB, OTHER_JOB), logs_root=LOGS, runner=bucket)
+
+    def test_a_release_candidate_is_named_when_it_is_the_newest(self):
+        # The v1.0 record grades a release candidate (1.0.0-rc.1) before its GA exists.
+        self.bucket.add(JOB, 12, "1.0.0-rc.1", {"a": passes(3)})
+        self.bucket.add(OTHER_JOB, 7, "0.61.0", {"b": passes(3)})
+        self.assertEqual(self.newest()[0], "1.0.0-rc.1")
+
+    def test_a_later_release_candidate_wins_over_an_earlier_one_by_number(self):
+        self.bucket.add(JOB, 12, "1.0.0-rc.2", {"a": passes(3)})
+        self.bucket.add(OTHER_JOB, 7, "1.0.0-rc.10", {"b": passes(3)})
+        self.assertEqual(self.newest()[0], "1.0.0-rc.10")
+
+    def test_a_ga_wins_over_its_own_release_candidates(self):
+        self.bucket.add(JOB, 12, "1.0.0-rc.3", {"a": passes(3)})
+        self.bucket.add(OTHER_JOB, 7, "1.0.0", {"b": passes(3)})
+        self.assertEqual(self.newest()[0], "1.0.0")
 
     def test_two_jobs_naming_one_release_with_two_commits_is_an_error(self):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(3)})
@@ -263,6 +282,16 @@ class CollectFieldReadTest(_LaneFixture):
         with mock.patch.object(tempfile, "tempdir", None):
             vcl.fetch(out, RELEASE, self.committed, jobs=(JOB, OTHER_JOB), logs_root=LOGS, runner=self.bucket)
         return out
+
+    def test_a_release_candidate_the_lane_graded_is_read_as_the_release(self):
+        rc = "1.0.0-rc.1"
+        self.add(JOB, 15, release=rc, cases={"a": passes(10)})
+        self.add(OTHER_JOB, 8, release=rc, cases={"b": passes(10)})
+        self.add(JOB, 14, release=OLDER_RELEASE, cases={"old-only": passes(10)}, hours_after_commit=-1)
+        field = self.field()
+        self.assertEqual((field["release"], field["error"]), (rc, None))
+        self.assertEqual(field["parts"], {JOB: rc, OTHER_JOB: rc})
+        self.assertEqual(field["validated"], ["a", "b"])
 
     def test_parts_name_the_release_each_job_last_graded(self):
         # A rerun of one job on a newer release leaves the other job's part on the older one.

@@ -1434,15 +1434,16 @@ line: the coverage-gap line already covers an uncovered domain. Locally,
 
 ## The Validated page
 
-The dashboard's Validated page (`validated.html`) shows the newest GA release
+The dashboard's Validated page (`validated.html`) shows the newest release
 the validated-capabilities lane has graded, not the newest release tag:
 releases ship daily and the lane runs weekly, so the newest tag usually has no
 build yet. The collect reads it with `--validated-capabilities`
 (`scripts/eval_dashboard/validated_capabilities.py`) into data.json's
 `validated_capabilities` ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md)),
 and the render and publish ship it with the other pages. The release and its
-commit come from the highest GA release that each lane job's newest
-`release-under-test.json` names, and its builds
+commit come from the highest release that each lane job's newest
+`release-under-test.json` names, a release candidate (`1.0.0-rc.1`) ordering
+before its GA, and its builds
 are copied with `validated_capabilities_list`'s fetch, bounded below by the
 commit's time in the checkout. Per suite case, the page shows whether it is
 validated, whether it is a declared gap, and its scored runs, passes, fails,
