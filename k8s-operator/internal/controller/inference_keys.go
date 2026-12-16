@@ -130,10 +130,10 @@ const (
 	// inferenceKeyTierClassPrefix starts a profile tier's class name.
 	inferenceKeyTierClassPrefix = "tier-"
 
-	// A class's key Secret is <agent>-inference-key-<class>. The session
-	// class's Secret name and data key are fixed: the A2A gateway pod
-	// admission policy is to pin them, so neither may change on its own.
-	inferenceKeySecretInfix = "-inference-key-"
+	// A class's key Secret is <agent>-inference-key-<class>
+	// (agentv1alpha1.InferenceKeySecretName). The session class's Secret
+	// name and data key are fixed: the A2A gateway pod admission policy is
+	// to pin them, so neither may change on its own.
 	// inferenceKeyDataKey is the data key the key is stored under, the one a
 	// caller's secretKeyRef names.
 	inferenceKeyDataKey = "api-key"
@@ -152,7 +152,7 @@ const (
 
 	// callerKeysSecretName and callerKeysFileKey are the map the gateway
 	// mounts (the chart's litellm.yaml); callerKeysComponent labels it.
-	callerKeysSecretName = "litellm-caller-keys" // #nosec G101 -- Secret name, not a credential
+	callerKeysSecretName = agentv1alpha1.InferenceCallerKeysSecretName
 	callerKeysFileKey    = "keys.json"
 	callerKeysComponent  = "caller-keys"
 
@@ -286,7 +286,7 @@ type inferenceKeysOutcome struct {
 var inferenceKeysRemoved = &metav1.Condition{}
 
 func inferenceKeySecretName(agent *agentv1alpha1.PlatformAgent, class string) string {
-	return agent.Name + inferenceKeySecretInfix + class
+	return agentv1alpha1.InferenceKeySecretName(agent.Name, class)
 }
 
 func installInferenceKeyClass(agent *agentv1alpha1.PlatformAgent, class string) inferenceKeyClass {

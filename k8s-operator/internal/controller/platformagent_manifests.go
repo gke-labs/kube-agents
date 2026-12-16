@@ -71,7 +71,7 @@ const (
 	// renders already do.
 	inClusterAPIServer = "https://kubernetes.default.svc.cluster.local"
 
-	defaultPlatformAgentSecrets = "platform-agent-secrets"
+	defaultPlatformAgentSecrets = agentv1alpha1.SharedCredentialsSecretName
 	sessionKVDBPath             = "/var/lib/kube-agents/session/session_kv.db"
 	defaultAgentHome            = "/opt/data"
 	defaultStorageSize          = "5Gi"

@@ -19,7 +19,7 @@ import (
 func profileIdentitiesTestSecret(t *testing.T, cl client.Client, agent client.Object) *corev1.Secret {
 	t.Helper()
 	secret := &corev1.Secret{}
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: agent.GetNamespace(), Name: agent.GetName() + profileIdentitiesSecretSuffix}, secret); err != nil {
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: agent.GetNamespace(), Name: agentv1alpha1.ProfileIdentitiesSecretName(agent.GetName())}, secret); err != nil {
 		t.Fatalf("the profile identity Secret: %v", err)
 	}
 	return secret

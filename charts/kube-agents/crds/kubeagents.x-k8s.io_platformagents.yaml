@@ -6380,7 +6380,13 @@ spec:
                               -a2a-session-signing-key, -a2a-cap-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
                               -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
                               name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
-                              and litellm-caller-keys. The operator leaves such an item out.
+                              and litellm-caller-keys. It may name the shared credentials Secret
+                              platform-agent-secrets, but none of these keys of it: API_SERVER_KEY,
+                              SESSION_KV_API_KEY, SESSION_KV_SALT, SANDBOX_SSH_PRIVATE_KEY,
+                              SANDBOX_SSH_PUBLIC_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY,
+                              OPENAI_API_KEY, OPENAI_COMPATIBLE_API_KEY, SLACK_BOT_TOKEN,
+                              SLACK_APP_TOKEN, TEAMS_APP_ID and TEAMS_APP_PASSWORD. The operator
+                              leaves such an item out.
                             properties:
                               key:
                                 description: Key is the Secret key that holds the credential.

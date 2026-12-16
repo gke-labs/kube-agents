@@ -52,6 +52,11 @@ const busMigrationConvertDeadline = 15 * time.Minute
 // (busMigrationWorkloadName).
 const busMigrationNameHashLength = 10
 
+// busMigrationStepInfixFmt makes the part between the agent's name and the
+// run in the name of a step's objects (busMigrationWorkloadName). The run
+// Secret has its own infix, agentv1alpha1.BusRunSecretInfix.
+const busMigrationStepInfixFmt = "-bus-%s-"
+
 const (
 	errNoStreamPolicyFmt     = "no stream policy for %s"
 	errOperatorBusConnectFmt = "connecting to the bus at %s as the operator: %w"
@@ -411,12 +416,18 @@ func busMigrationAttemptID(runID string, retry int) string {
 // A name that fits is unchanged, so a run under way keeps its objects
 // across an upgrade.
 func busMigrationWorkloadName(agent *agentv1alpha1.PlatformAgent, step, runID string) string {
-	name := fmt.Sprintf("%s-bus-%s-%s", agent.Name, step, runID)
+	return busMigrationInfixName(agent, fmt.Sprintf(busMigrationStepInfixFmt, step), runID)
+}
+
+// busMigrationInfixName is the agent's name, the infix of a step and the
+// run, shortened as busMigrationWorkloadName says.
+func busMigrationInfixName(agent *agentv1alpha1.PlatformAgent, infix, runID string) string {
+	name := agent.Name + infix + runID
 	if len(name) <= maxLabelValueLength {
 		return name
 	}
 	sum := sha256.Sum256([]byte(name))
-	suffix := fmt.Sprintf("-bus-%s-%s", step, hex.EncodeToString(sum[:])[:busMigrationNameHashLength])
+	suffix := infix + hex.EncodeToString(sum[:])[:busMigrationNameHashLength]
 	prefix := agent.Name[:min(len(agent.Name), max(maxLabelValueLength-len(suffix), 0))]
 	return strings.TrimRight(prefix, "-.") + suffix
 }
@@ -1024,7 +1035,7 @@ const (
 // busMigrationRunSecret is the run's Secret: the hashing pod's digests and
 // the operator's stream policies, which the restore pods read.
 func busMigrationRunSecret(agent *agentv1alpha1.PlatformAgent, runID string) string {
-	return busMigrationWorkloadName(agent, "run", runID)
+	return busMigrationInfixName(agent, agentv1alpha1.BusRunSecretInfix, runID)
 }
 
 // buildBusStreamPod is one of the one to three leg's pods, all holding the

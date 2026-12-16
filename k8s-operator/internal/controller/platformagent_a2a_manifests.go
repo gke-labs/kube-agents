@@ -2283,11 +2283,15 @@ func a2aNATSConfigSecretName(agent *agentv1alpha1.PlatformAgent) string {
 // inject door renders. One name for all four: they exist together, go
 // together, and naming them apart would only make the teardown list harder to
 // read.
-func a2aInjectName(agent *agentv1alpha1.PlatformAgent) string { return agent.Name + "-a2a-inject" }
+func a2aInjectName(agent *agentv1alpha1.PlatformAgent) string {
+	return agentv1alpha1.A2AInjectName(agent.Name)
+}
 
 // a2aDoorName is the same four for the A2A door. Its own name, not the inject
 // door's, so each door's objects come and go with its own flag.
-func a2aDoorName(agent *agentv1alpha1.PlatformAgent) string { return agent.Name + "-a2a-door" }
+func a2aDoorName(agent *agentv1alpha1.PlatformAgent) string {
+	return agentv1alpha1.A2ADoorName(agent.Name)
+}
 
 // a2aGatewayNetpolName is the gateway's own fence, the one no door flag
 // decides: it comes and goes with the gateway Deployment

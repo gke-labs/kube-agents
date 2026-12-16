@@ -180,7 +180,8 @@ func A2ANATSCASecretName(agentName string) string {
 
 // A2ACredentialSecretNames is every Secret the operator renders with a bus
 // credential in it, for a PlatformAgent of that name. The endings of these
-// names are the bus half of IsOperatorCredentialSecretName, the rule that
+// names are the bus forms of OperatorSecretNameForms, which
+// IsOperatorCredentialSecretName reads, the rule that
 // BusCredentialRoutes refuses a user volume by; a Secret added to the bus
 // render that carries a credential belongs here, or the rule does not cover
 // it.
@@ -208,15 +209,11 @@ func A2ACredentialSecretNames(agentName string) []string {
 
 // IsA2ACredentialSecretName reports whether name has the form of a Secret the
 // operator renders with a bus credential in it, for a PlatformAgent of any
-// name: a name and one of the endings of A2ACredentialSecretNames. It is the
-// bus half of IsOperatorCredentialSecretName.
+// name: a name and one of the endings of A2ACredentialSecretNames. It reads
+// the bus forms of OperatorSecretNameForms, as IsOperatorCredentialSecretName
+// does.
 func IsA2ACredentialSecretName(name string) bool {
-	for _, ending := range A2ACredentialSecretNames("") {
-		if len(name) > len(ending) && strings.HasSuffix(name, ending) {
-			return true
-		}
-	}
-	return false
+	return operatorSecretNameHasFamily(name, operatorSecretNameBus)
 }
 
 // inferenceKeySecretInfix sits between the agent's name and the class in an
@@ -231,14 +228,10 @@ const InferenceCallerKeysSecretName = "litellm-caller-keys" // #nosec G101 -- Se
 // operator writes the inference gateway's caller keys into, for a
 // PlatformAgent of any name: <name>-inference-key-<class>, each class's key (a
 // probe key among them), or the caller-key map. A caller is given its own
-// class's key by the operator's render alone. It is the inference half of
-// IsOperatorCredentialSecretName.
+// class's key by the operator's render alone. It reads the inference forms
+// of OperatorSecretNameForms, as IsOperatorCredentialSecretName does.
 func IsInferenceKeySecretName(name string) bool {
-	if name == InferenceCallerKeysSecretName {
-		return true
-	}
-	agent, class, found := strings.Cut(name, inferenceKeySecretInfix)
-	return found && agent != "" && class != ""
+	return operatorSecretNameHasFamily(name, operatorSecretNameInference)
 }
 
 // SensitiveEnvVars defines environment variables that are sensitive and cannot be

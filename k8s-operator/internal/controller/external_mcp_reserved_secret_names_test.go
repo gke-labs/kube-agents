@@ -17,6 +17,15 @@ limitations under the License.
 package controller
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -25,34 +34,269 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The rule of an external MCP server's credentialsRef is in the API package,
-// and the names of these Secrets are built here. This test walks the name
-// function of each one and holds that the rule refuses the name, for an agent
-// of any name, also a name so long that the run Secret's name ends in a hash.
-// A change of a name form here without the rule fails it. The list is in this
-// test: a Secret that the operator starts to write is not in it until a
-// person adds its name function.
+// operatorSecretWriters names, for each function of this package that makes a
+// Secret object with a name, the name forms of
+// agentv1alpha1.OperatorSecretNameForms that it writes, deletes or reads by
+// that object. TestEachSecretObjectOfTheOperatorHasANameFormOfTheList reads
+// the source of the package and fails for a function that is not here: a
+// Secret that the operator starts to write gets its name form in the list of
+// the API package first, and its function here. A function with more than
+// one form gets the name as a parameter: the test holds the count of its
+// calls equal to the count of its forms, so a new caller fails it too.
+var operatorSecretWriters = map[string][]string{
+	"ensureA2ACredsSecret":               {"<name>-a2a-nats-creds"},
+	"buildA2ANATSConfigSecret":           {"<name>-a2a-nats-config"},
+	"ensureA2ACalloutKeysSecret":         {"<name>-a2a-callout-keys"},
+	"writeA2ATLSSecret":                  {"<name>-a2a-nats-tls", "<name>-a2a-nats-ca"},
+	"ensureA2AClusterKeySecret":          {"<name>-a2a-task-signing-key", "<name>-a2a-session-signing-key", "<name>-a2a-cap-signing-key"},
+	"ensureInferenceKey":                 {"<name>-inference-key-<class>"},
+	"writeCallerKeysMap":                 {"litellm-caller-keys"},
+	"ensureA2AMCPToken":                  {"<name>-a2a-mcp-token"},
+	"a2aMCPObjects":                      {"<name>-a2a-mcp-token"},
+	"ensureA2AInjectTokenSecret":         {"<name>-a2a-inject"},
+	"a2aInjectObjects":                   {"<name>-a2a-inject"},
+	"ensureA2ADoorTokenSecret":           {"<name>-a2a-door"},
+	"a2aDoorObjects":                     {"<name>-a2a-door"},
+	"ensureKubeProxyTLSSecret":           {"<name>-kube-proxy-tls"},
+	"ensureCredentialProxyControlSecret": {"<name>-credential-proxy-control"},
+	"ensureProfileIdentitiesSecret":      {"<name>-profile-identities"},
+	"ensureBusRunSecret":                 {"<name>-bus-run-<run>"},
+	"cleanupBusMigration":                {"<name>-bus-run-<run>"},
+}
+
+// The rule of an external MCP server's credentialsRef and the rule of the
+// volume refusals are in the API package, with the one list of the name forms
+// (agentv1alpha1.OperatorSecretNameForms). The names of the Secrets are built
+// here. This test walks the name function of each form and holds that the
+// name has that form and no other, and that the rule of credentialsRef
+// refuses it, for an agent of any name, also a name so long that the run
+// Secret's name ends in a hash. A form of the list with no name function
+// here fails it, and so does a name function whose form is not in the list.
 func TestTheCredentialsRefRuleRefusesTheSecretNamesTheOperatorBuilds(t *testing.T) {
+	forms := agentv1alpha1.OperatorSecretNameForms()
 	for _, agentName := range []string{"test-agent", "a", strings.Repeat("a", 60)} {
 		agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: agentName, Namespace: "default"}}
 		names := map[string]string{
-			"the access token of the A2A MCP server":     a2aMCPAccessName(agent),
-			"the token of the inject door":               a2aInjectName(agent),
-			"the token of the A2A door":                  a2aDoorName(agent),
-			"the serving key of the kube-proxy":          kubeProxyTLSSecretName(agent),
-			"the control token of the credential broker": credentialProxyControlSecretName(agent),
-			"an inference gateway caller key":            inferenceKeySecretName(agent, "agent"),
-			"the caller key map":                         callerKeysSecretName,
-			"the Secret of a bus migration run":          busMigrationRunSecret(agent, "20261207t0101"),
-			"the Secret with the profile identity map":   profileIdentitiesSecretName(agent),
+			"<name>-a2a-nats-creds":           a2aCredsSecretName(agent),
+			"<name>-a2a-nats-config":          a2aNATSConfigSecretName(agent),
+			"<name>-a2a-callout-keys":         a2aCalloutKeysName(agent),
+			"<name>-a2a-nats-tls":             agentv1alpha1.A2ANATSTLSSecretName(agentName),
+			"<name>-a2a-nats-ca":              agentv1alpha1.A2ANATSCASecretName(agentName),
+			"<name>-a2a-task-signing-key":     a2aTaskSigningKeyName(agent),
+			"<name>-a2a-session-signing-key":  a2aSessionSigningKeyName(agent),
+			"<name>-a2a-cap-signing-key":      a2aCapSigningKeyName(agent),
+			"<name>-inference-key-<class>":    inferenceKeySecretName(agent, "agent"),
+			"litellm-caller-keys":             callerKeysSecretName,
+			"<name>-a2a-mcp-token":            a2aMCPAccessName(agent),
+			"<name>-a2a-inject":               a2aInjectName(agent),
+			"<name>-a2a-door":                 a2aDoorName(agent),
+			"<name>-kube-proxy-tls":           kubeProxyTLSSecretName(agent),
+			"<name>-credential-proxy-control": credentialProxyControlSecretName(agent),
+			"<name>-profile-identities":       profileIdentitiesSecretName(agent),
+			"<name>-bus-run-<run>":            busMigrationRunSecret(agent, "20261207t0101"),
 		}
-		for i, name := range agentv1alpha1.A2ACredentialSecretNames(agentName) {
-			names["bus credential Secret "+string(rune('a'+i))] = name
-		}
-		for what, name := range names {
+		for _, form := range forms {
+			name, ok := names[form.Form]
+			if !ok {
+				t.Errorf("the form %q of the list has no name function in this test", form.Form)
+				continue
+			}
+			for _, other := range forms {
+				if other.Matches(name) != (other.Form == form.Form) {
+					t.Errorf("agent %q: %q, built for the form %q: Matches of the form %q is %v", agentName, name, form.Form, other.Form, other.Matches(name))
+				}
+			}
 			if !agentv1alpha1.IsExternalMCPReservedSecretName(name) {
-				t.Errorf("agent %q: %s, %q, is not refused as a credentialsRef", agentName, what, name)
+				t.Errorf("agent %q: %q is not refused as a credentialsRef", agentName, name)
 			}
 		}
+		for written := range names {
+			if !slices.ContainsFunc(forms, func(f agentv1alpha1.OperatorSecretNameForm) bool { return f.Form == written }) {
+				t.Errorf("the name function for %q has no form in the list", written)
+			}
+		}
+	}
+}
+
+// Each function of this package that makes a Secret object with a name is in
+// operatorSecretWriters, with name forms of the list, and each form of the
+// list has such a function. The test reads the source: a composite literal
+// corev1.Secret that sets ObjectMeta, in a function or outside one. A Secret
+// that the operator only reads by an empty object, or by an object key, has
+// no such literal.
+//
+// What the test does not see: a second Secret object in a function that is
+// in the table, and a Secret whose name the code sets after an empty
+// literal. For the Secrets of a default render,
+// TestEachSecretOfTheGoldenFilesHasANameFormOfTheList reads the names
+// themselves.
+func TestEachSecretObjectOfTheOperatorHasANameFormOfTheList(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	found := map[string]bool{}
+	calls := map[string]int{}
+	// secretObjects marks owner for each Secret object with a name below n,
+	// and counts each call of a function of the table.
+	secretObjects := func(owner string, n ast.Node) {
+		ast.Inspect(n, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				switch fun := call.Fun.(type) {
+				case *ast.Ident:
+					calls[fun.Name]++
+				case *ast.SelectorExpr:
+					calls[fun.Sel.Name]++
+				}
+				return true
+			}
+			lit, ok := n.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			sel, ok := lit.Type.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "Secret" {
+				return true
+			}
+			if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Name != "corev1" {
+				return true
+			}
+			for _, elt := range lit.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "ObjectMeta" {
+						found[owner] = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, entry.Name(), nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				secretObjects(fn.Name.Name, fn)
+				continue
+			}
+			secretObjects("a declaration outside a function in "+entry.Name(), decl)
+		}
+	}
+	if len(found) == 0 {
+		t.Fatal("the source read found no Secret object: the test reads nothing")
+	}
+
+	forms := map[string]bool{}
+	for _, form := range agentv1alpha1.OperatorSecretNameForms() {
+		forms[form.Form] = false
+	}
+	var functions []string
+	for fn := range found {
+		functions = append(functions, fn)
+	}
+	sort.Strings(functions)
+	for _, fn := range functions {
+		written, ok := operatorSecretWriters[fn]
+		if !ok {
+			t.Errorf("the function %s makes a Secret object with a name and is not in operatorSecretWriters: put the name form into agentv1alpha1.OperatorSecretNameForms, build the name from it, and name the function here", fn)
+			continue
+		}
+		for _, form := range written {
+			if _, ok := forms[form]; !ok {
+				t.Errorf("operatorSecretWriters[%s] names %q, which is no form of the list", fn, form)
+				continue
+			}
+			forms[form] = true
+		}
+	}
+	for fn, written := range operatorSecretWriters {
+		if !found[fn] {
+			t.Errorf("operatorSecretWriters names %s, and the source has no such function with a Secret object", fn)
+		}
+		// A function with more than one form writes the Secret of each caller.
+		if len(written) > 1 && calls[fn] != len(written) {
+			t.Errorf("%s has %d name forms in operatorSecretWriters and %d calls in the source: a new caller writes a Secret that needs its name form in the list and here", fn, len(written), calls[fn])
+		}
+	}
+	for form, written := range forms {
+		if !written {
+			t.Errorf("no function of operatorSecretWriters writes the form %q of the list", form)
+		}
+	}
+}
+
+// operatorNameSourceFolders are the folders, from this package, whose code
+// builds or reads the name of a Secret outside the API package.
+var operatorNameSourceFolders = []string{".", "../webhook"}
+
+// conditionDocsFile holds the texts of the condition documents. They write a
+// name form for the reader, such as `<agent>-a2a-mcp-token`, and build no
+// name.
+const conditionDocsFile = "condition_docs.go"
+
+// nameFormPlaceholder is a part of a written name form that stands for a
+// value, such as <name> or <class>.
+var nameFormPlaceholder = regexp.MustCompile(`<[a-z]+>`)
+
+// The fixed part of each name form has one home, the API package. This test
+// reads each string of the non-test source of this package and of the webhook
+// package, and fails for a string that holds the fixed part of a form of the
+// list: such a string is a second copy, which the list cannot keep equal.
+//
+// What the test does not see: a fixed part that the code joins from smaller
+// strings, and the file of the condition documents.
+func TestNoStringOfTheOperatorHoldsASecondCopyOfANameForm(t *testing.T) {
+	var parts []string
+	for _, form := range agentv1alpha1.OperatorSecretNameForms() {
+		part := nameFormPlaceholder.ReplaceAllString(form.Form, "")
+		if part == "" || strings.ContainsAny(part, "<>") {
+			t.Fatalf("the form %q leaves the fixed part %q: the test cannot read it", form.Form, part)
+		}
+		parts = append(parts, part)
+	}
+	fset := token.NewFileSet()
+	read := 0
+	for _, folder := range operatorNameSourceFolders {
+		entries, err := os.ReadDir(folder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || name == conditionDocsFile {
+				continue
+			}
+			file, err := parser.ParseFile(fset, filepath.Join(folder, name), nil, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatal(err)
+			}
+			read++
+			ast.Inspect(file, func(n ast.Node) bool {
+				lit, ok := n.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					return true
+				}
+				value, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Errorf("%s: %v", fset.Position(lit.Pos()), err)
+					return true
+				}
+				for _, part := range parts {
+					if strings.Contains(value, part) {
+						t.Errorf("%s: the string %q holds %q, the fixed part of a name form: build the name with the function of the API package", fset.Position(lit.Pos()), value, part)
+					}
+				}
+				return true
+			})
+		}
+	}
+	if read == 0 {
+		t.Fatal("the source read found no file: the test reads nothing")
 	}
 }

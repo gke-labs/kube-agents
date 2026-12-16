@@ -171,3 +171,80 @@ func podHasImage(image string) func(corev1.PodSpec) bool {
 func podHasSecretVolume(secret string) func(corev1.PodSpec) bool {
 	return func(pod corev1.PodSpec) bool { return podHasSecretSource(pod, secret) }
 }
+
+// An external MCP server item whose credentialsRef names a key of the shared
+// credentials Secret is not given to the credential broker, and
+// RenderLeavesOut names the key field of that item and nothing else of the
+// list: the webhook admits an unchanged-spec update over that refusal only
+// (gke-labs/kube-agents#9279). An item that the broker gets is never named.
+func TestRenderLeavesOutAnExternalMCPServerItemWithASharedCredentialsKey(t *testing.T) {
+	item := func(name, key string) agentv1alpha1.ExternalMCPServerSpec {
+		return agentv1alpha1.ExternalMCPServerSpec{
+			Name: agentv1alpha1.ExternalMCPServerDatadog, Site: "datadoghq.com",
+			CredentialsRef: agentv1alpha1.ExternalMCPCredentialsRef{Name: name, Key: key},
+		}
+	}
+	given := func(agent *agentv1alpha1.PlatformAgent, key string) bool {
+		for _, server := range agent.Spec.Integration.ValidExternalMCPServers() {
+			if server.CredentialsRef.Key == key {
+				return true
+			}
+		}
+		return false
+	}
+	const keyField = "spec.integration.mcpServers[0].credentialsRef.key"
+	for _, key := range agentv1alpha1.SharedCredentialsSecretKeys() {
+		agent := brokerPodAgent()
+		agent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{MCPServers: []agentv1alpha1.ExternalMCPServerSpec{
+			item(agentv1alpha1.SharedCredentialsSecretName, key),
+			item(agentv1alpha1.SharedCredentialsSecretName, "DD_API_KEY"),
+		}}
+		if !RenderLeavesOut(agent, keyField) {
+			t.Errorf("key %q: RenderLeavesOut(%s) = false, want true", key, keyField)
+		}
+		if given(agent, key) {
+			t.Errorf("key %q: the broker gets the item, but RenderLeavesOut says that it is left out", key)
+		}
+		if !given(agent, "DD_API_KEY") {
+			t.Errorf("key %q: the item behind it is not given to the broker", key)
+		}
+	}
+
+	agent := brokerPodAgent()
+	agent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{MCPServers: []agentv1alpha1.ExternalMCPServerSpec{
+		item(agentv1alpha1.SharedCredentialsSecretName, "API_SERVER_KEY"),
+		item(agentv1alpha1.SharedCredentialsSecretName, "DD_API_KEY"),
+	}}
+	for _, field := range []string{
+		// The item that the broker gets: another key of the shared Secret.
+		"spec.integration.mcpServers[1].credentialsRef.key",
+		// The other fields of the item that is left out, and the item as a
+		// whole: another refusal on it is not excused.
+		"spec.integration.mcpServers[0].credentialsRef.name",
+		"spec.integration.mcpServers[0].credentialsRef",
+		"spec.integration.mcpServers[0].site",
+		"spec.integration.mcpServers[0]",
+		"spec.integration.mcpServers[0].credentialsRef.key.x",
+		"x.spec.integration.mcpServers[0].credentialsRef.key",
+		// An index past the end of the list.
+		"spec.integration.mcpServers[2].credentialsRef.key",
+	} {
+		if RenderLeavesOut(agent, field) {
+			t.Errorf("RenderLeavesOut(%s) = true, want false", field)
+		}
+	}
+	if !given(agent, "DD_API_KEY") || given(agent, "API_SERVER_KEY") {
+		t.Errorf("the broker gets %v, want only the item with the key DD_API_KEY", agent.Spec.Integration.ValidExternalMCPServers())
+	}
+	// A listed key in a Secret with another name: the broker gets the item.
+	agent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{MCPServers: []agentv1alpha1.ExternalMCPServerSpec{
+		item("team-credentials", "SESSION_KV_SALT"),
+	}}
+	if RenderLeavesOut(agent, keyField) || !given(agent, "SESSION_KV_SALT") {
+		t.Errorf("a listed key in a Secret with another name: RenderLeavesOut %v, given to the broker %v", RenderLeavesOut(agent, keyField), given(agent, "SESSION_KV_SALT"))
+	}
+	agent.Spec.Integration = nil
+	if RenderLeavesOut(agent, keyField) {
+		t.Errorf("RenderLeavesOut(%s) = true with no spec.integration", keyField)
+	}
+}

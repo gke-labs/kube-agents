@@ -71,6 +71,7 @@ _A2A_DISPATCHER = _CONTROLLER / "platformagent_a2a_dispatcher.go"
 _A2A_TEAMS_INBOUND = _CONTROLLER / "platformagent_teams_inbound.go"
 _AGENT_MANIFESTS = _CONTROLLER / "platformagent_manifests.go"
 _API_TYPES = _REPO_ROOT / "k8s-operator" / "api" / "v1alpha1" / "common_types.go"
+_API_SECRET_NAMES = _REPO_ROOT / "k8s-operator" / "api" / "v1alpha1" / "operator_secret_names.go"
 _BRIDGE_MAIN = _REPO_ROOT / "a2a" / "cmd" / "hermes-bridge" / "main.go"
 _BRIDGE_GO = _REPO_ROOT / "a2a" / "hermes-bridge" / "bridge.go"
 _BRIDGE_API_GO = _REPO_ROOT / "a2a" / "hermes-bridge" / "api.go"
@@ -486,7 +487,17 @@ class A2AStackTest(unittest.TestCase):
         self.assertEqual(consts["A2A_NATS_POD_SELECTOR"], "app=${PLATFORM_AGENT_CR_NAME}" + nats_suffix)
         manifests = text(_A2A_MANIFESTS)
         self.assertRegex(manifests, r'func a2aGatewayName\(.*\) string\s*{\s*return agent\.Name \+ "-a2a-gateway"')
-        self.assertRegex(manifests, r'func a2aInjectName\(.*\) string\s*{\s*return agent\.Name \+ "-a2a-inject"')
+        # The operator builds the name of the inject door's objects from the one
+        # list of its Secret name forms in the API package.
+        self.assertRegex(
+            manifests,
+            r"func a2aInjectName\(.*\) string\s*{\s*return agentv1alpha1\.A2AInjectName\(agent\.Name\)",
+        )
+        self.assertRegex(
+            text(_API_SECRET_NAMES),
+            r"func A2AInjectName\(agentName string\) string\s*{\s*return agentName \+ a2aInjectNameSuffix",
+        )
+        self.assertEqual(go_constant(_API_SECRET_NAMES, "a2aInjectNameSuffix"), "-a2a-inject")
         self.assertEqual(consts["A2A_INJECT_NAME"], "${PLATFORM_AGENT_CR_NAME}-a2a-inject")
         self.assertEqual(consts["A2A_INJECT_TOKEN_KEY"], go_constant(_A2A_MANIFESTS, "a2aInjectTokenKey"))
         # The rendered bridge: the container the log gate reads, the image name
