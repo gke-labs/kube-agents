@@ -170,7 +170,9 @@ class WorkerHelperScriptsTest(unittest.TestCase):
         found = copies(WORKER_DOCKERFILE.read_text())
         script = [c for c in found if c[-1] == SCRIPT_DEST]
         self.assertEqual([["COPY", "--chmod=0755", SCRIPT, SCRIPT_DEST]], script)
-        modules = [c for c in found if c[-1] == DEST]
+        # Other helpers' copies land in the same directory; this script's
+        # closure is the one copy that names its imports.
+        modules = [c for c in found if c[-1] == DEST and set(MODULES) & set(c[1:-1])]
         self.assertEqual(1, len(modules))
         self.assertEqual(["--chmod=0644"], [w for w in modules[0][1:-1] if w.startswith("--")])
         self.assertEqual(sorted(MODULES), sorted(w for w in modules[0][1:-1] if not w.startswith("--")))

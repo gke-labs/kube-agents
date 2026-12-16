@@ -58,9 +58,8 @@ parameters. Its persona is agents/cluster/persona, published as the
 persona-cluster image. The operator runs its warm worker pool only while the
 profile dispatcher runs, which is the default (operator.profileDispatcher). The
 parameters are the persona's own (agents/cluster/persona/persona.yaml), in its order, and
-not values: the design has the worker refuse a task when the two lists differ
-(docs/designs/spec-subagent-profiles.md), and tests/test_optional_profiles.py
-holds them equal until it does.
+not values: nothing compares the two lists at run time, so
+tests/test_optional_profiles.py holds them equal.
 */}}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.cluster .Values.profiles.cluster.enabled }}
 {{- $cluster := .Values.profiles.cluster -}}
@@ -201,8 +200,8 @@ The helpers profile (#5622): runs the install's deterministic helper scripts
 as script-run tasks, one script from spec.scripts per task, with no model turn.
 Its persona is agents/helpers/persona, published as the persona-helpers image,
 which grants no tools. Each helper's port adds its script to the worker image
-and its entry to spec.scripts below; the schedule that runs it comes with a
-later change. scriptsOnly is always set, so the gateway
+and its entry here, with the schedule that runs it (sa-role-watch's schedule
+comes with a later change). scriptsOnly is always set, so the gateway
 refuses a prompt task (a chat turn, a delegation, a schedule's prompt run). It
 takes no target; its parameters are the persona's non-target set. Off by
 default.
@@ -303,8 +302,8 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   scriptsOnly: true
   {{- /* The persona's own parameters (agents/helpers/persona/persona.yaml), in
   its order: the non-target set helper schedules pass. The gateway refuses a
-  parameter the card doesn't declare, and the worker refuses a list that
-  differs from the persona's. */}}
+  parameter the card doesn't declare. Nothing compares this list with the
+  persona's, so the two are kept the same by hand. */}}
   parameters:
     - name: dry_run
       required: false
@@ -324,12 +323,25 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
       required: false
     - name: min_excess_over_floor
       required: false
-  {{- /* The helper scripts, each where a2a/Dockerfile.worker puts it. Not a
-  value: the credential broker gives a run of sa-role-watch on this profile
-  reads of its own, and the kube-agents-helpers-script-paths admission policy
-  refuses that entry at any other path, scriptsOnly other than true, any
-  spec.tools, and an image outside the repositories rendered here. */}}
+    - name: installed_at
+      required: false
+    - name: enabled
+      required: false
+    - name: delay
+      required: false
+  {{- /* The helper scripts the profile may run (#5622), each a port of a
+  Hermes job, copied into the worker image under /opt/kube-agents/scripts/
+  (a2a/Dockerfile.worker) and run by a built-in schedule. Not a value: the
+  operator's rows name these. The credential broker gives a run of
+  sa-role-watch on this profile reads of its own, and the
+  kube-agents-helpers-script-paths admission policy refuses that entry at any
+  other path, scriptsOnly other than true, any spec.tools, and an image
+  outside the repositories rendered here. */}}
+  {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpers.enabled" "field" "scripts") }}
   scripts:
+    - name: feedback-prompt
+      path: /opt/kube-agents/scripts/helpers/feedback_prompt_row.py
+      timeoutSeconds: 300
     - name: sa-role-watch
       path: /opt/kube-agents/scripts/helpers/sa_role_watch.py
       timeoutSeconds: 600
