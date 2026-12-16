@@ -106,7 +106,7 @@ spec:
     spec:
       containers:
         - name: token-minter
-          image: us-docker.pkg.dev/abcxyz/docker-images/github-token-minter-server:v2.7.1-amd64
+          image: ghcr.io/gke-labs/kube-agents/github-token-minter:v0.1.0
           env:
             - name: PORT
               value: "8080"
@@ -135,9 +135,9 @@ spec:
 _EXPECTED = [
     "docker.io/fluent/fluent-bit:5.2.1",
     "ghcr.io/gke-labs/kube-agents/agent-sandbox:v0.1.0",
+    "ghcr.io/gke-labs/kube-agents/github-token-minter:v0.1.0",
     "ghcr.io/gke-labs/kube-agents/k8s-operator:v0.1.0",
     "ghcr.io/gke-labs/kube-agents/platform-agent:v0.1.0",
-    "us-docker.pkg.dev/abcxyz/docker-images/github-token-minter-server:v2.7.1-amd64",
 ]
 
 # The stand-in mirror and inventory the check-3 harness runs against. helm and

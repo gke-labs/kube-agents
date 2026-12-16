@@ -41,6 +41,7 @@ updates:
       - "/kube-proxy"
       - "/hack/ghes-proxy"
       - "/hack/chart-release-size"
+      - "/deploy/github-token-minter"
     schedule:
       interval: "weekly"
     cooldown:
@@ -55,13 +56,21 @@ updates:
       gomod:
         patterns:
           - "*"
-    # Each entry is a hold that a comment beside the pin in a2a/go.mod explains,
-    # with what ends it. Remove the entry in the change that ends the hold.
+    # Each entry is a hold that a comment beside the pin in a2a/go.mod or
+    # deploy/github-token-minter/go.mod explains, with what ends it. Remove the
+    # entry in the change that ends the hold.
     ignore:
       - dependency-name: "github.com/nats-io/jwt/v2"
         versions: [">= 2.9.0"]
       - dependency-name: "google.golang.org/adk/v2"
         versions: [">= 2.9.0"]
+      # deploy/github-token-minter/go.mod: the source it builds is upstream's
+      # at one tag, which moves by hand with the ARG lines of the Dockerfile.
+      - dependency-name: "github.com/abcxyz/github-token-minter"
+      - dependency-name: "github.com/google/cel-go"
+        versions: [">= 0.32.0"]
+      - dependency-name: "github.com/sethvargo/go-retry"
+        versions: [">= 0.7.0"]
 
   # "/" covers requirements-test.txt and, through its `-r` include,
   # admin_console/requirements.txt -- naming /admin_console as well is what
