@@ -4,8 +4,10 @@
 // origin: user AgentSchedule that names no creator and carries the
 // migration's marks. It runs at its profile's unattended tier, as the job ran
 // on Hermes cron, while the provenance admission policy keeps the marks to
-// the operator; it is suspended only if the job was paused or its schedule
-// was read in another time zone (see Plan). A person may
+// the operator. A job that was paused, or whose schedule was read in another
+// time zone, is created suspended and runs only once a person adopts it,
+// whatever its spec.suspend later says (the reconciler keys on the
+// annotations recording either). A person may
 // adopt one through the schedule tool's confirm to run it at their own tier.
 //
 // A jobs.json is on the agent's own volume, which the agent can write, so
@@ -47,9 +49,9 @@ const (
 
 	JobIDAnnotation      = controller.MigratedJobIDAnnotation
 	JobNameAnnotation    = "kubeagents.x-k8s.io/migrated-job-name"
-	TimezoneAnnotation   = "kubeagents.x-k8s.io/migrated-timezone"
+	TimezoneAnnotation   = controller.MigratedTimezoneAnnotation
 	DeliverAnnotation    = "kubeagents.x-k8s.io/migrated-deliver"
-	PausedAnnotation     = "kubeagents.x-k8s.io/migrated-paused"
+	PausedAnnotation     = controller.MigratedPausedAnnotation
 	DroppedAnnotation    = "kubeagents.x-k8s.io/migrated-dropped"
 	namePrefix           = "user-"
 	profileNamePartMax   = 40
@@ -327,9 +329,10 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 	}
 
 	var notes []string
-	// A job is created suspended if it was paused, or if its schedule was
-	// read in another time zone: a schedule is read in UTC, so it would fire
-	// at another hour, and only adopting it can change its schedule.
+	// A job is created suspended, and the reconciler admits it only once
+	// adopted, if it was paused, or if its schedule was read in another time
+	// zone: a schedule is read in UTC, so it would fire at another hour, and
+	// only adopting it can change its schedule.
 	suspend := false
 	annotations := map[string]string{JobIDAnnotation: id}
 	if name := strings.TrimSpace(j.Name); name != "" {
@@ -337,7 +340,7 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 	}
 	if tz := in.Timezones[profile]; tz != "" && tz != "UTC" {
 		annotations[TimezoneAnnotation] = tz
-		notes = append(notes, "its schedule was read in "+tz+" and would now be read in UTC, so it is suspended: adopt it to set the hours in UTC")
+		notes = append(notes, "its schedule was read in "+tz+" and would now be read in UTC, so it is suspended and runs only once adopted, with its hours set in UTC")
 		suspend = true
 	}
 	mode, deliverNote, original := deliveryMode(j.Deliver)
@@ -347,7 +350,7 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 	}
 	if paused(j) {
 		annotations[PausedAnnotation] = "true"
-		notes = append(notes, "it was paused in Hermes, so it is suspended")
+		notes = append(notes, "it was paused in Hermes, so it is suspended and runs only once adopted")
 		suspend = true
 	}
 	var dropped []string

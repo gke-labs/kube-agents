@@ -112,7 +112,7 @@ type Result struct {
 
 // SuspendedNonUTCReason is the one-line reason the operator shows beside
 // each SuspendedNonUTC name.
-const SuspendedNonUTCReason = "its Hermes time zone isn't UTC; adopt it to run it"
+const SuspendedNonUTCReason = controller.MigratedNonUTCReason
 
 // JSON is the Result within resultMaxBytes: names are dropped from the end
 // of the longer list, and counted, until it fits.

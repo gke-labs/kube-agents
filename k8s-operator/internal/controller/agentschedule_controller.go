@@ -506,10 +506,14 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// (the schedule tool's change, when it ships).
 		r.ignoreUserRunNow(&sched, pass)
 		// Nothing fires; a profile or spec change requeues it. Nothing
-		// watches the creator admission policy, which Helm may apply after
-		// the operator rolls, so a schedule waiting on it is retried.
+		// watches the creator or provenance admission policy, which Helm may
+		// apply after the operator rolls, so a schedule waiting on either is
+		// retried. So is an admitted migrated schedule, whose admission holds
+		// only while the provenance policy does: a policy deleted or
+		// loosened is seen within the retry, not at the next unrelated event.
 		if c := meta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted); c != nil &&
-			c.Reason == agentScheduleReasonCreatorPolicyMissing {
+			(c.Reason == agentScheduleReasonCreatorPolicyMissing || c.Reason == agentScheduleReasonProvenancePolicyMissing ||
+				(c.Reason == agentScheduleReasonUserDeferred && migratedSchedule(&sched))) {
 			return ctrl.Result{RequeueAfter: creatorPolicyRetry}, r.writeStatus(ctx, &sched, pass)
 		}
 		return ctrl.Result{}, r.writeStatus(ctx, &sched, pass)
@@ -1433,7 +1437,10 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 			return agentScheduleReasonProvenancePolicyMissing, why + "; until it is in place no migrated schedule is admitted, because anyone who can write an AgentSchedule could mark one", nil
 		}
 		if !migratedUnder(sched, p) {
-			return agentScheduleReasonNeedsAdoption, "it carries the Hermes cron import's marks but was created before the provenance policy in force, so anyone could have set them; adopt it, or delete it and run the import again", nil
+			return agentScheduleReasonNeedsAdoption, "it carries the Hermes cron import's marks but was created before the provenance policy in force, so anyone could have set them; the schedule tool's confirm (not shipped yet) adopts it", nil
+		}
+		if why := migratedWaitsForAdoption(sched); why != "" {
+			return agentScheduleReasonNeedsAdoption, why + " (the schedule tool's confirm, not shipped yet)", nil
 		}
 		provenancePolicy = func() (provenancePolicyInForce, error) { return p, nil }
 	} else if !hasUserScheduleCreator(sched) {
@@ -1453,6 +1460,10 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	case profile.Spec.ScriptsOnly:
 		// A user schedule always asks a prompt (agentScheduleScriptProblem).
 		return agentScheduleReasonProfileScriptsOnly, scriptsOnlyPromptMessage(profile.Name), nil
+	case migrated && !slices.Contains(profile.AllowedTierList(), agentv1alpha1.AgentProfileTierUnattended):
+		// A migrated schedule runs at its profile's unattended tier, as a
+		// built-in does, so its profile must allow it.
+		return agentScheduleReasonProfileDisallowed, fmt.Sprintf("a migrated schedule runs at its profile's %s tier, and AgentProfile %q doesn't allow it", agentv1alpha1.AgentProfileTierUnattended, profile.Name), nil
 	}
 	// For a schedule with a creator, the creator admission policy next,
 	// since only it keeps anyone but the schedule tool from naming a creator:
@@ -1583,15 +1594,17 @@ func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sch
 	// A scriptsOnly profile runs no user schedule (each asks a prompt), so
 	// one naming it takes no place.
 	known := make(map[string]bool, len(profiles.Items))
+	unattended := make(map[string]bool, len(profiles.Items))
 	for i := range profiles.Items {
 		known[profiles.Items[i].Name] = !profiles.Items[i].Spec.ScriptsOnly
+		unattended[profiles.Items[i].Name] = slices.Contains(profiles.Items[i].AllowedTierList(), agentv1alpha1.AgentProfileTierUnattended)
 	}
 	builtins := r.builtinNames(agent)
 	now := r.now()
 	ahead := 0
 	for i := range all.Items {
 		o := &all.Items[i]
-		if o.Name == sched.Name || !userScheduleAdmissible(o, agent, builtins, known, now) {
+		if o.Name == sched.Name || !userScheduleAdmissible(o, agent, builtins, known, unattended, now) {
 			continue
 		}
 		if !o.CreationTimestamp.Before(&sched.CreationTimestamp) &&
@@ -1623,16 +1636,20 @@ func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sch
 // userScheduleAdmissible is whether o would be admitted but for the cap: a
 // user schedule, not being deleted, whose name the trigger can carry, whose
 // prompt or script is valid for a user schedule, that matches a date, has a
-// creator or is migrated (migratedSchedule), keeps the floor, and whose profile exists and isn't scriptsOnly
+// creator or is migrated (migratedSchedule) with nothing it waits on and a
+// profile allowing unattended (unattended maps a name to that), keeps the floor, and whose profile exists and isn't scriptsOnly
 // (profiles maps a name to that). accept's own checks,
 // in the same terms, so the cap counts exactly the schedules that run.
-func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, builtins []string, profiles map[string]bool, now time.Time) bool {
+func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, builtins []string, profiles, unattended map[string]bool, now time.Time) bool {
 	if o.DeletionTimestamp != nil ||
 		agentScheduleOrigin(o, agent, builtins) != agentv1alpha1.AgentScheduleOriginUser ||
 		o.Labels[agentv1alpha1.AgentScheduleOriginLabel] == agentv1alpha1.AgentScheduleOriginBuiltin ||
 		len(validation.IsDNS1123Label(o.Name)) > 0 ||
 		agentScheduleScriptProblem(o, agentv1alpha1.AgentScheduleOriginUser) != "" ||
 		!(hasUserScheduleCreator(o) || migratedSchedule(o)) || !profiles[o.Spec.ProfileRef.Name] {
+		return false
+	}
+	if migratedSchedule(o) && (migratedWaitsForAdoption(o) != "" || !unattended[o.Spec.ProfileRef.Name]) {
 		return false
 	}
 	cs, err := parseAgentSchedule(o.Spec.Schedule)

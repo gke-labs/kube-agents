@@ -24,6 +24,22 @@ const (
 	MigratedJobIDAnnotation = "kubeagents.x-k8s.io/migrated-job-id"
 )
 
+// The import's annotations for a job that waits for a person: one paused in
+// Hermes, and one whose schedule was read in a time zone other than UTC
+// (AgentSchedule has none, #10035). Neither runs until adopted
+// (migratedWaitsForAdoption), whatever its spec.suspend says.
+const (
+	MigratedPausedAnnotation   = "kubeagents.x-k8s.io/migrated-paused"
+	MigratedTimezoneAnnotation = "kubeagents.x-k8s.io/migrated-timezone"
+)
+
+// MigratedNonUTCReason is the one-line reason a migrated job whose Hermes
+// time zone isn't UTC waits, for wherever it is shown.
+const MigratedNonUTCReason = "its Hermes time zone isn't UTC; adopt it to run it"
+
+// migratedPausedReason is the same for a job paused in Hermes.
+const migratedPausedReason = "it was paused in Hermes; adopt it to run it"
+
 // provenancePolicyEnforcementLag is how long after the provenance policy and
 // its binding are created that a schedule must have been created to count as
 // created under them: the API server starts enforcing a new policy a moment
@@ -147,6 +163,23 @@ func migratedSchedule(sched *agentv1alpha1.AgentSchedule) bool {
 	return !hasUserScheduleCreator(sched) &&
 		sched.Labels[MigratedFromLabel] == MigratedFromHermesCron &&
 		sched.Annotations[MigratedJobIDAnnotation] != ""
+}
+
+// migratedWaitsForAdoption is why migrated schedule sched runs only once a
+// person adopts it, or "". The import creates such a job suspended, but
+// anyone who may write the schedule may change spec.suspend (the
+// provenance policy lets that through), and resuming a job its owner paused,
+// or one that would fire at another hour, must not run it at the profile's
+// unattended tier: so admission keys on the import's annotations, not on
+// spec.suspend.
+func migratedWaitsForAdoption(sched *agentv1alpha1.AgentSchedule) string {
+	switch {
+	case sched.Annotations[MigratedTimezoneAnnotation] != "":
+		return MigratedNonUTCReason
+	case sched.Annotations[MigratedPausedAnnotation] != "":
+		return migratedPausedReason
+	}
+	return ""
 }
 
 // migratedUnder is whether migrated schedule sched was created while p was in

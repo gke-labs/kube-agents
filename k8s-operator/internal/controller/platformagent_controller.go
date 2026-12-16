@@ -1588,6 +1588,11 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
+	// Whether the provenance admission policy holds, before the Hermes cron
+	// step, which trusts the migration's marks only while it does
+	// (platformagent_provenance_policy.go).
+	r.reconcileProvenancePolicy(ctx, instance)
+
 	// 9b. Refuse a CR that mounts the broker's own volumes into the agent container.
 	//
 	// The guardrail reconcile before the refusal is the rule step 11e states at
@@ -1682,11 +1687,6 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.resolveSizingTier(ctx, instance); err != nil {
 		return ctrl.Result{}, err
 	}
-
-	// Whether the provenance admission policy holds, before the Hermes cron
-	// step, which trusts the migration's marks only while it does
-	// (platformagent_provenance_policy.go).
-	r.reconcileProvenancePolicy(ctx, instance)
 	// The agent image's Hermes cron off-switch, before the render copy: the
 	// agent container's builder reads what it records
 	// (platformagent_hermes_cron.go).

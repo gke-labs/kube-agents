@@ -342,3 +342,99 @@ func TestAScheduleMarkedBeforeAnUpgradeNeverResolvesToUnattended(t *testing.T) {
 		t.Fatalf("sends = %v, want none", f.gw.sends)
 	}
 }
+
+// A job paused in Hermes, or read in another time zone, waits for adoption
+// even once someone resumes its schedule: resuming must not run a job its
+// owner paused, or one that would fire at another hour, at the unattended
+// tier. Neither takes a place under the cap.
+func TestAMigratedJobThatWaitsForAdoptionIsNotAdmittedWhenResumed(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, value, why string
+	}{
+		{"paused in Hermes", MigratedPausedAnnotation, "true", "paused in Hermes"},
+		{"another time zone", MigratedTimezoneAnnotation, "America/Toronto", MigratedNonUTCReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+				migratedMut(s)
+				s.Annotations[tc.key] = tc.value
+				s.Spec.Suspend = false // resumed by someone after the import
+			})
+			f.at(t, hourAt(0, 45))
+			f.at(t, hourAt(1, 0))
+			if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonNeedsAdoption || !strings.Contains(cond.Message, tc.why) {
+				t.Fatalf("Accepted = %+v, want %s saying %q", cond, agentScheduleReasonNeedsAdoption, tc.why)
+			}
+			if len(f.gw.sends) != 0 {
+				t.Fatalf("sends = %v, want none", f.gw.sends)
+			}
+
+			g, mk := capFixture(t)
+			for i := range 31 {
+				mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
+			}
+			mk("m-waiting", "kubeagents-system", scheduleCreated.Add(-time.Minute), func(s *agentv1alpha1.AgentSchedule) {
+				migratedMut(s)
+				s.Annotations[tc.key] = tc.value
+			})
+			g.at(t, hourAt(1, 45))
+			if cond := acceptedOf(t, g); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+				t.Fatalf("Accepted = %+v, want admitted: the waiting migrated schedule took a place", cond)
+			}
+		})
+	}
+}
+
+// A migrated schedule runs at its profile's unattended tier, so a profile
+// that doesn't allow it refuses the schedule, which takes no place.
+func TestAMigratedScheduleNeedsAProfileAllowingUnattended(t *testing.T) {
+	f := newScheduleFixture(t, migratedMut, agentv1alpha1.AgentProfileTierRead)
+	f.at(t, hourAt(0, 45))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonProfileDisallowed {
+		t.Fatalf("Accepted = %+v, want %s", cond, agentScheduleReasonProfileDisallowed)
+	}
+	// A stamped schedule on the same profile is admitted: it runs at its
+	// creator's tier, resolved when it fires.
+	g := newScheduleFixture(t, userScheduleMut(true), agentv1alpha1.AgentProfileTierRead)
+	g.at(t, hourAt(0, 45))
+	if cond := acceptedOf(t, g); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+		t.Fatalf("stamped: Accepted = %+v, want %s", cond, agentScheduleReasonUserDeferred)
+	}
+
+	h, mk := capFixture(t)
+	read := testAgentProfile("kubeagents-system", "read-only", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.AllowedTiers = []string{agentv1alpha1.AgentProfileTierRead}
+	})
+	if err := h.c.Create(context.Background(), &read); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 31 {
+		mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
+	}
+	mk("m-read", "kubeagents-system", scheduleCreated.Add(-time.Minute), func(s *agentv1alpha1.AgentSchedule) {
+		migratedMut(s)
+		s.Spec.ProfileRef.Name = "read-only"
+	})
+	h.at(t, hourAt(1, 45))
+	if cond := acceptedOf(t, h); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+		t.Fatalf("Accepted = %+v, want admitted: the migrated schedule on a read-only profile took a place", cond)
+	}
+}
+
+// Nothing watches the provenance policy: a migrated schedule waiting on it is
+// retried, and so is an admitted one, so the policy's loss is seen within the
+// retry. A stamped schedule that is admitted isn't retried for it.
+func TestMigratedSchedulesAreRetriedForTheProvenancePolicy(t *testing.T) {
+	f := newScheduleFixture(t, migratedMut)
+	if res := f.at(t, hourAt(0, 45)); res.RequeueAfter <= 0 || res.RequeueAfter > creatorPolicyRetry {
+		t.Fatalf("admitted migrated: RequeueAfter = %s, want within %s", res.RequeueAfter, creatorPolicyRetry)
+	}
+	deleteProvenanceBinding(t, f)
+	if res := f.at(t, hourAt(0, 47)); res.RequeueAfter <= 0 || res.RequeueAfter > creatorPolicyRetry {
+		t.Fatalf("policy missing: RequeueAfter = %s, want within %s", res.RequeueAfter, creatorPolicyRetry)
+	}
+	g := newScheduleFixture(t, userScheduleMut(true))
+	if res := g.at(t, hourAt(0, 45)); res.RequeueAfter != 0 {
+		t.Fatalf("admitted stamped: RequeueAfter = %s, want none", res.RequeueAfter)
+	}
+}
