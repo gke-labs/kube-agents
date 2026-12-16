@@ -95,6 +95,10 @@ func TestALoosenedProvenancePolicyIsNotInPlace(t *testing.T) {
 			x.p.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{{Name: "skip", Expression: "false"}}
 		}},
 		{"isOperator names anyone", func(x pb) { variable("isOperator")(x).Expression = "true" }},
+		{"isOperator's literal differs only in spacing", func(x pb) {
+			v := variable("isOperator")(x)
+			v.Expression = strings.Replace(v.Expression, "kubeagents-controller", "kubeagents- controller", 1)
+		}},
 		{"isOperator names another namespace's operator too", func(x pb) {
 			variable("isOperator")(x).Expression = "request.userInfo.username.endsWith(':kubeagents-controller')"
 		}},

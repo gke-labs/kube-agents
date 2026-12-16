@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -60,9 +61,12 @@ var agentScheduleProvenancePolicyValidations = []string{
 }
 
 // provenancePolicyIsOperator is the shipped isOperator expression for an
-// operator running as username, with no whitespace.
+// operator running as username, with whitespace runs folded (normalizeCEL),
+// as every other variable is compared. Whitespace is folded, never removed:
+// removing it would also remove it inside the username literal, so a stored
+// expression naming a different string could compare equal.
 func provenancePolicyIsOperator(username string) string {
-	return stripSpace("request.userInfo.username in ['" + username + "']")
+	return normalizeCEL("request.userInfo.username in [ '" + username + "']")
 }
 
 // provenancePolicyInPlace reports, for a schedule in namespace, whether the
@@ -130,7 +134,7 @@ func provenancePolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissio
 			return fmt.Sprintf("its variable %d is %q, not %q", i+1, v.Name, want[0])
 		}
 		if v.Name == provenancePolicyOperatorVariable {
-			if stripSpace(v.Expression) != provenancePolicyIsOperator(operator) {
+			if normalizeCEL(strings.ReplaceAll(v.Expression, "[", "[ ")) != provenancePolicyIsOperator(operator) {
 				return "it names an operator other than this one (" + operator + ")"
 			}
 			continue
