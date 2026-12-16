@@ -35,8 +35,10 @@ bar above, possibly on an earlier release than the one the file is for.
 The file carries identifiers only: the schema, the release it is for, that
 release's commit, the graded release (the release whose lane builds the passes
 came from; it equals the release when that release was graded itself) and the
-validated case ids. It carries no count, rate, reason or build id. Nothing
-reads it yet (report-only).
+validated case ids. It carries no count, rate, reason or build id. The lane's
+publish periodic writes it (publish_validated_list.py), each release carries the
+newest one in its assets, and the docs site's Validated capabilities page shows
+the list the newest release carries.
 
     fetch --out-dir DIR --release R --not-before TIME
                             copy the release and case files of every lane build

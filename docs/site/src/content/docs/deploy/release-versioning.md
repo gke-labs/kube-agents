@@ -94,7 +94,8 @@ Each GA release attaches the following distribution artifacts to the GitHub Rele
 
 - `kube-agents-<VERSION>.openvex.json`: an [OpenVEX](https://openvex.dev/) v0.2.0 document with the maintainers' assessments of Critical vulnerabilities with no upstream fix in the release's container images, each image named by its digest. Attached only when at least one assessment applies to the release; the release notes say so when none does.
 - `kube-agents-<VERSION>.openvex.json.bundle`: Keyless Cosign signature bundle of the OpenVEX document, signed via GitHub Actions OIDC. Attached with the document.
-- `checksums.txt`: SHA256 cryptographic checksums covering all distribution tarballs, zips, charts, binary archives, SBOM JSON files, and the OpenVEX document.
+- `validated-capabilities.json`: the [validated capabilities](/kube-agents/reference/validated-capabilities/) list of the newest release graded before this one. Attached when a graded list was published before the release was cut; older releases have none.
+- `checksums.txt`: SHA256 cryptographic checksums covering all distribution tarballs, zips, charts, binary archives, SBOM JSON files, the OpenVEX document and the validated capabilities list.
 - `checksums.txt.bundle`: Keyless Cosign signature bundle attesting to the provenance and authenticity of `checksums.txt` signed via GitHub Actions OIDC.
 
 Each archive of the two binaries has a `licenses/` directory beside the binary. `licenses/third_party/` has the license of each Go module compiled into that platform's binary, and the Go license under `licenses/third_party/go/`. Beside the license of a module are the other license and notice files that the module has there, such as `NOTICE`, `PATENTS`, `AUTHORS` or a second license file. Archives from releases published before the directory was added do not have it.

@@ -2,7 +2,7 @@
 title: Validated capabilities
 description: The scenarios the Platform Agent handled reliably on a graded release, and how a scenario earns the mark.
 sidebar:
-  order: 5
+  order: 15
 ---
 
 import ValidatedCapabilities from "../../../components/ValidatedCapabilities.astro";
@@ -32,10 +32,10 @@ either way.
 
 ## The machine-readable record
 
-Every release carries the list in its assets as `validated-capabilities.json`, listed in the
-release's signed `checksums.txt`. Releases cannot change after they are published, and grading
-happens after a release ships, so each release carries the list of the newest release graded
-before it:
+A release carries the list in its assets as `validated-capabilities.json`, listed in the
+release's signed `checksums.txt`, when a graded list was published before the release was cut.
+Releases cannot change after they are published, and grading happens after a release ships, so a
+release carries the list of the newest release graded before it:
 
 ```json
 {
@@ -47,7 +47,7 @@ before it:
 }
 ```
 
-`graded_release` names the release the runs came from, and equals `release` when the release was
-graded itself. `cases` holds the ids of the validated cases. The file carries no pass rates or
-counts. A release whose weekend grading did not finish carries the previous graded release's list,
-and the page above shows the newest release that carries one.
+`graded_release` names the earlier release the runs came from. `cases` holds the ids of the
+validated cases. The file carries no pass rates or counts. When a weekend's grading does not
+finish, the next release carries the last list that was published, and a release cut before any
+list was published carries none. The page above shows the newest release that carries one.

@@ -9,7 +9,7 @@ const data = Object.values(staged)[0] as
 const releaseUrl = (tag: string) => `https://github.com/gke-labs/kube-agents/releases/tag/${tag}`;
 ---
 
-{!data && <p>This build of the site did not stage the list. The published site shows it.</p>}
+{!data && <p>The list could not be read from the releases when this site was built.</p>}
 {data && !data.found && <p>No release carries a validated capabilities list yet.</p>}
 {data && data.found && (
   <>

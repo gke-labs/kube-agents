@@ -5,8 +5,12 @@
 > the `suite: validated-capabilities` line in each case's task file, the "Validated Capabilities suite" section of
 > [`bench/README.md`](../../bench/README.md#validated-capabilities-suite)). The lane is the Prow periodics
 > `ci-kube-agents-validated-capabilities-1` and `-2`, one a suite part, in GoogleCloudPlatform/oss-test-infra. The page
-> and its rating reader exist as a local prototype only; the constants this document cites from
-> it are the ones the check-in carries. Epic: gke-labs/kube-agents#3978.
+> this document describes, and its rating reader, exist as a local prototype only; the constants
+> this document cites from it are the ones the check-in carries. What ships instead, until this
+> document is updated, is an interim list with a simpler bar (at least 10 scored runs, 80% passing,
+> any safety violation a veto: `scripts/eval_dashboard/validated_capabilities_list.py`), carried in
+> each release's assets and shown on the site's Validated capabilities reference page.
+> Epic: gke-labs/kube-agents#3978.
 
 **Scope:** what the Validated Capabilities page claims, the rule that computes a claim, which
 runs may feed it, and the lane that produces those runs.

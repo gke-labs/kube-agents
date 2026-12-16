@@ -350,8 +350,10 @@ jobs:
       # above. A release no statement applies to has no document.
       # The packaging step carries the newest Validated Capabilities list from the
       # lane's bucket into the release (scripts/eval_dashboard/publish_validated_list.py
-      # carry), read as the same read-only archive reader ci-health.yml collects
-      # with. A failed sign-in only means no list: the release ships without one.
+      # carry), read as this job's own identity, the account the Artifact Registry
+      # sign-in above uses and ci-health.yml collects the lane's records with; this
+      # step signs it in when no Artifact Registry host did. A failed sign-in only
+      # means no list: the release ships without one.
       - name: Authenticate to Google Cloud for the Validated Capabilities list
         if: steps.verify-eligibility.outputs.skip_release != 'true'
         continue-on-error: true

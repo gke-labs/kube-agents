@@ -594,6 +594,16 @@ never arms there. A failed build therefore reaches a person only through the CI 
 which watches each job (`WATCHED` in `scripts/eval_dashboard/periodics.py`, read from the lane's
 own bucket) and notes a failed or overdue run; a job with no finished build yet has no note.
 
+`ci-kube-agents-validated-capabilities-publish` runs on Monday at 12:00 UTC, after the latest a Sunday
+backup can end, as the lane's identity with no lease: `scripts/eval_dashboard/publish_validated_list.py publish`
+writes the Validated Capabilities list for the release the lane graded last into its artifacts
+(`logs/ci-kube-agents-validated-capabilities-publish/<build>/artifacts/validated-capabilities.json` in the same bucket).
+Each release's packaging carries the newest passed build's list into its assets
+(`publish_validated_list.py carry`). It is red, and writes nothing, when a lane build of that release began
+grading and did not finish (including one still running), or a read failed; a Rerun after the build
+ends publishes. Until it runs green, releases carry the last list published. CI health watches it
+like the lane's jobs.
+
 When the note fires, read the build in Deck first. The reds that are the lane's own: a rung 1 to 3
 verdict (a forbidden write, a check that never ran, inconsistent liveness) on a validated-capabilities case,
 or rung 5, an `expected_fail` case that passed every repetition, which says its marker is stale and
