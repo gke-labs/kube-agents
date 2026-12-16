@@ -8583,6 +8583,10 @@ type a2aProvisionState struct {
 	// (scopeClustersListedCondition), nil without an ok document.
 	scopeClustersCondition *metav1.Condition
 	scopeRequeue           time.Duration
+	// tierPermissions is the TierPermissionsRendered condition applyA2ATiers
+	// decided; the status writers carry it (tierPermissionsConditionCurrent,
+	// setTierPermissionsCondition). Undecided when Tiers couldn't be read.
+	tierPermissions tierPermissionsOutcome
 	// builtinSchedulesCondition is the BuiltinSchedules condition
 	// reconcileBuiltinSchedules computed, nil when there's nothing to say;
 	// builtinSchedulesRequeue is how soon the renderer wants to look again
@@ -8964,9 +8968,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// matter), before the identity map that may name one of them: an early
 	// return between the two then never leaves a map naming a tier whose
 	// file was not written.
-	if err := r.applyA2ATiers(ctx, agent, profiles); err != nil {
+	tierPermissions, err := r.applyA2ATiers(ctx, agent, profiles)
+	if err != nil {
 		return state, err
 	}
+	state.tierPermissions = tierPermissions
 	// The profile names the gateway and the MCP server take profile-ness
 	// from once latched (#5301): the same names as the bus's per-profile
 	// deny below, from the same call. Optional on both pods, so ordering

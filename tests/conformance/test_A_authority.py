@@ -7328,7 +7328,7 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         """The broker's one bus identity, widened for the schedule relay (cron epic #4685, piece 4).
 
         The callout allows one identity per ServiceAccount, so the broker's
-        revocation process and its schedule relay share `session-revocations`.
+        revocation process and its schedule relay share `broker`.
         The widening is exactly the asks on `credential.schedule.ask.*` to
         publish and the answers under `credential.schedule.reply.>` to read: a
         wider publish would let the broker reach subjects no broker process
@@ -7336,23 +7336,47 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         """
         grants = self._rendered_publish_grants()
         self.assertEqual(
-            ["credential.schedule.ask.*", "_INBOX.session-revocations.>"],
-            grants.get("session-revocations"),
+            ["credential.schedule.ask.*", "_INBOX.broker.>"],
+            grants.get("broker"),
             "the broker identity's publish grants: the asks and its own inbox, which nothing reads",
         )
-        body = h.go_function_body(h.text("a2a_session_revocations"), "sessionRevocationsIdentity")
+        body = h.go_function_body(h.text("a2a_session_revocations"), "brokerBusIdentity")
         self.assertNotRegex(body, r"denyPublish|denySubscribe|\$JS", "the broker identity grows a deny or a JetStream subject")
         self.assertEqual(1, body.count("_INBOX."), "the broker identity names an inbox beyond its own publish one")
         consts = self._go_string_consts(h.text("a2a_session_revocations"), h.text("a2a_identities"))
         self.assertEqual("credential.schedule.ask.*", consts.get("a2aScheduleAskWildcard"), "the schedule-ask subject")
         self.assertEqual("credential.schedule.reply.>", consts.get("a2aScheduleReplyWildcard"), "the schedule-answer namespace")
         subscribe = re.search(r"\n\t\tsubscribe:\s*\[\]string\{(.*?)\n\t\t\}", body, re.DOTALL)
-        self.assertIsNotNone(subscribe, "sessionRevocationsIdentity sets subscribe in a shape this test cannot read")
+        self.assertIsNotNone(subscribe, "brokerBusIdentity sets subscribe in a shape this test cannot read")
         self.assertEqual(
             ["a2aSessionTurnEndSubject", "a2aScheduleReplyWildcard"],
             re.findall(r"\b(a2a\w+),", subscribe.group(1)),
             "the broker identity's subscribe grants",
         )
+
+    def test_A3_the_broker_carries_its_identitys_user_and_the_exec_tier_does_not(self) -> None:
+        """The broker container's A2A_BUS_USER is its one bus identity's user (#9149).
+
+        The revocation process takes its inbox owner from A2A_BUS_USER, so the
+        prefix follows the map's user in the same render, from one constant.
+        The callout keys the identity on the broker's ServiceAccount token, not
+        on this name, so the name grants nothing. The exec tier, which shares
+        the ServiceAccount but mounts no bus token, drops it with the rest of
+        the revocation process's environment.
+        """
+        source = h.text("a2a_session_revocations")
+        consts = self._go_string_consts(source, h.text("a2a_identities"))
+        self.assertEqual("broker", consts.get("a2aBrokerBusUser"), "the broker identity's user")
+        identity = h.go_function_body(source, "brokerBusIdentity")
+        self.assertRegex(identity, r"\buser:\s+a2aBrokerBusUser,", "the broker identity's user is not the constant")
+        env = h.go_function_body(source, "credentialProxySessionRevocationsEnv")
+        self.assertRegex(
+            env,
+            r"\{Name:\s*a2aBusUserEnv,\s*Value:\s*a2aBrokerBusUser\}",
+            "the broker container's A2A_BUS_USER is not the identity's user",
+        )
+        self.assertEqual(1, env.count("a2aBusUserEnv"), "the broker container's A2A_BUS_USER is set more than once")
+        self.assertIn("\ta2aBusUserEnv:", h.text("exec_tier_env_go"), "the exec tier keeps the broker's A2A_BUS_USER")
 
     def test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each(self) -> None:
         """Only the broker asks, only the gateway hears and answers, only the broker reads the answers.
@@ -7372,7 +7396,7 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         for probe in (ask_probe, answer_probe):
             self.assertFalse(self._subject_matches("a2a.>", probe), f"{probe} sits under a2a.>")
         grants = self._rendered_publish_grants()
-        for probe, want in ((ask_probe, ["session-revocations"]), (answer_probe, ["gateway"])):
+        for probe, want in ((ask_probe, ["broker"]), (answer_probe, ["gateway"])):
             writers = sorted(u for u, allow in grants.items() if any(self._subject_matches(g, probe) for g in allow))
             self.assertEqual(want, writers, f"principals whose publish grants reach {probe}")
         # Readers. The static users from the served config; every callout
@@ -9017,6 +9041,123 @@ class A3AnExcludedClustersNodesAreLeftOutOfLogReads(unittest.TestCase):
         self.assertIn("cluster_metadata_scope.check_cluster_reads(exec_argv, exclusions)", h.text("credential_proxy"))
 
 
+class A3AnExcludedClustersNodesAreLeftOutOfComputeAndAssetReads(unittest.TestCase):
+    """A3: a session's or profile task's project-wide Compute and asset reads
+    leave out a cluster that the install excludes, and its nodes (#7066).
+
+    GKE names a node's VM, its boot disk and its pool's managed instance
+    group gke-<cluster>- (gk3- on Autopilot), so each listing drops those
+    names, a disk listing also drops a disk attached to such a node, a
+    snapshot listing drops snapshots of such a disk, a sole-tenant node
+    listing drops a host of one, and the asset search drops the cluster's own
+    resources (the gate admits only the Cluster asset type today).
+    """
+
+    EXCLUDED = {"projectId": "proj-a", "location": "us-central1", "clusterName": "scratch"}
+    NODE = "gke-scratch-default-pool-87211b12-yw3r"
+    GROUP = "gke-scratch-default-pool-87211b12-grp"
+    OTHER_NODE = "gke-other-default-pool-87211b12-yw3r"
+    ZONE = "projects/proj-a/zones/us-central1-a"
+
+    _exclusions = A3AnExcludedClustersNodesAreLeftOutOfLogReads._exclusions
+
+    @staticmethod
+    def _terms(argv: list[str]) -> list[tuple[str, str]]:
+        """(field, regex) of each of the broker's NOT terms on argv's --filter."""
+        last = [arg for arg in argv if arg.startswith("--filter=")][-1].removeprefix("--filter=")
+        terms = []
+        for part in last.split(" AND "):
+            if part.startswith("NOT "):
+                field, _, quoted = part.removeprefix("NOT ").partition("~")
+                terms.append((field, quoted.strip('"')))
+        return terms
+
+    def _dropped(self, argv: list[str], value: str, field: str = "name") -> bool:
+        """Whether a row whose `field` holds `value` is dropped."""
+        return any(key == field and re.search(term, value) for key, term in self._terms(argv))
+
+    def test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes(self) -> None:
+        self.assertEqual(
+            frozenset({h.credential_proxy.CALLER_ROLE_SESSION, h.credential_proxy.CALLER_ROLE_PROFILE}),
+            h.credential_proxy.LISTING_FILTERED_ROLES,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            exclusions = self._exclusions(directory)
+            for words, dropped in (
+                (("instances", "list"), self.NODE),
+                (("disks", "list"), self.NODE),
+                (("instance-groups", "managed", "list"), self.GROUP),
+            ):
+                with self.subTest(words=words):
+                    argv = h.cluster_metadata_scope.scoped_listing_argv(
+                        ["gcloud", "compute", *words, "--project=proj-a"], exclusions,
+                    )
+                    self.assertTrue(self._dropped(argv, dropped), argv)
+                    self.assertFalse(self._dropped(argv, self.OTHER_NODE), argv)
+            disks = h.cluster_metadata_scope.scoped_listing_argv(["gcloud", "compute", "disks", "list"], exclusions)
+            snapshots = h.cluster_metadata_scope.scoped_listing_argv(["gcloud", "compute", "snapshots", "list"], exclusions)
+            hosts = h.cluster_metadata_scope.scoped_listing_argv(
+                ["gcloud", "compute", "sole-tenancy", "node-groups", "list-nodes", "group-a"], exclusions,
+            )
+        instance = f"https://www.googleapis.com/compute/v1/{self.ZONE}/instances/"
+        disk = f"https://www.googleapis.com/compute/v1/{self.ZONE}/disks/"
+        # A data disk (a PersistentVolume's, say) attached to the node.
+        self.assertTrue(self._dropped(disks, instance + self.NODE, "users"))
+        self.assertFalse(self._dropped(disks, instance + self.OTHER_NODE, "users"))
+        self.assertTrue(self._dropped(hosts, instance + self.NODE, "instances"))
+        self.assertFalse(self._dropped(hosts, instance + self.OTHER_NODE, "instances"))
+        self.assertTrue(self._dropped(snapshots, disk + self.NODE, "sourceDisk"))
+        self.assertFalse(self._dropped(snapshots, disk + self.OTHER_NODE, "sourceDisk"))
+
+    def test_A3_an_asset_search_leaves_out_an_excluded_cluster_and_its_nodes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            argv = h.cluster_metadata_scope.scoped_listing_argv(
+                ["gcloud", "asset", "search-all-resources", "--scope=projects/proj-a"], self._exclusions(directory),
+            )
+        for name in (
+            "//container.googleapis.com/projects/proj-a/locations/us-central1/clusters/scratch",
+            "//container.googleapis.com/projects/proj-a/locations/us-central1/clusters/scratch/nodePools/default-pool",
+            f"//compute.googleapis.com/{self.ZONE}/instances/{self.NODE}",
+            f"//compute.googleapis.com/{self.ZONE}/instanceGroupManagers/{self.GROUP}",
+        ):
+            with self.subTest(dropped=name):
+                self.assertTrue(self._dropped(argv, name), argv)
+        for name in (
+            "//container.googleapis.com/projects/proj-a/locations/us-central1/clusters/other",
+            f"//compute.googleapis.com/{self.ZONE}/instances/{self.OTHER_NODE}",
+        ):
+            with self.subTest(kept=name):
+                self.assertFalse(self._dropped(argv, name), argv)
+
+    def test_A3_a_node_listing_with_the_brokers_clause_passes_the_metadata_rule(self) -> None:
+        """The instance and instance group listings are metadata reads too, whose
+        filters the broker pins (instance_metadata.check_argv). The proxy passes
+        the clause it added, and only that exact text is set aside."""
+        im = h.instance_metadata
+        pinned = sorted(im.PINNED_FILTERS)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            exclusions = self._exclusions(directory)
+            for words in (("instances", "list"), ("instance-groups", "managed", "list")):
+                for caller in ([], [f"--filter={pinned}"]):
+                    asked = ["gcloud", "compute", *words, "--project=proj-a", *caller]
+                    clause = h.cluster_metadata_scope.listing_clause(asked, exclusions)
+                    argv = im.forced_json(h.cluster_metadata_scope.scoped_listing_argv(asked, exclusions))
+                    with self.subTest(words=words, caller=caller):
+                        self.assertIsNotNone(clause)
+                        im.check_argv(argv, clause)
+                        # The same argv, its clause written by the caller.
+                        with self.assertRaises(im.MetadataRefusal):
+                            im.check_argv(argv)
+                        # A clause other than the recorded one is the caller's.
+                        other = [*asked[:-len(caller) or None], f'--filter=NOT name~"^{self.OTHER_NODE}$"']
+                        with self.assertRaises(im.MetadataRefusal):
+                            im.check_argv(im.forced_json(other), clause)
+        source = h.text("credential_proxy")
+        recorded = source.index("listing_clause = cluster_metadata_scope.listing_clause(argv, exclusions)\n")
+        self.assertLess(recorded, source.index("argv = cluster_metadata_scope.scoped_listing_argv(argv, exclusions)\n", recorded))
+        self.assertIn("instance_metadata.check_argv(exec_argv, listing_clause)\n", source)
+
+
 class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
     """A3: no caller's compute read returns an instance's or a project's
     metadata values (instance_metadata).
@@ -9186,7 +9327,7 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
         # confinement; all for every caller, with no role test around them.
         # The relay's Logging read gets the clause for every caller too.
         source = h.text("credential_proxy")
-        checked = source.index("                instance_metadata.check_argv(exec_argv)\n"
+        checked = source.index("                instance_metadata.check_argv(exec_argv, listing_clause)\n"
                                "                instance_metadata.check_log_read(exec_argv)\n")
         ran = source.index("                result = self.executor.execute(\n                    exec_argv,", checked)
         rewritten = source.index("metadata_stdout, metadata_count = instance_metadata.redact_output(", ran)

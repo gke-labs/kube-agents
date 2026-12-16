@@ -68,10 +68,9 @@ type TierSpec struct {
 	WriteMode string `json:"writeMode,omitempty"`
 
 	// Permissions is what the tier's tasks may do on a cluster, as rules the
-	// operator renders into the tier's RBAC and into the broker's tier table
-	// (#9329). Absent, the tier keeps the install's default read policy.
-	// Phase one holds read rules only, and nothing reads the field yet
-	// (#9366, #9367).
+	// operator renders into a ClusterRole bundle and into a tier table (#9329).
+	// Absent, the tier keeps the install's default read policy. Phase one holds
+	// read rules only, which only ever narrow that policy once enforced.
 	// +optional
 	Permissions *TierPermissions `json:"permissions,omitempty"`
 }
