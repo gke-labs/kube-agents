@@ -2149,7 +2149,10 @@ def _ownership_broker(forge, viewer, repo=OWNED_REPO):
 # The profile role's version-control verbs (#3993), spelled out here rather
 # than read off the broker's table, so a change to either side is a red test.
 PROFILE_VCS_READS = frozenset(
-    {"clone", "proposal-view", "proposal-list", "proposal-commits", "branch-view", "identity", "issue-list", "issue-view"}
+    {
+        "clone", "proposal-view", "proposal-list", "proposal-commits", "branch-view", "identity", "issue-list",
+        "issue-view", "capabilities",
+    }
 )
 PROFILE_VCS_WRITES = frozenset({"publish", "proposal-create", "proposal-update"})
 PERMIT = CASES["a permit"]
@@ -2424,7 +2427,7 @@ class ProfileVcsRouteTest(unittest.TestCase):
         status, body = self.vcs_post("clone", VALID["token"])
         self.assertEqual((200, bundle), (status, body))
         self.assertEqual(
-            {"clone", "identity", "publish", "proposal-create", "proposal-update"},
+            {"clone", "identity", "capabilities", "publish", "proposal-create", "proposal-update"},
             set(PROFILE_VCS_READS | credential_proxy.PROFILE_PERMIT_GATED_VCS_VERBS) - credential_proxy.REDACTED_VCS_READ_VERBS,
         )
 
@@ -2819,7 +2822,6 @@ class ProfileVcsRouteTest(unittest.TestCase):
         others = sorted(vcs_broker.VCS_VERBS - PROFILE_VCS_READS - PROFILE_VCS_WRITES)
         self.assertIn("branch-delete", others)
         self.assertIn("snapshot", others)
-        self.assertIn("capabilities", others)
         for verb in others:
             with self.subTest(verb=verb):
                 self.reset()

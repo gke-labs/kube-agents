@@ -1658,8 +1658,8 @@ ADMISSION_WAIT_BUCKETS = (0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, float(COMMA
 # the status label reuses the exec route's outcome words; the provider label
 # is the built forge the route resolved the repository to (VCS_PROVIDERS, else
 # LABEL_OTHER) or VCS_PROVIDER_NONE when the route resolved no built forge:
-# every `capabilities` request (ungated; its route resolves a forge this
-# counter never sees), a host this
+# every `capabilities` request but a profile caller's (ungated; its route
+# resolves a forge this counter never sees), a host this
 # install serves no forge for (a registry stub, or no entry at all), and any
 # exit before the resolve (a verb refused, failed, busy or abandoned ahead of
 # the managed-repository resolve).
@@ -3161,9 +3161,10 @@ REDACTED_OUTPUT_ROLES: frozenset[str] = frozenset({CALLER_ROLE_PROFILE, CALLER_R
 # whose answer is a forge's text. Left out: `clone`, whose answer is a git
 # bundle in base64 (redacting it would corrupt the bundle; the files reach the
 # model through the worker's own file tools, which the broker does not see);
-# `identity`, the install's own repository names; and the writes, whose answer
-# is the broker's account of what it did, which `proposal-create`'s claim
-# reads.
+# `identity`, the install's own repository names; `capabilities`, the broker's
+# own account of the repository's forge and of the install's settings, read
+# from no forge; and the writes, whose answer is the broker's account of what
+# it did, which `proposal-create`'s claim reads.
 REDACTED_VCS_READ_VERBS: frozenset[str] = frozenset(
     {"proposal-view", "proposal-list", "proposal-commits", "branch-view", "issue-list", "issue-view"}
 )
@@ -3293,7 +3294,7 @@ def executable_refusal_message(role: str, executable: str) -> str:
 #   * proposal-view: the inspect_pr tool. One proposal, with its diff and
 #     comments when asked; a GET on the forge, spent on a managed repository
 #     only (the managed-list check in `_dispatch_vcs_post` runs for every verb
-#     but `capabilities`).
+#     but `capabilities`, and for that one too when a profile caller asks).
 #
 # Left out although they are reads, because nothing the MCP pod does today
 # needs them and each is a widening argued in the change that does:
@@ -3317,23 +3318,28 @@ def executable_refusal_message(role: str, executable: str) -> str:
 #     (profile_issue_query_refusal, rule caller.vcs-query).
 #     `identity` with no repository answers the managed list's names instead
 #     (#6389), so a task that names no repository can find the one it may use.
+#   * capabilities: which forge serves a repository, and the install's write
+#     mode for it. The managed list gates it for no other caller
+#     (`vcs_broker.UNGATED_VERBS`). For this role `_dispatch_vcs_post` resolves
+#     the repository and asks the managed list, as for the reads above
+#     (vcs_verb_asks_managed_list). The import check below refuses the verb
+#     in this set without that hold.
 #   * publish, proposal-create and proposal-update, the writes that put a
 #     change up for review, each further gated in `_dispatch_vcs_post` on the
 #     task credential's permit (PROFILE_PERMIT_GATED_VCS_VERBS).
 #
 # Left out: `snapshot` (not granted: `_dispatch_vcs_post` would hold it to a
 # managed repository for this role, or to a project repository for the
-# planner's profile, vcs_snapshot_is_managed_only and project_read_refusal),
-# `capabilities` (not granted: `_dispatch_vcs_post` would hold it to the managed
-# list for this role, vcs_verb_asks_managed_list), and every other write --
-# comments, closes, labels, issues, acknowledgements and `branch-delete`. None
-# of them is a step of putting a change up, and a permit that names one action
-# does not stretch to the rest.
+# planner's profile, vcs_snapshot_is_managed_only and project_read_refusal)
+# and every other write -- comments, closes, labels, issues, acknowledgements
+# and `branch-delete`. None of them is a step of putting a change up, and a
+# permit that names one action does not stretch to the rest.
 ROLE_VCS_VERBS: dict[str, frozenset[str]] = {
     CALLER_ROLE_MCP: frozenset({"proposal-view"}),
     CALLER_ROLE_CURATOR: frozenset({"snapshot"}),
     CALLER_ROLE_PROFILE: frozenset(
         {
+            "capabilities",
             "clone",
             "proposal-view",
             "proposal-list",
@@ -3395,7 +3401,7 @@ def vcs_verb_asks_managed_list(role: str, verb: str) -> bool:
     The answer is yes for every verb outside ``vcs_broker.UNGATED_VERBS``. For
     the profile role it is yes for an ungated verb too.
     ``_validate_role_vcs_verbs`` asks this at import for each ungated verb in
-    the profile role's set; that set holds none.
+    the profile role's set; that set holds one, ``capabilities``.
     """
     return role == CALLER_ROLE_PROFILE or verb not in vcs_broker.UNGATED_VERBS
 
@@ -19950,7 +19956,7 @@ class ProxyMetrics:
             for resource_name, ratio in sorted(watermark.ratios.items()):
                 lines.append(f'{WATERMARK_RATIO_METRIC}{{{WATERMARK_RESOURCE_LABEL}="{_escape_label_value(resource_name)}"}} {ratio:.6f}')
         lines += [
-            f"# HELP {VCS_REQUESTS_METRIC} Version-control requests brokered, by verb, outcome and provider (the forge the request resolved to; {VCS_PROVIDER_NONE} when the route resolved no built forge: every capabilities request, a host this install serves no forge for, and any exit before the resolve).",
+            f"# HELP {VCS_REQUESTS_METRIC} Version-control requests brokered, by verb, outcome and provider (the forge the request resolved to; {VCS_PROVIDER_NONE} when the route resolved no built forge: every capabilities request but a profile caller's, a host this install serves no forge for, and any exit before the resolve).",
             f"# TYPE {VCS_REQUESTS_METRIC} counter",
         ]
         for (verb, status, provider), count in vcs:
@@ -25105,8 +25111,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     # names every profile verb is already held to, so this adds
                     # knowledge of them and no reach: no repository is
                     # resolved, no forge is called, no credential is spent.
-                    # `capabilities` stays refused to the role. Every other
-                    # role keeps identity's repository requirement.
+                    # The role's `capabilities` is held to the same names
+                    # (vcs_verb_asks_managed_list). Every other role keeps
+                    # identity's repository requirement.
                     return self._answer_managed_repositories()
                 if verb == PROPOSAL_CLAIM_VERB:
                     # Burned before anything else is asked, so a claim whose
