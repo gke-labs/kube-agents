@@ -116,6 +116,11 @@ type ProfileWorkerConfig struct {
 	// relay (ProfileRelay, #5495). Empty refuses a persona that declares a
 	// broker server.
 	Relay persona.Relay
+	// MCPServersOff are the broker MCP servers that are off for this
+	// profile (lib.EnvProfileMCPServersOff). A persona server with such a
+	// broker loses its tools entries before the render, so the adapter
+	// drops it and no bridge starts for it.
+	MCPServersOff []string
 	// TaskTokenFile is where the confirm's proxy token is written for the
 	// task's lifetime (CREDENTIAL_PROXY_TASK_TOKEN_FILE, a tmpfs emptyDir),
 	// for the kubectl and gcloud shims to send to the broker. Empty skips it.
@@ -293,8 +298,9 @@ type profileWorker struct {
 // takes a task. That includes a persona whose files don't match its
 // build-time content manifest, and, under RequirePersonaIntegrity, one with
 // no manifest. Which of verified or unverified it loaded as is logged, when
-// log is set. The delegate tool isn't rendered: a core-agent turn gets it
-// from the delegate server (Config.DelegateMCP).
+// log is set. A server whose broker is off for the profile (pw.MCPServersOff)
+// is left out before the render. The delegate tool isn't rendered: a
+// core-agent turn gets it from the delegate server (Config.DelegateMCP).
 func renderPersona(pw ProfileWorkerConfig, log *slog.Logger) (*persona.Output, []string, error) {
 	// The persona loads, and its files are checked, before the harness is
 	// looked at: the check is the same for every harness, and a persona that
@@ -314,6 +320,11 @@ func renderPersona(pw ProfileWorkerConfig, log *slog.Logger) (*persona.Output, [
 		logPersonaIntegrity(log, pw.PersonaDir, p)
 		logPersonaIgnoredOptional(log, pw.PersonaDir, p)
 	}
+	for _, name := range withoutServersOff(p, pw.MCPServersOff) {
+		if log != nil {
+			log.Info("persona MCP server left out: its broker server is off for this profile", "server", name, "broker", p.MCP.Servers[name].Broker)
+		}
+	}
 	out, err := adapter.Render(p, persona.Target{Relay: pw.Relay})
 	if err != nil {
 		return nil, nil, fmt.Errorf("rendering the persona: %w", err)
@@ -329,6 +340,27 @@ func renderPersona(pw ProfileWorkerConfig, log *slog.Logger) (*persona.Output, [
 		skills = append(skills, s.Name)
 	}
 	return &out, skills, nil
+}
+
+// withoutServersOff takes out of p's tools every entry of a server whose
+// broker is in off, and returns the names of those servers. The adapter
+// renders no server that nothing grants, and the grant refuses a tools entry
+// with no rendered server, so the entries go before the render.
+func withoutServersOff(p *persona.Persona, off []string) []string {
+	var names []string
+	for _, name := range p.SortedServers() {
+		if slices.Contains(off, p.MCP.Servers[name].Broker) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	p.Manifest.Tools = slices.DeleteFunc(p.Manifest.Tools, func(t string) bool {
+		server, _, _ := strings.Cut(t, ".")
+		return slices.Contains(names, server)
+	})
+	return names
 }
 
 // logPersonaIntegrity says whether the persona's files were checked against

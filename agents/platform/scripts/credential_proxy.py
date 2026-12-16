@@ -23987,6 +23987,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         A refusal of a request with an id answers HTTP 200. mcp-remote's SDK
         throws away the body of any non-2xx reply, so a 403 would reach the
         model as a transport error with no rule id in it.
+
+        A request for an external entry (`mcp_policy.is_external`) that the
+        policy allows answers the 403 of a name outside the table. This handler
+        serves the Google entries, and no handler serves an external entry yet.
         """
         principal = self.principal
         request_id = str(uuid.uuid4())
@@ -24039,12 +24043,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             node_refusal = config_connector_metadata.check_call(server_name, message)
             if node_refusal is not None:
                 decision = command_policy.Decision(allowed=False, rule_id=node_refusal[0], message=node_refusal[1])
+        # What follows an allowed decision is the relay for a Google entry. No
+        # handler serves an external entry yet (mcp_policy.is_external). So a
+        # request that the policy allows for an external entry is refused here,
+        # before the upstream request is built, with the 403 of a server this
+        # relay does not relay: `relayed` is None for it, as it is for a name
+        # outside the table. This goes when the handler for an external entry
+        # is in (docs/designs/external-mcp-servers.md, "Order of the work",
+        # the relay change in Python).
+        relayed = entry
+        if decision.allowed and mcp_policy.is_external(entry):
+            decision = mcp_policy.not_relayed()
+            relayed = None
         if not decision.allowed:
             LOGGER.warning(
                 "mcp blocked request_id=%s rule=%s", request_id, decision.rule_id,
                 extra=audit(AUDIT_STATUS_BLOCKED, rule=decision.rule_id),
             )
-            reply = mcp_policy.refusal(message, decision) if entry is not None else None
+            reply = mcp_policy.refusal(message, decision) if relayed is not None else None
             if reply is None:
                 self._json(
                     HTTPStatus.FORBIDDEN,
