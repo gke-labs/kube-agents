@@ -334,7 +334,8 @@ class SameSenderWarningTest(unittest.TestCase):
         })
         self.assertEqual(len(lines), 1)
         self.assertIn(f"routes '{ADMIN_ROUTE}', 'more_disk_alerts' name the same sender '{SENDER}'", lines[0])
-        self.assertIn("They still run in this release", lines[0])
+        self.assertIn("They run as before", lines[0])
+        self.assertNotIn("in this release", lines[0])
         self.assertIn("a later release gives the runs of one sender one rate limit", lines[0])
         self.assertIn("give each route a `sender` of its own", lines[0])
         self.assertNotIn("other_alerts", lines[0])
@@ -369,9 +370,19 @@ class SameSenderWarningTest(unittest.TestCase):
                 self.assertEqual(self.warnings_for(routes), [])
         self.assertEqual(self.warnings_for({ADMIN_ROUTE: {}, "other_alerts": {}}), [])
 
+    def test_a_route_whose_settings_are_no_mapping_names_no_sender_and_the_read_does_not_fail(self):
+        for settings in (None, "text", ["sender", SENDER], 7):
+            with self.subTest(settings=settings):
+                routes = {ADMIN_ROUTE: {"sender": SENDER}, "empty_alerts": settings}
+                self.assertEqual(self.warnings_for(routes), [])
+                routes["more_disk_alerts"] = {"sender": SENDER}
+                lines = self.warnings_for(routes)
+                self.assertEqual(len(lines), 1)
+                self.assertIn(f"routes '{ADMIN_ROUTE}', 'more_disk_alerts' name the same sender", lines[0])
+
 
 class StartupTest(unittest.TestCase):
-    """connect() warns for a route of an install with no sender, and each route still starts."""
+    """connect() warns for a route of an install with no sender and for routes with the same sender, and each route still starts."""
 
     def setUp(self):
         env = mock.patch.dict(os.environ, {adapter_mod.PUBSUB_RELAY_URL_ENV: RELAY_URL})

@@ -257,10 +257,10 @@ NOT_THE_SHIPPED_ROUTE_WARNING = (
 # (each in ROUTE_NAME_FORM, with ROUTE_NAME_SEPARATOR between two names), the second is the
 # sender name.
 SAME_SENDER_WARNING = (
-    "PubSub: routes %s name the same sender '%s'. They still run in this release. A sender "
-    "is one system that sends alerts, and a later release gives the runs of one sender one "
-    "rate limit, which these routes then share. If their alerts come from different "
-    "systems, give each route a `sender` of its own."
+    "PubSub: routes %s name the same sender '%s'. They run as before. A sender is one "
+    "system that sends alerts, and a later release gives the runs of one sender one rate "
+    "limit, which these routes then share. If their alerts come from different systems, "
+    "give each route a `sender` of its own."
 )
 ROUTE_NAME_FORM = "'%s'"
 ROUTE_NAME_SEPARATOR = ", "
@@ -892,13 +892,14 @@ class PubSubAdapter(BasePlatformAdapter):
     def _warn_on_same_sender(self, routes: Dict[str, dict]) -> None:
         """Say at startup when two or more routes name the same sender.
 
-        Nothing stops in this release. One line for each such sender names its routes, in
-        the order of the configuration. A value that is not a sender name counts as no
-        sender here too, so it is not compared and not logged.
+        No route stops. One line for each such sender names its routes, in the order of
+        the configuration. A value that is not a sender name counts as no sender here too,
+        so it is not compared and not logged. A route whose settings are no mapping names
+        no sender; this read of all routes does not fail for it.
         """
         routes_of_sender: Dict[str, List[str]] = {}
         for name, sub_cfg in routes.items():
-            sender = sub_cfg.get(ROUTE_SENDER_KEY)
+            sender = sub_cfg.get(ROUTE_SENDER_KEY) if isinstance(sub_cfg, dict) else None
             if is_sender_name(sender):
                 routes_of_sender.setdefault(sender, []).append(name)
         for sender, names in routes_of_sender.items():
