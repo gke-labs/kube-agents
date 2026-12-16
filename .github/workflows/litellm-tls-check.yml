@@ -10,7 +10,8 @@ name: LiteLLM TLS Check
 # On a GitHub-hosted runner, because it needs a Docker daemon, which the
 # self-hosted pool does not have (.agents/rules/github_actions.md). The image
 # is on ghcr.io, not Docker Hub, so the mirror rule does not apply. No
-# credential, and no network past the image pull and the PyYAML install.
+# credential, and no network past the image pull and the Helm and PyYAML
+# downloads.
 #
 # Not a required check, so the `paths:` filters on the triggers decide whether
 # it runs: the gateway template, the helpers and values it renders from

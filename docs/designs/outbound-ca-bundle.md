@@ -161,7 +161,9 @@ Other options considered and not chosen:
 - A LiteLLM endpoint with both bundles: the endpoint bundle replaces the public CAs for its
   entries and the chart sets no process-wide TLS variable beside it today. The build decides what
   an endpoint that names its own CA and is reached through the proxy trusts. The site page and
-  the chart test that state today's rule are updated in the same change.
+  the chart test that state today's rule are updated in the same change. Decided in #8637: the
+  endpoint bundle keeps `ssl_verify` on its entries and is also appended to the gateway's combined
+  file after the proxy's, because LiteLLM's Gemini-native routes read only the process-wide file.
 - The volume name: `outbound-ca` is not reserved against volumes an install adds itself. The build
   decides whether it joins the reserved names.
 - The CRD guard: `helm upgrade` does not update CRDs, so the chart's existing guard must fail the

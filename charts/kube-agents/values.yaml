@@ -672,8 +672,10 @@ litellm:
     # them, because a NetworkPolicy cannot name a DNS name.
     egressCIDRs: []
     # Optional Secret holding a CA bundle (PEM) that signs the server's TLS
-    # certificate. Trusted for this endpoint only; every other upstream keeps
-    # the public roots.
+    # certificate. Set as ssl_verify on this provider's entries and appended to
+    # the gateway's combined trust file beside the public roots, so every
+    # upstream the gateway calls trusts it (#8637). Restart the gateway after
+    # changing the Secret.
     caBundleSecretRef:
       name: ""
       key: "ca.crt"

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import pathlib
 import shutil
+import socket
 import ssl
 import sys
 import tempfile
@@ -111,6 +112,18 @@ class CertificatesTest(unittest.TestCase):
                 urllib.request.urlopen(url, context=ssl.create_default_context(), timeout=10)
             self.assertIsInstance(caught.exception.reason, ssl.SSLCertVerificationError)
 
+    def test_a_client_that_never_says_hello_does_not_stall_the_server(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            certs = check.make_certificates(pathlib.Path(tmp))
+            server = fake_openai.FakeServer("127.0.0.1", 0, str(certs["server.crt"]), str(certs["server.key"])).start()
+            self.addCleanup(server.stop)
+            silent = socket.create_connection(("127.0.0.1", server.port))
+            self.addCleanup(silent.close)
+            context = ssl.create_default_context(cafile=str(certs["ca.crt"]))
+            url = f"https://127.0.0.1:{server.port}/v1/models"
+            with urllib.request.urlopen(url, context=context, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+
 
 class GeminiPartsTest(unittest.TestCase):
     def test_streamed_and_whole_answers(self) -> None:
@@ -120,6 +133,13 @@ class GeminiPartsTest(unittest.TestCase):
         whole = {"candidates": [{"content": {"parts": [{"text": "pong"}]}}]}
         self.assertEqual(check.gemini_parts(json.dumps(whole), streamed=False), [{"text": "pong"}])
         self.assertEqual(check.gemini_parts(json.dumps([whole, whole]), streamed=False), [{"text": "pong"}] * 2)
+
+    def test_errors_and_unparsed_lines_are_problems_not_tracebacks(self) -> None:
+        text = 'data: {"error": {"code": 500}}\n\ndata: not json\n\ndata: {"candidates": []}\n\n'
+        self.assertEqual(check.gemini_parts(text, streamed=True), [])
+        problems = check.gemini_problems(text, streamed=True)
+        self.assertEqual(len(problems), 2)
+        self.assertEqual(check.gemini_problems("<html>", streamed=False), [{"unparsed": "<html>"}])
 
 
 class EnvArgsTest(unittest.TestCase):
@@ -137,6 +157,11 @@ class EnvArgsTest(unittest.TestCase):
         args = check.env_args(self.CONTAINER, "sk-run", drop=("SSL_CERT_FILE",))
         pairs = [args[i + 1] for i in range(0, len(args), 2)]
         self.assertEqual(pairs, ["HOME=/tmp", "LITELLM_MASTER_KEY=sk-run", "HOSTED_VLLM_API_KEY=fake-upstream-key"])
+
+    def test_an_unhandled_source_stops_the_check(self) -> None:
+        container = {"env": [{"name": "X", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}]}
+        with self.assertRaises(SystemExit):
+            check.env_args(container, "sk-run")
 
     def test_a_required_secret_without_a_value_stops_the_check(self) -> None:
         container = {"env": [{"name": "X", "valueFrom": {"secretKeyRef": {"name": "n", "key": "k"}}}]}
@@ -185,6 +210,7 @@ class RenderedPodTest(unittest.TestCase):
             self.assertEqual(args[-len(gateway["args"]) - 1:], [gateway["image"], *gateway["args"]])
             self.assertIn(f"{files.dirs['config-volume'] / 'config.yaml'}:/app/config.yaml:rw", args)
             self.assertEqual(check.gateway_port(gateway), 8080)
+            self.assertEqual(check.readiness_path(gateway), gateway["readinessProbe"]["httpGet"]["path"])
 
     def test_the_control_run_drops_exactly_the_trust_file_variables(self) -> None:
         gateway = self.pod["containers"][0]

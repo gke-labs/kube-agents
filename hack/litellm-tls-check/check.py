@@ -228,7 +228,7 @@ def env_args(container: dict, master_key: str, drop: tuple[str, ...] = ()) -> li
             else:
                 raise SystemExit(f"env {name}: no value for required Secret key {ref.get('name')}/{ref.get('key')}")
         else:
-            continue
+            raise SystemExit(f"env {name}: source {sorted(entry.get('valueFrom') or {})} is not handled")
         args += ["-e", f"{name}={value}"]
     return args
 
@@ -275,40 +275,70 @@ def post(url: str, body: dict, key: str) -> tuple[int, str]:
         return 0, str(error)
 
 
-def wait_ready(base: str, name: str) -> None:
+def readiness_path(container: dict) -> str:
+    """The path the rendered readinessProbe asks, so the check waits as the kubelet would."""
+    probe = (container.get("readinessProbe") or {}).get("httpGet") or {}
+    return probe.get("path") or "/health/readiness"
+
+
+def wait_ready(base: str, path: str, name: str) -> None:
     deadline = time.monotonic() + READY_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
+        # Running first: with host networking, an answer from a gateway this
+        # container failed to replace must not count as this one's.
+        state = run(["docker", "inspect", "-f", "{{.State.Running}}", name])
+        if state.stdout.strip() != "true":
+            break
         try:
-            with urllib.request.urlopen(f"{base}/health/liveliness", timeout=5) as response:
+            with urllib.request.urlopen(f"{base}{path}", timeout=5) as response:
                 if response.status == 200:
                     return
         except (urllib.error.URLError, TimeoutError, ConnectionError):
             pass
-        state = run(["docker", "inspect", "-f", "{{.State.Running}}", name])
-        if state.stdout.strip() == "false":
-            break
         time.sleep(2)
     logs = run(["docker", "logs", "--tail", "80", name])
     raise SystemExit(f"gateway {name} never became ready:\n{logs.stdout}{logs.stderr}")
 
 
-def gemini_parts(text: str, streamed: bool) -> list[dict]:
-    """Every content part in a generateContent answer, streamed (SSE) or not."""
-    objects: list[dict] = []
+def gemini_objects(text: str, streamed: bool) -> list[dict]:
+    """The JSON objects of a generateContent answer, streamed (SSE) or not.
+
+    A line or body that is not JSON becomes ``{"unparsed": <text>}``, so the
+    caller records a failure instead of the check stopping on a traceback.
+    """
+    payloads: list[str] = []
     if streamed:
         for line in text.splitlines():
             if line.startswith("data:"):
                 payload = line[len("data:"):].strip()
                 if payload and payload != "[DONE]":
-                    objects.append(json.loads(payload))
+                    payloads.append(payload)
     else:
-        loaded = json.loads(text)
-        objects = loaded if isinstance(loaded, list) else [loaded]
+        payloads.append(text)
+    objects: list[dict] = []
+    for payload in payloads:
+        try:
+            loaded = json.loads(payload)
+        except ValueError:
+            objects.append({"unparsed": payload[:200]})
+            continue
+        for item in loaded if isinstance(loaded, list) else [loaded]:
+            objects.append(item if isinstance(item, dict) else {"unparsed": str(item)[:200]})
+    return objects
+
+
+def gemini_parts(text: str, streamed: bool) -> list[dict]:
+    """Every content part in a generateContent answer, streamed (SSE) or not."""
     parts: list[dict] = []
-    for obj in objects:
+    for obj in gemini_objects(text, streamed):
         for candidate in obj.get("candidates") or []:
             parts.extend((candidate.get("content") or {}).get("parts") or [])
     return parts
+
+
+def gemini_problems(text: str, streamed: bool) -> list[dict]:
+    """Objects in the answer that carry an error or did not parse."""
+    return [obj for obj in gemini_objects(text, streamed) if "error" in obj or "unparsed" in obj]
 
 
 def gemini_body(scenario: str, tools: bool) -> dict:
@@ -345,7 +375,10 @@ def check_gateway(base: str, key: str, server: fake_openai.FakeServer, expect_ge
     )
     answer = ""
     if status == 200:
-        answer = (json.loads(text)["choices"][0]["message"].get("content") or "")
+        try:
+            answer = json.loads(text)["choices"][0]["message"].get("content") or ""
+        except (ValueError, KeyError, IndexError, TypeError):
+            answer = ""
     record("chat route reaches the server (ssl_verify)", status == 200 and fake_openai.TEXT_ANSWER in answer,
            f"status {status}, server saw {len(server.seen())} request(s)")
 
@@ -354,6 +387,7 @@ def check_gateway(base: str, key: str, server: fake_openai.FakeServer, expect_ge
     status, text = post(f"{base}/v1beta/models/{MODEL_ALIAS}:generateContent", gemini_body("text", tools=False), key)
     reached = len(server.seen())
     texts = [part.get("text", "") for part in gemini_parts(text, streamed=False)] if status == 200 else []
+    texts = [t for t in texts if isinstance(t, str)]
     answered = status == 200 and any(fake_openai.TEXT_ANSWER in t for t in texts)
     if expect_gemini_tls_failure:
         # The gateway's error names the verification failure; matched on the
@@ -371,18 +405,22 @@ def check_gateway(base: str, key: str, server: fake_openai.FakeServer, expect_ge
     status, text = post(url, gemini_body("tool-ok", tools=True), key)
     calls = [part["functionCall"] for part in gemini_parts(text, streamed=True) if "functionCall" in part] if status == 200 else []
     good = [c for c in calls if c.get("name") == fake_openai.TOOL_NAME and c.get("args") == {"resource": "pods"}]
-    record("streamed tool call with valid arguments arrives as a functionCall", len(good) == 1,
-           f"status {status}, {len(calls)} functionCall part(s), server saw {len(server.seen())} request(s)")
+    problems = gemini_problems(text, streamed=True)
+    record("streamed tool call with valid arguments arrives as a functionCall", len(good) == 1 and not problems,
+           f"status {status}, {len(calls)} functionCall part(s), {len(problems)} error or unparsed object(s), "
+           f"server saw {len(server.seen())} request(s)")
 
     # 4. Known gap: a streamed tool call whose arguments never parse is dropped.
     server.clear()
     status, text = post(url, gemini_body("tool-bad-json", tools=True), key)
     reached = len(server.seen())
     calls = [part["functionCall"] for part in gemini_parts(text, streamed=True) if "functionCall" in part] if status == 200 else []
+    problems = gemini_problems(text, streamed=True)
     record(
         "known gap: streamed tool call with malformed arguments is dropped silently",
-        status == 200 and reached == 1 and not calls,
-        f"status {status}, {len(calls)} functionCall part(s), server saw {reached} request(s); "
+        status == 200 and reached == 1 and not calls and not problems,
+        f"status {status}, {len(calls)} functionCall part(s), {len(problems)} error or unparsed object(s), "
+        f"server saw {reached} request(s); "
         "if a functionCall or an error now arrives, LiteLLM changed: update the README caveat",
     )
     return outcomes
@@ -447,13 +485,16 @@ def main(argv: list[str] | None = None) -> int:
                 name = run_gateway(label, pod, files, master_key, drop)
                 try:
                     base = f"http://127.0.0.1:{gateway_port(pod['containers'][0])}"
-                    wait_ready(base, name)
+                    wait_ready(base, readiness_path(pod["containers"][0]), name)
                     results[label] = check_gateway(base, master_key, server, expect_failure)
                     if not all(o.passed for o in results[label]):
                         logs = run(["docker", "logs", "--tail", "60", name])
                         print(f"--- {label} gateway log (tail) ---\n{logs.stdout}{logs.stderr}", flush=True)
                 finally:
-                    run(["docker", "rm", "-f", name])
+                    removed = run(["docker", "rm", "-f", name])
+                    if removed.returncode != 0:
+                        # The next run shares the host's network and port.
+                        raise SystemExit(f"{label}: could not remove {name}: {removed.stderr.strip()}")
         finally:
             server.stop()
 

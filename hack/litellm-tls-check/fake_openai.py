@@ -33,6 +33,7 @@ TOOL_NAME = "kubectl_get"
 TEXT_ANSWER = "pong"
 SCENARIOS = ("text", "tool-ok", "tool-bad-json")
 MARKER_PREFIX = "SCENARIO:"
+HANDSHAKE_TIMEOUT_SECONDS = 10
 # The valid call's arguments, in the two pieces the stream sends.
 GOOD_ARGUMENT_CHUNKS = ('{"resource": ', '"pods"}')
 # Never closed: no prefix of this, nor the whole, parses as JSON.
@@ -156,11 +157,29 @@ class FakeServer:
                 self.end_headers()
                 self.wfile.write(data)
 
-        self._httpd = http.server.ThreadingHTTPServer((host, port), Handler)
+        context: ssl.SSLContext | None = None
         if certfile:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(certfile, keyfile)
-            self._httpd.socket = context.wrap_socket(self._httpd.socket, server_side=True)
+
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def finish_request(self, request: Any, client_address: Any) -> None:
+                # The TLS handshake runs here, on the request's own thread and
+                # under a timeout, not in accept(): a client that never sends
+                # a ClientHello cannot stall the server, and a refused one
+                # (the control run) only ends its own thread.
+                if context is not None:
+                    request.settimeout(HANDSHAKE_TIMEOUT_SECONDS)
+                    try:
+                        request = context.wrap_socket(request, server_side=True)
+                    except (ssl.SSLError, OSError):
+                        return
+                    request.settimeout(None)
+                super().finish_request(request, client_address)
+
+        self._httpd = Server((host, port), Handler)
         self.port = self._httpd.server_address[1]
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 

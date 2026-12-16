@@ -629,7 +629,7 @@ variable "openai_compatible_egress_cidrs" {
 }
 
 variable "openai_compatible_ca_secret_name" {
-  description = "Name of the Secret, in the agent's namespace, holding the PEM CA that signed the server's TLS certificate, under the key `ca.crt`. The gateway trusts it for this server only. Empty: the gateway's default CAs. Terraform only names it; create the Secret yourself."
+  description = "Name of the Secret, in the agent's namespace, holding the PEM CA that signed the server's TLS certificate, under the key `ca.crt`. The gateway trusts it beside the public roots, for every upstream it calls. Empty: the gateway's default CAs. Terraform only names it; create the Secret yourself."
   type        = string
   default     = ""
   validation {
