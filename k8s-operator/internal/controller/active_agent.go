@@ -70,13 +70,7 @@ func activeAgent(ctx context.Context, reader client.Reader, namespace string) (*
 // (and by name for an object read without one, as a test's fake can be).
 func isActiveAgent(agent *agentv1alpha1.PlatformAgent, agents []agentv1alpha1.PlatformAgent) bool {
 	active := activeAgentOf(agents)
-	if active == nil {
-		return false
-	}
-	if active.UID != "" && agent.UID != "" {
-		return active.UID == agent.UID
-	}
-	return active.Name == agent.Name && active.Namespace == agent.Namespace
+	return active != nil && sameAgent(active, agent)
 }
 
 // activeAgentKeys is the namespace/name of the active agent of each namespace
@@ -94,4 +88,37 @@ func activeAgentKeys(agents []agentv1alpha1.PlatformAgent) map[types.NamespacedN
 		}
 	}
 	return active
+}
+
+// olderInCluster is olderPlatformAgent across namespaces: the earlier
+// creationTimestamp, then the lower namespace/name. Within one namespace it
+// orders agents as olderPlatformAgent does.
+func olderInCluster(a, b *agentv1alpha1.PlatformAgent) bool {
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	}
+	return platformAgentKey(a) < platformAgentKey(b)
+}
+
+// clusterActiveAgentOf is the oldest of agents, a list across namespaces: the
+// cluster's active agent, which is also the active agent of its own
+// namespace. As in activeAgentOf, a terminating agent counts until it is
+// gone. Nil for an empty list.
+func clusterActiveAgentOf(agents []agentv1alpha1.PlatformAgent) *agentv1alpha1.PlatformAgent {
+	var active *agentv1alpha1.PlatformAgent
+	for i := range agents {
+		if active == nil || olderInCluster(&agents[i], active) {
+			active = &agents[i]
+		}
+	}
+	return active
+}
+
+// sameAgent reports whether a and b are one agent, by UID (and by
+// namespace/name for an object read without one, as a test's fake can be).
+func sameAgent(a, b *agentv1alpha1.PlatformAgent) bool {
+	if a.UID != "" && b.UID != "" {
+		return a.UID == b.UID
+	}
+	return platformAgentKey(a) == platformAgentKey(b)
 }

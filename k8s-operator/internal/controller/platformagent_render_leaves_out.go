@@ -40,8 +40,10 @@ var projectedSecretSourceField = regexp.MustCompile(`^\.projected\.sources\[(\d+
 // The webhook admits an update that leaves the spec unchanged when every
 // refusal is on such an entry (gke-labs/kube-agents#9279): the entry never
 // reaches the Pod, so admitting the update renders nothing a refusal would
-// have kept out. Every other refusal still refuses, and so does any check
-// added later until its entry joins this list.
+// have kept out. It also admits such an update when the refusal is the one
+// for another PlatformAgent in the cluster, which is no entry of this list.
+// Every other refusal still refuses, and so does any check added later until
+// its entry joins this list.
 // TestEveryEntryRenderLeavesOutIsLeftOutOfThePod holds the list to the render.
 func RenderLeavesOut(agent *agentv1alpha1.PlatformAgent, field string) bool {
 	m := renderLeftOutField.FindStringSubmatch(field)

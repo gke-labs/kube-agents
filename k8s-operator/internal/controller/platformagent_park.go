@@ -66,25 +66,36 @@ const (
 )
 
 // parkIfNotActive parks agent when an older PlatformAgent shares its
-// namespace, and reports whether it did. The list is read uncached. A failed
-// list is an error, not a park: no Degraded status, no wind-down, nothing
-// deleted; the guardrails are reconciled first only when the cached list says
-// this agent is the active one, so a parked agent's guardrail pass, which can
-// write names the active agent also renders, never runs on a guess.
+// namespace, or, failing that, when an older one exists anywhere in the
+// cluster (parkInCluster), and reports whether it did. The list is read
+// uncached, across the cluster. A failed list is an error, not a park: no
+// Degraded status, no wind-down, nothing deleted; the guardrails are
+// reconciled first only when the cached list says this agent is the active
+// one of its namespace, so a parked agent's guardrail pass, which can write
+// names the active agent also renders, never runs on a guess.
 func (r *PlatformAgentReconciler) parkIfNotActive(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, ctrl.Result, error) {
-	var agents agentv1alpha1.PlatformAgentList
-	if err := r.a2aReader().List(ctx, &agents, client.InNamespace(agent.Namespace)); err != nil {
+	var all agentv1alpha1.PlatformAgentList
+	if err := r.a2aReader().List(ctx, &all); err != nil {
 		var cached agentv1alpha1.PlatformAgentList
 		if cerr := r.List(ctx, &cached, client.InNamespace(agent.Namespace)); cerr == nil && isActiveAgent(agent, cached.Items) {
 			if gerr := r.reconcileAgentNetworkGuardrails(ctx, agent); gerr != nil {
 				logf.FromContext(ctx).Error(gerr, "could not reconcile the network guardrails after a failed PlatformAgent list")
 			}
 		}
-		return true, ctrl.Result{}, fmt.Errorf("list the PlatformAgents in namespace %s to find the active one: %w", agent.Namespace, err)
+		return true, ctrl.Result{}, fmt.Errorf("list the cluster's PlatformAgents to find the active one: %w", err)
+	}
+	var agents agentv1alpha1.PlatformAgentList
+	for i := range all.Items {
+		if all.Items[i].Namespace == agent.Namespace {
+			agents.Items = append(agents.Items, all.Items[i])
+		}
 	}
 	if isActiveAgent(agent, agents.Items) {
-		r.forgetParked(agent.UID)
 		r.removeStaleProfileFences(ctx, agent, agents.Items)
+		if active := clusterActiveAgentOf(all.Items); active != nil && !sameAgent(active, agent) {
+			return r.parkInCluster(ctx, agent, active)
+		}
+		r.forgetParked(agent.UID)
 		return false, ctrl.Result{}, nil
 	}
 	active := activeAgentOf(agents.Items)

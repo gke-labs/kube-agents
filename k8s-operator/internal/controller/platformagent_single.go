@@ -35,15 +35,16 @@ import (
 
 // singlePlatformAgentConditionType is the PlatformAgent condition that names
 // the cluster's other PlatformAgents. One PlatformAgent per cluster is
-// supported. The condition reports others and changes nothing else: every
-// agent goes on reconciling, and neither Ready nor Degraded follows it.
+// supported. The condition reports; the park is Ready's
+// (platformagent_park.go, platformagent_park_cluster.go), and neither Ready
+// nor Degraded follows the condition.
 //
-// It is True, reason Single, when no other agent that isn't being deleted
-// exists, and False, reason OtherPlatformAgents, naming them, when any does.
-// It also names the oldest (oldestPlatformAgent), which a later release
-// keeps reconciling while it parks the rest. A newer agent in the same
-// namespace as an older one is already parked (platformagent_park.go), and
-// its pass still sets this condition. Both status writers set it from what
+// It is True, reason Single, when no other agent exists, leaving out any
+// being deleted that isn't the oldest, and False, reason OtherPlatformAgents,
+// naming them, when any does.
+// It also names the oldest (clusterActiveAgentOf), the cluster's active
+// agent; every other one is parked, and a parked agent's pass still sets this
+// condition. Both status writers set it from what
 // the pass read (withPlatformAgentPeers), and a pass that could not list the
 // agents leaves it as it stands.
 const singlePlatformAgentConditionType = "SinglePlatformAgent"
@@ -63,11 +64,14 @@ const (
 // platformAgentPeers is what one pass read of the cluster's PlatformAgents,
 // for the SinglePlatformAgent condition.
 type platformAgentPeers struct {
-	// others are the other agents not being deleted, as namespace/name,
-	// sorted.
+	// others are the other agents not being deleted, and the oldest if it is
+	// another being deleted, as namespace/name, sorted.
 	others []string
-	// oldest is the agent a later release keeps, as namespace/name.
+	// oldest is the cluster's active agent, as namespace/name.
 	oldest string
+	// oldestDeleting says the oldest is being deleted: it stays the active
+	// agent until it is gone.
+	oldestDeleting bool
 	// self says the oldest is the agent being reconciled.
 	self bool
 }
@@ -75,24 +79,6 @@ type platformAgentPeers struct {
 // platformAgentKey is an agent's namespace/name.
 func platformAgentKey(a *agentv1alpha1.PlatformAgent) string {
 	return a.Namespace + "/" + a.Name
-}
-
-// oldestPlatformAgent is the agent a later release keeps: the earliest
-// created among those not being deleted, ties broken by namespace/name. Nil
-// when every agent is being deleted.
-func oldestPlatformAgent(agents []agentv1alpha1.PlatformAgent) *agentv1alpha1.PlatformAgent {
-	var oldest *agentv1alpha1.PlatformAgent
-	for i := range agents {
-		a := &agents[i]
-		if a.DeletionTimestamp != nil {
-			continue
-		}
-		if oldest == nil || a.CreationTimestamp.Before(&oldest.CreationTimestamp) ||
-			(a.CreationTimestamp.Equal(&oldest.CreationTimestamp) && platformAgentKey(a) < platformAgentKey(oldest)) {
-			oldest = a
-		}
-	}
-	return oldest
 }
 
 // platformAgentPeersOf is agent's peers among agents, the cluster's
@@ -112,8 +98,14 @@ func platformAgentPeersOf(agent *agentv1alpha1.PlatformAgent, agents []agentv1al
 	}
 	all = append(all, *agent)
 	slices.Sort(p.others)
-	if o := oldestPlatformAgent(all); o != nil {
-		p.oldest, p.self = platformAgentKey(o), platformAgentKey(o) == self
+	if o := clusterActiveAgentOf(all); o != nil {
+		p.oldest, p.oldestDeleting, p.self = platformAgentKey(o), o.DeletionTimestamp != nil, platformAgentKey(o) == self
+		// An older agent being deleted stays the active one until it is
+		// gone, so it still counts as another.
+		if p.oldestDeleting && !p.self {
+			p.others = append(p.others, p.oldest)
+			slices.Sort(p.others)
+		}
 	}
 	return p
 }
@@ -130,14 +122,16 @@ func singlePlatformAgentCondition(p platformAgentPeers) (metav1.ConditionStatus,
 		names = names[:singlePlatformAgentNamesMax]
 	}
 	which := ""
+	if p.oldestDeleting {
+		which = ", being deleted"
+	}
 	if p.self {
-		which = ", this one"
+		which += ", this one"
 	}
 	return metav1.ConditionFalse, singlePlatformAgentReasonOthers, fmt.Sprintf(
 		"The cluster has %d other PlatformAgent(s): %s%s. Only one PlatformAgent per cluster is supported. "+
-			"The oldest, which a later release keeps, is %s%s. A newer PlatformAgent in the same namespace as an older one is already parked "+
-			"(Ready reason AnotherPlatformAgentInNamespace). A later release will park every PlatformAgent but the oldest.",
-		len(p.others), strings.Join(names, ", "), more, p.oldest, which)
+			"The oldest, the active agent, is %s%s. Every other PlatformAgent is parked: Ready reason %s beside an older one in its namespace, %s otherwise.",
+		len(p.others), strings.Join(names, ", "), more, p.oldest, which, reasonAnotherPlatformAgent, reasonAnotherPlatformAgentInCluster)
 }
 
 type platformAgentPeersKey struct{}
