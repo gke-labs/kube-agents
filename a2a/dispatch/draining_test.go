@@ -15,6 +15,7 @@ import (
 // grants aren't enforced here; that the draining profile keeps its
 // .supervisor grant is the operator's identity-map test.
 func TestADrainingProfileFinishesWhatItHoldsAndTakesNothingNew(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 3*time.Second)
@@ -47,6 +48,7 @@ func TestADrainingProfileFinishesWhatItHoldsAndTakesNothingNew(t *testing.T) {
 // backlog redelivered) stays queued: the profile is listed so its held
 // tasks' terminals land, not to take new work.
 func TestADrainingProfilesDurableTakesNothingBeforeItIsDropped(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Second)

@@ -4,7 +4,7 @@ A maintainer runbook for the projects this repository's own presubmit leases. No
 
 Prow CI smoke tests lease dedicated GCP sandbox projects from a [Boskos](https://github.com/kubernetes-sigs/boskos) resource pool (`kube-agents-evals-project`) to isolate concurrent evaluation runs.
 
-Every GCP project registered in the Boskos pool must be provisioned with the prerequisites below before its entry lands in the pool roster. That roster is in `gke-internal/test-infra`, not in `oss-test-infra` with the rest of the Prow config — section 8 covers the split, and section 9 covers the one thing that does live in `oss-test-infra`.
+Every GCP project registered in the Boskos pool must be provisioned with the prerequisites below before its entry lands in the pool roster. That roster is in `gke-internal/test-infra`, not in `oss-test-infra` with the rest of the Prow config — section 8 covers the split, and section 9 covers the one thing that does live in `oss-test-infra`. Explanatory notes extracted from the `oss-test-infra` job YAML live in [docs/prow-jobs/README.md](prow-jobs/README.md).
 
 Identifiers this page deliberately does not print — the Prow runner's service account is a named constant in `scripts/provision_ci_pool_project.sh` and `scripts/verify_ci_pool_project.py`; the minter Apps' IDs, installations and key versions are the rows of `hack/eval/minter-apps.txt`, and the ledger-reader Apps' IDs, installations and the Secrets holding their keys are the rows of `hack/eval/ledger-reader-apps.txt`, both of which both scripts read — are named inline below where a step needs one. The scripts are the source; a copy here would be one more place to rotate.
 
@@ -652,7 +652,11 @@ server is, `EVAL_OPENAI_COMPATIBLE_TARGET_PORT` or `EVAL_OPENAI_COMPATIBLE_EGRES
 says which the chart needs, if either. `hack/ci-deploy.sh` refuses a missing base URL and a
 malformed port or CIDR list before the image build, and passes the three to the chart's
 `litellm.openaiCompatible` values. So a switch to this provider takes more than a write to the
-Secret: the job's environment must name the server too.
+Secret: the job's environment must name the server too. The
+[model rotation](eval-gate-roster.md#the-model-rotation) may also set `EVAL_MAX_TOKENS`, the
+output budget the gateway asks the model for on each request that names none; `hack/ci-deploy.sh`
+refuses a value that is not a positive integer of at most seven digits before the image build and
+passes it as `litellm.maxTokens`.
 
 Switching a model is one write to the Secret by a project owner or editor, which GKE's
 audit log records; a job that starts after the write uses it. The pairs that must agree

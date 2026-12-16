@@ -23,10 +23,6 @@ import (
 // succeed and end where the first did: the same config, last sequence and
 // message count. Runs against the real binaries in the bus version workflow.
 func TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid(t *testing.T) {
-	wait := abandonedRestoreWait
-	abandonedRestoreWait = 300 * time.Millisecond
-	t.Cleanup(func() { abandonedRestoreWait = wait })
-
 	const maxAge = 3 * time.Second
 	const seeded = 20
 	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)

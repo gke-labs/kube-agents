@@ -1,9 +1,11 @@
 # Telemetry and Log Shipping for Profile Pods
 
-> **STATUS: draft for a decision.** Five parts here ship: the adapter's per-tool line, with the
+> **STATUS: draft for a decision.** Six parts here ship: the adapter's per-tool line, with the
 > task keys and its label ("The activity of a task"), the task keys in the log lines of the
 > adapter, the dispatcher and the gateway ("The task keys"), the log read rule of "Who can read
-> these lines", the dispatcher's task counter ("The dispatcher's metrics port"), and the task spans of the gateway and the dispatcher ("Task spans"). This is the telemetry design for the epic
+> these lines", the dispatcher's task counter ("The dispatcher's metrics port"), the task spans of the gateway and the dispatcher ("Task spans"), and the broker's
+> audit record with the task keys on each broker route that the profile role reaches (the row
+> "Credentialed calls"). This is the telemetry design for the epic
 > [#6526](https://github.com/gke-labs/kube-agents/issues/6526), for its group
 > [#6674](https://github.com/gke-labs/kube-agents/issues/6674). Each network rule, port and record
 > below needs the decision of the security approver before any code, and the approver confirms
@@ -18,7 +20,9 @@ has one row for each signal, says what profile work has today, and proposes the 
 ## What was checked
 
 Checked in the code on `main` at `be60d590d`, by the author and by a second read in a clean
-context: each statement about today's code in this document. Not checked: a running install,
+context: each statement about today's code in this document. The row "Credentialed calls" of
+"What profile work ships today" was checked again, in the code of the change that writes the
+broker's record on those routes. Not checked: a running install,
 apart from the reads of "The open fact"; the code of the `hermes_otel` plugin, which is not in
 this repository; the collector that GKE manages; whether the harness can write to the stderr of
 its container. The rows "Log lines of the worker" and "Log lines of other parts", and what "The
@@ -50,7 +54,7 @@ or a trace.
 | The join key              | Each envelope has a `correlationId`, which the gateway makes once and each hop copies. [`spec-a2a-payloads.md`](spec-a2a-payloads.md) calls it authoritative. The envelope's `traceparent` carries W3C trace context: the gateway sets it on a profile task's submission ("Task spans").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Traces                    | None from the pod (no worker imports the span package); the gateway and the dispatcher export task spans ("Task spans"), and the Claude harness runs with its own telemetry off. The inference gateway has metrics for each model call, and spans only where `litellm.otel` is on (off by default in the chart).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | Metrics                   | None on the pod. The dispatcher's task counter is on its metrics port ("The dispatcher's metrics port"). The schedule controller counts runs and skips for each schedule. The gateway's task counter counts a delegation chain one time, under its root, so a delegated profile task has no count of its own.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Credentialed calls        | The profile role reaches five broker routes. The exec route and the Cloud API relay write an audit record: the tool, a label for the subcommand, the result status and the caller, never the arguments. The version-control route writes a metric and no record. The MCP relay writes two plain lines. The audit-report store writes one plain line. The feedback route also writes this record, but the profile role does not reach that one. The task id and the `jti` of the credential are inside the text of `principal`; the profile shows only through the ServiceAccount name.                                                                                                                                                                                                                                                                                                                                                      |
+| Credentialed calls        | The profile role reaches six broker routes: the exec route, the version-control route, the MCP relay, the audit-report store, the schedule tool's route and the Cloud API relay. Each writes an audit record: the tool, a subcommand label, the status and the caller, never the arguments. On each of the six, the record has keys for the task id, the `jti`, the profile and the tier, and the trigger's name and origin for a task with a trigger. A claims-only credential or no credential gives no such keys. The version-control route also writes a metric, and a line for each task write that succeeds. The feedback route also writes the record; the profile role does not reach it.                                                                                                                                                                                                                                           |
 
 ## What a profile pod can forge
 
@@ -136,6 +140,9 @@ closed or small set of values: profile, tier, kind, the end and the trigger's or
 today, `builtin`, or none). The broker takes each key from the verified task credential, never
 from a value that the pod sends.
 
+The names of the keys in the broker's record are `task` (the task id), `jti` (the id of the task
+credential), `profile`, `tier`, `trigger` (the trigger's name) and `triggerOrigin`.
+
 The task credential carries the task, the profile, the tier and the trigger today, not the
 `correlationId`. So the broker record carries the task id and the `jti`, and a reader joins
 through the mint line of the dispatcher, which has the `jti`. A `correlationId` claim is a change
@@ -150,17 +157,27 @@ line, and `post` is the id of a rated post of the agent, which is no task.
 Not each line carries the `correlationId`. The places in the code that write `task` and no
 `correlationId` are a closed list, by part and by reason. The counts are of `main` at `adbfd8cfc`:
 
-- The adapter, 6 lines and the lines of 2 functions. One line is a confirm that the worker does
+- The adapter, 6 lines and the lines of 4 functions. One line is a confirm that the worker does
   not wait for; it is on the pod's logger, with the id of the confirm. 4 lines of a session pod's
   loop name the task that ended, and the loop has the pod's logger. One line is the failed run of
-  a pod in `main`, which has the pod's logger and the id that the pod started with. The 2
-  functions write on a logger with the task id and no key of an envelope: `loop`, for an offer
-  that the worker declines, and `Run`, for a one-task pod and the first task of a session pod,
-  before the fetch of the envelope.
-- The dispatcher, 11 lines outside a submission, where it has a subject, a payload or a lease key
-  and no envelope: an accept that no live offer waits on, a renewal for a task that is not
-  confirmed to this pod, 4 lines of the lease sweep, and the 5 lines of a renewal for a task that
-  this process does not hold. Each carries the task id, the profile and the tier.
+  a pod in `main`, which has the pod's logger and the id that the pod started with. The 4
+  functions make a logger with the task id and no key of an envelope: `loop`, for an offer that
+  the worker declines; `Run`, for a one-task pod and the first task of a session pod, before the
+  fetch of the envelope; `subjectLog`, for a message that the task watcher of a session pod
+  skips, with the id of the task that the subject names (the line of a submission for another
+  session adds the keys of its envelope); and `startLogger`, for a pod that starts with a task:
+  the lines that `main` writes before `Run`. The count of this part is of `main` at `581568654`
+  and the change that added `subjectLog` and `startLogger`.
+- The dispatcher, 13 lines outside a submission, where it has a subject, a payload, a lease key
+  or a holding, and no envelope: an accept that no live offer waits on, a renewal for a task that
+  is not confirmed to this pod, 4 lines of the lease sweep, the 5 lines of a renewal for a task
+  that this process does not hold, and the 2 lines of a read of the stop stream for a task that
+  this process holds. Each carries the task id, the profile and the tier. The 2 lines of the stop
+  read also carry the `correlationId` that the holding keeps; a new holding has none for the
+  moment between its reservation and the write of its id, and a read in that moment gives lines
+  with none. That read is one for a profile and a task id, and its lines carry the tier of one
+  holding of that id. The count of this part is of `main` at `581568654` and the change that
+  added the 2 lines of the stop read.
 - The gateway, 28 lines. On 5 lines the read or the lookup of the conversation's record failed, or
   the record is retired. 3 lines of the relay hold one inbound event and no record; the
   correlation id of an inbound envelope is the sender's word and is never logged as the task's.
@@ -175,6 +192,18 @@ Not each line carries the `correlationId`. The places in the code that write `ta
 
 The source test of each part (`taskkeys_test.go` in `a2a/worker-adapter`, `a2a/dispatch` and
 `a2a/gateway`) holds these lines as closed lists, and it is the home of the single lines.
+
+A line of the adapter for a dispatch message that it cannot decode or refuses as malformed, and a
+line of the dispatcher for a delivery off a non-submission subject, or for an accept, a renewal or
+a stop record that it cannot parse, is not for a task and has no `task`. The adapter's model
+gateway proxy lives as
+long as the pod. It writes the lines of a model call (the call, a call that failed, an answer
+that sent nothing for too long, and the line of its HTTP library for a read of the answer that
+failed) on the logger of the task that runs when the call starts, in each kind of pod: a pod of
+one task, a session pod with reuse, a warm pod and a profile worker. So these lines carry `task`
+and the `correlationId`, also when the call ends after its task. A model call that starts while
+no task runs is not for a task and has no `task`. The proxy's stop line and the lines of its HTTP
+server, which holds no call of a task, are lines of the pod and have no `task`.
 
 The write-permit design ([`unattended-write-permit.md`](unattended-write-permit.md)) has a row for
 the broker's line of an admitted unattended write. That line and the record of this document must

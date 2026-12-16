@@ -414,3 +414,19 @@ func TestTheExternalMCPVolumePrefixIsReserved(t *testing.T) {
 		t.Error("EXTERNAL_MCP_SERVERS_CONFIG is not a reserved variable name")
 	}
 }
+
+// ExternalMCPServerNames gives each code entry once, in order. The operator
+// gives these names to a profile worker, which leaves such a server out of a
+// persona.
+func TestExternalMCPServerNamesAreTheCodeEntriesInOrder(t *testing.T) {
+	if got, want := ExternalMCPServerNames(), []string{ExternalMCPServerDatadog}; !slices.Equal(got, want) {
+		t.Errorf("ExternalMCPServerNames() = %v, want %v", got, want)
+	}
+	// With a second entry the names are in order, whatever the map gives.
+	const first = "a-server"
+	externalMCPServerSites[first] = nil
+	t.Cleanup(func() { delete(externalMCPServerSites, first) })
+	if got, want := ExternalMCPServerNames(), []string{first, ExternalMCPServerDatadog}; !slices.Equal(got, want) {
+		t.Errorf("with a second entry ExternalMCPServerNames() = %v, want %v", got, want)
+	}
+}

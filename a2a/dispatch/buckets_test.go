@@ -17,6 +17,7 @@ import (
 // the way the callout grants each bucket from the map it holds when that
 // bucket connects.
 func TestBucketedAnAddedProfileReconnectsOnlyItsBucket(t *testing.T) {
+	t.Parallel()
 	if lib.DispatcherBucket("tse") == lib.DispatcherBucket("tse2") {
 		t.Fatal("the test needs tse and tse2 in different buckets")
 	}
@@ -74,6 +75,7 @@ func TestBucketedAnAddedProfileReconnectsOnlyItsBucket(t *testing.T) {
 // callout's real-server tests show the refusal). UseBuckets takes exactly
 // one connected client per bucket.
 func TestBucketedSubjectsGoOverTheBucketNotTheControlConnection(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, dispatcherUsers(), "tse2-0")
 	b.ensure("tse2", 2, 0, "read")
 	var control grantSwitch

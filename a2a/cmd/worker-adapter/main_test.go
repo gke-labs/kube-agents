@@ -464,6 +464,28 @@ func TestResetPathsTakeOnlyAbsoluteDirectories(t *testing.T) {
 	}
 }
 
+// The servers that are off come from the operator as one comma-separated
+// entry; an empty entry names no server.
+func TestTheServersOffAreTheNamesOfTheOperatorsEntry(t *testing.T) {
+	got := mcpServersOff("datadog, ,other,")
+	want := []string{"datadog", "other"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("mcpServersOff = %q, want %q", got, want)
+	}
+	if got := mcpServersOff(""); len(got) != 0 {
+		t.Errorf("mcpServersOff(\"\") = %q, want none", got)
+	}
+	// run builds the profile worker's configuration in place, so no test
+	// calls it; its source must give the worker the operator's entry.
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "MCPServersOff: mcpServersOff(os.Getenv(lib.EnvProfileMCPServersOff)),") {
+		t.Error("run does not give the profile worker lib.EnvProfileMCPServersOff")
+	}
+}
+
 // TestSessionWriteRefusalDir: only a session pod with the cluster view keeps a
 // per-turn write-refusal record, under its workdir.
 func TestSessionWriteRefusalDir(t *testing.T) {
