@@ -604,7 +604,9 @@ backup can end, as the lane's identity with no lease: `scripts/eval_dashboard/pu
 writes the Validated Capabilities list for the release the lane graded last into its artifacts
 (`logs/ci-kube-agents-validated-capabilities-publish/<build>/artifacts/validated-capabilities.json` in the same bucket).
 Each release's packaging carries the newest passed build's list into its assets
-(`publish_validated_list.py carry`). It is red, and writes nothing, when a lane build of that release began
+(`publish_validated_list.py carry`). It is red, and writes nothing, until every lane job's newest build
+that names a release names that one (the error names each job behind and the release it names, or none:
+wait for its build or Rerun it), when a lane build of that release began
 grading and did not finish (including one still running), a read failed, or a validated case id is one
 the carry would refuse (outside `[a-z0-9][a-z0-9-]*`); a Rerun after the build ends publishes, and a bad
 case id keeps it red until the lane grades a release in which the case is renamed. It fetches the tags first, so a release cut on a release line resolves. Until it runs green, releases carry the last list published. CI health watches it

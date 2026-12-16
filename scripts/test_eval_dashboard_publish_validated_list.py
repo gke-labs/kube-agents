@@ -29,6 +29,9 @@ from test_eval_dashboard_validated_capabilities_list import (
 RELEASE = "0.10.0"
 # Older than RELEASE by version, newer as a string: the release published is chosen by version.
 OLDER_RELEASE = "0.9.0"
+# A release the lane is moving onto and the one it leaves, as a Rerun across a cut leaves them.
+NEWER_GA = "0.48.0"
+OLDER_GA = "0.47.0"
 
 
 class FakeGit:
@@ -88,6 +91,7 @@ class PublishTest(unittest.TestCase):
 
     def test_the_commit_time_is_read_from_the_checkout_named(self):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        self.bucket.add(OTHER_JOB, 22, RELEASE)
         self.assertEqual(self.publish(), 0)
         self.assertEqual(len(self.git.calls), 1)
         self.assertEqual(self.git.calls[0][:3], ["git", "-C", str(self.repo)])
@@ -97,20 +101,57 @@ class PublishTest(unittest.TestCase):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(5)})
         # Started before the commit existed: fetch stops here, so its five passes do not reach the bar.
         self.bucket.add(JOB, 11, RELEASE, {"a": passes(5)}, started=LAST_WEEK)
+        self.bucket.add(OTHER_JOB, 22, RELEASE)
         self.assertEqual(self.publish(), 0)
         self.assertEqual(json.loads(self.out.read_text())["cases"], [])
 
-    def test_the_newer_release_by_version_is_published_while_a_job_is_still_on_the_older(self):
-        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
-        self.bucket.add(OTHER_JOB, 22, OLDER_RELEASE, {"b": passes(10)})
+    def test_a_release_graded_by_one_of_six_jobs_writes_nothing_and_the_last_list_stays_the_carried_one(self):
+        jobs = tuple(f"ci-kube-agents-validated-capabilities-{n}" for n in range(1, 7))
+        self.bucket.add(jobs[0], 12, NEWER_GA, {"a": passes(10)})
+        for n, job in enumerate(jobs[1:], start=2):
+            self.bucket.add(job, n * 10, OLDER_GA, {"b": passes(10)})
+        with mock.patch.object(vcl, "LANE_JOBS", jobs):
+            self.assertEqual(self.publish(), 1)
+        self.assertNothingWritten()
+        message = self.stderr.getvalue()
+        for job in jobs[1:]:
+            self.assertIn(f"{job} (names {OLDER_GA})", message)
+        self.assertNotIn(f"{jobs[0]} (", message)
+        # Prow records the refused build as failed with no list, so the next release carries the last one that passed.
+        published = FakePublishBucket()
+        published.add(5, {**PUBLISHED, "release": OLDER_GA, "graded_release": OLDER_GA})
+        published.add(6, None, result="FAILURE")
+        carried = self.out.parent / "carried.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = pvl.main(["carry", "--release", "0.49.0", "--commit", CUT_COMMIT, "--out", str(carried)], runner=published)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(carried.read_text())["graded_release"], OLDER_GA)
+
+    def test_every_job_on_the_release_with_nothing_validated_publishes_an_empty_list(self):
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(5)})
+        self.bucket.add(OTHER_JOB, 22, RELEASE, {"b": passes(3) + fails(7)})
         self.assertEqual(self.publish(), 0)
-        doc = json.loads(self.out.read_text())
-        self.assertEqual((doc["release"], doc["graded_release"], doc["cases"]), (RELEASE, RELEASE, ["a"]))
+        self.assertEqual(json.loads(self.out.read_text())["cases"], [])
+
+    def test_a_job_still_on_the_older_release_mid_rerun_writes_nothing(self):
+        self.bucket.add(JOB, 12, NEWER_GA, {"a": passes(10)})
+        self.bucket.add(OTHER_JOB, 23, OLDER_GA, {"b": passes(10)})
+        self.assertEqual(self.publish(), 1)
+        self.assertNothingWritten()
+        self.assertIn(f"{OTHER_JOB} (names {OLDER_GA})", self.stderr.getvalue())
+
+    def test_a_job_with_no_build_naming_a_release_writes_nothing(self):
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        self.bucket.add(OTHER_JOB, 22, None, verdict=None)
+        self.assertEqual(self.publish(), 1)
+        self.assertNothingWritten()
+        self.assertIn(f"{OTHER_JOB} (names none)", self.stderr.getvalue())
 
     def test_the_release_is_chosen_by_the_lanes_shared_reader(self):
         # The dashboard and this list must name the same release: publish picks it through
         # validated_capabilities.newest_graded_release, never an ordering of its own.
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        self.bucket.add(OTHER_JOB, 22, RELEASE)
         with mock.patch.object(pvl.vc, "newest_graded_release", wraps=pvl.vc.newest_graded_release) as chosen:
             self.assertEqual(self.publish(), 0)
         chosen.assert_called_once()
@@ -135,11 +176,15 @@ class PublishTest(unittest.TestCase):
         self.assertNothingWritten()
 
     def test_a_commit_that_is_not_a_full_commit_id_is_not_passed_to_git(self):
+        # Both jobs graded RELEASE, so it is the commit check that refuses.
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        self.bucket.add(OTHER_JOB, 22, RELEASE)
         for commit in ("--output=/tmp/x", COMMIT[:7], ""):
             with self.subTest(commit=commit):
                 with mock.patch.object(pvl.vc, "newest_graded_release", return_value=(RELEASE, commit)):
                     self.assertEqual(self.publish(), 1)
                 self.assertNothingWritten()
+                self.assertIn("names no full commit id", self.stderr.getvalue())
         self.assertEqual(self.git.calls, [])
 
     def test_a_failed_copy_writes_nothing(self):
@@ -152,6 +197,7 @@ class PublishTest(unittest.TestCase):
     def test_a_validated_case_id_a_carry_would_refuse_writes_nothing(self):
         # Every release's packaging would refuse the list, so the publish job goes red instead.
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10), "Bad_Case": passes(10)})
+        self.bucket.add(OTHER_JOB, 22, RELEASE)
         self.assertEqual(self.publish(), 1)
         self.assertNothingWritten()
         self.assertIn("Bad_Case", self.stderr.getvalue())

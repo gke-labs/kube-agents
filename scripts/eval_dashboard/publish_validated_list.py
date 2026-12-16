@@ -6,9 +6,11 @@
         the lane jobs' newest builds name, copies every lane build of that release
         (validated_capabilities_list fetch, from the release's commit time), and writes the list for
         it (validated_capabilities_list write) to PATH, the job's artifacts directory. It writes
-        nothing, and exits 1, on everything fetch or write refuses: a lane build of the release that
-        began grading and did not finish, a failed read, a malformed release or commit; and on a
-        validated case id the carry would refuse. A rerun after the build ends publishes then.
+        nothing, and exits 1, until every lane job's newest build that names a release names that
+        one, since a job yet to grade it would drop its cases from the list; on everything fetch or
+        write refuses: a lane build of the release that began grading and did not finish, a failed
+        read, a malformed release or commit; and on a validated case id the carry would refuse. A
+        rerun after the build ends publishes then.
 
     carry --release R --commit C --out PATH
         The release-publish workflow runs this before it signs a release's assets. A release's signed
@@ -60,6 +62,7 @@ def publish(out: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT, runner=subpr
     """Write the list for the newest graded release to `out`; returns the exit code."""
     try:
         release, commit = vc.newest_graded_release(runner=runner)
+        _require_every_job_graded(release, vc.releases_by_job(runner=runner))
         # The commit comes from the lane's bucket; checked before git reads it as an argument.
         if not vcl.FULL_COMMIT_RE.fullmatch(commit):
             raise vcl.FetchError(f"the lane's release {release} names no full commit id: {commit!r}")
@@ -85,6 +88,17 @@ def publish(out: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT, runner=subpr
         print(f"error: {exc}; nothing written", file=sys.stderr)
         return 1
     return 0
+
+
+def _require_every_job_graded(release: str, named: dict[str, tuple[str, str] | None]) -> None:
+    """FetchError unless every lane job's newest release-bearing build names `release`.
+
+    A job yet to grade it holds none of its runs, so no case it runs could reach the bar: the list
+    would be short, or empty, while it looks complete.
+    """
+    behind = [f"{job} (names {found[0] if found else 'none'})" for job, found in named.items() if not found or found[0] != release]
+    if behind:
+        raise vcl.FetchError(f"release {release} is not graded by every lane job yet; wait for or Rerun: {', '.join(behind)}")
 
 
 def _release_order(release: str) -> tuple[int, int, int, int, int]:
