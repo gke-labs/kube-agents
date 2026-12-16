@@ -461,6 +461,7 @@ var a2aIdentityMapSchemaKeys = map[string][]string{
 	"8": {"account", "denyPublish", "denySubscribe", "draining", "grants", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
 	"9": {"account", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
 	"10": {"account", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"11": {"account", "audience", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
 }
 
 // The schema constant is the newest version the table records, and each
@@ -532,6 +533,8 @@ func a2aJSONKeys(v any, into map[string]bool) {
 // read it.
 func TestTheIdentityMapShapeMatchesTheSchemaTheCalloutPodTemplatePins(t *testing.T) {
 	agent := a2aTestAgent()
+	// With the watchers' submit on, for the audience-keyed entry.
+	withTriageWatcherSubmit(agent, true)
 	// With a three-to-one run in its pin phase, so the per-run principal and
 	// its notAfter are rendered too; the run does not freeze, so the profile
 	// below is still in the map.

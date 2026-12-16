@@ -4078,6 +4078,11 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	volumes = append(volumes, buildAgentAPIAuthVolumes(agent)...)
 	volumes = append(volumes, buildAgentCredentialProxyTokenVolume())
 	volumes = append(volumes, buildWatcherTokenVolume())
+	if triageWatcherSubmitEnabled(agent) {
+		// The watchers' bus token, for agent-api-auth alone
+		// (platformagent_triage_watchers.go).
+		volumes = append(volumes, buildTriageWatchersBusTokenVolume())
+	}
 	if a2aHomeChannelProjected(agent) {
 		// The home-channel projection (platformagent_home_channel_record.go):
 		// Optional and out of the pod-template hashes, so its content rolls
@@ -4923,6 +4928,13 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 		)
 	}
 	envVars = append(envVars, corev1.EnvVar{Name: "CREDENTIAL_PROXY_ROLE", Value: "api-proxy"})
+	// The watchers' own trigger principal, only with
+	// spec.harness.tuning.triage.watcherSubmit on: the switch, the bus, its
+	// CA and the path of the token below. Appended after
+	// mergeCredentialProxyEnv like the watcher variables above, and every
+	// name is reserved there or in SensitiveEnvVars, so a CR entry can't sit
+	// beside one.
+	envVars = append(envVars, triageWatchersAgentAPIAuthEnv(agent)...)
 	// The plain hardened context, with no UID of its own. The credential runtime
 	// used to sit in this Pod under a second uid, so that the shell could not
 	// read its memory or its files; neither is here any more — the shell is in
@@ -4970,7 +4982,11 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 		// through EVENT_WATCHER_MEMORY_LIMIT_BYTES below and sets GOMEMLIMIT to
 		// half of it, so a raised limit raises the soft limit with no other change.
 		Resources: resolveAgentAPIAuthResources(agent.Spec.Deployment, renderedSizingTier(agent)),
-		VolumeMounts: []corev1.VolumeMount{
+		// The watchers' bus token and the bus CA come last, and only with
+		// spec.harness.tuning.triage.watcherSubmit on: the token here and in
+		// no other container of this Pod, since it is what the callout maps
+		// to triage-watchers (triageWatchersAgentAPIAuthMounts).
+		VolumeMounts: append([]corev1.VolumeMount{
 			// No policy mount: the executor it configures is not built in this
 			// role, and a policy file here would only be misleading.
 			{Name: "credential-proxy-tmp", MountPath: "/tmp"},
@@ -4988,7 +5004,7 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 			// The alert-exclude rules. No subPath: a subPath mount never sees
 			// a change to the ConfigMap.
 			{Name: eventWatcherAlertExcludeVolume, MountPath: eventWatcherAlertExcludeMountPath, ReadOnly: true},
-		},
+		}, triageWatchersAgentAPIAuthMounts(agent)...),
 		SecurityContext: securityContext,
 	}
 }
@@ -5674,6 +5690,10 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		watcherSubscriptionEnvVar,
 		watcherBrokerURLEnvVar,
 		watcherBrokerTokenFileEnvVar,
+		// The watchers' submit switch, rendered on agent-api-auth only with
+		// spec.harness.tuning.triage.watcherSubmit on: one that could set it
+		// would arm the submit path the field leaves off.
+		triageSubmitEnvVar,
 		// The platform Pub/Sub relay's set, by name: it is rendered only
 		// when a plugin configures a Pub/Sub platform, so the managed-names
 		// loop does not protect it on an install without one, and a CR

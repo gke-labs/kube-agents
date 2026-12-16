@@ -48,7 +48,9 @@ const (
 	// token would resolve to; mounted into agent-api-auth alone, it makes
 	// that container a principal apart from its neighbours. Reserved like A2ABusTokenAudience
 	// (BusCredentialRoutes below) so no CR volume projects it into another
-	// container. Nothing projects or maps it yet.
+	// container. The operator projects and maps it only with
+	// spec.harness.tuning.triage.watcherSubmit on, for the triage-watchers
+	// principal.
 	A2AAgentAPIAuthBusTokenAudience = "a2a-bus-agent-api-auth" // #nosec G101 -- Token audience name, not a credential
 
 	// WatcherTokenAudience is the audience the gateway's watchers present to
@@ -1434,6 +1436,35 @@ type TuningSpec struct {
 	// the verdict.
 	// +optional
 	RunClaims *bool `json:"runClaims,omitempty"`
+
+	// Triage holds the switches for how event triage is started.
+	// +optional
+	Triage *TriageTuning `json:"triage,omitempty"`
+}
+
+// TriageTuning carries the event-triage switches on the PlatformAgent.
+type TriageTuning struct {
+	// WatcherSubmit has the k8s-event-watcher and the drift-detector, in the
+	// gateway pod's agent-api-auth container, submit their triage runs to the
+	// A2A gateway's trigger ingress under a bus principal of their own,
+	// triage-watchers. Off when unset or false, which renders the install as
+	// before.
+	//
+	// On, the operator projects a ServiceAccount token for the bus audience
+	// a2a-bus-agent-api-auth into agent-api-auth and no other container, maps
+	// it in the auth callout to triage-watchers (publish on the two watchers'
+	// trigger submit subjects, subscribe on their reply subjects, nothing
+	// else), has the callout accept that audience, admits the event kinds
+	// event-watcher/k8s-event and drift-detector/gitops-drift and thread
+	// delivery from both sources on the gateway, and sets TRIAGE_SUBMIT on
+	// agent-api-auth. A change rolls the gateway pod, the A2A gateway and the
+	// auth callout.
+	//
+	// The auth callout must be at the release that keys its identity map on
+	// audience before this is turned on: an older one refuses the map. Turn
+	// it off before rolling the operator back past that release.
+	// +optional
+	WatcherSubmit *bool `json:"watcherSubmit,omitempty"`
 }
 
 // ProfileTuning carries the AgentProfile knobs on the PlatformAgent.

@@ -3883,7 +3883,7 @@ spec:
   template:
     metadata:
       annotations:
-        a2a.kubeagents.x-k8s.io/identity-map-schema: "10"
+        a2a.kubeagents.x-k8s.io/identity-map-schema: "11"
       labels:
         app: platformagent-a2a-callout
         app.kubernetes.io/instance: kubeagents-system-platformagent

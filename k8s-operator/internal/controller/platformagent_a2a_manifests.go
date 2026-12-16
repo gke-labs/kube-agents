@@ -8339,6 +8339,11 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	if runClaimsDecide(agent).on {
 		env = append(env, corev1.EnvVar{Name: a2aMintRunClaimsEnvVar, Value: "true"})
 	}
+	// The watchers' event kinds and thread sources
+	// (spec.harness.tuning.triage.watcherSubmit), only while the field is
+	// on: absent otherwise, so an install that leaves it off renders the
+	// gateway it had.
+	env = append(env, triageWatchersGatewayEnv(agent)...)
 	// The session pod's RuntimeClass (spec.harness.experimental.shellSandbox.runtimeClassName),
 	// only when set: an install that leaves it out renders the gateway it had,
 	// so an operator upgrade doesn't roll the gateway when no runtime class is

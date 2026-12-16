@@ -5506,6 +5506,34 @@ spec:
                                 || k == 'memory')"
                             - message: sessionResources may not set claims
                               rule: "!has(self.claims) || size(self.claims) == 0"
+                        triage:
+                          description:
+                            Triage holds the switches for how event triage
+                            is started.
+                          properties:
+                            watcherSubmit:
+                              description: |-
+                                WatcherSubmit has the k8s-event-watcher and the drift-detector, in the
+                                gateway pod's agent-api-auth container, submit their triage runs to the
+                                A2A gateway's trigger ingress under a bus principal of their own,
+                                triage-watchers. Off when unset or false, which renders the install as
+                                before.
+
+                                On, the operator projects a ServiceAccount token for the bus audience
+                                a2a-bus-agent-api-auth into agent-api-auth and no other container, maps
+                                it in the auth callout to triage-watchers (publish on the two watchers'
+                                trigger submit subjects, subscribe on their reply subjects, nothing
+                                else), has the callout accept that audience, admits the event kinds
+                                event-watcher/k8s-event and drift-detector/gitops-drift and thread
+                                delivery from both sources on the gateway, and sets TRIAGE_SUBMIT on
+                                agent-api-auth. A change rolls the gateway pod, the A2A gateway and the
+                                auth callout.
+
+                                The auth callout must be at the release that keys its identity map on
+                                audience before this is turned on: an older one refuses the map. Turn
+                                it off before rolling the operator back past that release.
+                              type: boolean
+                          type: object
                         warmSessions:
                           description: |-
                             WarmSessions is how many warm A2A session pods the gateway keeps ready

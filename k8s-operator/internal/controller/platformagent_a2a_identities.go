@@ -99,6 +99,12 @@ type a2aIdentity struct {
 	// as TokenReview spells it. Set only for a2aAuthCallout.
 	serviceAccount string
 
+	// audience, when set, is the extra token audience this principal's
+	// entry matches, beside the bus audience every other entry matches; the
+	// callout keys its map on (serviceAccount, audience). Only for
+	// a2aAuthCallout, and never with narrowing (triageWatchersIdentity).
+	audience string
+
 	// comment is rendered above this principal's block in nats.conf, for the
 	// static ones, or beside its entry in the map. The rationale belongs
 	// where the operator reading the live config will find it, not only
@@ -633,6 +639,11 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 		agentIdentity(agent, ns),
 		bridgeIdentity(),
 		verifierIdentity(agent, ns),
+	}
+	// The watchers' trigger principal, only with
+	// spec.harness.tuning.triage.watcherSubmit on (platformagent_triage_watchers.go).
+	if triageWatcherSubmitEnabled(agent) {
+		ids = append(ids, triageWatchersIdentity(agent, ns))
 	}
 	// The broker's session-credential revocation process
 	// (credential_proxy_session_revocations.go), unless the broker's

@@ -44,7 +44,12 @@ func TestEveryGatewayVolumeNameIsReserved(t *testing.T) {
 	// One agent per chat shape the conditional names follow, so a volume
 	// rendered under only one of them is still checked against the classifier.
 	rendered := map[string]bool{}
-	for shape, tc := range scheduleDestinationsAgents() {
+	shapes := scheduleDestinationsAgents()
+	// And the watchers' own bus token, which only the switch renders.
+	triage := shapes["no chat"]
+	triage.agent = triageWatchersTestAgent()
+	shapes["triage watcher submit"] = triage
+	for shape, tc := range shapes {
 		for _, v := range slices.Concat(renderGatewayPod(tc.agent).Volumes, renderStagedGatewayPod(tc.agent).Volumes) {
 			// A plugin's own volume has its own reservation (platformagent_plugin_volume_names.go).
 			if strings.HasPrefix(v.Name, pluginVolumeNamePrefix) {

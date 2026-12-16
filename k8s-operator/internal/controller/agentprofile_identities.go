@@ -216,7 +216,13 @@ func resolveAgentProfileIdentities(agent *agentv1alpha1.PlatformAgent, profiles 
 	// list someone has to remember to extend.
 	mapKeys := map[string]string{}
 	for _, id := range mappedIdentities(agent) {
-		mapKeys[id.serviceAccount] = id.user
+		// A ServiceAccount with an entry for an extra audience also holds
+		// one for the bus audience (triageWatchersIdentity beside
+		// agentIdentity), the key a profile would collide on, so the first
+		// entry's user is the one a refusal names.
+		if _, held := mapKeys[id.serviceAccount]; !held {
+			mapKeys[id.serviceAccount] = id.user
+		}
 	}
 	// Oldest first, so an incumbent keeps a contested ServiceAccount and a
 	// newcomer naming it is the one refused; name breaks ties, so the answer
