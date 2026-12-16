@@ -127,12 +127,13 @@ name taken, so the record describes the recorder's own file), or that a
 local write fails while taking apart, is `unusable`. Either way its objects
 are downloaded one by one. A bundle that matches its sha256 is then checked
 whole, and refuses the whole download on a defect its writer made. It is
-first decompressed into a file, and refused the moment it passes the most
-write_bundle could write for the members its record lists
+first decompressed into a file, and set aside as `unusable` the moment it
+passes the most write_bundle could write for the members its record lists
 (decompressed_cap(): per member a header, a PAX header and its data in
 whole blocks, then the end blocks, padded to tar's record size); the header
 scan and tarfile read only that bounded file, so what they hold in memory is
-bounded whatever a header claims. Then (scan_bundle_headers(),
+bounded whatever a header claims. Each bundle's download and decompressed
+copy are deleted once it is taken apart or set aside. Then (scan_bundle_headers(),
 bundle_member_problem()): anything but NUL after a PAX header's records, a
 metadata header over
 BUNDLE_META_MAX_BYTES, more members or more data than its record lists, a
@@ -604,22 +605,24 @@ def decompressed_cap(sizes: Sequence[int]) -> int:
     return -(-body // TAR_RECORD_BYTES) * TAR_RECORD_BYTES
 
 
-def decompress_bounded(path: str, into: str, cap: int) -> None:
-    """Decompress the gzip at `path` into `into`; Refused the moment it passes `cap` bytes.
+def decompress_bounded(path: str, into: str, cap: int) -> bool:
+    """Decompress the gzip at `path` into `into`; False, stopping there, the moment it passes `cap` bytes.
 
     The header scan and tarfile then read only this bounded file, so neither
     can be made to hold more than the record allows in memory, whatever a
-    header claims.
+    header claims. Past the cap the bundle is unusable rather than refused:
+    the cap has no slack, so a writer emitting one block more than today's
+    would otherwise refuse every fetch.
     """
     written = 0
     with gzip.open(path, "rb") as stream, open(into, "wb") as out:
         while True:
             chunk = stream.read(min(SKIP_CHUNK_BYTES, cap - written + 1))
             if not chunk:
-                return
+                return True
             written += len(chunk)
             if written > cap:
-                raise Refused("a bundle decompresses past what its record allows")
+                return False
             out.write(chunk)
 
 
@@ -1282,18 +1285,21 @@ class Fetcher:
         None when the bundle is unusable: not the size or sha256 its record
         gives (an innocent cause: a write-once copy that found its name taken
         left another file there), or a local write failing while taking it
-        apart; whatever it wrote is removed, and its objects are then
-        downloaded one by one. Refused only for a defect inside an archive
-        that matches its sha256 (scan_bundle_headers(),
-        bundle_member_problem(), or one that does not decompress): its writer
-        made it so.
+        apart, or one decompressing past decompressed_cap(); whatever it wrote
+        is removed, and its objects are then downloaded one by one. Refused
+        only for a defect inside an archive that matches its sha256
+        (scan_bundle_headers(), bundle_member_problem(), or one that does not
+        decompress): its writer made it so. The download and its decompressed
+        copy are deleted before this returns, so staging holds one
+        decompressed bundle at a time.
         """
         out: Dict[str, str] = {}
+        tar = path + DECOMPRESSED_SUFFIX
         try:
             if os.path.getsize(path) != bundle.bytes or P.file_sha256(path) != bundle.sha256:
                 return None
-            tar = path + DECOMPRESSED_SUFFIX
-            decompress_bounded(path, tar, decompressed_cap([size for size, _ in bundle.members.values()]))
+            if not decompress_bounded(path, tar, decompressed_cap([size for size, _ in bundle.members.values()])):
+                return None
             scan_bundle_headers(tar, len(bundle.members), sum(size for size, _ in bundle.members.values()))
             with tarfile.open(tar, mode="r:") as archive:
                 members = archive.getmembers()
@@ -1322,6 +1328,10 @@ class Fetcher:
                 with contextlib.suppress(OSError):
                     os.remove(written)
             return None
+        finally:
+            for staged in (tar, path):
+                with contextlib.suppress(OSError):
+                    os.remove(staged)
         return out
 
     def _fetch_bundles(self, bundles: Sequence[Bundle], planned: Dict[str, Tuple[int, str]],

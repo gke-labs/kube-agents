@@ -2120,10 +2120,6 @@ class BundleFetchTest(unittest.TestCase):
             # The reviewer's reproduction: a PAX size makes tarfile read 1024 bytes the header calls 0.
             "pax size": (pax({"path": alt, "size": "1024"}) + ustar() + b"\0" * 1024
                          + pax({"comment": "y" * 2000}) + ustar("z") + end, "key other than path"),
-            # As reproduced, with a 64 KiB header after it: the decompression bound stops it first.
-            "pax size, 64 KiB after": (pax({"path": alt, "size": "1024"}) + ustar() + b"\0" * 1024
-                                       + pax({"comment": "y" * 65536}) + ustar("z") + end,
-                                       "decompresses past what its record allows"),
             # A record in the PAX block's padding, which tarfile would apply and the scan would not read.
             "pax padding": (pad_record(alt) + ustar() + b"\0" * 1024 + pax({"comment": "y" * 2000})
                             + ustar("z") + end, "more than NUL after its records"),
@@ -2146,17 +2142,94 @@ class BundleFetchTest(unittest.TestCase):
                 with self.assertRaisesRegex(FC.Refused, reason):
                     self.fetcher().fetch(self.dest)
         self.assertEqual(FC.pax_keys(b"12 path=abc\n"), {"path"})
+        # As reproduced, with a 64 KiB header after it: the decompression bound stops it before
+        # anything parses it, and the bundle is set aside rather than the fetch refused.
+        self.setUp()
+        served = self.served()
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                    bundle=self.bundle([], listed=listed, tar=pax({"path": alt, "size": "1024"}) + ustar()
+                                       + b"\0" * 1024 + pax({"comment": "y" * 65536}) + ustar("z") + end))
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual((result.bundles_unusable, result.fallback_objects), (1, 3))
 
-    def test_a_bundle_decompressing_past_its_records_bound_is_refused_before_anything_parses_it(self):
+    def test_a_bundle_decompressing_past_its_records_bound_is_set_aside_before_anything_parses_it(self):
         served = self.served()
         listed = [f"{VERSION}/{n}" for n in served]
         cap = FC.decompressed_cap([self.sizes[n] for n in served])
         alt = f"{VERSION}/{self.ALT}"
         raw = self.tar_bytes([tar_member(alt, b"x" * cap)])
         self.record("101", 1, {VERSION: served}, produced=self.PRODUCED, bundle=self.bundle([], listed=listed, tar=raw))
-        with mock.patch.object(FC, "scan_bundle_headers"), \
-                self.assertRaisesRegex(FC.Refused, "decompresses past what its record allows"):
-            self.fetcher().fetch(self.dest)
+        written = []
+        real = FC.decompress_bounded
+
+        def spy(path, into, limit):
+            done = real(path, into, limit)
+            written.append(os.path.getsize(into))
+            return done
+
+        with mock.patch.object(FC, "scan_bundle_headers", side_effect=AssertionError("parsed")), \
+                mock.patch.object(FC, "decompress_bounded", spy):
+            result = self.fetcher().fetch(self.dest)
+        self.assertLessEqual(written[0], cap, "decompression stops at the bound")
+        self.assertEqual(self.counts(result), {"fetched": 0, "objects": 0, "fallback": 3, "missing": 0, "unusable": 1})
+        self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1})
+
+    def test_the_bound_fits_write_bundle_output_for_the_longest_name_the_layout_allows(self):
+        # Format drift (a writer or Python change emitting another block) shows here, not as unusable bundles.
+        import gzip
+        import re
+        longest = re.sub(r"\{16,64\}", "{64}", FC.P.OBJECT_NAME_RE.pattern)
+        name = f"alts/{'f' * 64}-{'e' * 64}.json"
+        self.assertTrue(FC.P.OBJECT_NAME_RE.match(name) and re.match(longest, name))
+        self.assertIsNone(re.match(longest, f"alts/{'f' * 65}-{'e' * 64}.json"), "no longer name is in the layout")
+        stage = self.dest + "-stage"
+        os.makedirs(stage)
+        for size in (0, 1, 511, 512, 513, FC.TAR_RECORD_BYTES - FC.TAR_PAX_HEADER_BYTES - FC.TAR_BLOCK_BYTES
+                     - FC.TAR_END_BYTES, 100_000):
+            with self.subTest(size=size):
+                local = os.path.join(stage, f"m{size}")
+                with open(local, "wb") as handle:
+                    handle.write(b"x" * size)
+                built = os.path.join(stage, f"b{size}.tar.gz")
+                members = [(f"{'f' * 16}/{name}", local, size), (f"{'f' * 16}/{name.replace('alts', 'variants')}",
+                                                                   local, size)]
+                self.assertEqual(len(FC.P.write_bundle(built, members)), 2)
+                with gzip.open(built, "rb") as handle:
+                    decompressed = len(handle.read())
+                cap = FC.decompressed_cap([size, size])
+                self.assertLessEqual(decompressed, cap)
+                self.assertGreater(decompressed, cap - FC.TAR_RECORD_BYTES, "the bound is no looser than a record")
+
+    def test_staging_holds_one_decompressed_bundle_at_a_time_and_none_after(self):
+        served = self.served()
+        self.record("101", 1, {VERSION: [self.ALT, self.VARIANT]}, created=NOW - HOUR, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(self.ALT), self.member(self.VARIANT)], ms=1))
+        self.record("101", 2, {VERSION: [self.ALT, self.SLOT]}, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(self.ALT), self.member(self.SLOT)], ms=2))
+        stage = self.dest + "-stage"
+        seen = []
+        real = FC.decompress_bounded
+
+        def staged():
+            return sorted(os.path.relpath(os.path.join(d, f), stage) for d, _, fs in os.walk(stage) for f in fs
+                          if f.endswith(FC.DECOMPRESSED_SUFFIX))
+
+        def spy(path, into, limit):
+            seen.append(staged())
+            return real(path, into, limit)
+
+        bundles = [self.fetcher()._bundle(json.loads(self.read_record(ms)), "101") for ms in (2, 1)]
+        planned = {n: (self.sizes[n], self.targets.get(n, "")) for n in served}
+        with mock.patch.object(FC, "decompress_bounded", spy):
+            out = self.fetcher()._fetch_bundles(bundles, planned, {}, {"101"}, stage, FC.Fetched())
+        self.assertEqual(sorted(out), sorted(served))
+        self.assertEqual(seen, [[], []], "the first bundle's decompressed copy is gone before the second's")
+        left = sorted(f for _, _, fs in os.walk(stage) for f in fs if f.endswith((".tar", ".tar.gz")))
+        self.assertEqual(left, [], "no download or decompressed copy is left")
+
+    def read_record(self, ms):
+        with open(os.path.join(self.bucket.root, f"replay-cache/builds/101/publish-{ms}.json")) as handle:
+            return handle.read()
 
     def test_a_bundle_exactly_as_large_as_its_bound_is_taken(self):
         # One member whose PAX header, header, data and end blocks fill one tar record exactly.
