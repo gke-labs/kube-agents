@@ -632,13 +632,14 @@ func checkFixture(t *testing.T, path, rendered string) {
 func TestTheAgentCardFixtureIsWhatTheOperatorRenders(t *testing.T) {
 	at := time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)
 	// With declared parameters, yieldToPinned, delegates, scriptsOnly,
-	// scripts and concurrency, so the a2a contract test can hold the routing
-	// fields' names to lib.AgentCard's.
+	// scripts, concurrency and scheduledChildren, so the a2a contract test can
+	// hold the routing fields' names to lib.AgentCard's.
 	card := desiredAgentCard(ptr.To(testAgentProfile("ns", "auditor", func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}, {Name: "location", Required: true}, {Name: "cluster", Required: true}}
 		p.Spec.YieldToPinned = true
 		p.Spec.Delegates = true
 		p.Spec.ScriptsOnly = true
+		p.Spec.ScheduledChildren = agentv1alpha1.AgentProfileScheduledChildrenAccept
 		p.Spec.Lifecycle.ActiveDeadlineSeconds = 600
 		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{{Name: "stall-scan", Path: "/opt/kube-agents/scripts/stall_scan.py", TimeoutSeconds: 300}}
 	})))

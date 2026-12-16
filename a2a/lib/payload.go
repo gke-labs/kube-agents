@@ -1678,7 +1678,20 @@ type AgentCard struct {
 	// card from an operator that predates the field has none (0), and no such
 	// notice is shown.
 	Concurrency int `json:"concurrency,omitempty"`
+	// ScheduledChildren is the profile's AgentProfile spec.scheduledChildren
+	// (#9485), raw: ScheduledChildrenAccept, ScheduledChildrenRefuse, or
+	// empty. The gateway resolves an empty value against Tiers itself, so a
+	// card from an operator that predates the field reads as one with the
+	// field unset (see the gateway's cardTakesScheduledChildren).
+	ScheduledChildren string `json:"scheduledChildren,omitempty"`
 }
+
+// The values of AgentCard.ScheduledChildren (AgentProfile
+// spec.scheduledChildren).
+const (
+	ScheduledChildrenAccept = "Accept"
+	ScheduledChildrenRefuse = "Refuse"
+)
 
 // ClusterRef names one GKE cluster.
 type ClusterRef struct {

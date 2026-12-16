@@ -1606,7 +1606,7 @@ func TestAScheduledRunsChildRequestIsHeldToReadWithNoTrigger(t *testing.T) {
 			cards: []*lib.AgentCard{{Name: "prod-east", Tiers: []string{"read"},
 				ClusterRef: &lib.ClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}}},
 			body:   map[string]any{"addressee": "cluster", "text": "look", "parameters": prod},
-			notice: fmt.Sprintf(noticePinnedTier, clusterTarget{Project: "p1", Location: "us-east1", Cluster: "prod"}, "prod-east", capability.TierUnattended)},
+			notice: fmt.Sprintf(noticePinnedScheduledChildren, clusterTarget{Project: "p1", Location: "us-east1", Cluster: "prod"}, "prod-east")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

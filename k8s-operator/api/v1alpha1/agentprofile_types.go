@@ -49,6 +49,12 @@ const AgentProfileTopicPattern = `^(shared\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?|a
 // profile and the binding").
 const AgentProfileTargetShapeNamespace = "namespace"
 
+// The values of spec.scheduledChildren (#9485).
+const (
+	AgentProfileScheduledChildrenAccept = "Accept"
+	AgentProfileScheduledChildrenRefuse = "Refuse"
+)
+
 // AgentProfileSpec defines the desired state of AgentProfile.
 // +kubebuilder:validation:XValidation:rule="!has(self.scripts) || self.scripts.all(s, s.timeoutSeconds <= self.lifecycle.activeDeadlineSeconds)",message="each spec.scripts timeoutSeconds must be at most spec.lifecycle.activeDeadlineSeconds"
 // +kubebuilder:validation:XValidation:rule="!has(self.identity) || !has(self.identity.serviceAccountName) || self.identity.serviceAccountName.size() == 0 || !has(self.allowedTiers) || size(self.allowedTiers) <= 1",message="spec.identity.serviceAccountName names one ServiceAccount, so it can serve only one tier: leave it unset (the operator creates one per tier) or allow one tier"
@@ -61,6 +67,8 @@ const AgentProfileTargetShapeNamespace = "namespace"
 // +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.scripts) || size(self.scripts) == 0",message="a profile with spec.targetShape may not set spec.scripts"
 // +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.scriptsOnly) || !self.scriptsOnly",message="a profile with spec.targetShape may not set spec.scriptsOnly"
 // +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.allowedTiers) || !self.allowedTiers.exists(t, t == 'unattended')",message="a profile with spec.targetShape may not list the unattended tier in spec.allowedTiers"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.scheduledChildren) || self.scheduledChildren != 'Accept'",message="a profile with spec.targetShape may not set spec.scheduledChildren to Accept"
+// +kubebuilder:validation:XValidation:rule="!has(self.scheduledChildren) || self.scheduledChildren != 'Accept' || !has(self.allowedTiers) || self.allowedTiers.exists(t, t == 'read')",message="spec.scheduledChildren Accept needs read in spec.allowedTiers: a scheduled run's child runs at read"
 // +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.parameters) || !self.parameters.exists(p, p.name == 'project' || p.name == 'location' || p.name == 'cluster')",message="a profile with spec.targetShape may not declare the parameter project, location or cluster"
 // +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || (has(self.parameters) && self.parameters.exists(p, p.name == 'namespace' && has(p.required) && p.required))",message="a profile with spec.targetShape must declare the parameter namespace as required"
 type AgentProfileSpec struct {
@@ -129,6 +137,17 @@ type AgentProfileSpec struct {
 	// target's allow-lists) whatever this says.
 	// +optional
 	Delegates bool `json:"delegates,omitempty"`
+
+	// ScheduledChildren says whether a scheduled run's delegated child may
+	// run on this profile (#9485). Such a child runs at read, so the profile
+	// must also list read. Accept takes them and Refuse doesn't, whatever
+	// allowedTiers says. Absent keeps the earlier rule: the profile takes
+	// them only when allowedTiers lists a tier of the unattended mode (the
+	// built-in unattended, or a Tier resource of that mode). Whether the
+	// profile runs on its own schedule is still that listed tier alone.
+	// +kubebuilder:validation:Enum=Accept;Refuse
+	// +optional
+	ScheduledChildren string `json:"scheduledChildren,omitempty"`
 
 	// RepositoryReads lets this profile's read-tier tasks that name no
 	// cluster read the install's managed repositories. With it set, the

@@ -978,8 +978,10 @@ contradicts the parent's carried chain (`delegation.parent-chain-mismatch`); and
 from before the field fails closed). A parent that runs at `unattended`, or at a Tier resource of the unattended mode
 (#9769), or at a tier the gateway's tier table doesn't hold (a scheduled run) may delegate (#6744): its children are minted at `read`, as fresh roots held to the
 parent's scope by the checks above, and carry no trigger, so only the parent writes under the schedule's
-trigger. A child below a scheduled run, at any depth, goes only to a profile whose card lists `unattended` or another
-unattended-mode tier (`delegation.unattended-child`): its owner has agreed to scheduled work. The check reads a `scheduled` mark the
+trigger. A child below a scheduled run, at any depth, goes only to a profile that takes a scheduled run's children
+(`delegation.unattended-child`, #9485): its card's `scheduledChildren` is `Accept`, or is unset and the card lists `unattended`
+or another unattended-mode tier. `Refuse`, or a value this gateway doesn't know, takes none. Every profile pinned to the
+child's target is asked the same question. The check reads a `scheduled` mark the
 child's record entry carries down the chain, not the parent's tier, since every child below the run runs at `read`. A script
 run (a scheduled run whose bound trigger names a script, which its record entry notes at submit) may ask for a script child
 (#8282): an entry naming a script, with no text. The gateway refuses one from any other task (`delegation.script-parent`)

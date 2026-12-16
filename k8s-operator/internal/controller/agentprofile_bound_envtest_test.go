@@ -73,6 +73,7 @@ var boundProfileRefusedFields = []string{
 	"delegates",
 	"identity",
 	"repositoryReads",
+	"scheduledChildren",
 	"scripts",
 	"scriptsOnly",
 	"yieldToPinned",
@@ -119,6 +120,9 @@ var boundProfileRefusals = []boundProfileRefusal{
 	}},
 	{name: "delegates", field: "delegates", words: "may not set spec.delegates", mutate: func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Delegates = true
+	}},
+	{name: "scheduledChildren", field: "scheduledChildren", words: "may not set spec.scheduledChildren", mutate: func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.ScheduledChildren = "Accept"
 	}},
 	{name: "repositoryReads", field: "repositoryReads", words: "may not set spec.repositoryReads", mutate: func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.RepositoryReads = true

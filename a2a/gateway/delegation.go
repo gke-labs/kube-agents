@@ -640,21 +640,22 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 		}
 		if profileParent && parent.belowSchedule() {
 			// The child runs at read, but for a schedule, with nobody
-			// watching: only a profile whose card lists an unattended-mode
-			// tier takes it, as only such a profile takes the trigger itself. So
-			// does a grandchild: the mark rides the chain.
-			if card, ok := g.profiles.lookup(route.Profile); !ok || !cardListsUnattendedMode(card) {
-				return nil, refuseEntry(ruleDelegationUnattendedChild, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnattendedChild, route.Profile), "child", route.Profile)
+			// watching: only a profile that takes a scheduled run's children
+			// takes it (cardTakesScheduledChildren: spec.scheduledChildren, or
+			// by default a tier of the unattended mode, #9485). So does a
+			// grandchild: the mark rides the chain.
+			if card, ok := g.profiles.lookup(route.Profile); !ok || !cardTakesScheduledChildren(card) {
+				return nil, refuseEntry(ruleDelegationUnattendedChild, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnattendedChild, route.Profile), "child", route.Profile, "setting", "spec.scheduledChildren")
 			}
-			// And a profile pinned to the child's target must take
-			// scheduled work too, by the mode of a tier it lists (#9769).
+			// And a profile pinned to the child's target must take a
+			// scheduled run's children too, asked the same question.
 			// resolveProfile already succeeded for this address above.
 			_, target, rerr := resolveProfile(g.profiles, addressee, e.Parameters, routed)
 			if rerr == nil {
-				rerr = g.checkPinnedScheduledWork(route.Profile, target)
+				rerr = g.checkPinnedScheduledChildren(route.Profile, target)
 			}
 			if rerr != nil {
-				return nil, refuseEntry(ruleDelegationUnattendedChild, refusalNotice(noticeDelegationRefusedFor, rerr), "child", route.Profile)
+				return nil, refuseEntry(ruleDelegationUnattendedChild, refusalNotice(noticeDelegationRefusedFor, rerr), "child", route.Profile, "setting", "spec.scheduledChildren")
 			}
 		}
 		if profileParent {

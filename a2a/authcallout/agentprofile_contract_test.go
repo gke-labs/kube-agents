@@ -256,4 +256,7 @@ func TestTheOperatorsCardCarriesTheRoutingFieldsLibReads(t *testing.T) {
 	if card.Concurrency != 2 {
 		t.Errorf("concurrency = %d, want 2: the operator's JSON name and lib's differ", card.Concurrency)
 	}
+	if card.ScheduledChildren != lib.ScheduledChildrenAccept {
+		t.Errorf("scheduledChildren = %q, want %q: the operator's JSON name or value and lib's differ", card.ScheduledChildren, lib.ScheduledChildrenAccept)
+	}
 }

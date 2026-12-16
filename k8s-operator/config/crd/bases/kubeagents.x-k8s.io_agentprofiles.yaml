@@ -358,6 +358,19 @@ spec:
                     - limits
                     - requests
                   type: object
+                scheduledChildren:
+                  description: |-
+                    ScheduledChildren says whether a scheduled run's delegated child may
+                    run on this profile (#9485). Such a child runs at read, so the profile
+                    must also list read. Accept takes them and Refuse doesn't, whatever
+                    allowedTiers says. Absent keeps the earlier rule: the profile takes
+                    them only when allowedTiers lists a tier of the unattended mode (the
+                    built-in unattended, or a Tier resource of that mode). Whether the
+                    profile runs on its own schedule is still that listed tier alone.
+                  enum:
+                    - Accept
+                    - Refuse
+                  type: string
                 scripts:
                   description: |-
                     Scripts are the helper scripts this profile may run as a script-run
@@ -545,6 +558,18 @@ spec:
                   rule:
                     "!has(self.targetShape) || !has(self.allowedTiers) || !self.allowedTiers.exists(t,
                     t == 'unattended')"
+                - message:
+                    a profile with spec.targetShape may not set spec.scheduledChildren
+                    to Accept
+                  rule:
+                    "!has(self.targetShape) || !has(self.scheduledChildren) || self.scheduledChildren
+                    != 'Accept'"
+                - message:
+                    "spec.scheduledChildren Accept needs read in spec.allowedTiers:
+                    a scheduled run's child runs at read"
+                  rule:
+                    "!has(self.scheduledChildren) || self.scheduledChildren != 'Accept'
+                    || !has(self.allowedTiers) || self.allowedTiers.exists(t, t == 'read')"
                 - message:
                     a profile with spec.targetShape may not declare the parameter
                     project, location or cluster

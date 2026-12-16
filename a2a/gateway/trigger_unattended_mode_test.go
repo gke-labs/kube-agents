@@ -211,7 +211,7 @@ func TestAScheduledChildsTargetIsHeldToTheUnattendedModeByMode(t *testing.T) {
 		{name: "a pin listing an interactive Tier resource",
 			cards:  []*lib.AgentCard{pin("read", "oncall")},
 			body:   map[string]any{"addressee": "cluster", "text": "look", "parameters": prod},
-			notice: fmt.Sprintf(noticePinnedTier, prodTarget, "prod-east", capability.TierUnattended)},
+			notice: fmt.Sprintf(noticePinnedScheduledChildren, prodTarget, "prod-east")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			loadModeTiers(t)
