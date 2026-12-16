@@ -184,7 +184,12 @@ class ImagePythonNoticesTest(unittest.TestCase):
         check = lambda changed: faults(instructions(changed), "pip uninstall -y pip", None)  # noqa: E731
         self.assertEqual(check(text), [])
         run = next(line for line in instructions(text) if SAVE.search(line))
-        self.assertTrue(run.startswith("RUN --mount=type=bind,source=hack/licenses,target=/mnt pip install "), "the script is not mounted on /mnt")
+        self.assertTrue(
+            run.startswith(
+                "RUN --mount=type=bind,source=hack/licenses,target=/mnt --mount=type=bind,source=deploy/sandbox/python,target=/srv pip install "
+            ),
+            "the script is not mounted on /mnt",
+        )
         self.assertFalse([line for line in instructions(text) if line.startswith(("COPY", "ADD")) and "python_notices.py" in line], "a COPY puts the script in a layer")
         save_line = "    python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages\n"
         uninstall_line = "    pip uninstall -y pip && \\\n"

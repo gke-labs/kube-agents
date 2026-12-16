@@ -886,8 +886,8 @@ spec:
                       description: |-
                         ExtraVolumes specifies custom volumes to mount for the main container.
                         The same reserved names and reserved sources as SidecarVolumes are refused
-                        at admission -- a ServiceAccount token projection for the "a2a-bus"
-                        audience, or a reference to a Secret with the name of one that the
+                        at admission -- a ServiceAccount token projection for the "a2a-bus" or
+                        "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
                         operator writes for its own workloads (the A2A bus credentials, the
                         inference gateway's caller keys) -- and dropped from the render on an
                         install running the A2A surface.
@@ -2586,8 +2586,8 @@ spec:
                       description: |-
                         SidecarVolumes specifies custom volumes to mount for the sidecar containers.
                         An entry is refused at admission if it takes a reserved volume name, or if
-                        its source is a ServiceAccount token projection for the "a2a-bus"
-                        audience, or a reference to a Secret with the name of one that the
+                        its source is a ServiceAccount token projection for the "a2a-bus" or
+                        "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
                         operator writes for its own workloads (the A2A bus credentials, the
                         inference gateway's caller keys), as either a secret volume or a
                         projected secret source. The
@@ -8299,11 +8299,10 @@ spec:
                       type: string
                     settleTime:
                       description: |-
-                        SettleTime is how long the one to three restore waited, from raising
-                        the last restored stream to three replicas, for every stream's replicas
-                        to be current and every restored durable consumer to answer from its
-                        leader, as a Go duration ("1.2s"). Set when a restore that succeeded
-                        reports it.
+                        SettleTime is the total post-raise wait across the one to three restore
+                        for each stream's replicas to be current at or above its snapshot's last
+                        sequence and its restored durable consumers to answer from their leaders,
+                        as a Go duration ("1.2s"). Set when a restore that succeeded reports it.
                       type: string
                     startedAt:
                       description: StartedAt is when the migration began.
