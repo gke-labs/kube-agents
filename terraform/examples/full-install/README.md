@@ -1009,11 +1009,19 @@ purely configuration — the Slack app itself is a manual step (below).
   takes the drain, grant, and topic in `create_after` so the cluster stops emitting
   before they are destroyed. Raising `TF_VAR_stockout_pubsub_sink_drain_duration`
   also requires an apply (`upgrade.sh` or `lifecycle.sh apply`) before teardown so
-  `time_sleep` records the new `destroy_duration` in state. Because `install.sh` and
-  `upgrade.sh` regenerate `terraform.tfvars` wholesale, set
+  `time_sleep` records the new `destroy_duration` in state. The sink has the filter
+  of `agentplugins/gke-stockout-investigator/install.sh`: it exports the scale-up
+  failure entries that name the cluster, from the cluster autoscaler's visibility
+  log and from the synthetic `test-stockout` log.
+  `stockout_pubsub_sink_test_log_only = true` (default `false`) narrows it to the
+  `test-stockout` log alone, for a deployment that exercises the alert path with
+  synthetic alerts: no capacity failure of the cluster itself then starts an
+  investigation. Because `install.sh` and `upgrade.sh` regenerate
+  `terraform.tfvars` wholesale, set
   `TF_VAR_stockout_pubsub_sink_writer_identity_override`,
-  `TF_VAR_stockout_pubsub_sink_drain_duration`, or
-  `TF_VAR_stockout_pubsub_logging_identity_propagation_duration` in `install.env`
+  `TF_VAR_stockout_pubsub_sink_drain_duration`,
+  `TF_VAR_stockout_pubsub_logging_identity_propagation_duration`, or
+  `TF_VAR_stockout_pubsub_sink_test_log_only` in `install.env`
   rather than editing `terraform.tfvars` directly. Automatically enables the
   `pubsub-platform` adapter (`AgentPlugin/pubsubplatform`) for alert ingress.
 
