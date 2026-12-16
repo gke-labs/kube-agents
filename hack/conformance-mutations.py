@@ -1079,6 +1079,16 @@ MUTATIONS: list[Mutation] = [
         "and one outside the host table",
     ),
     Mutation(
+        "A3-held-snapshot-runs-with-no-set-of-roles",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                    route = functools.partial(route, held_to=self._held_snapshot_roles(verb, role))\n',
+         '                    route = functools.partial(route)\n'),
+        "test_A3_a_profile_callers_snapshot_is_held_to_a_managed_repository",
+        "call the verb with the payload alone again, since the dispatch has "
+        "asked the lists for a held role -- the verb then chooses its "
+        "credential by the role that it reads, with no set to hold it to",
+    ),
+    Mutation(
         "A3-route-roles-as-a-string",
         "agents/platform/scripts/credential_proxy.py",
         ('        if not isinstance(roles, tuple):\n            raise TypeError(\n',

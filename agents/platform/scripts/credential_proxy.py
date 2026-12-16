@@ -3479,7 +3479,9 @@ def vcs_snapshot_is_managed_only(role: str, verb: str) -> bool:
     for two roles: it refuses a ``snapshot`` whose source is outside the host
     table, and it sends the rest on the resolve path, where the project gate
     answers for a project repository (``project_read_refusal``) and the
-    managed list for each other one. The two roles are the curator, whose
+    managed list for each other one. It also hands the verb the roles that
+    it admits the caller for (``_held_snapshot_roles``), and the verb holds
+    its own role read to them. The two roles are the curator, whose
     rule this is, and the profile role. The answer is no for each other role,
     and for each other verb whatever the role, so a role-selected verb that is
     added later is not held by this answer. ``_validate_role_vcs_verbs`` asks
@@ -6108,7 +6110,8 @@ def repository_role(repository: str, forge: providers.Forge | None = None) -> st
     project_read_refusal, whatever else lists it. Then managed wins. A repository in both lists is one the install writes to, and
     the write path must see it exactly as it would without the second entry.
     Consulted by the vcs `snapshot` verb to decide what credential a clone
-    gets, and by nothing that gates a write:
+    gets (and, for a caller that the dispatch holds the verb for, whether
+    the verb serves the repository), and by nothing that gates a write:
     `repository_is_managed` stays the only question `commit`, `push`, the API
     routes and the refresh route ask, and `ROLE_CONTEXT` is not an answer any
     of them accepts.
@@ -21337,6 +21340,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._json(HTTPStatus.OK, {PROFILE_IDENTITY_MANAGED_KEY: names})
         return TOOL_STATUS_SUCCESS
 
+    def _project_read_rule(self, verb: str, role: Any) -> str | None:
+        """project_read_refusal for this request's caller: the rule it breaks, or None."""
+        task = getattr(self.principal, "task", None) if role == CALLER_ROLE_PROFILE else None
+        profile = getattr(task, "profile", None) if task is not None else None
+        return project_read_refusal(role, profile, self.planner_profile, verb)
+
+    def _held_snapshot_roles(self, verb: str, role: Any) -> frozenset[str]:
+        """The repository roles that the dispatch admits a held `snapshot` for.
+
+        For a role that vcs_snapshot_is_managed_only names: managed, and
+        project when project_read_refusal admits the caller. The verb reads
+        the role again to choose its credential, and it is held there to this
+        set (`VcsBroker.snapshot`).
+        """
+        if self._project_read_rule(verb, role) is None:
+            return frozenset({ROLE_MANAGED, ROLE_PROJECT})
+        return frozenset({ROLE_MANAGED})
+
     def _project_repository_answer(
         self, verb: str, role: Any, repository: str, forge: Any, role_selected: bool = False
     ) -> str | None:
@@ -21370,10 +21391,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {"error": "the repository lists could not be read", "code": "REPOSITORY_LISTS_UNAVAILABLE"},
             )
             return TOOL_STATUS_ERROR
-        principal = self.principal
-        task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
-        profile = getattr(task, "profile", None) if task is not None else None
-        rule = project_read_refusal(role, profile, self.planner_profile, verb)
+        rule = self._project_read_rule(verb, role)
         if rule is None:
             return PROJECT_ADMITTED
         LOGGER.info("vcs %s refused on a project repository rule=%s", verb, rule)
@@ -25425,6 +25443,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                             },
                         )
                         return TOOL_STATUS_BLOCKED
+                    # The verb reads the role again to choose its credential:
+                    # it holds that read to the roles this caller is admitted for.
+                    route = functools.partial(route, held_to=self._held_snapshot_roles(verb, role))
                 # `proposal-listing` with no repository answers every managed
                 # repository's kept listing from memory: the names are the
                 # broker's own managed list, no repository is resolved and no

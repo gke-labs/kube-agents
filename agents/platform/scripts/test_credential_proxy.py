@@ -6505,8 +6505,10 @@ class SnapshotRouteTest(unittest.TestCase):
                 os.environ.pop("VCS_FORGES_CONFIG", None)
             return credential_proxy.build_vcs_broker(self.executor)
 
-    def post(self, body, broker=None):
+    def post(self, body, broker=None, principal=None):
         handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        if principal is not None:
+            handler.principal = principal
         handler.vcs = broker or self.broker()
         handler.executor = self.executor
         handler.max_request_bytes = 1 << 20
@@ -6582,6 +6584,40 @@ class SnapshotRouteTest(unittest.TestCase):
         status, payload = self.post({"repository": "https://git.example.invalid/acme/infra"})
         self.assertEqual((HTTPStatus.NOT_IMPLEMENTED, "FORGE_UNSUPPORTED"), (status, payload.get("code")))
         self.assertEqual([], self.git)
+
+    def test_the_curators_snapshot_runs_the_verb_with_the_roles_it_is_admitted_for(self):
+        # The dispatch holds the curator's `snapshot` (vcs_snapshot_is_managed_only)
+        # and hands the verb the roles that it admits. Through the real
+        # dispatch and the real verb: a managed repository reaches the clone on
+        # the managed credential, so a keyword that the verb does not take, or
+        # a set without `managed`, fails here.
+        curator = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:curator", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_CURATOR
+        )
+        body = {"repository": "https://github.com/acme/infra"}
+        self.managed = {"github:github.com/acme/infra"}
+        status, payload = self.post(body, principal=curator)
+        self.assert_reached_the_clone(status, payload)
+        self.assertEqual((), self.clone_config())
+        self.assertEqual([("github", "acme/infra")], self.refreshed)
+
+        # The verb holds the role that it reads to that set. A role outside
+        # it, or lists that the verb cannot read, get the refusals of `clone`,
+        # and no credential is made current and no git command runs.
+        def unreadable(repository, forge=None):
+            raise RuntimeError("kubectl exited 1")
+
+        for role_of, refusal in (
+            (lambda repository, forge=None: credential_proxy.ROLE_CONTEXT, (HTTPStatus.FORBIDDEN, "REPOSITORY_NOT_MANAGED")),
+            (unreadable, (HTTPStatus.SERVICE_UNAVAILABLE, "REPOSITORY_LISTS_UNAVAILABLE")),
+        ):
+            with self.subTest(code=refusal[1]):
+                self.git.clear()
+                self.refreshed.clear()
+                with mock.patch.object(credential_proxy, "repository_role", side_effect=role_of):
+                    status, payload = self.post(body, principal=curator)
+                self.assertEqual(refusal, (status, payload.get("code")))
+                self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
 
     def gitlab_only(self):
         token = self.base / "token"

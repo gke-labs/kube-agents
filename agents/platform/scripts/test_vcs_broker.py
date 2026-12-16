@@ -5178,7 +5178,99 @@ class SnapshotTest(unittest.TestCase):
             broker.snapshot({"repository": "https://git.example.invalid/acme/infra"})
         self.assertEqual(([], []), (asked, self.calls))
 
+    # -- a caller that the dispatcher holds the verb for ----------------------
+
+    def test_a_held_snapshot_is_served_for_each_role_of_its_set(self):
+        # `held_to` is the set of roles that the dispatcher admits the caller
+        # for. A role of the set is served on the credential of that role.
+        read_config = (("http.extraheader", "AUTHORIZATION: basic eA=="),)
+        for role, held_to in (
+            ("managed", frozenset({"managed"})),
+            ("managed", frozenset({"managed", "project"})),
+            ("project", frozenset({"managed", "project"})),
+        ):
+            with self.subTest(role=role, held_to=sorted(held_to)):
+                self.calls.clear()
+                self.refreshed.clear()
+                forge = ContextReadingForge(self.forges, self.refreshed, read_config=read_config)
+                forge.credential.config = (("credential.helper", "!managed"),)
+                broker = self.make_broker(forge, repository_role=lambda forge, repo, role=role: role)
+                answer = broker.snapshot({"repository": self.REPOSITORY}, held_to=held_to)
+                self.assertEqual((role, self.main_tip), (answer["role"], answer["revision"]))
+                if role == "managed":
+                    # Catches a hold that changes the credential of a managed repository.
+                    self.assertEqual((["acme/infra"], []), (self.refreshed, forge.read_ensured))
+                    self.assertEqual({(("credential.helper", "!managed"),)}, self.configs())
+                else:
+                    # Catches a hold that makes the managed credential current for a project repository.
+                    self.assertEqual(([], ["acme/infra"]), (self.refreshed, forge.read_ensured))
+                    self.assertEqual({(self.HELPER_CLEARED, *read_config)}, self.configs())
+
+    def test_a_held_snapshot_answers_for_the_role_as_clone_does(self):
+        # The role that `snapshot` reads is held to `held_to`. Outside the set
+        # the answer is one of the two refusals of `clone` (`_clone_role`),
+        # with the same status, code and text, and no credential is made
+        # current and no git command runs. With no role reader the role stays
+        # unregistered, which no set admits.
+        def unreadable(forge, repo):
+            raise RuntimeError("kubectl exited 1")
+
+        managed, with_project = frozenset({"managed"}), frozenset({"managed", "project"})
+        lists_unavailable = (503, "REPOSITORY_LISTS_UNAVAILABLE", "the repository lists could not be read")
+        not_managed = (
+            403,
+            "REPOSITORY_NOT_MANAGED",
+            "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+        )
+        cases = (
+            ("lists that cannot be read", unreadable, managed, lists_unavailable),
+            ("lists that cannot be read, project in the set", unreadable, with_project, lists_unavailable),
+            ("an unregistered repository", lambda forge, repo: "unregistered", with_project, not_managed),
+            ("a context repository", lambda forge, repo: "context", with_project, not_managed),
+            ("a project repository, project not in the set", lambda forge, repo: "project", managed, not_managed),
+            ("no role reader", None, with_project, not_managed),
+        )
+
+        def refusal(call) -> tuple:
+            with self.assertRaises(WorkspaceError) as caught:
+                call()
+            exc = caught.exception
+            return exc.status, exc.fields.get("code"), str(exc)
+
+        for case, role_of, held_to, want in cases:
+            with self.subTest(case=case):
+                self.calls.clear()
+                self.refreshed.clear()
+                forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
+                forge.credential.config = (("credential.helper", "!managed"),)
+                broker = self.make_broker(forge, repository_role=role_of)
+                with self.assertNoLogs(vcs_broker.LOGGER, level="WARNING"):
+                    got = refusal(lambda: broker.snapshot({"repository": self.REPOSITORY}, held_to=held_to))
+                self.assertEqual(want, got)
+                self.assertEqual(([], [], []), (self.refreshed, forge.read_ensured, self.calls))
+        # The two refusals are the ones of `clone`, word for word: a changed
+        # text in one of the two places fails here.
+        for role_of, want in ((unreadable, lists_unavailable), (lambda forge, repo: "unregistered", not_managed)):
+            broker = self.make_broker(repository_role=role_of)
+            self.assertEqual(want, refusal(lambda: broker.clone({"repository": self.REPOSITORY})))
+
     # -- a name read from outside the host table ------------------------------
+
+    def test_a_held_snapshot_reads_no_name_from_outside_the_host_table(self):
+        url = (self.forges / "acme/infra").as_uri()
+        asked = []
+        broker = self.make_broker(
+            repository_role=lambda forge, repo: asked.append(repo) or "managed",
+            bare_name_fallback=lambda repository, forges: ("elsewhere", "acme/infra", url),
+        )
+        with self.assertRaises(WorkspaceError) as caught:
+            broker.snapshot({"repository": "acme/infra"}, held_to=frozenset({"managed", "project"}))
+        self.assertEqual((403, "REPOSITORY_NOT_MANAGED"), (caught.exception.status, caught.exception.fields.get("code")))
+        self.assertEqual(
+            "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+            str(caught.exception),
+        )
+        self.assertEqual(([], []), (asked, self.calls))
 
     def test_a_fallback_name_is_cloned_from_its_url_with_no_credential(self):
         url = (self.forges / "acme/infra").as_uri()

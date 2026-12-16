@@ -2531,7 +2531,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # outside the host table is refused, and each other repository takes
         # the path of the role's other reads. The registry resolves it, the
         # project gate answers for a project repository, and the managed list
-        # is asked, all before the verb runs. Driven through the handler's own
+        # is asked, all before the verb runs. The dispatch then hands the verb
+        # the roles that it admits the caller for. Driven through the handler's own
         # dispatch, with the real _project_repository_answer and
         # _repository_is_permitted, so a dispatch that stops holding the verb
         # for this role is red. The curator's rule and the shell's reads are
@@ -2550,6 +2551,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         ran: list = []
         resolved: list = []
         asked: list = []
+        # What the dispatch hands to the verb as `held_to`, for each run.
+        holds: list = []
 
         def resolve(named: object) -> tuple:
             resolved.append(named)
@@ -2566,11 +2569,22 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             def __getattr__(self, name):
                 return lambda payload: {}
 
+        def snapshot(payload: dict, held_to: object = None) -> dict:
+            ran.append(payload["repository"])
+            holds.append(held_to)
+            return {"archiveBase64": ""}
+
         vcs = Vcs(
             registry=types.SimpleNamespace(resolve=resolve),
             snapshot_source=lambda named: (named, outside_read if named == bare_name else None),
-            snapshot=lambda payload: ran.append(payload["repository"]) or {"archiveBase64": ""},
+            snapshot=snapshot,
         )
+        # The verb reads the repository's role again to choose its credential
+        # (VcsBroker.snapshot). For a role that the dispatch holds, it hands
+        # the verb the roles that it admits the caller for: managed, and
+        # project where the project gate admits the caller.
+        managed_alone = frozenset({cp.ROLE_MANAGED})
+        with_project = frozenset({cp.ROLE_MANAGED, cp.ROLE_PROJECT})
         bare = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
 
         def task_of(name: str) -> object:
@@ -2614,6 +2628,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             ran.clear()
             resolved.clear()
             asked.clear()
+            holds.clear()
 
         # The shipped table: no caller sees a change. The verb set refuses a
         # profile's call ahead of the body. The shell reads a repository that
@@ -2634,10 +2649,12 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             status, answer = ask(shell, bare_name)
             self.assertEqual(200, status, answer)
             self.assertEqual(([bare_name], [], []), (ran, resolved, asked))
+            self.assertEqual([None], holds, "the shell's snapshot must run as before")
             reset()
             status, answer = ask(curator, url(managed))
             self.assertEqual(200, status, answer)
             self.assertEqual(([url(managed)], [url(managed)], [managed]), (ran, resolved, asked))
+            self.assertEqual([with_project], holds, "the curator's snapshot ran with no set of roles, or another one")
             reset()
             status, answer = ask(curator, bare_name)
             self.assertEqual(
@@ -2658,6 +2675,12 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             self.assertEqual(200, status, answer)
             self.assertEqual([url(managed)], ran, "a managed repository's snapshot must run, one time")
             self.assertEqual(([url(managed)], [managed]), (resolved, asked))
+            self.assertEqual([with_project], holds, "the planner's snapshot ran with no set of roles, or another one")
+            reset()
+            # A profile that the project gate does not admit: managed alone.
+            status, answer = ask(other, url(managed))
+            self.assertEqual(200, status, answer)
+            self.assertEqual([managed_alone], holds, "another profile's snapshot ran with no set of roles, or another one")
             reset()
             for case, repository, readable, refusal in (
                 ("a repository that is not managed", url(elsewhere), True, (403, "REPOSITORY_NOT_MANAGED")),
@@ -2688,6 +2711,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             status, answer = ask(profile, url(plans))
             self.assertEqual(200, status, answer)
             self.assertEqual([url(plans)], ran)
+            self.assertEqual([with_project], holds)
             self.assertNotIn(plans, asked, "the managed list was asked for a project repository")
             reset()
             # A request that names no repository: the registry's refusal is the answer.
@@ -8860,7 +8884,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         vcs = Vcs(
             registry=types.SimpleNamespace(resolve=lambda named: (Forge(), named.rsplit("github.com/", 1)[-1])),
             snapshot_source=lambda named: (named, None),
-            snapshot=lambda payload: ran.append(payload["repository"]) or {"role": "x"},
+            snapshot=lambda payload, held_to=None: ran.append(payload["repository"]) or {"role": "x"},
         )
 
         def snapshot(role: str, repo: str, planner: str = self.PLANNER) -> int:

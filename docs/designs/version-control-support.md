@@ -3781,7 +3781,13 @@ credential-less clone, because the broker can't tell whether the repository
 is one only the planner may read. A ConfigMap with no `project_repos` key is an
 empty list, not an unreadable one. Nothing writes the key yet. `clone` reads
 the role again to choose its credential and fails closed the same way: an
-unreadable list is a 503, and a repository on no list is refused. A project
+unreadable list is a 503, and a repository on no list is refused. For the
+curator's `snapshot` the route asks the lists first, as for `clone`, and hands
+the verb the roles that it admits the caller for: managed, and project where the
+project gate admits the caller. The verb then holds the role that it reads to
+that set, as `clone` does: an unreadable list is a 503
+(`REPOSITORY_LISTS_UNAVAILABLE`), and a role outside the set is refused as a
+repository on no list (`REPOSITORY_NOT_MANAGED`). A project
 repository's `PATH_NOT_FOUND` and `SNAPSHOT_TOO_LARGE` refusals carry
 `"role": "project"`, so the curator indexes none of them.
 
