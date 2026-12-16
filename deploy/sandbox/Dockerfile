@@ -403,13 +403,16 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
 #
 # The source of the modules comes from the module cache of the builder stage,
 # which the RUN mounts and gives to Go as its only proxy: the files the
-# compile read. Go checks each against the sum the binary has for it. Each of
-# those RUNs has no network (`--network=none`). Without that, go-licenses
-# sends a request for each library to the host that the module path names,
-# to find the address of its license file, which the script does not use;
-# with no network it logs `Error discovering license URL` for each and goes
-# on. The one step of the stage with a network is the build of go-licenses,
-# which downloads that tool's modules. GOTOOLCHAIN=local as in the builder
+# compile read. Go checks each against the sum the binary has for it. For
+# those RUNs the stage sets an HTTP proxy that nothing listens on (the
+# discard port of the loopback address). Without that, go-licenses sends a
+# request for each library to the host that the module path names, to find
+# the address of its license file, which the script does not use; with the
+# proxy each request fails, it logs `Error discovering license URL` for each
+# and goes on. A proxy and not `RUN --network=none`: the Docker of Cloud
+# Build, which builds this image for the presubmit, refuses that flag. The
+# ENV comes after the build of go-licenses, which downloads that tool's
+# modules. GOTOOLCHAIN=local as in the builder
 # stages: the Go here is the Go of the binaries, whose license the notices
 # carry, and the stage downloads no other. One RUN for each program, so a new
 # pin of one does not collect the others again.
@@ -445,20 +448,17 @@ COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
 RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 COPY hack/licenses/notices.sh hack/licenses/binary_notices.sh hack/licenses/allowed-licenses-tools.txt hack/licenses/go-notice-exceptions.txt /licenses/
 ENV GO_LICENSES_BIN=/usr/local/bin/go-licenses GOPROXY=file:///mnt/modules GOSUMDB=off
-RUN --network=none \
-    --mount=type=bind,from=yq-builder,source=/out,target=/mnt/out \
+ENV HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=
+RUN --mount=type=bind,from=yq-builder,source=/out,target=/mnt/out \
     --mount=type=bind,from=yq-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
     /licenses/binary_notices.sh /mnt/out/yq /out/licenses/yq
-RUN --network=none \
-    --mount=type=bind,from=helm-builder,source=/out,target=/mnt/out \
+RUN --mount=type=bind,from=helm-builder,source=/out,target=/mnt/out \
     --mount=type=bind,from=helm-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
     /licenses/binary_notices.sh /mnt/out/helm /out/licenses/helm
-RUN --network=none \
-    --mount=type=bind,from=leeway-builder,source=/out,target=/mnt/out \
+RUN --mount=type=bind,from=leeway-builder,source=/out,target=/mnt/out \
     --mount=type=bind,from=leeway-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
     /licenses/binary_notices.sh /mnt/out/leeway /out/licenses/leeway
-RUN --network=none \
-    --mount=type=bind,from=tofu-builder,source=/out,target=/mnt/out \
+RUN --mount=type=bind,from=tofu-builder,source=/out,target=/mnt/out \
     --mount=type=bind,from=tofu-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
     /licenses/binary_notices.sh --source --build-module /mnt/out/build-module.tar.gz /mnt/out/tofu /out/licenses/tofu
 # Each file readable by every user and each directory open to every user, as

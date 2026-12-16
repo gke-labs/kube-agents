@@ -81,7 +81,10 @@ NOTICES_PROXY = "GOPROXY=file:///mnt/modules"
 #: The Go of the stage is the Go of the image and no other: the license under third_party/go is of that Go.
 NOTICES_TOOLCHAIN_PIN = "ENV GOTOOLCHAIN=local"
 #: The option of a RUN that takes its network away: go-licenses asks the host of each module path for an address otherwise.
-NO_NETWORK = "--network=none"
+#: go-licenses reaches no host: a proxy that nothing listens on, for each RUN after the build of go-licenses.
+NO_NETWORK = "ENV HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY="
+#: A flag that the Docker of Cloud Build refuses, so the presubmit cannot build the image.
+NETWORK_FLAG = "--network="
 #: In a tool's directory: the files that prove its notices are there, beside the license of its own module.
 NOTICES_PROOFS = ("README", "third_party/go/LICENSE")
 #: Each tool the sandbox image compiles from source, and the Go module of the tool.
@@ -293,7 +296,7 @@ def stage_instructions(text: str, stage_from: str) -> list[str]:
 def collect_run(tool: str) -> str:
     """The RUN of the notices stage for one tool, as the reader folds it."""
     return (
-        f"RUN {NO_NETWORK} --mount=type=bind,from={tool}-builder,source=/out,target=/mnt/out "
+        f"RUN --mount=type=bind,from={tool}-builder,source=/out,target=/mnt/out "
         f"--mount=type=bind,from={tool}-builder,source={BUILDER_MODULE_CACHE},target=/mnt/modules "
         f"/licenses/binary_notices.sh {SOURCE_OPTION + ' ' + BUILD_MODULE_OPTION + ' ' if tool in TOOLS_WITH_SOURCE else ''}/mnt/out/{tool} {NOTICES_OUT}/{tool}"
     )
@@ -367,7 +370,12 @@ def module_notices_faults(text: str, tool: str, module: str) -> list[str]:
     first_run = next((index for index, line in enumerate(stage) if line.startswith("RUN ")), len(stage))
     if NOTICES_TOOLCHAIN_PIN not in stage[:first_run]:
         wrong.append(f"{NOTICES_STAGE} has no {NOTICES_TOOLCHAIN_PIN!r} before its first RUN")
-    with_network = [line[:60] for line in stage if line.startswith("RUN ") and "binary_notices.sh" in line and not line.startswith(f"RUN {NO_NETWORK} ")]
+    # The proxy is set once, and each RUN that collects notices comes after it and sets no proxy of its own.
+    proxied = stage[stage.index(NO_NETWORK) + 1 :] if stage.count(NO_NETWORK) == 1 else []
+    with_network = [line[:60] for line in stage if line.startswith("RUN ") and "binary_notices.sh" in line and (line not in proxied or "_PROXY=" in line.upper())]
+    with_network += [line[:60] for line in proxied if line.startswith("ENV ") and "_PROXY=" in line.upper()]
+    if any(NETWORK_FLAG in line for line in stage):
+        wrong.append(f"{NOTICES_STAGE} has a RUN with {NETWORK_FLAG}, which the Docker of Cloud Build refuses")
     if with_network:
         wrong.append(f"{NOTICES_STAGE} collects notices in a RUN with a network: {with_network}")
     image = found[len(found) - found[::-1].index("FROM base") :] if "FROM base" in found else []
@@ -500,7 +508,10 @@ class ImageToolNoticesTest(unittest.TestCase):
                     "a later chmod of the directory in quotes": text + f'RUN chmod -R go=rX "{LICENSES_ROOT}/{tool}"\n',
                     "a later chmod of the directory by the path of chmod": text + f"RUN /bin/chmod -R go=rX {LICENSES_ROOT}/{tool}\n",
                     "a later chmod of each file that find names": text + f"RUN find {LICENSES_ROOT}/{tool} -type f -exec chmod 0644 {{}} +\n",
-                    "a network in the collection": text.replace(f"RUN {NO_NETWORK} \\\n    --mount=type=bind,from={tool}-builder", f"RUN --mount=type=bind,from={tool}-builder"),
+                    "a network in the collection": text.replace(f"{NO_NETWORK}\n", ""),
+                    "a network in the collection, by a later proxy": text.replace(f"{NO_NETWORK}\n", f"{NO_NETWORK}\nENV HTTPS_PROXY=\n"),
+                    "a network in the collection, by a proxy of the RUN": text.replace(f"/licenses/binary_notices.sh /mnt/out/{tool} ", f"HTTPS_PROXY= /licenses/binary_notices.sh /mnt/out/{tool} ") if tool not in TOOLS_WITH_SOURCE else text.replace("/licenses/binary_notices.sh --source", "HTTPS_PROXY= /licenses/binary_notices.sh --source"),
+                    "a flag that Cloud Build refuses": text.replace(f"RUN --mount=type=bind,from={tool}-builder,source=/out", f"RUN --network=none --mount=type=bind,from={tool}-builder,source=/out"),
                     "a toolchain that Go may download": text.replace(f"AS {NOTICES_STAGE}\n{NOTICES_TOOLCHAIN_PIN}\n", f"AS {NOTICES_STAGE}\n"),
                     "directories that only root enters": text.replace(f" && \\\n    {OPEN_DIRS}\n", "\n"),
                     "a directory of a tool that only root enters": text.replace(OPEN_DIRS, OPEN_DIRS.replace(f" {LICENSES_ROOT}/{tool}", "")),
