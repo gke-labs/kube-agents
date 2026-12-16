@@ -64,7 +64,7 @@ func TestTheOperatorsProfilesMapParses(t *testing.T) {
 		// The gateway's token entry (#5301), beside its static user.
 		"gateway": "",
 		// The credential broker's revocation process.
-		"session-revocations": "",
+		"broker": "",
 		// The web console server (#9208), unnarrowed, in CONSOLE.
 		"web-console": "",
 	}

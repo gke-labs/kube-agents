@@ -747,7 +747,9 @@ class ReportContainsVerifier(BaseVerifier):
     user ultimately receives: the delegating turn's own closing message plus,
     when work was delegated, the delivered card results and artifacts — the
     worker's actual answer, with the router's intermediate poll recitals
-    excluded. ``full`` is the accumulated output: every settled closer on top
+    excluded. A hand-off turn's closing message follows the delivered
+    sections, under its own header, when the harness lifted it
+    (``harness._lift_handoff_ack``). ``full`` is the accumulated output: every settled closer on top
     of all of that. ``full`` therefore passes a required phrase the agent
     merely QUOTED in progress chatter and false-fails a forbidden phrase that
     only appears in quoted material — reach for it only when the check

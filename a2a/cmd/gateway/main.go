@@ -592,6 +592,7 @@ func armResolvedScope(cfg *gateway.Config, gw *gateway.Gateway, log *slog.Logger
 		return
 	}
 	gw.SetResolvedScope(cs, cfg.Namespace, cfg.ResolvedScopeConfigMap)
+	gw.SetScopeClusters(cfg.ScopeClustersConfigMap)
 	log.Info("resolved scope armed", "configmap", cfg.ResolvedScopeConfigMap)
 }
 

@@ -463,7 +463,9 @@ func TestExpire_EndsOpenWatchesWith410(t *testing.T) {
 	if c := s.Counts(); c.Expired != 2 || c.Watches != 3 || c.WatchLists != 1 {
 		t.Errorf("counts = %+v; want 2 expired, 3 watches, 1 watch-list", c)
 	}
-	if s.ResourceVersion() != strconv.Itoa(small.Nodes+small.Pods+small.Events+1) {
+	// The Namespaces the Pods and Events live in are objects too, so they
+	// count toward the version beside the three sized kinds.
+	if s.ResourceVersion() != strconv.Itoa(small.Nodes+small.Pods+small.Events+namespaceCount+1) {
 		t.Errorf("version after Expire = %s", s.ResourceVersion())
 	}
 }
@@ -604,9 +606,9 @@ func TestUnknownPathIs404(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = client.Get().AbsPath("/api/v1/namespaces/team-0/events").Do(context.Background()).Error()
+	err = client.Get().AbsPath("/api/v1/namespaces/team-0/widgets").Do(context.Background()).Error()
 	if !apierrors.IsNotFound(err) {
-		t.Fatalf("namespaced path: %v, want 404", err)
+		t.Fatalf("unknown resource path: %v, want 404", err)
 	}
 }
 
@@ -675,8 +677,8 @@ func TestRefusalsAreStatuses(t *testing.T) {
 		t.Errorf("counts after the refusals: %+v, want no 410 and no list served", s.Counts())
 	}
 	_, err := client.CoreV1().Events("team-0").Create(ctx, &corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "x"}}, metav1.CreateOptions{})
-	if !apierrors.IsNotFound(err) {
-		t.Errorf("create on a namespaced path: %v, want 404", err)
+	if !apierrors.IsMethodNotSupported(err) {
+		t.Errorf("create on a namespaced path: %v, want 405", err)
 	}
 	for name, req := range map[string]*http.Request{
 		"POST on a resource":          mustRequest(t, http.MethodPost, s.URL+eventsPath, "{}"),
@@ -848,7 +850,7 @@ func TestWatchListUnsupported_RefusedAndTheReflectorFallsBackToPages(t *testing.
 	}
 }
 
-// The one field selector the fake honours, reason=<value> on Events, pages
+// The field selector the fake honours on Events alone, reason=<value>, pages
 // the matches at the limit with a continue token and no remainingItemCount,
 // and a selector on any other field is refused as the API server refuses an
 // unsupported field label.
@@ -899,5 +901,170 @@ func TestList_FieldSelectorReasonPagesTheMatches(t *testing.T) {
 	double, err := events.List(ctx, metav1.ListOptions{FieldSelector: "reason==" + reason})
 	if err != nil || len(double.Items) != 3 {
 		t.Errorf("reason== selector: %d items, %v; want the three marks, as the API server treats == as =", len(double.Items), err)
+	}
+}
+
+// namesOf is the names of a typed list's items, in the list's order.
+func namesOf[T any](items []T, name func(*T) string) []string {
+	names := make([]string, len(items))
+	for i := range items {
+		names[i] = name(&items[i])
+	}
+	return names
+}
+
+// A `metadata.name!=<value>` selector leaves out the object of that name, on
+// each of the three resources, and pages like any other list: with a name no
+// object has every object comes back, in order, in full pages; with a name an
+// object has, that object alone is missing and the pages before the last are
+// still full, the page it would have stood in included. The name is the only
+// field and `!=` the only operator: every other selector on it is refused.
+func TestList_FieldSelectorNameExclusionPagesTheRest(t *testing.T) {
+	s := startSmall(t, 1)
+	client := clientFor(t, s, k8sruntime.ContentTypeJSON)
+	ctx := context.Background()
+	core := client.CoreV1()
+	const (
+		pageLimit = 5
+		// excludedIndex is the last object of the first page, so the page
+		// that loses it has to reach into the next for its fifth item.
+		excludedIndex = pageLimit - 1
+		absentName    = "no-object-has-this-name"
+	)
+	type page struct {
+		names     []string
+		next      string
+		remaining *int64
+	}
+	resources := map[string]func(opts metav1.ListOptions) (page, error){
+		"nodes": func(opts metav1.ListOptions) (page, error) {
+			list, err := core.Nodes().List(ctx, opts)
+			if err != nil {
+				return page{}, err
+			}
+			return page{namesOf(list.Items, func(o *corev1.Node) string { return o.Name }), list.Continue, list.RemainingItemCount}, nil
+		},
+		"pods": func(opts metav1.ListOptions) (page, error) {
+			list, err := core.Pods(metav1.NamespaceAll).List(ctx, opts)
+			if err != nil {
+				return page{}, err
+			}
+			return page{namesOf(list.Items, func(o *corev1.Pod) string { return o.Name }), list.Continue, list.RemainingItemCount}, nil
+		},
+		"events": func(opts metav1.ListOptions) (page, error) {
+			list, err := core.Events(metav1.NamespaceAll).List(ctx, opts)
+			if err != nil {
+				return page{}, err
+			}
+			return page{namesOf(list.Items, func(o *corev1.Event) string { return o.Name }), list.Continue, list.RemainingItemCount}, nil
+		},
+	}
+	for resource, list := range resources {
+		whole, err := list(metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("%s: %v", resource, err)
+		}
+		if len(whole.names) <= pageLimit {
+			t.Fatalf("%s: %d objects, too few for a second page of %d", resource, len(whole.names), pageLimit)
+		}
+		for what, excluded := range map[string]string{"a name no object has": absentName, "a name an object has": whole.names[excludedIndex]} {
+			var want []string
+			for _, name := range whole.names {
+				if name != excluded {
+					want = append(want, name)
+				}
+			}
+			// Names are unique per namespace, so more than one object may
+			// carry the excluded name; every one of them is left out.
+			if missing := len(whole.names) - len(want); (missing == 0) != (excluded == absentName) {
+				t.Fatalf("%s, %s: %d objects are named %q", resource, what, missing, excluded)
+			}
+			var got []string
+			opts := metav1.ListOptions{FieldSelector: "metadata.name!=" + excluded, Limit: pageLimit}
+			for pages := 1; ; pages++ {
+				p, err := list(opts)
+				if err != nil {
+					t.Fatalf("%s, %s, page %d: %v", resource, what, pages, err)
+				}
+				if p.remaining != nil {
+					t.Errorf("%s, %s, page %d carries remainingItemCount %d; a filtered list omits it", resource, what, pages, *p.remaining)
+				}
+				if p.next != "" && len(p.names) != pageLimit {
+					t.Errorf("%s, %s, page %d holds %d items before the last page, want %d", resource, what, pages, len(p.names), pageLimit)
+				}
+				got = append(got, p.names...)
+				if p.next == "" {
+					break
+				}
+				if pages > len(whole.names) {
+					t.Fatalf("%s, %s: still paging after %d pages of %d objects", resource, what, pages, len(whole.names))
+				}
+				opts.Continue = p.next
+			}
+			if strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Errorf("%s, %s: the pages hold %d objects %v, want the %d that are not named %q, in order", resource, what, len(got), got, len(want), excluded)
+			}
+		}
+	}
+
+	served := s.Counts().Lists
+	for _, selector := range []string{
+		"metadata.name=" + absentName,
+		"metadata.name==" + absentName,
+		"metadata.name!=" + absentName + ",metadata.name!=another",
+		"metadata.namespace!=" + absentName,
+		"spec.nodeName!=" + absentName,
+		"metadata.name!=" + absentName + ",reason=Pulled",
+	} {
+		if _, err := core.Events(metav1.NamespaceAll).List(ctx, metav1.ListOptions{FieldSelector: selector}); !apierrors.IsBadRequest(err) {
+			t.Errorf("events, selector %q: %v, want 400", selector, err)
+		}
+		if _, err := core.Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{FieldSelector: selector}); !apierrors.IsBadRequest(err) {
+			t.Errorf("pods, selector %q: %v, want 400", selector, err)
+		}
+	}
+	if got := s.Counts().Lists; got != served {
+		t.Errorf("Counts.Lists moved from %d to %d across the refused selectors; a refusal serves no page", served, got)
+	}
+}
+
+// The fake keeps no page and compresses none: two requests for one page are
+// two lists served, and a request that accepts gzip is answered as it is.
+// cmd/kwok-fake-upstream replays and compresses pages in a wrapper of its
+// own; the tests here, which add Events and expire versions between
+// requests, get every answer generated.
+func TestList_EveryRequestIsServedAndNoneIsCompressed(t *testing.T) {
+	s := startSmall(t, 1)
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	t.Cleanup(client.CloseIdleConnections)
+	var first []byte
+	for pass := 1; pass <= 2; pass++ {
+		req := mustRequest(t, http.MethodGet, s.URL+podsPath+"?limit=5", "")
+		req.Header.Set("Accept-Encoding", "gzip")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("pass %d: status %d, %v", pass, resp.StatusCode, err)
+		}
+		if encoding := resp.Header.Get("Content-Encoding"); encoding != "" {
+			t.Errorf("pass %d: Content-Encoding %q, want none", pass, encoding)
+		}
+		if pass == 1 {
+			first = body
+		} else if !bytes.Equal(body, first) {
+			t.Errorf("the second answer differs from the first: %d and %d bytes", len(body), len(first))
+		}
+		if got := s.Counts().Lists; got != int64(pass) {
+			t.Errorf("Counts.Lists = %d after %d requests for one page", got, pass)
+		}
+	}
+	s.AddEvent(corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "added", Namespace: "team-0"}})
+	list, err := clientFor(t, s, k8sruntime.ContentTypeJSON).CoreV1().Events(metav1.NamespaceAll).List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(list.Items) != small.Events+1 {
+		t.Errorf("after AddEvent: %d events, %v; want %d", len(list.Items), err, small.Events+1)
 	}
 }

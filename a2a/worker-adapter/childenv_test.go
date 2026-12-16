@@ -215,13 +215,15 @@ func personaFiles(t *testing.T) []string {
 // toolChildWithheldOnPurpose is a variable a tool file or persona reads that
 // tool children still don't get, with the reason.
 var toolChildWithheldOnPurpose = map[string]string{
-	"NODE_NAME":           "a value the model fills in from its evidence (support-escalation-bundle's SKILL.md), not one the pod provides",
-	"NODE_ZONE":           "a value the model fills in from its evidence (support-escalation-bundle's SKILL.md), not one the pod provides",
-	"CUDA_VERSION":        "names a variable inside cluster workloads' container images, which upgrade_shape_tables.py reads from pod specs, not its own environment",
-	"NVIDIA_REQUIRE_CUDA": "names a variable inside cluster workloads' container images, which upgrade_shape_tables.py reads from pod specs, not its own environment",
-	"GO_LICENSES_BIN":     "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
-	"LICENSE_FILE":        "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
-	"NOTICES_FOR":         "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
+	"NODE_NAME":               "a value the model fills in from its evidence (support-escalation-bundle's SKILL.md), not one the pod provides",
+	"NODE_ZONE":               "a value the model fills in from its evidence (support-escalation-bundle's SKILL.md), not one the pod provides",
+	"CUDA_VERSION":            "names a variable inside cluster workloads' container images, which upgrade_shape_tables.py reads from pod specs, not its own environment",
+	"NVIDIA_REQUIRE_CUDA":     "names a variable inside cluster workloads' container images, which upgrade_shape_tables.py reads from pod specs, not its own environment",
+	"GO_LICENSES_BIN":         "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
+	"LICENSE_FILE":            "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
+	"NOTICES_FOR":             "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
+	"FEEDBACK_PROMPT_DELAY":   "read by feedback_prompt.py's main(), the Hermes job's entry point; the helpers row runs feedback_prompt_row.py, which takes the delay as KA_PARAM_DELAY and imports feedback_prompt.py only for its message and delay parser",
+	"FEEDBACK_PROMPT_ENABLED": "read by feedback_prompt.py's main(), the Hermes job's entry point; the helpers row runs feedback_prompt_row.py, which takes the switch as KA_PARAM_ENABLED and imports feedback_prompt.py only for its message and delay parser",
 	// The findings nudge and the modules it imports (scripts/findings-nudge,
 	// #5622): run as a profile's script task, which gets the script runner's
 	// own environment, never a tool child's.
