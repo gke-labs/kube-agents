@@ -199,6 +199,31 @@ func TestTheMinterPolicyShardOfAKeyIsStableAndEven(t *testing.T) {
 	}
 }
 
+// Where a key lands is fixed once written: a change to the hash, the bytes
+// taken from it, the mapping or the shard count moves every key that was
+// stored. These pairs were computed apart from this code, from the rule the
+// comment on minterPolicyShardOf states (SHA-256 of the lower-case name,
+// first four bytes big-endian, mod 8, plus 1).
+func TestTheMinterPolicyShardOfAKeyIsPinned(t *testing.T) {
+	for _, c := range []struct {
+		key   string
+		shard int
+	}{
+		{"acme/gitops.yaml", 3},
+		{"Acme/GitOps.yaml", 3},
+		{"gke-labs/kube-agents.yaml", 7},
+		{"acme/payments-infra.yaml", 1},
+		{"org/a.yaml", 8},
+		{"example-org/project-records.yaml", 2},
+		{"x/y.yaml", 8},
+		{"acme/web.yaml", 7},
+	} {
+		if got := minterPolicyShardOf(c.key); got != c.shard {
+			t.Errorf("%s lands on shard %d, want %d", c.key, got, c.shard)
+		}
+	}
+}
+
 // Under the limits, shard 0 is exactly PR 1's ConfigMap, and every policy is
 // also on its hashed shard with the same bytes.
 func TestTheMinterPolicyShardsCopyShardZeroByteForByte(t *testing.T) {
