@@ -147,9 +147,10 @@ a task may store, as today. A new table of streams adds what that stream may wri
 report read. That list is a list of its own (question 4). A task with a cluster target reads the
 findings of that cluster only. A task with no cluster target keeps the full read only as a run
 of a built-in schedule that holds the report credential. Each other task with no cluster target
-gets no findings read. Question 4 has the words of the two answers and the point to revisit. A
-read of a task with a cluster target needs no trigger (a recommendation of question 4 with no
-answer). It never crosses installs.
+gets no findings read. Question 4 has the words of the two answers on that read and the point to
+revisit. A
+read of a task with a cluster target needs no trigger (question 4, decided on 2026-12-16). It
+never crosses installs.
 A shadow run reads as a live run does: the four read routes change nothing.
 The read of a task with a cluster target uses the list route, with the project and the cluster of
 the task's target; the ranked list, the day's additions and a publisher's record stay with the
@@ -167,6 +168,15 @@ admits the full read only when each of these holds:
 - the task holds a report credential;
 - its trigger has the origin `builtin`, a stream, and the name `schedule/<stream>`;
 - its profile is on the read allowlist.
+
+After the weekly review and the weekly brief move off the Hermes cron
+([#5622](https://github.com/gke-labs/kube-agents/issues/5622)), the pre-run step of the weekly
+brief is a run of a built-in schedule, as the weekly review is. Decided on 2026-12-16
+([the question](https://github.com/gke-labs/kube-agents/issues/6669#issuecomment-7778148713),
+[the answer](https://github.com/gke-labs/kube-agents/issues/6669#issuecomment-7780646978)):
+"The brief's pre-run step is a built-in schedule run like the review: origin `builtin`, `schedule/<stream>`, holding the report credential. So your hold applies as written."
+The answer is on the trigger and the credential of that step. It leaves the read allowlist for the
+profile of the brief to a separate question.
 
 An event trigger with a report credential gets no read, and each other credential form with no
 cluster target gets none. Each condition of the full read has a rule id of its own for the case
@@ -318,7 +328,11 @@ The security approver decided questions 1 to 6, each in whole or in part, on 202
 of these questions names its sentences that have no answer, and questions 7 to 10 are open. On
 2026-12-14 the approver decided two of those sentences: the other limit of the listener's key
 (question 2) and the read of a task with no cluster target (question 4)
-([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7706432966)).
+([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7706432966)). On
+2026-12-16 the approver decided three more: the read of a task with a cluster target (question 4),
+and the row of the nudge and its publisher (question 5)
+([the question](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464),
+[the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
 
 For the security approver:
 
@@ -408,9 +422,15 @@ For the security approver:
      is rendered only one release after both readers know it. Who renders a table of its own has
      no answer.
 
+   A read of a task with a cluster target needs no schedule trigger. Decided on 2026-12-16: yes
+   ([the question](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464),
+   [the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
+   The question gave this sentence in a row of its part A and asked: "Is this sentence a yes?"
+   The answer: "Part A: yes to all". The one condition of that answer is on a row of another
+   design.
+
    Recommendation, with no answer: The operator renders the row for each built-in schedule. A
-   read of a task with a cluster target needs no schedule trigger. A team profile's task is held
-   to its namespaces when the namespace bound of
+   team profile's task is held to its namespaces when the namespace bound of
    [#7354](https://github.com/gke-labs/kube-agents/pull/7354) exists. Until then, no team profile
    is on the read allowlist.
 
@@ -451,8 +471,16 @@ For the security approver:
 
    Decided: yes, for two rules of this recommendation. A verb with a finding id is held to the
    source of its row, with the check in Session KV. A stream acts only as the publisher that its
-   own row names. The other sentences of the recommendation have no answer: the register, the
-   row of the nudge that names no source, and which stream is which publisher.
+   own row names.
+
+   Decided on 2026-12-16: yes, for two more sentences of this recommendation
+   ([the question](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464),
+   [the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
+   The row of the nudge names no source. The nudge acts as the publisher `nudge`, and
+   `first_report` stays with the first-run delivery. The question gave the two sentences in a row
+   of its part A, and the answer is: "Part A: yes to all". The one condition of that answer is on
+   a row of another design. The register has no answer: the recommendation has none for it, and
+   the question left it out.
 
    Reason: these routes have no read by id, so the broker cannot hold a verb to a source. Without
    the check, a row that registers one source marks the findings of each source. The nudge reads
@@ -628,8 +656,15 @@ For #6669:
   findings tools move, with a test. This holds for each answer to question 6.
 
 What these lines need from other work: the built-in table ships only the compliance-audit, fleet drift, ai-security-audit and upgrade-retrospective canaries (#5620), shadow rows, so the third and
-fourth lines need a row of our own there, agreed with the owner of that table, and the script run of
-the schedule track ([#4685](https://github.com/gke-labs/kube-agents/issues/4685)). The fourth line
+fourth lines need a row there for the weekly review and a row for the weekly brief, and the script run of
+the schedule track ([#4685](https://github.com/gke-labs/kube-agents/issues/4685)). This work builds
+no built-in row for the two jobs: the move of both jobs off the Hermes cron
+([#5622](https://github.com/gke-labs/kube-agents/issues/5622)) builds the two rows, and this work
+builds the verbs and their conformance rows. Decided on 2026-12-16
+([the question](https://github.com/gke-labs/kube-agents/issues/6669#issuecomment-7778148713),
+[the answer](https://github.com/gke-labs/kube-agents/issues/6669#issuecomment-7780646978)):
+"The rows: our side builds the two built-in rows as part of moving both jobs off Hermes cron (#5622), so please don't build a second pair. Your side owes the verbs and their conformance rows, as you say."
+The fourth line
 also needs the store-only finish ([#6956](https://github.com/gke-labs/kube-agents/pull/6956)). By
 question 6, the third and fourth lines do not need the write permit. By question 5, the third line
 gets a refusal for a finding of another source. By question 4, the queue row that the third line
