@@ -817,6 +817,32 @@ UNATTENDED_WRITE_VCS_VERBS = frozenset({
     "proposal-view",
     "identity",
 })
+# The four read routes of the findings queue on the broker's prefix, each a
+# `GET` (docs/designs/platform-as-profile-state-homes.md, "Broker verbs"): the
+# ranked list, the list, one day's additions and a publisher's record. A report
+# credential is sent on them as well. By that design the broker admits the
+# read only for a run of a built-in schedule whose profile is on its read
+# allowlist, and the client can't see that list, so it sends the credential
+# and the broker decides. A pattern is matched whole against the path part of
+# a request, the text in front of the query.
+FINDINGS_PREFIX = "/v1/findings"
+FINDINGS_LIST_ROUTE = FINDINGS_PREFIX
+FINDINGS_RANKED_ROUTE = f"{FINDINGS_PREFIX}/ranked"
+FINDINGS_ADDITIONS_ROUTE = f"{FINDINGS_PREFIX}/additions"
+FINDINGS_PUBLICATION_ROUTE = f"{FINDINGS_PREFIX}/publication"
+# A publisher name: the segment form of the findings listener
+# (findings_listener.SEGMENT_RE, held equal by a test).
+_FINDINGS_PUBLISHER = r"[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?"
+FINDINGS_READ_METHOD = "GET"
+FINDINGS_READ_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (FINDINGS_READ_METHOD, re.compile(re.escape(FINDINGS_RANKED_ROUTE))),
+    (FINDINGS_READ_METHOD, re.compile(re.escape(FINDINGS_LIST_ROUTE))),
+    (FINDINGS_READ_METHOD, re.compile(re.escape(FINDINGS_ADDITIONS_ROUTE))),
+    (FINDINGS_READ_METHOD, re.compile(f"{re.escape(FINDINGS_PUBLICATION_ROUTE)}/{_FINDINGS_PUBLISHER}")),
+)
+_QUERY_SEPARATOR = "?"
+_NOT_A_FINDINGS_READ_ROUTE_TEXT = "the route is not one of the findings read routes, or it has a query"
+_FINDINGS_REFUSAL_DROPPED_TEXT = "HTTP {status}: the connection closed while the refusal was read"
 
 
 def _targetless_nats(token: str) -> dict | None:
@@ -868,6 +894,12 @@ def _unattended_write_path(path: str) -> bool:
     return path.startswith(VCS_ROUTE) and path[len(VCS_ROUTE):] in UNATTENDED_WRITE_VCS_VERBS
 
 
+def _findings_read_path(path: str) -> bool:
+    # The path part, matched whole, as the broker matches it. The query is not read.
+    part = path.split(_QUERY_SEPARATOR, 1)[0]
+    return any(pattern.fullmatch(part) for _, pattern in FINDINGS_READ_ROUTES)
+
+
 def _is_report_credential(nats: dict) -> bool:
     # taskcred's ReportOnly, read unverified: a trigger, the report tier and no
     # repository read (a claims-only credential carries no trigger).
@@ -888,11 +920,14 @@ def task_credential_headers(path: str) -> dict[str, str]:
     """The task credential header for a broker request to `path`, or nothing.
 
     A report credential is sent only on the audit-report routes, the
-    version-control read verbs and the verbs of an unattended write
-    (UNATTENDED_WRITE_VCS_VERBS), the only ones the broker may admit it on
+    version-control read verbs, the verbs of an unattended write
+    (UNATTENDED_WRITE_VCS_VERBS) and the read routes of the findings queue
+    (FINDINGS_READ_ROUTES), the only ones the broker may admit it on
     (the read verbs only for a schedule its table lists; the three write
-    verbs not at all today): on any other call the task goes without it and
-    keeps the local-only commands a task with no credential gets.
+    verbs not at all today; a findings read, by its design, only for a
+    profile on the broker's read allowlist): on any other call the task goes
+    without it and keeps the local-only commands a task with no credential
+    gets.
     A repository-read credential (``repo_read`` true) is sent only on the
     version-control read verbs, for the same reason. A claims-only
     credential is sent on the audit-report routes too, and on the schedule
@@ -927,7 +962,8 @@ def task_credential_headers(path: str) -> dict[str, str]:
             allowed = _audit_reports_path(path) or _schedule_path(path)
         else:
             allowed = _audit_reports_path(path) or (
-                _is_report_credential(nats) and (_repo_read_path(path) or _unattended_write_path(path))
+                _is_report_credential(nats)
+                and (_repo_read_path(path) or _unattended_write_path(path) or _findings_read_path(path))
             )
         if not allowed:
             return {}
@@ -3122,6 +3158,64 @@ def _vcs_refusal(exc: urllib.error.HTTPError, payload: dict, json_body: object) 
     error.headers = exc.headers if exc.headers is not None else {}
     error.json_body = json_body
     return error
+
+
+class FindingsReadRefused(RuntimeError):
+    """The broker answered a findings read with a status that is no 2xx.
+
+    `status` is the HTTP status. `payload` is the JSON object of the answer,
+    and empty when the answer had none. A read that the broker's rule refuses
+    names the rule in `payload["rule"]`.
+    """
+
+    def __init__(self, status: int, payload: dict) -> None:
+        super().__init__(payload.get("error") or payload.get("message") or _REFUSAL_STATUS_TEXT.format(status=status))
+        self.status = status
+        self.payload = payload
+
+
+def findings_read(endpoint: str, route: str, query: dict[str, str] | None = None) -> dict:
+    """One read of the findings queue through the broker: a `GET` of `route`, and the JSON object of the answer.
+
+    `route` is one of FINDINGS_READ_ROUTES, with no query. `query` holds the
+    parameters of the route by name; the broker admits the names of the route,
+    each one time. Another route is a ValueError, and nothing is sent: the
+    write routes of the queue are on the same prefix, and this function only
+    reads.
+
+    The caller's token and the task credential go as on each broker call
+    (`authorization_headers`, `task_credential_headers`). One attempt, with no
+    retry. A status that is no 2xx is FindingsReadRefused. A send that never landed is
+    a URLError, and a connection that broke after it is BrokerDisconnected, as
+    for `vcs_call`. A 2xx body that is not a JSON object, or that nests over
+    MAX_VCS_BODY_DEPTH, is a ValueError.
+    """
+    if _QUERY_SEPARATOR in route or not _findings_read_path(route):
+        raise ValueError(_NOT_A_FINDINGS_READ_ROUTE_TEXT)
+    target = route + (_QUERY_SEPARATOR + urllib.parse.urlencode(query) if query else "")
+    headers = {**authorization_headers(), **task_credential_headers(route)}
+    request = urllib.request.Request(endpoint.rstrip("/") + target, headers=headers, method=FINDINGS_READ_METHOD)
+    try:
+        with open_broker_request(request) as response:
+            answer = json.load(response)
+    except urllib.error.HTTPError as exc:
+        payload = _refusal_payload(exc)
+        if exc.shim_dropped:
+            raise BrokerDisconnected(_FINDINGS_REFUSAL_DROPPED_TEXT.format(status=exc.code)) from exc
+        raise FindingsReadRefused(exc.code, payload or {}) from exc
+    except urllib.error.URLError:
+        # The send never landed. Named before the clause below because a
+        # URLError is an OSError too.
+        raise
+    except RecursionError as exc:
+        raise ValueError(_VCS_ANSWER_TOO_DEEP_TEXT) from exc
+    except (http.client.HTTPException, OSError) as exc:
+        raise BrokerDisconnected(f"{type(exc).__name__}: {exc}") from exc
+    if nests_deeper_than(answer, MAX_VCS_BODY_DEPTH):
+        raise ValueError(_VCS_ANSWER_TOO_DEEP_TEXT)
+    if not isinstance(answer, dict):
+        raise ValueError(_NOT_AN_OBJECT_TEXT.format(type=type(answer).__name__))
+    return answer
 
 
 class ApiSession:

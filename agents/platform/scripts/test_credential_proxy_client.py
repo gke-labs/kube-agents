@@ -1589,6 +1589,159 @@ class VcsCallErrorTest(unittest.TestCase):
         self.assertEqual([], sleeps)
 
 
+class FindingsReadTest(unittest.TestCase):
+    """`findings_read` sends one `GET` of a findings read route, and nothing on another route."""
+
+    endpoint = "http://127.0.0.1:8765"
+    REPORT_NATS = {"type": "task", "tier": "unattended", "trigger": {"name": "schedule/s", "origin": "builtin", "stream": "s"}}
+    CLAIMS_ONLY_NATS = {"type": "task", "tier": "read", "interactive": True, "requester": {"backend": "slack", "subject": "u"}}
+
+    def setUp(self):
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        self.caller_token = directory / "caller-token"
+        self.caller_token.write_text("caller\n", encoding="utf-8")
+        self.task_token = directory / "task-token"
+        self.environ = {
+            "CREDENTIAL_PROXY_TOKEN_FILE": str(self.caller_token),
+            credential_proxy_client.TASK_TOKEN_FILE_ENV: str(self.task_token),
+        }
+
+    @staticmethod
+    def jwt_shaped(nats):
+        def segment(value):
+            return base64.urlsafe_b64encode(json.dumps(value).encode("utf-8")).rstrip(b"=").decode("ascii")
+
+        return f"{segment({'typ': 'JWT'})}.{segment({'jti': 'J', 'nats': nats})}.c2ln"
+
+    def read(self, route, query=None, answer=None, opener=None):
+        """One findings_read against a stubbed broker: the requests it sent, and its answer."""
+        sent = []
+
+        def fake_open(request, *args, **kwargs):
+            sent.append(request)
+            return RecordingResponse(json.dumps({"findings": []} if answer is None else answer).encode("utf-8"))
+
+        with patch.dict("os.environ", self.environ, clear=False):
+            with patch.object(credential_proxy_client, "open_broker_request", opener or fake_open):
+                return sent, credential_proxy_client.findings_read(self.endpoint + "/", route, query)
+
+    def test_each_read_route_is_one_get_with_the_two_credentials(self):
+        token = self.jwt_shaped(self.REPORT_NATS)
+        self.task_token.write_text(token, encoding="utf-8")
+        for route, query, target in (
+            ("/v1/findings/ranked", None, "/v1/findings/ranked"),
+            ("/v1/findings", {"state": "open", "check_prefix": "a b&c"}, "/v1/findings?state=open&check_prefix=a+b%26c"),
+            ("/v1/findings", {}, "/v1/findings"),
+            ("/v1/findings/additions", {"day": "2026-12-15"}, "/v1/findings/additions?day=2026-12-15"),
+            ("/v1/findings/publication/backlog", None, "/v1/findings/publication/backlog"),
+        ):
+            with self.subTest(route=route, query=query):
+                sent, answer = self.read(route, query, answer={"findings": [{"id": "f1"}]})
+                self.assertEqual({"findings": [{"id": "f1"}]}, answer)
+                self.assertEqual(1, len(sent))
+                request = sent[0]
+                self.assertEqual("GET", request.get_method())
+                self.assertEqual(self.endpoint + target, request.full_url)
+                self.assertIsNone(request.data)
+                self.assertEqual("Bearer caller", request.get_header("Authorization"))
+                self.assertEqual(token, request.get_header("X-kube-agents-task-credential"))
+
+    def test_the_task_credential_follows_the_header_rule(self):
+        # A claims-only credential goes on no findings route, and outside a
+        # task there is no credential: the broker then refuses the read.
+        self.task_token.write_text(self.jwt_shaped(self.CLAIMS_ONLY_NATS), encoding="utf-8")
+        sent, _ = self.read("/v1/findings/ranked")
+        self.assertIsNone(sent[0].get_header("X-kube-agents-task-credential"))
+        self.assertEqual("Bearer caller", sent[0].get_header("Authorization"))
+        self.task_token.unlink()
+        sent, _ = self.read("/v1/findings/ranked")
+        self.assertIsNone(sent[0].get_header("X-kube-agents-task-credential"))
+
+    def test_another_route_sends_nothing(self):
+        # The write routes of the queue, a route with a query in it, a route
+        # off the prefix, and a spelling that the broker does not match.
+        self.task_token.write_text(self.jwt_shaped(self.REPORT_NATS), encoding="utf-8")
+        opener = Mock()
+        for route in (
+            "/v1/findings/expire-snoozes", "/v1/findings/f1", "/v1/findings/f1/surfaced", "/v1/findings/f1/verified",
+            "/v1/findings/publication", "/v1/findings/publication/a/b", "/v1/findings/publication/A",
+            "/v1/findings?state=open", "/v1/findings/ranked?x=1", "/v1/findings/", "/v1/findings/ranked/",
+            "/v1/findings/ranked\n", "v1/findings", "//v1/findings", "/v1/audit-reports", "/v1/exec", "/v1/vcs/clone", "",
+        ):
+            with self.subTest(route=route):
+                with self.assertRaises(ValueError):
+                    self.read(route, opener=opener)
+        opener.assert_not_called()
+
+    def _refusal(self, status, stream):
+        error = urllib.error.HTTPError(self.endpoint + "/v1/findings/ranked", status, "refused", {}, stream)
+        self.addCleanup(error.close)
+        return error
+
+    def test_an_error_status_carries_the_brokers_answer(self):
+        answer = {"error": "the profile is not on the read allowlist", "code": "FORBIDDEN", "rule": "findings.profile"}
+        stream = io.BytesIO(json.dumps(answer).encode("utf-8"))
+        with self.assertRaises(credential_proxy_client.FindingsReadRefused) as caught:
+            self.read("/v1/findings/ranked", opener=Mock(side_effect=self._refusal(403, stream)))
+        self.assertEqual(403, caught.exception.status)
+        self.assertEqual(answer, caught.exception.payload)
+        self.assertEqual("the profile is not on the read allowlist", str(caught.exception))
+        self.assertTrue(stream.closed, "findings_read left the refusal open")
+
+    def test_an_error_status_with_no_json_object_is_the_status_alone(self):
+        for name, body in (("not JSON", b"<html>bad gateway</html>"), ("a list", b"[1, 2]"), ("empty", b"")):
+            with self.subTest(name):
+                stream = io.BytesIO(body)
+                with self.assertRaises(credential_proxy_client.FindingsReadRefused) as caught:
+                    self.read("/v1/findings/ranked", opener=Mock(side_effect=self._refusal(502, stream)))
+                self.assertEqual(502, caught.exception.status)
+                self.assertEqual({}, caught.exception.payload)
+                self.assertEqual("HTTP 502", str(caught.exception))
+                self.assertTrue(stream.closed)
+
+    def test_a_connection_that_breaks_is_told_apart_from_a_send_that_never_landed(self):
+        dropped = BodyThatDrops()
+        cases = (
+            ("the refusal's body drops", self._refusal(500, dropped), credential_proxy_client.BrokerDisconnected),
+            ("the connection drops before the answer", http.client.RemoteDisconnected("closed"), credential_proxy_client.BrokerDisconnected),
+            ("a reset socket", ConnectionResetError("reset"), credential_proxy_client.BrokerDisconnected),
+            ("no connection", urllib.error.URLError(credential_proxy_client.BrokerUnreachable("refused")), urllib.error.URLError),
+        )
+        for name, fault, raised in cases:
+            with self.subTest(name):
+                with self.assertRaises(raised) as caught:
+                    self.read("/v1/findings/ranked", opener=Mock(side_effect=fault))
+                self.assertIs(type(caught.exception), raised)
+        self.assertTrue(dropped.closed)
+
+    def test_a_2xx_answer_that_is_no_json_object_is_a_value_error(self):
+        deep = "[" * (credential_proxy_client.MAX_VCS_BODY_DEPTH + 2) + "]" * (credential_proxy_client.MAX_VCS_BODY_DEPTH + 2)
+        for name, body in (
+            ("not JSON", b"<html>ok</html>"),
+            ("a list", b"[]"),
+            ("a string", b'"findings"'),
+            ("nested over the bound", ('{"findings": ' + deep + "}").encode("utf-8")),
+        ):
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    self.read("/v1/findings/ranked", opener=lambda request: RecordingResponse(body))
+        # A body that nests deeper than the parser goes.
+        body = RecordingResponse(b"{}")
+        with a_parser_fault_for(body, RecursionError("maximum recursion depth exceeded")):
+            with self.assertRaises(ValueError) as caught:
+                self.read("/v1/findings/ranked", opener=lambda request: body)
+        self.assertNotIsInstance(caught.exception, json.JSONDecodeError)
+
+    def test_a_body_that_drops_while_it_is_read_is_a_broken_connection(self):
+        class AnswerThatDrops(RecordingResponse):
+            def read(self, *args):
+                raise http.client.IncompleteRead(b"")
+
+        with self.assertRaises(credential_proxy_client.BrokerDisconnected):
+            self.read("/v1/findings/ranked", opener=lambda request: AnswerThatDrops())
+
+
 class TestCallerCredential(SubmittedPayloadTestCase):
     """The client half of the broker's authentication.
 
@@ -1969,6 +2122,86 @@ class TestTaskCredential(SubmittedPayloadTestCase):
 
         self.assertEqual(credential_proxy.REPO_READ_VCS_VERBS, credential_proxy_client.REPO_READ_VCS_VERBS)
         self.assertEqual(credential_proxy.VCS_ROUTE_PREFIX, credential_proxy_client.VCS_ROUTE)
+
+    FINDINGS_READ_PATHS = (
+        "/v1/findings/ranked",
+        "/v1/findings",
+        "/v1/findings?state=open&limit=5",
+        "/v1/findings/additions",
+        "/v1/findings/additions?day=2026-12-15",
+        "/v1/findings/publication/backlog",
+        "/v1/findings/publication/a",
+        "/v1/findings/publication/a.b_c-d0",
+        "/v1/findings/publication/" + "a" * 100,
+    )
+
+    def test_a_report_credential_is_sent_on_the_read_routes_of_the_findings_queue(self):
+        # docs/designs/platform-as-profile-state-homes.md, "Broker verbs": the
+        # four read routes. The broker admits the read only for a profile on
+        # its read allowlist, which the client can't see, so a report
+        # credential goes on each read route and the broker decides.
+        trigger = {"name": "schedule/s", "origin": "builtin", "stream": "s"}
+        token = self.jwt_shaped({"type": "task", "tier": "unattended", "trigger": trigger})
+        self.token_path.write_text(token, encoding="utf-8")
+        sent = {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}
+        for path in self.FINDINGS_READ_PATHS:
+            with self.subTest(path=path):
+                self.assertEqual(sent, self.headers_for(path))
+        # The path part is matched whole: no last slash, no more segment, no
+        # other spelling, and no write route of the queue but the one that has
+        # the path of the list route. The rule reads no method.
+        for path in (
+            "/v1/findings/", "/v1/findings/ranked/", "/v1/findings/ranked/x", "/v1/findingsx", "/v1/findings-ranked",
+            "/v1/findings/expire-snoozes", "/v1/findings/f1", "/v1/findings/f1/surfaced", "/v1/findings/f1/verified",
+            "/v1/findings/additions/2026-12-15", "/v1/findings/publication", "/v1/findings/publication/",
+            "/v1/findings/publication/a/b", "/v1/findings/publication/A", "/v1/findings/publication/-a",
+            "/v1/findings/publication/a-", "/v1/findings/publication/" + "a" * 101, "/v1/findings/publication/a%2Fb",
+            "/v1/findings/ranked\n", "/v1/findings/ranked ", "/v1/Findings", "//v1/findings", "/v1/findings#x",
+            "/v2/findings", "/v1/exec", "/v1/mcp/developer_knowledge", "/",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual({}, self.headers_for(path))
+        # Only a report credential: a trigger at another tier, no trigger, a
+        # claims-only credential and a repository-read credential go on no
+        # findings route.
+        for nats in (
+            {"type": "task", "tier": "read", "trigger": trigger},
+            {"type": "task", "tier": "unattended"},
+            {"type": "task", "tier": "unattended", "trigger": "schedule/s"},
+            self.CLAIMS_ONLY_NATS,
+            {"type": "task", "tier": "read", "repo_read": True},
+            {"type": "task", "tier": "unattended", "trigger": trigger, "repo_read": True},
+        ):
+            self.token_path.write_text(self.jwt_shaped(nats), encoding="utf-8")
+            for path in self.FINDINGS_READ_PATHS:
+                with self.subTest(nats=nats, path=path):
+                    self.assertEqual({}, self.headers_for(path))
+        # A credential that names a target goes on each route, as before; the
+        # broker refuses its findings read.
+        token = self.jwt_shaped({"type": "task", "target": {"cluster": "c"}})
+        self.token_path.write_text(token, encoding="utf-8")
+        for path in self.FINDINGS_READ_PATHS:
+            with self.subTest(target=True, path=path):
+                self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for(path))
+
+    def test_the_read_routes_of_the_findings_queue_are_the_four_of_the_design(self):
+        # The names as written values: the row "Broker verbs" of the design.
+        publisher = "[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?"
+        self.assertEqual(
+            [
+                ("GET", "/v1/findings/ranked"),
+                ("GET", "/v1/findings"),
+                ("GET", "/v1/findings/additions"),
+                ("GET", "/v1/findings/publication/" + publisher),
+            ],
+            [(method, pattern.pattern) for method, pattern in credential_proxy_client.FINDINGS_READ_ROUTES],
+        )
+
+    def test_a_publisher_name_has_the_segment_form_of_the_findings_listener(self):
+        import findings_listener
+
+        self.assertEqual(findings_listener.SEGMENT_RE.pattern, "^" + credential_proxy_client._FINDINGS_PUBLISHER + r"\Z")
+        self.assertEqual(findings_listener.FINDINGS_PREFIX, credential_proxy_client.FINDINGS_PREFIX)
 
     def test_a_targeted_credential_is_sent_on_every_route(self):
         token = self.jwt_shaped({"type": "task", "target": {"cluster": "c"}})
