@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -43,8 +44,11 @@ except ImportError:  # run as a script: python3 scripts/eval_dashboard/publish_v
 LANE_COPY_DIR = "lane"
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 # The publish periodic (oss-test-infra) and the file it leaves in its artifacts.
-PUBLISH_JOB = "ci-kube-agents-validated-capabilities-publish"
+PUBLISH_JOB = periodics.VALIDATED_CAPABILITIES_PUBLISH_JOB
 LIST_FILE = "validated-capabilities.json"
+# A case id: its bench/tasks directory name. The site's staging (scripts/stage_validated_capabilities.py)
+# holds a list to the same rule, so a list carried into a release is one the site can show.
+CASE_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 # The publish build a carry reads: one Prow recorded as passed.
 PUBLISHED_RESULT = "SUCCESS"
 
@@ -102,7 +106,7 @@ def _graded(listed) -> tuple[str, list[str]]:
     if not isinstance(release, str) or not vcl.RELEASE_RE.fullmatch(release) or listed.get(vcl.OUT_GRADED_RELEASE) != release:
         raise ValueError(f"the published list names no release graded on itself: {release!r}")
     cases = listed.get(vcl.OUT_CASES)
-    if not isinstance(cases, list) or not all(isinstance(case, str) and case for case in cases):
+    if not isinstance(cases, list) or not all(isinstance(case, str) and CASE_ID_RE.fullmatch(case) for case in cases):
         raise ValueError(f"the published list for {release} has no list of case ids")
     if len(set(cases)) != len(cases):
         raise ValueError(f"the published list for {release} names a case twice")

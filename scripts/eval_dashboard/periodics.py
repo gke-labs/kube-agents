@@ -241,6 +241,9 @@ VALIDATED_CAPABILITIES_SCHEDULE = {"weekdays_utc": [6, 0], "hour_utc": 14}
 # A week between runs, plus a day: a Saturday run that never started (no
 # cron fire, no lease) reads STALE on the Sunday, one tick after the slot.
 VALIDATED_CAPABILITIES_STALE_AFTER = timedelta(days=8)
+# The lane's publish periodic: after the weekend window it writes the Validated Capabilities list
+# (publish_validated_list.py publish) that the next release carries.
+VALIDATED_CAPABILITIES_PUBLISH_JOB = "ci-kube-agents-validated-capabilities-publish"
 # The inference-replay lane (oss-test-infra: kube-agents-periodics.yaml),
 # daily at 06:00 UTC; a day and a half, as for the daily reconcile.
 REPLAY_LANE_JOB = "ci-kube-agents-eval-replay-lane"
@@ -407,6 +410,17 @@ WATCHED = (
         actionable_or_persistent=True,
     ),
     *(_validated_capabilities_slice(part, job) for part, job in VALIDATED_CAPABILITIES_SLICE_JOBS.items()),
+    # The lane's publish job: its list is read only by the next release's packaging, which warns and
+    # ships without one, so a red build (a lane build cut mid-grading, a failed read) reaches a person
+    # only through this note.
+    Periodic(
+        VALIDATED_CAPABILITIES_PUBLISH_JOB, "validated-capabilities list", VALIDATED_CAPABILITIES_STALE_AFTER, None,
+        "Validated Capabilities lane", "the Validated Capabilities list is not being published", "the Validated Capabilities list is being published again",
+        "runs on Monday at 12:00 UTC and on Rerun, writing the Validated Capabilities list for the release the lane graded last",
+        "releases keep carrying the last list that was published, or none, until the job runs green again.",
+        f"{RUNBOOK_ROOT}docs/ci-pool-projects.md#59-the-validated-capabilities-lane",
+        logs_root=EVAL_NIGHTLY_LOGS_ROOT,
+    ),
     # The inference-replay lane: it gates nothing and publishes no dashboard
     # data, so a red run (nothing to replay, a refused key, a proxy pod that
     # did not take the cache) reaches a person only through this note.
