@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -383,5 +384,37 @@ func TestAPrunedOnboardingStatusIsNotWrittenAgain(t *testing.T) {
 	}
 	if setOnboardingStatus(agent, nil); agent.Status.Onboarding == nil {
 		t.Fatal("nil cleared the record")
+	}
+}
+
+// The child's command is the one the worker's allowlist returns verbatim (verbatimresult_test's
+// inventoryCmd).
+func TestTheOnboardingChildsCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
+	const inventoryCmd = "python3 /opt/kube-agents/scripts/fleet-audit/cluster_inventory_collect.py --record --project p1 --location us-central1 --cluster c1"
+	filled := strings.NewReplacer("<project>", "p1", "<location>", "us-central1", "<cluster>", "c1").Replace(onboardingChildCommand)
+	if filled != inventoryCmd {
+		t.Errorf("the child's command = %q, want the worker test's %q", filled, inventoryCmd)
+	}
+}
+
+func TestTheOnboardingCanaryRunsTheRecordRoute(t *testing.T) {
+	for _, part := range []string{
+		"audit id onboarding",
+		"as its own command, exactly `" + onboardingChildCommand + "`",
+		"the worker returns the record that command prints",
+		"each child's report has a line `Saved verbatim to <path>`",
+		"Never copy a child's quoted text",
+		"--merge-records <project>/<location>/<cluster>=<that child's saved path> ... > /tmp/manifest-onboarding.json",
+		"never edit a saved file or run the merge again",
+		"references/onboarding-audit.md",
+	} {
+		if !strings.Contains(onboardingCanaryPrompt, part) {
+			t.Errorf("the onboarding canary's prompt doesn't say %q", part)
+		}
+	}
+	assertTheRecordRoute(t, "onboarding", onboardingCanaryPrompt, "onboarding",
+		"--manifest-file /tmp/manifest-onboarding.json", "--manifest-file /tmp/manifest-onboarding.json")
+	if m, a := strings.Index(onboardingCanaryPrompt, "--merge-records"), strings.Index(onboardingCanaryPrompt, "`assemble "); m < 0 || a < m {
+		t.Error("the onboarding canary's prompt doesn't merge before it assembles")
 	}
 }

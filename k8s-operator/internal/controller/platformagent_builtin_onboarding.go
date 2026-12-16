@@ -37,8 +37,33 @@ const (
 	// later, the schedule deleted and created again) doesn't onboard it a second time.
 	// Deleting and creating the PlatformAgent again is a reinstall, and onboards again.
 	onboardingFirstBootWindow = 24 * time.Hour
-	onboardingCanaryPrompt    = "Run the onboarding inventory (audit id onboarding): inventory every cluster the delegate tool lists as in scope and rank what you find."
+	// onboardingCollector is the per-cluster inventory collector in the worker image
+	// (a2a/Dockerfile.worker), and onboardingManifestFile where the parent saves its merge.
+	onboardingCollector    = fleetAuditScripts + "cluster_inventory_collect.py"
+	onboardingManifestFile = "/tmp/manifest-onboarding.json"
 )
+
+// onboardingChildCommand is the one command a cluster child runs, alone, so the worker returns
+// the record it prints verbatim: every token is plain once the placeholders are filled, the form
+// verbatim-results.json's entry for the collector matches and no other.
+const onboardingChildCommand = "python3 " + onboardingCollector + " --record --project <project> --location <location> --cluster <cluster>"
+
+// onboardingCanaryPrompt is the drift canary's route on the inventory collector
+// (governance/onboarding_audit_sop.md): each child prints its cluster's sealed record, the
+// parent, which reaches no cluster, merges the records into the stream's collector manifest
+// (`--merge-records`), each paired with the cluster its child was delegated, so a changed, cut,
+// missing or misnamed one is a coverage gap, and builds the findings document from it with
+// #9572's assemble, fill and finish. The ranking is the parent's, in each fill.
+var onboardingCanaryPrompt = "Run the onboarding inventory fleet audit (audit id onboarding) on every cluster the delegate tool lists as in scope.\n\n" +
+	"Each cluster task's text: run, as its own command, exactly `" + onboardingChildCommand + "`, " +
+	"and end with a one-line reply; the worker returns the record that command prints, starting CLUSTER_INVENTORY_RECORD, so never copy it into your reply.\n\n" +
+	"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
+	"Run `python3 " + onboardingCollector + " --merge-records <project>/<location>/<cluster>=<that child's saved path> ... > " + onboardingManifestFile + "`, one pair for each cluster you delegated. " +
+	"A cluster whose report has no `Saved verbatim to` line, or no report, is not inspected: name an empty file for it. " +
+	"Run that merge once. If it refuses a record, that cluster is not inspected: never edit a saved file or run the merge again. " +
+	fleetAuditFinishSteps("onboarding", "--manifest-file "+onboardingManifestFile, "--manifest-file "+onboardingManifestFile) +
+	" In each `fill`, rank the finding by the scoring in section 5 of the skill's onboarding reference (`/var/lib/agent-persona/skills/fleet-audit/references/onboarding-audit.md`): `--rationale` names B, L, detect, recover and C and their product, " +
+	"and `--risk` says what that product means for this cluster. The severity stays the collector's."
 
 // onboardingRow is the onboarding built-in's row.
 func onboardingRow() builtinSchedule {
