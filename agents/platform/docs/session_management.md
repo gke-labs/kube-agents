@@ -245,14 +245,22 @@ The alert's `status`:
 - `sent_without_thread`, `kept_for_digest`, `failed` and `headless`: as the inject path records
   them. None of these, nor `queued`, has a thread.
 
-The whole gate answers inside 8 seconds, under the watcher's 10. A routed send is bounded by what is
-left and isn't retried. A send with no answer reads as `sent_without_thread`, since it may have
-landed. A gate that fails, or runs out of time before the post, answers `503` and releases the
-row's fold anchor, so the watcher's retry is gated again rather than folded.
+A routed send is bounded by what is left of an 8-second budget, under the watcher's 10, and isn't
+retried. A send with no answer reads as `sent_without_thread`, since it may have landed. When the
+gates before it leave too little of the budget, the post is queued instead. A gate that fails
+answers `503` with `{"detail": {"reason": "failed"}}` and releases the row's fold anchor, so the
+watcher's retry is gated again rather than folded.
 
-A retry of an event whose row the gate allowed, and that nobody has started, gets the stored answer
-again: same row, same session, no second alert. It is matched on the event's fold (cluster,
-namespace, kind and fold key) or, for drift, on its `insert_id`.
+The gate records an admitted row as allowed before it posts the alert. A retry of the same event
+then gets one of two answers:
+
+- while that call is still posting: `503` with `{"detail": {"reason": "deciding"}}` and a
+  `Retry-After`. It is not a failure, and the watcher asks again on its next sweep.
+- once it has answered: the stored answer again, with the same row and session and no second
+  alert.
+
+The match is on the event's workload as the fold names it, or the object's own name, with its
+cluster, namespace, kind and severity. For drift it is the `insert_id`.
 
 The watcher then reports one of two things:
 
@@ -261,9 +269,10 @@ The watcher then reports one of two things:
   posting the alert again.
 
 Each answers `404` for an unknown row and `409` for a row not waiting to start. A row neither
-reaches within 15 minutes is handed to that start by the store itself, once. A restart re-arms the
-wait for the rows the last process left. The ledger keeps the route in `triage_route` and the
-task in `triage_task_id`.
+reaches within 15 minutes is handed to that start by the store's one expiry sweep, which looks
+every 30 seconds and reads the ledger, so rows a restart left are handed on too. The sweep posts the
+alert first when the call that allowed the row died before answering. The ledger keeps the route in
+`triage_route`, the task in `triage_task_id`, and what a retry matches on in `gate_fingerprint`.
 
 ### The third producer: `controller-stall`
 
@@ -719,7 +728,8 @@ CREATE TABLE intercepted_events(
   excluded    INTEGER NOT NULL DEFAULT 0,  -- 1 on a row an alert-exclude rule held back in the watcher (POST /v1/excluded-events); 0 otherwise
   triage_route TEXT NOT NULL DEFAULT '',   -- who starts the row's triage: '' (the inject path), watcher (the triage gate allowed it) or legacy (handed back to the store's own start)
   triage_task_id TEXT NOT NULL DEFAULT '', -- the watcher's task id, once POST /v1/triage-gate/{row}/started reports it
-  gate_record TEXT NOT NULL DEFAULT ''     -- the triage gate's answer, payload and notice (JSON), which a retry replays and /legacy starts from
+  gate_record TEXT NOT NULL DEFAULT '',    -- the triage gate's answer, payload, notice and alert (JSON), which a retry replays and /legacy starts from
+  gate_fingerprint TEXT NOT NULL DEFAULT '' -- what a retry of the gate's event matches on; never cleared at start-up, unlike fold_key
 );
 CREATE INDEX IF NOT EXISTS idx_intercepted_events_session_id
   ON intercepted_events (session_id);
