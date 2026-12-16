@@ -767,6 +767,10 @@ class ArrayHygieneTest(unittest.TestCase):
             "fleet-audit-remediation-right-and-not-stale",
             "fleet-audit-wrong-kept-remediation-gives-way",
             "security-unbound-sa-broad-group-set-aside",
+            # Validated-capabilities full audits over a per-run plant, priced the same way.
+            "obtainability-readiness-probe-missing",
+            "obtainability-rollout-drops-traffic",
+            "obtainability-strategy-causes-downtime",
         ):
             with self.subTest(audit=audit):
                 result = run_bash(f"{hint_fn}\nunit_cost_hint {audit}")

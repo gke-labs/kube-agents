@@ -16,8 +16,7 @@
 # reads the template and the selecting Service, never the pods, so the plant
 # runs `pause` and nothing serves. Autopilot admission, the lane's host
 # type, adds resources and leaves the probes, the hook, the replica count and
-# the Service as planted (suite
-# fixture rule 5).
+# the Service as planted (suite fixture rule 5).
 #
 # Isolation class: namespace-scoped plant on the host cluster, read-only
 # fleet sweep, GitOps-repo write (the ledger). The plant yields no
