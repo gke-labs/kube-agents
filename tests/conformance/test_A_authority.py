@@ -11204,9 +11204,38 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertIn("if msg.ConsolePerson != \"\" {", body)
         route = h.go_function_body(src, "routeTurn")
         # The refusal stops the turn: nothing after the notice runs.
-        self.assertIn("if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {\n\t\t\tg.post(rec.Key, notice)\n\t\t\treturn\n", route)
+        self.assertIn("\t\t\tg.postConsoleRefusal(msg, notice)\n\t\t\treturn\n\t\t}\n\t\tg.takeConsoleReply(", route)
         check = route.index("g.consoleOwnerCheck(rec, msg)")
         self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
+
+
+class A3AConsoleTurnsReplySubjectIsOnlyTheConsoleReplyNamespace(unittest.TestCase):
+    """A console turn's caller-named reply subject (#9346), read as source.
+
+    The gateway publishes a conversation's output where a turn frame tells it
+    to, so it takes only a2a.console.reply.<32 lowercase hex>: the namespace
+    only the web console reads, one fixed-length token, no wildcard and no
+    further segment. Anything else is ignored.
+    """
+
+    _LIB = "a2a/lib/console_read.go"
+    _CONSOLE = "a2a/gateway/console.go"
+
+    def test_A3_only_a_fixed_shape_reply_subject_is_taken(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._LIB).read_text(), "ValidConsoleTurnReplySubject")
+        self.assertIn("token, ok := strings.CutPrefix(subject, ConsoleReadReplyPrefix)", body)
+        self.assertIn("if !ok || len(token) != ConsoleTurnReplyTokenLen {", body)
+        self.assertIn("if (c < '0' || c > '9') && (c < 'a' || c > 'f') {", body)
+        accept = h.go_function_body((h.REPO_ROOT / self._CONSOLE).read_text(), "AcceptReply")
+        self.assertIn("if !lib.ValidConsoleTurnReplySubject(subject) {\n\t\tdelete(a.replies, token)\n\t\treturn", accept)
+
+    def test_A3_a_reply_subject_is_taken_only_after_the_owner_check(self) -> None:
+        route = h.go_function_body((h.REPO_ROOT / "a2a/gateway/gateway.go").read_text(), "routeTurn")
+        check = route.index("if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {")
+        take = route.index("g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)")
+        self.assertLess(check, take, "the reply subject must be taken only once the owner check admits the turn")
+        self.assertEqual(route.count("AcceptReply("), 0, "routeTurn hands the subject on through takeConsoleReply alone")
+        self.assertEqual(route.count("takeConsoleReply("), 1)
 
 
 class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
