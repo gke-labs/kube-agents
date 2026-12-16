@@ -23955,6 +23955,44 @@ class TestDraftFindings(BaseTestCase):
         self.assertEqual(self.draft("--overwrite"), 0, self.err)
         self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["findings"][0]["recommendation"]["action"], "")
 
+    def test_a_second_draft_replaces_an_unfilled_draft_of_another_manifest(self):
+        """A second collector run changes the manifest; the earlier draft, untouched since `draft`
+        wrote it, is replaced. Once the worker edits it, a draft from another manifest is refused."""
+        Path(audit_report.SCRATCH_DIR).mkdir(parents=True, exist_ok=True)
+        target = Path(audit_report.findings_path_for(AUDIT))
+        self.assertEqual(self.draft(), 0, self.err)
+        changed = self.manifest()
+        changed["clusters"][0]["candidates"][0]["object"] = "Namespace/billing"
+        path = self.tmp_path / "manifest.json"
+        path.write_text(json.dumps(changed), encoding="utf-8")
+        argv = ["draft", "--audit", AUDIT, "--manifest-file", str(path)]
+        self.assertEqual(self.run_main(argv), 0, "an unfilled draft of another manifest is replaced: " + self.err)
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["findings"][0]["object"], "Namespace/billing")
+        self.assertEqual(self.draft(), 0, "the replacement is itself an unfilled draft: " + self.err)
+        document = json.loads(target.read_text(encoding="utf-8"))
+        document["findings"][0]["recommendation"] = {"action": "a", "rationale": "r", "risk": "k"}
+        filled = json.dumps(document)
+        target.write_text(filled, encoding="utf-8")
+        with self.assertRaises(SystemExit) as refused:
+            self.run_main(argv)
+        self.assertIn("a second draft would erase", str(refused.exception))
+        self.assertEqual(target.read_text(encoding="utf-8"), filled)
+
+    def test_a_draft_of_another_manifest_with_no_record_beside_it_is_kept(self):
+        """Without the digest `draft` writes beside the file, nothing shows the file is unfilled."""
+        Path(audit_report.SCRATCH_DIR).mkdir(parents=True, exist_ok=True)
+        target = Path(audit_report.findings_path_for(AUDIT))
+        self.assertEqual(self.draft(), 0, self.err)
+        Path(str(target) + audit_report.DRAFTED_SUFFIX).unlink()
+        kept = target.read_text(encoding="utf-8")
+        changed = self.manifest()
+        changed["clusters"][0]["candidates"][0]["object"] = "Namespace/billing"
+        path = self.tmp_path / "manifest.json"
+        path.write_text(json.dumps(changed), encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            self.run_main(["draft", "--audit", AUDIT, "--manifest-file", str(path)])
+        self.assertEqual(target.read_text(encoding="utf-8"), kept)
+
     def test_a_second_draft_keeps_an_edit_to_any_field(self):
         """The worker fills more than recommendations in place, and a run with no finding has no
         recommendation at all, so the guard reads the whole document."""

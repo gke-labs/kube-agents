@@ -743,6 +743,9 @@ DRAFT_USAGE_HINT = (
 )
 # `--out -` prints the document instead of writing it: for a person or a test, never for a run.
 DRAFT_STDOUT = "-"
+# Beside the drafted findings file: the sha256 of what `draft` wrote, so a second
+# `draft` replaces a file the worker never changed, whatever manifest it came from.
+DRAFTED_SUFFIX = ".drafted"
 # What one tool call may carry while the worker fills the drafted file. A tool call's arguments do
 # not stream, so the runtime sees silence while they are written and drops the call past its stale
 # bound (agents/platform/config.yaml: 120 s, raised to 300 s for the large prompt an audit has by
@@ -23751,6 +23754,9 @@ def handle_draft(args: argparse.Namespace) -> None:
             "another manifest. Go on to `finish`, or pass --overwrite to start the document again."
         )
     out.write_text(text, encoding="utf-8")
+    Path(str(out) + DRAFTED_SUFFIX).write_text(
+        json.dumps({"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}) + "\n", encoding="utf-8"
+    )
     log(f"draft: wrote {out}: {len(document['findings'])} findings, each with an empty recommendation. {DRAFT_FILL_HINT}")
 
 
@@ -23759,16 +23765,25 @@ def _draft_would_erase(path: Path, fresh: str) -> bool:
 
     The worker fills the drafted file in place, in any field: a recommendation, a remediation,
     `declared`, `resolved_because`, a scope note. So any difference is content a second draft
-    would erase. `start` removes the stream's findings file, so what is there is this run's work.
+    would erase, unless the file is byte for byte what an earlier `draft` wrote (its digest
+    beside it): that is the unfilled draft of an earlier manifest, and nothing is lost.
+    `start` removes the stream's findings file, so what is there is this run's work.
     """
     try:
-        existing = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
     except OSError:
         return False
     try:
-        return json.loads(existing) != json.loads(fresh)
+        if json.loads(raw) == json.loads(fresh):
+            return False
     except ValueError:
-        return bool(existing.strip())
+        if not raw.strip():
+            return False
+    try:
+        recorded = json.loads(Path(str(path) + DRAFTED_SUFFIX).read_text(encoding="utf-8")).get("sha256")
+    except (OSError, ValueError, AttributeError):
+        return True
+    return recorded != hashlib.sha256(raw).hexdigest()
 
 
 # Findings records (#9572). On the fleet-audit profile the parent used to
