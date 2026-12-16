@@ -1661,6 +1661,11 @@ class TestSessionKvServerAuth(unittest.TestCase):
     PROTECTED_ROUTES = (
         ("POST", "/sessions", None),
         ("POST", "/sessions/sess-1/inject", {"message": "{}"}),
+        # The triage gate refuses a body without its feature header after the
+        # key check, and the row routes a row that does not exist.
+        ("POST", "/v1/triage-gate", {"session_id": "sess-1", "message": "{}"}),
+        ("POST", "/v1/triage-gate/9999/started", {"task_id": "t"}),
+        ("POST", "/v1/triage-gate/9999/legacy", None),
         # A kind the route refuses after the key check, so the authorised half
         # of the test writes no backlog row and starts no digest worker.
         ("POST", "/v1/drift-backlog", {"kind": "not-drift"}),
@@ -1755,7 +1760,8 @@ class TestSessionKvServerAuth(unittest.TestCase):
                 .replace("t-1", "{task_id}")
                 .replace("j-1", "{job_id}")
                 .replace("tk-1", "{ticket}")
-                .replace("publication/backlog", "publication/{publisher}"),
+                .replace("publication/backlog", "publication/{publisher}")
+                .replace("/9999/", "/{row_id}/"),
             )
             for method, path, _ in self.PROTECTED_ROUTES
         } | {("GET", "/healthz")}
