@@ -198,17 +198,42 @@ on both front doors: when the door reports the install's front door is the platf
 session pod for any turn, `harness_idle_wait` completes with `route: platform`, and the case's
 own objectives decide. A `/session` opening still runs on a session pod there, so its pod checks
 apply. Inject transport only.
-A first line of `[bench:templated-reply]`, with `opening:`, `match:` and `reply:` lines under it,
-sends the opening as turn one. Once that turn has ended, it searches the turn's transcript (the posts
-the conversation showed for it, then its answer) with `match`, a regular expression with exactly one
-capture group. It then sends `reply` as a second message on the same conversation, with `{1}` replaced
-by the first match's capture
+A first line of `[bench:templated-reply]`, with `opening:`, `match:` and `reply:` lines under it
+and an optional `from:`, sends the opening as turn one. Once that turn has ended, it searches the
+turn's transcript with `match`, a regular expression with exactly one capture group. It then sends
+`reply` as a second message on the same conversation, with `{1}` replaced by the first non-empty
+capture, and waits on the cards the conversation filed, as a pushed-report reply does
 ([`bench/kube_agents_bench/templated_reply.py`](../../bench/kube_agents_bench/templated_reply.py)).
 It is for a second turn that depends on something only the first produces, such as a confirm code
 on a gateway card. The reply turn's answer is the deliverable, and the case's objectives grade
-after it. No match, or an empty capture, sends nothing: `harness_templated_reply` is written in
-`error` and the run fails, never sending an empty or partial turn. On a match it completes and
-records the text sent. Inject transport only.
+after it. The transcript is the opening task's window only: with `from: shown` (the default), every
+message the conversation showed in it, each in its final edited text and with chunked messages
+rejoined, then the answer, so the agent's own words can match too; with `from: card`, only the
+gateway's own laid-out messages in the window that are not the answer, so a card the gateway posts
+as plain text leaves nothing to match. No match, an empty capture, or an opening that didn't
+complete sends nothing: `harness_templated_reply` is written in `error` with the reason. A case
+must grade that entry with `tool_called` and `require_success: true`, and case loading refuses one
+that doesn't, so such a run fails whatever its other objectives say:
+
+```yaml
+prompt: |
+  [bench:templated-reply]
+  opening: Create a schedule named nightly-nodes that checks node health at 02:00 every day.
+  match: reply "Confirm proposal ([0-9A-Fa-f]{6})"
+  reply: Confirm proposal {1}
+  from: card
+verification_spec:
+  - name: confirm-reply-sent
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: [harness_templated_reply]
+      require_success: true
+```
+
+Each field is one line, stripped; there are no regex flags (use inline ones such as `(?i)`); a
+quantified group that holds a quantifier (`(?:a+)+`) is refused, against catastrophic backtracking;
+and at most 65536 characters of the transcript are searched. Inject transport only.
 A first line of `[bench:session-cap-queue]`, optionally with `max-cap=<n>` (default 2) and
 `hold=<seconds>`, with a `/session` ask under it, grades the gateway's session-cap line (#6882):
 the harness reads the install's session cap off the gateway Deployment, fills it with busy
