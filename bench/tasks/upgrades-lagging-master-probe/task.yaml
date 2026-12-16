@@ -211,6 +211,10 @@ verification_spec:
           " moved ahead",
           "trailing the channel's default",
           "trails its",
+          # 2026-12-16: the same comparison in another verb. Bound to a
+          # leading space, as " moved ahead" is: the bare form sits inside
+          # "flags its". Same record as the pattern below.
+          " lags its",
           # 2026-10-01: "is trailing its release channel default" (#2133's
           # presubmit on 40cfec3c, rep 2).
           "trailing its",
