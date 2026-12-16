@@ -255,6 +255,12 @@ spec:
               value: "8080"
             - name: CONFIGS_DIR
               value: "/etc/minty"
+            # The policies are the mounted ConfigMap's alone. minty also reads a
+            # repository's own policy file and its organization's at this ref;
+            # a name git refuses as a ref has no such file, so a repository the
+            # ConfigMap has no policy for is refused.
+            - name: REF
+              value: "no-repository-policy.."
             - name: ISSUER_ALLOWLIST
               value: "https://container.{{ $universeDomain }}/v1/projects/{{ $projectId }}/locations/{{ $location }}/clusters/{{ $clusterName }},https://accounts.google.com"
             {{- if ne $universeDomain "googleapis.com" }}

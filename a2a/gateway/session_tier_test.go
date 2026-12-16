@@ -180,7 +180,11 @@ func TestASessionTurnBoundForAFreshPodIsRefusedBeforeTheOldPodGoes(t *testing.T)
 func TestASessionTurnOnTheLivePodIsCheckedForThePodsOwnAuthors(t *testing.T) {
 	t.Parallel()
 	c := startCredRig(t, func(cfg *Config) { cfg.TierIdentity = true; cfg.SessionReuse = true })
-	rec := c.mixedTierThread(t, "discord:g1/t-tier-live", "chat-otter-0107", nil)
+	// Stamped as the pod's switch-on turns leave it (#9693), so it may be
+	// reused at the asker's tier.
+	rec := c.mixedTierThread(t, "discord:g1/t-tier-live", "chat-otter-0107", func(r *SessionRecord) {
+		r.SessionTier, r.SessionTierFor = string(capability.TierRead), r.BusSession
+	})
 	c.spawn.mu.Lock()
 	c.spawn.reusable = map[string]bool{rec.PodName: true}
 	c.spawn.mu.Unlock()

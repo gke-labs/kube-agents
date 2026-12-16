@@ -103,6 +103,13 @@ Environment:
         case's GitOps repository, are written there (best effort; the
         presubmit sets it per repetition), an empty list when it made none
         (:mod:`kube_agents_bench.prior_prs`, #1730). Recorded, never scored.
+    KUBE_AGENTS_SCRATCH_READS_FILE: When set, each call, the front door's or
+        a worker's, that read or listed a path under the shell sandbox's
+        ``/opt/data/scratch``, with whether the run's own capture wrote that
+        path earlier, is written there (best effort; the presubmit sets it
+        per repetition), with ``complete`` False and the capture's gaps when
+        the worker capture was partial (:mod:`kube_agents_bench.scratch_reads`,
+        #9236). Recorded, never scored.
     PLATFORM_AGENT_TOKEN: Bearer token for the endpoint.
 
     AGENT_TRANSPORT: ``api`` (default; everything above), ``slack`` (advisory, for
@@ -226,7 +233,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, planted_report, prior_prs, profile_hook, pushed_report, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
+from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -453,8 +460,10 @@ _INJECT_STATUS_TURN_SUFFIX = "/status-"
 
 # How the final message opens each delegated card's part: a finished card's
 # result, and the question a card paused on (``kanban_block``, ``needs_input``),
-# which is what the conversation shows for it. ``verifiers._DELIVERED_HEADER``
-# reads both headers back; change them together.
+# which is what the conversation shows for it. ``chat_shape.DELIVERED_HEADER``
+# lists every delivered-section header, these two included; change it, this
+# module's ``_DELIVERED_HEADER_LINE`` and the cases' patterns together
+# (bench/tests/test_delivered_headers_in_case_patterns.py checks the cases).
 _RESULT_SECTION = "Result of delegated task {tid}:\n{text}"
 _QUESTION_SECTION = "Question from delegated task {tid}:\n{text}"
 # A hand-off turn's acknowledgement under its own header, behind the delivered
@@ -764,6 +773,13 @@ _WORKER_MEMORY_FILE_ENV = "KUBE_AGENTS_WORKER_MEMORY_FILE"
 # hack/ci-eval-pr.sh sets it per repetition and copies it beside results.json;
 # unset, nothing is written.
 _PRIOR_PRS_FILE_ENV = "KUBE_AGENTS_PRIOR_PRS_FILE"
+
+# Where the run's reads of the shell sandbox's scratch directory go, with
+# whether the run wrote each path itself (scratch_reads.record), so a
+# repetition that read a file an earlier repetition of the lease left is
+# visible (#9236). Recorded, never scored. hack/ci-eval-pr.sh sets it per
+# repetition and copies it beside results.json; unset, nothing is written.
+_SCRATCH_READS_FILE_ENV = "KUBE_AGENTS_SCRATCH_READS_FILE"
 _EVAL_RUN_KEY = "eval_run"
 _EVAL_RUN_ID_KEY = "run_id"
 _EVAL_RUN_CASE_KEY = "case_id"
@@ -1601,7 +1617,8 @@ def _append_final(result: AgentResult, sections: list[str]) -> None:
 
     ``metadata["final_message"]`` is what the user ultimately receives: the
     delegating turn's own closing message plus, when work was delegated, the
-    delivered card results and artifacts. Poll-turn recitals stay out (see
+    delivered card results and artifacts. A hand-off turn's closing message
+    moves behind them, under its own header (``_lift_handoff_ack``). Poll-turn recitals stay out (see
     ``_fold_status_turn``). The transcript verifiers' default scope reads
     this, so a worker's actual RCA satisfies a phrase check while a router's
     progress paraphrase cannot.
@@ -3446,6 +3463,16 @@ def _write_prior_prs(result: AgentResult) -> None:
     _write_sidecar(_PRIOR_PRS_FILE_ENV, payload, "pull request lookups")
 
 
+def _write_scratch_reads(result: AgentResult) -> None:
+    """Write the run's reads of the sandbox's scratch directory to
+    ``KUBE_AGENTS_SCRATCH_READS_FILE`` (:mod:`kube_agents_bench.scratch_reads`),
+    with an empty ``reads`` when it made none, so a missing file means the run
+    was not recorded."""
+    if not os.environ.get(_SCRATCH_READS_FILE_ENV):
+        return
+    _write_sidecar(_SCRATCH_READS_FILE_ENV, scratch_reads.record(result.trajectory), "scratch reads")
+
+
 def _eval_run_identity(run_id: str) -> dict[str, str]:
     """The tag ``<run>/<case>/<rep>`` for ``run_id``, with its parts.
 
@@ -3674,7 +3701,9 @@ def expand_gitops_repo_placeholder(prompt: str) -> tuple[str, str | None]:
 # Every bench directive this harness acts on, as the first line of a prompt
 # opens with it (each module's own constant). A first line opening with
 # ``[bench:`` and none of these is a directive the harness would otherwise
-# send to the agent as text (_unknown_directive).
+# send to the agent as text (_unknown_directive). The seed directive
+# (board_seed.DIRECTIVE) is not here: run() takes that line off before any
+# reader below sees the prompt.
 _BENCH_DIRECTIVE_PREFIX = profile_hook.BENCH_DIRECTIVE
 _KNOWN_DIRECTIVES = (
     card_wake.QUESTION_DIRECTIVE,
@@ -4906,7 +4935,49 @@ class KubeAgentsHarness(AgentHarness):
         which is the only way to tell the artifact THIS run published from the
         one the previous run left at the same issue number. It must be read
         here and not at stash time, when the run is already over.
+
+        A prompt opening with ``[bench:seed-done-cards count=<n>]`` seeds the
+        board first (:meth:`_run_with_seeded_board`). Before anything else,
+        every run tears down the cards an earlier run in this process seeded,
+        which that run left on the board for its own grading.
         """
+        board_seed.teardown_pending(_log.warning)
+        if board_seed.is_seed_ask(prompt):
+            return self._run_with_seeded_board(prompt, workspace_path)
+        return self._run_prompt(prompt, workspace_path)
+
+    def _run_with_seeded_board(self, prompt: str, workspace_path: Path | None) -> AgentResult:
+        """:meth:`run` for a prompt asking for seeded done cards (:mod:`board_seed`, #9417).
+
+        Registers the run's cards for teardown, seeds them, then runs the ask
+        after the directive. The teardown is not in a ``finally`` here: a
+        check may count the board at grading time, which comes after this
+        returns, so the cards stay until the next run in this process, its
+        exit, or a SIGTERM (:func:`board_seed.teardown_pending`). A seed that
+        fails is infrastructure: what it filed is torn down at once, and
+        nothing is sent.
+        """
+        started_at = time.time()
+        try:
+            ask = board_seed.parse(prompt)
+        except ValueError as exc:
+            transcript.clear()
+            transcript.set("", [], prompt=prompt, started_at=started_at)
+            return AgentResult.errored(str(exc))
+        assert ask is not None
+        fixture = board_seed.Fixture(tag=board_seed.new_tag(), count=ask.count)
+        board_seed.register(fixture, _agent_shell)
+        try:
+            board_seed.setup(_agent_shell, fixture, log=_log.info)
+        except board_seed.SeedError as exc:
+            board_seed.teardown_pending(_log.error)
+            transcript.clear()
+            transcript.set("", [], prompt=prompt, started_at=started_at)
+            return _infra_failure(f"the board could not be seeded with {ask.count} done cards: {exc}")
+        return self._run_prompt(ask.prompt, workspace_path)
+
+    def _run_prompt(self, prompt: str, workspace_path: Path | None) -> AgentResult:
+        """The rest of :meth:`run`, on a prompt with no seed directive."""
         transcript.clear()
         started_at = time.time()
         prompt, setup_problem = expand_agent_cluster_placeholders(prompt, os.environ.get("AGENT_CLUSTER_CONTEXT"))
@@ -5008,6 +5079,10 @@ class KubeAgentsHarness(AgentHarness):
             _write_prior_prs(result)
         except Exception as exc:  # noqa: BLE001 - logged, never raised past here
             _log.warning("the run's pull request lookups were not written: %r", exc)
+        try:
+            _write_scratch_reads(result)
+        except Exception as exc:  # noqa: BLE001 - logged, never raised past here
+            _log.warning("the run's scratch reads were not written: %r", exc)
         return result
 
     def _execute(

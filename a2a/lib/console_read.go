@@ -27,15 +27,25 @@ const (
 	ConsoleReadConversations = "conversations"
 	ConsoleReadConversation  = "conversation"
 	ConsoleReadTranscript    = "transcript"
+	// ConsoleReadScheduled and ConsoleReadAlerts list the reports of
+	// unattended runs the asker may read (#9345): a schedule's runs, for the
+	// #scheduled channel, and an event trigger's runs, for #alerts.
+	ConsoleReadScheduled = "scheduled"
+	ConsoleReadAlerts    = "alerts"
 
 	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
 	ConsoleReadMaxBytes = 32 << 10
 	// ConsoleReadListMax bounds one page of conversations.
 	ConsoleReadListMax = 100
+	// ConsoleReadReportMax bounds one page of reports, and
+	// ConsoleReadReportTextMax each report's text in it, so a full page,
+	// even at JSON escaping's worst, stays under the bus's 1MiB message.
+	ConsoleReadReportMax     = 20
+	ConsoleReadReportTextMax = 6 << 10
 )
 
 // ConsoleReadOps are the asks the route answers.
-var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript}
+var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts}
 
 // ParseConsoleReadSubject returns the op an ask's subject names.
 func ParseConsoleReadSubject(subject string) (string, error) {
@@ -75,7 +85,8 @@ type ConsoleReadAsk struct {
 	// conversation and transcript ops.
 	Conversation string `json:"conversation,omitempty"`
 	// Limit bounds the conversations op; zero or more than
-	// ConsoleReadListMax is ConsoleReadListMax.
+	// ConsoleReadListMax is ConsoleReadListMax. For the scheduled and
+	// alerts ops the bound is ConsoleReadReportMax.
 	Limit int `json:"limit,omitempty"`
 }
 
@@ -104,6 +115,30 @@ type ConsoleReadAnswer struct {
 	Conversations []ConsoleConversation    `json:"conversations,omitempty"`
 	Conversation  *ConsoleConversation     `json:"conversation,omitempty"`
 	Transcript    []ConsoleTranscriptEntry `json:"transcript,omitempty"`
+	Reports       []ConsoleReport          `json:"reports,omitempty"`
+	// More says a report page stopped with records left unread: at its
+	// limit, or at the gateway's scan bound, so older reports may exist.
+	// There is no next-page cursor yet; the console's paging (#9347) adds
+	// one.
+	More bool `json:"more,omitempty"`
+}
+
+// ConsoleReport is one unattended run's report, newest first in a page. It
+// never names who created the schedule or the tier it ran at.
+type ConsoleReport struct {
+	JobKey      string    `json:"jobKey"`
+	TriggerName string    `json:"triggerName,omitempty"`
+	TaskID      string    `json:"taskId"`
+	FinishedAt  time.Time `json:"finishedAt"`
+	State       string    `json:"state"`
+	Silent      bool      `json:"silent,omitempty"`
+	// Origin is builtin or user.
+	Origin string `json:"origin,omitempty"`
+	// Status is where the report went: the record's delivery status.
+	Status string `json:"status,omitempty"`
+	Text   string `json:"text"`
+	// Truncated says Text was cut at ConsoleReadReportTextMax.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // ConsoleConversation is one conversation's metadata.

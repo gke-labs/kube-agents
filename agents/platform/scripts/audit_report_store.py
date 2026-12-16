@@ -470,6 +470,19 @@ class TokenVerifier:
         Raises AuthRefused: 401 for a missing or failing token, 403 for a valid
         one whose subject is not the broker, 503 when the JWKS cannot be read.
         """
+        return self.verify_for(
+            authorization,
+            AUDIENCE,
+            os.environ.get(ALLOWED_SUBJECT_ENV, "").strip(),
+            os.environ.get(ALLOWED_POD_PREFIX_ENV, "").strip(),
+        )
+
+    def verify_for(self, authorization: str | None, audience_name: str, allowed: str, prefix: str) -> str:
+        """`verify` for a listener with an audience of its own (findings_listener.py).
+
+        `allowed` is the one subject that passes and `prefix` the name prefix of
+        the broker's pods; an empty one of either refuses every token.
+        """
         if not authorization:
             raise AuthRefused(401, "no bearer token")
         scheme, _, token = authorization.partition(" ")
@@ -509,7 +522,7 @@ class TokenVerifier:
             raise AuthRefused(401, "wrong issuer")
         audience = claims.get("aud")
         audiences = [audience] if isinstance(audience, str) else audience if isinstance(audience, list) else []
-        if AUDIENCE not in audiences:
+        if audience_name not in audiences:
             raise AuthRefused(401, "wrong audience")
         now = self._clock()
         exp = claims.get("exp")
@@ -521,11 +534,9 @@ class TokenVerifier:
         ):
             raise AuthRefused(401, "not yet valid")
         subject = claims.get("sub")
-        allowed = os.environ.get(ALLOWED_SUBJECT_ENV, "").strip()
         if not isinstance(subject, str) or not allowed or subject != allowed:
             raise AuthRefused(403, "subject is not the broker")
         # The pod the token is bound to: the broker Deployment's, by name.
-        prefix = os.environ.get(ALLOWED_POD_PREFIX_ENV, "").strip()
         kube = claims.get("kubernetes.io")
         pod = kube.get("pod") if isinstance(kube, dict) else None
         pod_name = pod.get("name") if isinstance(pod, dict) else None

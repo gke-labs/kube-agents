@@ -1,0 +1,18 @@
+# For Agent Substrate: the rule to add to the `rules` of the actor's EgressPolicy, in
+# the form Substrate's egress credential injection guide gives. Not a whole object: the
+# guide says where an EgressPolicy goes. The form carries no atespace: the actor's own
+# atespace must be one of the proxy's --jwt-allowed-partitions in proxy.yaml.
+rules:
+  - https:
+      # The Service name, as in actor-kubeconfig.yaml and the proxy's certificate.
+      hostnames: ["k8s-api-proxy.actor-proxy.svc.cluster.local"]
+      effects:
+        replaceHeaders:
+          # The gateway replaces the placeholder the actor's kubectl sends.
+          - header: Authorization
+            prefix: "Bearer "
+            actorJwt:
+              # The token's `aud`: one of the proxy's --jwt-audiences in proxy.yaml.
+              audiences: ["k8s-api-proxy.actor-proxy.svc.cluster.local"]
+              # The token's lifetime; Substrate accepts 300 to 3600.
+              expirationSeconds: 900

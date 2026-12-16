@@ -209,7 +209,7 @@ func runClaimsDecide(agent *agentv1alpha1.PlatformAgent) runClaimsVerdict {
 	if runClaimsImagesVerified(agent, gateway, broker) {
 		return runClaimsVerdict{requested: true, on: true, reason: runClaimsReasonEnabled, message: fmt.Sprintf(
 			"the gateway and broker images allow run claims; the gateway renders A2A_MINT_RUN_CLAIMS; the gateway image %s and broker image %s are listed in %s",
-			gateway, broker, runClaimsImagesVerifiedAnnotation)}
+			gateway, broker, runClaimsImagesVerifiedAnnotation) + runClaimsChatNote(agent)}
 	}
 	opImg, running, check := checkOperatorImage()
 	switch check {
@@ -255,7 +255,21 @@ func runClaimsDecide(agent *agentv1alpha1.PlatformAgent) runClaimsVerdict {
 	}
 	return runClaimsVerdict{requested: true, on: true, reason: runClaimsReasonEnabled, message: fmt.Sprintf(
 		"the gateway and broker images allow run claims; the gateway renders A2A_MINT_RUN_CLAIMS; the gateway image %s and broker image %s are derived from OPERATOR_IMAGE %s, the image the operator runs",
-		gateway, broker, opImg)}
+		gateway, broker, opImg) + runClaimsChatNote(agent)}
+}
+
+// runClaimsChatNote is what the Enabled message adds unless chat turns can
+// carry the interactive claim: it rides on the session turn credential, which
+// the gateway mints only for a person's turn on the conversation's own
+// session pod (the session default route) with the session cluster view on
+// (mintsSessionTurnCredential). Otherwise chat turns carry the requester
+// alone and a schedule write from chat is refused (#9806). Empty when both
+// hold.
+func runClaimsChatNote(agent *agentv1alpha1.PlatformAgent) string {
+	if a2aSessionClusterViewEnabled(agent) && resolveA2ADefaultRoute(agent) == agentv1alpha1.DefaultRouteSession {
+		return ""
+	}
+	return "; chat turns carry the interactive claim only on the session default route with the session cluster view on, so until both hold, a schedule write from chat is refused"
 }
 
 // syncRunClaims writes the RunClaims condition from runClaimsDecide: absent

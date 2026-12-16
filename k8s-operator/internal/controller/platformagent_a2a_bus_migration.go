@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1985,6 +1986,11 @@ type a2aBusStream struct {
 	// Settings is the rest of the stream's config A2ACapBucketHealthy
 	// checks on the cap bucket, nil when the server reported no config.
 	Settings *a2aBusStreamSettings
+	// SettingsUnread is true when the server reported a config whose
+	// settings the operator couldn't decode (a field of another type).
+	// Settings is then nil too, but the settings are unknown rather than
+	// absent, so A2ACapBucketHealthy stands until a poll reads them.
+	SettingsUnread bool
 }
 
 // a2aBusStreamSettings is the part of a stream's /jsz config that
@@ -2099,16 +2105,10 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 			Streams []struct {
 				Name   string `json:"name"`
 				Config struct {
-					Name              string        `json:"name"`
-					MaxConsumers      int           `json:"max_consumers"`
-					MaxAge            time.Duration `json:"max_age"`
-					DenyDelete        bool          `json:"deny_delete"`
-					Discard           string        `json:"discard"`
-					Subjects          []string      `json:"subjects"`
-					MaxMsgsPerSubject int64         `json:"max_msgs_per_subject"`
-					MaxBytes          int64         `json:"max_bytes"`
-					Sealed            bool          `json:"sealed"`
-					RePublish         *struct {
+					Name         string        `json:"name"`
+					MaxConsumers int           `json:"max_consumers"`
+					MaxAge       time.Duration `json:"max_age"`
+					RePublish    *struct {
 						Dest string `json:"dest"`
 					} `json:"republish"`
 					Sources          []json.RawMessage `json:"sources"`
@@ -2123,19 +2123,20 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 			} `json:"stream_detail"`
 		} `json:"account_details"`
 	}
-	if err := json.NewDecoder(body).Decode(&jsz); err != nil {
+	// The settings are read again from the same bytes the decode read
+	// (decodeA2AJszSettings), so the decode stops where it did before:
+	// at the end of the report's one value.
+	var read bytes.Buffer
+	if err := json.NewDecoder(io.TeeReader(body, &read)).Decode(&jsz); err != nil {
 		return nil, fmt.Errorf("decoding %s: %w", url, err)
 	}
+	settings, unread := decodeA2AJszSettings(read.Bytes())
 	streams := map[string]a2aBusStream{}
 	for _, account := range jsz.AccountDetails {
 		for _, stream := range account.Streams {
 			st := a2aBusStream{Bytes: stream.State.Bytes, Msgs: stream.State.Msgs, FirstTime: stream.State.FirstTime, MaxConsumers: stream.Config.MaxConsumers, MaxAge: stream.Config.MaxAge,
 				Sources: len(stream.Config.Sources), Mirror: jszObjectSet(stream.Config.Mirror), SubjectTransform: jszObjectSet(stream.Config.SubjectTransform)}
-			if stream.Config.Name != "" {
-				st.Settings = &a2aBusStreamSettings{DenyDelete: stream.Config.DenyDelete, Discard: stream.Config.Discard,
-					Subjects: stream.Config.Subjects, MaxMsgsPerSubject: stream.Config.MaxMsgsPerSubject,
-					MaxBytes: stream.Config.MaxBytes, Sealed: stream.Config.Sealed}
-			}
+			st.Settings, st.SettingsUnread = settings[stream.Name], unread[stream.Name]
 			if stream.Config.RePublish != nil {
 				st.RePublishDest = stream.Config.RePublish.Dest
 			}
@@ -2144,6 +2145,55 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 		}
 	}
 	return streams, nil
+}
+
+// decodeA2AJszSettings reads, for each stream in a /jsz report, the
+// settings capBucketSettingDrift checks, keyed by stream name. It is a
+// second, separate read of the report, and each stream's config is decoded
+// on its own: a setting the operator can't decode (a field a server reports
+// with another type) leaves that stream's settings unread (nil, and named in
+// unread, so A2ACapBucketHealthy stands) and fails none of the report's other readers, the session cap, the
+// migration's limit check and the cap bucket's fill and routes. A stream
+// whose report carries no config has none either.
+//
+// unread names the streams whose reported config it couldn't decode, apart
+// from those reported without one.
+func decodeA2AJszSettings(data []byte) (settings map[string]*a2aBusStreamSettings, unread map[string]bool) {
+	var jsz struct {
+		AccountDetails []struct {
+			Streams []struct {
+				Name   string          `json:"name"`
+				Config json.RawMessage `json:"config"`
+			} `json:"stream_detail"`
+		} `json:"account_details"`
+	}
+	if json.NewDecoder(bytes.NewReader(data)).Decode(&jsz) != nil {
+		return nil, nil
+	}
+	settings, unread = map[string]*a2aBusStreamSettings{}, map[string]bool{}
+	for _, account := range jsz.AccountDetails {
+		for _, stream := range account.Streams {
+			var c struct {
+				Name              string   `json:"name"`
+				DenyDelete        bool     `json:"deny_delete"`
+				Discard           string   `json:"discard"`
+				Subjects          []string `json:"subjects"`
+				MaxMsgsPerSubject int64    `json:"max_msgs_per_subject"`
+				MaxBytes          int64    `json:"max_bytes"`
+				Sealed            bool     `json:"sealed"`
+			}
+			if !jszObjectSet(stream.Config) {
+				continue
+			}
+			if json.Unmarshal(stream.Config, &c) != nil || c.Name == "" {
+				unread[stream.Name] = true
+				continue
+			}
+			settings[stream.Name] = &a2aBusStreamSettings{DenyDelete: c.DenyDelete, Discard: c.Discard, Subjects: c.Subjects,
+				MaxMsgsPerSubject: c.MaxMsgsPerSubject, MaxBytes: c.MaxBytes, Sealed: c.Sealed}
+		}
+	}
+	return settings, unread
 }
 
 // jszObjectSet is true when a /jsz config field holds an object rather than

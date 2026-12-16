@@ -942,6 +942,10 @@ def read_cluster(project: str, name: str, location: str) -> dict:
     return doc
 
 
+def _read_cluster_objects(project: str, name: str, location: str) -> list[dict]:
+    """The cluster as the one-object list a `cluster` subject's assertions walk."""
+    return [read_cluster(project, name, location)]
+
 
 def region_of(location: str) -> str:
     """The region a cluster's location is in: a zone loses its last
@@ -1310,11 +1314,18 @@ def evaluate(entry: dict, objects: list, *, channel_default=None, channel_valid=
 
 
 class Reader:
-    """Reads for one pass, with the server-config lookups memoised.
+    """Reads for one pass, with the answers several roles ask for kept.
 
-    A pass over every catalog role must not pay one get-server-config per assertion;
-    a location's channel versions do not change between two reads seconds
-    apart.
+    A pass over every catalog role must not pay one get-server-config per
+    assertion, nor one `clusters describe` per role on a cluster, nor one
+    list per role that names the same objects: a subject does not change
+    between two reads seconds apart, and each read is a process. Of a
+    cluster, Compute Engine list, region quota, BigQuery table or kubectl
+    subject's read only an answer is kept: one that failed is made again for
+    the next role. A get-server-config, repository file, serial port or
+    disk read is kept whichever way it went. The pod read stays one per
+    role. A new pass (the `--wait` loop's) has a new Reader, so it reads
+    everything again.
     """
 
     def __init__(self, directory: Path, project: str, context: dict[str, str]):
@@ -1330,6 +1341,24 @@ class Reader:
         # the declared-* roles share the note.
         self._repository: dict[str, list | Unreadable | Unasserted] = {}
         self._disks: dict[str, list | Unreadable] = {}
+        # One answer per subject per pass across the roles that name it,
+        # keyed on the read function and what it was asked for. A read that
+        # failed leaves nothing here.
+        self._subjects: dict[tuple, list] = {}
+
+    def _once(self, read, *asked) -> list:
+        """`read(*asked)`, answered once per pass. A read that fails is not
+        kept: the next role that names the subject reads again, so one
+        transient failure leaves one role unread, not every role that shares
+        the subject."""
+        return self._once_as((read, *asked), read, *asked)
+
+    def _once_as(self, key: tuple, read, *asked) -> list:
+        """As `_once`, under a key the caller gives: for a read whose arguments
+        differ between two roles that ask for the same thing."""
+        if key not in self._subjects:
+            self._subjects[key] = read(*asked)
+        return self._subjects[key]
 
     def objects_for(self, role: str, spec: dict, subject: str) -> list:
         kubeconfig = self.directory / f"{role}{KUBECONFIG_SUFFIX}"
@@ -1351,11 +1380,11 @@ class Reader:
                     f"{CONTEXT_FILE} records no location for slot {spec['cluster_slot']!r}, so the "
                     "region of its quota is not known"
                 )
-            return read_region_quota(self.project, region_of(location), subject)
+            return self._once(read_region_quota, self.project, region_of(location), subject)
         if BIGQUERY_SUBJECT_RE.fullmatch(subject):
-            return read_bigquery_table(self.project, subject)
+            return self._once(read_bigquery_table, self.project, subject)
         if spec["cluster_slot"] is None or names_reservations(subject):
-            return read_compute(self.project, subject)
+            return self._once(read_compute, self.project, subject)
         if subject == CLUSTER_SUBJECT:
             slot = spec["cluster_slot"]
             name = self.context.get(f"{CONTEXT_CLUSTER_PREFIX}{slot}")
@@ -1365,8 +1394,11 @@ class Reader:
                     f"{CONTEXT_FILE} records no cluster for slot {slot!r}; the runner "
                     "that wrote this directory predates the cluster lines"
                 )
-            return [read_cluster(self.project, name, location)]
-        return read_kubectl(kubeconfig, spec["namespace"], subject)
+            return self._once(_read_cluster_objects, self.project, name, location)
+        # A role's kubeconfig is a copy of its slot's (hack/fleet-kubeconfigs.sh
+        # writes one per slot and copies it per role), so two roles on a slot
+        # that name one subject in one namespace ask one question.
+        return self._once_as((read_kubectl, spec["cluster_slot"], spec["namespace"], subject), read_kubectl, kubeconfig, spec["namespace"], subject)
 
     def _channel(self, spec: dict, channel: str) -> dict | None:
         slot = spec["cluster_slot"]

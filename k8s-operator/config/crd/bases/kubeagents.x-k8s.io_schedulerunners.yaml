@@ -23,8 +23,9 @@ spec:
         openAPIV3Schema:
           description: |-
             ScheduleRunners is the AgentSchedule creator admission policy's param in
-            one namespace: the identities that may set a creator's schedule's run-now
-            there. The operator owns it; it has no status.
+            one namespace: the identity that may run a creator's schedule now, stamp a
+            creator on create, or change a creator's schedule's spec with its creator
+            kept, there. The operator owns it; it has no status.
           properties:
             apiVersion:
               description: |-
@@ -45,18 +46,19 @@ spec:
               type: object
             spec:
               description: |-
-                ScheduleRunnersSpec names who, beside the operator and system:masters, may
-                run a creator's AgentSchedule now in this namespace: the A2A gateway of
-                each PlatformAgent here whose gateway is rendered, which relays a person's
-                own run from chat (#9233).
+                ScheduleRunnersSpec names who, beside the operator, may run a creator's
+                AgentSchedule now, stamp a creator on create, or change a creator's
+                schedule's spec with its creator unchanged, in this namespace (#9233): the
+                A2A gateway of the namespace's active PlatformAgent (the oldest), the
+                schedule tool's writer, which acts for a person whose credential it verified.
               properties:
                 usernames:
                   description: |-
-                    Usernames are the A2A gateway ServiceAccounts' usernames as the API
-                    server reports them, system:serviceaccount:<namespace>:<agent>-a2a-gateway,
-                    sorted: one for each PlatformAgent here whose A2A gateway Deployment and
-                    ServiceAccount the agent controls, none when no gateway is rendered. The
-                    operator writes them; nothing else writes this object (no aggregated
+                    Usernames are A2A gateway ServiceAccount usernames as the API server
+                    reports them, system:serviceaccount:<namespace>:<agent>-a2a-gateway: the
+                    active (oldest) PlatformAgent's here, while its A2A gateway Deployment and
+                    ServiceAccount are the agent's own and it isn't being deleted, else none.
+                    The operator writes them; nothing else writes this object (no aggregated
                     role grants it).
                   items:
                     maxLength: 253

@@ -333,7 +333,7 @@ const (
 	// a2aConsoleReadSubjects is the gateway's console read route (#9208):
 	// asks the web console publishes and the gateway answers on
 	// a2aConsoleReplySubjects, the reply namespace the ask names.
-	a2aConsoleReadSubjects = "a2a.console.read.>"
+	a2aConsoleReadSubjects  = "a2a.console.read.>"
 	a2aConsoleReplySubjects = "a2a.console.reply.>"
 	// a2aConsoleSubjects covers both: an ask carries a person's login
 	// token, and an answer that person's conversations, so no principal
@@ -637,7 +637,7 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 	// The broker's session-credential revocation process
 	// (credential_proxy_session_revocations.go), unless the broker's
 	// ServiceAccount is another principal's.
-	if id, ok := sessionRevocationsIdentityFor(agent, ns); ok {
+	if id, ok := brokerBusIdentityFor(agent, ns); ok {
 		ids = append(ids, id)
 	}
 	// The operator, when the manager was deployed knowing its own
@@ -769,7 +769,7 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		a2aIncidentSubject,
 		// A session turn's end (a2a/gateway/session_credential.go,
 		// publishSessionTurnEnd): core NATS, outside a2a.*, read by the
-		// broker's revocation process alone (sessionRevocationsIdentity).
+		// broker's revocation process alone (brokerBusIdentity).
 		// The gateway is its one writer, which is what makes an end on it
 		// the gateway's.
 		a2aSessionTurnEndSubject,
@@ -780,7 +780,7 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		a2aSessionTurnCredentialReplyWildcard,
 		// The answer to the broker's schedule tool ask (cron epic #4685,
 		// piece 4): the gateway is the one writer, and the broker identity
-		// the one reader (sessionRevocationsIdentity).
+		// the one reader (brokerBusIdentity).
 		a2aScheduleReplyWildcard,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
@@ -826,12 +826,12 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			"(#1666): INFO, CONSUMER.CREATE, CONSUMER.MSG.NEXT and DIRECT.GET on\n" +
 			"TASKS, and INFO, DIRECT.GET and consumer create/delete on\n" +
 			"KV_session-state, its own registry, on KV_feedback, the kept\n" +
-			"answer ratings, and on KV_people, one hashed key per chat person;\n" +
-			"INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,\n" +
-			"on KV_SCHEDULE_THREADS, a schedule's thread for the day, on\n" +
-			"KV_NOTIFY_THREADS, the threads its keyed notify posts opened,\n" +
-			"KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm,\n" +
-			"and KV_EVENT_REPORTS, an event trigger's runs.\n" +
+			"answer ratings, on KV_people, one hashed key per chat person, and on\n" +
+			"KV_SCHEDULED_REPORTS and KV_EVENT_REPORTS, unattended runs' reports,\n" +
+			"which the console's report channels list; INFO and DIRECT.GET on\n" +
+			"KV_SCHEDULE_THREADS, a schedule's thread for the day, on\n" +
+			"KV_NOTIFY_THREADS, the threads its keyed notify posts opened, and on\n" +
+			"KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.\n" +
 			"So no STREAM.DELETE, PURGE,\n" +
 			"UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here\n" +
 			"used to destroy every task's history and the five consumers on it -\n" +
@@ -896,7 +896,7 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			a2aSessionTurnCredentialAskWildcard,
 			// The broker's schedule tool asks (cron epic #4685, piece 4),
 			// one subject per calling pod. The broker identity is the one
-			// writer (sessionRevocationsIdentity).
+			// writer (brokerBusIdentity).
 			a2aScheduleAskWildcard,
 			"_INBOX.gateway.>",
 		},

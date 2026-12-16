@@ -282,6 +282,12 @@ install's `cluster` AgentProfile into a `delegating-<hex>` profile that delegate
 to it, and deletes it afterwards. The case needs the inject transport; see
 [`kube_agents_bench/delegating_profile.py`](kube_agents_bench/delegating_profile.py).
 
+A task that needs a busier board than a pool install's (more done cards than one `kanban_list`
+page) declares `seed_done_cards: <n>` and `writes_alone: true`, and opens its prompt with
+`[bench:seed-done-cards count=<n>]`. The harness files n done cards under a tag for the run before
+the ask and deletes them after the grading; see
+[bench-case-format.md](../docs/designs/bench-case-format.md).
+
 A task may also carry a top-level `expected_fail: true`, which inverts the presubmit's verdict for
 it: failing is the declared outcome, and _passing_ every repetition is what reports. That is the
 eval-driven-development marker for a gap whose fix is not yours to make — land the case red and
@@ -506,6 +512,18 @@ harness never completed an execution — they return `status: "error"`, which su
 `BENCH_NO_INFRA=true` makes the eval harness skip **all** verification, transcript checks included,
 so a `deployer: noop` task that relies on these must run without it — the noop deployer alone
 already skips provisioning.
+
+**Where the front door's own text sits in `final`.** Each delivered section opens with a
+header from `chat_shape.DELIVERED_HEADER`: `Result of delegated task <id>:`, `Question from
+delegated task <id>:`, `Artifact <name> produced by delegated task <id>:`, and `Acknowledgement
+from delegating task <id>:`. The delegating turn's own text leads, except on the inject door's
+platform route when the turn handed the ask to cards and a result was delivered. There it moves
+behind the delivered sections, under the acknowledgement header (`harness._lift_handoff_ack`).
+So a pattern that walks a section up to the next one stops at all four headers. A pattern about
+the front door's own text needs two forms in the same check: one anchored at `\A`, which walks the
+head up to the first header, and a twin anchored at `\nacknowledgement from delegating task
+\S+:\n`. `bench/tests/test_delivered_headers_in_case_patterns.py` fails a case that leaves a
+header out of a list or a head walk without its twin.
 
 ##### Grading a fleet audit
 

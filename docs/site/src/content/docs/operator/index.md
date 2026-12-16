@@ -32,7 +32,7 @@ Custom resources in the `kubeagents.x-k8s.io/v1alpha1` API group:
 - **`Tier`** — names what a task may do at a tier. The operator renders every `Tier` into the tiers file the capability verifier, the gateway and the auth callout load, and an `AgentProfile` lists the tiers it runs at in `allowedTiers`; the PlatformAgent's `spec.tiers.membership` maps people to them. See [Tier CRD](/kube-agents/operator/tier-crd/).
 - **`AgentSchedule`** — runs a prompt, or a built-in schedule's helper script, on an `AgentProfile` on a cron schedule, each run an `Unattended` task. On by default (`operator.agentSchedules.enabled`); the one built-in schedule, the compliance-audit canary, renders only where the fleet-audit profile is enabled, and a user schedule doesn't fire yet. See [AgentSchedule CRD](/kube-agents/operator/agentschedule-crd/).
 - **`TeamBinding`** — lists the people of a team, and the team's namespaces on its clusters. Nothing reads it yet. See [TeamBinding CRD](/kube-agents/operator/teambinding-crd/).
-- **`ScheduleRunners`** — the operator's list, in each namespace with a PlatformAgent, of the gateways that may run a person's schedule now. The operator writes it; nothing else may. See [ScheduleRunners CRD](/kube-agents/operator/schedulerunners-crd/).
+- **`ScheduleRunners`** — the operator's list, in each namespace with a PlatformAgent, of the one A2A gateway that may write a person's schedules for them: the creator admission policy's param. The operator writes it; nothing else may. See [ScheduleRunners CRD](/kube-agents/operator/schedulerunners-crd/).
 
 The controller reconciles a `PlatformAgent` into:
 
@@ -65,6 +65,8 @@ What counts:
 A field the operator's own apply also owns is the operator's. Common values the API server sets by default, such as `dnsPolicy: ClusterFirst`, a port's `protocol: TCP` or a volume's `defaultMode`, aren't reported when another manager owns them, so applying an exported copy of the Deployment reports only what it adds. The annotation `kubectl rollout restart` writes isn't reported, and `replicas` and status are out of scope.
 
 When a Deployment gains a foreign field, the operator writes one `ForeignFieldFound` Warning event on the PlatformAgent listing that Deployment's new fields and their managers: containers, template annotations, volumes and host settings first, template labels last. The `ForeignPodTemplateFields` condition lists the fields the pass found, in the same order. A full pass that finds none removes the condition; a pass that parks early never clears it and writes what it found. A field stays reported while it is on the Deployment and the operator's apply doesn't own it, even if its writer removes its own `managedFields` entry. Nothing is removed, and `Ready` and the phase are unaffected.
+
+On the credential broker, a rollout whose template carries such a field isn't handed to its new pod: the old pod keeps serving, and the [`CredentialProxyHandoffHeld`](/kube-agents/operator/platformagent-crd/#status) condition names the fields until no such field is left on the template.
 
 The report reads `managedFields`, so it can't see a field that no entry names: one an admission webhook or a `MutatingAdmissionPolicy` adds to the operator's own apply, or one whose writer removed its entry before the operator first looked. No condition doesn't prove that no field was added.
 
