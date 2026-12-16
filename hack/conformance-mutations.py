@@ -901,7 +901,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-on-a-label-text-forge",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if forge.text_sets_labels is not False:\n", "    if False:\n"),
+        ("    if type(forge).text_sets_labels is not False:\n", "    if False:\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
         "drop the label question from the forge rule of the unattended permit, "
         "as a rule would that takes each adapter of the image for the same kind "
@@ -910,11 +910,19 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-with-a-label-answer-that-is-no-plain-no",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if forge.text_sets_labels is not False:\n", "    if forge.text_sets_labels:\n"),
+        ("    if type(forge).text_sets_labels is not False:\n", "    if type(forge).text_sets_labels:\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
         "read the label answer of a forge for its truth, the usual form of such "
         "a test. An adapter of the list whose answer is absent or empty then "
         "passes as one that says no",
+    ),
+    Mutation(
+        "A3-unattended-permit-label-answer-read-from-the-object",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge).text_sets_labels is not False:\n", "    if forge.text_sets_labels is not False:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
+        "read the label answer from the forge object, the usual form of an "
+        "attribute read, where the rule reads the answer of the adapter class",
     ),
     Mutation(
         "A3-unattended-permit-for-an-unknown-forge-kind",
@@ -1130,11 +1138,22 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-update-github-with-no-merge-queue-read",
         "agents/platform/scripts/providers/github/forge.py",
-        ("        raise ProposalStateUnread(self.name, UNREAD_MERGE_QUEUE)\n", "        return False\n"),
+        ("        if self.transport != MERGE_QUEUE_TRANSPORT:\n            raise ProposalStateUnread(self.name, UNREAD_MERGE_QUEUE)\n",
+         "        if self.transport != MERGE_QUEUE_TRANSPORT:\n            return False\n"),
         "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
-        "answer that the proposal is not in the merge queue while the read of "
-        "the queue is not built, so that the read gives its three other "
-        "states. A proposal in the queue then passes as not armed",
+        "answer that the proposal is not in the merge queue on a host where "
+        "the read of the queue is not built, so that the read gives its three "
+        "other states there. A proposal in the queue then passes as not armed",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-github-with-a-merge-queue-field-that-is-not-read",
+        "agents/platform/scripts/providers/github/translate.py",
+        ("    queued = node.get(IN_MERGE_QUEUE_FIELD)\n    if type(queued) is not bool:\n        raise ProposalStateUnread(FORGE_NAME, UNREAD_MERGE_QUEUE)\n    return queued\n",
+         "    return bool(node.get(IN_MERGE_QUEUE_FIELD))\n"),
+        "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
+        "read the field with `get` and `bool`, the usual form. An answer of "
+        "the forge with no such field then says that the proposal is not in "
+        "the merge queue",
     ),
     Mutation(
         "A3-unattended-permit-codeowners-unread",
@@ -1199,6 +1218,17 @@ MUTATIONS: list[Mutation] = [
         "let a batch listing on GitLab post a document that the request gives, "
         "for a question that the adapter has no shape for. The request then "
         "chooses what goes to the GraphQL endpoint under the install's credential",
+    ),
+    Mutation(
+        "A3-no-merge-sender-a-github-graphql-document-that-is-no-constant",
+        "agents/platform/scripts/providers/github/forge.py",
+        ('            body={"query": MERGE_QUEUE_QUERY, "variables": {"owner": owner, "name": name, "number": number}},\n',
+         '            body={"query": getattr(self, "merge_queue_query", MERGE_QUEUE_QUERY), "variables": {"owner": owner, "name": name, "number": number}},\n'),
+        "test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review",
+        "let an attribute of the forge replace the document of the merge-queue "
+        "read on GitHub, so that an install can ask for one more field. The "
+        "text that goes to the GraphQL endpoint under the install's credential "
+        "is then no longer the one that the row pins",
     ),
     Mutation(
         "A3-task-credential-key-untrusted",
@@ -7685,11 +7715,39 @@ Mutation(
     Mutation(
         "A3-console-owner-refusal-carries-on",
         "a2a/gateway/gateway.go",
-        ("\t\t\tg.post(rec.Key, notice)\n\t\t\treturn\n", "\t\t\tg.post(rec.Key, notice)\n"),
+        ("\t\t\tg.postConsoleRefusal(msg, notice)\n\t\t\treturn\n", "\t\t\tg.postConsoleRefusal(msg, notice)\n"),
         "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
         "post the refusal and let the turn carry on, since the person was told "
         "-- the non-owner's text then reaches the agent and the owner's "
         "transcript",
+    ),
+    Mutation(
+        "A3-console-reply-subject-any-segment",
+        "a2a/lib/console_read.go",
+        ("\t\tif (c < '0' || c > '9') && (c < 'a' || c > 'f') {", "\t\tif c == ' ' {"),
+        "test_A3_only_a_fixed_shape_reply_subject_is_taken",
+        "take any byte in the token, since the web console mints hex anyway -- "
+        "a frame then names a wildcard or a deeper subject and the gateway "
+        "publishes a conversation's output there",
+    ),
+    Mutation(
+        "A3-console-reply-subject-unchecked",
+        "a2a/gateway/console.go",
+        ("\tif !lib.ValidConsoleTurnReplySubject(subject) {\n\t\tdelete(a.replies, token)", "\tif subject == \"\" {\n\t\tdelete(a.replies, token)"),
+        "test_A3_only_a_fixed_shape_reply_subject_is_taken",
+        "take any reply subject the frame names, since only the web console "
+        "sends one -- any publisher on chat.console.*.in then steers a "
+        "conversation's output to a subject it reads",
+    ),
+    Mutation(
+        "A3-console-reply-subject-before-the-owner-check",
+        "a2a/gateway/gateway.go",
+        ("\t\thadOwner := rec.Owner != nil\n\t\tif notice, ok := g.consoleOwnerCheck(rec, msg); !ok {",
+         "\t\thadOwner := rec.Owner != nil\n\t\tif g.consoleReplies != nil {\n\t\t\tg.consoleReplies.AcceptReply(rec.Key, msg.ConsoleReplySubject)\n\t\t}\n\t\tif notice, ok := g.consoleOwnerCheck(rec, msg); !ok {"),
+        "test_A3_a_reply_subject_is_taken_only_after_the_owner_check",
+        "take the reply subject as the frame arrives, since a refused turn's "
+        "notice should reach it -- anyone with the conversation's token then "
+        "redirects its owner's output to a subject they read",
     ),
     Mutation(
         "A3-console-alerts-before-the-token-check",

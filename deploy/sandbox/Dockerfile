@@ -553,7 +553,12 @@ RUN test -s /usr/share/licenses/tofu/LICENSE && \
 #
 # Every distribution is pinned, the two named above and the four `requests`
 # depends on, and `--no-deps` with `pip check` fails the build when a bump of
-# one needs another that the list does not carry.
+# one needs another that the list does not carry. The pins are the lines of
+# deploy/sandbox/python/requirements.txt, where Dependabot proposes a bump
+# (.github/dependabot.yml). The build reads the file through a mount of its
+# directory on /srv, a directory the base image has, so no layer holds it.
+# That directory holds the one file, so no other file of deploy/sandbox builds
+# this step again.
 #
 # pip then removes itself. Nothing installs a package here at run time: no
 # skill or script calls pip, site-packages is root's and the agent's user site
@@ -570,20 +575,9 @@ RUN test -s /usr/share/licenses/tofu/LICENSE && \
 # the build fails on a distribution that carries none. It runs after pip is
 # gone, so the directory lists what ships. The script comes from a mount on
 # /mnt, a directory the base image has, so no layer holds it.
-ARG PYYAML_VERSION=6.0.4
-ARG REQUESTS_VERSION=2.34.2
-ARG URLLIB3_VERSION=2.8.0
-ARG CERTIFI_VERSION=2026.11.20
-ARG CHARSET_NORMALIZER_VERSION=3.5.3
-ARG IDNA_VERSION=3.20
 RUN --mount=type=bind,source=hack/licenses,target=/mnt \
-    pip install --no-cache-dir --no-deps \
-      "pyyaml==${PYYAML_VERSION}" \
-      "requests==${REQUESTS_VERSION}" \
-      "urllib3==${URLLIB3_VERSION}" \
-      "certifi==${CERTIFI_VERSION}" \
-      "charset-normalizer==${CHARSET_NORMALIZER_VERSION}" \
-      "idna==${IDNA_VERSION}" && \
+    --mount=type=bind,source=deploy/sandbox/python,target=/srv \
+    pip install --no-cache-dir --no-deps -r /srv/requirements.txt && \
     pip check && \
     pip uninstall -y pip && \
     hash -r && \
