@@ -22,16 +22,37 @@ from unittest import mock
 import config_connector_metadata
 import credential_proxy
 import mcp_policy
+import task_credential
 from credential_proxy import CredentialProxyHandler, Policy
 
 CALLER = "system:serviceaccount:kubeagents-system:kubeagents-platform-agent"
 GKE = "/v1/mcp/gke"
 USER_AGENT = "kube-agents/abc123 (daemon)"
+# The task keys of the broker's audit record (#6674).
+AUDIT_TASK_KEYS = ("task", "jti", "profile", "tier", "trigger", "triggerOrigin")
 
 
 def tools_call(name, request_id=1):
     return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
             "params": {"name": name, "arguments": {"parent": "projects/p/locations/-"}}}
+
+
+class _ClaimsGate:
+    """Binds any presented task credential as a task with the claims given.
+
+    The real gate's checks have their own tests (test_credential_proxy_profile.py).
+    """
+
+    def __init__(self, trigger=None):
+        self.claims = task_credential.TaskClaims(
+            task="task-1", profile="auditor", tier="read", pod="p", pod_uid="u", expires=0, issued_at=0,
+            jti="jti-stand-in", issuer="i", target=None, trigger=trigger,
+        )
+
+    def admit(self, principal, token):
+        if token is None:
+            return principal
+        return dataclasses.replace(principal, task=self.claims, caller=f"task {self.claims.task} jti {self.claims.jti}")
 
 
 class McpRelayOverTheSocketTest(unittest.TestCase):
@@ -897,6 +918,174 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         # not a refusal written through _json.
         self.assertEqual(1, len(self.upstream_requests))
 
+    # -- the audit record (#6674) ------------------------------------------
+
+    @staticmethod
+    def _audits(logs):
+        """The tool-execution audit mapping of each record that carries one, in order."""
+        mappings = [getattr(record, credential_proxy.AUDIT_EXTRA_KEY, None) for record in logs.records]
+        return [m for m in mappings if m and m.get("event_type") == credential_proxy.TOOL_EXECUTION_AUDIT_EVENT]
+
+    @staticmethod
+    def _task_keys(audit):
+        return {key: audit[key] for key in AUDIT_TASK_KEYS if key in audit}
+
+    def test_a_forwarded_call_leaves_a_started_and_a_completed_audit_record(self):
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, body = self._request(message=tools_call("get_cluster"))
+        self.assertEqual(status, 200, body)
+        started, completed = self._audits(logs)
+        self.assertEqual(200, completed.pop("upstream_status"))
+        self.assertGreaterEqual(completed.pop("duration_ms"), 0)
+        for audit, word in ((started, "started"), (completed, "completed")):
+            self.assertEqual(
+                {
+                    "event_type": "tool_execution_audit", "request_id": started["request_id"], "principal": CALLER,
+                    "tool": "mcp", "subcommand": "gke", "status": word,
+                    "broker_tier": credential_proxy.broker_tier_of(CredentialProxyHandler.broker_role),
+                    "class": credential_proxy.CLASS_INTERACTIVE, "broker_pod": credential_proxy._broker_pod(),
+                },
+                audit,
+            )
+        self.assertTrue(started["request_id"])
+        # The gateway has no task credential: no task key. And each line keeps its text.
+        self.assertTrue(any(f"mcp request_id={started['request_id']} principal={CALLER} server=gke" in line for line in logs.output))
+        self.assertTrue(any("mcp forwarded request_id=" in line and "server=gke method=tools/call status=200" in line
+                            for line in logs.output))
+
+    def test_a_profile_tasks_records_carry_the_task_keys_of_its_credential(self):
+        trigger = task_credential.TaskTrigger(name="schedule/compliance-audit", origin="builtin", stream="compliance-audit")
+        for name, gate, expected in (
+            ("a builtin schedule trigger", _ClaimsGate(trigger), {
+                "task": "task-1", "jti": "jti-stand-in", "profile": "auditor", "tier": "read",
+                "trigger": "schedule/compliance-audit", "triggerOrigin": "builtin",
+            }),
+            ("no trigger", _ClaimsGate(), {"task": "task-1", "jti": "jti-stand-in", "profile": "auditor", "tier": "read"}),
+        ):
+            with self.subTest(name):
+                CredentialProxyHandler.profile_gate = gate
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    status, _, body = self._profile(self.DK, tools_call("search_documents"))
+                self.assertEqual(status, 200, body)
+                started, completed = self._audits(logs)
+                self.assertEqual(("started", "completed"), (started["status"], completed["status"]))
+                for audit in (started, completed):
+                    self.assertEqual(expected, self._task_keys(audit))
+                    self.assertEqual(("mcp", "developer_knowledge"), (audit["tool"], audit["subcommand"]))
+                    self.assertEqual(credential_proxy.CLASS_BACKGROUND, audit["class"])
+                # A refusal's records carry them too.
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    self._profile(GKE, tools_call("get_cluster"))
+                started, blocked = self._audits(logs)
+                self.assertEqual(("blocked", mcp_policy.RULE_PROFILE_SERVER), (blocked["status"], blocked["rule"]))
+                for audit in (started, blocked):
+                    self.assertEqual(expected, self._task_keys(audit))
+
+    def test_a_caller_with_no_task_credential_gets_the_records_with_no_task_key(self):
+        for name, send in (
+            ("the gateway", lambda: self._request(message=tools_call("get_cluster"))),
+            ("a profile worker with no task", lambda: self._profile(self.DK, tools_call("search_documents"), task=False)),
+        ):
+            with self.subTest(name):
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    send()
+                audits = self._audits(logs)
+                self.assertEqual(2, len(audits), audits)
+                for audit in audits:
+                    self.assertEqual({}, self._task_keys(audit))
+
+    def test_the_task_keys_never_come_from_the_request(self):
+        CredentialProxyHandler.profile_gate = _ClaimsGate()
+        forged = {"task": "forged-task", "jti": "FORGEDJTI", "profile": "forged-profile", "tier": "forged-tier",
+                  "trigger": "forged-trigger", "triggerOrigin": "forged-origin"}
+        message = tools_call("search_documents")
+        message["params"]["arguments"].update(forged)
+        message["params"]["_meta"] = forged
+        headers = {**self.TASK, "task": "forged-task", "jti": "FORGEDJTI", "profile": "forged-profile"}
+        for name, sent in (("in the arguments", message), ("at the top of the message", {**message, **forged})):
+            with self.subTest(name):
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    self._request(path=self.DK, message=sent, token="profile-token", headers=headers)
+                audits = self._audits(logs)
+                self.assertEqual(2, len(audits), audits)
+                for audit in audits:
+                    self.assertEqual(
+                        {"task": "task-1", "jti": "jti-stand-in", "profile": "auditor", "tier": "read"},
+                        self._task_keys(audit),
+                    )
+                    self.assertNotIn("forged", json.dumps(audit).lower())
+        # With no task credential the same request gets no task key.
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            self._request(path=self.DK, message={**message, **forged}, token="profile-token",
+                          headers={name: value for name, value in headers.items() if name not in self.TASK})
+        audits = self._audits(logs)
+        self.assertEqual(2, len(audits), audits)
+        for audit in audits:
+            self.assertEqual({}, self._task_keys(audit))
+
+    def test_a_server_outside_the_table_is_audited_as_other(self):
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, _ = self._request(path="/v1/mcp/a-forged-server", message=tools_call("get_cluster"))
+        self.assertEqual(status, 403)
+        started, blocked = self._audits(logs)
+        for audit in (started, blocked):
+            self.assertEqual(("mcp", credential_proxy.LABEL_OTHER), (audit["tool"], audit["subcommand"]))
+            self.assertNotIn("forged", json.dumps(audit))
+        self.assertEqual(("blocked", mcp_policy.RULE_SERVER), (blocked["status"], blocked["rule"]))
+        # Each entry of the table is audited under its own name.
+        for entry in mcp_policy.MCP_SERVERS:
+            with self.subTest(server=entry.name):
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    self._request(path=f"/v1/mcp/{entry.name}", message=tools_call(sorted(entry.tools)[0]))
+                self.assertEqual({entry.name}, {audit["subcommand"] for audit in self._audits(logs)})
+
+    def test_each_verdict_of_the_relay_is_an_audit_record(self):
+        def rejected():
+            return self._request(body=b"{}", headers={"Content-Length": "abc"})
+
+        def too_large():
+            return self._request(body=b"{}", headers={"Content-Length": str(2 << 20)})
+
+        def blocked():
+            return self._request(message=tools_call("patch_k8s_resource"))
+
+        def streamed():
+            self.reply.update(content_type="text/event-stream", body=b"event: message\ndata: {}\n\n")
+            return self._request(message={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+
+        def credential_unavailable():
+            with mock.patch.object(self.relay, "authorization_header", side_effect=RuntimeError("no credential")):
+                return self._request(message=tools_call("get_cluster"))
+
+        def unreachable():
+            with mock.patch.object(self.relay, "connection", side_effect=OSError("refused")):
+                return self._request(message=tools_call("get_cluster"))
+
+        def disabled():
+            with mock.patch.object(CredentialProxyHandler, "api_relay", None):
+                return self._request(message=tools_call("get_cluster"))
+
+        for send, http_status, word, rule, timed in (
+            (rejected, 400, "rejected", None, False),
+            (too_large, 413, "rejected", None, False),
+            (blocked, 200, "blocked", mcp_policy.RULE_READ_ONLY, False),
+            (disabled, 503, "failed", None, False),
+            (credential_unavailable, 503, "failed", None, False),
+            (unreachable, 502, "failed", None, False),
+            (streamed, 502, "failed", None, True),
+        ):
+            with self.subTest(send.__name__):
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    status, _, _ = send()
+                self.assertEqual(http_status, status)
+                started, verdict = self._audits(logs)
+                self.assertEqual(("started", word), (started["status"], verdict["status"]))
+                self.assertEqual(started["request_id"], verdict["request_id"])
+                self.assertEqual(rule, verdict.get("rule"))
+                self.assertEqual(timed, "duration_ms" in verdict)
+                self.assertNotIn("upstream_status", verdict)
+                for audit in (started, verdict):
+                    self.assertEqual(("mcp", "gke"), (audit["tool"], audit["subcommand"]))
 
 
 def _cluster(name, location="us-east4", project="p"):

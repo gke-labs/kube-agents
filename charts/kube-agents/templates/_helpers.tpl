@@ -86,6 +86,7 @@ imagePullSecrets:
 {{- $out := dict "ref" (printf "%s:%s" $repo $tag) "pinned" false "reason" "" -}}
 {{- $digests := ($r.Files.Get "release-digests.yaml" | fromYaml) | default dict -}}
 {{- $images := $digests.images | default dict -}}
+{{- if not (kindIs "map" $images) -}}{{- $images = dict -}}{{- end -}}
 {{- $digest := (index $images $name | default "") | toString -}}
 {{- $g := $r.Values.global | default dict -}}
 {{- $keep := true -}}

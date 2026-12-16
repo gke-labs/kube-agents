@@ -81,8 +81,11 @@ pull, a changed `a2aBus.hopImages` entry at the same version is rendered while n
 started the image the step renders, since nothing runs it; the stuck pod is then deleted by hand
 and comes back on the new reference. A server that started on the old image keeps it (the walk
 never respells an image a server runs), so a correction then goes on the StatefulSet by hand. A
-hop list that is ignored for the operator's own hops is reported with an `A2ABusHopImagesIgnored`
-Warning event and, while the walk steps, in `A2ABusServerVersion`'s message. An image set in
+hop list that is ignored keeps a step image the StatefulSet already names when the list or the
+operator's registry path names its repository (so a mirrored bus isn't rolled toward images it may
+not reach, and an image edited in from elsewhere is still replaced), gives any other step the
+operator's own hop, and
+is reported with an `A2ABusHopImagesIgnored` Warning event and, while the walk steps, in `A2ABusServerVersion`'s message. An image set in
 `A2A_NATS_IMAGE` (the chart sets it from `a2aBus.images.nats`) at a version other than the
 pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
 guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
@@ -235,10 +238,10 @@ another `busReplicas` change while one runs.
   and web logins drop, and the gateway and bridge cannot publish), the operator's pods
   snapshot every stream to a one-pod staging volume, a pod with no bus identity digests the
   snapshots, the operator deletes the single server's streams (the snapshot holds them), the bus renders three servers, and the operator's restore pod restores each
-  stream, checked against the operator's policy for it before and after (a failed attempt is
+  stream in order, checked against the operator's policy for it before and after (an attempt that fails partway is
   retried only after the server's cleanup of it has had time to run, and every restored stream
-  is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes for all streams) until every replica is
-  current and every restored durable consumer answers from its leader. Each stream comes back
+  is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes of post-raise wait across all streams) until every replica is
+  current at or above the snapshot's last sequence and every restored durable consumer answers from its leader — immediately deleting, restoring again at one replica, and raising again any stream whose replicas settle below that sequence, within the stream's 30 total restore attempts — before restoring the next stream. Each stream comes back
   at the rendered `max_bytes` and `max_age`, and its `max_consumers` is widened to the render's
   but never narrowed: JetStream fixes it when a stream is created, so the restore is the one
   moment it can grow, and a wider stream's consumers must still fit (amended 11/18). The way

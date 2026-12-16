@@ -135,7 +135,7 @@ global:
   # other digests: those profiles then render by tag.
   imageRegistryKeepsDigest: true
   # Registry prefix for images this project does not build (LiteLLM,
-  # fluent-bit, the NATS bus's four images, GitHub token minter, Hindsight).
+  # fluent-bit, the NATS bus's four images, Hindsight).
   # Empty leaves them on their upstream registries; set it only when the
   # mirror keeps third-party images.
   thirdPartyImageRegistry: ""
@@ -1098,10 +1098,14 @@ githubMinter:
     # Empty derives the region from platformAgent.harness.location (zone
     # suffix stripped) — KMS rings are regional.
     location: ""
-  # Keep in step with images.json.
+  # minty compiled from the source of its upstream tag by this project
+  # (deploy/github-token-minter/Dockerfile), so the image is one of the
+  # project's own: global.imageRegistry rewrites it, and an empty tag is the
+  # operator image's tag, else the agent image's tag, else the chart's
+  # appVersion. Keep the repository in step with images.json.
   image:
-    repository: us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server
-    tag: "v2.7.1-amd64@sha256:bd15ac2cb770d7e4fa62e2de3e4a9a3188a1cb2581faa093e2e5453c66b63e3e"
+    repository: ghcr.io/gke-labs/kube-agents/github-token-minter
+    tag: "" # defaults to operator.image.tag, else platformAgent.deployment.image.tag, else Chart.appVersion
     pullPolicy: IfNotPresent
   replicaCount: 2
   # Sized from Cloud Monitoring history at 5-minute resolution: a week on the
@@ -1186,7 +1190,9 @@ a2aBus:
   # three in step. An unset or empty list takes the template's pins. The
   # operator walks the bus through them, in order, to images.nats (#8031); a
   # list that leaves out or adds a version, or whose tag says another, isn't
-  # used, and the operator's own hops are: an A2ABusHopImagesIgnored Warning
+  # used: a step whose image the StatefulSet already names keeps it when the
+  # list or the operator's registry path names its repository, and any other
+  # step takes the operator's own hop. An A2ABusHopImagesIgnored Warning
   # event says why, and so does A2ABusServerVersion while the bus steps.
   hopImages:
     - version: "2.11.17"

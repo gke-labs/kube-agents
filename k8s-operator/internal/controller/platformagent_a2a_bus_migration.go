@@ -58,10 +58,12 @@ const busMigrationNameHashLength = 10
 const busMigrationStepInfixFmt = "-bus-%s-"
 
 const (
-	errNoStreamPolicyFmt     = "no stream policy for %s"
-	errOperatorBusConnectFmt = "connecting to the bus at %s as the operator: %w"
-	operatorBusConnName      = "kubeagents-operator"
-	operatorInboxPrefix      = "_INBOX." + a2aOperatorBusUser
+	errNoStreamPolicyFmt        = "no stream policy for %s"
+	errOperatorBusConnectFmt    = "connecting to the bus at %s as the operator: %w"
+	operatorBusConnName         = "kubeagents-operator"
+	operatorInboxPrefix         = "_INBOX." + a2aOperatorBusUser
+	busMigrationSettledReason   = "BusMigrationSettled"
+	busMigrationSettledEventFmt = "the A2A bus migration's restored streams reached three replicas, every replica current at or above its snapshot's last sequence and every restored durable consumer answering from its leader, in %s of settle wait"
 )
 
 // busMigrationLeg is the direction of a run.
@@ -1457,8 +1459,8 @@ func (r *PlatformAgentReconciler) recordRestoreReport(ctx context.Context, agent
 		settled := time.Duration(report.SettleSeconds * float64(time.Second)).Round(time.Millisecond)
 		run.SettleTime = settled.String()
 		if r.Recorder != nil {
-			r.Recorder.Event(agent, corev1.EventTypeNormal, "BusMigrationSettled",
-				fmt.Sprintf("the A2A bus migration's restored streams reached three replicas, every replica current and every restored durable consumer answering from its leader, %s after the last raise", settled))
+			r.Recorder.Event(agent, corev1.EventTypeNormal, busMigrationSettledReason,
+				fmt.Sprintf(busMigrationSettledEventFmt, settled))
 		}
 	}
 	if len(report.Warnings) > 0 && run.Warnings == nil {

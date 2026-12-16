@@ -3631,11 +3631,10 @@ type BusMigrationStatus struct {
 	// +optional
 	Message string `json:"message,omitempty"`
 
-	// SettleTime is how long the one to three restore waited, from raising
-	// the last restored stream to three replicas, for every stream's replicas
-	// to be current and every restored durable consumer to answer from its
-	// leader, as a Go duration ("1.2s"). Set when a restore that succeeded
-	// reports it.
+	// SettleTime is the total post-raise wait across the one to three restore
+	// for each stream's replicas to be current at or above its snapshot's last
+	// sequence and its restored durable consumers to answer from their leaders,
+	// as a Go duration ("1.2s"). Set when a restore that succeeded reports it.
 	// +optional
 	SettleTime string `json:"settleTime,omitempty"`
 

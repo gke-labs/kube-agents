@@ -6,13 +6,22 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+)
+
+const (
+	// postCloseReadDelay holds a closed WebSocket connection's final Read
+	// return open long enough to catch a shutdown that returns before reader
+	// cleanup finishes.
+	postCloseReadDelay = 50 * time.Millisecond
 )
 
 func TestSocketDeliveryIsReadyOnceOneGeoIsConnected(t *testing.T) {
@@ -1295,6 +1304,7 @@ func TestAFrameOverTheLimitClosesTheSocketUnread(t *testing.T) {
 	case <-time.After(testWait):
 		t.Fatal("the socket stayed open after a frame over the limit")
 	}
+	next := r.socket()
 	if r.br.eventCount() != 0 {
 		t.Fatal("something from the oversize frame reached the broker")
 	}
@@ -1308,7 +1318,6 @@ func TestAFrameOverTheLimitClosesTheSocketUnread(t *testing.T) {
 		t.Fatalf("the log does not name the frame limit:\n%s", r.logs.String())
 	}
 	// A frame at the bound is read.
-	next := r.socket()
 	pad := maxFrameBytes - len(`{"type":6,"pad":""}`) - 1
 	next.sendText(`{"type":6,"pad":"` + strings.Repeat("x", pad) + `"}` + "\x1e")
 	next.activity("inv-after", envelopeFor(activityJSON(nil), nil))
@@ -1523,12 +1532,45 @@ func TestTheSocketURLAndTokensAreNeverLogged(t *testing.T) {
 	}
 }
 
+// delayedCloseReadConn delays the first Read return observed once delay is set,
+// widening the window between closing the socket and readSocket running its
+// deferred socketEnded cleanup.
+type delayedCloseReadConn struct {
+	net.Conn
+	delay *atomic.Bool
+	once  sync.Once
+}
+
+func (c *delayedCloseReadConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if c.delay.Load() {
+		c.once.Do(func() { time.Sleep(postCloseReadDelay) })
+	}
+	return n, err
+}
+
 func TestSocketModeStopsWhenTheProcessDoes(t *testing.T) {
 	r := newSocketRig(t)
+	var delayCloseRead atomic.Bool
+	baseDial := r.srv.socket.signalr.dialer.NetDialContext
+	r.srv.socket.signalr.dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := baseDial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &delayedCloseReadConn{Conn: conn, delay: &delayCloseRead}, nil
+	}
 	r.start()
 	fs := r.socket()
 	r.eventually("ready", func() bool { code, _ := r.status(ReadyzPath); return code == http.StatusOK })
+	delayCloseRead.Store(true)
 	r.stop()
+	if code, _ := r.status(ReadyzPath); code != http.StatusServiceUnavailable {
+		t.Fatalf("readyz = %d after the sockets closed", code)
+	}
+	if got := r.metric(`socket_state{geo="amer"}`); got != 0 {
+		t.Fatalf("socket_state = %v after the sockets closed, want 0", got)
+	}
 	select {
 	case <-fs.gone:
 	case <-time.After(testWait):
@@ -1539,9 +1581,6 @@ func TestSocketModeStopsWhenTheProcessDoes(t *testing.T) {
 	}
 	if r.metric(`socket_closes_total{code="none",geo="amer"}`) != 0 {
 		t.Fatal("a shutdown is not an unexplained close")
-	}
-	if code, _ := r.status(ReadyzPath); code != http.StatusServiceUnavailable {
-		t.Fatalf("readyz = %d after the sockets closed", code)
 	}
 }
 

@@ -137,7 +137,9 @@ PROPOSAL_STATES = frozenset({"open", "closed", "merged"})
 # of the sweep: a forge builds them or refuses.
 PROPOSAL_STATE_READS = ("branch_proposals", "proposal_armed_states")
 # Each (forge, read) that an adapter builds. Each other pair refuses.
-PROPOSAL_STATE_READS_BUILT: frozenset[tuple[str, str]] = frozenset()
+PROPOSAL_STATE_READS_BUILT: frozenset[tuple[str, str]] = frozenset(
+    {("github", "branch_proposals"), ("github", "proposal_armed_states")}
+)
 
 # The readings a sweep takes of a forge. Not agent verbs, so no forge lists
 # them in `verbs`, and every forge here ships a recording for each.
