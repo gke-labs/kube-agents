@@ -851,7 +851,8 @@ def scales_linearly(call, text, *args, quarter=None, deadline=30.0, max_ratio=8.
     """
     if quarter is None:
         quarter = text[: len(text) // 4]
-        assert quarter * 4 == text, "scales_linearly needs a text that is four copies of its quarter, or a quarter"
+        if quarter * 4 != text:
+            raise ValueError("scales_linearly needs a text that is four copies of its quarter, or a quarter")
     if not finishes_within(deadline, call, *args, text):
         return False
 
@@ -879,7 +880,8 @@ MIN_TIMED_SECONDS = 0.05
 
 def wrapped(head, unit, count, tail=""):
     """A run of `count` units between a fixed head and tail, and its quarter for `scales_linearly`."""
-    assert count % 4 == 0, "count must divide by four"
+    if count % 4:
+        raise ValueError("wrapped needs a count that divides by four")
     return head + unit * count + tail, head + unit * (count // 4) + tail
 
 
@@ -1314,7 +1316,7 @@ class TestGluedKey(unittest.TestCase):
 
     def test_the_glued_key_scan_is_linear_on_a_long_run(self):
         # A regex with the sign after the token takes about a minute on these;
-        # the scan reads each run once. The bound leaves room for a loaded runner.
+        # the scan reads each run once.
         for text, quarter in (
             wrapped("", "ya29.", 40000),
             wrapped("", "ya29." + "a" * 24, 8000),
