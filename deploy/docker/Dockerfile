@@ -3637,7 +3637,7 @@ ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 #
 # FROM the python base, not FROM agent-base. This is the one image that holds
 # real credentials, and nothing it runs is Hermes: start-services launches
-# three Python scripts from /opt/defaults/scripts, Envoy and two static Go
+# Python scripts from /opt/defaults/scripts, Envoy and two static Go
 # binaries, and the scripts' only reference to a Hermes module is a guarded
 # import the broker never reaches. Built on agent-base it carried the whole
 # Hermes filesystem anyway -- Node, a browser, compilers, kernel headers, about
@@ -3953,8 +3953,9 @@ FROM proxy-tools AS credential-proxy
 # parses both stages and fails if they stop agreeing. Add a source to one list
 # and that test tells you about the other.
 #
-# start-services.sh runs credential_proxy.py, wif_credentials.py and
-# audit_report_store.py from this path, and the broker runs
+# start-services.sh runs credential_proxy.py, wif_credentials.py,
+# audit_report_store.py, findings_key.py and findings_listener.py from this
+# path, and the broker runs
 # github_token_refresh.py and git_credential_token_file.py from it and imports
 # some three dozen modules from beside them. The rest of the directory is not
 # read here; the sidecar has always carried all of it and narrowing it is a

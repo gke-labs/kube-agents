@@ -409,6 +409,51 @@ class UnattendedWriteCodeownersRefusalTest(unittest.TestCase):
                 self.assertEqual(self.kind, self.refusal(value, LOGIN, files))
                 self.assertEqual([], files.read)
 
+    def test_the_class_of_the_forge_is_compared_by_identity(self):
+        # The class of the forge is compared by identity with each adapter
+        # class: a class that is none of them is refused, whatever it has in
+        # common with one. Each object here has the adapter's paths, so only
+        # its class refuses.
+        for adapter in providers.AVAILABLE:
+            with self.subTest(kind=adapter.name):
+                metaclass = type(
+                    "Kind",
+                    (type,),
+                    {"__eq__": lambda cls, other: True, "__hash__": lambda cls, adapter=adapter: hash(adapter)},
+                )
+                other = metaclass(
+                    adapter.__name__,
+                    (),
+                    {
+                        "name": adapter.name,
+                        "codeowners_paths": adapter.codeowners_paths,
+                        "__module__": adapter.__module__,
+                        "__qualname__": adapter.__qualname__,
+                    },
+                )
+                self.assertIsNot(other, adapter)
+                self.assertIn(other, providers.AVAILABLE)
+                self.assertIn(other, frozenset(providers.AVAILABLE))
+                self.assertEqual(
+                    (adapter.__module__, adapter.__qualname__), (other.__module__, other.__qualname__)
+                )
+                self.assertEqual(adapter.codeowners_paths, other().codeowners_paths)
+                files = Files({path: f"* @{LOGIN}\n" for path in adapter.codeowners_paths})
+                self.assertEqual(self.kind, self.refusal(other(), LOGIN, files))
+                self.assertEqual([], files.read)
+                # An object of the base class of the adapters with the
+                # adapter's paths on it: its class is none of the adapters.
+                base = providers.Forge.__new__(providers.Forge)
+                base.codeowners_paths = adapter.codeowners_paths
+                self.assertTrue(issubclass(adapter, type(base)))
+                files = Files({path: f"* @{LOGIN}\n" for path in adapter.codeowners_paths})
+                self.assertEqual(self.kind, self.refusal(base, LOGIN, files))
+                self.assertEqual([], files.read)
+                # The control: an object of the adapter class itself is read.
+                files = Files()
+                self.assertIsNone(self.refusal(forge(adapter.name), LOGIN, files))
+                self.assertEqual(list(adapter.codeowners_paths), files.read)
+
     def test_a_stub_of_the_registry_refuses(self):
         # The registry gives a stub for a host that it has a name for and no
         # credential. The stub has the name of the kind and the base class's
