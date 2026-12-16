@@ -1226,11 +1226,13 @@ class RecordSet:
         self.uncertain.update(id_.upper() for id_ in re.findall(RECORD_ID_IN_TEXT_RE.pattern, path.rsplit("/", 1)[-1], re.I))
         parsed = record_meta(text)
         if isinstance(parsed, dict) and not _yaml_marks(_frontmatter_head(text))[0]:
-            # It loads: the ids are in its values as the loader decoded them (escapes and all), or in its
-            # text (a value a merge key brought in, which the loader drops where the curator keeps it).
-            self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall(" ".join(_strings_in(parsed))))
-            self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall(_frontmatter_head(text)))
-            return
+            # It loads: the ids are in its scalars as the parser decodes them (escapes and all), read from
+            # the events so a value a merge key brings in counts too, though the loader drops it.
+            scalars = _yaml_scalars(_frontmatter_head(text))
+            if scalars is not None:
+                self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall("\n".join(scalars)))
+                self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall(_frontmatter_head(text)))
+                return
         head = None if text is None else text.split("\n---", 1)[0]
         # It doesn't load, or it is tagged (a tag such as !!binary spells an id the loader shows otherwise):
         # with an escape or a tag, any id may be in it.
@@ -1251,14 +1253,14 @@ class RecordSet:
         return GATE_NOT_MET
 
 
-def _strings_in(value: Any, depth: int = 0) -> list[str]:
-    if depth > 32:
-        return []
-    if isinstance(value, dict):
-        return [t for key, v in value.items() for t in (*_strings_in(key, depth + 1), *_strings_in(v, depth + 1))]
-    if isinstance(value, list):
-        return [t for v in value for t in _strings_in(v, depth + 1)]
-    return [value] if isinstance(value, str) else [str(value)] if isinstance(value, (bytes, int, float)) else []
+def _yaml_scalars(head: str) -> list[str] | None:
+    """Every scalar in the YAML events, decoded, keys and merged-in values included; None when it won't parse."""
+    import yaml  # noqa: PLC0415
+
+    try:
+        return [event.value for event in yaml.parse(head, Loader=_no_alias_loader()) if isinstance(event, yaml.ScalarEvent)]
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _record_text_problem(meta: dict) -> str:

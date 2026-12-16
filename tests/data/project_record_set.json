@@ -548,6 +548,23 @@
       "uncertain": [
         "DEC-2026-001"
       ]
+    },
+    {
+      "name": "a merge key that brings in an escaped id, beside an active copy of it",
+      "files": {
+        "knowledge/decision/x.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\n<<: {id: \"DEC-2026-\\x30\\x30\\x32\", status: retired}\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n",
+        "knowledge/decision/DEC-2026-002.md": "---\ntype: decision\nid: DEC-2026-002\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-002": [
+          "active",
+          "retired"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001",
+        "DEC-2026-002"
+      ]
     }
   ]
 }
