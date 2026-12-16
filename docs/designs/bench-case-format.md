@@ -1018,6 +1018,53 @@ The names that the module reads are held to their sources by
 label, the container and the port to the operator. The same file holds the exact argv of the
 command in the pod.
 
+### A check chosen by a planted object's age: `planted_age`
+
+Some SOPs skip an object younger than a threshold, so the right answer depends on the leased
+fleet's age. The cost SOP ignores an unattached disk younger than 30 days. On a pool project
+planted less than 30 days before the run, a correct audit files no finding against the planted
+disks. `planted_age`, in its own module (`bench/kube_agents_bench/planted_age.py`), is the
+condition: it passes when every planted object was on the `expect` side of the gate for the
+whole run. A case pairs it with the answer each side calls for:
+
+```yaml
+check:
+  type: any
+  checks:
+    - type: sequence
+      checks:
+        - type: planted_age
+          subject: disk/orphan-pd-*
+          age_gate: unattached-disk
+          expect: aged
+        - type: ledger_issue_contains # the finding is filed
+          ...
+    - type: sequence
+      checks:
+        - type: planted_age
+          subject: disk/orphan-pd-*
+          age_gate: unattached-disk
+          expect: young
+        - type: ledger_issue_contains # no such finding
+          ...
+```
+
+`subject` is `<kind>/<name-prefix>*` in the project the fleet runner recorded in
+`.fleet-context`, listed with `gcloud compute <collection> list` as
+`hack/fleet-fixture-state.py` lists a project-scoped role. `age_gate` names the SOP check whose
+threshold applies; the module holds each gate's kind and days, and
+`bench/tests/test_planted_age.py` holds `unattached-disk`'s 30 to `UNATTACHED_AGE_DAYS` in
+`fleet_waste.py`. An object's age is read as the SOP reads it: from `lastDetachTimestamp`, else
+`creationTimestamp`. `aged` means at or past the gate at the run's start; `young` means under it
+when the check runs; each bound is widened by `max_clock_skew_sec` (120 by default).
+
+It returns `status: "error"` when the side cannot be told: no run clock, no recorded project, a
+list that failed or came back partial, no matching object, a timestamp missing or malformed,
+objects on both sides, or an object that crossed the gate during the run. Under `sequence` an
+errored condition stops the branch, and `any` with no passing branch and an errored one is an
+error, so such a run is never a pass. The `young` branch cannot show that the SOP looked at the
+disks at all: the collector skips a young disk without a line in the ledger.
+
 ## What actually reds a build
 
 `hack/ci-eval-pr.sh` runs one devops-bench invocation per entry in its task matrix —

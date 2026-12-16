@@ -1037,6 +1037,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # the agent's own install: the verb whose admitted requests must rise. The
     # verifier's model requires it, with the outcome and the caller.
     "broker_vcs_request": ("verb",),
+    # This repository, project-reading: whether the planted objects were on the
+    # `expect` side of an SOP's age gate. The verifier's model requires it; a
+    # case pairs it with the answer each side calls for under `any`/`sequence`.
+    "planted_age": ("expect",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on

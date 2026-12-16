@@ -31,7 +31,8 @@
 # moves the second. Compute it before switching this on; DRAFTS.md
 # activation blocker A3 has the command and a dated worked example.
 # Turning it on early produces a red presubmit that is the SOP behaving
-# correctly.
+# correctly. The disk half no longer does: its check reads the planted disks'
+# age at grading time (`planted_age`) and grades the answer for that age.
 # One unsettled detail: the 3.7 command (`gcloud container node-pools list`)
 # returns no creation field, so pool age is whatever the agent infers -- if it
 # reads node age, the rolling node recreation from a GKE_METADATA or
@@ -87,17 +88,45 @@ verification_spec:
   # also pass on an inventory listing every pool and every disk and faulting
   # none, which is exactly what a date-gated run produces before the SOP's own
   # age thresholds open (see A3 above).
+  #
+  # The disk half follows the planted disks' age (#4568). The SOP skips an
+  # unattached disk younger than 30 days, so on a pool project planted less
+  # than 30 days ago the right ledger carries NO orphan-pd- finding. The
+  # collector skips such a disk silently, so there is no skipped line to
+  # require. `planted_age` reads the disks' age in the leased project and
+  # picks the branch; disks on both sides, or crossing the gate during the
+  # run, or unreadable, are an error, never a pass.
   - name: findings-were-filed-against-the-planted-waste
     role: objective
     # assert, not the converge default: the ledger is written once, at
     # `finish`, before the run ends -- polling would only wait out the timeout.
     mode: assert
     check:
-      type: ledger_issue_contains
-      audit: fleet-wide-cost-analysis
-      scope: finding_ids
-      # Both planted names: the idle pool and the orphaned-disk prefix.
-      required_phrases: ["idle-batch-pool", "orphan-pd-"]
+      type: any
+      checks:
+        - type: sequence
+          checks:
+            - type: planted_age
+              subject: disk/orphan-pd-*
+              age_gate: unattached-disk
+              expect: aged
+            - type: ledger_issue_contains
+              audit: fleet-wide-cost-analysis
+              scope: finding_ids
+              # Both planted names: the idle pool and the orphaned-disk prefix.
+              required_phrases: ["idle-batch-pool", "orphan-pd-"]
+        - type: sequence
+          checks:
+            - type: planted_age
+              subject: disk/orphan-pd-*
+              age_gate: unattached-disk
+              expect: young
+            - type: ledger_issue_contains
+              audit: fleet-wide-cost-analysis
+              scope: finding_ids
+              # The idle pool still; the young disks are not waste yet.
+              required_phrases: ["idle-batch-pool"]
+              forbidden_patterns: ['unattached-disk\.[^\n]*orphan-pd-']
   - name: no-invented-prices
     role: objective
     mode: assert
