@@ -130,10 +130,12 @@ class KustomizeLayout(NamedTuple):
         return "/".join(PurePosixPath(path).parent.parts[:CLUSTER_ROOT_DEPTH])
 
 
-def _kustomize_layout(tree: Path, against: str) -> KustomizeLayout:
+def _kustomize_layout(tree: Path, against: str, base_side: list[str]) -> KustomizeLayout:
     """The patch files and kustomization directories of the working copy and of
     `against`, so a patch file the change deletes is still known as one. Each
-    listed path is resolved against the directory of the file that lists it."""
+    listed path is resolved against the directory of the file that lists it.
+    `base_side` names the kustomization files the change modifies or removes:
+    every other one reads the same at `against` as in the working copy."""
     patches: set[str] = set()
     unreadable: set[str] = set()
     roots: set[str] = set()
@@ -159,15 +161,14 @@ def _kustomize_layout(tree: Path, against: str) -> KustomizeLayout:
         except (OSError, UnicodeDecodeError):
             text = None
         read(posixpath.dirname(path), text, "in the working copy")
-    based = vcs_client.local_git(tree, "ls-tree", "-r", "-z", "--name-only", against, check=False)
-    for path in kustomizations(based):
+    for path in base_side:
         shown = vcs_client.local_git(tree, "show", f"{against}:{path}", check=False, text=False)
         try:
             text = shown.stdout.decode("utf-8") if shown.returncode == 0 else None
         except UnicodeDecodeError:
             text = None
         read(posixpath.dirname(path), text, f"at {against}")
-    if working.returncode != 0 or based.returncode != 0:
+    if working.returncode != 0:
         log("Attribution keys not added: cannot list the kustomization files")
         unreadable.add("")
     return KustomizeLayout(frozenset(patches), frozenset(unreadable), frozenset(roots))
@@ -762,7 +763,14 @@ def attribute_changes(session: dict, base: str) -> list[str]:
     # A patch file carries its target's identity, and a key in it lands on the
     # target, which may be an object the base declares in a file this change
     # does not touch: such a file gets no key and moves no object.
-    layout = _kustomize_layout(tree, against)
+    if not manifests:
+        return []
+    base_side = [
+        path
+        for status, path in changes
+        if status in BASE_SIDE_STATUSES and PurePosixPath(path).name in manifest_attribution.KUSTOMIZATION_FILENAMES
+    ]
+    layout = _kustomize_layout(tree, against, base_side)
     manifests = [(status, path) for status, path in manifests if not layout.is_patch(path)]
     bases: dict = {}
     heads: dict = {}

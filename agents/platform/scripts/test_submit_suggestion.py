@@ -1758,6 +1758,15 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
         self.assertEqual(self.published("clusters/a/infra/web.yaml"), ATTRIBUTION_DEPLOYMENT)
 
+    def test_a_change_with_no_manifest_reads_no_kustomization_file(self):
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"])
+        (workspace / "NOTES.md").write_text("a note\n")
+        self.stage("NOTES.md")
+        with mock.patch.object(submit_suggestion, "_kustomize_layout", side_effect=AssertionError("read")) as layout:
+            self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        layout.assert_not_called()
+
     def test_a_file_under_a_kustomization_it_cannot_read_gets_no_key(self):
         prepared = self.prepare()
         workspace = Path(prepared["workspace"])
