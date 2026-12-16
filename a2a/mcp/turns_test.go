@@ -1445,7 +1445,7 @@ func TestATurnWhoseFirstEventIsLateIsWaitedOn(t *testing.T) {
 // precedes (two connections, one of them unflushed); a turn whose notice trails
 // its submission still shows the notice.
 func TestANoticeThatTrailsTheSubmissionIsStillShown(t *testing.T) {
-	t.Parallel()
+	// Serial: it reads a notice that must land inside a short poll, which parallel load can outlast.
 	s, _, _, _ := turnServer(t, gatewayScenario{finish: true, lateNotice: noticeSettle / 4})
 	res := callTool(t, s, ToolSendMessage, map[string]any{"text": "hi", "wait_seconds": 10})
 	if res.IsError {
@@ -1937,7 +1937,7 @@ func TestStepStateEvictionPrefersInactiveAndRemovesAllAliasedKeys(t *testing.T) 
 // the other's state cannot deadlock; and it cuts short the other state's
 // in-flight poll rather than wait out its window.
 func TestAPollClosesAStateItEvictsOnlyAfterReleasingItsOwnLock(t *testing.T) {
-	t.Parallel()
+	// Serial: it reads the cancel right after the lock is free, and the poll closes the evicted state a moment after that.
 	url, js := testBus(t)
 	conv := "console:tok-evict"
 	root := TaskRef{Addressee: fakeAddressee, TaskID: "task-evict-root"}
@@ -2638,7 +2638,7 @@ func TestACutOffStreamedPollLeavesItsStepsForTheRetry(t *testing.T) {
 }
 
 func TestWaitForTurnStepReusesTaskWatchAcrossPollsWithReapDelay(t *testing.T) {
-	t.Parallel()
+	// Serial: it counts the consumers made across polls a reap delay apart, and parallel load can stretch a poll past that delay.
 	url, js := testBus(t)
 	nc, err := nats.Connect(url, nats.UserInfo("admin", "admin"))
 	if err != nil {
@@ -3305,7 +3305,7 @@ func TestAPollOnCachedFinalTasksDoesNotReparseThem(t *testing.T) {
 // error for the next poll, whose pull comes back empty with an event still
 // pending, so the watch is dropped as stalled and the child read again.
 func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
-	t.Parallel()
+	// Serial: its poll has a window of one nanosecond and it reads what a large read left, so it depends on the speed of that read.
 	url, js := bigBus(t)
 	b := dial(t, url)
 	convs := NewConversations().WithEvents(b.Events())

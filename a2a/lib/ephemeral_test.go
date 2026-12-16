@@ -149,7 +149,7 @@ func TestAShortDeadlineStillGetsItsRetry(t *testing.T) {
 }
 
 func TestAnAttemptsShareIsBoundedBothWays(t *testing.T) {
-	t.Parallel()
+	// Serial: its lower bound depends on the time left on a context, which parallel load can shorten.
 	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
 	defer cancel()
 	if got := attemptTimeout(ctx, 10*time.Second, 3); got > 3*time.Second || got < 2*time.Second {

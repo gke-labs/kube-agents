@@ -1603,7 +1603,7 @@ func TestTheBoundDropsTheOldestCursorNotTheFirstInPlace(t *testing.T) {
 // A poll waiting on a conversation whose listener is removed wakes at once,
 // rather than waiting out its wait on a log no longer listened to.
 func TestARemovedListenerWakesItsPoll(t *testing.T) {
-	t.Parallel()
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	e := NewEvents(&fakeSubscriber{})
 	if _, err := e.Watch("tok", false); err != nil {
 		t.Fatal(err)
