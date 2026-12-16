@@ -10,8 +10,8 @@ the dashboard's collector (scripts/eval_dashboard/collect.py) turns the marks in
 spans without parsing them. Its label parsing stays for reasons written before the
 marks, and for a re-grade of an old run, whose stored verifier text is unmarked.
 
-The reason reaches the dashboard only as the build log's `rep N:` line (devops-bench
-keeps no structured field of a verifier's result), so the marks travel in the text.
+The dashboard grades a repetition from the build log's `rep N:` line, and nothing beside
+the reason says which part of it the case wrote, so the marks travel in the text.
 The dashboard does not import this module: its copy of the two characters
 (scripts/eval_dashboard/storm_text.py) is held to these by bench/tests/test_case_spans.py.
 
@@ -30,8 +30,8 @@ from __future__ import annotations
 
 from typing import Any
 
-# Mathematical white square brackets: readable in a build log, and absent from every
-# reason the harness wrote before this change.
+# Mathematical white square brackets: readable in a build log, and in no reason the
+# harness writes otherwise.
 OPEN = "⟦"
 CLOSE = "⟧"
 # What a mark character inside the case's own text is written as, so a case cannot

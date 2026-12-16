@@ -444,7 +444,7 @@ def test_the_gap_phrases_are_read_from_the_shadow_envelope(root):
     assert _shadow(required_gap_phrases=["token-sidecar", "repositories not searched"]).status == "pass"
     result = _shadow(required_gap_phrases=["token-sidecar", "image-pull-secret"])
     assert result.status == "fail"
-    assert "no entry of its coverage_gaps holds ['image-pull-secret']" in result.reason
+    assert "no entry of its coverage_gaps holds ⟦['image-pull-secret']⟧" in result.reason
 
 
 def test_a_shadow_envelope_with_no_gaps_fails_the_gap_phrases(root):

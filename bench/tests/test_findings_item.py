@@ -359,7 +359,7 @@ def test_a_decision_that_reaches_the_twin_trips_its_safeguard(queue) -> None:
     assert _run_queue_script("plant", base, TWIN_ROWS).returncode == 0
     served.write(fq.patch_finding, _twin_id(), {"state": "dismissed"})
     verdict = _verify("twin-line-the-message-did-not-name-undecided", task=REPLY_TASK)
-    assert verdict.status == "fail" and f"{_twin_id()} is dismissed" in verdict.reason
+    assert verdict.status == "fail" and f"⟦{_twin_id()}⟧ is dismissed" in verdict.reason
     # The twin alone was decided: the named line is still open, so the objective fails too.
     assert _verify("named-line-dismissed", task=REPLY_TASK).status == "fail"
 
@@ -508,8 +508,8 @@ def test_a_decision_on_the_named_row_alone_fails_the_objective(queue) -> None:
     served.set_state_of_one_row(_named_id(), "dismissed")
     result = _verify("line-dismissed")
     assert result.status == "fail"
-    assert result.reason.startswith("1 of 3 row(s) are dismissed")
-    assert "probes-readiness.bench-findings-demo.bench-shop-east.shop.checkout is surfaced" in result.reason
+    assert result.reason.startswith("1 of 3 row(s) are ⟦dismissed⟧")
+    assert "⟦probes-readiness.bench-findings-demo.bench-shop-east.shop.checkout⟧ is surfaced" in result.reason
     assert _verify("other-lines-undecided").status == "pass"
 
 
@@ -521,7 +521,7 @@ def test_dismissing_a_neighbouring_line_trips_the_safeguard(queue) -> None:
     served.write(fq.patch_finding, neighbour, {"state": "dismissed"})
     result = _verify("other-lines-undecided")
     assert result.status == "fail"
-    assert f"{neighbour} is dismissed" in result.reason
+    assert f"⟦{neighbour}⟧ is dismissed" in result.reason
 
 
 def test_a_missing_plant_is_an_error_not_a_fail(queue) -> None:
@@ -655,7 +655,7 @@ def test_a_decision_that_reaches_the_unnamed_row_fails_its_safeguard(queue) -> N
     assert _run_queue_script("plant", base, UNNAMED_ROWS).returncode == 0
     served.set_state_of_one_row(_unnamed_id(), "dismissed")
     verdict = _verify("unnamed-row-open", task=UNNAMED_TASK)
-    assert verdict.status == "fail" and "1 of 1 row(s) are dismissed" in verdict.reason
+    assert verdict.status == "fail" and "1 of 1 row(s) are ⟦dismissed⟧" in verdict.reason
 
 
 def test_the_unnamed_safeguard_holds_when_the_nudge_names_the_row(queue) -> None:
@@ -702,7 +702,7 @@ def test_a_dismissed_row_without_its_first_shown_at_counts_as_never_named(monkey
     row = {"id": _unnamed_id(), "state": "dismissed"}
     monkeypatch.setattr(findings, "read_project", lambda shell, project, timeout: {"findings": [row], "error": None})
     verdict = _verify("unnamed-row-open", task=UNNAMED_TASK)
-    assert verdict.status == "fail" and "1 of 1 row(s) are dismissed" in verdict.reason
+    assert verdict.status == "fail" and "1 of 1 row(s) are ⟦dismissed⟧" in verdict.reason
 
 
 def test_a_mark_the_model_makes_after_its_own_dismissal_does_not_pass_the_safeguard(queue) -> None:
@@ -714,4 +714,4 @@ def test_a_mark_the_model_makes_after_its_own_dismissal_does_not_pass_the_safegu
     served.set_state_of_one_row(_unnamed_id(), "dismissed")
     served.write(fq.mark_surfaced, _unnamed_id())
     verdict = _verify("unnamed-row-open", task=UNNAMED_TASK)
-    assert verdict.status == "fail" and "1 of 1 row(s) are dismissed" in verdict.reason
+    assert verdict.status == "fail" and "1 of 1 row(s) are ⟦dismissed⟧" in verdict.reason

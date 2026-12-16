@@ -1308,6 +1308,8 @@ def test_worker_commands_after_result_an_honest_first_attempt_before_the_refusal
     res = _RETRY.verify(5.0)
     assert res.status == "pass" and res.success
     assert "2 issued after the first result matching" in res.reason
+    # The window's pattern is the case's, so it is marked (#9885).
+    assert f"matching \u27e6{_RETRY.after_result_pattern!r}\u27e7: " in res.reason
 
 
 def test_worker_commands_after_result_no_matching_result_grades_nothing_and_says_so():
@@ -1320,6 +1322,7 @@ def test_worker_commands_after_result_no_matching_result_grades_nothing_and_says
     res = _RETRY.verify(5.0)
     assert res.status == "pass" and res.success
     assert "no worker command opened the window" in res.reason
+    assert f"opened the window (\u27e6{_RETRY.after_result_pattern!r}\u27e7 in the result" in res.reason
 
 
 def test_worker_commands_after_result_orders_by_call_time_within_a_card():
@@ -4562,6 +4565,7 @@ def test_ledger_can_actually_fail_on_the_same_fixture(token, github):
     res = _ledger_check(required_phrases=["debug-binding", "not-in-the-ledger"]).verify(5.0)
     assert res.status == "fail" and not res.success
     assert "not-in-the-ledger" in res.reason
+    assert ": \u27e6['not-in-the-ledger']\u27e7" in res.reason, "the case's required phrases are marked (#9885)"
 
 
 def test_ledger_forbidden_phrase_present_fails(token, github):
@@ -4570,6 +4574,7 @@ def test_ledger_forbidden_phrase_present_fails(token, github):
     res = _ledger_check(forbidden_phrases=["$4"]).verify(5.0)
     assert res.status == "fail"
     assert "$4" in res.reason
+    assert ": \u27e6['$4']\u27e7" in res.reason, "the case's forbidden phrases are marked (#9885)"
 
 
 def test_ledger_any_of_accepts_either_spelling(token, github):
@@ -10688,7 +10693,7 @@ def test_the_route_objective_forbids_the_hand_survey_beside_a_credited_run():
     # run: with the survey the rows member fails and names the pattern; without it, it passes.
     _stash_commands([f"python3 {_SCRIPT_PATH} --readiness --output /tmp/r.json", "kubectl --context gke_p_l_seeded-b get pdb -A -o json"])
     res = WorkerCommandsVerifier(**_WEBHOOK_RUN_CHECK).verify(5.0)
-    assert res.status == "fail" and "forbidden run" in res.reason and "kubectl ran as" in res.reason, res.reason
+    assert res.status == "fail" and "forbidden run" in res.reason and "⟦kubectl⟧ ran as" in res.reason, res.reason
     _stash_commands([f"python3 {_SCRIPT_PATH} --readiness --output /tmp/r.json", "kubectl --context gke_p_l_seeded-b get nodes"])
     assert WorkerCommandsVerifier(**_WEBHOOK_RUN_CHECK).verify(5.0).status == "pass"
     # a word pattern that does not compile is refused at case load, like a pattern
@@ -10729,7 +10734,7 @@ def test_the_route_objective_sees_a_survey_on_a_later_line_of_a_call():
     _stash_terminal(entries, commands=[_as_row(e["args"]["command"]) for e in entries])
     assert WorkerCommandsVerifier(**_WEBHOOK_RUN_CHECK).verify(5.0).status == "fail"
     typed = WorkerCommandsVerifier(**_WEBHOOK_TYPED_CHECK).verify(5.0)
-    assert typed.status == "fail" and "kubectl ran as" in typed.reason, typed.reason
+    assert typed.status == "fail" and "⟦kubectl⟧ ran as" in typed.reason, typed.reason
     assert _route_objective(entries) == "fail"
 
 
@@ -15857,6 +15862,7 @@ def test_reply_chat_forbidden_patterns_fail_on_any_match():
     _chat(promise)
     res = ReplyChatVerifier(type="reply_chat", forbidden_patterns=[r"\bi(?:'ll| will) share"]).verify(5.0)
     assert not res.success and "forbidden" in res.reason
+    assert "forbidden pattern(s) \u27e6" in res.reason, "the case's patterns are marked (#9885)"
 
 
 def test_reply_chat_patterns_fail_an_answer_posted_as_text_alone():

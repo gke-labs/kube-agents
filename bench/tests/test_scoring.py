@@ -496,6 +496,9 @@ def test_rung_2_every_way_a_declared_check_can_fail_to_run(
     assert verdict.rung is Rung.CHECK_DID_NOT_RUN
     assert verdict.blocking is True
     assert needle in verdict.reason
+    if mutation is add_parse_error:
+        # The parse errors quote the case's own spec, so they are marked (#9885).
+        assert "did not parse: \u27e6[\"unknown verifier type 'report_contians'\"]\u27e7" in verdict.reason, verdict.reason
 
 
 # The spent-branch check of vcs-spent-branch-reuse as #5103's smoke run

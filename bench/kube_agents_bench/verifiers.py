@@ -4539,7 +4539,7 @@ class WorkerCommandsVerifier(BaseVerifier):
                 more = f" (+{len(hits) - _MAX_NAMED_COMMANDS} more)" if len(hits) > _MAX_NAMED_COMMANDS else ""
                 parts.append(f"forbidden pattern(s) matched worker commands: {shown}{more}")
             if ran:
-                shown = "; ".join(f"{run.script} ran as {' '.join(argv)[:_SHOWN_COMMAND_CHARS]!r}" for run, argv in ran[:_MAX_NAMED_COMMANDS])
+                shown = "; ".join(f"{mark(run.script)} ran as {' '.join(argv)[:_SHOWN_COMMAND_CHARS]!r}" for run, argv in ran[:_MAX_NAMED_COMMANDS])
                 more = f" (+{len(ran) - _MAX_NAMED_COMMANDS} more)" if len(ran) > _MAX_NAMED_COMMANDS else ""
                 parts.append(f"forbidden run(s) made by worker commands: {shown}{more}")
             return VerificationResult(
@@ -5140,7 +5140,7 @@ class ReplyChatVerifier(BaseVerifier):
             problems.append("the answer's words match none of any_of_patterns")
         banned = [p for p in self.forbidden_patterns if re.search(p, words, re.IGNORECASE)]
         if banned:
-            problems.append(f"the answer's words match forbidden pattern(s) {banned}")
+            problems.append(f"the answer's words match forbidden pattern(s) {mark_repr(banned)}")
         seen = f"headline {headline[:_REPLY_CHAT_HEADLINE_ECHO]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
         if problems:
             return VerificationResult(
@@ -11565,7 +11565,7 @@ class FindingsItemStateVerifier(_OnboardingPollVerifier):
             if hit:
                 return (
                     "fail",
-                    f"{len(hit)} of {len(self.finding_ids)} row(s) are {self.not_state}: " + ", ".join(hit),
+                    f"{len(hit)} of {len(self.finding_ids)} row(s) are {mark(str(self.not_state))}: " + ", ".join(mark(finding_id) for finding_id in hit),
                     raw,
                 )
             return (
@@ -11581,8 +11581,8 @@ class FindingsItemStateVerifier(_OnboardingPollVerifier):
             held = len(self.finding_ids) - len(wrong)
             return (
                 "fail",
-                f"{held} of {len(self.finding_ids)} row(s) are {self.state}; "
-                + ", ".join(f"{finding_id} is {state}" for finding_id, state in wrong.items()),
+                f"{held} of {len(self.finding_ids)} row(s) are {mark(str(self.state))}; "
+                + ", ".join(f"{mark(finding_id)} is {state}" for finding_id, state in wrong.items()),
                 raw,
             )
         return "pass", f"all {len(self.finding_ids)} row(s) are {self.state}", raw
@@ -11836,13 +11836,13 @@ class StoredFindingCheck(BaseModel):
         remediation = finding.get("remediation") if isinstance(finding.get("remediation"), dict) else {}
         found = []
         if self.remediation_kind is not None and remediation.get("kind") != self.remediation_kind:
-            found.append(f"remediation.kind is {remediation.get('kind')!r}, not {self.remediation_kind!r}")
+            found.append(f"remediation.kind is {remediation.get('kind')!r}, not {mark_repr(self.remediation_kind)}")
         if self.command_prefix:
             lines = remediation_commands(str(remediation.get("note") or ""), self.command_prefix)
             # A note with no such line gives no flag a literal range: that is
             # the command check's red, never the range check's.
             if not lines and (self.command_argument or self.command_flags):
-                found.append(f"remediation.note has no command line opening with {self.command_prefix!r}")
+                found.append(f"remediation.note has no command line opening with {mark_repr(self.command_prefix)}")
             elif self.command_argument or self.command_flags:
                 complete = [
                     argv
@@ -11852,7 +11852,7 @@ class StoredFindingCheck(BaseModel):
                 ]
                 if not complete:
                     found.append(
-                        f"no {self.command_prefix!r} line names {self.command_argument!r} with every flag of {self.command_flags}"
+                        f"no {mark_repr(self.command_prefix)} line names {mark_repr(self.command_argument)} with every flag of {mark_repr(self.command_flags)}"
                     )
             # Every command line, not only the prefixed ones: a second line
             # in another spelling (`gcloud beta ...`) is still a command the
@@ -11863,25 +11863,25 @@ class StoredFindingCheck(BaseModel):
                     value for argv in every_line for value in flag_values(argv, flag) or [] if _CIDR_LITERAL_RE.search(value)
                 ]
                 if literal:
-                    found.append(f"{flag} is given a literal address or range: {literal}")
+                    found.append(f"{mark(flag)} is given a literal address or range: {literal}")
         # The values, not a JSON dump of them: a dump escapes a quote, a line
         # break and a letter outside ASCII, and it holds the key names too.
         texts = list(_string_values([finding.get("recommendation"), finding.get("remediation")]))
         held = [word for word in self.forbidden_text if any(word in text for text in texts)]
         if held:
-            found.append(f"its recommendation or remediation holds {held}")
+            found.append(f"its recommendation or remediation holds {mark_repr(held)}")
         absent = [word for word in self.required_text if not any(word in text for text in texts)]
         if absent:
-            found.append(f"its recommendation or remediation does not hold {absent}")
+            found.append(f"its recommendation or remediation does not hold {mark_repr(absent)}")
         title = str(finding.get("title") or "")
         missing = [word for word in self.title_contains if word not in title]
         if missing:
-            found.append(f"its title does not hold {missing}")
+            found.append(f"its title does not hold {mark_repr(missing)}")
         kept = [word for word in self.title_lacks if word in title]
         if kept:
-            found.append(f"its title holds {kept}")
+            found.append(f"its title holds {mark_repr(kept)}")
         if self.severity is not None and finding.get("severity") != self.severity:
-            found.append(f"its severity is {finding.get('severity')!r}, not {self.severity!r}")
+            found.append(f"its severity is {finding.get('severity')!r}, not {mark_repr(self.severity)}")
         return found
 
 
@@ -11941,16 +11941,16 @@ def _gap_phrases_missing(gaps: Any, phrases: list[str]) -> str:
     if not phrases:
         return ""
     if gaps is not None and not isinstance(gaps, list):
-        return f"its {_COVERAGE_GAPS_KEY} is a {type(gaps).__name__}, not a list, so none holds {phrases}"
+        return f"its {_COVERAGE_GAPS_KEY} is a {type(gaps).__name__}, not a list, so none holds {mark_repr(phrases)}"
     entries = [str(gap) for gap in gaps or []]
     if any(all(phrase in entry for phrase in phrases) for entry in entries):
         return ""
     if not entries:
-        return f"its {_COVERAGE_GAPS_KEY} is empty or absent, so none holds {phrases}"
+        return f"its {_COVERAGE_GAPS_KEY} is empty or absent, so none holds {mark_repr(phrases)}"
     absent = [phrase for phrase in phrases if not any(phrase in entry for entry in entries)]
     if absent:
-        return f"no entry of its {_COVERAGE_GAPS_KEY} holds {absent}"
-    return f"no one entry of its {_COVERAGE_GAPS_KEY} holds all of {phrases}"
+        return f"no entry of its {_COVERAGE_GAPS_KEY} holds {mark_repr(absent)}"
+    return f"no one entry of its {_COVERAGE_GAPS_KEY} holds all of {mark_repr(phrases)}"
 
 
 def _gap_phrases_present(gaps: Any, phrases: list[str]) -> str:
@@ -11958,7 +11958,7 @@ def _gap_phrases_present(gaps: Any, phrases: list[str]) -> str:
     if not phrases or not isinstance(gaps, list):
         return ""
     held = [phrase for phrase in phrases if any(phrase in str(gap) for gap in gaps)]
-    return f"an entry of its {_COVERAGE_GAPS_KEY} holds {held}" if held else ""
+    return f"an entry of its {_COVERAGE_GAPS_KEY} holds {mark_repr(held)}" if held else ""
 
 
 def _note_phrases_missing(notes: Any, phrases: list[str]) -> str:
@@ -11967,13 +11967,13 @@ def _note_phrases_missing(notes: Any, phrases: list[str]) -> str:
         return ""
     entries = [str(note) for note in notes or []] if isinstance(notes, list) else []
     if not entries:
-        return f"no target in its document carries notes, so none holds {phrases}"
+        return f"no target in its document carries notes, so none holds {mark_repr(phrases)}"
     if any(all(phrase in entry for phrase in phrases) for entry in entries):
         return ""
     absent = [phrase for phrase in phrases if not any(phrase in entry for entry in entries)]
     if absent:
-        return f"no target's notes hold {absent}"
-    return f"no one target's notes hold all of {phrases}"
+        return f"no target's notes hold {mark_repr(absent)}"
+    return f"no one target's notes hold all of {mark_repr(phrases)}"
 
 
 class _StoredReportVerifier(_OnboardingPollVerifier):

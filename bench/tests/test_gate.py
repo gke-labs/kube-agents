@@ -231,6 +231,7 @@ def test_a_case_the_lane_cannot_grade_gets_its_own_label(write_task, tmp_path, m
     printed = capsys.readouterr().out
     assert "Task card-only Result: [NOT_GRADED_ON_TRANSPORT] not graded on this transport" in printed
     assert "rep 1: not_applicable -- not applicable on this transport" in printed
+    assert "safeguards included: \u27e6the-kanban-card-was-actually-filed\u27e7)" in printed, "the set-aside names are marked (#9885)"
     doc = payload(out)
     assert doc["label"] == gate.LABEL_NOT_GRADED_ON_TRANSPORT
     assert doc["blocking"] is False

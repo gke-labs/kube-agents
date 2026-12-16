@@ -290,6 +290,7 @@ def test_a_missing_evidence_phrase_fails_naming_it(root):
     result = _verify(required_evidence_phrases=["They differ in addresses"])
     assert result.status == "fail"
     assert "They differ in addresses" in result.reason
+    assert "evidence contains \u27e6['They differ in addresses']\u27e7" in result.reason, "marked as the case's (#9885)"
 
 
 def test_evidence_on_a_finding_the_phrases_do_not_match_does_not_count(root):
@@ -484,7 +485,7 @@ def test_a_gap_phrase_in_no_entry_fails_naming_it(root):
     _store_with(root, {"coverage_gaps": [WITHHELD_GAP]}, STARTED + timedelta(minutes=12))
     result = _verify_envelope(root, required_gap_phrases=["token-sidecar", "image-pull-secret"])
     assert result.status == "fail"
-    assert "no entry of its coverage_gaps holds ['image-pull-secret']" in result.reason
+    assert "no entry of its coverage_gaps holds ⟦['image-pull-secret']⟧" in result.reason
 
 
 def test_gap_phrases_split_across_two_entries_fail(root):
@@ -574,7 +575,7 @@ def test_a_forbidden_gap_phrase_in_an_entry_fails_naming_it(root):
         root, required_note_phrases=["eval-sa-group-view"], forbidden_gap_phrases=["eval-sa-group-view"]
     )
     assert result.status == "fail"
-    assert "an entry of its coverage_gaps holds ['eval-sa-group-view']" in result.reason
+    assert "an entry of its coverage_gaps holds ⟦['eval-sa-group-view']⟧" in result.reason
 
 
 @pytest.mark.parametrize("gaps", [None, [], ["seeded-b: unreachable"]])
@@ -1143,7 +1144,7 @@ def test_a_stored_finding_of_the_named_severity_passes():
 def test_a_stored_finding_of_another_severity_fails_naming_both():
     check = verifiers.StoredFindingCheck(id_contains=["prestop-outlives-grace"], severity="minor")
     assert check.problems({"id": "prestop-outlives-grace.x", "severity": "major"}) == [
-        "its severity is 'major', not 'minor'"
+        "its severity is 'major', not ⟦'minor'⟧"
     ]
 
 
@@ -1171,7 +1172,7 @@ def test_a_stored_finding_of_another_grade_fails_through_the_store(root):
     _store_finding(root, severity="major", ring_mark=None)
     result = _verify_finding(severity="minor")
     assert result.status == "fail"
-    assert "its severity is 'major', not 'minor'" in result.reason
+    assert "its severity is 'major', not ⟦'minor'⟧" in result.reason
 
 
 # --- the drift audit's scheduled run (fleet-audit-scheduled-drift-run-files-the-finding) ---

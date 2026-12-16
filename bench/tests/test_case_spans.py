@@ -81,3 +81,61 @@ def test_a_tool_called_checks_storm_worded_arguments_are_a_case_span_not_a_storm
     covered = "".join(rep["reason"][a:b] for a, b in rep["case_spans"])
     assert "http 429 rate limit" in covered
     assert classify.rep_kind(rep) == classify.REP_FAIL, rep
+
+
+def _graded_fail(reason: str) -> dict:
+    """A repetition as the collector records it, the check named `chk`."""
+    return _rep(f"{GRADED}{mark('chk')}: {reason}")
+
+
+def _assert_marked_fail(reason: str, case_text: str) -> None:
+    rep = _graded_fail(reason)
+    covered = "".join(rep["reason"][a:b] for a, b in rep["case_spans"])
+    assert case_text in covered, (case_text, rep)
+    assert classify.rep_kind(rep) == classify.REP_FAIL, rep
+
+
+def test_stored_report_gap_and_note_phrases_are_marked():
+    from kube_agents_bench.verifiers import _gap_phrases_missing, _gap_phrases_present, _note_phrases_missing
+
+    _assert_marked_fail(_gap_phrases_missing(["unrelated"], ["GitHub rate limit"]), "GitHub rate limit")
+    _assert_marked_fail(_gap_phrases_missing([], ["http 429"]), "http 429")
+    _assert_marked_fail(_gap_phrases_present(["hit the rate limit"], ["rate limit"]), "rate limit")
+    _assert_marked_fail(_note_phrases_missing(["n"], ["http 429"]), "http 429")
+    _assert_marked_fail(_note_phrases_missing([], ["http 429"]), "http 429")
+
+
+def test_a_finding_checks_expectations_are_marked():
+    from kube_agents_bench.verifiers import StoredFindingCheck
+
+    check = StoredFindingCheck(
+        id_contains=["f1"], title_contains=["rate limit"], title_lacks=["x"], required_text=["http 429"], forbidden_text=["quota"]
+    )
+    reason = "; ".join(check.problems({"title": "x", "recommendation": "raise the quota"}))
+    covered = " ".join(_covered_texts(reason))
+    for text in ("rate limit", "'x'", "http 429", "quota"):
+        assert text in covered, (text, reason)
+    _assert_marked_fail(reason, "rate limit")
+
+
+def _covered_texts(reason: str) -> list[str]:
+    rep = _graded_fail(reason)
+    return [rep["reason"][a:b] for a, b in rep["case_spans"]]
+
+
+def test_worker_agents_profile_patterns_are_marked():
+    from kube_agents_bench.verifiers import WorkerAgentsVerifier
+
+    transcript.set("done", [{"name": "x", "args": {}, "status": "completed", "agent": "platform"}])
+    res = WorkerAgentsVerifier(type="worker_agents", required_agents=["rate-limit-.*"]).verify(5.0)
+    assert not res.success
+    _assert_marked_fail(res.reason, "rate-limit-.*")
+
+
+def test_delegated_to_addressee_patterns_are_marked():
+    from kube_agents_bench.verifiers import DelegatedToVerifier
+
+    transcript.set("done", [], child_addressees=["platform"], child_count=1)
+    res = DelegatedToVerifier(type="delegated_to", required_addressees=["http-429-.*"]).verify(5.0)
+    assert not res.success, res.reason
+    _assert_marked_fail(res.reason, "http-429-.*")

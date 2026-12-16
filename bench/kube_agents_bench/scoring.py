@@ -2514,7 +2514,7 @@ def classify_rep(
         )
     if record.verification_parse_errors:
         problems.append(
-            f"verification spec did not parse: {record.verification_parse_errors}"
+            f"verification spec did not parse: {mark(str(record.verification_parse_errors))}"
         )
     coverage = record.coverage
     if coverage is not None and coverage < 1.0:
