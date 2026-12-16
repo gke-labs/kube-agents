@@ -94,11 +94,11 @@ func TestALongLineUnderNestedItemsIsNotReadOncePerItem(t *testing.T) {
 	}
 }
 
-// Secret items nested in one another each read every line below them, so
-// their reads are bounded at yamlItemWork times the document's size (#8924).
-// kubectl's List of Secrets reads each of its bytes once, well inside it, and
-// is read whole.
-func TestYAMLSecretItemReadsAreBounded(t *testing.T) {
+// Secret items nested in one another read only their own lines: each line of
+// the document goes to the innermost item open at it, so the item reads take
+// no more than the document's size, blank lines included, however deep the
+// items nest (#8924). kubectl's List of Secrets is read whole.
+func TestYAMLSecretItemsReadEachLineOnce(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("kind: List\nitems:\n")
 	const items = 1500
@@ -111,8 +111,8 @@ func TestYAMLSecretItemReadsAreBounded(t *testing.T) {
 		t.Fatalf("the document (%d bytes) must fit the parse cap (%d)", len(doc), toolResultParseCap)
 	}
 	c := toolResultCollector{set: &Seen{}}
-	if got := c.yamlSecrets(doc); got > yamlItemWork*len(doc) {
-		t.Errorf("the item reads took %d bytes of a %d-byte document, past %d times its size", got, len(doc), yamlItemWork)
+	if got := c.yamlSecrets(doc); got > len(doc)+1 {
+		t.Errorf("the item reads took %d bytes of a %d-byte document: a line was read more than once", got, len(doc))
 	}
 
 	// Thirty Secrets, so their values fit one result's allowance in the set.
@@ -128,6 +128,100 @@ func TestYAMLSecretItemReadsAreBounded(t *testing.T) {
 	for _, i := range []int{0, 29} {
 		if v := fmt.Sprintf("synthetic-list-%04d", i); !lc.set.Has(v) {
 			t.Errorf("item %d of a List of Secrets is not tracked", i)
+		}
+	}
+}
+
+// The Secret items after a deep run of nested Secret items are all read: no
+// item's read is cut short by the ones ahead of it (#8924, toshiowang's probe).
+func TestSecretItemsAfterNestedSecretItemsAreTracked(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("kind: List\nitems:\n")
+	for k := 0; k < 1500; k++ {
+		b.WriteString(strings.Repeat(" ", 2*k) + "- kind: Secret\n")
+	}
+	late := make([]string, 5)
+	for i := range late {
+		late[i] = fmt.Sprintf("synthetic-late-%04d", i)
+		b.WriteString("- apiVersion: v1\n  kind: Secret\n  data:\n    password: " + b64(late[i]) + "\n")
+	}
+	doc := b.String()
+	if len(doc) >= toolResultParseCap {
+		t.Fatalf("the document (%d bytes) must fit the parse cap (%d)", len(doc), toolResultParseCap)
+	}
+	c := toolResultCollector{set: &Seen{}}
+	if got := c.yamlSecrets(doc); got > len(doc)+1 {
+		t.Errorf("the item reads took %d bytes of a %d-byte document", got, len(doc))
+	}
+	for i, v := range late {
+		if !c.set.Has(v) {
+			t.Errorf("late Secret item %d is not tracked", i)
+		}
+	}
+}
+
+// A long run of blank lines under nested Secret items is passed over once, not
+// once per item (#8924, toshiowang's probe).
+func TestABlankRunUnderNestedSecretItemsIsReadOnce(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("kind: List\nitems:\n")
+	for k := 0; k < 200; k++ {
+		b.WriteString(strings.Repeat(" ", 2*k) + "- kind: Secret\n")
+	}
+	b.WriteString(strings.Repeat("\n", 500000))
+	b.WriteString("- apiVersion: v1\n  kind: Secret\n  data:\n    password: " + b64(synthEveryA) + "\n")
+	doc := b.String()
+	if len(doc) >= toolResultParseCap {
+		t.Fatalf("the document (%d bytes) must fit the parse cap (%d)", len(doc), toolResultParseCap)
+	}
+	c := toolResultCollector{set: &Seen{}}
+	if got := c.yamlSecrets(doc); got > len(doc)+1 {
+		t.Errorf("the item reads took %d bytes of a %d-byte document: the blank run was read more than once", got, len(doc))
+	}
+	if !c.set.Has(synthEveryA) {
+		t.Errorf("the Secret item after the blank run is not tracked")
+	}
+}
+
+// A List of Lists of Secrets, the shape of nested kubectl output, is read in
+// full, every Secret at its depth, each line once (#8924).
+func TestAListOfListsOfSecretsIsReadInFull(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("apiVersion: v1\nkind: List\nitems:\n")
+	var want []string
+	for l := 0; l < 3; l++ {
+		b.WriteString("- apiVersion: v1\n  kind: List\n  items:\n")
+		for i := 0; i < 10; i++ {
+			v := fmt.Sprintf("synthetic-nested-%d-%02d", l, i)
+			want = append(want, v)
+			b.WriteString("  - apiVersion: v1\n    kind: Secret\n    metadata:\n      name: s" + fmt.Sprint(i) +
+				"\n    type: Opaque\n\n    data:\n      password: " + b64(v) + "\n")
+		}
+	}
+	doc := b.String()
+	c := toolResultCollector{set: &Seen{}}
+	if got := c.yamlSecrets(doc); got > len(doc)+1 {
+		t.Errorf("the item reads took %d bytes of a %d-byte document", got, len(doc))
+	}
+	for _, v := range want {
+		if !c.set.Has(v) {
+			t.Errorf("%s is not tracked", v)
+		}
+	}
+}
+
+// A "- " line inside a Secret item's stringData block scalar opens no item of
+// its own for the read: the lines under it stay the Secret's (#8924).
+func TestALineUnderADashInAStringDataBlockIsRead(t *testing.T) {
+	doc := "kind: List\nitems:\n- apiVersion: v1\n  kind: Secret\n  stringData:\n    config.yaml: |\n" +
+		"      users:\n      - name: admin\n        password: " + synthEveryA + "\n    token: " + synthEveryB + "\n"
+	c := toolResultCollector{set: &Seen{}}
+	if got := c.yamlSecrets(doc); got > len(doc)+1 {
+		t.Errorf("the item reads took %d bytes of a %d-byte document", got, len(doc))
+	}
+	for _, v := range []string{synthEveryA, synthEveryB} {
+		if !c.set.Has(v) {
+			t.Errorf("%s is not tracked", v)
 		}
 	}
 }

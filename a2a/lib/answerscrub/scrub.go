@@ -1263,14 +1263,6 @@ func (c *toolResultCollector) jsonSecretScan(t string) {
 	}
 }
 
-// yamlItemWork bounds the bytes yamlSecrets' list-item reads of one
-// document take, as a multiple of the document's size. Only an item whose own
-// kind is Secret is read, so the bound is reached only by Secret items nested
-// in one another, each read for every line below it; kubectl's output reads
-// each byte of a List of Secrets once. Past the bound the document's later
-// Secret items are not read.
-const yamlItemWork = 16
-
 // yamlSecrets reads the data and stringData blocks of each YAML scope in t
 // whose own kind is Secret: a document, and each list item at any depth
 // (kubectl's -o yaml of several Secrets is a List whose items are
@@ -1280,10 +1272,13 @@ const yamlItemWork = 16
 // the column its keys start, and marks the innermost one whose own kind line
 // is Secret: a line cut to that item's column that reads kind: Secret, as
 // yamlScope tests it. An outer item can't own a line indented past an inner
-// one. Only marked items are then read, so a run of items that aren't Secrets
-// costs the pass alone, however they nest or however long their lines are.
-// It returns the bytes the item reads took in all (a test holds them to the
-// bound).
+// one. A second pass gives each line to the innermost marked item open at it,
+// if any, so each line is read for at most one item however the items nest or
+// however many blank lines run between them, and no Secret item is ever
+// skipped. A nested Secret's lines are its own; an item nested in a Secret
+// that isn't one gives its lines to that Secret, as a "- " line in a block
+// scalar must. It returns the bytes the item reads took in all, blank lines
+// included (a test holds them to the document's size).
 func (c *toolResultCollector) yamlSecrets(t string) (itemBytes int) {
 	for _, doc := range yamlDocSeparatorPattern.Split(t, -1) {
 		if !yamlAnySecretKindPattern.MatchString(doc) {
@@ -1318,31 +1313,54 @@ func (c *toolResultCollector) yamlSecrets(t string) (itemBytes int) {
 				marked = top.start
 			}
 		}
-		work := yamlItemWork * len(doc)
-	items:
+		marks := make(map[int]bool, len(secretItems))
 		for _, it := range secretItems {
-			line := lines[it.start]
-			if work -= len(line); work < 0 {
-				break
+			marks[it.start] = true
+		}
+		// Each open item carries its owner: the innermost marked item open
+		// at it, itself included, found when it opens, so a line's owner
+		// costs nothing however deep the items nest. An item nested in a
+		// Secret that isn't one itself (a "- " line in a stringData block
+		// scalar, a managedFields entry) gives its lines to that Secret.
+		type ownedItem struct{ col, owner, ownerCol int }
+		var order []int // the marked items' starts, in document order
+		bodies := make(map[int][]string, len(secretItems))
+		var stack []ownedItem
+		for k, line := range lines {
+			if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
+				// A blank or comment line, at any column, ends no item: it is
+				// counted to the Secret it falls in and read by no one. The
+				// empty piece after a final newline is no line at all.
+				if len(stack) > 0 && stack[len(stack)-1].owner >= 0 && k < len(lines)-1 {
+					itemBytes += len(line) + 1
+				}
+				continue
 			}
-			itemBytes += len(line)
-			item := []string{line[it.col:]}
-			for _, next := range lines[it.start+1:] {
-				// A blank or comment line, at any column, does not end it.
-				if t := strings.TrimSpace(next); t == "" || strings.HasPrefix(t, "#") {
-					item = append(item, "")
-					continue
-				}
-				if yamlIndent(next) < it.col {
-					break
-				}
-				if work -= len(next); work < 0 {
-					break items
-				}
-				itemBytes += len(next)
-				item = append(item, next[it.col:])
+			indent := yamlIndent(line)
+			for len(stack) > 0 && indent < stack[len(stack)-1].col {
+				stack = stack[:len(stack)-1]
 			}
-			c.yamlScope(item)
+			if m := yamlListItemPattern.FindStringSubmatchIndex(line); m != nil {
+				item := ownedItem{col: m[1] - 1, owner: -1}
+				if marks[k] {
+					item.owner, item.ownerCol = k, item.col
+				} else if len(stack) > 0 {
+					item.owner, item.ownerCol = stack[len(stack)-1].owner, stack[len(stack)-1].ownerCol
+				}
+				stack = append(stack, item)
+			}
+			if len(stack) == 0 || stack[len(stack)-1].owner < 0 {
+				continue
+			}
+			top := stack[len(stack)-1]
+			if _, ok := bodies[top.owner]; !ok {
+				order = append(order, top.owner)
+			}
+			bodies[top.owner] = append(bodies[top.owner], line[top.ownerCol:])
+			itemBytes += len(line) + 1
+		}
+		for _, start := range order {
+			c.yamlScope(bodies[start])
 		}
 	}
 	return itemBytes

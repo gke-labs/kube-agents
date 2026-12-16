@@ -921,8 +921,8 @@ a status message is the bridge's own text. There are two passes:
      is a service account token Secret's `namespace`, or the `namespace` of any Secret cut before
      its `type` was read. JSON and YAML Secrets alike are read from the first 8 MiB of each of a
      result's strings (`ToolResultParseCap`). Only a YAML list item whose own kind is Secret is
-     read for its lines, so items that aren't Secrets cost one pass over the document however they
-     nest; Secret items nested in one another are read up to a fixed multiple of its size.
+     read for its lines, and each line is read for at most one item, the innermost Secret item it
+     falls in, so the reads stay linear however the items nest, and every Secret item is read.
    - **Shape-caught values.** A value a shape rule catches in a result's text, but only where the
      key, flag or prose noun in front of it names a credential outright (password, passwd,
      passphrase, token, api key, secret as a key's last component, with a digit or a value
