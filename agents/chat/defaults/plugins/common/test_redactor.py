@@ -919,6 +919,55 @@ class TestJwtOverlap(unittest.TestCase):
                 self.assertLess(time.perf_counter() - start, 8.0)
 
 
+def scales_linearly(call, text, *, deadline=60.0, max_ratio=8.0, repetitions=3):
+    """Whether `call(text)` takes time linear in `text`: the full text against a
+    quarter of it, in the same process, each timed best of `repetitions`.
+
+    A ratio, not a wall-clock bound, so a loaded runner slows both readings
+    alike and the answer stays the same (#9879, as #9830 did for the broker).
+    The two sizes are timed in turn, not in two blocks, so a burst of load
+    lands on both. Linear is about 4 and quadratic about 16; `max_ratio` sits
+    between them. A call that doesn't finish within `deadline` fails first, in
+    a child process (`finishes_within`), so a quadratic regression on the full
+    text fails by name rather than running on. `text` must be four copies of
+    its quarter, so the quarter is the same text, shorter.
+    """
+    quarter = text[: len(text) // 4]
+    assert quarter * 4 == text, "scales_linearly needs a text that is four copies of its quarter"
+    if not finishes_within(deadline, call, text):
+        return False
+
+    def timed(sample):
+        started = time.perf_counter()
+        call(sample)
+        return time.perf_counter() - started
+
+    full, part = [], []
+    for _ in range(repetitions):
+        full.append(timed(text))
+        part.append(timed(quarter))
+    return min(full) / min(part) < max_ratio
+
+
+class TestScalesLinearly(unittest.TestCase):
+    """`scales_linearly` tells a quadratic call from a linear one by the ratio
+    alone, well inside its deadline."""
+
+    @staticmethod
+    def linear(text):
+        return sum(1 for _ in text)
+
+    @staticmethod
+    def quadratic(text):
+        return sum(text.count(text[i]) for i in range(len(text)))
+
+    def test_a_linear_call_passes_and_a_quadratic_one_fails(self):
+        # Big enough that each timing is a tenth of a second or more, so
+        # scheduler noise on a loaded runner doesn't decide the ratio.
+        self.assertTrue(scales_linearly(self.linear, "ab" * 2_000_000))
+        self.assertFalse(scales_linearly(self.quadratic, "ab" * 2_000))
+
+
 class TestLinearSecretKv(unittest.TestCase):
     """#8467: credential-named key/value pairs are masked as `_reference`
     masks them, in time near one scan of the text however many word
@@ -935,10 +984,6 @@ class TestLinearSecretKv(unittest.TestCase):
         "[REDACTED_SECRET]", "${PASS}", "é", "日本",
     )
     SIZE = 4 * 1024 * 1024
-    #: The bound on a scan of text packed with pairs: this many prose readings,
-    #: and never under the floor. Such a scan takes about six prose readings.
-    PAIRS_PROSE_MULTIPLE = 30
-    PAIRS_FLOOR_SECONDS = 8.0
 
     @staticmethod
     def _plain(text):
@@ -1021,16 +1066,14 @@ class TestLinearSecretKv(unittest.TestCase):
                 self.assertLess(best(fill(unit)), 5 * prose + 0.05, "worst-case input read far slower than prose")
         # Text packed with real pairs costs one match each, and a pair whose
         # name prefix runs past the cap is no match but must not have its value
-        # read again from each word inside it (that was quadratic): both
-        # bounded, so a regression to a rescan shows. The bound is a multiple
-        # of the prose reading with a floor in seconds, not seconds alone:
-        # the scan takes about 2 s on an idle machine, and a busy runner took
-        # more than the 8 s it had. A rescan is quadratic in the text, so at
-        # this size it is far past any multiple of a linear scan.
-        bound = max(self.PAIRS_FLOOR_SECONDS, self.PAIRS_PROSE_MULTIPLE * prose)
+        # read again from each word inside it (that was quadratic): a rescan
+        # shows as the full text costing about sixteen times its quarter
+        # instead of about four. A ratio, not seconds: a busy runner took more
+        # than the 8 s a bound in seconds gave this scan (#9879).
         for unit in ("a.token=v ", "a" * 65 + "token="):
             with self.subTest(unit=unit[:12]):
-                self.assertTrue(finishes_within(bound, AuditRedactor._redact_kv_pairs, fill(unit)), "not linear")
+                copies = -(-self.SIZE // len(unit) // 4) * 4
+                self.assertTrue(scales_linearly(AuditRedactor._redact_kv_pairs, unit * copies), "not linear")
 
 
 class TestValueGluedToTheNextKey(unittest.TestCase):
