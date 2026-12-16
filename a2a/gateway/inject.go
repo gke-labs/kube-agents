@@ -279,8 +279,9 @@ const (
 	// released the conversation; no executor can ever see the ask.
 	injectRefusalPublishFailed = "publish-failed"
 	// injectRefusalNoTask: the turn was answered without minting a task -- a
-	// steer onto a running task, a status answer, a stop. The reply the
-	// conversation received is in the entries.
+	// steer onto a running task, a status answer, a stop, or an option click
+	// that the gateway refused. The reply the conversation received is in
+	// the entries.
 	injectRefusalNoTask = "no-task"
 	// injectRefusalQueued: the turn waits in the session-cap line (#6882):
 	// every session worker was busy, the gateway posted its queued notice
@@ -423,6 +424,17 @@ type injectRequest struct {
 	// out (lib.ReplyToPart); a malformed one is refused rather than dropped,
 	// as the door refuses a malformed profile.
 	ReplyTo string `json:"replyTo,omitempty"`
+	// Clicked, when set, makes the turn a click on a choice button. It is
+	// the messageId of a report that the plant route planted on this
+	// conversation (plantReportResponse.MessageID). The door then sets the
+	// click mark, names Clicked as the clicked message, and sets the turn's
+	// replyTo to the root of that plant, which it reads from its own record
+	// (injectConversation.plants). Text stays as it came, and it is a fixed
+	// option reply (chattext.IsOptionReply). The door refuses Clicked with
+	// ReplyTo, Intent, Profile or Parameters, and a Clicked that names no
+	// plant of this conversation (clickedRoot). Held to the bounds of
+	// MessageID.
+	Clicked string `json:"clicked,omitempty"`
 }
 
 // injectResponse is the POST /inject reply.
@@ -770,6 +782,14 @@ type injectConversation struct {
 	// session record (recoverConversation), or minted it on a POST that
 	// had just done so. Once per minting.
 	recovered bool
+	// plants records the reports that the plant route planted here, oldest
+	// first (notePlant). A click names one by the id of its post
+	// (injectRequest.Clicked), and the door reads the root from this record.
+	// The record lives and ends with this minting of the conversation: an
+	// eviction drops it, and no rebuild restores it. It holds
+	// injectMaxEntries plants, the bound of the transcript, so it holds each
+	// plant whose entry the transcript can still show.
+	plants []injectPlant
 }
 
 // InjectAdapter is the inject backend: an HTTP listener whose POST is an
@@ -1682,7 +1702,9 @@ func (a *InjectAdapter) waitCh() <-chan struct{} {
 
 // handleInject is POST /inject: one inbound chat message. A turn answering a
 // report relayed onto its conversation names that report's task in replyTo
-// (injectRequest.ReplyTo); with none, it carries no kept report.
+// (injectRequest.ReplyTo); with none, it carries no kept report. A click
+// names the clicked message (injectRequest.Clicked), and the door sets the
+// root of that planted report as the turn's replyTo.
 func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 	// First, before the method and before the body: an unauthenticated
 	// caller learns nothing from this door, not which methods it takes and
@@ -1717,6 +1739,10 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		injectError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := injectFieldWellFormed("clicked", req.Clicked, injectMaxMessageIDRunes); err != nil {
+		injectError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if strings.TrimSpace(req.Text) == "" {
 		injectError(w, http.StatusBadRequest, "text is required")
 		return
@@ -1725,6 +1751,16 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		injectError(w, http.StatusRequestEntityTooLarge,
 			fmt.Sprintf("text is longer than %d runes", injectMaxTextRunes))
 		return
+	}
+	if req.Clicked != "" {
+		// A click names its report by the clicked message. The door reads
+		// the root of that plant, and the turn carries it as its replyTo.
+		root, refusal := a.clickedRoot(key, req)
+		if refusal != "" {
+			injectError(w, http.StatusBadRequest, refusal)
+			return
+		}
+		req.ReplyTo = root
 	}
 	if req.Intent != "" && req.Intent != IntentConfirm {
 		injectError(w, http.StatusBadRequest, fmt.Sprintf("intent is empty or %q", IntentConfirm))
@@ -1824,6 +1860,8 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		Profile:      req.Profile,
 		Parameters:   req.Parameters,
 		ReplyTo:      req.ReplyTo,
+		Click:        req.Clicked != "",
+		Clicked:      req.Clicked,
 		// The durable dedupe's key, over the caller's own id only: a minted
 		// id can't repeat (injectSubmissionKey).
 		SubmissionKey: injectSubmissionKey(key, req.MessageID, req.Intent, req.Profile, req.Text),
@@ -2136,7 +2174,7 @@ func (a *InjectAdapter) awaitTurn(ctx context.Context, key string, prior injectC
 					"it on the bus or saying it could not", turn.started), injectRefusalNoAnswer
 			case now.entries > prior.entries:
 				return "", "the gateway answered this turn without starting a task (a steer, a status " +
-					"answer, or a stop); the reply is in entries", injectRefusalNoTask
+					"answer, a stop, or a refused option click); the reply is in entries", injectRefusalNoTask
 			default:
 				return "", "the turn ended with the gateway neither starting a task nor posting a reply",
 					injectRefusalNoAnswer

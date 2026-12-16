@@ -2846,8 +2846,16 @@ main() {
         project_number="$(gcloud projects describe "$PROJECT_ID" --format="value(projectNumber)" 2>/dev/null || echo "")"
       fi
     fi
+    # A temporary engine is gone when the prompt returns, so its re-run remedy
+    # names a checkout at the release rather than a path under it. A full
+    # upgrade that found an install checkout ran its engine from there.
+    local checklist_temp_engine_release=""
+    if [ -n "$TEMP_REPO_DIR" ]; then
+      checklist_temp_engine_release="$PARAM_IMAGE_TAG"
+    fi
     CHAT_TOPIC_NAME="${CHAT_TOPIC_NAME:-$DEFAULT_CHAT_TOPIC_NAME}" \
       PROJECT_NUMBER="$project_number" CHAT_PROJECT_NUMBER="$chat_project_number" INSTALL_ENV_FILE="$install_env_file" \
+      CHAT_CHECKLIST_TEMP_ENGINE_RELEASE="$checklist_temp_engine_release" \
       print_chat_setup_checklists
   fi
   if declare -F print_gateway_home_channel_unset_summary >/dev/null; then

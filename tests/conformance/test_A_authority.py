@@ -1547,7 +1547,7 @@ FORGE_MERGE_OR_ASSENT_TEXTS = {
     ("gitea/forge.py", "/reviews/"): 1,
     ("gitea/forge.py", "review"): 1,
     ("gitea/forge.py", "reviews"): 1,
-    ("github/forge.py", "/reviews"): 2,
+    ("github/forge.py", "/reviews"): 3,
     ("github/forge.py", "review"): 1,
     ("github/forge.py", "reviews"): 1,
     ("gitlab/forge.py", "/approvals"): 1,
@@ -1871,7 +1871,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         reached = frozenset(
             {
                 "clone", "proposal-view", "proposal-list", "proposal-commits", "branch-view", "identity",
-                "issue-list", "issue-view", "publish", "proposal-create", "proposal-update",
+                "issue-list", "issue-view", "capabilities", "publish", "proposal-create", "proposal-update",
             }
         )
         self.assertEqual(reached, cp.ROLE_VCS_VERBS[profile])
@@ -2257,7 +2257,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 handler._dispatch_vcs_post(verb)
             return replies[0]
 
-        for verb in ("branch-delete", "issue-create", "proposal-comment", "snapshot", "capabilities"):
+        for verb in ("branch-delete", "issue-create", "proposal-comment", "snapshot"):
             with self.subTest(outside_the_set=verb):
                 status, answer = dispatch(permitted, verb)
                 self.assertEqual((403, cp.RULE_CALLER_VCS_VERB), (status, answer.get("rule")), answer)
@@ -2297,16 +2297,13 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cp._validate_role_vcs_verbs(verbs, permit_set, owned_set)
         # `capabilities` is the verb that the managed list gates for no other
-        # caller. A table with it in the profile set is refused when
+        # caller, and it is in the profile set. The table is refused when
         # vcs_verb_asks_managed_list, the question that the dispatch asks,
         # says no for the profile role and the verb. With the real answer the
-        # same table passes, so the import check does not keep the verb out
-        # of the set. The row of the exact verb set is then the guard of the
-        # table.
-        self.assertNotIn("capabilities", table[profile])
+        # same table passes, as the first call of this row shows.
+        self.assertIn("capabilities", table[profile])
         with self.assertRaisesRegex(ValueError, "not held to the managed list"):
-            cp._validate_role_vcs_verbs(widened("capabilities"), gated, owned, lambda role, verb: False)
-        cp._validate_role_vcs_verbs(widened("capabilities"), gated, owned)
+            cp._validate_role_vcs_verbs(table, gated, owned, lambda role, verb: False)
         # `snapshot` is the role-selected verb: for the shell it reads a
         # repository that nobody registered. A table with it in the profile
         # set is refused when vcs_snapshot_is_managed_only, the question that
@@ -2330,10 +2327,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     def test_A3_a_profile_callers_capabilities_is_held_to_the_managed_list(self) -> None:
         # `capabilities` is the one verb that the dispatch answers for a
         # repository the install does not manage (vcs_broker.UNGATED_VERBS).
-        # The profile role's set does not have it, so the verb set refuses a
-        # profile's call. The dispatch also holds the verb for that role: with
-        # a table that has it, a profile's call takes the path of the role's
-        # other reads. The registry resolves the repository, the project gate
+        # The profile role's set has it, and the dispatch holds the verb for
+        # that role: a profile's call takes the path of the role's other
+        # reads. The registry resolves the repository, the project gate
         # answers for a project repository, and the managed list is asked, all
         # before the verb runs. Driven through the handler's own dispatch, with
         # the real _project_repository_answer and _repository_is_permitted, so
@@ -2403,55 +2399,49 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         def url(repository: str) -> str:
             return f"https://github.com/{repository}"
 
-        # The shipped table: no caller sees a change. The verb set refuses a
-        # profile's call ahead of the body, and the shell's call answers for a
-        # repository that is not managed, with no call of the registry and of
-        # the managed list.
-        self.assertNotIn("capabilities", cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
+        # The shipped table has the verb for the profile role: the hold.
+        self.assertIn("capabilities", cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
         status, answer = ask(profile, url(managed))
-        self.assertEqual((403, cp.RULE_CALLER_VCS_VERB), (status, answer.get("rule")), answer)
-        self.assertEqual(([], [], []), (ran, resolved, asked), "a call that the verb set refuses went on")
+        self.assertEqual(200, status, answer)
+        self.assertEqual([url(managed)], ran, "a managed repository's capabilities must run, one time")
+        self.assertEqual(([url(managed)], [managed]), (resolved, asked))
+        ran.clear()
+        for case, repository, readable, refusal in (
+            ("a repository that is not managed", url(elsewhere), True, (403, "REPOSITORY_NOT_MANAGED")),
+            ("a managed list that cannot be read", url(managed), False, (503, "MANAGED_REPOSITORIES_UNAVAILABLE")),
+            ("a host with no credential", "https://git.example.com/acme/infra", True, (501, "FORGE_UNSUPPORTED")),
+            ("a project repository", url(plans), True, (403, "REPOSITORY_NOT_MANAGED")),
+        ):
+            with self.subTest(case=case):
+                status, answer = ask(profile, repository, readable)
+                self.assertEqual(refusal, (status, answer.get("code")), answer)
+        # The project gate answered for the project repository: the managed
+        # list, which gives the same refusal, was not asked for it.
+        self.assertNotIn(plans, asked, "the managed list was asked for a project repository")
+        # A request that names no repository: the registry's refusal is the answer.
+        status, answer = ask(profile, None)
+        self.assertEqual((400, "repository must be a URL or owner/name"), (status, answer.get("error")), answer)
+        status, answer = ask(bare, url(managed))
+        self.assertEqual((403, cp.RULE_CALLER_VCS_PERMIT), (status, answer.get("rule")), answer)
+        self.assertEqual(cp.CALLER_PERMIT_REQUIRED_CODE, answer.get("code"))
+        self.assertEqual([], ran, "a refused capabilities reached the broker")
+        # The shell is as before: the verb answers for a repository that is not
+        # managed, with no call of the registry and of the managed list.
+        resolved.clear()
+        asked.clear()
         status, answer = ask(shell, url(elsewhere))
         self.assertEqual(200, status, answer)
         self.assertEqual([url(elsewhere)], ran)
         self.assertEqual(([], []), (resolved, asked), "the shell's capabilities asked the registry or the managed list")
-        ran.clear()
 
-        # A table that has the verb, in this test alone: the hold.
-        held = {cp.CALLER_ROLE_PROFILE: cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] | {"capabilities"}}
-        with mock.patch.dict(cp.ROLE_VCS_VERBS, held):
+        # A table with no such verb for the role, in this test alone: the verb
+        # set refuses a profile's call ahead of the body.
+        ran.clear()
+        without = {cp.CALLER_ROLE_PROFILE: cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] - {"capabilities"}}
+        with mock.patch.dict(cp.ROLE_VCS_VERBS, without):
             status, answer = ask(profile, url(managed))
-            self.assertEqual(200, status, answer)
-            self.assertEqual([url(managed)], ran, "a managed repository's capabilities must run, one time")
-            self.assertEqual(([url(managed)], [managed]), (resolved, asked))
-            ran.clear()
-            for case, repository, readable, refusal in (
-                ("a repository that is not managed", url(elsewhere), True, (403, "REPOSITORY_NOT_MANAGED")),
-                ("a managed list that cannot be read", url(managed), False, (503, "MANAGED_REPOSITORIES_UNAVAILABLE")),
-                ("a host with no credential", "https://git.example.com/acme/infra", True, (501, "FORGE_UNSUPPORTED")),
-                ("a project repository", url(plans), True, (403, "REPOSITORY_NOT_MANAGED")),
-            ):
-                with self.subTest(case=case):
-                    status, answer = ask(profile, repository, readable)
-                    self.assertEqual(refusal, (status, answer.get("code")), answer)
-            # The project gate answered for the project repository: the managed
-            # list, which gives the same refusal, was not asked for it.
-            self.assertNotIn(plans, asked, "the managed list was asked for a project repository")
-            # A request that names no repository: the registry's refusal is the answer.
-            status, answer = ask(profile, None)
-            self.assertEqual((400, "repository must be a URL or owner/name"), (status, answer.get("error")), answer)
-            status, answer = ask(bare, url(managed))
-            self.assertEqual((403, cp.RULE_CALLER_VCS_PERMIT), (status, answer.get("rule")), answer)
-            self.assertEqual(cp.CALLER_PERMIT_REQUIRED_CODE, answer.get("code"))
-            self.assertEqual([], ran, "a refused capabilities reached the broker")
-            # The shell is as before with that table too.
-            resolved.clear()
-            asked.clear()
-            status, answer = ask(shell, url(elsewhere))
-            self.assertEqual(200, status, answer)
-            self.assertEqual([url(elsewhere)], ran)
-            self.assertEqual(([], []), (resolved, asked), "the shell's capabilities asked the registry or the managed list")
-        self.assertNotIn("capabilities", cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
+        self.assertEqual((403, cp.RULE_CALLER_VCS_VERB), (status, answer.get("rule")), answer)
+        self.assertEqual(([], [], []), (ran, resolved, asked), "a call that the verb set refuses went on")
 
     def test_A3_a_profile_callers_snapshot_is_held_to_a_managed_repository(self) -> None:
         # `snapshot` is the one role-selected verb (vcs_broker.ROLE_SELECTED_VERBS):
@@ -4127,8 +4117,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # broker's alone, so a repository there takes no unattended write.
         # No route calls the rule yet (the gate does not read the permit), so
         # the row holds the function. A forge here is an object of an adapter
-        # class with no __init__ run: the rule reads the class and the
-        # attribute that the broker's label rules read.
+        # class with no __init__ run: the rule reads the class and, of that
+        # class, `text_sets_labels`.
         cp = h.credential_proxy
         refusal = cp.unattended_write_forge_refusal
         adapters = [(cls, cls.__new__(cls)) for cls in cp.providers.AVAILABLE]
@@ -4136,9 +4126,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertTrue(where_text_sets_a_label, "no adapter of this image says that text sets a label")
         for forge in where_text_sets_a_label:
             self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge), type(forge).name)
+            # An object of that adapter class that has another answer on it.
+            # The rule reads the answer of the class.
+            with_other_answer = type(forge).__new__(type(forge))
+            with_other_answer.text_sets_labels = False
+            self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(with_other_answer), type(forge).name)
         # The control, and the doubt: an adapter that says "no" does not get
         # this refusal (a kind of the list passes), and the same adapter with
-        # an answer that is no plain "no" gets it.
+        # an answer that is no plain "no" gets it. The answer is on the class
+        # for the time of the call.
         passed = []
         for cls, forge in adapters:
             if cls.text_sets_labels is not False:
@@ -4149,8 +4145,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertIsNone(refusal(forge))
                     passed.append(cls.name)
                 for answer in (True, None, 0, ""):
-                    forge.text_sets_labels = answer
-                    self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge), repr(answer))
+                    with mock.patch.object(cls, "text_sets_labels", answer):
+                        self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge), repr(answer))
         self.assertTrue(passed, "no adapter of this image passes the rule")
 
     def test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know(self) -> None:
@@ -4220,13 +4216,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             with self.subTest(kind=name):
                 forge = adapters[name].__new__(adapters[name])
                 # With a plain "no" to the label question, so that this rule
-                # is the one that answers.
-                forge.text_sets_labels = False
-                self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge))
-                # A name that the object gives itself is not its kind.
-                for listed in sorted(cp.UNATTENDED_WRITE_FORGE_KINDS):
-                    forge.name = listed
-                    self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge), listed)
+                # is the one that answers. The rule reads the answer of the
+                # adapter class, so the "no" is on the class for the time of
+                # the calls.
+                with mock.patch.object(adapters[name], "text_sets_labels", False):
+                    self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge))
+                    # A name that the object gives itself is not its kind.
+                    for listed in sorted(cp.UNATTENDED_WRITE_FORGE_KINDS):
+                        forge.name = listed
+                        self.assertEqual(cp.UNATTENDED_WRITE_FORGE_KIND_REFUSAL, refusal(forge), listed)
         # The control: a kind of the list has an adapter in the image, and
         # its object passes. The list is matched whole: with a name that only
         # starts like its own, or is a part of it, the same class is another
@@ -4376,6 +4374,159 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             base = providers.Forge.__new__(providers.Forge)
             with mock.patch.object(providers.Forge, "codeowners_paths", cls.codeowners_paths):
                 self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(base, login, reader({})), cls.name)
+
+    def test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read(self) -> None:
+        # Row 8 of docs/designs/unattended-write-permit.md, the reads of the
+        # GitHub adapter: which proposals a branch has, and four states of a
+        # proposal. A state that the adapter cannot read refuses an unattended
+        # write: the adapter raises ProposalStateUnread and gives no default,
+        # so "not read" never reads as "not armed". No rule and no route calls
+        # the reads yet (the rule is a later change), so the row holds the two
+        # functions and no refused write. The adapter is the class of
+        # the image, as an object with no __init__ run, and the forge is a
+        # stand-in `api` that serves a list in pages. The read of the merge
+        # queue is not built: today the second read raises on each call,
+        # behind its three other reads.
+        providers = h.credential_proxy.providers
+        (github,) = [cls for cls in providers.AVAILABLE if cls.name == "github"]
+        forge = github.__new__(github)
+        module = sys.modules[github.__module__]
+        page_size, limit = module.MAX_PAGE_SIZE, module.MAX_CONVERSATION_SIZE
+        repo, branch, number = "acme/infra", "feature/x", 7
+        pulls, pull = f"repos/{repo}/pulls", f"repos/{repo}/pulls/{number}"
+        reviews = f"{pull}/reviews"
+        absent = object()
+
+        def api_of(answers: dict):
+            def api(method, path, *, params=None, **_):
+                asked = dict(params or {})
+                api.calls.append((method, path, asked))
+                answer = answers[path]
+                if isinstance(answer, list):
+                    start = (asked["page"] - 1) * asked["per_page"]
+                    return answer[start : start + asked["per_page"]]
+                return answer
+
+            api.calls = []
+            return api
+
+        def unread(what: str, read) -> None:
+            with self.assertRaises(providers.ProposalStateUnread) as refused:
+                read()
+            error = refused.exception
+            # Not the class that a caller reads as "this forge has nowhere to ask".
+            self.assertNotIsInstance(error, providers.ForgeUnsupported)
+            self.assertEqual((403, "PROPOSAL_STATE_UNREAD"), (error.status, error.fields.get("code")))
+            self.assertEqual(f"github cannot read {what}, so a write that depends on it is refused.", str(error))
+
+        def row(ident: int, state: str = "open", **changes) -> dict:
+            node = {"number": ident, "state": state, "merged_at": None, "head": {"ref": branch, "repo": {"full_name": repo}}}
+            return {key: value for key, value in {**node, **changes}.items() if value is not absent}
+
+        def proposals(listed):
+            api = api_of({pulls: listed})
+            return forge.branch_proposals(api, repo, {"branch": branch}), api
+
+        # The control of the first read. A closed proposal that is not merged
+        # is in the list, and a merged one does not count. One list is asked,
+        # with each state and in a fixed order, so that a proposal that changes
+        # its state during the read is not between two lists.
+        merged_at = "2026-11-01T00:00:00Z"
+        merged = row(6, "closed", merged_at=merged_at)
+        answer, api = proposals([row(5, "closed"), merged, row(9)])
+        self.assertEqual({"proposals": [{"number": 5, "state": "closed"}, {"number": 9, "state": "open"}]}, answer)
+        query = {"state": "all", "sort": "created", "direction": "asc", "head": f"acme:{branch}", "per_page": page_size, "page": 1}
+        self.assertEqual([("GET", pulls, query)], api.calls)
+        self.assertEqual({"proposals": []}, proposals([merged])[0])
+        self.assertEqual({"proposals": []}, proposals([])[0])
+        # A list of more than one page, under the limit, is read whole.
+        rows = [row(ident, ("open", "closed")[ident % 2]) for ident in range(1, limit)]
+        self.assertEqual(list(range(1, limit)), [item["number"] for item in proposals(rows)[0]["proposals"]])
+        # A list that reaches the limit with no short page is cut. The limit
+        # counts a merged row too.
+        for changes in ({}, {"state": "closed"}, {"state": "closed", "merged_at": merged_at}):
+            rows = [row(ident, **changes) for ident in range(1, limit + 1)]
+            unread("the whole list of the proposals of a branch", lambda: proposals(rows))
+        # A number that comes two times: the pages are not one list.
+        unread("the whole list of the proposals of a branch", lambda: proposals([row(8), row(9), row(8, "closed")]))
+        # An answer that is no list. An empty body is no empty list.
+        for value in (None, {}, ""):
+            unread("the list of the proposals of a branch", lambda: proposals(value))
+        # A row whose state is no state of the list.
+        for value in (absent, None, "merged", "all"):
+            unread("the state of a proposal of a branch", lambda: proposals([row(9, value)]))
+        for state in ("open", "closed"):
+            with self.subTest(state=state):
+                # A row whose head is not read, or is another head. The row is
+                # not dropped.
+                heads = (
+                    absent,
+                    None,
+                    {"ref": branch},
+                    {"ref": branch, "repo": None},
+                    {"ref": None, "repo": {"full_name": repo}},
+                    {"repo": {"full_name": repo}},
+                    {"ref": "feature/y", "repo": {"full_name": repo}},
+                    {"ref": branch, "repo": {"full_name": "fork/infra"}},
+                    {"ref": branch, "repo": {"full_name": "acme/other"}},
+                )
+                for value in heads:
+                    rows = [row(9, state), row(8, state, head=value)]
+                    unread("the head of a proposal of a branch", lambda: proposals(rows))
+                # A row whose merged state is not read.
+                for value in (absent, "", 0, False):
+                    rows = [row(9, state, merged_at=value)]
+                    unread("the merged state of a proposal of a branch", lambda: proposals(rows))
+        unread("the merged state of a proposal of a branch", lambda: proposals([row(9, merged_at=merged_at)]))
+
+        def review(state, **changes) -> dict:
+            node = {"id": 1, "state": state, "commit_id": "8f0c1d2e3a4b5c6d7e8f90a1b2c3d4e5f6a7b8c9"}
+            return {key: value for key, value in {**node, **changes}.items() if value is not absent}
+
+        def states(reviewed=absent, **changes):
+            """The second read, as (the call of it, its stand-in `api`): one label, one approval, no auto-merge."""
+            node = {"number": number, "labels": [{"name": "stream"}], "auto_merge": None}
+            node = {key: value for key, value in {**node, **changes}.items() if value is not absent}
+            api = api_of({pull: node, reviews: [review("APPROVED")] if reviewed is absent else reviewed})
+            return (lambda: forge.proposal_armed_states(api, repo, {"number": number})), api
+
+        # The control of the second read: with each other state read, it
+        # raises only for the merge queue, and its message names the merge
+        # queue. The pull request and its reviews were read before it.
+        known = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING")
+        good = (
+            {},
+            {"reviewed": []},
+            {"reviewed": [review(state) for state in known]},
+            {"reviewed": [review("COMMENTED")] * limit},
+            {"labels": []},
+            {"labels": [{"name": "a"}, {"name": "b"}], "auto_merge": {"merge_method": "squash"}},
+        )
+        for case in good:
+            read, api = states(**case)
+            unread("the merge queue state of a proposal", read)
+            self.assertEqual(("GET", pull, {}), api.calls[0])
+            self.assertEqual(("GET", reviews, {"per_page": page_size, "page": 1}), api.calls[1])
+            self.assertEqual({pull, reviews}, {path for _method, path, _params in api.calls})
+        # An answer that is not the pull request that was asked for.
+        for value in (absent, None, number + 1, str(number)):
+            unread("the proposal", states(number=value)[0])
+        # Labels that are absent, or that are no list of names.
+        for value in (absent, None, "", {}, "stream", {"name": "stream"}, [None], ["stream"], [{"color": "ededed"}], [{"name": None}]):
+            unread("the labels of a proposal", states(labels=value)[0])
+        # An auto-merge key that is absent, or that is no null and no object.
+        for value in (absent, False, 0, "", []):
+            unread("the auto-merge state of a proposal", states(auto_merge=value)[0])
+        # A review answer that is no list.
+        for value in (None, {}, ""):
+            unread("the reviews of a proposal", states(reviewed=value)[0])
+        # A review list with more rows than the limit, also with an approval in it.
+        unread("the whole list of the reviews of a proposal", states(reviewed=[review("APPROVED")] * (limit + 1))[0])
+        # A review whose state the adapter's list does not know, also behind
+        # an approval. The review is not dropped.
+        for value in ("REJECTED", "approved", "", None, absent, 7):
+            for before in ([], [review("APPROVED")]):
+                unread("the state of a review of a proposal", states(reviewed=[*before, review(value)])[0])
 
     def test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review(self) -> None:
         # A pin of the state of today, for "never send an approving review or
@@ -11043,9 +11194,38 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertIn("if msg.ConsolePerson != \"\" {", body)
         route = h.go_function_body(src, "routeTurn")
         # The refusal stops the turn: nothing after the notice runs.
-        self.assertIn("if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {\n\t\t\tg.post(rec.Key, notice)\n\t\t\treturn\n", route)
+        self.assertIn("\t\t\tg.postConsoleRefusal(msg, notice)\n\t\t\treturn\n\t\t}\n\t\tg.takeConsoleReply(", route)
         check = route.index("g.consoleOwnerCheck(rec, msg)")
         self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
+
+
+class A3AConsoleTurnsReplySubjectIsOnlyTheConsoleReplyNamespace(unittest.TestCase):
+    """A console turn's caller-named reply subject (#9346), read as source.
+
+    The gateway publishes a conversation's output where a turn frame tells it
+    to, so it takes only a2a.console.reply.<32 lowercase hex>: the namespace
+    only the web console reads, one fixed-length token, no wildcard and no
+    further segment. Anything else is ignored.
+    """
+
+    _LIB = "a2a/lib/console_read.go"
+    _CONSOLE = "a2a/gateway/console.go"
+
+    def test_A3_only_a_fixed_shape_reply_subject_is_taken(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._LIB).read_text(), "ValidConsoleTurnReplySubject")
+        self.assertIn("token, ok := strings.CutPrefix(subject, ConsoleReadReplyPrefix)", body)
+        self.assertIn("if !ok || len(token) != ConsoleTurnReplyTokenLen {", body)
+        self.assertIn("if (c < '0' || c > '9') && (c < 'a' || c > 'f') {", body)
+        accept = h.go_function_body((h.REPO_ROOT / self._CONSOLE).read_text(), "AcceptReply")
+        self.assertIn("if !lib.ValidConsoleTurnReplySubject(subject) {\n\t\tdelete(a.replies, token)\n\t\treturn", accept)
+
+    def test_A3_a_reply_subject_is_taken_only_after_the_owner_check(self) -> None:
+        route = h.go_function_body((h.REPO_ROOT / "a2a/gateway/gateway.go").read_text(), "routeTurn")
+        check = route.index("if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {")
+        take = route.index("g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)")
+        self.assertLess(check, take, "the reply subject must be taken only once the owner check admits the turn")
+        self.assertEqual(route.count("AcceptReply("), 0, "routeTurn hands the subject on through takeConsoleReply alone")
+        self.assertEqual(route.count("takeConsoleReply("), 1)
 
 
 class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):

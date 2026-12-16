@@ -65,7 +65,8 @@ func attrsOf(s sdktrace.ReadOnlySpan) map[string]string {
 }
 
 // assertTaskAttrs checks a span carries the allowed task attributes and no
-// other key: the task id and the correlationId stay off every span.
+// other key, so no span gains one outside the allowed set (the correlationId
+// included).
 func assertTaskAttrs(t *testing.T, s sdktrace.ReadOnlySpan, want map[string]string) {
 	t.Helper()
 	got := attrsOf(s)
