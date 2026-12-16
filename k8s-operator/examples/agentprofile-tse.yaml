@@ -3,10 +3,10 @@
 # Models a customer-side Google Cloud Technical Solutions Engineer (TSE) for L1
 # GKE support case deflection and structured incident triage (docs/designs/spec-subagent-profiles.md).
 #
-# Applied to a `mode: next` install, the operator renders this profile's
-# ServiceAccount, its bus identity and its agent card. Under the AgentProfile
-# dispatcher, a profile worker pod runs each task with the persona-tse image
-# mounted at /persona (agents/tse/persona). A task names its target cluster with
+# Applied, the operator renders this profile's ServiceAccount, its bus identity
+# and its agent card. Under the AgentProfile dispatcher, a profile worker pod
+# runs each task with the persona-tse image mounted at /persona
+# (agents/tse/persona). A task names its target cluster with
 # the project, cluster and location parameters, in the persona's order, and the
 # credential broker holds the task's kubectl and gcloud calls to it.
 # Project-wide questions wait on #5424.
@@ -28,7 +28,7 @@ spec:
     image: <registry>/kube-agents/persona-tse:2026.08
 
   harness:
-    image: <registry>/kube-agents/agent-worker:2026.08
+    image: <registry>/kube-agents/a2a-worker:2026.08
     model: model-default
     maxTurns: 90
 

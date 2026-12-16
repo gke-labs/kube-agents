@@ -483,8 +483,13 @@ class TheProposal(unittest.TestCase):
     def test_a_record_title_outside_the_bmp_is_written_as_itself(self):
         out = self.make(title="probe first \U0001F680")
         self.assertIn("\U0001F680", out["file"])
-        with self.assertRaisesRegex(ps.Refused, "don't read alike"):
-            self.make(title="a\x7fb")
+        for char in ("\x7f", "\ufffe", "\uffff"):
+            with self.subTest(char=repr(char)), self.assertRaisesRegex(ps.Refused, "don't read alike"):
+                self.make(title=f"a{char}b")
+        # A noncharacter YAML prints raw, as PyYAML and the curator both read
+        # it, is written as itself and read back.
+        out = self.make(title="probe \ufdd0 first")
+        self.assertIn("\ufdd0", out["file"])
         with self.assertRaisesRegex(ps.Refused, "LES-YYYY-NNN"):
             self.make(record_id="LES-2026-\u0660\u0661\u0662")
         with self.assertRaisesRegex(ps.Refused, "one token"):
@@ -605,7 +610,7 @@ class ThePlanProposal(unittest.TestCase):
         self.assertTrue(report["ok"], report["problems"])
 
     def test_characters_the_readers_take_differently_are_refused(self):
-        for char in ("\x7f", "\x85", "\x0b", "\u2028", "\ufeff", "\ud83d"):
+        for char in ("\x7f", "\x85", "\x0b", "\u2028", "\ufeff", "\ud83d", "\ufffe", "\uffff"):
             for over in ({"title": f"a{char}b"}, {"intent": f"a{char}b"},
                          {"phases": [{"name": f"a{char}", "gate": self.PHASES[0]["gate"]}]}):
                 with self.subTest(char=repr(char), over=list(over)), self.assertRaisesRegex(ps.Refused, "don't read alike"):

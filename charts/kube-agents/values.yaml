@@ -135,7 +135,7 @@ global:
   # other digests: those profiles then render by tag.
   imageRegistryKeepsDigest: true
   # Registry prefix for images this project does not build (LiteLLM,
-  # fluent-bit, the NATS bus's four images, GitHub token minter, Hindsight).
+  # fluent-bit, the NATS bus's four images, Hindsight).
   # Empty leaves them on their upstream registries; set it only when the
   # mirror keeps third-party images.
   thirdPartyImageRegistry: ""
@@ -1098,10 +1098,14 @@ githubMinter:
     # Empty derives the region from platformAgent.harness.location (zone
     # suffix stripped) — KMS rings are regional.
     location: ""
-  # Keep in step with images.json.
+  # minty compiled from the source of its upstream tag by this project
+  # (deploy/github-token-minter/Dockerfile), so the image is one of the
+  # project's own: global.imageRegistry rewrites it, and an empty tag is the
+  # operator image's tag, else the agent image's tag, else the chart's
+  # appVersion. Keep the repository in step with images.json.
   image:
-    repository: us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server
-    tag: "v2.7.1-amd64@sha256:bd15ac2cb770d7e4fa62e2de3e4a9a3188a1cb2581faa093e2e5453c66b63e3e"
+    repository: ghcr.io/gke-labs/kube-agents/github-token-minter
+    tag: "" # defaults to operator.image.tag, else platformAgent.deployment.image.tag, else Chart.appVersion
     pullPolicy: IfNotPresent
   replicaCount: 2
   # Sized from Cloud Monitoring history at 5-minute resolution: a week on the
@@ -1186,7 +1190,9 @@ a2aBus:
   # three in step. An unset or empty list takes the template's pins. The
   # operator walks the bus through them, in order, to images.nats (#8031); a
   # list that leaves out or adds a version, or whose tag says another, isn't
-  # used, and the operator's own hops are: an A2ABusHopImagesIgnored Warning
+  # used: a step whose image the StatefulSet already names keeps it when the
+  # list or the operator's registry path names its repository, and any other
+  # step takes the operator's own hop. An A2ABusHopImagesIgnored Warning
   # event says why, and so does A2ABusServerVersion while the bus steps.
   hopImages:
     - version: "2.11.17"
@@ -2345,10 +2351,20 @@ platformAgent:
   #         slack: C0123ABCD
   #         googleChat: spaces/AAAAexample
   #
+  # hermesCron: Disabled turns the agent image's Hermes cron off job by job: each
+  # job a live built-in AgentSchedule replaces yields to it, and every other
+  # job, a person's own included, keeps running on Hermes cron. It is refused
+  # until this release replaces the roster and the install runs the
+  # replacements; the PlatformAgent's HermesCron condition says what is
+  # missing. Enabled (or unset, the default) leaves Hermes cron as it is.
+  #
+  #   schedules:
+  #     hermesCron: Disabled
+  #
   # Reference: docs/site/src/content/docs/concepts/autonomous-watchdogs.md,
   # "Disabling a watchdog", and
   # docs/site/src/content/docs/operator/platformagent-crd.md, "A schedule's
-  # reports in another channel"
+  # reports in another channel" and "Turning Hermes cron off job by job"
   schedules: {}
   integration:
     # The forges the agent talks to, and the repositories on them. Set these
@@ -2924,9 +2940,12 @@ profiles:
         memory: 2Gi
   # The helpers profile (#5622): runs the install's deterministic helper
   # scripts as script-run tasks, each one script from the profile's allowlist,
-  # with no model turn (`agents/helpers/persona` grants no tools). It ships
-  # with an empty allowlist, so it runs nothing yet. It always sets
-  # scriptsOnly (not a value), so the gateway refuses a prompt task on it.
+  # with no model turn (`agents/helpers/persona` grants no tools). Its
+  # allowlist is the chart's, not a value: each entry is a ported Hermes job's
+  # script, run by a built-in schedule: feedback-prompt, by the
+  # feedback-prompt-canary built-in (13:00 UTC daily, a shadow run that posts
+  # nothing). It always sets scriptsOnly (not a value), so the gateway refuses
+  # a prompt task on it.
   # Enabling it needs this chart's AgentProfile CRD: apply crds/ first, since
   # helm upgrade doesn't. Off until the first helper schedule runs on it.
   helpers:
@@ -3059,9 +3078,9 @@ profiles:
   # are required, and the rest defaults as shown. persona.image is your
   # image's full reference, with a tag or a digest (a bare repository is
   # refused), used as written: global.imageRegistry does not rewrite it.
-  # parameters repeats the list the persona image declares, in its order:
-  # the design has the worker refuse a task when the profile's list and the
-  # persona's differ, and nothing checks a custom profile's list for you.
+  # parameters repeats the list the persona image declares, in its order.
+  # Nothing compares the profile's list with the persona's, so keep them the
+  # same.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
   # tse, cluster, fleet-audit, helpers, helpers-cluster, project-planner, platform
   # or session. Off unless platformAgent.enabled, like the built-ins.
