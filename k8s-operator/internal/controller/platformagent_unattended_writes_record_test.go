@@ -595,6 +595,55 @@ func TestTheCompareOfAStoredSpecWithTheShippedOne(t *testing.T) {
 	}
 }
 
+// A namespace selector that keeps the namespace of the PlatformAgent in and
+// only leaves out other namespaces by name is taken out before the compare.
+// Each other selector stays, and the spec is not changed.
+func TestTheCompareTakesOutANamespaceSelectorThatOnlyLeavesOutOtherNamespaces(t *testing.T) {
+	const namespace = "kubeagents-system"
+	leftOut := func(names ...any) map[string]any {
+		return map[string]any{"matchExpressions": []any{map[string]any{"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": names}}}
+	}
+	for _, tc := range []struct {
+		name     string
+		selector any
+		takenOut bool
+	}{
+		{"the form of GKE Autopilot", leftOut("kube-system", "gke-gmp-system"), true},
+		{"two expressions that leave out by name", map[string]any{"matchExpressions": []any{
+			leftOut("kube-system")["matchExpressions"].([]any)[0], leftOut("gke-gmp-system")["matchExpressions"].([]any)[0],
+		}}, true},
+		{"an empty selector", map[string]any{}, true},
+		{"it leaves out the namespace of the PlatformAgent", leftOut("kube-system", namespace), false},
+		{"it takes namespaces in by name", map[string]any{"matchExpressions": []any{map[string]any{"key": "kubernetes.io/metadata.name", "operator": "In", "values": []any{namespace}}}}, false},
+		{"it leaves out by another label", map[string]any{"matchExpressions": []any{map[string]any{"key": "team", "operator": "NotIn", "values": []any{"a"}}}}, false},
+		{"it has a label beside the expression", map[string]any{"matchLabels": map[string]any{"team": "a"}, "matchExpressions": leftOut("kube-system")["matchExpressions"]}, false},
+		{"it has a key that a selector does not have", map[string]any{"matchExpressions": leftOut("kube-system")["matchExpressions"], "aLaterField": "set"}, false},
+		{"it is no selector", "kube-system", false},
+	} {
+		for _, field := range []string{admissionMatchConstraintsField, admissionMatchResourcesField} {
+			spec := map[string]any{"failurePolicy": "Fail", field: map[string]any{"matchPolicy": "Equivalent", "namespaceSelector": tc.selector}}
+			before := map[string]any{"failurePolicy": "Fail", field: map[string]any{"matchPolicy": "Equivalent", "namespaceSelector": tc.selector}}
+			got := withoutNamespaceExclusions(spec, field, namespace)
+			if _, kept := got[field].(map[string]any)["namespaceSelector"]; kept == tc.takenOut {
+				t.Errorf("%s, in %s: the selector is taken out = %v, want %v", tc.name, field, !kept, tc.takenOut)
+			}
+			if got[field].(map[string]any)["matchPolicy"] != "Equivalent" || got["failurePolicy"] != "Fail" {
+				t.Errorf("%s, in %s: another field changed: %v", tc.name, field, got)
+			}
+			if !reflect.DeepEqual(spec, before) {
+				t.Errorf("%s, in %s: the stored spec changed: %v", tc.name, field, spec)
+			}
+		}
+	}
+	// A spec with no such field, and no spec, stay as they are.
+	if got := withoutNamespaceExclusions(map[string]any{"policyName": "a"}, admissionMatchResourcesField, namespace); !reflect.DeepEqual(got, map[string]any{"policyName": "a"}) {
+		t.Errorf("a spec with no matchResources: %v", got)
+	}
+	if got := withoutNamespaceExclusions(nil, admissionMatchResourcesField, namespace); got != nil {
+		t.Errorf("no spec: %v", got)
+	}
+}
+
 // The operator's own copy of the policy file holds the spec of the policy and
 // of the binding, and it is the file of config/admission.
 func TestTheOperatorEmbedsTheShippedPolicyFile(t *testing.T) {

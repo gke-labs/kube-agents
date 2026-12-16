@@ -29,7 +29,9 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 
@@ -43,7 +45,11 @@ import (
 // which the operator embeds). The operator reads the two by name, with no
 // cache, and compares each spec with the file: a field that the file sets has
 // the same value in the cluster, and a field that the file does not set is
-// empty in the cluster or has the value of unattendedWritesPolicyDefaults.
+// empty in the cluster or has the value of unattendedWritesPolicyDefaults or of
+// unattendedWritesBindingDefaults. One more form is the shipped spec: a
+// namespace selector that keeps the PlatformAgent's namespace in and only
+// leaves out other namespaces by name, which GKE Autopilot writes onto each
+// admission policy and binding that it admits (withoutNamespaceExclusions).
 const (
 	unattendedWritesPolicyKind  = "ValidatingAdmissionPolicy"
 	unattendedWritesBindingKind = "ValidatingAdmissionPolicyBinding"
@@ -54,6 +60,11 @@ const (
 	// admissionSpecEachItem stands, in the path of an admissionSpecDefault, for
 	// each item of a list.
 	admissionSpecEachItem = "*"
+	// The field of a policy and of a binding that holds the namespace selector,
+	// and the selector's key in it.
+	admissionMatchConstraintsField  = "matchConstraints"
+	admissionMatchResourcesField    = "matchResources"
+	admissionNamespaceSelectorField = "namespaceSelector"
 
 	// Why the two objects are not in force, with the kind and the name.
 	unattendedWritesNotInClusterFormat = "the %s %s is not in the cluster"
@@ -78,10 +89,17 @@ type admissionSpecDefault struct {
 }
 
 // unattendedWritesPolicyDefaults is each stored default that the compare
-// accepts for the policy. The compare accepts none for the binding.
+// accepts for the policy.
 var unattendedWritesPolicyDefaults = []admissionSpecDefault{
-	{path: []string{"matchConstraints", "matchPolicy"}, value: string(admissionregistrationv1.Equivalent)},
-	{path: []string{"matchConstraints", "resourceRules", admissionSpecEachItem, "scope"}, value: string(admissionregistrationv1.AllScopes)},
+	{path: []string{admissionMatchConstraintsField, "matchPolicy"}, value: string(admissionregistrationv1.Equivalent)},
+	{path: []string{admissionMatchConstraintsField, "resourceRules", admissionSpecEachItem, "scope"}, value: string(admissionregistrationv1.AllScopes)},
+}
+
+// unattendedWritesBindingDefaults is each stored default that the compare
+// accepts for the binding: the API server writes it into a matchResources
+// that is set, as it is on GKE Autopilot.
+var unattendedWritesBindingDefaults = []admissionSpecDefault{
+	{path: []string{admissionMatchResourcesField, "matchPolicy"}, value: string(admissionregistrationv1.Equivalent)},
 }
 
 // unattendedWritesPolicyRead is what one pass read of the policy and of its
@@ -141,8 +159,9 @@ var shippedUnattendedWritesSpecs = sync.OnceValues(func() (map[string]map[string
 // in the cluster, a kind that the API server does not serve and a spec that
 // differs from the shipped one mean that the two are not in force. A read
 // that the API server refuses and a read that fails in another way are failed
-// reads: the pass knows nothing of the two.
-func (r *PlatformAgentReconciler) readUnattendedWritesPolicy(ctx context.Context) unattendedWritesPolicyRead {
+// reads: the pass knows nothing of the two. namespace is the PlatformAgent's:
+// a namespace selector that leaves it out is a spec that differs.
+func (r *PlatformAgentReconciler) readUnattendedWritesPolicy(ctx context.Context, namespace string) unattendedWritesPolicyRead {
 	shipped, err := shippedUnattendedWritesSpecs()
 	if err != nil {
 		return unattendedWritesPolicyRead{failed: fmt.Sprintf(unattendedWritesShippedFileFormat, err)}
@@ -151,10 +170,12 @@ func (r *PlatformAgentReconciler) readUnattendedWritesPolicy(ctx context.Context
 	for _, object := range []struct {
 		kind     string
 		defaults []admissionSpecDefault
+		// selector is the field that holds the namespace selector.
+		selector string
 		version  *agentv1alpha1.UnattendedWritesObjectVersion
 	}{
-		{unattendedWritesPolicyKind, unattendedWritesPolicyDefaults, &read.policy},
-		{unattendedWritesBindingKind, nil, &read.binding},
+		{unattendedWritesPolicyKind, unattendedWritesPolicyDefaults, admissionMatchConstraintsField, &read.policy},
+		{unattendedWritesBindingKind, unattendedWritesBindingDefaults, admissionMatchResourcesField, &read.binding},
 	} {
 		stored := &unstructured.Unstructured{}
 		stored.SetGroupVersionKind(admissionregistrationv1.SchemeGroupVersion.WithKind(object.kind))
@@ -171,12 +192,41 @@ func (r *PlatformAgentReconciler) readUnattendedWritesPolicy(ctx context.Context
 			return unattendedWritesPolicyRead{failed: fmt.Sprintf(unattendedWritesReadFailedFormat, object.kind, unattendedWritesPolicyName, err)}
 		}
 		spec, _ := stored.Object[admissionSpecField].(map[string]any)
+		spec = withoutNamespaceExclusions(spec, object.selector, namespace)
 		if !admissionSpecAsShipped(spec, shipped[object.kind], object.defaults) {
 			return unattendedWritesPolicyRead{notInForce: fmt.Sprintf(unattendedWritesSpecDiffersFormat, object.kind, unattendedWritesPolicyName)}
 		}
 		*object.version = agentv1alpha1.UnattendedWritesObjectVersion{UID: string(stored.GetUID()), Generation: stored.GetGeneration()}
 	}
 	return read
+}
+
+// withoutNamespaceExclusions is spec with no namespace selector in field, when
+// that selector keeps namespace in and only leaves out other namespaces by
+// name (coversNamespace). GKE Autopilot writes such a selector onto each
+// admission policy and binding that it admits, and the policy then still
+// holds the PlatformAgent's namespace. Each other selector stays, with a key
+// that the selector type does not have too, and the compare reads it as a
+// difference. spec is not changed.
+func withoutNamespaceExclusions(spec map[string]any, field, namespace string) map[string]any {
+	holder, _ := spec[field].(map[string]any)
+	raw, set := holder[admissionNamespaceSelectorField]
+	if !set {
+		return spec
+	}
+	text, err := json.Marshal(raw)
+	if err != nil {
+		return spec
+	}
+	selector := &metav1.LabelSelector{}
+	decoder := json.NewDecoder(bytes.NewReader(text))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(selector); err != nil || !coversNamespace(selector, namespace) {
+		return spec
+	}
+	out := runtime.DeepCopyJSON(spec)
+	delete(out[field].(map[string]any), admissionNamespaceSelectorField)
+	return out
 }
 
 // admissionSpecAsShipped reports whether stored, the spec of an object in the

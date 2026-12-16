@@ -393,7 +393,7 @@ func (r *PlatformAgentReconciler) unattendedWritesOfThisPass(ctx context.Context
 	}
 	entries := unattendedWriteEntries(fresh)
 	stored := fresh.Status.UnattendedWrites
-	read := r.readUnattendedWritesPolicy(ctx)
+	read := r.readUnattendedWritesPolicy(ctx, fresh.Namespace)
 	// saw is for how long, before the start of this pass, this process read
 	// the two in the versions of read.
 	since, inForce := process.sawSince(read)

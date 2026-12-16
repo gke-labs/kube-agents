@@ -1866,7 +1866,7 @@ The `kube-agents-unattended-writes` [admission policy](/kube-agents/reference/se
 
 The operator uses an entry only when it saw the entry arrive while that policy and its binding were in the cluster. Each time it reconciles the built-in schedules, it reads the policy and the binding and compares each one with the copy that the operator ships. It keeps a record in `status.unattendedWrites`: the version of the policy and of the binding that it read, and for each entry a digest and a mark, `checked` or `unchecked`. The record is `settled` when the operator read those versions for at least one minute. It copies only a `checked` entry to `spec.writes`.
 
-The check reads that the two objects exist with the shipped content. It does not read whether each API server enforces them at that moment.
+The check reads that the two objects exist with the shipped content. It does not read whether each API server enforces them at that moment. A namespace selector that only leaves out other namespaces by name, and keeps the namespace of the PlatformAgent in, counts as the shipped content: GKE Autopilot writes one onto each admission policy and binding.
 
 While the policy or its binding is not in the cluster, or differs from the shipped copy, the operator uses no entry and takes each copy out of `spec.writes`.
 

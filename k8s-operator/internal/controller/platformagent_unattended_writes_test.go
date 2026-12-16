@@ -306,6 +306,53 @@ func TestAnEntryIsInUseOnlyWhenItArrivedWhileThePolicyAndItsBindingAreThere(t *t
 	}
 }
 
+// The policy and its binding as GKE Autopilot stores them, with a namespace
+// selector that leaves out system namespaces by name, are in force for a
+// PlatformAgent in another namespace: the record gets settled, and an entry
+// that arrives then is used. A selector that leaves out the namespace of the
+// PlatformAgent is a spec that differs.
+func TestThePolicyAsAutopilotStoresItIsInForce(t *testing.T) {
+	leftOut := func(names ...string) *metav1.LabelSelector {
+		return &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key: "kubernetes.io/metadata.name", Operator: metav1.LabelSelectorOpNotIn, Values: names,
+		}}}
+	}
+	equivalent := admissionregistrationv1.Equivalent
+	entry := unattendedEntry(unattendedRowCeiling, agentv1alpha1.AgentScheduleWriteFamilyProposal)
+
+	policy, binding := unattendedPolicyObjects(t)
+	autopilot := leftOut("kube-system", "gke-gmp-system", "gke-managed-cim")
+	policy.Spec.MatchConstraints.NamespaceSelector = autopilot
+	binding.Spec.MatchResources = &admissionregistrationv1.MatchResources{NamespaceSelector: autopilot.DeepCopy(), MatchPolicy: &equivalent}
+	g := newBuiltinRig(t, unattendedTestAgent(), unattendedTestRows(), policy, binding)
+	unattendedSettledRecord(t, g)
+	unattendedSetList(t, g, entry)
+	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
+		t.Fatalf("the form of GKE Autopilot: condition = %+v, requeue = %v, want none", cond, requeue)
+	}
+	if got := unattendedWritesOf(t, g, unattendedRowCeiling); !slices.Equal(got, unattendedProposal()) {
+		t.Errorf("the form of GKE Autopilot: spec.writes = %v, want %v", got, unattendedProposal())
+	}
+
+	for _, kind := range unattendedPolicyKinds {
+		policy, binding := unattendedPolicyObjects(t)
+		without := leftOut("kube-system", builtinTestNS)
+		if kind == unattendedWritesPolicyKind {
+			policy.Spec.MatchConstraints.NamespaceSelector = without
+		} else {
+			binding.Spec.MatchResources = &admissionregistrationv1.MatchResources{NamespaceSelector: without}
+		}
+		g := newBuiltinRig(t, unattendedTestAgent(entry), unattendedTestRows(), policy, binding)
+		cond, _ := g.pass(t)
+		if cond == nil || !strings.Contains(cond.Message, kind+" ") || !strings.Contains(cond.Message, "differs") {
+			t.Errorf("a %s that leaves out the namespace of the PlatformAgent: condition = %+v, want it named as a spec that differs", kind, cond)
+		}
+		if got := unattendedWritesOf(t, g, unattendedRowCeiling); len(got) != 0 {
+			t.Errorf("a %s that leaves out the namespace of the PlatformAgent: spec.writes = %v, want none", kind, got)
+		}
+	}
+}
+
 // newUnattendedRigWithPolicyRead is newBuiltinRig whose client calls read,
 // with the kind, before each read of the PlatformAgent, of the admission
 // policy or of its binding, and fails that read with the error read returns.
