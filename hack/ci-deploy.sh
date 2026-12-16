@@ -327,7 +327,7 @@ readonly MODEL_PROVIDER_GEMINI="gemini"
 readonly MODEL_PROVIDER_OPENAI_COMPATIBLE="openai_compatible"
 readonly MAX_TCP_PORT=65535
 # EVAL_MAX_TOKENS: the output budget the gateway asks the model for on each
-# request, the chart's litellm.maxTokens. The model rotation's job reads it
+# request that names none, the chart's litellm.maxTokens. The model rotation's job reads it
 # from a rotation.endpoints line (max_tokens=<n>, 1 to 9999999) and checks
 # that this script names the variable before it leases a project. A positive
 # integer of at most this many digits, without leading zeros.
@@ -1316,7 +1316,7 @@ esac
 echo "Agent model for this install: ${MODEL_PROVIDER}/${MODEL_DEFAULT_NAME}, reasoning effort: ${EVAL_REASONING_EFFORT:-model default}"
 # --- reasoning effort: end
 # --- max tokens: begin
-# Checked here, before the lease, like the effort above; unset or empty leaves
+# Checked here, before the image build, like the effort above; unset or empty leaves
 # the chart's default (no budget). The FATAL line does not quote the value.
 MAX_TOKENS_HELM_ARGS=()
 if [ -n "${EVAL_MAX_TOKENS:-}" ]; then
