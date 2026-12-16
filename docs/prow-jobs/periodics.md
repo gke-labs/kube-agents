@@ -747,9 +747,12 @@ which finds the newest release the lane jobs' newest builds name, copies
 every lane build of it, and writes validated-capabilities.json into this
 build's artifacts. Each release's packaging (release-publish.yml, through
 package_release_bundle.sh) carries the newest passed build's list into its
-signed assets. It goes red, and writes nothing, on anything the fetch or
-the write refuses, and on a validated case id the carry would refuse; a
-Rerun after the lane build ends publishes then. The reads are the ones
+signed assets. It goes red, and writes nothing, until every lane job's
+newest build names that release (the error names the jobs behind), on
+anything the fetch or the write refuses, and on a validated case id the
+carry would refuse; a Rerun once the lane has caught up publishes then.
+A weekday lane Rerun grades the newest GA, so catching up takes the next
+weekend's builds or a Rerun of all six jobs. The reads are the ones
 the lane jobs already make of the same bucket, and the only write is
 this build's own artifacts upload.
 ```
