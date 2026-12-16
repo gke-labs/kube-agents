@@ -34,6 +34,13 @@ by the gate's own reader, so the two never disagree on what the file says.
 The cron syncs honour a mark only while the list still marks the job (or
 can't be read): ``profile_scaffold.yield_mark_holds``.
 
+**Two phases.** The entrypoint runs ``--phase lift`` before the cron syncs,
+so a job whose mark is removed is given the image's ``enabled`` by them, and
+``--phase mark`` after them and after the profiles are scaffolded, so a store
+made on this start (a fresh volume's platform profile) and a job this image
+adds are marked too, and the value recorded beside a mark is the synced one,
+with the install's suspensions applied.
+
 **Failure posture.** Exit 0 when there was nothing to do or it was done; 1
 when a store could not be read or written, which the entrypoint turns into a
 WARN. Stores are written under ``.jobs.lock`` and through a temp file, as the
@@ -68,7 +75,12 @@ def stores(home: Path) -> list[Path]:
     return [p for p in found if p.is_file()]
 
 
-def remark(jobs: list, mark_ids: frozenset | None) -> tuple[list[str], list[str]]:
+PHASE_LIFT = "lift"
+PHASE_MARK = "mark"
+PHASE_ALL = "all"
+
+
+def remark(jobs: list, mark_ids: frozenset | None, phase: str = PHASE_ALL) -> tuple[list[str], list[str]]:
     """Mark the jobs ``mark_ids`` names and unmark every other; None unmarks all.
 
     Changes ``jobs`` in place and returns the ids marked and unmarked. Marking
@@ -85,13 +97,15 @@ def remark(jobs: list, mark_ids: frozenset | None) -> tuple[list[str], list[str]
         job_id = job.get("id")
         carries = job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE
         if mark_ids is not None and isinstance(job_id, str) and job_id in mark_ids:
+            if phase == PHASE_LIFT:
+                continue
             if not carries or job.get("enabled") is not False:
                 if not carries:
                     job[YIELD_MARK_PRIOR_FIELD] = job.get("enabled", True) is not False
                 job["enabled"] = False
                 job[YIELD_MARK_FIELD] = YIELD_MARK_VALUE
                 marked.append(str(job_id))
-        elif carries:
+        elif carries and phase != PHASE_MARK:
             del job[YIELD_MARK_FIELD]
             prior = job.pop(YIELD_MARK_PRIOR_FIELD, None)
             if isinstance(prior, bool):
@@ -100,7 +114,7 @@ def remark(jobs: list, mark_ids: frozenset | None) -> tuple[list[str], list[str]
     return marked, unmarked
 
 
-def apply_to_store(path: Path, mark_ids: frozenset | None) -> bool:
+def apply_to_store(path: Path, mark_ids: frozenset | None, phase: str = PHASE_ALL) -> bool:
     """Re-mark one store under its lock. False when it could not be read or written."""
     with cron_jobs_lock(path.parent, warn=log):
         try:
@@ -108,7 +122,7 @@ def apply_to_store(path: Path, mark_ids: frozenset | None) -> bool:
         except (OSError, ValueError) as exc:
             log(f"WARN: cannot read {path}: {exc}")
             return False
-        marked, unmarked = remark(jobs, mark_ids)
+        marked, unmarked = remark(jobs, mark_ids, phase)
         if not marked and not unmarked:
             return True
         try:
@@ -123,7 +137,7 @@ def apply_to_store(path: Path, mark_ids: frozenset | None) -> bool:
         return True
 
 
-def run(home: Path, gate_path: Path) -> int:
+def run(home: Path, gate_path: Path, phase: str = PHASE_ALL) -> int:
     gate = load_yield_gate(str(gate_path))
     if gate is None:
         log(f"no off-switch gate at {gate_path}; clearing any mark")
@@ -136,7 +150,7 @@ def run(home: Path, gate_path: Path) -> int:
         mark_ids = listed.mark_ids if listed.active else None
     ok = True
     for path in stores(home):
-        ok = apply_to_store(path, mark_ids) and ok
+        ok = apply_to_store(path, mark_ids, phase) and ok
     return 0 if ok else 1
 
 
@@ -144,8 +158,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--home", type=Path, required=True, help="the data volume's Hermes home ($TARGET_DIR)")
     parser.add_argument("--gate", type=Path, default=DEFAULT_GATE, help="the installed tools/cron_off_gate.py")
+    parser.add_argument(
+        "--phase",
+        choices=(PHASE_LIFT, PHASE_MARK, PHASE_ALL),
+        default=PHASE_ALL,
+        help="lift: only remove marks (before the cron syncs, so they give the job back); "
+        "mark: only set marks (after the syncs and scaffolding, so every store and job exists "
+        "and the recorded prior is the synced, suspension-applied value); all: both",
+    )
     args = parser.parse_args(argv)
-    return run(args.home, args.gate)
+    return run(args.home, args.gate, args.phase)
 
 
 if __name__ == "__main__":

@@ -1208,11 +1208,12 @@ fi
 # every mark is cleared; with a list that can't be read the marks stay. The list is only
 # the operator's mounted file. See the script's docstring and
 # deploy/docker/patches/cron_off_gate.py.
+# This pass only lifts marks; 2.6d, after the syncs and the scaffolding, sets them.
 YIELD_MARK="/opt/defaults/scripts/hermes_cron_yield_mark.py"
 if [ -f "$YIELD_MARK" ]; then
     HOME=/tmp HERMES_HOME="$TARGET_DIR" "$INSTALL_DIR/.venv/bin/python3" \
-        "$YIELD_MARK" --home "$TARGET_DIR" \
-        || echo "WARN: Hermes cron yield mark failed; a job its built-in AgentSchedule runs may run on Hermes cron after a rollback" >&2
+        "$YIELD_MARK" --home "$TARGET_DIR" --phase lift \
+        || echo "WARN: Hermes cron yield mark (lift) failed; a job whose mark the operator removed may stay off until the next start" >&2
 fi
 
 # 2c-bis. Reconcile the image's cron jobs into the running agent's job file.
@@ -2064,6 +2065,17 @@ if [ -f "$PLUGIN_LINK_SCRIPT" ]; then
     # would be the one that silently keeps pointing at the old location.
     "$INSTALL_DIR/.venv/bin/python3" "$PLUGIN_LINK_SCRIPT" --hermes-home "$TARGET_DIR" \
         || echo "WARN: linking targeted plugin volumes failed; plugins targeting a named profile will not load" >&2
+fi
+
+# 2.6d The Hermes cron off-switch's persistent mark, set (#5625). After 2c-bis, 2.5, 2.6
+# and 2.6c, so every store and every job this image ships exists (a fresh volume's
+# platform profile is made at 2.5) and the value recorded beside a mark is the synced
+# one, with the install's suspensions applied. 2c-pre lifted the marks the list no
+# longer names. See the script's docstring.
+if [ -f "${YIELD_MARK:-}" ]; then
+    HOME=/tmp HERMES_HOME="$TARGET_DIR" "$INSTALL_DIR/.venv/bin/python3" \
+        "$YIELD_MARK" --home "$TARGET_DIR" --phase mark \
+        || echo "WARN: Hermes cron yield mark failed; a job its built-in AgentSchedule runs may run on Hermes cron after a rollback" >&2
 fi
 
 # 2.7 Merge operator-rendered per-profile config overlays.

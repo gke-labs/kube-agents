@@ -42,8 +42,10 @@ the declaration of record. Retire a job by shipping ``enabled: false`` and
 leaving the entry in place; dropping the id is safe only once every live cluster
 has merged that disabled form, since nothing here prunes.
 
-``RUNTIME_WINS`` is the single exception, for the one shipped key a runtime hook
-owns.
+``RUNTIME_WINS`` is one exception, for the one shipped key a runtime hook owns.
+The Hermes cron off-switch's mark is the other, and only ever holds ``enabled``
+false: while the operator's yield list marks a job whose built-in AgentSchedule
+runs it (``YIELD_MARK_FIELD``, ``profile_scaffold.yield_mark_holds``).
 
 The ledger
 ----------
@@ -215,6 +217,10 @@ def merge_job(image_job: dict, runtime_job: dict) -> dict:
     job is not one the deployment owns, so the image's value stands — otherwise
     adding ``deliver: "all"`` to an existing job would be stripped on arrival,
     which is the silent-alert-drop this file's own history is about.
+
+    The Hermes cron off-switch's mark is the other exception, and it can only
+    hold a job off: a job carrying it that the operator's list still marks
+    keeps ``enabled: false`` whatever the image ships (YIELD_MARK_FIELD).
     """
     merged = {**image_job, **{k: v for k, v in runtime_job.items() if k not in image_job}}
     for field in RUNTIME_WINS:

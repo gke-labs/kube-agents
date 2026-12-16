@@ -158,6 +158,35 @@ class ListTest(GateFixture):
         self.write({"yield": [], "sweeps": {"a": ["s"]}})
         self.assertEqual([j["id"] for j in self.scan([recurring("a")])[0]], ["a"])
 
+    def test_a_transient_read_error_is_not_held(self):
+        self.write({"yield": ["a"]})
+        real_open = open
+        calls = {"n": 0}
+
+        def flaky(path, *args, **kwargs):
+            if str(path) == str(self.path) and calls["n"] == 0:
+                calls["n"] += 1
+                raise OSError(24, "Too many open files")
+            return real_open(path, *args, **kwargs)
+
+        import builtins
+        from unittest import mock
+
+        with mock.patch.object(builtins, "open", flaky), self.assertLogs(gate.logger, logging.WARNING):
+            self.assertEqual(gate.read_yield_list(self.env).state, gate.STATE_UNREADABLE)
+        self.assertEqual(gate.read_yield_list(self.env).state, gate.STATE_OK)  # same file, read again
+
+    def test_a_file_gone_between_stat_and_open_is_missing(self):
+        self.write({"yield": ["a"]})
+        import builtins
+        from unittest import mock
+
+        def gone(path, *args, **kwargs):
+            raise FileNotFoundError(2, "No such file")
+
+        with mock.patch.object(builtins, "open", gone), self.assertNoLogs(gate.logger, logging.WARNING):
+            self.assertEqual(gate.read_yield_list(self.env).state, gate.STATE_MISSING)
+
     def test_an_oversized_file_is_unreadable(self):
         self.write(json.dumps({"yield": ["a"], "mark": ["x" * 10] * (gate.MAX_FILE_BYTES // 10)}))
         with self.assertLogs(gate.logger, logging.WARNING):

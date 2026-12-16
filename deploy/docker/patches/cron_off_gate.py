@@ -251,6 +251,10 @@ def read_yield_list(environ: Optional[Mapping[str, str]] = None) -> YieldList:
             cached = _cache.get(key)
         if cached is not None:
             return cached
+        # Only what the file's bytes decide is cached under its stat key: a
+        # read that failed for another reason (fd pressure, an I/O error) is
+        # tried again on the next call rather than held for the pod's life.
+        cacheable = True
         try:
             if st.st_size > MAX_FILE_BYTES:
                 raise ValueError(f"the file is larger than {MAX_FILE_BYTES} bytes")
@@ -259,11 +263,17 @@ def read_yield_list(environ: Optional[Mapping[str, str]] = None) -> YieldList:
             if len(raw) > MAX_FILE_BYTES:
                 raise ValueError(f"the file is larger than {MAX_FILE_BYTES} bytes")
             result = parse_yield_document(raw)
-        except (OSError, ValueError) as exc:
+        except FileNotFoundError:
+            return YieldList(STATE_MISSING)  # gone between the stat and the open
+        except OSError as exc:
+            cacheable = False
+            result = YieldList(STATE_UNREADABLE, error=f"can't read the file: {exc.strerror or exc}")
+        except ValueError as exc:
             result = YieldList(STATE_UNREADABLE, error=str(exc))
-        with _lock:
-            _cache.clear()
-            _cache[key] = result
+        if cacheable:
+            with _lock:
+                _cache.clear()
+                _cache[key] = result
     if result.state == STATE_UNREADABLE:
         with _lock:
             warn = not _warned_unreadable

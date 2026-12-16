@@ -310,12 +310,92 @@ class RollbackTest(ListFixture):
 
 
 class EntrypointTest(unittest.TestCase):
-    def test_the_step_runs_before_the_cron_syncs_that_honour_it(self):
+    def test_marks_are_lifted_before_the_syncs_and_set_after_every_store_exists(self):
         text = (REPO / "deploy" / "shared" / "docker-entrypoint.sh").read_text(encoding="utf-8")
-        step = text.index('"$YIELD_MARK" --home "$TARGET_DIR"')
-        self.assertLess(step, text.index('"$CRON_SYNC" \\\n'))
-        self.assertLess(step, text.index('--items "$(platform_sync_items)"'))
-        self.assertIn('|| echo "WARN: Hermes cron yield mark failed', text[step:step + 400])
+        lift = text.index('"$YIELD_MARK" --home "$TARGET_DIR" --phase lift')
+        mark = text.index('"$YIELD_MARK" --home "$TARGET_DIR" --phase mark')
+        self.assertLess(lift, text.index('"$CRON_SYNC" \\\n'))
+        self.assertLess(lift, text.index('--items "$(platform_sync_items)"'))
+        # After 2c-bis, the platform scaffold (2.5), its force-sync (2.6) and the
+        # optional profiles (2.6c).
+        for later_than in ('"$CRON_SYNC" \\\n', "# 2.5 Scaffold the Platform Agent", '--items "$(platform_sync_items)"', "# 2.6c Reconcile optional"):
+            self.assertLess(text.index(later_than), mark, later_than)
+        self.assertIn('|| echo "WARN: Hermes cron yield mark', text[lift:lift + 400])
+        self.assertIn('|| echo "WARN: Hermes cron yield mark failed', text[mark:mark + 400])
+
+
+class PhaseTest(ListFixture):
+    def store(self, relative: str, jobs) -> Path:
+        path = self.home / relative / "cron" / "jobs.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        return path
+
+    def jobs(self, path: Path) -> dict:
+        return {j["id"]: j for j in json.loads(path.read_text(encoding="utf-8"))["jobs"]}
+
+    def test_lift_only_removes_and_mark_only_sets(self):
+        platform = self.store("profiles/platform", [{"id": "stale", **MARK}, {"id": "new", "enabled": True}])
+        self.list({"yield": ["new"], "mark": ["new"]})
+        mark_step.run(self.home, GATE, mark_step.PHASE_LIFT)
+        jobs = self.jobs(platform)
+        self.assertNotIn("disabled_by", jobs["stale"])
+        self.assertNotIn("disabled_by", jobs["new"])  # lift sets nothing
+        gate._reset_for_tests()
+        planted = self.store("profiles/alice", [{"id": "planted", **MARK}])
+        mark_step.run(self.home, GATE, mark_step.PHASE_MARK)
+        self.assertEqual(self.jobs(platform)["new"]["disabled_by"], "kube-agents-hermes-cron")
+        self.assertEqual(self.jobs(planted)["planted"]["disabled_by"], "kube-agents-hermes-cron")  # mark lifts nothing
+
+    def test_a_store_made_after_the_lift_is_marked_with_the_synced_value(self):
+        # A fresh volume: no platform store at 2c-pre; 2.5 scaffolds it with a
+        # suspended job off; 2.6d marks it and records that.
+        self.list({"yield": ["compliance-audit", "stall-watch"], "mark": ["compliance-audit", "stall-watch"]})
+        mark_step.run(self.home, GATE, mark_step.PHASE_LIFT)
+        platform = self.store("profiles/platform", [{"id": "compliance-audit", "enabled": True}, {"id": "stall-watch", "enabled": False}])
+        gate._reset_for_tests()
+        mark_step.run(self.home, GATE, mark_step.PHASE_MARK)
+        jobs = self.jobs(platform)
+        self.assertEqual([jobs[i]["disabled_by"] for i in ("compliance-audit", "stall-watch")], ["kube-agents-hermes-cron"] * 2)
+        self.assertEqual([jobs[i][cron_jobs_sync.YIELD_MARK_PRIOR_FIELD] for i in ("compliance-audit", "stall-watch")], [True, False])
+
+    def test_the_phase_flag_is_parsed(self):
+        self.assertEqual(mark_step.main(["--home", str(self.home), "--gate", str(GATE), "--phase", "lift"]), 0)
+        with self.assertRaises(SystemExit):
+            mark_step.main(["--home", str(self.home), "--phase", "everything"])
+
+
+class SpawnTest(ListFixture):
+    """A named profile whose only work is a mark to lift still gets a tick."""
+
+    def setUp(self):
+        super().setUp()
+        import profile_cron_tick
+
+        self.pct = profile_cron_tick
+        self.path = self.home / "jobs.json"
+
+    def due(self, jobs):
+        from datetime import datetime, timezone
+
+        self.path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        gate._reset_for_tests()
+        return self.pct.due_job_ids(self.path, datetime(2026, 12, 16, tzinfo=timezone.utc))
+
+    def test_a_mark_the_list_no_longer_holds_is_due(self):
+        self.list({"yield": ["other"]})
+        self.assertEqual(self.due([{"id": "stall-watch", **MARK, "next_run_at": "2099-01-01T00:00:00+00:00"}]), ["stall-watch"])
+
+    def test_a_mark_still_held_an_unreadable_or_absent_list_or_another_off_job_is_not(self):
+        held = {"id": "stall-watch", **MARK, "next_run_at": "2099-01-01T00:00:00+00:00"}
+        self.list({"yield": ["stall-watch"], "mark": ["stall-watch"]})
+        self.assertEqual(self.due([held]), [])
+        self.list("{not json")
+        self.assertEqual(self.due([held]), [])
+        self.no_list()
+        self.assertEqual(self.due([held]), [])
+        self.list({"yield": []})
+        self.assertEqual(self.due([{"id": "paused", "enabled": False}, {"id": "x", "enabled": False, "disabled_by": "someone"}]), [])
 
 
 if __name__ == "__main__":
