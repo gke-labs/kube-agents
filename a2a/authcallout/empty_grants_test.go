@@ -36,6 +36,7 @@ import (
 // checkToken — so this is the unreachable branch asserted directly, which is
 // the only way to assert it at all.
 func TestSessionGrantsRefusesRatherThanReturningAnEmptySet(t *testing.T) {
+	t.Parallel()
 	for _, pod := range []string{"has.dots", "has*star", "has>gt", "has space", ""} {
 		g, err := sessionGrants(pod)
 		if err == nil {
@@ -51,6 +52,7 @@ func TestSessionGrantsRefusesRatherThanReturningAnEmptySet(t *testing.T) {
 // A well-formed pod still derives both sides, so the refusal above is not
 // refusing everything.
 func TestSessionGrantsStillDerivesBothSidesForAWellFormedPod(t *testing.T) {
+	t.Parallel()
 	g, err := sessionGrants(podA)
 	if err != nil {
 		t.Fatalf("sessionGrants(%q): %v", podA, err)
@@ -64,6 +66,7 @@ func TestSessionGrantsStillDerivesBothSidesForAWellFormedPod(t *testing.T) {
 // both. The `publish: []` case is the one the old `||` check admitted: it has
 // grants, so it passed, and it minted an unrestricted publisher.
 func TestTheMapRefusesAnEntryWithEitherSideEmpty(t *testing.T) {
+	t.Parallel()
 	entry := func(pub, sub string) string {
 		return `{"version":"v1","identities":[{
 			"serviceAccount":"system:serviceaccount:ns:sa",
@@ -99,6 +102,7 @@ func TestTheMapRefusesAnEntryWithEitherSideEmpty(t *testing.T) {
 // have drifted apart, so a test that went through validation could not reach
 // it. This is the drift, staged.
 func TestAnEmptySideIsRefusedBeforeItCanBeMinted(t *testing.T) {
+	t.Parallel()
 	// Both one-sided shapes, because the check is an OR of two terms and a
 	// test for one of them leaves the other free: dropping
 	// `|| len(grants.Subscribe) == 0` from authorize keeps the suite green if
@@ -136,6 +140,7 @@ func TestAnEmptySideIsRefusedBeforeItCanBeMinted(t *testing.T) {
 // permissionsFor never emits a side with neither an allow nor a deny, because
 // that is the combination nats-server reads as unrestricted.
 func TestPermissionsNeverLeaveASideEmpty(t *testing.T) {
+	t.Parallel()
 	cases := map[string]Grants{
 		"both empty":   {},
 		"no publish":   {Subscribe: []string{"_INBOX.u.>"}},

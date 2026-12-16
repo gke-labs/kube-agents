@@ -90,6 +90,8 @@ kube-agents/
 │   │   testing-map.md, ownership.md, pull-request-workflow.md  standalone docs
 │   ├── chatops/, samples/                         the Teams integration and its
 │   │                                              sample manifests
+│   ├── prow-jobs/                                 extracted OSS Prow job notes
+│   │                                              (README + per-file docs)
 │   └── site/                                      Astro + Starlight site: README +
 │                                                  the published pages
 ├── examples/                                      gitops-repo template + inference/
