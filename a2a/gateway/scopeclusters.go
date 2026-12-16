@@ -62,6 +62,19 @@ type scopeClustersView struct {
 // profileScopeView is profileScopeClusters' page and the cluster set beside
 // it. A parent that gets an empty, known page gets an empty, known set.
 func (g *Gateway) profileScopeView(parent TaskRef, taskID string) scopeClustersView {
+	return g.profileScopeViewUpTo(parent, taskID, scopeClustersPageMax(g.widthFor(parent)))
+}
+
+// profileScopeClustersUpTo is profileScopeClusters with the page cut at
+// pageMax instead of the width: a script run's sweep (scriptScopeSweep) asks
+// for every accepted cluster through the same verdict and order, so the page
+// is always its first entries.
+func (g *Gateway) profileScopeClustersUpTo(parent TaskRef, taskID string, pageMax int) lib.ScopeClusters {
+	return g.profileScopeViewUpTo(parent, taskID, pageMax).page
+}
+
+// profileScopeViewUpTo is profileScopeView with the page cut at pageMax.
+func (g *Gateway) profileScopeViewUpTo(parent TaskRef, taskID string, pageMax int) scopeClustersView {
 	out := scopeClustersView{page: lib.ScopeClusters{Clusters: []lib.ScopeCluster{}}}
 	if parent.Requester == nil || parent.Depth >= g.cfg.DelegationDepthMax {
 		return out
@@ -79,7 +92,7 @@ func (g *Gateway) profileScopeView(parent TaskRef, taskID string) scopeClustersV
 	if lerr != nil {
 		g.log.Warn("resolved scope unreadable; the scope clusters page lists none", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", lerr)
 	}
-	return g.buildScopeViewFor(decl, doc, capability.Scope(parent.Scope), g.widthFor(parent), time.Now())
+	return g.buildScopeViewForUpTo(decl, doc, capability.Scope(parent.Scope), time.Now(), pageMax)
 }
 
 // warnNoListing logs, once per published document (its resolvedAt) and
@@ -148,11 +161,16 @@ func (g *Gateway) buildScopeClustersFor(decl *scopeDeclaration, doc *resolvedSco
 // buildScopeViewFor is buildScopeClustersFor's page and the cluster set
 // beside it, from one read and one pass.
 func (g *Gateway) buildScopeViewFor(decl *scopeDeclaration, doc *resolvedScope, parentScope capability.Scope, width int, now time.Time) scopeClustersView {
+	return g.buildScopeViewForUpTo(decl, doc, parentScope, now, scopeClustersPageMax(width))
+}
+
+// buildScopeViewForUpTo is buildScopeViewFor with the page cut at pageMax.
+func (g *Gateway) buildScopeViewForUpTo(decl *scopeDeclaration, doc *resolvedScope, parentScope capability.Scope, now time.Time, pageMax int) scopeClustersView {
 	listing, known, listed := g.resolvedClusters(doc)
 	g.warnNoListing(doc, listed)
 	return buildScopeView(scopeClustersInput{
 		decl: decl, doc: doc, listing: listing, known: known, now: now,
-		parentScope: parentScope, pageMax: scopeClustersPageMax(width),
+		parentScope: parentScope, pageMax: pageMax,
 		verdict: g.scopeVerdict(decl, newResolvedIndex(doc, decl), g.resolvedScope != nil, now),
 		holds:   g.parentScopeHolds, management: g.cfg.ManagementProject,
 	})

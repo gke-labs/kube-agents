@@ -84,6 +84,15 @@ const defaultDelegationWidthMax = 10
 // delegationRoundsEnv sets DelegationRoundsMax.
 const delegationRoundsEnv = "A2A_DELEGATION_ROUNDS_MAX"
 
+// scriptDelegationRoundsEnv sets the most delegation rounds a script run may
+// take (ScriptDelegationRoundsMax): the ceiling on ceil(listed clusters /
+// width) (Gateway.scriptRoundsFor).
+const scriptDelegationRoundsEnv = "A2A_SCRIPT_DELEGATION_ROUNDS_MAX"
+
+// defaultScriptDelegationRoundsMax is ScriptDelegationRoundsMax unset: the
+// wire ceiling, 16 rounds of the width (160 clusters at the default 10).
+const defaultScriptDelegationRoundsMax = lib.DelegateRoundsCeiling
+
 // delegationRoundsSupportedMax is the most rounds New lets DelegationRoundsMax
 // keep: one for now. The gateway and the worker both take a profile
 // parent's later rounds (a new batch after the last one's ends are
@@ -1051,6 +1060,10 @@ type Config struct {
 	// then to delegationRoundsSupportedMax (1, for now) with a warning.
 	// FromEnv refuses a value that is not an integer.
 	DelegationRoundsMax int
+	// ScriptDelegationRoundsMax is the most delegation rounds a script run's
+	// parent may take (A2A_SCRIPT_DELEGATION_ROUNDS_MAX, default and most
+	// lib.DelegateRoundsCeiling). Every other parent keeps DelegationRoundsMax.
+	ScriptDelegationRoundsMax int
 
 	// ScopeFile is the rendered spec.scope a profile task's target is
 	// checked against (A2A_SCOPE_FILE; checkTargetScope). It is read per
@@ -1564,6 +1577,14 @@ func FromEnv() (*Config, error) {
 			return nil, fmt.Errorf("%s %q: need an integer from 1 to %d", delegationRoundsEnv, v, lib.DelegateRoundsCeiling)
 		}
 		cfg.DelegationRoundsMax = rm
+	}
+	cfg.ScriptDelegationRoundsMax = defaultScriptDelegationRoundsMax
+	if v := strings.TrimSpace(os.Getenv(scriptDelegationRoundsEnv)); v != "" {
+		sr, err := strconv.Atoi(v)
+		if err != nil || sr < 1 {
+			return nil, fmt.Errorf("%s=%q: want a whole number of at least 1", scriptDelegationRoundsEnv, v)
+		}
+		cfg.ScriptDelegationRoundsMax = sr
 	}
 	busyAt := envOr(busyNoticeAtEnv, strconv.Itoa(defaultBusyNoticeAt))
 	ba, err := strconv.Atoi(busyAt)

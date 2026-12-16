@@ -502,6 +502,16 @@ type TaskRef struct {
 	// other task, and on a run recorded or rewritten by a gateway from before
 	// the field, which then keeps scheduledCauseNoStoredReport.
 	ScopeListingUnavailable bool `json:"scopeListingUnavailable,omitempty"`
+	// ScriptRounds is the delegation rounds a script run's parent was
+	// advertised and is held to (Gateway.roundsFor): ceil(listed clusters /
+	// width) under ScriptDelegationRoundsMax, from the scope sweep built when
+	// the run was published, so the cap and the list it sweeps are one
+	// snapshot. Zero on every other task.
+	ScriptRounds int `json:"scriptRounds,omitempty"`
+	// scriptLeftOut is what the run's sweep won't reach this run, carried
+	// from publishTriggerRun's one build of the scope (scriptSweepParts) to
+	// its delegateTargets part; it is never stored.
+	scriptLeftOut *lib.DelegateLeftOut
 	// SubmissionKey is the door's hash of the caller, the messageId and the
 	// text of the turn that started this task (InboundMessage.SubmissionKey),
 	// on a chain's root only. A repeat of it on the conversation is answered with

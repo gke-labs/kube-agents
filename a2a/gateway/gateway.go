@@ -1062,6 +1062,12 @@ func New(o Options) (*Gateway, error) {
 		o.Config.DelegationWidthMax = lib.DelegateBatchMax
 	}
 	o.Config.DelegationRoundsMax = clampDelegationRounds(o.Config.DelegationRoundsMax, log)
+	// A script run's rounds are held to the wire's ceiling; unset is the
+	// ceiling (FromEnv's default).
+	if o.Config.ScriptDelegationRoundsMax < 1 {
+		o.Config.ScriptDelegationRoundsMax = defaultScriptDelegationRoundsMax
+	}
+	o.Config.ScriptDelegationRoundsMax = min(o.Config.ScriptDelegationRoundsMax, lib.DelegateRoundsCeiling)
 	if o.Config.TaskDeadline <= 0 {
 		o.Config.TaskDeadline = defaultTaskDeadline
 	}
