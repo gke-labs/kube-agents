@@ -12,7 +12,8 @@ off value, already changes the install.
 While it is a Preview, its settings and behaviour can change in any release, and it can be removed.
 A release that changes one says so in a row of the [upgrade table](/kube-agents/install/upgrade/)
 whose title ends "(preview)". Re-read those rows before you upgrade an install that turns one on. A Preview stops
-being one when its page drops the label, in a release that says so in the same table.
+being one when its page drops the label and its row leaves the list below, in a release that says so
+in the same table.
 
 ## How the docs mark one
 
