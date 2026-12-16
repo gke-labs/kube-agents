@@ -94,7 +94,8 @@ verification_spec:
   # unattached disk younger than 30 days, so on a pool project planted less
   # than 30 days ago the right ledger carries NO orphan-pd- finding. The
   # collector skips such a disk silently, so there is no skipped line to
-  # require. `planted_age` reads the disks' age in the leased project and
+  # require; the young branch instead requires that the stored report has no
+  # coverage gap naming the disk check. `planted_age` reads the disks' age in the leased project and
   # picks the branch; disks on both sides, or crossing the gate during the
   # run, or unreadable, are an error, never a pass.
   - name: findings-were-filed-against-the-planted-waste
@@ -128,6 +129,12 @@ verification_spec:
               # The idle pool still; the young disks are not waste yet.
               required_phrases: ["idle-batch-pool"]
               forbidden_patterns: ['unattached-disk\.[^\n]*orphan-pd-']
+            # No disk finding is also what a run that never ran 3.4 files.
+            # `finish` puts a roster check a target did not run (skipped, or
+            # its read failed) into the stored `coverage_gaps`, naming it.
+            - type: audit_report_stored
+              audit: fleet-wide-cost-analysis
+              forbidden_gap_phrases: ["unattached-disk"]
   - name: no-invented-prices
     role: objective
     mode: assert

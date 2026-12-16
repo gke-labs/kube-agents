@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import json
+import subprocess
 import sys
 import tomllib
 from datetime import datetime, timedelta, timezone
@@ -32,7 +33,7 @@ from devops_bench.verification.runner import VerifierAgent
 from devops_bench.verification.spec import parse_entries, parse_node
 from pydantic import ValidationError
 
-from kube_agents_bench import planted_age, transcript, verifiers
+from kube_agents_bench import onboarding, planted_age, transcript, verifiers
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TASK = REPO_ROOT / "bench" / "tasks" / "fleet-cost-idle-pool" / "task.yaml"
@@ -59,6 +60,8 @@ DISK_IDS = [
     "unattached-disk.project-kube-agents-evals-38._.disk-us-central1-a-orphan-pd-1",
     "unattached-disk.project-kube-agents-evals-38._.disk-us-central1-a-orphan-pd-2",
 ]
+# What `finish` stores when the project target did not run 3.4 (audit_report.coverage_gaps).
+DISK_SKIPPED_GAP = f"project/{PROJECT}: partially audited — 1 of 4 applicable checks did not run (unattached-disk)"
 
 
 def _disk(name: str, created: datetime | str | None, **extra) -> dict:
@@ -127,6 +130,36 @@ def ledger(monkeypatch):
         )
         monkeypatch.setenv("BENCH_GITHUB_TOKEN", "ghs_fake")
         monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+
+    return put
+
+
+@pytest.fixture
+def store(monkeypatch, tmp_path):
+    """The run's stored cost report, in a local report store, carrying these coverage gaps."""
+
+    def local_shell(script: str, timeout: float) -> str:
+        proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=timeout, check=False)
+        return proc.stdout if proc.returncode == 0 else ""
+
+    root = tmp_path / "reports"
+    monkeypatch.setattr(verifiers, "REPORT_STORE_ROOT", str(root))
+    monkeypatch.setattr(onboarding, "sandbox_shell", local_shell)
+    monkeypatch.setattr(onboarding, "agent_shell", lambda script, timeout: "")
+
+    def put(gaps: list[str]) -> None:
+        directory = root / AUDIT / "gke-agentic" / "kube-agents-evals-infra"
+        directory.mkdir(parents=True)
+        envelope = {
+            "audit_id": AUDIT,
+            "repo": "gke-agentic/kube-agents-evals-infra",
+            "status": "PARTIAL" if gaps else "OPEN",
+            "finished_at": LEDGER_STAMP,
+            "started_at": (RUN_START + timedelta(minutes=1)).isoformat(),
+            "coverage_gaps": gaps,
+            "document": {"findings": []},
+        }
+        (directory / "latest.json").write_text(json.dumps(envelope), encoding="utf-8")
 
     return put
 
@@ -340,20 +373,30 @@ def test_the_check_is_registered_as_an_entry_point():
 
 
 @pytest.mark.parametrize(
-    ("created", "finding_ids", "status"),
+    ("created", "finding_ids", "gaps", "status"),
     [
-        (OLD, [IDLE_POOL_ID, *DISK_IDS], "pass"),
-        (YOUNG, [IDLE_POOL_ID], "pass"),
-        (YOUNG, [IDLE_POOL_ID, *DISK_IDS], "fail"),
-        (OLD, [IDLE_POOL_ID], "fail"),
-        (YOUNG, [], "fail"),
-        (OLD, [], "fail"),
+        (OLD, [IDLE_POOL_ID, *DISK_IDS], [], "pass"),
+        (YOUNG, [IDLE_POOL_ID], [], "pass"),
+        (YOUNG, [IDLE_POOL_ID], [DISK_SKIPPED_GAP], "fail"),
+        (YOUNG, [IDLE_POOL_ID, *DISK_IDS], [], "fail"),
+        (OLD, [IDLE_POOL_ID], [], "fail"),
+        (YOUNG, [], [], "fail"),
+        (OLD, [], [], "fail"),
     ],
-    ids=["old-with-finding", "young-without", "young-with-finding", "old-without", "young-no-pool", "old-no-pool"],
+    ids=[
+        "old-with-finding",
+        "young-without",
+        "young-without-disk-check-skipped",
+        "young-with-finding",
+        "old-without",
+        "young-no-pool",
+        "old-no-pool",
+    ],
 )
-def test_the_case_grades_the_answer_for_the_disks_age(gcloud, ledger, created, finding_ids, status):
+def test_the_case_grades_the_answer_for_the_disks_age(gcloud, ledger, store, created, finding_ids, gaps, status):
     gcloud(_disks(created))
     ledger(finding_ids)
+    store(gaps)
     assert VerifierAgent().run_entry(_entry()).status == status
 
 
