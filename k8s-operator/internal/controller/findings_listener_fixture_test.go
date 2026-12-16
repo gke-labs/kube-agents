@@ -49,10 +49,10 @@ import (
 // prettier's style for CI's prettier check and the marshaller's is not.
 //
 // Regenerate with: go test ./internal/controller/ -run TestRenderedFindingsListener -update
-// then: prettier --write internal/controller/testdata/findings-listener-*.yaml
+// then: prettier --write internal/testing/testdata/findings-listener/findings-listener-*.yaml
 const (
-	findingsListenerOnFixturePath       = "testdata/findings-listener-on.yaml"
-	findingsListenerBadNamesFixturePath = "testdata/findings-listener-bad-names.yaml"
+	findingsListenerOnFixturePath       = "../testing/testdata/findings-listener/findings-listener-on.yaml"
+	findingsListenerBadNamesFixturePath = "../testing/testdata/findings-listener/findings-listener-bad-names.yaml"
 	findingsListenerOnFixtureSetting    = " platform ,fleet-audit,Bad_Name,platform"
 	findingsListenerBadNamesSetting     = "Bad_Name,-x,x-"
 	// findingsListenerFixtureWord is the word a value or a mount of the

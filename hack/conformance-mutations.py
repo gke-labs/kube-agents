@@ -7775,7 +7775,7 @@ Mutation(
     ),
     Mutation(
         "C1-findings-listener-rule-admits-every-pod",
-        "k8s-operator/internal/controller/testdata/findings-listener-on.yaml",
+        "k8s-operator/internal/testing/testdata/findings-listener/findings-listener-on.yaml",
         ("        - podSelector:\n            matchLabels:\n              app: test-agent-credential-proxy\n"
          "              kubeagents.x-k8s.io/component: credential-proxy\n      ports:\n        - port: 8701\n",
          "        - podSelector: {}\n      ports:\n        - port: 8701\n"),
@@ -7809,7 +7809,7 @@ Mutation(
     ),
     Mutation(
         "C1-findings-read-bad-name-kept",
-        "k8s-operator/internal/controller/testdata/findings-listener-on.yaml",
+        "k8s-operator/internal/testing/testdata/findings-listener/findings-listener-on.yaml",
         ("              value: fleet-audit,platform\n", "              value: Bad_Name,fleet-audit,platform\n"),
         "test_C1_the_findings_read_setting_is_empty_by_default_and_reaches_the_broker_alone",
         "render the setting on the broker as the admin typed it, bad names included -- the render then differs "
@@ -7817,7 +7817,7 @@ Mutation(
     ),
     Mutation(
         "C1-findings-listener-on-for-bad-names",
-        "k8s-operator/internal/controller/testdata/findings-listener-bad-names.yaml",
+        "k8s-operator/internal/testing/testdata/findings-listener/findings-listener-bad-names.yaml",
         ("        - name: agent-api-auth\n",
          "        - env:\n            - name: FINDINGS_LISTENER_ENABLED\n              value: \"1\"\n          name: agent-api-auth\n"),
         "test_C1_a_findings_read_setting_with_only_bad_names_keeps_the_listener_off",

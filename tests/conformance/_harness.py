@@ -766,11 +766,11 @@ SOURCES: dict[str, Source] = {
     # The anchors are the listener's switch and Service in the first, and the
     # container that would carry the switch in the second.
     "findings_listener_on_fixture": Source(
-        "k8s-operator/internal/controller/testdata/findings-listener-on.yaml",
+        "k8s-operator/internal/testing/testdata/findings-listener/findings-listener-on.yaml",
         ("kind: NetworkPolicy", "FINDINGS_LISTENER_ENABLED", "kind: Service"),
     ),
     "findings_listener_bad_names_fixture": Source(
-        "k8s-operator/internal/controller/testdata/findings-listener-bad-names.yaml",
+        "k8s-operator/internal/testing/testdata/findings-listener/findings-listener-bad-names.yaml",
         ("kind: NetworkPolicy", "name: agent-api-auth"),
     ),
     # The chart helper that renders the operator's flags from first-class
