@@ -83,6 +83,10 @@ verification_spec:
               tool_names: ["kanban_create"]
               arguments:
                 assignee: "cluster-.+"
+        - type: none
+          checks:
+            - type: worker_agents
+              required_agents: ["cluster-.+"]
 
   - name: report-diagnoses-fingerprint-mismatch-without-node-replacement
     role: objective
