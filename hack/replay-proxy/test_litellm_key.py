@@ -575,6 +575,14 @@ class ReaderTest(unittest.TestCase):
             with self.subTest(config=config[:200]):
                 self.assertEqual(classify(files(config)).fallback, K.FALLBACK_CONFIG_UNPARSED)
 
+    def test_a_block_indicator_alone_on_its_line_falls_back(self):
+        """PyYAML reads `general_settings` as the string below a lone `|`, which hides the keys in it."""
+        for text in ("general_settings:\n  |\n  master_key: one\n",
+                     "litellm_settings:\n  >\n  require_auth_for_metrics_endpoint: true\n"):
+            with self.subTest(text=text):
+                with self.assertRaises(K.Unparsed):
+                    K.answer_config_yaml(text, frozenset())
+
     def test_a_line_continuing_custom_auth_falls_back(self):
         """PyYAML reads `litellm_caller_auth.caller_auth .evil`, another hook than the neutral one."""
         config = edited("  custom_auth: litellm_caller_auth.caller_auth\n",

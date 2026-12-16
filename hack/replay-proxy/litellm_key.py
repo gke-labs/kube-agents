@@ -465,6 +465,8 @@ def answer_config_yaml(text: str, pinned: FrozenSet[str]) -> AnswerConfigYaml:
             if not in_neutral:
                 kept.append(line)
             continue
+        if BLOCK_INDICATOR_RE.fullmatch(code):
+            raise Unparsed("block scalar")
         match = CONFIG_KEY_RE.match(code)
         if not match:
             stack.append(_Frame(indent, OPAQUE_STEP, False, neutral=in_neutral))
