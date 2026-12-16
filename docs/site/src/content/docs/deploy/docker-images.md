@@ -493,8 +493,9 @@ which is the default builder of current Docker.
 
 The sandbox build also collects the license files of the Go modules that `yq`, `helm`, `leeway` and
 `tofu` link. A build stage reads the modules from each compiled binary. It takes their source from
-the module cache of the stage that compiled the binary, and the steps that collect the files run
-without a network. Before those steps, the stage builds `go-licenses` at the version in
+the module cache of the stage that compiled the binary. For the steps that collect the files, the
+stage sets an HTTP proxy that nothing listens on, so `go-licenses` gets no answer from the network.
+Before those steps, the stage builds `go-licenses` at the version in
 `hack/licenses/go.mod`, and downloads the modules of that tool from `proxy.golang.org`.
 
 A new version of one of the four tools can fail the build at this stage. Each failure names its

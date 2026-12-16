@@ -13,7 +13,7 @@ A tool that the sandbox image compiles from source (yq, helm, leeway, tofu)
 also ships the license notices of the Go modules its binary links: a stage
 that is not shipped collects them from the binary of the tool's builder stage
 (hack/licenses/binary_notices.sh), one COPY brings them to the tool's
-directory, and a RUN proves them. The steps that collect them have no network.
+directory, and a RUN proves them. For the steps that collect them, go-licenses reaches no host.
 The same RUN opens /usr/share/licenses and each tool's directory to every
 user (a `COPY --chmod=0644` made each with that mode), and the `su agent` RUN
 of the image reads each tool's files as the agent, inside its one quoted
@@ -80,7 +80,6 @@ BUILDER_MODULE_CACHE = "/go/pkg/mod/cache/download"
 NOTICES_PROXY = "GOPROXY=file:///mnt/modules"
 #: The Go of the stage is the Go of the image and no other: the license under third_party/go is of that Go.
 NOTICES_TOOLCHAIN_PIN = "ENV GOTOOLCHAIN=local"
-#: The option of a RUN that takes its network away: go-licenses asks the host of each module path for an address otherwise.
 #: go-licenses reaches no host: a proxy that nothing listens on, for each RUN after the build of go-licenses.
 NO_NETWORK = "ENV HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY="
 #: A flag that the Docker of Cloud Build refuses, so the presubmit cannot build the image.

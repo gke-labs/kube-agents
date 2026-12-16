@@ -430,7 +430,7 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         self._assert_stops("is not in the top directory of the module")
 
     def test_a_module_of_the_binary_with_an_empty_license_directory_stops_the_save(self) -> None:
-        """go-licenses saved a directory for the module and no file in it."""
+        """go-licenses saved a directory for the module and no file in it. notices.sh removes the empty directory, so this also held before binary_notices.sh looked for a file."""
         (self.fixture / "saved" / PLAIN / "LICENSE").unlink()
         self._write_answers()
         self._assert_stops(f"no license was saved for {PLAIN}@{PLAIN_VERSION}")
