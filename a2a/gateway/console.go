@@ -189,6 +189,35 @@ type ConsoleInFrame struct {
 	// it refuses drops the frame with a notice. Without the setting it is
 	// ignored. Never logged.
 	Token string `json:"token,omitempty"`
+	// ReplySubject, when set, names where this turn's output also goes
+	// (#9346): once the gateway admits the turn (on an owned conversation,
+	// only the owner's; an unowned one is the shared read-tier principal's,
+	// whose output any console reader already sees, so a no-token turn gets
+	// its answer this way), every frame it publishes on the conversation's
+	// .out is published there too, until the next admitted turn names another or
+	// none (a stop or a status ask included), or consoleReplyTTL passes; a
+	// session-cap retry leaves it unless the retry claims the conversation.
+	// A frame the gateway refuses gets its notice on .out and its own reply
+	// subject alone (PostRefusal), never on the current one.
+	// Only a2a.console.reply.<32 hex> is taken
+	// (lib.ValidConsoleTurnReplySubject); anything else is ignored, logged,
+	// and the output goes to .out alone. The mapping is the leader's, in
+	// memory: a restart or a lease handover drops it, and output then goes
+	// to .out alone. The web console, which can't read .out, names a random
+	// one on every frame, and reads what it missed through the read route.
+	ReplySubject string `json:"replySubject,omitempty"`
+}
+
+// consoleReplyTTL bounds how long a turn's reply subject keeps receiving the
+// conversation's output. A turn configured to run longer, or a card's report
+// that arrives later, lands on .out alone past it; the read route still has
+// it.
+const consoleReplyTTL = 2 * time.Hour
+
+// consoleReply is the reply subject a conversation's latest turn named.
+type consoleReply struct {
+	subject string
+	until   time.Time
 }
 
 // consolePersonPrefix marks a console AuthorID that names a verified person,
@@ -234,10 +263,11 @@ type ConsoleOutFrame struct {
 	// work to kanban cards, whose reports follow as notify frames naming it
 	// (ReplyTo). Absent, no handoff was seen, so a client need not wait.
 	CardsPending bool `json:"cardsPending,omitempty"`
-	// InReplyTo, on a top-level profile task's status line, is the messageId
-	// of the inbound frame whose turn started the task, so a client takes only
-	// its own turn's task. Absent on every other frame, a delegated child's
-	// line included.
+	// InReplyTo is the messageId of the inbound frame whose turn started the
+	// task: on a top-level profile task's status line, and on a chain's
+	// terminal result frame (#9346, ConsoleTerminal.InReplyTo), so a client
+	// takes only its own turn's line and answer. Absent on every other frame,
+	// a delegated child's line included.
 	InReplyTo string `json:"inReplyTo,omitempty"`
 	// ParentTaskID, on a delegated profile child's status line, is the task
 	// that delegated it, so a client can tie the child to the turn whose tree
@@ -253,6 +283,13 @@ type ConsoleTerminal struct {
 	State        lib.TaskState
 	Text         string
 	CardsPending bool
+	// InReplyTo is the messageId of the inbound frame whose turn started the
+	// chain (#9346): its root's AskMessageID, which the gateway took from
+	// the frame it received. One chain, one terminal frame, so a client
+	// takes the one result frame that answers its own frame, whatever the
+	// chain's shape (a delegation, a wake, cards). Empty when the root's
+	// entry has none (a click that continued no ask, an evicted root).
+	InReplyTo string
 }
 
 // consoleResultStash carries a completed task's deliverable from the
@@ -357,6 +394,11 @@ type ConsoleAdapter struct {
 	bootID string
 	// identity checks the login token a frame carries; nil checks none.
 	identity *identitytoken.Verifier
+	// replies holds each conversation's latest turn's reply subject, by
+	// conversation token (ConsoleInFrame.ReplySubject). Guarded by mu.
+	replies map[string]consoleReply
+	// now is the clock, for tests.
+	now func() time.Time
 }
 
 // SetIdentityVerifier makes the adapter check each frame's login token
@@ -500,8 +542,10 @@ func (a *ConsoleAdapter) Run(ctx context.Context, handler func(InboundMessage)) 
 	deliver := func(m *nats.Msg) {
 		msg, notice, ok := a.inbound(m)
 		if notice != "" {
-			// Best effort; the frame was already refused.
-			_, _ = a.Post(msg.Conversation, notice)
+			// Best effort; the frame was already refused. Its notice goes to
+			// .out and to the refused frame's own reply subject, not the
+			// conversation's current one, which is another turn's.
+			_, _ = a.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject)
 		}
 		if ok {
 			handler(msg)
@@ -609,6 +653,17 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 		AuthorID: consoleAuthor, MessageID: f.MessageID,
 		Profile: f.Addressee, Parameters: f.Parameters, ReplyTo: f.ReplyTo,
 	}
+	// The turn's reply subject, checked here and taken only once the
+	// gateway admits the turn (Gateway.routeTurn, after the conversation's
+	// owner check), so a turn refused there can't redirect the owner's
+	// output.
+	if f.ReplySubject != "" {
+		if lib.ValidConsoleTurnReplySubject(f.ReplySubject) {
+			msg.ConsoleReplySubject = f.ReplySubject
+		} else {
+			a.log.Warn("console reply subject ignored: not a2a.console.reply.<32 hex>", "conversation", conversation, "messageId", f.MessageID, "replySubject", truncateRunes(f.ReplySubject, consoleMessageIDCap))
+		}
+	}
 	// A login token, checked when the gateway checks them: a verified one
 	// makes the turn that person's (and lets it own the conversation,
 	// Gateway.consoleOwnerCheck); a refused one drops the frame, said so,
@@ -637,6 +692,69 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 	return msg, "", true
 }
 
+// AcceptReply records subject as conversation's reply subject
+// (ConsoleReplySink), for a turn the gateway admitted; an empty subject, or
+// one that isn't a console turn's (lib.ValidConsoleTurnReplySubject, checked
+// again here since the caller passes it on), clears the conversation's.
+func (a *ConsoleAdapter) AcceptReply(conversation, subject string) {
+	token, ok := consoleConversationToken(conversation)
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !lib.ValidConsoleTurnReplySubject(subject) {
+		delete(a.replies, token)
+		return
+	}
+	if a.replies == nil {
+		a.replies = map[string]consoleReply{}
+	}
+	now := a.clock()
+	// Drop expired entries as new ones arrive, so the map stays bounded by
+	// the conversations active within consoleReplyTTL.
+	for k, r := range a.replies {
+		if !now.Before(r.until) {
+			delete(a.replies, k)
+		}
+	}
+	a.replies[token] = consoleReply{subject: subject, until: now.Add(consoleReplyTTL)}
+}
+
+func (a *ConsoleAdapter) clock() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
+// replyFor is the reply subject conversation token's output also goes to,
+// "" when none is current.
+func (a *ConsoleAdapter) replyFor(token string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.replies[token]
+	if !ok || !a.clock().Before(r.until) {
+		return ""
+	}
+	return r.subject
+}
+
+// publishOut publishes a frame's bytes on the conversation's .out, and on
+// its current turn's reply subject too. The .out publish is the answer of
+// record; a reply-subject publish that fails is logged, not returned.
+func (a *ConsoleAdapter) publishOut(token string, data []byte) error {
+	if err := a.nc.Publish(consoleOutSubject(token), data); err != nil {
+		return err
+	}
+	if reply := a.replyFor(token); reply != "" {
+		if err := a.nc.Publish(reply, data); err != nil {
+			a.log.Warn("console reply subject publish failed", "err", err)
+		}
+	}
+	return nil
+}
+
 func (a *ConsoleAdapter) publish(conversation, messageID, text string, edit bool) error {
 	return a.publishFrame(conversation, ConsoleOutFrame{MessageID: messageID, Text: text, Edit: edit})
 }
@@ -650,7 +768,7 @@ func (a *ConsoleAdapter) publishFrame(conversation string, f ConsoleOutFrame) er
 	if err != nil {
 		return err
 	}
-	return a.nc.Publish(consoleOutSubject(token), data)
+	return a.publishOut(token, data)
 }
 
 // PostTerminal publishes one task's terminal frame (TerminalPoster), bounded
@@ -668,6 +786,7 @@ func (a *ConsoleAdapter) PostTerminal(conversation string, t ConsoleTerminal) er
 		Addressee:    t.Addressee,
 		TaskID:       t.TaskID,
 		CardsPending: t.CardsPending,
+		InReplyTo:    t.InReplyTo,
 	})
 }
 
@@ -707,7 +826,7 @@ func (a *ConsoleAdapter) publishBounded(token, note string, f ConsoleOutFrame) e
 			return err
 		}
 		if int64(len(data)) <= limit {
-			return a.nc.Publish(consoleOutSubject(token), data)
+			return a.publishOut(token, data)
 		}
 		// Shrink the text by the share of the frame that is over, and a
 		// tenth more, so the loop ends in a step or two.
@@ -734,6 +853,33 @@ func (a *ConsoleAdapter) mintID() string {
 	defer a.mu.Unlock()
 	a.nextID++
 	return fmt.Sprintf("c-%s-%d", a.bootID, a.nextID)
+}
+
+// PostRefusal publishes a refusal notice for a frame the gateway didn't
+// admit (ConsoleRefusalPoster): on .out, and on the refused frame's own reply
+// subject when it named a valid one, but never on the conversation's current
+// reply subject, which belongs to another turn (its owner's, on an owned
+// conversation). So the sender sees why, and the owner's stream doesn't
+// carry someone else's refusals.
+func (a *ConsoleAdapter) PostRefusal(conversation, text, replySubject string) (string, error) {
+	token, ok := consoleConversationToken(conversation)
+	if !ok {
+		return "", fmt.Errorf("console adapter: malformed conversation id %q", conversation)
+	}
+	id := a.mintID()
+	data, err := json.Marshal(ConsoleOutFrame{MessageID: id, Text: text})
+	if err != nil {
+		return "", err
+	}
+	if err := a.nc.Publish(consoleOutSubject(token), data); err != nil {
+		return "", err
+	}
+	if lib.ValidConsoleTurnReplySubject(replySubject) {
+		if err := a.nc.Publish(replySubject, data); err != nil {
+			a.log.Warn("console refusal notice to the frame's reply subject failed", "err", err)
+		}
+	}
+	return id, nil
 }
 
 // Post publishes a new notice frame and returns its id.

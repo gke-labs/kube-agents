@@ -145,7 +145,7 @@ func (a *adapter) failPanicked(perr error) turnOutcome {
 		case <-proc.reapDone:
 		case <-bound.C:
 			a.log.Error("the panicked task's harness was not reaped in time; publishing its terminal and ending the pod after it",
-				"task", a.cfg.TaskID, "bound", a.panicReapBound())
+				"bound", a.panicReapBound())
 			out.podBroken = true
 		}
 		bound.Stop()
@@ -154,14 +154,13 @@ func (a *adapter) failPanicked(perr error) turnOutcome {
 		out.err = perr
 		return out
 	}
-	attrs := []any{"task", a.cfg.TaskID}
 	var err error
-	if gerr := taskguard.Guard(a.log, "finalize after a recovered panic", attrs, func() {
+	if gerr := taskguard.Guard(a.log, "finalize after a recovered panic", nil, func() {
 		err = a.finalize(lib.StateFailed, taskguard.Reason, "")
 	}); gerr != nil {
 		err = gerr
 	}
-	if gerr := taskguard.Guard(a.log, "terminal after a recovered panic", attrs, func() {
+	if gerr := taskguard.Guard(a.log, "terminal after a recovered panic", nil, func() {
 		if tried, ferr := a.publishPanicTerminal(); tried {
 			err = ferr
 		}
