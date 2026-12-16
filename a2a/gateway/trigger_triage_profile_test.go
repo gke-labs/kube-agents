@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +80,11 @@ func TestTheTriageProfileRefusesEveryOtherTrigger(t *testing.T) {
 		if reply.Refused == nil || reply.Refused.Reason != lib.TriggerRefusedInvalid || reply.TaskID != "" {
 			t.Fatalf("%s: reply = %+v, want invalid", c.s.Trigger.Name, reply)
 		}
+		// The refusal names what it refused, so a misrouted run is
+		// diagnosable from the reply alone.
+		if d := reply.Refused.Detail; !strings.Contains(d, strconv.Quote(c.s.Trigger.Name)) || !strings.Contains(d, strconv.Quote(c.source)) || !strings.Contains(d, triageProfileName) {
+			t.Errorf("%s: detail %q does not name the refused trigger, its source and the profile", c.s.Trigger.Name, d)
+		}
 	}
 	time.Sleep(200 * time.Millisecond)
 	if n := len(tr.submissions()); n != 0 {
@@ -86,5 +92,34 @@ func TestTheTriageProfileRefusesEveryOtherTrigger(t *testing.T) {
 	}
 	if reply := tr.submit(t, "alert-webhook", triageSubmit("alert-webhook", "pager", "a2", "cluster")); reply.Refused != nil {
 		t.Fatalf("the alert route's run on cluster refused: %+v", reply.Refused)
+	}
+}
+
+// A triage profile made by hand, without the chart value that turns the
+// watchers' submissions on, fails closed: the install admits neither watcher
+// kind, so the watchers' runs are refused, and the profile's own rule still
+// refuses a schedule's.
+func TestAHandMadeTriageProfileWithoutTheSwitchTakesNoRun(t *testing.T) {
+	tr := startTriggerRig(t, func(c *Config) { c.TriggerEventKinds = nil })
+	tr.g.profiles.put(triageProfileName, &lib.AgentCard{Name: triageProfileName, Tiers: []string{"unattended"}, Parameters: clusterParams})
+	schedule := goodScheduleSubmit()
+	schedule.Profile = triageProfileName
+	schedule.Skills = nil
+	schedule.Parameters = map[string]string{"project": "p1", "location": "us-central1", "cluster": "c1"}
+	for _, c := range []struct {
+		source string
+		s      lib.TriggerSubmit
+	}{
+		{"event-watcher", triageSubmit("event-watcher", "k8s-event", "h1", triageProfileName)},
+		{"drift-detector", triageSubmit("drift-detector", "gitops-drift", "h2", triageProfileName)},
+		{"schedule", schedule},
+	} {
+		if reply := tr.submit(t, c.source, c.s); reply.Refused == nil || reply.TaskID != "" {
+			t.Fatalf("%s: reply = %+v, want refused", c.s.Trigger.Name, reply)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := len(tr.submissions()); n != 0 {
+		t.Fatalf("%d submissions published", n)
 	}
 }

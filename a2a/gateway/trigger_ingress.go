@@ -300,7 +300,7 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// Checked before the key's record is read: no other trigger's run on it
 	// was ever admitted, so there is no earlier run to answer.
 	if s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {
-		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "profile "+triageProfileName+" takes runs only from the "+strings.Join(triageProfileTriggers, " and ")+" triggers")
+		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "trigger "+strconv.Quote(s.Trigger.Name)+" from source "+strconv.Quote(source)+" may not run on profile "+triageProfileName+", which takes runs only from the "+strings.Join(triageProfileTriggers, " and ")+" triggers")
 	}
 	key := triggerConversationKey(source, s.Schedule)
 	bucket := key
