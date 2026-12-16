@@ -281,7 +281,7 @@ spec:
       - ServerSideApply=true
 ```
 
-With the preview `platformAgent.security.tierIdentity: Enabled`, the built-in `Tier` resources carry read rules, and the `kube-agents-tier-permissions` admission policy checks every write or delete of them. The identity that applies the chart (the Argo CD application controller, or Config Sync's reconciler) then needs `escalate` on clusterroles. An offline render can't look up the installed `Tier` CRD, so apply `crds/` before turning the switch on.
+With the [preview](/kube-agents/reference/preview-features/) `platformAgent.security.tierIdentity: Enabled`, the built-in `Tier` resources carry read rules, and the `kube-agents-tier-permissions` admission policy checks every write or delete of them. The identity that applies the chart (the Argo CD application controller, or Config Sync's reconciler) then needs `escalate` on clusterroles. An offline render can't look up the installed `Tier` CRD, so apply `crds/` before turning the switch on.
 
 For standing up Argo CD itself on GKE with Workload Identity and Config Connector, see [GitOps with ArgoCD](/kube-agents/deploy/gitops-argocd/).
 

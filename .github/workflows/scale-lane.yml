@@ -40,6 +40,12 @@ on:
       # The sweep's callers by default: a change to what the generator sends
       # or counts changes the sweep's rows.
       - "k8s-operator/cmd/kwok-load/**"
+      # The sweep's other upstream (saturation.sh's SATURATION_UPSTREAM=fake).
+      # No event here selects it: the job seeds a KWOK cluster and sweeps
+      # against that, so a run this path starts does not build or run the
+      # fake. The path is listed so that an event that does select it needs
+      # no second edit here; its own tests run with the operator's.
+      - "k8s-operator/cmd/kwok-fake-upstream/**"
       # The seeder reuses this package's object generator, so a change to the
       # shapes it emits changes what the lane measures.
       - "k8s-operator/pkg/fakeapiserver/**"

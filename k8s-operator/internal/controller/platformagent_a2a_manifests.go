@@ -8874,8 +8874,9 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, fmt.Errorf("failed to ensure the A2A session-signing key: %w", err)
 	}
 	// Before the gateway, which mounts its seed, and the verifier, which is
-	// rendered with its public half.
-	capSigningKey, err := r.ensureA2ACapSigningKeySecret(ctx, agent)
+	// rendered with its public half (and a rotation's second key, when the
+	// Secret holds one).
+	capSigningKeys, err := r.a2aCapSigningVerifierKeys(ctx, agent)
 	if err != nil {
 		return state, fmt.Errorf("failed to ensure the A2A capability-signing key: %w", err)
 	}
@@ -9131,7 +9132,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// carries the reasoning. Applied before the Job rather than after it because
 	// ordering inside one reconcile buys nothing here: the Job takes seconds
 	// to schedule and complete either way.
-	if err := r.reconcileA2AVerifier(ctx, agent, capSigningKey.Public); err != nil {
+	if err := r.reconcileA2AVerifier(ctx, agent, capSigningKeys); err != nil {
 		return state, err
 	}
 
