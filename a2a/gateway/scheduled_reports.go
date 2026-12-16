@@ -135,7 +135,9 @@ const (
 	// reason, when the run's schedule stores its report (expectsStoredReport),
 	// the run completed, and the report store holds no envelope that run
 	// wrote (storedReportFor's miss).
-	// It fits the AgentSchedule's run reason pattern.
+	// It fits the AgentSchedule's run reason pattern. The operator warns on
+	// both causes by name (#9934), so they are held, as its constants are, to
+	// a2a/lib/testdata/schedule-run-causes.json.
 	scheduledCauseNoStoredReport = "no-stored-report"
 	// scheduledCauseNoClusterInScope is the Cause in scheduledCauseNoStoredReport's
 	// place when the install's scope, as the gateway resolves it for the run's
@@ -436,7 +438,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	// (scheduledRunStatus), so the reader finds this record.
 	report.JobKey = scheduledRunJobKey(rec, taskID)
 	key := scheduledReportKey(report.JobKey, taskID)
-	logArgs := []any{"jobKey", report.JobKey, "taskId", taskID, "conversation", rec.Key}
+	logArgs := []any{"jobKey", report.JobKey, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "conversation", rec.Key}
 	store := g.scheduledStore(ctx)
 
 	have, rev, err := store.get(key)
@@ -549,10 +551,10 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	var post homePost
 	var postErr error
 	if d.Mode == lib.ScheduleDeliveryThread {
-		post, postErr = g.postThreadDelivery(postCtx, route.reporter, route.channel, *d, report)
+		post, postErr = g.postThreadDelivery(postCtx, route.reporter, route.channel, *d, report, ref.CorrelationID)
 	} else {
 		canWait := try.redeliverable && report.Attempts+1 < scheduledPostAttempts && try.delivery < scheduledPostAttempts
-		post, postErr = g.postScheduledReport(postCtx, route, report, canWait)
+		post, postErr = g.postScheduledReport(postCtx, route, report, ref.CorrelationID, canWait)
 	}
 	cancel()
 	report.Attempts++
@@ -988,7 +990,7 @@ func (g *Gateway) scopeHoldsNoCluster() bool {
 	if !idx.current || !freshWithin(doc.ResolvedAt, now, idx.bound) {
 		return false
 	}
-	listing, known := g.resolvedClusters(doc)
+	listing, known, _ := g.resolvedClusters(doc)
 	if !known {
 		return false
 	}

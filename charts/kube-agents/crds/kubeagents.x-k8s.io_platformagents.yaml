@@ -887,12 +887,10 @@ spec:
                         ExtraVolumes specifies custom volumes to mount for the main container.
                         The same reserved names and reserved sources as SidecarVolumes are refused
                         at admission -- a ServiceAccount token projection for the "a2a-bus"
-                        audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
-                        <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
-                        <agent>-a2a-task-signing-key, <agent>-a2a-session-signing-key or
-                        <agent>-a2a-cap-signing-key -- and
-                        dropped from the render on an install
-                        running the A2A surface.
+                        audience, or a reference to a Secret with the name of one that the
+                        operator writes for its own workloads (the A2A bus credentials, the
+                        inference gateway's caller keys) -- and dropped from the render on an
+                        install running the A2A surface.
                       items:
                         properties:
                           awsElasticBlockStore:
@@ -2588,12 +2586,16 @@ spec:
                       description: |-
                         SidecarVolumes specifies custom volumes to mount for the sidecar containers.
                         An entry is refused at admission if it takes a reserved volume name, or if
-                        its source is one of the routes to the agent's A2A bus credentials: a
-                        ServiceAccount token projection for the "a2a-bus" audience, or a reference
-                        to one of the Secrets the operator renders bus credentials into
-                        (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
-                        <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
-                        <agent>-a2a-session-signing-key, <agent>-a2a-cap-signing-key), as either a secret volume or a projected secret source. The refusal is on
+                        its source is a ServiceAccount token projection for the "a2a-bus"
+                        audience, or a reference to a Secret with the name of one that the
+                        operator writes for its own workloads (the A2A bus credentials, the
+                        inference gateway's caller keys), as either a secret volume or a
+                        projected secret source. The
+                        rule reads the form of the name: a name that ends with -a2a-nats-creds,
+                        -a2a-nats-config, -a2a-callout-keys, -a2a-nats-tls, -a2a-nats-ca,
+                        -a2a-task-signing-key, -a2a-session-signing-key or -a2a-cap-signing-key,
+                        a name of the form <name>-inference-key-<class>, and
+                        litellm-caller-keys. The refusal is on
                         the name and the shape of the source, not on what a given Secret happens to
                         hold at the time. Reading those Secrets through env is not refused here. On
                         an install running the A2A surface the same entries are dropped from the
@@ -7290,6 +7292,21 @@ spec:
                       x-kubernetes-list-map-keys:
                         - name
                       x-kubernetes-list-type: map
+                    hermesCron:
+                      description: |-
+                        HermesCron turns the agent image's Hermes cron off job by job (#5625):
+                        Enabled (the default; absent reads as Enabled) or Disabled. With
+                        Disabled in effect, every
+                        Hermes cron job that a live built-in AgentSchedule replaces yields to it;
+                        every other job, a person's own included, keeps running on Hermes cron.
+                        Disabled is refused until this release replaces the roster and this
+                        install runs the replacements; the HermesCron condition says what is
+                        missing. Once in effect it stays in effect. Enabled returns every job to
+                        Hermes cron, with its history intact.
+                      enum:
+                        - Enabled
+                        - Disabled
+                      type: string
                     overrides:
                       description: |-
                         Overrides sets spec.suspend on built-in schedules, keyed on the
@@ -7384,7 +7401,11 @@ spec:
                             more than one resource, is refused.
                             A session's
                             or profile task's gcloud container clusters list and operations list
-                            leave it out as well (by name, so a same-named cluster elsewhere too).
+                            leave it out as well (by name, so a same-named cluster elsewhere too),
+                            its compute instances, disks, managed instance groups, snapshots and
+                            sole-tenant nodes listings leave out its nodes, matched by node name,
+                            and its asset search leaves it out. The other Compute reads stay
+                            unfiltered; the security page names them.
                             Every other caller's project-wide reads stay allowed (the project's
                             cluster list, for one), and these still cover it through them only:
                             the daily upgrade-readiness watch's version table (its in-cluster
@@ -8423,6 +8444,30 @@ spec:
                     Under a served CRD that drops this field no warm pod runs until the
                     CRD is updated.
                   type: integer
+                hermesCron:
+                  description: |-
+                    HermesCron is what the operator last observed of the agent image's
+                    Hermes cron (spec.schedules.hermesCron, #5625).
+                  properties:
+                    lastImage:
+                      description: |-
+                        LastImage is the platform agent image the operator last rendered for
+                        this agent while that image carried Hermes cron. The release that removes Hermes cron holds the agent on it
+                        while jobs still run there.
+                      type: string
+                    offSinceGeneration:
+                      description: |-
+                        OffSinceGeneration is the generation at which spec.schedules.hermesCron
+                        Disabled took effect, cleared when it is Enabled or removed.
+                      format: int64
+                      type: integer
+                    yielded:
+                      description:
+                        Yielded is how many Hermes cron jobs yield to a built-in
+                        AgentSchedule.
+                      format: int32
+                      type: integer
+                  type: object
                 inference:
                   description: |-
                     Inference reports the Platform Agent's default model, as the install's LiteLLM

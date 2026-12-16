@@ -52,9 +52,10 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 # main for thirteen hours and nothing paged (gke-labs/kube-agents#1223).
 # `A2A Module Tests` joined when its job became a required context on
 # 2026-10-13, and `k8s-api-proxy Tests` on 2026-10-28; both filter on push as
-# `Operator Tests` does. `Conformance` joined on 2026-12-08, ahead of its
-# `Security invariants` job becoming a required context, after that job went
-# red on main with no issue filed (gke-labs/kube-agents#8676).
+# `Operator Tests` does. `Conformance` joined on 2026-12-08, after its
+# `Security invariants` job went red on main with no issue filed
+# (gke-labs/kube-agents#8676); that job became a required context on
+# 2026-12-15.
 BROKEN_MAIN_NOTIFIER = "main-broken-notify.yml"
 BROKEN_MAIN_WATCHED_WORKFLOWS = (
     "A2A Module Tests",

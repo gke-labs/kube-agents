@@ -199,6 +199,53 @@ func (g *Gateway) tierFor(authors []TaskRequester, unknown bool) (capability.Tie
 	return tier, nil
 }
 
+// sessionPodTierFits reports whether a person's own turn by requester may
+// reuse the conversation's live pod, as far as tiers go: with the
+// tier-identity switch on, only when the incarnation is stamped with
+// exactly the tier the turn would run at (SessionRecord.SessionTier). A pod
+// keeps its working state from one turn to the next, so after a demotion
+// it holds a higher tier's state, and after a promotion a lower tier's
+// leftovers would run under the higher one; an unstamped incarnation's
+// tier isn't known. Either way the turn starts a fresh pod. A turn that
+// carries no session turn credential is handed no tier-scoped access, so
+// it has no tier to match: it stands as sessionTierUncredentialed, so it
+// doesn't run on a pod a tier's turns left state on, and a tier's turn
+// doesn't run on a pod it left state on.
+func (g *Gateway) sessionPodTierFits(rec *SessionRecord, requester TaskRequester) bool {
+	if !g.cfg.TierIdentity {
+		return true
+	}
+	return rec.BusSession != "" && rec.SessionTierFor == rec.BusSession &&
+		rec.SessionTier == g.sessionTurnStamp(requester, g.credentialsSessionTurn(taskStart{Requester: requester}, true))
+}
+
+// sessionTierUncredentialed is the stamp a turn without a session turn
+// credential leaves: not a tier name (tier names are DNS labels), so no
+// tier's turn matches it.
+const sessionTierUncredentialed = "(uncredentialed)" // #nosec G101 -- a pod-reuse stamp value, not a credential
+
+// sessionTurnStamp is what a person's turn by requester stamps: its tier
+// when it is credentialed, sessionTierUncredentialed otherwise.
+func (g *Gateway) sessionTurnStamp(requester TaskRequester, credentialed bool) string {
+	if !credentialed {
+		return sessionTierUncredentialed
+	}
+	return string(g.tierOf(requester))
+}
+
+// stampSessionTier records, for a person's own turn starting on the
+// conversation's own session pod, the tier the pod now holds state from:
+// with the switch on, every person's turn stamps (sessionTurnStamp); with
+// it off, every turn clears the stamp, since turns then share one identity
+// whatever their tier and the pod's state is no longer one tier's.
+func (g *Gateway) stampSessionTier(rec *SessionRecord, requester TaskRequester, credentialed bool) {
+	if !g.cfg.TierIdentity {
+		rec.SessionTier, rec.SessionTierFor = "", ""
+		return
+	}
+	rec.SessionTier, rec.SessionTierFor = g.sessionTurnStamp(requester, credentialed), rec.BusSession
+}
+
 // sessionTierRefusalAhead is sessionTierRefusal for a person's own turn,
 // asked before the route moves, for the pod the turn will run on: the live
 // pod's own authors when it is reused, and, for a fresh pod, every author
