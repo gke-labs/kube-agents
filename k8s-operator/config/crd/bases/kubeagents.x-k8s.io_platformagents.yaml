@@ -8450,9 +8450,11 @@ spec:
                       description: |-
                         Remaining is how many Hermes cron jobs still run on Hermes cron for this
                         agent: the larger of the agent's own count (its running and paused jobs,
-                        a person's included) and the operator's (roster jobs not yielded). Unset
-                        while it can't be told, which the release that removes Hermes cron reads
-                        as not safe to remove.
+                        a person's included) and the operator's (roster jobs not yielded). While
+                        the agent's count isn't read (the switch isn't in effect, or no Ready
+                        pod answers) it is the operator's count, a lower bound; unset when that is
+                        zero too, which the release that removes Hermes cron reads as not safe to
+                        remove.
                       format: int32
                       type: integer
                     yielded:

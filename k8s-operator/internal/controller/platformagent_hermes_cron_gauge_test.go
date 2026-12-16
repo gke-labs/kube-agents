@@ -19,10 +19,14 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +39,8 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -78,7 +84,9 @@ func TestHermesCronMarkedNeedsTheReleaseBeforeToCarryRowAndMarker(t *testing.T) 
 		{"a pinned digest", "sha256:0123abcd", "0.60.0", "0.61.0", false},
 		{"a mirrored tag", "mirror-2026-12-16", "0.60.0", "0.61.0", false},
 		{"two fields", "0.70", "0.60.0", "0.61.0", false},
-		{"the first minor", "1.0.0", "0.60.0", "0.61.0", false},
+		{"a new major", "1.0.0", "0.60.0", "0.61.0", true},
+		{"a patch liveSince is not a release a row goes live in", "0.70.0", "0.60.0", "0.69.3", false},
+		{"a patch of this release", "0.70.2", "0.68.0", "0.69.0", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withMarkRelease(t, tc.this, tc.marker, "compliance-audit", tc.liveSince)
@@ -105,7 +113,9 @@ func TestHermesCronLiveRowProblems(t *testing.T) {
 		want                    string
 	}{
 		{"a canary is fine", "", "", canary, ""},
-		{"no marker yet", "", "0.70.0", live, "no release honours the yield mark"},
+		{"no marker yet", "", "0.70.0", live, "honours the yield mark yet"},
+		{"a marker at a new major, a row live before it", "1.0.0", "0.95.0", live, "before 1.0.0 honours the yield mark"},
+		{"a patch liveSince", "0.60.0", "0.69.3", live, "names no release"},
 		{"no liveSince", "0.60.0", "", live, "names no release"},
 		{"live before the marker", "0.70.0", "0.65.0", live, "before 0.70.0 honours the yield mark"},
 		{"live with the marker", "0.70.0", "0.70.0", live, ""},
@@ -327,4 +337,260 @@ func TestHermesCronRemaining(t *testing.T) {
 			t.Errorf("%s: remaining %s, want %s", tc.name, got, tc.want)
 		}
 	}
+}
+
+// The release comes from OPERATOR_IMAGE's tag only when the run claims' check
+// confirms it is the image the operator's own pod runs, and is a strict X.Y.Z.
+func TestHermesCronThisReleaseComesFromTheVerifiedOperatorImage(t *testing.T) {
+	saved := runningOperatorImageRef()
+	t.Cleanup(func() { SetRunningOperatorImage(saved) })
+	for _, tc := range []struct {
+		name, env, running, want string
+	}{
+		{"the chart's tag, running", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0", "0.70.0"},
+		{"a digest beside the tag", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0@sha256:abc", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0@sha256:abc", "0.70.0"},
+		{"a mirrored install, both rewritten", "mirror.example.com/team/kube-agents/k8s-operator:0.70.0", "mirror.example.com/team/kube-agents/k8s-operator:0.70.0", "0.70.0"},
+		{"a custom tag", "ghcr.io/gke-labs/kube-agents/k8s-operator:my-build", "ghcr.io/gke-labs/kube-agents/k8s-operator:my-build", ""},
+		{"latest", "ghcr.io/gke-labs/kube-agents/k8s-operator:latest", "ghcr.io/gke-labs/kube-agents/k8s-operator:latest", ""},
+		{"an env left behind by an image bump", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.69.0", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0", ""},
+		{"the env on the default registry, the pod on a mirror", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0", "mirror.example.com/team/kube-agents/k8s-operator:0.70.0", ""},
+		{"pinned by digest alone", "ghcr.io/gke-labs/kube-agents/k8s-operator@sha256:abc", "ghcr.io/gke-labs/kube-agents/k8s-operator@sha256:abc", ""},
+		{"the pod's image unread", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0", "", ""},
+		{"unset", "", "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(operatorImageEnvVar, tc.env)
+			SetRunningOperatorImage(tc.running)
+			got := hermesCronThisRelease()
+			if _, _, _, ok := hermesCronRelease(got); got != tc.want || (got != "" && !ok) {
+				t.Fatalf("this release %q, want %q", got, tc.want)
+			}
+		})
+	}
+	// End to end from the real source: the chart's tag marks a row live in the
+	// release before; a custom tag marks nothing.
+	savedMarker, savedGate := hermesCronMarkerSince, hermesCronGates["compliance-audit"]
+	t.Cleanup(func() { hermesCronMarkerSince, hermesCronGates["compliance-audit"] = savedMarker, savedGate })
+	hermesCronMarkerSince = "0.68.0"
+	hermesCronGates["compliance-audit"] = hermesCronGate{replaced: true, liveSince: "0.69.0"}
+	image := "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0"
+	t.Setenv(operatorImageEnvVar, image)
+	SetRunningOperatorImage(image)
+	if got := hermesCronMarked([]string{"compliance-audit"}); !slices.Equal(got, []string{"compliance-audit"}) {
+		t.Fatalf("from the verified 0.70.0 image: marked %v", got)
+	}
+	custom := "ghcr.io/gke-labs/kube-agents/k8s-operator:my-build"
+	t.Setenv(operatorImageEnvVar, custom)
+	SetRunningOperatorImage(custom)
+	if got := hermesCronMarked([]string{"compliance-audit"}); len(got) != 0 {
+		t.Fatalf("from a custom tag: marked %v", got)
+	}
+}
+
+// The scrape follows no redirect: a 302 from the agent's listener to anywhere
+// else reads as missing, and the target is never fetched.
+func TestScrapeHermesCronGaugeFollowsNoRedirect(t *testing.T) {
+	elsewhere := 0
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		elsewhere++
+		_, _ = w.Write([]byte(gaugeExposition))
+	}))
+	t.Cleanup(target.Close)
+	agentSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/metrics", http.StatusFound)
+	}))
+	t.Cleanup(agentSrv.Close)
+	host, portText, _ := net.SplitHostPort(strings.TrimPrefix(agentSrv.URL, "http://"))
+	port, _ := strconv.Atoi(portText)
+	agent := hermesCronAgent(hermesCronOff, 3)
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: agent.Namespace, Labels: gatewayPodSelector(agent)},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: platformAgentContainerName,
+			Ports: []corev1.ContainerPort{{Name: chatMetricsPortName, ContainerPort: int32(port)}}}}}, // #nosec G115 -- a test server's port
+		Status: corev1.PodStatus{PodIP: host, ContainerStatuses: []corev1.ContainerStatus{{Name: platformAgentContainerName, Ready: true}}},
+	}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(p).Build()
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	if got, why := r.scrapeHermesCronGauge(context.Background(), agent); got != nil || elsewhere != 0 || !strings.Contains(why, "status 302") {
+		t.Fatalf("gauge %+v (%s), target fetched %d times; want missing and no fetch", got, why, elsewhere)
+	}
+}
+
+func TestParseHermesCronGaugeSkipsLongLinesAndClamps(t *testing.T) {
+	body := "other_family{x=\"" + strings.Repeat("a", 200<<10) + "\"} 1\n" +
+		"kubeagents_hermes_cron_jobs{state=\"running\"} 99999999999999999999\n" +
+		"kubeagents_hermes_cron_jobs{state=\"paused\"} 9223372036854775807\n" +
+		"kubeagents_hermes_cron_jobs{state=\"yielded\"} 0\n" +
+		"kubeagents_hermes_cron_jobs{state=\"yield_unreadable\"} 0"
+	got, err := parseHermesCronGauge(strings.NewReader(body))
+	if err != nil || !got.Counted || got.Running != math.MaxInt32 || got.Paused != math.MaxInt32 {
+		t.Fatalf("gauge %+v, %v", got, err)
+	}
+	if n := hermesCronRemaining([]string{"compliance-audit"}, got); n == nil || *n != math.MaxInt32 {
+		t.Fatalf("remaining %v, want clamped to MaxInt32, never wrapped", n)
+	}
+}
+
+func TestHermesCronGaugeCacheIsKeyedByUIDAndForgotten(t *testing.T) {
+	reads := 0
+	r := &PlatformAgentReconciler{HermesCronGauge: func(context.Context, *agentv1alpha1.PlatformAgent) (*hermesCronGauge, string) {
+		reads++
+		return &hermesCronGauge{Counted: true, Running: int64(reads)}, ""
+	}}
+	agent := hermesCronAgent(hermesCronOff, 3)
+	r.hermesCronGaugeOf(context.Background(), agent)
+	r.hermesCronGaugeOf(context.Background(), agent)
+	again := agent.DeepCopy()
+	again.UID = "recreated"
+	if g, _ := r.hermesCronGaugeOf(context.Background(), again); reads != 2 || g.Running != 2 {
+		t.Fatalf("a CR made again under the same name read the cached count (reads %d)", reads)
+	}
+	r.forgetHermesCronGauge(agent)
+	if _, ok := r.hermesCronGauges[hermesCronGaugeKey(agent)]; ok {
+		t.Fatal("the deleted CR's reading was kept")
+	}
+}
+
+// crdWithoutHermesCronRemainingDir is the CRD directory with only
+// status.hermesCron.remaining removed: the CRD #9843's release ships.
+func crdWithoutHermesCronRemainingDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	files, err := os.ReadDir(envtestCRDDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		raw, err := os.ReadFile(filepath.Join(envtestCRDDir, file.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if file.Name() == platformAgentCRDFile {
+			doc := parseCRD(t, raw)
+			for _, version := range doc["spec"].(map[string]any)["versions"].([]any) {
+				status := version.(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["properties"].(map[string]any)["status"].(map[string]any)["properties"].(map[string]any)
+				block := status["hermesCron"].(map[string]any)["properties"].(map[string]any)
+				if _, ok := block["remaining"]; !ok {
+					t.Fatal("this release's CRD has no status.hermesCron.remaining; the fixture would not be a skew")
+				}
+				delete(block, "remaining")
+			}
+			if raw, err = yaml.Marshal(doc); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, file.Name()), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// Against #9843's CRD, which stores status.hermesCron but not remaining, the
+// rest of the block is still written: remaining alone is left out after the
+// first echo, and a changed lastImage goes through.
+func TestACRDWithoutRemainingStillGetsTheRestOfTheBlockEnvtest(t *testing.T) {
+	cfg, scheme := startEnvtestConfigWithCRDs(t, crdWithoutHermesCronRemainingDir(t))
+	cl, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	agent := hermesCronAgent("", 0)
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{ClusterName: "c", Location: "l", ProjectID: "p"}
+	mustCreate(ctx, t, cl, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: agent.Namespace}})
+	agent.UID = ""
+	mustCreate(ctx, t, cl, agent)
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return nil }}
+	pass := func(image string) *agentv1alpha1.PlatformAgent {
+		t.Helper()
+		got := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), got); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.reconcileHermesCron(ctx, got, image); err != nil {
+			t.Fatal(err)
+		}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	first := pass("img:1")
+	if first.Status.HermesCron == nil || first.Status.HermesCron.LastImage != "img:1" || first.Status.HermesCron.Remaining != nil {
+		t.Fatalf("first pass stored %+v; want lastImage kept and remaining pruned", first.Status.HermesCron)
+	}
+	if !r.hermesCronRemainingPruned(first) || r.hermesCronPruned(first) {
+		t.Fatal("the echo should record remaining as pruned, not the whole block")
+	}
+	if second := pass("img:2"); second.Status.HermesCron == nil || second.Status.HermesCron.LastImage != "img:2" {
+		t.Fatalf("second pass stored %+v; lastImage stalled behind the pruned remaining", second.Status.HermesCron)
+	}
+}
+
+// Two faults at once (the agent can't read its list, and the list can't be
+// written) settle on YieldNotApplied, and its Warning fires once, not a pass.
+func TestTwoHermesCronFaultsWarnOnce(t *testing.T) {
+	ctx := context.Background()
+	savedRoster, savedMig := hermesCronRoster, hermesCronMigrationInRelease
+	t.Cleanup(func() { hermesCronRoster, hermesCronMigrationInRelease = savedRoster, savedMig })
+	hermesCronRoster, hermesCronMigrationInRelease = []string{"compliance-audit"}, true
+	runClaimsTestEnv(t, runClaimsTestOperator)
+	agent := hermesCronAgent(hermesCronOff, 0)
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{RunClaims: ptr.To(true)}}
+	scheme := setupScheme()
+	failWrites := false
+	cl := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(ownedBuiltin(agent, "compliance-audit", "fleet-audit", false), agent).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(withFailingConfigMapPatch(fakeServerSideApplyInterceptors(), &failWrites)).Build()
+	rec := record.NewFakeRecorder(16)
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: rec,
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule {
+			return []builtinSchedule{liveRow("compliance-audit")}
+		},
+		HermesCronGauge: func(context.Context, *agentv1alpha1.PlatformAgent) (*hermesCronGauge, string) {
+			return &hermesCronGauge{Counted: true, YieldUnreadable: true}, ""
+		}}
+	pass := func() *agentv1alpha1.PlatformAgent {
+		t.Helper()
+		got := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), got); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.reconcileHermesCron(ctx, got, "img:1"); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	pass() // takes effect (YieldUnreadable, warned)
+	drainEvents(rec)
+	failWrites = true
+	for i := 0; i < 3; i++ {
+		got := pass()
+		if c := apimeta.FindStatusCondition(got.Status.Conditions, hermesCronConditionType); c == nil || c.Reason != reasonHermesCronYieldNotApplied {
+			t.Fatalf("pass %d: condition %+v, want YieldNotApplied", i, c)
+		}
+	}
+	events := drainEvents(rec)
+	if len(events) != 1 || !strings.Contains(events[0], reasonHermesCronYieldNotApplied) {
+		t.Fatalf("events over three passes with both faults: %q, want one YieldNotApplied", events)
+	}
+}
+
+// withFailingConfigMapPatch wraps funcs so a ConfigMap patch fails while *fail.
+func withFailingConfigMapPatch(funcs interceptor.Funcs, fail *bool) interceptor.Funcs {
+	inner := funcs.Patch
+	funcs.Patch = func(ctx context.Context, c client.WithWatch, o client.Object, p client.Patch, opts ...client.PatchOption) error {
+		if _, ok := o.(*corev1.ConfigMap); ok && *fail {
+			return errors.New("injected: the API server refused the patch")
+		}
+		if inner != nil {
+			return inner(ctx, c, o, p, opts...)
+		}
+		return c.Patch(ctx, o, p, opts...)
+	}
+	return funcs
 }

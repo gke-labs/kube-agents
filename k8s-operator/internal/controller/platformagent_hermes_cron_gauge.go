@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -41,8 +42,6 @@ const (
 	hermesCronGaugeMetric = "kubeagents_hermes_cron_jobs"
 	// hermesCronGaugeMaxAge is how long one reading stands for a CR.
 	hermesCronGaugeMaxAge = time.Minute
-	// hermesCronGaugeTimeout bounds one scrape.
-	hermesCronGaugeTimeout = 5 * time.Second
 	// hermesCronGaugeMaxBytes bounds the body read.
 	hermesCronGaugeMaxBytes = 8 << 20
 )
@@ -72,7 +71,7 @@ type hermesCronGaugeReading struct {
 // hermesCronGaugeOf is the agent's gauge, from a reading younger than
 // hermesCronGaugeMaxAge when there is one.
 func (r *PlatformAgentReconciler) hermesCronGaugeOf(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*hermesCronGauge, string) {
-	key := agent.Namespace + "/" + agent.Name
+	key := hermesCronGaugeKey(agent)
 	r.hermesCronGaugesMu.Lock()
 	if prev, ok := r.hermesCronGauges[key]; ok && time.Since(prev.at) < hermesCronGaugeMaxAge {
 		r.hermesCronGaugesMu.Unlock()
@@ -93,6 +92,22 @@ func (r *PlatformAgentReconciler) hermesCronGaugeOf(ctx context.Context, agent *
 	return gauge, why
 }
 
+// hermesCronGaugeKey keys the cache by UID, so a CR deleted and made again
+// within hermesCronGaugeMaxAge doesn't read the old pod's count.
+func hermesCronGaugeKey(agent *agentv1alpha1.PlatformAgent) string {
+	if agent.UID != "" {
+		return string(agent.UID)
+	}
+	return agent.Namespace + "/" + agent.Name
+}
+
+// forgetHermesCronGauge drops a deleted CR's reading (forgetUsageStatus).
+func (r *PlatformAgentReconciler) forgetHermesCronGauge(agent *agentv1alpha1.PlatformAgent) {
+	r.hermesCronGaugesMu.Lock()
+	defer r.hermesCronGaugesMu.Unlock()
+	delete(r.hermesCronGauges, hermesCronGaugeKey(agent))
+}
+
 // scrapeHermesCronGauge reads the gauge from the gateway pod that runs the
 // agent: Ready, on its pod IP, the platform agent container's chat metrics
 // port, and at more than one replica the leader, as the usage poller picks it.
@@ -103,7 +118,10 @@ func (r *PlatformAgentReconciler) scrapeHermesCronGauge(ctx context.Context, age
 		return nil, "the gateway pods can't be listed: " + err.Error()
 	}
 	replicas := usagePollGatewayReplicas(agent.Spec.Deployment)
-	httpClient := &http.Client{Timeout: hermesCronGaugeTimeout}
+	// The usage poller's client for the same port: no proxy, no redirect, a
+	// header bound and no keep-alive, so the agent's listener can't send the
+	// operator's GET, made from the operator's network position, anywhere else.
+	httpClient := newPodUsageSource().client
 	var why []string
 	for i := range pods.Items {
 		pod := &pods.Items[i]
@@ -149,26 +167,48 @@ func readHermesCronGauge(ctx context.Context, httpClient *http.Client, url strin
 // parseHermesCronGauge reads the gauge's samples from an exposition. A body
 // without the family is an image that doesn't serve it: an error, so missing.
 func parseHermesCronGauge(body io.Reader) (*hermesCronGauge, error) {
-	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 64<<10), 1<<20)
+	reader := bufio.NewReaderSize(body, 64<<10)
 	seen := map[string]int64{}
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	for {
+		raw, err := reader.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			// A line longer than the buffer is another family's (the gauge's
+			// are short): skip the rest of it rather than fail the read.
+			for err == bufio.ErrBufferFull {
+				_, err = reader.ReadSlice('\n')
+			}
+			if err != nil && err != io.EOF {
+				return nil, fmt.Errorf("the exposition can't be read")
+			}
+			if err == io.EOF {
+				break
+			}
+			continue
+		}
+		if err != nil && err != io.EOF {
+			return nil, fmt.Errorf("the exposition can't be read")
+		}
+		line := strings.TrimSpace(string(raw))
 		if !strings.HasPrefix(line, hermesCronGaugeMetric+"{") {
+			if err == io.EOF {
+				break
+			}
 			continue
 		}
 		m := hermesCronGaugeLine.FindStringSubmatch(line)
 		if m == nil {
 			return nil, fmt.Errorf("a %s sample isn't one this operator reads", hermesCronGaugeMetric)
 		}
-		value, err := strconv.ParseInt(m[2], 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("a %s sample is out of range", hermesCronGaugeMetric)
+		value, perr := strconv.ParseInt(m[2], 10, 64)
+		if perr != nil || value > math.MaxInt32 {
+			// Clamped: a count past int32 is no count a roster has, and the
+			// sum of two must not wrap.
+			value = math.MaxInt32
 		}
 		seen[m[1]] = value
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("the exposition can't be read")
+		if err == io.EOF {
+			break
+		}
 	}
 	unreadable, served := seen["yield_unreadable"]
 	if !served {

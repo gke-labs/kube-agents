@@ -85,6 +85,64 @@ func runningOperatorImageRef() string {
 	return ""
 }
 
+// operatorImageCheck is what checkOperatorImage found.
+type operatorImageCheck int
+
+const (
+	// operatorImageVerified: OPERATOR_IMAGE is tagged and is the image the
+	// operator's own pod runs.
+	operatorImageVerified operatorImageCheck = iota
+	operatorImageUnset
+	operatorImageDigestOnly
+	operatorImageRunningUnknown
+	operatorImageRunningDigestOnly
+	operatorImageMismatch
+)
+
+// checkOperatorImage is the one check that OPERATOR_IMAGE names the release
+// the operator runs: tagged, and equal to its own pod's image under
+// deriveImageFromOperator's normalization (registry prefix and tag, so a
+// mirrored install, whose chart rewrites both the same way, still matches).
+// The run claims' version guard and the Hermes cron yield mark both read it,
+// so they can't disagree about what release this is.
+func checkOperatorImage() (opImg, running string, check operatorImageCheck) {
+	opImg = os.Getenv(operatorImageEnvVar)
+	switch {
+	case opImg == "":
+		return opImg, "", operatorImageUnset
+	case !imageRefHasTag(opImg):
+		return opImg, "", operatorImageDigestOnly
+	}
+	running = runningOperatorImageRef()
+	switch {
+	case running == "":
+		return opImg, running, operatorImageRunningUnknown
+	// A running image pinned by digest alone names no release, and the
+	// derivation would read it as :latest, which an OPERATOR_IMAGE of
+	// :latest would then equal.
+	case !imageRefHasTag(running):
+		return opImg, running, operatorImageRunningDigestOnly
+	case deriveImageFromOperator(opImg, a2aKVCompactOperatorRepository) != deriveImageFromOperator(running, a2aKVCompactOperatorRepository):
+		return opImg, running, operatorImageMismatch
+	}
+	return opImg, running, operatorImageVerified
+}
+
+// imageRefTag is a reference's tag ("" when it has none), its digest aside.
+func imageRefTag(ref string) string {
+	last := ref
+	if i := strings.LastIndex(last, "/"); i >= 0 {
+		last = last[i+1:]
+	}
+	if i := strings.Index(last, "@"); i >= 0 {
+		last = last[:i]
+	}
+	if i := strings.Index(last, ":"); i >= 0 {
+		return last[i+1:]
+	}
+	return ""
+}
+
 // runClaimsVerdict is the switch's state for one PlatformAgent: on is
 // whether the gateway mints; reason and message are the condition's, empty
 // while the field is off.
@@ -153,8 +211,9 @@ func runClaimsDecide(agent *agentv1alpha1.PlatformAgent) runClaimsVerdict {
 			"the gateway and broker images allow run claims; the gateway renders A2A_MINT_RUN_CLAIMS; the gateway image %s and broker image %s are listed in %s",
 			gateway, broker, runClaimsImagesVerifiedAnnotation)}
 	}
-	opImg := os.Getenv(operatorImageEnvVar)
-	if opImg == "" || !imageRefHasTag(opImg) {
+	opImg, running, check := checkOperatorImage()
+	switch check {
+	case operatorImageUnset, operatorImageDigestOnly:
 		why := "OPERATOR_IMAGE is unset"
 		if opImg != "" {
 			why = fmt.Sprintf("OPERATOR_IMAGE %s is pinned by digest alone", opImg)
@@ -162,27 +221,18 @@ func runClaimsDecide(agent *agentv1alpha1.PlatformAgent) runClaimsVerdict {
 		return runClaimsVerdict{requested: true, reason: runClaimsReasonVersionUnknown, message: fmt.Sprintf(
 			"spec.harness.tuning.runClaims is refused: %s, so the operator can't tell the release of the gateway image %s or the broker image %s; set OPERATOR_IMAGE to a tagged reference, or %s",
 			why, gateway, broker, runClaimsAnnotationFix(gateway, broker))}
-	}
 	// OPERATOR_IMAGE must be the image the operator runs: an env var left
 	// behind by an image bump (a kustomize images: edit, a chart
 	// operator.extraEnv) would derive an older release's gateway and broker.
-	// Equal under deriveImageFromOperator's own normalization (registry
-	// prefix and tag) is equal enough, since that is all the derivation reads.
-	running := runningOperatorImageRef()
-	if running == "" {
+	case operatorImageRunningUnknown:
 		return runClaimsVerdict{requested: true, reason: runClaimsReasonVersionUnknown, message: fmt.Sprintf(
 			"spec.harness.tuning.runClaims is refused: the operator couldn't read the image its own pod runs, so it can't confirm that OPERATOR_IMAGE %s is that image and the gateway image %s and broker image %s are its release; check that the operator may get its own pod, or %s",
 			opImg, gateway, broker, runClaimsAnnotationFix(gateway, broker))}
-	}
-	// A running image pinned by digest alone names no release, and the
-	// derivation would read it as :latest, which an OPERATOR_IMAGE of
-	// :latest would then equal.
-	if !imageRefHasTag(running) {
+	case operatorImageRunningDigestOnly:
 		return runClaimsVerdict{requested: true, reason: runClaimsReasonVersionUnknown, message: fmt.Sprintf(
 			"spec.harness.tuning.runClaims is refused: the operator runs %s, pinned by digest alone, which names no release, so the gateway image %s and broker image %s can't be confirmed as its release; run the operator from a tagged image (a digest beside the tag is fine), or %s",
 			running, gateway, broker, runClaimsAnnotationFix(gateway, broker))}
-	}
-	if deriveImageFromOperator(opImg, a2aKVCompactOperatorRepository) != deriveImageFromOperator(running, a2aKVCompactOperatorRepository) {
+	case operatorImageMismatch:
 		return runClaimsVerdict{requested: true, reason: runClaimsReasonVersionUnknown, message: fmt.Sprintf(
 			"spec.harness.tuning.runClaims is refused: OPERATOR_IMAGE is %s but the operator runs %s, so the gateway image %s and broker image %s derived from it may be another release; make OPERATOR_IMAGE match the operator's image, or drop it, or %s",
 			opImg, running, gateway, broker, runClaimsAnnotationFix(gateway, broker))}
