@@ -6,7 +6,8 @@ sidebar:
 ---
 
 A Preview feature is one you can try before it is finished. It is off unless your install turns it
-on, and its settings change nothing until you do.
+on, and leaving its settings out changes nothing. Its page says when setting one at all, even to its
+off value, already changes the install.
 
 While it is a Preview, its settings and behaviour can change in any release, and it can be removed.
 A release that changes one says so in a row of the [upgrade table](/kube-agents/install/upgrade/)
@@ -23,7 +24,7 @@ This feature is off unless you turn it on, and it can change or be removed in an
 [Preview features](/kube-agents/reference/preview-features/).
 :::
 
-A passing mention of a Preview switch on another page links the word "preview" to this page.
+A passing mention on another page that calls a feature preview links that word to this page.
 
 ## Preview today
 

@@ -108,7 +108,7 @@ term for readers and lists each one; a new Preview adds its row there in the sam
 about one sets `sidebar.badge` to `{ text: Preview, variant: caution }` in its frontmatter (or `badge`
 on its entry in `astro.config.mjs` when the sidebar lists it by hand). A section about one ends its
 heading with "(preview)" and opens with the `:::caution[Preview]` note that page shows, word for
-word. A passing mention links "preview" to the page. An upgrade-table row that changes a Preview
+word. A passing mention that calls a feature preview links that word to the page. An upgrade-table row that changes a Preview
 ends its title with "(preview)". Graduating one removes all four marks in one change.
 
 ## Write it straight
