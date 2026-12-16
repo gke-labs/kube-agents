@@ -26,7 +26,12 @@ WHAT IT CHECKS, for a CREATE or UPDATE of an AgentProfile named `helpers` by any
      defaults, through global.imageRegistry, as kube-agents.profileImage renders them),
      followed by a tag, a sha256 digest, or both. Any tag or digest passes, so an upgrade or a
      rollback that moves only the tag or the digest is admitted.
-Another profile, and another script entry name, pass.
+Another profile, and another script entry name, pass. So does a `helpers` profile in another
+namespace: the broker serves the routes only to this release's own profiles (the operator binds
+profiles in its own namespace), and a second release, which sets admissionPolicy.enabled=false,
+ships neither this policy nor the routes. And so does an UPDATE that leaves spec as it was on an
+object being deleted: the operator's finalizer removal must not be refused for a profile that
+does not match, which nothing can run once it is deleted.
 
 helpers_script_paths_policy_envtest_test.go runs rendered copies of this template
 (testdata/helpers-script-paths-policy-*.yaml) in a real API server, and
@@ -59,6 +64,12 @@ spec:
   matchConditions:
     - name: is-the-helpers-profile
       expression: "object.metadata.name == 'helpers'"
+    - name: is-this-releases-namespace
+      expression: {{ printf "object.metadata.namespace == '%s'" .Release.Namespace | quote }}
+    - name: is-not-a-finalizer-removal
+      expression: >-
+        request.operation != 'UPDATE' || !has(object.metadata.deletionTimestamp) ||
+        has(object.spec) != has(oldObject.spec) || (has(object.spec) && object.spec != oldObject.spec)
   variables:
     - name: pinned
       expression: >-

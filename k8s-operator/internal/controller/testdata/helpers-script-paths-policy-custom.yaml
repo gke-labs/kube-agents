@@ -17,6 +17,12 @@ spec:
   matchConditions:
     - name: is-the-helpers-profile
       expression: "object.metadata.name == 'helpers'"
+    - name: is-this-releases-namespace
+      expression: "object.metadata.namespace == 'kubeagents-system'"
+    - name: is-not-a-finalizer-removal
+      expression: >-
+        request.operation != 'UPDATE' || !has(object.metadata.deletionTimestamp) ||
+        has(object.spec) != has(oldObject.spec) || (has(object.spec) && object.spec != oldObject.spec)
   variables:
     - name: pinned
       expression: >-

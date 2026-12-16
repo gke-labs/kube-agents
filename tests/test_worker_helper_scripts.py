@@ -57,7 +57,11 @@ SOURCE_SHEBANG = "#!/usr/bin/env python3"
 # /usr/bin/python3 or another python3 there. Linux reads at most 255 bytes of
 # a "#!" line.
 HOST_SHEBANG = f"#!{sys.executable} -sE"
-HOST_SHEBANG_FITS = Path(sys.executable).is_absolute() and " " not in sys.executable and len(HOST_SHEBANG) < 255
+HOST_SHEBANG_FITS = (
+    Path(sys.executable).is_absolute()
+    and not any(c in sys.executable for c in " \t\n")
+    and len(os.fsencode(HOST_SHEBANG)) < 255
+)
 # in_operator_pod() keys on the real /etc/gitops, and a script run there reads
 # that mount, not the GITOPS_STATE_PATH the run below sets.
 ON_AN_OPERATOR_POD = Path("/etc/gitops").is_dir()
@@ -278,10 +282,17 @@ class WorkerHelperScriptsTest(unittest.TestCase):
             reads = [path for method, path, _ in broker.seen if path.startswith("/v1/helpers/")]
             self.assertEqual(3, len(reads), broker.seen)
             self.assertTrue(all(sent for method, path, sent in broker.seen if path.startswith("/v1/helpers/")))
-            # The same task again: its state record is written already with
-            # other bytes, so it says nothing.
+            # The same task again, after an earlier attempt claimed its state
+            # record with other bytes and died before publishing latest: it
+            # starts from no state, finds the drift, is refused the claim
+            # (409) and says nothing.
+            broker.latest = None
+            broker.ring.clear()
+            broker.records["state-task-1"] = b'{"run_id":"task-1","version":1}\n'
             again = subprocess.run([str(d / "sa_role_watch.py")], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual((0, "[SILENT]\n"), (again.returncode, again.stdout), again.stderr)
+            self.assertIsNone(broker.latest)
+            self.assertEqual({}, broker.ring)
         parsed = {urllib.parse.urlsplit(path).path for _, path, _ in broker.seen}
         self.assertNotIn("/v1/exec", parsed)
 

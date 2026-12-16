@@ -29,6 +29,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -297,4 +298,87 @@ func helpersPolicyCases(t *testing.T, file string) {
 	other.Spec.ScriptsOnly = false
 	other.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "py", Image: "registry.example/tools:1"}}
 	allowed(admin.Update(ctx, &other), "another profile's update")
+}
+
+// TestTheHelpersPolicyHoldsOnlyThisReleasesLiveProfile runs the default
+// rendered policy against a helpers profile that was there before it and does
+// not match its pins, as one edited outside helm, or left behind when an
+// upgrade turned the profile off and moved the images in the same step. While
+// the profile lives, any change to it is refused, its metadata included. Once
+// it is being deleted, removing the operator's finalizer with spec unchanged
+// passes, so the delete completes, and a spec change is still refused. A
+// helpers profile in another namespace is another release's and passes.
+func TestTheHelpersPolicyHoldsOnlyThisReleasesLiveProfile(t *testing.T) {
+	file := helpersScriptPathsPolicyFiles[0]
+	_, personaRepo := helpersPolicyRepositories(t, file)
+	cfg, scheme := startEnvtestConfig(t)
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: helpersScriptPathsNamespace}})
+	const elsewhere = "registry.example/elsewhere:1"
+	const finalizer = "kubeagents.x-k8s.io/agentprofile-finalizer"
+	stale := pinnedHelpersProfile("helpers", elsewhere, elsewhere, saRoleWatchAt(helpersSaRoleWatchPath))
+	stale.Finalizers = []string{finalizer}
+	mustCreate(ctx, t, admin, stale)
+	applyAdmissionPolicyFile(ctx, t, admin, file)
+
+	key := client.ObjectKey{Namespace: helpersScriptPathsNamespace, Name: "helpers"}
+	patch := func(body string) error {
+		var stored agentv1alpha1.AgentProfile
+		if err := admin.Get(ctx, key, &stored); err != nil {
+			t.Fatal(err)
+		}
+		return admin.Patch(ctx, &stored, client.RawPatch(types.MergePatchType, []byte(body)))
+	}
+	// Enforced once a label on the stale, live profile is refused.
+	deadline := time.Now().Add(helpersScriptPathsActivation)
+	for {
+		err := patch(`{"metadata":{"labels":{"touched":"yes"}}}`)
+		if err != nil && strings.Contains(err.Error(), helpersHarnessImageRefusal) {
+			break
+		}
+		if err == nil {
+			_ = patch(`{"metadata":{"labels":{"touched":null}}}`)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the policy was not enforced within %s (last patch: %v)", helpersScriptPathsActivation, err)
+		}
+		time.Sleep(helpersScriptPathsPoll)
+	}
+
+	if err := admin.Delete(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := patch(`{"spec":{"tools":[{"name":"py","image":"registry.example/tools:1"}]}}`); err == nil || !strings.Contains(err.Error(), helpersToolsRefusal) {
+		t.Errorf("a spec change on the profile being deleted: %v, want the refusal %q", err, helpersToolsRefusal)
+	}
+	if err := patch(`{"metadata":{"finalizers":null}}`); err != nil {
+		t.Fatalf("removing the finalizer from the profile being deleted: %v", err)
+	}
+	gone := time.Now().Add(helpersScriptPathsActivation)
+	for {
+		var stored agentv1alpha1.AgentProfile
+		if err := admin.Get(ctx, key, &stored); apierrors.IsNotFound(err) {
+			break
+		}
+		if time.Now().After(gone) {
+			t.Fatal("the profile was not deleted once its finalizer was removed")
+		}
+		time.Sleep(helpersScriptPathsPoll)
+	}
+
+	const otherNamespace = "kubeagents-second-release"
+	mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: otherNamespace}})
+	second := pinnedHelpersProfile("helpers", elsewhere, elsewhere, saRoleWatchAt("/opt/kube-agents/scripts/fleet-audit/collect.py"))
+	second.Namespace = otherNamespace
+	if err := admin.Create(ctx, second); err != nil {
+		t.Errorf("a helpers profile in another namespace: %v", err)
+	}
+	// The pins still hold in this release's namespace.
+	if err := admin.Create(ctx, pinnedHelpersProfile("helpers", elsewhere, personaRepo+":1", saRoleWatchAt(helpersSaRoleWatchPath))); err == nil || !strings.Contains(err.Error(), helpersHarnessImageRefusal) {
+		t.Errorf("a helpers profile in this namespace with another image: %v, want the refusal %q", err, helpersHarnessImageRefusal)
+	}
 }

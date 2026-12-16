@@ -1714,7 +1714,11 @@ Any tag, digest, or both after the repository passes, so an upgrade or a
 rollback is admitted. The credential broker gives a run of that script reads no
 other task gets, so what runs under the name can't be changed. It checks the
 content, not who writes it, since Helm applies the chart's profiles. Other
-entries and other profiles pass.
+entries and other profiles pass, and so does a `helpers` profile in another
+namespace (the broker serves only its own release's profiles). An update that
+leaves `spec` as it was on a profile being deleted passes too, so the
+operator's finalizer removal completes the delete of a profile that no longer
+matches.
 
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
@@ -1741,6 +1745,8 @@ since it derives the install's name from the requester, but the second release's
 operator does not get `A2A_GATEWAY_POD_POLICY`, so features gated on it stay off
 there. The first release's `kube-agents-operator-rbac` names the first release's
 operator only, so the second release's operator's RBAC writes go unchecked.
+The second release ships no `kube-agents-helpers-script-paths`, so its broker
+does not serve the sa-role-watch routes.
 
 ### Quota preflight
 

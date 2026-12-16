@@ -80,7 +80,8 @@ def in_repository(image: str, repository: str) -> bool:
 
 
 def policy_text(sets: tuple[str, ...]) -> str:
-    args = [HELM, "template", "t", str(REPO_ROOT / CHART), "--show-only", TEMPLATE]
+    # The envtest's namespace (helpersScriptPathsNamespace): the policy matches the release's own.
+    args = [HELM, "template", "t", str(REPO_ROOT / CHART), "--namespace", "kubeagents-system", "--show-only", TEMPLATE]
     for value in (*CHART_SETS, *sets):
         args += ["--set", value]
     out = subprocess.run(args, capture_output=True, text=True, check=True).stdout
@@ -113,7 +114,10 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 self.assertNotIn("tools", spec)
                 self.assertTrue(in_repository(spec["harness"]["image"], worker), spec["harness"]["image"])
                 self.assertTrue(in_repository(spec["persona"]["image"], persona), spec["persona"]["image"])
-                self.assertEqual(["is-the-helpers-profile"], [c["name"] for c in policies[0]["spec"]["matchConditions"]])
+                conditions = {c["name"]: c["expression"] for c in policies[0]["spec"]["matchConditions"]}
+                self.assertEqual(["is-the-helpers-profile", "is-this-releases-namespace", "is-not-a-finalizer-removal"], list(conditions))
+                # The policy matches the namespace the chart's helpers profile is in, and no other.
+                self.assertEqual(f"object.metadata.namespace == '{profile[0]['metadata']['namespace']}'", conditions["is-this-releases-namespace"])
 
     def test_the_policy_is_rendered_with_the_helpers_profile_off(self) -> None:
         # A profile named helpers that someone else writes is held to the

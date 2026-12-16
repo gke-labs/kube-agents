@@ -1094,12 +1094,18 @@ def state_record(run: str, state: dict) -> bytes:
     return data
 
 
-def run_envelope(stream: str, repo: str, run: str, state: dict, lines: list[str], now: datetime) -> bytes:
-    """The run's ring entry and ``latest``: a failed check is a failed run
-    (report_status.FAILED_OUTCOME), anything else a good one. ``finished_at``
-    keeps the microseconds of ``now``, the time the ring entry is named for:
-    a status view reads a ring entry named later than ``finished_at`` as a run
-    whose ``latest`` write did not land."""
+def run_envelope(
+    stream: str, repo: str, run: str, state: dict, lines: list[str], now: datetime, management: str
+) -> bytes:
+    """The run's ring entry and ``latest``. A failed check, or a management
+    project whose policy could not be read, is a failed run
+    (report_status.FAILED_OUTCOME): nothing the run was for was checked. Any
+    other project left unread makes a good run ``partial``, naming it in
+    ``coverage_gaps``, and never ``silent_ok``: chat says an unread project
+    once, so the store is where a later reader sees it still unread.
+    ``finished_at`` keeps the microseconds of ``now``, the time the ring entry
+    is named for: a status view reads a ring entry named later than
+    ``finished_at`` as a run whose ``latest`` write did not land."""
     import report_status
 
     envelope: dict = {
@@ -1107,17 +1113,25 @@ def run_envelope(stream: str, repo: str, run: str, state: dict, lines: list[str]
         "repo": repo,
         "run_id": run,
         "finished_at": now.isoformat(),
-        "silent_ok": not lines,
     }
-    if state.get("check_error"):
+    unread = {str(k): str(v) for k, v in (state.get("project_errors") or {}).items()}
+    failure = state.get("check_error")
+    if not failure and management in unread:
+        failure = f"the management project's policy could not be read: {unread[management]}"
+    if failure:
         envelope[report_status.OUTCOME_KEY] = report_status.FAILED_OUTCOME
-        envelope["failure"] = {"stage": CHECK_STAGE, "detail": str(state["check_error"])}
+        envelope["failure"] = {"stage": CHECK_STAGE, "detail": str(failure)}
+        envelope["silent_ok"] = False
     else:
+        gaps = [f"{project}: {text}" for project, text in sorted(unread.items())]
         envelope[report_status.OUTCOME_KEY] = report_status.OK_OUTCOME
+        envelope["partial"] = bool(gaps)
+        envelope["coverage_gaps"] = gaps
+        envelope["silent_ok"] = not lines and not gaps
     return (json.dumps(envelope, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
-def save_run(store, stream: str, repo: str, run: str, state: dict, lines: list[str]) -> bool:
+def save_run(store, stream: str, repo: str, run: str, state: dict, lines: list[str], management: str) -> bool:
     """Claim the run, then publish it: the state record (written once), the
     ring entry, then ``latest``. False when an earlier attempt of this run
     already wrote a different state record, so this one must say nothing."""
@@ -1130,7 +1144,7 @@ def save_run(store, stream: str, repo: str, run: str, state: dict, lines: list[s
             return False
         raise
     now = utc_now()
-    envelope = run_envelope(stream, repo, run, state, lines, now)
+    envelope = run_envelope(stream, repo, run, state, lines, now, management)
     store.write_run(stream, repo, now.strftime(report_status.RUN_STAMP_FORMAT) + ".json", envelope)
     store.write_latest(stream, repo, envelope)
     return True
@@ -1174,7 +1188,7 @@ def run_script(out=None, err=None) -> int:
     lines = evaluate(state, read=BrokerReads(url), management=management, ns=ns, fleet_scope=False)
     if not dry_run:
         try:
-            claimed = save_run(store, stream, repo, run, state, lines)
+            claimed = save_run(store, stream, repo, run, state, lines, management)
         except Exception as exc:  # noqa: BLE001 - unsaved, so unsaid
             print(f"sa_role_watch: the run state could not be written: {failure_text(exc)}", file=err)
             return 1

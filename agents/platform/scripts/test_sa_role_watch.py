@@ -980,6 +980,36 @@ class ScriptMode(unittest.TestCase):
         self.assertEqual([], self.store.writes)
         self.assertEqual([], self.sandbox.calls)
 
+    def test_an_unread_management_project_is_a_failed_run_every_tick(self):
+        # Chat says the unread project once; the store records every run that
+        # checked nothing as failed, never as a clean or silent one.
+        self.sandbox.policies = {}
+        for task in ("task-1", "task-2"):
+            with self.subTest(task=task):
+                code, _, _ = self.run_once(task)
+                self.assertEqual(0, code)
+                envelope = json.loads(self.store.latest)
+                self.assertEqual("failed", envelope["outcome"])
+                self.assertEqual("check", envelope["failure"]["stage"])
+                self.assertIn("management project", envelope["failure"]["detail"])
+                self.assertFalse(envelope["silent_ok"])
+
+    def test_an_unread_pool_project_makes_the_run_partial(self):
+        self.sandbox.agents = [platform_agent(pool=[(SCOPED, POOL_GSA)])]
+        self.sandbox.policies = {MANAGEMENT: read_only_policy()}
+        for task in ("task-1", "task-2"):
+            with self.subTest(task=task):
+                self.run_once(task)
+                envelope = json.loads(self.store.latest)
+                self.assertEqual("ok", envelope["outcome"])
+                self.assertTrue(envelope["partial"])
+                self.assertEqual([SCOPED], [gap.split(":")[0] for gap in envelope["coverage_gaps"]])
+                self.assertFalse(envelope["silent_ok"])
+        self.sandbox.policies[SCOPED] = {"bindings": []}
+        self.run_once("task-3")
+        envelope = json.loads(self.store.latest)
+        self.assertEqual((False, []), (envelope["partial"], envelope["coverage_gaps"]))
+
     def test_the_next_run_starts_from_the_last_runs_state(self):
         self.sandbox.policies = {MANAGEMENT: DRIFT_POLICY}
         code, out, _ = self.run_once("task-1")
