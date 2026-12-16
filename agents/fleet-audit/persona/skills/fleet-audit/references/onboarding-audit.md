@@ -118,8 +118,8 @@ it: a check added by hand fails the cross-check, and a check the manifest left o
 **Ranking is your judgement, written in each `fill`.** Score each finding on four measures, each a
 lookup, not a guess: **B**, what fails (8 cluster-wide or a project-scoped credential, 5 a whole
 serving workload, 3 degraded capacity, 2 one pod or a batch job, 1 hygiene only); **L**, when it bites
-(10 failing now, 6 on the next rollout, drain or autoscale, 4 a real deadline, 2 an abnormal event, 1
-posture only); **detect** and **recover**, 1 to 3 each (3 silent, or state at risk); and **C**, 1.0
+(10 failing now, 6 on the next rollout, drain or autoscale, 4 a published end-of-support, removal or
+expiry date within 90 days of the run, 2 an abnormal event, 1 posture only); **detect** and **recover**, 1 to 3 each (3 silent, or state at risk); and **C**, 1.0
 measured, 0.9 read from live state, 0.6 inferred. `rationale` names the vector and its product,
 `B × L × (detect + recover) × C`, and `risk` says what that product means for this cluster. The
 severity stays the collector's.
@@ -147,8 +147,9 @@ out of `scope.clusters`, or a `checks_run` entry the manifest did not record at 
   Every fix is a recommendation.
 - **Never read a cluster from this task.** The children read; the parent merges what they returned.
 - **Never paste a credential into evidence.** No token, key, kubeconfig or Secret value in an
-  `evidence.excerpt`. The collector redacts credential shapes before it seals a record; this line is
-  the primary control, and that is the backstop.
+  `evidence.excerpt`. The control is deterministic: the collector redacts credential shapes before it
+  seals a record, and the gateway masks them again in transit. This line is defense in depth, never
+  the boundary.
 - **Never write an unstable `object`.** The id is derived from `check`, `cluster`, `namespace` and
   `object`; a pod name or a date in it reports the same problem as fixed and new again.
 - **Never copy a child's text into a file, and never edit a saved result.** A record a relay changed
