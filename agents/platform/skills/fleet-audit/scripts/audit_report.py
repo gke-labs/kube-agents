@@ -10720,15 +10720,17 @@ def scheduled_noted_baseline(memory: dict | None) -> list[str] | None:
 
 
 def noted_set_changed(noted: set[str], memory: dict | None) -> bool:
-    """Whether this run's set of noted objects is news to the channel.
+    """Whether this run's speak-once set (`speak_once_ids`: noted objects and
+    set-aside keys) is news to the channel.
 
     The channel hears a noted object once: on the run where its note first
     names it, and once more on the run where it clears. Between those runs
     the set is the last scheduled run's set, and the notes alone do not keep
     a scheduled run from `[SILENT]` — a fleet with one long-lived noted VM
     would otherwise wake the channel every morning. The comparison is on the
-    objects' ledger ids (`noted_ids`), never on the note text: a reworded
-    note about the same objects is not a change.
+    objects' ledger ids (`noted_ids`) and the set-aside keys
+    (`set_aside_ids`), never on the note text: a reworded note about the
+    same objects is not a change.
 
     With no record of the last scheduled run's set (None — a lost store, or
     a record from before the key), a run with a noted object speaks, and a
@@ -25946,9 +25948,9 @@ def _finish_without_forge(
     ids_moved = scheduled and (
         scheduled_ids is None or set(stored_ids) != set(scheduled_ids)
     )
-    # The set of noted objects speaks once when it changes, against the last
-    # scheduled run's set (`noted_set_changed`); an unchanged noted object
-    # does not wake the channel.
+    # The speak-once set (noted objects and set-aside keys) speaks once when
+    # it changes, against the last scheduled run's set (`noted_set_changed`);
+    # an unchanged one does not wake the channel.
     noted = noted_ids(manifest)
     speak_once = speak_once_ids(manifest)
     noted_moved = noted_set_changed(speak_once, record)
@@ -26554,9 +26556,9 @@ def _finish_store_ledger(
     # a scheduled run speaks.
     scheduled_memory = memory if memory else ({} if delta_known else None)
     scheduled_ids = scheduled_published_baseline(scheduled_memory)
-    # The set of noted objects speaks once when it changes, against the last
-    # scheduled run's set (`noted_set_changed`); an unchanged noted object
-    # does not wake the channel.
+    # The speak-once set (noted objects and set-aside keys) speaks once when
+    # it changes, against the last scheduled run's set (`noted_set_changed`);
+    # an unchanged one does not wake the channel.
     noted = noted_ids(manifest)
     speak_once = speak_once_ids(manifest)
     noted_moved = noted_set_changed(speak_once, scheduled_memory)
