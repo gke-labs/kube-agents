@@ -36,6 +36,11 @@ func TestTitleTextCommandTextAndAnswerReadTwoMoreSeparatorForms(t *testing.T) {
 			"host: [redacted]]abc12345xAuthorization`:\nmysecretpassphrase was used",
 			"host: [redacted]`: [redacted] was used", "", "",
 		},
+		{
+			"a key at the end of a run after a marker, an arrow, then the value on the same line",
+			"host: [redacted]]abc12345xAuthorization-> mysecretpassphrase was used",
+			"host: [redacted]-> [redacted] was used", "host: [redacted]-> [redacted] was used", "host: [redacted]-> [redacted] was used",
+		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if got := titleText(c.in, &seen); got != c.title {
