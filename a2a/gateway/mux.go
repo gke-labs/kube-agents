@@ -531,13 +531,13 @@ func (m *MultiAdapter) SetFeedbackRecorder(r FeedbackRecorder) {
 
 // PostTurnEnd goes to the backend that owns the conversation, when it ends
 // console turns (ConsoleTurnEnder); any other backend has nothing to end.
-func (m *MultiAdapter) PostTurnEnd(conversation, inReplyTo string) error {
+func (m *MultiAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string) error {
 	a, err := m.pick(conversation)
 	if err != nil {
 		return err
 	}
 	if e, ok := a.(ConsoleTurnEnder); ok {
-		return e.PostTurnEnd(conversation, inReplyTo)
+		return e.PostTurnEnd(conversation, inReplyTo, replySubject)
 	}
 	return nil
 }

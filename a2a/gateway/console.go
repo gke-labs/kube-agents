@@ -892,10 +892,27 @@ func (a *ConsoleAdapter) PostRefusal(conversation, text, replySubject, inReplyTo
 }
 
 // PostTurnEnd publishes the end of inReplyTo's turn (ConsoleTurnEnder): a
-// notice frame with no text, on .out and the conversation's current reply
-// subject, after whatever the turn posted.
-func (a *ConsoleAdapter) PostTurnEnd(conversation, inReplyTo string) error {
-	return a.publishFrame(conversation, ConsoleOutFrame{MessageID: a.mintID(), Kind: consoleFrameKindNotice, InReplyTo: inReplyTo})
+// notice frame with no text, after whatever the turn posted, on .out and on
+// that frame's own reply subject, never the conversation's current one, as
+// a refusal's notice is.
+func (a *ConsoleAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string) error {
+	token, ok := consoleConversationToken(conversation)
+	if !ok {
+		return fmt.Errorf("console adapter: malformed conversation id %q", conversation)
+	}
+	data, err := json.Marshal(ConsoleOutFrame{MessageID: a.mintID(), Kind: consoleFrameKindNotice, InReplyTo: inReplyTo})
+	if err != nil {
+		return err
+	}
+	if err := a.nc.Publish(consoleOutSubject(token), data); err != nil {
+		return err
+	}
+	if lib.ValidConsoleTurnReplySubject(replySubject) {
+		if err := a.nc.Publish(replySubject, data); err != nil {
+			a.log.Warn("console turn end to the frame's reply subject failed", "err", err)
+		}
+	}
+	return nil
 }
 
 // Post publishes a new notice frame and returns its id.

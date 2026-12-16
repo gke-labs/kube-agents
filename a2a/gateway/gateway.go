@@ -2009,6 +2009,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			return
 		}
 		g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)
+		markConsoleTurnAdmitted(ctx)
 	}
 	rec.LastActivity = time.Now().UTC()
 	rec.LastUserMessage = rec.LastActivity
@@ -5697,8 +5698,12 @@ func (g *Gateway) consoleOwnerCheck(rec *SessionRecord, msg InboundMessage) (str
 // returns (endConsoleTurn): whether the frame started a chain, whose
 // terminal frame names it, or was refused, whose notice names it.
 type consoleTurnEnd struct {
-	started bool
-	refused bool
+	// admitted is set once the conversation's owner check admits the
+	// frame: only an admitted frame's turn is ended, so a frame that never
+	// reached the check can't end anyone else's turn.
+	admitted bool
+	started  bool
+	refused  bool
 }
 
 type consoleTurnEndKey struct{}
@@ -5712,6 +5717,14 @@ func consoleTurnEndFrom(ctx context.Context) *consoleTurnEnd {
 	return turn
 }
 
+// markConsoleTurnAdmitted records that the conversation's owner check
+// admitted the console frame.
+func markConsoleTurnAdmitted(ctx context.Context) {
+	if turn := consoleTurnEndFrom(ctx); turn != nil {
+		turn.admitted = true
+	}
+}
+
 // markConsoleTurnRefused records that routeTurn refused the console frame,
 // whose refusal notice names it and so ends its turn.
 func markConsoleTurnRefused(ctx context.Context) {
@@ -5723,25 +5736,28 @@ func markConsoleTurnRefused(ctx context.Context) {
 // ConsoleTurnEnder ends a console frame's turn that got no frame of its own
 // to end on (ConsoleAdapter.PostTurnEnd, #9982).
 type ConsoleTurnEnder interface {
-	PostTurnEnd(conversation, inReplyTo string) error
+	PostTurnEnd(conversation, inReplyTo, replySubject string) error
 }
 
 // endConsoleTurn tells a console client its frame's turn is over when
 // routeTurn handled the frame without a chain or a refusal to say so: a
 // stop, a status ask, a command, a steer into the running task, a notice. The
 // frame (kind notice, naming the frame) follows the branch's own notices on
-// the same connection, so a client sees them first. A frame that started a
-// chain ends on its terminal frame; one still in the session cap's line,
-// waiting or as a waiter's follow-up, is handled again when it leaves.
+// the same connection, so a client sees them first. It goes to .out and to
+// the frame's own reply subject, which an admitted turn's notices went to,
+// never to another turn's. Only a frame the owner check admitted is ended.
+// A frame that started a chain ends on its terminal frame; one still in the
+// session cap's line, waiting or as a waiter's follow-up, is handled again
+// when it leaves.
 func (g *Gateway) endConsoleTurn(msg InboundMessage, turn *consoleTurnEnd) {
-	if turn.started || turn.refused || msg.MessageID == "" || g.capLineHolds(msg.Conversation, msg.MessageID) {
+	if !turn.admitted || turn.started || turn.refused || msg.MessageID == "" || g.capLineHolds(msg.Conversation, msg.MessageID) {
 		return
 	}
 	e, ok := g.adapter.(ConsoleTurnEnder)
 	if !ok {
 		return
 	}
-	if err := e.PostTurnEnd(msg.Conversation, msg.MessageID); err != nil {
+	if err := e.PostTurnEnd(msg.Conversation, msg.MessageID, msg.ConsoleReplySubject); err != nil {
 		g.log.Warn("console turn end not published", "conversation", msg.Conversation, "messageId", msg.MessageID, "err", err)
 	}
 }

@@ -104,14 +104,17 @@ func TestAConsoleFrameInTheCapLineIsNotEnded(t *testing.T) {
 	w.followUps = append(w.followUps, InboundMessage{Conversation: key, MessageID: "m-follow"})
 	g.capMu.Unlock()
 	for _, id := range []string{"m-waiting", "m-follow"} {
-		g.endConsoleTurn(InboundMessage{Conversation: key, MessageID: id}, &consoleTurnEnd{})
+		g.endConsoleTurn(InboundMessage{Conversation: key, MessageID: id}, &consoleTurnEnd{admitted: true})
 	}
 	if e := adapter.ends(); len(e) != 0 {
 		t.Fatalf("frames in the cap line were ended: %+v", e)
 	}
-	g.endConsoleTurn(InboundMessage{Conversation: key, MessageID: "m-other"}, &consoleTurnEnd{})
-	g.endConsoleTurn(InboundMessage{Conversation: key, MessageID: "m-started"}, &consoleTurnEnd{started: true})
-	g.endConsoleTurn(InboundMessage{Conversation: key, MessageID: "m-refused"}, &consoleTurnEnd{refused: true})
+	g.endConsoleTurn(InboundMessage{Conversation: key, MessageID: "m-other"}, &consoleTurnEnd{admitted: true})
+	g.endConsoleTurn(InboundMessage{Conversation: key, MessageID: "m-started"}, &consoleTurnEnd{admitted: true, started: true})
+	g.endConsoleTurn(InboundMessage{Conversation: key, MessageID: "m-refused"}, &consoleTurnEnd{admitted: true, refused: true})
+	// A frame the owner check never admitted (it left routeTurn before the
+	// check) ends no turn.
+	g.endConsoleTurn(InboundMessage{Conversation: key, MessageID: "m-unchecked"}, &consoleTurnEnd{})
 	if e := adapter.ends(); len(e) != 1 || e[0].InReplyTo != "m-other" {
 		t.Fatalf("ends = %+v, want m-other's alone", e)
 	}
@@ -132,7 +135,7 @@ func TestConsoleTurnEndAndRefusalFramesOnTheWire(t *testing.T) {
 	if _, err := r.adapter.Post("console:tab-a", "🤷 nothing is running"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.adapter.PostTurnEnd("console:tab-a", "m-stop"); err != nil {
+	if err := r.adapter.PostTurnEnd("console:tab-a", "m-stop", subject); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.adapter.PostRefusal("console:tab-a", "refused", subject, "m-bob"); err != nil {

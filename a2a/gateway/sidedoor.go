@@ -620,9 +620,9 @@ func (s *sideDoorAdapter) SetFeedbackRecorder(r FeedbackRecorder) {
 
 // PostTurnEnd reaches the primary for its own conversations when it ends
 // console turns (ConsoleTurnEnder); a door's conversation has nothing to end.
-func (s *sideDoorAdapter) PostTurnEnd(conversation, inReplyTo string) error {
+func (s *sideDoorAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string) error {
 	if e, ok := s.primary.(ConsoleTurnEnder); ok && s.doorFor(conversation) == nil {
-		return e.PostTurnEnd(conversation, inReplyTo)
+		return e.PostTurnEnd(conversation, inReplyTo, replySubject)
 	}
 	return nil
 }
