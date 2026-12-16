@@ -3,11 +3,15 @@ title: Autonomy pilot runbook
 description: Enable Earned Autonomy and the Autonomy dial for a phased pilot, from practice mode with zero unattended merges to unattended merges in dev and test.
 sidebar:
   order: 11
+  badge: { text: Preview, variant: caution }
 ---
 
-:::note[Preview]
-Earned Autonomy (the Autonomy dial and auto-merge) is a Preview in kube-agents v1.0. It is off by default, and nothing is marked for an unattended merge until you opt in for the install and for each repository. Its switches, rules file format and behaviour may change in a later release. Human-reviewed pull requests stay the default and are not affected.
+:::caution[Preview]
+This feature is off unless you turn it on, and it can change or be removed in any release. See
+[Preview features](/kube-agents/reference/preview-features/).
 :::
+
+Earned Autonomy (the Autonomy dial and auto-merge) is off by default, and nothing is marked for an unattended merge until you opt in for the install and for each repository. Human-reviewed pull requests stay the default and are not affected.
 
 This pilot starts in safe practice mode where nothing merges unattended, and the Slack Autonomy dial pauses new auto-merge grants without redeploying ([details](#pausing-or-turning-it-off-permanently)). If your install does not use Slack, see [Without Slack](#without-slack).
 

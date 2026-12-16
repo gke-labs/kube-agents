@@ -650,9 +650,14 @@ The tab is drawn when you open it and drawn again, for about ten minutes after t
 
 Only a member on the [allowed users](#allowed-users-1) list sees the dashboard; anyone else who opens the tab sees one line saying the fleet is shown only to the people the install lets ask it. With the list left empty, that is every member of the app's own workspace, checked with `users.info`; if that check fails, the tab is left blank rather than refused. A Slack Connect guest the list names as `T…:U…` sees it too, checked the same way. The app needs the Home tab turned on and the `app_home_opened` event in its manifest ([Slack app setup](/kube-agents/install/slack-app/)). Under the dashboard, the Home channel panel names where alerts and reports post and lets an allowed member pick another channel ([Home channel](#home-channel-1)).
 
-:::note[Preview]
-Earned Autonomy (the Autonomy dial and auto-merge) is a Preview in kube-agents v1.0. It is off by default, and nothing is marked for an unattended merge until you opt in for the install and for each repository. Its switches, rules file format and behaviour may change in a later release. Human-reviewed pull requests stay the default and are not affected.
+#### The Autonomy dial (preview)
+
+:::caution[Preview]
+This feature is off unless you turn it on, and it can change or be removed in any release. See
+[Preview features](/kube-agents/reference/preview-features/).
 :::
+
+Earned Autonomy (the Autonomy dial and auto-merge) is off by default, and nothing is marked for an unattended merge until you opt in for the install and for each repository. Human-reviewed pull requests stay the default and are not affected.
 
 With `KUBEAGENTS_DIAL=on` (off by default), the **Autonomy dial** panel sits above the Home channel panel. It shows what the agent may change on its own: Explain (finds and explains, changes nothing), Propose fixes (opens a pull request, your team merges) or Auto-merge proven fixes (your pipeline merges proven fixes).
 
