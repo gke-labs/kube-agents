@@ -339,7 +339,7 @@ const (
 	// a2aConsoleReadSubjects is the gateway's console read route (#9208):
 	// asks the web console publishes and the gateway answers on
 	// a2aConsoleReplySubjects, the reply namespace the ask names.
-	a2aConsoleReadSubjects = "a2a.console.read.>"
+	a2aConsoleReadSubjects  = "a2a.console.read.>"
 	a2aConsoleReplySubjects = "a2a.console.reply.>"
 	// a2aConsoleSubjects covers both: an ask carries a person's login
 	// token, and an answer that person's conversations, so no principal
@@ -648,7 +648,7 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 	// The broker's session-credential revocation process
 	// (credential_proxy_session_revocations.go), unless the broker's
 	// ServiceAccount is another principal's.
-	if id, ok := sessionRevocationsIdentityFor(agent, ns); ok {
+	if id, ok := brokerBusIdentityFor(agent, ns); ok {
 		ids = append(ids, id)
 	}
 	// The operator, when the manager was deployed knowing its own
@@ -780,7 +780,7 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		a2aIncidentSubject,
 		// A session turn's end (a2a/gateway/session_credential.go,
 		// publishSessionTurnEnd): core NATS, outside a2a.*, read by the
-		// broker's revocation process alone (sessionRevocationsIdentity).
+		// broker's revocation process alone (brokerBusIdentity).
 		// The gateway is its one writer, which is what makes an end on it
 		// the gateway's.
 		a2aSessionTurnEndSubject,
@@ -791,7 +791,7 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		a2aSessionTurnCredentialReplyWildcard,
 		// The answer to the broker's schedule tool ask (cron epic #4685,
 		// piece 4): the gateway is the one writer, and the broker identity
-		// the one reader (sessionRevocationsIdentity).
+		// the one reader (brokerBusIdentity).
 		a2aScheduleReplyWildcard,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
@@ -907,7 +907,7 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			a2aSessionTurnCredentialAskWildcard,
 			// The broker's schedule tool asks (cron epic #4685, piece 4),
 			// one subject per calling pod. The broker identity is the one
-			// writer (sessionRevocationsIdentity).
+			// writer (brokerBusIdentity).
 			a2aScheduleAskWildcard,
 			"_INBOX.gateway.>",
 		},

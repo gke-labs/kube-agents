@@ -14,6 +14,7 @@ import (
 // the renewals, because a renewal arrives inside the restart grace. The task
 // finishes normally and was offered once.
 func TestARestartReadoptsALiveTask(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 12*time.Second)
@@ -49,6 +50,7 @@ func TestARestartReadoptsALiveTask(t *testing.T) {
 // hears (under that pod's own key), so the late re-adoption finds the lease
 // live.
 func TestACrashReadoptsALiveTaskAfterAckWait(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 6*time.Second, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 16*time.Second)
@@ -74,6 +76,7 @@ func TestACrashReadoptsALiveTaskAfterAckWait(t *testing.T) {
 // dispatcher fails it lease-expired, but only after the restart grace has
 // passed with no renewal, and never offers it again.
 func TestARestartFailsADeadTaskAfterTheGrace(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -108,6 +111,7 @@ func TestARestartFailsADeadTaskAfterTheGrace(t *testing.T) {
 // A task that never started (no worker was free) is dispatched normally by
 // the next dispatcher.
 func TestARestartDispatchesAnUnstartedTask(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	ti := oneProfile("tse", 2)
@@ -134,6 +138,7 @@ func TestARestartDispatchesAnUnstartedTask(t *testing.T) {
 // the final renewal under that pod's key and settles the task when the
 // submission arrives, with no failure terminal after the worker's.
 func TestAFinishBetweenHoldersIsSettledNotFailed(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 6*time.Second, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 3*time.Second)
@@ -164,6 +169,7 @@ func TestAFinishBetweenHoldersIsSettledNotFailed(t *testing.T) {
 // like any other: a worker still renewing keeps it, and its final renewal
 // settles it with no failure terminal.
 func TestAnUnreadableRecordIsReadoptedWithTheRestartGrace(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -214,6 +220,7 @@ func TestAnUnreadableRecordIsReadoptedWithTheRestartGrace(t *testing.T) {
 // in released for an adoption that has already happened (the hold would
 // wait out the grace and the lease and fail a task that completed).
 func TestAFinalRacingAReadoptionReachesTheHold(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	ti := oneProfile("tse", 2, "tse-0")
 	d, err := New(testConfig(), b.connect("dispatcher"), ti.src, ti.pool, &fakeVerifier{}, quietLog())
@@ -251,6 +258,7 @@ func TestAFinalRacingAReadoptionReachesTheHold(t *testing.T) {
 // and the re-adoption that settles the task counts that state, not
 // unstated: a dispatcher restart does not cost the worker's word.
 func TestAFinalHeardBeforeReadoptionKeepsItsState(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	ti := oneProfile("tse", 2, "tse-0")
 	d, err := New(testConfig(), b.connect("dispatcher"), ti.src, ti.pool, &fakeVerifier{}, quietLog())

@@ -326,6 +326,13 @@ readonly EVAL_AGENT_GEMINI_KEY_SECRET="${EVAL_AGENT_GEMINI_KEY_SECRET:-kube-agen
 readonly MODEL_PROVIDER_GEMINI="gemini"
 readonly MODEL_PROVIDER_OPENAI_COMPATIBLE="openai_compatible"
 readonly MAX_TCP_PORT=65535
+# EVAL_MAX_TOKENS: the output budget the gateway asks the model for on each
+# request that names none, the chart's litellm.maxTokens. The model rotation's job reads it
+# from a rotation.endpoints line (max_tokens=<n>, 1 to 9999999) and checks
+# that this script names the variable before it leases a project. A positive
+# integer of at most this many digits, without leading zeros.
+readonly EVAL_MAX_TOKENS_MAX_DIGITS=7
+readonly EVAL_MAX_TOKENS_FORM="^[1-9][0-9]{0,$((EVAL_MAX_TOKENS_MAX_DIGITS - 1))}\$"
 # Both reach `helm --set` and the chart's schema, which refuses anything but a
 # boolean and a positive integer only at step 5c, after the image build. This
 # check is stricter than Helm: lowercase true/false, at most three digits.
@@ -538,6 +545,9 @@ readonly PLUGIN_IMAGE_STOCKOUT_INVESTIGATOR="gke-stockout-investigator"
 # gate_web_console (defined in 6a, run at the end of 6b) reads its routes and
 # sends a chat turn through it.
 readonly WEB_CONSOLE_IMAGE_NAME="web-console"
+# The GitHub token minter's image name in the lane's registry and in the
+# published set (images.json).
+readonly GITHUB_TOKEN_MINTER_IMAGE_NAME="github-token-minter"
 # The chart names the console's Deployment and Service <release>-web-console
 # (charts/kube-agents/templates/web-console.yaml) and serves it on 8080.
 readonly WEB_CONSOLE_NAME="${HELM_RELEASE_NAME}-web-console"
@@ -1218,6 +1228,13 @@ else
     # (cloudbuild-ci.yaml's web-console step).
     --set-string "webConsole.image.repository=${AR_REPO}/${WEB_CONSOLE_IMAGE_NAME}"
     --set-string "webConsole.image.tag=${TAG}"
+    # The GitHub token minter, from the image step 4 builds beside the others
+    # (cloudbuild-ci.yaml's github-token-minter step). The chart renders it
+    # only when the minter is on. On the release-candidate path it needs no
+    # line: its tag follows the operator image's, then the agent image's,
+    # and its repository is the published one.
+    --set-string "githubMinter.image.repository=${AR_REPO}/${GITHUB_TOKEN_MINTER_IMAGE_NAME}"
+    --set-string "githubMinter.image.tag=${TAG}"
   )
   DEPLOY_SOURCE="PR #${PULL_NUMBER:-local} build (${TAG})"
 fi
@@ -1308,6 +1325,19 @@ case "${EVAL_REASONING_EFFORT}" in
 esac
 echo "Agent model for this install: ${MODEL_PROVIDER}/${MODEL_DEFAULT_NAME}, reasoning effort: ${EVAL_REASONING_EFFORT:-model default}"
 # --- reasoning effort: end
+# --- max tokens: begin
+# Checked here, before the image build, like the effort above; unset or empty leaves
+# the chart's default (no budget). The FATAL line does not quote the value.
+MAX_TOKENS_HELM_ARGS=()
+if [ -n "${EVAL_MAX_TOKENS:-}" ]; then
+  if [[ ! "${EVAL_MAX_TOKENS}" =~ ${EVAL_MAX_TOKENS_FORM} ]]; then
+    echo "FATAL: EVAL_MAX_TOKENS must be a positive integer of at most ${EVAL_MAX_TOKENS_MAX_DIGITS} digits, without leading zeros." >&2
+    exit 1
+  fi
+  MAX_TOKENS_HELM_ARGS=(--set "litellm.maxTokens=${EVAL_MAX_TOKENS}")
+fi
+echo "Agent output budget: ${EVAL_MAX_TOKENS:-chart default}"
+# --- max tokens: end
 # --- openai_compatible endpoint: begin
 OPENAI_COMPATIBLE_HELM_ARGS=()
 if [ "${MODEL_PROVIDER}" = "${MODEL_PROVIDER_OPENAI_COMPATIBLE}" ]; then
@@ -2450,6 +2480,9 @@ else
   # The web console, built on every lane for the same reason: the deploy
   # installs it on every lane, at the reference section 2a gave the chart.
   WEB_CONSOLE_BUILD_SUBSTITUTIONS=",_WEB_CONSOLE_URI=${AR_REPO}/${WEB_CONSOLE_IMAGE_NAME}:${TAG}"
+  # The GitHub token minter, built on every lane: a lane with a GitOps
+  # repository installs it, at the reference section 2a gave the chart.
+  GITHUB_TOKEN_MINTER_BUILD_SUBSTITUTIONS=",_GITHUB_TOKEN_MINTER_URI=${AR_REPO}/${GITHUB_TOKEN_MINTER_IMAGE_NAME}:${TAG}"
   A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_PERSONA_PROJECT_PLANNER_URI=${PERSONA_PROJECT_PLANNER_URI}"
   echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar"
   REPLAY_SHADOW_BUILD_SUBSTITUTIONS=""
@@ -2483,7 +2516,7 @@ else
     CLOUD_BUILD_ID=""
     CLOUD_BUILD_LOG_URL=""
     CLOUD_BUILD_SUBMIT_OUT="$(with_deadline "${BUILD_SUBMIT_TIMEOUT_SECONDS}" gcloud builds submit --async --config="deploy/docker/cloudbuild-ci.yaml" \
-      --substitutions="_PLATFORM_URI=${AR_REPO}/platform-agent:${TAG},_PROXY_URI=${AR_REPO}/credential-proxy:${TAG},_SANDBOX_URI=${AR_REPO}/agent-sandbox:${TAG},_OPERATOR_URI=${AR_REPO}/kube-agents-operator:${TAG},_KUBE_PROXY_URI=${AR_REPO}/kube-proxy:${TAG}${PLUGIN_IMAGE_SUBSTITUTIONS}${WEB_CONSOLE_BUILD_SUBSTITUTIONS},_CACHE_IMAGE=${CACHE_IMAGE},_BUILDCACHE_IMAGE=${BUILDCACHE_IMAGE},_PROXY_BUILDCACHE_IMAGE=${PROXY_BUILDCACHE_IMAGE},_HERMES_AGENT_TAG=${HERMES_AGENT_TAG},_KUBE_AGENTS_VERSION=${TAG},_REQUIRE_CACHE=${REQUIRE_CACHE:-false}${A2A_BUILD_SUBSTITUTIONS}${REPLAY_SHADOW_BUILD_SUBSTITUTIONS}" \
+      --substitutions="_PLATFORM_URI=${AR_REPO}/platform-agent:${TAG},_PROXY_URI=${AR_REPO}/credential-proxy:${TAG},_SANDBOX_URI=${AR_REPO}/agent-sandbox:${TAG},_OPERATOR_URI=${AR_REPO}/kube-agents-operator:${TAG},_KUBE_PROXY_URI=${AR_REPO}/kube-proxy:${TAG}${PLUGIN_IMAGE_SUBSTITUTIONS}${WEB_CONSOLE_BUILD_SUBSTITUTIONS}${GITHUB_TOKEN_MINTER_BUILD_SUBSTITUTIONS},_CACHE_IMAGE=${CACHE_IMAGE},_BUILDCACHE_IMAGE=${BUILDCACHE_IMAGE},_PROXY_BUILDCACHE_IMAGE=${PROXY_BUILDCACHE_IMAGE},_HERMES_AGENT_TAG=${HERMES_AGENT_TAG},_KUBE_AGENTS_VERSION=${TAG},_REQUIRE_CACHE=${REQUIRE_CACHE:-false}${A2A_BUILD_SUBSTITUTIONS}${REPLAY_SHADOW_BUILD_SUBSTITUTIONS}" \
       --project="${PROJECT_ID}" "${BUILD_WORKER_ARGS[@]}" --quiet --format="value(id,logUrl)" .)" || {
       echo "ERROR: gcloud builds submit exited $? before returning a build id (deadline ${BUILD_SUBMIT_TIMEOUT_SECONDS}s)" >&2
       exit 1
@@ -2887,6 +2920,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "litellm.modelProvider=${MODEL_PROVIDER}" \
     --set-string "litellm.modelDefaultName=${MODEL_DEFAULT_NAME}" \
     --set-string "litellm.reasoningEffort=${EVAL_REASONING_EFFORT:-}" \
+    ${MAX_TOKENS_HELM_ARGS[@]+"${MAX_TOKENS_HELM_ARGS[@]}"} \
     ${OPENAI_COMPATIBLE_HELM_ARGS[@]+"${OPENAI_COMPATIBLE_HELM_ARGS[@]}"} \
     --set "litellm.fallback.numRetries=${EVAL_LITELLM_NUM_RETRIES}" \
     --set "litellm.fallback.retryAfterSeconds=${EVAL_LITELLM_RETRY_AFTER_SECONDS}" \

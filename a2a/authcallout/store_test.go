@@ -28,6 +28,7 @@ func mapWithVersion(v, user string) string {
 }
 
 func TestAnEmptyStoreServesNothingAndIsNotReady(t *testing.T) {
+	t.Parallel()
 	s := quietStore()
 	if s.Ready() {
 		t.Error("an empty store reports ready")
@@ -41,6 +42,7 @@ func TestAnEmptyStoreServesNothingAndIsNotReady(t *testing.T) {
 }
 
 func TestUpdateServesTheMapAndItsVersion(t *testing.T) {
+	t.Parallel()
 	s := quietStore()
 	if err := s.Update([]byte(mapWithVersion("v1", "gateway"))); err != nil {
 		t.Fatalf("Update: %v", err)
@@ -62,6 +64,7 @@ func TestUpdateServesTheMapAndItsVersion(t *testing.T) {
 // refused — with the callout on the connection path, that is the fabric going
 // dark to new work because of a typo.
 func TestABadUpdateLeavesThePreviousMapServing(t *testing.T) {
+	t.Parallel()
 	s := quietStore()
 	if err := s.Update([]byte(mapWithVersion("v1", "gateway"))); err != nil {
 		t.Fatalf("first Update: %v", err)
@@ -87,6 +90,7 @@ func TestABadUpdateLeavesThePreviousMapServing(t *testing.T) {
 }
 
 func TestAGoodUpdateClearsThePreviousError(t *testing.T) {
+	t.Parallel()
 	s := quietStore()
 	_ = s.Update([]byte(`{"version":"bad"}`))
 	if s.LastError() == "" {
@@ -157,6 +161,7 @@ func TestWatchPicksUpTheRenderedMapAndItsChanges(t *testing.T) {
 }
 
 func TestWaitForMapReportsWhyNothingIsServed(t *testing.T) {
+	t.Parallel()
 	s := quietStore()
 	_ = s.Update([]byte(`{"version":"v1","identities":[{"serviceAccount":"nope","user":"x","account":"APP","grants":{"publish":["a.>"]}}]}`))
 
@@ -191,6 +196,7 @@ func shardedStore(t *testing.T, shards int) *Store {
 // The map is served only once every shard of one version is in hand, and then
 // it is the whole map: an identity from each shard resolves.
 func TestAShardedMapIsServedOnceEveryShardOfOneVersionHasArrived(t *testing.T) {
+	t.Parallel()
 	s := shardedStore(t, 3)
 	if err := s.UpdateShard(0, []byte(shardDoc("v1", 0, 3, "gateway"))); err != nil {
 		t.Fatalf("shard 0: %v", err)
@@ -230,6 +236,7 @@ func TestAShardedMapIsServedOnceEveryShardOfOneVersionHasArrived(t *testing.T) {
 // carry two versions, and the previous map keeps serving rather than a mix of
 // the two; the status says so.
 func TestAReRenderKeepsThePreviousMapUntilEveryShardIsOnTheNewVersion(t *testing.T) {
+	t.Parallel()
 	s := shardedStore(t, 2)
 	for i, user := range []string{"gateway", "session"} {
 		if err := s.UpdateShard(i, []byte(shardDoc("v1", i, 2, user))); err != nil {
@@ -264,6 +271,7 @@ func TestAReRenderKeepsThePreviousMapUntilEveryShardIsOnTheNewVersion(t *testing
 // other than the name's, and no stamps at all on a store expecting several,
 // are each refused with the previous map kept.
 func TestAShardWhoseStampsDisagreeIsRefused(t *testing.T) {
+	t.Parallel()
 	cases := map[string]struct {
 		index int
 		doc   string
@@ -299,6 +307,7 @@ func TestAShardWhoseStampsDisagreeIsRefused(t *testing.T) {
 // Two shards each sound on their own can name one ServiceAccount between
 // them; the assembled set is checked as the single map it becomes.
 func TestADuplicateAcrossShardsIsRefusedAtAssembly(t *testing.T) {
+	t.Parallel()
 	s := shardedStore(t, 2)
 	if err := s.UpdateShard(0, []byte(shardDoc("v1", 0, 2, "gateway"))); err != nil {
 		t.Fatalf("shard 0: %v", err)
@@ -316,6 +325,7 @@ func TestADuplicateAcrossShardsIsRefusedAtAssembly(t *testing.T) {
 // alike: the fixture the operator renders is the former, and a map from
 // before sharding the latter.
 func TestAOneShardStoreTakesAStampedOrUnstampedWholeMap(t *testing.T) {
+	t.Parallel()
 	s := quietStore()
 	if err := s.Update([]byte(shardDoc("v1", 0, 1, "gateway"))); err != nil {
 		t.Fatalf("stamped 0 of 1: %v", err)
@@ -399,6 +409,7 @@ func TestWatchingShardsAssemblesTheMapFromEveryConfigMap(t *testing.T) {
 // shard whose watch delivers nothing is the diagnostic the startup failure
 // has to carry.
 func TestATakenShardSupersedesItsRefusalAndWaitForMapNamesWhatIsPending(t *testing.T) {
+	t.Parallel()
 	s := shardedStore(t, 2)
 	if err := s.UpdateShard(0, []byte(`not a document`)); err == nil {
 		t.Fatal("a document that does not parse was taken")
@@ -428,6 +439,7 @@ func TestATakenShardSupersedesItsRefusalAndWaitForMapNamesWhatIsPending(t *testi
 // version arrived. The status says the set was refused and why, not that a
 // shard is still missing.
 func TestASetRefusedAtAssemblyLeavesNothingPending(t *testing.T) {
+	t.Parallel()
 	s := shardedStore(t, 2)
 	if err := s.UpdateShard(0, []byte(shardDoc("v1", 0, 2, "gateway"))); err != nil {
 		t.Fatalf("shard 0: %v", err)
@@ -455,6 +467,7 @@ func TestASetRefusedAtAssemblyLeavesNothingPending(t *testing.T) {
 // must not read as the broken shard having been fixed. A document taken under
 // the refused index is what clears it.
 func TestASiblingRedeliveredUnchangedDoesNotClearARefusedShard(t *testing.T) {
+	t.Parallel()
 	s := shardedStore(t, 2)
 	for i, user := range []string{"gateway", "session"} {
 		if err := s.UpdateShard(i, []byte(shardDoc("v1", i, 2, user))); err != nil {

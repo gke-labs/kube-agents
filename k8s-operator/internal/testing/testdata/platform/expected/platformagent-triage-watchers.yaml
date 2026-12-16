@@ -3393,7 +3393,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "88e0fe1ca7c470d7",
+      "version": "b7793ae1cd3cb948",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3549,12 +3549,12 @@ data:
         },
         {
           "serviceAccount": "system:serviceaccount:kubeagents-system:kubeagents-platform-agent",
-          "user": "session-revocations",
+          "user": "broker",
           "account": "TRUSTED",
           "grants": {
             "publish": [
               "credential.schedule.ask.*",
-              "_INBOX.session-revocations.>"
+              "_INBOX.broker.>"
             ],
             "subscribe": [
               "credential.session.turnend",
@@ -3719,7 +3719,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 88e0fe1ca7c470d7
+    kubeagents.x-k8s.io/a2a-authmap-version: b7793ae1cd3cb948
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller

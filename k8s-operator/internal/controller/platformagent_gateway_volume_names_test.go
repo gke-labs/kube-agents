@@ -67,8 +67,37 @@ func TestEveryGatewayVolumeNameIsReserved(t *testing.T) {
 			}
 		}
 	}
+	// The Hermes cron yield list renders only while the switch is in effect,
+	// which none of the shapes above is; its name is reserved from the moment
+	// the switch is set, before it takes effect, so a CR volume can't be
+	// admitted then and clash later.
+	for _, tc := range []struct {
+		shape            string
+		agent            *agentv1alpha1.PlatformAgent
+		reserved, render bool
+	}{
+		{"hermesCron unset", hermesCronAgent("", 0), false, false},
+		{"hermesCron Enabled", hermesCronAgent("Enabled", 0), false, false},
+		{"hermesCron Disabled, not yet in effect", hermesCronAgent(hermesCronOff, 0), true, false},
+		{"hermesCron Disabled, in effect", hermesCronAgent(hermesCronOff, 3), true, true},
+	} {
+		renders := false
+		for _, v := range renderGatewayPod(tc.agent).Volumes {
+			rendered[v.Name] = true
+			renders = renders || v.Name == hermesCronYieldVolumeName
+			if !gatewayVolumeGuarded(tc.agent, v.Name) {
+				t.Errorf("%s: the gateway pod renders volume %q with no reservation: add it to platformagent_gateway_volume_names.go", tc.shape, v.Name)
+			}
+		}
+		if renders != tc.render {
+			t.Errorf("%s: the pod renders %q = %v, want %v", tc.shape, hermesCronYieldVolumeName, renders, tc.render)
+		}
+		if got := GatewayVolumeNameReserved(tc.agent, hermesCronYieldVolumeName); got != tc.reserved {
+			t.Errorf("%s: %q reserved = %v, want %v", tc.shape, hermesCronYieldVolumeName, got, tc.reserved)
+		}
+	}
 	listed := slices.Concat(gatewayPublicVolumeNames, gatewaySingleContainerVolumeNames, gatewayExecutorVolumeNames,
-		[]string{homeChannelProjectionVolumeName, scheduleDestinationsVolumeName})
+		[]string{homeChannelProjectionVolumeName, scheduleDestinationsVolumeName, hermesCronYieldVolumeName})
 	for _, name := range listed {
 		if !rendered[name] {
 			t.Errorf("volume %q is reserved but the gateway pod does not render it", name)

@@ -34,6 +34,7 @@ func renderedMigrationMap(t *testing.T) string {
 
 // The map parses, and the stream identity carries the run's deadline.
 func TestTheOperatorsMigrationMapParses(t *testing.T) {
+	t.Parallel()
 	m, err := ParseIdentityMap([]byte(renderedMigrationMap(t)))
 	if err != nil {
 		t.Fatalf("the operator's map mid-migration does not parse: %v", err)
@@ -57,6 +58,7 @@ func TestTheOperatorsMigrationMapParses(t *testing.T) {
 // stream whose chunk subject it is granted), no purge, leader step-down,
 // stream create or message delete, no task subject.
 func TestTheRenderedStreamIdentityReachesItsPhasesWorkAndNothingNear(t *testing.T) {
+	t.Parallel()
 	never := map[string]bool{
 		"$JS.API.STREAM.RESTORE.OTHER":         true,
 		"$JS.SNAPSHOT.RESTORE.OTHER.abc":       true,
@@ -133,6 +135,7 @@ func TestTheRenderedStreamIdentityReachesItsPhasesWorkAndNothingNear(t *testing.
 
 // Past its notAfter the same identity does not connect at all.
 func TestTheRenderedStreamIdentityPastItsDeadlineCannotConnect(t *testing.T) {
+	t.Parallel()
 	expired := strings.Replace(renderedMigrationMap(t), "2099-01-01T00:00:00Z", time.Now().Add(-time.Minute).UTC().Format(time.RFC3339), 1)
 	h := startHarness(t, expired, map[string]Attested{
 		tokenMigrationSnapshot: {ServiceAccount: renderedMigrationSA},
@@ -152,6 +155,7 @@ func TestTheRenderedStreamIdentityPastItsDeadlineCannotConnect(t *testing.T) {
 // connect; the sentinel, were its token ever minted, reaches only its own
 // inbox.
 func TestTheFrozenMapAdmitsOnlyTheMigration(t *testing.T) {
+	t.Parallel()
 	const (
 		gatewaySA     = "system:serviceaccount:kubeagents-system:agent-a2a-gateway"
 		tokenGateway  = "token-for-the-gateway-during-the-freeze-padded-to-the-length"

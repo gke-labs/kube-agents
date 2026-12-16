@@ -327,6 +327,12 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/config/rbac/leader_election_role.yaml",
         ("kind: Role", "leader-election-role"),
     ),
+    # The AgentSchedule creator admission policy and its binding, the source
+    # the chart's copy is generated from (make chart-sync).
+    "agentschedule_creator_policy": Source(
+        "k8s-operator/config/admission/agentschedule-creator-policy.yaml",
+        ("kind: ValidatingAdmissionPolicyBinding", "parameterNotFoundAction", "kind: ScheduleRunners"),
+    ),
     "operator_schedule_runners": Source(
         "k8s-operator/internal/controller/schedule_runners.go",
         ("func scheduleRunnersUsername", "func a2aGatewayRendered"),
@@ -900,14 +906,17 @@ SOURCES: dict[str, Source] = {
             "a2aBridgeUser",
         ),
     ),
-    # The broker's one bus identity is built in its own file too: the session
-    # revocation process and the schedule relay (cron epic #4685, piece 4)
-    # share it, since the callout allows one identity per ServiceAccount.
+    # The broker's one bus identity, `broker` (#9149), is built in its own file
+    # too: the session revocation process and the schedule relay (cron epic
+    # #4685, piece 4) share it, since the callout allows one identity per
+    # ServiceAccount. The broker container carries the identity's user in
+    # A2A_BUS_USER, its inbox owner.
     "a2a_session_revocations": Source(
         "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
         (
-            "func sessionRevocationsIdentity(",
-            "a2aSessionRevocationsUser",
+            "func brokerBusIdentity(",
+            "func credentialProxySessionRevocationsEnv(",
+            "a2aBrokerBusUser",
             "a2aScheduleAskWildcard",
             "a2aScheduleReplyWildcard",
         ),

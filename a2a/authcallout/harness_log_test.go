@@ -79,6 +79,7 @@ const unreadyWait = 2 * time.Second
 // override that would move it withheld, which is the failure the harnesses
 // used to report as a bare timeout.
 func TestAServerThatCannotStartReportsItsOwnReason(t *testing.T) {
+	t.Parallel()
 	holder, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("holding a port: %v", err)
@@ -105,6 +106,7 @@ func TestAServerThatCannotStartReportsItsOwnReason(t *testing.T) {
 
 // The buffer stops at its cap and keeps what came first.
 func TestTheStartupLogKeepsItsFirstLinesAndStopsAtTheCap(t *testing.T) {
+	t.Parallel()
 	var l startupLog
 	for i := 0; i < startupLogLimit+10; i++ {
 		l.Noticef("line %d", i)
