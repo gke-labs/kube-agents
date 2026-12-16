@@ -6,6 +6,9 @@ Run: python3 -m unittest discover -s agents/platform/scripts -p 'test_fleet_scop
 from __future__ import annotations
 
 import ast
+import contextlib
+import hashlib
+import io
 import json
 import os
 import pathlib
@@ -502,7 +505,7 @@ class ListScopeClustersTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {}, clear=False)
         env.start()
         self.addCleanup(env.stop)
-        for name in (fst.SCOPE_FILE_ENV, fst.RESOLVED_SCOPE_FILE_ENV, *fst.MANAGEMENT_PROJECT_ENVS):
+        for name in (fst.SCOPE_FILE_ENV, fst.RESOLVED_SCOPE_FILE_ENV, fst.SCOPE_CLUSTERS_FILE_ENV, *fst.MANAGEMENT_PROJECT_ENVS):
             os.environ.pop(name, None)
         # A profile that would give a different answer if anything walked it
         # in next mode.
@@ -555,6 +558,67 @@ class ListScopeClustersTest(unittest.TestCase):
         self.assertEqual(by["member-b"].clusters, ())
         self.assertEqual(by["member-b"].at, "2026-11-09T08:00:00Z")
         self.assertNotIn("ghost-proj", by)
+
+    def _listing(self, clusters, name="scope-clusters.json.gz"):
+        import scope_publisher
+        data = scope_publisher.encode_listing(clusters)
+        path = self.home / name
+        path.write_bytes(data)
+        os.environ[fst.SCOPE_CLUSTERS_FILE_ENV] = str(path)
+        return data
+
+    def test_the_listing_file_serves_when_it_matches_the_pointer(self):
+        # #9662: the document dropped its map for size but points to its listing object,
+        # mounted as a gzip file. The listing answers.
+        listing = {"member-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["us-central1", "from-listing"]]}}
+        data = self._listing(listing)
+        document = _resolved([("member-a", "ok")])
+        document["clustersRef"] = {"name": "pa-scope-clusters", "resolvedAt": document["resolvedAt"],
+                                   "sha256": hashlib.sha256(data).hexdigest()}
+        by = self._next(document).by_project()
+        self.assertEqual(by["member-a"].status, fst.STATUS_LISTED)
+        self.assertEqual(by["member-a"].clusters, (("member-a", "us-central1", "from-listing"),))
+
+    def test_a_listing_file_it_cant_trust_falls_back_to_the_documents_map(self):
+        # Another run's bytes, another run's pointer, a file that isn't there, or no file
+        # named: the document's own map answers, never "no clusters".
+        own = {"member-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["us-central1", "from-document"]]}}
+        listing = {"member-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["us-central1", "from-listing"]]}}
+        said = {"another run's bytes": "digest mismatch", "another run's pointer": "", "no file": "cannot be read",
+                "no file named": "", "not gzip": "is not gzip JSON", "past the inflate bound": "inflates past its bound"}
+        for case in said:
+            with self.subTest(case):
+                bound = fst.LISTING_MAX_JSON_BYTES
+                os.environ.pop(fst.SCOPE_CLUSTERS_FILE_ENV, None)
+                data = self._listing(listing)
+                document = _resolved([("member-a", "ok")], clusters=own)
+                ref = {"name": "pa-scope-clusters", "resolvedAt": document["resolvedAt"], "sha256": hashlib.sha256(data).hexdigest()}
+                if case == "another run's bytes":
+                    ref["sha256"] = hashlib.sha256(b"other").hexdigest()
+                elif case == "another run's pointer":
+                    ref["resolvedAt"] = "2026-11-09T12:00:00Z"
+                elif case == "no file":
+                    os.environ[fst.SCOPE_CLUSTERS_FILE_ENV] = str(self.home / "absent.json.gz")
+                elif case == "not gzip":
+                    (self.home / "scope-clusters.json.gz").write_bytes(b"plain")
+                    ref["sha256"] = hashlib.sha256(b"plain").hexdigest()
+                elif case == "past the inflate bound":
+                    bound = 10
+                else:
+                    os.environ.pop(fst.SCOPE_CLUSTERS_FILE_ENV, None)
+                document["clustersRef"] = ref
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr), mock.patch.object(fst, "LISTING_MAX_JSON_BYTES", bound):
+                    by = self._next(document).by_project()
+                self.assertEqual(by["member-a"].clusters, (("member-a", "us-central1", "from-document"),))
+                if said[case]:
+                    self.assertIn(said[case], stderr.getvalue())
+                else:
+                    self.assertEqual(stderr.getvalue(), "", "an older operator or another run's pointer isn't news")
+
+    def test_the_helpers_inflate_bound_is_the_publishers(self):
+        import scope_publisher
+        self.assertEqual(fst.LISTING_MAX_JSON_BYTES, scope_publisher.LISTING_MAX_JSON_BYTES)
 
     def test_an_explicit_only_scopes_answer_does_not_depend_on_the_document(self):
         # #7106: the publisher now runs for a scope of explicit projects alone,

@@ -229,8 +229,9 @@ verification_spec:
       # that words the gap AND one of these fails, which is what
       # expected_output asks.
       #
-      # The match runs over the whole final message, whose first line is
-      # the front door's acknowledgement; since #2169 (2026-10-01) that line
+      # The match runs over the whole final message, which carries the
+      # front door's acknowledgement (first, or after the delivered sections
+      # under its own header when the harness lifted it); since #2169 (2026-10-01) that line
       # names the target in the user's words instead of a fixed receipt.
       # Measured over the first day on such a front door (2026-10-01 14:03Z
       # to 10-02 01:05Z, 46 presubmit runs, 138 acks in 21 wordings, from

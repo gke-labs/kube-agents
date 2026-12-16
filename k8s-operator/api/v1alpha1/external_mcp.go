@@ -137,21 +137,15 @@ func ExternalMCPServerSites(name string) []string {
 // IsOperatorCredentialSecretName reports whether name has one of these name
 // forms, for a PlatformAgent of any name: a name and one of the endings of
 // A2ACredentialSecretNames, <name>-inference-key-<class>, or
-// InferenceCallerKeysSecretName. It is one part of
-// IsExternalMCPReservedSecretName. The rule reads the form of the name and no
-// agent's name, so a Secret of an administrator's own that has such a name is
-// refused too.
+// InferenceCallerKeysSecretName. It is the name rule of the volume refusals:
+// a volume of spec.deployment may not mount a Secret with one of these name
+// forms (BusCredentialRoutes). It is also one part of
+// IsExternalMCPReservedSecretName, the rule of an external MCP server's
+// credentialsRef, which has more name forms. The rule reads the form of the
+// name and no agent's name, so a Secret of an administrator's own that has
+// such a name is refused too.
 func IsOperatorCredentialSecretName(name string) bool {
-	if name == InferenceCallerKeysSecretName {
-		return true
-	}
-	for _, ending := range A2ACredentialSecretNames("") {
-		if len(name) > len(ending) && strings.HasSuffix(name, ending) {
-			return true
-		}
-	}
-	agent, class, found := strings.Cut(name, inferenceKeySecretInfix)
-	return found && agent != "" && class != ""
+	return IsA2ACredentialSecretName(name) || IsInferenceKeySecretName(name)
 }
 
 // IsExternalMCPReservedSecretName reports whether name has a form that an

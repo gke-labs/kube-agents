@@ -399,7 +399,7 @@ turn as on a child: the line is closed in place to "⚠️ **didn't start** — 
 didn't start on this in 10 minutes; ask again to start a new request" instead of the grace's
 separate post, so no ⏳ is left on a line nothing will move. The relay marks the record
 (`waitingNoticeAt`) when it puts a hold notice on the line, so the close finds it. The closed
-line doesn't name the task, as the post did; the gateway's log line at the grace does (`taskId`).
+line doesn't name the task, as the post did; the gateway's log line at the grace does (`task`).
 No notice promises a start the grace may cut off: the hold notice says, by the agent's name,
 that it is busy with other requests or isn't starting new work right now. A child first seen past the grace, after an outage, gets
 no notice and the grace's post as before. The grace itself, its marker and its release are
@@ -935,7 +935,7 @@ leaves the record as it was:
    the dispatcher as its delegate, because the dispatcher is the one verifier caller for a
    profile task. The tier is the authors' (the requester, the thread's writers and the task's
    steer authors), each mapped by the PlatformAgent's `spec.tiers.membership` or else `read`;
-   authors at different tiers are refused (with `A2A_TIER_IDENTITY=true`, a session turn too, #9519), and so is a tier that isn't loaded and interactive,
+   authors at different tiers are refused (with `A2A_TIER_IDENTITY=true`, a session turn too, #9519, and a session pod is reused only at the tier its turns ran at, #9693), and so is a tier that isn't loaded and interactive,
    or one wider than the gateway's own authority tier besides `profile.run` (#3659). The
    console is `read`, and a requester with no identity is refused. The one path that mints
    `unattended` is the trigger ingress (`trigger_ingress.go`, scheduling-on-profiles.md §3), which
@@ -1027,11 +1027,12 @@ pinned to it: its tier, its `unattended` listing and its allow-lists) wait for t
 still refuses there. A scheduled run of a delegating profile carries the list too, built
 the same way when the trigger ingress submits it. Beside the list, under the same gate, rides the
 `scopeClusters` part (`spec-a2a-payloads.md`): one page of the clusters a `cluster` child would be
-accepted for, from the resolved scope's `clusters` map, each held to the delegation's own scope check
+accepted for, from the resolved scope's cluster listings (the listing ConfigMap its `clustersRef` points to,
+`A2A_SCOPE_CLUSTERS_CONFIGMAP`, when its digest matches, else the document's own `clusters` map), each held to the delegation's own scope check
 and the parent's scope (a profile's tiers and pins are left to the delegation), with the count, a
 reserved empty cursor, the projects in scope whose clusters are listed elsewhere (explicit and
 management projects, members not yet listed), and `unknown` with `truncated` when the document
-isn't `ok` or carries no map (dropped for its 900 KiB budget, or absent), or when the scope draws no boundary. The
+isn't `ok` or neither source has a listing (the map dropped for its 900 KiB budget and no usable listing ConfigMap, or absent), or when the scope draws no boundary. The
 delegate tool names the page once in its own description when an agent on the list takes a cluster. Any other profile submission is unchanged. The
 tool offers `parameters`, a map of names to values, and the adapter holds a call's set only to the
 bounds every reader holds it to. The gateway holds the names to the resolved profile's card, on a
@@ -1104,7 +1105,9 @@ died), the pod was spawned without the flag (an older gateway's, which exits aft
 one-shot Delegate's off the session route), a stopped task is still finishing on it, its last task
 never started, its lifetime has no room left for a whole task, it runs another harness than the
 gateway's (its `a2a.kubeagents.dev/session-harness` stamp; a pod with none counts as
-`claude-code`), or the read that checks all this fails. The old pod is retired as before. `A2A_SESSION_REUSE=false` on the gateway turns reuse off,
+`claude-code`), the read that checks all this fails, or, with `A2A_TIER_IDENTITY=true`, the turn
+would run at another tier than the one the pod's turns ran at, or the pod has no such stamp (#9693).
+The old pod is retired as before. `A2A_SESSION_REUSE=false` on the gateway turns reuse off,
 for running pods too, and every turn spawns.
 
 The session pod's harness follows the PlatformAgent's `spec.harness.sessionWorker.type`. The
@@ -1631,11 +1634,13 @@ not be silent about it.
   terminal cannot come. Everything else is a refusal, carried as a code the caller branches on
   rather than as prose it would have to match: `unverified-author` (the door's principal map does
   not carry the author, so the gateway dropped the message), `publish-failed`, `no-task` (a steer,
-  a status answer or a stop) and `no-answer` (the bound expired with the gateway visibly doing
+  a status answer, a stop or a refused option click) and `no-answer` (the bound expired with the gateway visibly doing
   nothing, or the door's own retention scrolled past the answer: more tasks than it keeps started
   on the conversation, or the conversation itself was evicted and minted again under the wait). A repeat of the same backend message id is answered with the same refusal, and the
   reply the conversation received is in the same payload. All four are infrastructure to the
-  harness: in none of them did an agent see the prompt.
+  harness: in none of them did an agent see the prompt. The exception is a `no-task` that a
+  directive of the harness requests: the `stop` of a stopped ask, and an option click that the
+  gateway refuses while a task runs. The harness grades that answer.
 
   A refusal is read off the end of the turn rather than guessed from the transcript. The gateway
   tells the adapter when an inbound turn finishes and when it drops a message
@@ -1754,9 +1759,31 @@ not be silent about it.
   beside the inject notify route, for an armed door alone. No other door or route can produce
   a planted report.
 
-A turn through the door carries no click mark and names no clicked message. A proposal for a
-turn that the door delivers as a click on a planted report is
-[`inject-door-click.md`](inject-door-click.md).
+The body of `POST /inject` may also carry `clicked`: the `messageId` of a report that the plant
+route planted on the same conversation. The door then delivers the turn as a click on that
+report: with the click mark, with `clicked` as the id of the clicked message, with the root of
+that planted report as the turn's `replyTo`, and with the text as it came. The door reads the
+root from its own record of its plants. The record is in memory, it ends with the door's copy of
+the conversation, and the door does not rebuild it after a restart of the gateway. From there the
+gateway treats the turn as it treats a click of a chat adapter ("Proactive posts"). The door
+refuses each of these with a 400 and its reason, before the turn reaches the gateway. The limits
+of the other fields answer first, as before: a text past the door's bound keeps its 413.
+
+- A `clicked` that names no report that the plant route planted on this conversation: an id that
+  the door does not hold, a message of another conversation, a post of a turn, and a post of the
+  notify route. The door keeps its record with its copy of the conversation. So it also refuses
+  a click on a plant after a restart of the gateway, and after it evicts the conversation. A
+  retry of a click after a restart is refused in the same way: this refusal comes before the
+  dedupe on the message id.
+- A `clicked` that is not well formed: the bounds of `messageId` apply.
+- `clicked` with `replyTo`, with `intent`, or with `profile` or `parameters`.
+- `clicked` with a text that is not a fixed option reply (`apply` or `apply Option <letter>`).
+
+A plant can be clicked more than one time. The door does not refuse a click on a plant that the
+plant route no longer keeps. On the platform route its turn carries no report; on the session
+route the gateway opens no turn for it, as for an option click in a chat thread with no kept
+report, and says so in the conversation ("Proactive posts"). A turn without `clicked` carries no
+click mark and names no clicked message. [`inject-door-click.md`](inject-door-click.md) has the design.
 
 All five adapter operations are implemented rather than a subset the session manager has to
 special-case. The session key is `inject:<key>`, `Kind` is `dm`, `Roster` is the requester alone
@@ -2452,7 +2479,21 @@ submission is on the bus the gateway forgets that report and the
 older ones, and a newer one stays; with no report kept as that message (an alert's triage, which the route does not
 keep; a report a turn already took; a restart) the click carries none, the thread's kept reports
 stay for the next typed turn, and the bridge's own lookup reads the report stored for the thread,
-which for an alert's thread is the alert's triage, the one its option buttons are on; a click whose
+which for an alert's thread is the alert's triage, the one its option buttons are on; that lookup is
+the platform route's, and a session pod has none, so where the click's turn would run on a session
+pod (a thread that `/session` moved to the session route, an install whose default route is
+`session`, or a record from before the default route changed, which the turn would move there) a
+click whose reply is a fixed option reply, with no report kept as its message, opens no turn: the
+gateway answers
+`⚠️ not started: this button does not work in this thread; say what to apply in your own words`,
+queues nothing, takes no session slot, and the clicked message keeps its buttons; the route keeps
+no triage of an alert, so on the session route a click on an alert's option is expected to get this
+answer, and one whose report is kept as its message opens its turn;
+it comes ahead of the running-task refusal and of the session cap's decision, both below, and the
+retry of a click from the session cap's line whose report is gone when its turn comes is refused
+on its queued notice, with the same words
+(`🚦 not started — this button does not work in this thread; say what to apply in your own words`),
+so the thread gets no second line; a click whose
 reply is a fixed option reply is never a follow-up: with a task running in the
 conversation, or a turn of it waiting at the session cap, the gateway refuses the click with
 `⚠️ not started: a task is still running here; click the option again once it has finished`, runs
@@ -2466,13 +2507,14 @@ if the line later gives the turn up; the retry of such a click that finds a task
 refused on its queued notice, which names the reply to type
 (``🚦 not started — a task is still running here; reply `apply Option B` once it has finished``),
 since its buttons are gone; a click on a stopped task whose terminal event has not
-arrived (a detached task) is not refused and opens its own turn; a message
+arrived (a detached task) is not refused for that task and opens its own turn, unless the session
+route refuses it for its report, as above; a message
 steered into the thread's running task empties the thread's kept reports once the steer is on the
 bus (the session at work there answers it; a report kept since that task opened is not carried
 either), so the next opening turn there is not under a report it was not about (the executor's
 session keeps what that turn was shown, and the next turn is as likely to be about the next report,
 or the alert the thread hangs under, as about this one; the bridge's own lookup serves it, as it did
-before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening typed turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once; a click there carries the report kept as its message, or none, as on the platform route, and forgets nothing. The gateway reads its memory alone for a click on either route, since a stored report names no message. The turn's submission gets it as a
+before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening typed turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once; a click there carries the report kept as its message and forgets nothing; with none kept, a click on an incident option opens no turn there, as above, and any other click carries none, as on the platform route. The gateway reads its memory alone for a click in a chat thread on either route, since a stored report names no message. A click through the inject door names a root: the door sets the root of the clicked planted report as the turn's `replyTo`, and the turn carries the report kept on that root ("The inject backend"). The turn's submission gets it as a
 `pushedReport` part (`spec-a2a-payloads.md`), which the hermes-bridge frames ahead of the words on
 the platform route, the install's default, and the a2a-worker frames the same way on the session
 route (`lib.FrameReport`). Memory is the first read; each report is also
@@ -3760,7 +3802,7 @@ task runs is not steered into it: the console's human and its MCP server publish
 author, so the gateway refuses every steer into a change-requested task and tells the tab to stop
 it and confirm again. The adapter posts the gateway's
 own notices back as `{"messageId","text","edit"}` on
-`chat.console.<token>.out`. A profile task's status line also names its task and profile
+`chat.console.<token>.out`. A turn frame may also name `replySubject`, `a2a.console.reply.<32 lowercase hex>` and nothing else (#9346). Once the gateway admits the turn (after the conversation's owner check, so on an owned conversation only the owner's turns count), the adapter publishes every frame of that conversation to it as well as to `.out`, until the next admitted turn names another or none (a stop or a status ask included), or two hours pass; a session-cap retry leaves it unless the retry claims the conversation. A refused frame's notice goes to `.out` and to that frame's own reply subject, never to the current one, so an owner's stream carries no one else's refusals. An unowned conversation is the shared read-tier principal's, whose output any console reader already sees on `.out`; a reply subject there is a mirror that hides nothing, and it is how a turn with no login token (a port-forward) gets its answer. Anything other than that shape is ignored and logged. The mapping is the leader's, in memory: a restart or a lease handover drops it. The web console, whose bus identity can't read `.out`, names a random one on every frame and reads anything it missed through the read route; only it subscribes to `a2a.console.reply.>`. A chain's one terminal frame (`kind: result`) also names the inbound frame whose turn started it (`inReplyTo`, the root's recorded `messageId`, never caller text), so a client takes the one result that answers its own frame whatever the chain's shape: a delegation, a wake carrying the answer, or cards. An older gateway leaves it off. A profile task's status line also names its task and profile
 (`taskId`, `addressee`), since a console client can't see the profile's submission on
 `a2a.submit`. A top-level profile task's line also names the inbound frame whose turn started it
 (`inReplyTo`), and a client takes only the line that answers its own frame as its turn's task. A

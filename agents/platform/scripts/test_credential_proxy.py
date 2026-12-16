@@ -86,7 +86,9 @@ _ENVOY_CONFIG = Path(__file__).resolve().parents[3] / "deploy" / "shared" / "env
 # default is None (unbounded). A test that calls `serve` puts them back: a later
 # class left with serve's bounded shares (session 2, scope 1 by default) gets
 # 503 busy when its next request beats the previous release.
-_SERVE_SHARES = ("session_slots", "profile_slots", "scope_slots", "lifecycle", "readings_sweep")
+_SERVE_SHARES = (
+    "session_slots", "profile_slots", "scope_slots", "lifecycle", "readings_sweep", "proposal_listings",
+)
 
 
 def setUpModule():
@@ -6149,6 +6151,59 @@ class VcsRouteTest(unittest.TestCase):
         self.assertTrue(credential_proxy.vcs_verb_permitted("", "batch-list"))
         self.assertNotIn("batch-list", credential_proxy.PROJECT_READ_VERBS)
 
+    def test_proposal_listing_with_no_repository_answers_from_memory_and_resolves_nothing(self):
+        broker = self.broker(cli_runner=lambda *a, **k: self.fail("a forge was called"))
+        reads = []
+        broker.proposal_listings = types.SimpleNamespace(
+            read=lambda max_age=None, scope=None: reads.append((max_age, scope)) or {"interval": 600.0, "repositories": []},
+        )
+        with mock.patch.object(credential_proxy, "managed_repositories", side_effect=AssertionError("asked")):
+            status, payload = self._handler("/v1/vcs/proposal-listing", {"maxAge": 900}, broker)
+        self.assertEqual(HTTPStatus.OK, status, payload)
+        self.assertEqual({"interval": 600.0, "repositories": []}, payload)
+        self.assertEqual([(900, None)], reads)
+
+    def test_proposal_listing_naming_a_repository_is_held_to_the_managed_list(self):
+        broker = self.broker()
+        broker.proposal_listings = types.SimpleNamespace(read=lambda **kwargs: self.fail("read"), scope=None)
+        with mock.patch.object(
+            credential_proxy, "managed_repositories",
+            return_value=frozenset({"github:github.com/acme/managed"}),
+        ):
+            status, payload = self._handler(
+                "/v1/vcs/proposal-listing", {"repository": "https://github.com/acme/not-ours"}, broker
+            )
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
+
+    def test_proposal_listing_naming_a_project_repository_is_refused_as_not_managed(self):
+        # A repository on the managed list and on `project_repos` is a project
+        # one: no listing is kept for it, and the route refuses the verb on it
+        # with the answer an unregistered repository gets.
+        broker = self.broker()
+        broker.proposal_listings = types.SimpleNamespace(read=lambda **kwargs: self.fail("read"), scope=None)
+        both = frozenset({"github:github.com/acme/plans"})
+        with mock.patch.object(credential_proxy, "managed_repositories", return_value=both), \
+                mock.patch.object(credential_proxy, "project_repositories", return_value=both):
+            status, payload = self._handler(
+                "/v1/vcs/proposal-listing", {"repository": "https://github.com/acme/plans"}, broker
+            )
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
+
+    def test_proposal_listing_on_a_broker_that_keeps_none_is_a_503_with_its_code(self):
+        status, payload = self._handler("/v1/vcs/proposal-listing", {}, self.broker())
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual("PROPOSAL_LISTING_UNAVAILABLE", payload.get("code"))
+
+    def test_proposal_listing_turned_off_is_a_503_that_names_the_switch(self):
+        broker = self.broker()
+        broker.proposal_listings_off = credential_proxy.VCS_PROPOSAL_LISTING_ENV
+        status, payload = self._handler("/v1/vcs/proposal-listing", {}, broker)
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual("PROPOSAL_LISTING_UNAVAILABLE", payload.get("code"))
+        self.assertIn(f"off on this install (set {credential_proxy.VCS_PROPOSAL_LISTING_ENV}=on to turn it on)", json.dumps(payload))
+
     def test_every_write_verb_is_covered_by_the_gate(self):
         # Named against the route table rather than a hand-written list, so a
         # verb added to the broker and not classified fails here instead of
@@ -6166,7 +6221,7 @@ class VcsRouteTest(unittest.TestCase):
         self.assertFalse(vcs_broker.ROLE_SELECTED_VERBS & vcs_broker.UNGATED_VERBS)
         unclassified = routes - vcs_broker.WRITE_VERBS
         self.assertEqual(
-            {"capabilities", "clone", "snapshot", "identity", "proposal-list", "proposal-view",
+            {"capabilities", "clone", "snapshot", "identity", "proposal-list", "proposal-listing", "proposal-view",
              "proposal-commits", "proposal-reviews", "proposal-closer", "proposal-claim",
              "proposal-classify-risk", "issue-list", "issue-view", "branch-view", "branch-protection",
              "revision-contains", "batch-list"},
@@ -9192,6 +9247,66 @@ class MCPVcsVerbGateTest(unittest.TestCase):
             self.assertEqual(HTTPStatus.FORBIDDEN, refused.replies[0][0])
             self.assertEqual("CALLER_VERB_FORBIDDEN", refused.replies[0][1]["code"])
 
+    def test_curator_snapshot_keeps_its_two_refusals_word_for_word(self):
+        # The dispatch asks vcs_snapshot_is_managed_only for the curator's
+        # `snapshot`. Its two refusals are the ones the role had before that
+        # function: the same status, code and text.
+        body = {"repository": "acme/infra", "paths": ["knowledge"]}
+        route = mock.Mock(return_value={"archiveBase64": ""})
+
+        # A source outside the host table, read with no credential: refused
+        # before the registry and the managed list are asked.
+        outside = self._handler("snapshot", credential_proxy.CALLER_ROLE_CURATOR, body)
+        outside.vcs.snapshot_source.side_effect = lambda repository: (
+            repository,
+            ("git.example.com", "acme/infra", "https://git.example.com/acme/infra.git"),
+        )
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"snapshot": route}
+        ), mock.patch.object(
+            credential_proxy, "repository_is_managed", side_effect=AssertionError("managed list read")
+        ):
+            outside._handle_vcs_post()
+        self.assertEqual(
+            [
+                (
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "error": "the curator caller may snapshot only managed repositories",
+                        "code": "REPOSITORY_NOT_MANAGED",
+                    },
+                )
+            ],
+            outside.replies,
+        )
+        outside.vcs.registry.resolve.assert_not_called()
+
+        # A repository on a host of the table that is not on the managed list:
+        # the managed list's own refusal.
+        unmanaged = self._handler("snapshot", credential_proxy.CALLER_ROLE_CURATOR, body)
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"snapshot": route}
+        ), mock.patch.object(credential_proxy, "repository_is_managed", return_value=False), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+            unmanaged._handle_vcs_post()
+        self.assertEqual(
+            [
+                (
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "error": (
+                            "this repository is not one the agent manages; register it "
+                            "in the gitops-state ConfigMap first"
+                        ),
+                        "code": "REPOSITORY_NOT_MANAGED",
+                    },
+                )
+            ],
+            unmanaged.replies,
+        )
+        unmanaged.vcs.registry.resolve.assert_called_once_with("acme/infra")
+        route.assert_not_called()
+
     def test_the_shell_and_the_roleless_principal_still_reach_every_verb(self):
         for role in (credential_proxy.CALLER_ROLE_SHELL, ""):
             for verb in sorted(vcs_broker.VCS_VERBS):
@@ -9215,6 +9330,66 @@ class MCPVcsVerbGateTest(unittest.TestCase):
                         handler._handle_vcs_post()
                     self.assertEqual(HTTPStatus.OK, handler.replies[0][0], handler.replies)
                     route.assert_called_once()
+
+
+class VcsCapabilitiesCountTest(unittest.TestCase):
+    """The labels of kubeagents_vcs_requests_total for one `capabilities` request, by caller."""
+
+    BODY = {"repository": "https://github.com/acme/infra"}
+
+    def _count(self, principal):
+        """The status of the answer and the counter after one request of `principal`."""
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.path = "/v1/vcs/capabilities"
+        handler.principal = principal
+        handler.metrics = credential_proxy.ProxyMetrics()
+        handler.max_request_bytes = 1 << 20
+        handler.replies = []
+        handler._json = lambda status, payload: handler.replies.append((status, payload))
+        encoded = json.dumps(self.BODY).encode()
+        handler.headers = {"Content-Length": str(len(encoded))}
+        handler.rfile = io.BytesIO(encoded)
+        handler.vcs = mock.Mock()
+        forge = mock.Mock()
+        forge.name = "github"
+        handler.vcs.registry.resolve.return_value = (forge, "acme/infra")
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"capabilities": lambda payload: {"forge": "github"}}
+        ), mock.patch.object(credential_proxy, "repository_is_managed", return_value=True), mock.patch.object(
+            credential_proxy, "repository_is_project", return_value=False
+        ):
+            handler._handle_vcs_post()
+        return handler.replies[0][0], handler.metrics._vcs
+
+    def _profile(self):
+        task = types.SimpleNamespace(task="task-1", expires=4_000_000_000, permits=frozenset(), profile="cluster")
+        return credential_proxy.Principal(
+            workload="w", uid="u", role=credential_proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u", task=task
+        )
+
+    def test_a_profile_caller_that_the_verb_set_refuses_counts_as_blocked_with_no_provider(self):
+        role = credential_proxy.CALLER_ROLE_PROFILE
+        without = {role: credential_proxy.ROLE_VCS_VERBS[role] - {"capabilities"}}
+        with mock.patch.dict(credential_proxy.ROLE_VCS_VERBS, without):
+            status, counted = self._count(self._profile())
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual(
+            {("capabilities", credential_proxy.TOOL_STATUS_BLOCKED, credential_proxy.VCS_PROVIDER_NONE): 1}, counted
+        )
+
+    def test_the_shell_counts_as_success_with_no_provider(self):
+        shell = credential_proxy.Principal(workload="w", uid="u", role=credential_proxy.CALLER_ROLE_SHELL)
+        status, counted = self._count(shell)
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual(
+            {("capabilities", credential_proxy.TOOL_STATUS_SUCCESS, credential_proxy.VCS_PROVIDER_NONE): 1}, counted
+        )
+
+    def test_a_profile_caller_with_the_verb_counts_as_success_with_the_forge(self):
+        self.assertIn("capabilities", credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE])
+        status, counted = self._count(self._profile())
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual({("capabilities", credential_proxy.TOOL_STATUS_SUCCESS, "github"): 1}, counted)
 
 
 class ProposalClaimRouteTest(unittest.TestCase):
@@ -12750,6 +12925,12 @@ class ReadCredentialMintTest(unittest.TestCase):
     """The read-only mint: admitted by role, spelled with the helper's flag, token never logged."""
 
     def setUp(self):
+        # Every mint names its repository as an entry registers it
+        # (credential_proxy.minter_repository_name); nothing is registered here, so
+        # each is named as it came.
+        registered = mock.patch("gitops_workspace.registered_github_names", return_value={})
+        registered.start()
+        self.addCleanup(registered.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         helpers = Path(self.temp_dir.name)
@@ -12851,6 +13032,12 @@ class SweepCredentialMintTest(unittest.TestCase):
     """The sweep mint: managed repositories only, one token per repository, the helper's flag."""
 
     def setUp(self):
+        # Every mint names its repository as an entry registers it
+        # (credential_proxy.minter_repository_name); nothing is registered here, so
+        # each is named as it came.
+        registered = mock.patch("gitops_workspace.registered_github_names", return_value={})
+        registered.start()
+        self.addCleanup(registered.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         helpers = Path(self.temp_dir.name)
@@ -13087,6 +13274,27 @@ class SweepTransportTest(unittest.TestCase):
         transport.api("GET", "search/issues")
 
         self.assertEqual({("github", "search"): (30, 28)}, budget.quotas())
+
+    def test_the_wait_a_refusal_asked_for_reaches_the_proposal_listing_through_the_sweep_transport(self):
+        """On GitHub the listing reads the forge's wait through `_SweepTransport`, as it does through a bare metered one."""
+        forge = _forge_class("github")(refresh=mock.Mock(side_effect=AssertionError("no refresh")))
+        inner = mock.Mock(spec=["api", "whoami", "quota", "retry_after"])
+        inner.retry_after.return_value = 900
+        metered = forge_budget.metered(forge_budget.ForgeBudget(), inner, forge, "acme/gitops")
+
+        transport = credential_proxy._SweepTransport(metered, lambda: None)
+
+        self.assertEqual(900, transport.retry_after())
+        self.assertEqual(900.0, credential_proxy.proposal_listing.ProposalListing._refusal_wait(transport))
+
+    def test_a_sweep_transport_over_one_with_no_wait_to_report_reports_none(self):
+        transport = credential_proxy._SweepTransport(mock.Mock(spec=["api", "whoami", "quota"]), lambda: None)
+
+        self.assertIsNone(transport.retry_after())
+        self.assertEqual(
+            credential_proxy.proposal_listing.HELD_RETRY_SECONDS,
+            credential_proxy.proposal_listing.ProposalListing._refusal_wait(transport),
+        )
 
     def test_github_enterprise_server_gets_its_own_api_and_graphql(self):
         forge = _forge_class("github")(host="ghe.example.test", mint_write=mock.Mock(side_effect=AssertionError))
@@ -17173,6 +17381,82 @@ class ProjectRepositoryTest(unittest.TestCase):
                 mock.patch("gitops_workspace.get_managed_repo_keys", return_value=["github:github.com/acme/gitops"]), \
                 self.assertRaises(RuntimeError):
             credential_proxy.sweep_repositories()
+
+    def test_the_proposal_listing_is_started_on_the_sweep_s_repositories_and_the_broker_s_budget(self):
+        broker = types.SimpleNamespace(registry=object(), forge_budget=forge_budget.ForgeBudget(), proposal_listings=None)
+        saved = CredentialProxyHandler.__dict__.get("proposal_listings")
+        self.addCleanup(setattr, CredentialProxyHandler, "proposal_listings", saved)
+        metrics = credential_proxy.ProxyMetrics()
+        with mock.patch.dict(os.environ, {credential_proxy.VCS_PROPOSAL_LISTING_ENV: "on"}), \
+                mock.patch.object(CredentialProxyHandler, "metrics", metrics), \
+                mock.patch.object(credential_proxy.proposal_listing.ProposalListing, "start") as started:
+            credential_proxy.start_proposal_listing(mock.Mock(), broker)
+        listing = broker.proposal_listings
+        started.assert_called_once_with()
+        self.assertIs(listing, CredentialProxyHandler.proposal_listings)
+        self.assertIs(listing, metrics.proposal_listings)
+        self.assertIs(broker.forge_budget, listing._budget)
+        self.assertIs(credential_proxy.sweep_repositories, listing._managed)
+        self.assertIs(broker.registry, listing._registry)
+
+    def test_the_listing_is_off_unless_its_env_turns_it_on(self):
+        # No job reads the listing yet, so an install keeps none unless it
+        # asks, in the spellings the readings switch takes. Off starts no
+        # refresh and builds no listing, so nothing can call a forge or name
+        # the credential for it; an unset, "off" or misspelt value leaves it off.
+        env = credential_proxy.VCS_PROPOSAL_LISTING_ENV
+        saved = CredentialProxyHandler.__dict__.get("proposal_listings")
+        self.addCleanup(setattr, CredentialProxyHandler, "proposal_listings", saved)
+
+        def started(value):
+            broker = types.SimpleNamespace(
+                registry=object(), forge_budget=forge_budget.ForgeBudget(), proposal_listings=None, proposal_listings_off="",
+            )
+            CredentialProxyHandler.proposal_listings = None
+            metrics = credential_proxy.ProxyMetrics()
+            environ = {key: held for key, held in os.environ.items() if key != env}
+            if value is not None:
+                environ[env] = value
+            with mock.patch.dict(os.environ, environ, clear=True), \
+                    mock.patch.object(CredentialProxyHandler, "metrics", metrics), \
+                    mock.patch.object(credential_proxy.proposal_listing.ProposalListing, "start") as start:
+                credential_proxy.start_proposal_listing(mock.Mock(), broker)
+            return broker, metrics, start
+
+        for value in (None, "", "off", " OFF ", "false", "0", "no", "banana"):
+            with self.subTest(value=value):
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    broker, metrics, start = started(value)
+                start.assert_not_called()
+                self.assertIsNone(broker.proposal_listings)
+                self.assertIsNone(CredentialProxyHandler.proposal_listings)
+                self.assertIsNone(metrics.proposal_listings)
+                self.assertEqual(env, broker.proposal_listings_off)
+                self.assertIn(f"proposal listing refresh off (set {env}=on to turn it on)", "\n".join(logs.output))
+        for value in ("on", " ON ", "true", "1", "yes"):
+            with self.subTest(value=value):
+                broker, _, start = started(value)
+                start.assert_called_once_with()
+                self.assertIsNotNone(broker.proposal_listings)
+                self.assertEqual("", broker.proposal_listings_off)
+        with mock.patch.dict(os.environ, {env: "banana"}), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+            self.assertFalse(credential_proxy.proposal_listing_enabled())
+        self.assertIn("stays off", "\n".join(logs.output))
+
+    def test_the_readings_switch_keeps_its_default_beside_the_listing_s(self):
+        # The two switches share one reader; the readings sweep stays on when
+        # unset or misspelt, the listing stays off.
+        env = credential_proxy.VCS_READINGS_ENV
+        environ = {key: held for key, held in os.environ.items() if key != env}
+        with mock.patch.dict(os.environ, environ, clear=True):
+            self.assertTrue(credential_proxy.readings_sweep_enabled())
+        with mock.patch.dict(os.environ, {env: "banana"}), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+            self.assertTrue(credential_proxy.readings_sweep_enabled())
+        self.assertIn("stays on", "\n".join(logs.output))
+        with mock.patch.dict(os.environ, {env: "off"}):
+            self.assertFalse(credential_proxy.readings_sweep_enabled())
 
     def test_the_vcs_gate_answers_a_project_repository_before_the_managed_list(self):
         profile, curator = credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_CURATOR

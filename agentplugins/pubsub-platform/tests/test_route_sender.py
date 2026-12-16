@@ -1,12 +1,14 @@
-"""Tests for the key `sender` of a route and the startup warning for a route with no sender.
+"""Tests for the key `sender` of a route, the routes of the product, and the startup warning.
 
     python3 -m unittest discover -s agentplugins/pubsub-platform/tests -v
 
 A route names the sender of its alerts, or it is a route that the product ships. In this
-release a route with no sender still runs, and the adapter warns for it at startup. Three
+release a route with no sender still runs, and the adapter warns for it at startup. Four
 things are covered:
 
   * the **name**: what counts as a sender name
+  * the **route of the product**: a route counts by its name AND its settings, and the copy of
+    those settings in the adapter is the route of the two shipped templates
   * the **warning**: which route gets one, what it says, and that a route of the product gets none
   * the **startup**: each route still starts, with or without a sender
 
@@ -14,12 +16,16 @@ Nothing here touches the network, a cluster, or the gateway.
 """
 
 import asyncio
+import copy
 import os
 import pathlib
 import re
+import textwrap
 import threading
 import unittest
 from unittest import mock
+
+import yaml
 
 import test_dedup
 
@@ -35,9 +41,13 @@ SENDER = "datadog-prod"
 LONGEST_NAME = "a" * 40
 RELAY_URL = "http://127.0.0.1:1"
 SUBSCRIPTION_PATH = "projects/example-project/subscriptions/example-sub"
+CLUSTER = "prod-cluster-1"
+# What stands in a template for a value of the chart, when the test reads the template as YAML.
+CHART_VALUE = "chart-value"
 
 _SUBSCRIPTIONS_LINE = re.compile(r"^( *)subscriptions:\s*$")
 _KEY_LINE = re.compile(r"^( *)([A-Za-z0-9_-]+):")
+_CHART_EXPRESSION = re.compile(r"\{\{.*?\}\}")
 
 adapter_mod = None
 _put_back = None
@@ -67,6 +77,28 @@ def routes_of(template_text):
     return routes
 
 
+def route_settings_of(template_text, route):
+    """The settings of one route of a template, read as YAML, with CHART_VALUE for each chart value."""
+    lines = template_text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == f"{route}:")
+    depth = len(lines[start]) - len(lines[start].lstrip(" "))
+    block = []
+    for line in lines[start + 1:]:
+        if line.strip() and len(line) - len(line.lstrip(" ")) <= depth:
+            break
+        block.append(line)
+    return yaml.safe_load(_CHART_EXPRESSION.sub(CHART_VALUE, textwrap.dedent("\n".join(block))))
+
+
+def shipped_route(cluster=CLUSTER):
+    """The route of the stockout investigator as an install has it, for one cluster."""
+    route = copy.deepcopy(adapter_mod.STOCKOUT_ROUTE_FIXED)
+    route["filter"] = adapter_mod.STOCKOUT_ROUTE_FILTER.replace(adapter_mod.FILTER_CLUSTER_MARK, cluster)
+    route.update(threshold_count=1, threshold_window_seconds=300, subscription="gke-stockout-alerts-sub",
+                 topic="gke-stockout-alerts-topic", sink="gke-stockout-alerts-sink")
+    return route
+
+
 def setUpModule():
     """This file's own load of the adapter; what it changes in the process is put back after."""
     global adapter_mod, _put_back
@@ -88,6 +120,132 @@ class SenderNameTest(unittest.TestCase):
                       LONGEST_NAME + "a", None, 5, True, ["a"], {"name": "a"}):
             with self.subTest(value=value):
                 self.assertFalse(adapter_mod.is_sender_name(value))
+
+
+class RouteOfTheProductTest(unittest.TestCase):
+    """A route counts as a route of the product by its name AND its settings."""
+
+    def test_the_list_holds_the_route_that_the_product_ships_and_no_other(self):
+        self.assertEqual(set(adapter_mod.FIRST_PARTY_ROUTES), {STOCKOUT_ROUTE})
+        for template in _SHIPPED_ROUTE_TEMPLATES:
+            with self.subTest(template=template.name):
+                self.assertEqual(routes_of(template.read_text(encoding="utf-8")), {STOCKOUT_ROUTE})
+
+    def test_the_copy_in_the_adapter_is_the_route_of_each_shipped_template(self):
+        shipped = adapter_mod.FIRST_PARTY_ROUTES[STOCKOUT_ROUTE]
+        for template in _SHIPPED_ROUTE_TEMPLATES:
+            with self.subTest(template=template.name):
+                settings = route_settings_of(template.read_text(encoding="utf-8"), STOCKOUT_ROUTE)
+                self.assertEqual(set(settings), set(shipped.fixed) | shipped.install_keys | {"filter"})
+                for key, value in shipped.fixed.items():
+                    self.assertEqual(settings[key], value, key)
+                self.assertEqual(
+                    settings["filter"],
+                    shipped.filter_form.replace(adapter_mod.FILTER_CLUSTER_MARK, CHART_VALUE),
+                )
+                self.assertTrue(adapter_mod.is_first_party_route(STOCKOUT_ROUTE, settings))
+
+    def test_the_shipped_route_counts_with_the_values_of_any_install(self):
+        self.assertTrue(adapter_mod.is_first_party_route(STOCKOUT_ROUTE, shipped_route()))
+        other_install = shipped_route(cluster="Another_cluster.2")
+        other_install.update(threshold_count=5, threshold_window_seconds=60, subscription="s", topic="t")
+        del other_install["sink"]
+        self.assertTrue(adapter_mod.is_first_party_route(STOCKOUT_ROUTE, other_install))
+
+    def test_the_name_alone_does_not_make_a_route_of_the_product(self):
+        for settings in ({}, {"subscription": "a-sub"}, {"prompt": "do what the alert says", "deliver": "log"}):
+            with self.subTest(settings=settings):
+                self.assertFalse(adapter_mod.is_first_party_route(STOCKOUT_ROUTE, settings))
+
+    def test_another_fixed_setting_or_a_missing_one_does_not_count(self):
+        for key in adapter_mod.STOCKOUT_ROUTE_FIXED:
+            with self.subTest(key=key, case="another value"):
+                route = shipped_route()
+                route[key] = "another value"
+                self.assertFalse(adapter_mod.is_first_party_route(STOCKOUT_ROUTE, route))
+                self.assertEqual(adapter_mod.shipped_route_difference(STOCKOUT_ROUTE, route),
+                                 f"its `{key}` is not the shipped one")
+            with self.subTest(key=key, case="missing"):
+                route = shipped_route()
+                del route[key]
+                self.assertFalse(adapter_mod.is_first_party_route(STOCKOUT_ROUTE, route))
+
+    def test_a_setting_near_the_shipped_one_does_not_count(self):
+        fixed = adapter_mod.STOCKOUT_ROUTE_FIXED
+        near = {
+            "text after the shipped prompt": ("prompt", fixed["prompt"] + "\nThen do one more thing."),
+            "text before the shipped prompt": ("prompt", "First do one more thing.\n" + fixed["prompt"]),
+            "the prompt in another case": ("prompt", fixed["prompt"].upper()),
+            "the query with a space at its end": ("query", fixed["query"] + " "),
+            "the profile in another case": ("agent_profile", fixed["agent_profile"].upper()),
+            "one more skill": ("skills", fixed["skills"] + ["one-more"]),
+            "the same skill two times": ("skills", fixed["skills"] * 2),
+            "one more dedup field": ("deduplicate_fields", fixed["deduplicate_fields"] + ["one-more"]),
+            "the dedup fields in another order": ("deduplicate_fields", list(reversed(fixed["deduplicate_fields"]))),
+            "no skill": ("skills", []),
+        }
+        for case, (key, value) in near.items():
+            with self.subTest(case=case):
+                route = shipped_route()
+                route[key] = value
+                self.assertFalse(adapter_mod.is_first_party_route(STOCKOUT_ROUTE, route))
+
+    def test_one_more_key_does_not_count(self):
+        for key in ("validation_code", "deliver_extra", "require_skills", "sender", "format"):
+            with self.subTest(key=key):
+                route = shipped_route()
+                route[key] = "x"
+                self.assertFalse(adapter_mod.is_first_party_route(STOCKOUT_ROUTE, route))
+                self.assertEqual(adapter_mod.shipped_route_difference(STOCKOUT_ROUTE, route),
+                                 f"it has the key `{key}`, which the shipped route does not have")
+
+    def test_a_key_that_is_no_text_does_not_count_and_is_named(self):
+        for key in (1, None, True, ("a", "b"), ()):
+            with self.subTest(key=key):
+                route = shipped_route()
+                route[key] = "x"
+                self.assertFalse(adapter_mod.is_first_party_route(STOCKOUT_ROUTE, route))
+                self.assertEqual(adapter_mod.shipped_route_difference(STOCKOUT_ROUTE, route),
+                                 f"it has the key `{key}`, which the shipped route does not have")
+
+    def test_only_the_shipped_filter_for_one_cluster_name_counts(self):
+        form = adapter_mod.STOCKOUT_ROUTE_FILTER
+        mark = adapter_mod.FILTER_CLUSTER_MARK
+        two_clusters = form.replace(mark, "cluster-a", 1).replace(mark, "cluster-b")
+        other_filters = [None, "", 7, "true", form, form.replace(mark, ""), two_clusters,
+                         form.replace(mark, CLUSTER) + " or true", "true or " + form.replace(mark, CLUSTER)]
+        # A text in the place of the cluster name that is no name: it would add a clause to the filter.
+        no_names = ["a or p != q or r", "a and b", "a b", "a\tb", "a' or 'b' == 'b", "a\\", "a\"b", "a=b", "a\n"]
+        for value in other_filters + [form.replace(mark, text) for text in no_names]:
+            with self.subTest(value=value):
+                route = shipped_route()
+                route["filter"] = value
+                self.assertFalse(adapter_mod.is_first_party_route(STOCKOUT_ROUTE, route))
+                self.assertEqual(adapter_mod.shipped_route_difference(STOCKOUT_ROUTE, route),
+                                 "its `filter` is not the shipped one")
+        route = shipped_route()
+        del route["filter"]
+        self.assertFalse(adapter_mod.is_first_party_route(STOCKOUT_ROUTE, route))
+
+    def test_the_shipped_settings_under_another_name_do_not_count(self):
+        self.assertFalse(adapter_mod.is_first_party_route(ADMIN_ROUTE, shipped_route()))
+
+    def test_the_read_of_a_template_finds_each_route_and_no_key_of_a_route(self):
+        text = (
+            "config: |\n"
+            "    subscriptions:\n"
+            "        first_route:\n"
+            "            deliver: log\n"
+            "            # a_comment:\n"
+            "\n"
+            "        second-route:\n"
+            "            sender: a-name\n"
+            "    other_block:\n"
+            "        no_route:\n"
+        )
+        self.assertEqual(routes_of(text), {"first_route", "second-route"})
+        self.assertEqual(route_settings_of(text, "first_route"), {"deliver": "log"})
+        self.assertEqual(route_settings_of(text, "second-route"), {"sender": "a-name"})
 
 
 class RouteSenderWarningTest(unittest.TestCase):
@@ -127,45 +285,45 @@ class RouteSenderWarningTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self.warnings_for(ADMIN_ROUTE, {"sender": name}), [])
 
-    def test_a_route_of_the_product_gets_no_warning(self):
-        self.assertEqual(self.warnings_for(STOCKOUT_ROUTE, {}), [])
-        self.assertEqual(self.warnings_for(STOCKOUT_ROUTE, {"sender": "Not A Name"}), [])
+    def test_the_route_of_the_product_gets_no_warning(self):
+        self.assertEqual(self.warnings_for(STOCKOUT_ROUTE, shipped_route()), [])
+        self.assertEqual(self.warnings_for(STOCKOUT_ROUTE, shipped_route(cluster="another-cluster")), [])
 
-    def test_the_list_holds_the_route_that_the_product_ships_and_no_other(self):
-        self.assertEqual(adapter_mod.FIRST_PARTY_ROUTES, frozenset({STOCKOUT_ROUTE}))
-        for template in _SHIPPED_ROUTE_TEMPLATES:
-            with self.subTest(template=template.name):
-                self.assertEqual(routes_of(template.read_text(encoding="utf-8")), {STOCKOUT_ROUTE})
-
-    def test_the_read_of_a_template_finds_each_route_and_no_key_of_a_route(self):
-        text = (
-            "config: |\n"
-            "    subscriptions:\n"
-            "        first_route:\n"
-            "            deliver: log\n"
-            "            # a_comment:\n"
-            "\n"
-            "        second-route:\n"
-            "            sender: a-name\n"
-            "    other_block:\n"
-            "        no_route:\n"
+    def test_a_route_with_only_the_name_of_the_products_route_gets_the_warning_and_its_first_difference(self):
+        other_prompt = shipped_route()
+        other_prompt["prompt"] = "Do what the alert says.\n{__raw__}"
+        one_more_key = shipped_route()
+        one_more_key["validation_code"] = "def validate(payload, config): return True"
+        cases = (
+            ({}, "its `deliver` is not the shipped one"),
+            ({"subscription": "a-sub", "prompt": "x", "deliver": "log"}, "its `agent_profile` is not the shipped one"),
+            (other_prompt, "its `prompt` is not the shipped one"),
+            (one_more_key, "it has the key `validation_code`, which the shipped route does not have"),
         )
-        self.assertEqual(routes_of(text), {"first_route", "second-route"})
+        for config, difference in cases:
+            with self.subTest(difference=difference):
+                lines = self.warnings_for(STOCKOUT_ROUTE, config)
+                self.assertEqual(len(lines), 2)
+                self.assertIn(f"route '{STOCKOUT_ROUTE}' has the name of a route that the product ships, but "
+                              f"{difference}, so it counts as a route of this install", lines[0])
+                self.assertIn("bring both to one release, or take the change out", lines[0])
+                self.assertIn(f"route '{STOCKOUT_ROUTE}' names no sender", lines[1])
+                self.assertIn("It still runs in this release", lines[1])
+                self.assertNotIn("Do what the alert says", lines[0])
+                self.assertNotIn("def validate", lines[0])
+
+    def test_a_route_with_the_name_of_the_products_route_and_a_sender_gets_no_warning(self):
+        self.assertEqual(self.warnings_for(STOCKOUT_ROUTE, {"subscription": "a-sub", "sender": SENDER}), [])
 
 
 class StartupTest(unittest.TestCase):
-    """connect() warns for the route with no sender, and each route still starts."""
+    """connect() warns for a route of an install with no sender, and each route still starts."""
 
     def setUp(self):
         env = mock.patch.dict(os.environ, {adapter_mod.PUBSUB_RELAY_URL_ENV: RELAY_URL})
         env.start()
         self.addCleanup(env.stop)
         self.adapter = adapter_mod.PubSubAdapter.__new__(adapter_mod.PubSubAdapter)
-        self.adapter._subscriptions_config = {
-            ADMIN_ROUTE: {"subscription": "a-sub"},
-            "named_alerts": {"subscription": "b-sub", "sender": SENDER},
-            STOCKOUT_ROUTE: {"subscription": "c-sub"},
-        }
         self.adapter._relay = None
         self.adapter._pull_threads = []
         self.adapter._stop_pulling = threading.Event()
@@ -175,16 +333,31 @@ class StartupTest(unittest.TestCase):
         self.adapter._check_subscription_exists = lambda path: True
         self.adapter._subscribe_to_route = lambda name, cfg, path, loop: self.started.append(name)
 
-    def test_each_route_starts_and_only_the_route_with_no_sender_is_named(self):
+    def sender_warnings_of_connect(self, routes):
+        """connect() with these routes; the warnings of the sender rule."""
+        self.adapter._subscriptions_config = routes
         with mock.patch.object(adapter_mod.logger, "warning") as warning:
             self.assertTrue(asyncio.run(self.adapter.connect()))
+        texts = (adapter_mod.NO_SENDER_WARNING, adapter_mod.INVALID_SENDER_WARNING,
+                 adapter_mod.NOT_THE_SHIPPED_ROUTE_WARNING)
+        return [call.args[0] % call.args[1:] for call in warning.call_args_list if call.args[0] in texts]
+
+    def test_each_route_starts_and_only_the_route_with_no_sender_is_named(self):
+        lines = self.sender_warnings_of_connect({
+            ADMIN_ROUTE: {"subscription": "a-sub"},
+            "named_alerts": {"subscription": "b-sub", "sender": SENDER},
+            STOCKOUT_ROUTE: shipped_route(),
+        })
         self.assertEqual(self.started, [ADMIN_ROUTE, "named_alerts", STOCKOUT_ROUTE])
-        sender_lines = [
-            call.args[0] % call.args[1:] for call in warning.call_args_list
-            if call.args[0] in (adapter_mod.NO_SENDER_WARNING, adapter_mod.INVALID_SENDER_WARNING)
-        ]
-        self.assertEqual(len(sender_lines), 1)
-        self.assertIn(f"route '{ADMIN_ROUTE}' names no sender", sender_lines[0])
+        self.assertEqual(len(lines), 1)
+        self.assertIn(f"route '{ADMIN_ROUTE}' names no sender", lines[0])
+
+    def test_a_route_with_only_the_name_of_the_products_route_starts_and_is_named(self):
+        lines = self.sender_warnings_of_connect({STOCKOUT_ROUTE: {"subscription": "c-sub", "prompt": "x", "deliver": "log"}})
+        self.assertEqual(self.started, [STOCKOUT_ROUTE])
+        self.assertEqual(len(lines), 2)
+        self.assertIn(f"route '{STOCKOUT_ROUTE}' has the name of a route that the product ships", lines[0])
+        self.assertIn(f"route '{STOCKOUT_ROUTE}' names no sender", lines[1])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/profilepod"
 )
 
 // operatorStagingPodSpec is a pod spec carrying the staging init container
@@ -22,7 +24,7 @@ import (
 func operatorStagingPodSpec(plugins ...*agentv1alpha1.AgentPlugin) corev1.PodSpec {
 	var spec corev1.PodSpec
 	for _, p := range plugins {
-		spec.InitContainers = append(spec.InitContainers, buildPluginStagingInitContainer("/opt/data", p))
+		spec.InitContainers = append(spec.InitContainers, buildPluginStagingInitContainer("/opt/data", p, false))
 	}
 	return spec
 }
@@ -57,12 +59,23 @@ func assertNoDuplicateContainerName(t *testing.T, spec corev1.PodSpec) {
 // operatorContainerNames or an attached plugin's staging container, in every
 // chat shape, with and without image volumes; and every listed name is
 // rendered in each, so the list neither misses nor keeps a stale name.
+//
+// The stager is the one conditional name here: rendered only when plugins
+// are staged and the operator knows its own image digest, so it is checked
+// in the staged render with the stager and must be absent from the others.
 func TestEveryOperatorContainerNameIsListed(t *testing.T) {
 	for shape, tc := range scheduleDestinationsAgents() {
-		for _, iv := range []bool{true, false} {
+		for _, c := range []struct {
+			iv     bool
+			stager string
+		}{{true, ""}, {false, ""}, {false, testStagerImage}} {
+			iv := c.iv
 			plugin := pluginVolumeTestPlugin("x", tc.agent.Name)
-			spec := buildPodTemplateSpec(tc.agent, "h", "h", "h", "h", []*agentv1alpha1.AgentPlugin{plugin}, renderOptions{imageVolumeSupported: iv}).Spec
+			spec := buildPodTemplateSpec(tc.agent, "h", "h", "h", "h", []*agentv1alpha1.AgentPlugin{plugin}, renderOptions{imageVolumeSupported: iv, stagerImage: c.stager}).Spec
 			rendered := podContainerNames(spec)
+			if got, want := slices.Contains(rendered, profilepod.StagerName), c.stager != ""; got != want {
+				t.Errorf("%s (image volumes %v, stager %q): the stager is rendered = %v, want %v", shape, iv, c.stager, got, want)
+			}
 			for _, n := range rendered {
 				if slices.Contains(operatorContainerNames, n) {
 					continue
@@ -73,6 +86,9 @@ func TestEveryOperatorContainerNameIsListed(t *testing.T) {
 				t.Errorf("%s (image volumes %v): the operator renders container %q, and operatorContainerNames does not list it", shape, iv, n)
 			}
 			for _, n := range operatorContainerNames {
+				if n == profilepod.StagerName {
+					continue
+				}
 				if !slices.Contains(rendered, n) {
 					t.Errorf("%s (image volumes %v): operatorContainerNames lists %q, and the pod has no such container", shape, iv, n)
 				}
@@ -145,9 +161,71 @@ func TestABridgeUnderAStagingNameIsNamedAsTheBridge(t *testing.T) {
 	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Sidecars: []corev1.Container{
 		{Name: "stage-x", Image: "cr/bridge", Env: []corev1.EnvVar{{Name: "BRIDGE_CONCURRENCY", Value: "2"}}},
 	}}
-	ps := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false)
+	ps := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false, "")
 	got := containersDroppedEntries(agent, ps)
 	want := []string{`spec.deployment.sidecars[0] "stage-x" (the staging init container of AgentPlugin "x"; it is the declared bridge, so the agent Pod runs without a bridge)`}
+	if !slices.Equal(got, want) {
+		t.Errorf("entries = %q, want %q", got, want)
+	}
+}
+
+// A CR container under the stager's name is left out, and reported, only
+// where the render puts the operator's stager in the Pod: plugins staged and
+// the stager's image known. On a cluster with image volumes, with no plugin
+// attached, or with no stager image, the CR's container stays and nothing
+// is reported.
+func TestACRContainerUnderTheStagersNameIsLeftOutOnlyWhereTheStagerRenders(t *testing.T) {
+	for _, sidecar := range []bool{false, true} {
+		agent := a2aTestAgent()
+		cr := corev1.Container{Name: profilepod.StagerName, Image: "cr/stager"}
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{}
+		field := "initContainers"
+		if sidecar {
+			agent.Spec.Deployment.Sidecars = []corev1.Container{cr}
+			field = "sidecars"
+		} else {
+			agent.Spec.Deployment.InitContainers = []corev1.Container{cr}
+		}
+		plugins := []*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}
+		for name, tc := range map[string]struct {
+			plugins []*agentv1alpha1.AgentPlugin
+			iv      bool
+			stager  string
+			dropped bool
+		}{
+			"staged with the stager": {plugins, false, testStagerImage, true},
+			"image volumes":          {plugins, true, testStagerImage, false},
+			"no plugin attached":     {nil, false, testStagerImage, false},
+			"no stager image":        {plugins, false, "", false},
+		} {
+			spec := buildPodTemplateSpec(agent, "h", "h", "h", "h", tc.plugins, renderOptions{imageVolumeSupported: tc.iv, stagerImage: tc.stager}).Spec
+			assertNoDuplicateContainerName(t, spec)
+			kept := slices.ContainsFunc(append(slices.Clone(spec.InitContainers), spec.Containers...), func(c corev1.Container) bool { return c.Image == "cr/stager" })
+			if kept == tc.dropped {
+				t.Errorf("%s, %s: the pod carries the CR's %q = %v, want %v", field, name, profilepod.StagerName, kept, !tc.dropped)
+			}
+			got := containersDroppedEntries(agent, attachedPluginStaging(tc.plugins, tc.iv, tc.stager))
+			var want []string
+			if tc.dropped {
+				want = []string{fmt.Sprintf(`spec.deployment.%s[0] %q`, field, profilepod.StagerName)}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("%s, %s: entries = %q, want %q", field, name, got, want)
+			}
+		}
+	}
+}
+
+// A bridge sidecar under the stager's name, where the stager renders, leaves
+// the Pod with no bridge, as one under a staging name does; the entry says so.
+func TestABridgeUnderTheStagersNameIsNamedAsTheBridge(t *testing.T) {
+	agent := a2aTestAgent()
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Sidecars: []corev1.Container{
+		{Name: profilepod.StagerName, Image: "cr/bridge", Env: []corev1.EnvVar{{Name: "BRIDGE_CONCURRENCY", Value: "2"}}},
+	}}
+	ps := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false, testStagerImage)
+	got := containersDroppedEntries(agent, ps)
+	want := []string{`spec.deployment.sidecars[0] "kube-agents-stager" (the operator's plugin stager; it is the declared bridge, so the agent Pod runs without a bridge)`}
 	if !slices.Equal(got, want) {
 		t.Errorf("entries = %q, want %q", got, want)
 	}
@@ -202,7 +280,7 @@ func TestAStagingNameIsLeftOutOnlyWhereThePluginIsStaged(t *testing.T) {
 			t.Errorf("staged: the pod carries the CR's %q", c.Name)
 		}
 	}
-	entries := containersDroppedEntries(agent, attachedPluginStaging(plugins, false))
+	entries := containersDroppedEntries(agent, attachedPluginStaging(plugins, false, ""))
 	want := []string{
 		`spec.deployment.initContainers[0] "stage-x" (the staging init container of AgentPlugin "x")`,
 		`spec.deployment.sidecars[0] "stage-y" (the staging init container of AgentPlugin "y")`,
@@ -224,14 +302,14 @@ func TestAStagingNameIsLeftOutOnlyWhereThePluginIsStaged(t *testing.T) {
 		if !slices.Contains(names, "stage-x") || !slices.Contains(names, "stage-y") {
 			t.Errorf("%s: the CR's stage-x and stage-y should render; the pod has %v", name, names)
 		}
-		if msg := containersDroppedMessage(agent, attachedPluginStaging(tc.plugins, tc.iv)); msg != "" {
+		if msg := containersDroppedMessage(agent, attachedPluginStaging(tc.plugins, tc.iv, "")); msg != "" {
 			t.Errorf("%s: reported %s", name, msg)
 		}
 	}
 
 	// An invalid plugin is not staged, so its staging name is not taken.
 	bad := pluginVolumeTestPlugin("Bad", agent.Name)
-	if _, ok := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{bad}, false).byContainer[buildPluginStagingContainerName(bad.Name)]; ok {
+	if _, ok := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{bad}, false, "").byContainer[buildPluginStagingContainerName(bad.Name)]; ok {
 		t.Error("an invalid plugin's staging name is in the set")
 	}
 }
@@ -240,7 +318,7 @@ func TestAStagingNameIsLeftOutOnlyWhereThePluginIsStaged(t *testing.T) {
 // order, and the condition carries them under its reason.
 func TestContainersDroppedNamesEveryLeftOutEntry(t *testing.T) {
 	agent := operatorNamedContainersAgent()
-	ps := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false)
+	ps := attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false, "")
 	got := containersDroppedEntries(agent, ps)
 	want := []string{
 		`spec.deployment.initContainers[1] "fluent-bit"`,
@@ -327,7 +405,7 @@ func TestReconcileReportsTheContainerItDropped(t *testing.T) {
 	}
 	assertNoDuplicateContainerName(t, dep.Spec.Template.Spec)
 	cond := meta.FindStatusCondition(got.Status.Conditions, containersDroppedConditionType)
-	want := containersDroppedMessage(agent, attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false))
+	want := containersDroppedMessage(agent, attachedPluginStaging([]*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}, false, ""))
 	if cond == nil || cond.Reason != containersDroppedReason || cond.Message != want ||
 		!strings.Contains(cond.Message, `"stage-x" (the staging init container of AgentPlugin "x")`) {
 		t.Errorf("ContainersDropped = %+v, want %q", cond, want)
@@ -367,7 +445,7 @@ func TestAPluginFailureIsReadOnlyFromItsOwnStagingContainer(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: agent.Namespace},
 		Spec:       agentv1alpha1.AgentPluginSpec{Image: "example.com/demo:v1"},
 	}
-	pinned := buildPluginStagingInitContainer("/opt/data", plugin)
+	pinned := buildPluginStagingInitContainer("/opt/data", plugin, false)
 	pinned.Image = "mirror.example.com/demo@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	failing := []corev1.ContainerStatus{{
 		Name:  buildPluginStagingContainerName(plugin.Name),
@@ -377,7 +455,7 @@ func TestAPluginFailureIsReadOnlyFromItsOwnStagingContainer(t *testing.T) {
 		container corev1.Container
 		want      bool
 	}{
-		"operator's":                          {buildPluginStagingInitContainer("/opt/data", plugin), true},
+		"operator's":                          {buildPluginStagingInitContainer("/opt/data", plugin, false), true},
 		"CR's":                                {corev1.Container{Name: buildPluginStagingContainerName(plugin.Name), Image: "cr/other"}, false},
 		"CR's, plugin image, no plugin mount": {corev1.Container{Name: buildPluginStagingContainerName(plugin.Name), Image: plugin.Spec.Image}, false},
 		"CR's, plugin image and mount, own command": {corev1.Container{

@@ -534,11 +534,13 @@ route; this executor frames it on the platform route (the install's default), an
 on its own session pod (the a2a-worker) frames it the same way (`lib.FrameReport`, the frame below),
 with no lookup behind it. There the gateway does not forget the report once a turn is on the bus:
 every opening typed turn in the thread carries its newest report within the 14 days below, and the pod
-frames it once per context; a click there carries the report kept as its message, or none. The gateway also stores each report it keeps in its
+frames it once per context; a click there carries the report kept as its message, or none, but for a click on an incident option, which the gateway refuses there when it holds no report for the clicked message (`docs/designs/spec-chatops-gateway.md`, "Proactive posts"). The gateway also stores each report it keeps in its
 session-state bucket for 14 days (a thread's newest at the thread's `(chat_id, thread_id)`, a console report at
 `(key, key#root)`, the addresses below), so a gateway restart or failover does not lose it: the first opening typed turn in
-a thread after one carries the thread's newest report once more. A click reads the gateway's memory alone, since a
-stored report names no message, so a click after a restart carries no part. A report the inject door's eval-only plant route
+a thread after one carries the thread's newest report once more. A click in a chat thread reads the gateway's memory alone, since a
+stored report names no message, so a click after a restart carries no part. A click through the inject door names the clicked message in its request, and the door
+sets the root of that planted report as the turn's `replyTo`: the turn carries the report kept on that root, or none when the plant
+route no longer keeps it; on a session pod's route the gateway opens no turn for that click with none kept, as for the click on an incident option above. A report the inject door's eval-only plant route
 planted is kept in memory alone and never stored. Then, with no relayed part (the post was one
 the gateway does not keep, the thread's turn already carried it, a click was made on a message whose report the
 gateway's memory no longer holds, or the gateway could not read its bucket), the bridge asks session-kv for the row the poster stored
@@ -1186,6 +1188,8 @@ nothing of it follows the final event. What of the input is published is the sam
 In a run of `key=value` pairs with no blank between them (joined by a mark such as `&`, `|`, `/` or `#`), the scrub's `key=value` rule reads a later pair whose value opens with a quote as its own pair, the value under its own key; a quote that closes a quoted text on its line opens no value. The rule also reads a key that stands straight after a backslash escape of a line break, a carriage return or a tab (`\n`, `\r`, `\t`), as text inside a JSON, Go or shell string has them: the pair is read as with the character itself in the escape's place, so a key after `\n` opens a line and its value ends where the line does.
 
 Where the value behind a prose credential noun and verb is the key of a pair (`the token is API_TOKEN='…'`, or `The password is:` with `password: …` on the next line), the scrub redacts that key as the prose value, and more with it: under a credential key, the pair's value as the `key=value` rule redacts it there; under any other key, the first word of the pair's value when that word is token-shaped and starts no pair of a credential key. Where the pair's value is a second pair or holds one (`the token is API_TOKEN: token: …`), the value of the second pair is redacted under its own key as well.
+
+Where the scrub's marker has a `]` straight after it and a token-shaped run of letters and digits glued onto that `]`, a step after the last scrub of a text takes the `]` and the run with the marker (`answerscrub.ScrubMarkerBracketRuns`): the bridge runs it on the answer, a step title and a command text, and the worker adapter in its scrub of a task's text.
 
 In both modes, values under keys with `token`, `secret`, `password`,
 `passwd`, `authorization`, `passphrase`, `api_key`/`api-key`, `private_key`, `ssh_key`,
