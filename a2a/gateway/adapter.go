@@ -35,6 +35,10 @@ type InboundMessage struct {
 	// carried none or the gateway checks none. AuthorID is then
 	// consolePersonPrefix plus it, so the turn's requester is that person.
 	ConsolePerson string
+	// ConsoleReplySubject is the reply subject a console turn frame named,
+	// already checked to be a2a.console.reply.<32 hex> (#9346). The gateway
+	// hands it to its ConsoleReplySink only once it admits the turn.
+	ConsoleReplySubject string
 	// MessageID is the backend-native message id, recorded against the
 	// correlationId in the ingress log so the audit chain runs chat message ->
 	// correlationId -> every hop -> change.

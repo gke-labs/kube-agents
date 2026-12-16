@@ -69,6 +69,8 @@ from pathlib import Path
 
 import yaml
 
+from kube_agents_bench import board_seed
+
 #: The first line that makes a prompt a stopped ask.
 STOP_DIRECTIVE = "[bench:stop-after-first-card]"
 #: The first line that makes a prompt an ask stopped while its turn runs.
@@ -209,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
     YAML load, since a presubmit grades with the base commit's bench.)"""
     for task in sys.argv[1:] if argv is None else argv:
         doc = yaml.safe_load(Path(task).read_text(encoding="utf-8")) or {}
-        if is_stopped_ask(str(doc.get("prompt") or "")):
+        if is_stopped_ask(board_seed.without_directive(str(doc.get("prompt") or ""))):
             print(Path(task).parent.name)
     return 0
 
