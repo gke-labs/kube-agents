@@ -4291,6 +4291,7 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 		envDial + "=off\n" +
 		scopeFileEnvKey + "=" + scopeDir + "/" + scopeFileName + "\n" +
 		resolvedScopeFileEnvKey + "=" + resolvedScopeDir + "/" + scopeResolvedDataKey + "\n" +
+		scopeClustersFileEnvKey + "=" + scopeClustersDir + "/" + scopeClustersDataKey + "\n" +
 		reconcileProjectEnvKey + "=\n" +
 		dialAdminsEnvKey + "=\n" +
 		stallWatchExcludeNamespacesEnvKey + "=\n" +
@@ -8052,7 +8053,7 @@ func TestBuildPluginStagingInitContainer_AssertsNonEmptyAndFailsOnErrors(t *test
 			Image: "busybox:musl",
 		},
 	}
-	c := buildPluginStagingInitContainer("/home/agent", plugin)
+	c := buildPluginStagingInitContainer("/home/agent", plugin, false)
 	if len(c.Command) != 3 || c.Command[0] != "/bin/sh" || c.Command[1] != "-c" {
 		t.Fatalf("unexpected command: %v", c.Command)
 	}

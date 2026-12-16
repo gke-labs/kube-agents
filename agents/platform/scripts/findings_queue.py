@@ -23,6 +23,7 @@ from typing import Any, Iterable, Mapping
 __all__ = [
     "FindingError",
     "FindingNotFound",
+    "FindingOfOtherSource",
     "init_findings_schema",
     "derive_finding_id",
     "rank_score",
@@ -57,6 +58,14 @@ class FindingNotFound(KeyError):
     """No row with that id. A distinct type because the caller maps it to 404,
     and a bare `KeyError` from a missing dict key anywhere in the call tree
     would then be reported to the agent as a finding that does not exist."""
+
+
+class FindingOfOtherSource(FindingNotFound):
+    """The row is there, and it is not of the source the caller held its verb to.
+
+    A `FindingNotFound`, so the caller gets the answer of a row that is not
+    there: the answer does not say which ids of other sources exist. The type
+    is for the server's log. Its arguments are the row's id and source."""
 
 
 SOURCES = ("inventory", "event-watcher", "audit", "upgrade-readiness")
@@ -684,6 +693,35 @@ def get_finding(conn: sqlite3.Connection, finding_id: str) -> dict | None:
     return _row_to_finding(row) if row else None
 
 
+def _held_finding(conn: sqlite3.Connection, finding_id: str, source: str | None) -> dict:
+    """The row a verb names by id, held to `source` when the caller names one.
+
+    The state homes design (docs/designs/platform-as-profile-state-homes.md,
+    question 5) holds a verb with a finding id to the one source of its
+    caller: the source that the stream's row names in the design's table of
+    streams, which is not built. The check is here. It holds a verb only
+    when its caller names a source: `None` is a caller that names none, and
+    it gets the finding of any source, as before. So the hold is as strong
+    as the caller that names the source.
+
+    A named source is one of `SOURCES`. The empty string is not one, so a
+    caller that sends an empty name is refused and is not left without a
+    hold. The source is the one the finding has now: a registration by
+    another source rewrites it, but not on a dismissed finding
+    (`_register_one`). The server runs the verb in one transaction
+    (`session_kv_server._findings_write`), so the source cannot change
+    between this read and the write.
+    """
+    if source is not None and source not in SOURCES:
+        raise FindingError(f"source is {_brief(source)}; must be one of {list(SOURCES)}")
+    current = get_finding(conn, finding_id)
+    if current is None:
+        raise FindingNotFound(finding_id)
+    if source is not None and current["source"] != source:
+        raise FindingOfOtherSource(current["id"], current["source"])
+    return current
+
+
 # --------------------------------------------------------------------------
 # Registration (§5.2)
 # --------------------------------------------------------------------------
@@ -892,8 +930,11 @@ def mark_surfaced(
     publisher: str = "",
     added_class: str = "",
     run: str = "",
+    source: str | None = None,
 ) -> dict:
     """Record that this row was named in a message, after the send.
+
+    `source` holds the verb to a row of that source (`_held_finding`).
 
     Only a paced publisher passes `publisher`, and only that sets
     `first_shown_at`, on the row's first paced showing: a row named in answer
@@ -916,9 +957,7 @@ def mark_surfaced(
             raise FindingError("added_class is recorded only by a paced publisher")
         if added_class not in ITEM_CLASSES:
             raise FindingError(f"added_class is {_brief(added_class)}; must be one of {list(ITEM_CLASSES)}")
-    current = get_finding(conn, finding_id)
-    if current is None:
-        raise FindingNotFound(finding_id)
+    current = _held_finding(conn, finding_id, source)
     if publisher and current["state"] not in UNDECIDED_STATES:
         raise FindingError(
             f"{finding_id} is {current['state']}; a paced publisher shows only a row in {list(UNDECIDED_STATES)}"
@@ -943,8 +982,13 @@ def mark_surfaced(
     return get_finding(conn, finding_id)
 
 
-def patch_finding(conn: sqlite3.Connection, finding_id: str, patch: Any) -> dict:
+def patch_finding(conn: sqlite3.Connection, finding_id: str, patch: Any, source: str | None = None) -> dict:
     """The three human transitions, the early end of a snooze, and PR reconciliation.
+
+    `source` holds the verb to a row of that source (`_held_finding`). Under
+    a hold, no row of another source changes, also not by the decision on the
+    item below: it reaches the rows of the named source alone, and neither
+    list of its answer names a row of another source.
 
     A decision (`DECISION_STATES`) on a row that is an item at all (not
     `rolled_up`) covers the named rows of its item: every other row with the
@@ -957,9 +1001,7 @@ def patch_finding(conn: sqlite3.Connection, finding_id: str, patch: Any) -> dict
     """
     if not isinstance(patch, dict):
         raise FindingError("patch must be an object")
-    current = get_finding(conn, finding_id)
-    if current is None:
-        raise FindingNotFound(finding_id)
+    current = _held_finding(conn, finding_id, source)
 
     assignments, values = [], []
 
@@ -1017,7 +1059,9 @@ def patch_finding(conn: sqlite3.Connection, finding_id: str, patch: Any) -> dict
                 _row_to_finding,
                 conn.execute(f"{_SELECT} WHERE state IN ({placeholders}) AND id != ?", (*UNDECIDED_STATES, finding_id)),
             )
-            if item_key(sibling) == key and decided_with_item(sibling)
+            if item_key(sibling) == key
+            and decided_with_item(sibling)
+            and (source is None or sibling["source"] == source)
         ]
         siblings = [sibling["id"] for sibling in undecided if sibling["state"] in CASCADE_STATES]
         for sibling in siblings:
@@ -1050,11 +1094,13 @@ def record_verification(
     observed: str = "",
     rubric: Any = None,
     object_missing: bool = False,
+    source: str | None = None,
 ) -> dict:
-    """§7.4's three outcomes. "Could not verify" is not "no longer reproduces"."""
-    current = get_finding(conn, finding_id)
-    if current is None:
-        raise FindingNotFound(finding_id)
+    """§7.4's three outcomes. "Could not verify" is not "no longer reproduces".
+
+    `source` holds the verb to a row of that source (`_held_finding`).
+    """
+    current = _held_finding(conn, finding_id, source)
     outcome = _text(outcome, "outcome")
     if outcome not in VERIFY_OUTCOMES:
         raise FindingError(f"outcome is {_brief(outcome)}; must be one of {list(VERIFY_OUTCOMES)}")

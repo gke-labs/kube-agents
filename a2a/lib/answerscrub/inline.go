@@ -851,6 +851,41 @@ func scrubMarkerTails(s string) string {
 	return b.String()
 }
 
+// ScrubMarkerBracketRuns reads out, the output of Scrub or ScrubInline, for
+// this package's marker with a "]" straight after it (markerWithBracket).
+// Where a token-shaped run of letters and digits is glued onto that "]",
+// the marker takes the "]" and the run. The step changes nothing else.
+//
+// It is a step for a text that is not scrubbed again: a caller that scrubs
+// a text, changes it and scrubs it again calls the step after its last
+// scrub only. Each byte is read a bounded number of times.
+func ScrubMarkerBracketRuns(out string) string {
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(out); {
+		j := strings.Index(out[i:], markerWithBracket)
+		if j < 0 {
+			break
+		}
+		bracket := i + j + len(Redacted)
+		end := bracket + 1
+		for end < len(out) && isWordByte(out[end]) {
+			end++
+		}
+		i = end
+		if !valueTokenShaped(out[bracket+1 : end]) {
+			continue
+		}
+		b.WriteString(out[last:bracket])
+		last = end
+	}
+	if last == 0 {
+		return out
+	}
+	b.WriteString(out[last:])
+	return b.String()
+}
+
 // scrubMarkerTailWords reads the words after a marker that ends at at, as
 // scrubMarkerTails says, calls redact for each one taken, and returns where
 // it stopped. A word for which kept, when not nil, says true is read past
@@ -3906,6 +3941,9 @@ const (
 	// glueAuthorizationRounds bounds how many times the glued Authorization
 	// step reads the rules and the credentials again.
 	glueAuthorizationRounds = 3
+	// markerWithBracket is this package's marker with a "]" straight after
+	// it, which ScrubMarkerBracketRuns reads for.
+	markerWithBracket = Redacted + "]"
 	// lastStepPieceCreds and lastStepPieceWindow bound the credentials, and
 	// the bytes from a marker, that redactPartPiecesAtMarkers reads for a
 	// credential's piece.

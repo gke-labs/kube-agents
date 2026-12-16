@@ -242,6 +242,12 @@ readonly EVAL_WORKER_MEMORY_FILE="worker_memory_calls.json"
 # up an earlier run's pull request in the shared GitOps repository is visible
 # (#1730). Recorded, never scored: neither bench-gate nor the scorer reads it.
 readonly EVAL_PRIOR_PRS_FILE="prior_prs.json"
+# The run's reads of the shell sandbox's /opt/data/scratch, each with whether
+# the run wrote the path itself, beside results.json (harness.py,
+# KUBE_AGENTS_SCRATCH_READS_FILE), so a repetition that read a file an earlier
+# repetition of the lease left is visible (#9236). Recorded, never scored:
+# neither bench-gate nor the scorer reads it.
+readonly EVAL_SCRATCH_READS_FILE="scratch_reads.json"
 # The record's status: what the harness writes for a run that did not succeed.
 readonly EVAL_NOT_RUN_STATUS="failed"
 # Where each unit writes a repetition's log (run_one_unit) and grading reads it
@@ -7027,6 +7033,9 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   # The same for the run's pull request lookups (harness.py, KUBE_AGENTS_PRIOR_PRS_FILE).
   local prior_prs="${STATE_DIR}/${name}.rep${rep}.${EVAL_PRIOR_PRS_FILE}"
   rm -f "${prior_prs}"
+  # The same for the run's scratch reads (harness.py, KUBE_AGENTS_SCRATCH_READS_FILE).
+  local scratch_reads="${STATE_DIR}/${name}.rep${rep}.${EVAL_SCRATCH_READS_FILE}"
+  rm -f "${scratch_reads}"
   # A stack that writes to the leased GitOps repository gets its own write
   # token, minted here, after the waits, as the grading token is above, and
   # renewed until devops-bench returns, which is after the stack's destroy
@@ -7051,7 +7060,7 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   local token_file="${STATE_DIR}/${name}.rep${rep}.ledger-token"
   start_ledger_token_renewal "${name} rep ${rep}" "${token_file}"
   start="$(_now_ms)"
-  (cd "${BENCH_DIR}" && KUBE_AGENTS_TIMING_FILE="${timing}" KUBE_AGENTS_SHAPE_FILE="${shape}" KUBE_AGENTS_EVAL_RUN_FILE="${eval_run}" KUBE_AGENTS_WORKER_MEMORY_FILE="${worker_memory}" KUBE_AGENTS_PRIOR_PRS_FILE="${prior_prs}" uv run devops-bench "${run_task}" --agent-type kubeagents 2>&1 | _ts_lines > "${log}") || true
+  (cd "${BENCH_DIR}" && KUBE_AGENTS_TIMING_FILE="${timing}" KUBE_AGENTS_SHAPE_FILE="${shape}" KUBE_AGENTS_EVAL_RUN_FILE="${eval_run}" KUBE_AGENTS_WORKER_MEMORY_FILE="${worker_memory}" KUBE_AGENTS_PRIOR_PRS_FILE="${prior_prs}" KUBE_AGENTS_SCRATCH_READS_FILE="${scratch_reads}" uv run devops-bench "${run_task}" --agent-type kubeagents 2>&1 | _ts_lines > "${log}") || true
   end="$(_now_ms)"
   stop_ledger_token_renewal "${token_file}"
   if [ -n "${gitops_writer}" ]; then
@@ -7079,6 +7088,9 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   fi
   if [ -n "${dir}" ] && [ -f "${prior_prs}" ]; then
     cp "${prior_prs}" "${dir}/${EVAL_PRIOR_PRS_FILE}" 2>/dev/null || true
+  fi
+  if [ -n "${dir}" ] && [ -f "${scratch_reads}" ]; then
+    cp "${scratch_reads}" "${dir}/${EVAL_SCRATCH_READS_FILE}" 2>/dev/null || true
   fi
   # The broker's own record of a forge rate-limit refusal in this
   # repetition's window, beside its results (hack/ci-env.sh, #8277). Read
