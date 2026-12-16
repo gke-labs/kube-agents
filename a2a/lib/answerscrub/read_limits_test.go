@@ -94,11 +94,12 @@ func TestALongLineUnderNestedItemsIsNotReadOncePerItem(t *testing.T) {
 	}
 }
 
-// Secret items nested in one another read only their own lines: each line of
-// the document goes to the innermost item open at it, so the item reads take
-// no more than the document's size, blank lines included, however deep the
-// items nest (#8924). kubectl's List of Secrets is read whole.
-func TestYAMLSecretItemsReadEachLineOnce(t *testing.T) {
+// Secret items nested in one another are read linearly: each one here is the
+// value of the last one's data key, so each line is read for at most two items
+// (the outermost Secret and the innermost one embedded in its data), blank
+// lines included, however deep they nest (#8924). Nested under a key that isn't
+// data, each line is read once. kubectl's List of Secrets is read whole.
+func TestYAMLSecretItemsReadEachLineAtMostTwice(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("kind: List\nitems:\n")
 	const items = 1500
@@ -111,8 +112,12 @@ func TestYAMLSecretItemsReadEachLineOnce(t *testing.T) {
 		t.Fatalf("the document (%d bytes) must fit the parse cap (%d)", len(doc), toolResultParseCap)
 	}
 	c := toolResultCollector{set: &Seen{}}
-	if got := c.yamlSecrets(doc); got > len(doc)+1 {
-		t.Errorf("the item reads took %d bytes of a %d-byte document: a line was read more than once", got, len(doc))
+	if got := c.yamlSecrets(doc); got > 2*(len(doc)+1) {
+		t.Errorf("the item reads took %d bytes of a %d-byte document: a line was read more than twice", got, len(doc))
+	}
+	outside := strings.ReplaceAll(doc, "  data:\n", "  spec:\n")
+	if got := c.yamlSecrets(outside); got > len(outside)+1 {
+		t.Errorf("nested under spec, the item reads took %d bytes of a %d-byte document: a line was read more than once", got, len(outside))
 	}
 
 	// Thirty Secrets, so their values fit one result's allowance in the set.
@@ -223,6 +228,121 @@ func TestALineUnderADashInAStringDataBlockIsRead(t *testing.T) {
 		if !c.set.Has(v) {
 			t.Errorf("%s is not tracked", v)
 		}
+	}
+}
+
+// A "- kind: Secret" line inside a Secret item's stringData block scalar is
+// text of that Secret's value, not a Secret of its own: the lines under it
+// stay the outer Secret's, which reads them as main did (#8924, bnaylor).
+func TestASecretLineInsideAStringDataBlockStaysTheOuterSecrets(t *testing.T) {
+	doc := "apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Secret\n  stringData:\n    manifest.yaml: |\n" +
+		"      - kind: Secret\n        password: " + synthEveryA + "\n    token: " + synthEveryB + "\n"
+	c := toolResultCollector{set: &Seen{}}
+	if got := c.yamlSecrets(doc); got > 2*(len(doc)+1) {
+		t.Errorf("the item reads took %d bytes of a %d-byte document, past twice its size", got, len(doc))
+	}
+	for _, v := range []string{synthEveryA, synthEveryB} {
+		if !c.set.Has(v) {
+			t.Errorf("%s is not tracked", v)
+		}
+	}
+}
+
+// toshiowang's two kubectl-get-secrets shapes: a Secret whose stringData block
+// scalar holds YAML with a list item reading kind: Secret at its own column.
+// The outer Secret reads every line of its value, as main did (#8924).
+func TestKubectlSecretsWithAKindSecretLineInStringDataAreTracked(t *testing.T) {
+	for _, tc := range []struct{ name, value, block string }{
+		{"values.yaml", "synthetic-dbpass-value",
+			"    values.yaml: |\n      credentials:\n      - name: db\n        kind: Secret\n        dbpass: synthetic-dbpass-value\n"},
+		{"manifests.yaml", "synthetic-note-value",
+			"    manifests.yaml: |\n      - apiVersion: v1\n        kind: Secret\n        metadata:\n          name: x\n" +
+				"          annotations:\n            note: synthetic-note-value\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := "apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Secret\n  metadata:\n    name: app\n" +
+				"  type: Opaque\n  stringData:\n" + tc.block
+			c := toolResultCollector{set: &Seen{}}
+			c.yamlSecrets(doc)
+			if !c.set.Has(tc.value) {
+				t.Errorf("%s is not tracked", tc.value)
+			}
+		})
+	}
+}
+
+// A Secret manifest embedded in another Secret's stringData is also read as a
+// Secret of its own, as main read it: its data entries are decoded, and its own
+// stringData entries kept whole (#8924).
+func TestASecretEmbeddedInAStringDataBlockIsReadAsItsOwnToo(t *testing.T) {
+	decoded := "synthetic-embedded-password"
+	doc := "kind: List\nitems:\n- kind: Secret\n  stringData:\n    manifest.yaml: |\n" +
+		"      - kind: Secret\n        data:\n          password: " + b64(decoded) + "\n"
+	c := toolResultCollector{set: &Seen{}}
+	if got := c.yamlSecrets(doc); got > 2*(len(doc)+1) {
+		t.Errorf("the item reads took %d bytes of a %d-byte document, past twice its size", got, len(doc))
+	}
+	if !c.set.Has(decoded) {
+		t.Errorf("the embedded Secret's data value is not tracked decoded")
+	}
+}
+
+// Secrets embedded in one another's data blocks, deeply, are read for at most
+// two items a line: the outermost Secret, whose data holds them all, and the
+// innermost Secret embedded there that holds the line.
+func TestSecretsEmbeddedInDataBlocksAreReadAtMostTwice(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("kind: List\nitems:\n")
+	for k := 0; k < 800; k++ {
+		indent := strings.Repeat(" ", 4*k)
+		b.WriteString(indent + "- kind: Secret\n" + indent + "  stringData:\n" + indent + "    k: v\n")
+	}
+	doc := b.String()
+	if len(doc) >= toolResultParseCap {
+		t.Fatalf("the document (%d bytes) must fit the parse cap (%d)", len(doc), toolResultParseCap)
+	}
+	c := toolResultCollector{set: &Seen{}}
+	if got := c.yamlSecrets(doc); got > 2*(len(doc)+1) {
+		t.Errorf("the item reads took %d bytes of a %d-byte document, past twice its size", got, len(doc))
+	}
+}
+
+// A Secret embedded three deep, through two stringData blocks, is still read
+// as its own: its data value is tracked decoded (#8924).
+func TestASecretEmbeddedThreeDeepIsReadAsItsOwn(t *testing.T) {
+	decoded := "synthetic-third-level"
+	doc := "kind: List\nitems:\n- kind: Secret\n  stringData:\n    a.yaml: |\n" +
+		"      - kind: Secret\n        stringData:\n          b.yaml: |\n" +
+		"            - kind: Secret\n              data:\n                password: " + b64(decoded) + "\n"
+	c := toolResultCollector{set: &Seen{}}
+	c.yamlSecrets(doc)
+	if !c.set.Has(decoded) {
+		t.Errorf("the innermost embedded Secret's data value is not tracked decoded")
+	}
+}
+
+// A Secret nested in a non-data field of another Secret keeps its own lines,
+// as on main, and an item nested in it that isn't a Secret gives its lines to
+// it, not to the outermost Secret (#8924, bnaylor and toshiowang).
+func TestASecretInANonDataFieldOwnsItsOwnLines(t *testing.T) {
+	inner := "synthetic-inner-value"
+	doc := "kind: List\nitems:\n- apiVersion: v1\n  kind: Secret\n  metadata:\n    things:\n" +
+		"    - kind: Secret\n      data:\n        - x: y\n          password: " + b64(inner) + "\n"
+	c := toolResultCollector{set: &Seen{}}
+	c.yamlSecrets(doc)
+	if !c.set.Has(inner) {
+		t.Errorf("the nested Secret's own data entry is not tracked")
+	}
+}
+
+// The item reads count every line an item holds, blank and comment lines too,
+// once each and nothing more (#8924, toshiowang's surviving mutant).
+func TestTheItemReadsCountEveryLineOnce(t *testing.T) {
+	item := "- kind: Secret\n\n  # a comment\n  data:\n\n    k: " + b64("v") + "\n"
+	doc := "kind: List\nitems:\n" + item
+	c := toolResultCollector{set: &Seen{}}
+	if got := c.yamlSecrets(doc); got != len(item) {
+		t.Errorf("the item reads took %d bytes, want the item's %d", got, len(item))
 	}
 }
 

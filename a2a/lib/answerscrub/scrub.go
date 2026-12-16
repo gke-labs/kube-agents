@@ -1272,13 +1272,16 @@ func (c *toolResultCollector) jsonSecretScan(t string) {
 // the column its keys start, and marks the innermost one whose own kind line
 // is Secret: a line cut to that item's column that reads kind: Secret, as
 // yamlScope tests it. An outer item can't own a line indented past an inner
-// one. A second pass gives each line to the innermost marked item open at it,
-// if any, so each line is read for at most one item however the items nest or
-// however many blank lines run between them, and no Secret item is ever
-// skipped. A nested Secret's lines are its own; an item nested in a Secret
-// that isn't one gives its lines to that Secret, as a "- " line in a block
-// scalar must. It returns the bytes the item reads took in all, blank lines
-// included (a test holds them to the document's size).
+// one. A second pass gives each line to the items that own it (below), so a
+// line is read for at most two items however the items nest or however many
+// blank lines run between them, and no Secret item is ever skipped. A Secret
+// nested in another's non-data field owns its own lines; an item nested in a
+// Secret that isn't one gives its lines to that Secret; and an item inside a
+// Secret's data or stringData block (a "- " line in a block scalar there)
+// gives them to that Secret, and, when it reads kind: Secret and is the
+// innermost such item, to itself as well. It returns the bytes the item reads took in all, blank lines
+// included (a test holds them to twice the document's size, and to its size
+// where no Secret sits in another's data).
 func (c *toolResultCollector) yamlSecrets(t string) (itemBytes int) {
 	for _, doc := range yamlDocSeparatorPattern.Split(t, -1) {
 		if !yamlAnySecretKindPattern.MatchString(doc) {
@@ -1317,22 +1320,44 @@ func (c *toolResultCollector) yamlSecrets(t string) (itemBytes int) {
 		for _, it := range secretItems {
 			marks[it.start] = true
 		}
-		// Each open item carries its owner: the innermost marked item open
-		// at it, itself included, found when it opens, so a line's owner
-		// costs nothing however deep the items nest. An item nested in a
-		// Secret that isn't one itself (a "- " line in a stringData block
-		// scalar, a managedFields entry) gives its lines to that Secret.
-		type ownedItem struct{ col, owner, ownerCol int }
-		var order []int // the marked items' starts, in document order
+		// An item has up to two owners. Its owner is the innermost marked
+		// item open at it, unless it opened in a Secret's data or stringData
+		// block: there it is text of that Secret's value, even a "- " line
+		// reading kind: Secret, and that Secret is its owner. A "- kind:
+		// Secret" line there is a Secret's manifest embedded in the value too,
+		// so the innermost such item is also its second owner (sec), read
+		// with a scope of its own, as main read it. Both are found when the
+		// item opens, so a line's owners cost nothing however deep the items
+		// nest, and a line is read for at most two items.
+		type ownedItem struct {
+			col, owner, ownerCol int
+			self                 bool // its own owner, so inData is live for it
+			inData               bool // its owner's line is in its data or stringData block
+			sec, secCol          int  // the innermost Secret item opened in owner's data, if any
+		}
+		var order []int // the owners' starts, in the order first read
 		bodies := make(map[int][]string, len(secretItems))
+		read := func(owner, col int, line string) {
+			if _, ok := bodies[owner]; !ok {
+				order = append(order, owner)
+			}
+			bodies[owner] = append(bodies[owner], line[col:])
+			itemBytes += len(line) + 1
+		}
 		var stack []ownedItem
 		for k, line := range lines {
 			if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
 				// A blank or comment line, at any column, ends no item: it is
-				// counted to the Secret it falls in and read by no one. The
+				// counted to each owner it falls in and read by no one. The
 				// empty piece after a final newline is no line at all.
-				if len(stack) > 0 && stack[len(stack)-1].owner >= 0 && k < len(lines)-1 {
-					itemBytes += len(line) + 1
+				if len(stack) > 0 && k < len(lines)-1 {
+					top := stack[len(stack)-1]
+					if top.owner >= 0 {
+						itemBytes += len(line) + 1
+					}
+					if top.sec >= 0 {
+						itemBytes += len(line) + 1
+					}
 				}
 				continue
 			}
@@ -1340,24 +1365,44 @@ func (c *toolResultCollector) yamlSecrets(t string) (itemBytes int) {
 			for len(stack) > 0 && indent < stack[len(stack)-1].col {
 				stack = stack[:len(stack)-1]
 			}
+			pushed := false
 			if m := yamlListItemPattern.FindStringSubmatchIndex(line); m != nil {
-				item := ownedItem{col: m[1] - 1, owner: -1}
-				if marks[k] {
-					item.owner, item.ownerCol = k, item.col
-				} else if len(stack) > 0 {
-					item.owner, item.ownerCol = stack[len(stack)-1].owner, stack[len(stack)-1].ownerCol
+				item := ownedItem{col: m[1] - 1, owner: -1, sec: -1}
+				var parent ownedItem
+				hasParent := len(stack) > 0
+				if hasParent {
+					parent = stack[len(stack)-1]
+				}
+				switch {
+				case hasParent && parent.owner >= 0 && parent.inData:
+					item.owner, item.ownerCol, item.inData = parent.owner, parent.ownerCol, true
+					item.sec, item.secCol = parent.sec, parent.secCol
+					if marks[k] {
+						item.sec, item.secCol = k, item.col
+					}
+				case marks[k]:
+					item.owner, item.ownerCol, item.self = k, item.col, true
+				case hasParent:
+					item.owner, item.ownerCol, item.inData = parent.owner, parent.ownerCol, parent.inData
+					item.sec, item.secCol = parent.sec, parent.secCol
 				}
 				stack = append(stack, item)
+				pushed = true
 			}
-			if len(stack) == 0 || stack[len(stack)-1].owner < 0 {
+			if len(stack) == 0 {
 				continue
 			}
-			top := stack[len(stack)-1]
-			if _, ok := bodies[top.owner]; !ok {
-				order = append(order, top.owner)
+			top := &stack[len(stack)-1]
+			if top.self && (pushed || indent == top.col) {
+				// One of the owner's own keys: it opens or closes a block.
+				top.inData = yamlTopBlockPattern.MatchString(line[top.col:])
 			}
-			bodies[top.owner] = append(bodies[top.owner], line[top.ownerCol:])
-			itemBytes += len(line) + 1
+			if top.owner >= 0 {
+				read(top.owner, top.ownerCol, line)
+			}
+			if top.sec >= 0 {
+				read(top.sec, top.secCol, line)
+			}
 		}
 		for _, start := range order {
 			c.yamlScope(bodies[start])
