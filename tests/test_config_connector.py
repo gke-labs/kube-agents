@@ -156,6 +156,23 @@ class ConfigConnectorApplyTest(unittest.TestCase):
             self.assertEqual(config_connector.main(), 1)
         self.assertEqual(api.requests, [])
 
+    def test_gke_dns_endpoint_uses_system_roots_without_ca_env(self):
+        api = FakeApi()
+        dns_env = {**ENV, "K8S_HOST": "https://gke-seeded-a.us-central1.gke.goog:443", "K8S_CA_BASE64": ""}
+        with patch.dict(os.environ, dns_env), patch.object(config_connector, "access_token", return_value="t0ken"), patch.object(
+            config_connector.urllib.request, "urlopen", api
+        ), patch.object(config_connector.ssl, "create_default_context", return_value=None) as ctx_factory, patch("sys.stdout", io.StringIO()):
+            self.assertEqual(config_connector.main(), 0)
+        ctx_factory.assert_called_once_with()
+        self.assertEqual(len(api.requests), 1)
+
+    def test_ip_endpoint_still_requires_ca_env(self):
+        api = FakeApi()
+        with patch.dict(os.environ, {**ENV, "K8S_CA_BASE64": ""}), patch.object(config_connector.urllib.request, "urlopen", api), patch("sys.stderr", io.StringIO()) as err:
+            self.assertEqual(config_connector.main(), 1)
+        self.assertIn("K8S_CA_BASE64", err.getvalue())
+        self.assertEqual(api.requests, [])
+
 
 class ConfigConnectorStackTest(unittest.TestCase):
     def _stack(self):

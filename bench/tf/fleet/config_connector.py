@@ -37,6 +37,7 @@ import urllib.request
 LOG_PREFIX = "config_connector"
 HOST_ENV = "K8S_HOST"
 CA_ENV = "K8S_CA_BASE64"
+GKE_DNS_ENDPOINT_SUFFIX = ".gke.goog"
 NAME_ENV = "CONFIG_CONNECTOR_NAME"
 MODE_ENV = "CONFIG_CONNECTOR_MODE"
 # The object's labels, as a JSON object.
@@ -130,9 +131,18 @@ def apply(host: str, token: str, context: ssl.SSLContext, body: dict) -> tuple[i
         return RETRY, f"PATCH {path} got no answer: {exc}"
 
 
+def is_gke_dns_endpoint(host: str) -> bool:
+    hostname = urllib.parse.urlparse(host).hostname or ""
+    return hostname.endswith(GKE_DNS_ENDPOINT_SUFFIX)
+
+
 def main() -> int:
     env = {name: os.environ.get(name, "") for name in (HOST_ENV, CA_ENV, NAME_ENV, MODE_ENV, LABELS_ENV)}
-    missing = sorted(name for name, value in env.items() if not value)
+    required = [HOST_ENV, NAME_ENV, MODE_ENV, LABELS_ENV]
+    dns_endpoint = is_gke_dns_endpoint(env[HOST_ENV])
+    if not dns_endpoint:
+        required.append(CA_ENV)
+    missing = sorted(name for name in required if not env[name])
     if missing:
         sys.stderr.write(f"{LOG_PREFIX}: missing {', '.join(missing)}\n")
         return 1
@@ -144,9 +154,12 @@ def main() -> int:
     body = manifest(env[NAME_ENV], env[MODE_ENV], labels)
     deadline = time.monotonic() + CRD_WAIT_SECONDS
     with tempfile.NamedTemporaryFile("wb", suffix=".crt") as ca:
-        ca.write(base64.b64decode(env[CA_ENV]))
-        ca.flush()
-        context = ssl.create_default_context(cafile=ca.name)
+        if env[CA_ENV] and not dns_endpoint:
+            ca.write(base64.b64decode(env[CA_ENV]))
+            ca.flush()
+            context = ssl.create_default_context(cafile=ca.name)
+        else:
+            context = ssl.create_default_context()
         while True:
             # A fresh token for each attempt: the wait can be long.
             outcome, why = apply(env[HOST_ENV], access_token(), context, body)
