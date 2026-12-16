@@ -21,6 +21,7 @@ package workeradapter
 // the harness at a write refusal, leave none.
 
 import (
+	"encoding/json"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -152,7 +153,23 @@ func (l *toolLog) started(ev Event) {
 	if id != "" && id == ev.CallID && len(l.open) < toolLogOpenMax {
 		l.open[id] = call
 	}
-	l.log.Info(toolCallStartedMsg, l.attrs(id, call, toolStatusStarted)...)
+	attrs := l.attrs(id, call, toolStatusStarted)
+	// DO NOT MERGE: twin-only for #9757's retro top-up. The fleet-audit
+	// script command line a bash call runs (commands only, never output),
+	// scrubbed and cut, so a parent that ends without finish can be read.
+	if ev.Tool == "bash" {
+		var in struct {
+			Command string `json:"command"`
+		}
+		if json.Unmarshal(ev.Input, &in) == nil && strings.Contains(in.Command, "/opt/kube-agents/scripts/fleet-audit/") {
+			cmd, _, _ := strings.Cut(in.Command, "\n")
+			if l.scrub != nil {
+				cmd = l.scrub(cmd)
+			}
+			attrs = append(attrs, "twinScript", truncate(cmd, 600))
+		}
+	}
+	l.log.Info(toolCallStartedMsg, attrs...)
 }
 
 // ended writes the second line of a tool call (EventToolResult). A result
@@ -185,6 +202,15 @@ func (l *toolLog) ended(ev Event) {
 		}
 		if class := readErrorClass(ev.ErrorClass); class != "" {
 			attrs = append(attrs, toolLineErrorClassKey, class)
+		}
+	}
+	// DO NOT MERGE: twin-only, the bash call's exit code (no output).
+	if call.tool == "bash" {
+		var out struct {
+			ExitCode *int `json:"exit_code"`
+		}
+		if json.Unmarshal(ev.ToolResult, &out) == nil && out.ExitCode != nil {
+			attrs = append(attrs, "twinExit", *out.ExitCode)
 		}
 	}
 	l.log.Info(toolCallEndedMsg, attrs...)
