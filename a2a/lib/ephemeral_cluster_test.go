@@ -239,7 +239,7 @@ func tryStartBusServer(t *testing.T, bin, name, storeDir, clusterName string, cl
 		conf := writeBusClusterConf(t, name, storeDir, clusterName, clusterPort, routes)
 		p, err := bustest.StartProcess(t, bin, conf, serverReadyTimeout)
 		if err != nil {
-			if errors.Is(err, bustest.ErrExited) && strings.Contains(strings.ToLower(err.Error()), busAddressInUse) {
+			if isBusAddressInUse(err) {
 				return nil, true
 			}
 			t.Fatalf("%s: %v", name, err)
@@ -284,6 +284,12 @@ func tryStartBusServer(t *testing.T, bin, name, storeDir, clusterName string, cl
 	}
 	t.Fatalf("nats-server %s not ready: client listener %v, route port %d", name, clientAddr, routePort)
 	return nil, false
+}
+
+// isBusAddressInUse reports whether err is a child-process startup exit caused
+// by another listener holding the server's configured route port.
+func isBusAddressInUse(err error) bool {
+	return errors.Is(err, bustest.ErrExited) && strings.Contains(strings.ToLower(err.Error()), busAddressInUse)
 }
 
 // writeBusClusterConf renders a child-process nats.conf matching bustest's

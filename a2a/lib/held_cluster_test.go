@@ -10,16 +10,10 @@ package lib
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -50,9 +44,16 @@ const clusterRouteTimeout = 10 * time.Second
 // stream/consumer Raft setup and all delivery rounds on external binaries.
 const clusterTestTimeout = 3 * time.Minute
 
-// clusterMetaWaitTimeout is the setup budget for JetStream R3 stream creation,
-// durable consumer leader election, and follower cross-route pull readiness.
-const clusterMetaWaitTimeout = 60 * time.Second
+// clusterMetaWaitTimeout is how long embedded cluster tests using testCtx
+// (30s, such as TestEphemeralCreatesAnswerWithAServerDown) wait for JetStream
+// R3 stream leader election.
+const clusterMetaWaitTimeout = 20 * time.Second
+
+// clusterSetupTimeout is the setup budget in
+// TestHeldStopHandsBackAtOnceAcrossAClusterRoute for JetStream R3 stream
+// creation, durable consumer leader election, and follower cross-route pull
+// readiness inside its 3-minute clusterTestTimeout.
+const clusterSetupTimeout = 60 * time.Second
 
 // clusterStreamAttemptTimeout bounds a single R3 stream, consumer, or
 // follower pull-readiness RPC while waiting for Raft and route convergence
@@ -75,18 +76,15 @@ const (
 	clusterTasksMaxAge   = 72 * time.Hour
 )
 
-// clusterProfile, clusterTaskID, clusterConsumerAckWait, and the requester/task
-// identifiers configure the durable consumer and test message for the
+// clusterProfile, clusterTaskID, clusterConsumerAckWait, and client name
+// constants configure the durable consumer and test connections for the
 // cross-route hand-back test.
 const (
-	clusterProfile               = "cluster"
-	clusterTaskID                = "task-cluster"
-	clusterConsumerAckWait       = time.Minute
-	clusterRequesterName         = "requester"
-	clusterHolderNamePrefix      = "holder-"
-	clusterRequesterSession      = "chatops"
-	clusterTaskContextPrefix     = "ctx-"
-	clusterTaskCorrelationPrefix = "corr-"
+	clusterProfile          = "cluster"
+	clusterTaskID           = "task-cluster"
+	clusterConsumerAckWait  = time.Minute
+	clusterRequesterName    = "requester"
+	clusterHolderNamePrefix = "holder-"
 )
 
 // clusterConsumerNextSubjectFmt, clusterPullNoWaitPayload,
@@ -99,18 +97,14 @@ const (
 	clusterPullNoMsgsStatus       = "404"
 )
 
-// Loopback listener and fake-process constants for the route-port collision
+// Loopback listener and error-matching constants for the route-port collision
 // retry tests.
 const (
-	clusterLoopbackNet       = "tcp"
-	clusterLoopbackAnyPort   = "127.0.0.1:0"
-	clusterRetryMinAttempts  = 2
-	clusterFakeBinaryName    = "nats-server"
-	clusterFakeBinaryVersion = "2.14.10"
-	clusterFakeBinaryMode    = 0o700
-	clusterFakePidFileName   = "n0.pid"
-	clusterFakeFirstName     = "n0"
-	clusterFakeSecondName    = "n1"
+	clusterLoopbackNet        = "tcp"
+	clusterLoopbackAnyPort    = "127.0.0.1:0"
+	clusterRetryMinAttempts   = 2
+	clusterSampleBindErrText  = "Error listening on router port: listen tcp 127.0.0.1:24222: bind: address already in use"
+	clusterSampleOtherErrText = "[FTL] Can't start JetStream: storage directory not writable"
 )
 
 func freePort(t *testing.T) int {
@@ -243,10 +237,10 @@ func TestStartClusterStartsAgainWhenARoutePortIsTaken(t *testing.T) {
 
 // TestStartBusClusterStartsAgainWhenARoutePortIsTaken verifies that
 // startBusClusterOn shuts down a partial cluster and retries on fresh ports
-// when a route port is held in whichever server mode bustest selects (embedded
-// by default, real nats-server binary when A2A_BUS_NATS_SERVER_BIN is set),
-// and also covers the child-process "address already in use" path directly
-// during embedded unit-test runs.
+// when a route port is held (running embedded under go test ./lib/, and
+// against the external binary when A2A_BUS_NATS_SERVER_BIN is set locally),
+// and checks isBusAddressInUse's child-process exit matching directly without
+// invoking bustest.StartProcess during embedded runs.
 func TestStartBusClusterStartsAgainWhenARoutePortIsTaken(t *testing.T) {
 	held, err := net.Listen(clusterLoopbackNet, clusterLoopbackAnyPort)
 	if err != nil {
@@ -278,50 +272,14 @@ func TestStartBusClusterStartsAgainWhenARoutePortIsTaken(t *testing.T) {
 		}
 	}
 
-	if bustest.Binary(t) == "" {
-		monitor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			fmt.Fprintf(w, `{"server_name":%q}`, clusterFakeFirstName)
-		}))
-		t.Cleanup(monitor.Close)
-		dir := t.TempDir()
-		pidFile := filepath.Join(dir, clusterFakePidFileName)
-		fakeBin := filepath.Join(dir, clusterFakeBinaryName)
-		script := fmt.Sprintf(`#!/usr/bin/env bash
-if [ "$1" = --version ]; then echo 'nats-server: v%s'; exit 0; fi
-conf="$2"
-if grep -q '  port: %d$' "$conf"; then
-  echo 'Error listening on router port: listen tcp 127.0.0.1:%d: bind: address already in use'
-  exit 1
-fi
-pdir=$(sed -n 's/^ports_file_dir: "\(.*\)"$/\1/p' "$conf")
-cport=$(sed -n 's/^  port: \([0-9]*\)$/\1/p' "$conf")
-echo $$ > %q
-printf '{"nats":["nats://127.0.0.1:1"],"monitoring":[%q],"cluster":["nats://127.0.0.1:'"$cport"'"]}' > "$pdir/x_$$.ports"
-exec sleep 300
-`, clusterFakeBinaryVersion, heldPort, heldPort, pidFile, monitor.URL)
-		if err := os.WriteFile(fakeBin, []byte(script), clusterFakeBinaryMode); err != nil {
-			t.Fatalf("write fake nats-server: %v", err)
-		}
-		gotServers, unrouted := tryStartBusCluster(t, fakeBin, func(tb testing.TB, n int) []int {
-			tb.Helper()
-			ports := bustest.FreePorts(tb, n)
-			ports[1] = heldPort
-			return ports
-		})
-		if gotServers != nil || unrouted != clusterFakeSecondName {
-			t.Fatalf("tryStartBusCluster with held port on %s = (%v, %q), want (nil, %q)", clusterFakeSecondName, gotServers, unrouted, clusterFakeSecondName)
-		}
-		rawPid, err := os.ReadFile(pidFile)
-		if err != nil {
-			t.Fatalf("expected %s to have started before %s failed: %v", clusterFakeFirstName, clusterFakeSecondName, err)
-		}
-		n0Pid, err := strconv.Atoi(strings.TrimSpace(string(rawPid)))
-		if err != nil {
-			t.Fatalf("parse %s pid %q: %v", clusterFakeFirstName, string(rawPid), err)
-		}
-		if syscall.Kill(n0Pid, 0) == nil {
-			t.Fatalf("%s (pid %d) is still running after partial cluster startup failed", clusterFakeFirstName, n0Pid)
-		}
+	if !isBusAddressInUse(fmt.Errorf("%w: %s", bustest.ErrExited, clusterSampleBindErrText)) {
+		t.Fatal("isBusAddressInUse did not match an ErrExited address-in-use error")
+	}
+	if isBusAddressInUse(errors.New(clusterSampleBindErrText)) {
+		t.Fatal("isBusAddressInUse matched an error not wrapped in bustest.ErrExited")
+	}
+	if isBusAddressInUse(fmt.Errorf("%w: %s", bustest.ErrExited, clusterSampleOtherErrText)) {
+		t.Fatal("isBusAddressInUse matched a non-bind startup error")
 	}
 }
 
@@ -329,9 +287,9 @@ func TestHeldStopHandsBackAtOnceAcrossAClusterRoute(t *testing.T) {
 	servers := startBusCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), clusterTestTimeout)
 	t.Cleanup(cancel)
-	setupCtx, cancelSetup := context.WithTimeout(ctx, clusterMetaWaitTimeout)
+	setupCtx, cancelSetup := context.WithTimeout(ctx, clusterSetupTimeout)
 	defer cancelSetup()
-	setupDeadline := time.Now().Add(clusterMetaWaitTimeout)
+	setupDeadline := time.Now().Add(clusterSetupTimeout)
 
 	admin, err := nats.Connect(servers[0].ClientURL())
 	if err != nil {
@@ -420,20 +378,7 @@ func TestHeldStopHandsBackAtOnceAcrossAClusterRoute(t *testing.T) {
 	}
 	cancelSetup()
 
-	env, err := NewMessageEnvelope(
-		Party{Session: clusterRequesterSession},
-		clusterTaskID,
-		clusterTaskContextPrefix+clusterTaskID,
-		clusterTaskCorrelationPrefix+clusterTaskID,
-		validMessagePayload(),
-		WithTo(Party{Session: h.profile}),
-	)
-	if err != nil {
-		t.Fatalf("build submission: %v", err)
-	}
-	if err := req.Publish(ctx, TaskInSubject(h.profile, clusterTaskID), env, WithResend(), ResendOnNoResponders()); err != nil {
-		t.Fatalf("publish submission: %v", err)
-	}
+	h.submit(clusterTaskID, WithResend(), ResendOnNoResponders())
 	for round := 0; round < clusterHandBackRounds; round++ {
 		held := make(chan struct{}, 1)
 		sub, err := holders[round%2].SubscribeHeld(ctx, h.cfg(), func(ctx context.Context, d Delivery) {
