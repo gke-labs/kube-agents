@@ -1672,6 +1672,72 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.assertEqual(self.published("overlays/prod/patches/web.yaml"), patch)
         self.assertIn("app.kubernetes.io/created-by: kube-agents", self.published("overlays/prod/pdb.yaml"))
 
+    def test_a_patch_a_sibling_overlay_lists_through_dot_dot_gets_no_key(self):
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"])
+        (workspace / "overlays" / "prod").mkdir(parents=True)
+        (workspace / "overlays" / "patches").mkdir()
+        (workspace / "overlays" / "prod" / "kustomization.yaml").write_text("patches:\n  - path: ../patches/web.yaml\n")
+        patch = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: shop\nspec:\n  replicas: 4\n"
+        (workspace / "overlays" / "patches" / "web.yaml").write_text(patch)
+        self.stage("overlays")
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertEqual(self.published("overlays/patches/web.yaml"), patch)
+
+    def test_a_deleted_patch_file_moves_no_object(self):
+        """The base lists the patch, so the full object added beside it is new,
+        not a move out of the patch."""
+        prod = self.origin / "clusters" / "prod"
+        (prod / "patches").mkdir(parents=True)
+        (prod / "kustomization.yaml").write_text("patches:\n  - path: patches/web.yaml\n")
+        (prod / "patches" / "web.yaml").write_text(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: shop\nspec:\n  replicas: 4\n"
+        )
+        git(self.origin, "add", "clusters")
+        git(self.origin, "commit", "--quiet", "-m", "prod patch")
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"]) / "clusters" / "prod"
+        (workspace / "patches" / "web.yaml").unlink()
+        (workspace / "kustomization.yaml").write_text("resources:\n  - web.yaml\n")
+        (workspace / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT)
+        self.stage("clusters")
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        published = self.published("clusters/prod/web.yaml")
+        self.assertIn("app.kubernetes.io/created-by: kube-agents", published)
+        self.assertNotIn("assisted-by", published)
+
+    def test_an_object_removed_in_one_overlay_and_added_in_another_is_new_there(self):
+        self.move_between_overlays(kustomized=False)
+
+    def test_an_object_removed_in_one_kustomized_overlay_and_added_in_another_is_new_there(self):
+        self.move_between_overlays(kustomized=True)
+
+    def move_between_overlays(self, kustomized: bool) -> None:
+        """Staging and prod are separate trees: by their kustomization files,
+        deeper than two directories, or without any by their first two."""
+        root = "apps/overlays" if kustomized else "overlays"
+        staging = self.origin / root / "staging"
+        staging.mkdir(parents=True)
+        (staging / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT)
+        if kustomized:
+            (staging / "kustomization.yaml").write_text("resources:\n  - web.yaml\n")
+        git(self.origin, "add", root)
+        git(self.origin, "commit", "--quiet", "-m", f"{root} staging")
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"]) / root
+        (workspace / "staging" / "web.yaml").unlink()
+        if kustomized:
+            (workspace / "staging" / "kustomization.yaml").write_text("resources: []\n")
+        (workspace / "prod").mkdir()
+        (workspace / "prod" / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT)
+        if kustomized:
+            (workspace / "prod" / "kustomization.yaml").write_text("resources:\n  - web.yaml\n")
+        self.stage(root)
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        published = self.published(f"{root}/prod/web.yaml")
+        self.assertIn("app.kubernetes.io/created-by: kube-agents", published)
+        self.assertNotIn("assisted-by", published)
+
     def test_a_file_under_a_kustomization_it_cannot_read_gets_no_key(self):
         prepared = self.prepare()
         workspace = Path(prepared["workspace"])

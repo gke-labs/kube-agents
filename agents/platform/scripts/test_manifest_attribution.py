@@ -223,7 +223,7 @@ class IdentityFields(unittest.TestCase):
     ROLE = "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: {}\nrules: []\n"
 
     def test_names_yaml_reads_as_strings_identify_the_object(self):
-        for name, read in (("system:monitoring-reader", "system:monitoring-reader"), ("2026-01", "2026-01"), ('"a:b"', "a:b"), ("'08'", "08")):
+        for name, read in (("system:monitoring-reader", "system:monitoring-reader"), ("2026-01", "2026-01"), ('"a:b"', "a:b"), ("'08'", "08"), ("n_o", "n_o"), ("_1", "_1")):
             with self.subTest(name):
                 text = self.ROLE.format(name)
                 self.assertEqual(list(m.objects_in(text)), [("rbac.authorization.k8s.io", "ClusterRole", "", read)])
@@ -238,6 +238,7 @@ class IdentityFields(unittest.TestCase):
         for name, text in {
             "name YAML reads as a float": self.ROLE.format("08"),
             "name YAML reads as an int": self.ROLE.format("1_000"),
+            "name go-yaml reads as a float once it drops the _": self.ROLE.format("0_8"),
             "name with an escape the reader does not decode": self.ROLE.format('"a\\tb"'),
             "namespace YAML reads as a bool": PDB.replace("namespace: shop", "namespace: no"),
             "kind with no value": PDB.replace("kind: PodDisruptionBudget", "kind:"),
@@ -246,6 +247,27 @@ class IdentityFields(unittest.TestCase):
                 self.assertTrue(m.refuses(text))
                 self.assertEqual(m.objects_in(text), {})
                 self.assertEqual(m.stamp(text, {}), text)
+
+
+class UnreadableKeys(unittest.TestCase):
+    """A metadata mapping the reader refuses says nothing about which keys it
+    holds, so an object whose keys cannot be read gets no key, new or edited."""
+
+    def test_an_object_whose_labels_or_annotations_cannot_be_read_gets_no_key(self):
+        for name, metadata in {
+            "flow-style labels": "  labels: {app: web, app.kubernetes.io/created-by: kube-agents}\n",
+            "a label key YAML reads as a bool": "  labels:\n    on: prod\n",
+            "flow-style annotations": "  annotations: {owner: team}\n",
+            "a created-by value with an escape": '  labels:\n    app.kubernetes.io/created-by: "kube\\x2dagents"\n',
+        }.items():
+            text = PDB.replace("  namespace: shop\n", "  namespace: shop\n" + metadata)
+            edited = text.replace("maxUnavailable: 1", "maxUnavailable: 2")
+            for case, (after, existing) in {"new": (text, {}), "edited": (edited, m.objects_in(text))}.items():
+                with self.subTest(name, case=case):
+                    logged = []
+                    self.assertEqual(m.stamp(after, existing, log=logged.append), after)
+                    self.assertEqual(len(logged), 1, logged)
+                    self.assertIn("cannot be read", logged[0])
 
 
 class KustomizePatches(unittest.TestCase):

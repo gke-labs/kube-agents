@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from pathlib import PurePosixPath
 
 import yaml
@@ -62,8 +63,10 @@ NESTED_INDENT_FACTOR = 2
 KUSTOMIZE_PATCH_FIELDS = ("patches", "patchesStrategicMerge", "patchesJson6902")
 KUSTOMIZE_PATCH_PATH_KEY = "path"
 # A plain scalar go-yaml v2 reads as a float (`08`, `1.`), beyond the YAML 1.1
-# forms yaml_edit._NONSTRING_PLAIN names; go-yaml also drops `_` from numbers.
+# forms yaml_edit._NONSTRING_PLAIN names. go-yaml first drops `_` from a plain
+# scalar that starts with one of GO_YAML_NUMERIC_LEADS (`0_8` reads as `08`).
 GO_YAML_FLOAT_PLAIN = re.compile(r"[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?")
+GO_YAML_NUMERIC_LEADS = frozenset("+-.0123456789")
 NUMBER_SEPARATOR = "_"
 # An identity field that is not there, and one that is there but does not read
 # as a string: the first makes a document something other than an object, the
@@ -85,13 +88,6 @@ def is_manifest_path(path: str) -> bool:
     return name.endswith(MANIFEST_SUFFIXES) and name not in KUSTOMIZATION_FILENAMES
 
 
-def _scalar(text: str, index: int, path: list[str]) -> object:
-    try:
-        return yaml_edit.read_scalar(text, index, path)
-    except yaml_edit.RefusedEdit:
-        return None
-
-
 def _string_at(root: yaml_edit.Node, lines: list[str], path: list[str]) -> object:
     """The string at `path`, MISSING when it is not there, or UNREADABLE when it is
     there and does not read as one string in every YAML reader."""
@@ -109,8 +105,10 @@ def _string_at(root: yaml_edit.Node, lines: list[str], path: list[str]) -> objec
     if node.style == "double":
         body = raw[1:-1]
         return re.sub(r"\\(.)", r"\1", body) if yaml_edit._DOUBLE_READABLE.fullmatch(body) else UNREADABLE
-    plain_numbers = (raw, raw.replace(NUMBER_SEPARATOR, ""))
-    if any(yaml_edit._NONSTRING_PLAIN.match(v) for v in plain_numbers) or GO_YAML_FLOAT_PLAIN.fullmatch(raw):
+    # go-yaml drops `_` only from a scalar it may read as a number, and then
+    # reads the result; PyYAML reads `_` in place, as _NONSTRING_PLAIN does.
+    numeric = raw.replace(NUMBER_SEPARATOR, "") if raw[:1] in GO_YAML_NUMERIC_LEADS else raw
+    if yaml_edit._NONSTRING_PLAIN.match(raw) or yaml_edit._NONSTRING_PLAIN.match(numeric) or GO_YAML_FLOAT_PLAIN.fullmatch(numeric):
         return UNREADABLE
     return raw
 
@@ -178,15 +176,6 @@ def kustomize_patch_paths(text: str) -> set[str] | None:
     return paths
 
 
-def _has_key(text: str, index: int, field: str, key: str) -> bool:
-    """Whether `metadata.<field>` of document `index` holds `key`, whatever its value."""
-    try:
-        node, _ = yaml_edit._walk(yaml_edit._parse_target(text.split("\n"), index), ["metadata", field, key])
-    except yaml_edit.RefusedEdit:
-        return False
-    return node is not None
-
-
 def _set_metadata_key(text: str, index: int, field: str, key: str) -> str:
     """`text` with `metadata.<field>.<key>: kube-agents` added to document `index`.
 
@@ -210,33 +199,60 @@ def _set_metadata_key(text: str, index: int, field: str, key: str) -> str:
     return stamped
 
 
-def stamp(text: str, existing: dict[tuple[str, str, str, str], str]) -> str:
+def _existing_keys(text: str, index: int) -> tuple[object, object] | str:
+    """The `assisted-by` annotation and `created-by` label of document `index`,
+    each a string or MISSING; or, when either cannot be read, the field that
+    cannot, so the object's attribution is unknown."""
+    lines = text.split("\n")
+    try:
+        root = yaml_edit._parse_target(lines, index)
+    except yaml_edit.RefusedEdit:
+        return "document"
+    found = []
+    for field, key in (("annotations", ASSISTED_BY_ANNOTATION), ("labels", CREATED_BY_LABEL)):
+        value = _string_at(root, lines, ["metadata", field, key])
+        if value is UNREADABLE:
+            return f"metadata.{field}"
+        found.append(value)
+    return found[0], found[1]
+
+
+def stamp(text: str, existing: dict[tuple[str, str, str, str], str], log: Callable[[str], None] | None = None) -> str:
     """`text` with each new or edited object attributed.
 
     `existing` maps the identity of each object the base revision declares in
     this file, and of each object the change moved here from another file, to
     its document text there. An object found
     there with the same text is unchanged and left alone; with other text it
-    is edited; absent, it is new. A document whose key cannot be added exactly
-    is left as it was.
+    is edited; absent, it is new. A document whose keys cannot be read, or
+    whose key cannot be added exactly, is left as it was, and `log` is told.
     """
     for index, (identity, document) in enumerate(_documents(text) or []):
         if identity is None or existing.get(identity) == document:
             continue
         new = identity not in existing
-        if _has_key(text, index, "annotations", ASSISTED_BY_ANNOTATION):
+        named = f"{identity[1]} {identity[3]}"
+        keys = _existing_keys(text, index)
+        if isinstance(keys, str):
+            # A refusal says nothing about whether a key is there.
+            if log:
+                log(f"Attribution keys not added to {named}: its {keys} cannot be read")
             continue
-        has_created_by = _has_key(text, index, "labels", CREATED_BY_LABEL)
+        assisted_by, created_by = keys
+        if assisted_by is not MISSING:
+            continue
         # An object kube-agents created is attributed already, edited or not.
-        if has_created_by and _scalar(text, index, ["metadata", "labels", CREATED_BY_LABEL]) == ATTRIBUTION_VALUE:
+        if created_by == ATTRIBUTION_VALUE:
             continue
-        if new and not has_created_by and not identity[0].endswith(CONFIG_CONNECTOR_GROUP_SUFFIX):
+        if new and created_by is MISSING and not identity[0].endswith(CONFIG_CONNECTOR_GROUP_SUFFIX):
             field, key = "labels", CREATED_BY_LABEL
         else:
             field, key = "annotations", ASSISTED_BY_ANNOTATION
         try:
             text = _set_metadata_key(text, index, field, key)
-        except yaml_edit.RefusedEdit:
+        except yaml_edit.RefusedEdit as refused:
+            if log:
+                log(f"Attribution keys not added to {named}: {refused}")
             continue
     return text
 

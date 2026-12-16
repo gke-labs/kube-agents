@@ -46,6 +46,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 # Append global scripts path to allow importing the shared helpers
 sys.path.append("/opt/defaults/scripts")
@@ -86,59 +87,82 @@ ATTRIBUTION_COMMIT_MESSAGE = "chore: add kube-agents attribution metadata"
 BASE_SIDE_STATUSES = ("M", "D", "T")
 # Statuses whose working-copy file this run may stamp.
 HEAD_SIDE_STATUSES = ("A", "M", "T")
-# One cluster's manifests sit under `clusters/<name>/` (automerge_eligibility,
-# CLUSTER_TREE_ROOT); outside that tree, each top-level directory is one.
-CLUSTER_TREE_ROOT = "clusters"
+# With no kustomization file above it, a file belongs to the tree named by its
+# first two directories (`clusters/<name>`, `overlays/<env>`).
 CLUSTER_ROOT_DEPTH = 2
 
 
-def _cluster_root(path: str) -> str:
-    """The directory holding the manifests of the cluster `path` belongs to;
-    "" for a file outside every such directory."""
-    parts = PurePosixPath(path).parts
-    depth = CLUSTER_ROOT_DEPTH if parts[0] == CLUSTER_TREE_ROOT else 1
-    return "/".join(parts[:depth]) if len(parts) > depth else ""
+class KustomizeLayout(NamedTuple):
+    """What the kustomization files of the working copy and the base say."""
 
+    # Every file a kustomization file lists as a patch.
+    patches: frozenset
+    # Directories holding a kustomization file this cannot read: a file at or
+    # under one may be a patch.
+    unreadable: frozenset
+    # Directories holding a kustomization file.
+    roots: frozenset
 
-def _listed_patches(tree: Path, paths: list[str]) -> set[str]:
-    """The paths among `paths` that a kustomization file in the working copy, in
-    the path's directory or one above it, lists as a patch. A path under a
-    kustomization file this cannot read is counted too: it may be one."""
-    listings: dict = {}
+    def is_patch(self, path: str) -> bool:
+        """Whether `path` is, or may be, a patch file."""
+        return path in self.patches or any(
+            not directory or path.startswith(directory + "/") for directory in self.unreadable
+        )
 
-    def listed(directory: str) -> set[str] | None:
-        if directory not in listings:
-            found: set[str] | None = set()
-            for name in sorted(manifest_attribution.KUSTOMIZATION_FILENAMES):
-                candidate = tree / directory / name
-                if not candidate.is_file():
-                    continue
-                try:
-                    patches = None if candidate.is_symlink() else manifest_attribution.kustomize_patch_paths(
-                        candidate.read_bytes().decode("utf-8")
-                    )
-                except (OSError, UnicodeDecodeError):
-                    patches = None
-                if patches is None:
-                    log(f"Attribution keys not added under {directory or '.'}: cannot read {name}")
-                    found = None
-                    break
-                found |= {posixpath.normpath(posixpath.join(directory, patch)) for patch in patches}
-            listings[directory] = found
-        return listings[directory]
-
-    patched = set()
-    for path in paths:
+    def tree_of(self, path: str) -> str:
+        """The tree an object in `path` belongs to: the nearest directory above it
+        holding a kustomization file, else its first two directories."""
         directory = posixpath.dirname(path)
-        while True:
-            patches = listed(directory)
-            if patches is None or path in patches:
-                patched.add(path)
-                break
-            if not directory:
-                break
+        while directory:
+            if directory in self.roots:
+                return directory
             directory = posixpath.dirname(directory)
-    return patched
+        if "" in self.roots:
+            return ""
+        return "/".join(PurePosixPath(path).parent.parts[:CLUSTER_ROOT_DEPTH])
+
+
+def _kustomize_layout(tree: Path, against: str) -> KustomizeLayout:
+    """The patch files and kustomization directories of the working copy and of
+    `against`, so a patch file the change deletes is still known as one. Each
+    listed path is resolved against the directory of the file that lists it."""
+    patches: set[str] = set()
+    unreadable: set[str] = set()
+    roots: set[str] = set()
+
+    def read(directory: str, text: str | None, where: str) -> None:
+        roots.add(directory)
+        listed = None if text is None else manifest_attribution.kustomize_patch_paths(text)
+        if listed is None:
+            log(f"Attribution keys not added under {directory or '.'}: cannot read the kustomization file {where}")
+            unreadable.add(directory)
+            return
+        patches.update(posixpath.normpath(posixpath.join(directory, patch)) for patch in listed)
+
+    def kustomizations(listing: subprocess.CompletedProcess) -> list[str]:
+        names = manifest_attribution.KUSTOMIZATION_FILENAMES
+        return [path for path in listing.stdout.split("\0") if path and PurePosixPath(path).name in names]
+
+    working = vcs_client.local_git(tree, "ls-files", "-z", "--cached", "--others", "--exclude-standard", check=False)
+    for path in kustomizations(working):
+        target = tree / path
+        try:
+            text = None if target.is_symlink() or not target.is_file() else target.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            text = None
+        read(posixpath.dirname(path), text, "in the working copy")
+    based = vcs_client.local_git(tree, "ls-tree", "-r", "-z", "--name-only", against, check=False)
+    for path in kustomizations(based):
+        shown = vcs_client.local_git(tree, "show", f"{against}:{path}", check=False, text=False)
+        try:
+            text = shown.stdout.decode("utf-8") if shown.returncode == 0 else None
+        except UnicodeDecodeError:
+            text = None
+        read(posixpath.dirname(path), text, f"at {against}")
+    if working.returncode != 0 or based.returncode != 0:
+        log("Attribution keys not added: cannot list the kustomization files")
+        unreadable.add("")
+    return KustomizeLayout(frozenset(patches), frozenset(unreadable), frozenset(roots))
 
 
 def _short_branch(branch: str) -> str:
@@ -713,8 +737,8 @@ def attribute_changes(session: dict, base: str) -> list[str]:
     an earlier round created already carries the created-by label. Each object is compared with the base of its own file; one
     the base declared in another changed file and the change removed there is
     a move, compared with its old text, not a creation, when both files sit
-    under one cluster's directory. A file a kustomization file lists as a patch
-    gets no key. Off when the install sets `KUBEAGENTS_GITOPS_ATTRIBUTION=false`.
+    in one tree (`KustomizeLayout.tree_of`). A file a kustomization file, in
+    the working copy or the base, lists as a patch gets no key. Off when the install sets `KUBEAGENTS_GITOPS_ATTRIBUTION=false`.
     """
     if not manifest_attribution.enabled():
         return []
@@ -730,8 +754,8 @@ def attribute_changes(session: dict, base: str) -> list[str]:
     # A patch file carries its target's identity, and a key in it lands on the
     # target, which may be an object the base declares in a file this change
     # does not touch: such a file gets no key and moves no object.
-    patched = _listed_patches(tree, [path for _, path in manifests])
-    manifests = [(status, path) for status, path in manifests if path not in patched]
+    layout = _kustomize_layout(tree, against)
+    manifests = [(status, path) for status, path in manifests if not layout.is_patch(path)]
     bases: dict = {}
     heads: dict = {}
     for status, path in manifests:
@@ -757,15 +781,16 @@ def attribute_changes(session: dict, base: str) -> list[str]:
             log(f"Attribution keys not added to {path}: {unreadable}")
             bases.pop(path, None)
     # Objects that left the file the base declared them in, so one that
-    # reappears in another file is a move, not a creation. Only those: the
-    # same name under another cluster's directory is another object.
+    # reappears in another file is a move, not a creation. Only those, and only
+    # within one tree: the same name in another overlay or cluster's directory
+    # is another object.
     # A head yaml_edit refuses still holds its objects as far as anyone knows.
     moved: dict = {}
     for path, objects in bases.items():
         if heads.get(path) and manifest_attribution.refuses(heads[path]):
             continue
         still = manifest_attribution.objects_in(heads.get(path))
-        moved.setdefault(_cluster_root(path), {}).update(
+        moved.setdefault(layout.tree_of(path), {}).update(
             {identity: doc for identity, doc in objects.items() if identity not in still}
         )
     stamped = []
@@ -773,7 +798,8 @@ def attribute_changes(session: dict, base: str) -> list[str]:
         if path not in heads or (status in BASE_SIDE_STATUSES and path not in bases):
             continue
         text = heads[path]
-        attributed = manifest_attribution.stamp(text, {**moved.get(_cluster_root(path), {}), **bases.get(path, {})})
+        existing = {**moved.get(layout.tree_of(path), {}), **bases.get(path, {})}
+        attributed = manifest_attribution.stamp(text, existing, log=lambda line, path=path: log(f"{path}: {line}"))
         if attributed != text:
             (tree / path).write_bytes(attributed.encode("utf-8"))
             stamped.append(path)
