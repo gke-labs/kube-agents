@@ -1667,6 +1667,31 @@ def _fixed_path_texts(node, scope, seen: frozenset = frozenset()) -> list[str]:
     return dynamic
 
 
+def _places_that_hold_a_name(tree, name: str) -> list:
+    """Each node of a module that holds `name` and is no plain read of it.
+
+    A node holds the name when one of its fields is that text, a text that
+    starts with the name and a dot (`import name.part` binds `name`), or a
+    list with such a text: an identifier (the target of an assignment, an
+    argument, an import, the name of a `def` or a `class`, a capture of
+    `match` or of `except`, a `global` or `nonlocal` line, an attribute, a
+    keyword of a call) or a text constant. The function lists no node kinds:
+    it reads each field of each node, so it counts more than the bindings,
+    and each place more turns the row red. A plain read is an `ast.Name`
+    that is a load.
+    """
+    places = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            continue
+        for _field, value in ast.iter_fields(node):
+            texts = [item for item in (value if isinstance(value, list) else [value]) if isinstance(item, str)]
+            if any(text == name or text.startswith(name + ".") for text in texts):
+                places.append(node)
+                break
+    return places
+
+
 def _posted_graphql_document(call, tree) -> str:
     """The name of the module constant that a call posts as the `query` of its `body`.
 
@@ -1674,9 +1699,11 @@ def _posted_graphql_document(call, tree) -> str:
     `query` is a name, and the module has one binding of the name, at its top,
     to one text of FORGE_GRAPHQL_DOCUMENTS. Each other form is
     `FORGE_PATH_DYNAMIC_PART`: the source does not fix the document there.
-    The bindings that this reads are an assignment, an argument and an import
-    under that name, in the module of the call. It does not read a star
-    import, a write through `globals()`, or an assignment from another module.
+    The one binding is the one place of the module that holds the name and is
+    no plain read of it (`_places_that_hold_a_name`): a second binding counts
+    where a node holds the name in a field, and so does the name as a text
+    constant (a key of `globals()`). It does not read a star import, an
+    assignment from another module, or a name that is built at run time.
     """
     body = next((k.value for k in call.keywords if k.arg == FORGE_GRAPHQL_BODY_ARGUMENT), None)
     if not isinstance(body, ast.Dict) or not all(isinstance(key, ast.Constant) for key in body.keys):
@@ -1685,13 +1712,7 @@ def _posted_graphql_document(call, tree) -> str:
     if len(queries) != 1 or not isinstance(queries[0], ast.Name):
         return FORGE_PATH_DYNAMIC_PART
     name = queries[0].id
-    bindings = [
-        node
-        for node in ast.walk(tree)
-        if (isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load))
-        or (isinstance(node, ast.arg) and node.arg == name)
-        or (isinstance(node, ast.alias) and (node.asname or node.name) == name)
-    ]
+    bindings = _places_that_hold_a_name(tree, name)
     at_the_top = [statement.value for statement in tree.body if _assigned_name(statement) == name]
     if len(bindings) != 1 or len(at_the_top) != 1:
         return FORGE_PATH_DYNAMIC_PART
@@ -4707,6 +4728,50 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             "new READ verb, read what it does, then add it beside REVIEW_READ_VERB",
         )
         self.assertNotIn(REVIEW_READ_VERB, vcs.WRITE_VERBS)
+
+        # The read of a posted document, on small modules of this test. The
+        # pinned form gives the name of the constant. A second binding of
+        # that name in the function gives no fixed document, in each form
+        # below, also where the node holds the name as a plain text (a
+        # capture of `match` or of `except`, a `def`, a `class`, a `global`
+        # line, a dotted import), and so does the name as a key of
+        # `globals()`.
+        (pinned_text,) = [text for text in FORGE_GRAPHQL_DOCUMENTS if "viewer" in text]
+        second_bindings = (
+            "    QUERY = api\n",
+            "    (QUERY := api)\n",
+            "    for QUERY in api:\n        pass\n",
+            "    with api as QUERY:\n        pass\n",
+            "    import os as QUERY\n",
+            "    from os import path as QUERY\n",
+            "    import QUERY.part\n",
+            "    match api:\n        case str() as QUERY:\n            pass\n",
+            "    match api:\n        case [*QUERY]:\n            pass\n",
+            "    match api:\n        case {**QUERY}:\n            pass\n",
+            "    try:\n        pass\n    except Exception as QUERY:\n        pass\n",
+            "    def QUERY():\n        pass\n",
+            "    class QUERY:\n        pass\n",
+            "    global QUERY\n",
+            "    del QUERY\n",
+            '    globals()["QUERY"] = api\n',
+        )
+        for second in ("", *second_bindings):
+            source = (
+                f"QUERY = {pinned_text!r}\n"
+                "def post(api):\n"
+                f"{second}"
+                '    return api("POST", "graphql", body={"query": QUERY})\n'
+            )
+            tree = ast.parse(source)
+            (post,) = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)]
+            self.assertEqual(
+                FORGE_PATH_DYNAMIC_PART if second else "QUERY",
+                _posted_graphql_document(post, tree),
+                f"the read of the posted document of this module:\n{source}",
+            )
+        argument = ast.parse(f'QUERY = {pinned_text!r}\ndef post(api, QUERY=None):\n    return api("POST", "graphql", body={{"query": QUERY}})\n')
+        (post,) = [node for node in ast.walk(argument) if isinstance(node, ast.Call)]
+        self.assertEqual(FORGE_PATH_DYNAMIC_PART, _posted_graphql_document(post, argument))
 
         calls = _forge_write_calls()
         read = {module for module, _function, _line, _texts, _document in calls}
