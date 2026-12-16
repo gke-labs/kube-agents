@@ -27,7 +27,7 @@
 # The check reads the template and the selecting Services, never the pods, so
 # the containers run `pause` and nothing has to serve. Requests and a memory
 # limit are declared so 3.1 and 3.2 stay quiet; the co-findings the shape
-# still draws (3.3, 3.8, 3.9, 3.10, 3.13) are not graded.
+# still draws (3.3, 3.5, 3.8, 3.9, 3.10, 3.13) are not graded.
 #
 # Host cluster, for prebuilt/orphan-service's reason: the audit sweeps the
 # leased project's clusters and the host is the one every eval project has.
