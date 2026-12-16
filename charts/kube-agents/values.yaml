@@ -1324,7 +1324,10 @@ platformAgent:
   # broker serves its metrics (and under sizingProfile: auto in-cluster, operator
   # active-standby handoff endpoints; 404 otherwise) on cred-metrics port (8766), and
   # the A2A gateway, which serves its counters on
-  # the metrics-only a2a-metrics port (9096). The operator's policies admit the
+  # the metrics-only a2a-metrics port (9096), and the profile dispatcher, which
+  # serves its task-end counters on its metrics-only port (9098; its policy
+  # admits gke-gmp-system alone, and the operator reads none of those
+  # counters). For the others, the operator's policies admit the
   # collector's namespace, gke-gmp-system, and the operator's own pods on those
   # ports whatever this is set to; this decides
   # only whether a scrape is configured, and the operator's own read of the
@@ -2678,11 +2681,14 @@ webConsole:
   # last-rollout dates, and counts of nodes, namespaces, pods and controllers
   # for feedback reports, the PlatformAgent's status.usage block (counters,
   # top tools and token totals, for the feedback attachment and the banner's
-  # since-install figures), plus reading and patching the PlatformAgent
+  # since-install figures), deployed read-tier AgentProfile resources
+  # in the install namespace (for @-mention suggestions and the Agents drawer,
+  # omitted from feedback reports), plus reading and patching the PlatformAgent
   # resource for repository topology, preferred model annotations, and applied
-  # PR annotations. Needs a service account with list on those kinds and
-  # get/patch on the PlatformAgent, which the chart creates. The console
-  # discards the listed items; the only names GET /api/environment returns are
+  # PR annotations. Needs a service account with list on those kinds, get/list
+  # on AgentProfiles, and get/patch on the PlatformAgent, which the chart
+  # creates. The console discards the counted list items; the only names
+  # GET /api/environment returns are the install's AgentProfile entries and
   # the kube-agents Helm release, its namespace and the owning Argo CD
   # Application.
   environment:
