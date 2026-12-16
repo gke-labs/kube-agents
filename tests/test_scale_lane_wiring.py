@@ -22,7 +22,18 @@ its own artifact, and start on a change to the proxy's code or to the load
 generator's (k8s-operator/cmd/kwok-load), which is the sweep's caller unless
 `SATURATION_CALLER` says `kubectl`, or to the fake upstream's
 (k8s-operator/cmd/kwok-fake-upstream), which is behind the proxy when
-`SATURATION_UPSTREAM` says `fake`.
+`SATURATION_UPSTREAM` says `fake`. That job is a matrix of one leg per
+upstream, on every event, and the workflow is held to it: the legs are the
+script's two upstreams; the one place the upstream is set, from the matrix;
+each leg's artifact, that the names differ, the `kwok` leg's time limit, and
+each limit against the full sweep's estimate; the job's keys; the steps that
+may run on both legs, by name, with every other step, whatever it does, on
+the `kwok` leg alone, and those found by what marks a cluster step among
+them; every mention of the matrix, in any spelling, counted against its
+dotted references and the one `matrix:` key, and no reference to `strategy`;
+the fork guard on every job; and every action pinned to a commit with its
+version beside it. Not checked: that GitHub evaluates those conditions as
+written, which only a run shows.
 
 How a caller's read is classified is the one piece of the sweep's logic that
 is tested and not only wired: `classify_read` is read out of the script,
@@ -88,7 +99,7 @@ the last from keys the generator prints; the note's sentence that the cells'
 answers are gzip and the listed reads identity; the heading, the passage of the generator's
 note and the naming of the reads that follow the record's upstream, and what
 the `fake` passage says, with the static transport's idle connections against
-static.go; and that no event in the workflow sets the upstream.
+static.go; and that the workflow sets the upstream once, from its matrix.
 For an interrupted sweep those are: the order the record is owed and settled in; the
 signal traps, and that they are the script's only traps; the `--max-time` on
 every `curl`; the `timeout`, with its length, on every `kubectl` in the
@@ -166,6 +177,55 @@ _PROXY_CODE_PATHS = ("k8s-api-proxy/pkg/**", "k8s-api-proxy/cmd/**", "k8s-api-pr
 _GENERATOR_CODE_PATH = "k8s-operator/cmd/kwok-load/**"
 #: The fake upstream's code: behind the proxy in a `fake` sweep, so a change to it starts the lane too.
 _FAKE_UPSTREAM_CODE_PATH = "k8s-operator/cmd/kwok-fake-upstream/**"
+#: The sweep job's matrix: one leg per upstream, each with the keys below, and
+#: the expressions that read them. A leg's budget is at least this many times
+#: the estimate the script prints for the full sweep.
+_LEG_KEYS = ("upstream", "name", "timeout_minutes", "artifact")
+_LEG_NAME = "${{ matrix.name }}"
+_LEG_TIMEOUT = "${{ matrix.timeout_minutes }}"
+_LEG_UPSTREAM = "${{ matrix.upstream }}"
+_LEG_ARTIFACT_NAME = "${{ matrix.artifact }}-${{ steps.sweep.outputs.sweep || 'unresolved' }}-${{ github.run_id }}"
+_KWOK_LEG_TIMEOUT_MINUTES = 60
+_KWOK_LEG_ARTIFACT = "scale-saturation"
+_FAKE_LEG_ARTIFACT = "scale-saturation-fake"
+_LEG_BUDGET_FACTOR = 2
+_SECONDS_PER_MINUTE = 60
+_MATRIX_REFERENCE = re.compile(r"\bmatrix\.(?P<key>\w+)")
+#: The word in any spelling (`matrix['upstream']`, `toJSON(matrix)`): the dotted references and the one `matrix:` key.
+_MATRIX_WORD = re.compile(r"\bmatrix\b")
+_MATRIX_KEYS = 1
+_STRATEGY_REFERENCE = re.compile(r"\bstrategy\.")
+_SWEEP_JOB_KEYS = ("env", "if", "name", "runs-on", "steps", "strategy", "timeout-minutes")
+_UPSTREAM_ENV = "SATURATION_UPSTREAM"
+#: The steps of the sweep job that may run on both legs, by name. Every other
+#: step, whatever it does, runs on the `kwok` leg alone: a new step is a
+#: cluster step until it is listed here.
+_BOTH_LEG_STEPS = (
+    "Checkout code",
+    "Resolve the sweep",
+    "Set up Go",
+    "Sweep the proxy's in-flight cap",
+    "Upload the sweep",
+)
+#: The steps that create, read or delete the cluster, by name, and what marks
+#: one: the cluster script, the seeder, or the cache of kwokctl's downloads.
+#: The last runs also after a failure.
+_CLUSTER_STEPS = (
+    "Read the kwok pins for the cache key",
+    "Restore the kwokctl download cache",
+    "Install kwokctl and kwok",
+    "Create the cluster",
+    "Seed the cluster",
+    "Delete the cluster",
+)
+_CLUSTER_STEP_MARKS = ("kwok-cluster.sh", "kwok-seed", "steps.pins.", ".kwok/")
+_KWOK_LEG_ONLY = "matrix.upstream == '{kwok}'"
+_KWOK_LEG_ONLY_ALWAYS = "always() && matrix.upstream == '{kwok}'"
+_ALWAYS = "always()"
+#: The fork guard every job carries, and the form of a pinned action.
+_FORK_GUARD = "github.repository == 'gke-labs/kube-agents'"
+_USES_LINE = re.compile(r"^\s*(?:- )?uses:.*$", re.MULTILINE)
+_PINNED_USES = re.compile(r"^\s*(?:- )?uses: [\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
 #: What saturation.sh repeats from baseline.sh: the proxy's identity and RBAC,
 #: its certificate, the caller's kubeconfig and the paths it probes.
 _SHARED_WITH_BASELINE = (
@@ -2309,14 +2369,108 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertEqual(text.count("PROXY_UPSTREAM_URL_FLAG"), 2)
         self.assertEqual(self.script["FAKE_UPSTREAM_SCHEME"], "http://")
         self.assertEqual(self.script["PROXY_AUTH_MODE"], _go_string_constant(_PROXY_SERVER, "authModeNone"))
-        # The workflow sets no upstream on any event, so every run it makes is the script's default: the cluster it seeds.
-        for name, job in _workflow()["jobs"].items():
-            with self.subTest(job=name):
-                self.assertNotIn("SATURATION_UPSTREAM", job.get("env", {}))
-                for step in job["steps"]:
-                    self.assertNotIn("SATURATION_UPSTREAM", step.get("env", {}))
-                    self.assertNotIn("SATURATION_UPSTREAM", step.get("run", ""))
         self.assertEqual(self.script["UPSTREAM_KWOK"], "kwok")
+
+    def test_workflow_sweeps_once_per_upstream_and_only_the_kwok_leg_has_a_cluster(self):
+        """A wiring pin: the sweep job is one leg per upstream on every event, and the fake's leg makes no cluster.
+
+        The matrix is the one place the upstream is chosen: the sweep step's
+        `SATURATION_UPSTREAM` reads it, and nothing else in the workflow
+        sets that variable. Behind the fake the script asks no cluster for
+        anything, so each step that creates, seeds, reads or deletes one is
+        conditioned on the `kwok` leg, and no other step is conditioned on
+        a leg at all: the event's sweep, limit mode and caller are resolved
+        the same for both. Each leg has a budget of its own, at least twice
+        the script's estimate for the full sweep, and the fake's is no
+        longer than the cluster's. No workflow runs here.
+        """
+        workflow = _workflow()
+        sweep = workflow["jobs"][_SWEEP_JOB]
+        self.assertEqual(list(sweep["strategy"]), ["fail-fast", "matrix"])
+        self.assertIs(sweep["strategy"]["fail-fast"], False, "a leg that fails would cancel the other's sweep")
+        # `include` alone: no axis to multiply and no `exclude`, so the legs are the ones listed, on every event.
+        self.assertEqual(list(sweep["strategy"]["matrix"]), ["include"])
+        include = sweep["strategy"]["matrix"]["include"]
+        legs = {leg["upstream"]: leg for leg in include}
+        kwok, fake = self.script["UPSTREAM_KWOK"], self.script["UPSTREAM_FAKE"]
+        self.assertEqual(sorted(leg["upstream"] for leg in include), sorted((kwok, fake)))
+        for leg in include:
+            with self.subTest(leg=leg["upstream"]):
+                self.assertEqual(sorted(leg), sorted(_LEG_KEYS))
+        self.assertEqual(sweep["name"], _LEG_NAME)
+        self.assertEqual(sweep["timeout-minutes"], _LEG_TIMEOUT)
+        self.assertNotEqual(legs[kwok]["name"], legs[fake]["name"])
+        self.assertEqual(legs[kwok]["artifact"], _KWOK_LEG_ARTIFACT)
+        self.assertEqual(legs[fake]["artifact"], _FAKE_LEG_ARTIFACT)
+        # The budgets: the cluster's is what it was, the fake's its own and no longer, and each holds
+        # the full sweep's estimate (the generator's cells, as the script adds them up) twice over.
+        cells = len(self.script["FULL_CAPS"].split()) * len(self.script["FULL_CALLERS"].split())
+        cell_seconds = int(_DEFAULT_PORT.search(self.script["SATURATION_CELL_SECONDS"]).group("port"))
+        estimate_seconds = cells * (cell_seconds + int(self.script["CELL_OVERHEAD_SECONDS"]))
+        self.assertEqual(legs[kwok]["timeout_minutes"], _KWOK_LEG_TIMEOUT_MINUTES)
+        for leg in include:
+            with self.subTest(budget=leg["upstream"]):
+                self.assertIs(type(leg["timeout_minutes"]), int)
+                self.assertGreaterEqual(leg["timeout_minutes"] * _SECONDS_PER_MINUTE, _LEG_BUDGET_FACTOR * estimate_seconds)
+                self.assertLessEqual(leg["timeout_minutes"], legs[kwok]["timeout_minutes"])
+        # The upstream is set once in the whole workflow, on the step that runs the script, from the matrix.
+        code = _code(_WORKFLOW.read_text())
+        self.assertEqual(code.count(_UPSTREAM_ENV), 1)
+        run = [step for step in sweep["steps"] if _SATURATION.name in step.get("run", "")]
+        self.assertEqual(len(run), 1)
+        self.assertEqual(run[0]["env"][_UPSTREAM_ENV], _LEG_UPSTREAM)
+        self.assertNotIn("if", run[0])
+        # The steps that need a cluster, every one, on the `kwok` leg alone; the rest on both legs.
+        kwok_only = _KWOK_LEG_ONLY.format(kwok=kwok)
+        kwok_only_always = _KWOK_LEG_ONLY_ALWAYS.format(kwok=kwok)
+        marked = [
+            step["name"]
+            for step in sweep["steps"]
+            if any(mark in json.dumps({key: value for key, value in step.items() if key != "if"}) for mark in _CLUSTER_STEP_MARKS)
+        ]
+        self.assertEqual(marked, list(_CLUSTER_STEPS))
+        # The other way round, so a step that needs the cluster under a spelling the marks miss is
+        # still held: only a listed step may run on both legs, and every other one is the `kwok` leg's.
+        names = [step["name"] for step in sweep["steps"]]
+        self.assertEqual(len(set(names)), len(names))
+        self.assertEqual([name for name in names if name in _BOTH_LEG_STEPS], list(_BOTH_LEG_STEPS))
+        self.assertEqual([name for name in names if name not in _BOTH_LEG_STEPS], list(_CLUSTER_STEPS))
+        for step in sweep["steps"]:
+            with self.subTest(step=step["name"]):
+                if step["name"] in _BOTH_LEG_STEPS:
+                    self.assertEqual(step.get("if", _ALWAYS), _ALWAYS)
+                elif step["name"] == _CLUSTER_STEPS[-1]:
+                    self.assertEqual(step["if"], kwok_only_always)
+                else:
+                    self.assertEqual(step["if"], kwok_only)
+        # Every reference to the matrix, counted: the four keys once each, and the upstream once more per
+        # cluster step. The word itself is counted too, so a reference in another spelling is not missed,
+        # and nothing reads the `strategy` context, which holds no leg's values.
+        references = [reference.group("key") for reference in _MATRIX_REFERENCE.finditer(code)]
+        expected = {key: 1 for key in _LEG_KEYS}
+        expected["upstream"] += len(_CLUSTER_STEPS)
+        self.assertEqual({key: references.count(key) for key in set(references)}, expected)
+        self.assertEqual(len(_MATRIX_WORD.findall(code)), len(references) + _MATRIX_KEYS)
+        self.assertIsNone(_STRATEGY_REFERENCE.search(code))
+        self.assertEqual(sorted(sweep), sorted(_SWEEP_JOB_KEYS))
+        # The baseline job has no legs and reads none.
+        baseline = workflow["jobs"][_BASELINE_JOB]
+        self.assertNotIn("strategy", baseline)
+        self.assertNotIn("matrix.", json.dumps(baseline))
+
+    def test_every_job_keeps_the_fork_guard_and_every_action_its_pin(self):
+        """The schedule reaches a fork, and a tag can be moved: each job is guarded and each action pinned to a commit."""
+        text = _WORKFLOW.read_text()
+        jobs = _workflow()["jobs"]
+        for name, job in jobs.items():
+            with self.subTest(job=name):
+                self.assertEqual(job["if"], _FORK_GUARD)
+        uses = _USES_LINE.findall(text)
+        self.assertEqual(len(uses), sum(1 for job in jobs.values() for step in job["steps"] if "uses" in step))
+        self.assertGreater(len(uses), 0)
+        for line in uses:
+            with self.subTest(uses=line.strip()):
+                self.assertRegex(line, _PINNED_USES)
 
     def test_record_heading_and_note_follow_the_upstream(self):
         """A wiring pin: the record names the upstream for a `fake` sweep only, and the table reads it in three places.
@@ -2453,7 +2607,7 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertNotEqual(self.script["CALLER_KUBECTL"], self.script["CALLER_GENERATOR"])
 
     def test_each_job_uploads_an_artifact_of_its_own(self):
-        """The sweep's files are a second artifact; the baseline's is uploaded once and never overwritten."""
+        """The sweep's files are artifacts of their own, one per leg; the baseline's is uploaded once and never overwritten."""
         jobs = _workflow()["jobs"]
         uploads = {
             name: [step for step in job["steps"] if "upload-artifact" in step.get("uses", "")] for name, job in jobs.items()
@@ -2464,10 +2618,9 @@ class SaturationWiringTest(unittest.TestCase):
                 self.assertEqual(uploads[name][0]["if"], "always()")
                 self.assertNotIn("overwrite", uploads[name][0]["with"])
         self.assertTrue(uploads[_BASELINE_JOB][0]["with"]["name"].startswith("scale-baseline-"))
+        # One upload step for both legs: the matrix gives each its prefix, held with the legs.
         sweep_upload = uploads[_SWEEP_JOB][0]["with"]
-        self.assertEqual(
-            sweep_upload["name"], "scale-saturation-${{ steps.sweep.outputs.sweep || 'unresolved' }}-${{ github.run_id }}"
-        )
+        self.assertEqual(sweep_upload["name"], _LEG_ARTIFACT_NAME)
         self.assertEqual(sweep_upload["path"], "${{ env.SATURATION_OUT_DIR }}")
         steps = jobs[_SWEEP_JOB]["steps"]
         self.assertGreater(
