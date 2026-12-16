@@ -110,10 +110,12 @@ def decide(newest_ga, job, build, now, *, logs_root=LOGS_ROOT, ls=None, cat=None
     saturday_builds = []
     newest_other = None
     for name in sorted(names - {str(build)}, key=int, reverse=True):
+        # Every listed build counts toward "the newest", readable or not: a newer
+        # build whose started.json cannot be read makes Sunday grade, the safe side.
+        newest_other = newest_other or name
         started = _started_at(_json_object(cat(f"{job_root}/{name}/{STARTED}")))
         if started is None:
             continue
-        newest_other = newest_other or name
         if started.date() < saturday:
             break
         if started.date() == saturday:
