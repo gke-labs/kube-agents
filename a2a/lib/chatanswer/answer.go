@@ -18,6 +18,11 @@
 //
 // The Hermes bridge and the worker adapter both lay out their answers with
 // it, so a chat user reads the same structure from either executor.
+//
+// The package also holds the card of an alert run's triage report
+// (FromTriage, triage.go): a port of the Python side that lays out a
+// built-in alert's triage, with bounds on what becomes a button
+// (docs/designs/alert-route-chat-cards.md). No executor calls FromTriage.
 package chatanswer
 
 import (

@@ -298,6 +298,9 @@ def _option_choice(letter: str, title: str, recommended: bool) -> tuple[str, str
 def parse_triage(report: str) -> dict | None:
     """The headline, choices and links of a triage report, or None if it has no option.
 
+    ``a2a/lib/chatanswer/triage.go`` ports this function and :func:`chat_triage` to Go for the
+    card of an alert run, with bounds of its own; a change of the form here goes there too.
+
     ``choices`` are ``(label, reply, recommended)`` triples in the report's order, and
     ``titles`` holds each choice's whole title, for display.
     """
