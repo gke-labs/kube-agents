@@ -318,7 +318,9 @@ client library under it (envelopes, dedup, resilience contract) is stage 1's.
 **Discovery.** The operator publishes an agent card to `a2a.agents.{profile}` when a
 profile lands and a tombstone when it is deleted, rendered from `description`. Deletion
 is finalizer-ordered: the tombstone publish precedes finalizer removal, and reconcile
-republishes the card whenever a live CR's directory entry is missing or tombstoned -
+republishes the card whenever a live CR's directory entry is missing or tombstoned,
+or is not the card the profile renders, including a card with a key the operator
+doesn't render (a newer operator's, left by a rollback; #9485) -
 level-triggered, so a crash on either side of a delete converges instead of leaving a
 stale card routing traffic to a profile that no longer exists. The chat
 front door's roster becomes a read of the directory stream instead of a listing of
