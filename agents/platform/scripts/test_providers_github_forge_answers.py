@@ -277,6 +277,16 @@ class ListByBranchReadsTheRepositoryTest(unittest.TestCase):
             github_forge().proposal_list(api, REPO, {"source": "-x"})
         self.assertEqual([], api.calls)
 
+    def test_a_request_of_another_form_with_a_branch_is_refused_before_a_read(self):
+        """Each check of the request comes before the read of the repository."""
+        bad = ({"target": "-bad"}, {"labels": "bug"}, {"labels": [LABEL, ""]}, {"state": "merged"}, {"page": 0}, {"limit": 0})
+        for extra in bad:
+            with self.subTest(payload=extra):
+                api = self.api({"full_name": REPO})
+                with self.assertRaises(WorkspaceError):
+                    github_forge().proposal_list(api, REPO, {**self.BY_BRANCH, **extra})
+                self.assertEqual([], api.calls)
+
     def test_a_read_of_the_repository_that_fails_passes_as_it_is_and_no_list_is_read(self):
         failure = WorkspaceError("the forge call failed", status=404, code="FORGE_NOT_FOUND")
         calls: list[str] = []

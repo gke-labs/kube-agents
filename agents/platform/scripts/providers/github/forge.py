@@ -671,14 +671,17 @@ class GitHubForge(Forge):
             # fork, which would let a fork's proposal answer for ours; a
             # published branch always lives on the repository itself.
             branch = validate_branch(source, "source")
-            if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:
-                self._require_the_named_repository(api, repo)
             owner = repo.split("/")[0]
             params["head"] = f"{owner}:{branch}"
         target = payload.get("target")
         if target is not None:
             params["base"] = validate_branch(target, "target")
         labels = validate_labels(payload.get("labels"))
+        if source is not None:
+            # Behind each check of the request, so that a request of another
+            # form is refused before a call is made.
+            if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:
+                self._require_the_named_repository(api, repo)
         if labels and "head" in params:
             # The branch is the narrower question, and `/pulls` answers it
             # exactly; the label filter below reads only the label's newest
