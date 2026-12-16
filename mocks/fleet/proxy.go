@@ -35,41 +35,42 @@ import (
 )
 
 const (
-	connectEstablishedLine  = "HTTP/1.1 200 Connection Established\r\n\r\n"
-	authHeaderName          = "Authorization"
-	bearerPrefixLower       = "bearer "
-	tokenPrefixLower        = "token "
-	unmockedHostMessage     = "mock-egress-proxy: unmocked external host refused (fail-closed)"
-	missingAuthMessage      = "mock-egress-proxy: missing Authorization header"
-	invalidUpstreamRelayMsg = "mock-egress-proxy: invalid github_upstream_passthrough URL"
-	methodNotAllowedMessage = "method not allowed"
-	leafCertFailedMessage   = "mock-egress-proxy: cannot mint a certificate for this host"
-	connectHandshakeTimeout = 10 * time.Second
-	adminConfigPath         = "/admin/config"
-	adminExpirePath         = "/admin/expire"
-	adminInjectPath         = "/admin/inject-events"
-	adminStatsPath          = "/admin/stats"
-	adminCACertPath         = "/admin/ca.crt"
-	metricsPath             = "/metrics"
-	healthzPath             = "/healthz"
-	contentTypePEM          = "application/x-pem-file"
-	contentTypeProm         = "text/plain; version=0.0.4"
-	metadataHost            = "metadata.google.internal"
-	metadataIP              = "169.254.169.254"
-	metadataPrefix          = "/computeMetadata/"
-	metadataFlavorHeader    = "Metadata-Flavor"
-	metadataFlavorValue     = "Google"
-	metadataTokenPath       = "/computeMetadata/v1/instance/service-accounts/default/token"
-	metadataEmailPath       = "/computeMetadata/v1/instance/service-accounts/default/email"
-	metadataScopesPath      = "/computeMetadata/v1/instance/service-accounts/default/scopes"
-	metadataUniversePath    = "/computeMetadata/v1/universe/universe-domain"
-	metadataProjectPath     = "/computeMetadata/v1/project/project-id"
-	metadataAccountEmail    = "mock-fleet-gsa@mock-fleet-project.iam.gserviceaccount.com"
-	metadataUniverseDomain  = "googleapis.com"
-	metadataTokenSeconds    = 3600
-	githubWebHost           = "github.com"
-	githubDomainPrefix      = "github."
-	tunnelChanBuffer        = 256
+	connectEstablishedLine   = "HTTP/1.1 200 Connection Established\r\n\r\n"
+	authHeaderName           = "Authorization"
+	bearerPrefixLower        = "bearer "
+	tokenPrefixLower         = "token "
+	unmockedHostMessage      = "mock-egress-proxy: unmocked external host refused (fail-closed)"
+	missingAuthMessage       = "mock-egress-proxy: missing Authorization header"
+	invalidUpstreamRelayMsg  = "mock-egress-proxy: invalid github_upstream_passthrough URL"
+	methodNotAllowedMessage  = "method not allowed"
+	hijackUnsupportedMessage = "hijacking not supported"
+	leafCertFailedMessage    = "mock-egress-proxy: cannot mint a certificate for this host"
+	connectHandshakeTimeout  = 10 * time.Second
+	adminConfigPath          = "/admin/config"
+	adminExpirePath          = "/admin/expire"
+	adminInjectPath          = "/admin/inject-events"
+	adminStatsPath           = "/admin/stats"
+	adminCACertPath          = "/admin/ca.crt"
+	metricsPath              = "/metrics"
+	healthzPath              = "/healthz"
+	contentTypePEM           = "application/x-pem-file"
+	contentTypeProm          = "text/plain; version=0.0.4"
+	metadataHost             = "metadata.google.internal"
+	metadataIP               = "169.254.169.254"
+	metadataPrefix           = "/computeMetadata/"
+	metadataFlavorHeader     = "Metadata-Flavor"
+	metadataFlavorValue      = "Google"
+	metadataTokenPath        = "/computeMetadata/v1/instance/service-accounts/default/token"
+	metadataEmailPath        = "/computeMetadata/v1/instance/service-accounts/default/email"
+	metadataScopesPath       = "/computeMetadata/v1/instance/service-accounts/default/scopes"
+	metadataUniversePath     = "/computeMetadata/v1/universe/universe-domain"
+	metadataProjectPath      = "/computeMetadata/v1/project/project-id"
+	metadataAccountEmail     = "mock-fleet-gsa@mock-fleet-project.iam.gserviceaccount.com"
+	metadataUniverseDomain   = "googleapis.com"
+	metadataTokenSeconds     = 3600
+	githubWebHost            = "github.com"
+	githubDomainPrefix       = "github."
+	tunnelChanBuffer         = 256
 )
 
 type tunnelHostCtxKey struct{}
@@ -224,7 +225,7 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
-		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+		http.Error(w, hijackUnsupportedMessage, http.StatusInternalServerError)
 		return
 	}
 	// The leaf is minted before the tunnel is promised, so a CA that can no
@@ -404,9 +405,7 @@ func (p *EgressProxy) AdminHandler() http.Handler {
 			// field turns that chaos off. The --profile baseline is replaced
 			// too. Only --require-auth survives, which the store pins.
 			next := defaultFleetConfig()
-			dec := json.NewDecoder(r.Body)
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&next); err != nil {
+			if err := decodeFleetConfig(r.Body, &next); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}

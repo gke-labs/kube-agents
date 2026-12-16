@@ -15,6 +15,8 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -23,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -30,6 +33,10 @@ const (
 	githubIssuesURL = "https://api.github.com/repos/mock-org/repo-0001/issues"
 	pubsubPullURL   = "https://pubsub.googleapis.com/v1/projects/mock-fleet-project/subscriptions/audit-sub:pull"
 	jsonContentType = "application/json"
+	nodesURL        = "https://c-0001.mock-fleet.internal/api/v1/nodes"
+	// watchDeadline bounds the watch test: a stream that an expire does not
+	// end would otherwise hold the test for good.
+	watchDeadline = 10 * time.Second
 )
 
 func status(t *testing.T, resp *http.Response, err error) int {
@@ -265,5 +272,227 @@ func TestLoadFleetConfig_ReadsAProfileOverTheDefaults(t *testing.T) {
 		if _, err := loadFleetConfig(path); err == nil {
 			t.Errorf("%s: loaded without an error", what)
 		}
+	}
+}
+
+// A page number large enough to overflow page*per_page is a page past the
+// end, never a panic.
+func TestGitHub_AHugePageIsAnEmptyPage(t *testing.T) {
+	_, client, _ := startTestProxy(t, defaultFleetConfig())
+	const hugePage = "9223372036854775807"
+	repo := strings.TrimSuffix(githubIssuesURL, "/issues")
+	for _, url := range []string{
+		repo + "/issues?state=all&per_page=100&page=" + hugePage,
+		repo + "/pulls?state=all&per_page=100&page=" + hugePage,
+		repo + "/issues/1/comments?per_page=100&page=" + hugePage,
+	} {
+		resp, err := client.Get(url)
+		if err != nil {
+			t.Fatalf("%s: %v", url, err)
+		}
+		var items []map[string]any
+		err = json.NewDecoder(resp.Body).Decode(&items)
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || len(items) != 0 {
+			t.Errorf("%s: status %d, %d items, %v; want 200 and an empty list", url, resp.StatusCode, len(items), err)
+		}
+	}
+	resp, err := client.Get("https://api.github.com/search/issues?q=repo:mock-org/repo-0001+is:issue&per_page=100&page=" + hugePage)
+	if got := status(t, resp, err); got == 0 || got >= http.StatusInternalServerError {
+		t.Errorf("search: status %d", got)
+	}
+}
+
+// The GCP stubs model reads. A write gets 405, and the two reads the APIs
+// take as POST still answer.
+func TestGCP_RefusesWrites(t *testing.T) {
+	cfg := defaultFleetConfig()
+	_, client, _ := startTestProxy(t, cfg)
+	clusters := "https://container.googleapis.com/v1/projects/" + cfg.ProjectID + "/locations/" + cfg.Location + "/clusters"
+	send := func(method, url string) int {
+		t.Helper()
+		req, err := http.NewRequest(method, url, strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		return status(t, resp, err)
+	}
+	for what, r := range map[string][2]string{
+		"deleting a cluster":   {http.MethodDelete, clusters + "/c-0001"},
+		"creating a cluster":   {http.MethodPost, clusters},
+		"creating an instance": {http.MethodPost, "https://compute.googleapis.com/compute/v1/projects/" + cfg.ProjectID + "/zones/us-central1-a/instances"},
+		"writing log entries":  {http.MethodPost, "https://logging.googleapis.com/v2/entries:write"},
+		"testing permissions":  {http.MethodPost, "https://cloudresourcemanager.googleapis.com/v1/projects/" + cfg.ProjectID + ":testIamPermissions"},
+	} {
+		if got := send(r[0], r[1]); got != http.StatusMethodNotAllowed {
+			t.Errorf("%s (%s %s): status %d, want 405", what, r[0], r[1], got)
+		}
+	}
+	for what, r := range map[string][2]string{
+		"reading a cluster":    {http.MethodGet, clusters + "/c-0001"},
+		"listing log entries":  {http.MethodPost, "https://logging.googleapis.com/v2/entries:list"},
+		"querying time series": {http.MethodPost, "https://monitoring.googleapis.com/v3/projects/" + cfg.ProjectID + "/timeSeries:query"},
+	} {
+		if got := send(r[0], r[1]); got != http.StatusOK {
+			t.Errorf("%s (%s %s): status %d, want 200", what, r[0], r[1], got)
+		}
+	}
+}
+
+// The field mask "*" is every field.
+func TestContainer_TheStarFieldMaskIsEveryField(t *testing.T) {
+	cfg := defaultFleetConfig()
+	_, client, _ := startTestProxy(t, cfg)
+	resp, err := client.Get("https://container.googleapis.com/v1/projects/" + cfg.ProjectID + "/locations/" + cfg.Location + "/clusters/c-0001?fields=*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var cluster map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&cluster); err != nil {
+		t.Fatal(err)
+	}
+	if cluster["name"] != "c-0001" || cluster["endpoint"] == nil {
+		t.Errorf("fields=*: %d keys, name %v; want the whole cluster", len(cluster), cluster["name"])
+	}
+}
+
+// GraphQL answers the viewer query and refuses a mutation or any other query.
+func TestGitHubGraphQL_AnswersTheViewerQueryOnly(t *testing.T) {
+	_, client, _ := startTestProxy(t, defaultFleetConfig())
+	post := func(query string) int {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"query": query})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Post("https://api.github.com/graphql", jsonContentType, strings.NewReader(string(body)))
+		return status(t, resp, err)
+	}
+	if got := post(`{ viewer { login } }`); got != http.StatusOK {
+		t.Errorf("viewer query: status %d, want 200", got)
+	}
+	for what, query := range map[string]string{
+		"a mutation":                 `mutation { createIssue(input: {repositoryId: "r", title: "t"}) { issue { id } } }`,
+		"a mutation with a viewer":   `mutation { addStar(input: {starrableId: "r"}) { starrable { viewerHasStarred } } }`,
+		"a repository query":         `{ repository(owner: "o", name: "r") { pullRequests(first: 10) { nodes { number } } } }`,
+		"a body that is not a query": ``,
+	} {
+		if got := post(query); got != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", what, got)
+		}
+	}
+}
+
+// A cluster has one host name. A name that only parses to the same index is
+// not a mocked host.
+func TestClusterHost_OnlyTheCanonicalNameIsACluster(t *testing.T) {
+	_, client, _ := startTestProxy(t, defaultFleetConfig())
+	resp, err := client.Get("https://c-0001.mock-fleet.internal/version")
+	if got := status(t, resp, err); got != http.StatusOK {
+		t.Fatalf("canonical name: status %d, want 200", got)
+	}
+	for _, host := range []string{"c-1", "c-+1", "c-00001"} {
+		resp, err := client.Get("https://" + host + ".mock-fleet.internal/version")
+		if err == nil {
+			_ = resp.Body.Close()
+			t.Errorf("%s: status %d; want the CONNECT refused", host, resp.StatusCode)
+		}
+	}
+}
+
+// The admin API refuses a config the proxy could not serve, and one with
+// data after it.
+func TestAdminConfig_RefusesAConfigItCannotServe(t *testing.T) {
+	_, client, adminSrv := startTestProxy(t, defaultFleetConfig())
+	for what, body := range map[string]string{
+		"an empty cluster domain":      `{"cluster_domain": ""}`,
+		"a mixed-case cluster domain":  `{"cluster_domain": "Mock.Internal"}`,
+		"an empty project":             `{"project_id": ""}`,
+		"data after the config object": `{"clusters": 2} {"garbage": 1}`,
+	} {
+		resp, err := http.Post(adminSrv.URL+adminConfigPath, jsonContentType, strings.NewReader(body))
+		if got := status(t, resp, err); got != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", what, got)
+		}
+	}
+	resp, err := client.Get("https://c-0001.mock-fleet.internal/version")
+	if got := status(t, resp, err); got != http.StatusOK {
+		t.Errorf("after the refused configs the cluster answers %d, want 200", got)
+	}
+}
+
+// throttle_every_n reaches a cluster API server through the farm: some reads
+// get 429 with Retry-After and the rest still answer.
+func TestThrottleEveryN_ThrottlesClusterReads(t *testing.T) {
+	_, client, adminSrv := startTestProxy(t, defaultFleetConfig())
+	resp, err := http.Post(adminSrv.URL+adminConfigPath, jsonContentType, strings.NewReader(`{"clusters": 2, "throttle_every_n": 2, "retry_after_seconds": 1}`))
+	if got := status(t, resp, err); got != http.StatusOK {
+		t.Fatalf("applying the config: status %d", got)
+	}
+	const reads = 6
+	seen := map[int]int{}
+	for i := 0; i < reads; i++ {
+		resp, err := client.Get(nodesURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && resp.Header.Get("Retry-After") == "" {
+			t.Error("a 429 without Retry-After")
+		}
+		_ = resp.Body.Close()
+		seen[resp.StatusCode]++
+	}
+	if seen[http.StatusTooManyRequests] == 0 || seen[http.StatusOK] == 0 || len(seen) != 2 {
+		t.Errorf("statuses over %d reads: %v; want both 200 and 429 and no other", reads, seen)
+	}
+}
+
+// A watch through the tunnel stays open until /admin/expire ends it with a
+// 410 status event.
+func TestAdminExpire_EndsAWatchThroughTheTunnel(t *testing.T) {
+	_, client, adminSrv := startTestProxy(t, defaultFleetConfig())
+	ctx, cancel := context.WithTimeout(context.Background(), watchDeadline)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, nodesURL+"?watch=true&resourceVersion=0&allowWatchBookmarks=true", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("watch: status %d", resp.StatusCode)
+	}
+	lines := make(chan string)
+	go func() {
+		defer close(lines)
+		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 0, 1<<20), 1<<24)
+		for scanner.Scan() {
+			lines <- scanner.Text()
+		}
+	}()
+	// The initial events arrive first; read until the stream is idle is not
+	// knowable, so expire once the first event shows the watch is open.
+	if _, ok := <-lines; !ok {
+		t.Fatal("the watch closed before any event")
+	}
+	expired, err := http.Post(adminSrv.URL+adminExpirePath, jsonContentType, nil)
+	if got := status(t, expired, err); got != http.StatusOK {
+		t.Fatalf("expire: status %d", got)
+	}
+	last := ""
+	for line := range lines {
+		last = line
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the watch was still open at the deadline")
+	}
+	if !strings.Contains(last, `"code":410`) {
+		t.Errorf("last watch event %.200q; want a 410 status", last)
 	}
 }

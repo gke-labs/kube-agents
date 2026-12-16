@@ -46,6 +46,13 @@ const (
 	containerPathClusters    = "clusters"
 	containerPathNodePools   = "nodePools"
 	containerAllLocations    = "-"
+	fieldMaskAll             = "*"
+	gkeClusterIDFormat       = "mock-cluster-id-%04d"
+	gkeEndpointFormat        = "10.200.%d.%d"
+	pubsubAckIDFormat        = "ack-%d"
+	pubsubMessageIDFormat    = "msg-%d"
+	loggingEntriesListSuffix = "/entries:list"
+	monitoringQuerySuffix    = "/timeSeries:query"
 	gkeControlPlaneVer       = "1.34.1-gke.1000000"
 	gkeClusterCreateTime     = "2026-01-15T00:00:00Z"
 	gkeClusterEndpointOctets = 256
@@ -151,7 +158,22 @@ func (g *GCPHandler) writeJSON(w http.ResponseWriter, code int, body any) {
 	_, _ = w.Write(raw)
 }
 
+// refuseWrite answers 405 for a request that is not a read, and reports
+// whether it did. The Container, Compute, Resource Manager and observability
+// stubs model reads only; a 200 and a read body for a write would be a
+// cluster the caller believes it deleted or a log entry it believes it wrote.
+func refuseWrite(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return false
+	}
+	http.Error(w, methodNotAllowedMessage, http.StatusMethodNotAllowed)
+	return true
+}
+
 func (g *GCPHandler) ServeContainer(w http.ResponseWriter, r *http.Request) {
+	if refuseWrite(w, r) {
+		return
+	}
 	cfg := g.store.Get()
 	if cfg.DescribeDelayMS > 0 {
 		time.Sleep(time.Duration(cfg.DescribeDelayMS) * time.Millisecond)
@@ -225,7 +247,7 @@ func (g *GCPHandler) buildClusterObj(cfg FleetConfig, project, location string, 
 	allowExternal := true
 	ipEnabled := false
 	base := map[string]any{
-		"id":                    fmt.Sprintf("mock-cluster-id-%04d", index),
+		"id":                    fmt.Sprintf(gkeClusterIDFormat, index),
 		"name":                  name,
 		"location":              location,
 		"zone":                  location,
@@ -239,7 +261,7 @@ func (g *GCPHandler) buildClusterObj(cfg FleetConfig, project, location string, 
 		"subnetwork":            gkeSubnetworkName,
 		"clusterIpv4Cidr":       gkeClusterCIDR,
 		"servicesIpv4Cidr":      gkeServicesCIDR,
-		"endpoint":              fmt.Sprintf("10.200.%d.%d", (index/gkeClusterEndpointOctets)%gkeClusterEndpointOctets, index%gkeClusterEndpointOctets),
+		"endpoint":              fmt.Sprintf(gkeEndpointFormat, (index/gkeClusterEndpointOctets)%gkeClusterEndpointOctets, index%gkeClusterEndpointOctets),
 		"selfLink":              fmt.Sprintf("https://container.googleapis.com/v1/projects/%s/locations/%s/clusters/%s", project, location, name),
 		"masterAuth": map[string]any{
 			"clusterCaCertificate": g.ca.CertBase64(),
@@ -317,7 +339,7 @@ func topFieldName(tok string) string {
 // ("clusters(name,location),missingZones").
 func applyFieldProjection(obj map[string]any, fields string) map[string]any {
 	mask := strings.TrimSpace(fields)
-	if mask == "" {
+	if mask == "" || mask == fieldMaskAll {
 		return obj
 	}
 	topTokens := splitTopLevelCommas(mask)
@@ -585,9 +607,9 @@ func (g *GCPHandler) ServePubSub(w http.ResponseWriter, r *http.Request) {
 		payloadBytes, _ := json.Marshal(auditEntry)
 		encoded := base64.StdEncoding.EncodeToString(payloadBytes)
 		msgs = append(msgs, map[string]any{
-			"ackId": fmt.Sprintf("ack-%d", seq),
+			"ackId": fmt.Sprintf(pubsubAckIDFormat, seq),
 			"message": map[string]any{
-				"messageId":   fmt.Sprintf("msg-%d", seq),
+				"messageId":   fmt.Sprintf(pubsubMessageIDFormat, seq),
 				"publishTime": time.Now().UTC().Format(time.RFC3339),
 				"data":        encoded,
 			},
@@ -598,6 +620,9 @@ func (g *GCPHandler) ServePubSub(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *GCPHandler) ServeCompute(w http.ResponseWriter, r *http.Request) {
+	if refuseWrite(w, r) {
+		return
+	}
 	cfg := g.store.Get()
 	if strings.Contains(r.URL.Path, "/regions/") {
 		g.writeJSON(w, http.StatusOK, map[string]any{
@@ -614,6 +639,9 @@ func (g *GCPHandler) ServeCompute(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *GCPHandler) ServeCRM(w http.ResponseWriter, r *http.Request) {
+	if refuseWrite(w, r) {
+		return
+	}
 	cfg := g.store.Get()
 	proj := map[string]any{
 		"projectId":      cfg.ProjectID,
@@ -629,6 +657,12 @@ func (g *GCPHandler) ServeCRM(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *GCPHandler) ServeObservability(w http.ResponseWriter, r *http.Request) {
+	// entries:list and timeSeries:query are reads that the APIs take as POST.
+	isPostRead := r.Method == http.MethodPost &&
+		(strings.HasSuffix(r.URL.Path, loggingEntriesListSuffix) || strings.HasSuffix(r.URL.Path, monitoringQuerySuffix))
+	if !isPostRead && refuseWrite(w, r) {
+		return
+	}
 	if strings.Contains(r.URL.Path, "timeSeries") {
 		g.writeJSON(w, http.StatusOK, map[string]any{"timeSeries": []any{}})
 		return

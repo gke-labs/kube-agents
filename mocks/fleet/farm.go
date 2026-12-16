@@ -82,7 +82,9 @@ func parseClusterIndex(hostOrName string, domain string) (int, bool) {
 	}
 	numStr := strings.TrimPrefix(name, clusterPrefix)
 	idx, err := strconv.Atoi(numStr)
-	if err != nil || idx < 1 {
+	// Only the canonical name is a cluster: c-1 or c-+1 for c-0001 would
+	// each be a host the proxy mints a leaf certificate for.
+	if err != nil || idx < 1 || name != clusterName(idx) {
 		return 0, false
 	}
 	return idx, true

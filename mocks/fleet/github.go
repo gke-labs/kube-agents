@@ -17,6 +17,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -53,6 +54,11 @@ const (
 	githubCommentIDStride    = 10000
 	githubCommentUserMod     = 2
 	githubMergedMod          = 2
+	githubMaxPage            = 1 << 20
+	githubGraphQLViewerField = "viewer"
+	githubGraphQLMutation    = "mutation"
+	githubGraphQLMaxBody     = 1 << 20
+	githubGraphQLRefusal     = "the mock answers the viewer query only"
 	githubFixBranchFormat    = "fix/finding-%05d"
 	githubCoreLimitWindow    = time.Hour
 	githubSearchLimitWindow  = time.Minute
@@ -122,7 +128,9 @@ func (gh *GitHubHandler) writeJSON(w http.ResponseWriter, code int, body any) {
 func parsePageParams(r *http.Request) (page int, perPage int) {
 	page = 1
 	if p, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && p > 0 {
-		page = p
+		// Bounded so page*per_page cannot overflow: a page past the end is
+		// an empty list, as on GitHub, never a negative slice bound.
+		page = min(p, githubMaxPage)
 	}
 	perPage = githubDefaultPerPage
 	if pp, err := strconv.Atoi(r.URL.Query().Get("per_page")); err == nil && pp > 0 {
@@ -174,6 +182,19 @@ func (gh *GitHubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		gh.writeJSON(w, http.StatusOK, map[string]any{"login": githubBotAuthor, "id": 1})
 		return
 	case path == "graphql" || path == "api/graphql":
+		// Only the viewer query is modelled. The viewer body for a mutation
+		// or for any other query would read as a write that happened or as
+		// a repository with no data.
+		var body struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, githubGraphQLMaxBody)).Decode(&body)
+		if !strings.Contains(body.Query, githubGraphQLViewerField) || strings.Contains(body.Query, githubGraphQLMutation) {
+			gh.writeJSON(w, http.StatusBadRequest, map[string]any{
+				"errors": []map[string]any{{"message": githubGraphQLRefusal}},
+			})
+			return
+		}
 		gh.identityReq.Add(1)
 		gh.writeJSON(w, http.StatusOK, map[string]any{
 			"data": map[string]any{

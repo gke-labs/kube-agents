@@ -1,7 +1,16 @@
 name: Mock Fleet Tests
 
 # Unit tests and gosec scan for mocks/fleet, the procedural multi-cluster
-# egress proxy and API stub.
+# egress proxy and API stub (mocks/fleet/README.md). Its tests run local
+# servers, so the job needs no cluster, no network past the module download
+# and no credential.
+#
+# Not a required check, so the `paths:` filters on the triggers decide whether
+# it runs: a change that does not touch the mock starts no run. The module
+# imports k8s-operator/pkg/fakeapiserver through a `replace`, so that package
+# is an input. The gosec step builds the scanner from k8s-operator/go.mod's
+# pin (the module declares none), so that module's go.mod and go.sum are
+# inputs too.
 on:
   pull_request:
     branches: [main, "release/**"]
@@ -28,6 +37,13 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # Cap @actions/cache's wait on one cache segment so a restore the service
+  # refuses costs a step about a minute, not the default ten. The rule, the
+  # trade-off and the test that holds it: .agents/rules/github_actions.md,
+  # "Cap the Actions cache segment download wait".
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
+
 jobs:
   test:
     name: Run Mock Fleet Tests
@@ -45,7 +61,10 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: "mocks/fleet/go.mod"
-          cache: false
+          # Both modules: the gosec step below builds from the operator's.
+          cache-dependency-path: |
+            mocks/fleet/go.sum
+            k8s-operator/go.sum
 
       - name: Check formatting
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }

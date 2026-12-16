@@ -17,11 +17,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/gke-labs/kube-agents/k8s-operator/pkg/fakeapiserver"
@@ -183,11 +186,32 @@ func validateFleetConfig(cfg FleetConfig) error {
 	if math.IsNaN(cfg.PubSubNoiseRatio) || cfg.PubSubNoiseRatio < 0 || cfg.PubSubNoiseRatio > 1 {
 		return fmt.Errorf("invalid pubsub_node_lease_ratio=%v: must be in [0, 1]", cfg.PubSubNoiseRatio)
 	}
+	if cfg.ProjectID == "" {
+		return errors.New("invalid project_id: must not be empty")
+	}
+	// The proxy lowercases a host before it compares it with the domain.
+	if cfg.ClusterDomain == "" || cfg.ClusterDomain != strings.ToLower(cfg.ClusterDomain) {
+		return fmt.Errorf("invalid cluster_domain %q: must be a non-empty lowercase name", cfg.ClusterDomain)
+	}
 	if cfg.GitHubUpstreamPassThrough != "" {
 		u, err := url.Parse(cfg.GitHubUpstreamPassThrough)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 			return fmt.Errorf("invalid github_upstream_passthrough URL %q: must use http or https with a non-empty host", cfg.GitHubUpstreamPassThrough)
 		}
+	}
+	return nil
+}
+
+// decodeFleetConfig reads one JSON FleetConfig over cfg. It refuses a key it
+// does not know and anything after the object.
+func decodeFleetConfig(r io.Reader, cfg *FleetConfig) error {
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(cfg); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("invalid config: data after the JSON object")
 	}
 	return nil
 }
@@ -203,9 +227,7 @@ func loadFleetConfig(path string) (FleetConfig, error) {
 	if err != nil {
 		return cfg, err
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cfg); err != nil {
+	if err := decodeFleetConfig(bytes.NewReader(raw), &cfg); err != nil {
 		return cfg, err
 	}
 	if err := validateFleetConfig(cfg); err != nil {

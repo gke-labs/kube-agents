@@ -1,3 +1,8 @@
+# The mock fleet image: a scale-test fixture, not a product image. See README.md.
+#
+# Bases come from images.json, the repository's image inventory, spelled as
+# a2a/Dockerfile.verifier spells them, so `make images-check` covers them.
+#
 # Build from repository root:
 #   docker build -f mocks/fleet/Dockerfile -t mock-fleet:local .
 ARG GOLANG_IMAGE=golang
