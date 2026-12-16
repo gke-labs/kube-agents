@@ -1660,7 +1660,7 @@ class FindingsReadTest(unittest.TestCase):
 
     def test_another_route_sends_nothing(self):
         # The write routes of the queue, a route with a query in it, a route
-        # off the prefix, and a spelling that the broker does not match.
+        # off the prefix, and a spelling that is no read route.
         self.task_token.write_text(self.jwt_shaped(self.REPORT_NATS), encoding="utf-8")
         opener = Mock()
         for route in (
@@ -1689,6 +1689,26 @@ class FindingsReadTest(unittest.TestCase):
         self.assertEqual("the profile is not on the read allowlist", str(caught.exception))
         self.assertTrue(stream.closed, "findings_read left the refusal open")
 
+    def test_a_refusal_with_a_message_and_no_error_reads_as_its_message(self):
+        # The form of the broker's policy refusals: `status`, `code`, `rule`
+        # and `message`, with no `error`. The report-credential rule answers
+        # in it, and so does the gate in front of each route rule.
+        answer = {
+            "status": "blocked", "code": "SECURITY_POLICY_BLOCKED", "rule": credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE,
+            "message": "A report credential names no cluster and reaches only the audit-report routes.",
+        }
+        stream = io.BytesIO(json.dumps(answer).encode("utf-8"))
+        with self.assertRaises(credential_proxy_client.FindingsReadRefused) as caught:
+            self.read("/v1/findings/ranked", opener=Mock(side_effect=self._refusal(403, stream)))
+        self.assertEqual(403, caught.exception.status)
+        self.assertEqual(answer, caught.exception.payload)
+        self.assertEqual(answer["message"], str(caught.exception))
+        # `error` goes first when a refusal has both.
+        both = io.BytesIO(json.dumps({"error": "first", "message": "second"}).encode("utf-8"))
+        with self.assertRaises(credential_proxy_client.FindingsReadRefused) as caught:
+            self.read("/v1/findings/ranked", opener=Mock(side_effect=self._refusal(403, both)))
+        self.assertEqual("first", str(caught.exception))
+
     def test_an_error_status_with_no_json_object_is_the_status_alone(self):
         for name, body in (("not JSON", b"<html>bad gateway</html>"), ("a list", b"[1, 2]"), ("empty", b"")):
             with self.subTest(name):
@@ -1716,12 +1736,22 @@ class FindingsReadTest(unittest.TestCase):
         self.assertTrue(dropped.closed)
 
     def test_a_2xx_answer_that_is_no_json_object_is_a_value_error(self):
-        deep = "[" * (credential_proxy_client.MAX_VCS_BODY_DEPTH + 2) + "]" * (credential_proxy_client.MAX_VCS_BODY_DEPTH + 2)
+        bound = credential_proxy_client.MAX_VCS_BODY_DEPTH
+
+        def nested(levels):
+            # The answer object is one level; its `findings` hold the rest.
+            return b'{"findings": ' + b"[" * levels + b"]" * levels + b"}"
+
+        at_the_bound = nested(bound - 1)
+        _, answer = self.read("/v1/findings/ranked", opener=lambda request: RecordingResponse(at_the_bound))
+        self.assertFalse(credential_proxy_client.nests_deeper_than(answer, bound))
+        self.assertTrue(credential_proxy_client.nests_deeper_than(answer, bound - 1))
         for name, body in (
             ("not JSON", b"<html>ok</html>"),
             ("a list", b"[]"),
             ("a string", b'"findings"'),
-            ("nested over the bound", ('{"findings": ' + deep + "}").encode("utf-8")),
+            ("one level over the bound", nested(bound)),
+            ("far over the bound", nested(4 * bound)),
         ):
             with self.subTest(name):
                 with self.assertRaises(ValueError):

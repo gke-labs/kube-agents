@@ -213,6 +213,7 @@ _VCS_ANSWER_TOO_DEEP_TEXT = "the broker's answer is JSON nested too deep to read
 # as for a body that is no refusal document.
 _REFUSAL_PART_TOO_DEEP_TEXT = "left out: nested too deep to read"
 _REFUSAL_ERROR_FIELD = "error"
+_REFUSAL_MESSAGE_FIELD = "message"
 _REFUSAL_STATUS_TEXT = "HTTP {status}"
 CLASS_INTERACTIVE = "interactive"
 CLASS_BACKGROUND = "background"
@@ -824,7 +825,10 @@ UNATTENDED_WRITE_VCS_VERBS = frozenset({
 # read only for a run of a built-in schedule whose profile is on its read
 # allowlist, and the client can't see that list, so it sends the credential
 # and the broker decides. A pattern is matched whole against the path part of
-# a request, the text in front of the query.
+# a request, the text in front of the query. The header rule reads the path
+# and no method, and the list route has the path of the queue's register
+# route (a `POST`): the rule says "send" for that request too. `findings_read`
+# is the one sender on these routes, and it sends a `GET`.
 FINDINGS_PREFIX = "/v1/findings"
 FINDINGS_LIST_ROUTE = FINDINGS_PREFIX
 FINDINGS_RANKED_ROUTE = f"{FINDINGS_PREFIX}/ranked"
@@ -841,6 +845,8 @@ FINDINGS_READ_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (FINDINGS_READ_METHOD, re.compile(f"{re.escape(FINDINGS_PUBLICATION_ROUTE)}/{_FINDINGS_PUBLISHER}")),
 )
 _QUERY_SEPARATOR = "?"
+_URL_PATH_SEPARATOR = "/"
+_BROKEN_CONNECTION_TEXT = "{kind}: {fault}"
 _NOT_A_FINDINGS_READ_ROUTE_TEXT = "the route is not one of the findings read routes, or it has a query"
 _FINDINGS_REFUSAL_DROPPED_TEXT = "HTTP {status}: the connection closed while the refusal was read"
 
@@ -895,7 +901,7 @@ def _unattended_write_path(path: str) -> bool:
 
 
 def _findings_read_path(path: str) -> bool:
-    # The path part, matched whole, as the broker matches it. The query is not read.
+    # The path part, matched whole. The query and the method are not read.
     part = path.split(_QUERY_SEPARATOR, 1)[0]
     return any(pattern.fullmatch(part) for _, pattern in FINDINGS_READ_ROUTES)
 
@@ -3169,7 +3175,11 @@ class FindingsReadRefused(RuntimeError):
     """
 
     def __init__(self, status: int, payload: dict) -> None:
-        super().__init__(payload.get("error") or payload.get("message") or _REFUSAL_STATUS_TEXT.format(status=status))
+        super().__init__(
+            payload.get(_REFUSAL_ERROR_FIELD)
+            or payload.get(_REFUSAL_MESSAGE_FIELD)
+            or _REFUSAL_STATUS_TEXT.format(status=status)
+        )
         self.status = status
         self.payload = payload
 
@@ -3194,7 +3204,9 @@ def findings_read(endpoint: str, route: str, query: dict[str, str] | None = None
         raise ValueError(_NOT_A_FINDINGS_READ_ROUTE_TEXT)
     target = route + (_QUERY_SEPARATOR + urllib.parse.urlencode(query) if query else "")
     headers = {**authorization_headers(), **task_credential_headers(route)}
-    request = urllib.request.Request(endpoint.rstrip("/") + target, headers=headers, method=FINDINGS_READ_METHOD)
+    request = urllib.request.Request(
+        endpoint.rstrip(_URL_PATH_SEPARATOR) + target, headers=headers, method=FINDINGS_READ_METHOD
+    )
     try:
         with open_broker_request(request) as response:
             answer = json.load(response)
@@ -3210,7 +3222,7 @@ def findings_read(endpoint: str, route: str, query: dict[str, str] | None = None
     except RecursionError as exc:
         raise ValueError(_VCS_ANSWER_TOO_DEEP_TEXT) from exc
     except (http.client.HTTPException, OSError) as exc:
-        raise BrokerDisconnected(f"{type(exc).__name__}: {exc}") from exc
+        raise BrokerDisconnected(_BROKEN_CONNECTION_TEXT.format(kind=type(exc).__name__, fault=exc)) from exc
     if nests_deeper_than(answer, MAX_VCS_BODY_DEPTH):
         raise ValueError(_VCS_ANSWER_TOO_DEEP_TEXT)
     if not isinstance(answer, dict):
