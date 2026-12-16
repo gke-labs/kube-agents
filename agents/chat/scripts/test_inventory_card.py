@@ -456,6 +456,52 @@ class UnavailableTest(unittest.TestCase):
         self.assertUnavailable("differ from the shown file", {"items": items}, scores, limits(), {"items": []})
 
 
+class SameNamedClustersTest(unittest.TestCase):
+    """Two clusters of one name in two locations of one project are one cluster in the queue (#5083)."""
+
+    QUEUE_LINE = "5 more items are queued, 2 of them critical. I'll bring up to 2 critical a day."
+    LINE = (
+        "Two clusters in project onboarding-criticals-prod are named prod-central (europe-west1, us-central1). "
+        "Their findings may be combined until findings track location."
+    )
+
+    def card(self, clusters):
+        items, scores = criticals_items(), criticals_scores()
+        files = {"items": items}
+        if clusters is not None:
+            files[inventory_findings.ITEMS_CLUSTERS] = clusters
+        return inventory_card.build(files, scores, limits(), shown_for(items, scores))
+
+    def entry(self, location, scanned=True, cluster="prod-central"):
+        return {"project": "onboarding-criticals-prod", "location": location, "cluster": cluster, "scanned_in_full": scanned}
+
+    def test_a_name_in_two_locations_gets_its_line_under_the_queue_line(self):
+        card = self.card([self.entry("europe-west1", scanned=False), self.entry("us-central1")])
+        self.assertEqual(card.after, f"{self.QUEUE_LINE}\n{self.LINE}")
+        message, text = inventory_card.chat(card)
+        chat_cases.check_chat(message, "chat")
+        self.assertEqual(message["after"], [self.QUEUE_LINE, self.LINE])
+        self.assertIn(self.LINE, text)
+        blocks, _ = inventory_card.blocks(card)
+        self.assertIn(self.LINE, json.dumps(blocks))
+
+    def test_a_location_the_audit_did_not_report_is_named_unknown(self):
+        card = self.card([self.entry(inventory_findings.COVERAGE_NO_VALUE), self.entry("us-central1")])
+        self.assertIn("(location unknown, us-central1)", card.after)
+
+    def test_unique_names_add_no_line(self):
+        card = self.card([self.entry("us-central1"), self.entry("europe-west1", cluster="prod-east")])
+        self.assertEqual(card.after, self.QUEUE_LINE)
+
+    def test_an_items_file_from_before_the_cluster_list_adds_no_line(self):
+        self.assertEqual(self.card(None).after, self.QUEUE_LINE)
+
+    def test_a_malformed_cluster_list_is_a_reason_not_a_card(self):
+        with self.assertRaises(inventory_card.CardUnavailable) as caught:
+            self.card([{"project": "p"}])
+        self.assertIn("`clusters`", str(caught.exception))
+
+
 class LayoutsTest(unittest.TestCase):
     def setUp(self):
         self.card = build(criticals_items(), criticals_scores())

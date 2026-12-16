@@ -8,7 +8,8 @@ recomputes that choice with ``inventory_findings.select_items``, the function
 ``select`` ran, checks it against the shown file, and lays the result out as the
 card the issue mock draws: a headline counting the things to fix first, a
 counts line, one row per listed item with the scored recommendation under it,
-the queue line, the scan's checks folded, and the buttons. Nothing here reads
+the queue line, a line for each cluster name held in more than one location,
+the scan's checks folded, and the buttons. Nothing here reads
 ``INVENTORY.md``; a problem with any input raises :class:`CardUnavailable`
 with its reason, and the caller posts the text instead.
 
@@ -72,6 +73,16 @@ QUEUED_CRITICAL = "{more} queued, {deferred} of them critical."
 QUEUED = "{more} queued."
 PACE_CRITICALS = "I'll bring up to {count} critical a day."
 PACE_CRITICALS_WAIT = "The critical ones wait until you ask."
+#: Under the queue line, one per project and cluster name held in more than one
+#: location: the findings queue keys a finding by project and cluster, so their
+#: findings may be stored as one cluster's.
+SAME_NAMED = (
+    "{count} clusters in project {project} are named {cluster} ({locations}). "
+    "Their findings may be combined until findings track location."
+)
+LOCATION_JOIN = ", "
+#: How the line names a location the audit did not report.
+UNKNOWN_LOCATION = "location unknown"
 FOLD_TITLE = "What the scan checked"
 SEE_ALL = "See all {count}"
 ITEM_NOUN = ("item", "items")
@@ -237,6 +248,25 @@ def _queue_line(deferred: int, others: int, limits: fq.PacingLimits) -> str:
     return f"{queued} {pace}"
 
 
+def _same_named_lines(items: dict) -> list[str]:
+    """One line per project and cluster name the items file's cluster list holds in more than one location."""
+    try:
+        clusters = inventory_findings.items_clusters(items, ITEMS_FILE)
+    except inventory_findings.Failure as exc:
+        raise CardUnavailable(ERROR_JOIN.join(exc.errors)) from None
+    lines = []
+    for (project, cluster), entries in inventory_findings.same_named(clusters).items():
+        locations = [
+            UNKNOWN_LOCATION if entry["location"] == inventory_findings.COVERAGE_NO_VALUE else entry["location"]
+            for entry in entries
+        ]
+        count = COUNT_WORDS.get(len(entries), str(len(entries))).capitalize()
+        lines.append(
+            SAME_NAMED.format(count=count, project=project, cluster=cluster, locations=LOCATION_JOIN.join(locations))
+        )
+    return lines
+
+
 def _fix_reply(label: str, title: str) -> str:
     room = chat_message.REPLY_MAX - len(label) - len(FIX_REPLY_JOIN)
     return FIX_REPLY.format(label=label, title=slack_presenter._clip(title, room))
@@ -269,7 +299,7 @@ def build(
         headline=_headline(len(rows), deferred),
         detail=_detail(len(rows), deferred, complete),
         rows=rows,
-        after=_queue_line(deferred, others, limits),
+        after=LINE.join(line for line in (_queue_line(deferred, others, limits), *_same_named_lines(items)) if line),
         fold_title=FOLD_TITLE,
         fold_rows=[{"text": words} for _, words in inventory_findings.SCAN_CHECKS],
         choices=choices,

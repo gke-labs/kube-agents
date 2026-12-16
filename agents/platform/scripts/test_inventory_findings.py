@@ -682,8 +682,8 @@ class SameNamedClustersTests(unittest.TestCase):
 
     The queue keys a finding and a complete claim by project and cluster, so
     the two are one batch there: the claim is sent only when every location
-    under the name was scanned in full, and the reader is told the findings
-    may merge.
+    under the name was scanned in full. Nothing the worker reads changes; the
+    card tells the reader (test_inventory_card.py).
     """
 
     US, EU = "us-central1", "europe-west1"
@@ -735,30 +735,33 @@ class SameNamedClustersTests(unittest.TestCase):
             item_line(location=self.EU, object="web"),
         )
 
-    def assert_note(self, text: str):
-        self.assertIn(
-            f"Project acme has 2 clusters named prod, in {self.EU} and {self.US}; their findings may merge "
-            "until a finding's identity carries its location.",
-            text,
-        )
+    def assert_unchanged_for_the_worker(self, *outputs: str):
+        for out in outputs:
+            self.assertNotIn(self.EU, out)
+            self.assertNotIn(self.US, out)
 
     def posture(self, text: str) -> str:
         [line] = [line for line in text.splitlines() if line.startswith("posture: ")]
         return line.removeprefix("posture: ")
 
-    def test_a_complete_mark_waits_for_every_location_and_the_reader_is_told(self):
+    def test_a_complete_mark_waits_for_every_location(self):
         self.two_prods("yes", "no — see Gaps")
-        self.assert_note(self.extract())
+        extracted = self.extract()
+        self.assertEqual(
+            json.loads(self.items.read_text())[inv.ITEMS_CLUSTERS],
+            [
+                {"project": "acme", "location": self.EU, "cluster": "prod", "scanned_in_full": False},
+                {"project": "acme", "location": self.US, "cluster": "prod", "scanned_in_full": True},
+            ],
+        )
         out = self.register({"complete_clusters": ["acme/prod"], "scores": {"f001": SCORE, "f002": SCORE}})
         [(batch, scope)] = self.sent
         self.assertEqual({f["object"] for f in batch}, {"api", "web"})
         self.assertIsNone(scope)
         self.assertIn("acme/prod: 2 created, scope=omitted", out)
-        self.assertIn(f"not every location under the name was scanned in full ({self.EU})", out)
-        self.assert_note(out)
-        posture = self.posture(self.select())
-        self.assertTrue(posture.startswith(inv.SCAN_SCOPE_LINE))
-        self.assert_note(posture)
+        selected = self.select()
+        self.assertEqual(self.posture(selected), inv.SCAN_SCOPE_LINE)
+        self.assert_unchanged_for_the_worker(extracted, out, selected)
 
     def test_every_location_scanned_in_full_sends_the_complete_mark(self):
         self.two_prods("yes", "yes")
@@ -766,7 +769,6 @@ class SameNamedClustersTests(unittest.TestCase):
         self.register({"complete_clusters": ["acme/prod"], "scores": {"f001": SCORE, "f002": SCORE}})
         [(_, scope)] = self.sent
         self.assertEqual(scope, {"project": "acme", "cluster": "prod", "complete": True})
-        self.assert_note(self.posture(self.select()))
 
     def test_a_twin_with_no_findings_still_holds_the_mark(self):
         # The Coverage table is what names it: its findings block has no line.
@@ -782,7 +784,7 @@ class SameNamedClustersTests(unittest.TestCase):
     def test_a_collision_without_a_coverage_table_holds_the_mark(self):
         # A raw file typed by hand: the locations come from the lines alone.
         self.write_raw("", item_line(location=self.US, object="api"), item_line(location=self.EU, object="web"))
-        self.assert_note(self.extract())
+        self.extract()
         self.register({"complete_clusters": ["acme/prod"], "scores": {"f001": SCORE, "f002": SCORE}})
         [(_, scope)] = self.sent
         self.assertIsNone(scope)
@@ -793,10 +795,8 @@ class SameNamedClustersTests(unittest.TestCase):
             item_line(location=self.US, object="api"),
             item_line(cluster="dev", location=self.EU, object="web"),
         )
-        extracted = self.extract()
-        self.assertNotIn("may merge", extracted)
-        out = self.register({"complete_clusters": ["acme/prod", "acme/dev"], "scores": {"f001": SCORE, "f002": SCORE}})
-        self.assertNotIn("may merge", out)
+        self.extract()
+        self.register({"complete_clusters": ["acme/prod", "acme/dev"], "scores": {"f001": SCORE, "f002": SCORE}})
         self.assertEqual(
             sorted((s["cluster"], s["complete"]) for _, s in self.sent), [("dev", True), ("prod", True)]
         )
@@ -808,7 +808,8 @@ class SameNamedClustersTests(unittest.TestCase):
             item_line(location=self.US, object="api"),
             item_line(project="other", location=self.EU, object="web"),
         )
-        self.assertNotIn("may merge", self.extract())
+        self.extract()
+        self.assertEqual(inv.same_named(json.loads(self.items.read_text())[inv.ITEMS_CLUSTERS]), {})
 
     def test_a_caller_without_the_cluster_list_keeps_the_old_batches(self):
         # bootstrap_delivery.py registers from its own pod; before it passes the

@@ -328,34 +328,18 @@ def same_named(clusters: list[dict]) -> dict[tuple[str, str], list[dict]]:
     return {name: entries for name, entries in sorted(by_name.items()) if len(entries) > 1}
 
 
-def _and_list(words: list[str]) -> str:
-    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
-
-
-def coverage_notes(clusters: list[dict]) -> list[str]:
-    """One sentence per name held in more than one location, for the reader of the report."""
-    return [
-        f"Project {project} has {len(entries)} clusters named {cluster}, in "
-        f"{_and_list(sorted(entry['location'] for entry in entries))}; their findings may merge until a "
-        "finding's identity carries its location."
-        for (project, cluster), entries in same_named(clusters).items()
-    ]
-
-
-def held_complete_marks(complete: set[str], clusters: list[dict]) -> dict[str, list[str]]:
-    """`complete_clusters` entries not sent: '<project>/<cluster>' -> the locations not scanned in full.
+def held_complete_marks(complete: set[str], clusters: list[dict]) -> set[str]:
+    """The `complete_clusters` entries not sent, as '<project>/<cluster>'.
 
     A name held in several locations is one batch in the queue, and its
     complete claim lowers every row under the name the batch did not carry;
     the claim goes only when each location was scanned in full.
     """
-    held = {}
-    for (project, cluster), entries in same_named(clusters).items():
-        where = f"{project}/{cluster}"
-        partial = [entry["location"] for entry in entries if not entry[SCANNED_IN_FULL]]
-        if where in complete and partial:
-            held[where] = partial
-    return held
+    return {
+        f"{project}/{cluster}"
+        for (project, cluster), entries in same_named(clusters).items()
+        if f"{project}/{cluster}" in complete and not all(entry[SCANNED_IN_FULL] for entry in entries)
+    }
 
 
 def describe_items(items: list[dict]) -> str:
@@ -383,8 +367,6 @@ def cmd_extract(args: argparse.Namespace) -> int:
     print(f"extracted {len(items)} findings from {raw_path}")
     if items:
         print(describe_items(items))
-    for note in coverage_notes(clusters):
-        print(f"coverage: {note}")
     print(f"\nitems written to {out}")
     if items:
         print(f"Score all {len(items)} ids. `register` rejects the batch if any is missing.")
@@ -585,21 +567,12 @@ def cmd_register(args: argparse.Namespace) -> int:
     items, clusters = _read_items_file(args.items)
     raw_scores = _read_scores(args.scores)
     complete = complete_clusters(raw_scores)
-    held = held_complete_marks(complete, clusters)
-    notes = coverage_notes(clusters)
     payloads = build_payloads(items, raw_scores["scores"])
     if not payloads:
         print("nothing to register: the sweep extracted no findings")
         return 0
 
     batches = cluster_batches(payloads, complete, clusters)
-    for where, partial in sorted(held.items()):
-        print(
-            f"{where}: complete_clusters names it, but not every location under the name was scanned in full "
-            f"({', '.join(partial)}), so its scope is omitted"
-        )
-    for note in notes:
-        print(f"coverage: {note}")
     sent = 0
     failures: list[str] = []
     for where, batch, scope in batches:
@@ -724,7 +697,7 @@ def _plural(count: int, singular: str, plural: str) -> str:
 
 
 def describe_selection(
-    shown: list[list[dict]], deferred: int, others: int, limits: fq.PacingLimits, notes: list[str] | None = None
+    shown: list[list[dict]], deferred: int, others: int, limits: fq.PacingLimits
 ) -> str:
     if shown:
         out = [f"first report: list exactly {_plural(len(shown), 'critical item', 'critical items')}, in this order"]
@@ -732,9 +705,7 @@ def describe_selection(
         out = [f"first report: list no item; the limit is {limits.first_report_criticals}"]
     else:
         out = ["first report: list no item; there are no critical findings"]
-    # The posture line is copied into the report as it stands, so a coverage
-    # note joins it there rather than relying on a line the report omits.
-    out.append(f"posture: {' '.join([SCAN_SCOPE_LINE, *(notes or [])])}")
+    out.append(f"posture: {SCAN_SCOPE_LINE}")
     for index, members in enumerate(shown, 1):
         best = members[0]
         objects = _plural(len(members), "object", "objects")
@@ -770,7 +741,7 @@ def describe_selection(
 
 
 def cmd_select(args: argparse.Namespace) -> int:
-    items, clusters = _read_items_file(args.items)
+    items = _read_items(args.items)
     # A clean fleet has nothing to score, so the SOP writes no scores file for it.
     scores = _read_scores(args.scores)["scores"] if items else {}
     limits = read_limits(args.limits)
@@ -792,7 +763,7 @@ def cmd_select(args: argparse.Namespace) -> int:
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     tmp.replace(out)
 
-    print(describe_selection(shown, deferred, others, limits, coverage_notes(clusters)))
+    print(describe_selection(shown, deferred, others, limits))
     print(f"\nthe listed items are written to {out}")
     return 0
 
