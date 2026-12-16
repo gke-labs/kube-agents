@@ -1587,13 +1587,14 @@ FORGE_GRAPHQL_DOCUMENTS = frozenset(
 # those constants as text constants.
 FORGE_GRAPHQL_CALL = "graphql"
 FORGE_GRAPHQL_BUILT_DOCUMENTS = frozenset({("gitlab/forge.py", "query({}) { {} }")})
-# The path segment of a write call that posts a GraphQL document through the
-# forge's own route, and each such call of today, as (module, function, the
-# name of the module constant that is the `query` of its `body`). The one call
-# of today is the merge-queue read of the GitHub adapter. A `query` that the
-# source does not fix to one document of FORGE_GRAPHQL_DOCUMENTS reads as
+# The word in the fixed path of a write call that posts a GraphQL document
+# through the forge's own route, in any place of the path and in any letter
+# case, and each such call of today, as (module, function, the name of the
+# module constant that is the `query` of its `body`). The one call of today is
+# the merge-queue read of the GitHub adapter. A `query` that the source does
+# not fix to one document of FORGE_GRAPHQL_DOCUMENTS reads as
 # FORGE_PATH_DYNAMIC_PART.
-FORGE_GRAPHQL_PATH_SEGMENT = "graphql"
+FORGE_GRAPHQL_PATH_WORD = "graphql"
 FORGE_GRAPHQL_BODY_ARGUMENT = "body"
 FORGE_GRAPHQL_QUERY_KEY = "query"
 FORGE_GRAPHQL_POSTS = frozenset({("github/forge.py", "GitHubForge._merge_queue", "MERGE_QUEUE_QUERY")})
@@ -1670,9 +1671,12 @@ def _posted_graphql_document(call, tree) -> str:
     """The name of the module constant that a call posts as the `query` of its `body`.
 
     The `body` is a dict in the call with text keys and one `query`, that
-    `query` is a name, and the module binds the name one time, at its top, to
-    one text of FORGE_GRAPHQL_DOCUMENTS. Each other form is
+    `query` is a name, and the module has one binding of the name, at its top,
+    to one text of FORGE_GRAPHQL_DOCUMENTS. Each other form is
     `FORGE_PATH_DYNAMIC_PART`: the source does not fix the document there.
+    The bindings that this reads are an assignment, an argument and an import
+    under that name, in the module of the call. It does not read a star
+    import, a write through `globals()`, or an assignment from another module.
     """
     body = next((k.value for k in call.keywords if k.arg == FORGE_GRAPHQL_BODY_ARGUMENT), None)
     if not isinstance(body, ast.Dict) or not all(isinstance(key, ast.Constant) for key in body.keys):
@@ -4430,7 +4434,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 if text == FORGE_PATH_DYNAMIC_PART:
                     no_fixed_path.add((module, function))
                     continue
-                if FORGE_GRAPHQL_PATH_SEGMENT in {segment.strip().lower() for segment in FORGE_PATH_SEPARATORS.split(text)}:
+                if FORGE_GRAPHQL_PATH_WORD in text.lower():
                     graphql_posts.add((module, function, document))
                 self.assertEqual(
                     set(),

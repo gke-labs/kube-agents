@@ -1059,8 +1059,9 @@ class RecordedProposalReadsTest(ProposalReadCase):
         self.assertEqual([("GET", PULLS, {**LIST_QUERY, "head": head, "per_page": MAX_PAGE_SIZE, "page": 1})], api.calls)
 
     def test_the_recorded_pull_request_its_reviews_and_its_merge_queue_answer_give_the_four_states(self):
-        """The recording of this read is in a folder of its own, one file for each call: the read
-        is no verb, and a top file of the recordings is replayed through the verb of its name."""
+        """The recording of this read is in a folder of its own, one file for each call: a top file
+        of the recordings is replayed through the method of its name on github.com and on a GitHub
+        Enterprise Server host with one expected answer, and on that host this read raises."""
         folder = RECORDINGS / "proposal-armed-states"
         pull = json.loads((folder / "pull.json").read_text())
         reviews = json.loads((folder / "reviews-page-1.json").read_text())

@@ -17,7 +17,8 @@ A GitHub Enterprise Server instance is the same class at the host the install
 declares, with the in-process HTTP transport at `https://<host>/api/v3` and a
 write token minted into memory rather than into the CLI's store. The calls are
 the same calls: the instance serves the REST API github.com serves, under that
-prefix.
+prefix. One read is no REST call and is made on github.com only: the merge
+queue state of a pull request, a fixed GraphQL document (`MERGE_QUEUE_QUERY`).
 """
 
 from __future__ import annotations
@@ -180,11 +181,9 @@ UNREAD_REVIEWS = "the reviews of a proposal"
 UNREAD_REVIEWS_CUT = "the whole list of the reviews of a proposal"
 UNREAD_MERGE_QUEUE = translate.UNREAD_MERGE_QUEUE
 # The one GraphQL document of this module: whether one pull request is in
-# GitHub's merge queue. It is a GraphQL read because GitHub's REST API
-# description has no path that reads this state. The text is
-# fixed: a call gives the owner, the name and the number as variables and no
-# part of the document. It asks the number back, so that the answer can be
-# held to the pull request that was asked for.
+# GitHub's merge queue. The text is fixed: a call gives the owner, the name
+# and the number as variables and no part of the document. It asks the number
+# back, so that the answer can be held to the pull request that was asked for.
 MERGE_QUEUE_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) {"
     " repository(owner: $owner, name: $name) {"

@@ -78,12 +78,15 @@ ways and never regenerated wholesale:
   and no auto-merge request, `reviews-page-1.json` is its reviews, one
   approval, and `merge-queue.json` is the answer of the GraphQL endpoint to
   the merge-queue query, for a pull request that is not in the queue. They are
-  in a subfolder because the read is no verb: the tests replay each file at
-  the top of this folder through the verb of its name.
-  `test_providers_github_forge_answers.py` loads the three files by path.
-- **Invented values in these four.** Beside the redaction above, the numbers,
-  titles, branch names, commit ids and times of the four files are replaced
-  with invented values.
+  in a subfolder because the tests replay each file at the top of this folder
+  through the method of its name, on github.com and on a GitHub Enterprise
+  Server host, and expect the same answer. On a GitHub Enterprise Server host
+  this read raises: the read of the merge queue is not built there.
+  `test_providers_github_forge_answers.py` loads the files of the subfolder by
+  path.
+- **Invented values in `branch-proposals.json` and in the subfolder.** Beside
+  the redaction above, the numbers, titles, branch names, commit ids and times
+  of these files are replaced with invented values.
 
 ## Changing them
 
