@@ -210,8 +210,9 @@ const probeTargetToken = "probe_target"
 // (delegateEntryCheck) are the delegation's own, run on a probe entry
 // addressed to the profile. Platform is never listed: a profile parent's
 // platform child is refused. A parent below a scheduled run is offered only
-// profiles that run at read and list unattended, as delegateEntryCheck holds
-// its children to (#6744). A parent the delegation refuses outright, such as
+// profiles that run at read and take a scheduled run's children
+// (cardTakesScheduledChildren), as delegateEntryCheck holds its children to
+// (#6744). A parent the delegation refuses outright, such as
 // one at the depth cap, gets an empty list, which its tool reads as nobody.
 //
 // The probe gives the profile what a delegation that can be accepted would:
@@ -329,8 +330,8 @@ func (g *Gateway) profileTargetsParts(rec *SessionRecord, parent TaskRef, taskID
 	if !offersAnotherProfile(targets, parent.Addressee) {
 		// The worker's tool then offers nobody (or only the parent's own
 		// profile), and a fleet-wide parent has no way to do its work
-		// (#8398): below a schedule, only a profile whose card lists
-		// unattended is offered.
+		// (#8398): below a schedule, only a profile that takes a scheduled
+		// run's children is offered.
 		g.log.Warn("a delegating profile's task may delegate to no other profile; its delegate tool will offer nobody to hand work to",
 			lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), lib.LogKeyProfile, parent.Addressee, "belowSchedule", parent.belowSchedule())
 	}

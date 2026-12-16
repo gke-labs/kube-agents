@@ -73,8 +73,9 @@ const (
 	// platform, whose child would be minted wider than its parent.
 	noticeProfileParentToPlatform = "an agent profile's task delegates only to another agent profile"
 	// noticeUnattendedChild refuses a scheduled run's child whose profile
-	// doesn't allow unattended runs (#6744).
-	noticeUnattendedChild = "%s doesn't take scheduled work, so a scheduled run can't hand it a task"
+	// doesn't take a scheduled run's children (#6744, #9485): see
+	// cardTakesScheduledChildren.
+	noticeUnattendedChild = "%s doesn't take a scheduled run's tasks, so this run can't hand it one"
 	// noticeBelowScheduleSession refuses a delegation from a session turn
 	// in a chain a schedule started: such a turn never gets the delegate
 	// tool (wakeMayDelegate), so one arriving anyway is refused here too.
