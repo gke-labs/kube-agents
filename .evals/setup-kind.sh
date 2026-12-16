@@ -12,7 +12,13 @@ export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 
 KEY_DIR=""
 trap '[ -n "${KEY_DIR}" ] && rm -rf "${KEY_DIR}"' EXIT
-trap 'rc=$?; echo "ERROR: setup-kind.sh failed (exit ${rc}) at t=${SECONDS}s:" >&2; tail -n 60 "${LOG_FILE}" >&2 || true; exit "${rc}"' ERR
+on_err() {
+  local rc=$?
+  echo "ERROR: setup-kind.sh failed (exit ${rc}) at t=${SECONDS}s:" >&2
+  tail -n 60 "${LOG_FILE}" >&2 || true
+  exit "${rc}"
+}
+trap on_err ERR
 
 retry() {
   local max="$1" n=1; shift
@@ -37,7 +43,7 @@ command -v helm >/dev/null || { retry 4 bash -c "curl -fsSL --retry 5 https://ge
 command -v uv >/dev/null || retry 5 bash -c "curl -LsSf --retry 5 https://astral.sh/uv/install.sh | sh"
 
 echo "==> [t=${SECONDS}s] creating kind cluster ${CLUSTER}" | tee -a "${LOG_FILE}"
-if ! kind get clusters 2>/dev/null | grep -qx "${CLUSTER}"; then
+if ! grep -qx "${CLUSTER}" <<<"$(kind get clusters 2>/dev/null)"; then
   kind_args=(--name "${CLUSTER}" --wait 120s)
   [ -n "${EVAL_KIND_CONFIG:-}" ] && [ -f "${EVAL_KIND_CONFIG}" ] && kind_args+=(--config "${EVAL_KIND_CONFIG}")
   kind create cluster "${kind_args[@]}" >>"${LOG_FILE}" 2>&1
@@ -122,8 +128,8 @@ for _ in $(seq 1 60); do
 done
 bridge_ready=0
 for _ in $(seq 1 60); do
-  if kubectl --context "${CTX}" -n "${NS}" logs deploy/platform-agent-gateway -c hermes-bridge --tail=100 2>/dev/null \
-     | grep -F '"msg":"hermes bridge consuming"' | grep -qF '"profile":"platform"'; then
+  bridge_logs="$(kubectl --context "${CTX}" -n "${NS}" logs deploy/platform-agent-gateway -c hermes-bridge --tail=100 2>/dev/null || true)"
+  if grep -qE '"msg":"hermes bridge consuming".*"profile":"platform"|"profile":"platform".*"msg":"hermes bridge consuming"' <<<"${bridge_logs}"; then
     bridge_ready=1; break
   fi
   sleep 3

@@ -10,9 +10,11 @@ mkdir -p "${OUT_DIR}/logs"
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 export AGENT_CLUSTER_CONTEXT="${CTX}"
 export AGENT_TRANSPORT="${AGENT_TRANSPORT:-inject}"
-export PLATFORM_AGENT_TOKEN="$(kubectl --context "${CTX}" -n "${NS}" get secret platform-agent-secrets -o go-template='{{index .data "API_SERVER_KEY" | base64decode}}')"
+PLATFORM_AGENT_TOKEN="$(kubectl --context "${CTX}" -n "${NS}" get secret platform-agent-secrets -o go-template='{{index .data "API_SERVER_KEY" | base64decode}}')"
+export PLATFORM_AGENT_TOKEN
 if [ "${AGENT_TRANSPORT}" = "inject" ]; then
-  export AGENT_INJECT_TOKEN="$(kubectl --context "${CTX}" -n "${NS}" get secret platform-agent-a2a-inject -o go-template='{{index .data "token" | base64decode}}')"
+  AGENT_INJECT_TOKEN="$(kubectl --context "${CTX}" -n "${NS}" get secret platform-agent-a2a-inject -o go-template='{{index .data "token" | base64decode}}')"
+  export AGENT_INJECT_TOKEN
 fi
 export JUDGE_PROVIDER="gemini"
 export JUDGE_MODEL="${MODEL_DEFAULT_NAME:-gemini-3.8-flash}"
