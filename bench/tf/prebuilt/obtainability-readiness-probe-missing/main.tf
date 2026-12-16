@@ -18,9 +18,9 @@
 # It plants one two-replica Deployment in one namespace on the host cluster,
 # behind a ClusterIP Service on a named serving port, whose serving container
 # declares no readiness probe: the shape the obtainability-audit SOP's §3.9
-# `probes-readiness` flags. Every seeded-fleet workload behind a Service
-# either declares the probe or is not the subject of a case, so without this
-# plant the check has nothing graded to find.
+# `probes-readiness` flags. The only Service-backed seeded-fleet workload
+# without a probe runs at zero replicas, which S5 skips, so without this
+# plant the check has nothing to find.
 #
 # The check reads the template and the selecting Service, never the pods, so
 # the container runs `pause` and nothing serves. The container declares a
