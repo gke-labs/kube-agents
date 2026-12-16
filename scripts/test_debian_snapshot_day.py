@@ -73,6 +73,8 @@ def in_release(indexes):
         lines.append(f" {hashlib.sha256(b'other').hexdigest()} {7:8d} main/binary-{arch}/Packages.gz")
         lines.append(f" {hashlib.sha256(data).hexdigest()} {len(data):8d} main/binary-{arch}/Packages.xz")
         lines.append(f" {hashlib.sha256(b'other').hexdigest()} {7:8d} contrib/binary-{arch}/Packages.xz")
+        # A name that differs only where the real name has its dot.
+        lines.append(f" {hashlib.sha256(b'decoy').hexdigest()} {7:8d} main/binary-{arch}/Packages-xz")
     lines += ["-----BEGIN PGP SIGNATURE-----", "", "iQIzBAEBCgAdFiEE", "-----END PGP SIGNATURE-----"]
     return ("\n".join(lines) + "\n").encode()
 
@@ -153,6 +155,9 @@ class PinTest(SnapshotDayTest):
             "FROM scratch\n",
             "ARG DEBIAN_SNAPSHOT=20261209T120000Z\nARG DEBIAN_SNAPSHOT=20261210T120000Z\n",
             "ARG DEBIAN_SNAPSHOT=2026-12-09\n",
+            # The form of a day, and no day of the calendar.
+            "ARG DEBIAN_SNAPSHOT=20261232T120000Z\n",
+            "ARG DEBIAN_SNAPSHOT=20261209T250000Z\n",
             "ARG DEBIAN_SNAPSHOT=20261209T120000Z # a comment\n",
             "ARG DEBIAN_SNAPSHOT=\n",
         ):
@@ -185,7 +190,18 @@ class FinalCheckTest(SnapshotDayTest):
         self.assertEqual(result["result"], "not-final")
 
     def test_a_list_with_another_form_is_not_checked(self):
-        for body in (b"<html>busy</html>", b'{"result": {"debian": ["20261216T000000Z"]}}', b'{"result": {"debian": ["tomorrow"], "debian-security": []}}', b'{"other": {}}', b"[]"):
+        later = '["20261216T000000Z"]'
+        for body in (
+            b"<html>busy</html>",
+            b'{"result": {"debian": ["20261216T000000Z"]}}',
+            b'{"result": {"debian": ["tomorrow"], "debian-security": []}}',
+            # A text that sorts behind each day, and a number.
+            ('{"result": {"debian": ["tomorrow"], "debian-security": %s}}' % later).encode(),
+            ('{"result": {"debian": [20261216], "debian-security": %s}}' % later).encode(),
+            ('{"result": {"debian": "20261216T000000Z", "debian-security": %s}}' % later).encode(),
+            b'{"other": {}}',
+            b"[]",
+        ):
             with self.subTest(body=body):
                 fetch = Fetch({**archive({PIN: PINNED, NEW_DAY: PINNED}), TIMESTAMPS: body})
                 result = snapshot.assess(PIN, NOW, fetch)
@@ -260,7 +276,8 @@ class ChangeCheckTest(SnapshotDayTest):
             result["suites"][0],
             {
                 "suite": "trixie-security",
-                "count": 2,
+                # One source package, in two rows.
+                "count": 1,
                 "sources": [
                     {"source": "openssl", "old": "3.5.4-1+deb13u1", "new": "3.5.4-1+deb13u2", "packages": 1, "arches": ["amd64"]},
                     {"source": "openssl", "old": "3.5.4-1+deb13u1", "new": "3.5.4-1+deb13u2+b1", "packages": 2, "arches": ["arm64"]},
@@ -282,6 +299,22 @@ class ChangeCheckTest(SnapshotDayTest):
         new = same([("openssl", "3.5.4-1+deb13u2"), ("libssl-doc", "3.5.4-1+deb13u1", "openssl")])
         result, _ = self.assess({PIN: {**PINNED, "trixie-security": old}, NEW_DAY: {**PINNED, "trixie-security": new}})
         self.assertEqual(result["suites"][0]["sources"], [{"source": "openssl", "old": "3.5.4-1+deb13u1", "new": "3.5.4-1+deb13u2", "packages": 1, "arches": ["amd64", "arm64"]}])
+
+    def test_a_binary_package_that_moves_to_another_source_is_in_the_row_of_the_new_source(self):
+        old = same([("libfoo1", "1.0-1", "foo")])
+        new = same([("libfoo1", "1.1-1", "bar")])
+        result, _ = self.assess({PIN: {**PINNED, "trixie-security": old}, NEW_DAY: {**PINNED, "trixie-security": new}})
+        self.assertEqual(result["suites"][0]["sources"], [{"source": "bar", "old": "1.0-1", "new": "1.1-1", "packages": 1, "arches": ["amd64", "arm64"]}])
+
+    def test_the_count_of_a_row_is_of_the_binary_packages_of_each_of_its_arches(self):
+        # The two arches show the same change of the source, with other binary packages.
+        old = same([("openssl", "3.5.4-1+deb13u1"), ("libssl3t64", "3.5.4-1+deb13u1", "openssl"), ("libssl-dev", "3.5.4-1+deb13u1", "openssl")])
+        new = {
+            "amd64": [("openssl", "3.5.4-1+deb13u2"), ("libssl3t64", "3.5.4-1+deb13u2", "openssl"), ("libssl-dev", "3.5.4-1+deb13u1", "openssl")],
+            "arm64": [("openssl", "3.5.4-1+deb13u2"), ("libssl3t64", "3.5.4-1+deb13u1", "openssl"), ("libssl-dev", "3.5.4-1+deb13u2", "openssl")],
+        }
+        result, _ = self.assess({PIN: {**PINNED, "trixie-security": old}, NEW_DAY: {**PINNED, "trixie-security": new}})
+        self.assertEqual(result["suites"][0], {"suite": "trixie-security", "count": 1, "sources": [{"source": "openssl", "old": "3.5.4-1+deb13u1", "new": "3.5.4-1+deb13u2", "packages": 3, "arches": ["amd64", "arm64"]}]})
 
     def test_each_changed_suite_has_its_list_in_the_order_of_the_sources(self):
         new = {"trixie": same(BASE + [("new-in-point-release", "1.0-1")]), "trixie-updates": same([("tzdata", "2026c-0+deb13u1")]), "trixie-security": PINNED["trixie-security"]}
@@ -415,18 +448,43 @@ class MainTest(SnapshotDayTest):
             "### `trixie-security`: 2 source package(s) with other versions\n\n"
             "| Source package | On the pin | On the new day | Binary packages | Arch |\n"
             "| --- | --- | --- | --- | --- |\n"
-            "| `curl` | — | `8.14.1-2+deb13u3` | 2 | arm64 |\n"
-            "| `openssl` | `3.5.4-1+deb13u1` | `3.5.4-1+deb13u2` | 1 | amd64, arm64 |\n",
+            "| curl | — | 8.14.1-2+deb13u3 | 2 | arm64 |\n"
+            "| openssl | 3.5.4-1+deb13u1 | 3.5.4-1+deb13u2 | 1 | amd64, arm64 |\n",
         )
 
     def test_the_report_cuts_a_long_list_and_the_data_keeps_each_row(self):
         many = [(f"package-{number:04d}", "2.0-1") for number in range(130)]
         _, out, _, data = self.run_main(f"ARG DEBIAN_SNAPSHOT={PIN}\n", archive({PIN: PINNED, NEW_DAY: {**PINNED, "trixie": same(BASE + many)}}))
-        self.assertIn("### `trixie`: 130 source package(s) with other versions, the first 100 of them below\n", out)
-        self.assertEqual(out.count("| `package-"), 100)
-        self.assertIn("| `package-0099` |", out)
-        self.assertNotIn("| `package-0100` |", out)
+        self.assertIn("### `trixie`: 130 source package(s) with other versions, the first 100 of 130 rows below\n", out)
+        self.assertEqual(out.count("| package-"), 100)
+        self.assertIn("| package-0099 |", out)
+        self.assertNotIn("| package-0100 |", out)
         self.assertEqual(len(data["suites"][0]["sources"]), 130)
+
+    def test_the_text_of_the_archive_is_no_markup_in_the_report(self):
+        # The script does not verify who signed an index, so a name and a version are the text of a host.
+        new = same([("lib_x", "1:2.0~rc1-1|2`3 <b>x</b>", "src*one [a](b)")])
+        _, out, _, data = self.run_main(f"ARG DEBIAN_SNAPSHOT={PIN}\n", archive({PIN: PINNED, NEW_DAY: {**PINNED, "trixie-updates": new}}))
+        self.assertIn("| src\\*one | — | 1:2.0\\~rc1-1\\|2\\`3 &lt;b&gt;x&lt;/b&gt; | 1 | amd64, arm64 |\n", out)
+        self.assertEqual(out.count("|\n"), 3)
+        # The data keeps the text as the archive has it.
+        self.assertEqual(data["suites"][0]["sources"][0]["new"], "1:2.0~rc1-1|2`3 <b>x</b>")
+
+    def test_the_text_of_a_fault_is_no_markup_in_the_report(self):
+        def fetch(url):
+            # The form of the fault that urllib gives for a connect timeout: a page reads it as a tag.
+            raise OSError("<urlopen error timed out>\nsecond | line")
+
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "deploy" / "docker").mkdir(parents=True)
+            (Path(folder) / "deploy" / "docker" / "Dockerfile").write_text(f"ARG DEBIAN_SNAPSHOT={PIN}\n", encoding="utf-8")
+            output = Path(folder) / "result.json"
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = snapshot.main(["--root", folder, "--json-output", str(output)], fetch=fetch, now=NOW)
+            data = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(code, 0)
+        self.assertIn("- The result: **not-checked**: OSError: &lt;urlopen error timed out&gt; second \\| line.\n", out.getvalue())
+        self.assertEqual(data["reason"], "OSError: <urlopen error timed out>\nsecond | line")
 
     def test_no_move_and_a_failed_read_end_with_the_status_0(self):
         for answers, word in ((archive({PIN: PINNED, NEW_DAY: PINNED}), "no-change"), ({}, "not-checked")):
@@ -436,7 +494,7 @@ class MainTest(SnapshotDayTest):
                 self.assertIn(f"- The result: **{word}**: ", out)
 
     def test_a_dockerfile_that_is_not_there_or_has_no_pin_ends_with_the_status_1(self):
-        for dockerfile in (None, "FROM scratch\n", "ARG DEBIAN_SNAPSHOT=tomorrow\n"):
+        for dockerfile in (None, "FROM scratch\n", "ARG DEBIAN_SNAPSHOT=tomorrow\n", "ARG DEBIAN_SNAPSHOT=20261232T120000Z\n"):
             with self.subTest(dockerfile=dockerfile):
                 code, out, err, data = self.run_main(dockerfile, archive({PIN: PINNED, NEW_DAY: PINNED}))
                 self.assertEqual((code, out, data), (1, "", None))
@@ -454,6 +512,68 @@ class MainTest(SnapshotDayTest):
         snapshot.report.fetch_https.assert_called_once_with("https://snapshot.debian.org/mr/timestamp/")
 
 
+class DefaultClockTest(SnapshotDayTest):
+    def test_the_default_time_of_the_run_is_in_utc(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "deploy" / "docker").mkdir(parents=True)
+            (Path(folder) / "deploy" / "docker" / "Dockerfile").write_text(f"ARG DEBIAN_SNAPSHOT={PIN}\n", encoding="utf-8")
+            with mock.patch.object(snapshot.datetime, "datetime", wraps=datetime.datetime) as clock, contextlib.redirect_stdout(io.StringIO()):
+                clock.now.return_value = NOW
+                code = snapshot.main(["--root", folder], fetch=Fetch(archive({PIN: PINNED, NEW_DAY: PINNED})))
+        self.assertEqual(code, 0)
+        clock.now.assert_called_once_with(datetime.timezone.utc)
+
+
+class IndexSizeTest(SnapshotDayTest):
+    def with_index(self, data):
+        answers = archive({PIN: PINNED, NEW_DAY: {**PINNED, "trixie-security": same([("openssl", "3.5.4-1+deb13u2")])}})
+        base = f"{ROOT}/archive/debian-security/{NEW_DAY}/dists/trixie-security"
+        answers[f"{base}/InRelease"] = in_release({arch: data for arch in ARCHES})
+        for arch in ARCHES:
+            answers[f"{base}/main/binary-{arch}/Packages.xz"] = data
+        return snapshot.assess(PIN, NOW, Fetch(answers))
+
+    def test_an_index_with_more_text_than_the_limit_is_not_checked(self):
+        # Longer than the index of the pin, which the script unpacks too.
+        text = b"Package: openssl\nVersion: 3.5.4-1+deb13u2\nDescription: " + b"x" * 400 + b"\n"
+        with mock.patch.object(snapshot, "MAX_INDEX_BYTES", len(text)):
+            self.assertEqual(self.with_index(lzma.compress(text))["result"], "move")
+            result = self.with_index(lzma.compress(text + b"\n"))
+        self.assertEqual(result["result"], "not-checked")
+        self.assertIn("is not one xz stream of at most", result["reason"])
+
+    def test_a_small_xz_file_of_a_very_large_text_is_not_unpacked_past_the_limit(self):
+        # 8 MiB of blanks are some kilobytes of xz.
+        bomb = lzma.compress(b" " * (8 * 1024 * 1024))
+        self.assertLess(len(bomb), 16 * 1024)
+        unpacked = []
+        real = lzma.LZMADecompressor
+
+        class Recording:
+            def __init__(self):
+                self.inner = real()
+
+            def decompress(self, data, max_length=-1):
+                out = self.inner.decompress(data, max_length=max_length)
+                unpacked.append(len(out))
+                self.eof, self.unused_data = self.inner.eof, self.inner.unused_data
+                return out
+
+        with mock.patch.object(snapshot, "MAX_INDEX_BYTES", 1024), mock.patch.object(snapshot.lzma, "LZMADecompressor", Recording):
+            result = self.with_index(bomb)
+        self.assertEqual(result["result"], "not-checked")
+        self.assertIn("is not one xz stream of at most 1024 bytes", result["reason"])
+        # The index of the pin (some bytes), then the limit and the one byte that shows more text.
+        self.assertEqual(unpacked[-2:], [1024, 1])
+        self.assertEqual(max(unpacked), 1024)
+
+    def test_an_index_of_two_xz_streams_is_not_checked(self):
+        one = lzma.compress(b"Package: openssl\nVersion: 3.5.4-1+deb13u2\n")
+        result = self.with_index(one + one)
+        self.assertEqual(result["result"], "not-checked")
+        self.assertIn("is not one xz stream", result["reason"])
+
+
 class RealDockerfileTest(unittest.TestCase):
     """The ties between the script and the Dockerfile of the repository."""
 
@@ -468,7 +588,7 @@ class RealDockerfileTest(unittest.TestCase):
         self.assertEqual(snapshot.SNAPSHOT_ROOT + snapshot.ARCHIVE_PATH, "https://snapshot.debian.org/archive")
 
     def test_the_suites_of_the_script_are_the_suites_of_the_sources(self):
-        # The `printf` lines of the Hermes stages: one source for each archive, with its suites.
+        # The `printf` line of the stage `hermes-cleaned`: one source for each archive, with its suites.
         sources = set(re.findall(r"URIs: %s/([a-z-]+)/%s\\nSuites: ([a-z -]+)\\nComponents: main\\n", self.text))
         self.assertEqual(sources, {("debian", "trixie trixie-updates"), ("debian-security", "trixie-security")})
         self.assertEqual(snapshot.SUITES, (("debian", "trixie"), ("debian", "trixie-updates"), ("debian-security", "trixie-security")))
