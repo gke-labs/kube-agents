@@ -8816,7 +8816,8 @@ def set_aside_ids(manifest: dict | None) -> set[str]:
         if entry.get("outcome") != MANIFEST_OUTCOME_COLLECTED:
             continue
         name = str(entry.get("name") or "")
-        for key in entry.get(SET_ASIDE_KEY) or []:
+        keys = entry.get(SET_ASIDE_KEY)
+        for key in keys if isinstance(keys, list) else []:
             if isinstance(key, str) and key.strip():
                 ids.add(f"{SET_ASIDE_ID_PREFIX}{name}{SET_ASIDE_ID_SEPARATOR}{key.strip()}")
     return ids

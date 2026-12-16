@@ -29015,6 +29015,17 @@ class TestSetAsideSpeaksOnce(HarnessTestCase):
         self.assertEqual(audit_report.noted_ids(manifest), set())
         self.assertEqual(len(audit_report.speak_once_ids(manifest)), 1)
 
+    def test_a_set_aside_that_is_not_a_list_adds_no_key(self):
+        manifest = json.loads(Path(self.manifest_path([SET_ASIDE_SLUG])).read_text(encoding="utf-8"))
+        for malformed in (SET_ASIDE_SLUG, True, 1):
+            with self.subTest(set_aside=malformed):
+                manifest["clusters"][0][audit_report.SET_ASIDE_KEY] = malformed
+                self.assertEqual(audit_report.set_aside_ids(manifest), set())
+
+    def test_a_set_aside_list_passes_through(self):
+        manifest = json.loads(Path(self.manifest_path([SET_ASIDE_SLUG])).read_text(encoding="utf-8"))
+        self.assertEqual(audit_report.set_aside_ids(manifest), {f"set-aside/prod-us-east/{SET_ASIDE_SLUG}"})
+
 
 class TestFinishManifestFlag(HarnessTestCase):
     """The `--manifest-file` / `--no-collector-manifest` wiring in `handle_finish`.
