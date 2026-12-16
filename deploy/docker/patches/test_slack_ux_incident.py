@@ -407,7 +407,15 @@ class RuntimeTest(unittest.TestCase):
     def test_a_divider_in_an_indented_fence_does_not_cut_the_fold(self):
         # block_kit opens a fence at any indent, where CommonMark reads four spaces as a code block.
         adapter = _Adapter()
-        report = f"{REPORT}\n    ```\n---\n    ```\n"
+        report = REPORT.replace("## What to do", "    ```\n---\n    ```\n\n## What to do")
+        self.deliver(adapter, result=report)
+        fold = adapter.log[0][1]["blocks"][-1]
+        self.assertEqual(fold["child_blocks"], _render_blocks(report.strip()))
+
+    def test_a_divider_in_an_indented_fence_under_a_heading_does_not_cut_the_fold(self):
+        # The same block as the first lines under a heading.
+        adapter = _Adapter()
+        report = REPORT.replace("## Why\n\n", "## Why\n\n    ```\n---\n    ```\n\n")
         self.deliver(adapter, result=report)
         fold = adapter.log[0][1]["blocks"][-1]
         self.assertEqual(fold["child_blocks"], _render_blocks(report.strip()))
@@ -662,6 +670,59 @@ class RuntimeTest(unittest.TestCase):
         )
         triage = runtime.parse_triage(quoted)
         self.assertEqual(triage["choices"][0][1], "apply Option A")
+
+    def test_an_indented_fence_line_in_the_option_part_keeps_the_threaded_reply(self):
+        # A marker behind four or more spaces, or behind a tab or another blank that is no space,
+        # is a fence line for ``BLOCK_KIT_FENCE`` and none for the presenter's rule. A report
+        # with such a line from the option part on keeps the threaded reply.
+        block = "{lead}```\n{lead}kubectl -n payments get pods\n{lead}```\n"
+        for lead in ("    ", "\t", "     ", "\u00a0"):
+            places = {
+                "first in the part": REPORT.replace("## What to do\n\n", "## What to do\n\n" + block.format(lead=lead)),
+                "behind a line of the part": REPORT.replace(
+                    "## What to do\n\n", "## What to do\n\nThe options:\n" + block.format(lead=lead)
+                ),
+                "behind the last option": REPORT.replace("- ✅ **Recommended", block.format(lead=lead) + "- ✅ **Recommended"),
+                "first in a later part": REPORT + "\n## Notes\n\n" + block.format(lead=lead),
+                "one line with no closing line": REPORT + f"\n{lead}~~~\n",
+            }
+            for place, report in places.items():
+                with self.subTest(lead=lead, place=place):
+                    self.assertNotEqual(report, REPORT)
+                    self.assertIsNone(runtime.parse_triage(report))
+
+    def test_the_choices_are_read_from_the_option_part_on(self):
+        # The choices are read from the "What to do" heading on. A marker behind at most three
+        # spaces is a fence by both rules.
+        plain = runtime.parse_triage(REPORT)
+        block = "{lead}```\n{lead}- **Option A (<Action Title>):** <what it does>\n{lead}```\n"
+        reports = {
+            "a block behind four spaces": REPORT.replace("## Why\n\n", "## Why\n\n" + block.format(lead="    ")),
+            "a block behind a tab": REPORT.replace("## What to do", block.format(lead="\t") + "\n## What to do"),
+            "a block behind three spaces": REPORT.replace(
+                "## What to do\n\n", "## What to do\n\n" + block.format(lead="   ")
+            ),
+        }
+        for name, report in reports.items():
+            with self.subTest(name):
+                self.assertNotEqual(report, REPORT)
+                triage = runtime.parse_triage(report)
+                self.assertEqual(triage["choices"], plain["choices"])
+                self.assertEqual(triage["titles"], plain["titles"])
+
+    def test_the_prose_of_a_part_is_its_body_without_the_fenced_lines(self):
+        report = "## One\n\n  first\n```\ninside\n    ```\n```\nlast  \n\n## Two\n\n## Three\n    ```\nkept\n"
+        parts = runtime._parts(report)
+        self.assertEqual([heading for heading, _body, _prose, _indented in parts], ["One", "Two", "Three"])
+        # The body has no blank line at its ends, no lead of its first line and no tail of its
+        # last. The prose is the same lines without the fence and what it holds; an indented
+        # marker inside a fence is none of them.
+        self.assertEqual(parts[0][1:], ("first\n```\ninside\n    ```\n```\nlast", ["first", "last"], False))
+        # A part with no line has one empty line of prose, as a body of no text has.
+        self.assertEqual(parts[1][1:], ("", [""], False))
+        # A marker behind four spaces opens no fence: the two lines are prose, and the part is marked.
+        self.assertEqual(parts[2][1:], ("```\nkept", ["```", "kept"], True))
+        self.assertEqual(runtime._sections(report), [(heading, body) for heading, body, _prose, _indented in parts])
 
     def test_a_link_with_userinfo_gets_no_button(self):
         spoofed = "https://console.cloud.google.com@evil.example/"

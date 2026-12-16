@@ -59,7 +59,8 @@ thread that already has a row gets the reply upstream posts. That row is a
 best-effort write after the send, so this process also remembers the alerts
 it edited and never edits one twice; only a failed write followed by a
 gateway restart leaves a thread open to a second edit. A report with no
-"What's wrong" sentence, an option named but not parsed, a fold
+"What's wrong" sentence, an option named but not parsed, an
+:func:`_indented_fence` line from its "What to do" heading on, a fold
 ``block_kit`` cannot render or that would hold a block outside
 ``FOLD_CHILD_TYPES``, or any failure to edit, also falls back to that reply,
 and a refused fold logs why. The fold stops at the report's first divider
@@ -240,37 +241,60 @@ def _next_fence(line: str, fence: str | None) -> str | None:
     return _presenter.next_fence(line, fence)
 
 
-def _sections(report: str) -> list[tuple[str, str]]:
-    """``(heading, body)`` for each markdown heading in ``report``, in order."""
-    out: list[tuple[str, str]] = []
-    heading, body = None, []
+def _indented_fence(line: str) -> bool:
+    """Whether :data:`BLOCK_KIT_FENCE` matches ``line`` and the presenter's ``FENCE`` does not:
+    the blanks in front of the marker are four or more spaces, or hold a tab or another blank
+    that is no space."""
+    return bool(BLOCK_KIT_FENCE.match(line)) and not _presenter.FENCE.match(line)
+
+
+def _part(heading: str, marked: list[tuple[str, bool]]) -> tuple[str, str, list[str], bool]:
+    """One section of ``_parts``, from its lines and the mark of each: outside a code fence or not.
+
+    The body is the lines without the blank lines at its two ends, the lead of its first line and
+    the tail of its last. Its prose is the lines that the pass over the whole report marked as
+    outside a code fence.
+    """
+    kept = [i for i, (line, _outside) in enumerate(marked) if line.strip()]
+    if not kept:
+        return heading, "", [""], False
+    rows = marked[kept[0]:kept[-1] + 1]
+    lines = "\n".join(line for line, _outside in rows).strip().split("\n")
+    prose = [line for line, (_raw, outside) in zip(lines, rows) if outside]
+    return heading, "\n".join(lines), prose, any(outside and _indented_fence(raw) for raw, outside in rows)
+
+
+def _parts(report: str) -> list[tuple[str, str, list[str], bool]]:
+    """``(heading, body, prose, indented)`` for each markdown heading in ``report``, in order.
+
+    ``prose`` holds the lines of ``body`` outside code fences, fence lines dropped. ``indented``
+    says that one of them was an :func:`_indented_fence` line in the report, before the body
+    lost the lead of its first line.
+    """
+    out: list[tuple[str, str, list[str], bool]] = []
+    heading, marked = None, []
     fence = None
     for line in report.split("\n"):
         was, fence = fence, _next_fence(line, fence)
         match = None if (was or fence) else HEADING.match(line)
         if match:
             if heading is not None:
-                out.append((heading, "\n".join(body).strip()))
-            heading, body = match.group(1).strip(), []
+                out.append(_part(heading, marked))
+            heading, marked = match.group(1).strip(), []
         elif heading is not None:
-            body.append(line)
+            marked.append((line, was is None and fence is None))
     if heading is not None:
-        out.append((heading, "\n".join(body).strip()))
+        out.append(_part(heading, marked))
     return out
+
+
+def _sections(report: str) -> list[tuple[str, str]]:
+    """``(heading, body)`` for each markdown heading in ``report``, in order."""
+    return [(heading, body) for heading, body, _prose, _indented in _parts(report)]
 
 
 def _section(sections: list[tuple[str, str]], name: re.Pattern) -> str:
     return next((body for heading, body in sections if name.search(heading)), "")
-
-
-def _unfenced(text: str) -> list[str]:
-    """The lines of ``text`` outside code fences, fence lines dropped."""
-    out, fence = [], None
-    for line in text.split("\n"):
-        was, fence = fence, _next_fence(line, fence)
-        if was is None and fence is None:
-            out.append(line)
-    return out
 
 
 def _own_title(title: str) -> str:
@@ -301,15 +325,19 @@ def parse_triage(report: str) -> dict | None:
     ``choices`` are ``(label, reply, recommended)`` triples in the report's order, and
     ``titles`` holds each choice's whole title, for display.
     """
-    sections = _sections(report)
+    parts = _parts(report)
+    sections = [(heading, body) for heading, body, _prose, _indented in parts]
     starts = [i for i, (heading, _body) in enumerate(sections) if WHAT_TO_DO.search(heading)]
     if len(starts) > 1:
         # Buttons from one section under a fold showing both would misstate the report.
         return None
     # "What to do" runs to the end of the report, so a stray `#` line cannot cut it short, and a
-    # fenced block may quote the option shape, so only prose lines count.
-    rest = "\n".join(body for _heading, body in sections[starts[0]:]) if starts else ""
-    lines = _unfenced(rest)
+    # fenced block may quote the option shape, so only prose lines count. Each line is prose or
+    # not as the pass over the whole report read it.
+    lines = [line for _heading, _body, prose, _indented in parts[starts[0]:] for line in prose] if starts else [""]
+    if starts and any(indented for _heading, _body, _prose, indented in parts[starts[0]:]):
+        # A report with such a line keeps the threaded reply.
+        return None
     what_to_do = "\n".join(lines)
     options: list[tuple[str, str]] = []
     recommended = RECOMMENDED.search(what_to_do)
