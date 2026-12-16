@@ -457,6 +457,7 @@ data:
     KUBEAGENTS_DIAL=off
     KUBEAGENTS_SCOPE_FILE=/etc/kube-agents/scope.json
     KUBEAGENTS_RESOLVED_SCOPE_FILE=/etc/kube-agents-resolved/resolved-scope.json
+    KUBEAGENTS_SCOPE_CLUSTERS_FILE=/etc/kube-agents-scope-clusters/scope-clusters.json.gz
     RECONCILE_PROJECT=
     KUBEAGENTS_DIAL_ADMINS=
     GKE_PROJECT_ID=example-project
@@ -2151,6 +2152,8 @@ spec:
               value: /etc/kube-agents/scope.json
             - name: KUBEAGENTS_RESOLVED_SCOPE_FILE
               value: /etc/kube-agents-resolved/resolved-scope.json
+            - name: KUBEAGENTS_SCOPE_CLUSTERS_FILE
+              value: /etc/kube-agents-scope-clusters/scope-clusters.json.gz
             - name: RECONCILE_PROJECT
             - name: HERMES_HOME_MODE
               value: "2770"
@@ -2277,6 +2280,9 @@ spec:
               name: tmp-scratch
             - mountPath: /etc/kube-agents-resolved
               name: platform-agent-resolved-scope-vol
+              readOnly: true
+            - mountPath: /etc/kube-agents-scope-clusters
+              name: platform-agent-scope-clusters-vol
               readOnly: true
             - mountPath: /etc/sandbox-ssh
               name: sandbox-ssh
@@ -2445,6 +2451,8 @@ spec:
               value: /etc/kube-agents/scope.json
             - name: KUBEAGENTS_RESOLVED_SCOPE_FILE
               value: /etc/kube-agents-resolved/resolved-scope.json
+            - name: KUBEAGENTS_SCOPE_CLUSTERS_FILE
+              value: /etc/kube-agents-scope-clusters/scope-clusters.json.gz
             - name: RECONCILE_PROJECT
             - name: HERMES_HOME_MODE
               value: "2770"
@@ -2562,6 +2570,9 @@ spec:
               name: tmp-scratch
             - mountPath: /etc/kube-agents-resolved
               name: platform-agent-resolved-scope-vol
+              readOnly: true
+            - mountPath: /etc/kube-agents-scope-clusters
+              name: platform-agent-scope-clusters-vol
               readOnly: true
             - mountPath: /etc/sandbox-ssh
               name: sandbox-ssh
@@ -2826,6 +2837,14 @@ spec:
             name: platformagent-resolved-scope
             optional: true
           name: platform-agent-resolved-scope-vol
+        - configMap:
+            defaultMode: 292
+            items:
+              - key: scope-clusters.json.gz
+                path: scope-clusters.json.gz
+            name: platformagent-scope-clusters
+            optional: true
+          name: platform-agent-scope-clusters-vol
         - emptyDir:
             sizeLimit: 2Gi
           name: credential-proxy-tmp
@@ -3256,6 +3275,28 @@ metadata:
 ---
 apiVersion: v1
 data:
+  cap-signing-public: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
+  cap-signing-seed: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: cap-signing-key
+  name: platformagent-a2a-cap-signing-key
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+---
+apiVersion: v1
+data:
   ca.crt: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
   ca.key: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
 kind: Secret
@@ -3350,7 +3391,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "151624f0f662d484",
+      "version": "de35b880e8718bd9",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3383,6 +3424,7 @@ data:
               "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
               "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
+              "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -3399,6 +3441,7 @@ data:
               "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
               "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+              "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3488,12 +3531,12 @@ data:
         },
         {
           "serviceAccount": "system:serviceaccount:kubeagents-system:kubeagents-platform-agent",
-          "user": "session-revocations",
+          "user": "broker",
           "account": "TRUSTED",
           "grants": {
             "publish": [
               "credential.schedule.ask.*",
-              "_INBOX.session-revocations.>"
+              "_INBOX.broker.>"
             ],
             "subscribe": [
               "credential.session.turnend",
@@ -3534,6 +3577,7 @@ data:
               "$KV.SCHEDULE_THREADS.>",
               "$KV.NOTIFY_THREADS.>",
               "$KV.SCHEDULE_PROPOSALS.>",
+              "$KV.EVENT_REPORTS.>",
               "chat.console.*.out",
               "chat.notify.reply.agent.>",
               "$KV.cap.root.*",
@@ -3562,12 +3606,18 @@ data:
               "$JS.API.CONSUMER.DELETE.KV_people.*",
               "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
               "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
+              "$JS.API.CONSUMER.CREATE.KV_SCHEDULED_REPORTS.>",
+              "$JS.API.CONSUMER.DELETE.KV_SCHEDULED_REPORTS.*",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
               "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
               "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
               "$JS.API.DIRECT.GET.KV_NOTIFY_THREADS.>",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
               "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
+              "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+              "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
+              "$JS.API.CONSUMER.CREATE.KV_EVENT_REPORTS.>",
+              "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
@@ -3651,7 +3701,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 151624f0f662d484
+    kubeagents.x-k8s.io/a2a-authmap-version: de35b880e8718bd9
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4232,10 +4282,11 @@ stringData:
           # (#1666): INFO, CONSUMER.CREATE, CONSUMER.MSG.NEXT and DIRECT.GET on
           # TASKS, and INFO, DIRECT.GET and consumer create/delete on
           # KV_session-state, its own registry, on KV_feedback, the kept
-          # answer ratings, and on KV_people, one hashed key per chat person;
-          # INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,
-          # on KV_SCHEDULE_THREADS, a schedule's thread for the day, and on
-          # KV_NOTIFY_THREADS, the threads its keyed notify posts opened.
+          # answer ratings, on KV_people, one hashed key per chat person, and on
+          # KV_SCHEDULED_REPORTS and KV_EVENT_REPORTS, unattended runs' reports,
+          # which the console's report channels list; INFO and DIRECT.GET on
+          # KV_SCHEDULE_THREADS, a schedule's thread for the day, on
+          # KV_NOTIFY_THREADS, the threads its keyed notify posts opened, and on
           # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.
           # So no STREAM.DELETE, PURGE,
           # UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here
@@ -4260,6 +4311,7 @@ stringData:
                   "$KV.SCHEDULE_THREADS.>",
                   "$KV.NOTIFY_THREADS.>",
                   "$KV.SCHEDULE_PROPOSALS.>",
+                  "$KV.EVENT_REPORTS.>",
                   "chat.console.*.out",
                   "chat.notify.reply.agent.>",
                   "$KV.cap.root.*",
@@ -4288,12 +4340,18 @@ stringData:
                   "$JS.API.CONSUMER.DELETE.KV_people.*",
                   "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
                   "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
+                  "$JS.API.CONSUMER.CREATE.KV_SCHEDULED_REPORTS.>",
+                  "$JS.API.CONSUMER.DELETE.KV_SCHEDULED_REPORTS.*",
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
                   "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
                   "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
                   "$JS.API.DIRECT.GET.KV_NOTIFY_THREADS.>",
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
                   "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
+                  "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+                  "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
+                  "$JS.API.CONSUMER.CREATE.KV_EVENT_REPORTS.>",
+                  "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
                   "$JS.API.STREAM.INFO.DIRECTORY",
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
@@ -4407,6 +4465,8 @@ stringData:
                   "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
                   "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+                  "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
+                  "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
                   "_INBOX.seed.>"
                 ]
               }
@@ -5152,6 +5212,8 @@ spec:
                   fieldPath: metadata.namespace
             - name: A2A_TIERS_FILE
               value: /etc/a2a-tiers/tiers.json
+            - name: A2A_CAP_SIGNING_PUBLIC_KEYS
+              value: <GENERATED_FOR_TESTS>
           image: ghcr.io/gke-labs/kube-agents/a2a-verifier:latest
           livenessProbe:
             failureThreshold: 6
@@ -5311,6 +5373,10 @@ spec:
             matchLabels:
               app.kubernetes.io/part-of: a2a-next
               kubeagents.x-k8s.io/a2a-component: bus-migration
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: a2a-next
+              kubeagents.x-k8s.io/a2a-component: cap-raise
         - podSelector:
             matchLabels:
               app.kubernetes.io/part-of: a2a-next
@@ -5749,6 +5815,25 @@ metadata:
       uid: ""
 ---
 apiVersion: v1
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: scope-publisher
+  name: platformagent-scope-clusters
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+---
+apiVersion: v1
 kind: ResourceQuota
 metadata:
   labels:
@@ -5961,6 +6046,10 @@ spec:
               value: /etc/a2a-tiers/tiers.json
             - name: A2A_DISPATCHER_METRICS_PORT
               value: "9098"
+            - name: OTEL_SERVICE_NAME
+              value: platformagent-a2a-dispatcher
+            - name: OTEL_SDK_DISABLED
+              value: "true"
           image: ghcr.io/gke-labs/kube-agents/a2a-dispatcher:latest
           livenessProbe:
             failureThreshold: 6
@@ -6134,6 +6223,7 @@ rules:
       - ""
     resourceNames:
       - platformagent-resolved-scope
+      - platformagent-scope-clusters
     resources:
       - configmaps
     verbs:

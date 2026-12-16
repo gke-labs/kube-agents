@@ -29,9 +29,21 @@ from urllib.parse import quote
 
 import repo_ref
 
-from ..base import COLLABORATION_VERBS, Forge, WorkspaceError, listing
+from ..base import (
+    BATCH_HEAD_REVISION,
+    BATCH_ISSUES_UPDATED,
+    BATCH_PROPOSALS_OPEN,
+    COLLABORATION_VERBS,
+    Forge,
+    WorkspaceError,
+    batch_answer,
+    empty_repository,
+    listing,
+    newest_update_first,
+)
 from ..credentials import Credential, StaticFileCredential
 from ..validate import (
+    LIST_CAP_FIELD,
     MAX_CONVERSATION_SIZE,
     MAX_STATUS_DESCRIPTION,
     repo_segments,
@@ -77,6 +89,13 @@ FORGE_PAGE_SIZE = 50
 # truncated. Bounded so a filter almost nothing matches cannot make one call
 # walk a whole tracker.
 MAX_LIST_PAGES = 20
+# The most rows one listing reads, which a listing that stopped at
+# `MAX_LIST_PAGES` reports as its `LIST_CAP_FIELD`.
+LIST_CAP_ROWS = FORGE_PAGE_SIZE * MAX_LIST_PAGES
+# The fields of a `proposal_list` answer.
+PROPOSALS_FIELD = "proposals"
+COUNT_FIELD = "count"
+TRUNCATED_FIELD = "truncated"
 # How many of a pull request's commits `proposal_commits` reads -- the same
 # ceiling GitHub and GitLab serve, so the verb answers the same depth.
 COMMIT_CAP = 250
@@ -128,6 +147,9 @@ class GiteaForge(Forge):
     cli = ""
     schemes = ("https", "http")
     accepts_port = True
+    # Every list is counted over what survives a filter, so a later page of
+    # `proposal_list` reads from the first forge page again (`_walk`).
+    list_rereads_pages = True
     error_overrides = ERROR_OVERRIDES
     acknowledges = True
     # Issues and pull requests carry labels; `label-ensure` creates them and
@@ -135,6 +157,10 @@ class GiteaForge(Forge):
     labels = True
     commit_statuses = True
     whoami_route = ("user", "login")
+    # Gitea uses the first of these files that it finds; the broker's
+    # CODEOWNERS rule reads each.
+    # https://docs.gitea.com/usage/code-owners
+    codeowners_paths = ("CODEOWNERS", "docs/CODEOWNERS", ".gitea/CODEOWNERS")
     COMMIT_CAP = COMMIT_CAP
     REACH_PAGES = REACH_PAGES
 
@@ -370,6 +396,25 @@ class GiteaForge(Forge):
         has been seen (truncated), or an empty batch confirms the end, or
         `MAX_LIST_PAGES` fetches have been spent (truncated).
         """
+        nodes, truncated, _ = GiteaForge._walk_to_cap(api, path, params, page=page, limit=limit, keep=keep)
+        return nodes, truncated
+
+    @staticmethod
+    def _walk_to_cap(
+        api: Callable,
+        path: str,
+        params: dict[str, Any],
+        *,
+        page: int,
+        limit: int,
+        keep: Callable[[dict], bool] | None = None,
+    ) -> tuple[list[dict], bool, bool]:
+        """`_walk`'s page and truncated flag, and whether it spent `MAX_LIST_PAGES`.
+
+        The third answer is true only when the walk stopped at its page cap:
+        the listing goes on past what one call reads, whether the caller's
+        page came back short or full.
+        """
         skip = (page - 1) * limit
         out: list[dict] = []
         for forge_page in range(1, MAX_LIST_PAGES + 1):
@@ -377,14 +422,14 @@ class GiteaForge(Forge):
                 "GET", path, params={**params, "page": forge_page, "limit": FORGE_PAGE_SIZE}
             ) or []
             if not batch:
-                return out[:limit], len(out) > limit
+                return out[:limit], len(out) > limit, False
             kept = [node for node in batch if keep is None or keep(node)]
             dropped = min(skip, len(kept))
             skip -= dropped
             out += kept[dropped:]
             if len(out) > limit:
-                return out[:limit], True
-        return out[:limit], True
+                return out[:limit], True, False
+        return out[:limit], True, True
 
     @staticmethod
     def _conversation_pages(api: Callable, path: str, limit: int) -> tuple[list, bool]:
@@ -519,11 +564,16 @@ class GiteaForge(Forge):
                     return False
                 return wanted <= {label.casefold() for label in item["labels"]}
 
-        nodes, truncated = self._walk(
+        nodes, truncated, capped = self._walk_to_cap(
             api, f"repos/{repo}/pulls", params, page=page, limit=limit, keep=keep
         )
         proposals = [translate.proposal(node) for node in nodes]
-        return {"proposals": proposals, "count": len(proposals), "truncated": truncated}
+        answer = {PROPOSALS_FIELD: proposals, COUNT_FIELD: len(proposals), TRUNCATED_FIELD: truncated}
+        if capped:
+            # The walk spent `MAX_LIST_PAGES`: the listing goes on past what
+            # one call reads, and no later page of it can be reached either.
+            answer[LIST_CAP_FIELD] = LIST_CAP_ROWS
+        return answer
 
     def _proposal_comments(
         self, api: Callable, repo: str, number: int, payload: dict
@@ -675,6 +725,43 @@ class GiteaForge(Forge):
             "truncated": len(nodes) >= limit or more,
             "total": total,
         }
+
+    # -- the batch listing, one call per repository ------------------------------
+
+    def batch_rows(self, api: Callable, repo: str, query: Mapping[str, Any]) -> dict[str, Any]:
+        shape = query["shape"]
+        if shape == BATCH_HEAD_REVISION:
+            # The commit listing starts at the head of the default branch. An
+            # empty repository is refused, not answered with no row.
+            try:
+                nodes = api("GET", f"repos/{repo}/commits", params={"limit": 1}) or []
+            except WorkspaceError as refused:
+                if not empty_repository(refused):
+                    raise
+                nodes = []
+            head = nodes[0] if nodes and isinstance(nodes[0], dict) else {}
+            return {"revision": str(head.get("sha") or "")}
+        rows = query["rows"]
+        if shape == BATCH_PROPOSALS_OPEN:
+            # Asked without the author: the broker compares it.
+            nodes = api(
+                "GET", f"repos/{repo}/pulls", params={"state": "open", "sort": AUTHORED_SORT, "limit": rows}
+            ) or []
+            return batch_answer(shape, [translate.proposal(node) for node in nodes], rows)
+        # Gitea's issue list carries pull requests unless told not to.
+        params: dict[str, Any] = {"type": "issues", "limit": rows}
+        if shape == BATCH_ISSUES_UPDATED:
+            params.update({"state": "all", "since": query["since"]})
+        else:
+            params.update({"state": "open", "labels": query["label"]})
+        nodes = api("GET", f"repos/{repo}/issues", params=params) or []
+        issues = [translate.issue(node) for node in nodes if not node.get("pull_request")]
+        if shape != BATCH_ISSUES_UPDATED:
+            wanted = str(query["label"]).casefold()
+            issues = [item for item in issues if wanted in {label.casefold() for label in item["labels"]}]
+        # Asked with no order parameter, so the rows Gitea sent are put in
+        # update order here.
+        return batch_answer(shape, newest_update_first(issues), rows, returned=len(nodes))
 
     def proposal_tally(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         # Only the open ones can be counted from a header. Closed and merged

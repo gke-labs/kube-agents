@@ -62,6 +62,7 @@ const (
 
 	a2aTaskSigningKeySuffix    = "-a2a-task-signing-key"
 	a2aSessionSigningKeySuffix = "-a2a-session-signing-key"
+	a2aCapSigningKeySuffix     = "-a2a-cap-signing-key"
 
 	// DefaultUniverseDomain is Google Cloud's commercial API universe domain.
 	DefaultUniverseDomain = "googleapis.com"
@@ -157,6 +158,14 @@ func A2ASessionSigningKeySecretName(agentName string) string {
 	return agentName + a2aSessionSigningKeySuffix
 }
 
+// A2ACapSigningKeySecretName is the Secret holding the capability-signing
+// key (#9150): the A2A gateway signs the capability entries it mints with
+// its seed, and the verifier checks those signatures against its public
+// half. The gateway alone mounts it.
+func A2ACapSigningKeySecretName(agentName string) string {
+	return agentName + a2aCapSigningKeySuffix
+}
+
 // A2ANATSTLSSecretName is the Secret holding the bus's serving certificate
 // and key, which the NATS pod mounts for its client listener.
 func A2ANATSTLSSecretName(agentName string) string {
@@ -170,10 +179,11 @@ func A2ANATSCASecretName(agentName string) string {
 }
 
 // A2ACredentialSecretNames is every Secret the operator renders with a bus
-// credential in it, for a PlatformAgent of that name. It is the set
-// BusCredentialRoutes refuses a user volume for; a Secret added to the bus
-// render that carries a credential belongs here, or the reservation has the
-// hole it was written to close, one Secret over.
+// credential in it, for a PlatformAgent of that name. The endings of these
+// names are the bus half of IsOperatorCredentialSecretName, the rule that
+// BusCredentialRoutes refuses a user volume by; a Secret added to the bus
+// render that carries a credential belongs here, or the rule does not cover
+// it.
 func A2ACredentialSecretNames(agentName string) []string {
 	return []string{
 		A2ACredsSecretName(agentName),
@@ -190,7 +200,23 @@ func A2ACredentialSecretNames(agentName string) []string {
 		// The session-signing seed: with a session pod's own token, it signs
 		// a claims-only credential for that pod's turn.
 		A2ASessionSigningKeySecretName(agentName),
+		// The capability-signing seed: it signs a capability entry the
+		// verifier accepts.
+		A2ACapSigningKeySecretName(agentName),
 	}
+}
+
+// IsA2ACredentialSecretName reports whether name has the form of a Secret the
+// operator renders with a bus credential in it, for a PlatformAgent of any
+// name: a name and one of the endings of A2ACredentialSecretNames. It is the
+// bus half of IsOperatorCredentialSecretName.
+func IsA2ACredentialSecretName(name string) bool {
+	for _, ending := range A2ACredentialSecretNames("") {
+		if len(name) > len(ending) && strings.HasSuffix(name, ending) {
+			return true
+		}
+	}
+	return false
 }
 
 // inferenceKeySecretInfix sits between the agent's name and the class in an
@@ -201,18 +227,18 @@ const inferenceKeySecretInfix = "-inference-key-"
 // caller-key map, which the gateway mounts. The operator writes it.
 const InferenceCallerKeysSecretName = "litellm-caller-keys" // #nosec G101 -- Secret name, not a credential
 
-// IsInferenceKeySecretName reports whether name is one of the Secrets the
-// operator writes the inference gateway's caller keys into for a PlatformAgent
-// of that name: <agent>-inference-key-<class>, each class's key (a probe key
-// among them), or the caller-key map. A caller is given its own class's key
-// by the operator's render alone; the webhook refuses a user volume that
-// mounts any of them.
-func IsInferenceKeySecretName(agentName, name string) bool {
+// IsInferenceKeySecretName reports whether name has the form of a Secret the
+// operator writes the inference gateway's caller keys into, for a
+// PlatformAgent of any name: <name>-inference-key-<class>, each class's key (a
+// probe key among them), or the caller-key map. A caller is given its own
+// class's key by the operator's render alone. It is the inference half of
+// IsOperatorCredentialSecretName.
+func IsInferenceKeySecretName(name string) bool {
 	if name == InferenceCallerKeysSecretName {
 		return true
 	}
-	class, ok := strings.CutPrefix(name, agentName+inferenceKeySecretInfix)
-	return ok && class != ""
+	agent, class, found := strings.Cut(name, inferenceKeySecretInfix)
+	return found && agent != "" && class != ""
 }
 
 // SensitiveEnvVars defines environment variables that are sensitive and cannot be
@@ -346,8 +372,8 @@ func IsSensitiveEnvVar(name string) bool {
 // execution: a sidecarVolumes entry named innocuous-cache projecting that
 // audience rendered intact and the sidecar authenticated as `agent`), and a
 // volume mounting the credentials Secret needed no token at all. The SOURCE
-// half is BusCredentialRoutes below, keyed on the audience and on the Secrets
-// the operator renders with bus credentials in them.
+// half is BusCredentialRoutes below, keyed on the audience and on the name
+// rule for the operator's own Secrets (IsOperatorCredentialSecretName).
 //
 // A hostPath entry on those same two lists is refused by a source check too,
 // and the render drops it and every mount naming it whether or not the
@@ -367,8 +393,8 @@ func IsSensitiveEnvVar(name string) bool {
 // on who may write the CR, which makes it re-decidable rather than settled: a
 // delegable role, or the CR moving into a repo the agent can open pull
 // requests against, changes the answer. BusCredentialRoutes below is the
-// source half of this reservation: the audience route, and the creds-Secret
-// route that is cheaper than it.
+// source half of this reservation: the audience route, and the Secret route
+// that is cheaper than it.
 //
 // Two members. The first, `a2a-bus-token`, is the projected ServiceAccount token the
 // platform-agent container presents to the bus, and it is
@@ -450,9 +476,11 @@ const (
 	// whose audience is WatcherTokenAudience: a valid watcher-role token for the
 	// credential proxy, under whatever volume name the CR chose.
 	BusCredentialRouteWatcherAudience BusCredentialRouteKind = "watcher-audience"
-	// BusCredentialRouteSecret is a volume that mounts one of the Secrets the
-	// operator renders with a bus credential in it (A2ACredentialSecretNames),
-	// either as a `secret` volume or as a projected `secret` source.
+	// BusCredentialRouteSecret is a volume that mounts a Secret with the name of
+	// one that the operator writes for its own workloads
+	// (IsOperatorCredentialSecretName: the bus credentials and the inference
+	// gateway's caller keys), either as a `secret` volume or as a projected
+	// `secret` source.
 	BusCredentialRouteSecret BusCredentialRouteKind = "secret"
 )
 
@@ -484,15 +512,21 @@ const BusCredentialRouteVolumeSource = -1
 // ServiceAccount, so the name on the volume changes nothing about what the
 // callout sees. The Secrets in A2ACredentialSecretNames need no token minting
 // at all and are the cheaper route; a check on the audience alone would narrow
-// the expensive route and advertise the cheap one. There are seven of them:
+// the expensive route and advertise the cheap one. There are eight of them:
 // the creds Secret holds the static passwords (`bridge-password` among them),
 // the nats-config Secret holds nats.conf with every one of those passwords
 // inline, the callout-keys Secret holds the issuer seed that signs every
 // identity the bus accepts, which is worth more than any password in the
 // others, and the two TLS Secrets hold the keys that let a pod pass as the
 // bus: the serving key, and the CA key that can mint another. The sixth holds
-// the dispatcher's task-signing seed, and the seventh the gateway's
-// session-signing seed.
+// the dispatcher's task-signing seed, the seventh the gateway's
+// session-signing seed, and the eighth the gateway's capability-signing seed.
+//
+// The Secret route reads the form of the name, by the name rule of the volume
+// refusals, IsOperatorCredentialSecretName, and no agent's name. So it also
+// finds a Secret with the name of an inference gateway caller key, which the
+// operator gives to each caller itself, and a Secret of an administrator's
+// own that has such a name.
 //
 // Volume shapes only. A `secret` volume and a projected `secret` source are
 // the two volume shapes that put a Secret's data in the container; the other
@@ -514,18 +548,9 @@ const BusCredentialRouteVolumeSource = -1
 // sidecar. It is a guard against a misconfiguration by the CR's author, who is
 // the platform operator (ReservedVolumeNames says why that is the actor), and
 // it is worth having on those terms because nothing else would notice.
-func BusCredentialRoutes(v corev1.Volume, agentName string) []BusCredentialRoute {
-	credentialSecrets := A2ACredentialSecretNames(agentName)
-	isCredential := func(name string) bool {
-		for _, s := range credentialSecrets {
-			if name == s {
-				return true
-			}
-		}
-		return false
-	}
+func BusCredentialRoutes(v corev1.Volume) []BusCredentialRoute {
 	var routes []BusCredentialRoute
-	if v.Secret != nil && isCredential(v.Secret.SecretName) {
+	if v.Secret != nil && IsOperatorCredentialSecretName(v.Secret.SecretName) {
 		routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteSecret, Source: BusCredentialRouteVolumeSource, Secret: v.Secret.SecretName})
 	}
 	if v.Projected != nil {
@@ -538,7 +563,7 @@ func BusCredentialRoutes(v corev1.Volume, agentName string) []BusCredentialRoute
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteWatcherAudience, Source: i})
 				}
 			}
-			if src.Secret != nil && isCredential(src.Secret.Name) {
+			if src.Secret != nil && IsOperatorCredentialSecretName(src.Secret.Name) {
 				routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteSecret, Source: i, Secret: src.Secret.Name})
 			}
 		}
@@ -1187,8 +1212,10 @@ type TuningSpec struct {
 	// the bridge runs more workers than its default of 2, where fewer is
 	// offered too (the operator's A2A_BRIDGE_CONCURRENCY for the bridge it
 	// renders, BRIDGE_CONCURRENCY for a bridge sidecar the CR declares) -
-	// and none is a stream edit, because max_consumers is the one limit
-	// nats-server will not change on a stream that already exists: lower
+	// and none is a stream edit: a nats-server before 2.12 will not change
+	// max_consumers on a stream that already exists, and on a bus whose
+	// servers all run 2.12 or later, where it would, provisioning does not
+	// make that change yet: lower
 	// this number (or that worker count) until it fits the stream, or
 	// delete TASKS and let provisioning recreate it at the width this
 	// number asks for, paying the task history the stream was holding.
@@ -1782,12 +1809,16 @@ type DeploymentSpec struct {
 
 	// SidecarVolumes specifies custom volumes to mount for the sidecar containers.
 	// An entry is refused at admission if it takes a reserved volume name, or if
-	// its source is one of the routes to the agent's A2A bus credentials: a
-	// ServiceAccount token projection for the "a2a-bus" audience, or a reference
-	// to one of the Secrets the operator renders bus credentials into
-	// (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
-	// <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
-	// <agent>-a2a-session-signing-key), as either a secret volume or a projected secret source. The refusal is on
+	// its source is a ServiceAccount token projection for the "a2a-bus"
+	// audience, or a reference to a Secret with the name of one that the
+	// operator writes for its own workloads (the A2A bus credentials, the
+	// inference gateway's caller keys), as either a secret volume or a
+	// projected secret source. The
+	// rule reads the form of the name: a name that ends with -a2a-nats-creds,
+	// -a2a-nats-config, -a2a-callout-keys, -a2a-nats-tls, -a2a-nats-ca,
+	// -a2a-task-signing-key, -a2a-session-signing-key or -a2a-cap-signing-key,
+	// a name of the form <name>-inference-key-<class>, and
+	// litellm-caller-keys. The refusal is on
 	// the name and the shape of the source, not on what a given Secret happens to
 	// hold at the time. Reading those Secrets through env is not refused here. On
 	// an install running the A2A surface the same entries are dropped from the
@@ -1803,11 +1834,10 @@ type DeploymentSpec struct {
 	// ExtraVolumes specifies custom volumes to mount for the main container.
 	// The same reserved names and reserved sources as SidecarVolumes are refused
 	// at admission -- a ServiceAccount token projection for the "a2a-bus"
-	// audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
-	// <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
-	// <agent>-a2a-task-signing-key or <agent>-a2a-session-signing-key -- and
-	// dropped from the render on an install
-	// running the A2A surface.
+	// audience, or a reference to a Secret with the name of one that the
+	// operator writes for its own workloads (the A2A bus credentials, the
+	// inference gateway's caller keys) -- and dropped from the render on an
+	// install running the A2A surface.
 	// +listType=map
 	// +listMapKey=name
 	// +optional
@@ -2337,6 +2367,21 @@ type SecuritySpec struct {
 	// renamed reads as new.
 	// +optional
 	DisallowSecretsRead *bool `json:"disallowSecretsRead,omitempty"`
+
+	// TierIdentity is the per-tier identity switch (#9489): with it Enabled,
+	// cluster commands run as each tier's own Kubernetes ServiceAccount on the
+	// target cluster, minted per command, instead of the broker's shared
+	// identity. Absent reads as Disabled.
+	//
+	// Enabled takes effect only once this release carries every piece it needs
+	// and the TierIdentityReady condition has been True once with it Enabled
+	// (the activation then holds across later generations);
+	// until then the condition says what is missing and nothing changes. Once
+	// active it stays on: a cluster or tier that stops passing has its commands
+	// refused, never sent on the shared identity.
+	// +kubebuilder:validation:Enum=Disabled;Enabled
+	// +optional
+	TierIdentity string `json:"tierIdentity,omitempty"`
 }
 
 // WorkloadIdentityFederationSpec names the pool the proxy federates through and
@@ -3301,6 +3346,12 @@ type AgentStatus struct {
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// TierIdentity is what the operator last observed of the per-tier
+	// identity switch (spec.security.tierIdentity). Absent while the switch is
+	// unset.
+	// +optional
+	TierIdentity *TierIdentityStatus `json:"tierIdentity,omitempty"`
 
 	// EffectiveSizingTier is the sizing tier the operator last rendered the
 	// credential proxy, the agent-api-auth sidecar and the shell container at:
@@ -4452,4 +4503,25 @@ type SessionWorkerSpec struct {
 	// +kubebuilder:validation:Enum=core-agent;claude-code
 	// +optional
 	Type string `json:"type,omitempty"`
+}
+
+// TierIdentityStatus is the per-tier identity switch's observed state.
+type TierIdentityStatus struct {
+	// ActivatedGeneration is the generation at which the switch took effect:
+	// set the first time TierIdentityReady is True with tierIdentity Enabled,
+	// and cleared when it is Disabled or removed. While set, in a release that
+	// carries every piece tier identity needs, the components run with it on.
+	// +optional
+	ActivatedGeneration int64 `json:"activatedGeneration,omitempty"`
+
+	// BrokerServiceAccountUniqueID is the numeric unique ID of the broker's
+	// Google service account, as the broker reports it. Target-cluster
+	// bindings name the account by this ID.
+	// +optional
+	BrokerServiceAccountUniqueID string `json:"brokerServiceAccountUniqueID,omitempty"`
+
+	// LastProbeTime is when the broker last ran its tier-identity probe, as
+	// it reports it.
+	// +optional
+	LastProbeTime *metav1.Time `json:"lastProbeTime,omitempty"`
 }

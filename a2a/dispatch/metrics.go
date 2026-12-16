@@ -231,6 +231,7 @@ func (d *Dispatcher) countSettled(h *holding, rec lib.LeaseRecord) {
 	}
 	start := recordStart(rec)
 	d.metrics.taskEnded(h.profile, h.tier, h.kind, end, d.now().Sub(start), !start.IsZero())
+	d.recordTaskSpan(h, start, end)
 	if end == EndFinished {
 		d.metrics.workerStated(h.profile, h.tier, h.kind, h.workerState)
 	}

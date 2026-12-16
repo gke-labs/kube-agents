@@ -22,7 +22,7 @@ func profile(tools ...agentv1alpha1.AgentProfileTool) *agentv1alpha1.AgentProfil
 }
 
 func TestPersonaMountsReadOnlyAtSlashPersona(t *testing.T) {
-	r := RenderPersonaAndTools(profile(), true)
+	r := RenderPersonaAndTools(profile(), true, "")
 	if len(r.Volumes) != 1 || len(r.Mounts) != 1 {
 		t.Fatalf("want one volume and one mount for a profile with no tools, got %d and %d", len(r.Volumes), len(r.Mounts))
 	}
@@ -52,7 +52,7 @@ func TestToolsMountReadOnlyAndJoinPathInListOrder(t *testing.T) {
 	r := RenderPersonaAndTools(profile(
 		agentv1alpha1.AgentProfileTool{Name: "jq", Image: "registry.example/jq:1"},
 		agentv1alpha1.AgentProfileTool{Name: "helm", Image: "registry.example/helm:3", ImagePullPolicy: &never},
-	), true)
+	), true, "")
 
 	if got, want := r.PathPrefix, "/opt/tools/jq/bin:/opt/tools/helm/bin"; got != want {
 		t.Errorf("PathPrefix = %q, want %q (list order)", got, want)
@@ -78,7 +78,7 @@ func TestToolsMountReadOnlyAndJoinPathInListOrder(t *testing.T) {
 }
 
 func TestWithoutImageVolumesEachImageIsStagedIntoAnEmptyDir(t *testing.T) {
-	r := RenderPersonaAndTools(profile(agentv1alpha1.AgentProfileTool{Name: "jq", Image: "registry.example/jq:1"}), false)
+	r := RenderPersonaAndTools(profile(agentv1alpha1.AgentProfileTool{Name: "jq", Image: "registry.example/jq:1"}), false, "")
 
 	if len(r.InitContainers) != 2 {
 		t.Fatalf("want a staging init container per image, got %d", len(r.InitContainers))
@@ -191,7 +191,7 @@ func runStage(t *testing.T, c corev1.Container, mountPath string, payload map[st
 }
 
 func TestStagingCopiesOnlyTheFilesPayload(t *testing.T) {
-	r := RenderPersonaAndTools(profile(agentv1alpha1.AgentProfileTool{Name: "jq", Image: "registry.example/jq:1"}), false)
+	r := RenderPersonaAndTools(profile(agentv1alpha1.AgentProfileTool{Name: "jq", Image: "registry.example/jq:1"}), false, "")
 	tool := r.InitContainers[1]
 	payload := map[string]string{"bin/jq": "binary", ".config/jq.rc": "dotfile"}
 	dst, err := runStage(t, tool, "/opt/tools/jq", payload)
@@ -240,7 +240,7 @@ func TestStagingCopiesOnlyTheFilesPayload(t *testing.T) {
 
 func TestDerivedNamesFitWithTheLongestToolName(t *testing.T) {
 	longest := strings.Repeat("a", 24)
-	r := RenderPersonaAndTools(profile(agentv1alpha1.AgentProfileTool{Name: longest, Image: "registry.example/x:1"}), false)
+	r := RenderPersonaAndTools(profile(agentv1alpha1.AgentProfileTool{Name: longest, Image: "registry.example/x:1"}), false, "")
 	for _, v := range r.Volumes {
 		if len(v.Name) > 63 {
 			t.Errorf("volume name %q is longer than a DNS-1123 label allows", v.Name)

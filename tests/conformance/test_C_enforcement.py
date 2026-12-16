@@ -1247,6 +1247,41 @@ class C1IsolationIsStructural(unittest.TestCase):
             "the dispatcher's fence admits more than the collector, to more than the metrics port",
         )
 
+    def test_C1_the_a2a_gateway_reaches_the_span_collector_on_one_port_in_one_namespace(self) -> None:
+        """The gateway's span rule reaches one namespace, on the OTLP/HTTP port, and
+        nothing else; with export off the policy has no such rule.
+
+        The gateway's egress policy is default-deny. Task spans (#6674) add one
+        rule to it, to the collector the operator resolved. A rule with an
+        ipBlock, a pod selector across namespaces, an empty peer or a second port
+        would widen what the gateway can reach far beyond the collector.
+
+        The rule's shape is read from its builder, since no golden renders the
+        gateway beside a collector; the settled golden, whose install exports
+        nothing, shows the policy without it.
+        """
+        spans_src = h.text("a2a_spans_go")
+        port = re.search(r"a2aSpanCollectorPort = (\d+)", spans_src)
+        self.assertIsNotNone(port, "the span collector port constant is gone")
+        self.assertEqual(port.group(1), "4318", "the span rule's port is not OTLP/HTTP's")
+        rule = _go_code(spans_src, "otlpSpanEgressRule")
+        self.assertRegex(rule, r'if collectorNamespace == "" \{\s*return nil', "the rule is rendered with no namespace to name")
+        self.assertEqual(rule.count("tcpPort("), 1, "the span rule names more than one port")
+        self.assertIn("tcpPort(a2aSpanCollectorPort)", rule)
+        self.assertEqual(rule.count("NetworkPolicyPeer{{"), 1, "the span rule names more than one peer")
+        for widening in ("IPBlock", "PodSelector", "MatchExpressions"):
+            self.assertNotIn(widening, rule, "the span rule's peer carries %s" % widening)
+        self.assertRegex(rule, r"MatchLabels: map\[string\]string\{\w+: collectorNamespace\}",
+                         "the span rule's peer is not the collector's namespace alone")
+        builder = _go_code(h.text("a2a_gateway_egress_go"), "buildA2AGatewayEgressPolicyWithCollector")
+        self.assertEqual(builder.count("otlpSpanEgressRule("), 1)
+
+        documents = h.yaml_documents("golden_settled")
+        policies = [p for p in h.objects_of_kind(documents, "NetworkPolicy") if p["metadata"]["name"].endswith("-a2a-gateway-egress")]
+        self.assertEqual(len(policies), 1, "the settled golden no longer renders the gateway's egress policy")
+        ports = {p.get("port") for r in policies[0]["spec"].get("egress") or [] for p in r.get("ports") or []}
+        self.assertNotIn(4318, ports, "the gateway reaches a collector on an install that exports nothing")
+
     def test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else(self) -> None:
         """kube-proxy's metrics port admits the collector and the operator's pods,
         and the operator reaches no other port.
@@ -1488,6 +1523,69 @@ class C1IsolationIsStructural(unittest.TestCase):
                     "a rule reaching the store's port admits a peer other than the broker's pods",
                 )
 
+    # The findings listener (#6669): the port findings_listener.py binds, and
+    # the prefix of the four names the operator reserves for it.
+    _FINDINGS_LISTENER_PORT = 8701
+    _FINDINGS_LISTENER_NAME_PREFIX = "FINDINGS_LISTENER_"
+
+    def test_C1_the_findings_listener_is_off_and_its_names_are_reserved(self) -> None:
+        """The operator leaves the findings listener off and reserves its names.
+
+        The listener forwards to the findings routes of Session KV for a
+        caller whose subject and pod-name prefix come from its environment.
+        The row has three parts. The start function tests the switch first:
+        it starts nothing unless FINDINGS_LISTENER_ENABLED is exactly 1, and
+        no other code line of the script names the switch, so the script
+        gives it no value. The
+        operator reserves the switch with the listener's other names, and
+        mergeCredentialProxyEnv, the path by which spec.deployment.env
+        reaches agent-api-auth, drops each reserved name. And the operator
+        sets none of them: no golden carries a name of the listener, and no
+        container declares its port.
+        """
+        start = h.text("start_services").split("\nstart_findings_listener() {\n")
+        self.assertEqual(len(start), 2, "start-services.sh does not define start_findings_listener once")
+        code = [line.strip() for line in start[1].splitlines() if line.strip() and not line.strip().startswith("#")]
+        self.assertEqual(
+            code[0], '[[ "${FINDINGS_LISTENER_ENABLED:-}" == "1" ]] || return 0',
+            "the start function does not test the switch before anything else",
+        )
+        named = [
+            line.strip() for line in h.text("start_services").splitlines()
+            if "FINDINGS_LISTENER_ENABLED" in line and not line.strip().startswith("#")
+        ]
+        self.assertEqual(
+            named, [code[0]],
+            "a second code line of the script names the switch: a default or a prefix would turn the listener on",
+        )
+
+        operator = h.text("findings_listener_operator")
+        self.assertRegex(operator, r'(?m)^\s*findingsListenerEnabledEnv\s*=\s*"FINDINGS_LISTENER_ENABLED"$')
+        block = self._one_match(r"(?s)var findingsListenerEnvNames = \[\]string\{(.*?)\n\}", operator, "findingsListenerEnvNames")
+        self.assertIn(
+            "findingsListenerEnabledEnv,", re.sub(r"//[^\n]*", "", block), "the switch is not a reserved name"
+        )
+        merge = " ".join(_go_code(h.text("manifests_go"), "mergeCredentialProxyEnv").split())
+        self.assertIn(
+            "for _, name := range findingsListenerEnvNames { reserved[name] = struct{}{} }", merge,
+            "mergeCredentialProxyEnv does not reserve the findings listener's names",
+        )
+
+        for fixture, documents in h.golden_documents().items():
+            with self.subTest(fixture=fixture):
+                self.assertNotIn(
+                    self._FINDINGS_LISTENER_NAME_PREFIX, json.dumps(documents),
+                    "a rendered object carries a name of the findings listener",
+                )
+                declared = [
+                    (d["metadata"]["name"], c["name"])
+                    for d in h.objects_of_kind(documents, "Deployment")
+                    for c in h.containers_of(d)
+                    for p in c.get("ports") or []
+                    if p.get("containerPort") == self._FINDINGS_LISTENER_PORT
+                ]
+                self.assertEqual(declared, [], "a container declares the findings listener's port")
+
     # The agent API door (#4235): agent-api-auth's listener, the port the
     # agent's Service targets.
     _AGENT_API_PORT = 8643
@@ -1603,6 +1701,118 @@ class C1IsolationIsStructural(unittest.TestCase):
         for name in ("FLEET_AUDIT_REPORTS_DIR", "AUDIT_REPORT_STORE_API_SERVER", "AUDIT_REPORT_STORE_SA_DIR"):
             self.assertNotIn(name, read, f"the listener takes {name} from the environment")
             self.assertIn(name, reserved, f"{name} is not reserved, so an image that read it would let a CR set it")
+
+    def test_C1_the_findings_listener_reads_only_reserved_env(self) -> None:
+        """Every environment variable the findings listener reads is one a CR cannot set.
+
+        The form is the store listener's row above. The names the listener
+        reads, each spelled through a module constant, are all in the
+        operator's findingsListenerEnvNames, and its subject, its pod-name
+        prefix and its key are among them. A name that is not reserved is
+        one that spec.deployment.env can set.
+
+        The listener's source does not name the Session KV key's variable.
+        The address of Session KV is one string literal, assigned once, and
+        the forward opens that literal plus the target: a CR that could move
+        the address would be sent the findings key.
+        """
+        listener = h.text("findings_listener")
+        tree = ast.parse(listener)
+        constants = {
+            node.targets[0].id: node.value.value
+            for node in tree.body
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+        }
+        read = set()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "getenv")
+                and ast.unparse(node.func.value) in ("os.environ", "os") and node.args
+            ):
+                arg = node.args[0]
+                read.add(constants.get(arg.id) if isinstance(arg, ast.Name) else ast.unparse(arg))
+            if isinstance(node, ast.Subscript) and ast.unparse(node.value) == "os.environ":
+                read.add(ast.unparse(node.slice))
+        self.assertNotIn(None, read, "the listener reads an environment name not spelled through a module constant")
+
+        operator = h.text("findings_listener_operator")
+        block = self._one_match(r"(?s)var findingsListenerEnvNames = \[\]string\{(.*?)\n\}", operator, "findingsListenerEnvNames")
+        go_constants = dict(re.findall(r"^\s*(findingsListener\w+Env)\s*=\s*\"([^\"]+)\"", operator, re.MULTILINE))
+        reserved = set()
+        for line in re.sub(r"//[^\n]*", "", block).split(","):
+            item = line.strip()
+            if not item:
+                continue
+            reserved.add(item.strip('"') if item.startswith('"') else go_constants.get(item, item))
+        self.assertLessEqual(read, reserved, "the listener reads a name a CR can set through spec.deployment.env")
+        for name in (
+            "FINDINGS_LISTENER_ALLOWED_SUBJECT", "FINDINGS_LISTENER_ALLOWED_POD_PREFIX", "FINDINGS_LISTENER_API_KEY",
+        ):
+            self.assertIn(name, read, f"the listener does not read {name}")
+
+        self.assertNotIn("SESSION_KV_API_KEY", listener, "the listener's source names the Session KV key's variable")
+        self.assertEqual(constants.get("SESSION_KV_URL"), "http://127.0.0.1:8699")
+        assigned = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and node.id == "SESSION_KV_URL" and isinstance(node.ctx, ast.Store)
+        ]
+        self.assertEqual(len(assigned), 1, "SESSION_KV_URL gets a value in more than one place")
+        opened = [
+            ast.unparse(node.args[0])
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and node.args and ast.unparse(node.func) == "urllib.request.Request"
+        ]
+        self.assertEqual(opened, ["SESSION_KV_URL + target"], "the forward opens an address other than Session KV's")
+
+    def test_C1_the_findings_listener_starts_without_the_session_kv_key(self) -> None:
+        """The findings listener's process gets the findings key and not the Session KV key.
+
+        Three parts. The start script has one line that names the listener's
+        script, and that line runs it through the key program. The key
+        program, run with a Session KV key, replaces itself with the command
+        in the environment that `listener_environment` gives. That
+        environment has no `SESSION_KV_API_KEY`, and the findings key in it
+        is not the Session KV key; for an empty Session KV key there is no
+        environment, so nothing is started.
+        """
+        from unittest import mock
+
+        script = h.text("start_services")
+        code = [line.strip() for line in script.splitlines() if not line.lstrip().startswith("#")]
+        self.assertEqual(
+            [line for line in code if "findings_listener.py" in line],
+            ["readonly FINDINGS_LISTENER_SCRIPT=/opt/defaults/scripts/findings_listener.py"],
+            "the listener's script has a second name in the start script",
+        )
+        self.assertIn("readonly FINDINGS_KEY_SCRIPT=/opt/defaults/scripts/findings_key.py", code)
+        starts = [line for line in code if "FINDINGS_LISTENER_SCRIPT" in line and not line.startswith("readonly ")]
+        self.assertEqual(len(starts), 1, starts)
+        self.assertTrue(
+            starts[0].startswith('"${PROXY_PYTHON}" "${FINDINGS_KEY_SCRIPT}" "${PROXY_PYTHON}" "${FINDINGS_LISTENER_SCRIPT}"'),
+            f"the start script does not start the listener through the key program: {starts[0]}",
+        )
+
+        module = h.findings_key_module()
+        key = "conformance-session-kv-key"
+        environ = {"SESSION_KV_API_KEY": key, "FINDINGS_LISTENER_API_KEY": "from-the-container", "PATH": "/usr/bin"}
+        child = module.listener_environment(environ)
+        self.assertEqual(child, {"FINDINGS_LISTENER_API_KEY": module.derive(key), "PATH": "/usr/bin"})
+        self.assertNotIn(key, child.values())
+        for empty in ({}, {"SESSION_KV_API_KEY": ""}, {"SESSION_KV_API_KEY": " ", "PATH": "/usr/bin"}):
+            with self.subTest(environ=empty):
+                self.assertIsNone(module.listener_environment(empty))
+
+        class Started(Exception):
+            pass
+
+        def execvpe(program: str, command: list[str], environment: dict[str, str]) -> None:
+            raise Started(program, command, environment)
+
+        with mock.patch.dict(module.os.environ, environ, clear=True), mock.patch.object(module.os, "execvpe", execvpe):
+            with self.assertRaises(Started) as started:
+                module.main(["findings_key.py", "listener-program", "listener-script"])
+        self.assertEqual(started.exception.args, ("listener-program", ["listener-program", "listener-script"], child))
 
     def test_C1_a_session_pod_carries_no_kubernetes_identity(self) -> None:
         """The premise the fence's rule set rests on.
@@ -2319,7 +2529,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             with self.subTest(role=role, relayed="no body"):
                 sent, body = answer_for(role, proxy.ApiRelayResponse(status=204, content_type="text/html", body=b""))
                 self.assertEqual((None, 204, b""), (sent["refused"], sent["status"], body))
-        # Each other role gets the answer as it came: the shell is the role that the route admits.
+        # Each other role gets the answer as it came: of those roles the route admits the shell.
         for content_type in ("text/plain", ""):
             with self.subTest(role=proxy.CALLER_ROLE_SHELL, content_type=content_type):
                 sent, body = answer_for(
@@ -2387,9 +2597,9 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         The mapping holds the relay's own refusal (`refused`: its status and
         payload) or the relayed status and headers; the bytes are the body.
-        ROUTE_ROLES admits neither role of REDACTED_OUTPUT_ROLES on the relay:
-        the handler is called as the route would call it once a role is
-        admitted.
+        Of REDACTED_OUTPUT_ROLES, ROUTE_ROLES admits the profile role on the
+        relay and not the session role: the handler is called as the route
+        would call it.
         """
         import email.message
         import types
@@ -5331,7 +5541,8 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         Deployment by name (the ownerReference UID); its own PlatformAgent by
         name (/feedback summary); the home-channel ConfigMap by name
         (get/patch); its own election Lease by name (get/update, created by
-        the operator); the resolved-scope ConfigMap by name (get). A seventh,
+        the operator); the resolved-scope ConfigMap and its cluster listings'
+        ConfigMap by name (get; #9662). A seventh,
         AgentSchedules get/list/watch in the namespace, rides with the
         schedule check the operator arms while AgentSchedules are on: it is
         the one rule the set may hold besides, and only in exactly that
@@ -5360,7 +5571,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
                     {"apiGroups": ["kubeagents.x-k8s.io"], "resources": ["platformagents"], "resourceNames": [agent], "verbs": ["get"]},
                     {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [f"{agent}-home-channel"], "verbs": ["get", "patch"]},
                     {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "resourceNames": [name], "verbs": ["get", "update"]},
-                    {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [f"{agent}-resolved-scope"], "verbs": ["get"]},
+                    {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [f"{agent}-resolved-scope", f"{agent}-scope-clusters"], "verbs": ["get"]},
                 )
             )
             got = sorted(self._rule_shape(rule) for rule in role.get("rules") or [])

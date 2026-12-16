@@ -105,8 +105,9 @@ const (
 // The manager's cache keeps no managedFields. Every informer here is
 // cluster-wide, so each entry is paid for once per object in the cluster, and
 // managedFields is the largest part of an object nothing in this process
-// reads: the only managedFields consumer in the repository is the drift
-// detector, a separate binary with its own live client.
+// reads from the cache: the drift detector is a separate binary with its own
+// live client, and the foreign pod-template field report reads managedFields
+// only from apply responses and the uncached reader.
 func TestTheManagerCacheKeepsNoManagedFields(t *testing.T) {
 	transform := ManagerCacheOptions().DefaultTransform
 	if transform == nil {

@@ -1832,6 +1832,15 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(1, len(self.upstream_requests))
         path, _ = self.upstream_requests[0]
         self.assertEqual("/v3/projects/kagents-dev/timeSeries?pageSize=5&filter=a;view=FULL", path)
+        # Behind leading byte order marks (api_relay_query_key), and in the `$` spelling.
+        status, _, _ = self._request(
+            f"{self.ALLOWED}?pageSize=5&%EF%BB%BFkey=AIzaFAKE&$access_token=x;%EF%BB%BF%EF%BB%BFOAUTH_TOKEN=y"
+            "&%EF%BB%BF%24bearer_token=z&%EF%BB%BFfilter=a"
+        )
+        self.assertEqual(200, status)
+        self.assertEqual(2, len(self.upstream_requests))
+        path, _ = self.upstream_requests[1]
+        self.assertEqual("/v3/projects/kagents-dev/timeSeries?pageSize=5&%EF%BB%BFfilter=a", path)
 
     def test_the_upstream_status_and_body_come_back_unchanged(self):
         for status, content_type, body in (
@@ -1944,7 +1953,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
 
     # -- who may call ----------------------------------------------------
 
-    def test_the_route_demands_the_shell_role(self):
+    def test_the_route_demands_the_shell_or_the_profile_role(self):
         # Through the constant as well as the literal path: required_roles()
         # answers () on a miss and the role check then admits everyone, so
         # the table entry has to be spelled from the same constant the
@@ -1952,7 +1961,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         for path in (self.ALLOWED, credential_proxy.API_RELAY_PREFIX + "x"):
             with self.subTest(path=path):
                 self.assertEqual(
-                    (credential_proxy.CALLER_ROLE_SHELL,),
+                    (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_PROFILE),
                     credential_proxy.required_roles(path),
                 )
         self.assertEqual("/v1/gcp/", credential_proxy.API_RELAY_PREFIX)
@@ -3254,6 +3263,41 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
                 self.assertEqual("filter=x", strip(f"{key}=a&filter=x"))
                 self.assertEqual("filter=x", strip(f"filter=x&{key}"))
 
+    def test_a_key_is_removed_in_its_dollar_spelling(self):
+        strip = credential_proxy.strip_credential_query_keys
+        for key in (
+            "$key", "$access_token", "$oauth_token", "$bearer_token", "%24key", "$KEY", "$Access_Token",
+            "%24oauth_token", "$bearer_tok%65n",
+        ):
+            with self.subTest(key=key):
+                self.assertEqual("filter=x", strip(f"filter=x&{key}=a"))
+                self.assertEqual("filter=x", strip(f"{key}=a&filter=x"))
+                self.assertEqual("filter=x", strip(f"filter=x&{key}"))
+                self.assertEqual("filter=x", strip(f"filter=x;{key}=a"))
+        # A `$` in front of another key stays with its key.
+        query = "$keyed=1&$pageSize=5&$my_access_token=2"
+        self.assertEqual(query, strip(query))
+
+    def test_a_key_is_removed_behind_leading_byte_order_marks(self):
+        strip = credential_proxy.strip_credential_query_keys
+        for key in ("key", "access_token", "oauth_token", "bearer_token", "KEY", "k%65y", "$key", "%24access_token"):
+            for marks in ("%EF%BB%BF", "%ef%bb%bf", "%EF%BB%BF%EF%BB%BF"):
+                with self.subTest(key=key, marks=marks):
+                    self.assertEqual("filter=x", strip(f"filter=x&{marks}{key}=a"))
+                    self.assertEqual("filter=x", strip(f"{marks}{key}=a&filter=x"))
+                    self.assertEqual("filter=x", strip(f"filter=x&{marks}{key}"))
+                    self.assertEqual("filter=x", strip(f"filter=x;{marks}{key}=a"))
+
+    def test_a_piece_that_stays_keeps_its_byte_order_marks(self):
+        # The reader removes the marks for the compare only: a piece that
+        # stays is forwarded as written.
+        for query in (
+            "%EF%BB%BFpageSize=5", "filter=x&%EF%BB%BFkeyed=1", "pageSize=5;%EF%BB%BF%EF%BB%BFview=FULL",
+            "filter=%EF%BB%BFkey", "%EF%BB%BF=x",
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(query, credential_proxy.strip_credential_query_keys(query))
+
     def test_a_key_after_a_semicolon_is_removed(self):
         # A front end that takes `;` as a separator must not see a key that the
         # strip did not see. The pieces that stay keep their own separator.
@@ -3281,16 +3325,21 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
         # with a stripped key; each piece of it is a piece of the query, in
         # the same order; and a second strip changes nothing.
         strip = credential_proxy.strip_credential_query_keys
-        stripped_keys = credential_proxy.API_RELAY_STRIPPED_QUERY_KEYS
+        stripped_keys = {
+            "key", "access_token", "oauth_token", "bearer_token",
+            "$key", "$access_token", "$oauth_token", "$bearer_token",
+        }
 
         def pieces(query):
             return re.split("[&;]", query) if query else []
 
         def has_stripped_key(piece):
-            return urllib.parse.unquote_plus(piece.partition("=")[0]).lower() in stripped_keys
+            return urllib.parse.unquote_plus(piece.partition("=")[0]).lstrip("\ufeff").lower() in stripped_keys
 
         for length in range(6):
-            for tokens in itertools.product(("key", "KEY", "k%65y", "a", "=", "&", ";", "%3B"), repeat=length):
+            for tokens in itertools.product(
+                ("key", "KEY", "k%65y", "a", "=", "&", ";", "%3B", "$", "%EF%BB%BF"), repeat=length,
+            ):
                 query = "".join(tokens)
                 result = strip(query)
                 wrong = None
@@ -3339,6 +3388,7 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
             "$FIELDS=*",
             "%EF%BB%BFfields=*",
             "%EF%BB%BF$fields=*",
+            "%EF%BB%BF%EF%BB%BFFIELDS=*",
             "fields",
             "fields=a&fields=b",
         ):

@@ -18,7 +18,7 @@ Overlay reference (the kustomize manifests behind that dev copy): [`k8s-operator
 ## How it works
 
 1. **Request.** The agent calls Minty via HTTP, specifying the target org and repo. The request is authenticated with the agent's Google Service Account OIDC token (via Workload Identity).
-2. **Verification.** Minty checks the request against local rules ([`configmap.yaml.template`](https://github.com/gke-labs/kube-agents/tree/main/k8s-operator/config/integrations/github)). It extracts the `email` claim from the OIDC token and verifies against `assertion.email`.
+2. **Verification.** Minty checks the request against local rules ([`configmap.yaml.template`](https://github.com/gke-labs/kube-agents/tree/main/k8s-operator/config/integrations/github)). These rules are its only policies: repository and org policy files are not consulted. It extracts the `email` claim from the OIDC token and verifies against `assertion.email`.
 3. **KMS signing.** Minty asks GCP KMS to sign a JWT with the GitHub App's private key. The raw key material never touches Minty.
 4. **Token exchange.** Minty exchanges the signed JWT with GitHub for a 1-hour repository-scoped installation access token.
 5. **Delivery.** Minty returns the token to the credential broker, which spends it on the agent's behalf for `git push`, PR-open, and issue operations — the Platform Agent publishes audit findings as GitHub issues and reads `/remediate` comments on them, and `github-issue-resolver` triages the rest. The agent asks for the operation, never for the token.
@@ -32,6 +32,8 @@ Create the repo under an organization, or transfer an existing one into it. A fr
 ## Single-organization scoping boundary
 
 Minty's rule ConfigMap is mounted in-container at `/etc/minty/<GITHUB_ORG>`. A single PlatformAgent instance and its associated Minty deployment manage multiple repositories within the primary GitHub Organization where the GitHub App is installed. Additional repositories registered under `managed_repos` in the `gitops-state` ConfigMap must belong to this primary organization, and so must the repositories registered under its `context_repos` and `project_repos` keys. The operator renders one `<repo>.yaml` policy per same-organization repository, listing that repository alone, and the credential broker mints a write token per repository to match. A policy listing every managed repository would grow the ConfigMap with the square of the count, past the API server's object size limit.
+
+Even one key per repository grows the ConfigMap by roughly 0.8 KB each. Past 75% of the API server's limits (1 MiB of data, 256 KiB of annotations), the PlatformAgent carries the `MinterPolicyNearLimit` condition. Past a limit, a repository the ConfigMap holds no policy for yet gets none, and `Degraded` reads `MinterPolicyOverLimit` with the count. The policies it holds are still pruned, and are rewritten too unless the rewrites would not fit either.
 
 ## Read-only tokens for context repositories
 

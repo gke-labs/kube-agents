@@ -106,7 +106,9 @@ var cutRetryBackoff = 2 * time.Second
 // proxy cut it for silence before it yielded anything (#9058). The proxy
 // cuts an answer that sends nothing for its idle bound, and the harness reads
 // the cut as an unexpected EOF; core-agent's own retry takes only a
-// provider's rate-limit or overload status, so the turn failed.
+// provider's rate-limit or overload status (and, since core-models v0.17.0, a
+// stream cut after content, which it cannot send again once content was
+// yielded), so the turn failed.
 //
 // The proxy breaks the connection the same way for an answer that carries an
 // error or ends short (gatewayproxy_answercheck.go), and those must not be
@@ -178,12 +180,15 @@ func (m cutRetry) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest,
 
 // streamTally counts what one attempt at a streamed model call yielded, for
 // the line it writes if the attempt ends in an error (#9504): bytes of
-// visible text and of thought, whether a function-call part began, and when
-// the last piece came. Counts only, never the text.
+// visible text and of thought, whether a function-call part began, when the
+// last piece came, and the last finish reason a chunk carried. A finish
+// reason before the error says the model had finished and only the stream's
+// end went missing. Counts and an enum only, never the text.
 type streamTally struct {
 	start, last   time.Time
 	text, thought int
 	functionCall  bool
+	finish        string
 }
 
 func (t *streamTally) see(resp *adkmodel.LLMResponse) {
@@ -191,6 +196,9 @@ func (t *streamTally) see(resp *adkmodel.LLMResponse) {
 		return
 	}
 	t.last = time.Now()
+	if resp.FinishReason != "" {
+		t.finish = string(resp.FinishReason)
+	}
 	if resp.Content == nil {
 		return
 	}
@@ -216,9 +224,27 @@ func (t *streamTally) logError() {
 	if !t.last.IsZero() {
 		since = t.last
 	}
-	fmt.Fprintf(refusalLog, "%s%d ms; text %d B, thought %d B, function call %t, silent %d ms\n",
+	fmt.Fprintf(refusalLog, "%s%d ms; text %d B, thought %d B, function call %t, silent %d ms, finish %s\n",
 		coreagentwire.ModelStreamErrorLogPrefix, time.Since(t.start).Milliseconds(),
-		t.text, t.thought, t.functionCall, time.Since(since).Milliseconds())
+		t.text, t.thought, t.functionCall, time.Since(since).Milliseconds(), finishWord(t.finish))
+}
+
+// finishWord is a finish reason as the stream-error line spells it: the enum
+// as Gemini names it, "none" for no finish reason, and "other" for anything
+// that isn't an upper-case enum word, so the line keeps its fixed shape.
+func finishWord(reason string) string {
+	if reason == "" {
+		return "none"
+	}
+	if len(reason) > 40 {
+		return "other"
+	}
+	for _, r := range reason {
+		if (r < 'A' || r > 'Z') && r != '_' {
+			return "other"
+		}
+	}
+	return reason
 }
 
 // idleCut reports whether err, after elapsed, is the proxy's idle cut: an

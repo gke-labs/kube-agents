@@ -47,7 +47,9 @@ PUBLISHED_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 SANDBOX = "deploy/sandbox/Dockerfile"
 DOCKER = "deploy/docker/Dockerfile"
 # The pins of the Dockerfiles of the test.
-PINS = {"helm": "3.22.1", "yq": "4.54.3", "tofu": "1.13.11", "gh": "2.106.0"}
+PINS = {"helm": "3.22.1", "yq": "4.54.3", "tofu": "1.13.11", "gh": "2.106.0", "node": "26.15.0", "kubectl": "1.36.7"}
+# The tools that are a bump by hand: in the report, never in the patch. One version line each.
+BY_HAND_TOOLS = ("node", "kubectl")
 # The tools that the image build compiles from a Go module: one sum, of that module.
 MODULE_TOOLS = ("helm", "yq", "tofu")
 # The sum of the module in the Dockerfiles of the test, in the form of a go.sum line.
@@ -90,6 +92,9 @@ RUN gh version
 # 2
 # 3
 ARG GH_LICENSE_SHA256={"4" * 64}
+ARG NODE_VERSION=26.15.0
+ARG NODE_SHA256_AMD64={"5" * 64}
+ARG NODE_SHA256_ARM64={"6" * 64}
 """
 # The tools with a pin of their license text, in the order of the report.
 LICENSE_TOOLS = ["gh"]
@@ -321,9 +326,23 @@ class LoadReleasesTest(unittest.TestCase):
 
 
 class ChooseTest(unittest.TestCase):
-    def choose(self, pin, tags, skip_cooldown=False):
+    def choose(self, pin, tags, skip_cooldown=False, **kwargs):
         releases = [{"version": v, "key": report.version_key(v), "published_at": p} for v, p in tags.items()]
-        return report.choose(pin, releases, NOW, skip_cooldown)
+        return report.choose(pin, releases, NOW, skip_cooldown, **kwargs)
+
+    def test_a_line_of_one_number_takes_a_newer_second_number_and_not_a_newer_first_number(self):
+        # The line of node: its major. The other tools would show 26.16.1 as a newer line.
+        tags = {v: OLD for v in ("26.15.0", "26.15.1", "26.16.1", "26.9.9", "27.1.0", "27.0.0", "24.99.0")}
+        self.assertEqual(self.choose("26.15.0", tags, line_numbers=1), ("26.16.1", None, "27.1.0"))
+        self.assertEqual(self.choose("26.15.0", tags), ("26.15.1", None, "27.1.0"))
+        # The cooldown is the same on such a line.
+        tags["26.17.0"] = before_now(days=1)
+        move, cooling, newer = self.choose("26.15.0", tags, line_numbers=1)
+        self.assertEqual((move, cooling[0], newer), ("26.16.1", "26.17.0", "27.1.0"))
+
+    def test_the_line_of_kubectl_is_its_minor_and_a_newer_minor_is_a_newer_line(self):
+        tags = {v: OLD for v in ("1.36.7", "1.36.8", "1.36.10", "1.37.4", "1.37.3", "1.35.12")}
+        self.assertEqual(self.choose("1.36.7", tags, line_numbers=tool("kubectl").get(report.LINE_KEY)), ("1.36.10", None, "1.37.4"))
 
     def test_the_pin_moves_to_the_newest_patch_release_on_its_line(self):
         tags = {v: OLD for v in ("3.22.1", "3.22.2", "3.22.10", "3.22.9", "3.22.0", "3.21.7")}
@@ -403,7 +422,8 @@ class ChecksumTest(unittest.TestCase):
     def test_the_tools_of_the_test_are_the_tools_of_the_script(self):
         self.assertEqual(sorted(self.VERSIONS), sorted(BINARY_TOOLS))
         self.assertEqual(sorted(t["name"] for t in report.TOOLS if report.MODULE_KEY in t), sorted(MODULE_TOOLS))
-        self.assertEqual(sorted(t["name"] for t in report.TOOLS), sorted(self.ALL_VERSIONS))
+        # A tool by hand has no download, so it has no test of a checksum.
+        self.assertEqual(sorted(t["name"] for t in report.TOOLS if report.in_patch(t)), sorted(self.ALL_VERSIONS))
 
     def test_the_sum_of_a_module_zip_is_the_sum_that_go_computes(self):
         self.assertEqual(report.module_sum(module_zip(GO_VECTOR_FILES)), GO_VECTOR_SUM)
@@ -725,9 +745,12 @@ class ReportTest(ReportCase):
                 "`yq`": ["`4.54.3`", "—", "—", "—", "—"],
                 "`tofu`": ["`1.13.11`", "—", "—", "—", "—"],
                 "`gh`": ["`2.106.0`", "—", "—", "—", "—"],
+                "`node`": ["`26.15.0`", "—", "—", "—", "—"],
+                "`kubectl`": ["`1.36.7`", "—", "—", "—", "—"],
             },
         )
-        self.assertIn("4 tool pins of the image Dockerfiles: 0 can move now", text)
+        self.assertIn("6 tool pins of the image Dockerfiles: 0 can move now, 0 to bump by hand, ", text)
+        self.assertIn('These tools are never in the patch: `node`, `kubectl`. A newer release on the line of such a pin shows with "by hand"', text)
         self.assertIn("In the patch: none. The run wrote no patch file.", text)
         self.assertFalse(self.patch.exists())
         # No pin moves, so nothing is downloaded.
@@ -797,7 +820,7 @@ class ReportTest(ReportCase):
  RUN tofu version
 --- a/deploy/docker/Dockerfile
 +++ b/deploy/docker/Dockerfile
-@@ -1,9 +1,9 @@
+@@ -1,12 +1,12 @@
  FROM base
 -ARG GH_VERSION=2.106.0
 -ARG GH_SHA256_AMD64={"1" * 64}
@@ -811,6 +834,9 @@ class ReportTest(ReportCase):
  # 3
 -ARG GH_LICENSE_SHA256={"4" * 64}
 +ARG GH_LICENSE_SHA256={gh["license"]}
+ ARG NODE_VERSION=26.15.0
+ ARG NODE_SHA256_AMD64={"5" * 64}
+ ARG NODE_SHA256_ARM64={"6" * 64}
 """,
         )
 
@@ -833,7 +859,7 @@ class ReportTest(ReportCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.rows(text)["`helm`"], ["`3.22.1`", "—", "`3.22.2` until 2026-12-13", "—", "—"])
         self.assertIn("A release moves a pin only when it is 7 days old or more (the cooldown).", text)
-        self.assertIn("1 with a patch release in the cooldown", text)
+        self.assertIn("1 with a release in the cooldown", text)
         self.assertFalse(self.patch.exists())
         self.assertEqual(self.fetch.calls, [])
 
@@ -849,8 +875,8 @@ class ReportTest(ReportCase):
         self.assertEqual(rows["`gh`"], ["`2.106.0`", "**`2.106.1`**", "—", "—", "—"])
         self.assertIn("In the patch: `helm`, `gh`.", text)
         self.assertIn(
-            "The cooldown was off for this run (`--skip-cooldown`): the patch holds each tool with a newer "
-            "patch release.",
+            "The cooldown was off for this run (`--skip-cooldown`): the patch holds each tool of the patch "
+            "with a newer patch release.",
             text,
         )
         self.assertIn("remove the part of a tool that must wait.", text)
@@ -1038,6 +1064,65 @@ class ReportTest(ReportCase):
             self.assertEqual((code, out), (1, ""), reason)
             self.assertIn(reason, self.stderr)
 
+    def test_a_newer_release_of_a_tool_by_hand_is_in_the_table_and_never_in_the_patch(self):
+        # node: a newer second number is on its line. kubectl: a newer patch, and a newer minor beside it.
+        self.write_releases("node", release("v27.0.0"), release("v26.16.0"), release("v26.15.1"), release("v26.15.0"))
+        self.write_releases("kubectl", release("v1.37.4"), release("v1.36.8"), release("v1.36.7"), release("v1.35.12"))
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output.txt"
+            code, text = self.run_report("--github-output", str(output))
+            self.assertEqual(output.read_text(encoding="utf-8"), "has_patch=false\n")
+        self.assertEqual(code, 0)
+        rows = self.rows(text)
+        self.assertEqual(rows["`node`"], ["`26.15.0`", "`26.16.0` by hand", "—", "`27.0.0`", "—"])
+        self.assertEqual(rows["`kubectl`"], ["`1.36.7`", "`1.36.8` by hand", "—", "`1.37.4`", "—"])
+        self.assertIn("0 can move now, 2 to bump by hand, 0 with a release in the cooldown, 2 with a newer line", text)
+        self.assertIn("In the patch: none. The run wrote no patch file.", text)
+        self.assertFalse(self.patch.exists())
+        # The report downloads nothing for such a tool.
+        self.assertEqual(self.fetch.calls, [])
+        self.assertEqual((self.root / SANDBOX).read_text(encoding="utf-8"), SANDBOX_TEXT)
+        self.assertEqual((self.root / DOCKER).read_text(encoding="utf-8"), DOCKER_TEXT)
+
+    def test_a_tool_by_hand_stays_out_of_the_patch_of_the_other_tools_with_the_cooldown_off_too(self):
+        self.add_release("helm", "3.22.2")
+        self.write_releases("node", release("v26.15.1", before_now(hours=1)), release("v26.15.0"))
+        self.write_releases("kubectl", release("v1.36.8"), release("v1.36.7"))
+        for argv, node in (((), "—"), (("--skip-cooldown",), "`26.15.1` by hand")):
+            with self.subTest(argv=argv):
+                code, text = self.run_report(*argv)
+                self.assertEqual(code, 0)
+                rows = self.rows(text)
+                # A young release keeps its mark; with the cooldown off it also shows as a bump by hand.
+                self.assertEqual(rows["`node`"], ["`26.15.0`", node, "`26.15.1` until 2026-12-14", "—", "—"])
+                self.assertEqual(rows["`kubectl`"], ["`1.36.7`", "`1.36.8` by hand", "—", "—", "—"])
+                self.assertIn("In the patch: `helm`.", text)
+                patch = self.patch.read_text(encoding="utf-8")
+                self.assertIn("+ARG HELM_VERSION=3.22.2\n", patch)
+                self.assertNotIn("+ARG KUBECTL", patch)
+                self.assertNotIn("-ARG KUBECTL", patch)
+                self.assertNotIn(DOCKER, patch)
+
+    def test_a_missing_release_list_of_a_tool_by_hand_shows_as_not_checked(self):
+        (self.releases / "kubectl.json").unlink()
+        self.write_releases("node", release("v27.0.0"))
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        rows = self.rows(text)
+        self.assertTrue(rows["`kubectl`"][4].startswith("releases: FileNotFoundError"), rows["`kubectl`"][4])
+        self.assertEqual(rows["`node`"][4], "releases: ValueError: the release list does not hold the pin 26.15.0")
+
+    def test_a_missing_version_line_of_a_tool_by_hand_ends_the_run_and_its_sha256_lines_are_not_read(self):
+        # The sha256 lines of such a tool are not the script's: without them the report is the same.
+        (self.root / DOCKER).write_text(re.sub(r"ARG NODE_SHA256_\w+=\w+\n", "", DOCKER_TEXT), encoding="utf-8")
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.rows(text)["`node`"], ["`26.15.0`", "—", "—", "—", "—"])
+        (self.root / SANDBOX).write_text(SANDBOX_TEXT.replace("ARG KUBECTL_VERSION=1.36.7\n", ""), encoding="utf-8")
+        code, out = self.run_report()
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("deploy/sandbox/Dockerfile has 0 lines `ARG KUBECTL_VERSION=<value>`", self.stderr)
+
     def test_a_pin_that_is_no_version_shows_as_not_checked(self):
         (self.root / DOCKER).write_text(DOCKER_TEXT.replace("GH_VERSION=2.106.0", "GH_VERSION=v2.106.0"), encoding="utf-8")
         code, text = self.run_report()
@@ -1048,6 +1133,133 @@ class ReportTest(ReportCase):
         )
 
 
+class IssueDataTest(ReportCase):
+    """The step output `issues`: what scripts/tool_pin_issues.py gets for each pin that can move."""
+
+    def issue_data(self, *argv):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output.txt"
+            code, text = self.run_report("--issues-output", str(output), *argv)
+            self.assertEqual(code, 0)
+            name, _, value = output.read_text(encoding="utf-8").partition("=")
+        # One line `issues=<JSON>`, with no line end in the JSON.
+        self.assertEqual((name, value.count("\n"), value[-1]), ("issues", 1, "\n"))
+        return json.loads(value), text
+
+    def test_with_nothing_newer_the_data_holds_no_tool_and_the_sum_of_the_pins(self):
+        data, _ = self.issue_data()
+        texts = {SANDBOX: SANDBOX_TEXT, DOCKER: DOCKER_TEXT}
+        self.assertEqual(
+            data,
+            {
+                "made_at": "2026-12-07T12:00:00Z",
+                "skip_cooldown": False,
+                "pins_sha256": report.pins_sha256(report.load_pin_values(texts)),
+                "not_checked": [],
+                "tools": [],
+            },
+        )
+        # The sum is over each ARG line that the report reads: another value of one line gives another sum.
+        for old, new in (("KUBECTL_VERSION=1.36.7", "KUBECTL_VERSION=1.36.8"), ("4" * 64, "7" * 64), (OLD_MODULE_SUM, "h1:" + "C" * 43 + "=")):
+            moved = {path: text.replace(old, new) for path, text in texts.items()}
+            self.assertNotEqual(report.pins_sha256(report.load_pin_values(moved)), data["pins_sha256"], old)
+
+    def test_a_pin_that_moves_has_each_arg_line_with_its_old_and_new_value_and_the_release(self):
+        helm = self.add_release("helm", "3.22.2", published="2026-11-20T23:59:59Z")
+        gh = self.add_release("gh", "2.106.1", published="2026-11-21T00:00:00Z")
+        data, _ = self.issue_data()
+        self.assertEqual(
+            data["tools"],
+            [
+                {
+                    "tool": "helm",
+                    "dockerfile": SANDBOX,
+                    "version": "3.22.2",
+                    "tag": "v3.22.2",
+                    "published": "2026-11-20",
+                    "args": [
+                        {"name": "HELM_VERSION", "old": "3.22.1", "new": "3.22.2"},
+                        {"name": "HELM_MODULE_SUM", "old": OLD_MODULE_SUM, "new": helm["module"]},
+                    ],
+                    "source": "the release `v3.22.2` of `helm/helm`, published on 2026-11-20. `HELM_MODULE_SUM` is the sum of "
+                    "the Go module `helm.sh/helm/v3` at `v3.22.2`: the `h1:` hash of its `go.sum` line, computed from the "
+                    "zip file of the Go module proxy and present in the answer of the Go checksum database. `3.22.2` is a "
+                    "patch release on the line of the pin.",
+                },
+                {
+                    "tool": "gh",
+                    "dockerfile": DOCKER,
+                    "version": "2.106.1",
+                    "tag": "v2.106.1",
+                    "published": "2026-11-21",
+                    "args": [
+                        {"name": "GH_VERSION", "old": "2.106.0", "new": "2.106.1"},
+                        {"name": "GH_SHA256_AMD64", "old": "1" * 64, "new": gh["amd64"]},
+                        {"name": "GH_SHA256_ARM64", "old": "2" * 64, "new": gh["arm64"]},
+                        {"name": "GH_LICENSE_SHA256", "old": "4" * 64, "new": gh["license"]},
+                    ],
+                    "source": "the release `v2.106.1` of `cli/cli`, published on 2026-11-21. The sum of each arch is the "
+                    "sha256 of `gh_2.106.1_linux_<arch>.deb` in `gh_2.106.1_checksums.txt` of that release. `GH_LICENSE_SHA256` is "
+                    "the sha256 of the license text of that repository at the tag `v2.106.1`. `2.106.1` is a patch "
+                    "release on the line of the pin.",
+                },
+            ],
+        )
+        self.assertEqual(data["not_checked"], [])
+
+    def test_the_words_on_a_license_text_are_there_only_when_its_sum_changes(self):
+        gh = self.add_release("gh", "2.106.1")
+        (self.root / DOCKER).write_text(DOCKER_TEXT.replace("4" * 64, gh["license"]), encoding="utf-8")
+        data, _ = self.issue_data()
+        (record,) = data["tools"]
+        self.assertEqual(record["args"][3], {"name": "GH_LICENSE_SHA256", "old": gh["license"], "new": gh["license"]})
+        self.assertNotIn("license", record["source"])
+
+    def test_the_arg_lines_are_in_the_order_of_the_file(self):
+        # The line of the license text above the version line, as no Dockerfile of the tree has it today.
+        license_line = f"ARG GH_LICENSE_SHA256={'4' * 64}\n"
+        text = DOCKER_TEXT.replace(license_line, "").replace("ARG GH_VERSION=", license_line + "ARG GH_VERSION=")
+        values = report.load_pin_values({SANDBOX: SANDBOX_TEXT, DOCKER: text})
+        self.assertEqual(list(values["gh"]), ["GH_LICENSE_SHA256", "GH_VERSION", "GH_SHA256_AMD64", "GH_SHA256_ARM64"])
+        self.assertEqual(list(values["helm"]), ["HELM_VERSION", "HELM_MODULE_SUM"])
+        self.assertEqual(values["node"], {"NODE_VERSION": "26.15.0"})
+        self.assertEqual(report.load_pins({SANDBOX: SANDBOX_TEXT, DOCKER: text}), PINS)
+        (self.root / DOCKER).write_text(text, encoding="utf-8")
+        self.add_release("gh", "2.106.1")
+        data, _ = self.issue_data()
+        self.assertEqual([arg["name"] for arg in data["tools"][0]["args"]], list(values["gh"]))
+
+    def test_a_tool_of_the_patch_with_a_failed_read_is_named_and_the_text_of_the_fault_stays_out(self):
+        self.add_release("helm", "3.22.2", wrong_sum_for="module")
+        (self.releases / "gh.json").unlink()
+        (self.releases / "kubectl.json").unlink()
+        yq = self.add_release("yq", "4.54.4")
+        data, text = self.issue_data()
+        # A tool by hand is never in the data, also with a failed read.
+        self.assertEqual(data["not_checked"], ["helm", "gh"])
+        self.assertEqual([record["tool"] for record in data["tools"]], ["yq"])
+        self.assertEqual(data["tools"][0]["args"][1]["new"], yq["module"])
+        self.assertIn("FileNotFoundError", text)
+        self.assertNotIn("FileNotFoundError", json.dumps(data))
+
+    def test_the_data_says_that_the_cooldown_was_off(self):
+        self.add_release("helm", "3.22.2", published=before_now(hours=1))
+        self.assertEqual(self.issue_data()[0]["tools"], [])
+        data, _ = self.issue_data("--skip-cooldown")
+        self.assertIs(data["skip_cooldown"], True)
+        self.assertEqual([(record["tool"], record["published"]) for record in data["tools"]], [("helm", "2026-12-07")])
+
+    def test_the_report_and_the_patch_are_the_same_with_and_without_the_data(self):
+        self.add_release("helm", "3.22.2")
+        self.add_release("gh", "2.106.1")
+        _, without = self.run_report()
+        patch = self.patch.read_text(encoding="utf-8")
+        self.patch.unlink()
+        _, with_data = self.issue_data()
+        self.assertEqual(with_data, without)
+        self.assertEqual(self.patch.read_text(encoding="utf-8"), patch)
+
+
 class RealTreeTest(unittest.TestCase):
     """The table of the script against the files of the tree."""
 
@@ -1056,9 +1268,24 @@ class RealTreeTest(unittest.TestCase):
             path: (REPO_ROOT / path).read_text(encoding="utf-8") for path in {t["dockerfile"] for t in report.TOOLS}
         }
 
-    def test_the_report_has_the_four_tools_and_no_kubectl(self):
-        self.assertEqual([t["name"] for t in report.TOOLS], ["helm", "yq", "tofu", "gh"])
+    def test_the_report_has_the_four_tools_of_the_patch_and_the_two_by_hand(self):
+        self.assertEqual([t["name"] for t in report.TOOLS], ["helm", "yq", "tofu", "gh", "node", "kubectl"])
+        self.assertEqual(tuple(t["name"] for t in report.TOOLS if not report.in_patch(t)), BY_HAND_TOOLS)
         self.assertEqual(report.ARCHES, ("amd64", "arm64"))
+        # A tool by hand has no key of a download: nothing of the script can put it into the patch.
+        for name in BY_HAND_TOOLS:
+            self.assertEqual(sorted(tool(name)), sorted({"name", "dockerfile", "arg", "repo"} | ({"line"} if name == "node" else set())))
+            self.assertEqual(report.arg_names(tool(name)), (f"{tool(name)['arg']}_VERSION", []))
+        # node moves on its major; kubectl, as the tools of the patch, on each number but the last.
+        self.assertEqual([(t["name"], t.get(report.LINE_KEY)) for t in report.TOOLS if report.LINE_KEY in t], [("node", 1)])
+
+    def test_the_release_list_of_a_tool_by_hand_is_of_the_repository_of_its_download(self):
+        # The Dockerfile reads node from nodejs.org and kubectl from dl.k8s.io; the release
+        # list is of the GitHub repository that publishes the same versions.
+        self.assertEqual((tool("node")["dockerfile"], tool("node")["repo"]), (DOCKER, "nodejs/node"))
+        self.assertEqual((tool("kubectl")["dockerfile"], tool("kubectl")["repo"]), (SANDBOX, "kubernetes/kubernetes"))
+        self.assertIn('"https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"', self.texts[DOCKER])
+        self.assertIn('"https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl"', self.texts[SANDBOX])
 
     def test_each_tool_has_its_arg_lines_in_its_dockerfile(self):
         pins = report.load_pins(self.texts)
@@ -1069,6 +1296,9 @@ class RealTreeTest(unittest.TestCase):
             version_arg, sha256_args = report.arg_names(t)
             # One sha256 for each arch, or the one sum of the Go module.
             self.assertEqual((version_arg, len(sha256_args)), (f"{t['arg']}_VERSION", len(report.sum_keys(t))))
+            if t["name"] in BY_HAND_TOOLS:
+                self.assertEqual(sha256_args, [], t["name"])
+                continue
             self.assertEqual(len(sha256_args), 1 if t["name"] in MODULE_TOOLS else len(report.ARCHES), t["name"])
             value = r"h1:[A-Za-z0-9+/]{43}=" if t["name"] in MODULE_TOOLS else r"[0-9a-f]{64}"
             for arg in sha256_args:
@@ -1077,7 +1307,7 @@ class RealTreeTest(unittest.TestCase):
     def test_each_download_address_is_the_address_of_the_curl_line(self):
         for t in report.TOOLS:
             version = f"${{{t['arg']}_VERSION}}"
-            if report.MODULE_KEY in t:
+            if report.MODULE_KEY in t or not report.in_patch(t):
                 continue
             file_name = t["file"].format(version=version, arch="${ARCH}")
             address = t["url"].format(repo=t["repo"], version=version, file=file_name)
@@ -1135,6 +1365,13 @@ class RealTreeTest(unittest.TestCase):
         text = " ".join(TOOL_PIN_DOC.read_text(encoding="utf-8").split())
         self.assertIn(f"The cooldown is {report.COOLDOWN_DAYS} days", text)
         self.assertIn(f"-n {report.PATCH_ARTIFACT}", text)
+
+    def test_the_docs_name_the_tools_by_hand_and_the_dockerfile_of_each(self):
+        text = " ".join(TOOL_PIN_DOC.read_text(encoding="utf-8").split())
+        for name in BY_HAND_TOOLS:
+            t = tool(name)
+            self.assertIn(f"(`{t['arg']}_VERSION` in `{t['dockerfile']}`)", text, name)
+        self.assertIn(f"the words `{report.BY_HAND}`", text)
 
 
 class WorkflowTest(unittest.TestCase):

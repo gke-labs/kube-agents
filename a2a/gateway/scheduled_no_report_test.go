@@ -75,7 +75,7 @@ func TestACompletedRunWithNoStoredReportIsFailed(t *testing.T) {
 				t.Fatalf("status = %+v, want terminal, failed, reason %s, delivery %s", got, scheduledCauseNoStoredReport, scheduledStoredNoHome)
 			}
 			line := logs.String()
-			if !strings.Contains(line, "scheduled run ended without its report") || !strings.Contains(line, "cause="+scheduledCauseNoStoredReport) || !strings.Contains(line, "taskId="+taskID) {
+			if !strings.Contains(line, "scheduled run ended without its report") || !strings.Contains(line, "cause="+scheduledCauseNoStoredReport) || !strings.Contains(line, " task="+taskID) {
 				t.Fatalf("log = %s, want the no-report line naming the task and cause", line)
 			}
 		})
@@ -361,8 +361,10 @@ func TestTheNoStoredReportCauseFitsTheOperatorsReasonPattern(t *testing.T) {
 	if m == nil {
 		t.Fatal("AgentScheduleRun.Reason's kubebuilder pattern was not found in agentschedule_types.go")
 	}
-	if !regexp.MustCompile(string(m[1])).MatchString(scheduledCauseNoStoredReport) {
-		t.Fatalf("%q does not match the operator's reason pattern %s", scheduledCauseNoStoredReport, m[1])
+	for _, cause := range []string{scheduledCauseNoStoredReport, scheduledCauseNoClusterInScope} {
+		if !regexp.MustCompile(string(m[1])).MatchString(cause) {
+			t.Fatalf("%q does not match the operator's reason pattern %s", cause, m[1])
+		}
 	}
 	op, err := os.ReadFile(filepath.Join("..", "..", "k8s-operator", "internal", "controller", "platformagent_builtin_schedules.go"))
 	if err != nil {

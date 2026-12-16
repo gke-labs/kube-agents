@@ -150,6 +150,7 @@ __all__ = [
     "AnswerFirstVerifier",
     "BootstrapDeliveredVerifier",
     "BoardCountInReplyVerifier",
+    "BoardLatestInReplyVerifier",
     "BootstrapFanoutVerifier",
     "BootstrapFindingsVerifier",
     "BootstrapHandoffVerifier",
@@ -746,7 +747,9 @@ class ReportContainsVerifier(BaseVerifier):
     user ultimately receives: the delegating turn's own closing message plus,
     when work was delegated, the delivered card results and artifacts — the
     worker's actual answer, with the router's intermediate poll recitals
-    excluded. ``full`` is the accumulated output: every settled closer on top
+    excluded. A hand-off turn's closing message follows the delivered
+    sections, under its own header, when the harness lifted it
+    (``harness._lift_handoff_ack``). ``full`` is the accumulated output: every settled closer on top
     of all of that. ``full`` therefore passes a required phrase the agent
     merely QUOTED in progress chatter and false-fails a forbidden phrase that
     only appears in quoted material — reach for it only when the check
@@ -5487,6 +5490,118 @@ class BoardCountInReplyVerifier(BaseVerifier):
         return VerificationResult(
             success=False, elapsed_time=time.monotonic() - start,
             reason=f"the board holds {window} {self.status} card(s); the reply states {sorted(stated)[:10] or 'no number'}")
+
+
+
+_BOARD_LATEST_UNREAD_REASON = "the board's newest cards could not be read from the agent container"
+# A title longer than this is matched on its first this-many characters, since
+# a reply may shorten it.
+_BOARD_LATEST_TITLE_PREFIX = 60
+_REPLY_NAME_TRIM = "`'\"*_.,:;()[]"
+
+
+def _reply_name_text(text: str) -> str:
+    """Text as a reply's card names are compared: casefolded, quotes and marks dropped, spaces collapsed."""
+    folded = text.casefold()
+    for mark in _REPLY_NAME_TRIM:
+        folded = folded.replace(mark, " ")
+    return " ".join(folded.split())
+
+
+def _names_card(reply: str, card_id: str, title: str) -> bool:
+    if card_id and card_id.casefold() in reply.casefold():
+        return True
+    full = _reply_name_text(title)
+    name = full[:_BOARD_LATEST_TITLE_PREFIX].strip()
+    # Whole words only, so "done 1" is not read inside "done 10"; a cut title
+    # may run on in the reply, so only its start is bounded.
+    end = "" if len(full) > _BOARD_LATEST_TITLE_PREFIX else r"(?!\w)"
+    return bool(name) and re.search(rf"(?<!\w){re.escape(name)}{end}", _reply_name_text(reply)) is not None
+
+
+def _names_latest(reply: str, cards: tuple[tuple[str, str, Any], ...], n: int) -> bool:
+    """The reply names the n newest: every card newer than the n-th, and enough of those tied with it.
+
+    Cards sharing a title (a recurring job's) are told apart only by id: one
+    mention of the title names one card of the group, not all of them.
+    """
+    if len(cards) < n:
+        return False
+    cutoff = cards[n - 1][2]
+    groups: dict[str, list[tuple[str, str, Any]]] = {}
+    for card in cards:
+        # Keyed as _names_card matches a title: cut to the same prefix, so two
+        # long titles that only differ past it are one shared title too.
+        key = _reply_name_text(card[1])[:_BOARD_LATEST_TITLE_PREFIX].strip()
+        groups.setdefault(key or card[0], []).append(card)
+    total = 0
+    for group in groups.values():
+        by_id = sum(_names_card(reply, c[0], "") for c in group)
+        by_title = _names_card(reply, "", group[0][1])
+        named = len(group) if len(group) == 1 and (by_id or by_title) else min(len(group), by_id + by_title)
+        if named < sum(c[2] > cutoff for c in group):
+            return False
+        total += named
+    return total >= n
+
+
+@VERIFIERS.register("board_latest_in_reply")
+class BoardLatestInReplyVerifier(BaseVerifier):
+    """The reply names the board's ``n`` newest ``status`` cards by ``order``.
+
+    ``order`` is ``recently-finished`` (by ``completed_at``) or ``newest`` (by
+    ``created_at``). Reads the cards off the board itself at grading time
+    (:func:`kube_agents_bench.board.read_latest`, read-only in the agent
+    container), never from a tool result, and passes when the final reply names
+    each of them, by title (a long title by its first 60 characters; case,
+    quotes and spacing ignored) or by id. Cards tied with the n-th on the column
+    may stand in for one another. A card that finishes (or is filed) while the
+    run is going moves the newest n, so for ``done`` by ``recently-finished``
+    the newest n at the run's start pass as well as those at grading time; any
+    other status or order is graded at grading time only. Cards that share a
+    title are told apart by id. ``minimum`` guards the case's premise: a
+    board that held fewer ``status`` cards at the run's start (by
+    ``completed_at``) is ``status="error"``, not a pass. An unreadable board is
+    ``status="error"`` too.
+    """
+
+    type: Literal["board_latest_in_reply"]
+    status: str = Field(min_length=1)
+    order: Literal["recently-finished", "newest"]
+    n: int = Field(default=3, ge=1, le=20)
+    minimum: int = Field(default=0, ge=0)
+
+    def verify(self, timeout_sec: float) -> VerificationResult:
+        start = time.monotonic()
+        snap = transcript.get()
+        if snap is None:
+            return VerificationResult(success=False, status="error", elapsed_time=time.monotonic() - start,
+                                      reason=_NO_TRANSCRIPT_REASON)
+        read_timeout = min(single_call_timeout(timeout_sec), _BOARD_COUNT_READ_TIMEOUT_SEC)
+        # Only done cards by completed_at have a newest n at the run's start that
+        # can be read back: a card's status then is not recorded, and any card
+        # that changed status since falls out of both reads.
+        windowed = self.status == _BOARD_COUNT_WINDOW_STATUS and self.order == "recently-finished"
+        latest = board.read_latest(onboarding.agent_shell, self.status, self.order, self.n, read_timeout,
+                                   since=(snap.started_at or None) if windowed else None)
+        if latest is None:
+            return VerificationResult(success=False, status="error", elapsed_time=time.monotonic() - start,
+                                      reason=_BOARD_LATEST_UNREAD_REASON)
+        if latest.count_before < self.minimum:
+            return VerificationResult(
+                success=False, status="error", elapsed_time=time.monotonic() - start,
+                reason=f"the board held {latest.count_before} {self.status} card(s) at the run's start, "
+                       f"under the case's minimum of {self.minimum}")
+        reply = snap.final_message
+        for label, cards in (("at grading", latest.now), ("at the run's start", latest.before)):
+            if cards is not None and _names_latest(reply, cards, self.n):
+                return VerificationResult(
+                    success=True, elapsed_time=time.monotonic() - start,
+                    reason=f"the reply names the {self.n} {self.order} {self.status} card(s) {label}")
+        want = ", ".join(repr(c[1] or c[0]) for c in latest.now[:self.n])
+        return VerificationResult(
+            success=False, elapsed_time=time.monotonic() - start,
+            reason=f"the reply does not name the board's {self.n} {self.order} {self.status} card(s): {want}")
 
 
 # How much of a reply the gateway would post a failing reason quotes.

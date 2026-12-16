@@ -20,6 +20,7 @@ for two windows --
 import gzip
 import json
 import pathlib
+import re
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -1154,6 +1155,52 @@ class FixtureDriftTest(unittest.TestCase):
         self.assertEqual(verdict["verdict"], "infra")
 
 
+class ReplayMarkerTest(unittest.TestCase):
+    """Each case's `replay` folds its repetitions' `reps[].replay`
+    (SCHEMA.md); it is a label, so the verdict is the same without it."""
+
+    def marked(self, *states):
+        t = task("case-r", "p" * len(states))
+        for r, state in zip(t["reps"], states):
+            if state is not None:
+                r["replay"] = state
+        return t
+
+    def test_a_served_repetition_marks_the_case(self):
+        self.assertEqual(classify.replay_of(self.marked({"state": "served", "served_requests": 3}, None, None)), {"served": True, "served_requests": 3, "unavailable": []})
+
+    def test_the_served_requests_are_summed_over_the_repetitions(self):
+        got = classify.replay_of(self.marked({"state": "served", "served_requests": 3, "requests": 4}, {"state": "served", "served_requests": 5}, {"state": "unavailable", "reason": "not_recorded"}))
+        self.assertEqual(got, {"served": True, "served_requests": 8, "unavailable": ["not_recorded"]})
+        for count in (None, "3", True, -2):
+            self.assertEqual(classify.replay_of(self.marked({"state": "served", "served_requests": count}))["served_requests"], 0, count)
+
+    def test_a_fully_live_case_has_no_marker(self):
+        self.assertIsNone(classify.replay_of(self.marked(None, None, None)))
+        self.assertIsNone(classify.replay_of({"name": "case-r", "result": "pass"}), "a single-rep-era task")
+
+    def test_unavailable_counts_give_their_reasons_and_never_claim_replay(self):
+        got = classify.replay_of(self.marked({"state": "unavailable", "reason": "not_recorded"}, {"state": "unavailable", "reason": "collection_incomplete"}, {"state": "unavailable", "reason": "not_recorded"}))
+        self.assertEqual(got, {"served": False, "served_requests": 0, "unavailable": ["collection_incomplete", "not_recorded"]})
+        self.assertEqual(classify.replay_of(self.marked({"state": "unavailable"}))["unavailable"], ["unrecognised"])
+        self.assertIsNone(classify.replay_of(self.marked({"state": "other"}, "served")), "an unknown shape is no marker")
+
+    def test_the_verdict_is_the_same_with_and_without_the_marker(self):
+        finished = datetime(2026, 9, 8, 15, 0, tzinfo=timezone.utc)
+        for failing in ((), (sorted(ADMITTED)[0],)):
+            live = run(1, 913, finished, tasks=gate_tasks(failing))
+            replayed = run(1, 913, finished, tasks=gate_tasks(failing))
+            for t in replayed["tasks"]:
+                t["reps"][0]["replay"] = {"state": "served", "served_requests": 4, "requests": 6}
+                t["reps"][1]["replay"] = {"state": "unavailable", "reason": "collection_incomplete"}
+            plain, marked = classify_run(live, [live]), classify_run(replayed, [replayed])
+            self.assertTrue(all(c["replay"] == {"served": True, "served_requests": 4, "unavailable": ["collection_incomplete"]} for c in marked["cases"]))
+            self.assertTrue(all(c["replay"] is None for c in plain["cases"]))
+            for c in marked["cases"] + plain["cases"]:
+                c.pop("replay")
+            self.assertEqual(marked, plain)
+
+
 # A stored-report miss's reason ends with the finding ids its document held
 # (bench/kube_agents_bench/verifiers.py stored_ids_note). An id can hold
 # `rate-limit`, which STORM_REASON_RE reads as a rate-limited run.
@@ -1181,6 +1228,101 @@ class StoredIdsNoteTest(unittest.TestCase):
         source = (pathlib.Path(__file__).resolve().parents[1] / "bench" / "kube_agents_bench" / "verifiers.py").read_text(encoding="utf-8")
         self.assertIn('" (its finding ids: ', source)
         self.assertIn('" (its document holds no finding)"', source)
+
+
+class StormFromHarnessTextTest(unittest.TestCase):
+    """#9554: in a graded reason, the report and ledger verifiers' expectation lists and the check names are not read for storm wording."""
+
+    P = "VerificationCorrectness=0.0 (floor 1.0) -- "
+    GITOPS = P + "triage-names-the-drifted-key: required phrases absent from the report: ['rate-limit-per-minute']"
+    LEASE = (
+        P + "the-ledger-names-the-storm: required phrases absent from no finding of check "
+        "'apiserver-429-rate-limit' in evals-36-infra#12: ['rate-limit-per-minute']"
+    )
+
+    def kind(self, reason):
+        return classify.rep_kind({"result": "fail", "reason": reason})
+
+    def test_a_miss_on_a_case_that_expects_rate_limit_wording_is_a_fail(self):
+        for reason in (self.GITOPS, self.LEASE, self.P + "c: required phrases absent from the body of evals#1: ['http 429']"):
+            self.assertEqual(self.kind(reason), "fail", reason)
+
+    def test_an_echo_of_the_agents_own_reply_is_still_read(self):
+        """What the gateway would post is the agent's output, even when it holds a label-like phrase."""
+        for echo in (
+            "reply-gate: the gateway would post the reply: 'Model call failed: HTTP 429 RESOURCE_EXHAUSTED'",
+            "r: the gateway would post the reply: \"x (required phrases absent from the report: ['x']) HTTP 429\"",
+            "r: the gateway would post the reply: 'a; required phrases absent from the report: [\"rate limit hit\"]'",
+        ):
+            self.assertEqual(self.kind(self.P + echo), "storm", echo)
+
+    def test_an_expectation_a_trim_cut_off_is_dropped_to_the_end(self):
+        for cut in (128, len(self.GITOPS) - 3, len(self.LEASE) - 3):
+            reason = (self.GITOPS if cut < len(self.GITOPS) else self.LEASE)[:cut]
+            self.assertEqual(self.kind(reason), "fail", reason)
+
+    def test_a_list_element_with_an_apostrophe_is_read_as_python_writes_it(self):
+        mixed = self.P + "triage: required phrases absent from the report: [\"the agent's key\", 'rate-limit-per-minute']"
+        self.assertEqual(self.kind(mixed), "fail")
+
+    def test_prose_apostrophes_do_not_hide_unquoted_storm_wording(self):
+        prose = self.P + "a: the agent's reply was empty; b: the model call answered HTTP 429; c: it didn't name the key"
+        self.assertEqual(self.kind(prose), "storm")
+
+    def test_a_dropped_list_does_not_take_the_next_clause_with_it(self):
+        nested = self.P + "a: required phrases absent from the report: [\"result of check 'xx'\"]; b: HTTP 429 RESOURCE_EXHAUSTED"
+        self.assertEqual(self.kind(nested), "storm")
+
+    def test_a_check_name_is_what_the_case_wrote(self):
+        self.assertEqual(self.kind(self.P + "reply-names-the-rate-limit: required phrases absent from the report: ['x']"), "fail")
+
+    def test_a_known_label_whose_list_does_not_parse_stays_visible_and_is_counted(self):
+        for broken in ("[rate-limit]", "[{[]}]"):
+            before = classify.EXPECTATION_PARSE_FAILURES["count"]
+            reason = self.P + "t: required phrases absent from the report: " + broken
+            self.assertEqual(self.kind(reason), "storm" if "rate" in broken else "fail", reason)
+            self.assertEqual(classify.EXPECTATION_PARSE_FAILURES["count"], before + 1)
+
+    def test_a_prose_apostrophe_does_not_open_a_literal(self):
+        """A ledger surface's possessive, and an earlier clause's `agent's`, are prose."""
+        for reason in (
+            self.P + "l: required phrases absent from the 3 finding id(s) in evals#1's audit block: ['apiserver-429-rate-limit.seeded-a']",
+            self.P + "a: the agent's reply was empty; triage: required phrases absent from the report: ['rate-limit-per-minute']",
+        ):
+            self.assertEqual(self.kind(reason), "fail", reason)
+
+    def test_a_token_after_a_verifiers_own_join_is_not_a_check_name(self):
+        """Only a lowercase case-entry name is dropped; harness wording that looks like `TOKEN: ` stays."""
+        self.assertEqual(self.kind(self.P + "reply-gate: reply failed check; RESOURCE_EXHAUSTED: model quota exceeded"), "storm")
+
+    def test_a_check_name_a_trim_cut_before_its_colon_is_dropped(self):
+        whole = self.P + "c1: required phrases absent from the report: ['0123456789']; apiserver-429-rate-limit: required phrases absent from the report: ['x']"
+        self.assertEqual(self.kind(whole), "fail")
+        for cut in (128, 129, 130):
+            self.assertEqual(self.kind(whole[:cut]), "fail", whole[:cut][-30:])
+
+    def test_an_ungraded_reason_is_read_whole(self):
+        harness = "the agent's model call hit 'rate limit' (HTTP 429) before it answered"
+        self.assertEqual(self.kind(harness), "storm")
+
+
+class StormTextParityTest(unittest.TestCase):
+    """classify.py and health.py read storm wording with one shared copy (storm_text.py), so they can't drift (#9554)."""
+
+    def test_both_readers_use_the_shared_reader_and_define_none_of_their_own(self):
+        import inspect
+
+        from eval_dashboard import health, storm_text
+
+        shared = [n for n, v in vars(storm_text).items() if not n.startswith("__") and (inspect.isfunction(v) or isinstance(v, (re.Pattern, tuple, dict)))]
+        self.assertIn("storm_text", shared)
+        for module in (classify, health):
+            for name in shared:
+                if hasattr(module, name):
+                    self.assertIs(getattr(module, name), getattr(storm_text, name), f"{module.__name__}.{name}")
+            self.assertIs(module.storm_text, storm_text.storm_text)
+            own = [n for n, v in vars(module).items() if inspect.isfunction(v) and v.__module__ == module.__name__ and n in ("storm_text", "_drop_expectations", "_expectation_spans", "_next_clause", "_opens_literal", "_literal_end")]
+            self.assertEqual(own, [], module.__name__)
 
 
 if __name__ == "__main__":

@@ -167,8 +167,8 @@ layout and are collected from the moment they start running.
     `{"n": <1-based int>, "result": "pass"|"fail"|"infra", "reason": <string|null>}`,
     plus `"excerpt": <string>` when the log carried one, `"agent_s"` /
     `"turn1_s"` when the log carried them, `"tokens"` when the log
-    carried a count, and `"shape"` when the log carried the reply's shape
-    (below).
+    carried a count, `"shape"` when the log carried the reply's shape, and
+    `"replay"` when the run replayed recorded answers for the case (below).
     - `result` maps the grading verdict token: `pass` → `pass`; `infra` →
       `infra`, as is any **non-pass** rep whose line carries the literal
       `KUBE_AGENTS_INFRA_FAILURE` marker; anything else (`fail`, `blocked`,
@@ -212,10 +212,18 @@ layout and are collected from the moment they start running.
       or `ReplayBroken`, e.g. `failure wake:`, `question wake:`, `block wake:`, `thread context:`
       in the reason) is recognized by `classify.py` and `health.py` as `fail`,
       not `storm`: a broken replay is a defect in the image under test, not
-      infrastructure weather (#2328). Both read the storm and replay wording
-      with a stored-report miss's id note (` (its finding ids: …)`, or
+      infrastructure weather (#2328). Both read the replay wording with a
+      stored-report miss's id note (` (its finding ids: …)`, or
       ` (its document holds no finding)`) taken out first, since a listed
-      finding id can hold `rate-limit`.
+      finding id can hold `rate-limit`. They read the storm wording with that
+      note out too, and, in a graded reason (one that opens with the
+      `VerificationCorrectness=… (floor …) -- ` score), without what the case
+      wrote: at each clause start, each failed check's name, and an expectation
+      list after the report or ledger verifier's label (`required phrases absent
+from the report: […]`, `… absent from <surface>: […]`), with the quoted
+      check slugs in a ledger surface. A case can expect storm wording, which
+      is not a storm. Everything else stays, so a reply relaying a model's 429,
+      quoted by a verifier, still counts. Other verifiers' expectation wording is not covered.
     - `reason` — the free text after the first space-padded `--` separator
       (later separators belong to the reason — fail reasons contain the
       delimiter themselves), with the trailing `[OutcomeScore=…]` metrics
@@ -329,6 +337,34 @@ layout and are collected from the moment they start running.
       line (a run that delivered no reply, and every build graded before
       it existed), or when the line follows no grading line of that
       repetition: absence means unknown.
+    - `replay` — **optional, additive**: whether recorded answers stood in
+      for the model on this repetition, under `EVAL_REPLAY_PRESUBMIT`
+      ([Replay in presubmits](../../hack/replay-proxy/README.md#replay-in-presubmits)):
+      `{"state": "served", "served_requests": <int>, "requests": <int>}`
+      or `{"state": "unavailable", "reason": <string>}`.
+      The collector reads it only for a build whose log carries
+      `hack/ci-env.sh`'s `Replay in presubmits: the proxy replays …` line,
+      and only for the cases that line lists, from each graded
+      repetition's `artifacts/results_<case>_rep<N>.json`, the record
+      `hack/replay-proxy/replay_records.py` writes its counts into. `served`
+      when its `replay_served_requests` is above zero, with that count as
+      `served_requests` and its `replay_requests` as `requests` (absent
+      when the record has no such count). `unavailable` when it
+      carries `replay_counts_absent` instead, with that reason
+      (`no_proxy_lines`, `no_line_matched_this_run`,
+      `collection_incomplete`; `unrecognised` for any other value), or with
+      `not_recorded` when the copy is missing, unreadable or carries
+      neither field (the collector was stopped before writing them), with
+      no count. The key is **absent** when `replay_served_requests` is
+      zero (every request went live), for a case the line does not name
+      (its requests all go live), for a lost (`infra`) repetition with no
+      copy or whose copy is the never-started stub (an empty `trajectory`),
+      on every build without the line, and on a build whose log says the
+      run fell back to live (`hack/ci-env.sh` `_replay_presubmit_live`). Labelling only: nothing
+      grades, classifies or counts on it. `classify.py` folds it into the
+      per-case `replay` of `brief.json`: the run page shows the served
+      count; the public gate comment says only that some requests were
+      served from replay, with no count.
     - **Omission semantics:** the key is absent — never `[]` — when the log
       has no `rep N:` grading lines for the task: single-repetition-era
       builds (branches predating the multi-repetition eval of 2026-08-28;
@@ -896,7 +932,7 @@ America/Toronto ("ET"), formatted in the browser with
 | Page             | What it is                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `index.html`     | **The Brief**: the gate's state and why, what the agent saw, what changed right before, what is being done, the runs in the window with a "See it in the grid" link, each forge lane's last runs (`brief.json` `lanes`), and the last release-candidate eval runs (`releases[]`). Healthy: the last 24 hours in numbers and the last incident.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `run.html`       | **The PR view**, `run.html#build=<prow build id>`: one run, each failed gate case tagged `failing on N other PRs` / `only your PR` / `quota storm` / `unexplained` with its check reason, 30-day pass rate, transcript link, a link to its row on the Cases page and a one-line Do; a "what to do" box.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `run.html`       | **The PR view**, `run.html#build=<prow build id>`: one run, each failed gate case tagged `failing on N other PRs` / `only your PR` / `quota storm` / `unexplained` with its check reason, 30-day pass rate, transcript link, a link to its row on the Cases page and a one-line Do; a `↺ N requests served from replay` (`1 request`; `some requests` when a served repetition has no count) / `↺ replay counts unavailable (<reason>)` note on a case card (both, joined by `·`, when both apply), and a `↺ replayed` / `↺ replay unknown` chip on a passed case, when the run replayed answers for it; a "what to do" box.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `grid.html`      | **The Grid**: one row per case (blocking cases by domain, then the held-out ones, folded away when they passed everything in the window), one column per presubmit run in a window of 6 h, 24 h, 36 h or 7 days (header: PR # and ET start; a green run that recorded no cases gets no column); cells passed / failed all reps / failed some / quota-infra / died before the cases / still running (`pending_builds`); merges to main and incident starts and ends marked between the columns; a cell opens that run's detail for the case.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `cases.html`     | **The Cases page** ("How reliable is each test?"): one row per case by domain — its last `STRIP_RUNS` presubmit outcomes, pass rate over reps at 7 and 30 days for the presubmit and the nightly apart (`—` when a tier has no graded run), its roster status (blocking / held out / demoted with its date / nightly only / not in any matrix), its last failure with the grader's reason, its presubmit timing, and its issues from `case-notes.yaml`. Its second view, `cases.html#view=scenarios[&domain=<slug>]` ("What kube-agents can do"): one card per case the checkout has a task for, grouped by domain in `docs/designs/domains.yaml` order under the domain's `meaning` sentence and folded to its title line — the task's `name`, `prompt` ("the situation") and `expected_output` ("what a good answer does"), a confidence level read from the store's last week at the current version key (Proven / Proving / In development, the record in words behind it), the first-reply and task-finished medians over that window's nightly repetitions, a roster pill from the customer's side (guards every pull request / nightly / in development) and the newest passing transcript; a one-line summary per domain and a domain filter. The rule and the decisions behind it: [`docs/designs/eval-dashboard-scenarios.md`](../../docs/designs/eval-dashboard-scenarios.md). |
 | `nightly.html`   | **The Nightly report**: last night's run of the nightly tier (or the night `#build=` names) — its wall clock and whether it ran to the end, the counts (passed all reps / partial / failed / infra), what is newly failing against the night before and what passes again, every case by domain with its state, reps, timing medians and p90s, the grader's reason and a transcript link, a turn-1 latency tile, the timing night over night (the night's turn-1 p50 and p95, and each case `#cases=` names), and the other nights on record. The Brief's "Last night's run" block and the 11 AM Chat digest link here. `nightly.py` derives it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -1020,8 +1056,11 @@ so the Brief's recovery count out of a deadline-kill outage can tell a
 recorded `null` from a pre-field record), `not_evaluated[]` (the case ids
 the suite could not evaluate; empty on every other verdict), `cases[]`
 (`{case, outcome, cls, also_failing_prs, pass_rate_30d, reason, excerpt, rep_n,
-do, admitted, reps, nightly_failed_recent}`, `reps` being `{pass, fail, infra,
-ceiling, fixture, forge, dependent, safeguard}`) and `health_at` (the verdict in force when it finished, from
+do, admitted, reps, nightly_failed_recent, replay}`, `reps` being `{pass, fail, infra,
+ceiling, fixture, forge, dependent, safeguard}`, `replay` being `null` or
+`{served: bool, served_requests: int, unavailable: [reason]}` from the
+repetitions' `reps[].replay`, `served_requests` summed over the served
+ones) and `health_at` (the verdict in force when it finished, from
 history; `null` without history). `rep_n` is the 1-based
 repetition the row is about — the one whose `reason` is shown, else the
 one whose `excerpt` is (`null` when there is neither); the pages link that

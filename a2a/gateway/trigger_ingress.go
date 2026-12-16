@@ -246,7 +246,7 @@ func (g *Gateway) startTriggerStop(ctx context.Context) {
 
 // triggerRefused is a refusal reply, logged with the trigger it was for.
 func (g *Gateway) triggerRefused(trigger, reason, detail string) lib.TriggerSubmitReply {
-	g.log.Info("trigger submission refused", "trigger", trigger, "reason", reason, "detail", detail)
+	g.log.Info("trigger submission refused", lib.LogKeyTrigger, trigger, "reason", reason, "detail", detail)
 	return lib.TriggerSubmitReply{Refused: &lib.TriggerRefusal{Reason: reason, Detail: detail}}
 }
 
@@ -506,14 +506,14 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	var run TriggerRun
 	for {
 		if attempt >= triggerMintAttempts {
-			g.log.Error("trigger run out of mint attempts", "trigger", s.Trigger.Name, "idempotencyKey", s.IdempotencyKey, "attempts", attempt)
+			g.log.Error("trigger run out of mint attempts", lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, "idempotencyKey", s.IdempotencyKey, "attempts", attempt)
 			return refuse(lib.TriggerRefusedUnavailable, "the run's task grants could not be minted")
 		}
 		taskID := triggerTaskID(s.IdempotencyKey, attempt)
 		if p, ok := rec.TriggerPending[s.IdempotencyKey]; !ok || p.Attempt != attempt {
 			rec.setTriggerPending(s.IdempotencyKey, TriggerPendingRun{Attempt: attempt, Task: taskID})
 			if err := g.reg.Put(ctx, rec); err != nil {
-				g.log.Error("trigger attempt write failed", "conversation", rec.Key, "taskId", taskID, "err", err)
+				g.log.Error("trigger attempt write failed", "conversation", rec.Key, lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, "err", err)
 				return refuse(lib.TriggerRefusedUnavailable, "the trigger's record could not be written")
 			}
 		}
@@ -537,16 +537,16 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		if isMintedAlready(err) {
 			// The next attempt is recorded before anything else, so a retry
 			// never mints this one again, even once the cap is reached.
-			g.log.Warn("trigger task grant already minted by an unrecorded attempt; minting the next", "trigger", s.Trigger.Name, "taskId", taskID)
+			g.log.Warn("trigger task grant already minted by an unrecorded attempt; minting the next", lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID)
 			attempt++
 			rec.setTriggerPending(s.IdempotencyKey, TriggerPendingRun{Attempt: attempt, Task: triggerTaskID(s.IdempotencyKey, attempt)})
 			if err := g.reg.Put(ctx, rec); err != nil {
-				g.log.Error("trigger attempt write failed", "conversation", rec.Key, "taskId", taskID, "err", err)
+				g.log.Error("trigger attempt write failed", "conversation", rec.Key, lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, "err", err)
 				return refuse(lib.TriggerRefusedUnavailable, "the trigger's record could not be written")
 			}
 			continue
 		}
-		g.log.Error("trigger task capability mint failed", "trigger", s.Trigger.Name, "taskId", taskID, "err", err)
+		g.log.Error("trigger task capability mint failed", lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, "err", err)
 		return refuse(lib.TriggerRefusedUnavailable, "the task's grant could not be minted")
 	}
 
@@ -564,7 +564,7 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		// A write that failed but landed refunds a token it used: the retry
 		// republishes the recorded run without spending one. That lets one
 		// run past the cap per such failure, never a second task for the key.
-		g.log.Error("trigger record write failed", "conversation", rec.Key, "taskId", run.Task, "err", err)
+		g.log.Error("trigger record write failed", "conversation", rec.Key, lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, run.Task, correlationAttr(run.CorrelationID), "err", err)
 		return refuse(lib.TriggerRefusedUnavailable, "the trigger's record could not be written")
 	}
 	return g.publishTriggerRun(ctx, rec, s, route, run)
@@ -637,7 +637,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// A run of the project planner (its tick) carries the project records
 	// its prompt recalls, as a turn's task does (project_recall.go). The run
 	// is its chain's root; a planner child delegated below it gets none.
-	extra = append(extra, g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false)...)
+	extra = append(extra, g.projectRecallParts(ctx, taskID, run.CorrelationID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false)...)
 	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, &taskRoute, false, extra...)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the task's message could not be built")
@@ -669,7 +669,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	rec.LastActivity = now.UTC()
 	rec.LastTaskActivity = now.UTC()
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("trigger record write failed", "conversation", rec.Key, "taskId", taskID, "err", err)
+		g.log.Error("trigger record write failed", "conversation", rec.Key, lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedUnavailable, "the trigger's record could not be written")
 	}
 	g.mu.Lock()
@@ -677,10 +677,13 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	g.relays[taskID] = &relayState{local: true}
 	g.mu.Unlock()
 	if err := g.reg.IndexTask(ctx, taskID, rec.Key); err != nil {
-		g.log.Error("trigger task index write failed", "taskId", taskID, "err", err)
+		g.log.Error("trigger task index write failed", lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 	}
-	if _, err := g.client.PublishSeq(ctx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env, lib.WithResend()); err != nil {
-		g.log.Error("trigger task publish failed", "trigger", s.Trigger.Name, "taskId", taskID, "err", err)
+	pubCtx, submitSpan := startSubmitSpan(ctx, env, route.Profile, string(tier), lib.SubmitKindTop, trigger)
+	_, err = g.client.PublishSeq(pubCtx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env, lib.WithResend())
+	endSubmitSpan(submitSpan, err)
+	if err != nil {
+		g.log.Error("trigger task publish failed", lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 		g.mu.Lock()
 		delete(g.taskSessions, taskID)
 		delete(g.relays, taskID)
@@ -688,7 +691,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 		// The run stays recorded, pending, for the retry to publish.
 		rec.ActiveTask, rec.Tasks, rec.Delivery = prevActive, prevTasks, prevDelivery
 		if err := g.reg.Put(ctx, rec); err != nil {
-			g.log.Error("trigger record restore failed", "conversation", rec.Key, "taskId", taskID, "err", err)
+			g.log.Error("trigger record restore failed", "conversation", rec.Key, lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 		}
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedUnavailable, "the task could not be published")
 	}
@@ -698,10 +701,10 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// window; the task id still goes back, so the reconciler holds it.
 	rec.markTriggerRunPublished(run.Key)
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("trigger run write failed", "conversation", rec.Key, "taskId", taskID, "err", err)
+		g.log.Error("trigger run write failed", "conversation", rec.Key, lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 	}
-	g.log.Info("trigger task started", "trigger", s.Trigger.Name, "taskId", taskID, "profile", route.Profile,
-		"idempotencyKey", s.IdempotencyKey)
+	g.log.Info("trigger task started", lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID),
+		lib.LogKeyProfile, route.Profile, lib.LogKeyTier, string(tier), "idempotencyKey", s.IdempotencyKey)
 	return lib.TriggerSubmitReply{TaskID: taskID}
 }
 
@@ -781,7 +784,7 @@ func (g *Gateway) handleTriggerStatus(ctx context.Context, subject string, data 
 	// can't be read, so the reconciler asks again.
 	view, err := g.scheduledRunStatus(ctx, rec, q.TaskID)
 	if err != nil {
-		g.log.Warn("scheduled report status unreadable; the status reply omits it", "taskId", q.TaskID, "err", err)
+		g.log.Warn("scheduled report status unreadable; the status reply omits it", lib.LogKeyTask, q.TaskID, correlationAttr(run.CorrelationID), "err", err)
 	}
 	// A run the gateway stopped (ref.Canceled) writes no record (relayTerminal:
 	// its stop is its record), so there is nothing to wait for: it answers at
@@ -932,7 +935,7 @@ func (g *Gateway) handleTriggerStop(ctx context.Context, subject string, data []
 		lib.WithTo(lib.Party{Session: ref.Addressee}),
 		lib.WithAuthority(authority.Render(run.Capability)))
 	if err != nil {
-		g.log.Error("trigger stop envelope build failed", "taskId", q.TaskID, "err", err)
+		g.log.Error("trigger stop envelope build failed", lib.LogKeyTrigger, triggerName, lib.LogKeyTriggerOrigin, ref.TriggerOrigin, lib.LogKeyTask, q.TaskID, correlationAttr(correlation), "err", err)
 		return refuse(lib.TriggerRefusedInvalid, "the cancel could not be built")
 	}
 	// The stop record first: the dispatcher reads that, not the cancel, for
@@ -946,19 +949,19 @@ func (g *Gateway) handleTriggerStop(ctx context.Context, subject string, data []
 		err := g.client.PublishDispatchStop(stopCtx, ref.Addressee, ref.ID)
 		cancel()
 		if err != nil {
-			g.log.Error("trigger stop record publish failed", "taskId", q.TaskID, "profile", ref.Addressee, "err", err)
+			g.log.Error("trigger stop record publish failed", lib.LogKeyTrigger, triggerName, lib.LogKeyTriggerOrigin, ref.TriggerOrigin, lib.LogKeyTask, q.TaskID, correlationAttr(correlation), lib.LogKeyProfile, ref.Addressee, "err", err)
 			return refuse(lib.TriggerRefusedUnavailable, "the stop record could not be published")
 		}
 	}
 	if err := g.client.Publish(ctx, lib.TaskInSubject(ref.Addressee, q.TaskID), env); err != nil {
-		g.log.Error("trigger stop cancel publish failed", "taskId", q.TaskID, "err", err)
+		g.log.Error("trigger stop cancel publish failed", lib.LogKeyTrigger, triggerName, lib.LogKeyTriggerOrigin, ref.TriggerOrigin, lib.LogKeyTask, q.TaskID, correlationAttr(correlation), "err", err)
 		return refuse(lib.TriggerRefusedUnavailable, "the cancel could not be published")
 	}
 	rec.MarkCanceled(q.TaskID)
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("trigger stop record write failed", "conversation", rec.Key, "taskId", q.TaskID, "err", err)
+		g.log.Error("trigger stop record write failed", "conversation", rec.Key, lib.LogKeyTrigger, triggerName, lib.LogKeyTriggerOrigin, ref.TriggerOrigin, lib.LogKeyTask, q.TaskID, correlationAttr(correlation), "err", err)
 	}
-	g.log.Info("trigger task stopped", "conversation", rec.Key, "taskId", q.TaskID, "profile", ref.Addressee)
+	g.log.Info("trigger task stopped", "conversation", rec.Key, lib.LogKeyTrigger, triggerName, lib.LogKeyTriggerOrigin, ref.TriggerOrigin, lib.LogKeyTask, q.TaskID, correlationAttr(correlation), lib.LogKeyProfile, ref.Addressee)
 	return lib.TriggerStopReply{Result: lib.TriggerStopStopped}
 }
 
@@ -1035,7 +1038,7 @@ func (g *Gateway) mintTriggerGrant(ctx context.Context, taskID string, e capabil
 	if g.triggerMint != nil {
 		return g.triggerMint(ctx, taskID, e)
 	}
-	return capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, e)
+	return g.capMinter().Mint(ctx, taskID, e)
 }
 
 // setTriggerPending records key's mint attempt.

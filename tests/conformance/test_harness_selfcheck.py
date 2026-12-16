@@ -119,8 +119,14 @@ class TheSourcesAreReal(unittest.TestCase):
                 # The shell StatefulSet since #913. Named because it is the pod
                 # every model-authored command runs in, so a fixture that has
                 # stopped rendering it is not a fixture group C can conclude
-                # anything from.
-                self.assertIn("StatefulSet", kinds)
+                # anything from. Asserted by name: the fixtures also render the
+                # bus StatefulSet (platformagent-a2a-nats), so "some StatefulSet"
+                # would still hold without the shell.
+                statefulsets = {
+                    d.get("metadata", {}).get("name")
+                    for d in h.objects_of_kind(documents, "StatefulSet")
+                }
+                self.assertIn("platformagent-shell", statefulsets)
 
 
 class TheExpectedFailuresAreDeclared(unittest.TestCase):

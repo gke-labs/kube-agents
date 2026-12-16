@@ -307,7 +307,7 @@ operator as `A2A_NATS_HOP_IMAGES`, comma-separated `version=image` pairs, each
 image rendered like the four above but under the mirror as
 `<prefix>/<name>:<tag>`, the copy `make mirror-images` writes. An unset or empty
 list takes the chart's pins (`kube-agents.a2aBusHopImageDefaults`), which
-`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin.
+`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list that leaves out or adds a version, or whose tag says another, isn't used, and the operator's own hops are: an `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
 
 ### LiteLLM gateway
 
@@ -1694,7 +1694,11 @@ create or update that sets, changes or removes a `Tier`'s `spec.permissions`,
 or a delete of a tier that has them, unless the requester may `escalate`
 clusterroles. A delete in a namespace that is being deleted isn't checked, so
 the namespace controller can empty it. The limits on the rules themselves are in
-the `Tier` CRD and hold without it.
+the `Tier` CRD and hold without it. With the preview
+`platformAgent.security.tierIdentity: Enabled`, the chart's own `read` and
+`unattended` tiers carry read rules, so whatever applies the chart needs
+`escalate` on clusterroles to install, roll back or uninstall it, or to upgrade
+it with changed rules.
 
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
@@ -1704,7 +1708,9 @@ ServiceAccount to its own annotations and `spec.integration.forges`,
 makes. Inside `forges`, the console may not move an existing forge's credential to
 another host or change the account it acts as, add a forge with a credential, add a GitHub forge at a new host, or
 change the install's GitHub host. While the `PlatformAgent` has a forge the operator
-refuses, the console may not add, remove or reorder forges until an administrator fixes it.
+refuses, the console may not add, remove or reorder forges until an administrator fixes it. The same
+holds while two forges of providers other than GitHub declare one host, and there the console
+may not change the repositories on those two either.
 
 The templates check `.Capabilities.KubeVersion` as well as this value, so on a
 cluster below Kubernetes 1.30 — where the policy API is not yet `v1` — it
@@ -1971,8 +1977,8 @@ generic cluster agent: one profile for every cluster in scope, with the
 target named per task by the `project`, `cluster` and `location` parameters.
 Its persona is the `persona-cluster` image, built from `agents/cluster/persona`,
 and its harness is `a2a-worker`. `profiles.cluster.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
-control its spec. The parameters are fixed, in the persona's order, because
-the design has the worker refuse a task when they differ from the persona's.
+control its spec. The parameters are fixed to the persona's own, in its order.
+Nothing compares the two lists at run time, so the chart holds them equal.
 Enabled, it gets its ServiceAccounts, bus identity and agent card, and the
 profile dispatcher, on by default, runs its warm worker pool and its
 unattended Jobs. A cluster that needs its own
@@ -2000,13 +2006,16 @@ which must list `unattended` for a scheduled run's children.
 `profiles.helpers.enabled` (default `false`) renders `AgentProfile/helpers`, which
 runs the install's deterministic helper scripts as script-run tasks: each task
 runs one script from the profile's `spec.scripts` allowlist, with no model turn.
-It ships with an empty allowlist, so it has nothing to run yet; each helper adds
-its script with the schedule that runs it. Its persona is the `persona-helpers`
+Its allowlist is the chart's, not a value: each entry is a ported Hermes job's
+script, which a built-in schedule runs. The first is `feedback-prompt`, run by
+the `feedback-prompt-canary` built-in at 13:00 UTC daily, a shadow run of the
+feedback request that records its decision in the report store and posts
+nothing. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
-`management_project`, `min_age_minutes` and leeway-watch's thresholds), all
-optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+`management_project`, `min_age_minutes`, leeway-watch's thresholds, and
+feedback-prompt's `installed_at`, `enabled` and `delay`), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
 prompt task on it (a chat turn, a model child, a schedule's prompt run).
@@ -2072,9 +2081,8 @@ profiles:
 repository is refused), and is used as written: `global.imageRegistry` does not rewrite it, since a mirror
 holds the chart's images and not yours. `harness.image` is the chart's worker,
 as `{repository, tag}`, and follows the mirror and the chart's tag.
-`parameters` repeats the list the persona image declares, in its order. The
-design has the worker refuse a task when the profile's list and the persona's
-differ; nothing checks a custom profile's list for you.
+`parameters` repeats the list the persona image declares, in its order.
+Nothing compares the profile's list with the persona's, so keep them the same.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
 `tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `platform` or `session`. An entry takes no

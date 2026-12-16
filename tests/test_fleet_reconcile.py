@@ -35,6 +35,8 @@ import unittest
 import urllib.error
 from unittest import mock
 
+from tests.testing import termination_handlers
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _MODULE_PATH = _REPO_ROOT / "hack" / "fleet_reconcile.py"
 
@@ -151,7 +153,8 @@ def setUpModule():
     # boskos_pool holds every lease a second before releasing it (its cache
     # lag); the reconcile's holds last minutes, so nothing here depends on it.
     # The applied.json marker goes through gcloud, which the suite never runs.
-    global _real_pool_pause, _real_gcloud
+    global _real_pool_pause, _real_gcloud, _TERMINATION_HANDLERS
+    _TERMINATION_HANDLERS = termination_handlers.install()
     _real_pool_pause = boskos_pool.pause
     boskos_pool.pause = lambda seconds: None
     _real_gcloud = reconcile.gcloud_runner
@@ -159,8 +162,11 @@ def setUpModule():
 
 
 def tearDownModule():
-    boskos_pool.pause = _real_pool_pause
-    reconcile.gcloud_runner = _real_gcloud
+    try:
+        boskos_pool.pause = _real_pool_pause
+        reconcile.gcloud_runner = _real_gcloud
+    finally:
+        _TERMINATION_HANDLERS.uninstall()
 
 
 class _Boskos:
@@ -1060,12 +1066,20 @@ class TofuRunnerTest(unittest.TestCase):
     """The real runner: the ceiling interrupts tofu rather than leaving it, and a tofu that ignores the interrupt is killed."""
 
     def test_the_ceiling_interrupts_the_child_and_raises(self):
-        # The child installs the default handler itself, so the test does
-        # not depend on the disposition it inherited from the runner.
-        script = "import signal, time; signal.signal(signal.SIGINT, signal.default_int_handler); time.sleep(30)"
+        # A child that inherits SIGINT ignored drops an interrupt that lands
+        # before it installs a handler of its own, so a child slower to start
+        # than the ceiling would sleep on (#9644). A test process started in
+        # the background by a non-interactive shell has it ignored. Exec
+        # resets a caught signal to its default, so a handler here gives the
+        # child the default disposition from its first instruction.
+        script = "import time; time.sleep(30)"
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
         started = time.monotonic()
-        with self.assertRaises(subprocess.TimeoutExpired):
-            reconcile.tofu_runner([sys.executable, "-c", script], timeout=1.0)
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                reconcile.tofu_runner([sys.executable, "-c", script], timeout=1.0)
+        finally:
+            signal.signal(signal.SIGINT, previous)
         self.assertLess(time.monotonic() - started, 6)
 
     def test_a_child_that_ignores_the_interrupt_is_killed_after_the_grace(self):

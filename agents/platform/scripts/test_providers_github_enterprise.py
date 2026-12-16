@@ -258,17 +258,26 @@ class VerbsAgainstTheMockTest(MockGitHubEnterpriseCase):
         dotcom = providers.Registry({"forges": [{"provider": "github", "host": "github.com"}]}).forges[0]
         broker = self.broker()
         forge = broker.registry.forges[0]
+        cases = []
         for fixture_file in sorted(FIXTURES.glob("*.json")):
-            verb = fixture_file.stem
             fixture = json.loads(fixture_file.read_text())
+            if fixture_file.stem == providers.BATCH_VERB:
+                # One recording a shape, each answered by the per-repository call.
+                cases += [
+                    (f"{fixture_file.stem} {shape}", "batch_rows", {"payload": part["query"], "responses": part["responses"]})
+                    for shape, part in sorted(fixture.items())
+                ]
+            else:
+                cases.append((fixture_file.stem, fixture_file.stem.replace("-", "_"), fixture))
+        for verb, call, fixture in cases:
             with self.subTest(verb=verb):
                 recorded = Recorded(fixture["responses"])
-                expected = getattr(dotcom, verb.replace("-", "_"))(recorded, "acme/infra", dict(fixture["payload"]))
+                expected = getattr(dotcom, call)(recorded, "acme/infra", dict(fixture["payload"]))
                 self.mock.requests.clear()
                 self.mock.answers = [r for r in fixture["responses"]]
                 binding = broker._bind({"repository": REPO_URL})
                 self.assertIs(forge, binding.forge)
-                answer = getattr(forge, verb.replace("-", "_"))(binding.api, binding.repo, dict(fixture["payload"]))
+                answer = getattr(forge, call)(binding.api, binding.repo, dict(fixture["payload"]))
                 self.assertEqual(expected, answer)
                 self.assertEqual(len(recorded.calls), len(self.mock.requests))
                 for (method, path, params, body, raw), seen in zip(recorded.calls, self.mock.requests):
@@ -478,6 +487,12 @@ class WriteMintTest(unittest.TestCase):
     """The executor's in-memory write mint: managed only, cached per repository."""
 
     def setUp(self):
+        # Every mint names its repository as an entry registers it
+        # (credential_proxy.minter_repository_name); nothing is registered here, so
+        # each is named as it came.
+        registered = mock.patch("gitops_workspace.registered_github_names", return_value={})
+        registered.start()
+        self.addCleanup(registered.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.executor = credential_proxy.CommandExecutor(
@@ -510,6 +525,16 @@ class WriteMintTest(unittest.TestCase):
         self.assertEqual(TOKEN, self.executor.mint_write_credential("github", "acme/infra"))
         self.assertEqual(TOKEN, self.executor.mint_write_credential("github", "acme/infra"))
         self.assertEqual([[credential_proxy.FORGE_WRITE_MINT_FLAG, credential_proxy.FORGE_HOST_FLAG, HOST, "acme/infra"]],
+                         self.runs)
+        self.assertEqual({("github", HOST, "acme/infra")}, set(self.executor._write_tokens))
+
+    def test_the_mint_names_the_repository_as_registered(self):
+        # The helper is handed the name as registered, and the token is cached
+        # under the repository's key.
+        registered = {f"github:{HOST}/acme/infra": "Acme/Infra"}
+        with mock.patch("gitops_workspace.registered_github_names", return_value=registered):
+            self.assertEqual(TOKEN, self.executor.mint_write_credential("github", "ACME/infra"))
+        self.assertEqual([[credential_proxy.FORGE_WRITE_MINT_FLAG, credential_proxy.FORGE_HOST_FLAG, HOST, "Acme/Infra"]],
                          self.runs)
         self.assertEqual({("github", HOST, "acme/infra")}, set(self.executor._write_tokens))
 
