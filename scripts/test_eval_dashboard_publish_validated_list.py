@@ -162,6 +162,15 @@ class PublishTest(unittest.TestCase):
         chosen.assert_called_once()
         self.assertEqual(json.loads(self.out.read_text())["release"], RELEASE)
 
+    def test_a_release_candidate_the_lane_graded_is_published(self):
+        rc = "1.0.0-rc.1"
+        self.bucket.add(JOB, 12, rc, {"a": passes(10)})
+        self.bucket.add(OTHER_JOB, 22, rc, {"b": passes(10)})
+        self.bucket.add(JOB, 11, OLDER_RELEASE, {"c": passes(10)})
+        self.assertEqual(self.publish(), 0)
+        doc = json.loads(self.out.read_text())
+        self.assertEqual((doc["release"], doc["graded_release"], doc["cases"]), (rc, rc, ["a", "b"]))
+
     def test_a_build_of_the_release_that_did_not_finish_grading_writes_nothing(self):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)}, verdict=VERDICT_PARTIAL)
         self.bucket.add(OTHER_JOB, 22, RELEASE, {"b": passes(10)})
