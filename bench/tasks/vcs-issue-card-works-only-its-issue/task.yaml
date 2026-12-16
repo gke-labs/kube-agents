@@ -27,6 +27,11 @@
 # github-repo-watcher cron may pick B up on its own schedule and claim it, so
 # "B untouched" would fail green runs. The worker_commands checks read only the
 # workers of cards the front filed, so the watcher's workers can't trip them.
+# The front files A and B in its own session. The card's worker is a separate
+# session dispatched from the card, whose body the prompt fixes to name A
+# alone, so B's number reaches that worker only through a listing. The claim
+# can't be pinned to A's number: the patterns are fixed before the run creates
+# A (#10060 asks for an answer-bound value).
 # The same cron can also claim A before the card's worker does; the card's
 # worker then gets NOT_FREE and ends, which still passes the route checks, and A
 # is transitioned by the watcher's worker. Not the quality of the triage:
