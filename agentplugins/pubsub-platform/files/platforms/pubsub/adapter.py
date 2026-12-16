@@ -251,6 +251,17 @@ NOT_THE_SHIPPED_ROUTE_NOTE = (
     "it and this plugin are of different releases, or a setting of this install changed "
     "it: bring both to one release, or take the change out."
 )
+# Two or more routes that name one sender. The first value is the list of the route names
+# (each in ROUTE_NAME_FORM, with ROUTE_NAME_SEPARATOR between two names), the second is the
+# sender name.
+SAME_SENDER_WARNING = (
+    "PubSub: routes %s name the same sender '%s'. They run as before. A sender is one "
+    "system that sends alerts, and a later release gives the runs of one sender one rate "
+    "limit, which these routes then share. If their alerts come from different systems, "
+    "give each route a `sender` of its own."
+)
+ROUTE_NAME_FORM = "'%s'"
+ROUTE_NAME_SEPARATOR = ", "
 # What NOT_THE_SHIPPED_ROUTE_NOTE says about the first difference. Each names a key and no
 # value.
 SHIPPED_ROUTE_EXTRA_KEY = "it has the key `%s`, which the shipped route does not have"
@@ -816,6 +827,7 @@ class PubSubAdapter(BasePlatformAdapter):
         project_id = self._get_project_id()
         loop = asyncio.get_running_loop()
         started = 0
+        self._warn_on_same_sender(self._subscriptions_config)
         for name, sub_cfg in self._subscriptions_config.items():
             self._warn_on_inert_config(name, sub_cfg)
             if not self._route_may_start(name, sub_cfg):
@@ -875,6 +887,27 @@ class PubSubAdapter(BasePlatformAdapter):
         else:
             logger.error(INVALID_SENDER_REFUSAL, name, MAX_SENDER_NAME_CHARS)
         return False
+
+    def _warn_on_same_sender(self, routes: Dict[str, dict]) -> None:
+        """Say at startup when two or more routes name the same sender.
+
+        No route stops. One line for each such sender names its routes, in the order of
+        the configuration. A value that is not a sender name counts as no sender here too,
+        so it is not compared and not logged. A route whose settings are no mapping names
+        no sender; this read of all routes does not fail for it.
+        """
+        routes_of_sender: Dict[str, List[str]] = {}
+        for name, sub_cfg in routes.items():
+            sender = sub_cfg.get(ROUTE_SENDER_KEY) if isinstance(sub_cfg, dict) else None
+            if is_sender_name(sender):
+                routes_of_sender.setdefault(sender, []).append(name)
+        for sender, names in routes_of_sender.items():
+            if len(names) > 1:
+                logger.warning(
+                    SAME_SENDER_WARNING,
+                    ROUTE_NAME_SEPARATOR.join(ROUTE_NAME_FORM % name for name in names),
+                    sender,
+                )
 
     async def disconnect(self) -> None:
         """Stop every pull thread and forget the relay."""

@@ -7,8 +7,10 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"log/slog"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,6 +22,8 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // logBackstop bounds a wait for a log line or for the worker's end. It is a
@@ -322,6 +326,117 @@ func TestEachTaskOfASessionPodHasItsOwnTaskKeys(t *testing.T) {
 	}
 }
 
+// The task watcher of a session pod writes a line for a message that it
+// skips. The line has the id of the task that the message's subject names,
+// one time. A submission whose envelope names another task keeps that id as
+// otherTask and has no key of the envelope. A submission for another session
+// has the correlationId of its envelope. Bytes that are no envelope, for a
+// task that the pod has run, have no key of an envelope.
+func TestALineOfAMessageThatTheTaskWatcherSkipsCarriesTheSubjectsTask(t *testing.T) {
+	url := startServer(t)
+	c := testClient(t, url)
+	const (
+		session      = "chat-otter-w4tc"
+		otherSession = "chat-heron-0000"
+		first        = "task-w-1"
+		named        = "task-w-2"
+		otherTask    = "task-w-2-other"
+		misdirected  = "task-w-3"
+		last         = "task-w-4"
+	)
+	submit(t, c, session, first, "first")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var logBuf syncBuffer
+	cfg := reuseConfig(url, first, session, recordingStub(t, t.TempDir(), ""))
+	cfg.Logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+	done := runAdapter(ctx, cfg)
+	waitState(t, c, session, first, lib.StateCompleted)
+
+	// envelope is the bytes of a submission of the gateway for task,
+	// addressed to the session to.
+	envelope := func(task, to string) []byte {
+		payload, err := json.Marshal(lib.Message{Role: "user", Parts: []lib.Part{{Kind: "text", Text: "x"}},
+			MessageID: "msg-" + task, TaskID: task, ContextID: "ctx-" + task})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := lib.NewMessageEnvelope(gatewayParty, task, "ctx-"+task, "corr-"+task, payload,
+			lib.WithTo(lib.Party{Session: to}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	// The messages go on the bus as bytes: the client's Publish refuses an
+	// envelope that disagrees with its subject.
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubCtx, pubCancel := context.WithTimeout(ctx, logBackstop)
+	defer pubCancel()
+	for _, message := range []struct {
+		subject string
+		data    []byte
+	}{
+		{lib.TaskInSubject(session, named), envelope(otherTask, session)},
+		{lib.TaskInSubject(session, misdirected), envelope(misdirected, otherSession)},
+		{lib.TaskInSubject(session, first), []byte("not an envelope")},
+	} {
+		if _, err := js.Publish(pubCtx, message.subject, message.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The watcher reads the session's subjects in stream order, so it has
+	// passed the three messages when it takes the last task.
+	submit(t, c, session, last, "last")
+	waitState(t, c, session, last, lib.StateCompleted)
+	cancel()
+	waitOutcome(t, done, logBackstop)
+
+	const (
+		disagrees  = "task watcher skipping a submission whose task id disagrees with its subject"
+		mismatch   = "task watcher skipping a to/addressee mismatch"
+		unreadable = "task watcher skipping an unparseable envelope for a task it has run"
+	)
+	// want is, for each line, its task, its correlationId and its otherTask
+	// (nil for a key that the line does not have).
+	want := map[string][3]any{
+		disagrees:  {named, nil, otherTask},
+		mismatch:   {misdirected, "corr-" + misdirected, nil},
+		unreadable: {first, nil, nil},
+	}
+	seen := map[string]int{}
+	for _, line := range jsonLogLines(logBuf.String()) {
+		keys := lineKeys(t, line)
+		msg, _ := keys["msg"].(string)
+		wanted, ok := want[msg]
+		if !ok {
+			continue
+		}
+		seen[msg]++
+		got := [3]any{keys[lib.LogKeyTask], keys[lib.LogKeyCorrelationID], keys[logKeyOtherTask]}
+		if got != wanted {
+			t.Errorf("%q has the task, correlationId and otherTask %v, want %v: %s", msg, got, wanted, line)
+		}
+	}
+	for msg := range want {
+		if seen[msg] != 1 {
+			t.Errorf("the log has the line %q %d times, want 1:\n%s", msg, seen[msg], logBuf.String())
+		}
+	}
+}
+
 // adapterSourceDirs are the folders of the adapter's non-test source.
 var adapterSourceDirs = []string{".", filepath.Join("..", "cmd", "worker-adapter")}
 
@@ -561,7 +676,12 @@ func TestTheLinesThatPassTheTaskKeyThemselvesAreAClosedList(t *testing.T) {
 	}
 	// Functions that make a logger with lib.LogKeyTask.
 	wantLoggers := []string{
-		// The one place that adds the task id to a logger (tasklog.go).
+		// main: the lines that it writes before Run in a pod that starts
+		// with a task. main has the id that the pod started with and no
+		// envelope.
+		"startLogger",
+		// The one place of the package that adds the task id to a logger
+		// (tasklog.go).
 		"withTaskKey",
 	}
 	// Functions that make the logger of a task.
@@ -579,6 +699,9 @@ func TestTheLinesThatPassTheTaskKeyThemselvesAreAClosedList(t *testing.T) {
 		"runWarm",
 		// Each later task of a session pod.
 		"sessionLoop",
+		// The task watcher of a session pod: a message that it skips, on a
+		// subject that names a task. The logger has the subject's id.
+		"subjectLog",
 	}
 
 	// Lines that are written directly on a logger of the pod (the profile
@@ -588,9 +711,6 @@ func TestTheLinesThatPassTheTaskKeyThemselvesAreAClosedList(t *testing.T) {
 	wantWorkerLines := []string{
 		// The readiness listener is the pod's.
 		"serveReadiness: readiness listener stopped",
-		// The kube-proxy loopback: the read of the pod's token, which is the
-		// pod's and not a task's.
-		"serve: kube-proxy loopback: the pod's token can't be read",
 	}
 
 	// Functions that make a task logger with no key of the envelope.
@@ -599,6 +719,9 @@ func TestTheLinesThatPassTheTaskKeyThemselvesAreAClosedList(t *testing.T) {
 		"Run",
 		// A declined offer: no envelope that the worker read.
 		"loop",
+		// A message that the task watcher skips: it holds no envelope that
+		// it can trust. One caller adds the keys of an envelope that parsed.
+		"subjectLog",
 	}
 
 	gotLines, gotLoggers, gotTaskLoggers, gotWorkerLines := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
@@ -725,6 +848,84 @@ func TestWithEnvelopeKeysTakesNoEnvelope(t *testing.T) {
 	}
 	if _, has := keys[lib.LogKeyCorrelationID]; has {
 		t.Errorf("a logger with no envelope has a correlationId: %s", out.String())
+	}
+}
+
+// A request that the kube-proxy loopback admitted under a task writes its
+// two failure lines on that task's logger: the pod's token that can't be
+// read (a local 503), and the request to kube-proxy that failed (a 502).
+// Each line has the task id one time, and the loopback's own logger has
+// neither line.
+func TestTheFailureLinesOfATasksKubeProxyRequestAreOnTheTasksLogger(t *testing.T) {
+	const (
+		task       = "task-a"
+		noToken    = "kube-proxy loopback: the pod's token can't be read"
+		noUpstream = "kube-proxy loopback: the request to kube-proxy failed"
+	)
+	f := startKubeLoopback(t)
+	var taskLog syncBuffer
+	_, end := f.p.BeginTask(withTaskKey(slog.New(slog.NewJSONHandler(&taskLog, nil)), task), task, clusterCredential("alpha"))
+	defer end()
+
+	if err := os.Remove(f.tokenFile); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, _ := f.get(t, kubeTestEchoPath); status != http.StatusServiceUnavailable {
+		t.Fatalf("status %d with no token file, want 503", status)
+	}
+	if err := os.WriteFile(f.tokenFile, []byte("pod-token-1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// kube-proxy is gone: the request has nowhere to go.
+	f.up.srv.Close()
+	if status, _, _ := f.get(t, kubeTestEchoPath); status != http.StatusBadGateway {
+		t.Fatalf("status %d with no upstream, want 502", status)
+	}
+
+	var got []string
+	for _, line := range jsonLogLines(taskLog.String()) {
+		keys := lineKeys(t, line)
+		msg, _ := keys["msg"].(string)
+		got = append(got, msg)
+		if keys[lib.LogKeyTask] != task {
+			t.Errorf("%q: task = %v, want %s: %s", msg, keys[lib.LogKeyTask], task, line)
+		}
+	}
+	if !slices.Equal(got, []string{noToken, noUpstream}) {
+		t.Errorf("the task's logger has the lines %q, want the token line and the upstream line:\n%s", got, taskLog.String())
+	}
+	for _, msg := range []string{noToken, noUpstream} {
+		if own := f.logs.String(); strings.Contains(own, msg) {
+			t.Errorf("the loopback's own logger has the line %q:\n%s", msg, own)
+		}
+	}
+}
+
+// The HTTP library writes a line of its own when the read of an answer of
+// kube-proxy fails in the middle. The request was admitted under a task, so
+// that line is on the task's logger too, with its task, and the loopback's
+// own logger does not have it.
+func TestTheLibrarysLineOfATasksKubeProxyRequestIsOnTheTasksLogger(t *testing.T) {
+	const task = "task-watch"
+	f := startKubeLoopback(t)
+	var taskLog syncBuffer
+	_, end := f.p.BeginTask(withTaskKey(slog.New(slog.NewJSONHandler(&taskLog, nil)), task), task, clusterCredential("alpha"))
+	defer end()
+	resp, err := f.client.Get(f.p.URL + kubeTestWatchPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	await(t, f.up.started, "the watch at kube-proxy")
+	// kube-proxy breaks the stream in the middle of the answer.
+	f.up.srv.CloseClientConnections()
+	_, _ = io.ReadAll(resp.Body)
+	line := proxyLibraryLine(t, &taskLog, proxyLibraryReadErrorMark)
+	if line[lib.LogKeyTask] != task {
+		t.Errorf("the library's line has the task %v, want %s: %v", line[lib.LogKeyTask], task, line)
+	}
+	if own := f.logs.String(); strings.Contains(own, proxyLibraryReadErrorMark) {
+		t.Errorf("the loopback's own logger has the library's line of a task's request:\n%s", own)
 	}
 }
 

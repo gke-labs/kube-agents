@@ -157,17 +157,27 @@ line, and `post` is the id of a rated post of the agent, which is no task.
 Not each line carries the `correlationId`. The places in the code that write `task` and no
 `correlationId` are a closed list, by part and by reason. The counts are of `main` at `adbfd8cfc`:
 
-- The adapter, 6 lines and the lines of 2 functions. One line is a confirm that the worker does
+- The adapter, 6 lines and the lines of 4 functions. One line is a confirm that the worker does
   not wait for; it is on the pod's logger, with the id of the confirm. 4 lines of a session pod's
   loop name the task that ended, and the loop has the pod's logger. One line is the failed run of
-  a pod in `main`, which has the pod's logger and the id that the pod started with. The 2
-  functions write on a logger with the task id and no key of an envelope: `loop`, for an offer
-  that the worker declines, and `Run`, for a one-task pod and the first task of a session pod,
-  before the fetch of the envelope.
-- The dispatcher, 11 lines outside a submission, where it has a subject, a payload or a lease key
-  and no envelope: an accept that no live offer waits on, a renewal for a task that is not
-  confirmed to this pod, 4 lines of the lease sweep, and the 5 lines of a renewal for a task that
-  this process does not hold. Each carries the task id, the profile and the tier.
+  a pod in `main`, which has the pod's logger and the id that the pod started with. The 4
+  functions make a logger with the task id and no key of an envelope: `loop`, for an offer that
+  the worker declines; `Run`, for a one-task pod and the first task of a session pod, before the
+  fetch of the envelope; `subjectLog`, for a message that the task watcher of a session pod
+  skips, with the id of the task that the subject names (the line of a submission for another
+  session adds the keys of its envelope); and `startLogger`, for a pod that starts with a task:
+  the lines that `main` writes before `Run`. The count of this part is of `main` at `581568654`
+  and the change that added `subjectLog` and `startLogger`.
+- The dispatcher, 13 lines outside a submission, where it has a subject, a payload, a lease key
+  or a holding, and no envelope: an accept that no live offer waits on, a renewal for a task that
+  is not confirmed to this pod, 4 lines of the lease sweep, the 5 lines of a renewal for a task
+  that this process does not hold, and the 2 lines of a read of the stop stream for a task that
+  this process holds. Each carries the task id, the profile and the tier. The 2 lines of the stop
+  read also carry the `correlationId` that the holding keeps; a new holding has none for the
+  moment between its reservation and the write of its id, and a read in that moment gives lines
+  with none. That read is one for a profile and a task id, and its lines carry the tier of one
+  holding of that id. The count of this part is of `main` at `581568654` and the change that
+  added the 2 lines of the stop read.
 - The gateway, 28 lines. On 5 lines the read or the lookup of the conversation's record failed, or
   the record is retired. 3 lines of the relay hold one inbound event and no record; the
   correlation id of an inbound envelope is the sender's word and is never logged as the task's.
@@ -182,6 +192,18 @@ Not each line carries the `correlationId`. The places in the code that write `ta
 
 The source test of each part (`taskkeys_test.go` in `a2a/worker-adapter`, `a2a/dispatch` and
 `a2a/gateway`) holds these lines as closed lists, and it is the home of the single lines.
+
+A line of the adapter for a dispatch message that it cannot decode or refuses as malformed, and a
+line of the dispatcher for a delivery off a non-submission subject, or for an accept, a renewal or
+a stop record that it cannot parse, is not for a task and has no `task`. The adapter's model
+gateway proxy lives as
+long as the pod. It writes the lines of a model call (the call, a call that failed, an answer
+that sent nothing for too long, and the line of its HTTP library for a read of the answer that
+failed) on the logger of the task that runs when the call starts, in each kind of pod: a pod of
+one task, a session pod with reuse, a warm pod and a profile worker. So these lines carry `task`
+and the `correlationId`, also when the call ends after its task. A model call that starts while
+no task runs is not for a task and has no `task`. The proxy's stop line and the lines of its HTTP
+server, which holds no call of a task, are lines of the pod and have no `task`.
 
 The write-permit design ([`unattended-write-permit.md`](unattended-write-permit.md)) has a row for
 the broker's line of an admitted unattended write. That line and the record of this document must
@@ -294,12 +316,19 @@ worker exports a span.
 
 - The gateway's span, `a2a.gateway.submit`, is its publish of a profile task's submission. It writes
   its W3C trace context into the envelope's `traceparent`.
-- The dispatcher's span, `a2a.dispatch.delivery`, is the first delivery of that submission, from the
-  take to the offer, the hold, or a queued or refused answer. It continues the gateway's trace. A
-  queued submission comes back every retry delay; a later delivery records a span only when it ends
-  the task. Any end the dispatcher writes before a worker holds the task is on a delivery span.
+- The dispatcher's span, `a2a.dispatch.delivery`, is the first delivery of that submission. It
+  continues the gateway's trace and ends when that delivery's handling returns: at a queued or
+  refused answer, or, when it hands the task off or adopts it, once the task settles or the
+  dispatcher stops. A queued submission comes back every retry delay; a later delivery records a span
+  only when it ends the task. Any end the dispatcher writes before a worker holds the task is on a
+  delivery span.
 - The dispatcher's span `a2a.dispatch.task` is a held task's run, from its worker's confirm (or
-  first renewal) to its end, under the delivery that handed it off.
+  first renewal) to its end, recorded when it settles. Its parent is the span of the delivery that
+  handed the task off or adopted it, when that delivery recorded one: the first delivery's span. A
+  later delivery records no span when it hands off or adopts, so the task span is then under the
+  gateway's `a2a.gateway.submit` span, or, when the envelope has no `traceparent` (for example, one
+  from an older gateway), a root trace of its own. The `task` key joins such a span to the task's
+  others.
 
 Each span carries task keys of "The task keys" under one name each: `task` (the task id), `profile`
 and `tier`, beside the submission kind (`kind`); a span that ends a task also carries its end (`end`,
@@ -308,8 +337,9 @@ submit span and the dispatcher's task span for a task whose grant binds a trigge
 run binds none and carries neither, and a delivery span never does, since admission reads the
 trigger after it starts. The task span also carries `jti`, the id of the credential-proxy credential
 its worker was confirmed with, when the worker got one. A task adopted after a dispatcher restart
-has a task span with neither `jti` nor trigger. No span carries the `correlationId`: the task
-credential has none.
+has a task span with neither `jti` nor trigger. No span carries the `correlationId`, though the
+gateway and the dispatcher hold it: the broker's record, built from the task credential, has none,
+so the task id is what joins a span to it.
 
 The egress rule is a rule of the gateway's egress policy, `<name>-a2a-gateway-egress`: TCP 4318 to
 the pods of the collector's namespace, the namespace the operator reads from the endpoint's host

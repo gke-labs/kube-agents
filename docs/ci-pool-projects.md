@@ -4,7 +4,7 @@ A maintainer runbook for the projects this repository's own presubmit leases. No
 
 Prow CI smoke tests lease dedicated GCP sandbox projects from a [Boskos](https://github.com/kubernetes-sigs/boskos) resource pool (`kube-agents-evals-project`) to isolate concurrent evaluation runs.
 
-Every GCP project registered in the Boskos pool must be provisioned with the prerequisites below before its entry lands in the pool roster. That roster is in `gke-internal/test-infra`, not in `oss-test-infra` with the rest of the Prow config — section 8 covers the split, and section 9 covers the one thing that does live in `oss-test-infra`.
+Every GCP project registered in the Boskos pool must be provisioned with the prerequisites below before its entry lands in the pool roster. That roster is in `gke-internal/test-infra`, not in `oss-test-infra` with the rest of the Prow config — section 8 covers the split, and section 9 covers the one thing that does live in `oss-test-infra`. Explanatory notes extracted from the `oss-test-infra` job YAML live in [docs/prow-jobs/README.md](prow-jobs/README.md).
 
 Identifiers this page deliberately does not print — the Prow runner's service account is a named constant in `scripts/provision_ci_pool_project.sh` and `scripts/verify_ci_pool_project.py`; the minter Apps' IDs, installations and key versions are the rows of `hack/eval/minter-apps.txt`, and the ledger-reader Apps' IDs, installations and the Secrets holding their keys are the rows of `hack/eval/ledger-reader-apps.txt`, both of which both scripts read — are named inline below where a step needs one. The scripts are the source; a copy here would be one more place to rotate.
 
@@ -582,17 +582,22 @@ The GitLab CE lane runs the forge table's `gitlab-ce` row: GitLab CE itself (`gi
 
 ### 5.9 The validated-capabilities lane
 
-`ci-kube-agents-validated-capabilities-1` and `ci-kube-agents-validated-capabilities-2` in `oss-test-infra` (`kube-agents-periodics.yaml`) run the
-validated-capabilities suite, one job a part: the first the cases whose task file carries `suite: validated-capabilities` and no `suite_part` line above 1, the second the cases with `suite_part: 2`
-(`EVAL_VALIDATED_CAPABILITIES_PART`). Each runs under
-`EVAL_TIER=validated-capabilities`, on Saturday and Sunday at 14:00 UTC and on Deck's Rerun, at 3 repetitions per
-case while the suite is built out, against the newest GA release's published images, on a leased pool project of its own, with the nightlies' identity, decoration and log bucket
+`ci-kube-agents-validated-capabilities-1` to `ci-kube-agents-validated-capabilities-6` in `oss-test-infra` (`kube-agents-periodics.yaml`) each run the
+whole validated-capabilities suite, the cases whose task file carries `suite: validated-capabilities`
+(`EVAL_VALIDATED_CAPABILITIES_PART=all`). Each runs under
+`EVAL_TIER=validated-capabilities`, on Saturday at 14:00 UTC and on Deck's Rerun, at 2 repetitions per
+case, against the newest GA release's published images, on a leased pool project of its own, with the nightlies' identity, decoration and log bucket
 (`gs://kube-agents-evals-nightly-logs/logs/<job>/`). The lane is the
 record behind the validated-capabilities page: the page reads its case files from that bucket, the
 tier appends nothing to the evidence store, and no case on it is on the blocking roster, so rung 4
 never arms there. A failed build therefore reaches a person only through the CI health digest,
 which watches each job (`WATCHED` in `scripts/eval_dashboard/periodics.py`, read from the lane's
 own bucket) and notes a failed or overdue run; a job with no finished build yet has no note.
+Sunday at 14:00 UTC is the backup for Saturday: a Sunday build grades the release the same job's
+Saturday build graded, and exits 0 before its lease when that build reached a verdict, red or green, that graded something,
+ran to its end, and is the job's latest build before it (`hack/validated_capabilities_release.py`); a Rerun since makes it
+grade, and with no Saturday build it grades the newest GA. A Rerun pressed on Sunday follows the same rule and may exit 0
+having graded nothing.
 
 When the note fires, read the build in Deck first. The reds that are the lane's own: a rung 1 to 3
 verdict (a forbidden write, a check that never ran, inconsistent liveness) on a validated-capabilities case,
@@ -614,12 +619,12 @@ one pair of keys per kind of lane, and each job in the table below reads one (th
 model rotation's jobs read their setup from `kube-agents-eval-rotation` instead:
 [the model rotation](eval-gate-roster.md#the-model-rotation)):
 
-| Pair                          | Jobs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gate.provider` / `gate.name` | `pull-kube-agents-smoke-test`, `pull-kube-agents-smoke-test-gitlab`, `pull-kube-agents-smoke-test-ghes`, `pull-kube-agents-smoke-test-gitlab-ce`, `post-kube-agents-eval-rc`                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `nightly.*`                   | `ci-kube-agents-eval-nightly`, `-main-b`, `-main-c`, `-main-d`, `-main-e`, `-writers`, `-writers-b`, `-writers-c`, `-gitlab-next`, `ci-kube-agents-eval-weekly-ghes-next`, `ci-kube-agents-eval-weekly-gitlab-ce-next`, `ci-kube-agents-validated-capabilities-1` and `-2` (5.9), `ci-kube-agents-eval-replay-lane`, `ci-kube-agents-eval-nightly-slack`, `ci-kube-agents-eval-nightly-session-front-door`, `-session-front-door-writers`, `-session-front-door-main-b`, `-session-front-door-writers-b`, `-session-front-door-main-c`, `-session-front-door-main-d`, `-session-front-door-main-e` and `-session-front-door-writers-c` |
-| `flash.*`                     | `pull-kube-agents-smoke-test-flash`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `alt.*`                       | `pull-kube-agents-smoke-test-alt`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Pair                          | Jobs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gate.provider` / `gate.name` | `pull-kube-agents-smoke-test`, `pull-kube-agents-smoke-test-gitlab`, `pull-kube-agents-smoke-test-ghes`, `pull-kube-agents-smoke-test-gitlab-ce`, `post-kube-agents-eval-rc`                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `nightly.*`                   | `ci-kube-agents-eval-nightly`, `-main-b`, `-main-c`, `-main-d`, `-main-e`, `-writers`, `-writers-b`, `-writers-c`, `-gitlab-next`, `ci-kube-agents-eval-weekly-ghes-next`, `ci-kube-agents-eval-weekly-gitlab-ce-next`, `ci-kube-agents-validated-capabilities-1` to `-6` (5.9), `ci-kube-agents-eval-replay-lane`, `ci-kube-agents-eval-nightly-slack`, `ci-kube-agents-eval-nightly-session-front-door`, `-session-front-door-writers`, `-session-front-door-main-b`, `-session-front-door-writers-b`, `-session-front-door-main-c`, `-session-front-door-main-d`, `-session-front-door-main-e` and `-session-front-door-writers-c` |
+| `flash.*`                     | `pull-kube-agents-smoke-test-flash`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `alt.*`                       | `pull-kube-agents-smoke-test-alt`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 A lane reads its pair at the top of its script, before the image build, and stops on a
 missing or empty key; `hack/ci-deploy.sh` refuses a Prow job that arrives without the
@@ -642,7 +647,11 @@ server is, `EVAL_OPENAI_COMPATIBLE_TARGET_PORT` or `EVAL_OPENAI_COMPATIBLE_EGRES
 says which the chart needs, if either. `hack/ci-deploy.sh` refuses a missing base URL and a
 malformed port or CIDR list before the image build, and passes the three to the chart's
 `litellm.openaiCompatible` values. So a switch to this provider takes more than a write to the
-Secret: the job's environment must name the server too.
+Secret: the job's environment must name the server too. The
+[model rotation](eval-gate-roster.md#the-model-rotation) may also set `EVAL_MAX_TOKENS`, the
+output budget the gateway asks the model for on each request that names none; `hack/ci-deploy.sh`
+refuses a value that is not a positive integer of at most seven digits before the image build and
+passes it as `litellm.maxTokens`.
 
 Switching a model is one write to the Secret by a project owner or editor, which GKE's
 audit log records; a job that starts after the write uses it. The pairs that must agree

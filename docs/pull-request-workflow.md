@@ -246,7 +246,7 @@ ensure compilation succeeds.
 **A2A module code.** If you modify `a2a/`, run `make gosec` from the repository root (it scans every
 module; the CI step scans `a2a/` alone, with the same binary built from `k8s-operator/go.mod`'s
 pin), then `go vet ./...` and `go test -race -timeout 20m ./...` inside that directory — what the
-`A2A Module Tests` CI job runs for this module (the dispatch package alone takes close to go test's
+`A2A Module Tests` CI job runs for this module (its slowest package has run close to go test's
 default 10 minutes under `-race`). Then run `go test -timeout 20m ./lib/answerscrub/` there, without
 `-race`: that package's large-input tests skip under `-race` (`largeInput` in
 `a2a/lib/answerscrub/large_input_test.go`), and the CI job runs this second pass too. The conformance suite starts an embedded
@@ -295,9 +295,7 @@ digest. So: bump the pin in
 version before opening the pull request. A bump of a tag reads its digest again with
 `crane digest <repository>:<tag>`: `make images-check` holds the form of a pin and does not compare
 the digest with the tag, so a new tag beside the old digest passes it. The weekly pin report
-(below) reads the digest of each tag from its registry and marks a pin whose tag has another one. An Envoy bump that changes its `LICENSE` or `NOTICE` fails
-the `credential-proxy` build until `ENVOY_LICENSE_SHA256` or `ENVOY_NOTICE_SHA256` in
-`deploy/docker/Dockerfile` moves.
+(below) reads the digest of each tag from its registry and marks a pin whose tag has another one. Any Envoy tag bump fails the `credential-proxy` build until `hack/licenses/envoy/` is regenerated with `python3 hack/licenses/envoy_notices.py generate --version <tag> --out hack/licenses/envoy` (digest-only refreshes of the same tag pass with the existing notices); if Envoy's `LICENSE`, `NOTICE`, or `Cargo.lock` changed, move `ENVOY_LICENSE_SHA256`, `ENVOY_NOTICE_SHA256`, or `ENVOY_CARGO_LOCK_SHA256` in `deploy/docker/Dockerfile` too (and update `hack/licenses/envoy-cargo-notice-exceptions.txt` if a new Envoy Rust crate omits its license file).
 
 **Refresh cadence.** The owners of the area "Container images and runtime assets" in
 [`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins
@@ -349,12 +347,14 @@ the issue.
 
 **Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
 Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
-The report also has a row for Node, a row for gcloud and a row for kubectl, which stay a bump by
-hand; a later paragraph has their rules, and the rest of this one is about the four tools above.
-gh pins a version and the sha256 of the download for amd64 and for arm64, plus the sha256 of the
-license text that the image ships (`GH_LICENSE_SHA256`), read from the source repository at the tag
-of the version. helm, yq and tofu are compiled from their Go modules in builder stages, so each
-pins a version and one module sum (`HELM_MODULE_SUM`, `YQ_MODULE_SUM`, `OPENTOFU_MODULE_SUM`).
+The report also has a row for Node, npm, uv, gcloud and kubectl, which stay a bump by hand; a later
+paragraph has their rules, and the rest of this one is about the four tools above.
+gh pins a version, the sha256 of its `.deb` download for amd64 and for arm64, the sha256 of its
+license text (`GH_LICENSE_SHA256`, read from the source repository at the tag of the version), and
+its Go module sum (`GH_MODULE_SUM`, verified against `proxy.golang.org` and `sum.golang.org` for
+the `gh-notices` stage that collects transitive Go notices). helm, yq and tofu are compiled from
+their Go modules in builder stages, so each pins a version and one module sum (`HELM_MODULE_SUM`,
+`YQ_MODULE_SUM`, `OPENTOFU_MODULE_SUM`).
 That sum is the `h1:` hash of the module in a `go.sum` line. Each builder stage stops unless the
 module it downloads has that sum, and the image ships the license text of that same module.
 [`scripts/tool_pin_report.py`](../scripts/tool_pin_report.py) holds the rules. The job changes no
@@ -363,10 +363,9 @@ moves only to a patch release on the line of the pin (`3.22.1` to `3.22.2`). A n
 is in the table for a person, who decides that bump. The cooldown is 7 days: a pin moves to a
 release only when its publish time on GitHub is 7 days old or more. That is the same number as the
 `cooldown` of Dependabot in `.github/dependabot.yml`; `scripts/test_tool_pin_report.py` holds the
-two equal. A younger release is in the table with the day on which it leaves the cooldown. Before
-a pin moves for gh, the job downloads the release file of each arch, computes its sha256, and
+two equal. A younger release is in the table with the day on which it leaves the cooldown. Before a pin moves for gh, the job downloads the release file of each arch, computes its sha256, and
 requires that sum in the checksum file of the release; a tool with a failed read shows as not
-checked. For helm, yq and tofu, the job downloads the zip file of the module from `proxy.golang.org`,
+checked. For helm, yq, tofu and gh, the job also downloads the zip file of the module from `proxy.golang.org`,
 computes the module sum, and requires that sum in the answer of the Go checksum database
 (`sum.golang.org`). The job does not verify the signed tree of that answer: the comparison trusts
 that host and the HTTPS transport. To get the sum by hand, run
@@ -398,18 +397,25 @@ bump by hand, with the patch file or without it; the next run closes the issue o
 [`scripts/tool_pin_issues.py`](../scripts/tool_pin_issues.py) holds the rules and the text of the
 issue.
 
-Node, gcloud, kubectl and leeway stay a bump by hand. The report has a row for Node (`NODE_VERSION`
-in `deploy/docker/Dockerfile`), a row for gcloud (`GCLOUD_VERSION` in `deploy/docker/Dockerfile`)
-and a row for kubectl (`KUBECTL_VERSION` in `deploy/sandbox/Dockerfile`), and the patch never holds
-them. A newer release on the line of such a pin shows with the words `by hand`, and the cooldown
-applies to Node and kubectl. The line of Node is its major (`26`); the line of kubectl is its minor
-(`1.36`), and a newer minor shows as a newer line. The row of gcloud reads the package index of the
-apt source that the image build installs `google-cloud-cli` from. That index has no publish time,
-so the cooldown does not apply to this row, and its line holds no number, because the first number
-moves with each release. kubectl
+Node, npm, uv, gcloud, kubectl and leeway stay a bump by hand. The report has a row for Node
+(`NODE_VERSION` in `deploy/docker/Dockerfile`), npm (`NPM_VERSION` in `deploy/docker/Dockerfile`),
+uv (`UV_VERSION` in `deploy/docker/Dockerfile`), gcloud (`GCLOUD_VERSION` in
+`deploy/docker/Dockerfile`) and kubectl (`KUBECTL_VERSION` in `deploy/sandbox/Dockerfile`), and the
+patch never holds them. A newer release on the line of such a pin shows with the words `by hand`,
+and the cooldown applies to Node, npm, uv and kubectl. The line of Node and of npm is its major
+(`26`, `11`); the line of uv and of kubectl is its minor (`0.13`, `1.36`), and a newer minor shows
+as a newer line. npm and uv are a bump by hand because each pin is a floor: the image build
+installs the pin only when the tool of the base image is older, so a person decides the move. The
+row of gcloud reads the package index of the apt source that the image build installs
+`google-cloud-cli` from. That index has no publish time, so the cooldown does not apply to this
+row, and its line holds no number, because the first number moves with each release. kubectl
 has a copy in each Dockerfile that installs it, and a version change measures its cost table again.
 The report reads the copy in `deploy/sandbox/Dockerfile` only. A Node bump moves `NODE_VERSION` and
-the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release. leeway is not in the
+the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release.
+A uv bump moves `UV_VERSION` and the two `UV_SHA256_*` lines below it; an npm bump moves
+`NPM_VERSION` only. The release list of npm also holds the releases of its workspace packages, so a
+pin of npm that is far behind can be absent from the list that the report reads; its row then shows
+as not checked. leeway is not in the
 report.
 
 The Go that compiles yq, helm, leeway and tofu is not

@@ -3,13 +3,14 @@
     python3 -m unittest discover -s agentplugins/pubsub-platform/tests -v
 
 A route names the sender of its alerts, or it is a route that the product ships. The adapter
-does not start each other route: it pulls no message for it, so no run starts. Four things are
+does not start each other route: it pulls no message for it, so no run starts. Five things are
 covered:
 
   * the **name**: what counts as a sender name
   * the **route of the product**: a route counts by its name AND its settings, and the copy of
     those settings in the adapter is the route of the two shipped templates
   * the **refusal**: which route is refused, what the log says, and which route starts
+  * the **same sender**: two or more routes that name one sender get one warning that names them
   * the **startup**: `connect()` starts the routes that may start and no other
 
 Nothing here touches the network, a cluster, or the gateway.
@@ -356,8 +357,81 @@ class RouteRefusalTest(unittest.TestCase):
                 self.assertEqual(self.verdict_for(ADMIN_ROUTE, {key: "x", "sender": SENDER}), (True, []))
 
 
+class SameSenderWarningTest(unittest.TestCase):
+    def setUp(self):
+        self.adapter = adapter_mod.PubSubAdapter.__new__(adapter_mod.PubSubAdapter)
+
+    def warnings_for(self, routes):
+        with mock.patch.object(adapter_mod.logger, "warning") as warning:
+            self.adapter._warn_on_same_sender(routes)
+        return [call.args[0] % call.args[1:] for call in warning.call_args_list]
+
+    def test_two_routes_with_one_sender_get_one_warning_that_names_both_and_the_sender(self):
+        lines = self.warnings_for({
+            ADMIN_ROUTE: {"sender": SENDER},
+            "other_alerts": {"sender": "grafana"},
+            "more_disk_alerts": {"sender": SENDER, "prompt": "x"},
+        })
+        self.assertEqual(len(lines), 1)
+        self.assertIn(f"routes '{ADMIN_ROUTE}', 'more_disk_alerts' name the same sender '{SENDER}'", lines[0])
+        self.assertIn("They run as before", lines[0])
+        self.assertNotIn("in this release", lines[0])
+        self.assertIn("a later release gives the runs of one sender one rate limit", lines[0])
+        self.assertIn("give each route a `sender` of its own", lines[0])
+        self.assertNotIn("other_alerts", lines[0])
+        self.assertNotIn("grafana", lines[0])
+
+    def test_each_sender_with_two_or_more_routes_gets_its_own_line(self):
+        lines = self.warnings_for({
+            "a_alerts": {"sender": SENDER},
+            "b_alerts": {"sender": "grafana"},
+            "c_alerts": {"sender": "grafana"},
+            "d_alerts": {"sender": SENDER},
+            "e_alerts": {"sender": SENDER},
+        })
+        self.assertEqual(len(lines), 2)
+        self.assertIn(f"routes 'a_alerts', 'd_alerts', 'e_alerts' name the same sender '{SENDER}'", lines[0])
+        self.assertIn("routes 'b_alerts', 'c_alerts' name the same sender 'grafana'", lines[1])
+
+    def test_a_line_names_its_routes_in_the_order_of_the_configuration(self):
+        lines = self.warnings_for({
+            "e_alerts": {"sender": SENDER},
+            "a_alerts": {"sender": SENDER},
+            "d_alerts": {"sender": SENDER},
+        })
+        self.assertEqual(len(lines), 1)
+        self.assertIn(f"routes 'e_alerts', 'a_alerts', 'd_alerts' name the same sender '{SENDER}'", lines[0])
+
+    def test_routes_with_different_senders_get_no_warning(self):
+        self.assertEqual(self.warnings_for({}), [])
+        self.assertEqual(self.warnings_for({ADMIN_ROUTE: {"sender": SENDER}}), [])
+        self.assertEqual(self.warnings_for({
+            ADMIN_ROUTE: {"sender": SENDER},
+            "other_alerts": {"sender": SENDER + "-2"},
+            STOCKOUT_ROUTE: shipped_route(),
+            "more_alerts": shipped_route(cluster="another-cluster"),
+        }), [])
+
+    def test_routes_with_no_sender_or_with_the_same_value_that_is_no_name_are_not_compared(self):
+        for value in (None, "", "Datadog_Prod", LONGEST_NAME + "a", 987, "x y", ["a"], {"a": 1}):
+            with self.subTest(value=value):
+                routes = {ADMIN_ROUTE: {"sender": value}, "other_alerts": {"sender": value}}
+                self.assertEqual(self.warnings_for(routes), [])
+        self.assertEqual(self.warnings_for({ADMIN_ROUTE: {}, "other_alerts": {}}), [])
+
+    def test_a_route_whose_settings_are_no_mapping_names_no_sender_and_the_read_does_not_fail(self):
+        for settings in (None, "text", ["sender", SENDER], 7):
+            with self.subTest(settings=settings):
+                routes = {ADMIN_ROUTE: {"sender": SENDER}, "empty_alerts": settings}
+                self.assertEqual(self.warnings_for(routes), [])
+                routes["more_disk_alerts"] = {"sender": SENDER}
+                lines = self.warnings_for(routes)
+                self.assertEqual(len(lines), 1)
+                self.assertIn(f"routes '{ADMIN_ROUTE}', 'more_disk_alerts' name the same sender", lines[0])
+
+
 class StartupTest(unittest.TestCase):
-    """connect() starts the routes that may start, and it pulls nothing for a refused route."""
+    """connect() starts the routes that may start, it pulls nothing for a refused route, and it warns for routes with the same sender."""
 
     def setUp(self):
         env = mock.patch.dict(os.environ, {adapter_mod.PUBSUB_RELAY_URL_ENV: RELAY_URL})
@@ -387,6 +461,13 @@ class StartupTest(unittest.TestCase):
         with mock.patch.object(adapter_mod.logger, "error") as error:
             self.assertTrue(asyncio.run(self.adapter.connect()))
         return [call.args[0] % call.args[1:] for call in error.call_args_list]
+
+    def sender_warnings_of_connect(self, routes):
+        """connect() with these routes; the lines of the same-sender warning."""
+        self.adapter._subscriptions_config = routes
+        with mock.patch.object(adapter_mod.logger, "warning") as warning:
+            self.assertTrue(asyncio.run(self.adapter.connect()))
+        return [call.args[0] % call.args[1:] for call in warning.call_args_list if call.args[0] == adapter_mod.SAME_SENDER_WARNING]
 
     def assert_only_these_started(self, names):
         """No path, no read of a subscription and no pull thread for each other route."""
@@ -432,6 +513,16 @@ class StartupTest(unittest.TestCase):
         self.assert_only_these_started(["number_filter_alerts", "strange_key_alerts"])
         self.assertEqual(len(lines), 6)
         self.assertIn("it has the key `('a', 'b')`, which the shipped route does not have", lines[0])
+
+    def test_two_routes_with_one_sender_both_start_and_are_named_one_time(self):
+        lines = self.sender_warnings_of_connect({
+            ADMIN_ROUTE: {"subscription": "a-sub", "sender": SENDER},
+            "more_disk_alerts": {"subscription": "b-sub", "sender": SENDER},
+            STOCKOUT_ROUTE: shipped_route(),
+        })
+        self.assertEqual(self.started, [ADMIN_ROUTE, "more_disk_alerts", STOCKOUT_ROUTE])
+        self.assertEqual(len(lines), 1)
+        self.assertIn(f"routes '{ADMIN_ROUTE}', 'more_disk_alerts' name the same sender '{SENDER}'", lines[0])
 
 
 if __name__ == "__main__":
