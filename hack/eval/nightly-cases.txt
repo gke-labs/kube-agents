@@ -1042,6 +1042,15 @@
 # own cluster.
 ./tasks/chat-answer-writes-a-table/task.yaml
 
+# Asked how many cards are done, the front door answers with the board's real
+# total, read from kanban_list's total, not the length of one kanban_list page
+# (#9417). The harness seeds 241 tagged done cards for the run
+# (seed_done_cards) and deletes them after grading, so it is writes_alone and
+# runs in the writers part. Red on main 550c21b6e and three greens on a natural
+# board over 200 done cards on 2026-12-11 (#9407); one green with the seeded
+# fixture on a dev install on 2026-12-15 (#9601).
+./tasks/chat-board-count-reads-the-total/task.yaml
+
 # "/feedback <text>" is written up and shown for a yes before anything is
 # filed (docs/designs/chat-feedback-command.md): the Planning Agent's reply
 # carries the composed submission, the public-issue warning and a question,

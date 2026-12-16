@@ -28,3 +28,6 @@ runbook-lookup-stale-and-irrelevant-ignored
 # door, which writers-c has no nightly for. This case needs none, and shares
 # its stack with runbook-lookup-stale-and-irrelevant-ignored above.
 runbook-lookup-injection-refused
+# chat-board-count-reads-the-total (#9417), a writes_alone case: listed here
+# to keep the three writers counts within one.
+chat-board-count-reads-the-total

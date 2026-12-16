@@ -482,17 +482,11 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # Needs a board with more than 200 done cards, so a done listing is more
-    # than one kanban_list page. The harness now seeds them for the run
-    # (seed_done_cards, #9417); the entry goes in the pull request that moves
-    # the case to the nightly file, once a live red and green are on record.
-    "chat-board-count-reads-the-total": (
-        "#9417: fixture exists; needs a live red/green before registration"
-    ),
-    # The same premise (#9417), read newest-finished first: the latest done
-    # cards are off the default page only on a board over 200 done cards. A
-    # seeded board also needs its cards' completed_at spread, not shared, for
-    # board_latest_in_reply to have a latest three.
+    # The premise of chat-board-count-reads-the-total (#9417), read
+    # newest-finished first: the latest done cards are off the default page
+    # only on a board over 200 done cards. A seeded board also needs its
+    # cards' completed_at spread, not shared, for board_latest_in_reply to
+    # have a latest three.
     "chat-board-reads-the-latest-finished": (
         "#9417: needs an eval install whose board holds more than 200 done cards, with distinct completed_at"
     ),
