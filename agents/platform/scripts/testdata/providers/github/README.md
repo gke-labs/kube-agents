@@ -71,7 +71,8 @@ ways and never regenerated wholesale:
   `branch_proposals` asks for one branch. The list is composed: a closed pull
   request of the branch that is not merged, and a merged pull request of
   another branch whose head is edited to this branch, so the read has a merged
-  row to leave out.
+  row to leave out. On github.com the read asks for the repository before the
+  list; the file holds the list alone, and the tests put that answer in front.
 - **The states of a proposal.** `proposal-armed-states/` carries what
   `proposal_armed_states` asks, one file for each call, each a bare answer with
   no `payload` and no `responses`: `pull.json` is a pull request with labels
