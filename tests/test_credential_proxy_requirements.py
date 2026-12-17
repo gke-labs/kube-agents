@@ -1,6 +1,6 @@
 """The credential-proxy image declares what it runs on.
 
-The image is built on the python base, not on the Hermes image, so nothing
+The image is built on the Ubuntu base, not on the Hermes image, so nothing
 reaches it by inheritance: a Python package the broker imports is there only if
 deploy/docker/credential-proxy-requirements.in names it, and the build installs
 only what the lock beside that file pins by hash. While the image was built on
@@ -35,7 +35,7 @@ PROXY_TOOLS_STAGE = "proxy-tools"
 HERMES_STAGES = frozenset(
     {"hermes-upstream", "hermes-pruned", "agent-base", "platform"}
 )
-PYTHON_BASE = "${PYTHON_IMAGE}:${PYTHON_VERSION}"
+UBUNTU_BASE = "${UBUNTU_IMAGE}:${UBUNTU_VERSION}"
 
 # Where the image's /opt/defaults/scripts comes from (the COPY in the
 # credential-proxy stage), in the order a flat copy lets a later name win.
@@ -99,8 +99,17 @@ BIN_DIR = "/usr/local/bin"
 PROGRAM_RE = re.compile(re.escape(BIN_DIR) + r"/([A-Za-z0-9_.-]+)")
 # A download a RUN writes straight into that directory: `curl ... -o <path>`.
 DOWNLOAD_RE = re.compile(r"-o\s+" + re.escape(BIN_DIR) + r"/([A-Za-z0-9_.-]+)")
-# What the python base image itself puts there.
-BASE_IMAGE_PROGRAMS = frozenset({"python3"})
+# A symlink a RUN places in that directory: `ln ... <target> /usr/local/bin/<name>`.
+# Require a non-option target so a flag like `-s` is never mistaken for the
+# target of a symlink whose source happens to live in /usr/local/bin.
+SYMLINK_RE = re.compile(
+    r"\bln\s+(?:-\S+\s+)*[^-\s]\S*\s+"
+    + re.escape(BIN_DIR)
+    + r"/([A-Za-z0-9_.-]+)(?=\s|$)"
+)
+# The line that symlinks Ubuntu's /usr/bin/python3 into /usr/local/bin, for the
+# test that takes it away.
+PYTHON3_SYMLINK = "ln -sf /usr/bin/python3 /usr/local/bin/python3"
 # Programs the image must carry whether or not start-services.sh names them on
 # this tree: the A2A bus CLI, which a broker-side process started from
 # start-services runs, and which the image used to get from the agent image.
@@ -251,7 +260,7 @@ class ImageIsNotBuiltOnHermesTest(unittest.TestCase):
             stage = parents[stage]
         self.assertEqual(chain, [PROXY_TARGET, PROXY_TOOLS_STAGE])
         self.assertFalse(HERMES_STAGES & set(chain))
-        self.assertEqual(stage, PYTHON_BASE)
+        self.assertEqual(stage, UBUNTU_BASE)
 
     def test_no_instruction_of_the_image_copies_from_a_hermes_stage(self) -> None:
         text = DOCKERFILE.read_text(encoding="utf-8")
@@ -429,8 +438,17 @@ class ImageInstallsTheLockTest(unittest.TestCase):
         step = self._install_step()
         self.assertIn(LOCK_INSTALL_FLAG, step)
         self.assertIn(LOCK_NAME, step)
-        install = step.replace("\\\n", " ").split("&&")[0]
-        words = install.split("pip install", 1)[1].split()
+        clauses = [
+            clause
+            for clause in step.replace("\\\n", " ").split("&&")
+            if "pip install" in clause
+        ]
+        self.assertEqual(
+            len(clauses),
+            1,
+            "the proxy-tools stage must run pip install once in that RUN",
+        )
+        words = clauses[0].split("pip install", 1)[1].split()
         named = [
             word
             for index, word in enumerate(words)
@@ -470,7 +488,8 @@ def _programs_provided(stage_bodies: list[str]) -> set[str]:
 
     A COPY whose destination is the directory provides each source under its
     own name; a COPY whose destination is a path in it provides that name; a
-    RUN that downloads with `-o` to a path in it provides that name.
+    RUN that downloads with `-o` or symlinks with `ln` to a path in it
+    provides that name.
     """
     provided: set[str] = set()
     for body in stage_bodies:
@@ -491,6 +510,7 @@ def _programs_provided(stage_bodies: list[str]) -> set[str]:
                 provided.add(destination[len(BIN_DIR) + 1 :])
         for instruction in RUN_RE.findall(body):
             provided.update(DOWNLOAD_RE.findall(instruction))
+            provided.update(SYMLINK_RE.findall(instruction))
     return provided
 
 
@@ -513,11 +533,11 @@ class ImageCarriesWhatStartServicesRunsTest(unittest.TestCase):
         self.assertLessEqual(
             KNOWN_PROGRAMS, run, "the walk of start-services.sh is stale"
         )
-        provided = _programs_provided(_proxy_stage_bodies()) | BASE_IMAGE_PROGRAMS
+        provided = _programs_provided(_proxy_stage_bodies())
         self.assertEqual(
             sorted(run - provided),
             [],
-            f"start-services.sh runs these from {BIN_DIR}, and no COPY or download in the "
+            f"start-services.sh runs these from {BIN_DIR}, and no COPY, download or symlink in the "
             "proxy-tools or credential-proxy stage puts them there",
         )
 
@@ -548,13 +568,14 @@ class ImageCarriesWhatStartServicesRunsTest(unittest.TestCase):
         ]
         self.assertNotIn("a2a", _programs_provided(without))
         run = _programs_run("/usr/local/bin/a2a session-revocations || true\n")
-        self.assertEqual(
-            run - (_programs_provided(without) | BASE_IMAGE_PROGRAMS), {"a2a"}
-        )
-        self.assertEqual(
-            run - (_programs_provided(_proxy_stage_bodies()) | BASE_IMAGE_PROGRAMS),
-            set(),
-        )
+        self.assertEqual(run - _programs_provided(without), {"a2a"})
+        self.assertEqual(run - _programs_provided(_proxy_stage_bodies()), set())
+        # Removing the python3 compatibility symlink fails the same way.
+        without_python = [
+            "\n".join(line for line in body.splitlines() if PYTHON3_SYMLINK not in line)
+            for body in _proxy_stage_bodies()
+        ]
+        self.assertNotIn("python3", _programs_provided(without_python))
 
     def test_the_dockerfile_walk_reads_each_form(self) -> None:
         body = (
@@ -562,10 +583,13 @@ class ImageCarriesWhatStartServicesRunsTest(unittest.TestCase):
             "COPY --chmod=0755 deploy/shared/start-services.sh /usr/local/bin/start-services\n"
             "COPY --chmod=0644 deploy/x.yaml /etc/x/x.yaml\n"
             'RUN curl -fsSL -o /usr/local/bin/kubectl "https://example.invalid/kubectl" && \\\n'
+            "    ln -sf /usr/bin/python3 /usr/local/bin/python3 && \\\n"
+            "    ln -s /usr/local/bin/outbound-only /opt/other/outbound-only && \\\n"
             "    chmod 0755 /usr/local/bin/kubectl\n"
         )
         self.assertEqual(
-            _programs_provided([body]), {"one", "two", "start-services", "kubectl"}
+            _programs_provided([body]),
+            {"one", "two", "start-services", "kubectl", "python3"},
         )
         provided = _programs_provided(_proxy_stage_bodies())
         self.assertLessEqual(
@@ -575,6 +599,7 @@ class ImageCarriesWhatStartServicesRunsTest(unittest.TestCase):
                 "drift-detector",
                 "start-services",
                 "kubectl",
+                "python3",
                 "a2a",
             },
             provided,
@@ -607,20 +632,31 @@ class GcloudPinTest(unittest.TestCase):
         self.assertGreaterEqual(pin, GCLOUD_VERSION_FLOOR)
 
 
-# The Debian packages of the tools stage. `apt-get install` does not move a
-# package the base already holds, so the RUN that installs must upgrade first,
-# on the same package lists. It names the snapshot date so that a build which
-# reuses cached layers runs it again when the date moves.
+# The Ubuntu packages of the tools stage. `apt-get install` does not move a
+# package the base already holds, so every persistent apt-install RUN must
+# upgrade first, on the same package lists, and name DEBIAN_SNAPSHOT so a
+# cached build rebuilds when the date moves. A RUN that installs only
+# `python3-pip` and purges it with `--auto-remove` in the same RUN leaves no
+# apt package behind and is exempt.
 APT_UPDATE = "apt-get update"
 APT_UPGRADE = "apt-get upgrade"
 APT_INSTALL = "apt-get install"
 # An install however its options are placed, an option with its argument as a
 # second word included: `apt-get -o Key=Value install` is one too.
 APT_INSTALL_RE = re.compile(r"apt-get(?:\s+[^&|;\s]+)*\s+install(?=\s|$)")
+TRANSIENT_PIP_INSTALL_RE = re.compile(
+    r"(?:^|&&\s*)(?:DEBIAN_FRONTEND=noninteractive\s+)?apt-get\s+install\s+-y\s+--no-install-recommends\s+python3-pip(?=\s*(?:&&|$))"
+)
+TRANSIENT_PIP_PURGE_RE = re.compile(
+    r"(?:^|&&\s*)(?:DEBIAN_FRONTEND=noninteractive\s+)?apt-get\s+purge\s+-y\s+--auto-?remove\s+python3-pip(?=\s*(?:&&|$))"
+)
 STEP_END = " && \\\n"
 # The upgrade as the RUN must write it: answered yes, and the next command
 # only on its success.
-APT_UPGRADE_STEP = "apt-get upgrade -y --no-install-recommends" + STEP_END
+APT_UPGRADE_STEP = (
+    "DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends"
+    + STEP_END
+)
 # `upgrade` leaves out a package on hold, and an update that needs a new
 # package. The two commands after it fail the RUN on either, each in full: a
 # guard that prints and does not exit holds nothing.
@@ -636,12 +672,27 @@ SNAPSHOT_REFERENCE = "${" + SNAPSHOT_ARG + "}"
 NOT_FOUND = -1
 LAST_COMMAND = "mkdir -p /etc/envoy"
 # The update before the RUN's second install, of the Google Cloud CLI.
-SECOND_UPDATE = "apt-get update && apt-get install"
+SECOND_UPDATE = "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install"
+
+
+def _is_transient_pip_install(run: str) -> bool:
+    """True only when a RUN installs python3-pip alone and purges it with --auto-remove in the same RUN."""
+    flat = re.sub(r"\s+", " ", run.replace(CONTINUATION, " "))
+    installs = list(APT_INSTALL_RE.finditer(flat))
+    if len(installs) != 1:
+        return False
+    pip_install = TRANSIENT_PIP_INSTALL_RE.search(flat)
+    pip_purge = TRANSIENT_PIP_PURGE_RE.search(flat)
+    return bool(pip_install and pip_purge and pip_install.end() < pip_purge.start())
 
 
 def _apt_layer_problems(stage: str) -> list[str]:
-    """What is wrong with the stage's apt RUNs; empty when each upgrades first."""
-    runs = [run for run in RUN_RE.findall(stage) if APT_INSTALL_RE.search(run)]
+    """What is wrong with the stage's apt RUNs; empty when each persistent install upgrades first."""
+    runs = [
+        run
+        for run in RUN_RE.findall(stage)
+        if APT_INSTALL_RE.search(run) and not _is_transient_pip_install(run)
+    ]
     if not runs:
         return ["the stage has no RUN that installs packages with apt-get"]
     problems = []
@@ -721,6 +772,17 @@ class DebianUpgradeTest(unittest.TestCase):
             "ARG after the RUN": stage.replace(f"ARG {SNAPSHOT_ARG}\n", "")
             + f"ARG {SNAPSHOT_ARG}\n",
             "no install": stage.replace(APT_INSTALL, "apt-get check"),
+            "transient pip RUN installs another package": stage.replace(
+                "install -y --no-install-recommends python3-pip",
+                "install -y --no-install-recommends python3-pip jq",
+            ),
+            "transient pip RUN does not purge pip": stage.replace(
+                "apt-get purge -y --auto-remove python3-pip", "true"
+            ),
+            "transient pip RUN purges without auto-remove": stage.replace(
+                "apt-get purge -y --auto-remove python3-pip",
+                "apt-get purge -y python3-pip",
+            ),
         }
         for name, text in broken.items():
             with self.subTest(name):

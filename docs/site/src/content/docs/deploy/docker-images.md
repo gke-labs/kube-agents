@@ -63,7 +63,7 @@ mirrored copy.
 runs `/prometheus-nats-exporter` under the image's `/bin/sh`, in a loop that restarts the exporter
 if it exits.
 
-The bases those images are built from are inventory entries too. `golang`, `debian` and
+The bases those images are built from are inventory entries too. `golang`, `ubuntu` and
 `distroless-static` in the build-time table below carry `a2a/Dockerfile.authcallout`,
 `a2a/Dockerfile.tools`, `a2a/Dockerfile.dispatcher`, `a2a/Dockerfile.gateway`, `a2a/Dockerfile.verifier`,
 `a2a/Dockerfile.worker`, `a2a/Dockerfile.hermes-bridge`, `a2a/Dockerfile.teams-inbound` and `a2a/Dockerfile.web-console` alongside
@@ -134,16 +134,17 @@ Pinned here so `make mirror-images` and the install ask for the same version. Ea
 
 ### Base images
 
-Needed only to rebuild the images above from source, not to run an install. Each is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference. Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), the digest of the multi-platform index, so a rebuild starts from the image the pin names even if upstream builds the tag again.
+Needed only to rebuild the images above from source, not to run an install. Each entry with an Override is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference. Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), the digest of the multi-platform index, so a rebuild starts from the image the pin names even if upstream builds the tag again.
 
 | Image | Upstream reference | Pin | Override | Pulled by |
 | ----- | ------------------ | --- | -------- | --------- |
 | `hermes-agent` | `docker.io/nousresearch/hermes-agent` | `HERMES_AGENT_TAG` in [`tags.env`](https://github.com/gke-labs/kube-agents/blob/main/tags.env) | `HERMES_AGENT_IMAGE` | deploy/docker/Dockerfile (hermes-upstream stage). |
 | `envoy` | `docker.io/envoyproxy/envoy` | `v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed` | `ENVOY_IMAGE` | deploy/docker/Dockerfile (envoy-bin stage). |
 | `golang` | `docker.io/library/golang` | `1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools, hack/ghes-proxy/Dockerfile and mocks/fleet/Dockerfile builder stages, deploy/sandbox/Dockerfile (yq-builder, helm-builder, leeway-builder, and tofu-builder stages), and deploy/github-token-minter/Dockerfile (licenses-tool and minty-builder stages). |
-| `python` | `docker.io/library/python` | `3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e` | `PYTHON_IMAGE` | examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage). |
+| `python` | `docker.io/library/python` | `3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e` | `PYTHON_IMAGE` | hack/replay-proxy/Dockerfile. |
 | `distroless-static` | `gcr.io/distroless/static` | `nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools, deploy/github-token-minter/Dockerfile and mocks/fleet/Dockerfile runtime stages. |
-| `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | `DEBIAN_IMAGE` | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage. |
+| `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | — | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images. |
+| `ubuntu` | `docker.io/library/ubuntu` | `resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd` | `UBUNTU_IMAGE` | a2a/Dockerfile.worker, deploy/docker/Dockerfile (proxy-tools stage), deploy/sandbox/Dockerfile and examples/inference-replay/replay-proxy/Dockerfile. |
 
 <!-- prettier-ignore-end -->
 <!-- END GENERATED: container-images -->
@@ -174,11 +175,11 @@ A late build step precompiles the Python tree — `/opt/hermes`, its venv, and t
 
 ### `credential-proxy`
 
-The Envoy-based credential broker runtime, which runs as the `envoy-credential-proxy` container in its own `<name>-credential-proxy` Deployment. The same image also runs the gateway pod's `agent-api-auth` sidecar, with `CREDENTIAL_PROXY_ROLE=api-proxy` starting neither Envoy nor the executor there. Built from the `credential-proxy` target of the same [`deploy/docker/Dockerfile`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/Dockerfile), on the `python` base image and not on the Hermes image.
+The Envoy-based credential broker runtime, which runs as the `envoy-credential-proxy` container in its own `<name>-credential-proxy` Deployment. The same image also runs the gateway pod's `agent-api-auth` sidecar, with `CREDENTIAL_PROXY_ROLE=api-proxy` starting neither Envoy nor the executor there. Built from the `credential-proxy` target of the same [`deploy/docker/Dockerfile`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/Dockerfile), on the `ubuntu` base image and not on the Hermes image.
 
 It holds the Python packages the runtime imports, pinned by hash in `deploy/docker/credential-proxy-requirements.txt`. It holds the real `gcloud`, `kubectl`, `gh` and `git` that the sandbox image deliberately lacks, the first three at versions the Dockerfile states. It holds the `envoy` binary and its config, the `k8s-event-watcher`, `drift-detector` and `a2a` binaries, and `/opt/defaults/scripts`, which is where `start-services.sh` finds `credential_proxy.py`. It carries nothing of Hermes and none of what the `platform` stage adds: no personas, skills, cron entries or profile templates.
 
-The build upgrades the Debian packages of the Python base to the newest versions the Debian archive has when that step runs. They are not held to the `DEBIAN_SNAPSHOT` day. A build that reuses cached layers runs that step again when `DEBIAN_SNAPSHOT` moves.
+The build restricts the Ubuntu base's apt sources to `main` and `universe` and upgrades its Ubuntu packages to the newest versions the Ubuntu archive has when that step runs. They are not held to the `DEBIAN_SNAPSHOT` day. A build that reuses cached layers runs that step again when `DEBIAN_SNAPSHOT` moves.
 
 `gsutil` comes without its test directories, test modules, vendored `requirements*.txt` manifests, and `test` command, which runs the tests. Three libraries that `gsutil` vendors keep a single module named `test.py`. `gsutil version -l` therefore reports a checksum that differs from the release's.
 
@@ -439,7 +440,7 @@ agent. The fluent-bit sidecar has no CR-level equivalent; `FLUENT_BIT_IMAGE` is 
 
 ### Rebuilding rather than copying
 
-Every base image is a build arg, so the images can be rebuilt where the public registries are
+Base images with an Override are build args, so the images can be rebuilt where the public registries are
 unreachable. Each takes a full reference rather than a shared prefix, because the flat mirror
 layout does not preserve the original paths:
 
@@ -456,12 +457,12 @@ images first with `INCLUDE=build-time`, and use `crane` or `skopeo` rather than 
 base pin is by digest, and a `docker pull`/`push` round trip changes it. The build asks the mirror
 for that digest, so run the copy again after a release moves a base pin.
 
-Upstream builds `python:3.14-slim`, `distroless/static:nonroot` and each `golang` tag again when
+Upstream builds `ubuntu:resolute`, `python:3.14-slim`, `distroless/static:nonroot` and each `golang` tag again when
 their operating system packages get fixes, and the digest holds a rebuild to the build that the
 pin names. The pin moves when the project refreshes it. To take a newer build before that, pass the tag alone, or a newer `<tag>@sha256:<digest>`: `GOLANG_VERSION` on the `make`
-command, and `PYTHON_VERSION`, `DISTROLESS_VERSION` or `ENVOY_VERSION` as a `--build-arg` of
-`docker build`. The credential-proxy and sandbox builds also upgrade the Debian packages of the
-`python` base when they run.
+command, and `UBUNTU_VERSION`, `PYTHON_VERSION`, `DISTROLESS_VERSION` or `ENVOY_VERSION` as a `--build-arg` of
+`docker build`. The credential-proxy, worker, sandbox and inference replay proxy builds also upgrade the Ubuntu packages of the
+`ubuntu` base when they run.
 
 A mirrored `golang` copy is frozen at whichever patch it was copied at, and the builder stages run
 with `GOTOOLCHAIN=local`. A later bump of the `go` directive in `k8s-operator/go.mod` past that
@@ -471,7 +472,7 @@ builder tag names a Go patch, so run `make mirror-images INCLUDE=build-time` aga
 the mirror does not hold the new tag until then. A build with an older `GOLANG_VERSION` does not
 have the fixes of that patch.
 
-`make docker-build-sandbox` takes `PYTHON_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
+`make docker-build-sandbox` takes `UBUNTU_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
 The sandbox build compiles `yq`, `helm`, `leeway` and `tofu` from source, each in a builder stage
 of its own, so that each binary has the Go of the builder image and not the Go of an upstream
 release. Each binary records its module and its version in its Go build information, so a scanner
@@ -491,7 +492,7 @@ The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VE
 `HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION` or `OPENTOFU_MIN_GO_VERSION` in the Dockerfile. A
 mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
 `GOLANG_VERSION` at or above it. One tool of the image is a release download: `kubectl` from
-`dl.k8s.io`. The build also reads the Debian package archive and PyPI. The build needs BuildKit,
+`dl.k8s.io`. The build also reads the Ubuntu package archive and PyPI. The build needs BuildKit,
 which is the default builder of current Docker.
 
 The sandbox build also collects the license files of the Go modules that `yq`, `helm`, `leeway` and
@@ -527,7 +528,7 @@ A rebuilt `platform-agent` image needs a `hermes-bridge` image at the same regis
 for the bridge sidecar. `make docker-build-hermes-bridge` with the same variables builds the bridge
 image, which is the bridge binary on the distroless base; otherwise set `A2A_BRIDGE_IMAGE` on the
 operator to a bridge image built another way. The operator takes the `credential-proxy` image from the agent image in
-the same way: build it with `make docker-build-credential-proxy` and the same variables, or set
+the same way: build it with `make docker-build-credential-proxy` (passing `UBUNTU_IMAGE` alongside those variables), or set
 `CREDENTIAL_PROXY_IMAGE` on the operator.
 
 ### Registry authentication

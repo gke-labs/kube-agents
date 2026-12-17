@@ -49,9 +49,9 @@ DEPENDABOT = ".github/dependabot.yml"
 PACKAGES = ("pyyaml", "requests", "urllib3", "certifi", "charset-normalizer", "idna")
 PIN = re.compile(r"(?P<name>[a-z0-9][a-z0-9-]*)==(?P<version>[0-9][0-9a-z.]*)")
 MOUNT = f"--mount=type=bind,source={DIRECTORY},target=/srv"
-INSTALL = "pip install --no-cache-dir --no-deps -r /srv/requirements.txt && pip check && "
-#: Each command of the Dockerfile that installs or removes a package, in its order: the one install, and pip's own removal.
-PACKAGE_COMMANDS = ["pip install", "pip uninstall"]
+INSTALL = "python3 -m pip install --break-system-packages --no-cache-dir --no-deps -r /srv/requirements.txt && python3 -m pip check && "
+#: Each command of the Dockerfile that installs or removes a Python package, in its order: the one install (python3-pip itself is removed via apt-get purge).
+PACKAGE_COMMANDS = ["pip install"]
 #: The version variables the Dockerfile had before the file: a name here again is a second home of a version.
 OLD_ARG = re.compile(r"^ARG (?:PYYAML|REQUESTS|URLLIB3|CERTIFI|CHARSET_NORMALIZER|IDNA)_VERSION\b", re.MULTILINE)
 #: A COPY or ADD whose source is the file, its directory or the directory above it.
@@ -160,9 +160,9 @@ class SandboxPythonPinsTest(unittest.TestCase):
     def test_the_image_installs_the_file_and_names_no_version_of_its_own(self):
         text = (REPO_ROOT / DOCKERFILE).read_text(encoding="utf-8")
         self.assertEqual(dockerfile_faults(text), [])
-        install_line = "    pip install --no-cache-dir --no-deps -r /srv/requirements.txt && \\\n"
+        install_line = "    python3 -m pip install --break-system-packages --no-cache-dir --no-deps -r /srv/requirements.txt && \\\n"
         mount_line = f"    {MOUNT} \\\n"
-        check_line = "    pip check && \\\n"
+        check_line = "    python3 -m pip check && \\\n"
         import_line = "    python3 -c 'import yaml, requests' && \\\n"
         for line in (install_line, mount_line, check_line, import_line):
             self.assertIn(line, text)

@@ -302,7 +302,7 @@ the digest with the tag, so a new tag beside the old digest passes it. The weekl
 of `images.json`, and they do the refresh, with the steps above. The cadence is 30 days as a first
 value, and the owners change it to the number that fits their work. A refresh looks at each such
 pin: it moves a pin that has a newer release upstream, moves a pin by digest whose tag has a new
-digest, and leaves a pin that is current. Upstream builds the tags of the `python`,
+digest, and leaves a pin that is current. Upstream builds the tags of the `ubuntu`, `python`,
 `distroless-static`, `golang` and `debian` entries again when their operating system packages get
 fixes, and the tag does not change: the new digest is the only signal, and the digest pin holds
 each image build to the old packages until the refresh moves it. Move such a pin with

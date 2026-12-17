@@ -20,8 +20,8 @@
 # the bases like any other.
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
-ARG DEBIAN_IMAGE=debian
-ARG DEBIAN_VERSION=trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG UBUNTU_IMAGE=ubuntu
+ARG UBUNTU_VERSION=resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 # --- adapter build stage ---
 FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build
@@ -60,19 +60,22 @@ RUN GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
     /licenses/notices.sh save . /out/licenses ./cmd/worker-adapter ./cmd/core-agent-harness
 
 # --- runtime ---
-FROM ${DEBIAN_IMAGE}:${DEBIAN_VERSION}
+FROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION}
 
-# The worker's user. Debian, not the node image the worker used to be built
-# on: nothing in the image runs Node (the worker adapter and the core-agent
-# harness are Go binaries, and each MCP server the harness starts is the worker
-# adapter itself), so the image carries no Node runtime and no npm. That image
-# supplied this user, and the name, the ids and the home are kept as it had
-# them: the session spawner runs the pod as UID 1000 (a2a/gateway/spawn.go,
-# workerRunAsUser), and the operator runs profile workers as 1000 with a volume
-# at /home/node (k8s-operator/internal/controller/agentprofile_pool.go). The
-# home's mode is set because Debian 13's useradd makes it 0700, where the
-# image before this one had 0755.
-RUN groupadd --gid 1000 node \
+# The worker's user. Ubuntu 26.04 LTS, not the node image the worker used to
+# be built on: nothing in the image runs Node (the worker adapter and the
+# core-agent harness are Go binaries, and each MCP server the harness starts
+# is the worker adapter itself), so the image carries no Node runtime and no
+# npm. Ubuntu ships a default `ubuntu` user and group with UID/GID 1000, so
+# remove it first (`USERGROUPS_ENAB yes` removes the empty group too) to free
+# 1000:1000 for `node`. The name, ids and home are kept as the prior image
+# had them: the session spawner runs the pod as UID 1000
+# (a2a/gateway/spawn.go, workerRunAsUser), and the operator runs profile
+# workers as 1000 with a volume at /home/node
+# (k8s-operator/internal/controller/agentprofile_pool.go). The home's mode is
+# set because Ubuntu's HOME_MODE is 0750, where the worker expects 0755.
+RUN userdel -r ubuntu \
+    && groupadd --gid 1000 node \
     && useradd --uid 1000 --gid node --shell /bin/bash --create-home node \
     && chmod 0755 /home/node \
     && test "$(id -u node):$(id -g node)" = 1000:1000 \
@@ -140,12 +143,13 @@ COPY --chmod=0644 deploy/sandbox/shell-memory-guard.py /usr/local/libexec/shell-
 # keeps its mode; the RUN after the table checks it as that user.
 RUN mkdir -p /usr/local/share/kube-agents
 COPY --chmod=0644 deploy/sandbox/kubectl-costs.json /usr/local/share/kube-agents/kubectl-costs.json
-# The upgrade takes the fixes Debian has published since the base image was
-# built. The base is pinned by digest, so without it the image keeps that
-# build's package versions until the pin moves.
-RUN apt-get update \
-    && apt-get upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml jq git \
+# Restrict Ubuntu apt sources to main and universe components and apply
+# current security updates before installing runtime packages.
+RUN sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.d/ubuntu.sources \
+    && ! grep -Eq '^Components:.*\b(restricted|multiverse)\b' /etc/apt/sources.list.d/ubuntu.sources \
+    && DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml jq git \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -c 'import yaml' \
     && jq --version \

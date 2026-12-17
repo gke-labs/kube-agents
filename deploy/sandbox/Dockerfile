@@ -19,11 +19,10 @@
 # firewall from a mirrored base. The pins live in images.json and
 # hack/check-image-inventory.sh fails CI if the two drift apart.
 #
-# python:3.14-slim rather than a bare distro: execute_code runs `python3
-# script.py` in the sandbox (tools/code_execution_tool.py probes for it with
-# `command -v python3` and refuses the environment without it), so a Python is
-# not optional here. Taking one that is already in the inventory costs nothing
-# and adds no new upstream to mirror.
+# Ubuntu 26.04 LTS pinned by digest in images.json (restricted to main and
+# universe apt components), installing python3 from apt because execute_code
+# runs `python3 script.py` in the sandbox (tools/code_execution_tool.py probes
+# for it with `command -v python3` and refuses the environment without it).
 #
 # The golang pair is the builder of the Go CLI builder stages below, the same
 # pin the other Go builder stages of the repository take. Nothing of those
@@ -33,15 +32,15 @@
 # link, and the zip file of the Go module of OpenTofu, which is the source of
 # the tofu binary, with the go.mod and go.sum that tofu-builder compiled it
 # with.
-ARG PYTHON_IMAGE=python
-ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
+ARG UBUNTU_IMAGE=ubuntu
+ARG UBUNTU_VERSION=resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
-# `base` is the start of the image: the python base and the apt layer. The
+# `base` is the start of the image: the Ubuntu 26.04 base and the apt layer. The
 # image itself continues from it at the last FROM of this file; the Go CLI
 # builder stages sit between the two, and the image takes the binaries and
 # licenses from them.
-FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS base
+FROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION} AS base
 
 # No bytecode caches from any process the container's own environment reaches,
 # which is every `kubectl exec`, and those run as root (#3047). The image trees
@@ -75,41 +74,51 @@ ENV PYTHONDONTWRITEBYTECODE=1
 #
 # No dnsutils, as in the agent image: no skill, procedure or script that ships
 # here runs dig, nslookup or host, and the package brought bind9's libraries
-# with it, liblmdb0 and libxml2 among them, which no other package here needs.
+# with it, liblmdb0 and libxml2 (libxml2-16 on Ubuntu 26.04) among them, which
+# no other package here needs.
 # `getent ahosts <name>` resolves a name with the pod's search list. It asks
 # the resolver the shell's other programs use, so it cannot query a named
 # server or a record type other than an address. An install whose own skills
 # need the three programs adds `dnsutils` to the list below and removes both
-# dnsutils loops (the three programs and the three packages) from the last RUN
-# of this file; smoke-test.sh's check that they are absent then fails, as it
-# should for that image.
+# dnsutils loops (the three programs and the dnsutils-only packages) from the
+# last RUN of this file; smoke-test.sh's check that they are absent then fails,
+# as it should for that image.
 #
 # Left behind on purpose: apt-transport-https and gnupg are in the agent
 # image from when the credential-proxy stage added Google's apt repository on it, and
 # a sandbox that can add an apt repository is a sandbox that can install a real
-# gcloud. ca-certificates is already in the python base.
+# gcloud. ca-certificates is installed explicitly below because the minimal
+# Ubuntu base omits it. /usr/local/bin/python3 is symlinked to Ubuntu's
+# /usr/bin/python3 so callers pinned to the former python:slim path (such as
+# bench/kube_agents_bench/oom_repro/cli.py) continue to work.
 #
-# `apt-get upgrade` because `install` leaves a package the python base already
-# holds at the base's version, even when Debian has published a security
+# `apt-get upgrade` because `install` leaves a package the Ubuntu base already
+# holds at the base's version, even when Ubuntu has published a security
 # update for it. It runs on the same `apt-get update` as the install, so both
-# take the newest version the base's sources (trixie, trixie-updates and
-# trixie-security) offer when the layer is built. A build that reuses this
+# take the newest version the restricted `main` and `universe` Ubuntu sources
+# (resolute, resolute-updates and resolute-security) offer when the layer is
+# built. A build that reuses this
 # layer from a cache (deploy/sandbox/cloudbuild.yaml passes --cache-from) gets
 # the versions of the day the layer was first built, until the base pin or
 # these lines change; the release build and the pull request build use no
 # cache.
-RUN apt-get update && \
-    apt-get upgrade -y && \
-    apt-get install -y --no-install-recommends \
+RUN sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.d/ubuntu.sources && \
+    ! grep -Eq '^Components:.*\b(restricted|multiverse)\b' /etc/apt/sources.list.d/ubuntu.sources && \
+    DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       bsdextrautils \
+      ca-certificates \
       curl \
       iputils-ping \
       jq \
       nano \
       openssh-server \
       patch \
+      python3 \
       vim \
       wget && \
+    ln -sf /usr/bin/python3 /usr/local/bin/python3 && \
     rm -rf /var/lib/apt/lists/*
 
 # yq is compiled here from its source and not downloaded as a release binary. A
@@ -675,13 +684,13 @@ RUN test -s /usr/share/licenses/yq/README && test -s /usr/share/licenses/yq/thir
 # That directory holds the one file, so no other file of deploy/sandbox builds
 # this step again.
 #
-# pip then removes itself. Nothing installs a package here at run time: no
-# skill or script calls pip, site-packages is root's and the agent's user site
-# is unwritable, and where the NetworkPolicy is enforced the pod reaches no
-# package index. What pip brought was its vendored copies of urllib3, msgpack
+# python3-pip is installed transiently for this RUN and purged right after
+# `pip check`. Nothing installs a package here at run time: no skill or script
+# calls pip, dist-packages is root's and the agent's user site is unwritable,
+# and where the NetworkPolicy is enforced the pod reaches no package index.
+# Purging python3-pip removes pip and its vendored copies of urllib3, msgpack
 # and setuptools, which scanners report and no upgrade of the packages above
-# reaches. The standard library's `ensurepip` wheel stays, so
-# `python3 -m venv` still builds a venv with a pip of its own. `hash -r`
+# reaches. Ubuntu's apt python3 does not bundle ensurepip. `hash -r`
 # before the guard: the shell remembers where it found `pip` a line earlier,
 # and `command -v` answers from that memory.
 #
@@ -692,9 +701,12 @@ RUN test -s /usr/share/licenses/yq/README && test -s /usr/share/licenses/yq/thir
 # /mnt, a directory the base image has, so no layer holds it.
 RUN --mount=type=bind,source=hack/licenses,target=/mnt \
     --mount=type=bind,source=deploy/sandbox/python,target=/srv \
-    pip install --no-cache-dir --no-deps -r /srv/requirements.txt && \
-    pip check && \
-    pip uninstall -y pip && \
+    DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pip && \
+    python3 -m pip install --break-system-packages --no-cache-dir --no-deps -r /srv/requirements.txt && \
+    python3 -m pip check && \
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove python3-pip && \
+    rm -rf /var/lib/apt/lists/* && \
     hash -r && \
     if python3 -m pip --version >/dev/null 2>&1 || command -v pip >/dev/null 2>&1 || command -v pip3 >/dev/null 2>&1; then \
         echo "pip is still in the sandbox image" >&2; \
@@ -703,23 +715,25 @@ RUN --mount=type=bind,source=hack/licenses,target=/mnt \
     python3 -c 'import yaml, requests' && \
     python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages
 
-# Precompile the standard library to bytecode at build time (#4027).
-# python:3.14-slim ships no precompiled .pyc files in the standard library, and
-# PYTHONDONTWRITEBYTECODE=1 (needed so root runs do not write caches into /opt/defaults)
-# prevents Python from caching bytecode at runtime. Without this, every invocation of
-# python3 or credential-proxy-exec re-compiles the standard library from source,
-# costing ~0.85s of CPU per command in the shell.
-# Precompiled bytecode is baked into /usr/local/lib/python3.14/ and never touches
-# /opt/defaults, so PYTHONDONTWRITEBYTECODE=1 can safely stay.
+# Precompile the standard library and installed packages to bytecode at build
+# time (#4027). PYTHONDONTWRITEBYTECODE=1 (needed so root runs do not write
+# caches into /opt/defaults) prevents Python from caching bytecode at runtime.
+# On Ubuntu, sysconfig's stdlib (/usr/lib/python3.<minor>/) and purelib
+# (/usr/local/lib/python3.<minor>/dist-packages/) are disjoint, so both are
+# compiled here. That avoids re-compiling from source on every invocation of
+# python3 or credential-proxy-exec and never touches /opt/defaults, so
+# PYTHONDONTWRITEBYTECODE=1 can safely stay.
 #
 # No `-o`: the runtime sets neither PYTHONOPTIMIZE nor -O, so it looks for the
 # plain `.cpython-NNN.pyc` that a bare compileall writes, not an `.opt-N` one.
 # An `-o` or `-oN` would write `.opt-N.pyc` files that nothing loads, quietly
 # putting the runtime back to compiling from source.
 RUN STDLIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])')" && \
-    [ -d "$STDLIB" ] && \
-    { python3 -m compileall -q -j 0 "$STDLIB" || true; } && \
-    [ "$(find "$STDLIB" -name '*.pyc' ! -name '*.opt-*.pyc' | head -500 | wc -l)" -ge 500 ]
+    PURELIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" && \
+    [ -d "$STDLIB" ] && [ -d "$PURELIB" ] && \
+    { python3 -m compileall -q -j 0 "$STDLIB" "$PURELIB" || true; } && \
+    [ "$(find "$STDLIB" -name '*.pyc' ! -name '*.opt-*.pyc' ! -path "$PURELIB/*" | head -500 | wc -l)" -ge 500 ] && \
+    [ "$(find "$PURELIB" -name '*.pyc' ! -name '*.opt-*.pyc' | head -50 | wc -l)" -ge 50 ]
 
 # A real git with no credential and no way to reach a host.
 #
@@ -916,7 +930,7 @@ RUN mkdir -p /opt/vcs/share/no-hooks && \
 # several programs load code from it unasked. bash reads ~/.bashrc for the
 # `bash -c` that sshd starts ForceCommand with, before session-command.sh runs.
 # A login shell reads ~/.bash_profile, ~/.bash_login or ~/.profile, and
-# Debian's stock .profile puts ~/bin first on PATH. python3 imports
+# Ubuntu's stock .profile puts ~/bin first on PATH. python3 imports
 # usercustomize and runs .pth files from the user site-packages under ~/.local.
 # With an agent-owned home, one session could plant any of these, and every
 # later session ran it. An environment variable can switch off some of these,
@@ -929,7 +943,10 @@ RUN mkdir -p /opt/vcs/share/no-hooks && \
 # Nothing that runs here needs to write the home. Hermes works in
 # TERMINAL_CWD=/opt/data and /tmp, the credential-proxy client writes under
 # $HERMES_HOME, and vcs_client.py points HOME at a scratch directory of its own.
-RUN useradd --no-create-home --home-dir /home/agent --shell /bin/bash --uid 1000 agent && \
+# Remove Ubuntu's default UID/GID 1000 user first (`USERGROUPS_ENAB yes` removes
+# its empty group too) so `agent` takes UID 1000.
+RUN userdel -r ubuntu && \
+    useradd --no-create-home --home-dir /home/agent --shell /bin/bash --uid 1000 agent && \
     usermod -p '*' agent && \
     install -d -m 0755 -o root -g root /home/agent && \
     install -d -m 0755 -o root -g root /home/agent/.ssh && \
@@ -1344,8 +1361,8 @@ COPY --chmod=0755 deploy/sandbox/agent-pod-only-stub.py /opt/defaults/scripts/eo
 # `#!/opt/hermes/.venv/bin/python3` — a path that exists in the agent image and not
 # in this one, so `./audit_report.py` here died with "no such file or directory"
 # naming an interpreter rather than the script. They now use /usr/bin/env, and this
-# fails the build if one comes back. python:3.14-slim has no /usr/bin/python3 at
-# all, so there is no near-miss to fall through to.
+# fails the build if one comes back so every staged script resolves python3 via
+# PATH consistently across the agent and sandbox images.
 #
 # Then the executable bit, which `chmod -R u=rwX` does not set — X preserves an
 # existing one rather than adding it, so a script committed 644 arrives here
@@ -1463,7 +1480,7 @@ RUN set -e; \
 # binary arrived by some other route.
 #
 # The same RUN holds the dnsutils removal (see the apt layer at the top): the
-# three programs, and the three packages that came only with it.
+# three programs, and the packages that came only with it.
 RUN mkdir -p /opt/credential-proxy/bin && \
     ln -s /usr/local/bin/credential-proxy-exec /opt/credential-proxy/bin/gcloud && \
     test -x /usr/local/bin/kubectl && \
@@ -1480,7 +1497,7 @@ RUN mkdir -p /opt/credential-proxy/bin && \
             exit 1; \
         fi; \
     done && \
-    for package in bind9-libs liblmdb0 libxml2; do \
+    for package in bind9-libs liblmdb0 libxml2 libxml2-16; do \
         if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then \
             echo "a package brought ${package} back; it came only with dnsutils" >&2; \
             exit 1; \

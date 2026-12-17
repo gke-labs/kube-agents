@@ -1,17 +1,20 @@
 # Build args so this can be rebuilt from a mirrored base; see
 # deploy/docker/Dockerfile for the reasoning. Defaults are upstream.
-ARG PYTHON_IMAGE=python
-ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
-FROM ${PYTHON_IMAGE}:${PYTHON_VERSION}
+ARG UBUNTU_IMAGE=ubuntu
+ARG UBUNTU_VERSION=resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+FROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION}
 WORKDIR /app
-# The upgrade takes the fixes Debian has published since the base image was
-# built.
-RUN apt-get update \
-    && apt-get upgrade -y --no-install-recommends \
+# Restrict Ubuntu apt sources to main and universe components and apply
+# current security updates.
+RUN sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.d/ubuntu.sources \
+    && ! grep -Eq '^Components:.*\b(restricted|multiverse)\b' /etc/apt/sources.list.d/ubuntu.sources \
+    && DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates python3 \
     && rm -rf /var/lib/apt/lists/*
-# pip installs the pinned requirements and then removes itself: nothing runs it
-# after the build, and the packages it vendors are the image's Python findings
-# in a scan.
+# python3-pip is installed transiently for this RUN and purged once the pinned
+# requirements are installed: nothing runs pip after the build, and the
+# packages it vendors are the image's Python findings when it stays.
 #
 # Then the license files of each package that is left go to
 # /usr/share/licenses/python-packages, and the build fails on a package that
@@ -20,8 +23,11 @@ RUN apt-get update \
 # the two identical.
 COPY requirements.txt .
 COPY python_notices.py /tmp/python_notices.py
-RUN pip install --no-cache-dir -r requirements.txt \
-    && pip uninstall -y pip \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pip \
+    && python3 -m pip install --break-system-packages --no-cache-dir -r requirements.txt \
+    && DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove python3-pip \
+    && rm -rf /var/lib/apt/lists/* \
     && ! python3 -c 'import pip' 2>/dev/null \
     && python3 -B /tmp/python_notices.py save /usr/share/licenses/python-packages \
     && rm /tmp/python_notices.py
