@@ -1888,5 +1888,149 @@ class PreferAnchorTest(unittest.TestCase):
         self.assertEqual(summary[FC.SUMMARY_ANCHOR_MISSING_RESTORED], 0)
 
 
+
+class RerecordBuildTest(unittest.TestCase):
+    """A re-record (one job, its own name, main's newer commit) is trusted, pools as uncompared, and never anchors."""
+
+    setUp = FetchTest.setUp
+    fetcher = FetchTest.fetcher
+    record = FetchTest.record
+    objects = FetchTest.objects
+    NEXT_GITHUB = FetchTest.NEXT_GITHUB
+    night = PreferAnchorTest.night
+    arrived = PreferAnchorTest.arrived
+    rules = PreferAnchorTest.rules
+    ANCHOR_SHARDS = PreferAnchorTest.ANCHOR_SHARDS
+    JOBS = PreferAnchorTest.JOBS
+    NEWEST = PreferAnchorTest.NEWEST
+    RERECORD = "300"
+    NIGHT_COMMIT, RERECORD_COMMIT = "a" * 40, "e" * 40
+
+    def plant(self, rerecord_roots):
+        """The anchor night's four shards, then a re-record eight hours later of a listed case.
+
+        The re-record gives an answer at the anchor's key 1 and at a key of
+        its own, 3, and counts `rerecord_roots`.
+        """
+        jobs = [dict(self.NEXT_GITHUB, name=job, commit=self.NIGHT_COMMIT) for job in self.JOBS]
+        for i, (build, job) in enumerate(zip(self.ANCHOR_SHARDS, jobs)):
+            self.night(build, NOW - 8 * HOUR + i, self.NEWEST if i == 0 else {SHARD_KEY + i: {SHARD_KEY + i: 1}},
+                       {FRONT_ROOT: MANY, WORKER_ROOT: MANY} if i == 0 else {}, job=job,
+                       runs=_runs("probe-a", "other"))
+        self.night(self.RERECORD, NOW, {1: {8: 3}, 3: {9: 3}}, rerecord_roots,
+                   job=dict(self.NEXT_GITHUB, name="ci-kube-agents-replay-rerecord", commit=self.RERECORD_COMMIT),
+                   runs=_runs("probe-a"))
+
+    def test_it_pools_as_uncompared_beside_the_anchor_even_when_its_prompts_changed(self):
+        for roots in ({FRONT_ROOT: MANY, WORKER_ROOT: MANY}, {FRONT_ROOT: MANY, CHANGED_WORKER_ROOT: MANY}):
+            with self.subTest(changed=CHANGED_WORKER_ROOT in roots):
+                self.setUp()
+                self.plant(roots)
+                result = self.fetcher(cases=["probe-a"]).fetch(self.dest)
+                self.assertEqual(result.night_builds, list(self.ANCHOR_SHARDS), "the night of most shards anchors")
+                self.assertEqual(self.rules(result), {(self.RERECORD,): FC.NIGHT_UNCOMPARED})
+                self.assertIn(self.RERECORD, result.case_builds, "its records list a graded run of the case")
+                self.assertEqual(self.arrived(1), [7, 8], "at the anchor's key it adds an answer")
+                self.assertEqual(self.arrived(3), [9], "and it brings its own keys")
+                self.assertEqual(result.skipped, {})
+
+    def test_the_lane_still_replays_the_nightlys_commit(self):
+        self.plant({FRONT_ROOT: MANY, CHANGED_WORKER_ROOT: MANY})
+        night = self.fetcher().night_commit()
+        self.assertEqual((night.commit, night.builds), (self.NIGHT_COMMIT, sorted(self.ANCHOR_SHARDS)))
+        self.assertFalse(night.no_majority)
+
+    # A night's shards publish their first records from 00:20 to 01:30 UTC; MIDNIGHT is that 00:00.
+    MIDNIGHT = NOW - 10 * HOUR
+    SHARD_STARTS = (20 * 60, 40 * 60, 60 * 60, 90 * 60)
+
+    def around_the_night(self, rerecord_offset, name="ci-kube-agents-replay-rerecord"):
+        """The night's four shards at their usual starts, and a build of `name` starting `rerecord_offset` from 00:00."""
+        for i, (build, job) in enumerate(zip(self.ANCHOR_SHARDS, self.JOBS)):
+            self.night(build, self.MIDNIGHT + self.SHARD_STARTS[i],
+                       self.NEWEST if i == 0 else {SHARD_KEY + i: {SHARD_KEY + i: 1}},
+                       {FRONT_ROOT: MANY, WORKER_ROOT: MANY} if i == 0 else {},
+                       job=dict(self.NEXT_GITHUB, name=job, commit=self.NIGHT_COMMIT), runs=_runs("probe-a"))
+        self.night(self.RERECORD, self.MIDNIGHT + rerecord_offset, {1: {8: 3}, 3: {9: 3}},
+                   {FRONT_ROOT: MANY, CHANGED_WORKER_ROOT: MANY},
+                   job=dict(self.NEXT_GITHUB, name=name, commit=self.RERECORD_COMMIT), runs=_runs("probe-a"))
+
+    def test_a_rerecord_close_to_the_night_never_joins_it(self):
+        # 21:00 the evening before and 03:25 after: both within NIGHT_SPAN_HOURS of a shard's start.
+        for offset in (-3 * HOUR, 3 * HOUR + 25 * 60):
+            with self.subTest(hours=offset / HOUR):
+                self.setUp()
+                self.around_the_night(offset)
+                result = self.fetcher(cases=["probe-a"]).fetch(self.dest)
+                self.assertEqual(result.night_builds, list(self.ANCHOR_SHARDS))
+                self.assertEqual(result.night_commit_builds, {self.NIGHT_COMMIT: list(self.ANCHOR_SHARDS)})
+                self.assertEqual(self.rules(result), {(self.RERECORD,): FC.NIGHT_UNCOMPARED})
+                self.assertEqual(self.arrived(1), [7, 8], "it pools at the anchor's key, not as the anchor")
+                self.assertEqual(self.arrived(3), [9])
+                night = self.fetcher().night_commit()
+                self.assertEqual((night.commit, night.builds, night.answers),
+                                 (self.NIGHT_COMMIT, sorted(self.ANCHOR_SHARDS), {}))
+
+    def test_a_rerecord_close_to_an_older_night_is_not_judged_with_it(self):
+        # Yesterday's night lacks tonight's worker root, so it differs and gives up its answers at the
+        # anchor's keys; a re-record that started within the span of its shards is not part of it.
+        jobs = [dict(self.NEXT_GITHUB, name=job, commit=self.NIGHT_COMMIT) for job in self.JOBS]
+        for i, (build, job) in enumerate(zip(self.ANCHOR_SHARDS, jobs)):
+            self.night(build, NOW + i, self.NEWEST if i == 0 else {SHARD_KEY + i: {SHARD_KEY + i: 1}},
+                       {FRONT_ROOT: MANY, WORKER_ROOT: MANY} if i == 0 else {}, job=job, runs=_runs("probe-a"))
+        older = ("101", "102", "103", "104")
+        for i, (build, job) in enumerate(zip(older, jobs)):
+            self.night(build, NOW - 24 * HOUR + i, {SHARD_KEY + 10 + i: {1: 1}},
+                       {FRONT_ROOT: MANY} if i == 0 else {}, job=job, runs=_runs("probe-a"))
+        self.night(self.RERECORD, NOW - 24 * HOUR + 3 * HOUR, {1: {8: 3}}, {FRONT_ROOT: MANY},
+                   job=dict(self.NEXT_GITHUB, name="ci-kube-agents-replay-rerecord", commit=self.RERECORD_COMMIT),
+                   runs=_runs("probe-a"))
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.rules(result), {older: FC.NIGHT_ANCHOR_PREFERRED, (self.RERECORD,): FC.NIGHT_UNCOMPARED})
+        self.assertEqual(self.arrived(1), [7, 8], "the re-record's answer at the anchor's key is kept")
+
+    def test_a_rerecord_whose_newest_record_is_ungraded_still_joins_no_night(self):
+        # Its last pass could not read verdicts (runs: []), so it names no job in `names`; its job name still decides.
+        jobs = [dict(self.NEXT_GITHUB, name=job, commit=self.NIGHT_COMMIT) for job in self.JOBS]
+        for i, (build, job) in enumerate(zip(self.ANCHOR_SHARDS, jobs)):
+            self.night(build, NOW + i, self.NEWEST if i == 0 else {SHARD_KEY + i: {SHARD_KEY + i: 1}},
+                       {FRONT_ROOT: MANY, WORKER_ROOT: MANY} if i == 0 else {}, job=job, runs=_runs("probe-a"))
+        older = ("101", "102", "103", "104")
+        for i, (build, job) in enumerate(zip(older, jobs)):
+            self.night(build, NOW - 24 * HOUR + i, {SHARD_KEY + 10 + i: {1: 1}},
+                       {FRONT_ROOT: MANY} if i == 0 else {}, job=job, runs=_runs("probe-a"))
+        rerecord = dict(self.NEXT_GITHUB, name="ci-kube-agents-replay-rerecord", commit=self.RERECORD_COMMIT)
+        self.night(self.RERECORD, NOW - 24 * HOUR + 3 * HOUR, {1: {8: 3}}, {FRONT_ROOT: MANY}, job=rerecord,
+                   runs=_runs("probe-a"))
+        self.record(self.RERECORD, 2, {}, runs=[], created=NOW - 24 * HOUR + 4 * HOUR, job=rerecord,
+                    counts={VERSION: {fp(1): {fp(8): 3}}}, roots={VERSION: {FRONT_ROOT: MANY}})
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.rules(result), {older: FC.NIGHT_ANCHOR_PREFERRED, (self.RERECORD,): FC.NIGHT_UNCOMPARED})
+        self.assertEqual(self.arrived(1), [7, 8], "the re-record's answer at the anchor's key is kept")
+
+    def test_print_commit_names_the_nightlys_commit(self):
+        self.around_the_night(3 * HOUR + 25 * 60)
+        status, out, _ = PrintCommitTest.main(self)
+        self.assertEqual((status, out.strip()), (0, self.NIGHT_COMMIT))
+
+    def test_a_shard_rerun_at_the_same_hour_still_chains_into_the_night(self):
+        # Only the re-record's own name keeps a build out: another job at 21:00 joins as before.
+        self.around_the_night(-3 * HOUR, name="ci-kube-agents-eval-nightly-main-e")
+        result = self.fetcher().fetch(self.dest)
+        self.assertIn(self.RERECORD, result.night_builds)
+
+    def test_the_name_is_the_one_the_driver_and_the_gate_use(self):
+        import rerecord_gate
+        self.assertIs(rerecord_gate.RERECORD_JOB_NAME, FC.RERECORD_JOB_NAME)
+        ci_env = pathlib.Path(__file__).resolve().parents[1] / "ci-env.sh"
+        self.assertIn(f'readonly REPLAY_RERECORD_JOB_NAME="{FC.RERECORD_JOB_NAME}"', ci_env.read_text())
+
+    def test_before_tonights_shards_it_is_still_not_the_anchor(self):
+        # Only yesterday's night and the re-record are in the window: the night still has most jobs.
+        self.plant({FRONT_ROOT: MANY})
+        result = self.fetcher(clock=lambda: NOW + 21 * HOUR).fetch(self.dest)
+        self.assertEqual(result.night_builds, list(self.ANCHOR_SHARDS))
+
+
 if __name__ == "__main__":
     unittest.main()

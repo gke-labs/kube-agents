@@ -993,6 +993,9 @@ source "${SCRIPT_DIR}/web-console-probe.sh"
 # ci-env.sh), checked before anything is built, the way the session-affinity
 # settings are above.
 resolve_replay_shadow || exit 1
+# Under EVAL_REPLAY_RERECORD=true, the checkout must be on main's history
+# before anything is built from it (check_replay_rerecord_checkout in ci-env.sh).
+check_replay_rerecord_checkout . || exit 1
 # The failure dump first, because it reads the exit status; then the lease
 # heartbeat started below is stopped (a no-op until it starts).
 DEPLOY_HEARTBEAT_PID=""
