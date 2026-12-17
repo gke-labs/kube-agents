@@ -585,8 +585,8 @@ For the owner of the dial and post-merge code:
 
 13. What carries `automerge_switch.py` and the switches when the shell sandbox goes away?
 
-    Recommendation: No recommendation. What is missing is the answer to open question 6 of the
-    broker-surface design ([`profile-broker-surface.md`](profile-broker-surface.md)). Until then
+    Recommendation: No recommendation. What is missing is the bar that question 6 of the
+    broker-surface design asks for ([`profile-broker-surface.md`](profile-broker-surface.md)). Until then
     the verbs `proposal-close` and `branch-delete` have no grant for a profile. A move of this
     script adds a grant, so it also needs the security approver.
 
