@@ -379,6 +379,18 @@ class GateTest(unittest.TestCase):
         self.now = NOON + HOUR
         self.assertEqual(self.decide(dry_run=True)[1]["reason"], G.NEW_ROOT, "the re-record has not published yet")
 
+    def test_a_claim_older_than_the_window_settles_nothing(self):
+        # A recording newer than either claim lacks the root; only the claim inside max_age_hours settles it.
+        gate = self.gate()
+        recordings = G.Recordings(roots={FRONT, PLATFORM}, started={"2100": NOON - 10 * HOUR})
+        self.buckets.now = self.now
+        for name, created, settled in (("inside", NOON - 29 * HOUR, {NEW_PLATFORM}),
+                                       ("outside", NOON - 31 * HOUR, set())):
+            with self.subTest(name):
+                key = f"rerecord-claims/{name}.json"
+                self.buckets.put(CACHE, key, json.dumps({"root": NEW_PLATFORM}), created)
+                self.assertEqual(gate.settled_roots([(created, key)], recordings), settled)
+
     def test_lines_of_another_build_or_kind_or_without_a_pull_request_are_skipped(self):
         self.nightly()
         build = self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, 5)])
