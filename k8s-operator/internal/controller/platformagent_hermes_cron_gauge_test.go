@@ -139,7 +139,7 @@ func TestHermesCronLiveRowProblems(t *testing.T) {
 
 func TestHermesCronYieldConfigMapRendersMarkAndVersion(t *testing.T) {
 	withMarkRelease(t, "0.70.0", "0.68.0", "compliance-audit", "0.69.0")
-	cm, err := hermesCronYieldConfigMap(hermesCronAgent(hermesCronOff, 3), []string{"compliance-audit", "stall-watch"}, nil)
+	cm, err := hermesCronYieldConfigMap(hermesCronAgent(hermesCronOff, 3), []string{"compliance-audit", "stall-watch"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestHermesCronYieldConfigMapRendersMarkAndVersion(t *testing.T) {
 		t.Fatalf("yield list %v", doc)
 	}
 	hermesCronThisRelease = func() string { return "latest" }
-	cm, _ = hermesCronYieldConfigMap(hermesCronAgent(hermesCronOff, 3), nil, nil)
+	cm, _ = hermesCronYieldConfigMap(hermesCronAgent(hermesCronOff, 3), nil, nil, nil)
 	if got := cm.Data[hermesCronYieldKey]; !strings.Contains(got, `"mark":[]`) || !strings.Contains(got, `"yield":[]`) {
 		t.Fatalf("empty lists must render as [], never null: %s", got)
 	}

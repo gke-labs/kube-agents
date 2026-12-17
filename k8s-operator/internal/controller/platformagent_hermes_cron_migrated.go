@@ -36,6 +36,14 @@ var hermesCronProfilesSince = ""
 // only. "" until known: nothing migrated is marked.
 var hermesCronMigratedSince = ""
 
+// hermesCronTimeZoneSince is the first release whose operator fires a
+// migrated schedule that carries the import's time-zone annotation, because
+// spec.timeZone gives it the job's zone (#10035). The annotation stays on
+// such a schedule, so a release before that holds it for adoption again; a
+// yielded job of one is marked only when that release also precedes this
+// one, or a rollback would leave it running nowhere. "" until known.
+var hermesCronTimeZoneSince = ""
+
 // hermesCronMaxProfileIDs and hermesCronMaxProfiles bound the profiles map
 // as the agent's reader does (MAX_IDS, across every profile's yield, and
 // MAX_PROFILES in cron_off_gate.py): a list past either is one the agent
@@ -60,6 +68,9 @@ var hermesCronProfileName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9
 type hermesCronMigrated struct {
 	// yield is profile to the job ids whose schedule fires, each sorted.
 	yield map[string][]string
+	// zoned is profile to the yielded ids whose schedule carries the
+	// import's time-zone annotation (hermesCronTimeZoneSince).
+	zoned map[string]map[string]bool
 	// yielded is how many jobs yield, across profiles.
 	yielded int
 	// running is how many distinct migrated jobs keep running on Hermes cron:
@@ -114,6 +125,7 @@ func hermesCronMigratedJobs(schedules map[string]*agentv1alpha1.AgentSchedule, p
 	type job struct{ profile, id string }
 	seen := map[job]bool{}
 	fires := map[job]bool{}
+	zoned := map[job]bool{}
 	var out hermesCronMigrated
 	for _, name := range names {
 		s := schedules[name]
@@ -123,14 +135,17 @@ func hermesCronMigratedJobs(schedules map[string]*agentv1alpha1.AgentSchedule, p
 			out.untrusted = out.untrusted || !policyTrue
 			continue
 		}
-		if migratedWaitsForAdoption(s) != "" {
-			if s.Annotations[MigratedTimezoneAnnotation] != "" {
+		if why := migratedWaitsForAdoption(s); why != "" {
+			if why == MigratedNonUTCReason {
 				out.nonUTC = append(out.nonUTC, name)
 			}
 			continue
 		}
 		if hermesCronScheduleFires(s) && hermesCronProfileName.MatchString(j.profile) && len(j.id) <= hermesCronMaxIDLen {
 			fires[j] = true
+			if s.Annotations[MigratedTimezoneAnnotation] != "" {
+				zoned[j] = true
+			}
 		}
 	}
 	out.total = len(seen)
@@ -158,6 +173,17 @@ func hermesCronMigratedJobs(schedules map[string]*agentv1alpha1.AgentSchedule, p
 		}
 		out.yield[p] = ids
 		out.yielded += len(ids)
+		for _, id := range ids {
+			if zoned[job{profile: p, id: id}] {
+				if out.zoned == nil {
+					out.zoned = map[string]map[string]bool{}
+				}
+				if out.zoned[p] == nil {
+					out.zoned[p] = map[string]bool{}
+				}
+				out.zoned[p][id] = true
+			}
+		}
 	}
 	out.running = out.total - out.yielded
 	out.overBound = len(fires) - out.yielded
@@ -180,20 +206,27 @@ func hermesCronProfilesWritable() bool {
 
 // hermesCronMarkedProfiles is the profiles map's marks: every yielded id,
 // when the release before this one already fired migrated schedules, read
-// the profiles map and honoured the mark; none otherwise. Each mark list is
-// within its yield list and never null.
-func hermesCronMarkedProfiles(yield map[string][]string) map[string][]string {
+// the profiles map and honoured the mark; none otherwise. An id in zoned (its
+// schedule fires only through spec.timeZone) is marked only when the release
+// before also fired those. Each mark list is within its yield list and never
+// null.
+func hermesCronMarkedProfiles(yield map[string][]string, zoned map[string]map[string]bool) map[string][]string {
 	major, minor, _, ok := hermesCronRelease(hermesCronThisRelease())
 	markable := ok &&
 		hermesCronLiveInReleaseBefore(hermesCronMarkerSince, major, minor) &&
 		hermesCronLiveInReleaseBefore(hermesCronProfilesSince, major, minor) &&
 		hermesCronLiveInReleaseBefore(hermesCronMigratedSince, major, minor)
+	zonedMarkable := ok && hermesCronLiveInReleaseBefore(hermesCronTimeZoneSince, major, minor)
 	out := make(map[string][]string, len(yield))
 	for p, ids := range yield {
-		if markable {
-			out[p] = append([]string{}, ids...)
-		} else {
-			out[p] = []string{}
+		out[p] = []string{}
+		if !markable {
+			continue
+		}
+		for _, id := range ids {
+			if !zoned[p][id] || zonedMarkable {
+				out[p] = append(out[p], id)
+			}
 		}
 	}
 	return out

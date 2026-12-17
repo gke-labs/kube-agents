@@ -238,14 +238,14 @@ func TestTheProfilesMapAndItsMarksWaitForTheirReleases(t *testing.T) {
 			if got := hermesCronProfilesWritable(); got != tc.writable {
 				t.Errorf("writable = %v, want %v", got, tc.writable)
 			}
-			marks := hermesCronMarkedProfiles(yield)
+			marks := hermesCronMarkedProfiles(yield, nil)
 			if got := len(marks["alice"]) == 2; got != tc.marked {
 				t.Errorf("marked = %v (%v), want %v", got, marks, tc.marked)
 			}
 			if marks["alice"] == nil {
 				t.Errorf("a mark list is null")
 			}
-			cm, err := hermesCronYieldConfigMap(hermesCronAgent(hermesCronOff, 3), []string{"compliance-audit"}, yield)
+			cm, err := hermesCronYieldConfigMap(hermesCronAgent(hermesCronOff, 3), []string{"compliance-audit"}, yield, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -548,5 +548,31 @@ func TestReconcileHermesCronSaysWhenTheListWouldPassItsBounds(t *testing.T) {
 		}
 	default:
 		t.Error("no Warning event")
+	}
+}
+
+// A yielded job whose schedule fires only through spec.timeZone (it keeps
+// the import's time-zone annotation) is marked only once the release before
+// this one also fired those; the others are marked as before.
+func TestATimeZonedMigratedJobIsMarkedOnlyAfterItsRelease(t *testing.T) {
+	yield := map[string][]string{"alice": {"j1", "j2"}}
+	zoned := map[string]map[string]bool{"alice": {"j2": true}}
+	for _, tc := range []struct {
+		name, timeZone string
+		want           []string
+	}{
+		{name: "the time-zone release unknown", want: []string{"j1"}},
+		{name: "new in this release", timeZone: "0.70.0", want: []string{"j1"}},
+		{name: "in the release before", timeZone: "0.69.0", want: []string{"j1", "j2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withProfileReleases(t, "0.70.0", "0.60.0", "0.60.0", "0.60.0")
+			saved := hermesCronTimeZoneSince
+			t.Cleanup(func() { hermesCronTimeZoneSince = saved })
+			hermesCronTimeZoneSince = tc.timeZone
+			if got := hermesCronMarkedProfiles(yield, zoned)["alice"]; !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("marks = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
