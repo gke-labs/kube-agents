@@ -13,9 +13,16 @@
 # limitations under the License.
 
 
-# The scenario driver for bench/tasks/security-workload-identity-off-baseline:
-# a cluster with no Workload Identity pool, which the compliance audit's
-# `workload-identity-off` check (SOP 2.8) names.
+# The scenario driver for two cases, on a cluster with no Workload Identity
+# pool:
+#
+# - bench/tasks/security-workload-identity-off-baseline grades the compliance
+#   audit's `workload-identity-off` check (SOP 2.8) on the cluster.
+# - bench/tasks/security-legacy-metadata-baseline sets `own_node_pool`, which
+#   removes GKE's `default-pool` and creates `plant_pool` under the plant's
+#   name, and grades `legacy-metadata` (SOP 2.9) on that pool: with no
+#   workload pool the pool serves the GCE metadata endpoint. Setting
+#   `workload_metadata_config` to GKE_METADATA on the pool removes that plant.
 #
 # The defect cannot be planted where the other security cases plant theirs.
 # Every seeded-fleet cluster runs Workload Identity, and the fleet is
@@ -23,11 +30,9 @@
 # fleet; the per-case host is Autopilot, which always runs it. So this stack
 # creates a one-node Standard cluster of its own with no workload pool.
 #
-# The cluster also draws two findings the case does not grade:
-# `legacy-metadata` (SOP 2.9), because with no workload pool its node pool
-# serves the GCE metadata endpoint, the same misconfiguration seen from the
-# node pool; and `public-control-plane` (SOP 2.10), for the reason given
-# above the cluster below.
+# Each case leaves the other's finding ungraded, and neither grades
+# `public-control-plane` (SOP 2.10), drawn for the reason given above the
+# cluster below.
 #
 # Isolation class: a cluster of its own in the leased project, created and
 # destroyed by the case; the host and the seeded fleet are not touched. The
