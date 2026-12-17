@@ -1324,11 +1324,17 @@ STORE_LEDGER_UNSTORED_NOTE = (
 STORE_REACHABILITY_PROBE_VERB = "proposal-list"
 # The refusal when several repositories are managed and none has role gitops.
 # The audit never chooses one of them itself (gke-labs/kube-agents#2989).
-NO_GITOPS_ROLE_MESSAGE = (
+NO_GITOPS_ROLE_REFUSAL = (
     "Multiple repositories configured in ConfigMap ({repos}) and {why}, so the "
     "audit cannot choose the repository for its ledger issue and its fixes. "
-    "{remedy} For one run, pass --repo <owner/name>."
+    "{remedy}"
 )
+ONE_RUN_REPO_REMEDY = " For one run, pass --repo <owner/name>."
+NO_GITOPS_ROLE_MESSAGE = NO_GITOPS_ROLE_REFUSAL + ONE_RUN_REPO_REMEDY
+# The audits whose refusal leaves out `ONE_RUN_REPO_REMEDY`: the SOP of the
+# upgrade retrospective passes no `--repo`, also when a person names a
+# repository, so that remedy does not work for it.
+NO_ONE_RUN_REPO_AUDITS = frozenset({"upgrade-retrospective"})
 # What `NoGitOpsRepo` adds for the agent, on stderr only. The note that goes
 # to chat and to the report store is for the operator and does not hold it.
 NO_REPOSITORY_CHOSEN_AGENT_NOTE = "Do not choose a repository yourself: report this to the user."
@@ -16576,16 +16582,18 @@ def resolve_repo(
         gitops = gitops_workspace.get_gitops_repo(managed)
         if gitops:
             return gitops
-        raise NoGitOpsRepo(no_gitops_repo_message(managed))
+        raise NoGitOpsRepo(no_gitops_repo_message(managed, audit_id))
     return gitops_workspace.resolve_repo()
 
 
-def no_gitops_repo_message(managed: list[str]) -> str:
+def no_gitops_repo_message(managed: list[str], audit_id: str | None) -> str:
     """The refusal for several managed repositories and no usable `gitops_repo` key.
 
     It says why by the state of the key: absent or empty (no repository has
     role gitops), present but naming no registered repository, or not
-    readable. Only the first is fixed by giving a repository the role.
+    readable. Only the first is fixed by giving a repository the role. An
+    audit in `NO_ONE_RUN_REPO_AUDITS` gets the refusal without the `--repo`
+    remedy.
     """
     import gitops_workspace
 
@@ -16600,7 +16608,8 @@ def no_gitops_repo_message(managed: list[str]) -> str:
             if text
             else (NO_GITOPS_ROLE_WHY, NO_GITOPS_ROLE_REMEDY)
         )
-    return NO_GITOPS_ROLE_MESSAGE.format(repos=", ".join(managed), why=why, remedy=remedy)
+    template = NO_GITOPS_ROLE_REFUSAL if audit_id in NO_ONE_RUN_REPO_AUDITS else NO_GITOPS_ROLE_MESSAGE
+    return template.format(repos=", ".join(managed), why=why, remedy=remedy)
 
 
 def _utc_seconds(stamp: object) -> float | None:

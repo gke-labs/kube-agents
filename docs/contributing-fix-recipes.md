@@ -1,7 +1,7 @@
 # Adding a fix recipe
 
 A fix recipe is one kind of fix kube-agents can open as a pull request and, once a repository has
-earned it, merge unattended. Each recipe is a directory under
+earned it, mark for the repository's own pipeline to merge unattended. kube-agents never merges. Each recipe is a directory under
 [`agents/platform/scripts/fix_recipes/`](../agents/platform/scripts/fix_recipes/), named after the
 fleet-audit check that finds the problem. `no-pdb`, which adds a missing PodDisruptionBudget, is
 the only recipe today and the worked example for everything below. What a repository owner sees

@@ -409,3 +409,67 @@ func TestARedactedStepIsAStepLineItsLabelRefuses(t *testing.T) {
 		}
 	}
 }
+
+// A step, or an option, that reads as a fixed option reply ("apply",
+// "apply Option B") is no button: a click on it would arrive as a click on
+// an incident option, which the gateway reads against the report of the
+// clicked message, and an answer is no report. The step is said in words at
+// the end of the detail, and an offer with such a label keeps the plain
+// layout. A step that only holds those words inside more text, or in
+// another letter case, is no fixed option reply and stays a button. Catches:
+// a step button that the gateway refuses on the session route; the words of
+// the step lost with its button; the rule applied to a longer step.
+func TestAStepThatReadsAsAFixedOptionReplyIsNoButton(t *testing.T) {
+	for step, plain := range map[string]string{
+		"apply":                     "apply",
+		"apply Option B":            "apply Option B",
+		"**apply Option B**":        "apply Option B",
+		"apply  Option\u200b B":     "apply Option B",
+		"apply Option\u200b\u200bB": "apply OptionB",
+	} {
+		answer := "The limit is too low.\n\nOption B raises it.\n\n[next: " + step + "]"
+		msg, ok := answerChat(answer)
+		if plain == "apply OptionB" {
+			// With its format characters gone this step is no fixed option
+			// reply: it stays a button.
+			if !ok || len(msg.Choices) != 1 || msg.Choices[0].Text != plain {
+				t.Errorf("answerChat(%q) = %+v, %v; want the step %q as its one choice", answer, msg.Choices, ok, plain)
+			}
+			continue
+		}
+		if !ok || len(msg.Choices) != 0 {
+			t.Fatalf("answerChat(%q) = %+v, %v; want a message with no choice", answer, msg.Choices, ok)
+		}
+		if want := "Option B raises it.\n\n" + refusedStepLead + plain; msg.Detail != want {
+			t.Errorf("answerChat(%q) detail = %q, want %q", answer, msg.Detail, want)
+		}
+		if _, ok := resultChatPart(answer); !ok {
+			t.Errorf("resultChatPart(%q) refused: the message should validate", answer)
+		}
+	}
+	for _, step := range []string{"apply Option B to payments-api", "Apply option b", "apply option B", "apply Option BB", "reapply", "apply the fix"} {
+		answer := "The limit is too low.\n\n[next: " + step + "]"
+		msg, ok := answerChat(answer)
+		if !ok || len(msg.Choices) != 1 || msg.Choices[0].Text != step || !msg.Choices[0].Next {
+			t.Errorf("answerChat(%q) = %+v, %v; want the step as its one choice", answer, msg.Choices, ok)
+		}
+	}
+	for _, label := range []string{"apply", "apply Option B"} {
+		offer := "Two ways to go.\n\n- **" + label + "**: the first way.\n- **Wait**: do nothing for now.\n\nWhich one should I go with?"
+		msg, ok := answerChat(offer)
+		if !ok || len(msg.Choices) != 0 {
+			t.Errorf("answerChat(%q) = %+v, %v; want the plain layout with no choice", offer, msg.Choices, ok)
+		}
+		text := msg.Headline + "\n" + msg.Detail
+		if msg.Fold != nil {
+			text += "\n" + msg.Fold.Text
+		}
+		if !strings.Contains(text, label) {
+			t.Errorf("answerChat(%q) lost the option %q from its text: %+v", offer, label, msg)
+		}
+	}
+	// The control: the same offer with two other labels is two choices.
+	if msg, ok := answerChat("Two ways to go.\n\n- **Raise it**: the first way.\n- **Wait**: do nothing for now.\n\nWhich one should I go with?"); !ok || len(msg.Choices) != 2 {
+		t.Fatalf("the control offer = %+v, %v; want two choices", msg.Choices, ok)
+	}
+}

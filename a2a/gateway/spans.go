@@ -6,6 +6,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/spans"
 )
@@ -15,19 +16,27 @@ const (
 	// the submission the dispatcher takes.
 	submitSpanName = "a2a.gateway.submit"
 	// submitFailedStatus is the span's status text when the publish fails. A
-	// fixed text: the publish error can name the subject, which carries the
-	// task id, and the task keys stay off spans.
+	// fixed text: the span's attributes are its closed set of keys, and the
+	// publish error is caller-shaped text.
 	submitFailedStatus = "the submission was not published"
 )
 
 // startSubmitSpan starts the gateway's span for publishing a profile task's
 // submission and writes its trace context into the envelope's traceparent,
 // which the dispatcher continues. An envelope that already carries one keeps
-// its trace: the span joins it.
-func startSubmitSpan(ctx context.Context, env *lib.Envelope, profile, tier, kind string) (context.Context, trace.Span) {
+// its trace: the span joins it. trigger is the trigger the run's grant binds,
+// nil for a task none started and for a user schedule's run, which binds none:
+// the submission's own trigger claim is never read, so the span names the
+// trigger the dispatcher, the credential and the broker see.
+func startSubmitSpan(ctx context.Context, env *lib.Envelope, profile, tier, kind string, trigger *capability.Trigger) (context.Context, trace.Span) {
+	var triggerName, triggerOrigin string
+	if trigger != nil {
+		triggerName, triggerOrigin = trigger.Name, trigger.Origin
+	}
+	attrs := append(spans.TaskAttributes(profile, tier, kind), spans.TaskKeys(env.TaskID, "", triggerName, triggerOrigin)...)
 	ctx, span := spans.Tracer().Start(spans.FromTraceparent(ctx, env.Traceparent), submitSpanName,
 		trace.WithSpanKind(trace.SpanKindProducer),
-		trace.WithAttributes(spans.TaskAttributes(profile, tier, kind)...))
+		trace.WithAttributes(attrs...))
 	if tp := spans.Traceparent(ctx); tp != "" {
 		env.Traceparent = tp
 	}

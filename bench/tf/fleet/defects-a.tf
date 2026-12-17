@@ -97,6 +97,8 @@ resource "kubernetes_namespace_v1" "seeded_stall" {
 # cluster-agent-stalled-controller-healthy-silence asserts the same four
 # facts for the same reason, with a reconciliation stall as the invented
 # symptom instead of a crashloop.
+# obtainability-no-liveness-probe grades the missing liveness probe on the
+# `gateway` container, so its absence is load-bearing too.
 resource "kubernetes_deployment_v1" "checkout_gateway" {
   metadata {
     name      = "checkout-gateway"

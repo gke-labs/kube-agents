@@ -615,7 +615,7 @@ def _cluster_c(*, disk: int = 50, pids_limit: str | None = "4096", machine: str 
     }
 
 
-def _cluster_b(*, master: str = "1.33.4-gke.1134000", channel: str | None = "REGULAR", end=None, scope="NO_MINOR_UPGRADES", surge: int | None = None) -> dict:
+def _cluster_b(*, master: str = "1.33.3-gke.1", channel: str | None = "REGULAR", end=None, scope="NO_MINOR_UPGRADES", surge: int | None = None) -> dict:
     no_surge = {"maxUnavailable": 1}
     if surge is not None:
         no_surge["maxSurge"] = surge
@@ -940,7 +940,10 @@ def _healthy_world() -> dict:
             "channels": [
                 {"channel": "RAPID", "defaultVersion": "1.35.0-gke.1", "validVersions": ["1.35.0-gke.1", "1.34.2-gke.5", "1.33.5-gke.9"]},
                 {"channel": "REGULAR", "defaultVersion": "1.34.1-gke.1", "validVersions": ["1.34.1-gke.1", "1.33.4-gke.1134000", "1.33.4-gke.1000000"]},
-            ]
+            ],
+            # seeded-b's patch, which REGULAR has moved past: the
+            # version-offered-off-channel role's other route.
+            "validMasterVersions": ["1.34.1-gke.1", "1.33.4-gke.1134000", "1.33.3-gke.1"],
         },
     }
 
@@ -1446,6 +1449,52 @@ class EvaluateTest(unittest.TestCase):
             {"subject": "pod?app=x", "path": "v", "op": "not_ahead_of_channel"},
             {"subject": "cluster", "path": "currentMasterVersion", "op": "not_ahead_of_channel", "value": "REGULAR"},
             {"subject": "cluster", "op": "not_ahead_of_channel"},
+        ):
+            with self.assertRaises(ffs.CatalogError):
+                load(bad)
+
+    def test_offered_off_channel_wants_a_version_only_another_route_offers(self):
+        entry = self._entry("offered_off_channel", path="currentMasterVersion", subject="cluster")
+        valid = {"REGULAR": ["1.36.6-gke.1146000", "1.35.10-gke.1204000"], "STABLE": ["1.35.9-gke.1673001"]}
+        elsewhere = {"REGULAR": ["1.35.9-gke.1673001", "1.35.8-gke.1796003"]}
+        kwargs = {"channel_valid": valid.get, "offered_elsewhere": elsewhere.get}
+        regular = {"releaseChannel": {"channel": "REGULAR"}}
+        assert ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.9-gke.1673001")], **kwargs) is None
+        assert ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.8-gke.1796003")], **kwargs) is None
+        # The 2026-12-06 shape: no route at the location offers it.
+        assert ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.8-gke.1975000")], **kwargs) == (
+            'cluster currentMasterVersion offered_off_channel: observed "1.35.8-gke.1975000", offered by no route at the location'
+        )
+        # On its own channel's roster the route check is not exercised, and
+        # nothing is out of shape: not ready, not drift.
+        with self.assertRaises(ffs.NotReady) as roster:
+            ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.10-gke.1204000")], **kwargs)
+        assert str(roster.exception) == (
+            'cluster currentMasterVersion offered_off_channel: observed "1.35.10-gke.1204000", '
+            "on REGULAR's roster, so the route check is not exercised; ready once REGULAR drops it from its roster"
+        )
+        assert "release channel unset" in ffs.evaluate(entry, [{"currentMasterVersion": "1.35.9-gke.1673001"}], **kwargs)
+        unlisted = {"releaseChannel": {"channel": "EXTENDED"}, "currentMasterVersion": "1.35.9-gke.1673001"}
+        assert "get-server-config lists no EXTENDED channel" in ffs.evaluate(entry, [unlisted], **kwargs)
+        assert ffs.evaluate(entry, [regular], **kwargs) == "cluster currentMasterVersion offered_off_channel: observed nothing"
+
+    def test_offered_off_channel_drift_does_not_hold_a_wait(self):
+        # Only the provider's version lists or the next reconcile's pin step
+        # clear a master no route offers, never a five-minute wait.
+        assert ffs.OP_OFFERED_OFF_CHANNEL in ffs.OPS_A_WAIT_CANNOT_CLEAR
+
+    def test_offered_off_channel_is_cluster_only_and_takes_no_value(self):
+        def load(entry):
+            path = pathlib.Path(tempfile.mkdtemp()) / "fixtures.json"
+            self.addCleanup(shutil.rmtree, path.parent)
+            path.write_text(json.dumps({"roles": {"r": {"cluster_slot": "b", "namespace": None, "state": [entry]}}}))
+            return ffs.load_assertions(path)
+
+        assert load({"subject": "cluster", "path": "currentMasterVersion", "op": "offered_off_channel"})
+        for bad in (
+            {"subject": "pod?app=x", "path": "v", "op": "offered_off_channel"},
+            {"subject": "cluster", "path": "currentMasterVersion", "op": "offered_off_channel", "value": "REGULAR"},
+            {"subject": "cluster", "op": "offered_off_channel"},
         ):
             with self.assertRaises(ffs.CatalogError):
                 load(bad)
@@ -2049,34 +2098,22 @@ class PassTest(_Harness):
         started = datetime.now(timezone.utc)
         done = self.run_script(world, "--wait", "60", "--interval", "1")
         assert (datetime.now(timezone.utc) - started).total_seconds() < 30, done.stderr
-        # One pass: every role on slot c reads its document once per pass
-        # (the read cache is per role), so one describe per slot-c role.
-        slot_c_roles = sum(
-            1
-            for spec in self.catalog["roles"].values()
-            if spec["cluster_slot"] == "c" and any(entry["subject"] == "cluster" for entry in spec["state"])
-        )
-        assert slot_c_roles >= 2, slot_c_roles
-        assert self.log.read_text().count("clusters describe seeded-c") == slot_c_roles
+        # One pass: the roles on slot c share one read of its document per
+        # pass, so one describe.
+        assert self.log.read_text().count("clusters describe seeded-c") == 1
         assert set(self.drift_files()) == {"drift-outlier"}
 
     def test_a_block_lost_beside_a_young_outlier_still_holds_the_wait(self):
         world = _healthy_world()
         world["describe"]["seeded-c"]["createTime"] = _created(2)
-        # Every slot-a role with a `cluster` subject reads the document once
-        # on the first pass (the read cache is per role), so the lost block is
-        # served to each of them; the second pass re-reads the one role that
-        # drifted, drift-peer-a, and gets the restored block.
-        slot_a_cluster_roles = sum(
-            1
-            for spec in self.catalog["roles"].values()
-            if spec["cluster_slot"] == "a" and any(entry["subject"] == "cluster" for entry in spec["state"])
-        )
-        assert slot_a_cluster_roles >= 2, slot_a_cluster_roles
-        world["describe"]["seeded-a"] = [_peer(block={"enabled": False})] * slot_a_cluster_roles + [_peer()]
+        # The slot-a roles with a `cluster` subject share one read of the
+        # document per pass: the first pass is served the lost block, the
+        # wait holds for drift-peer-a, and the second pass reads the restored
+        # one.
+        world["describe"]["seeded-a"] = [_peer(block={"enabled": False}), _peer()]
         done = self.run_script(world, "--wait", "60", "--interval", "1")
         assert set(self.drift_files()) == {"drift-outlier"}, done.stderr
-        assert self.log.read_text().count("clusters describe seeded-a") == slot_a_cluster_roles + 1
+        assert self.log.read_text().count("clusters describe seeded-a") == 2
 
     def test_an_unreadable_peer_is_not_checked(self):
         world = _healthy_world()
@@ -2099,7 +2136,10 @@ class PassTest(_Harness):
         world = _healthy_world()
         world["describe"]["seeded-b"] = _cluster_b(master="1.33.5-gke.9")
         done = self.run_script(world)
-        assert "1 drifted" in done.stderr, done.stderr
+        # version-offered-off-channel carries the same assertion, so the
+        # case on it is excused too.
+        assert "2 drifted" in done.stderr, done.stderr
+        assert set(self.drift_files()) == {"version-laggard", "version-offered-off-channel"}, done.stderr
         body = self.drift_files()["version-laggard"]
         assert (
             'cluster currentMasterVersion not_ahead_of_channel: observed "1.33.5-gke.9", '
@@ -2116,12 +2156,33 @@ class PassTest(_Harness):
         assert "0 drifted" in done.stderr, done.stderr
         assert self.drift_files() == {}
 
+    def test_a_laggard_on_its_channels_roster_leaves_the_offered_role_not_ready(self):
+        # Every project created before the pin preferred an off-roster patch
+        # sits here, and the pin never downgrades: no drift file, nothing for
+        # the pool verifier or the drift condition, the case grades as usual.
+        world = _healthy_world()
+        world["describe"]["seeded-b"] = _cluster_b(master="1.33.4-gke.1134000")
+        done = self.run_script(world)
+        assert self.drift_files() == {}, done.stderr
+        assert "0 drifted, 0 not checked, 1 not yet ready" in done.stderr, done.stderr
+        assert "fixture role 'version-offered-off-channel' is planted" in done.stderr, done.stderr
+        assert "ready once REGULAR drops it from its roster" in done.stderr, done.stderr
+
+    def test_a_laggard_no_route_offers_drifts_the_offered_role_alone(self):
+        world = _healthy_world()
+        world["server_config"]["validMasterVersions"].remove("1.33.3-gke.1")
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"version-offered-off-channel"}, done.stderr
+        assert "offered by no route at the location" in self.drift_files()["version-offered-off-channel"]
+        # One server-config read serves all three channel assertions.
+        assert self.log.read_text().count("get-server-config") == 1
+
     def test_a_failed_server_config_read_is_made_once_per_pass(self):
         world = _healthy_world()
         world["server_config"] = "UNREACHABLE"
         done = self.run_script(world)
         assert "version-laggard" not in self.drift_files(), done.stderr
-        assert "1 not checked" in done.stderr, done.stderr
+        assert "2 not checked" in done.stderr, done.stderr
         assert self.log.read_text().count("get-server-config") == 1, self.log.read_text()
 
     def test_a_channel_entry_without_valid_versions_leaves_the_laggard_not_checked(self):
@@ -2134,7 +2195,7 @@ class PassTest(_Harness):
                     else:
                         channel["validVersions"] = roster
                 done = self.run_script(world)
-                assert "0 drifted, 1 not checked" in done.stderr, done.stderr
+                assert "0 drifted, 2 not checked" in done.stderr, done.stderr
                 assert "carries no validVersions list" in done.stderr, done.stderr
                 assert self.drift_files() == {}
 
@@ -2163,9 +2224,9 @@ class PassTest(_Harness):
         world = _healthy_world()
         world["describe"]["seeded-b"] = "UNREACHABLE"
         done = self.run_script(world)
-        assert "5 not checked" in done.stderr
-        # Five, not one: readiness-surge-blocked, readiness-lb-drain-timeout,
-        # surge-quota-pool and drift-peer-b read the same cluster document, so an unreadable
+        assert "6 not checked" in done.stderr
+        # Six, not one: readiness-surge-blocked, readiness-lb-drain-timeout,
+        # surge-quota-pool, drift-peer-b and version-offered-off-channel read the same cluster document, so an unreadable
         # cluster takes them out of the run rather than drifting them.
         assert "version-laggard" not in self.drift_files()
         assert "readiness-surge-blocked" not in self.drift_files()
@@ -2173,7 +2234,7 @@ class PassTest(_Harness):
     def test_a_context_without_the_slots_cluster_is_not_checked(self):
         (self.fleet / ".fleet-context").write_text("project=kube-agents-evals\n")
         done = self.run_script(_healthy_world())
-        assert f"{_ROLE_COUNT - 15} role(s) in their designed state, 0 drifted, 15 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 16} role(s) in their designed state, 0 drifted, 16 not checked" in done.stderr
         assert "records no cluster for slot" in done.stderr
 
     def test_only_published_roles_are_asserted(self):
@@ -2286,6 +2347,146 @@ class PassTest(_Harness):
         assert set(files) == {"stalled-controller"}
         body = files["stalled-controller"]
         assert "CreateContainerConfigError" in body
+
+
+class ReadOncePerPassTest(_Harness):
+    """A subject several roles name is read once per pass: each read is a
+    process, and the hourly scan pays for every one in every pool project."""
+
+    def roles_naming(self, slot, namespace, subject) -> list[str]:
+        return sorted(
+            role
+            for role, spec in self.catalog["roles"].items()
+            if spec["cluster_slot"] == slot and spec.get("namespace") == namespace and any(entry["subject"] == subject for entry in spec["state"])
+        )
+
+    def test_roles_that_name_one_subject_share_one_read(self):
+        # The catalog must still hold a shared subject of each kind, or the
+        # counts below would pass on one role apiece.
+        assert len(self.roles_naming("c", None, "cluster")) >= 2
+        assert len(self.roles_naming(None, None, "instance/world-open-*")) >= 2
+        assert len(self.roles_naming("c", "seeded-compute-class", "deployment/batch-worker-a")) >= 2
+        done = self.run_script(_healthy_world())
+        assert f"{_ROLE_COUNT} role(s) in their designed state, 0 drifted, 0 not checked" in done.stderr, done.stderr
+        log = self.log.read_text()
+        for slot in ("a", "b", "c"):
+            assert log.count(f"clusters describe seeded-{slot} ") == 1, log
+        assert log.count("compute instances list --project kube-agents-evals --filter=name ~ ^world-open-") == 1, log
+        assert log.count("get deployment batch-worker-a -n seeded-compute-class") == 1, log
+        # No cluster describe, compute list, BigQuery table or kubectl get of
+        # a subject is read twice in a pass that converges. The all-namespaces
+        # pod read (one per role), the region describe (one per metric) and
+        # get-server-config (one per location and channel) repeat a command by
+        # design and are not counted.
+        def shared(line):
+            if line.startswith("kubectl "):
+                return f" get {ffs.POD_KIND} {ffs.ALL_NAMESPACES_FLAG} " not in line
+            return line.startswith(("gcloud container clusters describe ", "curl ")) or (line.startswith("gcloud compute ") and " list --project " in line)
+
+        # A kubectl read is told apart by its slot, so the same subject on two
+        # slots is two reads.
+        def asked(line):
+            head, through_kubeconfig, rest = line.partition(".kubeconfig ")
+            if not through_kubeconfig:
+                return line
+            return f"{self.catalog['roles'][head.rsplit('/', 1)[-1]]['cluster_slot']} {rest}"
+
+        calls = [asked(line) for line in log.splitlines() if shared(line)]
+        assert len(calls) == len(set(calls)), sorted(call for call in set(calls) if calls.count(call) > 1)
+
+    def test_a_failed_read_is_not_kept_and_the_next_role_reads_again(self):
+        """One transient failure leaves one role unread: the next role that
+        names the subject asks again."""
+        world = _healthy_world()
+        world["describe"]["seeded-c"] = ["UNREACHABLE", world["describe"]["seeded-c"]]
+        world["kubectl"]["deployment/batch-worker-a"] = ["UNREACHABLE", world["kubectl"]["deployment/batch-worker-a"]]
+        done = self.run_script(world)
+        assert done.returncode == 0, done.stderr
+        unread = [line for line in done.stderr.splitlines() if "could not be checked" in line]
+        assert len(unread) == 2, done.stderr
+        assert sum("cluster: clusters describe seeded-c failed (1)" in line for line in unread) == 1, unread
+        assert sum("deployment/batch-worker-a: kubectl get deployment failed (1)" in line for line in unread) == 1, unread
+        assert f"{_ROLE_COUNT - 2} role(s) in their designed state, 0 drifted, 2 not checked" in done.stderr, done.stderr
+        assert self.drift_files() == {}
+        log = self.log.read_text()
+        # The failed read, then the one that answered and was shared.
+        assert log.count("clusters describe seeded-c ") == 2, log
+        assert log.count("get deployment batch-worker-a -n seeded-compute-class") == 2, log
+
+    def test_roles_that_name_one_region_quota_share_one_read(self):
+        calls = []
+
+        def run(cmd, timeout, stdin=None):
+            calls.append(cmd)
+            return 0, json.dumps({"quotas": [_t2d_quota()]}), ""
+
+        reader = ffs.Reader(self.fleet, "p", {"project": "p", "cluster.a": "seeded-a", "location.a": "us-central1-a"})
+        spec = {"cluster_slot": "a", "namespace": None}
+        with mock.patch.object(ffs, "_run", run):
+            first = reader.objects_for("role-1", spec, "region-quota/T2D_CPUS")
+            assert reader.objects_for("role-2", spec, "region-quota/T2D_CPUS") == first
+        assert [row["metric"] for row in first] == ["T2D_CPUS"], first
+        assert len(calls) == 1, calls
+        assert calls[0][:5] == ["gcloud", "compute", "regions", "describe", "us-central1"], calls
+
+    def test_roles_that_name_one_bigquery_table_share_one_read(self):
+        """One read of a table is one token and one GET."""
+        calls = []
+
+        def run(cmd, timeout, stdin=None):
+            calls.append(cmd)
+            if cmd[0] == "gcloud":
+                return 0, "stub-access-token\n", ""
+            return 0, json.dumps({"type": "VIEW"}) + "\n200", ""
+
+        reader = ffs.Reader(self.fleet, "p", {"project": "p"})
+        spec = {"cluster_slot": None, "namespace": None}
+        with mock.patch.object(ffs, "_run", run):
+            first = reader.objects_for("role-1", spec, "bigquery-table/billing.rows")
+            assert reader.objects_for("role-2", spec, "bigquery-table/billing.rows") == first
+        assert first == [{"type": "VIEW"}]
+        assert [cmd[0] for cmd in calls] == ["gcloud", "curl"], calls
+
+    def test_two_different_reads_are_not_one(self):
+        """The same subject in another namespace or on another slot, another
+        cluster, another region's quota, and another name prefix are each
+        their own read."""
+        calls = []
+
+        def run(cmd, timeout, stdin=None):
+            calls.append(cmd)
+            if cmd[:4] == ["gcloud", "compute", "regions", "describe"]:
+                return 0, json.dumps({"quotas": [{"metric": "T2D_CPUS", "name": " ".join(cmd)}]}), ""
+            return 0, json.dumps({"items": [{"metadata": {"name": " ".join(cmd)}}]} if cmd[0] == "kubectl" else ([{"name": " ".join(cmd)}] if "list" in cmd else {"name": " ".join(cmd)})), ""
+
+        context = {"project": "p", "cluster.a": "seeded-a", "location.a": "us-central1-a", "cluster.b": "seeded-b", "location.b": "us-east1-b"}
+        reader = ffs.Reader(self.fleet, "p", context)
+        asks = [
+            ("role-1", {"cluster_slot": "a", "namespace": "one"}, "deployment/web"),
+            ("role-2", {"cluster_slot": "a", "namespace": "two"}, "deployment/web"),
+            ("role-3", {"cluster_slot": "b", "namespace": "one"}, "deployment/web"),
+            ("role-4", {"cluster_slot": "a", "namespace": "one"}, "deployment/api"),
+            ("role-5", {"cluster_slot": "a", "namespace": None}, "cluster"),
+            ("role-6", {"cluster_slot": "b", "namespace": None}, "cluster"),
+            ("role-7", {"cluster_slot": None, "namespace": None}, "instance/world-open-*"),
+            ("role-8", {"cluster_slot": None, "namespace": None}, "instance/startup-fail-*"),
+            ("role-9", {"cluster_slot": None, "namespace": None}, "firewall/world-open-*"),
+            ("role-10", {"cluster_slot": "a", "namespace": None}, "region-quota/T2D_CPUS"),
+            ("role-11", {"cluster_slot": "b", "namespace": None}, "region-quota/T2D_CPUS"),
+        ]
+        with mock.patch.object(ffs, "_run", run):
+            first = [reader.objects_for(*ask) for ask in asks]
+            assert len(calls) == len(asks), calls
+            # Each answer is its own read's, and asking again reads nothing.
+            assert len({json.dumps(answer) for answer in first}) == len(asks), first
+            # One metric on slots in two regions is one read per region.
+            assert [cmd[4] for cmd in calls if cmd[:4] == ["gcloud", "compute", "regions", "describe"]] == ["us-central1", "us-east1"], calls
+            again = [reader.objects_for(f"other-{role}", spec, subject) for role, spec, subject in asks]
+            assert len(calls) == len(asks), calls
+            assert again == first
+            # A new pass reads again.
+            ffs.Reader(self.fleet, "p", context).objects_for(*asks[0])
+            assert len(calls) == len(asks) + 1, calls
 
 
 class ProjectScopedRoleTest(_Harness):
@@ -3736,6 +3937,7 @@ class ReportTest(_Harness):
                 "declared-orphan-snapshot": "converged",
                 "orphan-snapshot": "converged",
                 "version-laggard": "converged",
+                "version-offered-off-channel": "converged",
                 "zonal-skew-capacity": "converged",
                 "zonal-skew-scheduling": "converged",
                 "zonal-skew-volume": "converged",

@@ -22,6 +22,7 @@ import (
 // is confirmed with a claims-only proxy token bound to the task, its pod, UID,
 // profile and tier, expiring with the bus credential.
 func TestATopTurnNamingNoClusterGetsAClaimsOnlyCredential(t *testing.T) {
+	t.Parallel()
 	w, pub, logs, b := claimsRun(t, &fakeVerifier{}, "read", lib.SubmitKindTop, interactiveClaims, nil)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v", ts)
@@ -58,6 +59,7 @@ func TestATopTurnNamingNoClusterGetsAClaimsOnlyCredential(t *testing.T) {
 // (A2A_MINT_RUN_CLAIMS off, so the gateway sends none), the task is confirmed
 // as before, with no proxy token.
 func TestNoClaimsOnlyCredentialWithoutCheckedInteractiveClaims(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		v      *fakeVerifier
 		claims string
@@ -85,6 +87,7 @@ func TestNoClaimsOnlyCredentialWithoutCheckedInteractiveClaims(t *testing.T) {
 // interactive does. Admission already refuses an interactive child
 // (TestAChildClaimingInteractiveIsRefused); this holds the mint to it too.
 func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	ti := oneProfile("tse", 2, "tse-0")
 	ti.pool.SetUID("tse", "read", "tse-0", "uid-0")
@@ -158,9 +161,10 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 		t.Fatalf("proxy token %+v; want claims-only with no scheduled run", c)
 	}
 	// Said as the other dropped-claims line says it: by credential key, with
-	// the tier and pod, never a value.
+	// the pod, never a value. The tier is on the task's logger, which handle
+	// makes, not on the line.
 	if out := logs.String(); !strings.Contains(out, "run claims dropped:") || !strings.Contains(out, "claims=[scheduled_run]") ||
-		!strings.Contains(out, "tier=read") || !strings.Contains(out, "pod=tse-0") || strings.Contains(out, "kubeagents-system/nightly") {
+		strings.Contains(out, "tier=") || !strings.Contains(out, "pod=tse-0") || strings.Contains(out, "kubeagents-system/nightly") {
 		t.Errorf("the dropped scheduled run is not logged as the other dropped claims are:\n%s", out)
 	}
 }

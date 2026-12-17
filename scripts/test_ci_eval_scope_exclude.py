@@ -21,6 +21,10 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 ANNOTATION = "bench.kubeagents.x-k8s.io/scope-before-exclude"
 ANNOTATION_PATH = "/metadata/annotations/bench.kubeagents.x-k8s.io~1scope-before-exclude"
 SEEDED_B = {"projectId": "pool-1", "location": "us-central1-b", "clusterName": "seeded-b"}
+# Leaves four seconds after the stub's forced initial tick for rollout and scope-file reads.
+DEFAULT_SETTLE_SECONDS = 5
+# Poll interval for stubbed kubectl loops waiting on bash's whole-second SECONDS.
+SETTLE_TICK_POLL_SECONDS = "0.01"
 
 # The globals the functions read, as the script sets them before the fan-out.
 ENV = textwrap.dedent(
@@ -261,7 +265,14 @@ class SettleTest(unittest.TestCase):
     """scope_exclude_settle waits for the operator, the rollout and the mounted
     file, then runs one reconcile and waits out a run that holds its lock."""
 
-    def settle(self, file_clusters: list, reconcile_rcs: str, seconds: int = 5, failure_pause: int = 0, tick_before_first_call: bool = False) -> tuple[subprocess.CompletedProcess, str]:
+    def settle(
+        self,
+        file_clusters: list,
+        reconcile_rcs: str,
+        seconds: int = DEFAULT_SETTLE_SECONDS,
+        expire_on_failure: bool = False,
+        tick_before_first_call: bool = False,
+    ) -> tuple[subprocess.CompletedProcess, str]:
         cr = {"metadata": {"generation": 3}, "status": {"observedGeneration": 3}, "spec": {"scope": {"exclude": {"clusters": [SEEDED_B]}}}}
         rendered = {"present": True, "exclude": {"projects": [], "clusters": file_clusters}}
         # A tick landing between the deadline's computation and the stub's first
@@ -270,7 +281,17 @@ class SettleTest(unittest.TestCase):
         # not from the stub's clock: a tick the clock took on its own in that
         # gap already is the tick, and a spin from the stub's clock would wait
         # out a second one, the very flaw the case guards against.
-        gap_tick = 'while [ "$SECONDS" -le "$((deadline - EVAL_SCOPE_SETTLE_SECONDS))" ]; do sleep 0.01; done' if tick_before_first_call else ""
+        first_tick = f'while [ "$SECONDS" -le "$((deadline - EVAL_SCOPE_SETTLE_SECONDS))" ]; do sleep {SETTLE_TICK_POLL_SECONDS}; done'
+        gap_tick = first_tick if tick_before_first_call else ""
+        expire_pause = (
+            'if [ "$rc" != 0 ]; then '
+            "local whole=$((deadline - SECONDS - 1)); "
+            '[ "$whole" -gt 0 ] && sleep "$whole"; '
+            f'while [ "$SECONDS" -lt "$deadline" ]; do sleep {SETTLE_TICK_POLL_SECONDS}; done; '
+            "fi"
+            if expire_on_failure
+            else ""
+        )
         stub = textwrap.dedent(
             f"""\
             echo {reconcile_rcs} > rcs
@@ -283,7 +304,7 @@ class SettleTest(unittest.TestCase):
                   # subshell inherits), so the steps before the rollout wait
                   # always run exactly one tick in, whether or not the clock
                   # turned between the function's entry and this call.
-                  while [ "$SECONDS" -le "$((deadline - EVAL_SCOPE_SETTLE_SECONDS))" ]; do sleep 0.01; done
+                  {first_tick}
                   printf '3 3' ;;
                 *" get platformagent "*) printf '%s' '{json.dumps(cr)}' ;;
                 *" get deployment/"*) echo deployment/platform-agent-gateway ;;
@@ -294,7 +315,7 @@ class SettleTest(unittest.TestCase):
                 *" --require-create-pass"*)
                   echo "$*" >> reconciles
                   read -r rc rest < rcs; echo "$rest" > rcs
-                  [ "$rc" = 0 ] || sleep {failure_pause}
+                  {expire_pause}
                   echo "Done: created=0 pruned=1"; return "$rc" ;;
                 *) echo "unexpected kubectl $*" >&2; return 1 ;;
               esac
@@ -328,9 +349,9 @@ class SettleTest(unittest.TestCase):
     # The settle's deadline is bash's SECONDS, which ticks on whole wall-clock
     # seconds, so a budget of N leaves between N-1 and N seconds. The stub's
     # forced tick puts the rollout wait exactly one tick in on every run, the
-    # worst phase: the two short budgets below are 2, not 1, because 1 then
-    # leaves no time there and the settle fails with "no time left" instead of
-    # the message asserted on.
+    # worst phase: the two file-mismatch tests below keep seconds=2, not 1,
+    # because 1 then leaves no time there and the settle fails with "no time
+    # left" instead of the message asserted on.
     def test_a_file_that_never_matches_fails_without_a_reconcile(self):
         result, reconciles = self.settle([], "0", seconds=2)
         self.assertIn("rc=1", result.stdout)
@@ -338,8 +359,8 @@ class SettleTest(unittest.TestCase):
         self.assertEqual(reconciles, "")
 
     def test_reconcile_retries_stop_at_the_settle_bound(self):
-        # The reconcile's pause is the whole budget, so the bound is crossed after one attempt.
-        result, reconciles = self.settle([SEEDED_B], "3 3 3", seconds=2, failure_pause=2)
+        # The failed reconcile waits until SECONDS reaches deadline, crossing the bound after one attempt.
+        result, reconciles = self.settle([SEEDED_B], "3 3 3", expire_on_failure=True)
         self.assertIn("rc=1", result.stdout)
         self.assertIn("settle bound", result.stderr)
         self.assertEqual(len(reconciles.splitlines()), 1)

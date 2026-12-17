@@ -87,6 +87,10 @@ readonly KUBECTL_PROBE_REQUEST_TIMEOUT="10s"
 readonly GITHUB_MINTER_DEPLOYMENT="github-token-minter"
 readonly GITHUB_APP_CREDENTIALS_SECRET="github-app-credentials"
 
+# Where the re-run commands find the printers when the caller has no copy that
+# outlives the run, relative to the root of a checkout.
+readonly CHAT_CHECKLIST_CHECKOUT_PRINTERS_DIR="scripts/installer"
+
 # ─── Scope cap ─────────────────────────────────────
 # The bounds the PlatformAgent puts on spec.scope.maxProjects (SCOPE_MAX_PROJECTS),
 # and its default, which the live-scope check reads an absent key as.
@@ -1605,10 +1609,18 @@ CHAT_SETUP_CHECKLIST_PRINTED="false"
 # The commands that print the chat setup checklist for each chat platform that
 # is on, one per line, for a reader to paste later. They name the run's
 # install.env, which need not be the checkout's; the front door has made
-# INSTALL_ENV_FILE absolute.
+# INSTALL_ENV_FILE absolute. They name the printers beside this file, unless
+# the caller's copy of it is removed when it exits (upgrade.sh on a temporary
+# engine): that caller sets CHAT_CHECKLIST_TEMP_ENGINE_RELEASE to the release it
+# applied, and the commands run from a checkout at that release instead.
 print_chat_checklist_commands() {
   local printers
-  printers="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [ -n "${CHAT_CHECKLIST_TEMP_ENGINE_RELEASE:-}" ]; then
+    printers="$CHAT_CHECKLIST_CHECKOUT_PRINTERS_DIR"
+    echo "    From a kube-agents checkout at ${CHAT_CHECKLIST_TEMP_ENGINE_RELEASE} (this run's copy was temporary):"
+  else
+    printers="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  fi
   if is_truthy "${GOOGLE_CHAT_ENABLED:-}"; then
     printf '    KUBE_AGENTS_INSTALL_ENV=%q bash %q\n' "${INSTALL_ENV_FILE:-}" "${printers}/print_instructions_gchat.sh"
   fi

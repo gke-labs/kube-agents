@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -128,6 +129,18 @@ func (c exampleContainer) mountedFile(path string) (volume, file string, ok bool
 	return "", "", false
 }
 
+// exampleSelector is a label selector; nil where the manifest leaves the field out.
+type exampleSelector struct {
+	MatchLabels      map[string]string `json:"matchLabels"`
+	MatchExpressions []any             `json:"matchExpressions"`
+}
+
+// selectsExactly reports whether the selector is set and selects by labels alone: an
+// expression beside them would narrow it, to no object at all when it contradicts them.
+func (s *exampleSelector) selectsExactly(labels map[string]string) bool {
+	return s != nil && len(s.MatchExpressions) == 0 && maps.Equal(s.MatchLabels, labels)
+}
+
 type exampleVolume struct {
 	Name      string `json:"name"`
 	Projected struct {
@@ -145,6 +158,11 @@ type exampleVolume struct {
 					Path string `json:"path"`
 				} `json:"items"`
 			} `json:"configMap"`
+			ClusterTrustBundle *struct {
+				SignerName    string           `json:"signerName"`
+				LabelSelector *exampleSelector `json:"labelSelector"`
+				Path          string           `json:"path"`
+			} `json:"clusterTrustBundle"`
 		} `json:"sources"`
 	} `json:"projected"`
 }
@@ -164,14 +182,18 @@ func (v exampleVolume) files() []string {
 				files = append(files, item.Path)
 			}
 		}
+		if bundle := source.ClusterTrustBundle; bundle != nil {
+			files = append(files, bundle.Path)
+		}
 	}
 	return slices.DeleteFunc(files, func(file string) bool { return file == "" })
 }
 
 type examplePodSpec struct {
-	Containers     []exampleContainer `json:"containers"`
-	InitContainers []exampleContainer `json:"initContainers"`
-	Volumes        []exampleVolume    `json:"volumes"`
+	ServiceAccountName string             `json:"serviceAccountName"`
+	Containers         []exampleContainer `json:"containers"`
+	InitContainers     []exampleContainer `json:"initContainers"`
+	Volumes            []exampleVolume    `json:"volumes"`
 }
 
 // proxyContainers returns the containers and init containers of the pod that run the
@@ -191,8 +213,8 @@ func (p examplePodSpec) proxyContainers() []exampleContainer {
 }
 
 // exampleObject holds the fields these tests read from any document in an example: a
-// workload's pod, a Service's name and ports, a NetworkPolicy's ports, a kubeconfig, and
-// the egress rule.
+// workload's pod and its labels, a Service's name, selector and ports, a NetworkPolicy's
+// selectors and ports, a kubeconfig, and the egress rule.
 type exampleObject struct {
 	Kind     string `json:"kind"`
 	Metadata struct {
@@ -203,6 +225,9 @@ type exampleObject struct {
 		// A bare Pod's containers and volumes.
 		examplePodSpec
 		Template struct {
+			Metadata struct {
+				Labels map[string]string `json:"labels"`
+			} `json:"metadata"`
 			Spec examplePodSpec `json:"spec"`
 		} `json:"template"`
 		JobTemplate struct {
@@ -216,9 +241,21 @@ type exampleObject struct {
 			Port       int                `json:"port"`
 			TargetPort intstr.IntOrString `json:"targetPort"`
 		} `json:"ports"`
-		Ingress []struct {
+		// A Service's selector is the labels themselves; a workload's holds them under
+		// matchLabels.
+		Selector map[string]any `json:"selector"`
+		// A NetworkPolicy's: the pods it applies to, and who may reach which of their ports.
+		PodSelector *exampleSelector `json:"podSelector"`
+		PolicyTypes []string         `json:"policyTypes"`
+		Ingress     []struct {
+			From []struct {
+				NamespaceSelector *exampleSelector `json:"namespaceSelector"`
+				PodSelector       *exampleSelector `json:"podSelector"`
+			} `json:"from"`
 			Ports []struct {
 				Port intstr.IntOrString `json:"port"`
+				// Set, it makes the entry the range from port to endPort.
+				EndPort *int `json:"endPort"`
 			} `json:"ports"`
 		} `json:"ingress"`
 	} `json:"spec"`
@@ -576,22 +613,30 @@ func TestEgressGatewayExampleIsConsistent(t *testing.T) {
 	}
 }
 
-// The egress gateway manifest mounts every file its flags name, probes the binary's health
-// path, and uses one port for the listener, the container, the probes, the Service's
-// target and the NetworkPolicy.
-func TestEgressGatewayManifestWiring(t *testing.T) {
-	objects, pod, container := egressGatewayPod(t)
-	cfg := startContainer(t, container)
-	checkMountedFiles(t, container.Args, pod, container)
-
+// servingPort is the port --listen-addr names.
+func servingPort(t *testing.T, cfg proxyConfig) int {
+	t.Helper()
 	_, rawPort, err := net.SplitHostPort(cfg.listenAddr)
 	if err != nil {
 		t.Fatalf("--listen-addr=%q: %v", cfg.listenAddr, err)
 	}
-	listenPort, err := strconv.Atoi(rawPort)
+	port, err := strconv.Atoi(rawPort)
 	if err != nil {
 		t.Fatalf("--listen-addr=%q: %v", cfg.listenAddr, err)
 	}
+	return port
+}
+
+// checkManifestWiring fails unless the manifest at path, whose documents are objects and
+// whose proxy runs as container in pod, mounts every file its flags name, probes the
+// binary's health path, and uses one port for the listener, the container, the probes, the
+// Service's target and the NetworkPolicy.
+func checkManifestWiring(t *testing.T, path string, objects []exampleObject, pod examplePodSpec, container exampleContainer) {
+	t.Helper()
+	cfg := startContainer(t, container)
+	checkMountedFiles(t, container.Args, pod, container)
+
+	listenPort := servingPort(t, cfg)
 	if len(container.Ports) != 1 || container.Ports[0].ContainerPort != listenPort {
 		t.Errorf("container ports = %+v, want the one port --listen-addr names, %d", container.Ports, listenPort)
 	}
@@ -631,8 +676,16 @@ func TestEgressGatewayManifestWiring(t *testing.T) {
 		}
 	}
 	if services == 0 || policyPorts == 0 {
-		t.Errorf("%s holds %d Service ports and %d NetworkPolicy ports, want at least one of each", egressGatewayManifest, services, policyPorts)
+		t.Errorf("%s holds %d Service ports and %d NetworkPolicy ports, want at least one of each", path, services, policyPorts)
 	}
+}
+
+// The egress gateway manifest mounts every file its flags name, probes the binary's health
+// path, and uses one port for the listener, the container, the probes, the Service's
+// target and the NetworkPolicy.
+func TestEgressGatewayManifestWiring(t *testing.T) {
+	objects, pod, container := egressGatewayPod(t)
+	checkManifestWiring(t, egressGatewayManifest, objects, pod, container)
 }
 
 // The three edits the egress gateway README describes to the manifest's args start the

@@ -7,7 +7,7 @@ toolchain go1.27.5
 require (
 	github.com/gke-labs/kube-agents/a2a v0.0.0
 	github.com/gke-labs/kube-agents/k8s-api-proxy v0.0.0
-	github.com/nats-io/nkeys v0.4.18
+	github.com/nats-io/nkeys v0.5.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	k8s.io/api v0.37.4

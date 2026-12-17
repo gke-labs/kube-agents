@@ -621,7 +621,8 @@ that names a repository not in `managed_repos` is ignored. So an install that ma
 repository (Terraform, applications) still sends the ledger issue and every fix to its GitOps
 repository, and a context repository is never the target. With several managed repositories and no
 `role: gitops`, the run takes the no-forge path with the reason and the fix (give one repository
-that role, or pass `--repo` for one run): the findings go to chat and the report store, and the
+that role, or pass `--repo` for one run; the upgrade retrospective gets only the first, because
+its SOP passes no `--repo`): the findings go to chat and the report store, and the
 harness never chooses among the repositories, nor may the agent.
 
 Before it publishes, `start` lists one open issue in the resolved repository through the broker and

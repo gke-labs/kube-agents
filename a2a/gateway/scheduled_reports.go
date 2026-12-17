@@ -58,6 +58,9 @@ const (
 )
 
 const (
+	// alertTriggerPrefix opens the name of an alert route's trigger,
+	// alert-webhook/<sender> (docs/designs/inbound-alert-webhook.md, section 7).
+	alertTriggerPrefix = "alert-webhook/"
 	// scheduledSilentMarker is the whole report of a run that found nothing.
 	scheduledSilentMarker = "[SILENT]"
 	// scheduledPostAttempts bounds the posts one run makes: a failed post
@@ -135,7 +138,9 @@ const (
 	// reason, when the run's schedule stores its report (expectsStoredReport),
 	// the run completed, and the report store holds no envelope that run
 	// wrote (storedReportFor's miss).
-	// It fits the AgentSchedule's run reason pattern.
+	// It fits the AgentSchedule's run reason pattern. The operator warns on
+	// both causes by name (#9934), so they are held, as its constants are, to
+	// a2a/lib/testdata/schedule-run-causes.json.
 	scheduledCauseNoStoredReport = "no-stored-report"
 	// scheduledCauseNoClusterInScope is the Cause in scheduledCauseNoStoredReport's
 	// place when the install's scope, as the gateway resolves it for the run's
@@ -191,6 +196,34 @@ type ScheduledReport struct {
 	// and cleared with its outcome: a record still posting with one older
 	// than scheduledPostStale lost its outcome, and is post_unknown.
 	PostStartedAt time.Time `json:"postStartedAt,omitzero"`
+	// Origin, Creator and Tier say whose run it was, for the readers that
+	// decide who may see it (#9345): Origin is the trigger's origin,
+	// lib.TriggerOriginBuiltin or lib.TriggerOriginUser, and a user
+	// schedule's run (TaskRef.ScheduledRun) carries its creator, the
+	// pseudonymous requester its turn ran as, and the creator's tier, both
+	// as pinned on its entry at mint. Empty on a record from before the
+	// fields, which the console's report read shows to no one: without its
+	// origin it can't be told from a user schedule's. A gateway from before
+	// the fields ignores them.
+	Origin  string         `json:"origin,omitempty"`
+	Creator *TaskRequester `json:"creator,omitempty"`
+	Tier    string         `json:"tier,omitempty"`
+}
+
+// setRunOwner fills the record's Origin, Creator and Tier from the run's
+// entry: a user schedule's run is user origin with its creator and tier;
+// any other trigger run takes its trigger's origin and names no creator.
+func (r *ScheduledReport) setRunOwner(ref TaskRef) {
+	if ref.ScheduledRun != "" {
+		r.Origin = lib.TriggerOriginUser
+		if ref.Requester != nil {
+			c := *ref.Requester
+			r.Creator = &c
+		}
+		r.Tier = ref.Tier
+		return
+	}
+	r.Origin = ref.TriggerOrigin
 }
 
 // truncateReport cuts text to scheduledTextMax bytes at a rune boundary and
@@ -246,7 +279,8 @@ func isScheduleConversation(key string) bool {
 
 // deliversRunReport reports whether a top-level run's terminal goes through
 // the scheduled delivery (deliverScheduledReport): every run of a schedule
-// trigger, and an event trigger's run that named a thread delivery, whose
+// trigger, an event trigger's run that named a thread delivery, and an alert
+// route's run that named a chat delivery (alertChatRun). An event run's
 // conversation is its own (trigger:<source>/<kind>/<token>) and posts
 // nothing by the ordinary paths (unpostableTrigger).
 func deliversRunReport(rec *SessionRecord, ref TaskRef) bool {
@@ -260,7 +294,26 @@ func deliversRunReport(rec *SessionRecord, ref TaskRef) bool {
 	if d == nil {
 		d = rec.Delivery
 	}
-	return d != nil && d.Mode == lib.ScheduleDeliveryThread
+	return (d != nil && d.Mode == lib.ScheduleDeliveryThread) || alertChatRun(rec, ref)
+}
+
+// alertChatRun reports whether ref is an alert route's run that named a chat
+// delivery (docs/designs/alert-route-chat-cards.md, "The thread of an
+// incident"): a run on an event trigger's own conversation whose trigger, as
+// the ingress recorded it on the run's entry, is alert-webhook/<sender>, and
+// whose delivery mode is chat. The run of another event kind with a chat
+// delivery is recorded and posts nothing, as before. The post is the text
+// of the result, in one thread for the job key (deliverScheduledReport),
+// and the delivery's record is kept in EVENT_REPORTS (deliveryStore).
+func alertChatRun(rec *SessionRecord, ref TaskRef) bool {
+	if !isEventConversation(rec.Key) || !strings.HasPrefix(scheduledRunTriggerName(ref), alertTriggerPrefix) {
+		return false
+	}
+	d := ref.Delivery
+	if d == nil {
+		d = rec.Delivery
+	}
+	return d != nil && d.Mode == lib.ScheduleDeliveryChat
 }
 
 // scheduledStatusFor is a new record's status for delivery d and whether the
@@ -395,6 +448,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		State: s.Status.State, Silent: silent, Text: truncateReport(text),
 	}
 	report.TriggerName = scheduledRunTriggerName(ref)
+	report.setRunOwner(ref)
 	// The run's own delivery, recorded on its entry at submit; the
 	// conversation's is the newest submission's, read only for an entry
 	// from before the field.
@@ -407,8 +461,8 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	// (scheduledRunStatus), so the reader finds this record.
 	report.JobKey = scheduledRunJobKey(rec, taskID)
 	key := scheduledReportKey(report.JobKey, taskID)
-	logArgs := []any{"jobKey", report.JobKey, "taskId", taskID, "conversation", rec.Key}
-	store := g.scheduledStore(ctx)
+	logArgs := []any{"jobKey", report.JobKey, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "conversation", rec.Key}
+	store := g.deliveryStore(ctx, rec, ref)
 
 	have, rev, err := store.get(key)
 	if err != nil {
@@ -520,10 +574,16 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	var post homePost
 	var postErr error
 	if d.Mode == lib.ScheduleDeliveryThread {
-		post, postErr = g.postThreadDelivery(postCtx, route.reporter, route.channel, *d, report)
+		post, postErr = g.postThreadDelivery(postCtx, route.reporter, route.channel, *d, report, ref.CorrelationID)
 	} else {
 		canWait := try.redeliverable && report.Attempts+1 < scheduledPostAttempts && try.delivery < scheduledPostAttempts
-		post, postErr = g.postScheduledReport(postCtx, route, report, canWait)
+		threadKey := route.threadKey(report.JobKey, report.FinishedAt)
+		if alertChatRun(rec, ref) {
+			// An alert route's chat delivery: one thread for the job key
+			// alone, with no date, so the posts of one incident share it.
+			threadKey = report.JobKey
+		}
+		post, postErr = g.postScheduledReport(postCtx, route, threadKey, report, ref.CorrelationID, canWait)
 	}
 	cancel()
 	report.Attempts++
@@ -594,15 +654,35 @@ type scheduledStore struct {
 	g      *Gateway
 	ctx    context.Context
 	bucket string
+	// once makes each operation a single try: the event records' store,
+	// whose writes nothing waits on (eventStore).
+	once bool
 }
 
 func (g *Gateway) scheduledStore(ctx context.Context) scheduledStore {
 	return scheduledStore{g: g, ctx: context.WithoutCancel(ctx), bucket: lib.ScheduledReportsBucket}
 }
 
+// deliveryStore is the store of a run's delivery record: SCHEDULED_REPORTS,
+// or, for an alert route's chat delivery (alertChatRun), EVENT_REPORTS with
+// the same retries. An alert run so takes no room in the schedules' bucket
+// and no place in the scan of the console's #scheduled page, and its
+// delivery record is its event record (recordsEventRun).
+func (g *Gateway) deliveryStore(ctx context.Context, rec *SessionRecord, ref TaskRef) scheduledStore {
+	store := g.scheduledStore(ctx)
+	if alertChatRun(rec, ref) {
+		store.bucket = lib.EventReportsBucket
+	}
+	return store
+}
+
 func (st scheduledStore) do(f func(ctx context.Context, kv jetstream.KeyValue) error) error {
 	var err error
-	for attempt := 0; attempt < kvRetryAttempts; attempt++ {
+	attempts := kvRetryAttempts
+	if st.once {
+		attempts = 1
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			// withRetry's linear backoff, cut short by the store's own
 			// deadline when it has one.
@@ -952,7 +1032,7 @@ func (g *Gateway) scopeHoldsNoCluster() bool {
 	if !idx.current || !freshWithin(doc.ResolvedAt, now, idx.bound) {
 		return false
 	}
-	listing, known := g.resolvedClusters(doc)
+	listing, known, _ := g.resolvedClusters(doc)
 	if !known {
 		return false
 	}

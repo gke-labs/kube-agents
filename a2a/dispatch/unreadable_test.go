@@ -19,6 +19,7 @@ import (
 // A record that decodes but carries neither a renewal nor a finish is not
 // this dispatcher's shape and means the same.
 func TestAnUnreadableRecordDecodesAsStartedAtItsWrite(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	ti := oneProfile("tse", 2, "tse-0")
 	d, err := New(testConfig(), b.connect("dispatcher"), ti.src, ti.pool, &fakeVerifier{}, quietLog())
@@ -68,6 +69,7 @@ func TestAnUnreadableRecordDecodesAsStartedAtItsWrite(t *testing.T) {
 // when the submission comes back and is re-adopted, the record is live and
 // the first tick doesn't fail a running task.
 func TestARenewalRewritesAnUnreadableRecordForALaterReadoption(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -117,6 +119,7 @@ func TestARenewalRewritesAnUnreadableRecordForALaterReadoption(t *testing.T) {
 // leasedPods reads an unreadable record as any other: it keeps its pod from
 // new work while its lease, counted from its write, runs, and not after.
 func TestAnUnreadableRecordHoldsItsPodOnlyUntilItExpires(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	ti := oneProfile("tse", 2, "tse-0")
@@ -145,6 +148,7 @@ func TestAnUnreadableRecordHoldsItsPodOnlyUntilItExpires(t *testing.T) {
 // the sweep logs ("lease sweep cut short") rather than skip the rest
 // without a word.
 func TestALeaseWatchPassReadsEveryRecordOrSaysWhyNot(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	for _, task := range []string{"task-1", "task-2", "task-3"} {
@@ -175,6 +179,7 @@ func TestALeaseWatchPassReadsEveryRecordOrSaysWhyNot(t *testing.T) {
 // after DroppedTerminalGiveUp and the task settled anyway (#4813). A profile
 // still listed is retried for as long as it takes.
 func TestADroppedProfilesTerminalIsGivenUpOnAfterABound(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, dispatcherUsers(), "tse-0")
 	var g grantSwitch
 	g.set("disp-old") // may not publish on tse2's .supervisor
@@ -222,6 +227,7 @@ func TestADroppedProfilesTerminalIsGivenUpOnAfterABound(t *testing.T) {
 // tombstones are inside the retention, so the sweep deletes none and no
 // delete is counted.
 func TestTheSweepReadsTheBucketInOnePass(t *testing.T) {
+	t.Parallel()
 	const tombstones = 500
 	b := newBus(t, "tse-0")
 	finished := time.Now()
@@ -258,6 +264,7 @@ func TestTheSweepReadsTheBucketInOnePass(t *testing.T) {
 // without a word. Here the watch itself is refused: the connection may
 // look the bucket up but not create the watch's consumer.
 func TestASweepCutShortSaysSo(t *testing.T) {
+	t.Parallel()
 	noWatch := []*natsserver.User{{Username: "disp-nowatch", Password: dispPass, Permissions: &natsserver.Permissions{
 		Publish: &natsserver.SubjectPermission{Allow: []string{">"},
 			Deny: []string{"$JS.API.CONSUMER.CREATE.KV_" + lib.ProfileLeaseBucket + ".>", "$JS.API.CONSUMER.CREATE.KV_" + lib.ProfileLeaseBucket}}}}}

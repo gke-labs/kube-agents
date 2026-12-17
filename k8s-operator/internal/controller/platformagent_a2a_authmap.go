@@ -260,14 +260,16 @@ func renderA2AAuthMap(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alph
 // draining (drainingDispatchProfiles): the dispatcher keeps their names, so
 // their .supervisor and stop-record grants, and none of their durables.
 func renderA2AAuthMapDraining(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile) (a2aAuthMapDocument, error) {
-	return renderA2AAuthMapHeld(agent, profiles, profiles, draining)
+	return renderA2AAuthMapHeld(agent, profiles, profiles, draining, nil)
 }
 
 // renderA2AAuthMapHeld is renderA2AAuthMapDraining with the dispatcher's
-// grant built from dispatchable alone.
-func renderA2AAuthMapHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatchable []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile) (a2aAuthMapDocument, error) {
+// grant built from dispatchable alone, and with extra, the entries read from
+// state outside the PlatformAgent (the cap bucket's raise run,
+// capRaiseIdentities), after the agent's own.
+func renderA2AAuthMapHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatchable []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile, extra []a2aIdentity) (a2aAuthMapDocument, error) {
 	identities := make([]a2aAuthMapIdentity, 0)
-	ids := mappedIdentities(agent)
+	ids := append(mappedIdentities(agent), extra...)
 	if busMigrationFreezeActive(agent) {
 		// The write freeze: the migration's principals and the run's
 		// sentinel, and nothing else, so no other workload authenticates
@@ -434,15 +436,15 @@ func a2aAuthMapEntryBytes(id a2aAuthMapIdentity) (int, error) {
 }
 
 func buildA2AAuthMapConfigMaps(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile) ([]*corev1.ConfigMap, string, error) {
-	return buildA2AAuthMapConfigMapsHeld(agent, profiles, profiles, draining)
+	return buildA2AAuthMapConfigMapsHeld(agent, profiles, profiles, draining, nil)
 }
 
 // buildA2AAuthMapConfigMapsHeld is buildA2AAuthMapConfigMaps with the
 // dispatcher's grant built from dispatchable, the profiles every bus server
 // has loaded (a2aDispatchableProfiles), while every bound profile keeps its
-// own identities.
-func buildA2AAuthMapConfigMapsHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatchable []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile) ([]*corev1.ConfigMap, string, error) {
-	doc, err := renderA2AAuthMapHeld(agent, profiles, dispatchable, draining)
+// own identities, and with extra as renderA2AAuthMapHeld takes it.
+func buildA2AAuthMapConfigMapsHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatchable []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile, extra []a2aIdentity) ([]*corev1.ConfigMap, string, error) {
+	doc, err := renderA2AAuthMapHeld(agent, profiles, dispatchable, draining, extra)
 	if err != nil {
 		return nil, "", err
 	}

@@ -473,3 +473,45 @@ func TestTheRunClaimsAnnotationListsExactlyTheTwoRefs(t *testing.T) {
 		})
 	}
 }
+
+// TestTheRunClaimsEnabledMessageSaysWhatChatNeeds: unless the default route
+// is session and the session cluster view is on, Enabled says chat turns
+// carry the interactive claim only then (the gateway mints a chat turn's
+// interactive on the session turn credential, #9806); with both, the message
+// is as before. Both ways to Enabled carry it: derived images and vouched
+// ones.
+func TestTheRunClaimsEnabledMessageSaysWhatChatNeeds(t *testing.T) {
+	const note = "chat turns carry the interactive claim only on the session default route with the session cluster view on"
+	for _, vouched := range []bool{false, true} {
+		for _, c := range []struct {
+			name  string
+			view  string
+			route string
+			want  bool
+		}{
+			{"session route, view by default", "", agentv1alpha1.DefaultRouteSession, false},
+			{"session route, view on", "true", agentv1alpha1.DefaultRouteSession, false},
+			{"session route, view off", "false", agentv1alpha1.DefaultRouteSession, true},
+			{"platform route, view on", "true", agentv1alpha1.DefaultRoutePlatform, true},
+			{"platform route, view by default", "", agentv1alpha1.DefaultRoutePlatform, true},
+		} {
+			runClaimsTestEnv(t, runClaimsTestOperator)
+			t.Setenv(a2aSessionClusterViewEnvVar, c.view)
+			agent := runClaimsTestAgent(ptr.To(true))
+			agent.Spec.Harness.Tuning.DefaultRoute = ptr.To(c.route)
+			if vouched {
+				agent.Annotations = map[string]string{runClaimsImagesVerifiedAnnotation: runClaimsTestGateway + "," + runClaimsTestBroker}
+			}
+			if got := resolveA2ADefaultRoute(agent); got != c.route {
+				t.Fatalf("%s: default route %q, want %q", c.name, got, c.route)
+			}
+			v := runClaimsDecide(agent)
+			if !v.on || v.reason != runClaimsReasonEnabled {
+				t.Fatalf("vouched=%v %s: verdict %+v, want Enabled", vouched, c.name, v)
+			}
+			if got := strings.Contains(v.message, note); got != c.want {
+				t.Errorf("vouched=%v %s: note present %v, want %v (message %q)", vouched, c.name, got, c.want, v.message)
+			}
+		}
+	}
+}

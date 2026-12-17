@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -206,7 +207,7 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 	waiting, err := g.waitingChildren(ctx, ref.Addressee, ref.Tier)
 	if err != nil {
 		g.log.Warn("waiting notice: count failed; the line is left as it is",
-			"conversation", rec.Key, "taskId", active.TaskID, "err", err)
+			"conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	others := max(waiting-1, 0) // this child is one of them
@@ -269,7 +270,7 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 	rs.lastLine = line
 	rs.busyShown = true
 	g.log.Info("waiting notice shown on a delegated child's line",
-		"conversation", fresh.Key, "taskId", cur.TaskID, "profile", ref.Addressee, "tier", ref.Tier, "others", others)
+		"conversation", fresh.Key, lib.LogKeyTask, cur.TaskID, correlationAttr(cur.CorrelationID), lib.LogKeyProfile, ref.Addressee, lib.LogKeyTier, ref.Tier, "others", others)
 }
 
 // closeWaitingLine closes a waiting child's line when the first-event grace

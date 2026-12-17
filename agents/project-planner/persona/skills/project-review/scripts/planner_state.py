@@ -25,6 +25,12 @@ broker's report routes. Nothing else writes that stream.
         For a person who asked in chat: prints a proposed record's file, its
         path and a GitHub new-file link on the project repository. Writes
         nothing anywhere. Refuses a record that wouldn't pass the source check.
+    planner_state.py plan-proposal --id PLN-2026-014 --title ... --intent ... \
+            --source pr:acme/gitops#297 --managed acme/gitops --phases-file phases.json \
+            --project-repo acme/records --body-file body.md
+        The same for a plan: its file (status active, the first phase
+        approved, the rest not), path and new-file link. Writes nothing.
+        Refuses a plan the curator would drop.
 
 The rules `save` holds, so a run can't break them by wording:
 
@@ -53,6 +59,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -341,7 +348,7 @@ REFUSAL_UNPARSEABLE = "unparseable-ref"
 REFUSAL_NOT_MANAGED = "repo-not-managed"
 
 RECORD_KINDS = {"lesson": "LES", "decision": "DEC"}
-RECORD_ID_RE = re.compile(r"\A(?P<prefix>LES|DEC)-(?P<year>\d{4})-\d{3,}\Z")
+RECORD_ID_RE = re.compile(r"\A(?P<prefix>LES|DEC)-(?P<year>[0-9]{4})-[0-9]{3,}\Z")
 REPO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 BRANCH_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
 TITLE_MAX = 120
@@ -395,11 +402,13 @@ def proposal(kind: str, record_id: str, title: str, sources: list[dict], managed
         raise Refused(f"a {kind} record's id is {RECORD_KINDS[kind]}-YYYY-NNN: {record_id!r}")
     if not title.strip() or len(title) > TITLE_MAX or "\n" in title or "\r" in title:
         raise Refused(f"the title is one line of at most {TITLE_MAX} characters")
+    if _unreadable_char(title):
+        raise Refused(f"the title carries {_unreadable_char(title)}, which the record readers don't read alike")
     if not REPO_RE.match(project_repo):
         raise Refused(f"--project-repo is owner/name: {project_repo!r}")
     if not BRANCH_RE.match(branch) or ".." in branch:
         raise Refused(f"--branch is a branch name: {branch!r}")
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", today):
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", today):
         raise Refused("--date is YYYY-MM-DD")
     if match.group("year") != today[:4]:
         raise Refused(f"a record's id carries the year of its date, {today[:4]}: {record_id!r}")
@@ -416,19 +425,256 @@ def proposal(kind: str, record_id: str, title: str, sources: list[dict], managed
         raise Refused("a record needs a scope: at least one --scope-resource, --scope-path or --scope-check")
     for values in scope.values():
         for value in values:
-            if not SCOPE_VALUE_RE.match(value):
+            if not SCOPE_VALUE_RE.match(value) or _unreadable_char(value):
                 raise Refused(f"a scope entry is one token of at most 200 characters: {value[:80]!r}")
-    lines = ["---", f"type: {kind}", f"id: {record_id}", f"title: {json.dumps(title.strip())}", "status: proposed",
+    lines = ["---", f"type: {kind}", f"id: {record_id}", f"title: {_yaml_text(title.strip())}", "status: proposed",
              f"date: {today}", "scope:"]
     for key in SCOPE_KEYS:
         if scope.get(key):
             lines.append(f"  {key}:")
-            lines += [f"    - {json.dumps(value)}" for value in scope[key]]
+            lines += [f"    - {_yaml_text(value)}" for value in scope[key]]
     lines.append("sources:")
     for source in sources:
         lines += [f"  - type: {_GO_EDGE_SPACE.sub('', source['type'])}", f"    ref: {_GO_EDGE_SPACE.sub('', source['ref'])}"]
     text = "\n".join(lines) + "\n---\n\n" + body.strip() + "\n"
     path = f"knowledge/{kind}/{record_id}.md"
+    from urllib.parse import quote  # noqa: PLC0415 -- only this subcommand needs it
+
+    base = f"https://github.com/{project_repo}/new/{quote(branch, safe='/')}?filename={quote(path, safe='/')}"
+    link = f"{base}&value={quote(text, safe='')}"
+    with_file = len(link) <= NEW_FILE_URL_MAX
+    return {"path": path, "file": text, "link": link if with_file else base, "link_has_file": with_file}
+
+
+# --- a drafted plan, for a person to commit ------------------------------------------
+#
+# A plan is a project record at knowledge/plan/PLN-YYYY-NNN.md (a2a/memory/plan.go).
+# Asked in chat, the planner replies with the drafted file, its path and a
+# new-file link, as for a record: merging it approves the plan and its first
+# phase. plan_refusals is plan.go's validatePlan and decision_memory.py's
+# validate_plan for the frontmatter this script writes;
+# tests/data/plan_records.json holds the three to the same rows.
+
+PLAN_ID_RE = re.compile(r"\APLN-(?P<year>[0-9]{4})-[0-9]{3,6}\Z")
+PLAN_STATUSES = ("proposed", "active", "done", "abandoned")
+PLAN_GATE_KINDS = ("pr-merged", "issue-closed", "record-active", "quiet-for")
+PLAN_GATE_READS = {"pr-merged": ("ref",), "issue-closed": ("ref",), "record-active": ("ref",), "quiet-for": ("days", "cites")}
+PLAN_PHASE_KEYS = frozenset({"name", "approved", "gate"})
+PLAN_GATE_KEYS = frozenset({"kind", "ref", "days", "cites"})
+PLAN_MAX_PHASES = 6
+PLAN_MAX_GATE_ITEMS = 8
+PLAN_MAX_QUIET_DAYS = 365
+PLAN_RECORD_REF_RE = re.compile(r"(DEC|LES)-[0-9]{4}-[0-9]{3,}")
+PLAN_INTENT_MAX = 600
+
+
+def _yaml_text(value: str) -> str:
+    """A string as a double-quoted YAML scalar both readers take as written.
+
+    json.dumps escapes a character outside the BMP as a surrogate pair, which
+    the curator's YAML reader refuses (the file is dropped) and PyYAML reads as
+    two lone surrogates; written as itself, it reads the same in both."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _unreadable_char(value: str) -> str:
+    """The first character the two YAML readers don't read the same way, or "".
+
+    Control characters but tab, which json.dumps escapes (DEL and C1 among
+    them: the curator drops DEL), lone surrogates, line and paragraph
+    separators, the byte-order mark, and U+FFFE and U+FFFF, which YAML leaves
+    out of its printable set, so both readers refuse a file that carries
+    them raw."""
+    for char in value:
+        if char != "\t" and unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") or char in ("\ufeff", "\ufffe", "\uffff"):
+            return f"U+{ord(char):04X}"
+    return ""
+
+
+def _go_trim(value: Any) -> str:
+    return _GO_EDGE_SPACE.sub("", value) if isinstance(value, str) else ""
+
+
+def _whole_number_in(value: Any, lo: int, hi: int) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, int):
+        # Exact, and no float() of an integer too large for one.
+        return lo <= value <= hi
+    return value.is_integer() and lo <= value <= hi
+
+
+def _gate_refusals(at: str, item: Any) -> list[str]:
+    if not isinstance(item, dict):
+        return [f"{at} must be a mapping"]
+    errs = [f"{at}.{key} is not a gate item key" for key in item if key not in PLAN_GATE_KEYS]
+    kind = _go_trim(item.get("kind"))
+    reads = PLAN_GATE_READS.get(kind)
+    if reads is None:
+        errs.append(f"{at}.kind must be one of {', '.join(PLAN_GATE_KINDS)}")
+        return sorted(errs)
+    for key in PLAN_GATE_KEYS:
+        if key in item and key != "kind" and key not in reads:
+            errs.append(f"{at}.{key} is not read by {kind}")
+    if kind in ("pr-merged", "issue-closed"):
+        if not SOURCE_FORGE_REF.fullmatch(_go_trim(item.get("ref"))):
+            errs.append(f"{at}.ref must be owner/repo#N")
+    elif kind == "record-active":
+        if not PLAN_RECORD_REF_RE.fullmatch(_go_trim(item.get("ref"))):
+            errs.append(f"{at}.ref must be a DEC- or LES- record id")
+    else:
+        if not _whole_number_in(item.get("days"), 1, PLAN_MAX_QUIET_DAYS):
+            errs.append(f"{at}.days must be a whole number from 1 to {PLAN_MAX_QUIET_DAYS}")
+        if not SOURCE_FORGE_REF.fullmatch(_go_trim(item.get("cites"))):
+            errs.append(f"{at}.cites must be owner/repo#N")
+    return sorted(errs)
+
+
+def plan_refusals(meta: dict, managed: frozenset[str] | None = None) -> list[str]:
+    """A plan's frontmatter problems, as the curator and decision_memory.py validate find them.
+
+    With `managed`, each source must also be on a repository this install can see, as a record
+    proposal's must; without it, sources are checked for shape alone, as the validators do."""
+    errs: list[str] = []
+    if not re.fullmatch(r"PLN-[0-9]{4}-[0-9]{3,6}", str(meta.get("id") or "")):
+        errs.append("id must look like PLN-2026-001")
+    # As the curator reads it: absent, null or empty is active, and a value
+    # that isn't text is no status a plan takes.
+    raw_status = meta.get("status")
+    status = "active" if raw_status in (None, "") else (raw_status if isinstance(raw_status, str) else "")
+    if status not in PLAN_STATUSES:
+        errs.append(f"a plan's status must be one of {PLAN_STATUSES}")
+    title = meta.get("title")
+    if not (_go_trim(title) if isinstance(title, str) else isinstance(title, (int, float, bool))):
+        errs.append("title is required")
+    if not _go_trim(meta.get("intent")):
+        errs.append("intent is required text")
+    sources = meta.get("sources")
+    refusal = REFUSAL_NO_SOURCE if not isinstance(sources, list) or not sources else ""
+    for source in sources if not refusal else []:
+        refusal = source_refusal(source, managed if managed is not None else frozenset())
+        if managed is None and refusal == REFUSAL_NOT_MANAGED:
+            refusal = ""
+        if refusal:
+            break
+    if refusal:
+        errs.append(f"sources: {refusal}")
+    phases = meta.get("phases")
+    if not isinstance(phases, list) or not phases or len(phases) > PLAN_MAX_PHASES:
+        errs.append(f"phases must be a list of 1 to {PLAN_MAX_PHASES} phases")
+        return errs
+    names: set[str] = set()
+    approved: list[bool] = []
+    for i, phase in enumerate(phases):
+        at = f"phases[{i}]"
+        if not isinstance(phase, dict):
+            errs.append(f"{at} must be a mapping")
+            continue
+        errs.extend(sorted(f"{at}.{key} is not a phase key" for key in phase if key not in PLAN_PHASE_KEYS))
+        name = _go_trim(phase.get("name"))
+        if not name:
+            errs.append(f"{at}.name is required text")
+        elif name in names:
+            errs.append(f"{at}.name {name!r} repeats an earlier phase")
+        names.add(name)
+        ok = phase.get("approved")
+        if not isinstance(ok, bool):
+            errs.append(f"{at}.approved must be true or false")
+        approved.append(ok is True)
+        gate = phase.get("gate")
+        if not isinstance(gate, list) or not gate or len(gate) > PLAN_MAX_GATE_ITEMS:
+            errs.append(f"{at}.gate must be a list of 1 to {PLAN_MAX_GATE_ITEMS} items")
+            continue
+        for j, item in enumerate(gate):
+            errs.extend(_gate_refusals(f"{at}.gate[{j}]", item))
+    for i in range(1, len(approved)):
+        if approved[i] and not approved[i - 1]:
+            errs.append(f"phases[{i}] is approved after an unapproved phase")
+            break
+    if status in ("active", "done") and approved and not approved[0]:
+        errs.append("an active or done plan needs its first phase approved")
+    return errs
+
+
+def load_plan_frontmatter(frontmatter: str) -> Any:
+    """A plan's frontmatter as the record readers take it.
+
+    YAML's timestamp resolver is off, so an unquoted date in a title, intent or
+    phase name stays the text written: the curator reads it through JSON as
+    that string, and decision_memory.py's parse_record reads it the same way.
+    """
+    import yaml  # noqa: PLC0415 -- the worker ships python3-yaml; only the plan readers need it
+
+    class TextTimestampLoader(yaml.SafeLoader):
+        pass
+
+    TextTimestampLoader.yaml_implicit_resolvers = {
+        ch: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:timestamp"]
+        for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    return yaml.load(frontmatter, Loader=TextTimestampLoader)  # noqa: S506 -- a SafeLoader subclass
+
+
+def plan_proposal(plan_id: str, title: str, intent: str, sources: list[dict], phases: Any, managed: list[str],
+                  project_repo: str, branch: str, body: str, today: str) -> dict:
+    """The drafted plan file, its path and the new-file link.
+
+    The file is `status: active` with the first phase approved and the rest not: merging it
+    approves the plan and that phase. The default branch is the approved state, so the file
+    is written as approved; an unmerged pull request is the proposed one. A merged plan left
+    `proposed` would never be recalled: the project query reads active plans. Refuses a plan the curator would drop, or one whose
+    sources this install can't see."""
+    match = PLAN_ID_RE.match(plan_id)
+    if not match:
+        raise Refused(f"a plan's id is PLN-YYYY-NNN: {plan_id!r}")
+    if not title.strip() or len(title) > TITLE_MAX or "\n" in title or "\r" in title:
+        raise Refused(f"the title is one line of at most {TITLE_MAX} characters")
+    if not intent.strip() or len(intent.strip()) > PLAN_INTENT_MAX:
+        raise Refused(f"the intent is the plan's goal in at most {PLAN_INTENT_MAX} characters")
+    if not REPO_RE.match(project_repo):
+        raise Refused(f"--project-repo is owner/name: {project_repo!r}")
+    if not BRANCH_RE.match(branch) or ".." in branch:
+        raise Refused(f"--branch is a branch name: {branch!r}")
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", today):
+        raise Refused("--date is YYYY-MM-DD")
+    if match.group("year") != today[:4]:
+        raise Refused(f"a plan's id carries the year of its date, {today[:4]}: {plan_id!r}")
+    if not isinstance(phases, list) or not all(isinstance(p, dict) for p in phases):
+        raise Refused("--phases-file is a JSON list of {name, gate} phases")
+    for field, value in [("title", title), ("intent", intent)] + [("a phase name", p.get("name")) for p in phases]:
+        char = _unreadable_char(value) if isinstance(value, str) else ""
+        if char:
+            raise Refused(f"{field} carries {char}, which the record readers don't read alike")
+    for phase in phases:
+        if "approved" in phase:
+            raise Refused("a phase carries no `approved`: the first is approved on merge, the rest by a later edit")
+    drafted = [{"name": p.get("name"), "approved": i == 0, "gate": p.get("gate")} | {k: v for k, v in p.items() if k not in ("name", "gate")}
+               for i, p in enumerate(phases)]
+    meta = {"type": "plan", "id": plan_id, "title": title.strip(), "status": "active", "date": today,
+            "intent": intent.strip(), "sources": sources, "phases": drafted}
+    errs = plan_refusals(meta, frozenset(repo.lower() for repo in managed))
+    if errs:
+        raise Refused("the plan would not be accepted: " + "; ".join(errs))
+    if len(body.encode("utf-8")) > BODY_MAX_BYTES:
+        raise Refused(f"the body is over {BODY_MAX_BYTES} bytes")
+    if re.search(r"(?m)^---\s*$", body):
+        raise Refused("the body carries a frontmatter fence; the script writes the frontmatter")
+    lines = ["---", "type: plan", f"id: {plan_id}", f"title: {_yaml_text(title.strip())}", "status: active",
+             f"date: \"{today}\"", f"intent: {_yaml_text(intent.strip())}", "sources:"]
+    for source in sources:
+        lines += [f"  - type: {_GO_EDGE_SPACE.sub('', source['type'])}", f"    ref: {_GO_EDGE_SPACE.sub('', source['ref'])}"]
+    lines.append("phases:")
+    for phase in drafted:
+        lines += [f"  - name: {_yaml_text(_go_trim(phase['name']))}", f"    approved: {'true' if phase['approved'] else 'false'}", "    gate:"]
+        for item in phase["gate"]:
+            first = True
+            for key in ("kind", "ref", "days", "cites"):
+                if key in item:
+                    value = item[key] if key == "days" else _yaml_text(_go_trim(item[key]))
+                    lines.append(f"      {'- ' if first else '  '}{key}: {value}")
+                    first = False
+    text = "\n".join(lines) + "\n---\n\n" + body.strip() + "\n"
+    path = f"knowledge/plan/{plan_id}.md"
     from urllib.parse import quote  # noqa: PLC0415 -- only this subcommand needs it
 
     base = f"https://github.com/{project_repo}/new/{quote(branch, safe='/')}?filename={quote(path, safe='/')}"
@@ -567,8 +813,28 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now) ->
     prop.add_argument("--scope-resource", action="append", default=[])
     prop.add_argument("--scope-path", action="append", default=[])
     prop.add_argument("--scope-check", action="append", default=[])
+    plan = commands.add_parser("plan-proposal")
+    plan.add_argument("--id", required=True, dest="plan_id")
+    plan.add_argument("--title", required=True)
+    plan.add_argument("--intent", required=True)
+    plan.add_argument("--source", action="append", default=[])
+    plan.add_argument("--managed", action="append", default=[])
+    plan.add_argument("--phases-file", required=True)
+    plan.add_argument("--project-repo", required=True)
+    plan.add_argument("--branch", default="main")
+    plan.add_argument("--body-file", required=True)
+    plan.add_argument("--date")
     args = parser.parse_args(argv)
     try:
+        if args.command == "plan-proposal":
+            try:
+                phases = json.loads(_read(args.phases_file))
+            except ValueError:
+                raise Refused(f"{args.phases_file} is not JSON") from None
+            sources = [parse_source_arg(text) for text in args.source]
+            return 0, plan_proposal(args.plan_id, args.title, args.intent, sources, phases, args.managed,
+                                    args.project_repo, args.branch, _read(args.body_file),
+                                    args.date or now().strftime("%Y-%m-%d"))
         if args.command == "proposal":
             sources = [parse_source_arg(text) for text in args.source]
             return 0, proposal(args.kind, args.record_id, args.title, sources, args.managed, args.project_repo,

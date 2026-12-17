@@ -71,7 +71,7 @@ func (g *Gateway) chatStopPress(ctx context.Context, rec *SessionRecord, msg Inb
 			active.LineClosed = true
 		}
 		g.closePressedLine(rec, active, pressed)
-		g.log.Info("chat stop press on a task already stopping", "conversation", rec.Key, "taskId", active.TaskID)
+		g.log.Info("chat stop press on a task already stopping", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID))
 		return
 	}
 	if active.StatusMsgID == "" {
@@ -124,7 +124,7 @@ func (g *Gateway) chatTypedStop(ctx context.Context, rec *SessionRecord, authori
 		if g.closeLineOnPress(rec, active, cancelAlreadySentNotice) {
 			active.LineClosed = true
 		}
-		g.log.Info("chat typed stop on a task already stopping", "conversation", rec.Key, "taskId", active.TaskID)
+		g.log.Info("chat typed stop on a task already stopping", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID))
 		return
 	}
 	g.stopOnLine(ctx, rec, authority)
@@ -192,12 +192,12 @@ func (g *Gateway) chatStopStale(rec *SessionRecord, msg InboundMessage) {
 	ref, known := rec.TaskRefFor(msg.TaskID)
 	switch {
 	case !known:
-		g.log.Info("chat stop press on a task this conversation does not know", "conversation", rec.Key, "taskId", msg.TaskID)
+		g.log.Info("chat stop press on a task this conversation does not know", "conversation", rec.Key, otherTaskAttr(msg.TaskID))
 		g.editLine(rec.Key, pressed, staleStopNotice, "")
 	case ref.Canceled:
-		g.log.Info("chat stop press on a task already cancelled", "conversation", rec.Key, "taskId", msg.TaskID)
+		g.log.Info("chat stop press on a task already cancelled", "conversation", rec.Key, lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID))
 		g.editLine(rec.Key, pressed, terminalLine(lib.StateCanceled, ""), "")
 	default:
-		g.log.Info("chat stop press on a task that has ended", "conversation", rec.Key, "taskId", msg.TaskID)
+		g.log.Info("chat stop press on a task that has ended", "conversation", rec.Key, lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID))
 	}
 }

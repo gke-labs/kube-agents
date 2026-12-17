@@ -166,6 +166,15 @@ class ProfileImageDigestTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("@sha256:", "".join(l for l in proc.stdout.splitlines() if "persona-" in l or "a2a-worker" in l))
 
+    def test_an_images_entry_that_is_not_a_map_renders_by_tag(self):
+        """A digest file whose `images` is a list pins nothing instead of
+        failing the render at its lookup."""
+        self._stamp(digests={"appVersion": _VERSION, "images": ["persona-tse", "a2a-worker"]})
+        persona, worker, pin = self._images()
+        self.assertEqual(f"{_DEFAULT_PREFIX}persona-tse:{_VERSION}", persona)
+        self.assertEqual(f"{_DEFAULT_PREFIX}a2a-worker:{_VERSION}", worker)
+        self.assertIn("this chart records no release digests", pin)
+
     def test_digests_for_another_version_are_not_used(self):
         self._stamp(digests=_digests(app_version="0.53.0"))
         persona, _, pin = self._images()
@@ -276,6 +285,15 @@ class ProfileImageDigestTest(unittest.TestCase):
         self.assertEqual(stale.returncode, 0, stale.stderr)
         self.assertIn("the recorded digests are for another chart version", " ".join(stale.stdout.split()))
 
+
+    def test_the_install_notes_say_nothing_of_digests_for_a_non_map_images_entry(self):
+        """The notes' digest notice follows the helper: an `images` that is not a
+        map records no digests, so the notes claim none were recorded."""
+        self._stamp(digests={"appVersion": _VERSION, "images": ["persona-tse", "a2a-worker"]})
+        notes = self._install_notes()
+        self.assertEqual(notes.returncode, 0, notes.stderr)
+        self.assertNotIn("digests this release recorded", " ".join(notes.stdout.split()))
+        self.assertNotIn("render by the digests this", notes.stdout)
 
     def test_every_shipped_profile_pins_each_image_by_its_own_digest(self):
         names = _stamped_images()

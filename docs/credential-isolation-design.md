@@ -190,7 +190,8 @@ The ServiceAccount does not tell the gateway from the sandbox. The broker authen
 every caller of its credentialed listener with a `TokenReview` over an audience-bound
 projected token (on port 8766, [Architecture](#architecture), `/metrics` serves counters
 unauthenticated while `/control/*` requires bearer auth against `<name>-credential-proxy-control`
-under `sizingProfile: auto` in-cluster and returns `404` otherwise), and
+under `sizingProfile: auto` in-cluster, and returns `404` without standby, even when
+`spec.security.tierIdentity` mounts that Secret), and
 `CREDENTIAL_PROXY_ALLOWED_CALLERS` names every calling ServiceAccount without varying on
 which one presented it; what does vary the policy is the audience the token was minted for
 and the route table it feeds
@@ -257,7 +258,7 @@ through Envoy's health listener on 8768 instead (below), and the broker's
 NetworkPolicy opens the port to no pod, so only a kubelet probe reaches it. The second listener on port 8766 (`CREDENTIAL_PROXY_METRICS_PORT`,
 set by the operator) serves Prometheus series whose label values are
 static enums and closed vocabularies on `/metrics` (unauthenticated) plus, under
-`sizingProfile: auto` in-cluster, bearer-authenticated active-standby handoff endpoints (`/control/status`, `/control/activate`, `/control/drain`, authenticated against `CREDENTIAL_PROXY_CONTROL_FILE`; `404` otherwise), holds no workload route or upstream credential,
+`sizingProfile: auto` in-cluster, bearer-authenticated active-standby handoff endpoints (`/control/status`, `/control/activate`, `/control/drain`, authenticated against `CREDENTIAL_PROXY_CONTROL_FILE`; `404` without standby, even when `spec.security.tierIdentity` mounts that file), holds no workload route or upstream credential,
 answers at most sixteen connections at a time and cuts each off ten seconds
 after it opened whatever the peer sends (the credentialed handler shares the
 process, so a peer that reaches the port cannot spend its threads), and is
@@ -1112,7 +1113,8 @@ Consequences:
   The same redaction, on every string value and object key of the JSON
   answer, applies to the MCP relay replies of these roles and of the
   gateway's `chat` role (`REDACTED_MCP_RELAY_ROLES`): Hermes's patch masks
-  terminal output, but not an MCP tool's result. It applies to these roles'
+  terminal output, but not an MCP tool's result. It applies to the Cloud API
+  relay's answers for these roles, to these roles'
   audit-report reads and the `a2a-reports` role's (the A2A gateway's relay, which posts a report
   to chat; `REDACTED_REPORT_READ_ROLES`), and the version-control reads whose answer is a forge's text
   (`REDACTED_VCS_READ_VERBS`: proposal and issue views and lists, proposal
@@ -1136,7 +1138,8 @@ Consequences:
   listener checks the writer stamp's sha256 against the stored bytes before
   it answers; the broker redacts after that, passes `X-Report-Writer` on
   unchanged, and passes a UTF-8 report with nothing to replace byte for byte.
-  The redaction of an MCP relay reply and of an audit-report read takes the
+  The redaction of an MCP relay reply, of a Cloud API relay answer and of an
+  audit-report read takes the
   body as UTF-8 text and decodes no other encoding: a body that is not valid
   UTF-8, or that has a zero byte, is the route's 502 with no content of the
   body.
@@ -1266,12 +1269,14 @@ Cloud Trace, Cloud Billing Catalog public `services` and `skus` lists, Cluster D
 only its own `Authorization` and `Accept` headers and the credential-substituting
 query keys removed, and returns the upstream status, `Content-Type` and body
 unchanged under a response cap and a deadline (a route with a projection, the GKE
-cluster list and get, returns its 2xx body cut down to the fields it names). One read is a
+cluster list and get, returns its 2xx body cut down to the fields it names; an answer to a
+profile worker goes through the reply redaction above). One read is a
 `POST`, Logging `entries:list`: its JSON body is read under a size cap, held to the
 table's body check (one `projects/<project>`, no other resource), and forwarded as the
 runtime's own serialisation. Two BigQuery entries are not forwarded: on an install that
 sets `billingExport` the runtime builds and runs a named query over the billing export
-itself ([`designs/billing-export-queries.md`](designs/billing-export-queries.md)). The shell role alone may call the relay;
+itself ([`designs/billing-export-queries.md`](designs/billing-export-queries.md)). The shell role may call the relay, and a profile worker for six of the
+reads on the project of its task (a refusal of such a read names a `caller.*` or `scope.*` rule);
 token-issuing hosts are refused before the table, redirects are not followed, and
 a refusal is a 403 naming a `gcp.api.*` rule. Widening the table is a pull request.
 [`designs/gcp-api-relay.md`](designs/gcp-api-relay.md) is canonical.
@@ -1284,10 +1289,15 @@ server and the exact tools it may call; each server in the table today is a Goog
 proposal to add servers that are not Google's, with a credential that only this runtime mounts, is
 in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md). Of it, `mcp_policy.py` has the
 form of such an entry, and the operator part is built: `spec.integration.mcpServers` mounts one key
-of a Secret into this runtime and gives it the list of the servers that are on. The table holds no
+of a Secret into this runtime and gives it the list of the servers that are on. The gate for a
+persona is built too: the operator gives each profile worker the names of the code entries that
+are off for its profile (`A2A_PROFILE_MCP_SERVERS_OFF`), and the worker leaves a persona's server
+with such a `broker` out of its turns.
+`mcp_external_transport.py` has the transport pieces for such a host: the address check, the proxy
+choice, the read of the key and the headers; no request path calls it yet. The table holds no
 such entry. In this tree, no code outside the operator, the chart, the tests and the docs names the
-variable `EXTERNAL_MCP_SERVERS_CONFIG`, the list key `external-mcp-servers.json` or the mount folder
-`/var/run/kube-agents/external-mcp-credentials`.
+variable `EXTERNAL_MCP_SERVERS_CONFIG` or the list key `external-mcp-servers.json`, and no code
+that a request reaches reads the mount folder `/var/run/kube-agents/external-mcp-credentials`.
 
 ### Chat
 
@@ -1463,16 +1473,24 @@ gateway Pod's `agent-api-auth` sidecar: it logs identifiers — cluster, namespa
 reason, profile directory — and never a token, a kubeconfig body, or a request header.
 
 The broker's log is one JSON object per line (`JsonLineFormatter` in `credential_proxy.py`):
-the envelope keys and, on the records of the exec route, the Cloud API relay and the feedback
-route, the `tool_execution_audit` fields the site's
+the envelope keys and, on the records of the exec route, the Cloud API relay, the feedback route,
+the version-control route, the MCP relay, the audit-report store and the schedule tool's route,
+the `tool_execution_audit` fields the site's
 [observability page](site/src/content/docs/concepts/observability.md#cloud-logging) lists, passed
 as an `audit` mapping in `extra` and merged in at the top level. A new audit site passes the same
 mapping; it never adds argv, a path, stdin or output to it, which is what keeps a `--token` on the
-command line out of the record by construction rather than by scrubbing. The `message` beside the
-mapping is the ordinary log text, and keeps to the identifier-over-value rule above. The
-version-control route has one record with a mapping of its own, the `profile_vcs_write` line for a
-profile task's write that succeeds (`profile_write_record`): the verb, the task, the credential's
-id, the repository, and the branch or the proposal's number and url, each cleaned for a log line.
+command line out of the record by construction rather than by scrubbing. The exec route, the
+Cloud API relay, the version-control route, the MCP relay, the audit-report store and the
+schedule tool's route add
+the task keys to it (`task_audit_keys`): each value is a claim of the caller's verified task
+credential, never a value of the request. A caller with no task gets none: one with no
+credential, and one whose credential is claims-only, which the broker admits as no task. A
+request that the broker refuses before the route writes its refusal line and no record. The
+`message` beside the mapping is the ordinary log text, and keeps to the identifier-over-value
+rule above. The version-control route also has one record with a mapping of its own, the
+`profile_vcs_write` line for a profile task's write that succeeds (`profile_write_record`): the
+verb, the task, the credential's id, the repository, and the branch or the proposal's number and
+url, each cleaned for a log line.
 
 The exposure to watch when changing this code is **wrapped errors**, not deliberate logging. A
 failure from parsing a profile's `kubeconfig.yaml`, minting a token, or an API server rejecting a
@@ -1482,12 +1500,16 @@ the cluster rather than the token, the status code rather than the response body
 
 Two places deliberately log a body. `bootstrap` in `credential_proxy.py` logs the stdout and
 stderr of the start-up shell bootstrap when that command fails, truncated but not redacted, so
-that the exception it raises can stay output-free. `_handle_github_refresh` records the GitHub
+that the exception it raises can stay output-free. `_run_forge_helper` records the GitHub
 refresh helper's stderr, because a broker that refuses a mint is otherwise recorded nowhere — the
 caller gets a reason code with no detail, and the reason code is all a chat room ever sees. It
 passes the text through `redact_credentials` before bounding it, which blanks GitHub token and
 JWT shapes. Extend that function rather than the exception if another credentialed subprocess
 needs the same treatment.
+
+A proposal for a reason from a closed list beside that reason code, and for a `PlatformAgent`
+condition for two setup causes of a failed token request, is
+[`designs/token-request-failure-reason.md`](designs/token-request-failure-reason.md).
 
 ## Verification
 

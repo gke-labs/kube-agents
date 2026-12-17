@@ -474,11 +474,14 @@ Whether a run is in flight comes from the lease `start` takes — the in-flight 
 `/opt/data/scratch/inflight_<audit-id>.json` — not from a file in the store. `report_status.py`
 reads it with the lease's own TTL (`INFLIGHT_TTL_SECONDS`, copied into `report_status.py` as
 `INFLIGHT_TTL_S` and pinned equal by a test) and reports each stream, across all its repositories,
-as `never` (no lease and no stored run), `completed`, `running`, `died` (a lease older than the TTL
-that never finished), or `error` (a store file that would not parse, a scratch directory or note
+as `never` (no lease and no stored run), `completed`, `failed` (a stored run whose top-level
+`outcome` is `failed`: a helper that stored a failure instead of a report, whose counts project as
+null; an envelope with no `outcome`, as every fleet-audit run writes, is a report), `running`,
+`died` (a lease older than the TTL that never finished), or `error` (a store file that would not parse, a scratch directory or note
 that could not be read, or a repository directory spelled in a case no reader opens). The lease is
 read first, so an unreadable store file does not hide a run that holds, or died on, the stream; the
-error rides beside it. A ring whose `latest.json` was deleted is `completed`, projected from its
+error rides beside it. One repository's failed run fails the stream unless a good run in another
+repository is newer. A ring whose `latest.json` was deleted is `completed` (or `failed`), projected from its
 newest entry with `latest_missing`. A note that exists but cannot be parsed is a `start` that has
 claimed the lease and not yet written it, and counts from its mtime. A first run in flight is
 `running` before its store directory exists.

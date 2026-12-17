@@ -55,7 +55,8 @@ class _JwtShape:
     A compiled pattern's search tries every `eyJ` in turn, and each try reads
     the rest of its run before it fails, so a long run of `eyJ-eyJ-...` with
     no `.` took quadratic time. This answers `search`, `match`, `sub` and
-    `subn` as the compiled `regex` does, with the same matches, but a start
+    `subn` as the compiled `regex` does, with the same matches (`subn`'s mask
+    runs on through overlapping JWTs, `end_through_overlap`), but a start
     that fails past its leading boundary skips the rest of its first segment:
     every later `eyJ` in that segment reaches the same `.` with a shorter
     first segment and the same segments after it, so it fails too. A start
@@ -70,8 +71,8 @@ class _JwtShape:
             raise ValueError(f"a JWT shape must start with {_JWT_PREFIX!r}: {regex.pattern!r}")
         self._lead = re.compile(lead + _JWT_PREFIX)
         # The shape without its leading boundary, for a JWT that starts inside
-        # an earlier match's last part, where an alphabet character always
-        # precedes it and no boundary can hold (`end_through_overlap`).
+        # an earlier match's middle or last part, where an alphabet character
+        # always precedes it and no boundary can hold (`end_through_overlap`).
         self._inside = re.compile(_JWT_PREFIX + regex.pattern[len(lead) + len(_JWT_PREFIX):], regex.flags)
 
     def search(self, text: str, pos: int = 0) -> re.Match[str] | None:
@@ -92,19 +93,21 @@ class _JwtShape:
         return self.regex.match(text, pos)
 
     def end_through_overlap(self, text: str, match: re.Match[str]) -> int:
-        """Where a match's mask ends: past any JWT that starts inside its last part and runs on past it.
+        """Where a match's mask ends: past any JWT that starts inside its middle or last part and runs on past it.
 
-        The last part's alphabet takes in an `eyJ` and what follows it up to
-        the next `.`, so a JWT that starts there would otherwise end at the
-        match and keep its later parts. Every `eyJ` from the last part's start
-        up to the end so far is tried, the end moving out as each one reaches
-        past it, so a JWT that starts in a joined one's middle part goes too.
+        A part's alphabet takes in an `eyJ` and what follows it up to the next
+        `.`, so a JWT that starts in the match's middle or last part would
+        otherwise end at the match and keep its later parts. Every `eyJ` from
+        the end of the match's first part up to the end so far is tried, the
+        end moving out as each one reaches past it, so a JWT that starts in a
+        joined one's parts goes too. One that starts in the first part reads
+        the match's own later parts, so it ends where the match does.
         A start that doesn't reach past the end skips the rest of its first
         segment, as `search` does: every `eyJ` in that segment reaches the
         same `.` with a shorter first part. Linear in what it reads.
         """
         end = match.end()
-        at = text.find(_JWT_PREFIX, match.start() + match.group(0).rfind(".") + 1, end)
+        at = text.find(_JWT_PREFIX, match.start() + match.group(0).find(".") + 1, end)
         while at != -1:
             joined = self._inside.match(text, at)
             if joined is not None and joined.end() > end:
@@ -538,17 +541,20 @@ def _start_across(shape: Any, joined: str, split: int) -> int | None:
 
     Matches are taken left to right without overlap, as `subn` takes them, so
     a token whole before `split` is passed over and the search goes on after
-    it. Linear in `joined`: each search starts where the last match ended,
-    and the JWT shape searches in linear time itself (`_JwtShape`).
+    it. A JWT match ends where its mask does (`end_through_overlap`), so one
+    whose run of overlapping JWTs crosses `split` starts the wrapped token.
+    Linear in `joined`: each search starts where the last match ended, and
+    the JWT shape searches in linear time itself (`_JwtShape`).
     """
     pos = 0
     while pos < split:
         match = shape.search(joined, pos)
         if match is None or match.start() >= split:
             return None
-        if match.end() > split:
+        end = shape.end_through_overlap(joined, match) if isinstance(shape, _JwtShape) else match.end()
+        if end > split:
             return match.start()
-        pos = max(match.end(), match.start() + 1)
+        pos = max(end, match.start() + 1)
     return None
 
 

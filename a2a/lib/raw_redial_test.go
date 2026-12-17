@@ -43,6 +43,7 @@ func maxDelay(t *testing.T, r *RawRedial, n int, limit time.Duration) time.Durat
 }
 
 func TestARawRefusalThatLastsBacksOffToTheLongerCap(t *testing.T) {
+	t.Parallel()
 	r, clk := newTestRawRedial()
 	r.failed(nil, nats.ErrAuthorization)
 	clk.t = clk.t.Add(refusedBackoffAfter)
@@ -54,6 +55,7 @@ func TestARawRefusalThatLastsBacksOffToTheLongerCap(t *testing.T) {
 }
 
 func TestARawRefusalShorterThanTheThresholdKeepsTodaysDelay(t *testing.T) {
+	t.Parallel()
 	r, clk := newTestRawRedial()
 	r.failed(nil, nats.ErrAuthorization)
 	clk.t = clk.t.Add(refusedBackoffAfter - time.Millisecond)
@@ -64,6 +66,7 @@ func TestARawRefusalShorterThanTheThresholdKeepsTodaysDelay(t *testing.T) {
 // A failure that isn't a refusal ends the run, so a refusal after it is
 // timed from its own first failure; and so does a reconnect.
 func TestARawRefusalRunIsEndedByAnotherFailureOrAReconnect(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name string
 		end  func(*RawRedial)
@@ -84,6 +87,7 @@ func TestARawRefusalRunIsEndedByAnotherFailureOrAReconnect(t *testing.T) {
 
 // With no failure seen, the delay is the library's ReconnectDelay curve.
 func TestARawRedialWithNoFailureIsTodaysDelay(t *testing.T) {
+	t.Parallel()
 	r, _ := newTestRawRedial()
 	for attempt := 1; attempt <= 30; attempt++ {
 		ceil := min(backoffBase<<min(attempt-1, 29), backoffCap)
@@ -99,6 +103,7 @@ func TestARawRedialWithNoFailureIsTodaysDelay(t *testing.T) {
 // server it reconnects to, reports each refusal to RawRedial and asks it
 // for each delay, and a reconnect ends the run.
 func TestARawConnectionFeedsItsRefusalsToTheRedial(t *testing.T) {
+	// Serial: it frees a port and binds it again, and a parallel test could take the port between.
 	const good = "the-token-the-pod-holds"
 	port := freePort(t)
 	start := func(token string) *natsserver.Server {
@@ -170,6 +175,7 @@ func TestARawConnectionFeedsItsRefusalsToTheRedial(t *testing.T) {
 // A held RawRedial keeps today's delay through a lasting refusal, and
 // backs off again once every hold is released; a release twice counts once.
 func TestAHeldRawRedialKeepsTodaysDelay(t *testing.T) {
+	t.Parallel()
 	r, clk := newTestRawRedial()
 	r.failed(nil, nats.ErrAuthorization)
 	clk.t = clk.t.Add(time.Hour)
@@ -193,6 +199,7 @@ func TestAHeldRawRedialKeepsTodaysDelay(t *testing.T) {
 // The connection waits the delay RawRedial gives: with a one-second delay,
 // a server back at once is reconnected to no sooner than that.
 func TestARawConnectionWaitsTheDelayTheRedialGives(t *testing.T) {
+	// Serial: it frees a port and binds it again, and a parallel test could take the port between.
 	port := freePort(t)
 	start := func() *natsserver.Server {
 		s, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: port, NoLog: true, NoSigs: true})

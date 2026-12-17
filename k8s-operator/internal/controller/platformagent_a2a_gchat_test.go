@@ -235,7 +235,7 @@ func TestAnUnarmedGatewayRendersAsBefore(t *testing.T) {
 			// The resolved scope's ConfigMap, last, whether or not Chat is
 			// armed.
 			if scopePublisherRendered(tc.agent) {
-				want = append(want, a2aResolvedScopeConfigMapEnvVar)
+				want = append(want, a2aResolvedScopeConfigMapEnvVar, a2aScopeClustersConfigMapEnvVar)
 			}
 			// The schedule check's switch, after it, with the reconciler on.
 			if AgentSchedulesEnabled() {
@@ -248,13 +248,15 @@ func TestAnUnarmedGatewayRendersAsBefore(t *testing.T) {
 			// The session-signing seed's path, appended after the tiers file,
 			// and the credential lifetime ceiling beside it.
 			want = append(want, a2aSessionSigningSeedFileEnvVar, credentialProxyTaskCredentialMaxLifetimeEnvVar)
+			// The capability-signing seed's path, after it.
+			want = append(want, a2aCapSigningSeedFileEnvVar)
 			if strings.Join(names, ",") != strings.Join(want, ",") {
 				t.Errorf("unarmed env order %v, want %v", names, want)
 			}
-			if len(c.VolumeMounts) != 6 || c.VolumeMounts[0].Name != "principal-map" || c.VolumeMounts[1].Name != a2aNATSCABundleVolumeName ||
+			if len(c.VolumeMounts) != 7 || c.VolumeMounts[0].Name != "principal-map" || c.VolumeMounts[1].Name != a2aNATSCABundleVolumeName ||
 				c.VolumeMounts[2].Name != a2aGatewayScopeVolumeName || c.VolumeMounts[3].Name != a2aReportsTokenVolume || c.VolumeMounts[4].Name != a2aTiersVolume ||
-				c.VolumeMounts[5].Name != a2aSessionSigningSeedVolume {
-				t.Errorf("unarmed mounts %v, want the principal map, the bus CA, the scope file, the report reader's token, the tiers file and the session-signing seed alone", c.VolumeMounts)
+				c.VolumeMounts[5].Name != a2aSessionSigningSeedVolume || c.VolumeMounts[6].Name != a2aCapSigningSeedVolume {
+				t.Errorf("unarmed mounts %v, want the principal map, the bus CA, the scope file, the report reader's token, the tiers file and the session- and capability-signing seeds alone", c.VolumeMounts)
 			}
 		})
 	}

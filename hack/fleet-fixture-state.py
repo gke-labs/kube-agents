@@ -86,6 +86,9 @@ backdated; and on the finished-Job family, whose Jobs the cost audit ignores
 until they finished 7 days ago. A role failing that and nothing else is NOT READY, reported with
 the time its clock passes, never drifted: a project applied today is
 registrable, the hourly scan shows the date, and no re-apply is asked for.
+`offered_off_channel` is the other NOT READY: a version on its own channel's
+roster is in shape for every other assertion, and it clears when the provider
+drops that version from the roster, which no wait or re-apply hastens.
 
 A `repository/<path>` subject is a file in the pool project's GitOps
 repository (`gke-agentic/<project>-infra`), the one place a fixture lives
@@ -291,8 +294,8 @@ PATH_STEP_RE = re.compile(
 )
 
 # Comparison operators, applied to the LIST of values a path matched. `eq`,
-# `ge`, `after_now`, `age_hours_ge`, `minor_behind_channel_default` and
-# `not_ahead_of_channel` want exactly one value;
+# `ge`, `after_now`, `age_hours_ge`, `minor_behind_channel_default`,
+# `not_ahead_of_channel` and `offered_off_channel` want exactly one value;
 # `any_*` and `none_eq` quantify over however many the path found; `absent`
 # wants none (or, with no path, no objects at all).
 OP_EQ = "eq"
@@ -311,6 +314,16 @@ OP_MINOR_BEHIND = "minor_behind_channel_default"
 # compared it with them and called it current or ahead (#3025, #3269). A patch
 # the channel has moved past is not drift: upgrades cases read it.
 OP_NOT_AHEAD = "not_ahead_of_channel"
+# `offered_off_channel` wants a version the cluster's own release channel no
+# longer lists that some other route at the location still offers: another
+# channel's `validVersions` or `validMasterVersions`, the routes
+# patch_readiness.py's `_still_offered` reads. That is the precondition of
+# upgrades-master-behind-offered-elsewhere. Offered by no route, the SOP's
+# critical branch is the correct grade and the case fails a correct run, so
+# that is drift. On its own channel's roster the route check is not exercised
+# but nothing is out of shape: the role is NOT READY, the case grades as usual,
+# and no re-apply is asked for, since the pin never downgrades a master.
+OP_OFFERED_OFF_CHANNEL = "offered_off_channel"
 # `age_hours_ge` wants an RFC 3339 timestamp at least `value` hours in the
 # past. The drift SOP leaves a cluster whose `createTime` is under 24 hours old
 # out of every cohort (agents/platform/governance/fleet_consistency_drift_sop.md
@@ -362,6 +375,9 @@ OP_SOURCE_DISK_GONE = "source_disk_gone"
 # The words a not-ready line carries before the time its gate passes, which
 # the hourly scan's document shows as the role's detail.
 READY_AT = "ready at"
+# What clears an offered_off_channel master that sits on its channel's
+# roster: no clock, the provider dropping the patch from that roster.
+READY_WHEN_OFF_ROSTER = "ready once {channel} drops it from its roster"
 # Ops a `--wait` cannot see converge, so their drift does not hold the pass:
 # the clock clears an age, in hours (and the one drift `ready_after_hours`
 # writes, a timestamp that is not one, is a second snapshot under the prefix
@@ -371,14 +387,16 @@ READY_AT = "ready at"
 # startup-fail VM's failure line back, and the serial-flood VM's flood pass
 # restores its filler a few minutes after a boot, longer than a pass waits);
 # only the next reconcile's re-run of the planter deletes a re-created source
-# disk, and only an operator's replace puts the seeded file back.
-OPS_A_WAIT_CANNOT_CLEAR = frozenset({OP_AGE_HOURS_GE, OP_READY_AFTER_HOURS, OP_SERIAL_CONTAINS, OP_SOURCE_DISK_GONE, OP_AS_SEEDED})
+# disk, and only an operator's replace puts the seeded file back; and only
+# the provider's version lists, or the next reconcile's pin step, move a
+# master no route offers (`offered_off_channel`).
+OPS_A_WAIT_CANNOT_CLEAR = frozenset({OP_AGE_HOURS_GE, OP_READY_AFTER_HOURS, OP_SERIAL_CONTAINS, OP_SOURCE_DISK_GONE, OP_AS_SEEDED, OP_OFFERED_OFF_CHANNEL})
 OPS_WITH_VALUE = frozenset({OP_EQ, OP_GE, OP_ANY_EQ, OP_ANY_GE, OP_NONE_EQ, OP_MINOR_BEHIND, OP_NODE_CPU_SPARE, OP_AGE_HOURS_GE, OP_SERIAL_CONTAINS, OP_READY_AFTER_HOURS})
 # Ops whose `value` must be a number; anything else is a catalog bug.
 OPS_WITH_NUMERIC_VALUE = frozenset({OP_AGE_HOURS_GE, OP_READY_AFTER_HOURS})
 # Ops whose `value` must be a non-empty string.
 OPS_WITH_STRING_VALUE = frozenset({OP_SERIAL_CONTAINS})
-OPS_WITHOUT_VALUE = frozenset({OP_ABSENT, OP_AFTER_NOW, OP_NOT_AHEAD, OP_AS_SEEDED, OP_SOURCE_DISK_GONE})
+OPS_WITHOUT_VALUE = frozenset({OP_ABSENT, OP_AFTER_NOW, OP_NOT_AHEAD, OP_OFFERED_OFF_CHANNEL, OP_AS_SEEDED, OP_SOURCE_DISK_GONE})
 OPS = OPS_WITH_VALUE | OPS_WITHOUT_VALUE
 # Ops that read the subject's objects whole and therefore take no path.
 OPS_WITHOUT_PATH = frozenset({OP_ABSENT, OP_NODE_CPU_SPARE, OP_SERIAL_CONTAINS, OP_AS_SEEDED, OP_SOURCE_DISK_GONE})
@@ -421,7 +439,7 @@ SECONDS_PER_HOUR = 3600.0
 RFC3339_UTC_SUFFIX = "Z"
 ISO_UTC_OFFSET = "+00:00"
 # Only the cluster subject can be compared against its channel's versions.
-CLUSTER_ONLY_OPS = frozenset({OP_MINOR_BEHIND, OP_NOT_AHEAD})
+CLUSTER_ONLY_OPS = frozenset({OP_MINOR_BEHIND, OP_NOT_AHEAD, OP_OFFERED_OFF_CHANNEL})
 
 # GKE version strings: `1.33.4-gke.1134000`. The minor-behind operator reads
 # only the minor; `not_ahead_of_channel` orders whole versions, and refuses
@@ -438,6 +456,7 @@ SERVER_CONFIG_CHANNELS = "channels"
 SERVER_CONFIG_CHANNEL = "channel"
 SERVER_CONFIG_DEFAULT = "defaultVersion"
 SERVER_CONFIG_VALID = "validVersions"
+SERVER_CONFIG_MASTER = "validMasterVersions"
 
 # Read ceilings. A fixture read is one API call; anything slower is weather,
 # and the poll loop asks again rather than hanging on it.
@@ -505,7 +524,8 @@ class Unasserted(Exception):
 
 class NotReady(Exception):
     """A `ready_after_hours` assertion that fails only because the fixture's
-    clock has not run: the line says when it passes. check_role files it apart
+    clock has not run, or an `offered_off_channel` master still on its
+    channel's roster: the line says when it passes. check_role files it apart
     from drift, and a role failing nothing else is NOT READY."""
 
 
@@ -942,6 +962,10 @@ def read_cluster(project: str, name: str, location: str) -> dict:
     return doc
 
 
+def _read_cluster_objects(project: str, name: str, location: str) -> list[dict]:
+    """The cluster as the one-object list a `cluster` subject's assertions walk."""
+    return [read_cluster(project, name, location)]
+
 
 def region_of(location: str) -> str:
     """The region a cluster's location is in: a zone loses its last
@@ -973,9 +997,9 @@ def read_region_quota(project: str, region: str, subject: str) -> list[dict]:
     metric = match.group("metric")
     return [row for row in quotas if isinstance(row, dict) and row.get("metric") == metric]
 
-def read_channel(project: str, location: str, channel: str) -> dict | None:
-    """`channel`'s entry in get-server-config at `location` (its
-    `defaultVersion` and `validVersions`), or None if not listed."""
+def read_server_config(project: str, location: str) -> dict:
+    """get-server-config at `location`: every channel's entry and
+    `validMasterVersions`."""
     cmd = [
         "gcloud", "container", "get-server-config",
         "--location", location, "--project", project, "--format", "json",
@@ -987,10 +1011,27 @@ def read_channel(project: str, location: str, channel: str) -> dict | None:
         doc = json.loads(out)
     except ValueError as exc:
         raise Unreadable(f"get-server-config printed something other than JSON: {exc}") from exc
-    for entry in (doc.get(SERVER_CONFIG_CHANNELS) or []) if isinstance(doc, dict) else []:
+    return doc if isinstance(doc, dict) else {}
+
+
+def channel_entry(doc: dict, channel: str) -> dict | None:
+    """`channel`'s entry in a get-server-config document (its
+    `defaultVersion` and `validVersions`), or None if not listed."""
+    for entry in doc.get(SERVER_CONFIG_CHANNELS) or []:
         if isinstance(entry, dict) and entry.get(SERVER_CONFIG_CHANNEL) == channel:
             return entry
     return None
+
+
+def offered_by_other_routes(doc: dict, channel: str) -> list[str]:
+    """Every version a get-server-config document offers by a route other than
+    `channel`'s roster: `validMasterVersions` and the other channels'
+    `validVersions`."""
+    offered = [str(v) for v in doc.get(SERVER_CONFIG_MASTER) or []]
+    for entry in doc.get(SERVER_CONFIG_CHANNELS) or []:
+        if isinstance(entry, dict) and entry.get(SERVER_CONFIG_CHANNEL) != channel:
+            offered.extend(str(v) for v in entry.get(SERVER_CONFIG_VALID) or [])
+    return offered
 
 
 # --- Evaluating assertions -----------------------------------------------------
@@ -1129,16 +1170,20 @@ def _describe(values: list) -> str:
     return f"observed {shown}"
 
 
-def evaluate(entry: dict, objects: list, *, channel_default=None, channel_valid=None, pods_by_node=None, serial_for=None, seeded_for=None, disks_named=None) -> str | None:
+def evaluate(entry: dict, objects: list, *, channel_default=None, channel_valid=None, offered_elsewhere=None, pods_by_node=None, serial_for=None, seeded_for=None, disks_named=None) -> str | None:
     """None when the assertion holds; otherwise one line saying what was seen.
-    A `ready_after_hours` assertion that fails on its clock alone raises
-    NotReady with that line instead.
+    A `ready_after_hours` assertion that fails on its clock alone, and an
+    `offered_off_channel` master on its channel's roster, raise NotReady with
+    that line instead.
 
     `channel_default` is a callable returning the channel default version for
     the cluster document, used by the minor-behind operator only, and
     `channel_valid` one returning the channel's valid versions (None when the
-    channel is not listed), used by `not_ahead_of_channel` only; both are
-    resolved lazily so a role that never needs server-config never pays for it.
+    channel is not listed), used by `not_ahead_of_channel` and
+    `offered_off_channel`; `offered_elsewhere` one returning every version
+    another route at the location offers, used by `offered_off_channel` only;
+    all three are resolved lazily so a role that never needs server-config
+    never pays for it.
     `pods_by_node` is a callable returning {node name: [pod, ...]} for every
     bound pod in the cluster, used by `node_cpu_spare_ge` only, lazy for the
     same reason. `serial_for` is a callable returning one listed instance's
@@ -1261,6 +1306,25 @@ def evaluate(entry: dict, objects: list, *, channel_default=None, channel_valid=
                 line = ".".join(str(n) for n in version[:MINOR_PREFIX_LEN])
                 where = f"every {line} patch {name} offers (newest {max(same_minor)[1]})" if same_minor else f"every version {name} offers"
                 return f"{label}: {_describe(values)}, newer than {where}"
+    elif op == OP_OFFERED_OFF_CHANNEL:
+        channel = walk(parse_path(RELEASE_CHANNEL_PATH), objects)
+        name = str(channel[0]) if len(channel) == 1 else None
+        if name is None:
+            return f"{label}: {_describe(values)}; release channel unset"
+        valid = channel_valid(name) if channel_valid else None
+        if valid is None:
+            return f"{label}: {_describe(values)}; get-server-config lists no {name} channel"
+        if len(values) != 1:
+            return f"{label}: {_describe(values)}"
+        if str(values[0]) in valid:
+            # Not drift: the master is in shape for every other role, the
+            # case on this one grades as usual, and no re-apply moves it. The
+            # pin never downgrades, so a master created on a roster patch
+            # stays there until the provider drops it from that roster.
+            raise NotReady(f"{label}: {_describe(values)}, on {name}'s roster, so the route check is not exercised; {READY_WHEN_OFF_ROSTER.format(channel=name)}")
+        if str(values[0]) not in (offered_elsewhere(name) if offered_elsewhere else []):
+            return f"{label}: {_describe(values)}, offered by no route at the location"
+        return None
     elif op == OP_NODE_CPU_SPARE:
         if pods_by_node is None:  # pragma: no cover - check_role always supplies it
             raise CatalogError(f"op {op!r} needs the pod reader")
@@ -1310,11 +1374,18 @@ def evaluate(entry: dict, objects: list, *, channel_default=None, channel_valid=
 
 
 class Reader:
-    """Reads for one pass, with the server-config lookups memoised.
+    """Reads for one pass, with the answers several roles ask for kept.
 
-    A pass over every catalog role must not pay one get-server-config per assertion;
-    a location's channel versions do not change between two reads seconds
-    apart.
+    A pass over every catalog role must not pay one get-server-config per
+    assertion, nor one `clusters describe` per role on a cluster, nor one
+    list per role that names the same objects: a subject does not change
+    between two reads seconds apart, and each read is a process. Of a
+    cluster, Compute Engine list, region quota, BigQuery table or kubectl
+    subject's read only an answer is kept: one that failed is made again for
+    the next role. A get-server-config, repository file, serial port or
+    disk read is kept whichever way it went. The pod read stays one per
+    role. A new pass (the `--wait` loop's) has a new Reader, so it reads
+    everything again.
     """
 
     def __init__(self, directory: Path, project: str, context: dict[str, str]):
@@ -1322,14 +1393,33 @@ class Reader:
         self.project = project
         self.context = context
         # A failed read is kept too, so the pass pays one get-server-config
-        # per location and channel whichever way it went.
-        self._channels: dict[tuple[str, str], dict | None | Unreadable] = {}
+        # per location whichever way it went; every channel check at that
+        # location reads the one document.
+        self._server_configs: dict[str, dict | Unreadable] = {}
         self._pods: dict[Path, dict[str, list]] = {}
         self._serial: dict[tuple[str, str], str | Unreadable] = {}
         # One contents read per seeded path per pass, whichever way it went:
         # the declared-* roles share the note.
         self._repository: dict[str, list | Unreadable | Unasserted] = {}
         self._disks: dict[str, list | Unreadable] = {}
+        # One answer per subject per pass across the roles that name it,
+        # keyed on the read function and what it was asked for. A read that
+        # failed leaves nothing here.
+        self._subjects: dict[tuple, list] = {}
+
+    def _once(self, read, *asked) -> list:
+        """`read(*asked)`, answered once per pass. A read that fails is not
+        kept: the next role that names the subject reads again, so one
+        transient failure leaves one role unread, not every role that shares
+        the subject."""
+        return self._once_as((read, *asked), read, *asked)
+
+    def _once_as(self, key: tuple, read, *asked) -> list:
+        """As `_once`, under a key the caller gives: for a read whose arguments
+        differ between two roles that ask for the same thing."""
+        if key not in self._subjects:
+            self._subjects[key] = read(*asked)
+        return self._subjects[key]
 
     def objects_for(self, role: str, spec: dict, subject: str) -> list:
         kubeconfig = self.directory / f"{role}{KUBECONFIG_SUFFIX}"
@@ -1351,11 +1441,11 @@ class Reader:
                     f"{CONTEXT_FILE} records no location for slot {spec['cluster_slot']!r}, so the "
                     "region of its quota is not known"
                 )
-            return read_region_quota(self.project, region_of(location), subject)
+            return self._once(read_region_quota, self.project, region_of(location), subject)
         if BIGQUERY_SUBJECT_RE.fullmatch(subject):
-            return read_bigquery_table(self.project, subject)
+            return self._once(read_bigquery_table, self.project, subject)
         if spec["cluster_slot"] is None or names_reservations(subject):
-            return read_compute(self.project, subject)
+            return self._once(read_compute, self.project, subject)
         if subject == CLUSTER_SUBJECT:
             slot = spec["cluster_slot"]
             name = self.context.get(f"{CONTEXT_CLUSTER_PREFIX}{slot}")
@@ -1365,24 +1455,29 @@ class Reader:
                     f"{CONTEXT_FILE} records no cluster for slot {slot!r}; the runner "
                     "that wrote this directory predates the cluster lines"
                 )
-            return [read_cluster(self.project, name, location)]
-        return read_kubectl(kubeconfig, spec["namespace"], subject)
+            return self._once(_read_cluster_objects, self.project, name, location)
+        # A role's kubeconfig is a copy of its slot's (hack/fleet-kubeconfigs.sh
+        # writes one per slot and copies it per role), so two roles on a slot
+        # that name one subject in one namespace ask one question.
+        return self._once_as((read_kubectl, spec["cluster_slot"], spec["namespace"], subject), read_kubectl, kubeconfig, spec["namespace"], subject)
 
-    def _channel(self, spec: dict, channel: str) -> dict | None:
+    def _server_config(self, spec: dict) -> dict:
         slot = spec["cluster_slot"]
         location = self.context.get(f"{CONTEXT_LOCATION_PREFIX}{slot}")
         if not location:
             raise Unreadable(f"{CONTEXT_FILE} records no location for slot {slot!r}")
-        key = (location, channel)
-        if key not in self._channels:
+        if location not in self._server_configs:
             try:
-                self._channels[key] = read_channel(self.project, location, channel)
+                self._server_configs[location] = read_server_config(self.project, location)
             except Unreadable as exc:
-                self._channels[key] = exc
-        cached = self._channels[key]
+                self._server_configs[location] = exc
+        cached = self._server_configs[location]
         if isinstance(cached, Unreadable):
             raise cached
         return cached
+
+    def _channel(self, spec: dict, channel: str) -> dict | None:
+        return channel_entry(self._server_config(spec), channel)
 
     def channel_default_for(self, spec: dict):
         def lookup(channel: str) -> str | None:
@@ -1402,6 +1497,12 @@ class Reader:
             if not isinstance(valid, list) or not valid:
                 raise Unreadable(f"get-server-config's {channel} entry carries no {SERVER_CONFIG_VALID} list")
             return [str(v) for v in valid]
+
+        return lookup
+
+    def offered_elsewhere_for(self, spec: dict):
+        def lookup(channel: str) -> list[str]:
+            return offered_by_other_routes(self._server_config(spec), channel)
 
         return lookup
 
@@ -1457,6 +1558,13 @@ class Reader:
         return lookup
 
 
+def with_why(line: str, entry: dict) -> str:
+    """The line as the report carries it: with ` (why: <reason>)` appended
+    when the assertion states one. Every drift and not-ready line goes
+    through here, and the dashboard's line patterns read it this way."""
+    return line + (f" (why: {entry['why']})" if entry.get("why") else "")
+
+
 def check_role(reader: Reader, role: str, spec: dict) -> tuple[list[str], list[str], list[tuple[str, str]], bool, list[str]]:
     """(drift lines, unreadable lines, unasserted (subject, reason) pairs,
     worth waiting for, not-ready lines) for one role in one pass.
@@ -1468,9 +1576,10 @@ def check_role(reader: Reader, role: str, spec: dict) -> tuple[list[str], list[s
     the pass had nothing to read with (Unasserted) lands in the third, and
     says nothing about the role's verdict. The flag is true when some failed
     assertion could converge within a wait, which an age gate, a rotated
-    serial console and a seeded file cannot (`OPS_A_WAIT_CANNOT_CLEAR`). A
-    `ready_after_hours` assertion that failed on its clock lands in the last
-    list, apart from drift.
+    serial console, a seeded file and a master no route offers cannot
+    (`OPS_A_WAIT_CANNOT_CLEAR`). A `ready_after_hours` assertion that failed
+    on its clock, and an `offered_off_channel` master on its channel's roster,
+    land in the last list, apart from drift.
     """
     drift: list[str] = []
     unreadable: list[str] = []
@@ -1498,6 +1607,7 @@ def check_role(reader: Reader, role: str, spec: dict) -> tuple[list[str], list[s
                 objects,
                 channel_default=reader.channel_default_for(spec),
                 channel_valid=reader.channel_valid_for(spec),
+                offered_elsewhere=reader.offered_elsewhere_for(spec),
                 pods_by_node=reader.pods_by_node_for(role),
                 serial_for=reader.serial_for,
                 seeded_for=reader.seeded_for,
@@ -1507,10 +1617,10 @@ def check_role(reader: Reader, role: str, spec: dict) -> tuple[list[str], list[s
             unreadable.append(f"{subject}: {exc}")
             continue
         except NotReady as exc:
-            not_ready.append(str(exc) + (f" (why: {entry['why']})" if entry["why"] else ""))
+            not_ready.append(with_why(str(exc), entry))
             continue
         if problem:
-            drift.append(problem + (f" (why: {entry['why']})" if entry["why"] else ""))
+            drift.append(with_why(problem, entry))
             settling = settling or entry["op"] not in OPS_A_WAIT_CANNOT_CLEAR
     return drift, unreadable, unasserted, settling, not_ready
 
@@ -1633,7 +1743,7 @@ def run(directory: Path, catalog: Path, project_override: str | None, wait: floa
                 pass
             _note(
                 f"fixture role '{role}' is planted in {project} but not yet ready; the cases "
-                f"that depend on it wait for its clock: " + "; ".join(not_ready)
+                f"that depend on it wait for its clock or roster: " + "; ".join(not_ready)
             )
     left_out = [
         {"subject": subject, "roles": sorted(role_set), "reason": reason}

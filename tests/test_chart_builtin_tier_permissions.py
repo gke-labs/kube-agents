@@ -1,4 +1,5 @@
-"""The chart's built-in Tiers carry their read rules only with tier identity on (#9517).
+"""The chart's built-in Tiers carry their read rules only with tier identity on (#9517),
+and the switch reaches the PlatformAgent's spec.security.tierIdentity only then (#9522).
 
 With `platformAgent.security.tierIdentity` `Disabled` (the default) the chart's
 `read` and `unattended` Tiers render as before, with no `spec.permissions`.
@@ -115,6 +116,22 @@ class BuiltinTierPermissions(unittest.TestCase):
             )
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertNotIn("permissions", out.stdout)
+
+    def test_the_switch_reaches_the_platform_agent_only_when_enabled(self):
+        def security(values):
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
+                json.dump({"platformAgent": {"security": values}}, f)
+                f.flush()
+                out = subprocess.run(
+                    [_HELM, "template", "t", str(_CHART), *_REQUIRED, "-f", f.name, "--show-only", "templates/platform-agent-cr.yaml"],
+                    capture_output=True, text=True,
+                )
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return yaml.safe_load(out.stdout)["spec"].get("security", {})
+
+        self.assertEqual(security({"tierIdentity": "Enabled"}).get("tierIdentity"), "Enabled")
+        for values in ({}, {"tierIdentity": "Disabled"}):
+            self.assertNotIn("tierIdentity", security(values), values)
 
     def test_more_rules_than_the_crd_holds_fail_the_render(self):
         room = 64 - len(self.rules)

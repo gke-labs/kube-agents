@@ -351,12 +351,16 @@ def last_audit(projection: dict, name_of: Callable[[str], str]) -> dict | None:
 
     Each run is normalised to the wire shape first; one whose fields will not
     (a zoneless or unparsable ``finished_at``, a non-numeric issue) is skipped.
+    A run that stored a failure (``outcome: "failed"``) is not a finished
+    audit, so it is skipped too, whatever counts it carries.
     """
     best: dict | None = None
     for audit_id, stream in (projection.get("streams") or {}).items():
         for repo in (stream.get("repos") or {}).values():
             latest = repo.get("latest")
             if not isinstance(latest, dict) or not latest.get("finished_at") or latest.get("findings") is None:
+                continue
+            if latest.get("outcome") == "failed":
                 continue
             try:
                 run = {

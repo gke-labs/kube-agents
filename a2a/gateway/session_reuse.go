@@ -42,6 +42,23 @@ const (
 //     a no: spawning fresh is always safe, and routing to a pod nothing
 //     vouched for is the one way to lose a turn.
 func (g *Gateway) reuseLivePod(ctx context.Context, rec *SessionRecord) bool {
+	if !g.livePodReusable(ctx, rec) {
+		return false
+	}
+	g.pointAtLivePod(rec)
+	return true
+}
+
+// pointAtLivePod points the record back at its live pod's session, the
+// reuse reuseLivePod describes.
+func (g *Gateway) pointAtLivePod(rec *SessionRecord) {
+	rec.Addressee = rec.BusSession
+	g.log.Info("routing the turn to the live session pod", "conversation", rec.Key, "pod", rec.PodName)
+}
+
+// livePodReusable is reuseLivePod's answer without the reuse: whether the
+// conversation's live pod can take its next task. It changes nothing.
+func (g *Gateway) livePodReusable(ctx context.Context, rec *SessionRecord) bool {
 	if g.spawner == nil || !g.cfg.SessionReuse || !rec.PodReuse || rec.PodName == "" || rec.BusSession == "" ||
 		rec.PodName != rec.BusSession || rec.ActiveTask != nil {
 		return false
@@ -61,17 +78,23 @@ func (g *Gateway) reuseLivePod(ctx context.Context, rec *SessionRecord) bool {
 		// would have stopped taking turns, and the next turn starts fresh.
 		return false
 	}
-	rec.Addressee = rec.BusSession
-	g.log.Info("routing the turn to the live session pod", "conversation", rec.Key, "pod", rec.PodName)
 	return true
 }
 
 // nextIncarnation readies the record for a new task on the session route: the
 // live pod when it can take it (reuseLivePod), a fresh incarnation otherwise
-// (freshIncarnation, which holds the cap and retires the old pod). False means
-// the turn was refused and a post has said so.
-func (g *Gateway) nextIncarnation(ctx context.Context, rec *SessionRecord) bool {
-	if g.reuseLivePod(ctx, rec) {
+// (freshIncarnation, which holds the cap and retires the old pod). gate,
+// when set, is the person's turn: the live pod is reused only at the tier
+// it is stamped with (podFits), and the turn may be refused, given whether
+// it is bound for a fresh pod, before anything changes (refused). False
+// means the turn was refused and a post has said so.
+func (g *Gateway) nextIncarnation(ctx context.Context, rec *SessionRecord, gate *sessionTurnGate) bool {
+	reuse := g.livePodReusable(ctx, rec) && (gate == nil || gate.podFits())
+	if gate != nil && gate.refused(!reuse) {
+		return false
+	}
+	if reuse {
+		g.pointAtLivePod(rec)
 		return true
 	}
 	return g.freshIncarnation(ctx, rec)
@@ -223,12 +246,12 @@ func (g *Gateway) retireOverdue(ctx context.Context, key string) {
 		return
 	}
 	if err != nil && !isTaskNotFound(err) {
-		g.log.Error("overdue check: replay failed; retrying next pass", "task", active.TaskID, "err", err)
+		g.log.Error("overdue check: replay failed; retrying next pass", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	if err := g.publishSupervisorTerminal(ctx, rec.BusSession, active.TaskID, rec.ContextID, active.CorrelationID,
 		lib.StateFailed, noteTaskOverdue); err != nil {
-		g.log.Error("overdue check: supervisor terminal failed; keeping the pod", "task", active.TaskID, "err", err)
+		g.log.Error("overdue check: supervisor terminal failed; keeping the pod", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	// Unmarked whatever the delete does: the adapter is wedged, and a pod
@@ -245,7 +268,7 @@ func (g *Gateway) retireOverdue(ctx context.Context, key string) {
 		// at the next turn.
 		g.log.Error("overdue check: pod delete failed; unmarked for reuse, the reap retires it once idle", "pod", rec.PodName, "err", err)
 	} else {
-		g.log.Warn("overdue check: closed a wedged task and retired its pod", "task", active.TaskID, "pod", rec.PodName,
+		g.log.Warn("overdue check: closed a wedged task and retired its pod", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "pod", rec.PodName,
 			"age", time.Since(active.SubmittedAt).Round(time.Second))
 		rec.PodName = ""
 		g.kickCapQueue()

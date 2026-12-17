@@ -246,8 +246,10 @@ ensure compilation succeeds.
 **A2A module code.** If you modify `a2a/`, run `make gosec` from the repository root (it scans every
 module; the CI step scans `a2a/` alone, with the same binary built from `k8s-operator/go.mod`'s
 pin), then `go vet ./...` and `go test -race -timeout 20m ./...` inside that directory — what the
-`A2A Module Tests` CI job runs for this module (the dispatch package alone takes close to go test's
-default 10 minutes under `-race`). The conformance suite starts an embedded
+`A2A Module Tests` CI job runs for this module (its slowest package has run close to go test's
+default 10 minutes under `-race`). Then run `go test -timeout 20m ./lib/answerscrub/` there, without
+`-race`: that package's large-input tests skip under `-race` (`largeInput` in
+`a2a/lib/answerscrub/large_input_test.go`), and the CI job runs this second pass too. The conformance suite starts an embedded
 JetStream server, so no cluster or credentials are needed. The CI job additionally installs the
 envtest binaries and the `nats` CLI; without them the auth callout's API-server and CLI cases skip
 and the run still reports green. To match it, run with
@@ -293,9 +295,7 @@ digest. So: bump the pin in
 version before opening the pull request. A bump of a tag reads its digest again with
 `crane digest <repository>:<tag>`: `make images-check` holds the form of a pin and does not compare
 the digest with the tag, so a new tag beside the old digest passes it. The weekly pin report
-(below) reads the digest of each tag from its registry and marks a pin whose tag has another one. An Envoy bump that changes its `LICENSE` or `NOTICE` fails
-the `credential-proxy` build until `ENVOY_LICENSE_SHA256` or `ENVOY_NOTICE_SHA256` in
-`deploy/docker/Dockerfile` moves.
+(below) reads the digest of each tag from its registry and marks a pin whose tag has another one. Any Envoy tag bump fails the `credential-proxy` build until `hack/licenses/envoy/` is regenerated with `python3 hack/licenses/envoy_notices.py generate --version <tag> --out hack/licenses/envoy` (digest-only refreshes of the same tag pass with the existing notices); if Envoy's `LICENSE`, `NOTICE`, or `Cargo.lock` changed, move `ENVOY_LICENSE_SHA256`, `ENVOY_NOTICE_SHA256`, or `ENVOY_CARGO_LOCK_SHA256` in `deploy/docker/Dockerfile` too (and update `hack/licenses/envoy-cargo-notice-exceptions.txt` if a new Envoy Rust crate omits its license file).
 
 **Refresh cadence.** The owners of the area "Container images and runtime assets" in
 [`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins
@@ -314,34 +314,48 @@ its job summary the age of each pin, a newer patch release or release line where
 one, and a tag that has a new digest. Above the table, one line names the pins that are due: older
 than the cadence, with something newer upstream. A `build-time` pin whose tag has a new digest is
 due at any age, with no wait for the cadence: no image build gets the new base until the pin moves.
-A `third-party` pin whose tag has a new digest is due only when it is older than the cadence. A NATS hop entry (override `A2A_NATS_HOP_IMAGES`)
-holds its release line, since it pins a version the bus upgrade steps through, so the report reads
-only its patch releases and digest. The report changes no pin and opens no pull
+A `third-party` pin whose tag has a new digest is due only when it is older than the cadence. An entry of `images.json` can state a hold: a
+`lineHeld` field, whose text is the reason, says that the owners keep the pin on its release line on
+purpose. The report then reads only the patch releases and the digest of that pin, so a newer release
+line does not make it due. The NATS hop entries state one, since each pins a version the bus upgrade
+steps through. The report changes no pin and opens no pull
 request. It does not read the release date of a tag, so it also shows a release that is only some
 days old.
+
+A release tag is a version with a patch number and no suffix (`v1.2.3`, and not `1.2.3-alpine`). It
+names one release, and upstream does not usually build it again. When such a tag has a new digest,
+the report says so on its own line, at any age of the pin. Examine the new image and the reason for
+the change before you move the pin. A pin can also be the manifest of one platform in the index of
+its tag, and not the digest of that index. The report shows such a pin as not checked, because it
+can never equal the digest of the tag. First find why the tag and the pin differ, then write the
+digest of the index with `crane digest`. If the report cannot read the two manifests for this check,
+the pin shows a new digest.
 
 The same run can keep one tracking issue current with the pins that are due, so that the owners do
 not have to open the run. The issue has the label `images:pin-refresh`. The run opens the issue when
 a pin is due, with the primary owner of the area as its assignee. While the issue is open, each run
 replaces its text and adds a comment when another pin becomes due. The run closes the issue when no
 pin is due; if a person closes it while a pin is due, the next run opens it again. The report cannot
-say whether some pins are due: a pin that is older than the cadence and whose registry read failed,
-a `build-time` pin by digest whose digest read failed, and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
-keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand is a dry run
-that prints the action and sends only reads, a run by hand with `dry_run` off writes, and the weekly
-run writes only while the repository variable `IMAGE_PIN_TRACKING` is `on`. A run that writes
-refuses a ref that is not `main`.
+say whether some pins are due: a pin that is older than the cadence and whose registry read failed or whose pin is a platform digest,
+a `build-time` pin by digest whose digest the report could not compare, and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
+keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand with `dry_run`
+left on prints the action for the tracking issue and sends only reads for it, a run by hand with
+`dry_run` off writes, and the weekly run writes only while the repository variable
+`IMAGE_PIN_TRACKING` is `on`. A run that writes refuses a ref that is not `main`.
 [`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
 the issue.
 
 **Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
 Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
-The report also has a row for Node and a row for kubectl, which stay a bump by hand; the next
-paragraph has their rules, and the rest of this one is about the four tools above.
-gh pins a version and the sha256 of the download for amd64 and for arm64, plus the sha256 of the
-license text that the image ships (`GH_LICENSE_SHA256`), read from the source repository at the tag
-of the version. helm, yq and tofu are compiled from their Go modules in builder stages, so each
-pins a version and one module sum (`HELM_MODULE_SUM`, `YQ_MODULE_SUM`, `OPENTOFU_MODULE_SUM`).
+The report also has a row for Node, npm, uv, gcloud and kubectl, which stay a bump by hand, and a
+row `go` for the Go patch bump; later paragraphs have their rules, and the rest of this one is
+about the four tools above.
+gh pins a version, the sha256 of its `.deb` download for amd64 and for arm64, the sha256 of its
+license text (`GH_LICENSE_SHA256`, read from the source repository at the tag of the version), and
+its Go module sum (`GH_MODULE_SUM`, verified against `proxy.golang.org` and `sum.golang.org` for
+the `gh-notices` stage that collects transitive Go notices). helm, yq and tofu are compiled from
+their Go modules in builder stages, so each pins a version and one module sum (`HELM_MODULE_SUM`,
+`YQ_MODULE_SUM`, `OPENTOFU_MODULE_SUM`).
 That sum is the `h1:` hash of the module in a `go.sum` line. Each builder stage stops unless the
 module it downloads has that sum, and the image ships the license text of that same module.
 [`scripts/tool_pin_report.py`](../scripts/tool_pin_report.py) holds the rules. The job changes no
@@ -350,10 +364,9 @@ moves only to a patch release on the line of the pin (`3.22.1` to `3.22.2`). A n
 is in the table for a person, who decides that bump. The cooldown is 7 days: a pin moves to a
 release only when its publish time on GitHub is 7 days old or more. That is the same number as the
 `cooldown` of Dependabot in `.github/dependabot.yml`; `scripts/test_tool_pin_report.py` holds the
-two equal. A younger release is in the table with the day on which it leaves the cooldown. Before
-a pin moves for gh, the job downloads the release file of each arch, computes its sha256, and
+two equal. A younger release is in the table with the day on which it leaves the cooldown. Before a pin moves for gh, the job downloads the release file of each arch, computes its sha256, and
 requires that sum in the checksum file of the release; a tool with a failed read shows as not
-checked. For helm, yq and tofu, the job downloads the zip file of the module from `proxy.golang.org`,
+checked. For helm, yq, tofu and gh, the job also downloads the zip file of the module from `proxy.golang.org`,
 computes the module sum, and requires that sum in the answer of the Go checksum database
 (`sum.golang.org`). The job does not verify the signed tree of that answer: the comparison trusts
 that host and the HTTPS transport. To get the sum by hand, run
@@ -363,16 +376,48 @@ one patch file, the artifact `tool-pin-patch`. To apply it, run
 root, and open a pull request with the change. A Critical or High security fix does not wait for
 the weekly run or for the cooldown: bump the pin by hand at once. A run by hand with `skip_cooldown`
 on, and `dry_run` left on, gives the patch for a release that is younger than 7 days. That patch
-holds each of those four tools with a newer patch release; remove the part of a tool that must wait.
+holds each of those four tools with a newer patch release, and the bump of Go when a newer Go patch
+is out (the row `go`, below); remove the part of a tool that must wait.
 
-Node, kubectl, leeway and gcloud stay a bump by hand. The report has a row for Node (`NODE_VERSION`
-in `deploy/docker/Dockerfile`) and a row for kubectl (`KUBECTL_VERSION` in
-`deploy/sandbox/Dockerfile`), and the patch never holds them. A newer release on the line of such a
-pin shows with the words `by hand`, and the cooldown applies to it. The line of Node is its major
-(`26`); the line of kubectl is its minor (`1.36`), and a newer minor shows as a newer line. kubectl
+The same run can file one issue for each of helm, yq and gh whose pin can move, so that a
+contributor opens the pull request. The issue has the label `ci:tool-pin` and no assignee. A
+contributor finds it by that label and claims it as
+[`agents/contributor/AGENTS.md`](../agents/contributor/AGENTS.md#claiming) says: it assigns itself.
+The text of the issue holds the `ARG` lines with their old and new values, the release, and where
+each sum comes from. A run opens at most one issue for a tool. It closes an issue as completed when
+its values are on `main`, also when the issue has an assignee or the label `needs-human`. It leaves
+each other issue that has an assignee or the label `needs-human`, and opens no issue for that tool.
+It closes an issue as not planned when the report finds another change for the tool, or none. It
+opens no second issue for a change whose issue is closed. tofu gets no issue:
+`hack/install-opentofu.sh` holds a second copy of its version, with two sums of the release
+archives that the report does not compute. Nothing writes until a maintainer starts it: a run by
+hand with `tool_pin_issues` set to `dry-run` prints each action and each text and sends only reads,
+a run by hand with `write` writes, and the weekly run writes only while the repository variable
+`TOOL_PIN_ISSUES` is `on`. A run that writes refuses a ref that is not `main`. A run with
+`skip_cooldown` on files no issue and prints no dry run of the issues. A person can still do the
+bump by hand, with the patch file or without it; the next run closes the issue of that bump.
+[`scripts/tool_pin_issues.py`](../scripts/tool_pin_issues.py) holds the rules and the text of the
+issue.
+
+Node, npm, uv, gcloud, kubectl and leeway stay a bump by hand. The report has a row for Node
+(`NODE_VERSION` in `deploy/docker/Dockerfile`), npm (`NPM_VERSION` in `deploy/docker/Dockerfile`),
+uv (`UV_VERSION` in `deploy/docker/Dockerfile`), gcloud (`GCLOUD_VERSION` in
+`deploy/docker/Dockerfile`) and kubectl (`KUBECTL_VERSION` in `deploy/sandbox/Dockerfile`), and the
+patch never holds them. A newer release on the line of such a pin shows with the words `by hand`,
+and the cooldown applies to Node, npm, uv and kubectl. The line of Node and of npm is its major
+(`26`, `11`); the line of uv and of kubectl is its minor (`0.13`, `1.36`), and a newer minor shows
+as a newer line. npm and uv are a bump by hand because each pin is a floor: the image build
+installs the pin only when the tool of the base image is older, so a person decides the move. The
+row of gcloud reads the package index of the apt source that the image build installs
+`google-cloud-cli` from. That index has no publish time, so the cooldown does not apply to this
+row, and its line holds no number, because the first number moves with each release. kubectl
 has a copy in each Dockerfile that installs it, and a version change measures its cost table again.
 The report reads the copy in `deploy/sandbox/Dockerfile` only. A Node bump moves `NODE_VERSION` and
-the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release. leeway and gcloud are not in the
+the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release.
+A uv bump moves `UV_VERSION` and the two `UV_SHA256_*` lines below it; an npm bump moves
+`NPM_VERSION` only. The release list of npm also holds the releases of its workspace packages, so a
+pin of npm that is far behind can be absent from the list that the report reads; its row then shows
+as not checked. leeway is not in the
 report.
 
 The Go that compiles yq, helm, leeway and tofu is not
@@ -381,8 +426,19 @@ a tool pin: it is the Go builder image (`GOLANG_VERSION`), and `*_MIN_GO_VERSION
 is the lowest Go each build accepts. The builder tag names a Go patch, so the images do not take a
 new Go patch by themselves. On each Go patch release, move the `toolchain` line of every `go.mod`,
 the `golang` tag of `images.json` and each `GOLANG_VERSION` default together in one change;
-`tests/test_go_toolchain_floor.py` fails when they name different patches. Check first that the
-mirror the presubmit build pulls `golang` from serves the digest of the pin
+`tests/test_go_toolchain_floor.py` fails when they name different patches. The report has a row
+`go` for this bump: the Go of the `toolchain` lines, a newer patch on its line, and a newer line
+for a person. The day of a Go release is from the release history of go.dev, and the cooldown
+counts from the end of that day. The cooldown is for the Go release and not for the digest:
+upstream builds a tag again when packages of its base get fixes, and the bump takes the digest that
+the tag has at the read. When a patch can move, the patch file holds the whole bump: the
+`toolchain` line of each `go.mod`, and the tag with its digest in `images.json`, in each
+`GOLANG_VERSION` default and in the generated page of the images. The report reads the digest of
+the tag `golang:<patch>`, with the suffix of the pin, from the tag page of Docker Hub, and the bump
+is in the patch only when the mirror the presubmit build pulls `golang` from serves the manifest of
+that digest; else the row shows as not checked. No issue is filed for the row `go`, and the patch
+moves no floor.
+For a bump by hand, check first that the mirror serves the digest of the pin
 (`crane manifest mirror.gcr.io/library/golang@sha256:<digest>`). The build pulls by digest, so the
 tag of the mirror can be older and the build still passes. Raise the floor, and `_GO_FLOOR` in
 `tests/test_sandbox_yq_from_source.py`, in the same change when the patch corrects a finding that a
@@ -850,7 +906,7 @@ The two labels are the two people:
   `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
   is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
   ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;
-  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). By the same file, a change to `scripts/release/openvex_statements.json`, the source of the OpenVEX statements a release signs, needs an approver from the
+  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). So is what the pool install reconcile applies there (section 6.4): `scripts/pool_install_inputs.py` (`scripts/OWNERS`), `hack/pool_install_reconcile.py` (`hack/OWNERS`), and `pool-reconcile-targets.json` and `pool-reconcile-allow.json` under `terraform/examples/full-install/` ([its `OWNERS`](../terraform/examples/full-install/OWNERS)). By the same file, a change to `scripts/release/openvex_statements.json`, the source of the OpenVEX statements a release signs, needs an approver from the
   `security-approvers` alias; the rule and the alias themselves change with a root approver's approval, as the `eval-crew` ones do. The rest of `scripts/`, the pool verifier and the rest of `scripts/release/` included, falls through to the root approvers. An approver's
   "Approve" review sets both labels at once, which is why most pull requests here need exactly one
   review from one person (#1070). An approver's own pull request counts as self-approved, so a
@@ -908,7 +964,8 @@ ruleset requires these checks — on the head for a pull request to enter the qu
 commit for it to merge: `cla/google`, `actionlint`, `build`, `prettier`, `validate`,
 `Run Controller Tests`, `Run Python Unit Tests`, `Documentation Checks`,
 `Validate Conventional Commit PR Title`, `Agent instructions cite assets that exist`,
-`Run A2A Module Tests`, `Run k8s-api-proxy Tests`, `Smoke gate`, and `Merge labels`. It also
+`Run A2A Module Tests`, `Run k8s-api-proxy Tests`, `Security invariants`, `Smoke gate`, and
+`Merge labels`. It also
 requires conversation resolution, but **zero** approving reviews, because approval is the labels' business, which `Merge labels`
 checks. A reader who checks the repository settings for the review requirement therefore finds
 nothing and concludes wrongly. Only these checks block a merge: a red or cancelled check outside
@@ -918,7 +975,8 @@ job is not in the list itself.
 
 `Run Python Unit Tests`, `Documentation Checks`, `Validate Conventional Commit PR Title` and
 `Agent instructions cite assets that exist` joined the set on 2026-09-02,
-`Run A2A Module Tests` on 2026-10-13, and `Run k8s-api-proxy Tests` on 2026-10-28; before its
+`Run A2A Module Tests` on 2026-10-13, `Run k8s-api-proxy Tests` on 2026-10-28, and
+`Security invariants` on 2026-12-15; before its
 date, a pull request one of them had not run on could merge without it. `Smoke gate` and `Merge labels` joined with the move to the merge queue. The ruleset holds the full set, so read it from the rules for the branch:
 
 ```bash

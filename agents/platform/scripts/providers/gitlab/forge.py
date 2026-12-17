@@ -50,6 +50,11 @@ from ..base import (
     listing,
     quota_reading,
     tally_with_open,
+    STATUS_FAILURE,
+    STATUS_PENDING,
+    STATUS_SUCCESS,
+    commit_status_answer,
+    commit_status_unread,
 )
 from ..credentials import Credential, NoCredential, StaticFileCredential
 from ..validate import (
@@ -87,6 +92,22 @@ TOKEN_HEADER = "PRIVATE-TOKEN"
 #: The colour a label is created with when the caller names none. GitLab
 #: requires one; GitHub picks one itself.
 DEFAULT_LABEL_COLOR = "#6699cc"
+
+#: GitLab's commit-status states as the broker's. A status still to run, or
+#: running, is `pending`; one that ended any way but `success` is not green.
+STATUS_STATES = {
+    "success": STATUS_SUCCESS,
+    "created": STATUS_PENDING,
+    "waiting_for_resource": STATUS_PENDING,
+    "preparing": STATUS_PENDING,
+    "pending": STATUS_PENDING,
+    "running": STATUS_PENDING,
+    "scheduled": STATUS_PENDING,
+    "manual": STATUS_PENDING,
+    "failed": STATUS_FAILURE,
+    "canceled": STATUS_FAILURE,
+    "skipped": STATUS_FAILURE,
+}
 
 #: A line that starts with `/` in a note or a description: GitLab reads it as
 #: a quick action and runs it under the credential that posted it. The line
@@ -227,6 +248,10 @@ class GitLabForge(Forge):
     acknowledges = True
     labels = True
     commit_statuses = True
+    # GitLab uses the first of these files that it finds; the broker's
+    # CODEOWNERS rule reads each.
+    # https://docs.gitlab.com/user/project/codeowners/
+    codeowners_paths = ("CODEOWNERS", "docs/CODEOWNERS", ".gitlab/CODEOWNERS")
     # A `/label ~x` line in a note or a description is a quick action GitLab
     # runs under the credential that posted it. Text this forge posts has such
     # lines moved in (`plain_text`); the flag still says what GitLab does with
@@ -1112,3 +1137,25 @@ class GitLabForge(Forge):
                 "description": description,
             }
         }
+
+    def commit_status_get(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """The status of this name with the highest id among the latest ones GitLab keeps."""
+        revision = validate_revision(payload.get("revision"), "revision")
+        context = validate_status_context(payload.get("context"))
+        # Newest first is asked for and not relied on: a GitLab that does not
+        # know the two parameters answers oldest first.
+        rows = api(
+            "GET",
+            f"{self._project(repo)}/repository/commits/{revision}/statuses",
+            params={"name": context, "order_by": "id", "sort": "desc", "per_page": MAX_PAGE_SIZE},
+        ) or []
+        if len(rows) >= MAX_PAGE_SIZE:
+            raise commit_status_unread(self.name, revision)
+        ours = [
+            row for row in rows
+            if isinstance(row, dict) and row.get("name") == context and isinstance(row.get("id"), int)
+        ]
+        if not ours:
+            return {"status": None}
+        newest = max(ours, key=lambda row: row["id"])
+        return commit_status_answer(revision, context, newest.get("status"), STATUS_STATES, newest.get("description"))

@@ -298,6 +298,12 @@ func ConsumerStem(pod, task string) string {
 }
 
 // ValidPublicKey reports whether pub is a task-signing public key.
+//
+// It is wider than what signs. Since nkeys v0.5 it also accepts an ML-DSA
+// cluster public key, and ParseSigningKey loads an Ed25519 seed only, so no
+// binary of this repository mints with such a key. The Python verifier
+// (task_credential.py, decode_cluster_public_key) accepts an Ed25519 key only
+// and refuses a key list that holds another one.
 func ValidPublicKey(pub string) bool {
 	return nkeys.IsValidPublicClusterKey(pub)
 }

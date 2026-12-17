@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -100,6 +101,16 @@ func TestTheScopePublisherStaticObjects(t *testing.T) {
 		t.Errorf("ConfigMap %s carries data %v: server-side apply would reset the publisher's key", cm.Name, cm.Data)
 	}
 
+	listing := buildScopeClustersConfigMap(agent)
+	if listing.Name != "test-agent-scope-clusters" || listing.Data != nil || listing.BinaryData != nil {
+		t.Errorf("ConfigMap %s carries data: server-side apply would reset the publisher's listing", listing.Name)
+	}
+	if env := scopePublisherContainerEnv(agent); !slices.ContainsFunc(env, func(e corev1.EnvVar) bool {
+		return e.Name == scopePublisherClustersEnvVar && e.Value == "test-agent-scope-clusters"
+	}) {
+		t.Errorf("the publisher's env names no listing ConfigMap: %+v", env)
+	}
+
 	sa := buildScopePublisherServiceAccount(agent)
 	if sa.Name != "test-agent-scope-publisher" || sa.AutomountServiceAccountToken == nil || *sa.AutomountServiceAccountToken {
 		t.Errorf("ServiceAccount %s automount = %v, want false", sa.Name, sa.AutomountServiceAccountToken)
@@ -107,7 +118,7 @@ func TestTheScopePublisherStaticObjects(t *testing.T) {
 
 	role := buildScopePublisherRole(agent)
 	want := rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"configmaps"},
-		ResourceNames: []string{"test-agent-resolved-scope"}, Verbs: []string{"get", "patch"}}
+		ResourceNames: []string{"test-agent-resolved-scope", "test-agent-scope-clusters"}, Verbs: []string{"get", "patch"}}
 	if len(role.Rules) != 1 || !policyRulesEqual(role.Rules[0], want) {
 		t.Errorf("Role rules = %+v, want only %+v", role.Rules, want)
 	}
@@ -615,7 +626,7 @@ func TestTheReservedListNamesTheScopeBrokerVariables(t *testing.T) {
 
 func TestTheGatewayReadsTheResolvedScopeUnderNextOnly(t *testing.T) {
 	rule := rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"configmaps"},
-		ResourceNames: []string{"test-agent-resolved-scope"}, Verbs: []string{"get"}}
+		ResourceNames: []string{"test-agent-resolved-scope", "test-agent-scope-clusters"}, Verbs: []string{"get"}}
 	hasRule := func(role *rbacv1.Role) bool {
 		for _, r := range role.Rules {
 			if policyRulesEqual(r, rule) {
@@ -632,6 +643,9 @@ func TestTheGatewayReadsTheResolvedScopeUnderNextOnly(t *testing.T) {
 	env := buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env
 	if got, found := brokerEnvValue(env, "A2A_RESOLVED_SCOPE_CONFIGMAP"); !found || got != "test-agent-resolved-scope" {
 		t.Errorf("A2A_RESOLVED_SCOPE_CONFIGMAP = %q (found %v)", got, found)
+	}
+	if got, found := brokerEnvValue(env, "A2A_SCOPE_CLUSTERS_CONFIGMAP"); !found || got != "test-agent-scope-clusters" {
+		t.Errorf("A2A_SCOPE_CLUSTERS_CONFIGMAP = %q (found %v)", got, found)
 	}
 
 	noMode := agent.DeepCopy()
@@ -1232,5 +1246,142 @@ func TestClearResolvedScopeRemovesOnlyThePublishersKey(t *testing.T) {
 	r, _ := scopePublisherReconciler(t, agent)
 	if err := r.clearResolvedScope(ctx, agent); err != nil {
 		t.Errorf("no ConfigMap: %v", err)
+	}
+}
+
+// TestTheScopeClustersListedCondition (#9649): True when an ok document
+// carries its clusters map, False/TooLarge when the publisher marked the map
+// as dropped for size, and absent otherwise: no document, one this operator
+// can't read, a state other than ok, or an ok document with no listing at all
+// (the publisher leaves the key out when the map is empty, so that is not a
+// drop).
+func TestTheScopeClustersListedCondition(t *testing.T) {
+	agent := scopePublisherAgent()
+	agent.Generation = 4
+	doc := func(extra string) map[string]string {
+		return map[string]string{scopeResolvedDataKey: `{"v":1,"resolvedAt":"2026-12-14T10:00:00Z","memberHash":"sha256:x","state":"ok","excludedProjects":[],"projects":[{"id":"p1","via":["folders/1"],"outcome":"ok"}]` + extra + `}`}
+	}
+	cases := map[string]struct {
+		data       map[string]string
+		wantStatus metav1.ConditionStatus // "" for no condition
+		wantReason string
+		wantInMsg  string
+	}{
+		"no document":       {data: nil},
+		"not JSON":          {data: map[string]string{scopeResolvedDataKey: "{"}},
+		"another version":   {data: map[string]string{scopeResolvedDataKey: `{"v":2,"state":"ok"}`}},
+		"too large":         {data: map[string]string{scopeResolvedDataKey: `{"v":1,"resolvedAt":"2026-12-14T10:00:00Z","memberHash":"sha256:x","state":"too-large","excludedProjects":[],"projects":[]}`}},
+		"ok, no listing":    {data: doc("")},
+		"ok, with its map":  {data: doc(`,"clusters":{"p1":{"at":"2026-12-14T10:00:00Z","clusters":[["us-east1","a"]]}}`), wantStatus: metav1.ConditionTrue, wantReason: scopeClustersListedReasonListed},
+		"ok, an empty map":  {data: doc(`,"clusters":{}`), wantStatus: metav1.ConditionTrue, wantReason: scopeClustersListedReasonListed},
+		"ok, map dropped":   {data: doc(`,"clustersOmitted":3630`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonTooLarge, wantInMsg: "3630 projects' cluster listings were dropped"},
+		"a negative count":  {data: doc(`,"clustersOmitted":-1`)},
+		"a malformed count": {data: doc(`,"clustersOmitted":"many"`)},
+		"a null map":        {data: doc(`,"clusters":null`)},
+		// Anything but a JSON object is no map, as the gateway reads it.
+		"a list for a map":   {data: doc(`,"clusters":[]`)},
+		"a null mark":        {data: doc(`,"clustersOmitted":null`)},
+		"a string for a map": {data: doc(`,"clusters":"none"`)},
+		// The mark wins over a map beside it: the publisher writes one or the
+		// other, and a drop is the one worth saying.
+		"a mark and a map": {data: doc(`,"clusters":{},"clustersOmitted":2`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonTooLarge, wantInMsg: "2 projects'"},
+		// A malformed count costs only the mark, not the map beside it.
+		"a malformed count beside a map": {data: doc(`,"clusters":{},"clustersOmitted":3630.5`), wantStatus: metav1.ConditionTrue, wantReason: scopeClustersListedReasonListed},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := scopeClustersListedCondition(agent, tc.data)
+			if tc.wantStatus == "" {
+				if got != nil {
+					t.Fatalf("condition = %+v, want none", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("no condition, want %s/%s", tc.wantStatus, tc.wantReason)
+			}
+			if got.Type != scopeClustersListedConditionType || got.Status != tc.wantStatus || got.Reason != tc.wantReason || got.ObservedGeneration != 4 {
+				t.Fatalf("condition = %+v, want %s %s/%s at generation 4", got, scopeClustersListedConditionType, tc.wantStatus, tc.wantReason)
+			}
+			if !strings.Contains(got.Message, tc.wantInMsg) {
+				t.Fatalf("message %q lacks %q", got.Message, tc.wantInMsg)
+			}
+		})
+	}
+}
+
+// TestTheScopeClustersListedConditionIsCarriedAndRemoved: the status writers'
+// helpers set, compare and remove it as they do ScopeResolved.
+func TestTheScopeClustersListedConditionIsCarriedAndRemoved(t *testing.T) {
+	agent := scopePublisherAgent()
+	now := metav1.Now()
+	want := scopeClustersListedCondition(agent, map[string]string{scopeResolvedDataKey: `{"v":1,"resolvedAt":"t","memberHash":"h","state":"ok","excludedProjects":[],"projects":[],"clustersOmitted":2}`})
+	if want == nil {
+		t.Fatal("no condition for a dropped map")
+	}
+	if scopeClustersListedConditionCurrent(agent, want) {
+		t.Error("an absent condition reads as current")
+	}
+	setScopeClustersListedCondition(agent, want, now)
+	if !scopeClustersListedConditionCurrent(agent, want) {
+		t.Error("the condition just set does not read as current")
+	}
+	setScopeClustersListedCondition(agent, nil, now)
+	if !scopeClustersListedConditionCurrent(agent, nil) {
+		t.Error("the condition was not removed")
+	}
+}
+
+// TestTheScopeClustersListedConditionReadsTheListingPointer (#9662): a pointer
+// to this agent's listing ConfigMap for this run reads Listed, whether or not
+// the document kept its own map; the publisher's overflow mark reads
+// ListingTooLarge; a pointer to another object or run is ignored, so the
+// document's own state decides.
+func TestTheScopeClustersListedConditionReadsTheListingPointer(t *testing.T) {
+	agent := scopePublisherAgent()
+	doc := func(extra string) map[string]string {
+		return map[string]string{scopeResolvedDataKey: `{"v":1,"resolvedAt":"2026-12-15T10:00:00Z","memberHash":"sha256:x","state":"ok","excludedProjects":[],"projects":[]` + extra + `}`}
+	}
+	ref := func(name, at string) string {
+		return `,"clustersRef":{"name":"` + name + `","resolvedAt":"` + at + `","sha256":"abc"}`
+	}
+	cases := map[string]struct {
+		data       map[string]string
+		wantStatus metav1.ConditionStatus
+		wantReason string
+	}{
+		"a pointer, the map dropped":     {data: doc(ref("test-agent-scope-clusters", "2026-12-15T10:00:00Z") + `,"clustersOmitted":3630`), wantStatus: metav1.ConditionTrue, wantReason: scopeClustersListedReasonListed},
+		"a pointer and the map":          {data: doc(ref("test-agent-scope-clusters", "2026-12-15T10:00:00Z") + `,"clusters":{}`), wantStatus: metav1.ConditionTrue, wantReason: scopeClustersListedReasonListed},
+		"an overflow, the map dropped":   {data: doc(`,"clustersListingOverflow":40000,"clustersOmitted":40000`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonListingTooLarge},
+		"another object's pointer":       {data: doc(ref("somebody-else", "2026-12-15T10:00:00Z") + `,"clustersOmitted":5`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonTooLarge},
+		"another run's pointer, the map": {data: doc(ref("test-agent-scope-clusters", "2026-12-14T10:00:00Z") + `,"clusters":{}`), wantStatus: metav1.ConditionTrue, wantReason: scopeClustersListedReasonListed},
+		"a pointer with no digest":       {data: doc(`,"clustersRef":{"name":"test-agent-scope-clusters","resolvedAt":"2026-12-15T10:00:00Z"},"clustersOmitted":5`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonTooLarge},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := scopeClustersListedCondition(agent, tc.data)
+			if got == nil || got.Status != tc.wantStatus || got.Reason != tc.wantReason {
+				t.Fatalf("condition = %+v, want %s/%s", got, tc.wantStatus, tc.wantReason)
+			}
+		})
+	}
+}
+
+// TestTheAgentMountsTheListingOptionally (#9662): under next the agent
+// container mounts the listing ConfigMap read-only from an optional volume,
+// so a pod never waits for it, and the managed env names its file.
+func TestTheAgentMountsTheListingOptionally(t *testing.T) {
+	agent := scopePublisherAgent()
+	var vol *corev1.Volume
+	for _, v := range buildDefaultVolumes(agent) {
+		if v.Name == scopeClustersVolumeName {
+			vol = &v
+		}
+	}
+	if vol == nil || vol.ConfigMap == nil || vol.ConfigMap.Name != "test-agent-scope-clusters" || vol.ConfigMap.Optional == nil || !*vol.ConfigMap.Optional {
+		t.Fatalf("listing volume = %+v, want an optional ConfigMap volume of test-agent-scope-clusters", vol)
+	}
+	if len(vol.ConfigMap.Items) != 1 || vol.ConfigMap.Items[0].Key != scopeClustersDataKey {
+		t.Fatalf("listing volume items = %+v, want the one listing key", vol.ConfigMap.Items)
 	}
 }

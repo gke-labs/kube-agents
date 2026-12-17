@@ -57,9 +57,11 @@ name more than half of the jobs (shards) the anchor's name (NIGHT_ROSTER_SHARE,
 the share newest_night() chooses the anchor by): a one-shard rerun, or an
 older night partly aged out of the window, lacks the roots of the clusters
 its missing shards ran. A night covering half or fewer is `uncompared` and
-pools as before. A night differs from the anchor only when the
-anchor counts a root at least ROOT_MIN_COUNT times that the night never saw:
-a changed prompt shows as a new root on the newer, anchor side. A root only
+pools as before. A night differs from the anchor only when the anchor's
+builds of the jobs the night also ran count a root at least ROOT_MIN_COUNT
+times that the night never saw: a changed prompt shows as a new root on the
+newer, anchor side, and a shard the night did not run, whose cluster's roots
+it cannot have, is left out of the anchor's side. A root only
 the other night saw is no difference, since a partial anchor (tonight's
 shards, before all have graded) can lack a cluster's root (a Cluster Agent's
 SOUL names its cluster) that an older full night ran; nor is a rarer root,
@@ -150,6 +152,20 @@ other cases' included; the proxy serves only the listed cases' requests
 widens what is served. A build none of whose records lists a run of a listed
 case is left out even when another case's run there produced the same answer.
 
+`--no-messages` (a pull request's replay too) downloads no stored message.
+A presubmit serves only the listed cases and has no use for a miss's
+closest-earlier-request snippets, while messages are about a third of a
+night's objects and the copy's time grows with the object count. Each one
+the fetch would have planned is counted once in `messages_not_fetched`, never
+in `left_out` (nothing ran out of room; one only an ungraded build confirmed
+stays in `ungraded_build`), and the messages budget's disk is 0.
+The proxy still logs every miss, with no saved snippet or signature beside
+it. Stored messages also answer one serving check: an answer slot whose entry
+was recorded before entries began to note `earlier_answers_silent` reads them
+to see the recorded request's earlier answers were silent, and without them
+refuses the slot (`recorded_history_unknown`) and the request goes live. Entries recorded since carry the note, so that loss ends once the
+bucket's lifecycle (CACHE_LIFECYCLE_DAYS) has replaced the older entries.
+
 `--print-commit` downloads nothing but records, and prints the commit the
 newest recording night ran (each record's `job.commit`, publish_cache.py), so
 the lane's Prow job can check it out before anything else runs and replay the
@@ -173,7 +189,9 @@ two), it takes the night with the most jobs, the older on a tie, and the
 summary says `no_majority`. A build whose newest record lists no
 graded run (`runs` empty: one not yet past its first verdict, or a lane that
 grades no case on this matrix, such as the Slack nightly) never sets the
-night, here or in `--night-out`; its runs are fetched as before.
+night, here or in `--night-out`; its runs are fetched as before. Nor does a
+build of the re-record job (RERECORD_JOB_NAME), whatever hour it ran: it is
+fetched, and each such build pools on its own as `uncompared`.
 A build's records all name its job, so it reads the newest record of each
 build; only when the night's builds name more
 than one commit does it read all their records, and print the commit whose
@@ -230,7 +248,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Collection, Dict, List, Optional, Sequence, Set, Tuple
 
 import collect_shadow
 import normalizer
@@ -270,8 +288,17 @@ NIGHT_SPAN_HOURS = 4.0
 # the 29 nights from 2026-11-11 to 12-09 UTC had one with no graded run), and a
 # rerun of one shard does not while a night of most shards is in the window.
 # prefer_anchor() compares a night with the anchor only when the night's jobs
-# cover more than this share of the anchor night's (covers_most()).
+# cover more than this share of the anchor night's (covers_most()), and then
+# only by the roots of the anchor's builds of those jobs.
 NIGHT_ROSTER_SHARE = 0.5
+# The re-record job's Prow name (hack/replay-proxy/README.md, "Re-recording after
+# main's prompts move"; hack/ci-env.sh's REPLAY_RERECORD_JOB_NAME and
+# rerecord_gate.py read this one). Its builds record the presubmit replay cases
+# at any hour, so they never join or form a night (newest_night()) and
+# prefer_anchor() pools each on its own as uncompared: a re-record whose first
+# record lands within NIGHT_SPAN_HOURS of the nightly's shards would otherwise
+# chain into their night, become anchor answers and give it a second commit.
+RERECORD_JOB_NAME = "ci-kube-agents-replay-rerecord"
 # --print-commit's staging: each build's newest record, then a contested night's records.
 NEWEST_RECORDS_DIR = "newest"
 NIGHT_RECORDS_DIR = "night"
@@ -344,10 +371,11 @@ ANCESTOR_UNRESOLVED = "ancestor_unresolved"
 CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
 CASES_SEPARATOR = ","
 # A night pools fully with the anchor night (the one --print-commit and
-# --night-out choose) unless the anchor starts conversations from a root
-# (publish_cache.RECORD_ROOT_COUNTS) the night never saw; then the anchor is
+# --night-out choose) unless the anchor's builds of the jobs the night also ran
+# start conversations from a root (publish_cache.RECORD_ROOT_COUNTS) the night
+# never saw; then the anchor is
 # preferred per key (prefer_anchor()). Such a root is a difference only when
-# the anchor's graded runs produced answers from it at least this many times,
+# those builds' graded runs produced answers from it at least this many times,
 # so a prompt version one errored or odd run reached doesn't split two nights
 # that otherwise match. A root both nights have is never one, so a root whose
 # count sits near this bound can't flip the comparison from one day to the
@@ -356,7 +384,7 @@ CASES_SEPARATOR = ","
 # well separated.
 ROOT_MIN_COUNT = 50
 # How prefer_anchor() treated each night besides the anchor, in the summary's
-# SUMMARY_NIGHTS: pooled fully (no root of the anchor's is missing from it),
+# SUMMARY_NIGHTS: pooled fully (no root of the anchor's shared jobs is missing from it),
 # anchor preferred per key (one is), or not compared (its jobs cover half the anchor's or fewer, a
 # night's records predate root counts, or no anchor night), which pools as before.
 SUMMARY_NIGHTS = "nights"
@@ -379,6 +407,8 @@ ANCHOR_PREFERRED = "anchor_preferred"
 SUMMARY_ANCHOR_MISSING_RESTORED = "anchor_missing_restored"
 # Where those are staged on download, apart from the planned alternates.
 RESTORED_DIR = "restored"
+# Summary field under --no-messages: the stored messages the kept builds confirmed and the fetch did not download.
+SUMMARY_MESSAGES_NOT_FETCHED = "messages_not_fetched"
 
 Run = Callable[..., Optional[subprocess.CompletedProcess]]
 
@@ -521,6 +551,8 @@ class Fetched:
     night_rules: List[NightRule] = field(default_factory=list)
     # Alternates the rule left out that arrived after all, their key having no other (_restore_missing).
     restored: int = 0
+    # --no-messages: the stored messages the kept builds confirmed, each counted once, not downloaded.
+    messages_not_fetched: int = 0
 
     def count(self, table: Dict[str, int], kind: str, n: int = 1) -> None:
         table[kind] = table.get(kind, 0) + n
@@ -592,6 +624,11 @@ def graded(record: Dict[str, object]) -> bool:
     return isinstance(runs, list) and len(runs) > 0
 
 
+def rerecords(builds, names: Dict[str, str]) -> Set[str]:
+    """The builds among `builds` whose newest record names the re-record job (RERECORD_JOB_NAME)."""
+    return {b for b in builds if names.get(b, "") == RERECORD_JOB_NAME}
+
+
 def nights_of(builds, started: Dict[str, float]) -> List[List[str]]:
     """`builds` by start, split wherever two starts are more than NIGHT_SPAN_HOURS apart."""
     nights: List[List[str]] = []
@@ -645,6 +682,8 @@ def newest_night(started: Dict[str, float], commits: Dict[str, str],
     lacked, so a lane held on an older night says why, and whether no night
     had most of the roster.
     """
+    skipped = rerecords(commits, names)
+    commits = {b: c for b, c in commits.items() if b not in skipped}
     if not commits:
         return [], {}, 0, [], [], False
     nights = nights_of(commits, started)
@@ -670,29 +709,36 @@ def newest_night(started: Dict[str, float], commits: Dict[str, str],
 
 
 def new_roots(counts: Dict[str, int], other: Dict[str, int]) -> Set[str]:
-    """The roots `counts` reaches ROOT_MIN_COUNT for that `other` never counted (the anchor's against a night's decide prefer_anchor())."""
+    """The roots `counts` reaches ROOT_MIN_COUNT for that `other` never counted (the anchor's shared jobs' against a night's decide prefer_anchor())."""
     return {root for root, count in counts.items() if count >= ROOT_MIN_COUNT and not other.get(root)}
 
 
 def prefer_anchor(anchor: Sequence[str], started: Dict[str, float], produced_by: Dict[str, Set[Tuple[str, str]]],
                   counted: Dict[str, Dict[Tuple[str, str], int]], roots: Dict[str, Optional[Dict[str, int]]],
-                  names: Dict[str, str]) -> Tuple[Dict[str, Set[Tuple[str, str]]], List[NightRule], Set[Tuple[str, str]]]:
+                  names: Dict[str, str], rerecord_builds: Collection[str] = ()
+                  ) -> Tuple[Dict[str, Set[Tuple[str, str]]], List[NightRule], Set[Tuple[str, str]]]:
     """Each night's answers kept or left out against the anchor night's (module docstring, gke-labs/kube-agents#7881).
 
     `anchor` is the night newest_night() chose; `produced_by` and `counted`
     are fetch()'s, per build; `roots` is each build's newest in-window
     record's root counts (publish_cache.RECORD_ROOT_COUNTS), None for a record
     without them; `names` the job each graded build names, as newest_night()
-    reads them. The other builds that produced anything split into nights
+    reads them; `rerecord_builds` the builds any in-window record of names the
+    re-record job, since one whose newest record is ungraded is not in
+    `names`. The other builds that produced anything split into nights
     as nights_of() splits them. A night is compared only when its jobs cover
     more than half of the anchor night's (covers_most(), the share
     newest_night() chooses by): a one-shard rerun, or an older night partly
     aged out of the window, lacks the roots of the clusters its missing shards
     ran, which says nothing about a prompt change. A night differs from the
-    anchor only when the anchor, summed over its builds, counts a root
-    ROOT_MIN_COUNT times that
-    the night never saw (new_roots()): a changed prompt is a new root on the
-    newer, anchor side. A root only the other night has is no difference, so
+    anchor only when the anchor's builds of the jobs the night also ran
+    (night_jobs()), summed, count a root ROOT_MIN_COUNT times that the night,
+    summed over all its builds, never saw (new_roots()): a changed prompt is a
+    new root on the newer, anchor side. The anchor's builds of a job the night
+    did not run are left out of the sum, since their clusters' roots (a
+    Cluster Agent's SOUL names its cluster) are ones the night cannot have; a
+    night of 3 of 4 shards with the anchor's prompts so pools. A root only the
+    other night has is no difference, so
     a partial anchor (tonight, before every shard has graded) that has not
     yet reached a cluster an older full night ran still pools with it; it is
     counted all the same (NightRule.roots_only_night). A night that does not
@@ -711,18 +757,24 @@ def prefer_anchor(anchor: Sequence[str], started: Dict[str, float], produced_by:
     its weight away.
     """
     anchor_builds = [b for b in anchor if b in produced_by]
-    others = nights_of([b for b, pairs in produced_by.items() if pairs and b not in anchor_builds], started)
-    rules = [NightRule(builds=sorted(night)) for night in others]
+    # A re-record forms no night: each pools on its own, uncompared, however close to a night it ran.
+    candidates = [b for b, pairs in produced_by.items() if pairs and b not in anchor_builds]
+    alone = sorted(rerecords(candidates, names) | {b for b in candidates if b in rerecord_builds})
+    others = nights_of([b for b, pairs in produced_by.items() if pairs and b not in anchor_builds and b not in alone],
+                       started)
+    rules = [NightRule(builds=sorted(night)) for night in others] + [NightRule(builds=[b]) for b in alone]
     if not anchor_builds or any(roots.get(b) is None for b in anchor_builds):
         return produced_by, rules, set()
-    anchor_roots = summed_roots(roots, anchor_builds)
     anchor_jobs = night_jobs(anchor, names)
     anchor_pairs = {pair for b in anchor_builds for pair in produced_by[b] if counted.get(b, {}).get(pair, 1) > 0}
     anchor_keys = {fingerprint for fingerprint, _ in anchor_pairs}
     kept = {build: set(pairs) for build, pairs in produced_by.items()}
-    for night, rule in zip(others, rules):
-        if not covers_most(night_jobs(night, names), anchor_jobs) or any(roots.get(b) is None for b in night):
+    for night, rule in zip(others, rules[:len(others)]):
+        jobs = night_jobs(night, names)
+        if not covers_most(jobs, anchor_jobs) or any(roots.get(b) is None for b in night):
             continue
+        # Only the anchor's shards the night ran: a missing shard's roots are its cluster's, not a prompt change.
+        anchor_roots = summed_roots(roots, [b for b in anchor_builds if names.get(b, "") in jobs])
         night_roots = summed_roots(roots, night)
         rule.roots_only_anchor = len(new_roots(anchor_roots, night_roots))
         rule.roots_only_night = len(new_roots(night_roots, anchor_roots))
@@ -775,8 +827,10 @@ class Fetcher:
                  max_bytes: int = DEFAULT_MAX_BYTES, max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
                  clock: Callable[[], float] = time.time,
                  mode: str = P.MODE_NEXT, forge: str = P.DEFAULT_FORGE, ancestry: Optional[Ancestry] = None,
-                 cases: Optional[Sequence[str]] = None):
+                 cases: Optional[Sequence[str]] = None, no_messages: bool = False):
         self.bucket = bucket
+        # --no-messages: no stored message is downloaded, whatever --max-message-bytes allows.
+        self.no_messages = no_messages
         # --cases: objects come only from builds that graded one of these; None takes every build.
         self.cases = frozenset(cases) if cases is not None else None
         # --ancestor-of: the night is chosen among builds whose commit this says is an ancestor.
@@ -1200,6 +1254,8 @@ class Fetcher:
             started.setdefault(RECORD_KEY_RE.match(key).group(1), created)  # type: ignore[union-attr]
         commits: Dict[str, str] = {}
         names: Dict[str, str] = {}
+        # Builds any in-window record of names the re-record job, graded or not (prefer_anchor()).
+        rerecord_builds: Set[str] = set()
         keys = [key for created, key in listed if created >= now - self.max_age_seconds]
         # Each build's newest in-window record, as night_commit() reads it: only it can set the night.
         newest_key: Dict[str, str] = {}
@@ -1281,6 +1337,8 @@ class Fetcher:
                 # The anchor night and the comparison with it read every build
                 # of the lane's job and forge; --cases narrows only what is fetched, below.
                 produced_by.setdefault(build, set()).update(produced, counts)
+                if self._job_name(record) == RERECORD_JOB_NAME:
+                    rerecord_builds.add(build)
                 for pair, count in counts.items():
                     counted.setdefault(build, {}).setdefault(pair, count)  # newest record first
                 # An ungraded build's runs and alternates still count; the night skips it.
@@ -1307,6 +1365,12 @@ class Fetcher:
             for name in ungraded:
                 if name not in confirmed:
                     result.count(result.ungraded_build, name.partition("/")[0])
+            if self.no_messages:
+                # What the plan would have weighed against --max-message-bytes, each name once.
+                unfetched = [name for name in confirmed if name.partition("/")[0] == P.MESSAGES]
+                for name in unfetched:
+                    del confirmed[name]
+                result.messages_not_fetched = len(unfetched)
             if self.ancestry is not None:
                 commits = ancestor_builds(commits, self.ancestry)[0]
             result.night_builds, result.night_commit_builds, *_ = newest_night(started, commits, names)
@@ -1315,7 +1379,8 @@ class Fetcher:
             # only one they let in can be one the rule left out.
             produced_all = produced_by
             produced_by, result.night_rules, preferred = prefer_anchor(
-                result.night_builds, started, produced_all, counted, self._newest_roots(newest_key, stage), names)
+                result.night_builds, started, produced_all, counted, self._newest_roots(newest_key, stage), names,
+                rerecord_builds)
             if self.cases is not None:
                 produced_all, produced_by, preferred = only_cases(kept, produced_all, produced_by, counted,
                                                                   result.night_rules)
@@ -1560,6 +1625,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--repo", default=os.curdir, help="the git repository --ancestor-of is resolved in")
     parser.add_argument("--cases", default=None,
                         help="comma-separated case ids: fetch only from builds that graded one of them")
+    parser.add_argument("--no-messages", action="store_true",
+                        help="download no stored message (a miss's snippets only); counted as messages_not_fetched")
     args = parser.parse_args(argv)
     if not args.print_commit and not args.dest:
         parser.error("--dest is required unless --print-commit")
@@ -1568,6 +1635,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error(f"--cases names no case, or one that is not a case id: {args.cases!r}")
     if cases is not None and args.print_commit:
         parser.error("--cases is for a fetch, not --print-commit")
+    if args.no_messages and args.print_commit:
+        parser.error("--no-messages is for a fetch, not --print-commit")
     summary: Dict[str, object] = {"event": "fetch", "version": args.version}
     if not P.valid_bucket(args.bucket) or not P.NORMALIZER_VERSION_RE.match(args.version):
         summary["error"] = "bad_arguments"
@@ -1585,7 +1654,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     fetcher = Fetcher(bucket=args.bucket, version=args.version, run=default_run,
                       max_age_hours=args.max_age_hours, max_bytes=args.max_bytes,
                       max_message_bytes=args.max_message_bytes,
-                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE], ancestry=ancestry, cases=cases)
+                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE], ancestry=ancestry, cases=cases,
+                      no_messages=args.no_messages)
     if args.print_commit:
         return print_commit(fetcher)
     try:
@@ -1612,6 +1682,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if cases is not None:
         summary.update(cases=sorted(cases), case_builds=len(result.case_builds),
                        other_case_records=result.other_case_records)
+    if args.no_messages:
+        summary[SUMMARY_MESSAGES_NOT_FETCHED] = result.messages_not_fetched
     summary[SUMMARY_NIGHTS] = nights_summary(result)
     summary[SUMMARY_ANCHOR_MISSING_RESTORED] = result.restored
     print(json.dumps(summary, sort_keys=True))

@@ -64,8 +64,8 @@ REFUSAL_MARKERS = (
 ANSWER_PREVIEW_CHARS = 240
 SPAWN = "spawn"
 NO_DEADLINE_SECONDS = 86400
-# The agent pod runs under gVisor, which kubectl port-forward cannot reach, so the harness rides
-# the repository's kubectl-exec relay into the sidecar that fronts the agent API (bench/README.md,
+# The agent pod runs under gVisor, which kubectl port-forward cannot reach, so AGENT_URL points the
+# harness at the repository's kubectl-exec relay into the sidecar that fronts the agent API (bench/README.md,
 # "Sandboxed installs").
 RELAY_SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "hermes-dashboard-tunnel.py"
 RELAY_CONTAINER = "agent-api-auth"
@@ -179,7 +179,7 @@ def agent_env(context: str, namespace: str, local_port: int) -> dict[str, str]:
         TRANSPORT_ENV: API_TRANSPORT,
         "AGENT_CLUSTER_CONTEXT": context,
         "AGENT_NAMESPACE": namespace,
-        "AGENT_LOCAL_PORT": str(local_port),
+        "AGENT_URL": f"http://{LOCALHOST}:{local_port}",
         "PLATFORM_AGENT_TOKEN": base64.b64decode(encoded).decode(),
     })
     return env

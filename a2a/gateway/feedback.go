@@ -100,6 +100,11 @@ const (
 	feedbackPostAlertPrefix  = postKindAlert + "-"
 	feedbackPostReportPrefix = postKindReport + "-"
 	feedbackPostIDHex        = 16
+
+	// logKeyPost is the log key of the id of a post that the agent made on
+	// its own (an alert or a report, postKindOf), not a task: a rating line
+	// of a post carries it in place of lib.LogKeyTask.
+	logKeyPost = "post"
 )
 
 // feedbackRetryInterval is how often the gateway looks again for a feedback
@@ -379,6 +384,15 @@ func postKindOf(id string) string {
 	return ""
 }
 
+// ratedLogKey is the log key of the id a rating names: lib.LogKeyTask for a
+// task, logKeyPost for a post the agent made on its own.
+func ratedLogKey(id string) string {
+	if postKindOf(id) != "" {
+		return logKeyPost
+	}
+	return lib.LogKeyTask
+}
+
 // Tally counts the answer ratings kept that were given at or after since,
 // by rating, reading every current record over one watcher rather than a
 // request per key; a record that does not parse is skipped, and so is the
@@ -448,12 +462,12 @@ func (d *feedbackDesk) Rate(r FeedbackRating) (bool, error) {
 	// conversation; both best effort, since a reaped session has neither.
 	// The same root says what answered the ask, for the metric's answer
 	// label; without one it is other.
-	contextID, ask, answer := "", "", metricsLabelOther
+	contextID, ask, answer, correlationID := "", "", metricsLabelOther, ""
 	// A post the agent made on its own answers no ask and has no session
 	// record to read one from.
 	kind := postKindOf(r.TaskID)
 	if kind == "" {
-		contextID, ask, answer = g.ratedAsk(ctx, r)
+		contextID, ask, answer, correlationID = g.ratedAsk(ctx, r)
 	}
 	kv, err := g.client.KV(ctx, lib.FeedbackBucket)
 	if err != nil {
@@ -520,7 +534,7 @@ func (d *feedbackDesk) Rate(r FeedbackRating) (bool, error) {
 	if kind != "" {
 		what = "post rated"
 	}
-	g.log.Info(what, "platform", r.Platform, "rating", r.Rating, "taskId", r.TaskID, "kind", kind,
+	g.log.Info(what, "platform", r.Platform, "rating", r.Rating, ratedLogKey(r.TaskID), r.TaskID, correlationAttr(correlationID), "kind", kind,
 		"conversation", r.Conversation, "kept", true)
 	return askKept, nil
 }
@@ -528,16 +542,17 @@ func (d *feedbackDesk) Rate(r FeedbackRating) (bool, error) {
 // ratedAsk is what the session record says of the answer r rates: the
 // conversation's context id, the ask that started the rated chain, and what
 // answered it (answerReply, answerCard, or metricsLabelOther when no record
-// names the rated task). Best effort: a reaped session has none of them.
-func (g *Gateway) ratedAsk(ctx context.Context, r FeedbackRating) (contextID, ask, answer string) {
+// names the rated task), and the rated task's correlation id, for the log
+// line. Best effort: a reaped session has none of them.
+func (g *Gateway) ratedAsk(ctx context.Context, r FeedbackRating) (contextID, ask, answer, correlationID string) {
 	answer = metricsLabelOther
 	session, err := g.reg.Get(ctx, r.Conversation)
 	if err != nil {
 		g.log.Warn("answer feedback: the session record could not be read; the rating is kept without its ask", "conversation", r.Conversation, "err", err)
-		return "", "", answer
+		return "", "", answer, ""
 	}
 	if session == nil {
-		return "", "", answer
+		return "", "", answer, ""
 	}
 	contextID = session.ContextID
 	if root, ok := session.TaskRefFor(r.TaskID); ok {
@@ -547,8 +562,9 @@ func (g *Gateway) ratedAsk(ctx context.Context, r FeedbackRating) (contextID, as
 		if root.CardsAnswer {
 			answer = answerCard
 		}
+		correlationID = root.CorrelationID
 	}
-	return contextID, ask, answer
+	return contextID, ask, answer, correlationID
 }
 
 // Note adds the rater's note (empty: none) to their kept 👎 on r's answer.
@@ -583,7 +599,7 @@ func (d *feedbackDesk) Note(r FeedbackRating, note string) error {
 	if !kept {
 		return errFeedbackNotKept
 	}
-	g.log.Info("answer feedback note kept", "taskId", r.TaskID, "conversation", r.Conversation)
+	g.log.Info("answer feedback note kept", ratedLogKey(r.TaskID), r.TaskID, "conversation", r.Conversation)
 	return nil
 }
 
