@@ -16,7 +16,10 @@ The checks, in order, each a `reason` when it stops the tick:
 - `no_record`: no trusted record in the window graded a listed case, so there
   is no recording to compare with; the nightly is the fix for that.
 - `no_evidence`: no front-door or platform root absent from the recordings
-  was seen in runs of MIN_PRS different pull requests.
+  was seen in runs of MIN_PRS different pull requests. A root a claim in the
+  window named does not count once a recording whose first record is newer
+  than the claim lacks it (settled_roots()): main does not produce it, as
+  when stacked pull requests share an unmerged prompt change.
 - `new_root`: one was, and this tick triggers.
 
 The recordings: the publish records under gs://<cache>/replay-cache/builds/
@@ -216,6 +219,10 @@ class Recordings:
     newest_started: float = 0.0
     # The model LiteLLM answered the newest build's own lines with (recording_model()).
     model: str = ""
+    # Each kept build's first record's creation time.
+    started: Dict[str, float] = field(default_factory=dict)
+    # Roots a claim named that a recording started after the claim still lacks (settled_roots()).
+    settled: Set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -459,11 +466,11 @@ class Gate:
             out.append((float(calendar.timegm(time.strptime(match.group(2), FC.TIME_FORMAT))), key))
         return out
 
-    def claim(self, summary: Dict[str, object]) -> None:
-        """Write this tick's claim once, and see it listed back; GateError(CLAIM_FAILED) otherwise."""
+    def claim(self, summary: Dict[str, object], root: str) -> None:
+        """Write this tick's claim, naming the whole `root`, once, and see it listed back; GateError(CLAIM_FAILED) otherwise."""
         key = f"{CLAIMS_DIR}/{self.build}.json"
         body = json.dumps({"build": self.build, "created": self.clock(), "reason": summary.get("reason"),
-                           "root": summary.get("root"), "agent": summary.get("agent")}, sort_keys=True)
+                           "root": root, "agent": summary.get("agent")}, sort_keys=True)
         try:
             self._gcloud("write_claim", ["cp", "--no-clobber", "-", f"gs://{self.cache_bucket}/{key}"],
                          input=body.encode(TEXT_ENCODING))
@@ -474,6 +481,28 @@ class Gate:
             raise GateError(CLAIM_FAILED)
         if claims_in_window(listed, self.clock()) > CAP:
             raise GateError(CLAIM_FAILED)
+
+    def settled_roots(self, claims: Sequence[Tuple[float, str]], recordings: Recordings) -> Set[str]:
+        """The roots claims named that a recording whose first record is newer than the claim still lacks.
+
+        That recording ran main after the claim (the claimed re-record itself, or
+        a later night), so a root it lacks is one main does not produce, such as
+        stacked pull requests' shared prompt change: it never triggers again.
+        """
+        oldest = self.clock() - self.max_age_hours * SECONDS_PER_HOUR
+        older = [key for created, key in claims
+                 if created >= oldest and any(t > created for t in recordings.started.values())]
+        if not older:
+            return set()
+        out: Set[str] = set()
+        for text in self.read_objects([f"gs://{self.cache_bucket}/{key}" for key in older]):
+            try:
+                root = json.loads(text).get("root")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(root, str) and P.ROOT_RE.match(root) and root not in recordings.roots:
+                out.add(root)
+        return out
 
     # ─── The recordings ──────────────────────────────────────────────────────
 
@@ -507,6 +536,7 @@ class Gate:
                 continue
             commit = fetcher._commit(record)
             out.builds.append(build)
+            out.started[build] = first[build]
             out.roots |= record_roots(record)
             if (first[build], build) > (out.newest_started, out.newest_build):
                 out.newest_build, out.newest_started, out.newest_commit = build, first[build], commit
@@ -574,7 +604,11 @@ class Gate:
         return urls
 
     def read_segments(self, urls: Sequence[str]) -> str:
-        """The segments' lines, copied in one parallel `cp -I` into a private directory; GateError if any fails.
+        """The segments' lines, in order (read_objects())."""
+        return "".join(self.read_objects(urls))
+
+    def read_objects(self, urls: Sequence[str]) -> List[str]:
+        """Each object's text, copied in one parallel `cp -I` into a private directory; GateError if any fails.
 
         segments() took each name from the collector's layout (SEGMENT_RE), so
         its base name is a safe file name, and one build's names are unique.
@@ -589,7 +623,7 @@ class Gate:
                         parts.append(handle.read())
                 except OSError:
                     raise GateError("read_segments_failed_missing")
-        return "".join(parts)
+        return parts
 
     def recording_model(self, recordings: Recordings) -> str:
         """The model the newest recording's own trusted lines name; GateError(RECORDING_MODEL_UNKNOWN) without one."""
@@ -606,6 +640,7 @@ class Gate:
     def evidence(self, recordings: Recordings) -> Evidence:
         """Front-door and platform roots absent from the recordings, by the pull requests whose runs showed them."""
         out = Evidence()
+        known = recordings.roots | recordings.settled
         for day, build in self.presubmit_builds(recordings.newest_started, out):
             left = MAX_BYTES_PER_TICK - out.bytes_read
             if out.builds_read >= MAX_BUILDS or out.builds_examined >= MAX_BUILDS_EXAMINED \
@@ -633,7 +668,7 @@ class Gate:
             pr, counts = run.pr, run.counts
             out.builds_read += 1
             for pair, count in counts.items():
-                if count >= MIN_LINES_PER_RUN and pair[1] not in recordings.roots:
+                if count >= MIN_LINES_PER_RUN and pair[1] not in known:
                     out.absent.setdefault(pair, set()).add(pr)
                     out.absent_builds.setdefault(pair, set()).add(build)
             if out.triggering() is not None:
@@ -654,7 +689,8 @@ class Gate:
             summary["reason"] = SKIP_WINDOW
             return EXIT_DECIDED, summary
         try:
-            claimed = claims_in_window(self.claims(), now)
+            claims = self.claims()
+            claimed = claims_in_window(claims, now)
             summary.update(claims_in_window=claimed, cap=CAP)
             if claimed >= CAP:
                 summary["reason"] = CAP_REACHED
@@ -669,6 +705,8 @@ class Gate:
                 return EXIT_DECIDED, summary
             summary.update(newest_record_build=recordings.newest_build, newest_record_commit=recordings.newest_commit,
                            newest_record_started=iso(recordings.newest_started))
+            recordings.settled = self.settled_roots(claims, recordings)
+            summary["settled_roots"] = len(recordings.settled)
             recordings.model = self.recording_model(recordings)
             summary["recording_model"] = recordings.model
             evidence = self.evidence(recordings)
@@ -685,7 +723,7 @@ class Gate:
                 return EXIT_DECIDED, summary
             summary.update(reason=NEW_ROOT, agent=pick[0], root=pick[1][:ROOT_SHOWN_CHARS])
             if not self.dry_run:
-                self.claim(summary)
+                self.claim(summary, pick[1])
             summary["trigger"] = True
             return EXIT_DECIDED, summary
         except FC.Refused as exc:

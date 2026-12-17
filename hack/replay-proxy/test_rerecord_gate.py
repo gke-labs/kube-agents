@@ -356,6 +356,29 @@ class GateTest(unittest.TestCase):
         self.assertEqual((summary["trigger"], summary["reason"], summary["presubmit_builds_read"]),
                          (False, G.NO_EVIDENCE, 2))
 
+    def test_a_root_a_claimed_rerecord_could_not_record_does_not_trigger_again(self):
+        # Stacked pull requests share a prompt change main lacks: the re-record of main publishes without its root.
+        self.nightly()
+        self.two_prs(start=NOON - 4 * HOUR)
+        status, summary = self.decide()
+        self.assertEqual((summary["reason"], self.claims()), (G.NEW_ROOT, [f"rerecord-claims/{BUILD}.json"]))
+        self.claim("2132600000000000000", NOON - HOUR)
+        self.record(BUILD, 1, NOON + HOUR, {FRONT: 60, PLATFORM: 80}, job=RERECORD_JOB)
+        self.now = NOON + 4 * HOUR
+        self.two_prs(start=NOON + 2 * HOUR)
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((summary["reason"], summary["claims_in_window"]), (G.NO_EVIDENCE, 2), summary)
+        self.two_prs(root=NEW_FRONT, agent="default", start=NOON + 3 * HOUR)
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((summary["reason"], summary["agent"]), (G.NEW_ROOT, "default"), "another root still does")
+
+    def test_a_claimed_root_still_triggers_until_a_recording_newer_than_the_claim_publishes(self):
+        self.nightly()
+        self.two_prs(start=NOON - 4 * HOUR)
+        self.assertEqual(self.decide()[1]["reason"], G.NEW_ROOT)
+        self.now = NOON + HOUR
+        self.assertEqual(self.decide(dry_run=True)[1]["reason"], G.NEW_ROOT, "the re-record has not published yet")
+
     def test_lines_of_another_build_or_kind_or_without_a_pull_request_are_skipped(self):
         self.nightly()
         build = self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, 5)])

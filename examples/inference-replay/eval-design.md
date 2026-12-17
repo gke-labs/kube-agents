@@ -1116,7 +1116,8 @@ before stage 3 of the rollout (turning replay on):
    key of the agents it touches, so until the next night every presubmit runs the listed cases live.
    A periodic on `main` checks every half hour whether that happened: it reads the cache's newest
    trusted recordings and the presubmits' shadow lines since, and triggers when runs of at least two
-   different pull requests show a front-door or platform conversation root no recording has. On a
+   different pull requests show a front-door or platform conversation root no recording has, and
+   no recording newer than an earlier claim on that root has published without it. On a
    trigger it runs the listed cases three times each in record mode, as the recorder, and publishes
    as the nightly does. The fetch keeps the job's builds out of every night by its name, so the
    replay lane and presubmit fetches pool each as `uncompared` beside the nightly and never anchor
