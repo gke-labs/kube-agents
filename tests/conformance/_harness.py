@@ -76,7 +76,6 @@ GATEWAY_REDACTOR_MODULE_NAME = "kube_agents_gateway_redactor"
 SKILL_OVERLAY_MODULE_NAME = "kube_agents_skill_overlay"
 
 # The same, for the Slack click handler imported by path.
-SLACK_UX_CLICKS_MODULE_NAME = "kube_agents_slack_ux_clicks"
 
 # The same, for the image build's config merge.
 MERGE_CONFIGS_MODULE_NAME = "kube_agents_merge_configs"
@@ -859,17 +858,26 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/platformagent_a2a_callout.go",
         ("func buildA2ASessionServiceAccount", "Subjects: []rbacv1.Subject{"),
     ),
-    # A3 on a Slack button click (KAGE_SLACK_UX): the handler that turns a
-    # click on our choice buttons into the clicker's turn. The anchors are the
-    # call into the adapter's own interactive authorization and the return on
-    # its refusal, which is everything the A3 click test depends on.
-    "slack_ux_clicks": Source(
-        "deploy/docker/patches/slack_ux_clicks.py",
-        (
-            "def register(adapter",
-            "started = await adapter._begin_interaction(",
-            "if started is None:",
-        ),
+    # A3 on a Slack button click: the gateway turns a click on our choice
+    # buttons into an inbound message from the clicker, verifies it like a
+    # typed one, and rewrites the clicked message only on a verified verdict.
+    # The click arrives only over the Socket Mode connection. The gateway's
+    # own test pins the behaviour; the anchors are what A3's checks read.
+    "slack_interactive": Source(
+        "a2a/gateway/slack_interactive.go",
+        (") interactive(raw json.RawMessage)", ") InboundVerified(", "case p.click:"),
+    ),
+    "slack_socket": Source(
+        "a2a/gateway/slack.go",
+        (") Run(ctx context.Context, handler func(InboundMessage)) error", "socketmode.EventTypeInteractive"),
+    ),
+    "gateway_inbound": Source(
+        "a2a/gateway/gateway.go",
+        (") verifySender(msg InboundMessage)", "principal = g.resolvePrincipal(backend, msg.AuthorID)"),
+    ),
+    "slack_click_allowlist_test": Source(
+        "a2a/gateway/slack_click_allowlist_test.go",
+        ("func TestSlackChoiceClickFromAnUnlistedUserChangesNothing(",),
     ),
     # A3's task-plane writer sets, and A5's split of the shared `worker`
     # credential into a callout principal for the agent container and a static
@@ -1512,21 +1520,6 @@ def merge_configs_module():
 
     spec = importlib.util.spec_from_file_location(MERGE_CONFIGS_MODULE_NAME, path_of("merge_configs"))
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def slack_ux_clicks_module():
-    """The Slack click handler the gateway runs, imported from the patch by path.
-
-    The image installs it as ``gateway/slack_ux_clicks.py``; the file it is
-    copied from is the one a test of who may click has to read.
-    """
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(SLACK_UX_CLICKS_MODULE_NAME, path_of("slack_ux_clicks"))
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[SLACK_UX_CLICKS_MODULE_NAME] = module
     spec.loader.exec_module(module)
     return module
 

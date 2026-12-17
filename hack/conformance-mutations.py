@@ -4512,18 +4512,40 @@ MUTATIONS: list[Mutation] = [
         "first, and it has to break loudly or A2 falls off the map",
     ),
     Mutation(
-        "A3-slack-click-authorization",
-        "deploy/docker/patches/slack_ux_clicks.py",
-        ("    started = await adapter._begin_interaction(ack, body, action, kind)\n",
-         "    started = await adapter._begin_interaction(ack, body, action, kind) or (\n"
-         "        body.get(\"team\", {}).get(\"id\"), action[\"action_id\"], action.get(\"value\"),\n"
-         "        body[\"message\"], body[\"message\"][\"ts\"], body[\"channel\"][\"id\"],\n"
-         "        body[\"user\"][\"id\"], body[\"user\"][\"id\"],\n"
-         "    )\n"),
+        "A3-slack-click-rewrite-before-verdict",
+        "a2a/gateway/slack_interactive.go",
+        ("\t\tif !verified || ux.answered[claim] {\n", "\t\tif ux.answered[claim] {\n"),
         "test_A3_an_unlisted_users_click_changes_nothing",
-        "fall back to the payload's own user when the adapter declines, the "
-        "'make the button work for everyone who can see it' shortcut: an "
-        "unlisted user's click then runs as their turn",
+        "rewrite the clicked question as answered whatever the gateway's verdict, "
+        "'the click went through, so draw it answered': an unlisted user's click "
+        "then spends the question and marks it as theirs",
+    ),
+    Mutation(
+        "A3-slack-click-author-not-the-clicker",
+        "a2a/gateway/slack_interactive.go",
+        ("\tauthor := p.User.ID\n", "\tauthor := p.Message.User\n"),
+        "test_A3_an_unlisted_users_click_changes_nothing",
+        "take the click's author from the clicked message rather than the clicker, "
+        "so a click runs as whoever the message names",
+    ),
+    Mutation(
+        "A3-slack-click-allowlist-drop",
+        "a2a/gateway/gateway.go",
+        ("\tprincipal = g.resolvePrincipal(backend, msg.AuthorID)\n\tif principal == \"\" {\n",
+         "\tprincipal = g.resolvePrincipal(backend, msg.AuthorID)\n\tif false && principal == \"\" {\n"),
+        "test_A3_an_unlisted_users_click_changes_nothing",
+        "stop refusing a sender with no principal, the 'let anyone in the channel "
+        "click' shortcut: an unlisted user's click then runs as a turn",
+    ),
+    Mutation(
+        "A3-slack-interaction-over-http",
+        "a2a/gateway/slack.go",
+        (") Run(ctx context.Context, handler func(InboundMessage)) error {\n",
+         ") Run(ctx context.Context, handler func(InboundMessage)) error {\n"
+         "\thttp.HandleFunc(\"/slack/interactive\", nil)\n"),
+        "test_A3_an_unlisted_users_click_changes_nothing",
+        "serve Slack interactions over HTTP beside the Socket Mode connection, "
+        "where an unsigned or forged click would have somewhere to land",
     ),
     # ---- B. The write path ----------------------------------------------
     Mutation(
