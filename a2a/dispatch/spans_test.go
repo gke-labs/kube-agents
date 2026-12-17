@@ -20,10 +20,17 @@ import (
 // gatewayTraceparent stands for the gateway's submit span.
 const gatewayTraceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 
+// swapsPackageStateEnv marks a test that swaps a package-level or process-wide
+// variable. The helpers that do the swap set it with t.Setenv, which panics in
+// a parallel test, so t.Parallel() on a test that calls one fails at once and
+// not as a rare race.
+const swapsPackageStateEnv = "A2A_TEST_SWAPS_PACKAGE_STATE"
+
 // recordSpans installs a recording tracer provider for one test and gives the
 // old one back after it.
 func recordSpans(t *testing.T) *tracetest.SpanRecorder {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 	prevProvider, prevPropagator := otel.GetTracerProvider(), otel.GetTextMapPropagator()
@@ -65,7 +72,8 @@ func attrsOf(s sdktrace.ReadOnlySpan) map[string]string {
 }
 
 // assertTaskAttrs checks a span carries the allowed task attributes and no
-// other key: the task id and the correlationId stay off every span.
+// other key, so no span gains one outside the allowed set (the correlationId
+// included).
 func assertTaskAttrs(t *testing.T, s sdktrace.ReadOnlySpan, want map[string]string) {
 	t.Helper()
 	got := attrsOf(s)

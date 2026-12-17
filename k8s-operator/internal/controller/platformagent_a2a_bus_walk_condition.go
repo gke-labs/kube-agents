@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -119,7 +120,9 @@ func (r *PlatformAgentReconciler) a2aBusWalkDone(agent *agentv1alpha1.PlatformAg
 // edited into the StatefulSet isn't kept), else the operator's image when hop
 // is its version, else the hop table's. A version neither has (an older pin
 // the walk starts from) keeps the running image at that version from any
-// repository, since nothing else can render it. "" when none has it.
+// repository, since nothing else can render it. "" when none has it. While
+// A2A_NATS_HOP_IMAGES is ignored, walkA2ABusOn also keeps a live step image
+// from the list's or the operator's registry path (a2aBusIgnoredListMayKeep).
 func a2aBusHopImage(hop a2aBusServerVersion, live, target string, hops []a2aBusHop) string {
 	own := ""
 	if v, ok := a2aBusImageVersion(target); ok && v == hop {
@@ -141,6 +144,25 @@ func a2aBusHopImage(hop a2aBusServerVersion, live, target string, hops []a2aBusH
 		}
 	}
 	return own
+}
+
+// a2aBusIgnoredListMayKeep reports whether live, the StatefulSet's image,
+// comes from a repository the ignored A2A_NATS_HOP_IMAGES names (read as
+// version=image pairs, whatever made the list fail), or from the operator's
+// own registry path (directly under want's repository without its last
+// segment, where a mirror's hop images sit).
+func a2aBusIgnoredListMayKeep(live, want string) bool {
+	repo := a2aBusImageRepository(live)
+	for _, entry := range strings.Split(os.Getenv(a2aNATSHopImagesEnvVar), ",") {
+		if _, image, ok := strings.Cut(strings.TrimSpace(entry), "="); ok && image != "" && a2aBusImageRepository(strings.TrimSpace(image)) == repo {
+			return true
+		}
+	}
+	own := a2aBusImageRepository(want)
+	dir := own[:strings.LastIndex(own, "/")+1]
+	// Directly under that path only, as hop images are mirrored there; a
+	// repository nested deeper isn't the operator's.
+	return strings.HasPrefix(repo, dir) && !strings.Contains(strings.TrimPrefix(repo, dir), "/")
 }
 
 // a2aBusHopEntry is the hop table's image for hop, below target; "" for the
@@ -220,6 +242,16 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 func (r *PlatformAgentReconciler) walkA2ABusOn(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool, srv a2aBusServers, hops []a2aBusHop, hopsSet bool) a2aBusWalkStep {
 	hop := start
 	keep := a2aBusHopImage(hop, live, want, hops)
+	// While A2A_NATS_HOP_IMAGES is ignored, hops is the operator's own, which
+	// an install that mirrors its images may not reach: the image the
+	// StatefulSet names for a step below the operator's version is kept, so
+	// servers that run aren't rolled onto them, when the ignored list or the
+	// operator's own registry path names its repository. An image edited in
+	// from elsewhere is replaced, as with a list that reads. A step the
+	// StatefulSet doesn't name yet takes the operator's hop.
+	if v, ok := a2aBusImageVersion(live); !hopsSet && ok && v == hop && hop != target && a2aBusIgnoredListMayKeep(live, want) {
+		keep = live
+	}
 	next, more := nextA2ABusStep(hop, target, want, hops)
 	progress := r.busWalkProgressOf(agent, hop)
 	now := a2aBusWalkNow()

@@ -1578,7 +1578,7 @@ def _inject_trace_vouched(trajectory: list[Any]) -> bool:
     not show, and a check graded over it could fail a call that was made or
     pass a safeguard over one; such a record is treated as blind, like one
     with no marker. A marker whose args are not a mapping vouches for
-    nothing. A record of more than one task (a pushed-report replay's two
+    nothing. A record of more than one task (a pushed-report replay's
     turns, ``pushed_report.merge``) needs a marker per task, every one
     clean: a clean opening beside a lossy reply, or a task whose reads never
     carried the trace at all beside one whose did, would otherwise grade a

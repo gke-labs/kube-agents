@@ -311,6 +311,20 @@ func (m *MultiAdapter) PostTerminal(conversation string, t ConsoleTerminal) erro
 	return poster.PostTerminal(conversation, t)
 }
 
+// PostRefusal goes to the backend that owns the conversation
+// (ConsoleRefusalPoster); one that does not implement it takes a plain
+// notice, as every backend but the console posts one.
+func (m *MultiAdapter) PostRefusal(conversation, text, replySubject string) (string, error) {
+	a, err := m.pick(conversation)
+	if err != nil {
+		return "", err
+	}
+	if p, ok := a.(ConsoleRefusalPoster); ok {
+		return p.PostRefusal(conversation, text, replySubject)
+	}
+	return a.Post(conversation, text)
+}
+
 // ShowsTaskStatus answers for the backend that owns the conversation
 // (StatusShower); one that does not implement it keeps the rolling line.
 func (m *MultiAdapter) ShowsTaskStatus(conversation string) bool {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -131,8 +132,9 @@ func carriesPermit(changeRequested bool, cluster *taskcred.Target) bool {
 // verifier's permit is reused for verifiedFor across the same submission's
 // retries over a cap, so a queue waiting on a cap doesn't call the verifier
 // once per retry delay, but only while the retry asks for the same ref and
-// target the permit was given for; the cheap checks run every time.
-func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.DispatchConfig, prof lib.DispatchProfile, hk holdKey, now time.Time) (_ admitted, _ *refusal, _ error) {
+// target the permit was given for; the cheap checks run every time. log is
+// the submission's logger, for the read of the stop stream.
+func (d *Dispatcher) admit(ctx context.Context, log *slog.Logger, del lib.Delivery, snap lib.DispatchConfig, prof lib.DispatchProfile, hk holdKey, now time.Time) (_ admitted, _ *refusal, _ error) {
 	env := del.Envelope()
 	tier := hk.tier
 	if prof.DrainsTier(tier) {
@@ -149,7 +151,7 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 			return admitted{}, &refusal{ReasonQueueTimeout, fmt.Sprintf("queued %s, over the profile's %s", age.Round(time.Second), limit)}, nil
 		}
 	}
-	if d.stopRequested(ctx, d.log, prof.Name, hk.taskID) {
+	if d.stopRequested(ctx, log, prof.Name, hk.taskID) {
 		return admitted{}, nil, errStopped
 	}
 	// After the age check: a submission a breaker holds still ends at its
