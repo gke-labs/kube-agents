@@ -2,7 +2,7 @@
 
 - **Author:** @Fuxiao-Gao
 - **Date:** 2026-12-15
-- **Status:** proposal for decision. Part of #7522 (epic #6342). No row of [§3](#3-the-proposal) is decided.
+- **Status:** proposal for decision. Part of #7522 (epic #6342). No row of [§3](#3-the-proposal) is decided. Rows 1 to 3 are built in the operator, with the defaults that [§8](#8-what-is-built) names.
 - **Companions:** [`credential-isolation-design.md`](../credential-isolation-design.md#logging), "Logging", the rule for the output of the refresh helper; the site page [`token-minter.md`](../site/src/content/docs/deploy/token-minter.md), the setup of the token minter.
 
 ## 1. Purpose and scope
@@ -125,3 +125,14 @@ The condition holds no URL, no token and no text of the helper. The operator com
 - The broker: for each exit code its value, and `unknown` for a code with no entry; a marker text in the helper's stderr that is in the log and in no answer, for the refresh route and for a failed verb. This extends the two tests of §2.
 - The helper: each class of failure ends with its exit code.
 - The sandbox clients: the print of a failed verb and the line of a failed refresh have what row 5 adds to the answer; a new field of the answer that no row names is in neither print; the fields that the clients print today, and an answer with no reason, print as today.
+
+## 8. What is built
+
+Rows 1 to 3 are built in the operator (`k8s-operator/internal/controller/platformagent_write_token_condition.go`). The rows are still proposals: the owner of the area decides them. Where a row or a question of §6 left a choice open, the build takes a default, and each default is here.
+
+- Row 1: the condition type `WriteTokenUnavailable`, on both status writers. A pass that cannot tell leaves the condition as it stands: a failed read of a ConfigMap, a repository list that does not parse, and a git integration that does not resolve or that validation refuses.
+- Row 2: `MinterNotInstalled` reads the ConfigMap `github-token-minter-config` and no pod. A minter that runs with a ConfigMap of another name reads as not installed; the chart and the kustomize copy of the minter both use this name. An install whose GitHub host is a GitHub Enterprise Server gets no condition.
+- Row 3, and question 1: `RepositoryWithoutPolicy` names an entry by list and index (`managed_repos[2]`), with its cause, and not as `owner/repo`. This is narrower than the row. The name of the repository waits for the answer to question 1.
+- Row 3 has two causes, because the policy sync gives no policy for both: a repository in another organization than the primary one, and a repository with the name `default`, whose policy key would be the base template `default.yaml`.
+- Question 3: no new watch. The condition follows a change of the minter ConfigMap at the next pass of the operator, and its message says so.
+- Question 7: the border is as row 3 has it. An entry that the sync cannot read stays with `MinterPruningHeld`, and a repository that a size limit keeps out stays with `MinterPolicyOverLimit`.
