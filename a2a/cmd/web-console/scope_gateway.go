@@ -330,6 +330,8 @@ func markUnmonitored(out *scopeResponse, list []unmonitoredCluster, more int64) 
 	for _, c := range list {
 		down[[3]string{c.Project, c.Location, c.Cluster}] = true
 		if c.Project == "" && c.Location == "" {
+			// By name alone: two same-named clusters in different projects
+			// would both read not watched, which errs the safe way.
 			downByName[c.Cluster] = true
 		}
 		var parts []string
