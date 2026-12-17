@@ -9,8 +9,8 @@ one JSON line saying so and why. The job records only when `trigger` is true.
 The checks, in order, each a `reason` when it stops the tick:
 - `switched_off`: EVAL_REPLAY_RERECORD is not `true` (the job's kill switch).
 - `skip_window`: the nightly's checkout (NIGHTLY_HOUR_UTC) is less than
-  SKIP_BEFORE_NIGHTLY_HOURS away, or less than SKIP_AFTER_NIGHTLY_HOURS past:
-  the nightly records the same main then.
+  SKIP_BEFORE_NIGHTLY_HOURS away (or less than SKIP_AFTER_NIGHTLY_HOURS past,
+  zero by default): the nightly records the same main then.
 - `cap_reached`: CAP claims were written in the last CAP_WINDOW_HOURS (below).
 - `no_cases`: the case list names none.
 - `no_record`: no trusted record in the window graded a listed case, so there
@@ -109,12 +109,13 @@ CLAIM_KEY_RE = re.compile(rf"^{CLAIMS_DIR}/({P.BUILD_PATTERN})\.json\Z")
 CAP = 4
 CAP_WINDOW_HOURS = 24.0
 # The nightly's checkout (ci-kube-agents-eval-nightly's cron, 00:00 UTC) and
-# the hours around it a tick never triggers: before, the nightly records the
-# same main in a few hours; after, until its shards have published (their
-# first records land from about 00:20 UTC, most shards graded by about 01:30).
+# the hours before it a tick never triggers, since the nightly records the same
+# main soon after. None after it: fetch_cache keeps a re-record build out of
+# every night (RERECORD_JOB_NAME), so one landing beside the nightly's shards
+# never joins their night.
 NIGHTLY_HOUR_UTC = 0
-SKIP_BEFORE_NIGHTLY_HOURS = 4.0
-SKIP_AFTER_NIGHTLY_HOURS = 2.0
+SKIP_BEFORE_NIGHTLY_HOURS = 2.0
+SKIP_AFTER_NIGHTLY_HOURS = 0.0
 HOURS_PER_DAY = 24
 SECONDS_PER_HOUR = FC.SECONDS_PER_HOUR
 # The evidence rule.

@@ -1121,8 +1121,7 @@ before stage 3 of the rollout (turning replay on):
    as the nightly does. The fetch keeps the job's builds out of every night by its name, so the
    replay lane and presubmit fetches pool each as `uncompared` beside the nightly and never anchor
    on it. It counts only lines of the presubmit that replays, answered by the recording's model. It
-   records at most four times a day and never from four hours before the nightly's checkout to two
-   hours after it, and is turned on only once the pre-record check is enforced on it. The mechanics
+   records at most four times a day and never in the two hours before the nightly's checkout, and is turned on only once the pre-record check is enforced on it. The mechanics
    are in
    [Re-recording after main's prompts move](../../hack/replay-proxy/README.md#re-recording-after-mains-prompts-move).
 

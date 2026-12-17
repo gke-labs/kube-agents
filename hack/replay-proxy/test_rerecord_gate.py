@@ -184,10 +184,10 @@ class GateTest(unittest.TestCase):
                 self.assertEqual((status, summary["trigger"], summary["reason"]), (0, False, G.SWITCHED_OFF))
         self.assertEqual(self.buckets.calls, [])
 
-    def test_the_skip_window_is_four_hours_before_the_nightly_and_two_after(self):
+    def test_the_skip_window_is_two_hours_before_the_nightly_and_none_after(self):
         midnight = NOON - 12 * HOUR
-        for offset, skipped in ((-4 * HOUR - 1, False), (-4 * HOUR, True), (-1, True), (0, True),
-                                (2 * HOUR - 1, True), (2 * HOUR, False), (12 * HOUR, False)):
+        for offset, skipped in ((-2 * HOUR - 1, False), (-2 * HOUR, True), (-1, True), (0, False),
+                                (1, False), (2 * HOUR, False), (12 * HOUR, False)):
             with self.subTest(hours=offset / HOUR):
                 self.assertEqual(G.in_skip_window(midnight + offset), skipped)
 
