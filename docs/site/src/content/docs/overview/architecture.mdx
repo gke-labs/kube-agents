@@ -131,8 +131,9 @@ The gateway holds each chat interface you enable: Google Chat, Slack and Microso
 <Aside type="note">
   Google Chat is fully wired and end-to-end tested. Slack is opt-in via the
   installer's chat menu; see [ChatOps](/kube-agents/concepts/chatops/).
-  Microsoft Teams follows this flow unless `spec.integration.teams.backend` is
-  `hermes`. A message typed in Teams arrives only with
+  Microsoft Teams follows this flow while the A2A gateway serves it; see
+  [ChatOps → Microsoft Teams](/kube-agents/concepts/chatops/#microsoft-teams). A
+  message typed in Teams arrives only with
   `spec.integration.teams.inbound.enabled`; see [Microsoft Teams app
   setup](/kube-agents/install/teams-app/).
 </Aside>

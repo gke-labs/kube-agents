@@ -132,7 +132,7 @@ Only run the real install after I say yes.
 
 5. **Talk to the agent.**
 
-   With Google Chat or Slack enabled, DM the app. Both are opt-in and off by default, so an install that enabled neither talks to the agent through the opt-in [web console](/kube-agents/deploy/web-console/) or over `kubectl exec`. The installer has no Microsoft Teams option: Teams is enabled afterwards on the PlatformAgent (`spec.integration.teams.enabled`), and [Microsoft Teams app setup](/kube-agents/install/teams-app/) has the steps. The installer prints these two commands when you choose "None" at its chat prompt and again when it finishes, with your cluster, region, project and namespace already filled in:
+   With Google Chat or Slack enabled, DM the app. Both are opt-in and off by default, so an install that enabled neither talks to the agent through the opt-in [web console](/kube-agents/deploy/web-console/) or over `kubectl exec`. The installer has no Microsoft Teams option: Teams is enabled afterwards, and [Microsoft Teams app setup](/kube-agents/install/teams-app/) has the steps. The installer prints these two commands when you choose "None" at its chat prompt and again when it finishes, with your cluster, region, project and namespace already filled in:
 
    ```bash
    gcloud container clusters get-credentials <CLUSTER_NAME> --location <REGION> --project <PROJECT_ID> --dns-endpoint
