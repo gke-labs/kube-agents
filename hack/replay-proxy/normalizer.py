@@ -2548,16 +2548,37 @@ def shas_with_related_hex(text: str) -> FrozenSet[str]:
 
 @dataclass(frozen=True)
 class KeyContext:
-    """What besides the request goes into the key: the LiteLLM setup and the normalizer."""
+    """What besides the request goes into the key: the LiteLLM setup and the normalizer.
+
+    The full key holds LiteLLM's whole config checksum and image. The answer
+    key (litellm_key.py) holds instead the hash of the config that can change
+    an answer, the image without its digest, and the redaction component:
+    `none` while the redaction hook is off, else the hash of its whole input.
+    The checksum and image stay on every log line either way.
+    """
 
     litellm_config_checksum: str
     litellm_image: str
     normalizer_version: str = NORMALIZER_VERSION
+    # Set together, for the answer key; all None for the full key.
+    litellm_answer_config: Optional[str] = None
+    litellm_image_tag: Optional[str] = None
+    litellm_redaction: Optional[str] = None
 
     def as_dict(self) -> Dict[str, str]:
+        if self.litellm_answer_config is None:
+            return {
+                "litellm_config_checksum": self.litellm_config_checksum,
+                "litellm_image": self.litellm_image,
+                "normalizer_version": self.normalizer_version,
+            }
+        if self.litellm_image_tag is None or self.litellm_redaction is None:
+            # Never a key without the image or the redaction component.
+            raise ValueError("an answer key needs its image tag and its redaction component")
         return {
-            "litellm_config_checksum": self.litellm_config_checksum,
-            "litellm_image": self.litellm_image,
+            "litellm_answer_config": self.litellm_answer_config,
+            "litellm_image_tag": self.litellm_image_tag,
+            "litellm_redaction": self.litellm_redaction,
             "normalizer_version": self.normalizer_version,
         }
 

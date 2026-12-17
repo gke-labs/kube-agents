@@ -1,9 +1,11 @@
 # Telemetry and Log Shipping for Profile Pods
 
-> **STATUS: draft for a decision.** Five parts here ship: the adapter's per-tool line, with the
+> **STATUS: draft for a decision.** Six parts here ship: the adapter's per-tool line, with the
 > task keys and its label ("The activity of a task"), the task keys in the log lines of the
 > adapter, the dispatcher and the gateway ("The task keys"), the log read rule of "Who can read
-> these lines", the dispatcher's task counter ("The dispatcher's metrics port"), and the task spans of the gateway and the dispatcher ("Task spans"). This is the telemetry design for the epic
+> these lines", the dispatcher's task counter ("The dispatcher's metrics port"), the task spans of the gateway and the dispatcher ("Task spans"), and the broker's
+> audit record with the task keys on each broker route that the profile role reaches (the row
+> "Credentialed calls"). This is the telemetry design for the epic
 > [#6526](https://github.com/gke-labs/kube-agents/issues/6526), for its group
 > [#6674](https://github.com/gke-labs/kube-agents/issues/6674). Each network rule, port and record
 > below needs the decision of the security approver before any code, and the approver confirms
@@ -18,7 +20,9 @@ has one row for each signal, says what profile work has today, and proposes the 
 ## What was checked
 
 Checked in the code on `main` at `be60d590d`, by the author and by a second read in a clean
-context: each statement about today's code in this document. Not checked: a running install,
+context: each statement about today's code in this document. The row "Credentialed calls" of
+"What profile work ships today" was checked again, in the code of the change that writes the
+broker's record on those routes. Not checked: a running install,
 apart from the reads of "The open fact"; the code of the `hermes_otel` plugin, which is not in
 this repository; the collector that GKE manages; whether the harness can write to the stderr of
 its container. The rows "Log lines of the worker" and "Log lines of other parts", and what "The
@@ -50,7 +54,7 @@ or a trace.
 | The join key              | Each envelope has a `correlationId`, which the gateway makes once and each hop copies. [`spec-a2a-payloads.md`](spec-a2a-payloads.md) calls it authoritative. The envelope's `traceparent` carries W3C trace context: the gateway sets it on a profile task's submission ("Task spans").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Traces                    | None from the pod (no worker imports the span package); the gateway and the dispatcher export task spans ("Task spans"), and the Claude harness runs with its own telemetry off. The inference gateway has metrics for each model call, and spans only where `litellm.otel` is on (off by default in the chart).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | Metrics                   | None on the pod. The dispatcher's task counter is on its metrics port ("The dispatcher's metrics port"). The schedule controller counts runs and skips for each schedule. The gateway's task counter counts a delegation chain one time, under its root, so a delegated profile task has no count of its own.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Credentialed calls        | The profile role reaches five broker routes. The exec route and the Cloud API relay write an audit record: the tool, a label for the subcommand, the result status and the caller, never the arguments. The version-control route writes a metric and no record. The MCP relay writes two plain lines. The audit-report store writes one plain line. The feedback route also writes this record, but the profile role does not reach that one. The task id and the `jti` of the credential are inside the text of `principal`; the profile shows only through the ServiceAccount name.                                                                                                                                                                                                                                                                                                                                                      |
+| Credentialed calls        | The profile role reaches six broker routes: the exec route, the version-control route, the MCP relay, the audit-report store, the schedule tool's route and the Cloud API relay. Each writes an audit record: the tool, a subcommand label, the status and the caller, never the arguments. On each of the six, the record has keys for the task id, the `jti`, the profile and the tier, and the trigger's name and origin for a task with a trigger. A claims-only credential or no credential gives no such keys. The version-control route also writes a metric, and a line for each task write that succeeds. The feedback route also writes the record; the profile role does not reach it.                                                                                                                                                                                                                                           |
 
 ## What a profile pod can forge
 
@@ -136,6 +140,9 @@ closed or small set of values: profile, tier, kind, the end and the trigger's or
 today, `builtin`, or none). The broker takes each key from the verified task credential, never
 from a value that the pod sends.
 
+The names of the keys in the broker's record are `task` (the task id), `jti` (the id of the task
+credential), `profile`, `tier`, `trigger` (the trigger's name) and `triggerOrigin`.
+
 The task credential carries the task, the profile, the tier and the trigger today, not the
 `correlationId`. So the broker record carries the task id and the `jti`, and a reader joins
 through the mint line of the dispatcher, which has the `jti`. A `correlationId` claim is a change
@@ -150,17 +157,27 @@ line, and `post` is the id of a rated post of the agent, which is no task.
 Not each line carries the `correlationId`. The places in the code that write `task` and no
 `correlationId` are a closed list, by part and by reason. The counts are of `main` at `adbfd8cfc`:
 
-- The adapter, 6 lines and the lines of 2 functions. One line is a confirm that the worker does
+- The adapter, 6 lines and the lines of 4 functions. One line is a confirm that the worker does
   not wait for; it is on the pod's logger, with the id of the confirm. 4 lines of a session pod's
   loop name the task that ended, and the loop has the pod's logger. One line is the failed run of
-  a pod in `main`, which has the pod's logger and the id that the pod started with. The 2
-  functions write on a logger with the task id and no key of an envelope: `loop`, for an offer
-  that the worker declines, and `Run`, for a one-task pod and the first task of a session pod,
-  before the fetch of the envelope.
-- The dispatcher, 11 lines outside a submission, where it has a subject, a payload or a lease key
-  and no envelope: an accept that no live offer waits on, a renewal for a task that is not
-  confirmed to this pod, 4 lines of the lease sweep, and the 5 lines of a renewal for a task that
-  this process does not hold. Each carries the task id, the profile and the tier.
+  a pod in `main`, which has the pod's logger and the id that the pod started with. The 4
+  functions make a logger with the task id and no key of an envelope: `loop`, for an offer that
+  the worker declines; `Run`, for a one-task pod and the first task of a session pod, before the
+  fetch of the envelope; `subjectLog`, for a message that the task watcher of a session pod
+  skips, with the id of the task that the subject names (the line of a submission for another
+  session adds the keys of its envelope); and `startLogger`, for a pod that starts with a task:
+  the lines that `main` writes before `Run`. The count of this part is of `main` at `581568654`
+  and the change that added `subjectLog` and `startLogger`.
+- The dispatcher, 13 lines outside a submission, where it has a subject, a payload, a lease key
+  or a holding, and no envelope: an accept that no live offer waits on, a renewal for a task that
+  is not confirmed to this pod, 4 lines of the lease sweep, the 5 lines of a renewal for a task
+  that this process does not hold, and the 2 lines of a read of the stop stream for a task that
+  this process holds. Each carries the task id, the profile and the tier. The 2 lines of the stop
+  read also carry the `correlationId` that the holding keeps; a new holding has none for the
+  moment between its reservation and the write of its id, and a read in that moment gives lines
+  with none. That read is one for a profile and a task id, and its lines carry the tier of one
+  holding of that id. The count of this part is of `main` at `581568654` and the change that
+  added the 2 lines of the stop read.
 - The gateway, 28 lines. On 5 lines the read or the lookup of the conversation's record failed, or
   the record is retired. 3 lines of the relay hold one inbound event and no record; the
   correlation id of an inbound envelope is the sender's word and is never logged as the task's.
@@ -175,6 +192,18 @@ Not each line carries the `correlationId`. The places in the code that write `ta
 
 The source test of each part (`taskkeys_test.go` in `a2a/worker-adapter`, `a2a/dispatch` and
 `a2a/gateway`) holds these lines as closed lists, and it is the home of the single lines.
+
+A line of the adapter for a dispatch message that it cannot decode or refuses as malformed, and a
+line of the dispatcher for a delivery off a non-submission subject, or for an accept, a renewal or
+a stop record that it cannot parse, is not for a task and has no `task`. The adapter's model
+gateway proxy lives as
+long as the pod. It writes the lines of a model call (the call, a call that failed, an answer
+that sent nothing for too long, and the line of its HTTP library for a read of the answer that
+failed) on the logger of the task that runs when the call starts, in each kind of pod: a pod of
+one task, a session pod with reuse, a warm pod and a profile worker. So these lines carry `task`
+and the `correlationId`, also when the call ends after its task. A model call that starts while
+no task runs is not for a task and has no `task`. The proxy's stop line and the lines of its HTTP
+server, which holds no call of a task, are lines of the pod and have no `task`.
 
 The write-permit design ([`unattended-write-permit.md`](unattended-write-permit.md)) has a row for
 the broker's line of an admitted unattended write. That line and the record of this document must
@@ -287,12 +316,19 @@ worker exports a span.
 
 - The gateway's span, `a2a.gateway.submit`, is its publish of a profile task's submission. It writes
   its W3C trace context into the envelope's `traceparent`.
-- The dispatcher's span, `a2a.dispatch.delivery`, is the first delivery of that submission, from the
-  take to the offer, the hold, or a queued or refused answer. It continues the gateway's trace. A
-  queued submission comes back every retry delay; a later delivery records a span only when it ends
-  the task. Any end the dispatcher writes before a worker holds the task is on a delivery span.
+- The dispatcher's span, `a2a.dispatch.delivery`, is the first delivery of that submission. It
+  continues the gateway's trace and ends when that delivery's handling returns: at a queued or
+  refused answer, or, when it hands the task off or adopts it, once the task settles or the
+  dispatcher stops. A queued submission comes back every retry delay; a later delivery records a span
+  only when it ends the task. Any end the dispatcher writes before a worker holds the task is on a
+  delivery span.
 - The dispatcher's span `a2a.dispatch.task` is a held task's run, from its worker's confirm (or
-  first renewal) to its end, under the delivery that handed it off.
+  first renewal) to its end, recorded when it settles. Its parent is the span of the delivery that
+  handed the task off or adopted it, when that delivery recorded one: the first delivery's span. A
+  later delivery records no span when it hands off or adopts, so the task span is then under the
+  gateway's `a2a.gateway.submit` span, or, when the envelope has no `traceparent` (for example, one
+  from an older gateway), a root trace of its own. The `task` key joins such a span to the task's
+  others.
 
 Each span carries task keys of "The task keys" under one name each: `task` (the task id), `profile`
 and `tier`, beside the submission kind (`kind`); a span that ends a task also carries its end (`end`,
@@ -301,8 +337,9 @@ submit span and the dispatcher's task span for a task whose grant binds a trigge
 run binds none and carries neither, and a delivery span never does, since admission reads the
 trigger after it starts. The task span also carries `jti`, the id of the credential-proxy credential
 its worker was confirmed with, when the worker got one. A task adopted after a dispatcher restart
-has a task span with neither `jti` nor trigger. No span carries the `correlationId`: the task
-credential has none.
+has a task span with neither `jti` nor trigger. No span carries the `correlationId`, though the
+gateway and the dispatcher hold it: the broker's record, built from the task credential, has none,
+so the task id is what joins a span to it.
 
 The egress rule is a rule of the gateway's egress policy, `<name>-a2a-gateway-egress`: TCP 4318 to
 the pods of the collector's namespace, the namespace the operator reads from the endpoint's host
@@ -357,11 +394,13 @@ no profile worker pod ran there in the two days of the read.
 For the security approver:
 
 bnaylor decided questions 1, 2, 3 and 6 on 2026-12-09
-([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123))
-and questions 4 and 7 on 2026-12-11
-([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)).
-Each of the six states its result. Questions 5 and 8 are open, and each has our recommendation
-after it. Two more points were open for the decider in the text. bnaylor decided both on 2026-11-26
+([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)),
+questions 4 and 7 on 2026-12-11
+([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104))
+and questions 5 and 8 on 2026-12-16
+([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
+Each of the eight states its result. Two more points were open for the decider in the text.
+bnaylor decided both on 2026-11-26
 ([#7308](https://github.com/gke-labs/kube-agents/issues/7308)): one line for a tool call ("The
 activity of a task"), and the scope of log reads ("Who can read these lines").
 
@@ -384,18 +423,35 @@ activity of a task"), and the scope of log reads ("Who can read these lines").
    is the same question. The other choices are no trail outside the bus, or an exporter on the bus
    (option C).
 5. Does the Admin Console show profile work in this group? Recommendation: no; later, from the
-   broker's record.
+   broker's record. The answer of bnaylor: "Part B: yes to B."
+   ([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
+   Part B of [the question list](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464)
+   had this recommendation for this question: no. We build no Admin Console view of profile work in
+   this group.
 6. The scrape is a scrape of the dispatcher, which gets a metrics port; a profile pod gets no
    scrape target. The split of "finished" into completed and failed is by a state field on the
    last renewal. The row "Metrics" of the proposal has the rules of the split.
 7. The keys of "The task keys" are the right set, and the trigger's name can be a key of a log
    line. The task credential gets no `correlationId` claim now: the `jti` joins.
 8. Is the retention of the log bucket sufficient for a line of profile work, with no rule of our
-   own? Recommendation: yes.
+   own? Recommendation: yes. The answer of bnaylor: "Part B: yes to B."
+   ([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
+   Part B of [the question list](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464)
+   had this recommendation for this question: yes. The retention of the log bucket stays the one
+   rule for these lines.
 
 ## Done when
 
 The security approver confirms this list in this document.
+
+Confirmed by bnaylor on 2026-12-16
+([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)):
+"Part A: yes to all". Part A of
+[the question list](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464) asked
+if the approver confirms the eight lines other than the second, as they are on `main`. The eight
+lines have the words that they had at the time of the question. The one condition of that answer
+is on a row of the hooks design ([`profile-worker-hooks.md`](profile-worker-hooks.md)). The second
+line has its wording by the answer of 2026-12-15, below the list.
 
 For #6674:
 
@@ -421,6 +477,17 @@ Decided by bnaylor on 2026-12-15, on the wording of the second line
 ([the answer of 2026-12-15](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7742652468)):
 "R1, P2, R4, R7, R3: yes." Row R3 of the question asked if this wording of the line is right. "The
 task keys" has the list that the line names.
+
+Decided by bnaylor on 2026-12-16, on the reading of the third line
+([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)):
+"Part A: yes to all". The one condition of that answer is on a row of the hooks design. Part A of
+[the question list](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464)
+said that the broker refuses some requests before a route, and asked if such a request is outside
+the third line when it has no verified credential. The answer is yes: a request that the broker
+refuses before a route, and that has no verified credential, is outside the third line. The
+question gave this reason: the broker takes each key of the record from the verified task
+credential ("The task keys"), so such a request has no key for a record. The question did not ask
+about a request that the broker refuses before a route with a verified credential.
 
 What these lines need from other work: the broker lines and the log-read line change
 `credential_proxy.py`. The per-tool line

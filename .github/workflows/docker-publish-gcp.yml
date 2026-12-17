@@ -57,9 +57,10 @@ jobs:
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
       # Every build goes through .github/scripts/cloud_build_submit.sh, which runs
-      # `gcloud builds submit` and submits once more when BuildKit died on
-      # "flightcontrol: exceeded retry timeout" (#3911) or a registry rate limit
-      # (#7033, #7666). Any other failure still fails the step.
+      # `gcloud builds submit` and submits it again when BuildKit died on
+      # "flightcontrol: exceeded retry timeout" (#3911), up to three times with
+      # a growing pause, or once after a pause on a registry rate limit (#7033,
+      # #7666). Any other failure still fails the step.
       - name: Build and Push Platform Agent (GCP Cloud Build)
         id: gcp-platform
         run: |

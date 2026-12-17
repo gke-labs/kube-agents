@@ -326,6 +326,13 @@ readonly EVAL_AGENT_GEMINI_KEY_SECRET="${EVAL_AGENT_GEMINI_KEY_SECRET:-kube-agen
 readonly MODEL_PROVIDER_GEMINI="gemini"
 readonly MODEL_PROVIDER_OPENAI_COMPATIBLE="openai_compatible"
 readonly MAX_TCP_PORT=65535
+# EVAL_MAX_TOKENS: the output budget the gateway asks the model for on each
+# request that names none, the chart's litellm.maxTokens. The model rotation's job reads it
+# from a rotation.endpoints line (max_tokens=<n>, 1 to 9999999) and checks
+# that this script names the variable before it leases a project. A positive
+# integer of at most this many digits, without leading zeros.
+readonly EVAL_MAX_TOKENS_MAX_DIGITS=7
+readonly EVAL_MAX_TOKENS_FORM="^[1-9][0-9]{0,$((EVAL_MAX_TOKENS_MAX_DIGITS - 1))}\$"
 # Both reach `helm --set` and the chart's schema, which refuses anything but a
 # boolean and a positive integer only at step 5c, after the image build. This
 # check is stricter than Helm: lowercase true/false, at most three digits.
@@ -919,8 +926,9 @@ readonly BUILD_ID_RE='^[0-9a-fA-F-]+$'
 # BUILD_FLIGHTCONTROL_BACKOFF_SECONDS, so the builder has time to recover. A
 # flake dies partway into the build, so three of them add about two builds'
 # time and six minutes of waiting to the smoke.
-# .github/scripts/cloud_build_submit.sh does the flightcontrol half for main's
-# publish, with its own bare-phrase match and one resubmit, and says why.
+# .github/scripts/cloud_build_submit.sh does the same for main's publish: the
+# same pattern, three resubmits and backoff, with the 429's one resubmit kept
+# on a budget of its own.
 readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
 readonly BUILD_FLIGHTCONTROL_PATTERN="ERROR:.*${BUILD_FLIGHTCONTROL_ERROR}"
 readonly BUILD_FLIGHTCONTROL_MAX_RESUBMITS=3
@@ -986,11 +994,19 @@ source "${SCRIPT_DIR}/web-console-probe.sh"
 # ci-env.sh), checked before anything is built, the way the session-affinity
 # settings are above.
 resolve_replay_shadow || exit 1
+# Under EVAL_REPLAY_RERECORD=true, the checkout must be on main's history
+# before anything is built from it (check_replay_rerecord_checkout in ci-env.sh).
+check_replay_rerecord_checkout . || exit 1
 # The failure dump first, because it reads the exit status; then the lease
 # heartbeat started below is stopped (a no-op until it starts).
 DEPLOY_HEARTBEAT_PID=""
 stop_deploy_heartbeat() { kill "${DEPLOY_HEARTBEAT_PID:-}" 2>/dev/null || true; }
 deploy_exit() {
+  local exit_code=$?
+  set +e
+  # A failed deploy runs no eval to wait for the background fetch.
+  [ "${exit_code}" -eq 0 ] || stop_replay_presubmit_fetch
+  (exit "${exit_code}")
   dump_prow_artifacts_on_failure
   stop_deploy_heartbeat
   # The web console gate's tunnel (6a), if a failure left one open.
@@ -1099,6 +1115,12 @@ stage_replay_proxy_base . || exit 1
 # shadow (resolve_replay_presubmit_cases in ci-env.sh), after the stage above
 # has the base in the checkout. Off, it sets nothing.
 resolve_replay_presubmit_cases . || exit 1
+# With cases listed, the replay cache's fetch starts now, in the background,
+# with PULL_BASE_SHA's fetch_cache.py, so it overlaps the build and the
+# install; the eval waits for it before its first case, and this shell's
+# parent, the job's, is the one whose end stops it (start_replay_presubmit_fetch
+# in ci-env.sh). Never fails the deploy.
+start_replay_presubmit_fetch . "${PPID}"
 if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
   replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}" || exit 1
   echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
@@ -1318,6 +1340,19 @@ case "${EVAL_REASONING_EFFORT}" in
 esac
 echo "Agent model for this install: ${MODEL_PROVIDER}/${MODEL_DEFAULT_NAME}, reasoning effort: ${EVAL_REASONING_EFFORT:-model default}"
 # --- reasoning effort: end
+# --- max tokens: begin
+# Checked here, before the image build, like the effort above; unset or empty leaves
+# the chart's default (no budget). The FATAL line does not quote the value.
+MAX_TOKENS_HELM_ARGS=()
+if [ -n "${EVAL_MAX_TOKENS:-}" ]; then
+  if [[ ! "${EVAL_MAX_TOKENS}" =~ ${EVAL_MAX_TOKENS_FORM} ]]; then
+    echo "FATAL: EVAL_MAX_TOKENS must be a positive integer of at most ${EVAL_MAX_TOKENS_MAX_DIGITS} digits, without leading zeros." >&2
+    exit 1
+  fi
+  MAX_TOKENS_HELM_ARGS=(--set "litellm.maxTokens=${EVAL_MAX_TOKENS}")
+fi
+echo "Agent output budget: ${EVAL_MAX_TOKENS:-chart default}"
+# --- max tokens: end
 # --- openai_compatible endpoint: begin
 OPENAI_COMPATIBLE_HELM_ARGS=()
 if [ "${MODEL_PROVIDER}" = "${MODEL_PROVIDER_OPENAI_COMPATIBLE}" ]; then
@@ -2900,6 +2935,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "litellm.modelProvider=${MODEL_PROVIDER}" \
     --set-string "litellm.modelDefaultName=${MODEL_DEFAULT_NAME}" \
     --set-string "litellm.reasoningEffort=${EVAL_REASONING_EFFORT:-}" \
+    ${MAX_TOKENS_HELM_ARGS[@]+"${MAX_TOKENS_HELM_ARGS[@]}"} \
     ${OPENAI_COMPATIBLE_HELM_ARGS[@]+"${OPENAI_COMPATIBLE_HELM_ARGS[@]}"} \
     --set "litellm.fallback.numRetries=${EVAL_LITELLM_NUM_RETRIES}" \
     --set "litellm.fallback.retryAfterSeconds=${EVAL_LITELLM_RETRY_AFTER_SECONDS}" \
@@ -3866,7 +3902,11 @@ API_KEY="$(kubectl get secret platform-agent-secrets -n "${NAMESPACE}" -o jsonpa
 # so every attempt gets a fresh tunnel, and only the response decides health.
 PF_PID=""
 cleanup_pf_and_dump() {
-  kill "${PF_PID:-}" 2>/dev/null || true
+  local exit_code=$?
+  set +e
+  kill "${PF_PID:-}" 2>/dev/null
+  [ "${exit_code}" -eq 0 ] || stop_replay_presubmit_fetch
+  (exit "${exit_code}")
   dump_prow_artifacts_on_failure
   stop_deploy_heartbeat
 }

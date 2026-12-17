@@ -48,7 +48,7 @@
 # for another case's audit.
 #
 # The default network, as prebuilt/networking-pod-cidr-slash24-exhaustion:
-# the lane's runner holds no Compute network role.
+# the stack needs no network of its own and predates the runners' network planter role.
 #
 # The node service account holds no project role, and a fixture edits no
 # project IAM (bench/README.md, Validated Capabilities fixture rules 2 and

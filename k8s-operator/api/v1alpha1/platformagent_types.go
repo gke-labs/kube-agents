@@ -135,7 +135,8 @@ type ProjectPlannerSpec struct {
 // write, and the admission policy freezes it except spec.suspend, so this is
 // the one supported way to change a built-in without a release. It also
 // names the chat channel a built-in AgentSchedule's reports post to
-// (destinations).
+// (destinations), and the write families a built-in AgentSchedule's
+// unattended runs ask for (unattendedWrites).
 type PlatformAgentSchedulesSpec struct {
 	// SuspendAll suspends every built-in schedule that no entry in
 	// overrides names: the built-in AgentSchedules, and the scheduled jobs
@@ -194,6 +195,133 @@ type PlatformAgentSchedulesSpec struct {
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	Destinations []AgentScheduleDestination `json:"destinations,omitempty"`
+
+	// UnattendedWrites opts a built-in AgentSchedule into write families for
+	// its unattended runs, keyed on the schedule's rendered name. It is
+	// independent of overrides and destinations: an entry neither suspends
+	// nor resumes a schedule, and a name may be in each list. An entry gives
+	// no permit in this release: the operator cuts each entry to the
+	// families its built-in takes, and no built-in takes one yet, so it
+	// copies nothing to a schedule's spec.writes. An entry that names no
+	// built-in, a job id in the Platform Agent's cron roster or a canary, or
+	// a family its built-in does not take, is reported on the
+	// PlatformAgent's BuiltinSchedules condition. The operator uses an entry
+	// only when it saw the entry arrive while the admission policy that holds
+	// setBy (kube-agents-unattended-writes) and its binding were in the
+	// cluster with the spec that the operator ships. It keeps a record of
+	// each entry in status.unattendedWrites. An entry whose mark there is
+	// unchecked is named on the BuiltinSchedules condition, and stays unused
+	// until it is removed and set again.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	UnattendedWrites []AgentScheduleUnattendedWrite `json:"unattendedWrites,omitempty"`
+}
+
+// AgentScheduleWriteFamily is a family of writes an unattended run may ask
+// for.
+// +kubebuilder:validation:Enum=proposal
+type AgentScheduleWriteFamily string
+
+// AgentScheduleWriteFamilyProposal is the proposal family: the writes that
+// publish a change for a person to review.
+const AgentScheduleWriteFamilyProposal AgentScheduleWriteFamily = "proposal"
+
+// AgentScheduleUnattendedWrite opts one built-in AgentSchedule into write
+// families for its unattended runs.
+type AgentScheduleUnattendedWrite struct {
+	// Name is the built-in AgentSchedule's rendered name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+	// Families are the write families the schedule's unattended runs ask
+	// for. Empty opts into nothing.
+	// +kubebuilder:validation:MaxItems=4
+	// +listType=set
+	// +optional
+	Families []AgentScheduleWriteFamily `json:"families,omitempty"`
+	// SetBy is the account that sets this entry: the user name the API
+	// server authenticates for the write. The admission policy
+	// kube-agents-unattended-writes refuses a write that adds or changes an
+	// entry whose setBy is not the requester's user name, so write the
+	// account that applies the change (with Helm, the account that runs
+	// Helm). The account is checked only for a write that comes while that
+	// policy is in the cluster.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	SetBy string `json:"setBy"`
+}
+
+// UnattendedWriteMark says whether the operator uses an entry of
+// spec.schedules.unattendedWrites.
+// +kubebuilder:validation:Enum=checked;unchecked
+type UnattendedWriteMark string
+
+const (
+	// UnattendedWriteMarkChecked: the operator saw the entry arrive while the
+	// admission policy kube-agents-unattended-writes and its binding were in
+	// force. The operator uses the entry.
+	UnattendedWriteMarkChecked UnattendedWriteMark = "checked"
+	// UnattendedWriteMarkUnchecked: the operator did not see the entry arrive
+	// while the policy and its binding were in force. The operator does not
+	// use the entry. The mark stays until the entry is removed.
+	UnattendedWriteMarkUnchecked UnattendedWriteMark = "unchecked"
+)
+
+// UnattendedWritesStatus is the operator's record of
+// spec.schedules.unattendedWrites. Only the operator writes it.
+type UnattendedWritesStatus struct {
+	// Policy is the version of the ValidatingAdmissionPolicy
+	// kube-agents-unattended-writes that the operator read at the pass that
+	// wrote this record. It is empty when the policy or its binding was not
+	// in force at that pass, and when the list had more entries than this
+	// record holds.
+	// +optional
+	Policy *UnattendedWritesObjectVersion `json:"policy,omitempty"`
+	// Binding is the version of the ValidatingAdmissionPolicyBinding
+	// kube-agents-unattended-writes, as policy is for the policy.
+	// +optional
+	Binding *UnattendedWritesObjectVersion `json:"binding,omitempty"`
+	// Settled is true when the operator read the policy and its binding in
+	// the versions of this record for at least one minute. The operator gives
+	// the mark checked to a new entry only when the stored record is settled.
+	// +optional
+	Settled bool `json:"settled,omitempty"`
+	// Entries has one item for each entry of spec.schedules.unattendedWrites
+	// at that pass, also for an entry that the operator does not use. It
+	// holds at most the first 64 entries of the list.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	Entries []UnattendedWriteEntryStatus `json:"entries,omitempty"`
+}
+
+// UnattendedWritesObjectVersion names one version of an object: two reads
+// with the same uid and the same generation read the same spec.
+type UnattendedWritesObjectVersion struct {
+	// UID is the object's metadata.uid.
+	// +kubebuilder:validation:MaxLength=128
+	UID string `json:"uid"`
+	// Generation is the object's metadata.generation.
+	Generation int64 `json:"generation"`
+}
+
+// UnattendedWriteEntryStatus is the operator's record of one entry of
+// spec.schedules.unattendedWrites.
+type UnattendedWriteEntryStatus struct {
+	// Digest is the SHA-256 of the whole entry, in hex, with its families as
+	// a set. An entry whose name, setBy or set of families changes has
+	// another digest, and is a new entry for the record.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Digest string `json:"digest"`
+	// Mark is checked for an entry that the operator saw arrive while the
+	// policy and its binding were in force, and unchecked for each other
+	// entry. The operator uses only a checked entry. To use an unchecked
+	// entry, remove it, wait until the BuiltinSchedules condition does not
+	// name it and settled is true, and set it again.
+	Mark UnattendedWriteMark `json:"mark"`
 }
 
 // AgentScheduleDestination is the chat channel one built-in AgentSchedule's

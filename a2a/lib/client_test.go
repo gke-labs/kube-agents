@@ -13,6 +13,7 @@ import (
 // WithNATSOptions option reaches both: RetryOnFailedConnect on a rebuild
 // would skip its backoff and let Reconnect report a failed dial as done.
 func TestFirstDialOptionsApplyToTheFirstDialOnly(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	var every, first atomic.Int32
 	count := func(n *atomic.Int32) nats.Option {
