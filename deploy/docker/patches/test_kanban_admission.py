@@ -585,7 +585,7 @@ class SampleTest(unittest.TestCase):
 
 class PressureTest(unittest.TestCase):
     def setUp(self):
-        admission._last_admission = None
+        admission._last_decision = None
 
     def level(self, used_mib, *, budget_mib=2048, engine=None, **fields):
         res = result()
@@ -1544,14 +1544,14 @@ ALL, ONE, NONE = admission.ADMIT_ALL, admission.ADMIT_ONE, admission.ADMIT_NONE
 SLOTS = 6
 
 
-def tick(used_mib, *, budget_mib, slots=SLOTS, engine=None):
+def tick(used_mib, *, budget_mib, now=0, slots=SLOTS, engine=None):
     """One tick through the two patched calls, in the order upstream's
     ``_tick_spawn_budget`` makes them: the most the loops may spawn, and the
-    tick's record."""
+    tick's record. ``now`` is the tick's monotonic time in seconds."""
     res = result()
     level = admission.pressure_level_for_tick(
         res, settings=settings(memory_budget_mib=budget_mib),
-        sample_fn=lambda budget: sample(budget, used_mib), engine=engine or FakeEngine(),
+        sample_fn=lambda budget: sample(budget, used_mib), engine=engine or FakeEngine(), now=now,
     )
     if level == "critical":
         return 0, getattr(res, admission.RESULT_ATTR)
@@ -1567,11 +1567,16 @@ class HysteresisTest(unittest.TestCase):
     """
 
     def setUp(self):
-        admission._last_admission = None
+        admission._last_decision = None
 
     def decide(self, previous, free_mib, budget_mib=4096):
+        """``(reading, decided)`` for the first tick of a hold."""
+        return self.decide_held(previous, None, 0, free_mib, budget_mib)[:2]
+
+    @staticmethod
+    def decide_held(previous, held_since, now, free_mib, budget_mib=4096):
         return admission.admission_with_hysteresis(
-            previous, available_kib=max(0, free_mib) * MIB, total_kib=budget_mib * MIB,
+            previous, held_since, now=now, available_kib=max(0, free_mib) * MIB, total_kib=budget_mib * MIB,
             headroom_mib=free_mib, classify=upstream_classify,
         )
 
@@ -1620,6 +1625,35 @@ class HysteresisTest(unittest.TestCase):
                 self.assertGreaterEqual(decided, reading, (previous, free))
                 self.assertLessEqual(decided, banded, (previous, free))
 
+    def test_a_hold_lasts_six_dispatch_intervals_at_most(self):
+        self.assertEqual(admission.HYSTERESIS_HOLD_SECONDS, 30)
+        self.assertEqual(self.decide_held(NONE, None, 100, 600), (ONE, NONE, 100))
+        self.assertEqual(self.decide_held(NONE, 100, 129.9, 600), (ONE, NONE, 100))
+        self.assertEqual(self.decide_held(NONE, 100, 130, 600), (ONE, ONE, None))
+
+    def test_a_hold_keeps_its_start_while_the_decision_moves_under_the_reading(self):
+        # 800 MiB free reads ok, and the band leaves 544 MiB: one worker, still less than the reading.
+        self.assertEqual(self.decide_held(NONE, 100, 110, 800), (ALL, ONE, 100))
+        self.assertEqual(self.decide_held(ONE, 100, 130, 800), (ALL, ALL, None))
+
+    def test_a_reading_the_band_clears_or_one_that_admits_no_more_ends_the_hold(self):
+        self.assertEqual(self.decide_held(NONE, 100, 110, 900), (ALL, ALL, None))
+        self.assertEqual(self.decide_held(NONE, 100, 110, 500), (NONE, NONE, None))
+        self.assertEqual(self.decide_held(NONE, None, 115, 600), (ONE, NONE, 115))
+
+    def test_a_working_set_that_stays_inside_the_band_spawns_again_once_the_hold_ends(self):
+        # Coordinators that wait on their children hold 3,536 MiB of the 4,096 MiB budget:
+        # 560 MiB free reads elevated with one reserve of headroom, and the band leaves 304 MiB.
+        self.assertEqual(tick(3536, budget_mib=4096, now=0)[0], 1)  # the first child
+        self.assertEqual(tick(3966, budget_mib=4096, now=5)[0], 0)  # it runs
+        held = [tick(3536, budget_mib=4096, now=now) for now in range(10, 40, 5)]  # it exits
+        self.assertEqual([spawns for spawns, _ in held], [0] * 6)
+        self.assertEqual([record["held_seconds"] for _, record in held], [0, 5, 10, 15, 20, 25])
+        spawns, record = tick(3536, budget_mib=4096, now=40)
+        self.assertEqual(
+            (spawns, record["admission"], record["held"], record["held_seconds"]), (1, ONE, False, None),
+        )
+
     def test_after_a_refusal_a_reading_inside_the_band_spawns_nothing(self):
         spawns, record = tick(3796, budget_mib=4096)  # 300 MiB free: elevated, under one reserve
         self.assertEqual((spawns, record["admission"], record["held"]), (0, NONE, False))
@@ -1647,8 +1681,8 @@ class HysteresisTest(unittest.TestCase):
                 res, settings=settings(memory_budget_mib=4096), sample_fn=lambda budget: None, engine=FakeEngine(),
             )
         self.assertEqual(getattr(res, admission.RESULT_ATTR)["admission"], NONE)
-        spawns, record = tick(3396, budget_mib=4096)
-        self.assertEqual((spawns, record["held"]), (0, True))
+        ticks = [tick(3396, budget_mib=4096, now=now) for now in range(0, 35, 5)]
+        self.assertEqual([(spawns, record["held"]) for spawns, record in ticks], [(0, True)] * 6 + [(1, False)])
 
     def test_a_tick_on_upstreams_reading_clears_the_hold(self):
         tick(3796, budget_mib=4096)
@@ -1661,13 +1695,15 @@ class HysteresisTest(unittest.TestCase):
         self.assertEqual((spawns, record["level"], record["held"]), (1, "ok", False))
 
     def test_a_held_tick_says_so_in_both_log_lines(self):
-        tick(3796, budget_mib=4096)
+        tick(3796, budget_mib=4096, now=0)
+        tick(3396, budget_mib=4096, now=5)
         with self.assertLogs(admission.logger, level="WARNING") as logs:
-            tick(3396, budget_mib=4096)
+            tick(3396, budget_mib=4096, now=15)
         self.assertTrue(any(
             "memory pressure is elevated: 3,396 MiB used of the 4,096 MiB budget (cgroup-v1); the 256 MiB "
             "hysteresis band admits no worker where the reading alone admits up to the headroom cap, after "
-            "a tick that admitted no worker" in line for line in logs.output), logs.output)
+            "a tick that admitted no worker (held 10 s of at most 30 s)" in line for line in logs.output),
+            logs.output)
         self.assertTrue(any(
             "headroom of 700 MiB bounds this tick to 0 new worker(s) (slot budget 1); the 256 MiB "
             "hysteresis band holds it after a tick that admitted no worker" in line for line in logs.output),
@@ -1679,25 +1715,30 @@ class HysteresisSimulationTest(unittest.TestCase):
 
     Each run starts the working set near one of its budget's lines (one worker
     reserve of headroom, upstream's elevated line or its critical line) and
-    moves it each tick by noise smaller than the band, now and then by one idle
-    worker's step up or down. Against an oracle that reads each sample with no
-    history, every tick admits no more than its reading, decides at once when
-    its reading admits less than the last decision, admits at least what its
-    reading less the band admits, and spawns what its decision allows. Between
-    steps no decision is reversed on the next tick. The same curves with the
-    band at zero, the dispatcher before hysteresis, do reverse, so the last
-    check can see a flap.
+    moves it each tick, one dispatch interval apart, by noise smaller than the
+    band, now and then by one idle worker's step up or down. Against an oracle
+    that reads each sample with no history, every tick admits no more than its
+    reading, decides at once when its reading admits less than the last
+    decision, admits at least what its reading less the band admits unless a
+    hold has run its full time, holds no longer than that, and spawns what its
+    decision allows. Between steps a decision is reversed on the next tick only
+    after a hold ran its full time. The same curves with the band at zero, the
+    dispatcher before hysteresis, reverse on many more ticks, so the last check
+    can see a flap.
     """
 
     SEED = 4760
     RUNS = 120
     TICKS = 300
+    TICK_SECONDS = 5
     NOISE_MIB = 100
     STEP_MIB = 430
     STEP_CHANCE = 0.02
     REACH_MIB = 400
     START_SPREAD_MIB = 50
     BUDGETS = (2048, 4096, 8192, 16384)
+    # The seed's curves reverse 742 times with the band at zero and 28 times with it.
+    FLAP_RATIO = 10
 
     def setUp(self):
         logging.disable(logging.CRITICAL)
@@ -1735,9 +1776,12 @@ class HysteresisSimulationTest(unittest.TestCase):
 
     def drive(self, budget, points):
         """The decisions and the spawns of one run, from a fresh process's state."""
-        admission._last_admission = None
+        admission._last_decision = None
         engine = FakeEngine()
-        return [tick(used, budget_mib=budget, engine=engine) for used, _ in points]
+        return [
+            tick(used, budget_mib=budget, now=t * self.TICK_SECONDS, engine=engine)
+            for t, (used, _) in enumerate(points)
+        ]
 
     @staticmethod
     def reversals(decisions, points):
@@ -1750,34 +1794,49 @@ class HysteresisSimulationTest(unittest.TestCase):
                 found.append(t)
         return found
 
-    def test_the_invariants_hold_and_no_decision_flaps_on_noise(self):
+    def flaps(self):
+        """The reversals of every run, counted."""
+        return sum(
+            len(self.reversals([record["admission"] for _, record in self.drive(budget, points)], points))
+            for budget, points in self.curves()
+        )
+
+    def test_the_invariants_hold_and_a_decision_flaps_only_when_a_hold_ends(self):
         band = admission.HYSTERESIS_BAND_MIB
-        ticks = 0
+        hold_ticks = admission.HYSTERESIS_HOLD_SECONDS // self.TICK_SECONDS
+        ticks = releases = 0
         for run, (budget, points) in enumerate(self.curves()):
-            decided = []
+            decided, released, held_run = [], [], 0
             for t, ((used, _), (spawns, record)) in enumerate(zip(points, self.drive(budget, points))):
                 where = f"run {run}, tick {t}, budget {budget}, used {used}"
                 admits, reading = record["admission"], self.oracle(budget, used)
                 previous = decided[-1] if decided else None
+                by_band = reading if previous is None or reading >= previous else min(
+                    previous, self.oracle(budget, used, band))
+                release = admits != by_band
+                if release:  # the tick after a hold that ran its full time decides on its reading
+                    self.assertEqual((admits, held_run), (reading, hold_ticks), where)
                 self.assertGreaterEqual(admits, reading, where)
-                if previous is None or reading >= previous:
-                    self.assertEqual(admits, reading, where)
-                self.assertLessEqual(admits, self.oracle(budget, used, band), where)
+                self.assertEqual(record["held"], admits > reading, where)
+                held_run = held_run + 1 if record["held"] else 0
+                self.assertLessEqual(held_run, hold_ticks, where)
                 cap = max(0, (budget - used) // admission.WORKER_RESERVE_MIB)
                 allowed = {NONE: 0, ONE: min(1, cap), ALL: min(SLOTS, cap)}[admits]
                 self.assertEqual(spawns, allowed, where)
                 decided.append(admits)
+                released.append(release)
+                releases += release
                 ticks += 1
-            self.assertEqual(self.reversals(decided, points), [], f"run {run}, budget {budget}")
+            for t in self.reversals(decided, points):
+                self.assertTrue(released[t - 1], f"run {run}, tick {t}, budget {budget}: reversed with no hold ended")
         self.assertEqual(ticks, self.RUNS * self.TICKS)
+        self.assertGreater(releases, 0)
 
-    def test_without_the_band_the_same_curves_flap(self):
-        flaps = 0
+    def test_without_the_band_the_same_curves_flap_far_more(self):
+        with_band = self.flaps()
         with mock.patch.object(admission, "HYSTERESIS_BAND_MIB", 0):
-            for budget, points in self.curves():
-                decided = [record["admission"] for _, record in self.drive(budget, points)]
-                flaps += len(self.reversals(decided, points))
-        self.assertGreater(flaps, 0)
+            without = self.flaps()
+        self.assertGreater(without, self.FLAP_RATIO * with_band, (without, with_band))
 
 
 if __name__ == "__main__":

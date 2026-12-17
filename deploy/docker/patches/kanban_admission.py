@@ -30,7 +30,8 @@ Three admission decisions, each a function the dispatcher patch
   than the last tick decided acts at once, and one that admits more counts
   only once its headroom clears the threshold by ``HYSTERESIS_BAND_MIB``, so
   readings that straddle a threshold keep the last decision instead of
-  admitting and refusing on alternate ticks.
+  admitting and refusing on alternate ticks. A hold lasts at most
+  ``HYSTERESIS_HOLD_SECONDS``; then the reading alone decides.
 * :func:`enforce_worker_rss_caps` stops a running worker whose process tree is
   over ``worker_rss_cap_mib`` (SIGTERM, grace, SIGKILL, then the descendants
   that outlived it) and blocks its card with kind ``capacity``.
@@ -164,6 +165,7 @@ RECORD_REFUSED = "refused"
 RECORD_SPAWN_CAP = "spawn_cap"
 RECORD_ADMISSION = "admission"
 RECORD_HELD = "held"
+RECORD_HELD_SECONDS = "held_seconds"
 #: What one new worker is reserved at when the tick's spawns are bounded by the
 #: budget's headroom: upstream's MEMORY_GUARD_MB_PER_WORKER, the figure its
 #: memory-derived default cap divides by, and about one measured idle worker.
@@ -175,6 +177,15 @@ WORKER_RESERVE_MIB = 512
 #: headroom, the exit of one idle worker (about 430 MiB) clears it, while a
 #: reading that moves by less than the band keeps the last decision.
 HYSTERESIS_BAND_MIB = WORKER_RESERVE_MIB // 2
+#: The longest the band may hold a decision below its reading, in seconds from
+#: the first tick it held; the first tick after that decides on its reading
+#: alone. A working set inside the band moves past it only when a worker exits,
+#: and with no worker left to exit (an idle set near the line, or coordinators
+#: that wait on their children) a hold without this limit never ends. It is
+#: measured in seconds because the wake nudge and a second board each add
+#: ticks. Thirty seconds are six ticks at the gateway's 5 s dispatch interval,
+#: and short against the 600 s queue bound.
+HYSTERESIS_HOLD_SECONDS = 30
 #: What a tick admits, from the most to the least: up to the headroom cap
 #: (upstream's ``ok``), at most one worker (``elevated``), or none
 #: (``critical``, a reading that failed closed, or headroom under one worker
@@ -677,12 +688,14 @@ def container_memory_sample(
 # Hysteresis between admit and refuse
 # ---------------------------------------------------------------------------
 
-#: What the last tick that read the container decided, an ``ADMIT_*`` value,
-#: where the next tick's hysteresis starts. One per process: the gateway ticks
-#: every board, and every tick reads the same container. None before the first
-#: such tick, and after a tick decided on upstream's reading, which has no
-#: headroom to hold against.
-_last_admission: Optional[int] = None
+#: What the last tick that read the container decided, as ``(admission,
+#: held_since)``: an ``ADMIT_*`` value, where the next tick's hysteresis starts,
+#: and the :func:`time.monotonic` reading of the first tick of the hold that
+#: decision is part of, or None when the decision was its own reading. One per
+#: process: the gateway ticks every board, and every tick reads the same
+#: container. None before the first such tick, and after a tick decided on
+#: upstream's reading, which has no headroom to hold against.
+_last_decision: Optional[tuple[int, Optional[float]]] = None
 
 
 def admission_for(level: str, headroom_mib: int) -> int:
@@ -692,31 +705,44 @@ def admission_for(level: str, headroom_mib: int) -> int:
     return ADMIT_ONE if level == LEVEL_ELEVATED else ADMIT_ALL
 
 
-def admission_with_hysteresis(previous: Optional[int], *, available_kib: int, total_kib: int,
-                              headroom_mib: int, classify: Callable[[Any, Any], str]) -> tuple[int, int]:
-    """``(reading, decided)``: what this tick's reading admits, and what the tick admits.
+def admission_with_hysteresis(previous: Optional[int], held_since: Optional[float], *, now: float,
+                              available_kib: int, total_kib: int, headroom_mib: int,
+                              classify: Callable[[Any, Any], str]) -> tuple[int, int, Optional[float]]:
+    """``(reading, decided, held_since)``: what this tick's reading admits, what the tick admits,
+    and when the hold the tick is part of began, None when it decides on its reading.
 
     A reading that admits less than ``previous``, or the same, decides at once.
     One that admits more is read again with :data:`HYSTERESIS_BAND_MIB` taken
     off its headroom, and the tick admits what that reading admits, never less
     than ``previous``. So readings that straddle a threshold by less than the
     band keep the last decision, and no tick admits more than its own reading.
+    A hold lasts until :data:`HYSTERESIS_HOLD_SECONDS` after its first tick
+    (``held_since``, None when the last tick held nothing): a tick at or past
+    that decides on its reading alone.
     """
     reading = admission_for(classify(available_kib, total_kib), headroom_mib)
     if previous is None or reading >= previous:
-        return reading, reading
+        return reading, reading, None
     band_kib = HYSTERESIS_BAND_MIB * KIB_PER_MIB
     banded = admission_for(
         classify(max(0, available_kib - band_kib), total_kib), headroom_mib - HYSTERESIS_BAND_MIB,
     )
-    return reading, min(previous, banded)
+    decided = min(previous, banded)
+    if decided == reading:
+        return reading, reading, None
+    if held_since is None:
+        return reading, decided, now
+    if now - held_since >= HYSTERESIS_HOLD_SECONDS:
+        return reading, reading, None
+    return reading, decided, held_since
 
 
-def _held_note(previous: int, reading: int, decided: int) -> str:
+def _held_note(previous: int, reading: int, decided: int, held_seconds: float) -> str:
     """The clause a held tick's log line ends on."""
     return (
         f"; the {HYSTERESIS_BAND_MIB} MiB hysteresis band admits {ADMISSION_WORDS[decided]} where the "
-        f"reading alone admits {ADMISSION_WORDS[reading]}, after a tick that admitted {ADMISSION_WORDS[previous]}"
+        f"reading alone admits {ADMISSION_WORDS[reading]}, after a tick that admitted {ADMISSION_WORDS[previous]} "
+        f"(held {held_seconds:.0f} s of at most {HYSTERESIS_HOLD_SECONDS} s)"
     )
 
 
@@ -744,7 +770,7 @@ def capacity_reason(cause: str) -> str:
 
 
 def pressure_level_for_tick(result: Any, *, settings: Optional[AdmissionSettings] = None,
-                            sample_fn=None, engine=None) -> str:
+                            sample_fn=None, engine=None, now: Optional[float] = None) -> str:
     """Upstream's level string for this tick, classified against the budget.
 
     With a budget, the container's counters feed ``classify_pressure``; the
@@ -759,18 +785,21 @@ def pressure_level_for_tick(result: Any, *, settings: Optional[AdmissionSettings
     a tick that failed closed counts as one that admitted no worker, and a
     tick on upstream's reading clears it. A held ``ok`` reading is returned
     as ``elevated``, at most one worker; a hold at no worker is recorded for
-    :func:`cap_spawn_budget`, which then spawns none.
+    :func:`cap_spawn_budget`, which then spawns none. ``now`` is a
+    :func:`time.monotonic` reading, for tests; the hold's length is measured
+    on it.
     """
-    global _last_admission
+    global _last_decision
     engine = engine or _ENGINE
-    previous = _last_admission
+    previous, held_since = _last_decision or (None, None)
+    moment = time.monotonic() if now is None else now
     fail_closed = DEFAULT_FAIL_CLOSED
     level = LEVEL_UNKNOWN
     cause = None
     budget_mib = None
     usage_mib = None
     source = None
-    reading = admission = None
+    reading = admission = hold_start = None
     held = False
     try:
         settings = settings or load_settings(engine=engine)
@@ -792,17 +821,18 @@ def pressure_level_for_tick(result: Any, *, settings: Optional[AdmissionSettings
                 if level == LEVEL_UNKNOWN:
                     cause = f"the sample from {source} did not classify"
                 else:
-                    reading, admission = admission_with_hysteresis(
-                        previous, available_kib=sample.get(AVAILABLE_KEY), total_kib=sample.get(TOTAL_KEY),
-                        headroom_mib=budget_mib - usage_mib, classify=engine.classify,
+                    reading, admission, hold_start = admission_with_hysteresis(
+                        previous, held_since, now=moment, available_kib=sample.get(AVAILABLE_KEY),
+                        total_kib=sample.get(TOTAL_KEY), headroom_mib=budget_mib - usage_mib,
+                        classify=engine.classify,
                     )
-                    held = admission > reading
+                    held = hold_start is not None
                     if held and level == LEVEL_OK:
                         level = LEVEL_ELEVATED
     except Exception as exc:  # noqa: BLE001 - the tick decides anyway
         level = LEVEL_UNKNOWN
         cause = f"the pressure check raised {exc!r}"
-        reading = admission = None
+        reading = admission = hold_start = None
         held = False
     # The fail-open fallback sits outside the try so that a sampler that
     # raised reaches it as a sampler that read nothing does.
@@ -822,7 +852,8 @@ def pressure_level_for_tick(result: Any, *, settings: Optional[AdmissionSettings
             "%s memory pressure is unknown (%s); fail_closed is on, so this tick spawns nothing",
             LOG_PREFIX, cause,
         )
-    _last_admission = admission
+    _last_decision = None if admission is None else (admission, hold_start)
+    held_seconds = moment - hold_start if held else None
     limited = level in LIMITING_LEVELS
     if limited and not failed_closed:
         logger.warning(
@@ -830,14 +861,14 @@ def pressure_level_for_tick(result: Any, *, settings: Optional[AdmissionSettings
             LOG_PREFIX, level,
             "unknown" if usage_mib is None else f"{usage_mib:,}",
             "no" if budget_mib is None else f"{budget_mib:,}",
-            source, _held_note(previous, reading, admission) if held else "",
+            source, _held_note(previous, reading, admission, held_seconds) if held else "",
         )
     _record(
         result, **{
             RECORD_LEVEL: level, RECORD_LIMITED: limited, RECORD_CAUSE: cause,
             RECORD_FAIL_CLOSED: failed_closed, RECORD_BUDGET_MIB: budget_mib,
             RECORD_USAGE_MIB: usage_mib, RECORD_SOURCE: source,
-            RECORD_ADMISSION: admission, RECORD_HELD: held,
+            RECORD_ADMISSION: admission, RECORD_HELD: held, RECORD_HELD_SECONDS: held_seconds,
         },
     )
     return level

@@ -917,7 +917,10 @@ class Harness:
         self._real_rss = self.KA.process_tree_rss_kib
 
     def board(self):
+        """A fresh board, and a gateway that has read no sample yet: the hysteresis
+        state is per process, so each section starts from no last decision."""
         self._boards += 1
+        self.KA._last_decision = None
         return self._connect(self.tmp / f"kanban{self._boards}.db")
 
     def _connect(self, path):
@@ -1042,6 +1045,8 @@ def drive(h: Harness) -> None:
           and record.get("source") == admission.SOURCE_CGROUP_V1, repr(record))
     check("A3. fresh cards stay ready under pressure (deferred, not refused)",
           h.status(conn, first) == "ready" and h.status(conn, second) == "ready")
+    # A4 and A4b hold because A1 admitted no worker, and A5 clears the band; the
+    # ticks of one section share the last decision, so they run in this order.
     h.use_sample(_sample(USAGE_ELEVATED_MIB))
     asked, res = h.tick(conn)
     record = getattr(res, KA.RESULT_ATTR, {})

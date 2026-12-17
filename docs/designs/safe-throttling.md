@@ -386,18 +386,29 @@ or the same, decides at once. A reading that admits more is classified again wit
 (`HYSTERESIS_BAND_MIB`, half a worker reserve) taken off its headroom, and the tick admits what
 that reading admits, never less than the last decision. At the default 4,096 MiB budget the
 dispatcher stops admitting below 512 MiB of headroom and admits again from 768 MiB. It turns
-`elevated` below 15% free, 614 MiB, and returns to `ok` from 871 MiB. From just under one reserve,
-the exit of one idle worker, about 430 MiB, clears the band.
+`elevated` below 15% free, 614.4 MiB, and returns to `ok` from 871 MiB. From just under one
+reserve, the exit of one idle worker, about 430 MiB, clears the band.
+
+A hold lasts at most 30 s from its first tick (`HYSTERESIS_HOLD_SECONDS`, six ticks at the 5 s
+interval); the first tick after that decides on its reading alone. Without the limit, a working set
+inside the band holds until a worker exits. With no worker left to exit, as with an idle set near a
+line or coordinators that wait on their children, the dispatcher would then admit nothing until the
+gateway restarts. The limit is measured in seconds because the wake nudge and a second board each
+add ticks. A tick that decides on its reading ends the hold, so a reading that falls back under the
+line starts the next hold from zero.
 
 A held `ok` reading reaches upstream's guard as `elevated`, so the tick spawns at most one worker
-and counts as limited; a hold at no worker sets the headroom cap to zero. Both log lines name the
-band. The last decision lives in the gateway process: a restart starts without one, a tick that
-failed closed counts as one that admitted no worker, and a tick decided on upstream's
-`/proc/meminfo` reading clears it. A tick at a full slot cap reads no sample and leaves the
-decision as it was. [`test_kanban_admission.py`](../../deploy/docker/patches/test_kanban_admission.py)
-drives the two patched calls over seeded random memory curves near each line: no tick admits more
-than its own reading, and no decision reverses on the next tick while the reading moves by less
-than the band.
+and counts as limited, which lets it refuse a card past the queue bound as any limited tick does; a
+hold at no worker sets the headroom cap to zero. Both log lines name the band, and the pressure
+line gives the hold's age. The last decision lives in the gateway process: a restart starts without
+one, a tick that failed closed counts as one that admitted no worker, and a tick decided on
+upstream's `/proc/meminfo` reading clears it. A tick at a full slot cap reads no sample and leaves
+the decision as it was.
+[`test_kanban_admission.py`](../../deploy/docker/patches/test_kanban_admission.py) drives the two
+patched calls over seeded random memory curves near each line: no tick admits more than its own
+reading, no hold outlasts the limit, and between steps a decision reverses on the next tick only
+where a hold ran out. The seed's curves reverse 28 times in 36,000 ticks, and 742 times with the
+band at zero.
 
 ## What later stages add
 
