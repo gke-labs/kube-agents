@@ -81,10 +81,39 @@ func (e *consoleDoorRefused) Error() string { return "the A2A gateway refused th
 // consoleInFrame is the turn frame the gateway's console adapter reads.
 type consoleInFrame struct {
 	MessageID    string `json:"messageId"`
-	Text         string `json:"text"`
+	Text         string `json:"text,omitempty"`
 	Token        string `json:"token,omitempty"`
 	ReplySubject string `json:"replySubject"`
+	// Kind "cancel" with Cancel naming a turn's messageId cancels that turn
+	// (#10021): sent when this console gives up waiting on it.
+	Kind   string `json:"kind,omitempty"`
+	Cancel string `json:"cancel,omitempty"`
+	// Deadline is when this console stops waiting for the turn, in Unix
+	// milliseconds: the gateway cancels the turn itself once it passes, in
+	// case the cancel frame is lost (#10021).
+	Deadline int64 `json:"deadline,omitempty"`
 }
+
+// consoleDoorCancelWait bounds how long a turn the console gave up on waits
+// for the gateway to answer its cancel before the tab is released.
+const consoleDoorCancelWait = 10 * time.Second
+
+// consoleTurnGaveUp is a turn the console stopped waiting for: it asked the
+// gateway to cancel it, and outcome says what the gateway answered (a line
+// it posted), or "" when no answer came within consoleDoorCancelWait.
+type consoleTurnGaveUp struct {
+	cause   error
+	outcome string
+}
+
+func (e *consoleTurnGaveUp) Error() string {
+	if e.outcome == "" {
+		return "the console stopped waiting for the agent and asked it to stop, but heard nothing back; the gateway stops the task itself shortly"
+	}
+	return "the console stopped waiting for the agent and asked it to stop: " + e.outcome
+}
+
+func (e *consoleTurnGaveUp) Unwrap() error { return e.cause }
 
 // consoleOutFrame is a frame the gateway publishes for a conversation.
 type consoleOutFrame struct {
@@ -228,7 +257,11 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 	if err := d.nc.FlushTimeout(consoleDoorFlushTimeout); err != nil {
 		return "", fmt.Errorf("console door: %w", err)
 	}
-	frame, err := json.Marshal(consoleInFrame{MessageID: messageID, Text: text, Token: loginToken, ReplySubject: replySubject})
+	in := consoleInFrame{MessageID: messageID, Text: text, Token: loginToken, ReplySubject: replySubject}
+	if deadline, ok := ctx.Deadline(); ok {
+		in.Deadline = deadline.UnixMilli()
+	}
+	frame, err := json.Marshal(in)
 	if err != nil {
 		return "", err
 	}
@@ -255,7 +288,15 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
-				return "", ctx.Err()
+				if !seen && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					// Nothing heard at all: the gateway may never have
+					// taken the turn, and it would not answer a cancel.
+					return "", ctx.Err()
+				}
+				// The console gives up on a turn the gateway took: the
+				// gateway is told, so the task doesn't run on and take
+				// the next message as a steer (#10021).
+				return "", &consoleTurnGaveUp{cause: ctx.Err(), outcome: d.cancelTurn(conversation, messageID, loginToken)}
 			}
 			// Only a wait that ran out is the gateway's silence; a closed
 			// connection or a bad subscription is the door's own failure.
@@ -313,6 +354,64 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 				lastLine = f.Text
 				status(f.Text)
 			}
+		}
+	}
+}
+
+// cancelTurn tells the gateway this console gave up on the turn messageID,
+// and returns the line the gateway answered with: that the task was stopped,
+// or had already ended. It waits at most consoleDoorCancelWait, on its own
+// clock: the turn's context has already ended. "" when nothing came back.
+func (d *consoleDoor) cancelTurn(conversation, messageID, loginToken string) string {
+	if !d.nc.IsConnected() {
+		return ""
+	}
+	cancelID, err := randomHex(16)
+	if err != nil {
+		return ""
+	}
+	replyToken, err := randomHex(16)
+	if err != nil {
+		return ""
+	}
+	replySubject := lib.ConsoleReadReplyPrefix + replyToken
+	sub, err := d.nc.SubscribeSync(replySubject)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	if err := d.nc.FlushTimeout(consoleDoorFlushTimeout); err != nil {
+		return ""
+	}
+	frame, err := json.Marshal(consoleInFrame{MessageID: cancelID, Kind: "cancel", Cancel: messageID, Token: loginToken, ReplySubject: replySubject})
+	if err != nil {
+		return ""
+	}
+	if err := d.nc.Publish("chat.console."+conversation+".in", frame); err != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), consoleDoorCancelWait)
+	defer cancel()
+	last := ""
+	for {
+		m, err := sub.NextMsgWithContext(ctx)
+		if err != nil {
+			return last
+		}
+		var f consoleOutFrame
+		if json.Unmarshal(m.Data, &f) != nil {
+			continue
+		}
+		switch {
+		case f.InReplyTo == cancelID && (f.Kind == consoleFrameKindNotice || f.Kind == consoleFrameKindResult || f.Kind == consoleFrameKindRefused):
+			// The cancel's turn is over; a notice that carries text is
+			// the answer itself.
+			if f.Text != "" {
+				return f.Text
+			}
+			return last
+		case f.Kind == "" && f.Text != "" && (f.InReplyTo == "" || f.InReplyTo == cancelID):
+			last = f.Text
 		}
 	}
 }
@@ -390,7 +489,10 @@ func (s *server) doorTurn(w http.ResponseWriter, r *http.Request, sid, msg strin
 // doorErrorCode is the page's error code for a failed console-door turn.
 func doorErrorCode(err error) string {
 	var refused *consoleDoorRefused
+	var gaveUp *consoleTurnGaveUp
 	switch {
+	case errors.As(err, &gaveUp):
+		return "turn_timeout"
 	case errors.As(err, &refused):
 		return "turn_refused"
 	case errors.Is(err, errConsoleDoorSilent):

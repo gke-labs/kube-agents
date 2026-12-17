@@ -752,6 +752,9 @@ type Gateway struct {
 	// and the next turn on the conversation expires a control past its
 	// bound instead (expireCardStop).
 	cardStopTimers map[string]*time.Timer
+	// consoleDeadlineTimers holds each console turn's client-deadline timer,
+	// by the turn's frame id (armConsoleDeadline, #10021). Guarded by mu.
+	consoleDeadlineTimers map[string]*time.Timer
 	// steerNoticesFrom is each addressee this gateway has heard a steer
 	// notice from since it started, under mu: the relay's evidence that the
 	// executor answers follow-ups at all (postSteerShortfall).
@@ -1069,50 +1072,51 @@ func New(o Options) (*Gateway, error) {
 		return nil, err
 	}
 	g := &Gateway{
-		turnBudget:       turnTimeout,
-		cfg:              o.Config,
-		client:           o.Client,
-		reg:              NewRegistry(o.Client),
-		adapter:          o.Adapter,
-		pm:               pm,
-		ps:               ps,
-		consoleIdentity:  consoleIdentity,
-		peopleKeyer:      peopleKeys,
-		peoplePurgeRetry: peopleRetryInterval,
-		feedbackRetry:    feedbackRetryInterval,
-		scheduledRetry:   scheduledPostRetryDelay,
-		scheduleClock:    time.Now,
-		claimClock:       time.Now,
-		peopleRetry:      peopleRetryInterval,
-		peoplePurgeList:  listPeopleKeys,
-		log:              log,
-		runCtx:           context.Background(),
-		sessionLocks:     map[string]*sessionLockEntry{},
-		capHolds:         map[string]capHold{},
-		profiles:         newProfileDirectory(),
-		taskSessions:     map[string]string{},
-		relays:           map[string]*relayState{},
-		cardStopTimers:   map[string]*time.Timer{},
-		steerNoticesFrom: map[string]bool{},
-		steersRefusedBy:  map[string]bool{},
-		backend:          backend,
-		injectPM:         injectPM,
-		injectAudience:   injectAudience,
-		a2aPM:            a2aPM,
-		a2aAudience:      a2aAudience,
-		gchatAllowed:     gchatAllowed,
-		gchatAllowAll:    o.Config.GchatAllowAllUsers,
-		targetAllowed:    targetAllowed,
-		tierMembers:      tierMembers,
-		slackAllowed:     slackAllowed,
-		slackAllowAll:    o.Config.SlackAllowAllUsers,
-		teamsAllowed:     teamsAllowed,
-		teamsAllowAll:    o.Config.TeamsAllowAllUsers,
-		a2aGoogleAllowed: a2aGoogleAllowed,
-		a2aEntraAllowed:  a2aEntraAllowed,
-		droppedNotices:   map[string]bool{},
-		relayDurable:     o.RelayDurable,
-		relayPrecreated:  o.Config.RelayPrecreated && o.RelayDurable == relayDurable,
+		turnBudget:            turnTimeout,
+		cfg:                   o.Config,
+		client:                o.Client,
+		reg:                   NewRegistry(o.Client),
+		adapter:               o.Adapter,
+		pm:                    pm,
+		ps:                    ps,
+		consoleIdentity:       consoleIdentity,
+		peopleKeyer:           peopleKeys,
+		peoplePurgeRetry:      peopleRetryInterval,
+		feedbackRetry:         feedbackRetryInterval,
+		scheduledRetry:        scheduledPostRetryDelay,
+		scheduleClock:         time.Now,
+		claimClock:            time.Now,
+		peopleRetry:           peopleRetryInterval,
+		peoplePurgeList:       listPeopleKeys,
+		log:                   log,
+		runCtx:                context.Background(),
+		sessionLocks:          map[string]*sessionLockEntry{},
+		capHolds:              map[string]capHold{},
+		profiles:              newProfileDirectory(),
+		taskSessions:          map[string]string{},
+		relays:                map[string]*relayState{},
+		cardStopTimers:        map[string]*time.Timer{},
+		consoleDeadlineTimers: map[string]*time.Timer{},
+		steerNoticesFrom:      map[string]bool{},
+		steersRefusedBy:       map[string]bool{},
+		backend:               backend,
+		injectPM:              injectPM,
+		injectAudience:        injectAudience,
+		a2aPM:                 a2aPM,
+		a2aAudience:           a2aAudience,
+		gchatAllowed:          gchatAllowed,
+		gchatAllowAll:         o.Config.GchatAllowAllUsers,
+		targetAllowed:         targetAllowed,
+		tierMembers:           tierMembers,
+		slackAllowed:          slackAllowed,
+		slackAllowAll:         o.Config.SlackAllowAllUsers,
+		teamsAllowed:          teamsAllowed,
+		teamsAllowAll:         o.Config.TeamsAllowAllUsers,
+		a2aGoogleAllowed:      a2aGoogleAllowed,
+		a2aEntraAllowed:       a2aEntraAllowed,
+		droppedNotices:        map[string]bool{},
+		relayDurable:          o.RelayDurable,
+		relayPrecreated:       o.Config.RelayPrecreated && o.RelayDurable == relayDurable,
 	}
 	// The relay's reports are also stored in the session-state bucket, so a
 	// reply under one outlives a restart (reports.go, reportstore.go).
@@ -2113,6 +2117,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// held (it started before a restart) is given up here, before the stop
 	// switch reads it as in flight.
 	g.expireCardStop(ctx, rec, authority)
+	// A console turn whose client has stopped waiting is cancelled before
+	// this turn is routed, so this turn is never steered into it (#10021).
+	g.expireConsoleDeadline(ctx, rec, authority)
 
 	active := rec.ActiveTask
 	// The status matcher's wide rule only where a stolen steer costs
@@ -2150,6 +2157,14 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// above, so a post-flip "/session stop" is the stop it unwraps to. Any
 	// other intent keeps its own meaning whatever its text says.
 	stopping := msg.Intent == IntentCancel || (msg.Intent == "" && chattext.IsStop(msg.Text))
+	// A console client's cancel of a turn it gave up on names that turn's
+	// frame, never the conversation (#10021): the running chain's task if
+	// the turn started it, the turn itself if the session cap's line holds
+	// it, or nothing at all.
+	consoleCancelHandled, consoleCancelMiss := false, false
+	if stopping && msg.ConsoleCancelTurn != "" {
+		consoleCancelHandled, consoleCancelMiss = g.resolveConsoleCancel(rec, &msg)
+	}
 	// A program holds a delegation chain's root id only (observedAs), so a
 	// cancel naming the root while the chain runs is a cancel of the task
 	// that is running: the child, or the wake. Published at the root's own
@@ -2190,8 +2205,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// A conversation with a turn waiting at the session cap: what a later
 	// message does waits behind that turn, but a stop or a status ask is
 	// answered now (routeParked).
-	if stopping {
+	if stopping && msg.ConsoleCancelTurn == "" {
 		// The stopper's own change still waiting for a confirm is withdrawn.
+		// A console client's cancel of one turn withdraws nothing else.
 		g.voidProposals(ctx, rec.Key, &TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)})
 	}
 	// A click on an incident option (isOptionClick) is never a
@@ -2237,8 +2253,13 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	unreportedClick := !dropPress && !heldClick && !g.leftCapLine(rec.Key, msg) && g.unreportedOptionClick(rec, msg)
 	refusedClick := !dropPress && !heldClick && !unreportedClick && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
 		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
-	parked := !dropPress && !heldClick && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping, consoleTurnEndFrom(ctx))
+	parked := !dropPress && !heldClick && !unreportedClick && !refusedClick && !consoleCancelHandled && !consoleCancelMiss &&
+		g.routeParked(rec, msg, backend, stopping, consoleTurnEndFrom(ctx))
 	switch {
+	case consoleCancelHandled:
+	case consoleCancelMiss:
+		g.log.Info("console cancel: the turn it names isn't running; nothing stopped", "conversation", rec.Key)
+		g.post(rec.Key, consoleTurnCancelMissNotice)
 	case dropPress:
 		g.log.Info("dropping a press on a gateway prompt it can't answer", "conversation", msg.Conversation, "backend", backend)
 	case heldClick:
@@ -4604,6 +4625,9 @@ func isMaxBytes(err error) bool {
 type taskStart struct {
 	// Text is the turn's ask.
 	Text string
+	// ClientDeadline is InboundMessage.ConsoleDeadline: when the console
+	// client stops waiting for this turn (#10021). Zero elsewhere.
+	ClientDeadline time.Time
 	// ReplyTo is InboundMessage's: the task whose report the turn answers,
 	// put on the submission as a replyTo part. Empty on a turn the gateway
 	// starts on its own.
@@ -4752,18 +4776,19 @@ func sessionTurnKeepsLine(ts taskStart, ownSession bool) bool {
 func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg InboundMessage, backend, principal string, authority Authority, route *profileRoute) string {
 	g.noteUnreadQuote(rec.Key, msg)
 	taskID, _ := g.startTaskWith(ctx, rec, taskStart{
-		Route:         route,
-		Text:          agentText(msg),
-		ReplyTo:       msg.ReplyTo,
-		MessageID:     msg.MessageID,
-		SubmissionKey: msg.SubmissionKey,
-		Click:         msg.Click,
-		Clicked:       msg.Clicked,
-		Answer:        msg.Answer,
-		ArrivedAt:     msg.ArrivedAt,
-		Principal:     principal,
-		Requester:     TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)},
-		Authority:     authority,
+		Route:          route,
+		Text:           agentText(msg),
+		ReplyTo:        msg.ReplyTo,
+		MessageID:      msg.MessageID,
+		ClientDeadline: msg.ConsoleDeadline,
+		SubmissionKey:  msg.SubmissionKey,
+		Click:          msg.Click,
+		Clicked:        msg.Clicked,
+		Answer:         msg.Answer,
+		ArrivedAt:      msg.ArrivedAt,
+		Principal:      principal,
+		Requester:      TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)},
+		Authority:      authority,
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
 	})
@@ -5118,6 +5143,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		ref.Request = capAsk(strings.TrimSpace(ts.Text))
 		// The message the chain's mark is drawn on (mark.go).
 		ref.AskMessageID = ts.MessageID
+		if !ts.ClientDeadline.IsZero() && ts.MessageID != "" {
+			d := ts.ClientDeadline
+			ref.ClientDeadline = &d
+		}
 		if ts.Click || ts.Answer {
 			if ask, mark := rec.continuedAskMessage(); ask != "" {
 				ref.AskMessageID, ref.Mark = ask, mark
@@ -5249,6 +5278,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			rec.MarkTerminalObserved(taskID)
 		}
 		return "", false
+	}
+	if ts.Role == "" && !ts.ClientDeadline.IsZero() && ts.MessageID != "" {
+		// On the bus: the chain can now outlive its console client (#10021).
+		g.armConsoleDeadline(rec.Key, ts.MessageID, ts.ClientDeadline, ts.Authority)
 	}
 	if threadReportRead > 0 {
 		// The turn under a report kept for the thread (the newest for a

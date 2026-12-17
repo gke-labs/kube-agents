@@ -39,6 +39,15 @@ type InboundMessage struct {
 	// already checked to be a2a.console.reply.<32 hex> (#9346). The gateway
 	// hands it to its ConsoleReplySink only once it admits the turn.
 	ConsoleReplySubject string
+	// ConsoleCancelTurn, set only by the console adapter from a frame of kind
+	// "cancel" (with Intent IntentCancel), is the messageId of the turn the
+	// client gave up on (#10021). routeTurn cancels the chain that turn
+	// started, only if it is the running one, and never sends a card stop.
+	ConsoleCancelTurn string
+	// ConsoleDeadline, set only by the console adapter, is when the client
+	// stops waiting for this turn's answer (#10021). It is recorded on the
+	// chain the turn starts (TaskRef.ClientDeadline).
+	ConsoleDeadline time.Time
 	// MessageID is the backend-native message id, recorded against the
 	// correlationId in the ingress log so the audit chain runs chat message ->
 	// correlationId -> every hop -> change.

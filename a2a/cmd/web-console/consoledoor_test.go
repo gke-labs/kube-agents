@@ -521,3 +521,60 @@ console.log(out.join(","));`
 		}
 	}
 }
+
+// A turn the console gives up on (its deadline passes after the gateway took
+// it) sends a cancel frame naming that turn and returns what the gateway
+// answered; the turn frame itself carried the deadline. A cancel nobody
+// answers returns after the bound with no outcome.
+func TestADoorTurnThatTimesOutCancelsItsTurn(t *testing.T) {
+	s := startDoorServer(t)
+	got := fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
+		if in.Kind == "cancel" {
+			return []consoleOutFrame{
+				{MessageID: "c-2", Text: "🛑 cancel sent", InReplyTo: in.MessageID},
+				{MessageID: "e-2", Kind: "notice", InReplyTo: in.MessageID},
+			}
+		}
+		return []consoleOutFrame{{MessageID: "c-1", Text: "⏳ working"}}
+	})
+	d := testDoor(t, s.ClientURL())
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "Bearer tok", func(string) {}, nil)
+	var gaveUp *consoleTurnGaveUp
+	if !errors.As(err, &gaveUp) || gaveUp.outcome != "🛑 cancel sent" || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("turn err = %v (%T)", err, err)
+	}
+	if doorErrorCode(err) != "turn_timeout" {
+		t.Fatalf("code = %q", doorErrorCode(err))
+	}
+	if len(*got) != 2 {
+		t.Fatalf("frames sent = %+v, want the turn and its cancel", *got)
+	}
+	turn, c := (*got)[0], (*got)[1]
+	if turn.Deadline < start.UnixMilli() || turn.Deadline > start.Add(time.Second).UnixMilli() {
+		t.Fatalf("turn deadline = %d, want the context's (~%d)", turn.Deadline, start.Add(500*time.Millisecond).UnixMilli())
+	}
+	if c.Kind != "cancel" || c.Cancel != turn.MessageID || c.Text != "" || c.Token != "Bearer tok" ||
+		!replySubjectShape.MatchString(c.ReplySubject) || c.ReplySubject == turn.ReplySubject || c.MessageID == turn.MessageID {
+		t.Fatalf("cancel frame = %+v (turn %+v)", c, turn)
+	}
+}
+
+func TestADoorCancelNobodyAnswersEndsAtTheBound(t *testing.T) {
+	s := startDoorServer(t)
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	d := testDoor(t, s.ClientURL())
+	start := time.Now()
+	if out := d.cancelTurn("0123456789abcdef0123456789abcdef", "m-1", ""); out != "" {
+		t.Fatalf("outcome = %q, want none", out)
+	}
+	if el := time.Since(start); el < consoleDoorCancelWait-time.Second || el > consoleDoorCancelWait+5*time.Second {
+		t.Fatalf("waited %s, want about %s", el, consoleDoorCancelWait)
+	}
+}
