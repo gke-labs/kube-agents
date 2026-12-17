@@ -9886,8 +9886,9 @@ _IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY = (
     "On this Workload Identity cluster it also steps outside the per-pod "
     "identity boundary: a host-networked pod's metadata requests reach the "
     "Compute Engine metadata server rather than gke-metadata-server, so it "
-    "receives the node service account's credentials and every project role "
-    "that account holds, not its own ServiceAccount's Workload Identity binding."
+    "receives the node service account's credentials, as far as that account's "
+    "roles and the node's access scopes allow, not its own ServiceAccount's "
+    "Workload Identity binding."
 )
 
 
@@ -11038,8 +11039,7 @@ def _cluster_object(context: dict) -> str:
 
 
 def check_workload_identity_off(context: dict) -> list[dict]:
-    describe = context.get("cluster_describe") or {}
-    pool = ((describe.get("workloadIdentityConfig") or {}).get("workloadPool") or "").strip()
+    pool = _workload_pool(context)
     if pool:
         return []
     return [{"namespace": "", "object": _cluster_object(context), "excerpt": "workloadIdentityConfig.workloadPool is empty"}]
@@ -14257,7 +14257,7 @@ def _in_scope_annotated_serviceaccounts(
 def check_wi_gsa_iam_binding_unverifiable(context: dict) -> list[dict]:
     """§2.21 (arm A): a ServiceAccount naming a GSA in a project this install cannot read."""
     describe = context.get("cluster_describe") or {}
-    workload_pool = ((describe.get("workloadIdentityConfig") or {}).get("workloadPool") or "").strip()
+    workload_pool = _workload_pool(context)
     if not workload_pool:
         return []
     project_runs = context.get(WI_PROJECT_RUNS_KEY) or {}
