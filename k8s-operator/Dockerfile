@@ -29,17 +29,22 @@ ARG VERSION=latest
 
 WORKDIR /workspace
 
+# go-fetch-retry runs a module fetch again on a transient Go module service
+# error (hack/go_fetch_retry.sh, #9932); verification is unchanged. This build's
+# context is k8s-operator/, hence its copy of the script.
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
+
 # go-licenses for the image's license notices, at the version hack/licenses/go.mod
 # pins, and the licenses its dependencies may carry, hack/licenses/allowed-licenses.txt's
 # (tests/test_license_notices.py holds both equal). Ahead of the module so its
 # layer caches.
 ARG GO_LICENSES_VERSION=v2.0.1
 ARG GO_LICENSES_ALLOWED=Apache-2.0,BSD-2-Clause,BSD-3-Clause,ISC,MIT
-RUN GOBIN=/usr/local/bin go install github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}
+RUN GOBIN=/usr/local/bin go-fetch-retry go install github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}
 
 # Copy dependency files first for caching
 COPY go.mod go.sum ./
-RUN if [ -z "$PREBUILT_BINARY" ]; then go mod download; fi
+RUN if [ -z "$PREBUILT_BINARY" ]; then go-fetch-retry go mod download; fi
 
 # Copy everything else (source code, and GoReleaser platform dirs if present)
 COPY . .

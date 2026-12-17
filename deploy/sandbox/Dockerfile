@@ -250,6 +250,11 @@ RUN YQ_MODULE=github.com/mikefarah/yq/v4 && \
 # and its `h1:` sum in `go version -m` (`BuildInfo`) instead of `(devel)`, and
 # each stage verifies `BUILT_MODULE` and `BUILT_GO`.
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS helm-builder
+# go-fetch-retry runs a module fetch again on a transient Go module service
+# error (hack/go_fetch_retry.sh, #9932); verification is unchanged. yq-builder
+# goes without it: that stage takes no file but its pins
+# (tests/test_sandbox_yq_from_source.py), and reads no checksum database.
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 ENV GOTOOLCHAIN=local
 ARG HELM_VERSION=3.22.2
 ARG HELM_MODULE_SUM=h1:xLBTac1nqYXxAhQMZvKjwXnHkNUI1VTYgPrntDPsbic=
@@ -258,7 +263,7 @@ ARG TARGETOS
 ARG TARGETARCH
 RUN HELM_MODULE=helm.sh/helm/v3 && \
     export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" && \
-    MODULE_SUM="$(GOSUMDB=off go mod download -json "${HELM_MODULE}@v${HELM_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
+    MODULE_SUM="$(GOSUMDB=off go-fetch-retry go mod download -json "${HELM_MODULE}@v${HELM_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
     if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${HELM_MODULE_SUM}" ]; then \
         echo "the module ${HELM_MODULE}@v${HELM_VERSION} has the sum '${MODULE_SUM}', not HELM_MODULE_SUM (${HELM_MODULE_SUM})" >&2; \
         exit 1; \
@@ -272,12 +277,12 @@ RUN HELM_MODULE=helm.sh/helm/v3 && \
     (cd /tmp/helm-build && \
         go mod init build && \
         awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${HELM_MODULE}@v${HELM_VERSION}/go.mod" >> go.mod && \
-        go get "${HELM_MODULE}/cmd/helm@v${HELM_VERSION}" && \
+        go-fetch-retry go get "${HELM_MODULE}/cmd/helm@v${HELM_VERSION}" && \
         for req in golang.org/x/net@v0.65.0 oras.land/oras-go/v2@v2.6.4; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
             if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
-                go get "${req}" || exit 1; \
+                go-fetch-retry go get "${req}" || exit 1; \
             fi; \
         done && \
         go build -trimpath -ldflags="-s -w -X helm.sh/helm/v3/internal/version.version=v${HELM_VERSION} -X helm.sh/helm/v3/internal/version.metadata=" -o /out/helm "${HELM_MODULE}/cmd/helm") && \
@@ -296,6 +301,7 @@ RUN HELM_MODULE=helm.sh/helm/v3 && \
     fi
 
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS leeway-builder
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 ENV GOTOOLCHAIN=local
 ARG LEEWAY_VERSION=0.1.9
 ARG LEEWAY_MODULE_SUM=h1:HDIqqACkRWwiJ5R6yV7bshu5L30Sdjl8zheEnSaaYvM=
@@ -304,7 +310,7 @@ ARG TARGETOS
 ARG TARGETARCH
 RUN LEEWAY_MODULE=github.com/go-steer/leeway && \
     export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" && \
-    MODULE_SUM="$(GOSUMDB=off go mod download -json "${LEEWAY_MODULE}@v${LEEWAY_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
+    MODULE_SUM="$(GOSUMDB=off go-fetch-retry go mod download -json "${LEEWAY_MODULE}@v${LEEWAY_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
     if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${LEEWAY_MODULE_SUM}" ]; then \
         echo "the module ${LEEWAY_MODULE}@v${LEEWAY_VERSION} has the sum '${MODULE_SUM}', not LEEWAY_MODULE_SUM (${LEEWAY_MODULE_SUM})" >&2; \
         exit 1; \
@@ -318,12 +324,12 @@ RUN LEEWAY_MODULE=github.com/go-steer/leeway && \
     (cd /tmp/leeway-build && \
         go mod init build && \
         awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${LEEWAY_MODULE}@v${LEEWAY_VERSION}/go.mod" >> go.mod && \
-        go get "${LEEWAY_MODULE}/cmd/leeway@v${LEEWAY_VERSION}" && \
+        go-fetch-retry go get "${LEEWAY_MODULE}/cmd/leeway@v${LEEWAY_VERSION}" && \
         for req in golang.org/x/net@v0.65.0; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
             if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
-                go get "${req}" || exit 1; \
+                go-fetch-retry go get "${req}" || exit 1; \
             fi; \
         done && \
         go build -trimpath -ldflags="-s -w -X github.com/go-steer/leeway/internal/version.Version=v${LEEWAY_VERSION}" -o /out/leeway "${LEEWAY_MODULE}/cmd/leeway") && \
@@ -342,6 +348,7 @@ RUN LEEWAY_MODULE=github.com/go-steer/leeway && \
     fi
 
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS tofu-builder
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 ENV GOTOOLCHAIN=local
 ARG OPENTOFU_VERSION=1.13.11
 ARG OPENTOFU_MODULE_SUM=h1:cdmWmKtuiw/C2ym09ujSKwicxLlPvcjbaILpBjui2+0=
@@ -350,7 +357,7 @@ ARG TARGETOS
 ARG TARGETARCH
 RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
     export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" && \
-    MODULE_SUM="$(GOSUMDB=off go mod download -json "${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
+    MODULE_SUM="$(GOSUMDB=off go-fetch-retry go mod download -json "${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
     if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${OPENTOFU_MODULE_SUM}" ]; then \
         echo "the module ${OPENTOFU_MODULE}@v${OPENTOFU_VERSION} has the sum '${MODULE_SUM}', not OPENTOFU_MODULE_SUM (${OPENTOFU_MODULE_SUM})" >&2; \
         exit 1; \
@@ -364,12 +371,12 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
     (cd /tmp/tofu-build && \
         go mod init build && \
         awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}/go.mod" >> go.mod && \
-        go get "${OPENTOFU_MODULE}/cmd/tofu@v${OPENTOFU_VERSION}" && \
+        go-fetch-retry go get "${OPENTOFU_MODULE}/cmd/tofu@v${OPENTOFU_VERSION}" && \
         for req in golang.org/x/net@v0.65.0 golang.org/x/mod@v0.43.0 github.com/go-jose/go-jose/v4@v4.1.9 github.com/klauspost/compress@v1.20.5 google.golang.org/grpc@v1.85.0 oras.land/oras-go/v2@v2.6.4; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
             if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
-                go get "${req}" || exit 1; \
+                go-fetch-retry go get "${req}" || exit 1; \
             fi; \
         done && \
         go build -trimpath -ldflags="-s -w -X github.com/opentofu/opentofu/version.dev=no" -o /out/tofu "${OPENTOFU_MODULE}/cmd/tofu" && \

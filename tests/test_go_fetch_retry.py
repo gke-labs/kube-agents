@@ -1,0 +1,179 @@
+"""hack/go_fetch_retry.sh, and the image builds that fetch Go modules through it (#9932).
+
+The script runs a Go module fetch again when it died on Google's Go module
+services answering `stream error: stream ID N; INTERNAL_ERROR`, up to three times
+with a growing pause, and otherwise keeps the command's own status. A fake
+command on PATH plays each attempt from a plan file, one line per call.
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+import textwrap
+import time
+import unittest
+
+_ROOT = pathlib.Path(__file__).resolve().parents[1]
+_SCRIPT = _ROOT / "hack" / "go_fetch_retry.sh"
+_OPERATOR_COPY = _ROOT / "k8s-operator" / "hack" / "go_fetch_retry.sh"
+_SANDBOX = _ROOT / "deploy" / "sandbox" / "Dockerfile"
+_KUBE_PROXY = _ROOT / "deploy" / "kube-proxy" / "Dockerfile"
+_OPERATOR = _ROOT / "k8s-operator" / "Dockerfile"
+
+_SUMDB = ("github.com/kr/pretty@v0.2.1: verifying go.mod: reading https://sum.golang.org/tile/8/0/x005/726: "
+          "stream error: stream ID 1851; INTERNAL_ERROR; received from peer")
+_PROXY = ('read "https://proxy.golang.org/github.com/go-openapi/swag/yamlutils/@v/v0.30.0.zip": '
+          "stream error: stream ID 7; INTERNAL_ERROR; received from peer")
+_OTHER = "go: github.com/x/y@v1.0.0: verifying module: checksum mismatch"
+_FAIL = 1
+
+# Each plan line is "<exit code>|<stdout>|<stderr>"; call N plays line N.
+_FAKE = textwrap.dedent("""\
+    #!/bin/sh
+    echo "$*" >> "$FAKE_CALLS"
+    n=$(wc -l < "$FAKE_CALLS" | tr -d ' ')
+    line=$(sed -n "${n}p" "$FAKE_PLAN")
+    code=${line%%|*}; rest=${line#*|}; out=${rest%%|*}; err=${rest#*|}
+    [ -z "$out" ] || printf '%s\\n' "$out"
+    [ -z "$err" ] || printf '%s\\n' "$err" >&2
+    exit "$code"
+    """)
+
+
+class GoFetchRetryTest(unittest.TestCase):
+    def run_script(self, plan, script=_SCRIPT, backoff=0, retries=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            fake = tmp / "fakego"
+            fake.write_text(_FAKE)
+            fake.chmod(0o755)
+            (tmp / "plan").write_text("".join(f"{line}\n" for line in plan))
+            calls = tmp / "calls"
+            calls.write_text("")
+            env = dict(os.environ, FAKE_PLAN=str(tmp / "plan"), FAKE_CALLS=str(calls),
+                       GO_FETCH_BACKOFF_SECONDS=str(backoff))
+            if retries is not None:
+                env["GO_FETCH_RETRIES"] = str(retries)
+            result = subprocess.run(["sh", str(script), str(fake), "mod", "download"], env=env,
+                                    capture_output=True, text=True, check=False, timeout=60)
+            return result, calls.read_text().splitlines()
+
+    def test_a_green_fetch_runs_once(self):
+        result, calls = self.run_script(["0|ok|"])
+        self.assertEqual((result.returncode, result.stdout, len(calls)), (0, "ok\n", 1))
+
+    def test_a_transient_sumdb_or_proxy_error_is_run_again(self):
+        for err in (_SUMDB, _PROXY):
+            with self.subTest(err=err[:30]):
+                result, calls = self.run_script([f"{_FAIL}|partial|{err}", "0|ok|"])
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(len(calls), 2)
+                self.assertIn("retry 1 of 3", result.stderr)
+                self.assertIn(err, result.stderr, "the failed attempt's stderr still reaches the log")
+
+    def test_only_the_successful_attempts_stdout_is_printed(self):
+        # A caller captures it: MODULE_SUM="$(go-fetch-retry go mod download -json ...)".
+        result, _ = self.run_script([f"{_FAIL}|{{\"Sum\": \"stale\"|{_SUMDB}", '0|{"Sum": "h1:good"}|'])
+        self.assertEqual(result.stdout, '{"Sum": "h1:good"}\n')
+
+    def test_three_retries_then_the_commands_status(self):
+        result, calls = self.run_script([f"7||{_SUMDB}"] * 4 + ["0|never|"])
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(len(calls), 4)
+
+    def test_any_other_failure_is_not_retried(self):
+        result, calls = self.run_script([f"{_FAIL}||{_OTHER}", "0|never|"])
+        self.assertEqual((result.returncode, len(calls)), (_FAIL, 1))
+        self.assertNotIn("go-fetch-retry:", result.stderr)
+
+    def test_each_retry_waits_longer(self):
+        start = time.monotonic()
+        result, _ = self.run_script([f"{_FAIL}||{_SUMDB}"] * 2 + ["0|ok|"], backoff=1)
+        self.assertEqual(result.returncode, 0)
+        self.assertGreaterEqual(time.monotonic() - start, 3, "the retries waited 1s and 2s")
+
+    def test_the_budget_can_be_set(self):
+        result, calls = self.run_script([f"{_FAIL}||{_SUMDB}"] * 2 + ["0|ok|"], retries=1)
+        self.assertEqual((result.returncode, len(calls)), (_FAIL, 2))
+
+    def test_no_arguments_is_a_usage_error(self):
+        result = subprocess.run(["sh", str(_SCRIPT)], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 2)
+
+    def test_the_operator_copy_is_identical(self):
+        # k8s-operator/Dockerfile builds from k8s-operator/, so it carries a copy.
+        self.assertEqual(_OPERATOR_COPY.read_bytes(), _SCRIPT.read_bytes())
+
+    def test_the_script_sets_no_verification_setting(self):
+        text = "\n".join(line for line in _SCRIPT.read_text().splitlines() if not line.lstrip().startswith("#"))
+        for name in ("GOSUMDB", "GONOSUMDB", "GONOSUMCHECK", "GOFLAGS", "GOPROXY", "GOINSECURE", "GOPRIVATE"):
+            with self.subTest(name=name):
+                self.assertNotIn(name, text)
+
+
+def _without_stage(path, stage):
+    """The Dockerfile's text without one stage (FROM ... AS stage up to the next FROM)."""
+    text = path.read_text()
+    head, rest = text.split(f" AS {stage}\n", 1)
+    head = head.rsplit("\nFROM ", 1)[0]
+    return head + "\nFROM " + rest.split("\nFROM ", 1)[1]
+
+
+def _run_lines(source):
+    """Each RUN instruction of a Dockerfile (a path, or its text), continuation lines joined, comments dropped."""
+    lines, current = [], None
+    text = source.read_text() if isinstance(source, pathlib.Path) else source
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if current is None:
+            if line.startswith("RUN "):
+                current = line
+            else:
+                continue
+        else:
+            if line.lstrip().startswith("#"):
+                continue
+            current += " " + line.strip()
+        if not current.endswith("\\"):
+            lines.append(current)
+            current = None
+        else:
+            current = current[:-1]
+    return lines
+
+
+class ImageBuildsFetchThroughTheHelperTest(unittest.TestCase):
+    """The builds #9932 named: the agent sandbox, kube-proxy and the operator."""
+
+    def test_each_named_build_installs_the_helper(self):
+        for path, source in ((_SANDBOX, "hack/go_fetch_retry.sh"), (_KUBE_PROXY, "hack/go_fetch_retry.sh"),
+                             (_OPERATOR, "hack/go_fetch_retry.sh")):
+            with self.subTest(path=path.name):
+                self.assertIn(f"COPY --chmod=0755 {source} /usr/local/bin/go-fetch-retry", path.read_text())
+
+    def test_every_module_fetch_goes_through_the_helper(self):
+        for path in (_SANDBOX, _KUBE_PROXY, _OPERATOR):
+            with self.subTest(path=path.name):
+                runs = _run_lines(path if path != _SANDBOX else _without_stage(path, "yq-builder"))
+                fetching = [r for r in runs if re.search(r"\bgo (?:mod download|get|install \S+@)", r)]
+                self.assertTrue(fetching, f"{path} has no module fetch to check")
+                for run in fetching:
+                    bare = [m.group(0) for m in re.finditer(r"(\S+ )?\bgo (?:mod download|get|install \S+@)", run)
+                            if not (m.group(1) or "").strip().endswith("go-fetch-retry")]
+                    self.assertEqual(bare, [], f"a module fetch in {path.name} is not behind go-fetch-retry: {run[:160]}")
+
+    def test_the_sandbox_builders_each_have_the_helper(self):
+        text = _SANDBOX.read_text()
+        # yq-builder is left out on purpose: it may take no file but its pins.
+        for stage in ("helm-builder", "leeway-builder", "tofu-builder"):
+            with self.subTest(stage=stage):
+                body = text.split(f" AS {stage}\n", 1)[1].split("\nFROM ", 1)[0]
+                self.assertIn("/usr/local/bin/go-fetch-retry", body)
+
+
+if __name__ == "__main__":
+    unittest.main()
