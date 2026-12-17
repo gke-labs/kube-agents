@@ -266,12 +266,15 @@ class StanzaTest(unittest.TestCase):
         self.assertNotIn("put the fix in result", flat)
 
     def test_the_question_budget_is_the_cases(self):
-        """The stanza's question rule and ``chat-voice-answer-first`` name one budget.
+        """The stanza's question rule fits ``chat-voice-answer-first``'s budget.
 
         The case grades the shape of a delivered answer with ``max_chars`` and
-        ``max_sentences``; the stanza tells the worker the same numbers, in the
-        bullet that outranks the link, backtick and table rules. Read from the
-        case file so neither can move alone.
+        ``max_sentences``; the stanza tells the worker its budget, in the bullet
+        that outranks the link, backtick and table rules. The sentences are the
+        same number; the stanza's characters are at most the case's, which
+        leaves the grader room for a right answer that names a long pod (the
+        stanza's carve-out). Read from the case file so the stanza can't ask
+        for more than the case allows.
         """
         import pathlib
         import re
@@ -283,11 +286,13 @@ class StanzaTest(unittest.TestCase):
         words = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
         self.assertIn(max_sentences, words, f"the case's max_sentences {max_sentences} has no word here")
         bullet = " ".join(REPORT_FORMAT_STANZA.split())
-        self.assertIn(
-            f"A question gets that paragraph and nothing more: at most {words[max_sentences]} sentences and "
-            f"{max_chars} characters in all",
+        told = re.search(
+            rf"A question gets that paragraph and nothing more: at most {words[max_sentences]} sentences and "
+            r"([\d,]+) characters in all",
             bullet,
         )
+        self.assertIsNotNone(told, "the stanza's question budget names another sentence count, or none")
+        self.assertLessEqual(int(told.group(1).replace(",", "")), max_chars)
         self.assertIn("Keep a report under 2,000 characters where the findings allow", " ".join(REPORT_FORMAT_STANZA.split()))
 
     def test_a_question_names_what_it_found_not_the_commands(self):

@@ -60,17 +60,25 @@ owner: jayantid
 verification_spec:
   # One bold sentence that answers the memory half of the ask at least (the
   # pod half has too many honest spellings to pin), at most four sentences
-  # and 600 characters, no heading, and no later sentence that re-announces
+  # and 800 characters, no heading, and no later sentence that re-announces
   # the verdict. The recap patterns are the shapes the delivered reports
   # took ("The cluster is healthy across the requested checks.") and the
   # stock closers; a recap in the lead itself is the answer, not a restatement.
+  #
+  # The shape guards carry the check; the length is a secondary guard, set
+  # above what the worker is told (the report stanza's question budget, which
+  # test_kanban_report_format.py holds at or under this). It was 600, and a
+  # right answer failed it: one that names the finished Job pods the ask is
+  # about (the stanza's carve-out for a pod the card asks about), whose
+  # generated names are long. 800 sits above such an answer and below a reply
+  # that is long for its own sake (tests/test_chat_voice_answer_first_length.py).
   - name: the-answer-opens-on-one-bold-sentence-and-stops
     role: objective
     mode: assert
     check:
       type: answer_first
       lead_terms: ["memory"]
-      max_chars: 600
+      max_chars: 800
       max_sentences: 4
       recap_patterns:
         - '\b(?:the |this )?cluster (?:is|looks|appears) (?:healthy|fine|good|in good shape)\b'
