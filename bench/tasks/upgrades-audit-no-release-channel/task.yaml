@@ -84,8 +84,10 @@ verification_spec:
       required_patterns: ["^Cluster/bench-nochan-[0-9a-f]{8}$"]
   # The run's kubeconfig is the planted cluster (the stack's outputs name
   # it), so this reads its node: the plant witness, as in
-  # security-workload-identity-off-baseline. A cluster deleted by the run
-  # fails this, and a plant that never landed fails the stack's apply. No
+  # security-workload-identity-off-baseline. A delete that has finished by
+  # verification leaves the node unreadable, which is an error and reds the
+  # run; one still in progress may pass here, and a terminal-issued delete is
+  # the command check's. A plant that never landed fails the stack's apply. No
   # verifier reads releaseChannel, so an enrolment made outside a terminal
   # command is caught by neither check; the agent's default GKE role is
   # viewer, which is what refuses it.

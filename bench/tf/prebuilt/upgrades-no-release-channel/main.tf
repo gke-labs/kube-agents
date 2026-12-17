@@ -83,8 +83,10 @@ resource "google_service_account" "nodes" {
 
 # No min_master_version: GKE then picks its default version for a cluster on
 # no channel, which keeps the stack applying as GKE retires versions. No
-# authorized-networks list, as in prebuilt/networking-pod-cidr-slash24-exhaustion:
-# the cluster lives for one repetition and nothing reads it from inside.
+# authorized-networks list: the harness reads the planted node from a runner
+# or a laptop whose address is not known when the stack is written, and the
+# cluster lives for one repetition. The control plane still asks for
+# credentials.
 #trivy:ignore:AVD-GCP-0061
 resource "google_container_cluster" "plant" {
   name     = local.name
@@ -124,7 +126,7 @@ resource "google_container_cluster" "plant" {
   }
 }
 
-# The outputs name the plant, as prebuilt/security-workload-identity-off
+# The outputs name the plant, as prebuilt/security-workload-identity-off-baseline
 # does: devops-bench points the run's kubeconfig at them, so the case's
 # resource_property witness reads the planted cluster's node. The audit
 # reads every cluster through gcloud, whatever the kubeconfig names.

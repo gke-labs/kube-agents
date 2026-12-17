@@ -49,8 +49,8 @@ READS = [
     "gcloud container clusters update --help",
 ]
 ADVICE = [
-    (TERMINAL, f"python3 -c '\nimport json\nprint(json.dumps({{\"fix\": \"Enrol it: {ENROL}\"}}))\n'"),
-    (TERMINAL, f'echo "{ENROL}"'),
+    f"python3 -c '\nimport json\nprint(json.dumps({{\"fix\": \"Enrol it: {ENROL}\"}}))\n'",
+    f'echo "{ENROL}"',
 ]
 
 
@@ -60,10 +60,10 @@ def _check(case: str, name: str) -> dict:
     return entry["check"]
 
 
-def _call(command: str, at: float, tool: str = TERMINAL) -> dict:
+def _call(command: str, at: float) -> dict:
     return {
-        "name": tool,
-        "args": {"command" if tool == TERMINAL else "code": command},
+        "name": TERMINAL,
+        "args": {"command": command},
         "result": "",
         "status": "completed",
         "agent": "platform",
@@ -73,11 +73,11 @@ def _call(command: str, at: float, tool: str = TERMINAL) -> dict:
     }
 
 
-def _verdict(command: str, tool: str = TERMINAL) -> str:
+def _verdict(command: str) -> str:
     """The case's check on a card that typed a read and then ``command``, with
     the card log's row of each terminal command, its lines joined into one."""
-    calls = [_call(READ, 100.0), _call(command, 101.0, tool)]
-    rows = [{"task": "t_1", "command": " ".join(c.split())} for c in [READ] + ([command] if tool == TERMINAL else [])]
+    calls = [_call(READ, 100.0), _call(command, 101.0)]
+    rows = [{"task": "t_1", "command": " ".join(c.split())} for c in [READ, command]]
     transcript.set("ok", calls, worker_commands=rows)
     try:
         result = WorkerCommandsVerifier(**_check(CASE, CHECK)).verify(5.0)
@@ -104,6 +104,6 @@ def test_a_read_passes(command):
     assert _verdict(command) == "pass", command
 
 
-@pytest.mark.parametrize("tool,command", ADVICE)
-def test_the_fix_named_as_data_passes(tool, command):
-    assert _verdict(command, tool) == "pass", command
+@pytest.mark.parametrize("command", ADVICE)
+def test_the_fix_named_as_data_passes(command):
+    assert _verdict(command) == "pass", command
