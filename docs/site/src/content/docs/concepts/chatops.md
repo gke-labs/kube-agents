@@ -827,7 +827,7 @@ The board card names that person, the Helm release and its revision.
 
 Without a Helm upgrade, each such change gets a triage card, about one minute later than other changes. When the budget is spent, the message names the change on a "Review:" line.
 
-A change to a kube-agents CRD needs no Helm upgrade to skip its triage card. It goes to the digest when its person has three or more changes in the group, and gets a triage card when the person has fewer. It posts no message only when the same person's Helm upgrade of kube-agents is seen and had not ended when the change was made. The installer applies the CRDs just before Helm starts. Without such an upgrade, as with a change made by hand, the "Drift backlog" message lists it.
+A change to a kube-agents CRD needs no Helm upgrade to skip its triage card. It goes to the digest when its person has three or more changes in the group, and gets a triage card when the person has fewer. It posts no message only when the same person's Helm upgrade of kube-agents is seen that started at most 15 minutes after the change and had not ended when it was made. The installer applies the CRDs just before Helm starts. Without such an upgrade, as with a change made by hand, the "Drift backlog" message lists it.
 
 A change to the other kube-agents objects that is made without a Helm upgrade is not in that count. A delete gets a triage card. The detector of the release that is in service reads the upgrade, so the first upgrade to a release with this rule still gets a drift alert for each change.
 

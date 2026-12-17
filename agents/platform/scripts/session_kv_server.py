@@ -1683,9 +1683,10 @@ DRIFT_BACKLOG_MAX_WAIT_TEXT = "30 minutes"
 # no end seen it runs DRIFT_UPGRADE_WINDOW_SECONDS, above the ten minutes the
 # installer gives Helm. Outside a window a live `release` row is carded
 # whatever its principal's count. A `crd` row needs no window to be digested:
-# the installer applies the CRDs before Helm starts, by a gap with no bound. It
-# stays out of chat only when an upgrade of its principal is seen that had not
-# ended when the CRD was written.
+# the installer applies the CRDs before Helm starts. It stays out of chat only
+# when an upgrade of its principal is seen that started at most
+# DRIFT_UPGRADE_WINDOW_SECONDS after the CRD was written and had not ended
+# when it was.
 DRIFT_OWN_RELEASE_KEY = "own_release"
 DRIFT_OWN_RELEASE_CRD = "crd"
 DRIFT_OWN_RELEASE_OBJECT = "release"
@@ -7932,16 +7933,21 @@ def _drift_upgrade_of(row: Dict[str, Any], upgrades: Dict[str, list[DriftUpgrade
 
 
 def _drift_crd_upgrade_of(row: Dict[str, Any], upgrades: Dict[str, list[DriftUpgrade]]) -> Optional[DriftUpgrade]:
-    """The newest upgrade of the row's own principal that had not ended when the row's CRD write was made.
+    """The newest upgrade of the row's own principal that started at most
+    DRIFT_UPGRADE_WINDOW_SECONDS after the row's CRD write and had not ended when it was made.
 
-    The installer applies the CRDs before Helm starts, so the upgrade may start after the row.
+    The installer applies the CRDs before Helm starts, so the upgrade may start after the row,
+    but not long after: a CRD written by hand well before its principal's upgrade is not the
+    upgrade's. Late rows are matched the same way, since the detector often restarts during an
+    upgrade and delivers the installer's CRD writes late.
     """
     made = _drift_row_time(row)
     if made is None:
         return None
     skew = timedelta(seconds=DRIFT_UPGRADE_SKEW_SECONDS)
+    lead = timedelta(seconds=DRIFT_UPGRADE_WINDOW_SECONDS)
     for upgrade in upgrades.get(row["principal"], []):
-        if made <= upgrade.until + skew:
+        if upgrade.started - lead - skew <= made <= upgrade.until + skew:
             return upgrade
     return None
 

@@ -813,8 +813,8 @@ when the digest closes: about a minute later than a card sent straight away. So 
 an upgrade ended, failed or not, is carded. A late `release` row with no upgrade follows the rule
 of three, as any late row does.
 
-A `crd` row needs no upgrade, because the installer applies the CRDs before Helm starts, by a gap
-with no bound; the rule of three decides for it as for a late row.
+A `crd` row needs no upgrade to be digested, because the installer applies the CRDs before Helm
+starts; the rule of three decides for it as for a late row.
 
 The decision is the daemon's, and by the records' own times, because Pub/Sub delivers in no order:
 on a measured upgrade the detector handled 13 of the first 20 Helm records before the Secret's
@@ -826,8 +826,9 @@ hook runs, because the window would then end at that update and the rows made af
 carded.
 
 A chat digest leaves out the rows digested inside an upgrade, and the `crd` rows of a principal
-with an upgrade, read the same way, that had not ended when the CRD was written: the installer
-applies the CRDs just before Helm starts. It posts nothing when no other row is left. A `crd` row
+with an upgrade, read the same way, that started at most 15 minutes after the CRD was written and
+had not ended when it was: the installer applies the CRDs just before Helm starts. Late `crd` rows
+are matched the same way, since the detector often restarts during an upgrade. It posts nothing when no other row is left. A `crd` row
 with no such upgrade, such as a person's burst of three or more by hand, is posted. The rows left
 out are still marked digested, and the feed lists them. On an install with no chat platform enabled the board card keeps every row.
 An upgrade is seldom one digest there: the installer applies the CRDs before Helm starts, and a
@@ -843,7 +844,8 @@ What this takes from a person who edits by hand, on the cluster the install runs
 they use `kubectl` on anything but the product's CRDs. Nothing when they use another client and no
 Helm upgrade of theirs is under way: each change is carded. Three or more `kubectl` writes to the
 product's CRDs in one burst get no card each but one line in the digest, which is posted to chat
-unless a Helm upgrade of theirs is seen that had not ended when they were written. A change they make by another
+unless a Helm upgrade of theirs is seen that started at most 15 minutes after they were written and
+had not ended when they were. A change they make by another
 client while their own Helm upgrade runs goes to the digest with the upgrade's rows. And a person
 who creates a Secret with the release record's name, by a client other than `kubectl`, opens a
 window for their own changes to the install's objects until they update it, or for fifteen

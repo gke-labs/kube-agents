@@ -14309,8 +14309,32 @@ class TestDriftBacklog(unittest.TestCase):
         """The installer applies the CRDs, then Helm starts: the upgrade explains the CRD rows before it."""
         self._chat()
         for i in range(3):
-            self._own(f"crd-{i}", kind="crd", timestamp="2026-09-20T11:00:00Z")
+            self._own(f"crd-{i}", kind="crd", timestamp="2026-09-20T11:20:00Z")
         self._upgrade_start(timestamp="2026-09-20T11:30:00Z")
+        self._assert_kept_off_chat()
+
+    def _late_crd(self, insert_id, timestamp, principal="installer@example.com"):
+        """A CRD write of kube-agents' own that reached the detector late."""
+        return self._post(insert_id=insert_id, principal=principal, own_release="crd", timestamp=timestamp)
+
+    def test_late_hand_crd_rows_a_day_before_their_principals_upgrade_are_posted_to_chat(self):
+        """An upgrade explains only the CRD writes shortly before it, not a hand edit the day before."""
+        self._chat()
+        for i in range(3):
+            self._late_crd(f"crd-{i}", "2026-09-19T11:00:00Z")
+        self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
+        message = self._digest()
+        self.assertIsNotNone(message)
+        self.assertIn("3 changes were made to kube-agents' own CRDs", message)
+        self.assertIn("By principal: installer@example.com (3)\n", message)
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+
+    def test_late_crd_rows_just_before_their_principals_upgrade_stay_out_of_chat(self):
+        """The detector restarted during the upgrade, so the installer's CRD writes arrived late; the upgrade still explains them."""
+        self._chat()
+        for i in range(3):
+            self._late_crd(f"crd-{i}", "2026-09-20T10:46:00Z")
+        self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
         self._assert_kept_off_chat()
 
     def test_a_crd_burst_inside_an_upgrade_seen_earlier_stays_out_of_chat(self):

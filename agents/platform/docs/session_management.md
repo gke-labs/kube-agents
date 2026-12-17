@@ -155,7 +155,8 @@ What the drift branch does differently:
   read from the same digest or from the ledger, and the board card names that upgrade. Outside one,
   each live `release` row is carded whatever the count, and a late one follows the rule of three.
   A chat digest leaves out the rows digested inside an upgrade and the `crd` rows whose principal
-  has an upgrade, read the same way, that had not ended when the CRD was written
+  has an upgrade, read the same way, that started at most 15 minutes after the CRD was written and
+  had not ended when it was
   (`DRIFT_BACKLOG_CHAT_QUIET_CAUSES`), and posts nothing when no other row is left; every claimed
   row is still marked `2`. A `crd` row with no such upgrade is posted. The board card keeps every row.
   A payload over the stored size is stored without its `owners`, and one still over it keeps only
