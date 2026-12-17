@@ -166,10 +166,11 @@ readonly PROW_READ_REPOSITORIES=(kube-agents kube-agents-candidates)
 # bench/tf/fleet needs on the project; step 2 grants it the state bucket.
 FLEET_RECONCILER_SA="serviceAccount:seeded-fleet-reconciler@kube-agents-prow.iam.gserviceaccount.com"
 # The identity the pool install reconcile is to run as
-# (hack/pool_install_reconcile.py). Its jobs are not yet configured in
-# oss-test-infra, and the service account does not exist yet: the pool owner
-# creates it. The IAM step grants it its listed roles on the project; step 2
-# grants it the install's prefix of the state bucket.
+# (hack/pool_install_reconcile.py). The service account exists; its grants on
+# the registered projects, the Kubernetes service account on the Prow build
+# cluster and the jobs in oss-test-infra do not yet. The IAM step grants it its
+# listed roles on the project; step 2 grants it the install's prefix of the
+# state bucket.
 POOL_INSTALL_RECONCILER_SA="serviceAccount:pool-install-reconciler@kube-agents-prow.iam.gserviceaccount.com"
 PEM_FILE=""
 SKIP_FLEET="false"

@@ -178,6 +178,8 @@ class InstallTreeTest(unittest.TestCase):
                 "hack/pool_install_reconcile.py",
                 "terraform/examples/full-install/extra.tf.json",
                 "terraform/examples/full-install/main.tf",
+                "terraform/examples/full-install/pool-reconcile-allow.json",
+                "terraform/examples/full-install/pool-reconcile-targets.json",
                 "terraform/modules/a/old.tf",
                 "terraform/modules/a/renamed.tf",
                 "terraform/modules/drift-pubsub/new.tf",
@@ -189,7 +191,7 @@ class InstallTreeTest(unittest.TestCase):
 
     def test_the_marker_hash_and_the_plan_read_the_two_json_files_from_the_working_tree(self):
         # targets_hash takes their bytes from the files, as load_targets and
-        # the allow list do; that is why a change to them is not refused.
+        # the allow list do; a real run refuses while either differs from HEAD.
         with tempfile.TemporaryDirectory() as tmp:
             t, a = pathlib.Path(tmp) / "t.json", pathlib.Path(tmp) / "a.json"
             t.write_text("[]")

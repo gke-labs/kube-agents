@@ -1,7 +1,8 @@
 # Applying an install change to the registered pool projects
 
 > **STATUS — partly built.** In the tree: the script, the two files, the tests, the verifier checks
-> and the runbook. Not yet: the oss-test-infra jobs, the identity and its grants, the rollout.
+> and the runbook; the service account (created 2026-12-16, no grants). Not yet: its grants, its
+> Kubernetes service account on the Prow build cluster, the oss-test-infra jobs, the rollout.
 > Approach agreed 2026-12-16 (#2424). First user: the stockout ingress (#7720).
 
 ## Intent
@@ -178,8 +179,8 @@ scan; the marker check is hand-run:
 3. On a dev project: `--project <dev project> --no-lease --dry-run`, a real apply of a target the
    dev install lacks, then a run that must be `unchanged`. The measured plan time sets the
    per-project ceiling and the worker count.
-4. The pool owner creates the service account and its grants on the 50 projects; the verifier's role
-   check reads healthy.
+4. The pool owner adds the service account's grants on the 50 projects (the account exists since
+   2026-12-16); the verifier's role check reads healthy.
 5. The jobs merge in oss-test-infra with `--dry-run`. One pass over all 50; every refusal is
    settled.
 6. `--dry-run` is removed for all projects at once. The first real pass applies the drift entry,

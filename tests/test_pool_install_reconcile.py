@@ -902,6 +902,22 @@ class RunTest(Base):
             self.assertEqual(self._outcomes(), {P7: "unchanged"})
             self.assertEqual(self.gcloud.written, {})
 
+    def test_a_dirty_targets_file_refuses_a_real_run_and_a_dry_run_plans_and_lists_it(self):
+        targets = "terraform/examples/full-install/pool-reconcile-targets.json"
+        self.assertEqual(tool.pool_install_inputs.dirty_paths(" M %s\0" % targets), [targets], "the real filter takes the file")
+        self.gcloud.markers[self._marker(P7)] = json.dumps({"schema_version": 1, "targets_hash": tool.pool_install_inputs.targets_hash(P7)})
+        self.tofu.plan_json = _plan((["create"], TOPIC))
+        with mock.patch.object(tool.pool_install_inputs, "dirty_tree_files", lambda: [targets]):
+            self.assertEqual(self.main("--project", P7), 1)
+            self.assertEqual(self.boskos.calls, [], "refused before any lease")
+            self.assertEqual(self.tofu.calls, [])
+            self.assertEqual(self.gcloud.written, {})
+            self.assertIn(targets, self.document["error"])
+            self.assertEqual(self.main("--project", P7, "--dry-run"), 0)
+            self.assertEqual(self._outcomes(), {P7: "planned"})
+            self.assertEqual(self.document["dirty_tree"], [targets])
+            self.assertEqual(self.gcloud.written, {})
+
     def test_a_dry_run_on_a_dirty_tree_plans_whatever_the_marker_says(self):
         current = json.dumps({"schema_version": 1, "targets_hash": tool.pool_install_inputs.targets_hash(P7)})
         self.gcloud.markers[self._marker(P7)] = current

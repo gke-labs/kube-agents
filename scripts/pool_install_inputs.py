@@ -171,9 +171,10 @@ def install_tree(rev=TREE_REV):
 
 
 def dirty_paths(porcelain):
-    """The files `is_tree_code` takes that a `git status --porcelain -z`
-    output names as modified, staged or untracked. The two JSON files are not among them:
-    `targets_hash` and the plan both read those from the working tree."""
+    """The files `is_tree_input` takes that a `git status --porcelain -z`
+    output names as modified, staged or untracked. The two JSON files are
+    among them: an uncommitted edit to either would be applied unreviewed,
+    under a marker that names HEAD."""
     entries = porcelain.split(LS_TREE_SEPARATOR)
     found, index = set(), 0
     while index < len(entries):
@@ -185,12 +186,12 @@ def dirty_paths(porcelain):
         if entry[0] in STATUS_TWO_PATH_CODES or entry[1] in STATUS_TWO_PATH_CODES:
             paths.append(entries[index] if index < len(entries) else "")
             index += 1
-        found.update(path for path in paths if path and is_tree_code(path))
+        found.update(path for path in paths if path and is_tree_input(path))
     return sorted(found)
 
 
 def dirty_tree_files():
-    """The files `is_tree_code` takes under TREE_PATHS that differ from HEAD
+    """The files `is_tree_input` takes under TREE_PATHS that differ from HEAD
     in the working tree, an untracked one included (a gitignored one is not
     seen here; the reconcile looks for override files itself): the marker's hash reads HEAD and the plan
     reads the working tree. TreeError when git cannot say."""
