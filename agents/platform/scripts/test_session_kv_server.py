@@ -497,6 +497,33 @@ class TestSessionKvServerApi(unittest.TestCase):
         self.assertEqual(data["thread_id"], "test-thread")
         self.assertEqual(data["report"], "This is a test report with Option A and Option B")
 
+    def test_the_incident_read_answers_the_source_of_the_row(self):
+        # A reader of the stored report learns which writer stored it: the
+        # source of the row, '' for a writer that named none.
+        for thread, body, source in (
+            ("t-none", {}, ""),
+            ("t-schedule", {"replace": True, "source": "a2a-schedule"}, "a2a-schedule"),
+            ("t-alert", {"replace": True, "source": "a2a-alert"}, "a2a-alert"),
+            ("t-named", {"source": "other-writer"}, "other-writer"),
+        ):
+            resp = self.client.post(
+                "/v1/incidents", json={"chat_id": "C0HOME", "thread_id": thread, "report": "a report", **body}
+            )
+            self.assertEqual(resp.json(), {"status": "stored"}, thread)
+            got = self.client.get(f"/v1/incidents/by-thread?chat_id=C0HOME&thread_id={thread}").json()
+            self.assertEqual(
+                got, {"chat_id": "C0HOME", "thread_id": thread, "report": "a report", "source": source}, thread
+            )
+        # A row of another source stays, with its own source in the answer.
+        resp = self.client.post(
+            "/v1/incidents",
+            json={"chat_id": "C0HOME", "thread_id": "t-schedule", "report": "an alert report", "replace": True,
+                  "source": "a2a-alert"},
+        )
+        self.assertEqual(resp.json(), {"status": "kept"})
+        got = self.client.get("/v1/incidents/by-thread?chat_id=C0HOME&thread_id=t-schedule").json()
+        self.assertEqual((got["report"], got["source"]), ("a report", "a2a-schedule"))
+
     def test_a_second_incident_for_a_thread_keeps_the_first_by_default(self):
         # The kanban notifier's writes: the first report, the one carrying
         # the options, is the one a reply reads.
