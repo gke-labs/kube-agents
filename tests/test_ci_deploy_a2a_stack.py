@@ -91,11 +91,12 @@ _A2A_SUBSTITUTIONS = (
     "_PERSONA_CLUSTER_URI",
     "_PERSONA_TSE_URI",
     "_PERSONA_FLEET_AUDIT_URI",
+    "_PERSONA_FLEET_AUDIT_PROJECT_URI",
     "_PERSONA_HELPERS_URI",
     "_PERSONA_HELPERS_CLUSTER_URI",
     "_PERSONA_PROJECT_PLANNER_URI",
 )
-_A2A_IMAGES = ("a2a-gateway", "a2a-authcallout", "a2a-worker", "a2a-verifier", "a2a-tools", "hermes-bridge", "a2a-dispatcher", "a2a-teams-inbound", "persona-cluster", "persona-tse", "persona-fleet-audit", "persona-helpers", "persona-helpers-cluster", "persona-project-planner")
+_A2A_IMAGES = ("a2a-gateway", "a2a-authcallout", "a2a-worker", "a2a-verifier", "a2a-tools", "hermes-bridge", "a2a-dispatcher", "a2a-teams-inbound", "persona-cluster", "persona-tse", "persona-fleet-audit", "persona-fleet-audit-project", "persona-helpers", "persona-helpers-cluster", "persona-project-planner")
 _A2A_DOCKERFILE_SUFFIXES = ("gateway", "authcallout", "worker", "verifier", "tools", "dispatcher", "teams-inbound")
 _PLATFORM_URI = f"{_AR_REPO}/platform-agent:{_TAG}"
 # The retired flag, in the spellings a job environment could still carry.
@@ -422,6 +423,8 @@ class A2AStackTest(unittest.TestCase):
             ("profiles.tse.harness", "a2a-worker"),
             ("profiles.fleetAudit.persona", "persona-fleet-audit"),
             ("profiles.fleetAudit.harness", "a2a-worker"),
+            ("profiles.fleetAuditProject.persona", "persona-fleet-audit-project"),
+            ("profiles.fleetAuditProject.harness", "a2a-worker"),
             ("profiles.helpers.persona", "persona-helpers"),
             ("profiles.helpers.harness", "a2a-worker"),
             ("profiles.helpersCluster.persona", "persona-helpers-cluster"),
@@ -1991,6 +1994,10 @@ class BridgeImageBuildTest(unittest.TestCase):
         # The fleet-audit persona, the same way (#5623).
         uri = f"{_AR_REPO}/persona-fleet-audit:{_TAG}"
         expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-fleet-audit --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/fleet-audit/persona")
+        expected.append(f"docker push {uri}")
+        # The fleet-audit-project persona, the same way (#6667).
+        uri = f"{_AR_REPO}/persona-fleet-audit-project:{_TAG}"
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-fleet-audit-project --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/fleet-audit-project/persona")
         expected.append(f"docker push {uri}")
         # The helpers persona, the same way (#5622).
         uri = f"{_AR_REPO}/persona-helpers:{_TAG}"

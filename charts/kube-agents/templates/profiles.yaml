@@ -196,6 +196,118 @@ spec:
     {{- toYaml $fa.resources | nindent 4 }}
 {{- end }}
 {{- /*
+The fleet-audit-project profile (#6667): a built-in schedule's run of one
+Google Cloud project's audit. Its persona is agents/fleet-audit-project/persona,
+published as the persona-fleet-audit-project image; its report scripts and
+collectors (with #10255) are in the worker image (/opt/kube-agents/scripts/fleet-audit). Its
+card declares project (required) and dry_run, and neither location nor cluster,
+so a task for it takes a project target (docs/designs/profile-reads-with-no-cluster.md
+row 4), which only a built-in schedule's own run is given. It never delegates
+and reads no repository: neither is a value, and the chart's admission policy
+(fleet-audit-project-admission-policy.yaml) pins them, its parameters and its
+images. Off by default.
+*/}}
+{{- /* The fleet-audit-project profile's values: values.yaml's block over the
+defaults below, as the profile and its admission policy
+(fleet-audit-project-admission-policy.yaml) both read them. */}}
+{{- define "kube-agents.fleetAuditProjectProfileValues" -}}
+{{- $set := (.Values.profiles | default dict).fleetAuditProject | default dict -}}
+{{- mergeOverwrite (include "kube-agents.fleetAuditProjectProfileDefaults" . | fromYaml) (deepCopy $set) | toJson -}}
+{{- end }}
+{{- /* The repositories of the fleet-audit-project profile's harness and
+persona images, as kube-agents.profileImage renders them (global.imageRegistry
+included), with no tag or digest. JSON: {"harness": ..., "persona": ...}. The
+shape of #9907's helpers equivalent, which this mirrors and tracks. */}}
+{{- define "kube-agents.fleetAuditProjectProfileImageRepositories" -}}
+{{- $fp := include "kube-agents.fleetAuditProjectProfileValues" . | fromJson -}}
+{{- $registry := include "kube-agents.imageRegistry" . -}}
+{{- dict
+  "harness" (include "kube-agents.imageRepository" (dict "repository" $fp.harness.image.repository "registry" $registry))
+  "persona" (include "kube-agents.imageRepository" (dict "repository" $fp.persona.image.repository "registry" $registry))
+  | toJson -}}
+{{- end }}
+{{- define "kube-agents.fleetAuditProjectProfileDefaults" -}}
+description: >-
+  Per-project audit runner: reads one Google Cloud project, the one its
+  task names, runs the audit's collector for it, evaluates the audit's
+  checks on the collector's manifest, and composes the findings and report.
+  Read-only, and never delegates.
+persona:
+  image:
+    repository: ghcr.io/gke-labs/kube-agents/persona-fleet-audit-project
+    tag: ""
+harness:
+  image:
+    repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+    tag: ""
+  model: model-default
+  maxTurns: 120
+allowedTiers:
+  - read
+  - unattended
+lifecycle:
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 600
+concurrency: 1
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 2Gi
+{{- end }}
+{{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.fleetAuditProject .Values.profiles.fleetAuditProject.enabled }}
+{{- /* The profile ships only where its admission policy does
+(fleet-audit-project-admission-policy.yaml): a task for it gets a project
+credential, so it is never rendered unpinned. The same gate as #9907's
+helpersScriptPinShips. */}}
+{{- if not (and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version)) }}
+{{- fail "profiles.fleetAuditProject.enabled needs admissionPolicy.enabled and Kubernetes 1.30 or later: its admission policy pins the profile a project credential is minted for, and it isn't rendered unpinned" }}
+{{- end }}
+{{- /* values.yaml's profiles.fleetAuditProject block, under what the install
+sets, as for fleet-audit above; tests/test_optional_profiles.py holds the
+defaults here equal to values.yaml's. */}}
+{{- $fap := include "kube-agents.fleetAuditProjectProfileValues" . | fromJson -}}
+{{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" $fap.persona.image.repository "tag" $fap.persona.image.tag "name" "persona-fleet-audit-project") | fromJson -}}
+{{- $workerImage := include "kube-agents.profileImage" (dict "root" . "repository" $fap.harness.image.repository "tag" $fap.harness.image.tag "name" "a2a-worker") | fromJson }}
+---
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: {{ "fleet-audit-project" | quote }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" . | nindent 4 }}
+  annotations:
+    kubeagents.x-k8s.io/image-pin: {{ include "kube-agents.profileImagePin" (dict "images" (dict "persona" $personaImage "worker" $workerImage)) | quote }}
+spec:
+  description: {{ $fap.description | quote }}
+  persona:
+    image: {{ $personaImage.ref | quote }}
+  harness:
+    image: {{ $workerImage.ref | quote }}
+    model: {{ $fap.harness.model | quote }}
+    maxTurns: {{ $fap.harness.maxTurns }}
+  identity: {}
+  allowedTiers:
+    {{- toYaml $fap.allowedTiers | nindent 4 }}
+  {{- /* The persona's own parameters (agents/fleet-audit-project/persona/persona.yaml):
+  project, required, and dry_run. Neither location nor cluster: with either,
+  the profile would take no project target. */}}
+  parameters:
+    - name: project
+      required: true
+    - name: dry_run
+      required: false
+  lifecycle:
+    activeDeadlineSeconds: {{ $fap.lifecycle.activeDeadlineSeconds }}
+    ttlSecondsAfterFinished: {{ $fap.lifecycle.ttlSecondsAfterFinished }}
+  concurrency: {{ $fap.concurrency }}
+  resources:
+    {{- toYaml $fap.resources | nindent 4 }}
+{{- end }}
+{{- /*
 The helpers profile (#5622): runs the install's deterministic helper scripts
 as script-run tasks, one script from spec.scripts per task, with no model turn.
 Its persona is agents/helpers/persona, published as the persona-helpers image,
@@ -452,7 +564,7 @@ resources:
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.custom }}
 {{- $root := . -}}
-{{- $reserved := list "tse" "cluster" "fleet-audit" "helpers" "helpers-cluster" "project-planner" "platform" "session" -}}
+{{- $reserved := list "tse" "cluster" "fleet-audit" "fleet-audit-project" "helpers" "helpers-cluster" "project-planner" "platform" "session" -}}
 {{- $defaultTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString -}}
 {{- $seen := dict -}}
 {{- range $entry := .Values.profiles.custom }}

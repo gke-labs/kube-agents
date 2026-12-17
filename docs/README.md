@@ -51,6 +51,8 @@ kube-agents/
 │   ├── contributor/                               Contributor-agent protocol (claim/PR/review loop)
 │   ├── fleet-audit/                               Scheduled fleet-audit specialist persona
 │   │                                              (persona/: image persona-fleet-audit)
+│   ├── fleet-audit-project/                       One project's built-in audit persona
+│   │                                              (persona/: image persona-fleet-audit-project)
 │   ├── helpers/                                   Helper-script runner persona, no tools
 │   │                                              (persona/: image persona-helpers)
 │   ├── helpers-cluster/                           Helper-script runner persona for one

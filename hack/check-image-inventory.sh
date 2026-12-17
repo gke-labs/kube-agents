@@ -389,6 +389,7 @@ check_literal_from debian agentplugins/gke-stockout-investigator/Dockerfile file
 check_literal_from debian a2a/Dockerfile.persona-cluster . /files/
 check_literal_from debian a2a/Dockerfile.persona-tse . /files/
 check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/
+check_literal_from debian a2a/Dockerfile.persona-fleet-audit-project . /files/
 check_literal_from debian a2a/Dockerfile.persona-helpers . /files/
 check_literal_from debian a2a/Dockerfile.persona-helpers-cluster . /files/
 check_literal_from debian a2a/Dockerfile.persona-project-planner . /files/
@@ -839,6 +840,8 @@ check_toggle profiles.cluster --set profiles.cluster.enabled=true
 check_toggle profiles.tse --set profiles.tse.enabled=true
 # The fleet-audit AgentProfile (#5623) adds its persona image the same way.
 check_toggle profiles.fleetAudit --set profiles.fleetAudit.enabled=true
+# The fleet-audit-project AgentProfile (#6667) adds its persona image the same way.
+check_toggle profiles.fleetAuditProject --set profiles.fleetAuditProject.enabled=true
 # The helpers AgentProfile (#5622) adds its persona image the same way.
 check_toggle profiles.helpers --set profiles.helpers.enabled=true
 # The helpers-cluster AgentProfile (#5622) adds its persona image the same way.

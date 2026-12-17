@@ -2991,6 +2991,51 @@ profiles:
       limits:
         cpu: "1"
         memory: 2Gi
+  # The fleet-audit-project profile (#6667): a built-in schedule's run of one
+  # Google Cloud project's audit (the GCE compute and networking fabric
+  # audits). Its persona is agents/fleet-audit-project/persona, published as
+  # the persona-fleet-audit-project image. Its card declares project (required)
+  # and dry_run, and neither location nor cluster, so a task for it gets a
+  # project target: a credential that reaches that one project, read-only.
+  # Only a built-in schedule's own run is given one; every other source is
+  # refused. It never delegates and reads no repository (neither is a value),
+  # and the chart's admission policy pins those fields and its images. Off by
+  # default.
+  fleetAuditProject:
+    enabled: false
+    description: >-
+      Per-project audit runner: reads one Google Cloud project, the one its
+      task names, runs the audit's collector for it, evaluates the audit's
+      checks on the collector's manifest, and composes the findings and report.
+      Read-only, and never delegates.
+    persona:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/persona-fleet-audit-project
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+    harness:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+      model: model-default
+      maxTurns: 120
+    # Read and unattended, as docs/designs/profile-reads-with-no-cluster.md
+    # row 10 says: a built-in schedule's run is unattended. A read tier makes
+    # no chat session's delegation reach it: the gateway gives a project
+    # target to a built-in schedule's own run alone.
+    allowedTiers:
+      - read
+      - unattended
+    lifecycle:
+      activeDeadlineSeconds: 3600
+      ttlSecondsAfterFinished: 600
+    concurrency: 1
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: "1"
+        memory: 2Gi
   # The helpers profile (#5622): runs the install's deterministic helper
   # scripts as script-run tasks, each one script from the profile's allowlist,
   # with no model turn (`agents/helpers/persona` grants no tools). Its

@@ -88,6 +88,8 @@ on:
       # The fleet-audit persona's tests read the persona and the platform
       # reference it copies (fleetAuditVendored in a2a/lib/persona/coreagent).
       - "agents/fleet-audit/persona/**"
+      # So do the fleet-audit-project persona's (fleetAuditProjectVendored).
+      - "agents/fleet-audit-project/persona/**"
       # cmd/persona's shipped-manifest tests glob every agents/*/persona
       # directory and read the persona image build steps in the publish
       # workflow, so a new persona or a changed build context runs them.
@@ -206,6 +208,7 @@ jobs:
               - "agents/platform/skills/version-control/scripts/vcs.py"
               - "agents/platform/scripts/mcp_policy.py"
               - "agents/fleet-audit/persona/**"
+              - "agents/fleet-audit-project/persona/**"
               - "agents/*/persona/**"
               - ".github/workflows/docker-publish-ghcr.yml"
               - "agents/platform/skills/fleet-audit/references/findings-document.md"

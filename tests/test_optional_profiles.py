@@ -605,6 +605,104 @@ class HelmFleetAuditProfileTest(unittest.TestCase):
         self.assertEqual(got, want)
 
 
+_FLEET_AUDIT_PROJECT_PERSONA = _REPO_ROOT / "agents" / "fleet-audit-project" / "persona" / "persona.yaml"
+
+
+class HelmFleetAuditProjectProfileTest(unittest.TestCase):
+    """The fleet-audit-project AgentProfile (#6667): one project's built-in audit."""
+
+    def _render(self, *extra: str) -> str:
+        cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS, *extra]
+        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+
+    def _profile(self, stdout: str) -> dict:
+        found = [
+            doc
+            for doc in yaml.safe_load_all(stdout)
+            if doc and doc.get("kind") == "AgentProfile" and doc["metadata"]["name"] == "fleet-audit-project"
+        ]
+        self.assertEqual(len(found), 1, "expected exactly one AgentProfile/fleet-audit-project")
+        return found[0]
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_not_rendered_by_default(self):
+        self.assertNotIn('name: "fleet-audit-project"', self._render())
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_enabled_renders_a_project_shaped_card_mirrored(self):
+        spec = self._profile(self._render(
+            "--set", "profiles.fleetAuditProject.enabled=true",
+            "--set", "global.imageRegistry=us-docker.pkg.dev/my-proj/my-mirror",
+            "--set", "platformAgent.deployment.image.tag=v2026.12.17",
+        ))["spec"]
+        self.assertEqual(spec["persona"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/persona-fleet-audit-project:v2026.12.17")
+        self.assertEqual(spec["harness"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/a2a-worker:v2026.12.17")
+        # Row 10: read and unattended.
+        self.assertEqual(spec["allowedTiers"], ["read", "unattended"])
+        # Row 4's project shape: project required, neither location nor
+        # cluster, and not pinned, or it takes no project target.
+        names = {p["name"]: bool(p.get("required", False)) for p in spec["parameters"]}
+        self.assertEqual(names, {"project": True, "dry_run": False})
+        for key in ("clusterRef", "yieldToPinned", "delegates", "repositoryReads", "tools", "scripts"):
+            self.assertNotIn(key, spec, f"the fleet-audit-project card renders {key}")
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_delegates_and_repository_reads_are_not_values(self):
+        # Neither can be switched on through values: the template never
+        # renders them, and the schema refuses them.
+        proc = subprocess.run(
+            ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS,
+             "--set", "profiles.fleetAuditProject.enabled=true", "--set", "profiles.fleetAuditProject.delegates=true"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0, "the schema admitted profiles.fleetAuditProject.delegates")
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_its_parameters_are_the_personas(self):
+        persona = yaml.safe_load(_FLEET_AUDIT_PROJECT_PERSONA.read_text(encoding="utf-8"))
+        want = [(p["name"], bool(p.get("required", False))) for p in persona["parameters"]]
+        self.assertEqual(want, [("project", True), ("dry_run", False)])
+        spec = self._profile(self._render("--set", "profiles.fleetAuditProject.enabled=true"))["spec"]
+        self.assertEqual([(p["name"], bool(p.get("required", False))) for p in spec["parameters"]], want)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_it_is_never_rendered_where_its_admission_policy_does_not_ship(self):
+        # Its policy pins the profile a project credential is minted for, so
+        # enabling it where the policy can't ship fails the render.
+        for extra in (("--kube-version", "1.29.0"), ("--set", "admissionPolicy.enabled=false")):
+            with self.subTest(extra=extra):
+                proc = subprocess.run(
+                    ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS,
+                     "--set", "profiles.fleetAuditProject.enabled=true", *extra],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("isn't rendered unpinned", proc.stderr)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_a_custom_profile_cannot_take_its_name(self):
+        proc = subprocess.run(
+            ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS,
+             "--set", "profiles.custom[0].name=fleet-audit-project",
+             "--set", "profiles.custom[0].description=x",
+             "--set", "profiles.custom[0].persona.image=registry.example/p:1"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('the name "fleet-audit-project" is reserved', proc.stderr)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_only_enabled_set_renders_the_same_spec_as_the_defaults(self):
+        values = yaml.safe_load((_CHART / "values.yaml").read_text(encoding="utf-8"))
+        nulls = []
+        for key in values["profiles"]["fleetAuditProject"]:
+            if key != "enabled":
+                nulls += ["--set", f"profiles.fleetAuditProject.{key}=null"]
+        stripped = self._profile(self._render("--set", "profiles.fleetAuditProject.enabled=true", *nulls))["spec"]
+        defaults = self._profile(self._render("--set", "profiles.fleetAuditProject.enabled=true"))["spec"]
+        self.assertEqual(stripped, defaults)
+
+
 _FLEET_AUDIT_NO_CHILD_WARNING = "WARNING: profiles.fleetAudit is enabled, but no cluster profile takes a"
 
 
