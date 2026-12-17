@@ -314,9 +314,10 @@ type Config struct {
 	DelegationResultDir string
 
 	// VerbatimResults is the allowlist of collector commands whose record a
-	// delegated child returns as its command printed it (verbatimresult.go).
-	// A profile worker sets it on a child task's Config only; nil returns
-	// every result as the model wrote it.
+	// delegated child returns as its command printed it (verbatimresult.go);
+	// a record line the child's model wrote is dropped. A profile worker sets
+	// it on a child task's Config only; nil returns every result as the model
+	// wrote it.
 	VerbatimResults *VerbatimResults
 
 	// TaskStem names the consumers of a profile worker's task connection
@@ -569,9 +570,10 @@ type adapter struct {
 	// tools writes the task's per-tool log lines (Config.ToolLines), or is
 	// nil and writes none.
 	tools *toolLog
-	// verbatim follows a child task's allowlisted collector calls and
-	// returns the record its command printed (Config.VerbatimResults,
-	// verbatimresult.go). Nil-safe, and nil outside a child task.
+	// verbatim follows a child task's allowlisted collector calls, returns
+	// the record its command printed and drops any its model wrote
+	// (Config.VerbatimResults, verbatimresult.go). Nil-safe, and nil outside
+	// a child task.
 	verbatim *verbatimCapture
 	// askKind is the mark.ask token for the task's prompt (lib/askkind),
 	// carried on every progress line as the hermes-bridge carries it, so the

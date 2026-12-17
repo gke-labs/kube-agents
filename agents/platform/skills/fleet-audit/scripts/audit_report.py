@@ -23779,8 +23779,9 @@ RECORD_PREFIX = "FLEET_AUDIT_RECORD "
 # One item per call: past this the call is the shape the commands exist to
 # end, so it is refused with how to split it, never cut.
 RECORD_ITEM_MAX_BYTES = 8 * 1024
-# A sealed record travels in the child's result, which the child types as
-# its reply and the worker cuts at lib.ChildResultTextCap (64 KiB). Held
+# A sealed record travels in the child's result, where the worker puts it
+# from the seal command's stdout, and the worker cuts that result at
+# lib.ChildResultTextCap (64 KiB). Held
 # under it with room for the reply's other lines. A real CI cluster (30-39
 # candidates, about 550 bytes a finding after compaction, an 8 KiB scope
 # entry) needs about 27 KiB; a busier one fills by severity and counts the
@@ -30309,7 +30310,8 @@ def build_parser() -> argparse.ArgumentParser:
         "assemble",
         help="The profile parent's findings document (#9572): merge the children's sealed records from "
         "the files the worker saved their results to, or draft it from a collector manifest, and write "
-        "it with its digest beside it for `fill` and `finish --assembled`.",
+        "it with its digest beside it for `fill` and `finish --assembled`; with --record-file, "
+        "--manifest-out also writes the collector manifest of the records it took.",
     )
     assemble_parser.add_argument("--audit", required=True, help="Audit id.")
     assemble_source = assemble_parser.add_mutually_exclusive_group()

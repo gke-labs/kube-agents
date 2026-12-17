@@ -9,8 +9,9 @@ package workeradapter
 // child's half. When a delegated child's harness runs a command on the
 // allowlist, the worker takes the record line from that call's own stdout and
 // returns it at the head of the child's result, with the model's text after
-// it, any record-shaped line in that text replaced. So the model's relay
-// can't drop or change the line on its way to the parent.
+// it. Every record-shaped line in a child's model text is replaced, whether or
+// not an allowlisted command ran (#10252), so the model's relay can't drop or
+// change the line on its way to the parent, nor stand in for it.
 //
 // The allowlist is a file in the worker image, beside the collector scripts
 // (DefaultVerbatimResultsFile): root-owned under lib.ScriptRoot, held to the
@@ -20,8 +21,9 @@ package workeradapter
 // `python3 <script> <args...>`, the flag among the args, every arg a plain
 // token with no quote, expansion, redirect or separator, and nothing after it
 // but, optionally, one quoted-delimiter heredoc that feeds its stdin. Any
-// other command, a prompt naming another script included, gets the
-// model-relayed result as before.
+// other command, a prompt naming another script included, returns no record:
+// the child's result is the model's text with its record-shaped lines
+// replaced.
 //
 // This guards against relay corruption, not a hostile agent: the agent runs
 // in the same pod with a writable home, and could make an allowlisted command
