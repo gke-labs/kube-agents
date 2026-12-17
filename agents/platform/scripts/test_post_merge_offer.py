@@ -150,6 +150,22 @@ class TestOffer(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(pmo.main(["--repo", REPO, "--number", "9", "--kind", "no-pdb", "--environment", "dev"]), code)
 
+    def test_the_cli_answers_the_code_of_a_rate_limit_refusal(self):
+        import json
+
+        class Refused(RuntimeError):
+            code, retry_at = "FORGE_RATE_LIMITED", 1_800_000_100
+
+        for failure, fields in ((Refused("wait"), {"code": "FORGE_RATE_LIMITED", "retryAt": 1_800_000_100}),
+                                (RuntimeError("FORGE_RATE_LIMITED: rate limit"), {})):
+            out = io.StringIO()
+            with self.subTest(fields=fields), mock.patch.object(pmo, "offer", side_effect=failure), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(pmo.main(["--repo", REPO, "--number", "9", "--kind", "no-pdb", "--environment", "dev"]), 1)
+            answer = json.loads(out.getvalue())
+            self.assertEqual((answer.pop("action"), bool(answer.pop("reason"))), ("retry", True))
+            self.assertEqual(answer, fields)
+
     def test_the_repository_is_named_as_a_person_reads_it(self):
         for repo in ("https://github.com/org/infra", "https://github.com/org/infra.git/", "git@github.com:org/infra.git",
                      "org/infra"):

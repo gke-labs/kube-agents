@@ -249,9 +249,12 @@ of that kind can still merge on their own. A fix a person merged gets only the a
 When one of the two cannot be made, the comment says why and the other still opens. The revert is
 skipped when the fix's changes no longer undo cleanly, for example because someone already reverted
 it. The rules change is skipped when the file is absent or refused on that branch, already denies
-that kind there, or is laid out in a way kube-agents cannot add a rule to. A failure that persists
+that kind there, or is laid out in a way kube-agents cannot add a rule to.
+
+A failure that persists
 is tried again on later runs, five attempts in all; then kube-agents comments once on the fix with what did and did not
-open, and stops.
+open, and stops. A run the forge refuses for its rate limit is not one of the five: kube-agents tries
+again on the next run, until the outcome is one day old.
 
 ## GitLab CI auto-merge example
 

@@ -195,6 +195,20 @@ class ForgeCallTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, "PROTECTED_BRANCH")
         self.assertEqual(caught.exception.as_json(), {"error": "no", "code": "PROTECTED_BRANCH", "detail": "d"})
 
+    def test_a_rate_limit_refusal_keeps_the_time_to_try_again_and_does_not_print_it(self):
+        for retry_at, kept in ((1_800_000_100, 1_800_000_100), (None, None), (True, None), ("1800000100", None)):
+            payload = {"error": "wait", "code": "FORGE_RATE_LIMITED"}
+            if retry_at is not None:
+                payload["retry_at"] = retry_at
+            error = vcs_client.credential_proxy_client.WorkspaceRequestError(429, payload)
+            with self.subTest(retry_at=retry_at), mock.patch.dict(
+                os.environ, {"CREDENTIAL_PROXY_URL": "http://127.0.0.1:1"}
+            ), mock.patch.object(vcs_client.credential_proxy_client, "vcs_call", side_effect=error):
+                with self.assertRaises(vcs_client.VcsError) as caught:
+                    vcs_client.call("proposal-view", {})
+                self.assertEqual(caught.exception.retry_at, kept)
+                self.assertEqual(caught.exception.as_json(), {"error": "wait", "code": "FORGE_RATE_LIMITED"})
+
     def _refused_with(self, status, payload, verb="publish"):
         error = vcs_client.credential_proxy_client.WorkspaceRequestError(status, payload)
         with mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_URL": "http://127.0.0.1:1"}), mock.patch.object(

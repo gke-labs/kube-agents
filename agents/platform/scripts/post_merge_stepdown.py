@@ -26,8 +26,8 @@ Safe to run again: the branches are named after the fix's number, an existing
 pull request on either is reused, and the comment is written once, found again
 by `MARKER`.
 
-`post_merge_followups.run_followups` calls this, at most
-`FOLLOWUP_ATTEMPTS` times per fix, from the `post-merge-check` cron job. The reference page
+`post_merge_followups.run_followups` calls this from the `post-merge-check` cron job, until
+`FOLLOWUP_ATTEMPTS` runs have failed on something other than a rate-limit refusal. The reference page
 (`docs/site/src/content/docs/reference/automation-rules.md`) describes it to users.
 """
 
@@ -67,6 +67,13 @@ OPENED_NOT_A_DRAFT = (
     "KUBEAGENTS_PROPOSAL_DRAFT is on and the forge opened the pull request ready for review, not as a "
     "draft. It is open at {url}"
 )
+# The code of a rate-limit refusal, the forge's own or the broker's hold
+# (`forge_budget.RATE_LIMITED_CODE`). An attempt that failed on nothing else answers with it under
+# `CODE_KEY`, and under `RETRY_AT_KEY` with the latest time to try again the refusals named (epoch
+# seconds, `vcs_client.VcsError.retry_at`), so the driver waits and does not count the attempt.
+RATE_LIMITED_CODE = "FORGE_RATE_LIMITED"
+CODE_KEY = "code"
+RETRY_AT_KEY = "retryAt"
 _TRUNCATED = "\0truncated"
 
 Forge = Callable[[str, dict], dict]
@@ -82,6 +89,15 @@ class DraftRefused(StepDownError):
     def __init__(self, message: str, *, opened: bool = False) -> None:
         super().__init__(message)
         self.opened = opened
+
+
+def rate_limit_fields(failures: list[BaseException]) -> dict:
+    """What a `retry` answer adds when every one of `failures` is a rate-limit refusal, else nothing."""
+    if not failures or any(getattr(exc, "code", None) != RATE_LIMITED_CODE for exc in failures):
+        return {}
+    named = [exc.retry_at for exc in failures
+             if isinstance(getattr(exc, "retry_at", None), int) and not isinstance(exc.retry_at, bool)]
+    return {CODE_KEY: RATE_LIMITED_CODE, **({RETRY_AT_KEY: max(named)} if named else {})}
 
 
 def _forge(repo: str) -> Forge:
@@ -299,6 +315,7 @@ def step_down(
     # comment, whose marker ends the retries, waits for it.
     refused: dict[str, str] = {}
     errors: list[str] = []
+    failures: list[BaseException] = []
     # Kept from an earlier attempt and added to by this one; see DRAFT_REFUSED_NAMES.
     opened_ready = {name for name in draft_refused if name in DRAFT_REFUSED_NAMES}
 
@@ -329,6 +346,7 @@ def step_down(
             opened_ready.add("revert")
     except Exception as exc:  # noqa: BLE001 -- one failure must not stop the other pull request
         errors.append(f"revert: {exc}")
+        failures.append(exc)
 
     reason_code = automation_rules.risk_reason_code(kind)
     step_down_branch = STEP_DOWN_BRANCH.format(number=number)
@@ -367,6 +385,7 @@ def step_down(
             opened_ready.add("stepDown")
     except Exception as exc:  # noqa: BLE001
         errors.append(f"step-down: {exc}")
+        failures.append(exc)
 
     if refused:
         result["refused"] = refused
@@ -375,6 +394,7 @@ def step_down(
     if errors:
         result["errors"] = errors
         result["action"] = "retry"
+        result.update(rate_limit_fields(failures))
         return result
     opened = []
     if result.get("revert"):
@@ -392,6 +412,7 @@ def step_down(
     except Exception as exc:  # noqa: BLE001 -- retried; the pull requests opened are kept in the answer
         result["errors"] = [f"comment: {exc}"]
         result["action"] = "retry"
+        result.update(rate_limit_fields([exc]))
         return result
     result["comment"] = (answer.get("comment") or {}).get("url")
     return result
@@ -411,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
         result = step_down(args.repo, args.number, args.kind, args.environment, args.outcome,
                            draft_refused=tuple(name.strip() for name in args.draft_refused.split(",")))
     except Exception as exc:  # noqa: BLE001 -- a forge call outside the per-PR blocks: the driver retries
-        result = {"action": "retry", "reason": f"{type(exc).__name__}: {exc}"}
+        result = {"action": "retry", "reason": f"{type(exc).__name__}: {exc}", **rate_limit_fields([exc])}
     print(json.dumps(result, indent=2))
     return 1 if result["action"] == "retry" else 0
 

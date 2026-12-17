@@ -843,6 +843,46 @@ priority 4.
 **On-demand scans over every repository.** Unchanged in shape, priority 4, with a saved position.
 Named with a repository they are priority 1.
 
+**Post-merge follow-ups.** The `post-merge-check` job runs every 5 minutes. For a fix that merged on
+its own and is still broken it runs the step-down in the shell sandbox: a revert pull request and,
+with auto-merge on, a deny rule. A step-down that fails is run again on later runs, 5 attempts in
+all, and then the fix gets one comment that says the step-down stopped. Every failure used to count
+as an attempt. A forge that refused for rate limit for 20 minutes used all 5, and the revert was
+never opened.
+
+A rate-limit refusal no longer uses up an attempt. The step-down script answers
+`code: FORGE_RATE_LIMITED` when rate-limit refusals were the only failures of its run. The job reads
+the code, never the message text. It leaves the count of attempts as it was, keeps the answer in the
+record's `followup_detail` column, and runs the record again on the next run, 5 minutes later.
+Nothing is tried twice inside one run. The offer of auto-merge runs through the same code and follows
+the same rule.
+
+A refusal that carries a time to try again is honoured: the script answers it as `retryAt` (epoch
+seconds) and the job does not run the record before it. No refusal on this path carries a time
+today. Only the broker's hold names one (`retry_at`); the step-down's calls name no job, so they are
+priority 1 and the broker never holds them, and a refusal by the forge itself reaches the sandbox
+with the code and no time. Until the broker passes the forge's own wait on, the wait is the next
+run.
+
+Two rules keep the refused records from costing the others. A run acts on at most 20 records,
+newest first. Records whose last answer was a rate-limit refusal are run after all the others in the
+run, so they cannot fill the 20 ahead of an older record that would succeed. And after one
+follow-up is refused for rate limit, the other records of the same repository are not run in that
+run: they stay as they were, with no attempt counted, and the refusing forge gets one follow-up a
+repository a run. Each refusal by the forge makes the broker hold the background jobs for longer
+(section 5), so fewer refused calls also means a shorter hold. Two repositories that share one quota
+are still asked once each.
+
+The limits stay. A failure of any other kind, or a run with one rate-limit refusal and one other
+failure, counts as an attempt, and 5 of them end the step-down. An outcome more than 1 day old is
+given up with the comment whatever the count, so a forge that refuses all day costs at most 289
+runs for one fix. A time to try again that lies past that day does not move the day's end.
+
+No table changes and nothing is migrated. The agent image and the sandbox image can roll in either
+order. A sandbox script from before this change reports no code, so the job counts every failure
+as it did. A new sandbox script under an agent from before this change adds two keys the job does
+not read, and every failure counts as it did.
+
 **Preflight printout.** `gitops_preflight.py` prints the whole managed list in three places: the
 `REGISTERED:` line of its default form, the `(registered: ...)` part of the refusal that `--repo`
 gives for a name that is not registered, and the `MANAGED:` and `CONTEXT:` lines of `--list`. The
