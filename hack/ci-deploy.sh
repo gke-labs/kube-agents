@@ -3906,6 +3906,8 @@ readonly CONNECTIVITY_INJECT_PORT=8099
 readonly CONNECTIVITY_LOCAL_PORT=28099
 readonly CONNECTIVITY_PF_LOG=/tmp/pf-inject.log
 readonly CONNECTIVITY_POLL_SECONDS=5
+# How long an attempt waits for its tunnel to come up.
+readonly CONNECTIVITY_PF_READY_SECONDS="${CONNECTIVITY_PF_READY_SECONDS:-30}"
 
 # On cold autoscaling pools the API-server tunnel behind `kubectl port-forward`
 # drops mid-request ("error: lost connection to pod" with the gateway pod
@@ -3965,12 +3967,14 @@ for ((attempt = 1; attempt <= CONNECTIVITY_ATTEMPTS; attempt++)); do
 
   echo "Waiting for the inject door's port-forward on port ${CONNECTIVITY_LOCAL_PORT} (attempt ${attempt}/${CONNECTIVITY_ATTEMPTS})..."
   PF_UP="false"
-  for _ in {1..30}; do
+  for ((pf_wait = 0; pf_wait < CONNECTIVITY_PF_READY_SECONDS; pf_wait++)); do
     # Up means this attempt's helper is alive and its port-forward is
-    # forwarding: a port that answers for another listener would get the
-    # token.
-    if kill -0 "${PF_PID}" 2>/dev/null && tail -n +"$((PF_LOG_FROM + 1))" "${CONNECTIVITY_PF_LOG}" | grep -q "Forwarding from" \
-      && nc -z localhost "${CONNECTIVITY_LOCAL_PORT}" 2>/dev/null; then
+    # forwarding on 127.0.0.1 itself: a port that answers for another
+    # listener (or "localhost" resolving to another address) would get the
+    # token, so the address is explicit everywhere.
+    if kill -0 "${PF_PID}" 2>/dev/null \
+      && tail -n +"$((PF_LOG_FROM + 1))" "${CONNECTIVITY_PF_LOG}" | grep -qF "Forwarding from 127.0.0.1:${CONNECTIVITY_LOCAL_PORT} " \
+      && nc -z 127.0.0.1 "${CONNECTIVITY_LOCAL_PORT}" 2>/dev/null; then
       PF_UP="true"
       break
     fi
@@ -3985,7 +3989,7 @@ for ((attempt = 1; attempt <= CONNECTIVITY_ATTEMPTS; attempt++)); do
   HEALTH_RESP=""
   if [ "${PF_UP}" = "true" ]; then
     HEALTH_RESP="$(INJECT_TOKEN="${INJECT_TOKEN}" python3 "${SCRIPT_DIR}/ci-connectivity-ping.py" \
-      --base "http://localhost:${CONNECTIVITY_LOCAL_PORT}" --conversation "${CONNECTIVITY_RUN}-${CONNECTIVITY_TUNNEL}" \
+      --base "http://127.0.0.1:${CONNECTIVITY_LOCAL_PORT}" --conversation "${CONNECTIVITY_RUN}-${CONNECTIVITY_TUNNEL}" \
       --deadline "${CONNECTIVITY_PING_MAX_TIME_SECONDS}" --poll "${CONNECTIVITY_POLL_SECONDS}" 2>&1 || true)"
   fi
 

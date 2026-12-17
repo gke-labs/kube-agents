@@ -71,6 +71,11 @@ exit "${KUBECTL_EXIT:-0}"
 # and holds like the real one until the section kills it.
 GPF_STUB = """#!/usr/bin/env bash
 echo "$@" >> "${STUB_LOG}/gpf.args"
+if [ -n "${GPF_IPV6_ONLY:-}" ]; then
+  echo "Forwarding from [::1]:28099 -> 8099"
+  touch "${STUB_LOG}/pf-up"
+  exec sleep 60
+fi
 if [ -n "${GPF_DIES:-}" ]; then
   echo "error: unable to listen on port 28099: address already in use"
   exit 1
@@ -329,7 +334,7 @@ class ConnectivityRetryTest(unittest.TestCase):
         self.assertIn("--deadline", ping_args)
         self.assertIn("token-env=yes", ping_args)
         self.assertNotIn("test-key", ping_args.replace("token-env=yes", ""))
-        self.assertIn("--base http://localhost:28099", ping_args)
+        self.assertIn("--base http://127.0.0.1:28099", ping_args)
 
     def test_the_deadline_outlasts_the_agents_and_the_gateways_rate_limit_waits(self):
         """The ping is one real agent turn. On a 429 that names no reset window
@@ -393,6 +398,14 @@ class ConnectivityRetryTest(unittest.TestCase):
         self.assertIn("connectivity attempt 1/5 failed: the inject door's port-forward did not come up", result.stdout)
         self.assertFalse((tmp / "ping.args").exists(), "the ping ran without a tunnel")
 
+
+    def test_a_tunnel_not_on_127_0_0_1_sends_no_turn(self):
+        """The token goes only to this attempt's forward on 127.0.0.1: a helper
+        that forwards elsewhere ([::1] only, say) is not up."""
+        result, tmp = run_check(succeed_on=1, env_overrides={"GPF_IPV6_ONLY": "1", "CONNECTIVITY_PF_READY_SECONDS": "1"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the inject door's port-forward did not come up", result.stdout)
+        self.assertFalse((tmp / "ping.args").exists(), "the ping ran without a 127.0.0.1 tunnel")
 
 class FailureDumpArtifactsTest(unittest.TestCase):
     """The evidence the 08-31 investigation lacked must be in the failure dump."""
