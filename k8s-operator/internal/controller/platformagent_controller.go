@@ -2826,6 +2826,7 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 		}
 		return err
 	}
+	managedAsRead := found.Data[gitopsStateManagedReposKey]
 
 	// For each list the CR seeds, ensure its repositories are recorded without
 	// overwriting other dynamically added repositories (mergeSeededRepoLists).
@@ -2839,7 +2840,7 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 	}
 	// The spec's role decides for a repository it declares: one it declares
 	// with role context leaves managed_repos.
-	pruned, removedManaged := managedReposWithoutDeclaredContext(logger, found.Data[gitopsStateManagedReposKey], cm.Data)
+	pruned, removedManaged := managedReposPruned(logger, managedAsRead, found.Data[gitopsStateManagedReposKey], cm.Data)
 	if len(removedManaged) > 0 {
 		found.Data[gitopsStateManagedReposKey] = pruned
 		updated = true
@@ -6713,8 +6714,8 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	replicasLimitedMsg := replicasLimitedMessage(agent)
 	replicasLimitedUnchanged := replicasLimitedConditionCurrent(agent, replicasLimitedMsg)
 	// ManagedRepositoriesNotDeclared, the same class: present while
-	// managed_repos holds an entry the spec does not declare as written to. A
-	// pass that cannot tell leaves it as it is.
+	// managed_repos holds an entry the spec does not declare as gitops,
+	// managed or project. A pass that cannot tell leaves it as it is.
 	managedNotDeclaredMsg, managedNotDeclaredKnown := r.managedReposNotDeclaredStatus(ctx, agent)
 	managedNotDeclaredUnchanged := !managedNotDeclaredKnown || managedReposNotDeclaredConditionCurrent(agent, managedNotDeclaredMsg)
 	// MinterPolicyNearLimit, the same class: present while the minter policy

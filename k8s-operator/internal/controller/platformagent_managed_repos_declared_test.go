@@ -19,8 +19,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -28,6 +28,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -151,7 +152,7 @@ func TestManagedReposWithoutDeclaredContext(t *testing.T) {
 			} else if tc.context != "" {
 				seed["context_repos"] = tc.context
 			}
-			got, removed := managedReposWithoutDeclaredContext(logr.Discard(), tc.stored, seed)
+			got, removed := managedReposWithoutDeclaredContext(tc.stored, seed)
 			if tc.want == "" {
 				if len(removed) > 0 || got != tc.stored {
 					t.Errorf("got %s, removed %v; expected the list left as it is", got, removed)
@@ -301,6 +302,9 @@ func TestManagedReposNotDeclaredMessage(t *testing.T) {
 	list := func(entries ...string) string { return "[" + strings.Join(entries, ",") + "]" }
 	const secret = "ghp_notarealtoken"
 
+	declaringProject := declaredReposAgent("project",
+		declaredRepo("infra", agentv1alpha1.RepositoryRoleGitOps),
+		declaredRepo("records", agentv1alpha1.RepositoryRoleProject))
 	noIntegration := declaredReposAgent("none")
 	noIntegration.Spec.Integration = nil
 	noRepositories := declaredReposAgent("chat-only")
@@ -322,14 +326,18 @@ func TestManagedReposNotDeclaredMessage(t *testing.T) {
 		{name: "a declared entry in another spelling and case", agent: declaring, stored: `[{"type":"github","url":"git@github.com:Test-Org/Infra.git"}]`, wantKnown: true},
 		{
 			name: "an entry the spec does not name", agent: declaring, stored: list(entry("infra"), entry("old")), wantKnown: true,
-			want: []string{"ConfigMap warned-gitops-state holds 1 managed_repos entry that", ": managed_repos[1]. "},
+			want: []string{"ConfigMap warned-gitops-state holds 1 managed_repos entry that spec.integration.repositories does not declare with role gitops, managed or project: managed_repos[1]. "},
 		},
 		{
-			// With declaredContextLeavesManagedRepos the reconcile removes it
-			// first; where it stays, the condition names it.
-			name: "an entry the spec declares as context", agent: declaring, stored: list(entry("docs")), wantKnown: true,
-			want: []string{"holds 1 managed_repos entry", "managed_repos[0]"},
+			name: "one entry is 'it'", agent: declaring, stored: list(entry("old")), wantKnown: true,
+			want: []string{"The agent can open pull requests on it and holds write access to it. "},
 		},
+		{
+			name: "several entries are 'them'", agent: declaring, stored: list(entry("old"), entry("older")), wantKnown: true,
+			want: []string{"The agent can open pull requests on them and holds write access to them. "},
+		},
+		// Declared, and the broker refuses every write to a project repository.
+		{name: "an entry the spec declares as project", agent: declaringProject, stored: list(entry("infra"), entry("records")), wantKnown: true},
 		{
 			name: "a blank entry does not shift the positions, and the value is not quoted", agent: declaring, wantKnown: true,
 			stored: `[{"type":"github","url":""},{"type":"github","url":"https://x:` + secret + `@github.com/test-org/old"}]`,
@@ -366,6 +374,155 @@ func TestManagedReposNotDeclaredMessage(t *testing.T) {
 				t.Errorf("message %q quotes an entry's value", msg)
 			}
 		})
+	}
+}
+
+// The status pass can read the ConfigMap as it was before the pass's own
+// update. An entry the reconcile removes is then still in the list it reads,
+// and the condition does not name it: it names what the list holds once the
+// removal is applied, at the positions of that list.
+func TestTheConditionDoesNotNameAnEntryTheReconcileRemoves(t *testing.T) {
+	agent := declaredReposAgent("stale",
+		declaredRepo("infra", agentv1alpha1.RepositoryRoleGitOps),
+		declaredRepo("docs", agentv1alpha1.RepositoryRoleContext))
+	entry := func(repo string) string {
+		return `{"type":"github","url":"https://github.com/test-org/` + repo + `"}`
+	}
+	msg, known := managedReposNotDeclaredMessage(agent, "stale-gitops-state", "["+entry("docs")+","+entry("infra")+"]")
+	if !known {
+		t.Fatal("known = false")
+	}
+	if declaredContextLeavesManagedRepos {
+		if msg != "" {
+			t.Errorf("message = %q, expected none for an entry the reconcile removes", msg)
+		}
+	} else if !strings.Contains(msg, "managed_repos[0]") {
+		t.Errorf("message = %q, expected the entry that stays named", msg)
+	}
+	msg, _ = managedReposNotDeclaredMessage(agent, "stale-gitops-state", "["+entry("docs")+","+entry("infra")+","+entry("old")+"]")
+	want := ": managed_repos[2]. "
+	if declaredContextLeavesManagedRepos {
+		want = ": managed_repos[1]. "
+	}
+	if !strings.Contains(msg, want) {
+		t.Errorf("message = %q, expected it to contain %q", msg, want)
+	}
+}
+
+// Only role context removes an entry: a repository the spec declares with
+// role project stays in managed_repos, where the broker refuses its writes.
+func TestARepositoryDeclaredProjectStaysInManagedRepos(t *testing.T) {
+	agent := declaredReposAgent("project",
+		declaredRepo("infra", agentv1alpha1.RepositoryRoleGitOps),
+		declaredRepo("records", agentv1alpha1.RepositoryRoleProject))
+	const stored = `[{"type":"github","url":"https://github.com/test-org/infra"},{"type":"github","url":"https://github.com/test-org/records"}]`
+	got, _, _ := reconciledGitopsState(t, agent, map[string]string{"managed_repos": stored})
+	if got.Data["managed_repos"] != stored {
+		t.Errorf("managed_repos = %s, expected it untouched: %s", got.Data["managed_repos"], stored)
+	}
+	if want := `[{"type":"github","url":"https://github.com/test-org/records"}]`; got.Data["project_repos"] != want {
+		t.Errorf("project_repos = %s, expected %s", got.Data["project_repos"], want)
+	}
+}
+
+// A role move adds the new gitops repository at the front of the list in the
+// pass that removes the former one. The Event names the removed entry by the
+// position it had in the ConfigMap as the reconcile read it, where a person
+// saw it, not by the one it had after the addition.
+func TestARoleMoveNamesTheRemovedEntryWhereItWasStored(t *testing.T) {
+	if !declaredContextLeavesManagedRepos {
+		t.Skip("a repository declared context stays in managed_repos")
+	}
+	scheme := setupScheme()
+	agent := declaredReposAgent("role-move",
+		declaredRepo("infra-v2", agentv1alpha1.RepositoryRoleGitOps),
+		declaredRepo("infra", agentv1alpha1.RepositoryRoleContext))
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "role-move-gitops-state", Namespace: "test-ns"},
+		Data: map[string]string{
+			"managed_repos": `[{"type":"github","url":"https://github.com/test-org/infra"},{"type":"github","url":"https://github.com/test-org/apps"}]`,
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, cm).Build()
+	recorder := record.NewFakeRecorder(8)
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: recorder}
+	if err := r.reconcileGitopsStateConfigMap(context.Background(), agent); err != nil {
+		t.Fatalf("reconcileGitopsStateConfigMap() = %v", err)
+	}
+	got := &corev1.ConfigMap{}
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(cm), got); err != nil {
+		t.Fatal(err)
+	}
+	if want := `[{"type":"github","url":"https://github.com/test-org/infra-v2"},{"type":"github","url":"https://github.com/test-org/apps"}]`; got.Data["managed_repos"] != want {
+		t.Errorf("managed_repos = %s, expected %s", got.Data["managed_repos"], want)
+	}
+	want := "Warning ManagedRepositoryRemoved Removed 1 repository from the pull-request list (managed_repos[0]) because spec.integration.repositories declares it read-only (role: context). " +
+		"An entry added to the list by hand for such a repository is removed again each time. " +
+		"To allow pull requests there, set its role to managed in spec.integration.repositories."
+	if len(recorder.Events) != 1 {
+		t.Fatalf("recorded %d events, expected one", len(recorder.Events))
+	}
+	if event := <-recorder.Events; event != want {
+		t.Errorf("event = %q, expected %q", event, want)
+	}
+}
+
+// The Event follows the write: a reconcile whose ConfigMap update fails has
+// removed nothing, and records no Event.
+func TestAFailedUpdateRecordsNoRemovalEvent(t *testing.T) {
+	if !declaredContextLeavesManagedRepos {
+		t.Skip("a repository declared context stays in managed_repos")
+	}
+	scheme := setupScheme()
+	agent := declaredReposAgent("failing",
+		declaredRepo("infra-v2", agentv1alpha1.RepositoryRoleGitOps),
+		declaredRepo("infra", agentv1alpha1.RepositoryRoleContext))
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "failing-gitops-state", Namespace: "test-ns"},
+		Data:       map[string]string{"managed_repos": `[{"type":"github","url":"https://github.com/test-org/infra"}]`},
+	}
+	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, cm).Build()
+	cl := interceptor.NewClient(base, interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			return apierrors.NewServiceUnavailable("apiserver is restarting")
+		},
+	})
+	recorder := record.NewFakeRecorder(8)
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: recorder}
+	if err := r.reconcileGitopsStateConfigMap(context.Background(), agent); err == nil {
+		t.Fatal("reconcileGitopsStateConfigMap() = nil, expected the update's error")
+	}
+	if len(recorder.Events) != 0 {
+		t.Errorf("a failed update recorded %q", <-recorder.Events)
+	}
+}
+
+// An update that removes nothing records no removal Event: one that adds a
+// declared repository and writes the gitops_repo key.
+func TestAnUpdateThatOnlyAddsRecordsNoRemovalEvent(t *testing.T) {
+	scheme := setupScheme()
+	agent := declaredReposAgent("adding",
+		declaredRepo("infra", agentv1alpha1.RepositoryRoleGitOps),
+		declaredRepo("docs", agentv1alpha1.RepositoryRoleContext))
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "adding-gitops-state", Namespace: "test-ns"},
+		Data:       map[string]string{"managed_repos": `[{"type":"github","url":"https://github.com/test-org/apps"}]`},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, cm).Build()
+	recorder := record.NewFakeRecorder(8)
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: recorder}
+	if err := r.reconcileGitopsStateConfigMap(context.Background(), agent); err != nil {
+		t.Fatalf("reconcileGitopsStateConfigMap() = %v", err)
+	}
+	got := &corev1.ConfigMap{}
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(cm), got); err != nil {
+		t.Fatal(err)
+	}
+	if want := `[{"type":"github","url":"https://github.com/test-org/infra"},{"type":"github","url":"https://github.com/test-org/apps"}]`; got.Data["managed_repos"] != want {
+		t.Fatalf("managed_repos = %s, expected the update to add the gitops repository: %s", got.Data["managed_repos"], want)
+	}
+	if len(recorder.Events) != 0 {
+		t.Errorf("an update that removed nothing recorded %q", <-recorder.Events)
 	}
 }
 
