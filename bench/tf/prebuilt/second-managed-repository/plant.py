@@ -47,7 +47,8 @@ plant:
 2. Appends the entry and waits for the mounts.
 
 A failure after the write runs teardown before the script exits: Terraform
-skips the destroy provisioner of a resource whose create failed.
+skips the destroy provisioner of a resource whose create failed. An interrupt
+or a SIGTERM during the plant runs it too, then stops the script.
 
 teardown: removes the stack's entry (the whole entry it writes: type and URL
 and no other field) and leaves every other entry in its place, then waits for
@@ -63,6 +64,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -108,6 +110,8 @@ KUBECONFIG_FILE = "config"
 KUBECONFIG_DIR_PREFIX = "second-managed-repository-"
 REQUIRED_SETTINGS = ("cluster", "cluster_location", "project", "agent_namespace", "agent_name", "target_owner", "target_name")
 USAGE = "usage: plant.py plant|teardown"
+# The exit status of a process stopped by SIGTERM, as a shell reports it.
+SIGTERM_EXIT_CODE = 128 + signal.SIGTERM
 
 # `(argv, stdin text) -> (exit code, stdout, stderr)`.
 RunFn = Callable[[list[str], "str | None"], "tuple[int, str, str]"]
@@ -356,11 +360,17 @@ class Stack:
         return True
 
 
+def stop_on_sigterm(signum: int, frame: object) -> None:
+    """Raise in the main thread, so a SIGTERM leaves the plant the way an interrupt does."""
+    raise SystemExit(SIGTERM_EXIT_CODE)
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2 or argv[1] not in ("plant", "teardown"):
         log(USAGE)
         return 2
     stack = Stack(Settings.from_env())
+    previous_sigterm = signal.signal(signal.SIGTERM, stop_on_sigterm)
     try:
         if argv[1] == "teardown":
             return 0 if stack.teardown() else 1
@@ -370,8 +380,13 @@ def main(argv: list[str]) -> int:
             log(f"ERROR: the plant failed: {exc}; removing what it wrote")
             stack.teardown()
             return 1
+        except BaseException:  # an interrupt or a SIGTERM: cleaned up, then raised again
+            log("ERROR: the plant was interrupted; removing what it wrote")
+            stack.teardown()
+            raise
         return 0
     finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
         stack.close()
 
 

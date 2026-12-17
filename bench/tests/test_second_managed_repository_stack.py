@@ -30,6 +30,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import signal
 from pathlib import Path
 
 import pytest
@@ -226,6 +227,59 @@ def test_a_failed_plant_removes_the_entry_before_it_exits(monkeypatch):
     assert plant.main(["plant.py", "plant"]) == 1
     assert host.verbs().count("patch") == 2
     assert host.configmap[KEY] == OWN_LIST
+
+
+class InterruptedClock(FakeClock):
+    """A clock whose first sleep, the plant's first poll of the mounts after
+    its write, is cut short by `interrupt`."""
+
+    def __init__(self, interrupt):
+        super().__init__()
+        self.interrupt = interrupt
+
+    def sleep(self, seconds):
+        interrupt, self.interrupt = self.interrupt, None
+        if interrupt is not None:
+            interrupt()
+        super().sleep(seconds)
+
+
+def _main_with(monkeypatch, host, clock):
+    monkeypatch.setattr(plant.Settings, "from_env", classmethod(lambda cls: _settings()))
+    real = plant.Stack
+    monkeypatch.setattr(plant, "Stack", lambda settings: real(settings, run=host, sleep=clock.sleep, now=clock.now))
+
+
+def _raise_keyboard_interrupt():
+    raise KeyboardInterrupt
+
+
+def test_an_interrupted_plant_removes_the_entry_and_stays_interrupted(monkeypatch):
+    # Terraform skips the destroy provisioner of a create that was stopped,
+    # so the entry would stay for the rest of the job.
+    host, clock = FakeHost(mount_lag=4), InterruptedClock(_raise_keyboard_interrupt)
+    _main_with(monkeypatch, host, clock)
+    with pytest.raises(KeyboardInterrupt):
+        plant.main(["plant.py", "plant"])
+    assert host.verbs().count("patch") == 2
+    assert host.configmap[KEY] == OWN_LIST
+    # The teardown ran to its end: the broker's cache window after the mounts.
+    assert clock.sleeps[-1] == plant.BROKER_CACHE_S
+
+
+def test_a_sigterm_during_the_plant_removes_the_entry_and_stops_the_script(monkeypatch):
+    # The handler main() installed is called as the signal would call it;
+    # the test process is sent nothing.
+    before = signal.getsignal(signal.SIGTERM)
+    host = FakeHost(mount_lag=4)
+    clock = InterruptedClock(lambda: signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None))
+    _main_with(monkeypatch, host, clock)
+    with pytest.raises(SystemExit) as stopped:
+        plant.main(["plant.py", "plant"])
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert host.verbs().count("patch") == 2
+    assert host.configmap[KEY] == OWN_LIST
+    assert signal.getsignal(signal.SIGTERM) is before
 
 
 def test_the_plant_refuses_missing_settings():
