@@ -1014,8 +1014,8 @@ grow a lane-only seat.
 The validated-capabilities suite, the cases behind the validated-capabilities page, has no list under
 `hack/eval/`: each case is a top-level case under `bench/tasks/` whose task file carries the
 bare line `suite: validated-capabilities`, that line is its registration, and `EVAL_TIER=validated-capabilities` in
-`hack/ci-eval-pr.sh` runs those cases alone, in sections by their `suite_part: N` line under `EVAL_VALIDATED_CAPABILITIES_PART`,
-one Prow periodic per section, on a Saturday and Sunday cron and on Rerun from Deck. The script refuses a suite
+`hack/ci-eval-pr.sh` runs those cases alone, all of them in each of six Prow periodics (`EVAL_VALIDATED_CAPABILITIES_PART=all`; a `suite_part: N` line
+still names a section the variable can select), on a Saturday cron with a Sunday backup and on Rerun from Deck. The script refuses a suite
 case that is also in `presubmit-cases.txt` or `nightly-cases.txt`, and `scripts/validate_bench_cases.py`
 refuses any other spelling of the two lines, so a case holds one record on one lane. The roster
 above never reaches it: the blocking roster is a subset of the presubmit, so rung 4 is disarmed on
@@ -1079,7 +1079,8 @@ Secret, `rotation.endpoints`, lists for each model on the inference servers its 
 path and its count of cases at once for each part (the servers get up to that count times the number of parts), and is
 read only when a lane 1 line names the provider `openai_compatible`. A line may also name, with
 `address_key=`, a key `rotation.address.<label>` that holds the address of a server outside the pool
-projects, and, with `max_tokens=`, the output budget the install asks the model for on each request that names none.
+projects, and, with `max_tokens=`, the output budget the install asks the model for on each request that names none; a night on such
+a line stops before the lease unless the cycle's release's `hack/ci-deploy.sh` reads `EVAL_MAX_TOKENS`.
 The key `rotation.release` holds one line `X.Y.Z` and names the cycle's release in place of the rule
 for as long as it is there.
 

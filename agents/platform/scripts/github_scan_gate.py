@@ -60,6 +60,7 @@ poller by disabling its roster entry. ``GITHUB_WATCHER_SWEEPS`` gives that back.
 
 import base64
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import closing
 import hashlib
 import io
@@ -74,6 +75,7 @@ import sys
 import tarfile
 import tempfile
 import textwrap
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -126,10 +128,109 @@ RESOLVER_REL = "skills/github-issue-resolver/scripts/resolver.py"
 PLATFORM_PROFILE_DIR = "profiles/platform"
 PLATFORM_TEMPLATE_DIR = "/opt/platform-template"
 
-# `resolver.py poll` sweeps stale issues before querying for each repository,
-# so its runtime is not bounded by a single request. Budgeted per managed repository
-# (at least one) so multi-repository sweeps have adequate budget to finish.
-RESOLVER_TIMEOUT_S = 300
+# How long one run of the issue poll walks the managed repositories before it
+# stops and leaves the rest to the next run, which continues where this one
+# ended (docs/designs/repository-scale.md, section 7).
+RESOLVER_RUN_LIMIT_S = 480
+# What the poll may still spend past that limit, and how much longer than the
+# poll's own hop into the sandbox this job waits, so the hop's timeout fires
+# first. Copies of `POLL_FINISH_SECONDS` and `FORWARD_TIMEOUT_MARGIN_S` in
+# `resolver.py`; `test_resolver` pins `RESOLVER_TIMEOUT_S` to their sum.
+RESOLVER_FINISH_S = 60
+RESOLVER_HOP_MARGIN_S = 45
+# The whole of what this job waits for `resolver.py poll`, whatever the number
+# of managed repositories.
+RESOLVER_TIMEOUT_S = RESOLVER_RUN_LIMIT_S + RESOLVER_FINISH_S + RESOLVER_HOP_MARGIN_S
+# The arguments that make `resolver.py poll` a walking poll, and the part of
+# its answer that says how far it got (the `WALK_*` names in `resolver.py`).
+RESOLVER_WALK_ARGS = ("poll", "--walk", "--run-seconds", str(RESOLVER_RUN_LIMIT_S))
+RESOLVER_AFTER_FLAG = "--after"
+RESOLVER_BEHIND_FLAG = "--behind"
+RESOLVER_TURN_FLAG = "--turn"
+RESOLVER_UNFINISHED_FLAG = "--unfinished"
+RESOLVER_LARGE_FLAG = "--large"
+WALK_FIELD = "walk"
+WALK_AFTER_FIELD = "after"
+WALK_BEHIND_FIELD = "behind"
+WALK_TURN_FIELD = "turn"
+WALK_UNFINISHED_FIELD = "unfinished"
+WALK_LARGE_FIELD = "large"
+WALK_SEEN_FIELD = "seen"
+WALK_OF_FIELD = "of"
+WALK_STOPPED_FIELD = "stopped"
+WALK_HELD_AT_FIELD = "held_at"
+WALK_STOPPED_BY_HOLD = "held"
+# The poll a resolver that cannot walk is asked for instead, and how long this
+# job waits for it for each managed repository, as before the walk. The agent
+# pod and the shell sandbox carry a resolver each, and an upgrade or a pinned
+# sandbox image can leave the sandbox's one release older than this file.
+RESOLVER_PLAIN_ARGS = ("poll",)
+RESOLVER_PLAIN_TIMEOUT_PER_REPO_S = 300
+# How argparse refuses an argument it does not know: its exit code and its words.
+RESOLVER_USAGE_EXIT = 2
+RESOLVER_UNKNOWN_ARGUMENT = "unrecognized arguments"
+# Where the issue poll keeps its place between runs, under the profile home:
+# the last repository the walk passed, the quotas a rate limit left behind
+# with the place of each, which of them the next run starts with, the
+# repositories whose visit the last run left unfinished, and since when its
+# runs have been stopped by the forge's rate limit before any repository
+# answered, with the time of the last such run. And how many runs in a row
+# kept the place because the card for the issue they found was not filed.
+ISSUE_POLL_STATE = Path("github-repo-watcher") / "issue-poll.json"
+STATE_AFTER = "after"
+STATE_BEHIND = "behind"
+STATE_TURN = "turn"
+STATE_UNFINISHED = "unfinished"
+# How many repositories left unfinished are kept (`POLL_UNFINISHED_MOST` in `resolver.py`).
+STATE_UNFINISHED_MOST = 8
+# How many quotas left behind are kept (`POLL_BEHIND_MOST` in `resolver.py`).
+STATE_BEHIND_MOST = 32
+# A quota left behind keeps two repository names (`WALK_PLACE_NAMES` in `resolver.py`).
+STATE_PLACE_NAMES = 2
+# The repositories whose one listing was truncated, which the next run lists
+# with the two filtered calls alone, each with its visits since it was kept or
+# last tested, and how many are kept (`POLL_LARGE_MOST` in `resolver.py`). The
+# resolver counts the visits and takes the one listing again, as a test, at
+# `STATE_LARGE_VISITS_MOST`, the most it reports (one less than its
+# `POLL_LARGE_TEST_EVERY`). Not part of the place: a run with no report forgets
+# them, so a resolver that does not know the flag is not handed it twice.
+STATE_LARGE = "large"
+STATE_LARGE_MOST = 64
+STATE_LARGE_VISITS_MOST = 5
+STATE_HELD_SINCE = "held_since"
+STATE_HELD_POSTED = "held_posted"
+STATE_HELD_LAST = "held_last"
+STATE_UNFILED = "unfiled"
+# A saved time later than this, in seconds since 1970, is not one the gate wrote.
+STATE_TIME_MOST = 10**11
+# The parts of the saved place that say where the next run visits.
+STATE_PLACE = (STATE_AFTER, STATE_BEHIND, STATE_TURN, STATE_UNFINISHED)
+# How many runs in a row keep the place they started from because the card for
+# the issue they found was not filed, so the next run lists that repository
+# again. A board that is down that long is not a brief fault, and a card the
+# board refuses every time must not hold the walk at one place: the run after
+# these lets the place move, and the issue is found when the walk comes round.
+POLL_UNFILED_RUNS_MOST = 3
+# A repository name longer than this is not one the poll saved.
+STATE_AFTER_MAX_CHARS = 512
+# How long the poll is stopped that way, run after run, before the room is
+# told, once. A shorter stop is the budget at work and says nothing.
+POLL_HELD_NOTICE_AFTER_S = 3600
+# The longest two stopped runs may be apart and still count as one stop. The
+# job runs every ten minutes and a run can take most of ten, so three ticks. A
+# stopped run that comes later than this after the one before it (the job was
+# suspended, the pod was down, the poll could not be asked) starts the hour again.
+POLL_HELD_RUN_GAP_S = 1800
+POLL_HELD_NOTICE = (
+    "⚠️ **The issue resolver is paused:** {forge}'s request allowance is low, so new issues are "
+    "waiting. It resumes by itself when the allowance recovers."
+)
+# The lead of the poll's fault. A whole pass in which every repository refused
+# is the resolver not running. A walking run that reached only part of the
+# list before its time limit cannot say that of the repositories it did not
+# reach, so it says what it found at the ones it did.
+POLL_FAULT_LEAD = "⚠️ **GitHub issue resolver is not running:**"
+POLL_PART_FAULT_LEAD = "⚠️ **GitHub issue resolver could not list issues this run:**"
 
 # Most worker cards — and most refusals — one tick will produce. A reviewer who
 # fires ten requests at once gets the three oldest now and the rest on the next
@@ -221,6 +322,132 @@ REPO_NAME_SEPARATOR = "/"
 # post twice: `{"owner/name#12": "GitHub didn't respond ..."}`.
 UNREADABLE_RECORD = Path("github-repo-watcher") / "unreadable-prs.json"
 WATCHER_LOG_FILE = "github_repo_watcher.log"
+# The broker's kept listing of the install's open proposals
+# (`proposal_listing.py`, read through the `proposal-listing` verb) counts a
+# repository it cannot list at the proposals it last knew there, up to a bound;
+# past the bound it answers unknown for each, and a count that is unknown
+# holds an incident's automatic pull request. One that has been on the broker's list for
+# LISTING_NONE_NOTICE_AFTER gets one notice, worded by the broker's reason and
+# by which of the two the broker answers. A tick names at most
+# LISTING_NONE_NOTICE_MAX_NAMED repositories and counts the rest in one line;
+# a post of more than one repository says what the broker does and what an
+# admin can do once, in its first line. Crossing the bound after a notice
+# posts that the pull requests are on hold, at most once in
+# LISTING_NONE_HELD_REPEAT_AFTER however often the bound is crossed: a crossing
+# inside that time is posted once the time is up, if the bound is still
+# crossed then. Coming
+# back within it posts nothing: the hold line says the hold ends by itself.
+# The record holds the repositories already posted, under the profile home:
+# `{"provider:host/owner/name": "<the time it was first counted>"}`,
+# LISTING_NONE_RECORD_HELD_KEY while chat has been told of a hold that has not
+# ended, and LISTING_NONE_RECORD_HELD_AT_KEY, the time chat was last told of
+# one, kept until it is LISTING_NONE_HELD_REPEAT_AFTER old. A
+# repository's entry goes when the broker lists it again or no longer manages
+# it, so a broker restart, which empties the broker's list for a pass, posts
+# nothing twice.
+#
+# The broker keeps the listing by default only on an install whose incident
+# count reads it (`proposal_listing_default_on` in credential_proxy.py): the
+# opt-in INCIDENT_PR_OPT_IN_ENV on and a limit above 0 in INCIDENT_PR_LIMIT_ENV,
+# the session server's two variables, which the operator also renders on the
+# agent pod. On any other install the broker refuses the verb, so the sweep
+# does not send it.
+INCIDENT_PR_OPT_IN_ENV = "INCIDENT_TRIAGE_OPEN_PULL_REQUEST"
+INCIDENT_PR_OPT_IN_ON = "true"
+INCIDENT_PR_LIMIT_ENV = "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS"
+LISTING_VERB = "proposal-listing"
+# The broker's refusal on an install that has the listing off: its code, and
+# what its detail starts with (PROPOSAL_LISTING_OFF_DETAIL_PREFIX in
+# vcs_broker.py). The switch does not reach the agent pod, so the sweep learns
+# it from this answer.
+LISTING_OFF_CODE = "PROPOSAL_LISTING_UNAVAILABLE"
+LISTING_OFF_DETAIL_PREFIX = "the listing is off"
+LISTING_COUNTED_NONE_FIELD = "countedNone"
+LISTING_BOUND_EXCEEDED_FIELD = "noneBoundExceeded"
+LISTING_BOUND_FIELD = "noneBound"
+LISTING_REPOSITORIES_FIELD = "repositories"
+LISTING_REPOSITORY_FIELD = "repository"
+# The repository's own name on its forge, which the broker gives beside the
+# key: a key is the registration as written, and its path may be a clone
+# URL's or a page URL's.
+LISTING_PATH_FIELD = "path"
+LISTING_REASON_FIELD = "reason"
+LISTING_SINCE_FIELD = "since"
+LISTING_STATE_FIELD = "state"
+LISTING_STATE_LISTED = "listed"
+LISTING_STATE_UNKNOWN = "unknown"
+LISTING_KEY_SEPARATOR = ":"
+LISTING_NONE_NOTICE_AFTER = timedelta(days=1)
+LISTING_NONE_NOTICE_MAX_NAMED = 5
+LISTING_NONE_RECORD = Path("github-repo-watcher") / "listing-none-notices.json"
+# The record is written beside itself under a name of this form, then renamed.
+LISTING_NONE_RECORD_TMP_PREFIX = ".listing-none-notices."
+LISTING_NONE_RECORD_TMP_SUFFIX = ".tmp"
+# No repository's key can be this: a key holds LISTING_KEY_SEPARATOR.
+LISTING_NONE_RECORD_HELD_KEY = "held"
+LISTING_NONE_RECORD_HELD_VALUE = "true"
+LISTING_NONE_RECORD_HELD_AT_KEY = "heldAt"
+LISTING_NONE_HELD_REPEAT_AFTER = timedelta(days=1)
+LISTING_NONE_HELD_AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+LISTING_NONE_CAUSE_DEFAULT = "⚠️ **{repo}:** Kage hasn't been able to list this repository on {forge} for a day."
+LISTING_NONE_CAUSE = {
+    "not_found": (
+        "⚠️ **{repo}:** Kage hasn't been able to list this repository for a day, and {forge} now refuses to "
+        "show it: it is gone, renamed, or hidden from Kage's credentials."
+    ),
+}
+LISTING_NONE_FIX_DEFAULT = "An admin needs to check the repository, or remove it from the `repositories` list."
+LISTING_NONE_FIX = {
+    "not_found": (
+        "An admin needs to fix the repository's name or its access, or remove it from the `repositories` list."
+    ),
+}
+# What the broker does with the repository: counts it at what it last knew
+# within the bound, answers unknown past it.
+LISTING_NONE_COUNTED = "Kage counts the pull requests of its own that it last saw there."
+LISTING_NONE_HELD = (
+    "Too many repositories are in that state for Kage to count them from what it last saw, so while an "
+    "incident limit is set Kage opens no automatic incident pull requests."
+)
+# An install of so few repositories that the broker's bound is none at all:
+# "too many" would be one, and nothing there is counted from what was last seen.
+LISTING_NONE_HELD_NO_BOUND = (
+    "With this few repositories Kage does not count one it can't list from what it last saw, so while an "
+    "incident limit is set Kage opens no automatic incident pull requests."
+)
+# A post of more than one repository: the first line, then one row for each
+# named repository and one for the rest.
+LISTING_NONE_SEVERAL = "⚠️ **Kage hasn't been able to list {count} repositories for a day.** {effect} {fix}"
+LISTING_NONE_SEVERAL_COUNTED = "Kage counts the pull requests of its own that it last saw in each."
+LISTING_NONE_SEVERAL_FIX = (
+    "An admin needs to check each repository's name and access, or remove it from the `repositories` list."
+)
+LISTING_NONE_ROW_DEFAULT = "• **{repo}** on {forge}"
+LISTING_NONE_ROW = {
+    "not_found": (
+        "• **{repo}** on {forge}, which now refuses to show it: it is gone, renamed, or hidden from Kage's "
+        "credentials"
+    ),
+}
+LISTING_NONE_ROW_MORE = "• {count} more: the credential broker's log names each one"
+LISTING_NONE_ROW_ONE_MORE = "• 1 more: the credential broker's log names it"
+# The bound crossed with no new repository to post about.
+LISTING_NONE_NOW_HELD = (
+    "⚠️ **Automatic incident pull requests are on hold:** too many repositories can't be listed for Kage to "
+    "count them from what it last saw. An admin needs to check the repositories Kage reported earlier, or "
+    "remove them from the `repositories` list. The credential broker's log names each one. The hold ends by itself once Kage "
+    "can list them again."
+)
+# The same line on an install whose bound is none at all, where "too many" would be one.
+LISTING_NONE_NOW_HELD_NO_BOUND = (
+    "⚠️ **Automatic incident pull requests are on hold:** with this few repositories Kage does not count one "
+    "it can't list from what it last saw. An admin needs to check the repositories Kage reported earlier, or "
+    "remove them from the `repositories` list. The credential broker's log names each one. The hold ends by itself once Kage "
+    "can list them again."
+)
+# A key is `type:host/path`: the host ends at the first of these after the type.
+LISTING_KEY_HOST_SEPARATOR = "/"
+LISTING_NONE_PARTS_SEPARATOR = " "
 
 # Decision Memory proposal sweep constants (declared above the first function per
 # .agents/rules/core_engineering.md).
@@ -430,10 +657,14 @@ class SweepResult:
     ``warnings`` reach the chat room; an empty result is silence. A sweep with
     nothing to report returns the default of both, which is how a quiet tick
     stays quiet.
+
+    ``settle`` is what the sweep has left to do once its cards are filed: it is
+    called once, with whether every one of them was.
     """
 
     cards: list[Card] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    settle: Callable[[bool], None] | None = None
 
 
 def hermes_home() -> Path:
@@ -558,8 +789,212 @@ def _resolver_path() -> Path:
     return home / RESOLVER_REL
 
 
-def run_resolver_poll() -> dict:
-    """Run ``resolver.py poll`` and return its JSON.
+def _load_issue_poll_state() -> dict:
+    """The issue poll's saved place; empty when there is none or it cannot be read."""
+    try:
+        record = json.loads((hermes_home() / ISSUE_POLL_STATE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(record, dict):
+        return {}
+    state: dict = {}
+    after = record.get(STATE_AFTER)
+    if _saved_name(after):
+        state[STATE_AFTER] = after
+    behind = _behind_of(record.get(STATE_BEHIND))
+    if behind:
+        state[STATE_BEHIND] = behind
+    turn = record.get(STATE_TURN)
+    if _saved_name(turn):
+        state[STATE_TURN] = turn
+    since = _saved_time(record.get(STATE_HELD_SINCE))
+    if since is not None:
+        state[STATE_HELD_SINCE] = since
+        state[STATE_HELD_POSTED] = record.get(STATE_HELD_POSTED) is True
+        last = _saved_time(record.get(STATE_HELD_LAST))
+        if last is not None:
+            state[STATE_HELD_LAST] = last
+    unfinished = _unfinished_of(record.get(STATE_UNFINISHED))
+    if unfinished:
+        state[STATE_UNFINISHED] = unfinished
+    large = _large_of(record.get(STATE_LARGE))
+    if large:
+        state[STATE_LARGE] = large
+    unfiled = record.get(STATE_UNFILED)
+    if isinstance(unfiled, int) and not isinstance(unfiled, bool) and 0 < unfiled <= POLL_UNFILED_RUNS_MOST:
+        state[STATE_UNFILED] = unfiled
+    return state
+
+
+def _saved_time(value: object) -> float | None:
+    """`value` as a time the gate saved; None for anything that is no number in `(0, STATE_TIME_MOST]`."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= STATE_TIME_MOST:
+        return None
+    return float(value)
+
+
+def _saved_name(value: object) -> bool:
+    """Whether `value` could be a repository name the poll saved."""
+    return isinstance(value, str) and 0 < len(value) <= STATE_AFTER_MAX_CHARS and value.isprintable()
+
+
+def _unfinished_of(record: object) -> list:
+    """The repositories left unfinished in `record`; anything else is none."""
+    if not isinstance(record, list):
+        return []
+    return [name for name in record if _saved_name(name)][:STATE_UNFINISHED_MOST]
+
+
+def _large_of(record: object) -> dict:
+    """The repositories kept as large in `record`, each with its visits since it was kept or last tested.
+
+    A bare list of names is each at no visits, and so is a count that is not
+    one the poll reports. Anything else is none.
+    """
+    if isinstance(record, list):
+        record = {name: 0 for name in record if _saved_name(name)}
+    if not isinstance(record, dict):
+        return {}
+    large: dict = {}
+    for name in sorted(key for key in record if _saved_name(key))[:STATE_LARGE_MOST]:
+        visits = record[name]
+        counted = isinstance(visits, int) and not isinstance(visits, bool) and 0 <= visits <= STATE_LARGE_VISITS_MOST
+        large[name] = visits if counted else 0
+    return large
+
+
+def _behind_of(record: object) -> dict:
+    """The quotas left behind in `record`, each with its two repository names; anything else is none."""
+    if not isinstance(record, dict):
+        return {}
+    behind: dict = {}
+    for quota in sorted(key for key in record if _saved_name(key)):
+        place = record[quota]
+        if isinstance(place, list) and len(place) == STATE_PLACE_NAMES and all(_saved_name(name) for name in place):
+            if len(behind) < STATE_BEHIND_MOST:
+                behind[quota] = list(place)
+    return behind
+
+
+def _save_issue_poll_state(state: dict) -> None:
+    """Keep the poll's place; one that cannot be written leaves the next run starting where this one did."""
+    path = hermes_home() / ISSUE_POLL_STATE
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        scratch = path.with_name(path.name + REPO_TREE_TMP_SUFFIX)
+        scratch.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+        os.replace(scratch, path)
+    except OSError as error:
+        sys.stderr.write(f"github_scan_gate: issue poll position not written: {error}\n")
+
+
+def _settled_issue_poll_state(state: dict, state_now: dict, filed: bool) -> dict:
+    """The state to save after a run, given whether the card for its issue was filed.
+
+    ``state`` is what the run started from and ``state_now`` what its report
+    made of it. A run with no card, or whose card was filed, saves
+    ``state_now``. A run whose card was not filed keeps the place it started
+    from, so the next run lists the same repositories and finds the issue
+    again, for `POLL_UNFILED_RUNS_MOST` runs in a row; the run after those
+    lets the place move. What the run learned about a pause is kept either way.
+    """
+    settled = dict(state_now)
+    settled.pop(STATE_UNFILED, None)
+    unfiled = state.get(STATE_UNFILED, 0)
+    if filed or unfiled >= POLL_UNFILED_RUNS_MOST:
+        return settled
+    for key in STATE_PLACE:
+        settled.pop(key, None)
+        if key in state:
+            settled[key] = state[key]
+    settled[STATE_UNFILED] = unfiled + 1
+    return settled
+
+
+def _note_issue_poll_walk(state: dict, walk: object, now: float) -> tuple[dict, list[str]]:
+    """The state after one poll's `walk` report, and the notice to post, if one is due.
+
+    The position moves to where the run's walk got, and the quotas a rate
+    limit left behind, and the one of them the next run starts with, are kept
+    as the run reports them, with the repositories it left unfinished. A run
+    in which the rate limit answered and no repository did starts, or
+    continues, a pause; a run in which a repository answered ends it; a run in
+    which neither happened leaves it as it was. One notice is posted once the
+    pause has lasted `POLL_HELD_NOTICE_AFTER_S`, counted over stopped runs no
+    further apart than `POLL_HELD_RUN_GAP_S`.
+    """
+    if not isinstance(walk, dict):
+        # No report: the poll did not walk (not configured, or a fault it
+        # names). Its place and a pause under way stay as they were.
+        return {key: value for key, value in state.items() if key != STATE_LARGE}, []
+    after = walk.get(WALK_AFTER_FIELD)
+    state = dict(state)
+    state.pop(STATE_LARGE, None)
+    large = _large_of(walk.get(WALK_LARGE_FIELD))
+    if large:
+        state[STATE_LARGE] = large
+    if _saved_name(after):
+        state[STATE_AFTER] = after
+    if WALK_BEHIND_FIELD in walk:
+        behind = _behind_of(walk.get(WALK_BEHIND_FIELD))
+        if behind:
+            state[STATE_BEHIND] = behind
+        else:
+            state.pop(STATE_BEHIND, None)
+        turn = walk.get(WALK_TURN_FIELD)
+        if _saved_name(turn):
+            state[STATE_TURN] = turn
+        else:
+            state.pop(STATE_TURN, None)
+        unfinished = _unfinished_of(walk.get(WALK_UNFINISHED_FIELD))
+        if unfinished:
+            state[STATE_UNFINISHED] = unfinished
+        else:
+            state.pop(STATE_UNFINISHED, None)
+    limited = walk.get(WALK_STOPPED_FIELD) == WALK_STOPPED_BY_HOLD or bool(walk.get(WALK_HELD_AT_FIELD))
+    if walk.get(WALK_SEEN_FIELD):
+        state.pop(STATE_HELD_SINCE, None)
+        state.pop(STATE_HELD_POSTED, None)
+        state.pop(STATE_HELD_LAST, None)
+        return state, []
+    if not limited:
+        # No repository answered and no rate limit did: not a stopped run, and
+        # not the answer that ends a pause.
+        return state, []
+    began = state.get(STATE_HELD_SINCE, now)
+    last = state.get(STATE_HELD_LAST, began)
+    # A saved time later than now (the clock was set back) starts the hour again, as a gap does.
+    if now - last > POLL_HELD_RUN_GAP_S or last > now or began > now:
+        state[STATE_HELD_SINCE] = now
+    state[STATE_HELD_LAST] = now
+    since = state.setdefault(STATE_HELD_SINCE, now)
+    if state.get(STATE_HELD_POSTED) or now - since <= POLL_HELD_NOTICE_AFTER_S:
+        state.setdefault(STATE_HELD_POSTED, False)
+        return state, []
+    state[STATE_HELD_POSTED] = True
+    return state, [POLL_HELD_NOTICE.format(forge=_forge_name(str(walk.get(WALK_HELD_AT_FIELD) or "")))]
+
+
+def run_resolver_poll(
+    after: str = "",
+    behind: dict | None = None,
+    turn: str = "",
+    unfinished: list | None = None,
+    large: dict | None = None,
+) -> dict:
+    """Run ``resolver.py poll`` as a walking poll and return its JSON.
+
+    ``after`` is where the last run's walk got, ``behind`` the quotas a rate
+    limit left behind, ``turn`` the one of them to start with and
+    ``unfinished`` the repositories the last run left unfinished and
+    ``large`` the ones whose one listing was truncated, each with its visits
+    since it was kept or last tested; the poll
+    continues from them, stops at
+    ``RESOLVER_RUN_LIMIT_S``, and says where it got under ``WALK_FIELD``.
+
+    A resolver that refuses the walk's arguments is one release older than
+    this file (``RESOLVER_PLAIN_ARGS``): it is asked for its plain poll for
+    this run, which answers with no ``WALK_FIELD``, so the saved place stays.
 
     Launched with ``sys.executable`` rather than the shebang: the scheduler
     hands this script the gateway's own venv interpreter, and the resolver must
@@ -574,18 +1009,41 @@ def run_resolver_poll() -> dict:
     if not script.is_file():
         raise FileNotFoundError(f"resolver not found at {script}")
 
-    try:
-        managed_count = len(gitops_workspace.get_managed_repos())
-    except Exception:
-        managed_count = 1
-    timeout = max(1, managed_count) * RESOLVER_TIMEOUT_S
-
+    # Each one word, so a saved name is never read as an option of its own.
+    place = [f"{RESOLVER_AFTER_FLAG}={after}"] if after else []
+    if behind:
+        place.append(f"{RESOLVER_BEHIND_FLAG}={json.dumps(behind, sort_keys=True)}")
+    if behind and turn:
+        place.append(f"{RESOLVER_TURN_FLAG}={turn}")
+    if unfinished:
+        place.append(f"{RESOLVER_UNFINISHED_FLAG}={json.dumps(unfinished)}")
+    if large:
+        place.append(f"{RESOLVER_LARGE_FLAG}={json.dumps(large, sort_keys=True)}")
     proc = subprocess.run(
-        [sys.executable, str(script), "poll"],
+        [sys.executable, str(script), *RESOLVER_WALK_ARGS, *place],
         capture_output=True,
         text=True,
-        timeout=timeout,
+        timeout=RESOLVER_TIMEOUT_S,
     )
+    if (
+        proc.returncode == RESOLVER_USAGE_EXIT
+        and not proc.stdout.strip()
+        and RESOLVER_UNKNOWN_ARGUMENT in (proc.stderr or "")
+    ):
+        sys.stderr.write(
+            "github_scan_gate: the resolver in the sandbox refused an argument of the walking poll; "
+            "running its plain poll for this run\n"
+        )
+        try:
+            managed_count = len(gitops_workspace.get_managed_repos())
+        except Exception:
+            managed_count = 1
+        proc = subprocess.run(
+            [sys.executable, str(script), *RESOLVER_PLAIN_ARGS],
+            capture_output=True,
+            text=True,
+            timeout=max(1, managed_count) * RESOLVER_PLAIN_TIMEOUT_PER_REPO_S,
+        )
     # Deliberately not `check=True`: the resolver reports its faults as JSON on
     # stdout, and a non-zero exit with parseable output is still an answer. Only
     # unparseable output is a real dead end.
@@ -605,9 +1063,12 @@ def run_resolver_poll() -> dict:
 
 
 #: Idempotency-key granularity. Long enough that a worker still working an
-#: issue is never handed a second card — `claim` happens in the skill's Step 2,
-#: within a minute or two of dispatch — and short enough that a wedged issue
-#: costs an hour of blindness rather than forever.
+#: issue is not handed a second card for that issue — `claim` happens in the
+#: skill's Step 2, within a minute or two of dispatch — and short enough that a
+#: wedged issue costs an hour of blindness rather than forever. The key is per
+#: issue: walking polls that each saw part of the list can file cards for
+#: different issues in one hour, and each worker's own plain poll, which visits
+#: the whole list, may then answer with the same higher-priority issue.
 CARD_BUCKET_FORMAT = "%Y%m%dT%H"
 
 
@@ -660,8 +1121,11 @@ def _issue_card(payload: dict, now: datetime | None = None) -> Card:
         # path that does exactly that: Step 1 says to alert the room and
         # terminate on an `ERROR` status. The issue keeps no `status:` label, so
         # `handle_poll` keeps returning it; because it returns exactly one
-        # issue per tick — the highest-priority unaddressed one — every other
-        # issue goes unseen too, and `file_card` cannot tell a create from a
+        # issue per tick — the highest-priority unaddressed one among the
+        # repositories that run searched, which for a walking poll may be part
+        # of the list, so the worker's own plain poll may answer with a
+        # different, higher-priority issue — every other issue those runs
+        # search goes unseen too, and `file_card` cannot tell a create from a
         # dedupe hit, so
         # every subsequent tick looks like a clean run. The old `*/30` prompt
         # job had no cross-tick state to wedge; the key is what introduced it.
@@ -679,6 +1143,16 @@ def _issue_card(payload: dict, now: datetime | None = None) -> Card:
     )
 
 
+def _reached_part(walk) -> bool:
+    """Whether a walking poll's report says it reached only part of the list."""
+    if not isinstance(walk, dict):
+        return False
+    seen, of = walk.get(WALK_SEEN_FIELD), walk.get(WALK_OF_FIELD)
+    if isinstance(seen, bool) or isinstance(of, bool) or not isinstance(seen, int) or not isinstance(of, int):
+        return False
+    return seen < of
+
+
 def sweep_issues(dry_run: bool = False) -> SweepResult:
     if dry_run:
         # `resolver.py poll` performs its own stale-label sweep as a side
@@ -689,10 +1163,29 @@ def sweep_issues(dry_run: bool = False) -> SweepResult:
             "github_scan_gate: --dry-run note — the issues sweep runs "
             "`resolver.py poll`, whose stale-label sweep still writes to GitHub\n"
         )
-    payload = run_resolver_poll()
+    state = _load_issue_poll_state()
+    payload = run_resolver_poll(
+        state.get(STATE_AFTER, ""),
+        state.get(STATE_BEHIND),
+        state.get(STATE_TURN, ""),
+        state.get(STATE_UNFINISHED),
+        state.get(STATE_LARGE),
+    )
+    state_now, held_notice = _note_issue_poll_walk(state, payload.get(WALK_FIELD), time.time())
+
+    def settle(filed: bool) -> None:
+        # The place is saved once the run's card is filed and not before: a
+        # card that was not filed, or a gate that dies before this, leaves the
+        # place where the run started, and the next run finds the issue again.
+        settled = _settled_issue_poll_state(state, state_now, filed)
+        if settled != state and not dry_run:
+            _save_issue_poll_state(settled)
+
     status = payload.get("status")
+    if status != "FOUND":
+        settle(True)
     unreachable_repos = payload.get("unreachable_repos") or []
-    unreachable_warnings = [
+    unreachable_warnings = held_notice + [
         f"⚠️ **GitHub issue resolver:** repository unreachable: `{r}`"
         for r in unreachable_repos
     ]
@@ -703,7 +1196,13 @@ def sweep_issues(dry_run: bool = False) -> SweepResult:
         return SweepResult(warnings=unreachable_warnings)
 
     if status == "FOUND":
-        return SweepResult(cards=[_issue_card(payload)], warnings=unreachable_warnings)
+        try:
+            card = _issue_card(payload)
+        except Exception:
+            # No card to file is a card not filed; the sweep still fails aloud.
+            settle(False)
+            raise
+        return SweepResult(cards=[card], warnings=unreachable_warnings, settle=settle)
 
     if status == "ERROR":
         reason = payload.get("reason", "unknown")
@@ -711,9 +1210,8 @@ def sweep_issues(dry_run: bool = False) -> SweepResult:
         if not error_val and unreachable_repos:
             error_val = f"unreachable repositories: {', '.join(unreachable_repos)}"
         detail = f"{reason}" + (f" ({error_val})" if error_val else "")
-        return SweepResult(
-            warnings=[f"⚠️ **GitHub issue resolver is not running:** {detail}"] + unreachable_warnings
-        )
+        lead = POLL_PART_FAULT_LEAD if _reached_part(payload.get(WALK_FIELD)) else POLL_FAULT_LEAD
+        return SweepResult(warnings=[f"{lead} {detail}"] + unreachable_warnings)
 
     return SweepResult(
         warnings=[
@@ -4245,12 +4743,210 @@ def sweep_memory_dream(
     return SweepResult()
 
 
+# --------------------------------------------------------------------------
+# Sweep: repositories the broker cannot list and counts at what it last knew
+# --------------------------------------------------------------------------
+
+
+def _listing_is_counted_from() -> bool:
+    """Whether this install's incident count reads the listing, which is when the broker keeps one by default."""
+    if os.environ.get(INCIDENT_PR_OPT_IN_ENV, "").strip().lower() != INCIDENT_PR_OPT_IN_ON:
+        return False
+    try:
+        return int(os.environ.get(INCIDENT_PR_LIMIT_ENV, "").strip() or 0) > 0
+    except ValueError:
+        return False
+
+
+def _listing_is_off(error: Exception) -> bool:
+    """Whether the broker refused because this install has the listing off."""
+    detail = getattr(error, "value", None)
+    return (
+        getattr(error, "reason", None) == LISTING_OFF_CODE
+        and isinstance(detail, str)
+        and detail.startswith(LISTING_OFF_DETAIL_PREFIX)
+    )
+
+
+def _load_listing_notices() -> dict[str, str]:
+    """The repositories already posted, and the hold key; empty when there is no record or it cannot be read."""
+    try:
+        record = json.loads((hermes_home() / LISTING_NONE_RECORD).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(record, dict):
+        return {}
+    return {str(key): str(since) for key, since in record.items()}
+
+
+def _save_listing_notices(record: dict[str, str]) -> None:
+    """Keep the record, written whole to a file beside it and renamed over it.
+
+    A write that fails leaves the record as it was, so the next tick posts
+    again only what this tick posted.
+    """
+    path = hermes_home() / LISTING_NONE_RECORD
+    tmp_name = ""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=str(path.parent),
+            prefix=LISTING_NONE_RECORD_TMP_PREFIX,
+            suffix=LISTING_NONE_RECORD_TMP_SUFFIX,
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as handle:
+            tmp_name = handle.name
+            handle.write(json.dumps(record, sort_keys=True))
+            handle.flush()
+        os.replace(tmp_name, path)
+    except OSError as error:
+        sys.stderr.write(f"github_scan_gate: listing notice record not written: {error}\n")
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _listing_named(key: str, path: object) -> tuple[str, str]:
+    """A listing key (`type:host/path`) as a notice names it: the repository, and its forge.
+
+    The repository is `path`, the name the broker gives for it, or without
+    one the key's own path, whole. The forge is named by the key's host
+    (`FORGE_NAMES`), and a host with no name there as itself.
+    """
+    locator = key.partition(LISTING_KEY_SEPARATOR)[2] or key
+    host, separator, rest = locator.partition(LISTING_KEY_HOST_SEPARATOR)
+    if not separator or not rest:
+        host, rest = "", locator
+    name = path if isinstance(path, str) and path else rest
+    return name, FORGE_NAMES.get(host.lower(), host or FORGE_NAME_HOSTLESS)
+
+
+def sweep_listing_none(dry_run: bool = False, now: datetime | None = None) -> SweepResult:
+    """Post one notice for a repository the broker has had on its `none` list for a day.
+
+    Within the broker's bound the repository is counted at the proposals the
+    broker last knew there; past it
+    the broker answers unknown, and the notice says what that holds. At most
+    `LISTING_NONE_NOTICE_MAX_NAMED` are named a tick; the rest are counted.
+    A bound crossed after the notices posts that the pull requests are on
+    hold, at most once in `LISTING_NONE_HELD_REPEAT_AFTER`; the end of a hold
+    posts nothing. A crossing inside that time posts nothing and is not
+    recorded as told: if the bound is still crossed when the time is up, the
+    line is posted at the first tick after.
+
+    An install whose incident count does not read the listing is not asked:
+    the broker keeps none there and would refuse. An install that has the
+    listing switched off is asked, and the broker's answer that it is off
+    posts and logs nothing. The broker's answer comes
+    from memory and calls no forge. A broker that cannot answer is not this
+    sweep's notice to post: the sweeps that need the forge report that, so
+    this one stays quiet and tries on the next tick.
+    """
+    if not _listing_is_counted_from():
+        return SweepResult()
+    try:
+        # The agent pod has no broker endpoint: the verb crosses to the sandbox.
+        answer = forge.call_install(LISTING_VERB, {})
+    except Exception as error:  # noqa: BLE001 - nothing to post about a list that was not read
+        if not _listing_is_off(error):
+            sys.stderr.write(f"github_scan_gate: proposal listing not read: {type(error).__name__}\n")
+        return SweepResult()
+    counted = answer.get(LISTING_COUNTED_NONE_FIELD) if isinstance(answer, dict) else None
+    repositories = answer.get(LISTING_REPOSITORIES_FIELD) if isinstance(answer, dict) else None
+    if not isinstance(counted, list) or not isinstance(repositories, list):
+        return SweepResult()
+    now = now or datetime.now(timezone.utc)
+    states = {
+        str(item.get(LISTING_REPOSITORY_FIELD)): item.get(LISTING_STATE_FIELD)
+        for item in repositories
+        if isinstance(item, dict)
+    }
+    paths = {
+        str(item.get(LISTING_REPOSITORY_FIELD)): item.get(LISTING_PATH_FIELD)
+        for item in repositories
+        if isinstance(item, dict)
+    }
+    record = _load_listing_notices()
+    told_held = record.get(LISTING_NONE_RECORD_HELD_KEY) == LISTING_NONE_RECORD_HELD_VALUE
+    told_at = _parse_any_timestamp(record.get(LISTING_NONE_RECORD_HELD_AT_KEY))
+    if told_at is not None and now - told_at >= LISTING_NONE_HELD_REPEAT_AFTER:
+        told_at = None
+    kept = {key: since for key, since in record.items() if key in states and states[key] != LISTING_STATE_LISTED}
+    noticed_before = bool(kept)
+    # Past the broker's bound each of these answers unknown, not none.
+    exceeded = answer.get(LISTING_BOUND_EXCEEDED_FIELD) is True
+    bound = answer.get(LISTING_BOUND_FIELD)
+    no_bound = isinstance(bound, int) and not isinstance(bound, bool) and bound == 0
+    held = LISTING_NONE_HELD_NO_BOUND if no_bound else LISTING_NONE_HELD
+    fresh: list[tuple[str, str, str]] = []
+    for item in counted:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get(LISTING_REPOSITORY_FIELD) or "")
+        since = _parse_any_timestamp(item.get(LISTING_SINCE_FIELD))
+        if not key or since is None or key in kept or now - since < LISTING_NONE_NOTICE_AFTER:
+            continue
+        kept[key] = str(item.get(LISTING_SINCE_FIELD))
+        fresh.append((*_listing_named(key, paths.get(key)), str(item.get(LISTING_REASON_FIELD))))
+    warnings: list[str] = []
+    if len(fresh) == 1:
+        repo, forge_name, reason = fresh[0]
+        parts = (
+            LISTING_NONE_CAUSE.get(reason, LISTING_NONE_CAUSE_DEFAULT).format(repo=repo, forge=forge_name),
+            held if exceeded else LISTING_NONE_COUNTED,
+            LISTING_NONE_FIX.get(reason, LISTING_NONE_FIX_DEFAULT),
+        )
+        warnings.append(LISTING_NONE_PARTS_SEPARATOR.join(parts))
+    elif fresh:
+        warnings.append(
+            LISTING_NONE_SEVERAL.format(
+                count=len(fresh),
+                effect=held if exceeded else LISTING_NONE_SEVERAL_COUNTED,
+                fix=LISTING_NONE_SEVERAL_FIX,
+            )
+        )
+        for repo, forge_name, reason in fresh[:LISTING_NONE_NOTICE_MAX_NAMED]:
+            warnings.append(LISTING_NONE_ROW.get(reason, LISTING_NONE_ROW_DEFAULT).format(repo=repo, forge=forge_name))
+        more = len(fresh) - LISTING_NONE_NOTICE_MAX_NAMED
+        if more == 1:
+            warnings.append(LISTING_NONE_ROW_ONE_MORE)
+        elif more > 1:
+            warnings.append(LISTING_NONE_ROW_MORE.format(count=more))
+    if exceeded:
+        if fresh:
+            # This tick's notice says so itself.
+            told_held, told_at = True, now
+        elif noticed_before and not told_held:
+            if told_at is None:
+                # Chat heard of no hold in the last LISTING_NONE_HELD_REPEAT_AFTER.
+                warnings.append(LISTING_NONE_NOW_HELD_NO_BOUND if no_bound else LISTING_NONE_NOW_HELD)
+                told_at, told_held = now, True
+    elif told_held and LISTING_STATE_UNKNOWN not in states.values():
+        # The hold is over, and nothing is posted: the hold line said it ends
+        # by itself. While any repository answers unknown the count is
+        # unknown, and the pull requests stay held: a broker that started
+        # again is within its bound until its list fills.
+        told_held = False
+    if told_held:
+        kept[LISTING_NONE_RECORD_HELD_KEY] = LISTING_NONE_RECORD_HELD_VALUE
+    if told_at is not None:
+        kept[LISTING_NONE_RECORD_HELD_AT_KEY] = told_at.strftime(LISTING_NONE_HELD_AT_FORMAT)
+    if kept != record and not dry_run:
+        _save_listing_notices(kept)
+    return SweepResult(warnings=warnings)
+
+
 SWEEPS = {
     "issues": sweep_issues,
     "pr_comments": sweep_pr_comments,
     "memory_proposals": sweep_memory_proposals,
     "repo_memory": sweep_repo_memory,
     "memory_dream": sweep_memory_dream,
+    "listing_none": sweep_listing_none,
 }
 
 # Insertion order is run order, so this is the registry read one way rather
@@ -4289,8 +4985,10 @@ def file_card(card: Card) -> str | None:
 
     Failures go to stderr, not stdout. A board that is briefly unavailable is
     not something to page the room about — the next tick re-files, because the
-    issue is still unclaimed and the poll will find it again. Only a *sweep*
-    failing is loud, because that is what makes the watcher blind.
+    issue is still unclaimed and the poll will find it again: the issue poll
+    keeps the place it started from while its card is not filed
+    (`POLL_UNFILED_RUNS_MOST`). Only a *sweep* failing is loud, because that is
+    what makes the watcher blind.
 
     The card's ``origin`` reaches the board through
     ``hermes_cli/kanban_origin.py``: the create runs under ``writer_ticket``,
@@ -4356,13 +5054,16 @@ def main(argv: list[str] | None = None) -> int:
             continue
 
         warnings.extend(result.warnings)
+        filed = True
         for card in result.cards:
             if dry_run:
                 sys.stderr.write(
                     f"github_scan_gate: would file {card.idempotency_key}: {card.title}\n"
                 )
-            else:
-                file_card(card)
+            elif file_card(card) is None:
+                filed = False
+        if result.settle is not None:
+            result.settle(filed)
 
     # Stdout is the delivery channel. Empty means a clean, quiet tick and the
     # scheduler posts nothing; anything here is a fault the room needs to see.

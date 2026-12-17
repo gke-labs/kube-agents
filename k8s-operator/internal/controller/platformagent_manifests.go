@@ -1008,6 +1008,23 @@ func renderManagedEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agentPlugins
 	add(stallWatchMinAgeEnvKey, stallWatchMinAge)
 	add(stallWatchKindsEnvKey, strings.Join(stallWatch.Kinds, stallWatchListSeparator))
 
+	// The incident count's two settings, pinned on every install to the values the
+	// platform-agent container and the broker get (incidentCountEnv), and empty when
+	// spec.deployment.env does not set them; every reader takes an empty value as unset.
+	// The repository watcher is a cron script that inherits the gateway's environment
+	// after the PVC .env is applied, and its listing_none sweep runs only where the two
+	// say the count runs (_listing_is_counted_from in github_scan_gate.py). Unpinned, one
+	// line in the PVC .env would turn that sweep off, or on, in the watcher alone, while
+	// the session server and the broker keep the CR's answer; pinned, save_env_value
+	// refuses the keys.
+	incidentCount := map[string]string{}
+	for _, env := range incidentCountEnv(agent) {
+		// The last entry of a name is the one the container gets.
+		incidentCount[env.Name] = env.Value
+	}
+	add(envIncidentTriageOpenPullRequest, incidentCount[envIncidentTriageOpenPullRequest])
+	add(envIncidentTriageMaxOpenPullRequests, incidentCount[envIncidentTriageMaxOpenPullRequests])
+
 	// The Pub/Sub platform adapter's relay URL, on the same terms as the chat
 	// relays below: pinned so the agent cannot write its own and pull from
 	// somewhere else. Pinned on every render, empty when no plugin configures a
@@ -3607,6 +3624,11 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// KUBE_AGENTS_ENABLED_PROFILES would scaffold or archive optional
 		// specialist profiles outside the operator's AgentProfile
 		// reconciliation. The operator renders them after this merge.
+		// The incident count's two settings are dropped as well
+		// (isIncidentCountEnv): the broker reads them too and gets no plugin
+		// env, so a plugin's value would have the session server and the
+		// broker disagree on whether the count runs. Only spec.deployment.env
+		// sets them, merged above.
 		// Drop any plugin env entry that references a forge credentialsRef
 		// Secret, matching the reconcile-time refusal in
 		// validateExtraVolumeMounts so buildPodTemplateSpec never renders a
@@ -3620,7 +3642,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		for _, e := range extEnvs {
 			if e.Name == a2aNotifyPlatformEnvVar || e.Name == a2aNotifyConversationsEnvVar || e.Name == enabledProfilesEnvVar ||
 				e.Name == agentv1alpha1.GoogleCloudUniverseDomainEnv || e.Name == agentv1alpha1.CloudSDKUniverseDomainEnv ||
-				e.Name == agentv1alpha1.KubeProxyUniverseDomainEnv || strings.HasPrefix(e.Name, agentv1alpha1.CloudSDKEndpointOverridesEnvPrefix) {
+				e.Name == agentv1alpha1.KubeProxyUniverseDomainEnv || strings.HasPrefix(e.Name, agentv1alpha1.CloudSDKEndpointOverridesEnvPrefix) ||
+				isIncidentCountEnv(e.Name) {
 				continue
 			}
 			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
@@ -5472,6 +5495,10 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 	// The proxy's CA bundle (spec.proxy.caBundleRef): the one file that holds
 	// the public roots and the bundle, which an init container writes.
 	envVars = append(envVars, outboundCABrokerEnv(agent)...)
+	// The incident count's two settings, the entries the platform-agent
+	// container gets (incidentCountEnv). In the managed set, and reserved by
+	// name in mergeCredentialProxyEnv, so the merge below adds no second copy.
+	envVars = append(envVars, incidentCountEnv(agent)...)
 	if agent.Spec.Deployment != nil {
 		custom := agent.Spec.Deployment.Env
 		if proxyConfigured(agent) {
@@ -5726,6 +5753,12 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// normalisation keeps (kubectlCostTier); reserved by name so a
 		// valueFrom or an unnormalised literal never reaches the broker.
 		envKubectlCostTier,
+		// The incident count's two settings. In `managed` only when
+		// spec.deployment.env gives a literal (incidentCountEnv); reserved by
+		// name so a valueFrom never reaches the broker, which must not keep
+		// a listing for a count the agent container never runs.
+		envIncidentTriageOpenPullRequest,
+		envIncidentTriageMaxOpenPullRequests,
 		"CREDENTIAL_PROXY_MAX_REQUEST_BYTES",
 		"CREDENTIAL_PROXY_POLICY",
 		// Both port variables are in the broker's `managed` (buildCredentialProxyEnv)

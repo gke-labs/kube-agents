@@ -207,10 +207,11 @@ readonly SATURATION_CALLERS="${SATURATION_CALLERS:-}"
 readonly CALLER_KUBECTL="kubectl"
 readonly CALLER_GENERATOR="generator"
 readonly SATURATION_CALLER="${SATURATION_CALLER:-$CALLER_GENERATOR}"
-# What is behind the proxy. The KWOK cluster is the default: it is what every
-# sweep so far ran against, and the workflow seeds one. The fake replays
-# encoded pages and limits nothing, for a sweep that is to load the proxy
-# and not an API server.
+# What is behind the proxy. The KWOK cluster is the default: a run by hand
+# with nothing set sweeps against a real API server, and its record and table
+# are what they were before there was a choice. The workflow sets this for
+# each of its two legs. The fake replays encoded pages and limits nothing,
+# for a sweep that is to load the proxy and not an API server.
 readonly UPSTREAM_KWOK="kwok"
 readonly UPSTREAM_FAKE="fake"
 readonly SATURATION_UPSTREAM="${SATURATION_UPSTREAM:-$UPSTREAM_KWOK}"

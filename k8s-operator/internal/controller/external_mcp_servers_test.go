@@ -368,3 +368,34 @@ func TestAUserAuthoredReferenceToAnExternalMCPSecretIsRefused(t *testing.T) {
 		t.Errorf("a plugin's env reference to the server's Secret is rendered: %v", found)
 	}
 }
+
+// The operator gives each profile worker the names of the code entries that
+// are off for its profile. No item names a profile, so each code entry is
+// off for each profile: with no item, and with an item that turns the entry
+// on for the broker. The warm pool and the Job template have the same entry.
+// The persona render container does not have it: its rendering carries no
+// MCP configuration.
+func TestEachProfileWorkerGetsTheCodeEntriesThatAreOffForItsProfile(t *testing.T) {
+	// The worker adapter's lib.EnvProfileMCPServersOff, by its literal name:
+	// the two modules share no constant.
+	const mcpServersOffEnv = "A2A_PROFILE_MCP_SERVERS_OFF"
+	withItem := a2aTestAgent()
+	withItem.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{MCPServers: datadogAgent().Spec.Integration.MCPServers}
+	for name, agent := range map[string]*agentv1alpha1.PlatformAgent{"no item": a2aTestAgent(), "a Datadog item": withItem} {
+		profile := testAgentProfile(agent.Namespace, "auditor")
+		pool := buildProfilePool(agent, &profile, "read", agentProfileServiceAccountName(&profile, "read"), true)
+		for kind, spec := range map[string]corev1.PodSpec{
+			"pool": pool.Spec.Template.Spec,
+			"Job":  buildProfileJobTemplateAt(agent, &profile, "read", true, "").Spec,
+		} {
+			if got, ok := envOf(spec.Containers[0])[mcpServersOffEnv]; !ok || got != agentv1alpha1.ExternalMCPServerDatadog {
+				t.Errorf("%s, %s: the worker has %s=%q (set: %v), want %q", name, kind, mcpServersOffEnv, got, ok, agentv1alpha1.ExternalMCPServerDatadog)
+			}
+			for _, c := range spec.InitContainers {
+				if _, ok := envOf(c)[mcpServersOffEnv]; ok {
+					t.Errorf("%s, %s: the init container %s has %s", name, kind, c.Name, mcpServersOffEnv)
+				}
+			}
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 // A message is exactly a turn end or a heartbeat; anything else, including
 // a mix of the two or an extra key, is malformed.
 func TestParseSessionTurnEndRecordIsExactlyOneShape(t *testing.T) {
+	t.Parallel()
 	rec, err := ParseSessionTurnEndRecord([]byte(`{"jti":"ABC","exp":1700000000}`))
 	if err != nil || rec.End == nil || rec.Heartbeat != nil || rec.End.JTI != "ABC" || rec.End.Exp != 1700000000 {
 		t.Fatalf("turn end: %+v, %v", rec, err)
@@ -52,6 +53,7 @@ func TestParseSessionTurnEndRecordIsExactlyOneShape(t *testing.T) {
 
 // The heartbeat on the wire is its three keys.
 func TestSessionTurnEndHeartbeatWireShape(t *testing.T) {
+	t.Parallel()
 	body, err := json.Marshal(SessionTurnEndHeartbeat{At: 1700000000, Source: "gateway-0", Term: 3})
 	if err != nil {
 		t.Fatal(err)
@@ -64,6 +66,7 @@ func TestSessionTurnEndHeartbeatWireShape(t *testing.T) {
 // A publish returns nil only once the server has the record; with the
 // server gone it is an error, and nothing waits in the reconnect buffer.
 func TestPublishSessionTurnEndConfirmsDelivery(t *testing.T) {
+	t.Parallel()
 	s := runJetStreamServer(t, -1, t.TempDir(), nil)
 	ctx := testCtx(t)
 	c, err := Connect(ctx, clientURL(s), WithName("turnend-publish"))

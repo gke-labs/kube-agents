@@ -51,7 +51,7 @@ The scale work in [`agent-harness-bottlenecks.md`](agent-harness-bottlenecks.md)
 with one-off runs of the scale runner (`bench/kube_agents_bench/scale/`). Nothing measures them
 again after a change merges. The two existing recurring checks do not cover the install:
 
-- `scale-lane.yml` seeds one KWOK cluster nightly and measures two binaries, the event watcher
+- `scale-lane.yml` seeds KWOK clusters nightly and measures two binaries, the event watcher
   and the k8s-api-proxy. It runs no agent.
 - The eval nightlies grade agent behaviour on the small seeded fleet of the evaluation pool
   projects. That fleet has a few small clusters, and no fleet-scale load.

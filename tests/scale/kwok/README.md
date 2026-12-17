@@ -41,8 +41,9 @@ processes (no container engine), so a cluster of 2,000 nodes and 60,000 pods fit
 - `profiles/`: the shapes, one JSON file each.
 - `.github/workflows/scale-lane.yml`: the `smoke` profile on pull requests that touch this lane; the
   `large-cluster` profile nightly; on dispatch, the profile chosen from the input's list, `smoke` by
-  default. A second job runs the saturation sweep on a `smoke` cluster of its own: the small sweep
-  on pull requests, the full one nightly and on dispatch.
+  default. A second job runs the saturation sweep, the small one on pull requests and the full one
+  nightly and on dispatch, in two legs: behind a `smoke` KWOK cluster of its own, and behind the
+  fake upstream serving the `smoke` counts, with no cluster.
 
 ## Prerequisites
 
@@ -103,8 +104,8 @@ about 27 MiB and a padded pod to about 56 KiB, against etcd's limit of 1.5 MiB f
 values are base64 text of hash output, which by reasoning gzip shrinks by about a quarter; that is
 not measured either.
 
-Only a dispatch that names `smoke-heavy` runs it, in the baseline job; the sweep still seeds
-`smoke`. It has not been run yet, so what it costs the kwok API server and etcd in memory is
+Only a dispatch that names `smoke-heavy` runs it, in the baseline job; the sweep stays on `smoke`
+on both legs. It has not been run yet, so what it costs the kwok API server and etcd in memory is
 unknown; its 3,000 pods come to an estimated 170 MiB.
 
 ## What the JSON holds
@@ -155,13 +156,14 @@ The sweep reports and does not gate.
 
 `SATURATION_UPSTREAM` picks what is behind the proxy, for the whole sweep:
 
-- `kwok`, the default and what the workflow runs on every event: the seeded KWOK cluster's API
-  server, read as the `kube-proxy` ServiceAccount. Use it for what a real API server adds: its
+- `kwok`, the default and one leg of the workflow's sweep on every event: the seeded KWOK
+  cluster's API server, read as the `kube-proxy` ServiceAccount. Use it for what a real API server adds: its
   storage and its pages as a cluster returns them, its authorization, its priority and fairness,
   TLS between the proxy and its upstream, and the `kubectl` caller. Its limit is that the API
   server shares the runner: where it is busy before the proxy is, every cell shows the API server's
   rate.
-- `fake`: one [`kwok-fake-upstream`](#fake-upstream) process, which the script builds, starts once
+- `fake`, the other leg on every event: one [`kwok-fake-upstream`](#fake-upstream) process, which
+  the script builds, starts once
   and stops when it ends, and which every cell's proxy is given as a static upstream
   (`--upstream-url=http://127.0.0.1:18445`). Use it to load the proxy with an upstream that
   replays encoded pages and limits nothing. It needs no cluster: `NAME` only labels the record and the files, and the ServiceAccount,
@@ -271,7 +273,8 @@ when its callers start. Behind a KWOK cluster those reads and each warm-up read 
 reads; behind the fake upstream each is one `curl` request through the proxy, the warm-up for a
 single node. If a read fails, or is still running after a cell's length, the run stops
 there with the reason and writes no table: on a cluster that large no caller could finish a read inside a cell. The sweep is for a
-`smoke`-sized cluster, and the workflow's `saturation` job always seeds one of its own.
+`smoke`-sized cluster: the `kwok` leg of the workflow's `saturation` job always seeds one of its
+own, and the `fake` leg serves that profile's counts.
 
 A `kubectl` read in flight when a cell ends has 15 more seconds to finish; the generator cuts
 its requests off at the cell's end and has those 15 seconds to end by itself. Meanwhile the
@@ -379,16 +382,20 @@ reaches the limit is OOM-killed, the row says so (`memory.events`), and the swee
 limit. `SATURATION_MEMORY_LIMIT_MODE` is `auto` by default: `cgroup` when a group can be made,
 else `none` with the reason printed. The workflow demands `cgroup` on a pull request, so a runner
 that cannot apply the limit fails the step in its first seconds, and uses `auto` on the nightly
-and on dispatch, so that night still yields rows. The script prints the mode it used, and every
-row carries it.
+and on dispatch, so that night still yields rows, on both legs: the limit is on the proxy,
+whatever is behind it. The script prints the mode it used, and every row carries it.
 
 Two sweeps. The durations are estimates, not bounds: about 40 seconds a cell with the generator (30
 of callers, about 10 to start and stop the proxy) and about 55 with `kubectl` (up to 15 more of
 grace). A proxy slow to answer its health path (61 probes of up to 5 seconds, a second apart), a
 warm-up read that does not return (up to a cell's length, or up to 10 seconds behind the fake
 upstream), a cell stopped the hard way (up to 70) or
-a proxy slow to stop (up to 30) takes longer. The job adds about three minutes to create and seed
-the cluster and build the proxy and the generator.
+a proxy slow to stop (up to 30) takes longer. The job's `kwok` leg adds about three minutes to
+create and seed the cluster and build the proxy and the generator; its `fake` leg creates no
+cluster and adds an estimated two, to build those and the fake upstream. Each leg is a job with
+its own time limit (60 minutes for `kwok`, 45 for `fake`) and its own artifact
+(`scale-saturation-<sweep>-<run id>` and `scale-saturation-fake-<sweep>-<run id>`), and a leg
+that fails does not cancel the other. The `Runs` column holds for both legs.
 
 | Sweep   | Caps           | N                  | Cells | Estimate, `generator` | Estimate, `kubectl` | Runs              |
 | ------- | -------------- | ------------------ | ----: | --------------------- | ------------------- | ----------------- |
@@ -474,8 +481,14 @@ What the sweep does not say:
   has, in its header, rule, row and skipped row, the last from keys the generator prints; the
   note's sentence that the cells' answers are gzip and the listed reads identity; the heading, the passage of the generator's note and the naming of the reads
   that follow the record's upstream, and what the `fake` passage says, with the static
-  transport's idle connections against `static.go`; and that no event in the workflow sets the
-  upstream. For
+  transport's idle connections against `static.go`. For the workflow's two legs: that they are
+  the script's two upstreams, on every event; the one place the upstream is set, from the job's
+  matrix; each leg's artifact, that the names differ, the `kwok` leg's time limit, and each limit
+  against the full sweep's estimate; the job's keys; the steps that may run on both legs, by name,
+  with every other step, whatever it does, on the `kwok` leg alone, and those found by what marks
+  a cluster step among them; every mention of the matrix, in any spelling, counted against its
+  dotted references and the one `matrix:` key, and no reference to `strategy`; the fork guard on
+  every job; and every action pinned to a commit with its version beside it. For
   an interrupted sweep: where the record becomes owed and where it stops being; the signal traps,
   and that they are the script's only traps; the `--max-time` on every `curl`; the `timeout`, with
   its length, on every `kubectl` in the script's code that is neither a listed mention that runs
@@ -488,7 +501,8 @@ What the sweep does not say:
   readers of the rows file use that jq program, and how dropped lines are counted. Besides those:
   the RSS growth column's name; the readiness wait's loop, line by line, and the health probes'
   count, the loop's and the one after it, and their length, each against this page and the
-  script's own message. Not checked: that the record's `rows` are the readable rows; which cell
+  script's own message. Not checked: that GitHub evaluates the legs' conditions as written, which
+  only a run shows; that the record's `rows` are the readable rows; which cell
   `last_finished_cell` names; how long the `wait` after the proxy's SIGKILL and the cgroup removal
   take; a command run through a variable or through a function that shadows it; a variable these
   pins read (`KC`, `CTX`, `kill_at`, `deadline`, `now`) set by anything but an assignment; how

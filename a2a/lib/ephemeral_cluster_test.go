@@ -2,14 +2,19 @@ package lib
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
@@ -58,9 +63,28 @@ const (
 	// placementPollInterval is how often the cluster and meta-leader readiness
 	// checks poll the servers.
 	placementPollInterval = 200 * time.Millisecond
+
+	// busLoopbackHost, busRouteURLPrefix, busClusterNamePrefix, and
+	// busServerNameFmt configure the local three-node bustest cluster.
+	busLoopbackHost      = "127.0.0.1"
+	busRouteURLPrefix    = "nats://127.0.0.1:"
+	busClusterNamePrefix = "bus-"
+	busServerNameFmt     = "n%d"
+
+	// busConfFileName and busConfFileMode write the per-server nats.conf for
+	// bustest.StartProcess; busRoutePoolDisabled sets pool_size: -1 to keep a
+	// single route per peer as the rendered production nats.conf does.
+	busConfFileName      = "nats.conf"
+	busConfFileMode      = 0o600
+	busRoutePoolDisabled = -1
+
+	// busAddressInUse matches the nats-server startup error when a reserved
+	// route port is taken before the child process binds it.
+	busAddressInUse = "address already in use"
 )
 
 func TestAnEphemeralCreateWithAPeerDownReturnsWithinItsWait(t *testing.T) {
+	t.Parallel()
 	servers := startBusCluster(t)
 	nc, err := nats.Connect(servers[0].ClientURL())
 	if err != nil {
@@ -111,30 +135,47 @@ func TestAnEphemeralCreateWithAPeerDownReturnsWithinItsWait(t *testing.T) {
 	}
 }
 
+// busPortPicker reserves n distinct loopback route ports for one cluster
+// startup attempt.
+type busPortPicker func(testing.TB, int) []int
+
 // startBusCluster starts three JetStream servers routed to each other through
-// bustest, embedded or from the binary it names, and waits until all three
-// are clustered under one meta leader.
+// bustest, embedded or from the binary it names, with one route per peer
+// (pool_size: -1), and waits until all three list both peers, run clustered
+// JetStream under one meta leader, and settle to one route connection per peer.
 func startBusCluster(t *testing.T) []bustest.Server {
 	t.Helper()
-	ports := bustest.FreePorts(t, 3)
-	var routes []string
-	for _, p := range ports {
-		routes = append(routes, "nats://127.0.0.1:"+strconv.Itoa(p))
-	}
-	base := t.TempDir()
+	return startBusClusterOn(t, bustest.FreePorts)
+}
+
+// startBusClusterOn is startBusCluster taking each attempt's route ports from
+// pick, retrying up to clusterStartAttempts times when another socket claims a
+// route port before its server binds it.
+func startBusClusterOn(t *testing.T, pick busPortPicker) []bustest.Server {
+	t.Helper()
+	bin := bustest.Binary(t)
 	var servers []bustest.Server
-	for i, p := range ports {
-		servers = append(servers, bustest.Start(t, bustest.Options{
-			Name: fmt.Sprintf("n%d", i), StoreDir: filepath.Join(base, strconv.Itoa(i)),
-			// Each test's own cluster name: a route that reaches another
-			// run's server is refused instead of merging the two.
-			ClusterName: "bus-" + strconv.Itoa(ports[0]), ClusterPort: p, Routes: routes,
-		}))
+	for attempt := 1; ; attempt++ {
+		var unrouted string
+		servers, unrouted = tryStartBusCluster(t, bin, pick)
+		if unrouted == "" {
+			break
+		}
+		if attempt == clusterStartAttempts {
+			t.Fatalf("each of %d clusters had a server that never bound its route port (last: %s)", clusterStartAttempts, unrouted)
+		}
+		t.Logf("nats-server %s never bound its route port; starting the cluster again on fresh ports", unrouted)
 	}
 	deadline := time.Now().Add(placementFormTimeout)
 	for {
-		clustered, leaders := 0, 0
+		routed, settled, clustered, leaders := 0, 0, 0, 0
 		for _, s := range servers {
+			if peers, err := busRoutePeers(s); err == nil && hasAllClusterPeers(s.Name(), peers, servers) {
+				routed++
+			}
+			if s.NumRoutes() == clusterSize-1 {
+				settled++
+			}
 			if s.JetStreamIsClustered() {
 				clustered++
 			}
@@ -142,14 +183,167 @@ func startBusCluster(t *testing.T) []bustest.Server {
 				leaders++
 			}
 		}
-		if clustered == len(servers) && leaders == 1 {
+		if routed == len(servers) && settled == len(servers) && clustered == len(servers) && leaders == 1 {
 			return servers
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("after %s: %d of %d clustered, %d meta leaders", placementFormTimeout, clustered, len(servers), leaders)
+			for _, s := range servers {
+				peers, err := busRoutePeers(s)
+				t.Logf("server %s: peers=%v (err=%v), numRoutes=%d, clustered=%v, leader=%v",
+					s.Name(), peers, err, s.NumRoutes(), s.JetStreamIsClustered(), s.JetStreamIsLeader())
+			}
+			t.Fatalf("after %s: %d of %d routed, %d settled, %d clustered, %d meta leaders",
+				placementFormTimeout, routed, len(servers), settled, clustered, leaders)
 		}
 		time.Sleep(placementPollInterval)
 	}
+}
+
+// tryStartBusCluster starts one clusterSize-server cluster attempt, shutting
+// down any already-started peers and naming the server that lost its route
+// port when a route bind collides.
+func tryStartBusCluster(t *testing.T, bin string, pick busPortPicker) ([]bustest.Server, string) {
+	t.Helper()
+	ports := pick(t, clusterSize)
+	if len(ports) != clusterSize {
+		t.Fatalf("picked %d route ports, want %d", len(ports), clusterSize)
+	}
+	routes := make([]string, 0, len(ports))
+	for _, p := range ports {
+		routes = append(routes, busRouteURLPrefix+strconv.Itoa(p))
+	}
+	base := t.TempDir()
+	// Each test attempt's own cluster name: a route that reaches another run's
+	// server is refused instead of merging the two.
+	clusterName := busClusterNamePrefix + strconv.Itoa(ports[0])
+	servers := make([]bustest.Server, 0, len(ports))
+	for i, p := range ports {
+		name := fmt.Sprintf(busServerNameFmt, i)
+		s, portTaken := tryStartBusServer(t, bin, name, filepath.Join(base, strconv.Itoa(i)), clusterName, p, routes)
+		if portTaken {
+			for _, started := range servers {
+				started.Shutdown()
+			}
+			return nil, name
+		}
+		servers = append(servers, s)
+	}
+	return servers, ""
+}
+
+// tryStartBusServer starts one clustered JetStream server with pool_size: -1,
+// either as a child process of bin or embedded, and reports whether its route
+// port was taken before bind.
+func tryStartBusServer(t *testing.T, bin, name, storeDir, clusterName string, clusterPort int, routes []string) (bustest.Server, bool) {
+	t.Helper()
+	if bin != "" {
+		conf := writeBusClusterConf(t, name, storeDir, clusterName, clusterPort, routes)
+		p, err := bustest.StartProcess(t, bin, conf, serverReadyTimeout)
+		if err != nil {
+			if isBusAddressInUse(err) {
+				return nil, true
+			}
+			t.Fatalf("%s: %v", name, err)
+		}
+		if p.ClusterPort() == 0 {
+			p.Shutdown()
+			return nil, true
+		}
+		return p, false
+	}
+	so := &natsserver.Options{
+		ServerName: name,
+		Host:       busLoopbackHost,
+		Port:       -1,
+		JetStream:  true,
+		StoreDir:   storeDir,
+		NoSigs:     true,
+		NoLog:      true,
+		Cluster: natsserver.ClusterOpts{
+			Name:     clusterName,
+			Host:     busLoopbackHost,
+			Port:     clusterPort,
+			PoolSize: busRoutePoolDisabled,
+		},
+		Routes: natsserver.RoutesFromStr(strings.Join(routes, ",")),
+	}
+	s, err := natsserver.NewServer(so)
+	if err != nil {
+		t.Fatalf("NewServer %s: %v", name, err)
+	}
+	go s.Start()
+	e := bustest.Embedded{Server: s}
+	if s.ReadyForConnections(serverReadyTimeout) && e.ClusterPort() != 0 {
+		t.Cleanup(e.Shutdown)
+		return e, false
+	}
+	clientAddr := s.Addr()
+	routePort := e.ClusterPort()
+	e.Shutdown()
+	if clientAddr != nil && routePort == 0 {
+		return nil, true
+	}
+	t.Fatalf("nats-server %s not ready: client listener %v, route port %d", name, clientAddr, routePort)
+	return nil, false
+}
+
+// isBusAddressInUse reports whether err is a child-process startup exit caused
+// by another listener holding the server's configured route port.
+func isBusAddressInUse(err error) bool {
+	return errors.Is(err, bustest.ErrExited) && strings.Contains(strings.ToLower(err.Error()), busAddressInUse)
+}
+
+// writeBusClusterConf renders a child-process nats.conf matching bustest's
+// cluster options plus pool_size: -1.
+func writeBusClusterConf(t *testing.T, name, storeDir, clusterName string, clusterPort int, routes []string) string {
+	t.Helper()
+	var b strings.Builder
+	fmt.Fprintf(&b, "server_name: %q\nhost: %q\nport: -1\n", name, busLoopbackHost)
+	fmt.Fprintf(&b, "jetstream {\n  store_dir: %q\n}\n", storeDir)
+	fmt.Fprintf(&b, "cluster {\n  name: %q\n  host: %q\n  port: %d\n  pool_size: %d\n  routes: [\n",
+		clusterName, busLoopbackHost, clusterPort, busRoutePoolDisabled)
+	for _, r := range routes {
+		fmt.Fprintf(&b, "    %q\n", r)
+	}
+	b.WriteString("  ]\n}\n")
+	path := filepath.Join(t.TempDir(), busConfFileName)
+	if err := os.WriteFile(path, []byte(b.String()), busConfFileMode); err != nil {
+		t.Fatalf("write %s config: %v", name, err)
+	}
+	return path
+}
+
+// busRoutePeers returns the distinct peer server names listed in s.Routez().
+func busRoutePeers(s bustest.Server) ([]string, error) {
+	rz, err := s.Routez()
+	if err != nil {
+		return nil, err
+	}
+	var peers []string
+	for _, r := range rz.Routes {
+		if r.RemoteName != "" && r.RemoteName != s.Name() && !slices.Contains(peers, r.RemoteName) {
+			peers = append(peers, r.RemoteName)
+		}
+	}
+	slices.Sort(peers)
+	return peers, nil
+}
+
+// hasAllClusterPeers reports whether peers lists every member of servers
+// other than self.
+func hasAllClusterPeers(self string, peers []string, servers []bustest.Server) bool {
+	if len(peers) != len(servers)-1 {
+		return false
+	}
+	for _, other := range servers {
+		if other.Name() == self {
+			continue
+		}
+		if !slices.Contains(peers, other.Name()) {
+			return false
+		}
+	}
+	return true
 }
 
 // waitForMetaLeader waits until one of the given servers reports itself the
