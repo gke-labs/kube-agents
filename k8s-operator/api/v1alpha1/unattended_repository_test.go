@@ -94,6 +94,16 @@ func TestAnUnattendedRepositoryResolvesByTheNameOfItsForge(t *testing.T) {
 	refusedAtGitHubHost := &IntegrationSpec{
 		Forges: []ForgeSpec{{Name: "gh", Namespace: "not a namespace"}},
 	}
+	// A GitHub forge that the operator refuses for its namespace, at the host
+	// of a forge with a credential. The refused forge still holds the host as
+	// the install's GitHub host, and the GitHub entry is the first entry of
+	// the broker's list.
+	refusedGitHubAtTheHostOfAnotherForge := &IntegrationSpec{
+		Forges: []ForgeSpec{
+			{Name: "gh", Provider: GitProviderGitHub, Host: "git.example.com", Namespace: "not a namespace"},
+			credentialedForge("gl", GitProviderGitLab, "git.example.com", "platform"),
+		},
+	}
 	// Two forges of one provider with a credential at one host: the first in
 	// declaration order holds the host.
 	twoGitLabForgesAtOneHost := &IntegrationSpec{
@@ -151,6 +161,7 @@ func TestAnUnattendedRepositoryResolvesByTheNameOfItsForge(t *testing.T) {
 		{name: "a forge that serves nothing", spec: servesNothing, forge: "gl", host: "gitlab.example.com", path: "platform/infra", noRow: "not the forge that the operator uses"},
 		{name: "a GitHub forge that the operator refuses", spec: refusedGitHub, forge: "gh", host: "github.example.com", path: "acme/infra", noRow: "not the forge that the operator uses"},
 		{name: "a refused GitHub forge at the install's GitHub host", spec: refusedAtGitHubHost, forge: "gh", host: "github.com", path: "acme/infra", noRow: "not the forge that the operator uses"},
+		{name: "a forge with a credential at the host of a refused GitHub forge", spec: refusedGitHubAtTheHostOfAnotherForge, forge: "gl", host: "git.example.com", path: "platform/infra", noRow: "not the forge that the operator uses"},
 		{name: "the first of two forges with a credential at one host", spec: twoGitLabForgesAtOneHost, forge: "gl-a", host: "gitlab.example.com", path: "team-a/infra",
 			want: UnattendedRepositoryRow{Forge: "gl-a", Provider: GitProviderGitLab, Host: "gitlab.example.com", Path: "team-a/infra"}},
 		{name: "the second of two forges with a credential at one host", spec: twoGitLabForgesAtOneHost, forge: "gl-b", host: "gitlab.example.com", path: "team-b/infra", noRow: "not the forge that the operator uses"},
