@@ -30,10 +30,10 @@ metadata:
   {{- $_ := set $annotations $litellmPolicyKey "false" }}
   {{- end }}
   {{- $collectorNamespaceKey := "kubeagents.x-k8s.io/otlp-collector-namespace" }}
-  {{- with .Values.telemetry.collectorNamespace }}
+  {{- with (.Values.telemetry | default dict).collectorNamespace }}
   {{- with get $annotations $collectorNamespaceKey }}
-  {{- if ne (toString .) $.Values.telemetry.collectorNamespace }}
-  {{- fail (printf "platformAgent.annotations[%q]=%q contradicts telemetry.collectorNamespace=%q. Set telemetry.collectorNamespace alone; the chart stamps the annotation from it." $collectorNamespaceKey (toString .) $.Values.telemetry.collectorNamespace) }}
+  {{- if ne (toString .) ($.Values.telemetry | default dict).collectorNamespace }}
+  {{- fail (printf "platformAgent.annotations[%q]=%q contradicts telemetry.collectorNamespace=%q. Set telemetry.collectorNamespace alone; the chart stamps the annotation from it." $collectorNamespaceKey (toString .) ($.Values.telemetry | default dict).collectorNamespace) }}
   {{- end }}
   {{- end }}
   {{- $_ := set $annotations $collectorNamespaceKey . }}
@@ -1124,9 +1124,9 @@ spec:
     a decision the chart made.
   */}}
   {{- $peopleSeenOff := eq (toString (.Values.platformAgent.telemetry | default dict).peopleSeen) "false" }}
-  {{- if or .Values.telemetry.otlpEndpoint $peopleSeenOff }}
+  {{- if or (.Values.telemetry | default dict).otlpEndpoint $peopleSeenOff }}
   telemetry:
-    {{- with .Values.telemetry.otlpEndpoint }}
+    {{- with (.Values.telemetry | default dict).otlpEndpoint }}
     otlpEndpoint: {{ . | quote }}
     {{- end }}
     {{- if $peopleSeenOff }}
@@ -1173,6 +1173,9 @@ spec:
   {{- end }}
   {{- if hasKey . "destinations" }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.destinations" "path" (list "schedules") "field" "destinations") }}
+  {{- end }}
+  {{- if hasKey . "hermesCron" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.hermesCron" "path" (list "schedules") "field" "hermesCron") }}
   {{- end }}
   schedules:
     {{- toYaml . | nindent 4 }}

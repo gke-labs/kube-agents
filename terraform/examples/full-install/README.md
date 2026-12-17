@@ -696,7 +696,7 @@ agent Deployment and shell sandbox StatefulSet the operator resolves at reconcil
 time; the fluent-bit logging sidecar follows `third_party_image_registry`); the
 [chart README](../../../charts/kube-agents/README.md) explains how.
 Add `third_party_image_registry` to mirror third-party images (cert-manager,
-LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight); empty leaves them on
+LiteLLM, fluent-bit, the NATS bus, Hindsight); empty leaves them on
 their upstream registries.
 
 `IMAGE_TAG` is not optional here. The first-party images take whatever tag

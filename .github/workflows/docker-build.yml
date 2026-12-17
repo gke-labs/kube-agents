@@ -356,6 +356,32 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with: *build-k8s-api-proxy-with
 
+      # minty compiled from upstream's source with the modules of
+      # deploy/github-token-minter/go.mod. The build runs upstream's tests, so
+      # a pull request that moves one of those modules fails here when a test
+      # no longer passes.
+      - name: Build GitHub Token Minter
+        id: build-github-token-minter
+        continue-on-error: true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: &build-github-token-minter-with
+          context: .
+          file: deploy/github-token-minter/Dockerfile
+          platforms: linux/amd64
+          push: false
+          tags: github-token-minter:latest
+
+      - name: Wait before retrying Build GitHub Token Minter
+        if: steps.build-github-token-minter.outcome == 'failure'
+        env:
+          FAILED_STEP: Build GitHub Token Minter
+        run: *retry-pause
+
+      - name: Build GitHub Token Minter (retry)
+        if: steps.build-github-token-minter.outcome == 'failure'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: *build-github-token-minter-with
+
       - name: Build Replay Proxy
         id: build-replay-proxy
         continue-on-error: true

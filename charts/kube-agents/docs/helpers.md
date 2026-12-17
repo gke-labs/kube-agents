@@ -38,8 +38,8 @@ them on their public defaults. Takes the root context.
 _before the define, above:_ `{{- define "kube-agents.thirdPartyImageRegistry" -}}`
 
 ```text
-The same for images this project does not build (LiteLLM, fluent-bit, the
-GitHub token minter, Hindsight). Empty leaves them on their
+The same for images this project does not build (LiteLLM, fluent-bit,
+Hindsight). Empty leaves them on their
 upstream registries; it does NOT fall back to imageRegistry. That matches
 third_party_registry_prefix in scripts/installer/common.sh and
 local.third_party_registry in terraform/examples/full-install/main.tf, so an
@@ -170,7 +170,9 @@ A shipped profile's persona or worker image, as JSON {ref, pinned, reason}.
 ref is repository:tag@sha256:<digest> when every condition holds, else
 repository:tag as before:
 - the chart carries release-digests.yaml (the release stamp writes it; main
-  has none) and its appVersion is the chart's;
+  has none), its appVersion is the chart's, and its `images` is a map (a file
+  whose `images` is anything else pins nothing rather than failing the
+  render);
 - it records a sha256 digest for `name`;
 - the profile sets no tag of its own, and the tag in effect
   (platformAgent.deployment.image.tag, else appVersion) is appVersion exactly;
@@ -694,7 +696,7 @@ value) would open 4317/4318 to a namespace that cannot exist. Either way the exp
 is blocked, and either way the render is the place to say so.
 ```
 
-_inside the define, above:_ `{{- $collectorNamespaceValue := .Values.telemetry.collectorNamespace | toString | trim -}}`
+_inside the define, above:_ `{{- $collectorNamespaceValue := (.Values.telemetry | default dict).collectorNamespace | default "" | toString | trim -}}`
 
 ```text
 The value route gets the same validation: an invalid namespace would stand this check

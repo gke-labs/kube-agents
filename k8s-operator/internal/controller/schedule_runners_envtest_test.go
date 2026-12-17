@@ -25,6 +25,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -32,14 +33,17 @@ import (
 )
 
 // TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow runs the
-// next release's creator policy (ScheduleRunners as its param, #9233) in a
+// shipped creator policy (ScheduleRunners as its param, #9233) in a
 // real API server, with the operator writing each namespace's list first.
 //
 //   - The namespace's gateway may set a creator's schedule's run-now, by a
 //     change to run-now alone; another writer, a name-alike ServiceAccount
 //     and another namespace's gateway may not.
-//   - The creator rules still hold for the gateway: it can't set or change a
-//     creator, or change a creator's schedule's spec.
+//   - The creator stamp: the namespace's gateway may set a creator and its
+//     provenance on CREATE, and change a creator's schedule's spec while every
+//     creator key stays as it was; it can't change or drop a creator on
+//     UPDATE. Anyone else, another namespace's gateway included, may do none
+//     of it. A stale provenance is admitted but never counts (NeedsAdoption).
 //   - Deny without a param: a namespace with no PlatformAgent (no list) has
 //     every AgentSchedule write refused, the operator's own included: the API
 //     server looks the param up before it evaluates the match condition that
@@ -118,7 +122,12 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 		withGateway(n)
 	}
 
-	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyRunnersFile)
+	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyFile)
+	var storedPolicy admissionregistrationv1.ValidatingAdmissionPolicy
+	if err := admin.Get(ctx, client.ObjectKey{Name: agentScheduleCreatorPolicyName}, &storedPolicy); err != nil {
+		t.Fatal(err)
+	}
+	livePolicyUID := string(storedPolicy.UID)
 	// As the API server stores them, the operator reads the runners shape as
 	// in place in a namespace whose list it wrote.
 	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
@@ -144,10 +153,10 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 	}
 	stamped := func() map[string]string {
 		ann := creator("slack", testCreatorSubject)
-		ann[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "the-live-policy-uid"
+		ann[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = livePolicyUID
 		return ann
 	}
-	const setRefusal, specRefusal, runNowRefusal = "only the operator may set or change",
+	const setRefusal, specRefusal, runNowRefusal = "may set or change an AgentSchedule's kubeagents.x-k8s.io/created-by-backend",
 		"must remove its kubeagents.x-k8s.io/created-by-backend",
 		"may add or change kubeagents.x-k8s.io/run-now"
 	refusedWith := func(err error, want, what string) {
@@ -167,8 +176,10 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 		deadline := time.Now().Add(agentScheduleBuiltinPolicyActivation)
 		probe := as(namespace, writerSA)
 		for {
+			// Enforced once the policy itself refuses: its own message, or its
+			// binding's refusal for want of the list (a namespace with none).
 			err := probe.Create(ctx, schedule(namespace, "probe", stamped()))
-			if err != nil {
+			if err != nil && (strings.Contains(err.Error(), setRefusal) || strings.Contains(err.Error(), "no params found")) {
 				return
 			}
 			_ = admin.Delete(ctx, schedule(namespace, "probe", nil))
@@ -224,8 +235,71 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
 		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "g5"
 		s.Spec.Prompt = "Do something else as them."
-	}), specRefusal, "the gateway changing the spec with a run-now")
-	refusedWith(gateway.Create(ctx, schedule(ns, "gw-forged", stamped())), setRefusal, "the gateway creating a schedule with a creator")
+	}), runNowRefusal, "the gateway changing the spec with a run-now")
+
+	// The creator stamp on CREATE: this namespace's gateway alone.
+	allowed(gateway.Create(ctx, schedule(ns, "gw-created", stamped())), "this namespace's gateway creating a schedule with a creator")
+	refusedWith(writer.Create(ctx, schedule(ns, "w-created", stamped())), setRefusal, "a writer creating a schedule with a creator")
+	refusedWith(nameAlike.Create(ctx, schedule(ns, "n-created", stamped())), setRefusal, "a name-alike creating a schedule with a creator")
+	refusedWith(otherGateway.Create(ctx, schedule(ns, "o-created", stamped())), setRefusal, "another namespace's gateway creating a schedule with a creator here")
+	withRunNow := stamped()
+	withRunNow[agentv1alpha1.AgentScheduleRunNowAnnotation] = "c1"
+	refusedWith(gateway.Create(ctx, schedule(ns, "gw-create-run", withRunNow)), runNowRefusal, "the gateway creating a creator's schedule that already asks to run now")
+	refusedWith(update(gateway, ns, "gw-created", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "another-policy-uid"
+	}), setRefusal, "the gateway moving a schedule's provenance by an update")
+
+	// The gateway can't adopt: adding a creator to a creatorless schedule on
+	// UPDATE is refused.
+	allowed(writer.Create(ctx, schedule(ns, "plain", nil)), "a writer's schedule with no creator")
+	refusedWith(update(gateway, ns, "plain", func(s *agentv1alpha1.AgentSchedule) {
+		for k, v := range stamped() {
+			s.Annotations[k] = v
+		}
+	}), setRefusal, "the gateway adding a creator to a creatorless schedule")
+
+	// A spec change on UPDATE: this namespace's gateway, with every creator
+	// key exactly as it was.
+	allowed(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Prompt = "Run the audit, then summarize."
+		delete(s.Annotations, agentv1alpha1.AgentScheduleRunNowAnnotation)
+	}), "this namespace's gateway changing a creator's schedule's spec with the creator unchanged")
+	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Prompt = "Run it as someone else."
+		s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "hmac:ffffffffffffffffffffffffffffffff"
+	}), setRefusal, "the gateway changing the spec and the creator's subject")
+	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Prompt = "Run it with half a creator."
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation)
+	}), specRefusal, "the gateway changing the spec and dropping one creator key")
+	refusedWith(update(writer, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Prompt = "A writer's change." }),
+		specRefusal, "a writer changing a creator's schedule's spec with the creator unchanged")
+	refusedWith(update(otherGateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Prompt = "Another namespace's change." }),
+		specRefusal, "another namespace's gateway changing a creator's schedule's spec here")
+
+	// A stale provenance: admission bounds who may stamp a creator, not which
+	// stamps count. The API server admits this namespace's gateway's create
+	// with a provenance that isn't the live policy's uid; the reconciler
+	// reads it NeedsAdoption and the submitter never submits it.
+	staleAnn := stamped()
+	staleAnn[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "a-stale-policy-uid"
+	allowed(gateway.Create(ctx, schedule(ns, "gw-stale", staleAnn)), "this namespace's gateway creating a schedule with a stale provenance")
+	var stored agentv1alpha1.AgentSchedule
+	if err := admin.Get(ctx, client.ObjectKey{Namespace: ns, Name: "gw-stale"}, &stored); err != nil {
+		t.Fatal(err)
+	}
+	staleFixture := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		userScheduleMut(true)(s)
+		s.Annotations = stored.Annotations
+	})
+	staleFixture.at(t, hourAt(0, 45))
+	staleFixture.at(t, hourAt(1, 0))
+	if cond := acceptedOf(t, staleFixture); cond == nil || cond.Reason != agentScheduleReasonNeedsAdoption {
+		t.Errorf("the gateway's stale-provenance schedule reads Accepted = %+v, want NeedsAdoption", cond)
+	}
+	if n := len(staleFixture.gw.sends); n != 0 {
+		t.Errorf("the gateway's stale-provenance schedule was submitted %d times, want never", n)
+	}
 
 	// Deny without a param: a namespace with no PlatformAgent.
 	waitEnforced(fresh)
@@ -335,7 +409,11 @@ func TestASkippedReleaseAdmitsSchedulesOnceTheListIsWritten(t *testing.T) {
 		}},
 	})
 	// The N+2 chart's policy, with no list in the namespace.
-	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyRunnersFile)
+	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyFile)
+	var storedPolicy admissionregistrationv1.ValidatingAdmissionPolicy
+	if err := admin.Get(ctx, client.ObjectKey{Name: agentScheduleCreatorPolicyName}, &storedPolicy); err != nil {
+		t.Fatal(err)
+	}
 
 	operator := impersonatedClientWith(t, cfg, scheme, ns, operatorSA)
 	writer := impersonatedClientWith(t, cfg, scheme, ns, writerSA)
@@ -350,7 +428,7 @@ func TestASkippedReleaseAdmitsSchedulesOnceTheListIsWritten(t *testing.T) {
 	}
 	stamped := func() map[string]string {
 		ann := creator("slack", testCreatorSubject)
-		ann[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "the-live-policy-uid"
+		ann[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = string(storedPolicy.UID)
 		return ann
 	}
 	const noParams = "no params found"
@@ -401,5 +479,156 @@ func TestASkippedReleaseAdmitsSchedulesOnceTheListIsWritten(t *testing.T) {
 	}
 	if uid, why, err := creatorPolicyInPlace(ctx, true, admin, self, ns); err != nil || uid == "" {
 		t.Errorf("after the list was written, the policy reads as not in place: %s %v", why, err)
+	}
+}
+
+// TestAnOrphanedLastAgentReleasesItsSchedules is `kubectl delete
+// --cascade=orphan` of a namespace's last PlatformAgent under the shipped
+// creator policy. The binding refuses every AgentSchedule write in a
+// namespace with no list, so the list must outlive the agent's deletion pass:
+// while the agent object exists the operator keeps it (empty, since no agent
+// is live), and the garbage collector's patch that drops the agent's owner
+// reference from a built-in schedule is admitted, as is the operator's own
+// write. Without the list the patch would be refused and the agent would
+// stay Terminating. envtest runs no garbage collector, so the test makes its
+// patch as its ServiceAccount.
+func TestAnOrphanedLastAgentReleasesItsSchedules(t *testing.T) {
+	cfg, scheme := startEnvtestConfig(t)
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	const ns, operatorSA, writerSA = agentScheduleBuiltinPolicyNamespace, "kubeagents-controller", "schedule-writer"
+	const gcNS, gcSA = "kube-system", "generic-garbage-collector"
+	mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	for _, sa := range []string{operatorSA, writerSA} {
+		mustCreate(ctx, t, admin, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: sa, Namespace: ns}})
+	}
+	mustCreate(ctx, t, admin, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: gcSA, Namespace: gcNS}})
+	mustCreate(ctx, t, admin, &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{Name: "schedules", Namespace: ns},
+		Rules: []rbacv1.PolicyRule{{
+			APIGroups: []string{agentv1alpha1.GroupVersion.Group}, Resources: []string{"agentschedules"},
+			Verbs: []string{"get", "create", "update", "patch"},
+		}},
+	})
+	mustCreate(ctx, t, admin, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "schedules", Namespace: ns},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "schedules"},
+		Subjects: []rbacv1.Subject{
+			{Kind: "ServiceAccount", Name: operatorSA, Namespace: ns},
+			{Kind: "ServiceAccount", Name: writerSA, Namespace: ns},
+			{Kind: "ServiceAccount", Name: gcSA, Namespace: gcNS},
+		},
+	})
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: ns, Finalizers: []string{platformAgentFinalizer}},
+		Spec: agentv1alpha1.PlatformAgentSpec{Harness: &agentv1alpha1.HarnessSpec{
+			ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster,
+		}},
+	}
+	mustCreate(ctx, t, admin, agent)
+	r := &PlatformAgentReconciler{Client: admin, APIReader: admin, Scheme: scheme}
+	if err := r.reconcileScheduleRunners(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyFile)
+
+	operator := impersonatedClientWith(t, cfg, scheme, ns, operatorSA)
+	gc := impersonatedClientWith(t, cfg, scheme, gcNS, gcSA)
+	writer := impersonatedClientWith(t, cfg, scheme, ns, writerSA)
+	builtin := &agentv1alpha1.AgentSchedule{
+		ObjectMeta: metav1.ObjectMeta{Name: "compliance-audit", Namespace: ns,
+			Labels:          map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginBuiltin},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(agent, agentv1alpha1.GroupVersion.WithKind("PlatformAgent"))}},
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule: "0 * * * *", ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Prompt: "Run the audit.",
+		},
+	}
+	mustAllow(t, operator.Create(ctx, builtin), "the operator's built-in schedule")
+	// The policy is enforced once a writer's forged creator is refused.
+	deadline := time.Now().Add(agentScheduleBuiltinPolicyActivation)
+	for {
+		probe := &agentv1alpha1.AgentSchedule{
+			ObjectMeta: metav1.ObjectMeta{Name: "probe", Namespace: ns, Annotations: creator("slack", testCreatorSubject),
+				Labels: map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginUser}},
+			Spec: builtin.Spec,
+		}
+		err := writer.Create(ctx, probe)
+		if err != nil && strings.Contains(err.Error(), "may set or change an AgentSchedule's") {
+			break
+		}
+		if err == nil {
+			_ = admin.Delete(ctx, probe)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the creator policy was not enforced within %s (last: %v)", agentScheduleBuiltinPolicyActivation, err)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+
+	// Orphan-cascade delete of the namespace's last agent; the operator's
+	// deletion pass then runs the list's reconcile, as handleDeletion does.
+	if err := admin.Delete(ctx, agent, client.PropagationPolicy(metav1.DeletePropagationOrphan)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileScheduleRunners(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	var list agentv1alpha1.ScheduleRunners
+	if err := admin.Get(ctx, client.ObjectKey{Namespace: ns, Name: agentv1alpha1.ScheduleRunnersName}, &list); err != nil {
+		t.Fatalf("the list went while the last agent was terminating: %v", err)
+	}
+	if len(list.Spec.Usernames) != 0 {
+		t.Fatalf("with no live agent the list names %v, want no one", list.Spec.Usernames)
+	}
+
+	// The garbage collector orphans the built-in schedule: admitted.
+	var s agentv1alpha1.AgentSchedule
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(builtin), &s); err != nil {
+		t.Fatal(err)
+	}
+	orphaned := s.DeepCopy()
+	orphaned.OwnerReferences = nil
+	if err := gc.Patch(ctx, orphaned, client.MergeFrom(&s)); err != nil {
+		t.Fatalf("the garbage collector's orphaning patch was refused: %v", err)
+	}
+	// The operator's own write in that namespace: admitted.
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(builtin), &s); err != nil {
+		t.Fatal(err)
+	}
+	s.Spec.Suspend = true
+	if err := operator.Update(ctx, &s); err != nil {
+		t.Fatalf("the operator's own write under a terminating last agent was refused: %v", err)
+	}
+
+	// The deletion completes once the finalizers are gone (the operator's,
+	// and the garbage collector's orphan finalizer, here removed by hand).
+	var gone agentv1alpha1.PlatformAgent
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(agent), &gone); err != nil {
+		t.Fatal(err)
+	}
+	gone.Finalizers = nil
+	if err := admin.Update(ctx, &gone); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		err := admin.Get(ctx, client.ObjectKeyFromObject(agent), &gone)
+		if apierrors.IsNotFound(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the agent is still there after its finalizers went: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func mustAllow(t *testing.T, err error, what string) {
+	t.Helper()
+	if err != nil {
+		t.Errorf("%s: %v", what, err)
 	}
 }

@@ -172,6 +172,7 @@ func response(t *testing.T, m *nats.Msg) *jwt.AuthorizationResponseClaims {
 // cause. TestHandleReturnsBeforeTheDecisionIsMade covers handle's hand-off;
 // no test here covers the budget itself.
 func TestSixtyFourCallbacksAreDecidedInFourRoundsSixteenAbreast(t *testing.T) {
+	t.Parallel()
 	const callbacks = 64
 	// Sixteen abreast: the width is pinned here, so a change to
 	// calloutWorkers is a change to this test as well.
@@ -318,6 +319,7 @@ func TestSixtyFourCallbacksAreDecidedInFourRoundsSixteenAbreast(t *testing.T) {
 // the shipped 1.5s is not a clock this test runs against: a runner that
 // stalls between handle's return and the review seeing it is not refused.
 func TestHandleReturnsBeforeTheDecisionIsMade(t *testing.T) {
+	t.Parallel()
 	// How long the review waits for handle to return, and the test for the
 	// answer. Nothing waits this long unless it is never going to happen.
 	const handOffWait = 10 * time.Second
@@ -359,6 +361,7 @@ func TestHandleReturnsBeforeTheDecisionIsMade(t *testing.T) {
 // the pool, and the floor has to hold: every slot taken, the budget gone, one
 // refusal on the reply subject with its reason in the log and no TokenReview.
 func TestARequestWithNoBudgetLeftAndNoFreeSlotIsRefusedNotHeld(t *testing.T) {
+	t.Parallel()
 	var reviews atomic.Int64
 	d := startDirectCallout(t, map[string]Attested{agentToken: {ServiceAccount: agentSA}}, func(string) func() {
 		reviews.Add(1)
@@ -394,6 +397,7 @@ func TestARequestWithNoBudgetLeftAndNoFreeSlotIsRefusedNotHeld(t *testing.T) {
 // bound the server's first-ping timer puts on a decision, and a constructor
 // that left either at zero would refuse connections.
 func TestTheConstructorsSetTheShippedDecisionBudget(t *testing.T) {
+	t.Parallel()
 	d := startDirectCallout(t, map[string]Attested{}, nil)
 	if d.svc.decisionBudget != authDecisionBudget {
 		t.Errorf("NewService's decision budget = %v, want %v", d.svc.decisionBudget, authDecisionBudget)

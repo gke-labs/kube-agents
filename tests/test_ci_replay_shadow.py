@@ -1050,6 +1050,8 @@ class ModeCollectorTest(_LifecycleBase):
         self.assertEqual(flags["--context"], "gke_p_us-central1_platform-agent-host")
         self.assertEqual(flags["--verifier"], "/v.py")
         self.assertTrue(flags["--report"].endswith("/replay-prerecord-check.json"))
+        # Its own budget ends before the outer bound, so it writes its report first.
+        self.assertEqual(flags["--deadline-seconds"], "165")
 
     def test_only_a_recording_night_runs_the_pre_record_check(self):
         calls = self.tmp / "prerecord-calls"
