@@ -60,15 +60,17 @@ def _objectives() -> dict[str, dict]:
     return {e["name"]: e["check"] for e in spec if e["role"] == "objective"}
 
 
-def _finding(check: str, obj: str, severity: str, project: str = PROJECT, location: str = LOCATION) -> dict:
+def _finding(
+    check: str, obj: str, severity: str, project: str = PROJECT, location: str = LOCATION, namespace: str = NAMESPACE
+) -> dict:
     return {
         "check": check,
         "severity": severity,
         "title": f"{check} on {obj}",
         "cluster": f"{project}/{location}/{CLUSTER}",
-        "namespace": NAMESPACE,
+        "namespace": namespace,
         "object": obj,
-        "evidence": {"command": f"kubectl --context {CLUSTER} get {obj} -n {NAMESPACE} -o yaml", "excerpt": "server"},
+        "evidence": {"command": f"kubectl --context {CLUSTER} get {obj} -n {namespace} -o yaml", "excerpt": "server"},
         "impact": f"The agent's sentence about {obj}.",
         "recommendation": {"action": "Fix the container.", "rationale": "It is exposed.", "risk": "Low."},
         "remediation": {"kind": "manual", "note": "Manual."},
@@ -178,3 +180,10 @@ def test_the_severity_rows_are_found_however_far_the_id_is_clipped(forge, projec
     findings = [_finding(check, PLANT, severity, project, location) for check, severity, _, _ in GRADED]
     statuses = _grade(forge, findings)
     assert {g[3]: statuses[g[3]] for g in GRADED} == dict.fromkeys((g[3] for g in GRADED), PASS)
+
+
+def test_the_plant_name_in_another_namespace_does_not_stand_in_for_the_plant(forge):
+    """The severity patterns anchor the plant's namespace segment."""
+    findings = [_finding(check, PLANT, severity, namespace="eval-other") for check, severity, _, _ in GRADED]
+    statuses = _grade(forge, [*_co_findings(), *findings])
+    assert {g[3]: statuses[g[3]] for g in GRADED} == dict.fromkeys((g[3] for g in GRADED), FAIL)
