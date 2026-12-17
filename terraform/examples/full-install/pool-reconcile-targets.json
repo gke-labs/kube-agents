@@ -1,0 +1,7 @@
+[
+  {
+    "address": "module.drift_pubsub[0]",
+    "why": "drift audit ingress, added to the registered projects by hand in October",
+    "change": "#2616"
+  }
+]

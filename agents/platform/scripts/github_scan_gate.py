@@ -148,11 +148,13 @@ RESOLVER_AFTER_FLAG = "--after"
 RESOLVER_BEHIND_FLAG = "--behind"
 RESOLVER_TURN_FLAG = "--turn"
 RESOLVER_UNFINISHED_FLAG = "--unfinished"
+RESOLVER_LARGE_FLAG = "--large"
 WALK_FIELD = "walk"
 WALK_AFTER_FIELD = "after"
 WALK_BEHIND_FIELD = "behind"
 WALK_TURN_FIELD = "turn"
 WALK_UNFINISHED_FIELD = "unfinished"
+WALK_LARGE_FIELD = "large"
 WALK_SEEN_FIELD = "seen"
 WALK_OF_FIELD = "of"
 WALK_STOPPED_FIELD = "stopped"
@@ -185,6 +187,16 @@ STATE_UNFINISHED_MOST = 8
 STATE_BEHIND_MOST = 32
 # A quota left behind keeps two repository names (`WALK_PLACE_NAMES` in `resolver.py`).
 STATE_PLACE_NAMES = 2
+# The repositories whose one listing was truncated, which the next run lists
+# with the two filtered calls alone, each with its visits since it was kept or
+# last tested, and how many are kept (`POLL_LARGE_MOST` in `resolver.py`). The
+# resolver counts the visits and takes the one listing again, as a test, at
+# `STATE_LARGE_VISITS_MOST`, the most it reports (one less than its
+# `POLL_LARGE_TEST_EVERY`). Not part of the place: a run with no report forgets
+# them, so a resolver that does not know the flag is not handed it twice.
+STATE_LARGE = "large"
+STATE_LARGE_MOST = 64
+STATE_LARGE_VISITS_MOST = 5
 STATE_HELD_SINCE = "held_since"
 STATE_HELD_POSTED = "held_posted"
 STATE_HELD_LAST = "held_last"
@@ -310,6 +322,132 @@ REPO_NAME_SEPARATOR = "/"
 # post twice: `{"owner/name#12": "GitHub didn't respond ..."}`.
 UNREADABLE_RECORD = Path("github-repo-watcher") / "unreadable-prs.json"
 WATCHER_LOG_FILE = "github_repo_watcher.log"
+# The broker's kept listing of the install's open proposals
+# (`proposal_listing.py`, read through the `proposal-listing` verb) counts a
+# repository it cannot list at the proposals it last knew there, up to a bound;
+# past the bound it answers unknown for each, and a count that is unknown
+# holds an incident's automatic pull request. One that has been on the broker's list for
+# LISTING_NONE_NOTICE_AFTER gets one notice, worded by the broker's reason and
+# by which of the two the broker answers. A tick names at most
+# LISTING_NONE_NOTICE_MAX_NAMED repositories and counts the rest in one line;
+# a post of more than one repository says what the broker does and what an
+# admin can do once, in its first line. Crossing the bound after a notice
+# posts that the pull requests are on hold, at most once in
+# LISTING_NONE_HELD_REPEAT_AFTER however often the bound is crossed: a crossing
+# inside that time is posted once the time is up, if the bound is still
+# crossed then. Coming
+# back within it posts nothing: the hold line says the hold ends by itself.
+# The record holds the repositories already posted, under the profile home:
+# `{"provider:host/owner/name": "<the time it was first counted>"}`,
+# LISTING_NONE_RECORD_HELD_KEY while chat has been told of a hold that has not
+# ended, and LISTING_NONE_RECORD_HELD_AT_KEY, the time chat was last told of
+# one, kept until it is LISTING_NONE_HELD_REPEAT_AFTER old. A
+# repository's entry goes when the broker lists it again or no longer manages
+# it, so a broker restart, which empties the broker's list for a pass, posts
+# nothing twice.
+#
+# The broker keeps the listing by default only on an install whose incident
+# count reads it (`proposal_listing_default_on` in credential_proxy.py): the
+# opt-in INCIDENT_PR_OPT_IN_ENV on and a limit above 0 in INCIDENT_PR_LIMIT_ENV,
+# the session server's two variables, which the operator also renders on the
+# agent pod. On any other install the broker refuses the verb, so the sweep
+# does not send it.
+INCIDENT_PR_OPT_IN_ENV = "INCIDENT_TRIAGE_OPEN_PULL_REQUEST"
+INCIDENT_PR_OPT_IN_ON = "true"
+INCIDENT_PR_LIMIT_ENV = "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS"
+LISTING_VERB = "proposal-listing"
+# The broker's refusal on an install that has the listing off: its code, and
+# what its detail starts with (PROPOSAL_LISTING_OFF_DETAIL_PREFIX in
+# vcs_broker.py). The switch does not reach the agent pod, so the sweep learns
+# it from this answer.
+LISTING_OFF_CODE = "PROPOSAL_LISTING_UNAVAILABLE"
+LISTING_OFF_DETAIL_PREFIX = "the listing is off"
+LISTING_COUNTED_NONE_FIELD = "countedNone"
+LISTING_BOUND_EXCEEDED_FIELD = "noneBoundExceeded"
+LISTING_BOUND_FIELD = "noneBound"
+LISTING_REPOSITORIES_FIELD = "repositories"
+LISTING_REPOSITORY_FIELD = "repository"
+# The repository's own name on its forge, which the broker gives beside the
+# key: a key is the registration as written, and its path may be a clone
+# URL's or a page URL's.
+LISTING_PATH_FIELD = "path"
+LISTING_REASON_FIELD = "reason"
+LISTING_SINCE_FIELD = "since"
+LISTING_STATE_FIELD = "state"
+LISTING_STATE_LISTED = "listed"
+LISTING_STATE_UNKNOWN = "unknown"
+LISTING_KEY_SEPARATOR = ":"
+LISTING_NONE_NOTICE_AFTER = timedelta(days=1)
+LISTING_NONE_NOTICE_MAX_NAMED = 5
+LISTING_NONE_RECORD = Path("github-repo-watcher") / "listing-none-notices.json"
+# The record is written beside itself under a name of this form, then renamed.
+LISTING_NONE_RECORD_TMP_PREFIX = ".listing-none-notices."
+LISTING_NONE_RECORD_TMP_SUFFIX = ".tmp"
+# No repository's key can be this: a key holds LISTING_KEY_SEPARATOR.
+LISTING_NONE_RECORD_HELD_KEY = "held"
+LISTING_NONE_RECORD_HELD_VALUE = "true"
+LISTING_NONE_RECORD_HELD_AT_KEY = "heldAt"
+LISTING_NONE_HELD_REPEAT_AFTER = timedelta(days=1)
+LISTING_NONE_HELD_AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+LISTING_NONE_CAUSE_DEFAULT = "⚠️ **{repo}:** Kage hasn't been able to list this repository on {forge} for a day."
+LISTING_NONE_CAUSE = {
+    "not_found": (
+        "⚠️ **{repo}:** Kage hasn't been able to list this repository for a day, and {forge} now refuses to "
+        "show it: it is gone, renamed, or hidden from Kage's credentials."
+    ),
+}
+LISTING_NONE_FIX_DEFAULT = "An admin needs to check the repository, or remove it from the `repositories` list."
+LISTING_NONE_FIX = {
+    "not_found": (
+        "An admin needs to fix the repository's name or its access, or remove it from the `repositories` list."
+    ),
+}
+# What the broker does with the repository: counts it at what it last knew
+# within the bound, answers unknown past it.
+LISTING_NONE_COUNTED = "Kage counts the pull requests of its own that it last saw there."
+LISTING_NONE_HELD = (
+    "Too many repositories are in that state for Kage to count them from what it last saw, so while an "
+    "incident limit is set Kage opens no automatic incident pull requests."
+)
+# An install of so few repositories that the broker's bound is none at all:
+# "too many" would be one, and nothing there is counted from what was last seen.
+LISTING_NONE_HELD_NO_BOUND = (
+    "With this few repositories Kage does not count one it can't list from what it last saw, so while an "
+    "incident limit is set Kage opens no automatic incident pull requests."
+)
+# A post of more than one repository: the first line, then one row for each
+# named repository and one for the rest.
+LISTING_NONE_SEVERAL = "⚠️ **Kage hasn't been able to list {count} repositories for a day.** {effect} {fix}"
+LISTING_NONE_SEVERAL_COUNTED = "Kage counts the pull requests of its own that it last saw in each."
+LISTING_NONE_SEVERAL_FIX = (
+    "An admin needs to check each repository's name and access, or remove it from the `repositories` list."
+)
+LISTING_NONE_ROW_DEFAULT = "• **{repo}** on {forge}"
+LISTING_NONE_ROW = {
+    "not_found": (
+        "• **{repo}** on {forge}, which now refuses to show it: it is gone, renamed, or hidden from Kage's "
+        "credentials"
+    ),
+}
+LISTING_NONE_ROW_MORE = "• {count} more: the credential broker's log names each one"
+LISTING_NONE_ROW_ONE_MORE = "• 1 more: the credential broker's log names it"
+# The bound crossed with no new repository to post about.
+LISTING_NONE_NOW_HELD = (
+    "⚠️ **Automatic incident pull requests are on hold:** too many repositories can't be listed for Kage to "
+    "count them from what it last saw. An admin needs to check the repositories Kage reported earlier, or "
+    "remove them from the `repositories` list. The credential broker's log names each one. The hold ends by itself once Kage "
+    "can list them again."
+)
+# The same line on an install whose bound is none at all, where "too many" would be one.
+LISTING_NONE_NOW_HELD_NO_BOUND = (
+    "⚠️ **Automatic incident pull requests are on hold:** with this few repositories Kage does not count one "
+    "it can't list from what it last saw. An admin needs to check the repositories Kage reported earlier, or "
+    "remove them from the `repositories` list. The credential broker's log names each one. The hold ends by itself once Kage "
+    "can list them again."
+)
+# A key is `type:host/path`: the host ends at the first of these after the type.
+LISTING_KEY_HOST_SEPARATOR = "/"
+LISTING_NONE_PARTS_SEPARATOR = " "
 
 # Decision Memory proposal sweep constants (declared above the first function per
 # .agents/rules/core_engineering.md).
@@ -679,6 +817,9 @@ def _load_issue_poll_state() -> dict:
     unfinished = _unfinished_of(record.get(STATE_UNFINISHED))
     if unfinished:
         state[STATE_UNFINISHED] = unfinished
+    large = _large_of(record.get(STATE_LARGE))
+    if large:
+        state[STATE_LARGE] = large
     unfiled = record.get(STATE_UNFILED)
     if isinstance(unfiled, int) and not isinstance(unfiled, bool) and 0 < unfiled <= POLL_UNFILED_RUNS_MOST:
         state[STATE_UNFILED] = unfiled
@@ -702,6 +843,24 @@ def _unfinished_of(record: object) -> list:
     if not isinstance(record, list):
         return []
     return [name for name in record if _saved_name(name)][:STATE_UNFINISHED_MOST]
+
+
+def _large_of(record: object) -> dict:
+    """The repositories kept as large in `record`, each with its visits since it was kept or last tested.
+
+    A bare list of names is each at no visits, and so is a count that is not
+    one the poll reports. Anything else is none.
+    """
+    if isinstance(record, list):
+        record = {name: 0 for name in record if _saved_name(name)}
+    if not isinstance(record, dict):
+        return {}
+    large: dict = {}
+    for name in sorted(key for key in record if _saved_name(key))[:STATE_LARGE_MOST]:
+        visits = record[name]
+        counted = isinstance(visits, int) and not isinstance(visits, bool) and 0 <= visits <= STATE_LARGE_VISITS_MOST
+        large[name] = visits if counted else 0
+    return large
 
 
 def _behind_of(record: object) -> dict:
@@ -767,9 +926,13 @@ def _note_issue_poll_walk(state: dict, walk: object, now: float) -> tuple[dict, 
     if not isinstance(walk, dict):
         # No report: the poll did not walk (not configured, or a fault it
         # names). Its place and a pause under way stay as they were.
-        return state, []
+        return {key: value for key, value in state.items() if key != STATE_LARGE}, []
     after = walk.get(WALK_AFTER_FIELD)
     state = dict(state)
+    state.pop(STATE_LARGE, None)
+    large = _large_of(walk.get(WALK_LARGE_FIELD))
+    if large:
+        state[STATE_LARGE] = large
     if _saved_name(after):
         state[STATE_AFTER] = after
     if WALK_BEHIND_FIELD in walk:
@@ -813,13 +976,19 @@ def _note_issue_poll_walk(state: dict, walk: object, now: float) -> tuple[dict, 
 
 
 def run_resolver_poll(
-    after: str = "", behind: dict | None = None, turn: str = "", unfinished: list | None = None
+    after: str = "",
+    behind: dict | None = None,
+    turn: str = "",
+    unfinished: list | None = None,
+    large: dict | None = None,
 ) -> dict:
     """Run ``resolver.py poll`` as a walking poll and return its JSON.
 
     ``after`` is where the last run's walk got, ``behind`` the quotas a rate
     limit left behind, ``turn`` the one of them to start with and
-    ``unfinished`` the repositories the last run left unfinished; the poll
+    ``unfinished`` the repositories the last run left unfinished and
+    ``large`` the ones whose one listing was truncated, each with its visits
+    since it was kept or last tested; the poll
     continues from them, stops at
     ``RESOLVER_RUN_LIMIT_S``, and says where it got under ``WALK_FIELD``.
 
@@ -848,6 +1017,8 @@ def run_resolver_poll(
         place.append(f"{RESOLVER_TURN_FLAG}={turn}")
     if unfinished:
         place.append(f"{RESOLVER_UNFINISHED_FLAG}={json.dumps(unfinished)}")
+    if large:
+        place.append(f"{RESOLVER_LARGE_FLAG}={json.dumps(large, sort_keys=True)}")
     proc = subprocess.run(
         [sys.executable, str(script), *RESOLVER_WALK_ARGS, *place],
         capture_output=True,
@@ -860,7 +1031,7 @@ def run_resolver_poll(
         and RESOLVER_UNKNOWN_ARGUMENT in (proc.stderr or "")
     ):
         sys.stderr.write(
-            "github_scan_gate: the resolver in the sandbox does not know the walking poll; "
+            "github_scan_gate: the resolver in the sandbox refused an argument of the walking poll; "
             "running its plain poll for this run\n"
         )
         try:
@@ -994,7 +1165,11 @@ def sweep_issues(dry_run: bool = False) -> SweepResult:
         )
     state = _load_issue_poll_state()
     payload = run_resolver_poll(
-        state.get(STATE_AFTER, ""), state.get(STATE_BEHIND), state.get(STATE_TURN, ""), state.get(STATE_UNFINISHED)
+        state.get(STATE_AFTER, ""),
+        state.get(STATE_BEHIND),
+        state.get(STATE_TURN, ""),
+        state.get(STATE_UNFINISHED),
+        state.get(STATE_LARGE),
     )
     state_now, held_notice = _note_issue_poll_walk(state, payload.get(WALK_FIELD), time.time())
 
@@ -4568,12 +4743,210 @@ def sweep_memory_dream(
     return SweepResult()
 
 
+# --------------------------------------------------------------------------
+# Sweep: repositories the broker cannot list and counts at what it last knew
+# --------------------------------------------------------------------------
+
+
+def _listing_is_counted_from() -> bool:
+    """Whether this install's incident count reads the listing, which is when the broker keeps one by default."""
+    if os.environ.get(INCIDENT_PR_OPT_IN_ENV, "").strip().lower() != INCIDENT_PR_OPT_IN_ON:
+        return False
+    try:
+        return int(os.environ.get(INCIDENT_PR_LIMIT_ENV, "").strip() or 0) > 0
+    except ValueError:
+        return False
+
+
+def _listing_is_off(error: Exception) -> bool:
+    """Whether the broker refused because this install has the listing off."""
+    detail = getattr(error, "value", None)
+    return (
+        getattr(error, "reason", None) == LISTING_OFF_CODE
+        and isinstance(detail, str)
+        and detail.startswith(LISTING_OFF_DETAIL_PREFIX)
+    )
+
+
+def _load_listing_notices() -> dict[str, str]:
+    """The repositories already posted, and the hold key; empty when there is no record or it cannot be read."""
+    try:
+        record = json.loads((hermes_home() / LISTING_NONE_RECORD).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(record, dict):
+        return {}
+    return {str(key): str(since) for key, since in record.items()}
+
+
+def _save_listing_notices(record: dict[str, str]) -> None:
+    """Keep the record, written whole to a file beside it and renamed over it.
+
+    A write that fails leaves the record as it was, so the next tick posts
+    again only what this tick posted.
+    """
+    path = hermes_home() / LISTING_NONE_RECORD
+    tmp_name = ""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=str(path.parent),
+            prefix=LISTING_NONE_RECORD_TMP_PREFIX,
+            suffix=LISTING_NONE_RECORD_TMP_SUFFIX,
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as handle:
+            tmp_name = handle.name
+            handle.write(json.dumps(record, sort_keys=True))
+            handle.flush()
+        os.replace(tmp_name, path)
+    except OSError as error:
+        sys.stderr.write(f"github_scan_gate: listing notice record not written: {error}\n")
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _listing_named(key: str, path: object) -> tuple[str, str]:
+    """A listing key (`type:host/path`) as a notice names it: the repository, and its forge.
+
+    The repository is `path`, the name the broker gives for it, or without
+    one the key's own path, whole. The forge is named by the key's host
+    (`FORGE_NAMES`), and a host with no name there as itself.
+    """
+    locator = key.partition(LISTING_KEY_SEPARATOR)[2] or key
+    host, separator, rest = locator.partition(LISTING_KEY_HOST_SEPARATOR)
+    if not separator or not rest:
+        host, rest = "", locator
+    name = path if isinstance(path, str) and path else rest
+    return name, FORGE_NAMES.get(host.lower(), host or FORGE_NAME_HOSTLESS)
+
+
+def sweep_listing_none(dry_run: bool = False, now: datetime | None = None) -> SweepResult:
+    """Post one notice for a repository the broker has had on its `none` list for a day.
+
+    Within the broker's bound the repository is counted at the proposals the
+    broker last knew there; past it
+    the broker answers unknown, and the notice says what that holds. At most
+    `LISTING_NONE_NOTICE_MAX_NAMED` are named a tick; the rest are counted.
+    A bound crossed after the notices posts that the pull requests are on
+    hold, at most once in `LISTING_NONE_HELD_REPEAT_AFTER`; the end of a hold
+    posts nothing. A crossing inside that time posts nothing and is not
+    recorded as told: if the bound is still crossed when the time is up, the
+    line is posted at the first tick after.
+
+    An install whose incident count does not read the listing is not asked:
+    the broker keeps none there and would refuse. An install that has the
+    listing switched off is asked, and the broker's answer that it is off
+    posts and logs nothing. The broker's answer comes
+    from memory and calls no forge. A broker that cannot answer is not this
+    sweep's notice to post: the sweeps that need the forge report that, so
+    this one stays quiet and tries on the next tick.
+    """
+    if not _listing_is_counted_from():
+        return SweepResult()
+    try:
+        # The agent pod has no broker endpoint: the verb crosses to the sandbox.
+        answer = forge.call_install(LISTING_VERB, {})
+    except Exception as error:  # noqa: BLE001 - nothing to post about a list that was not read
+        if not _listing_is_off(error):
+            sys.stderr.write(f"github_scan_gate: proposal listing not read: {type(error).__name__}\n")
+        return SweepResult()
+    counted = answer.get(LISTING_COUNTED_NONE_FIELD) if isinstance(answer, dict) else None
+    repositories = answer.get(LISTING_REPOSITORIES_FIELD) if isinstance(answer, dict) else None
+    if not isinstance(counted, list) or not isinstance(repositories, list):
+        return SweepResult()
+    now = now or datetime.now(timezone.utc)
+    states = {
+        str(item.get(LISTING_REPOSITORY_FIELD)): item.get(LISTING_STATE_FIELD)
+        for item in repositories
+        if isinstance(item, dict)
+    }
+    paths = {
+        str(item.get(LISTING_REPOSITORY_FIELD)): item.get(LISTING_PATH_FIELD)
+        for item in repositories
+        if isinstance(item, dict)
+    }
+    record = _load_listing_notices()
+    told_held = record.get(LISTING_NONE_RECORD_HELD_KEY) == LISTING_NONE_RECORD_HELD_VALUE
+    told_at = _parse_any_timestamp(record.get(LISTING_NONE_RECORD_HELD_AT_KEY))
+    if told_at is not None and now - told_at >= LISTING_NONE_HELD_REPEAT_AFTER:
+        told_at = None
+    kept = {key: since for key, since in record.items() if key in states and states[key] != LISTING_STATE_LISTED}
+    noticed_before = bool(kept)
+    # Past the broker's bound each of these answers unknown, not none.
+    exceeded = answer.get(LISTING_BOUND_EXCEEDED_FIELD) is True
+    bound = answer.get(LISTING_BOUND_FIELD)
+    no_bound = isinstance(bound, int) and not isinstance(bound, bool) and bound == 0
+    held = LISTING_NONE_HELD_NO_BOUND if no_bound else LISTING_NONE_HELD
+    fresh: list[tuple[str, str, str]] = []
+    for item in counted:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get(LISTING_REPOSITORY_FIELD) or "")
+        since = _parse_any_timestamp(item.get(LISTING_SINCE_FIELD))
+        if not key or since is None or key in kept or now - since < LISTING_NONE_NOTICE_AFTER:
+            continue
+        kept[key] = str(item.get(LISTING_SINCE_FIELD))
+        fresh.append((*_listing_named(key, paths.get(key)), str(item.get(LISTING_REASON_FIELD))))
+    warnings: list[str] = []
+    if len(fresh) == 1:
+        repo, forge_name, reason = fresh[0]
+        parts = (
+            LISTING_NONE_CAUSE.get(reason, LISTING_NONE_CAUSE_DEFAULT).format(repo=repo, forge=forge_name),
+            held if exceeded else LISTING_NONE_COUNTED,
+            LISTING_NONE_FIX.get(reason, LISTING_NONE_FIX_DEFAULT),
+        )
+        warnings.append(LISTING_NONE_PARTS_SEPARATOR.join(parts))
+    elif fresh:
+        warnings.append(
+            LISTING_NONE_SEVERAL.format(
+                count=len(fresh),
+                effect=held if exceeded else LISTING_NONE_SEVERAL_COUNTED,
+                fix=LISTING_NONE_SEVERAL_FIX,
+            )
+        )
+        for repo, forge_name, reason in fresh[:LISTING_NONE_NOTICE_MAX_NAMED]:
+            warnings.append(LISTING_NONE_ROW.get(reason, LISTING_NONE_ROW_DEFAULT).format(repo=repo, forge=forge_name))
+        more = len(fresh) - LISTING_NONE_NOTICE_MAX_NAMED
+        if more == 1:
+            warnings.append(LISTING_NONE_ROW_ONE_MORE)
+        elif more > 1:
+            warnings.append(LISTING_NONE_ROW_MORE.format(count=more))
+    if exceeded:
+        if fresh:
+            # This tick's notice says so itself.
+            told_held, told_at = True, now
+        elif noticed_before and not told_held:
+            if told_at is None:
+                # Chat heard of no hold in the last LISTING_NONE_HELD_REPEAT_AFTER.
+                warnings.append(LISTING_NONE_NOW_HELD_NO_BOUND if no_bound else LISTING_NONE_NOW_HELD)
+                told_at, told_held = now, True
+    elif told_held and LISTING_STATE_UNKNOWN not in states.values():
+        # The hold is over, and nothing is posted: the hold line said it ends
+        # by itself. While any repository answers unknown the count is
+        # unknown, and the pull requests stay held: a broker that started
+        # again is within its bound until its list fills.
+        told_held = False
+    if told_held:
+        kept[LISTING_NONE_RECORD_HELD_KEY] = LISTING_NONE_RECORD_HELD_VALUE
+    if told_at is not None:
+        kept[LISTING_NONE_RECORD_HELD_AT_KEY] = told_at.strftime(LISTING_NONE_HELD_AT_FORMAT)
+    if kept != record and not dry_run:
+        _save_listing_notices(kept)
+    return SweepResult(warnings=warnings)
+
+
 SWEEPS = {
     "issues": sweep_issues,
     "pr_comments": sweep_pr_comments,
     "memory_proposals": sweep_memory_proposals,
     "repo_memory": sweep_repo_memory,
     "memory_dream": sweep_memory_dream,
+    "listing_none": sweep_listing_none,
 }
 
 # Insertion order is run order, so this is the registry read one way rather
