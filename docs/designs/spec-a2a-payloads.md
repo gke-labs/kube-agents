@@ -1286,9 +1286,10 @@ the prompt's `mark.ask` on each `progress` heartbeat (the gateway draws the same
 when it accepts a human turn on any route, from the same keyword match, `a2a/lib/askkind`, so
 the reaction stands before the first heartbeat and a turn that ends sooner still shows it; a
 click or an answer continues an earlier ask and draws nothing new), and, when the turn filed a card (a
-`kanban_create` call that did not fail) in a Slack conversation with `KAGE_SLACK_UX` on and its conversation route recorded,
+`kanban_create` call that did not fail), or still has one running that an earlier turn filed (#9132), in a Slack conversation with `KAGE_SLACK_UX` on and its conversation route recorded,
 the terminal's mark-only message; anywhere else nothing settles the ask later, so the
-terminal keeps its default. The worker adapter lays out a completed turn's `result` the
+terminal keeps its default. A session's delegated child waits on its cards in the turn, so
+once that wait settles them nothing is left running and its terminal keeps the default too. The worker adapter lays out a completed turn's `result` the
 same way (`a2a/lib/chatanswer`, `publishResult`), from the scrubbed answer, with the step line
 left out of its text; a script run's output carries none, since it is tool output and not a model
 answer. It puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends
