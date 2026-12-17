@@ -44,12 +44,20 @@ once, and it may roll back to the release it ran before. So a change is correct 
 across a multi-release jump in either direction and across the mixed versions a rollout passes
 through: an operator, a gateway, workers, the broker and the bus on different releases at once.
 
+**The support window.** From 1.0.0 on, an install on any release from the last 30 days upgrades
+straight to the newest one, and can roll back to the release it upgraded from while that release is
+still inside the window. An install older than the window upgrades through monthly stepping-stone
+tags, which `upgrade.sh` names; they are not a public release tier. The window resets at each major
+version. Before 1.0.0, the rules below still hold, the oldest release a change must talk to is the
+previous GA release, and the 0.x to 1.0.0 upgrade is verified on its own.
+
 - **Readers before writers.** A new field, message shape or stored record is first read (and
   ignored or defaulted when absent) in one release, and written only in a later one. Some readers
   are strict (`DisallowUnknownFields`, exact-key checks) even where the A2A envelope's contract
   says to ignore unknown fields; against a strict reader, writing first breaks every older one.
 - **State stays readable backwards.** Anything persisted (CRD fields, ConfigMaps, KV buckets, files on
-  a volume) is readable by the release an install would roll back to. Where that can't hold, the
+  a volume) is readable by the release an install would roll back to. Inside the window that always
+  holds; a rollback floor may only sit outside the window or at a major version. Where that can't hold, the
   change declares a rollback floor in the `meets` cell of its upgrade-table fragment
   ([`docs/upgrade-pending/`](../../docs/upgrade-pending/README.md)), and the older code refuses
   cleanly rather than misreading. The bus move in
@@ -63,5 +71,5 @@ through: an operator, a gateway, workers, the broker and the bus on different re
   removed field, and the operator's next write (a status write is enough) drops the value for good,
   so a rollback finds it gone. Deprecate it, ignore it, and warn once instead.
 
-The pull request body names the skew it was checked against: the oldest release the change still
-talks to, and what an install rolled back across it sees.
+The pull request body names the skew it was checked against: the oldest release in the window the
+change still talks to, and what an install rolled back across it sees.
