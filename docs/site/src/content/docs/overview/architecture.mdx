@@ -51,6 +51,7 @@ flowchart TB
     subgraph Ingress
         GC[Google Chat]
         SL[Slack]
+        TM[Microsoft Teams]
         CR[cron jobs.json<br/>gateway ticker]
     end
 
@@ -84,6 +85,7 @@ flowchart TB
 
     GC -->|Pub/Sub subscription| GW
     SL -->|Socket Mode / bot token| GW
+    TM -->|inbound receiver / broker queue| GW
     GW -->|task| BUS
     AC -.->|authenticates clients| BUS
     VF -.->|checks each task| BUS
@@ -115,6 +117,7 @@ flowchart TB
     Pod -.->|OTel spans| OTEL
     GW -.->|reply / relayed progress| GC
     GW -.->|reply / relayed progress| SL
+    GW -.->|reply / relayed progress| TM
 ```
 
 </details>
