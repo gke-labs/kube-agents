@@ -909,6 +909,11 @@ litellm:
     # (REPLAY_SERVE_CASES). A request whose eval run tag names another case,
     # carries none or is malformed goes to the model. Empty serves every request.
     serveCases: []
+    # Which of LiteLLM's setup the replay key holds (REPLAY_LITELLM_KEY,
+    # hack/replay-proxy/README.md): answer, the default, keys on what can change
+    # an answer; full keys on LiteLLM's whole config checksum and image, the key
+    # before answer existed. full is the kill switch.
+    litellmKey: answer
     # Stamped on every log line (REPLAY_JOB_*). kind is nightly,
     # nightly-untrusted, presubmit or replay-lane (hack/ci-env.sh,
     # resolve_replay_shadow), and is required when the proxy is on: an
