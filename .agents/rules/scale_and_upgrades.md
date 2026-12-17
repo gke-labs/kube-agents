@@ -59,6 +59,9 @@ through: an operator, a gateway, workers, the broker and the bus on different re
   it finds rather than on the release it came from, so a jump from N to N+5 runs it the same way.
 - **Removing something takes two releases:** stop depending on it, then stop producing it, with the
   rollback floor stated in the fragment if a rollback past the first would break.
+- **A CRD field the operator persists is never removed from the schema.** The API server prunes a
+  removed field, and the operator's next write (a status write is enough) drops the value for good,
+  so a rollback finds it gone. Deprecate it, ignore it, and warn once instead.
 
 The pull request body names the skew it was checked against: the oldest release the change still
 talks to, and what an install rolled back across it sees.
