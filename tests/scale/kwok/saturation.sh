@@ -65,8 +65,11 @@
 # machine. No sweep has run the CLI against the fake, so `fake` with the
 # `kubectl` caller is refused, and the reads this script makes itself (the
 # warm-up of each proxy, the calibration) are single `curl` requests through
-# the proxy instead of CLI reads. A profile with pod_payload_bytes is
-# refused by the fake: only the seeder pads Pods.
+# the proxy instead of CLI reads. A profile with pod_payload_bytes is served
+# with its Pods padded as the seeder pads them, with text gzip keeps most of:
+# `smoke-heavy` behind the fake is the sweep's memory axis, a pods page of
+# about 27 MiB of JSON, 18 MiB or more in gzip, that no entry of the proxy's
+# response cache can hold, and the README says how to read its rows.
 #
 # A caller's read is one request for one 500-object page of pods, then of
 # events, then of nodes, over and over, with the body discarded: `kubectl get
@@ -104,7 +107,7 @@
 #
 #   NAME     the kwok cluster; kwok-cluster.sh kubeconfig NAME must resolve
 #            (with SATURATION_UPSTREAM=fake: a label for the record and the files)
-#   PROFILE  a name under profiles/ (smoke, large-cluster) or the path of a profile JSON;
+#   PROFILE  a name under profiles/ (smoke, smoke-heavy, large-cluster) or the path of a profile JSON;
 #            it names the record and picks the default sweep
 #
 # Environment:
@@ -333,6 +336,11 @@ readonly FAKE_UPSTREAM_STOP_TIMEOUT_SECONDS=2
 # in place of a CLI read: a loopback request for a page that is generated in
 # well under a second.
 readonly FAKE_READ_TIMEOUT_SECONDS=10
+# What a calibration read through such a proxy hands curl as a header: the
+# name alone, which makes curl send no Accept where it would send `*/*`. The
+# generator sends none, and the fake keeps a page per Accept header, so the
+# calibration's page is then the one the callers read and not a second copy.
+readonly FAKE_CALIBRATION_ACCEPT_HEADER="Accept:"
 # The warm-up read of such a proxy: one object, so the proxy has forwarded a
 # request and holds next to nothing for it when its idle memory is read.
 readonly FAKE_WARMUP_PATH="/api/v1/nodes?limit=1"
@@ -734,7 +742,8 @@ wait_proxy_healthy() {
 # ─── The fake upstream ───────────────────────────────────────────────────────
 # start_fake_upstream LOG: the fake upstream in the background, once for the
 # sweep; every cell's proxy forwards to this one process. It serves the
-# profile's nodes, pods and events counts under the seeder's default seed:
+# profile's nodes, pods and events counts, the Pods padded when the profile
+# sets pod_payload_bytes, under the seeder's default seed:
 # the generator's objects the seeder starts from, before the seeder moves
 # them into its namespaces and drops the Pods' ownerReferences and status.
 # Its page cache is left at the command's default. Stdout and
@@ -801,10 +810,11 @@ warm_up() {
 # stdout and its errors in ERR. A CLI read behind a KWOK cluster, bounded by
 # a cell's length; behind the fake upstream the same request by `curl`,
 # bounded by FAKE_READ_TIMEOUT_SECONDS, which exits non-zero for an answer
-# that is not 2xx as the CLI does.
+# that is not 2xx as the CLI does, and which sends no Accept header, as the
+# generator sends none.
 calibration_read() {
   if [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ]; then
-    curl -fsS --max-time "$FAKE_READ_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" "$PROXY_BASE_URL$1" 2>"$2"
+    curl -fsS --max-time "$FAKE_READ_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" -H "$FAKE_CALIBRATION_ACCEPT_HEADER" "$PROXY_BASE_URL$1" 2>"$2"
   else
     timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \
       kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" get --raw "$1" 2>"$2"

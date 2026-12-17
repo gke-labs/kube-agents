@@ -338,6 +338,21 @@ class RepKinds(unittest.TestCase):
         )
         self.assertEqual(health.FIXTURE_DRIFT_MARKER, f"({label}:")
 
+    def test_the_fixture_age_marker_is_the_bench_modules(self):
+        module = SCORER.parent / "fixture_age.py"
+        label = next(
+            line.split("=", 1)[1].strip().strip('"')
+            for line in module.read_text(encoding="utf-8").splitlines()
+            if line.startswith("FIXTURE_AGE_LABEL = ")
+        )
+        self.assertEqual(health.FIXTURE_AGE_MARKER, f"({label}:")
+
+    def test_reps_under_an_age_gate_are_neither_graded_nor_storms(self):
+        aged = {"result": "infra", "reason": "KUBE_AGENTS_INFRA_FAILURE: the record holds no scored run, so there is nothing to grade (fixture-age:idle-nodepool: available from day 7 (the seeded fleet on kube-agents-evals-7 is 3 day(s) old))"}
+        self.assertEqual(health.rep_kind(aged), "fixture")
+        r = health.Run({"build_id": "1", "pr": 1, "result": "SUCCESS", "tasks": [{"name": "x", "result": "infra", "reps": [dict(aged, n=i + 1) for i in range(3)]}]})
+        self.assertEqual((r.storm_reps, r.total_reps), (0, 3))
+
     def test_drifted_fixture_reps_are_neither_graded_nor_storms(self):
         drifted = {"result": "infra", "reason": "KUBE_AGENTS_INFRA_FAILURE: the record holds no scored run, so there is nothing to grade (fixture-drift:crashloop-workload: pod crashloop status.containerStatuses[*].lastState.terminated.reason any_eq OOMKilled: observed none)"}
         self.assertEqual(health.rep_kind(drifted), "fixture")

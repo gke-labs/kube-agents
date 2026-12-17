@@ -272,7 +272,7 @@ an image moves the socket or `/etc/cni/net.d`. The condition ends in one GKE rol
 every pool project within the same maintenance windows, and the signal is the hourly fixture-state
 scan's `fixture_drift` condition on that role across projects (`docs/ci-health.md`): the catalogue's
 after-state arriving, not a broken fleet, and nothing to put back by hand. The exit is one pull
-request that retires the role: remove it from `fixtures.json` and `docs/designs/fleet-fixtures.yaml`,
+request that retires the role: remove it from `fixtures.json` and `bench/fleet-fixtures.yaml`,
 delete its resources from `defects-a.tf` with a `reconcile-allow.json` entry per address (the
 reconciler refuses a delete it does not list), record the after-state against the entry in
 `docs/designs/upgrade-failure-reproductions.md` and move its catalogue row back to _designed_, and
