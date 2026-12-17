@@ -11757,9 +11757,12 @@ class A3TheConsoleScopeAndPingReadNoMoreThanTheirLogin(unittest.TestCase):
         src = (h.REPO_ROOT / self._READ).read_text()
         body = h.go_function_body(src, "consoleRead")
         ping = body.index("\tif op == lib.ConsoleReadPing {\n")
-        nil_check = body.index("\tif identity == nil {\n")
-        self.assertLess(ping, nil_check, "a ping must be answered before the no-login refusal")
-        self.assertIn("return consolePingAnswer()", body[ping:nil_check])
+        # Before the no-login refusal, or, should that ever go (its own
+        # test's concern), before the token check.
+        nil_check = body.find("\tif identity == nil {\n")
+        first_check = nil_check if nil_check != -1 else body.index("identity.Verify(ctx, ask.Token)")
+        self.assertLess(ping, first_check, "a ping must be answered before any login check")
+        self.assertIn("return consolePingAnswer()", body[ping:first_check])
         dispatch = h.go_function_body(src, "dispatchConsoleRead")
         inline = dispatch.index("if op == lib.ConsoleReadPing {\n\t\trespond(consolePingAnswer())\n\t\treturn\n\t}")
         self.assertLess(inline, dispatch.index("inFlight.Add(1)"), "a ping takes no read slot")
