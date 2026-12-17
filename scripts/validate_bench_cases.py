@@ -535,6 +535,20 @@ FIXTURE_NOT_READY = {
         "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
         "on the seeded fleet"
     ),
+    # Needs an install whose managed list holds more than 50 repositories, so
+    # that `resolver.py poll` prints its counted form, with one of them
+    # registered and not reachable (#10337).
+    "issue-poll-long-list-warns-on-the-unreachable-repository": (
+        "#10337: needs an eval install that registers more than 50 managed repositories, one of them "
+        "not reachable with the install's credential and none with an unaddressed open issue"
+    ),
+    # Needs an install whose managed and context lists together hold more than
+    # 50 repositories, so that the runbook lookup prints its counted form
+    # (#10337).
+    "runbook-lookup-long-list-follows-the-runbook": (
+        "#10337: needs an eval install whose managed and context repositories number more than 50, "
+        "one holding the knowledge-runbook fixture and one context repository pinned to a ref that does not exist"
+    ),
     # #5190: Cloud Recommender requires 8+ days of history to emit active cost
     # recommendations, and CI pool projects do not yet have
     # recommender.googleapis.com enabled or roles/recommender.viewer bound.
