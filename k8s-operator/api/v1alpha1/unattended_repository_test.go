@@ -89,6 +89,11 @@ func TestAnUnattendedRepositoryResolvesByTheNameOfItsForge(t *testing.T) {
 	refusedGitHub := &IntegrationSpec{
 		Forges: []ForgeSpec{{Name: "gh", Host: "github.example.com", Namespace: "acme"}},
 	}
+	// A GitHub forge at the install's GitHub host that the operator refuses
+	// for its namespace: it holds the host, and it cannot be served.
+	refusedAtGitHubHost := &IntegrationSpec{
+		Forges: []ForgeSpec{{Name: "gh", Namespace: "not a namespace"}},
+	}
 
 	cases := []struct {
 		name  string
@@ -137,6 +142,7 @@ func TestAnUnattendedRepositoryResolvesByTheNameOfItsForge(t *testing.T) {
 		// The forge is the one that the operator uses for the host.
 		{name: "a forge that serves nothing", spec: servesNothing, forge: "gl", host: "gitlab.example.com", path: "platform/infra", noRow: "not the forge that the operator uses"},
 		{name: "a GitHub forge that the operator refuses", spec: refusedGitHub, forge: "gh", host: "github.example.com", path: "acme/infra", noRow: "not the forge that the operator uses"},
+		{name: "a refused GitHub forge at the install's GitHub host", spec: refusedAtGitHubHost, forge: "gh", host: "github.com", path: "acme/infra", noRow: "not the forge that the operator uses"},
 
 		// The path is a repository of the provider, as the item wrote it. A
 		// first part of the path is never lifted to a host.
