@@ -1153,14 +1153,18 @@ What a reviewer should weigh, stated without softening:
    gateway reads the run's report record, applies the rule above to it (a run the asker may
    not read answers as one that isn't there), and reads the run's events from TASKS at the
    addressee the record names; the ask has no field to name one. The answer is the steps the
-   run's executor published, in order: its thinking, its progress prose, and each tool call by
-   name and title; a call's arguments and results are never published, so no step holds them.
+   run's executor published, in order: its thinking, its progress prose, and each tool call's
+   tool and title. Nothing else of a call is passed on: an executor that also publishes a
+   call's input shape or a result or error preview has them left out.
    Each step's text also passes the answer scrub's shape rules at the gateway, a second pass
    after the executor's that the report text doesn't get. A page holds at most 200 steps and
-   192KiB of their text, each cut to 4KiB; `more` and `next` say there are more, and the next
+   128KiB of their text, each cut to 4KiB; `more` and `next` say there are more, and the next
    ask sends `next` back as `before`. TASKS keeps a task's events for 72 hours at most, less
    on a busy install, while reports stay 14 days (events) and 90 days (schedules): a run TASKS
-   no longer holds answers `expired`, and its report is what remains (#10231).
+   no longer holds answers `expired`, and its report is what remains. Keeping a run's steps as
+   long as its report is a separate change. A page cursor counts steps as TASKS holds them, so
+   if TASKS drops a run's oldest events between two pages the next page starts that many steps
+   later.
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod

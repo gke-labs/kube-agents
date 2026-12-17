@@ -17,9 +17,14 @@ import (
 // rule the page applied to it (consoleReports), and reads the run's events
 // from TASKS at the addressee the record names. The asker never names a
 // subject. What comes back is what the run's executor published: thinking,
-// the model's progress prose, and each tool call by name and title, in the
-// order published. TASKS keeps a task's events for a bounded time; a run it
-// no longer holds answers expired, and its report, on the page, remains.
+// the model's progress prose, and each tool call's tool and title, in the
+// order published; nothing else of an activity entry (an input shape, a
+// result or error preview) is passed on. TASKS keeps a task's events for a
+// bounded time; a run it no longer holds answers expired, and its report, on
+// the page, remains. A page cursor is an index into the run's steps as TASKS
+// holds them when each page is read: if TASKS drops the run's oldest events
+// between two pages, near the end of its retention, the next page starts
+// that many steps later.
 //
 // Every step's text also passes the answer scrub's shape rules here. The
 // executor already scrubbed it, with the values its tool results held, before
@@ -224,7 +229,18 @@ func parseConsoleRunCursor(before string) (int, bool) {
 }
 
 // consoleKeyToken reports whether s can be one token of a report record's
-// key: no separator, wildcard or space.
+// key: the characters a JetStream KV key takes, without its '.' separator,
+// so a name the bucket would refuse is malformed here, not a failed read.
 func consoleKeyToken(s string) bool {
-	return s != "" && len(s) <= 256 && !strings.ContainsAny(s, ".*> \t\r\n")
+	if s == "" || len(s) > 256 {
+		return false
+	}
+	for _, c := range s {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_', c == '=', c == '/':
+		default:
+			return false
+		}
+	}
+	return true
 }

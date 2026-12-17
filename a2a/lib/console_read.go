@@ -37,7 +37,8 @@ const (
 	// back from TASKS under the same rule the page used for its report.
 	ConsoleReadRun = "run"
 
-	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
+	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation
+	// key, or a run's channel, job key, task id and page cursor.
 	ConsoleReadMaxBytes = 32 << 10
 	// ConsoleTurnReplyTokenLen is the length of a console turn's reply
 	// token: 32 lowercase hex digits, 128 random bits the web console mints
@@ -55,11 +56,12 @@ const (
 
 	// ConsoleReadRunStepMax bounds the steps in one page of a run, and
 	// ConsoleReadRunStepTextMax each step's text; ConsoleReadRunPageBytes
-	// bounds a page's step text in all, so a page stays under the bus's
-	// 1MiB message at JSON escaping's worst.
+	// bounds a page's step text in all. JSON escaping can write a byte as
+	// six (\u003c), so 128KiB of text is at most 768KiB encoded, and a full
+	// page of steps' other fields stays well inside the bus's 1MiB message.
 	ConsoleReadRunStepMax     = 200
 	ConsoleReadRunStepTextMax = 4 << 10
-	ConsoleReadRunPageBytes   = 192 << 10
+	ConsoleReadRunPageBytes   = 128 << 10
 	// ConsoleRunCursorPrefix versions a run page's cursor: "s1." and the
 	// index of the next step. The console only echoes back a next it was
 	// given.
@@ -172,8 +174,9 @@ type ConsoleReadAnswer struct {
 	Reports       []ConsoleReport          `json:"reports,omitempty"`
 	// More says a report page stopped with records left unread: at its
 	// limit, or at the gateway's scan bound, so older reports may exist.
-	// There is no next-page cursor yet; the console's paging (#9347) adds
-	// one. For the run op, More says the run has steps past this page.
+	// A report page has no next-page cursor yet; the console's paging
+	// (#9347) adds one. For the run op, More says the run has steps past
+	// this page, and Next is where they start.
 	More bool `json:"more,omitempty"`
 	// Run is the run op's answer.
 	Run *ConsoleRun `json:"run,omitempty"`
@@ -184,10 +187,11 @@ type ConsoleReadAnswer struct {
 
 // ConsoleRun is one unattended run's steps, oldest first, as its executor
 // published them on TASKS: thinking, the model's progress prose, and each
-// tool call by name and title. A tool call's arguments and results are
-// never published, so no step carries them. Expired says TASKS no longer
-// holds the run (it keeps a task's events for a bounded time); the run's
-// report, on its page entry, is what remains.
+// tool call by its tool and title. The gateway takes nothing else from an
+// activity entry: an executor that also publishes a call's input shape or a
+// result or error preview (hermes-bridge does) has them left out. Expired
+// says TASKS no longer holds the run (it keeps a task's events for a bounded
+// time); the run's report, on its page entry, is what remains.
 type ConsoleRun struct {
 	TaskID  string        `json:"taskId"`
 	State   string        `json:"state,omitempty"`

@@ -315,9 +315,6 @@ func onlyDispatcherHoldNotices(events []*Envelope, meta []replayTerminal) bool {
 	return true
 }
 
-// tasksGet's third result is replay's found: true from the moment the
-// ordered consumer was created, which is also when a later error leaves a
-// consumer live for the inactive threshold.
 // TasksGetEvents is TasksGet plus the events the fold was made from, in
 // stream order and screened as the fold's were: what a reader needs to show
 // a task's steps in the order they were published, which the fold, merging
@@ -328,11 +325,16 @@ func (c *Client) TasksGetEvents(ctx context.Context, addressee, taskID string) (
 	return task, events, err
 }
 
+// tasksGet's third result is replay's found: true from the moment the
+// ordered consumer was created, which is also when a later error leaves a
+// consumer live for the inactive threshold.
 func (c *Client) tasksGet(ctx context.Context, addressee, taskID string) (*Task, replayTerminal, bool, error) {
 	task, terminal, found, _, err := c.tasksGetWithEvents(ctx, addressee, taskID)
 	return task, terminal, found, err
 }
 
+// tasksGetWithEvents is tasksGet plus the screened events the fold was made
+// from, for TasksGetEvents.
 func (c *Client) tasksGetWithEvents(ctx context.Context, addressee, taskID string) (*Task, replayTerminal, bool, []*Envelope, error) {
 	events, eventMeta, found, err := c.replay(ctx, TaskReplaySubjects(addressee, taskID), taskID)
 	if err != nil {

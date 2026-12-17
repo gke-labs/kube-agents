@@ -292,6 +292,9 @@ func TestARunAskThatNamesNoRunOrABadCursorIsMalformed(t *testing.T) {
 		{"a sign", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.-1"},
 		{"not a number", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.x"},
 		{"past the end", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.999"},
+		{"a job key the bucket refuses", lib.ConsoleReadAlerts, "k8s%event", "t-1", ""},
+		{"a task the bucket refuses", lib.ConsoleReadAlerts, "k8s-event", "t:1", ""},
+		{"a non-ASCII job key", lib.ConsoleReadAlerts, "k8s-évent", "t-1", ""},
 	} {
 		ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, tok, c.channel, c.job, c.task, c.before))
 		if ans.Code != lib.ConsoleReadMalformed || ans.Run != nil {
@@ -304,4 +307,108 @@ func TestARunAskThatNamesNoRunOrABadCursorIsMalformed(t *testing.T) {
 	if ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, raw); ans.Code != lib.ConsoleReadMalformed {
 		t.Errorf("an ask naming an addressee: %+v, want malformed", ans)
 	}
+}
+
+// On the real bus: the run op reads the record from EVENT_REPORTS and the
+// run's events from TASKS at the addressee the record names, through
+// lib.Client.TasksGetEvents; a run TASKS doesn't hold answers expired.
+func TestTheGatewayReadsARunsStepsOnTheBus(t *testing.T) {
+	r := startRig(t)
+	ctx := context.Background()
+	origin := &lib.Envelope{TaskID: "t-bus-run", ContextID: "ctx-bus-run", CorrelationID: "corr-bus-run"}
+	publishStatusMessage(t, r, origin, lib.StateSubmitted, false, nil)
+	publishArtifactUpdate(t, r, origin, lib.ArtifactThinking, []lib.Part{{Kind: "text", Text: "reading the event"}}, false, true)
+	publishArtifactUpdate(t, r, origin, lib.ArtifactActivity, []lib.Part{activityDataPart(t, "kubectl", "kubectl describe pod web-0")}, false, true)
+	publishStatusMessage(t, r, origin, lib.StateCompleted, true, nil)
+	kv, err := r.client.KV(ctx, lib.EventReportsBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range []string{"t-bus-run", "t-bus-gone"} {
+		rec := crReport("k8s-event", task, "event-watcher/k8s-event", lib.TriggerOriginBuiltin, time.Now())
+		rec.Profile = "platform"
+		if _, err := putScheduledReport(ctx, kv, "k8s-event."+task, *rec, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := gatewayReportSource{r.g}
+	runs := gatewayConsoleReader{r.g, src}
+	person := *crPerson("dave")
+	var ans lib.ConsoleReadAnswer
+	waitFor(t, "the run's steps on TASKS", func() bool {
+		ans = consoleRun(ctx, src, runs, person, lib.ConsoleReadAsk{Channel: lib.ConsoleReadAlerts, JobKey: "k8s-event", TaskID: "t-bus-run"})
+		return ans.Run != nil && len(ans.Run.Steps) == 2
+	})
+	if got := stepKinds(ans.Run); got != "thinking::reading the event | tool:kubectl:kubectl describe pod web-0" || ans.Run.State != string(lib.StateCompleted) {
+		t.Errorf("run = %+v (%q)", ans.Run, got)
+	}
+	gone := consoleRun(ctx, src, runs, person, lib.ConsoleReadAsk{Channel: lib.ConsoleReadAlerts, JobKey: "k8s-event", TaskID: "t-bus-gone"})
+	if gone.Code != "" || gone.Run == nil || !gone.Run.Expired {
+		t.Errorf("a run TASKS doesn't hold = %+v, want expired", gone)
+	}
+}
+
+// A record whose task id isn't the one asked for is not that run; the fold's
+// state is the run's, over the record's; and the tool name is scrubbed too.
+func TestARunsRecordTaskStateAndToolNameAreTheRunsOwn(t *testing.T) {
+	keys := newCRKeys(t)
+	wrong := crReport("k8s-event", "t-other", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, time.Now())
+	wrong.Profile = "platform"
+	stale := crReport("k8s-event", "t-state", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, time.Now())
+	stale.Profile, stale.State = "platform", lib.StateWorking
+	const token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789AB"
+	reader := fakeConsoleReader{
+		reports: map[string]map[string]*ScheduledReport{lib.EventReportsBucket: {"k8s-event.t-1": wrong, "k8s-event.t-state": stale}},
+		runs: map[string][]*lib.Envelope{
+			"platform/t-1":     runEvents(t, "t-1", runItem{artifact: lib.ArtifactProgress, text: "x"}),
+			"platform/t-other": runEvents(t, "t-other", runItem{artifact: lib.ArtifactProgress, text: "x"}),
+			"platform/t-state": runEvents(t, "t-state",
+				runItem{artifact: lib.ArtifactActivity, data: map[string]string{"tool": "GITHUB_TOKEN=" + token, "title": "t"}}, runItem{final: true}),
+		},
+	}
+	tok := keys.token(t, "dave", nil)
+	if ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, tok, lib.ConsoleReadAlerts, "k8s-event", "t-1", "")); ans.Code != lib.ConsoleReadNotFound {
+		t.Errorf("a record for another task = %+v, want not found", ans)
+	}
+	ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, tok, lib.ConsoleReadAlerts, "k8s-event", "t-state", ""))
+	if ans.Run == nil || ans.Run.State != string(lib.StateCompleted) {
+		t.Fatalf("run = %+v, want the fold's completed state over the record's working", ans)
+	}
+	if tool := ans.Run.Steps[0].Tool; strings.Contains(tool, token) || !strings.Contains(tool, "[redacted]") {
+		t.Errorf("tool = %q, want the credential redacted", tool)
+	}
+}
+
+// A page at its bounds, of text JSON escapes six bytes to one, still fits the
+// bus's 1MiB message.
+func TestTheWorstPageOfARunFitsOneBusMessage(t *testing.T) {
+	keys := newCRKeys(t)
+	rec := crReport("k8s-event", "t-big", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, time.Now())
+	rec.Profile = "platform"
+	var items []runItem
+	for range lib.ConsoleReadRunStepMax {
+		items = append(items, runItem{artifact: lib.ArtifactActivity, data: map[string]string{
+			"tool": strings.Repeat("<", 600), "title": strings.Repeat("\x01", lib.ConsoleReadRunStepTextMax)}})
+	}
+	reader := fakeConsoleReader{
+		reports: map[string]map[string]*ScheduledReport{lib.EventReportsBucket: {"k8s-event.t-big": rec}},
+		runs:    map[string][]*lib.Envelope{"platform/t-big": runEvents(t, "t-big", items...)},
+	}
+	ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, keys.token(t, "dave", nil), lib.ConsoleReadAlerts, "k8s-event", "t-big", ""))
+	b, err := json.Marshal(ans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) >= 1<<20 || !ans.More {
+		t.Errorf("the worst page is %d bytes (more %v), want under 1MiB and stopped by the bound", len(b), ans.More)
+	}
+}
+
+func activityDataPart(t *testing.T, tool, title string) lib.Part {
+	t.Helper()
+	b, err := json.Marshal(map[string]string{"tool": tool, "title": title})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lib.Part{Kind: "data", Data: b}
 }
