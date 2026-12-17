@@ -2219,10 +2219,18 @@
                 + New chat
               </button>
             </div>
-            <div class="rail-item static rail-note" id="threads-expiry-note" hidden>
+            <div
+              class="rail-item static rail-note"
+              id="threads-expiry-note"
+              hidden
+            >
               Conversations older than 72 hours expire.
             </div>
-            <div class="rail-item static rail-note" id="threads-login-note" hidden>
+            <div
+              class="rail-item static rail-note"
+              id="threads-login-note"
+              hidden
+            >
               Conversation history needs the ingress login; turns still work.
             </div>
             <div class="rail-section-body" id="thread-list"></div>
@@ -4109,13 +4117,8 @@
       const APP_TITLE = "kube-agents";
       // Where this console sends its turns, from /api/status: "gateway" with
       // the console door on (webConsole.gatewayTurns), else "agent-api".
-      let consoleDoor = "agent-api";
       const DOOR_EXPIRY_NOTE = "Conversations older than 72 hours expire.";
       const DOOR_REMOTE_TITLE = "Conversation from another device";
-
-      function gatewayDoor() {
-        return consoleDoor === "gateway";
-      }
 
       let threads = [];
       let activeId = "";
@@ -4318,13 +4321,16 @@
         (() => {
           try {
             const v = JSON.parse(localStorage.getItem(DISMISSED_KEY) || "[]");
-            return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+            return Array.isArray(v)
+              ? v.filter((x) => typeof x === "string")
+              : [];
           } catch (e) {
             return [];
           }
         })(),
       );
       function dismissRecent(id) {
+        if (!gatewayDoor()) return;
         dismissedRecent.delete(id);
         dismissedRecent.add(id);
         const ids = [...dismissedRecent].slice(-DISMISSED_MAX);
@@ -4362,9 +4368,18 @@
               }
               return;
             }
+            // Only threads capThreads may drop count: the open, pinned or
+            // busy ones stay whatever their age.
             if (
               threads.length >= MAX_THREADS &&
-              threads.every((x) => x.updated >= at)
+              threads
+                .filter(
+                  (x) =>
+                    !inflight[x.id] &&
+                    x.id !== activeId &&
+                    !pinnedIds.has(x.id),
+                )
+                .every((x) => x.updated >= at)
             )
               return;
             threads.push(
@@ -4494,11 +4509,25 @@
       }
 
       // The one poll loop: every open thread in turn, one request at a time.
+      // On the gateway door each poll asks the gateway to read the thread's
+      // turns, so the threads not open are polled every POLL_IDLE_EVERY
+      // passes, the open one every pass.
+      const POLL_IDLE_EVERY = 6;
+      let pollPass = 0;
       async function pollAll() {
         if (pollRunning) return;
         pollRunning = true;
+        pollPass++;
         try {
-          for (const t of threads.slice()) await pollThread(t);
+          for (const t of threads.slice()) {
+            if (
+              gatewayDoor() &&
+              t.id !== activeId &&
+              pollPass % POLL_IDLE_EVERY !== 0
+            )
+              continue;
+            await pollThread(t);
+          }
         } finally {
           pollRunning = false;
           threadsChanged();
@@ -4918,7 +4947,8 @@
       // properties, so it doesn't depend on the reader's browser's Unicode
       // tables and parses in every browser (#9316). A test pins it to the Go set
       // over every code point.
-      const LABEL_IGNORABLE = /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
+      const LABEL_IGNORABLE =
+        /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
 
       // linkLabelMisnamesHost: whether a link's label (escaped text) names an
       // http(s) URL whose host isn't the target's (escaped href), the check the
@@ -4934,7 +4964,11 @@
         // "//"): text the check can't read safely either way
         // (chattext.unsafeClaim).
         if (/[\u202A-\u202E\u2066-\u2069]/u.test(label)) return true;
-        if (/[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) && /http|ptth|\/\//i.test(shown)) return true;
+        if (
+          /[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) &&
+          /http|ptth|\/\//i.test(shown)
+        )
+          return true;
         const claims = shown.match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
         if (!claims) return false;
         let dest;
@@ -4984,9 +5018,15 @@
           (m0, label, href) => {
             // The check reads the label as written: a code span in it is put
             // back first, so a URL in backticks is a claim like any other.
-            const written = label.replace(/\u0000(\d+)\u0000/g, (m1, i) => codeSpans[Number(i)]);
+            const written = label.replace(
+              /\u0000(\d+)\u0000/g,
+              (m1, i) => codeSpans[Number(i)],
+            );
             if (linkLabelMisnamesHost(written, href)) return m0;
-            const shown = label.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+            const shown = label.replace(
+              /\*\*([^*\n]+)\*\*/g,
+              "<strong>$1</strong>",
+            );
             anchors.push(
               `<a href="${href}" target="_blank" rel="noopener noreferrer">${shown}</a>`,
             );
@@ -5008,7 +5048,10 @@
               ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
               : m0,
         );
-        html = html.replace(/\u0001(\d+)\u0001/g, (m0, i) => anchors[Number(i)]);
+        html = html.replace(
+          /\u0001(\d+)\u0001/g,
+          (m0, i) => anchors[Number(i)],
+        );
         html = html.replace(
           /\u0000(\d+)\u0000/g,
           (m0, i) => `<code>${codeSpans[Number(i)]}</code>`,
@@ -6005,9 +6048,8 @@
       function showReportPost(post) {
         const r = post.report || {};
         const state = [r.state, r.status].filter(Boolean).join(" · ");
-        const text =
-          (r.text || "(The report has no text.)") +
-          (r.truncated ? "\n\n(truncated)" : "");
+        // A cut report already ends with the gateway's note saying so.
+        const text = r.text || "(The report has no text.)";
         $("side-body").replaceChildren(
           messageRow(
             "agent",
@@ -6030,6 +6072,19 @@
         const reportPost = gatewayDoor() ? findPost(id) : null;
         if (reportPost && reportPost.report) {
           if (force) showReportPost(reportPost);
+          return true;
+        }
+        if (gatewayDoor() && !reportPost) {
+          // On the gateway door a post is a report; one no longer among the
+          // newest has no transcript to fall back to.
+          if (force)
+            $("side-body").replaceChildren(
+              messageRow(
+                "agent",
+                "This report is no longer among the newest reports shown here.",
+                "note",
+              ),
+            );
           return true;
         }
         const token = ++paneToken;
@@ -6560,9 +6615,7 @@
             busy: platformBusy,
             statusText: platformBusy
               ? formatStatusWithTimer(activeTurn)
-              : gatewayDoor()
-                ? "Ready · Turns go through the A2A gateway"
-                : "Ready · Listening on Hermes gateway",
+              : "Ready · Listening on Hermes gateway",
             prompt:
               "@platform Summarise current cluster health and open incidents",
           },
@@ -6738,9 +6791,9 @@
                   if (shortenClusterProfileHandle(h) === handle) return true;
                   return Boolean(
                     !hostProj &&
-                      a.cluster &&
-                      targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
-                      h.endsWith(`-${targetCluster}`),
+                    a.cluster &&
+                    targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
+                    h.endsWith(`-${targetCluster}`),
                   );
                 });
                 if (byShortened.length === 1) {
@@ -7410,19 +7463,34 @@
         }
       }
 
-      // Takes the status's door. The first status can land after the rail,
-      // channels, or a thread were first drawn, so a change redraws them.
+      // Where this console's turns go, from /api/status's door: "gateway"
+      // with webConsole.gatewayTurns on, else "agent-api". Parts of the page
+      // that change with it push a hook onto consoleDoorHooks; the first
+      // status can arrive after the first draw, so each hook redraws.
+      let consoleDoor = "agent-api";
+      const consoleDoorHooks = [];
+
+      function gatewayDoor() {
+        return consoleDoor === "gateway";
+      }
+
       function setConsoleDoor(name) {
         const next = name === "gateway" ? "gateway" : "agent-api";
         if (next === consoleDoor) return;
         consoleDoor = next;
+        for (const hook of consoleDoorHooks) hook();
+      }
+
+      // The rail's notes, the open thread or feed, an open post and the
+      // conversation list follow the door (#9347).
+      consoleDoorHooks.push(() => {
         $("threads-expiry-note").hidden = !gatewayDoor();
         if (!gatewayDoor()) $("threads-login-note").hidden = true;
         if (view === "thread" && activeId) selectThread(activeId);
         else renderFeed(true);
         if (pane.mode === "post") openPost(pane.id);
         fetchChatList();
-      }
+      });
 
       async function checkStatus() {
         const badge = $("agent-badge");
@@ -10404,6 +10472,13 @@
       let usageReportLookup = { state: "unread", detail: "" };
 
       async function fetchLatestUsageReport() {
+        // On the gateway door there is no agent API session to find it in,
+        // and no usage-report job ships to make one: say none, ask nothing.
+        if (gatewayDoor()) {
+          usageReportLookup = { state: "none", detail: "" };
+          lastUsageReport = null;
+          return null;
+        }
         const post = (channelPosts.scheduled || []).find((p) =>
           USAGE_REPORT_SESSION_PATTERN.test(p.id || ""),
         );
