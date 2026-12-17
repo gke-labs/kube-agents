@@ -24,7 +24,7 @@ import (
 // the page, remains. A page cursor is an index into the run's steps as TASKS
 // holds them when each page is read: if TASKS drops the run's oldest events
 // between two pages, near the end of its retention, the next page starts
-// that many steps later.
+// that many steps later, or, past the run's end, is empty and the run ends.
 //
 // Every step's text also passes the answer scrub's shape rules here. The
 // executor already scrubbed it, with the values its tool results held, before
@@ -94,12 +94,17 @@ func consoleRun(ctx context.Context, src consoleReportSource, runs consoleRunSou
 	if err != nil {
 		return unavailable
 	}
-	if task != nil && task.State != "" {
+	if task != nil && consoleRunState(task.State) {
+		// Only a state the protocol names: the fold copies an executor's
+		// status as it came, and the page bound doesn't cover this field.
 		run.State = string(task.State)
 	}
 	steps := consoleRunSteps(events)
 	if start > len(steps) {
-		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "the ask's page cursor is past this run's end"}
+		// TASKS dropped the run's oldest events since the last page was read
+		// (only a cursor this gateway wrote gets here): there is nothing past
+		// where that page ended, and the run reads as ended.
+		start = len(steps)
 	}
 	page, next := consoleRunPage(steps, start)
 	run.Steps = page
@@ -203,6 +208,16 @@ func consoleRunPage(steps []lib.ConsoleStep, start int) ([]lib.ConsoleStep, int)
 		bytes += size
 	}
 	return steps[start:], 0
+}
+
+// consoleRunState reports whether s is a state the A2A protocol names.
+func consoleRunState(s lib.TaskState) bool {
+	switch s {
+	case lib.StateSubmitted, lib.StateWorking, lib.StateInputRequired, lib.StateCompleted,
+		lib.StateFailed, lib.StateCanceled, lib.StateRejected, lib.StateAuthRequired:
+		return true
+	}
+	return false
 }
 
 // consoleRunCursor is the page cursor for step index n.

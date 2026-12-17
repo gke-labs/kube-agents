@@ -37,8 +37,8 @@ const (
 	// back from TASKS under the same rule the page used for its report.
 	ConsoleReadRun = "run"
 
-	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation
-	// key, or a run's channel, job key, task id and page cursor.
+	// ConsoleReadMaxBytes bounds an ask: a login token and either a
+	// conversation key or a run's channel, job key, task id and page cursor.
 	ConsoleReadMaxBytes = 32 << 10
 	// ConsoleTurnReplyTokenLen is the length of a console turn's reply
 	// token: 32 lowercase hex digits, 128 random bits the web console mints

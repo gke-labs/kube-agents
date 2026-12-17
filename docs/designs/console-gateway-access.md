@@ -1164,7 +1164,7 @@ What a reviewer should weigh, stated without softening:
    no longer holds answers `expired`, and its report is what remains. Keeping a run's steps as
    long as its report is a separate change. A page cursor counts steps as TASKS holds them, so
    if TASKS drops a run's oldest events between two pages the next page starts that many steps
-   later.
+   later, or, past the run's end, is empty and the run ends.
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod

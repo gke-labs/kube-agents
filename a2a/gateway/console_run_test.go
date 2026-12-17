@@ -291,7 +291,6 @@ func TestARunAskThatNamesNoRunOrABadCursorIsMalformed(t *testing.T) {
 		{"a leading zero", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.01"},
 		{"a sign", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.-1"},
 		{"not a number", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.x"},
-		{"past the end", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.999"},
 		{"a job key the bucket refuses", lib.ConsoleReadAlerts, "k8s%event", "t-1", ""},
 		{"a task the bucket refuses", lib.ConsoleReadAlerts, "k8s-event", "t:1", ""},
 		{"a non-ASCII job key", lib.ConsoleReadAlerts, "k8s-évent", "t-1", ""},
@@ -388,7 +387,7 @@ func TestTheWorstPageOfARunFitsOneBusMessage(t *testing.T) {
 	var items []runItem
 	for range lib.ConsoleReadRunStepMax {
 		items = append(items, runItem{artifact: lib.ArtifactActivity, data: map[string]string{
-			"tool": strings.Repeat("<", 600), "title": strings.Repeat("\x01", lib.ConsoleReadRunStepTextMax)}})
+			"tool": strings.Repeat("<", lib.ConsoleReadRunStepTextMax), "title": strings.Repeat("\x01", lib.ConsoleReadRunStepTextMax)}})
 	}
 	reader := fakeConsoleReader{
 		reports: map[string]map[string]*ScheduledReport{lib.EventReportsBucket: {"k8s-event.t-big": rec}},
@@ -411,4 +410,28 @@ func activityDataPart(t *testing.T, tool, title string) lib.Part {
 		t.Fatal(err)
 	}
 	return lib.Part{Kind: "data", Data: b}
+}
+
+// A cursor past the run's end, which a page written before TASKS dropped the
+// run's oldest events can carry, reads as the run's end; a state the protocol
+// doesn't name is not passed on.
+func TestACursorPastTheEndReadsAsTheEndAndAnUnknownStateIsDropped(t *testing.T) {
+	keys := newCRKeys(t)
+	rec := crReport("k8s-event", "t-1", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, time.Now())
+	rec.Profile, rec.State = "platform", lib.StateCompleted
+	events := runEvents(t, "t-1", runItem{artifact: lib.ArtifactProgress, text: "one"})
+	odd, _ := json.Marshal(lib.StatusUpdate{TaskID: "t-1", Status: lib.TaskStatus{State: lib.TaskState(strings.Repeat("<", 1000))}})
+	events = append(events, &lib.Envelope{TaskID: "t-1", Kind: lib.KindStatusUpdate, Payload: odd})
+	reader := fakeConsoleReader{
+		reports: map[string]map[string]*ScheduledReport{lib.EventReportsBucket: {"k8s-event.t-1": rec}},
+		runs:    map[string][]*lib.Envelope{"platform/t-1": events},
+	}
+	tok := keys.token(t, "dave", nil)
+	ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, tok, lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.999"))
+	if ans.Code != "" || ans.Run == nil || len(ans.Run.Steps) != 0 || ans.More || ans.Next != "" {
+		t.Errorf("a cursor past the end = %+v, want the run with no steps and no next", ans)
+	}
+	if ans.Run != nil && ans.Run.State != string(lib.StateCompleted) {
+		t.Errorf("state = %q, want the record's, not the executor's unknown one", ans.Run.State)
+	}
 }
