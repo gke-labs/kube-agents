@@ -1024,10 +1024,17 @@ class RecordsTest(unittest.TestCase):
         rc, _, err = self.run_cmd(argv)
         return rc, out, manifest_out, err
 
-    def sealed_result(self, name, candidates, tag):
-        """A child's saved result from the one-command seal over its collection."""
+    def sealed_result(self, name, candidates, tag, collect=True, manifest=None):
+        """A child's saved result: by default the collecting seal's (stamped),
+        else `--from-manifest`'s over the same collection (unstamped)."""
         rec = self.dir / f"rec-{tag}.json"
-        rc, out, err = self.seal_from_manifest(rec, self.child_manifest(name=name, candidates=candidates), cluster=name)
+        manifest = manifest or self.child_manifest(name=name, candidates=candidates)
+        if collect:
+            _, patch = self.fake_collector(manifest)
+            with patch:
+                rc, out, err = self.collect_seal(rec, cluster=name)
+        else:
+            rc, out, err = self.seal_from_manifest(rec, manifest, cluster=name)
         self.assertEqual(rc, 0, err)
         saved = self.dir / f"saved-{tag}.txt"
         saved.write_text(out, encoding="utf-8")
@@ -1087,18 +1094,84 @@ class RecordsTest(unittest.TestCase):
     def test_a_check_the_record_did_not_run_is_unevaluated_in_the_manifest(self):
         name = "acme-prod/us-east1/prod-a"
         checks = list(audit_report.audit_checks(AUDIT))
-        path = self.dir / "rec-partial.json"
-        entry = dict(scope(name, checks[:-1]), limitations="the last check's API was unreachable")
-        self.assertEqual(self.record(path, "scope", entry)[0], 0)
-        rc, out, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(path), "--seal"])
-        self.assertEqual(rc, 0, err)
-        saved = self.dir / "saved-partial.txt"
-        saved.write_text(out, encoding="utf-8")
+        manifest = self.child_manifest()
+        body = json.loads(manifest.read_text())
+        body["clusters"][0]["commands"] = [c for c in body["clusters"][0]["commands"] if c["check"] != checks[-1]]
+        body["clusters"][0]["commands"].append({"check": checks[-1], "command": "kubectl get x", "rc": 1})
+        manifest.write_text(json.dumps(body))
+        saved = self.sealed_result(name, [], "partial", manifest=manifest)
         rc, doc, mout, err = self.assemble_with_manifest([(name, saved)])
         self.assertEqual(rc, 0, err)
         (entry,) = json.loads(mout.read_text())["clusters"]
-        self.assertEqual(entry["checks_unevaluated"], [{"check": checks[-1], "reason": "the last check's API was unreachable"}])
-        audit_report.cross_check_manifest(json.loads(doc.read_text()), json.loads(mout.read_text()))
+        self.assertEqual(entry["outcome"], "collected")
+        self.assertEqual([c["check"] for c in entry["checks_unevaluated"]], [checks[-1]])
+        # The document names the gap the manifest holds it to, so finish passes and reports it.
+        document = json.loads(doc.read_text())
+        self.assertIn(checks[-1], document["scope"]["clusters"][0]["limitations"])
+        audit_report.cross_check_manifest(document, json.loads(mout.read_text()))
+
+    def test_a_record_not_stamped_by_the_collecting_seal_vouches_for_nothing(self):
+        # A record sealed by hand, or by --from-manifest over a file the
+        # child placed, is the child's word: the cluster is not collected,
+        # the document names why, and the run reports it as a gap.
+        a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        cand = {"check": "netpol-missing", "cluster": b, "namespace": "payments", "object": "Namespace/payments",
+                "severity": "critical", "excerpt": "e", "impact": "i"}
+        sa = self.sealed_result(a, [], "st-a")
+        sb = self.sealed_result(b, [cand], "st-b", collect=False)
+        rc, out, mout, err = self.assemble_with_manifest([(a, sa), (b, sb)])
+        self.assertEqual(rc, 0, err)
+        manifest, document = json.loads(mout.read_text()), json.loads(out.read_text())
+        by_name = {e["name"]: e for e in manifest["clusters"]}
+        self.assertEqual(by_name[a]["outcome"], "collected")
+        entry = by_name[b]
+        self.assertEqual(entry["outcome"], audit_report.ASSEMBLED_MANIFEST_UNCOLLECTED)
+        self.assertNotIn("commands", entry)
+        self.assertNotIn("candidates", entry)
+        self.assertEqual([f["object"] for f in entry["attested"]["findings"]], ["Namespace/payments"])
+        doc_b = next(c for c in document["scope"]["clusters"] if c["name"] == b)
+        self.assertIn(audit_report.ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION, doc_b["limitations"])
+        audit_report.cross_check_manifest(document, manifest)
+        self.assertTrue(any(b in gap for gap in audit_report.coverage_gaps(document)))
+        # Its finding is not corroborated by the manifest.
+        self.assertNotIn(audit_report.derive_finding_id(document["findings"][0]), audit_report._flagged_identities(manifest))
+        # Without --manifest-out the document is as before: no limitation added.
+        out2 = self.dir / "plain.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out2), "--record-file", f"{b}={sb}"])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("limitations", json.loads(out2.read_text())["scope"]["clusters"][0])
+
+    def test_a_record_collected_before_the_run_started_is_refused(self):
+        a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        fresh = self.sealed_result(a, [], "fresh")
+        record, _ = audit_report.parse_record(self.sealed_result(b, [], "old").read_text(), AUDIT)
+        record["collected_at"] = "2020-01-01T00:00:00Z"
+        old = self.dir / "old.txt"
+        old.write_text(audit_report.seal_record(record))
+        started = {audit_report.RUN_RECORD_STARTED_KEY: "2026-01-01T00:00:00Z"}
+        with mock.patch.object(audit_report, "read_run_record", return_value=started):
+            rc, out, mout, err = self.assemble_with_manifest([(a, fresh), (b, old)])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("collected before this run started", err)
+        by_name = {e["name"]: e for e in json.loads(mout.read_text())["clusters"]}
+        self.assertEqual((by_name[a]["outcome"], by_name[b]["outcome"]), ("collected", "gate-failed"))
+
+    def test_only_the_collecting_seal_writes_the_stamp(self):
+        name = "acme-prod/us-east1/prod-a"
+        rec = self.dir / "hand.json"
+        self.assertEqual(self.record(rec, "scope", scope(name))[0], 0)
+        body = json.loads(rec.read_text())
+        body.update(collected_by="record --collect", collected_at="2026-12-17T00:00:00Z")
+        rec.write_text(json.dumps(body))
+        rc, out, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(rec), "--seal"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("collection stamp", err)
+        # A stamp naming another writer is refused at assemble.
+        forged = dict(body, collected_by="me")
+        saved = self.dir / "forged.txt"
+        saved.write_text(audit_report.seal_record(forged))
+        rc, out, mout, err = self.assemble_with_manifest([(name, saved)])
+        self.assertIn("collection stamp", err)
 
     def test_the_manifest_digest_ignores_the_excerpt_and_counts_identity_and_impact(self):
         import manifest_delta
@@ -1191,9 +1264,14 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(out.count("\n"), 1)
         self.assertTrue(out.startswith(audit_report.RECORD_PREFIX))
         self.assertIn("1 cluster collected", err)
-        # The same record --from-manifest seals over the same collection.
+        # The record --from-manifest seals over the same collection, stamped.
         two = self.dir / "two.json"
-        self.assertEqual(out, self.seal_from_manifest(two, manifest)[1])
+        plain, _ = audit_report.parse_record(self.seal_from_manifest(two, manifest)[1], AUDIT)
+        stamped, reason = audit_report.parse_record(out, AUDIT)
+        self.assertEqual(reason, "")
+        self.assertEqual(stamped.pop("collected_by"), "record --collect")
+        self.assertIsNotNone(audit_report.parse_gh_timestamp(stamped.pop("collected_at")))
+        self.assertEqual(stamped, plain)
         saved = self.dir / "saved.txt"
         saved.write_text(out)
         self.assertEqual(self.assemble([("acme-prod/us-east1/prod-a", saved)])[0], 0)
