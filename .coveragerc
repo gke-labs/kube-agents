@@ -61,6 +61,20 @@ omit =
     */deploy/docker/patches/slack_code_emphasis*.py
     */examples/*
 
+[paths]
+# The shards and the job that joins their data do not share a runner. A job on
+# the self-hosted pool checks the repository out under /home/runner/_work, a
+# GitHub-hosted job under /home/runner/work, and the data holds absolute
+# paths. `coverage combine` rewrites a path under a later entry to the first
+# one, so the join finds its own checkout's source for lines a shard measured
+# on the other runner. Without it the join reads no source and reports no
+# total. A new work directory on the pool needs a new entry here.
+# tests/test_coverage_paths.py combines data from each runner.
+checkout =
+    ${COVERAGE_ROOT-.}
+    /home/runner/_work/kube-agents/kube-agents
+    /home/runner/work/kube-agents/kube-agents
+
 [report]
 # Almost nothing in this repository is a package: without this flag coverage
 # skips directories that lack an __init__.py when hunting for files the suite

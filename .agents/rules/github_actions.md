@@ -205,6 +205,11 @@ and both write the same Actions cache keys. That is accepted for the shards: the
 wheels and Go modules, which do not depend on the runner image, and a pull request's entry is
 scoped to that pull request.
 
+The two runners also check the repository out under different directories, and a job on a hosted
+runner can read what a pool job uploaded. The shards' coverage data holds absolute paths, so
+`.coveragerc` maps both directories under `[paths]`; an artifact from a new pool job that holds an
+absolute path needs the same care.
+
 A job on the pool that restores an Actions cache keeps the segment cap above, but the restore
 speeds that rule quotes were measured on GitHub-hosted runners. The flaky-check sweep still
 watches a check that runs on the pool, so a job that a lost runner fails and a re-run passes is
