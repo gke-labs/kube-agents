@@ -290,15 +290,16 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/verbatim-results.js
 # beyond collect.py's closure: each cluster child prints its cluster's record
 # (--cluster-record) and the parent votes over them (--vote-records), which
 # reads no cluster.
-# The GCE compute and networking fabric audits' collectors (#10241, #10242)
-# add logging_reads.py to that closure. Each reads one project when run with
-# --project-id and the declared scope's flags; their built-in rows, which need
-# a child credential for a project (#6667), come later.
 # The upgrade retrospective's collector (upgrade_retrospective.py, #5620) adds
 # fleet_waste.py, whose Monitoring session it shares: each cluster child
 # reviews its one cluster over the parent's slice of the state
 # (--cluster-review), and the parent runs over the state with every read
 # answered from the children's records (--merge-reviews), reading no cluster.
+# The GCE compute and networking fabric audits' collectors (#10241, #10242)
+# need collect.py's closure plus logging_reads.py, which the compute one
+# imports. Each reads one project when run with --project-id and the declared
+# scope's flags; their built-in rows, which need a child credential for a
+# project (#6667), come later.
 COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_readiness.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_shape_tables.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/known_issues.json \
