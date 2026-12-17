@@ -237,9 +237,13 @@ class EveryCredentialFetchIsIsolatedTest(unittest.TestCase):
 
     def test_install_and_upgrade_remove_the_copy_on_exit(self):
         install = (_REPO_ROOT / "install.sh").read_text()
-        for trap in re.findall(r"^\s*trap .* EXIT$", install, re.M):
+        traps = re.findall(r"^\s*trap .* EXIT$", install, re.M)
+        for trap in traps:
             with self.subTest(trap=trap):
                 self.assertIn("remove_run_kubeconfig", trap)
+        # source_provisioning_helpers and run_menu_system arm it after sourcing the
+        # helpers; Save & Apply re-arms it three times. Dropping one must fail here.
+        self.assertEqual(len(traps), 5, traps)
         self.assertNotRegex(install, r"(?m)^\s*trap - EXIT")
         for rel in ("upgrade.sh", "uninstall.sh"):
             with self.subTest(script=rel):

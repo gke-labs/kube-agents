@@ -2367,7 +2367,7 @@ main() {
   if ! declare -F isolate_kubeconfig >/dev/null; then
     print_warning "The target revision's installer cannot pin this run to its cluster; it follows the kubeconfig's current context. Do not switch contexts until it finishes."
   elif ! isolate_kubeconfig; then
-    print_error "kubectl has no context '$(gke_context_name)' after fetching the cluster's credentials; refusing to run against whichever cluster is current."
+    print_error "Could not pin this run to context '$(gke_context_name)': kubectl is missing, has no such context, or could not copy it to a private kubeconfig under ${TMPDIR:-/tmp}; refusing to run against whichever cluster is current."
     exit 1
   fi
 
