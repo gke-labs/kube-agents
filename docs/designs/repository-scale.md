@@ -857,6 +857,25 @@ state from a recorded `--list` call today, so in the same build pull request it 
 from the default and `--repo` forms as well. This is a change to text the model reads, so that
 pull request carries an eval case (section 12).
 
+**Preflight and a rate limit.** `gitops_preflight.py --repo <name>` sends one read through the
+broker to learn whether the repository answers. The read names no job, so it is priority 1: the
+broker never holds it, and only the forge can refuse it for rate limit. Such a refusal used to end
+the check at once with the `BROKER_UNAVAILABLE` line, which tells the agent to block the card for
+a person's input, though a rate limit needs a wait and no person. The script now waits 60 seconds
+and sends the same read once more, and prints the line for the second answer, whatever that answer
+is. The refusal carries no time to wait when it reaches the sandbox, so the wait is fixed: 60
+seconds is what GitHub asks for a refusal that names no time, and it is the broker's first hold
+after one. There is one more read and never a third, because each refused read lengthens the hold
+the broker puts on priorities 2 to 4. The terminal tool ends a command at 180 seconds, so the wait
+starts only when it and a second read that takes its full 60 seconds would still end within 170
+seconds of the script's start; otherwise the script answers at once as before. No printed line and
+no instruction text changes. What stays as it was: a rate limit that lasts longer than the wait,
+such as a used-up hourly quota, still prints `BROKER_UNAVAILABLE` and blocks the card for a person.
+Ending that needs a new line and new instruction text, which the model reads, and so an eval case.
+The script runs from the sandbox image, so the change arrives with that image alone and needs no
+upgrade order. An install whose operator does not yet set the terminal's limit to 180 seconds runs
+its terminal at 60 seconds, and there a wait is cut by the terminal before the line prints.
+
 ## 8. The web console
 
 - `maxGitOpsRepos` and the cap in `repositories.go` go to the CRD's limit, read from one constant.
