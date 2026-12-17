@@ -148,11 +148,13 @@ RESOLVER_AFTER_FLAG = "--after"
 RESOLVER_BEHIND_FLAG = "--behind"
 RESOLVER_TURN_FLAG = "--turn"
 RESOLVER_UNFINISHED_FLAG = "--unfinished"
+RESOLVER_LARGE_FLAG = "--large"
 WALK_FIELD = "walk"
 WALK_AFTER_FIELD = "after"
 WALK_BEHIND_FIELD = "behind"
 WALK_TURN_FIELD = "turn"
 WALK_UNFINISHED_FIELD = "unfinished"
+WALK_LARGE_FIELD = "large"
 WALK_SEEN_FIELD = "seen"
 WALK_OF_FIELD = "of"
 WALK_STOPPED_FIELD = "stopped"
@@ -185,6 +187,16 @@ STATE_UNFINISHED_MOST = 8
 STATE_BEHIND_MOST = 32
 # A quota left behind keeps two repository names (`WALK_PLACE_NAMES` in `resolver.py`).
 STATE_PLACE_NAMES = 2
+# The repositories whose one listing was truncated, which the next run lists
+# with the two filtered calls alone, each with its visits since it was kept or
+# last tested, and how many are kept (`POLL_LARGE_MOST` in `resolver.py`). The
+# resolver counts the visits and takes the one listing again, as a test, at
+# `STATE_LARGE_VISITS_MOST`, the most it reports (one less than its
+# `POLL_LARGE_TEST_EVERY`). Not part of the place: a run with no report forgets
+# them, so a resolver that does not know the flag is not handed it twice.
+STATE_LARGE = "large"
+STATE_LARGE_MOST = 64
+STATE_LARGE_VISITS_MOST = 5
 STATE_HELD_SINCE = "held_since"
 STATE_HELD_POSTED = "held_posted"
 STATE_HELD_LAST = "held_last"
@@ -679,6 +691,9 @@ def _load_issue_poll_state() -> dict:
     unfinished = _unfinished_of(record.get(STATE_UNFINISHED))
     if unfinished:
         state[STATE_UNFINISHED] = unfinished
+    large = _large_of(record.get(STATE_LARGE))
+    if large:
+        state[STATE_LARGE] = large
     unfiled = record.get(STATE_UNFILED)
     if isinstance(unfiled, int) and not isinstance(unfiled, bool) and 0 < unfiled <= POLL_UNFILED_RUNS_MOST:
         state[STATE_UNFILED] = unfiled
@@ -702,6 +717,24 @@ def _unfinished_of(record: object) -> list:
     if not isinstance(record, list):
         return []
     return [name for name in record if _saved_name(name)][:STATE_UNFINISHED_MOST]
+
+
+def _large_of(record: object) -> dict:
+    """The repositories kept as large in `record`, each with its visits since it was kept or last tested.
+
+    A bare list of names is each at no visits, and so is a count that is not
+    one the poll reports. Anything else is none.
+    """
+    if isinstance(record, list):
+        record = {name: 0 for name in record if _saved_name(name)}
+    if not isinstance(record, dict):
+        return {}
+    large: dict = {}
+    for name in sorted(key for key in record if _saved_name(key))[:STATE_LARGE_MOST]:
+        visits = record[name]
+        counted = isinstance(visits, int) and not isinstance(visits, bool) and 0 <= visits <= STATE_LARGE_VISITS_MOST
+        large[name] = visits if counted else 0
+    return large
 
 
 def _behind_of(record: object) -> dict:
@@ -767,9 +800,13 @@ def _note_issue_poll_walk(state: dict, walk: object, now: float) -> tuple[dict, 
     if not isinstance(walk, dict):
         # No report: the poll did not walk (not configured, or a fault it
         # names). Its place and a pause under way stay as they were.
-        return state, []
+        return {key: value for key, value in state.items() if key != STATE_LARGE}, []
     after = walk.get(WALK_AFTER_FIELD)
     state = dict(state)
+    state.pop(STATE_LARGE, None)
+    large = _large_of(walk.get(WALK_LARGE_FIELD))
+    if large:
+        state[STATE_LARGE] = large
     if _saved_name(after):
         state[STATE_AFTER] = after
     if WALK_BEHIND_FIELD in walk:
@@ -813,13 +850,19 @@ def _note_issue_poll_walk(state: dict, walk: object, now: float) -> tuple[dict, 
 
 
 def run_resolver_poll(
-    after: str = "", behind: dict | None = None, turn: str = "", unfinished: list | None = None
+    after: str = "",
+    behind: dict | None = None,
+    turn: str = "",
+    unfinished: list | None = None,
+    large: dict | None = None,
 ) -> dict:
     """Run ``resolver.py poll`` as a walking poll and return its JSON.
 
     ``after`` is where the last run's walk got, ``behind`` the quotas a rate
     limit left behind, ``turn`` the one of them to start with and
-    ``unfinished`` the repositories the last run left unfinished; the poll
+    ``unfinished`` the repositories the last run left unfinished and
+    ``large`` the ones whose one listing was truncated, each with its visits
+    since it was kept or last tested; the poll
     continues from them, stops at
     ``RESOLVER_RUN_LIMIT_S``, and says where it got under ``WALK_FIELD``.
 
@@ -848,6 +891,8 @@ def run_resolver_poll(
         place.append(f"{RESOLVER_TURN_FLAG}={turn}")
     if unfinished:
         place.append(f"{RESOLVER_UNFINISHED_FLAG}={json.dumps(unfinished)}")
+    if large:
+        place.append(f"{RESOLVER_LARGE_FLAG}={json.dumps(large, sort_keys=True)}")
     proc = subprocess.run(
         [sys.executable, str(script), *RESOLVER_WALK_ARGS, *place],
         capture_output=True,
@@ -860,7 +905,7 @@ def run_resolver_poll(
         and RESOLVER_UNKNOWN_ARGUMENT in (proc.stderr or "")
     ):
         sys.stderr.write(
-            "github_scan_gate: the resolver in the sandbox does not know the walking poll; "
+            "github_scan_gate: the resolver in the sandbox refused an argument of the walking poll; "
             "running its plain poll for this run\n"
         )
         try:
@@ -994,7 +1039,11 @@ def sweep_issues(dry_run: bool = False) -> SweepResult:
         )
     state = _load_issue_poll_state()
     payload = run_resolver_poll(
-        state.get(STATE_AFTER, ""), state.get(STATE_BEHIND), state.get(STATE_TURN, ""), state.get(STATE_UNFINISHED)
+        state.get(STATE_AFTER, ""),
+        state.get(STATE_BEHIND),
+        state.get(STATE_TURN, ""),
+        state.get(STATE_UNFINISHED),
+        state.get(STATE_LARGE),
     )
     state_now, held_notice = _note_issue_poll_walk(state, payload.get(WALK_FIELD), time.time())
 

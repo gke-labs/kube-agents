@@ -1200,5 +1200,54 @@ class RecordedProposalReadsTest(ProposalReadCase):
         self.assertEqual({"data": {"repository": {"pullRequest": {"number": number, "isInMergeQueue": False}}}}, queue)
 
 
+class OnePageIssueListTest(unittest.TestCase):
+    """`onePage`: one `/issues` request, and `truncated` judged on its rows, pull requests counted."""
+
+    @staticmethod
+    def row(number: int) -> dict[str, Any]:
+        return {"number": number, "title": "an issue", "state": "open", "labels": [{"name": LABEL}]}
+
+    def listed(self, rows: list) -> tuple[dict[str, Any], Answers]:
+        # A second page that must not be read, and no search answer at all.
+        api = Answers({f"repos/{REPO}/issues": Pages(rows, [self.row(9999)])})
+        return github_forge().issue_list(api, REPO, {"state": "open", "limit": MAX_PAGE_SIZE, "onePage": True}), api
+
+    def test_a_page_that_is_not_full_is_the_whole_answer_in_one_request(self):
+        rows = [hit(OTHER_PULLS_FROM + n) for n in range(40)] + [self.row(n) for n in range(1, 60)]
+        answer, api = self.listed(rows)
+        self.assertEqual(len(rows), MAX_PAGE_SIZE - 1)
+        self.assertEqual([item["number"] for item in answer["issues"]], list(range(1, 60)))
+        self.assertEqual(answer["issues"][0]["labels"], [LABEL])
+        self.assertEqual((answer["count"], answer["truncated"]), (59, False))
+        self.assertEqual(api.calls, [f"repos/{REPO}/issues"])
+
+    def test_a_full_page_is_truncated_whatever_it_holds_and_no_other_request_follows(self):
+        pulls = [hit(OTHER_PULLS_FROM + n) for n in range(MAX_PAGE_SIZE)]
+        for name, rows, issues in (
+            ("pull requests only", pulls, 0),
+            ("one issue among them", pulls[1:] + [self.row(1)], 1),
+            ("issues only", [self.row(n) for n in range(1, MAX_PAGE_SIZE + 1)], MAX_PAGE_SIZE),
+        ):
+            with self.subTest(page=name):
+                answer, api = self.listed(rows)
+                self.assertEqual((answer["count"], answer["truncated"]), (issues, True))
+                self.assertEqual(api.calls, [f"repos/{REPO}/issues"])
+
+    def test_without_the_field_a_full_page_of_pull_requests_is_read_past_as_before(self):
+        pulls = [hit(OTHER_PULLS_FROM + n) for n in range(MAX_PAGE_SIZE)]
+        api = Answers({f"repos/{REPO}/issues": Pages(pulls, [self.row(1)])})
+        answer = github_forge().issue_list(api, REPO, {"state": "open", "limit": MAX_PAGE_SIZE})
+        self.assertEqual(([item["number"] for item in answer["issues"]], answer["truncated"]), ([1], False))
+        self.assertEqual(api.calls, [f"repos/{REPO}/issues"] * 2)
+
+    def test_a_listing_with_an_exclusion_still_goes_to_the_search(self):
+        api = Answers({"search/issues": {"total_count": 1, "items": [self.row(1)]}})
+        answer = github_forge().issue_list(
+            api, REPO, {"state": "open", "limit": MAX_PAGE_SIZE, "excludeLabels": ["skip"], "onePage": True}
+        )
+        self.assertEqual([item["number"] for item in answer["issues"]], [1])
+        self.assertEqual(api.calls, ["search/issues"])
+
+
 if __name__ == "__main__":
     unittest.main()

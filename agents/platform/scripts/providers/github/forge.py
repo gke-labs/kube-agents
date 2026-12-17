@@ -93,6 +93,10 @@ DIFF_MEDIA_TYPE = "application/vnd.github.v3.diff"
 # so a repository that is nearly all proposals cannot make one call unbounded.
 MAX_ISSUE_PAGES = 10
 
+# The `issue-list` field that asks for one `/issues` request and no more:
+# `truncated` then says whether that page came back full, pull requests counted.
+ONE_PAGE_FIELD = "onePage"
+
 # GitHub's commit-status states as the broker's: `error` is not green.
 STATUS_STATES = {
     STATUS_SUCCESS: STATUS_SUCCESS,
@@ -1079,6 +1083,12 @@ class GitHubForge(Forge):
             issues, truncated = self._issue_search(
                 api, repo, params["state"], labels, excluded, query, limit
             )
+        elif payload.get(ONE_PAGE_FIELD) is True:
+            # One request. A full page may hide issues behind the pull requests
+            # in it, so it is reported truncated and the caller asks again.
+            nodes = api("GET", f"repos/{repo}/issues", params=params) or []
+            issues = [node for node in nodes if "pull_request" not in node]
+            truncated = len(nodes) >= limit
         else:
             issues, truncated, starved_by_proposals = self._issue_pages(api, repo, params, limit)
             can_search_labels = not any(
