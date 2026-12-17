@@ -8181,13 +8181,12 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		env = append(env, corev1.EnvVar{Name: a2aPeopleSeenEnvVar, Value: strconv.FormatBool(false)})
 	}
 	env = append(env, a2aWarmSessionsEnv(agent)...)
-	// The console's login token check and the read route it gates (#9208).
-	// A setting that can't be rendered renders nothing, which fails closed;
-	// the reconcile says why in a Warning event
+	// The console's login token check and the read route it gates (#9208),
+	// or the route alone for a web console on the bus with no login check, so
+	// it can ping the route (#9348). A setting that can't be rendered renders
+	// no check, which fails closed; the reconcile says why in a Warning event
 	// (reasonConsoleIdentityNotRendered).
-	if consoleEnv, _ := a2aConsoleIdentityEnv(agent); consoleEnv != nil {
-		env = append(env, consoleEnv...)
-	}
+	env = append(env, a2aConsoleRouteEnv(agent)...)
 	// The Hindsight endpoint, only on an install whose memory provider is
 	// Hindsight-backed (memoryProviderIsHindsightBacked, the chart's own test
 	// for deploying Hindsight): the gateway recalls and retains per-user
