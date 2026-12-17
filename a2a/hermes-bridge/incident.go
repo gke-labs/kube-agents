@@ -205,7 +205,7 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		return prompt
 	}
 	for _, addr := range addrs {
-		report, err := b.getIncident(ctx, addr)
+		incident, err := b.getIncident(ctx, addr)
 		if errors.Is(err, errNoIncident) {
 			continue
 		}
@@ -215,11 +215,12 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 			return prompt
 		}
 		b.cfg.Logger.Info("pushed report attached to the reply under it",
-			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID, "bytes", len(report))
-		if lib.IsIncidentApply(prompt, report) {
+			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID,
+			"bytes", len(incident.report), "source", incident.source)
+		if lib.IsIncidentApply(prompt, incident.report) {
 			b.recordIncidentApply(ctx, env, sessionID, key)
 		}
-		return incidentReply(report, prompt)
+		return incidentReply(incident.report, prompt)
 	}
 	return prompt
 }
@@ -319,8 +320,18 @@ func (b *Bridge) postIncidentApply(ctx context.Context, addr incidentAddress, se
 	return nil
 }
 
-// getIncident reads the report stored at addr, or errNoIncident.
-func (b *Bridge) getIncident(ctx context.Context, addr incidentAddress) (string, error) {
+// storedIncident is a thread's stored report as getIncident reads it: the
+// text, and the source of its row, session-kv's name for the writer
+// (lib.IncidentSourceAlert for the post of an alert route's run). A store
+// whose answer names no source reads as "".
+type storedIncident struct {
+	report string
+	source string
+}
+
+// getIncident reads the report stored at addr with the source of its row,
+// or errNoIncident.
+func (b *Bridge) getIncident(ctx context.Context, addr incidentAddress) (storedIncident, error) {
 	q := url.Values{"chat_id": {addr.chatID}, "thread_id": {addr.threadID}}
 	target := strings.TrimRight(b.cfg.RouteURL, "/") + incidentPath + "?" + q.Encode()
 	resp, cancel, err := b.storeDo(ctx, incidentTimeout, func(ctx context.Context) (*http.Request, error) {
@@ -332,27 +343,28 @@ func (b *Bridge) getIncident(ctx context.Context, addr incidentAddress) (string,
 		return req, nil
 	})
 	if err != nil {
-		return "", err
+		return storedIncident{}, err
 	}
 	defer cancel()
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return "", errNoIncident
+		return storedIncident{}, errNoIncident
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, routeErrorTailBytes))
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return storedIncident{}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var body struct {
 		Report string `json:"report"`
+		Source string `json:"source"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return "", fmt.Errorf("decoding the report: %w", err)
+		return storedIncident{}, fmt.Errorf("decoding the report: %w", err)
 	}
 	if body.Report == "" {
-		return "", errNoIncident
+		return storedIncident{}, errNoIncident
 	}
-	return body.Report, nil
+	return storedIncident{report: body.Report, source: body.Source}, nil
 }
 
 // incidentReply is incident_context._reply_text (lib.FrameReport): the

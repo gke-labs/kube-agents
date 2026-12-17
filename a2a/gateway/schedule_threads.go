@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -50,6 +51,12 @@ type ScheduleThread struct {
 	CreatedAt time.Time `json:"createdAt"`
 	// Claim is the task whose post is opening the thread.
 	Claim string `json:"claim,omitempty"`
+	// IncidentSource is the incident source the thread's reports are kept
+	// under: lib.IncidentSourceAlert for a thread the post of an alert
+	// route's run opened. Empty is a scheduled report's: a schedule's
+	// thread, and a thread recorded before the field, whose row a
+	// scheduled report's source wrote.
+	IncidentSource string `json:"incidentSource,omitempty"`
 }
 
 // reportIncidentWriter keeps a posted report against the thread it landed in
@@ -123,12 +130,18 @@ func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, ke
 		return g.threadStore(writeCtx), cancel
 	}
 
+	// A new message is kept under the run's own incident source; a reply in
+	// the recorded thread under the source of its record, so it replaces
+	// the row the thread's earlier reports wrote (threadIncidentSource).
+	source := postedIncidentSource(report)
+	kept := source
 	var post homePost
 	switch {
 	case err != nil:
 		g.log.Warn("schedule thread unavailable; posting as a new message", append(logArgs, "err", err)...)
 		post, err = route.post(ctx, "", report.Text, report.Chat)
 	case thread != nil && thread.ThreadID != "" && thread.ChatID == home:
+		kept = threadIncidentSource(thread, source)
 		post, err = route.post(ctx, thread.ThreadID, report.Text, report.Chat)
 		if err != nil && !errors.Is(err, errPostOutcomeUnknown) && ctx.Err() == nil && !(route.destination != nil && destinationCheckFailed(err)) {
 			// A destination its check stopped is not tried again here: a new
@@ -139,8 +152,9 @@ func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, ke
 			// which becomes the day's thread.
 			g.log.Warn("schedule thread refused the reply; opening a new one", append(logArgs, "thread", thread.ThreadID, "err", err)...)
 			if post, err = route.post(ctx, "", report.Text, report.Chat); err == nil {
+				kept = source
 				threads, done := afterPost()
-				g.keepDayThread(threads, key, post, rev, logArgs)
+				g.keepDayThread(threads, key, post, rev, source, logArgs)
 				done()
 			}
 		}
@@ -160,7 +174,7 @@ func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, ke
 			done()
 		default:
 			threads, done := afterPost()
-			g.keepDayThread(threads, key, post, rev, logArgs)
+			g.keepDayThread(threads, key, post, rev, source, logArgs)
 			done()
 		}
 	default:
@@ -172,7 +186,7 @@ func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, ke
 	if err != nil {
 		return post, err
 	}
-	g.keepIncident(ctx, post, report, logArgs)
+	g.keepIncidentAs(ctx, post, report, kept, logArgs)
 	return post, nil
 }
 
@@ -186,13 +200,14 @@ func threadLookupBudget(ctx context.Context) time.Duration {
 	return left / scheduleThreadShare
 }
 
-// keepDayThread writes post's thread as the day's, over revision rev.
-func (g *Gateway) keepDayThread(threads scheduledStore, key string, post homePost, rev uint64, logArgs []any) {
+// keepDayThread writes post's thread as the day's, over revision rev, with
+// the incident source its reports are kept under.
+func (g *Gateway) keepDayThread(threads scheduledStore, key string, post homePost, rev uint64, source string, logArgs []any) {
 	landed := post.ThreadID
 	if landed == "" {
 		landed = post.MessageID
 	}
-	day := ScheduleThread{Platform: post.Platform, ChatID: post.ChatID, ThreadID: landed, CreatedAt: g.scheduleClock().UTC()}
+	day := ScheduleThread{Platform: post.Platform, ChatID: post.ChatID, ThreadID: landed, CreatedAt: g.scheduleClock().UTC(), IncidentSource: source}
 	if _, err := putScheduleThread(threads, key, day, rev); err != nil {
 		g.log.Warn("schedule thread not kept; the day's next report opens another", append(logArgs, "err", err)...)
 	}
@@ -254,7 +269,32 @@ func (g *Gateway) dayThread(ctx context.Context, threads scheduledStore, key, ta
 // post is written: the bridge keeps no Teams incident, so a Teams reply has
 // the gateway's in-memory copy alone (keepHomeReport), which a restart loses.
 func (g *Gateway) keepIncident(ctx context.Context, post homePost, report ScheduledReport, logArgs []any) {
-	g.keepIncidentAs(ctx, post, report, "", logArgs)
+	g.keepIncidentAs(ctx, post, report, postedIncidentSource(report), logArgs)
+}
+
+// postedIncidentSource is the incident source of the run that posted
+// report: the alert runs' own for an alert route's run (its trigger is
+// alert-webhook/<sender>), and "" (a scheduled report's) for each other. A
+// new message is kept under it; a reply in a recorded thread under the
+// source of the thread's record (threadIncidentSource).
+func postedIncidentSource(report ScheduledReport) string {
+	if strings.HasPrefix(report.TriggerName, alertTriggerPrefix) {
+		return lib.IncidentSourceAlert
+	}
+	return ""
+}
+
+// threadIncidentSource is the source a report posted as a reply in thread is
+// kept under: source, the run's own, when the thread's record names it, and
+// "" (a scheduled report's) when it does not. A thread recorded before the
+// record named a source holds a row a scheduled report's source wrote, and
+// session-kv replaces only a row of the same source, so the reply is kept
+// as that row was and a reply under it reads the newest report.
+func threadIncidentSource(thread *ScheduleThread, source string) string {
+	if thread.IncidentSource == source {
+		return source
+	}
+	return ""
 }
 
 // keepIncidentAs is keepIncident with the row's source named; "" is a

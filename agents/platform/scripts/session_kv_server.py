@@ -199,6 +199,8 @@ CLEANUP_TTL_DAYS = int(os.getenv("SESSION_KV_CLEANUP_TTL_DAYS", "14"))
 INCIDENT_DB_TIMEOUT_SECONDS = 5.0
 # The report stored for one chat thread.
 INCIDENT_REPORT_QUERY = "SELECT report FROM incidents WHERE chat_id = ? AND thread_id = ?"
+# The same report with the source of its row, the name its writer gave.
+INCIDENT_REPORT_SOURCE_QUERY = "SELECT report, source FROM incidents WHERE chat_id = ? AND thread_id = ?"
 
 # The data volume warning. A full volume fails every kanban and session write
 # with a bare `disk I/O error` and nothing in chat says why, so this server, the
@@ -9639,10 +9641,13 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
     but only on a row the same source wrote: a row any other writer stored
     (a relayed cron report, a triage card's, any row from before the column,
     whose source is '') stays first-write-wins, and the answer says it was
-    kept. That is the A2A gateway's scheduled reports, which post into one
-    thread per schedule per UTC day and whose replies are answered with the
-    newest (a2a/hermes-bridge/report_incident.go, source ``a2a-schedule``).
-    Replace without a source is refused, so it can never reach the '' rows.
+    kept. That is the A2A gateway's posted reports, each under the source of
+    its kind (a2a/hermes-bridge/report_incident.go): a scheduled report under
+    ``a2a-schedule``, which posts into one thread per schedule per UTC day and
+    whose replies are answered with the newest; the report of an alert
+    route's run under ``a2a-alert``; a thread delivery's result under its own
+    source. Replace without a source is refused, so it can never reach the ''
+    rows.
     """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
@@ -9710,14 +9715,17 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
 
 @app.get("/v1/incidents/by-thread", dependencies=[Depends(verify_api_key)])
 def get_incident(chat_id: str, thread_id: str) -> Dict[str, str]:
+    """The report stored for a thread, with the writer's name on its row.
+
+    ``source`` is the row's source, the name its writer gave: '' for a row
+    whose writer named none (the relay's in-process write among them) and for
+    any row from before the column.
+    """
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
-        row = conn.execute(
-            "SELECT report FROM incidents WHERE chat_id = ? AND thread_id = ?",
-            (chat_id, thread_id),
-        ).fetchone()
+        row = conn.execute(INCIDENT_REPORT_SOURCE_QUERY, (chat_id, thread_id)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="no incident for thread")
-    return {"chat_id": chat_id, "thread_id": thread_id, "report": row[0]}
+    return {"chat_id": chat_id, "thread_id": thread_id, "report": row[0], "source": row[1]}
 
 
 @app.get("/v1/incidents/recent", dependencies=[Depends(verify_api_key)])

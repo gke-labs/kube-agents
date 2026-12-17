@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -30,11 +31,13 @@ type alertPost struct {
 }
 
 // alertReporter is a Slack home channel that opens a thread for each new
-// message (t1, t2, ...) and replies on the thread it is given.
+// message (t1, t2, ...) and replies on the thread it is given, but for the
+// thread refuse names, whose replies it turns down.
 type alertReporter struct {
 	mu     sync.Mutex
 	posts  []alertPost
 	opened int
+	refuse string
 }
 
 func (f *alertReporter) homeChannel() string { return "C0HOME" }
@@ -45,6 +48,9 @@ func (f *alertReporter) postHomeReport(_ context.Context, home, thread, text str
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.posts = append(f.posts, alertPost{thread, text, chat})
+	if thread != "" && thread == f.refuse {
+		return homePost{}, errors.New("slack answered thread_not_found")
+	}
 	if thread == "" {
 		f.opened++
 		thread = fmt.Sprintf("t%d", f.opened)
@@ -125,8 +131,8 @@ func TestAnAlertChatRunPostsItsResultInTheOneThreadOfItsJobKey(t *testing.T) {
 	if len(posts) != 1 || posts[0].thread != "" || posts[0].text != alertReportText || len(posts[0].chat) != 0 {
 		t.Fatalf("posts = %+v, want the text of the result once, as a new message", posts)
 	}
-	if got := scheduleThreadAt(t, r.g, alertJobKey); got == nil || got.ThreadID != "t1" || got.ChatID != "C0HOME" {
-		t.Fatalf("thread under the job key alone = %+v, want t1", got)
+	if got := scheduleThreadAt(t, r.g, alertJobKey); got == nil || got.ThreadID != "t1" || got.ChatID != "C0HOME" || got.IncidentSource != lib.IncidentSourceAlert {
+		t.Fatalf("thread under the job key alone = %+v, want t1 with the alert runs' incident source", got)
 	}
 	if got := scheduleThreadAt(t, r.g, scheduleThreadKey(alertJobKey, clock.now())); got != nil {
 		t.Fatalf("a thread is recorded under the job key and the UTC day: %+v", got)
@@ -135,12 +141,66 @@ func TestAnAlertChatRunPostsItsResultInTheOneThreadOfItsJobKey(t *testing.T) {
 	if kept := incidents.all(); len(kept) != 1 || kept[0] != want {
 		t.Fatalf("incidents = %q, want the report kept for its thread", kept)
 	}
+	if sources := incidents.keptSources(); len(sources) != 1 || sources[0] != lib.IncidentSourceAlert {
+		t.Fatalf("incident sources = %q, want the report kept under %q", sources, lib.IncidentSourceAlert)
+	}
 
 	clock.set(clock.now().Add(26 * time.Hour))
 	deliverAlert(t, r, "task-00000000000000a2", "The memory limit is raised.", lib.StateCompleted)
 	posts = home.all()
 	if len(posts) != 2 || posts[1].thread != "t1" || posts[1].text != "The memory limit is raised." {
 		t.Fatalf("posts = %+v, want the next day's post as a reply in t1", posts)
+	}
+	if sources := incidents.keptSources(); len(sources) != 2 || sources[1] != lib.IncidentSourceAlert {
+		t.Fatalf("incident sources = %q, want the reply kept under %q, the source of its thread's record", sources, lib.IncidentSourceAlert)
+	}
+}
+
+// A thread recorded before the record named an incident source holds a row
+// a scheduled report's source wrote. An alert run's post that replies in it
+// is kept as that row was, with no source named, so the store replaces the
+// row and a reply under it reads the newest report; the record is not
+// rewritten. A post that lands as a new message has no earlier row, and is
+// kept under the alert runs' source; where it becomes the key's thread, the
+// record names that source.
+func TestAnAlertPostInAThreadRecordedWithNoSourceIsKeptAsItsRowWas(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		recordedChat string // the chat of the record, whose thread is t0
+		refuse       string // the thread that refuses a reply
+		wantPosts    string // the thread of each post, in order
+		wantSource   string // the source the report is kept under
+		wantRecord   string // the record's thread and incident source, after
+	}{
+		"a reply in the recorded thread":                              {"C0HOME", "", `["t0"]`, "", "t0|"},
+		"a new message, the recorded thread being in another channel": {"C0OLD", "", `[""]`, lib.IncidentSourceAlert, "t0|"},
+		"a new message, the recorded thread refusing the reply":       {"C0HOME", "t0", `["t0" ""]`, lib.IncidentSourceAlert, "t1|" + lib.IncidentSourceAlert},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, home, clock, incidents := alertRig(t)
+			home.refuse = c.refuse
+			recorded := ScheduleThread{Platform: lib.NotifyPlatformSlack, ChatID: c.recordedChat, ThreadID: "t0", CreatedAt: clock.now()}
+			if _, err := putScheduleThread(r.g.threadStore(context.Background()), alertJobKey, recorded, 0); err != nil {
+				t.Fatal(err)
+			}
+			if rep := deliverAlert(t, r, "task-00000000000000b1", alertReportText, lib.StateCompleted); rep == nil || rep.Status != scheduledPosted {
+				t.Fatalf("record = %+v, want posted", rep)
+			}
+			var threads []string
+			for _, post := range home.all() {
+				threads = append(threads, post.thread)
+			}
+			if got := fmt.Sprintf("%q", threads); got != c.wantPosts {
+				t.Fatalf("posts went to the threads %s, want %s", got, c.wantPosts)
+			}
+			if sources := incidents.keptSources(); len(sources) != 1 || sources[0] != c.wantSource {
+				t.Fatalf("incident sources = %q, want the report kept under %q", sources, c.wantSource)
+			}
+			if got := scheduleThreadAt(t, r.g, alertJobKey); got == nil || got.ThreadID+"|"+got.IncidentSource != c.wantRecord {
+				t.Fatalf("thread record = %+v, want thread and incident source %q", got, c.wantRecord)
+			}
+		})
 	}
 }
 

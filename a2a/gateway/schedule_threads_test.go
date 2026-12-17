@@ -82,6 +82,13 @@ func (r *incidentRecorder) all() []string {
 	return append([]string(nil), r.kept...)
 }
 
+// keptSources is the source each kept report named, in the order of all.
+func (r *incidentRecorder) keptSources() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.sources...)
+}
+
 // testClock is a clock a test sets.
 type testClock struct {
 	mu sync.Mutex
@@ -617,5 +624,36 @@ func TestAPostedReportIsKeptAsAnIncidentOnlyWhereTheBridgeKeepsThem(t *testing.T
 	}
 	if got := incidents.all(); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("kept %q, want %q", got, want)
+	}
+}
+
+// TestAnAlertRunsReportIsKeptUnderTheAlertRunsSource: the report of an
+// alert route's run (its trigger is alert-webhook/<sender>) is kept under
+// the alert runs' incident source; the report of a schedule, of another
+// trigger and of a run with no trigger name keeps the source of a
+// scheduled report, which the keep writes as none.
+func TestAnAlertRunsReportIsKeptUnderTheAlertRunsSource(t *testing.T) {
+	t.Parallel()
+	r, _, _, incidents := threadRig(t)
+	post := homePost{Platform: lib.NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "1763100000.000100"}
+	cases := []struct{ trigger, source string }{
+		{alertTriggerPrefix + "pagerduty", lib.IncidentSourceAlert},
+		{lib.TriggerSourceSchedule + "/daily-audit", ""},
+		{"drift/config", ""},
+		{"not-" + alertTriggerPrefix + "pagerduty", ""},
+		{"", ""},
+	}
+	for _, c := range cases {
+		r.g.keepIncident(context.Background(), post, ScheduledReport{Text: "A report.", TriggerName: c.trigger}, nil)
+	}
+	incidents.mu.Lock()
+	defer incidents.mu.Unlock()
+	if len(incidents.sources) != len(cases) {
+		t.Fatalf("kept %d reports, want %d", len(incidents.sources), len(cases))
+	}
+	for i, c := range cases {
+		if incidents.sources[i] != c.source {
+			t.Errorf("trigger %q: kept under the source %q, want %q", c.trigger, incidents.sources[i], c.source)
+		}
 	}
 }

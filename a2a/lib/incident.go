@@ -34,9 +34,10 @@ type IncidentKeep struct {
 	ThreadID string `json:"thread_id"`
 	Report   string `json:"report"`
 	// Source names the writer on the stored row (session-kv's source,
-	// ValidIncidentSource). Empty is a scheduled report's, the only writer
-	// before the field; a bridge from before it ignores the field and
-	// stores the row as a scheduled report's.
+	// ValidKeptIncidentSource): a thread delivery's source, or
+	// IncidentSourceAlert for the post of an alert route's run. Empty is a
+	// scheduled report's, the only writer before the field; a bridge from
+	// before it ignores the field and stores the row as a scheduled report's.
 	Source string `json:"source,omitempty"`
 }
 
