@@ -583,7 +583,9 @@ func (p *pushedReports) byMessage(conversation, message string) (string, uint64,
 // otherwise. The thread's row that a typed turn read back under another key
 // of the thread is no report kept after it (latestOrStored keeps the row
 // under no message, with its own posting time, until that turn is on the
-// bus). Memory's word stands without a read of the bucket, as in
+// bus). A report kept after it under another key of the thread, which a
+// forget of that key alone has dropped, still counts through the note of the
+// newest kept report. Memory's word stands without a read of the bucket, as in
 // latestOrStored, so a card whose row write failed is not called older on
 // the word of an earlier row that names another message.
 //
@@ -661,6 +663,14 @@ func (p *pushedReports) clickedStanding(conversation, message string) reportStan
 				}
 				later = true
 			}
+		}
+		// A forget drops the reports of one key alone, so memory can hold
+		// the clicked report and no longer a later report of another key of
+		// the thread. The note of the thread's newest kept report still has
+		// the time of that report: a note later than each report in memory
+		// is a later report.
+		if !later && threaded && p.newestKept[addr.Key()].After(newestKept) {
+			later = true
 		}
 		p.mu.Unlock()
 		if later {

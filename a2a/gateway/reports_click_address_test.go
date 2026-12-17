@@ -360,6 +360,50 @@ func TestARowReadBackUnderTheOtherKeyOfTheThreadIsNoLaterReport(t *testing.T) {
 	}
 }
 
+// A forget drops the reports of one key alone. Report A is kept under one
+// key of the thread and report B, later, under the other key; then the
+// memory forgets the key of report B (the forget after a typed turn, and the
+// forget of a steer). The memory still holds report A and no later report,
+// but the note of the newest kept report has the time of report B: the card
+// of report A stands as an older one under each key, with the row of report
+// B written and with a row write that failed. Catches: a check that calls
+// the clicked report the newest when the memory holds no later report, which
+// starts the turn of the older card after a forget of the other key.
+func TestAForgetOfOneKeyAloneKeepsTheOlderCardOlder(t *testing.T) {
+	kept, clicked := dmHomeThreadKeys(t)
+	failed := errors.New("the bucket is down")
+	forgets := map[string]func(p *pushedReports, key string, seq uint64){
+		"the forget after a typed turn": func(p *pushedReports, key string, seq uint64) { p.forgetThrough(key, seq) },
+		"the forget of a steer":         func(p *pushedReports, key string, _ uint64) { p.forget(key) },
+	}
+	for name, forget := range forgets {
+		for _, failSecond := range []bool{false, true} {
+			for _, keys := range []struct{ first, second string }{{kept, clicked}, {clicked, kept}} {
+				t.Run(name+", a failed row write "+strconv.FormatBool(failSecond)+", report B under "+keys.second, func(t *testing.T) {
+					store := &fakeReports{}
+					p := &pushedReports{durable: store, now: tickClock()}
+					p.put(keys.first, "", "m-1", "report A")
+					if failSecond {
+						store.fail = failed
+					}
+					p.put(keys.second, "", "m-2", "report B")
+					store.fail = nil
+					_, seq, ok := p.latest(keys.second)
+					if !ok {
+						t.Fatal("report B is not kept")
+					}
+					forget(p, keys.second, seq)
+					for _, key := range []string{kept, clicked} {
+						if got := p.clickedStanding(key, "m-1"); got != standingOlder {
+							t.Errorf("under %s, a click on the older card stands as %d, want %d (an older one)", key, got, standingOlder)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 // A report that is kept with no message under the other key of the thread,
 // after the clicked report, is a later report: the clicked card stands as an
 // older one under each key. Catches: a check that counts no report with no
