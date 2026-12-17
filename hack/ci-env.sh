@@ -571,10 +571,26 @@ ensure_helm() {
   esac
   dir="/tmp/kube-agents-helm-${HELM_VERSION}-${arch}"
   if [ ! -x "${dir}/helm" ]; then
-    mkdir -p "$dir"
-    curl -fsSL --retry "$HELM_DOWNLOAD_RETRIES" --retry-all-errors "https://get.helm.sh/helm-${HELM_VERSION}-linux-${arch}.tar.gz" -o "${dir}/helm.tar.gz"
-    echo "${sha}  ${dir}/helm.tar.gz" | sha256sum -c - >/dev/null
-    tar -xzf "${dir}/helm.tar.gz" -C "$dir" --strip-components=1 "linux-${arch}/helm"
+    # Each step is checked here rather than left to the caller's set -e: a
+    # caller that runs this as `ensure_helm || true` (the pre-record check)
+    # turns errexit off inside it, and an unverified binary must never reach
+    # PATH or the cache. A failed step removes the directory and returns 1.
+    mkdir -p "$dir" || return 1
+    if ! curl -fsSL --retry "$HELM_DOWNLOAD_RETRIES" --retry-all-errors "https://get.helm.sh/helm-${HELM_VERSION}-linux-${arch}.tar.gz" -o "${dir}/helm.tar.gz"; then
+      echo "ERROR: could not download helm ${HELM_VERSION}." >&2
+      rm -rf "$dir"
+      return 1
+    fi
+    if ! echo "${sha}  ${dir}/helm.tar.gz" | sha256sum -c - >/dev/null; then
+      echo "ERROR: helm ${HELM_VERSION} (${arch}) failed its checksum; not using it." >&2
+      rm -rf "$dir"
+      return 1
+    fi
+    if ! tar -xzf "${dir}/helm.tar.gz" -C "$dir" --strip-components=1 "linux-${arch}/helm"; then
+      echo "ERROR: could not unpack helm ${HELM_VERSION}." >&2
+      rm -rf "$dir"
+      return 1
+    fi
     rm -f "${dir}/helm.tar.gz"
   fi
   export PATH="${dir}:${PATH}"
