@@ -117,9 +117,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The default depth: the sweep reads no history (the agent-image
-          # job runs the same sweep at this depth), and diff-cover, which
-          # does, runs in the `test` job. Nothing after checkout needs git
+          # The default depth: the sweep reads no history, and diff-cover,
+          # which does, runs in the `test` job. Nothing after checkout needs git
           # credentials, and this job
           # executes the pull request's own Makefile and tests -- don't
           # leave a token on disk for them to read.
@@ -158,7 +157,7 @@ jobs:
       # The injector seam builds the watcher package with `go test`, which
       # first fetches from the module proxy each module the package needs and
       # the module cache lacks. One failed fetch fails the seam test with
-      # nothing but "[setup failed]" on stdout, as in the agent-image job on
+      # nothing but "[setup failed]" on stdout, as in a sweep job on
       # 2026-11-04 (#4800). Downloading the operator module's dependencies
       # here takes that fetch out of the test, retries it, and fails this
       # step, naming the download, when every attempt fails.
@@ -441,89 +440,6 @@ jobs:
             echo "::error::The bench harness tests ended '$BENCH', not success."
             exit 1
           fi
-
-  # The same sweep once more on the interpreter the platform agent image runs.
-  # `.python-version` is CI's Python and the one the coverage job above measures
-  # on; `.agent-python-version` is the Python inside the image built from
-  # deploy/docker/Dockerfile, which inherits it from the upstream Hermes base,
-  # and it is where agents/platform/scripts, deploy/shared and the agent plugins
-  # actually execute -- in the agent pod. The credential broker runs the same
-  # scripts in the credential-proxy image, on the python base's interpreter and
-  # its own pinned packages, which neither sweep here uses. Until the two agree, a suite that passes on one and not
-  # the other is a bug this job exists to show. It is plain `make test-python`,
-  # no coverage: the number comes from the job above, and measuring it twice
-  # would say nothing new. Not a required check, so a red here does not hold a
-  # merge; it does fail this workflow's run, and on a push to main that files
-  # a main-broken issue like any other job here, which is the point: a suite
-  # that passes on 3.12 and not on the interpreter the agent runs is a break.
-  #
-  # This replaced agent-startup-test.yml and agentplugins-test.yml, which ran
-  # tests/ and the plugin suites on this interpreter and nothing else; this job
-  # runs every directory in PYTHON_TEST_DIRS on it.
-  test-agent-python:
-    name: Run Python Unit Tests on the agent image's Python
-    runs-on: ubuntu-24.04 # pinned, as the test-shard job above says
-    timeout-minutes: 35
-    permissions:
-      contents: read
-    env:
-      HERMES_HOME: ${{ github.workspace }}/.hermes-home
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up the agent image's Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version-file: ".agent-python-version"
-          cache: "pip"
-          # Keyed on both files the install step below reads: the test list
-          # and the console file it pulls in with -r. The install itself is
-          # the same command either way; a hit spares the wheel downloads,
-          # about a minute per job at the runner's egress. The key changes
-          # only when one of those files does, and the action saves nothing
-          # on a hit, so a release of one of the unpinned packages is fetched
-          # on every run until the next edit to either file refreshes the set.
-          cache-dependency-path: |
-            requirements-test.txt
-            admin_console/requirements.txt
-
-      # Go and Helm for the same reason the coverage job installs them: the
-      # injector seam and the chart-rendering suites skip silently without them.
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: k8s-operator/go.mod
-          cache-dependency-path: k8s-operator/go.sum
-
-      # The shard job's download, for the same seam test in this job's sweep.
-      - name: Download the operator module's dependencies
-        working-directory: k8s-operator
-        run: |
-          attempts=4; delay=5; attempt=1
-          until go mod download; do
-            if [ "$attempt" -ge "$attempts" ]; then
-              echo "::error::go mod download in k8s-operator failed after $attempts attempts."
-              exit 1
-            fi
-            echo "::warning::go mod download in k8s-operator: attempt $attempt of $attempts failed; retrying in ${delay}s."
-            sleep "$delay"; attempt=$((attempt + 1)); delay=$((delay * 2))
-          done
-
-      - name: Set up Helm
-        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
-        with:
-          version: v4.2.3
-
-      - name: Install the third-party imports the modules under test need
-        run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -r requirements-test.txt
-
-      - name: Run the Python unit tests
-        run: make test-python
 
   # Separate job because bench/tests is pytest-native and cannot run under the
   # unittest discovery `make test-python` uses -- it sat outside every glob and

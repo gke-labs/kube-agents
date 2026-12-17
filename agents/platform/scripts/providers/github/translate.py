@@ -7,13 +7,15 @@ URL, and the second forge would be a second client rather than a second class.
 
 Kept apart from `forge.py` because the two answer different questions --
 `forge.py` says which call to make, this says what came back means -- and
-because the recorded responses under `testdata/providers/github/` are tested against
-this file alone.
+because the recorded GitHub responses the contract tests replay are tested
+against this file alone.
 """
 
 from __future__ import annotations
 
 from typing import Any
+
+from ..base import ProposalStateUnread
 
 #: GitHub's review states, as the neutral ones. `PENDING` is a review its
 #: author has not submitted, which nobody else can see; it is no review yet.
@@ -23,6 +25,61 @@ REVIEW_STATES = {
     "COMMENTED": "commented",
     "DISMISSED": "dismissed",
 }
+
+# -- the strict reads of the proposal rule of an unattended write --------------
+#
+# The functions `strict_...` below serve `branch_proposals` and
+# `proposal_armed_states` of the forge. Each other function of this file reads
+# an absent or an odd field as an empty one. A strict function raises
+# `ProposalStateUnread` for it: a state that is not read refuses the write,
+# and no state has a default.
+
+#: The forge that a strict read names in its refusal: the `name` of the forge class.
+FORGE_NAME = "github"
+#: Each review state that the strict read knows, and if it is an approval. Its
+#: own list, apart from `REVIEW_STATES`: `PENDING` is a known state here, and a
+#: state that is not in this list is "not read". A dismissed approval has the
+#: state `DISMISSED`, so it is no approval.
+STRICT_REVIEW_APPROVES = {
+    "APPROVED": True,
+    "CHANGES_REQUESTED": False,
+    "COMMENTED": False,
+    "DISMISSED": False,
+    "PENDING": False,
+}
+#: The two states that GitHub gives a row of the pull request list. A merged
+#: pull request has the state `closed` there.
+STRICT_STATE_OPEN = "open"
+STRICT_STATE_CLOSED = "closed"
+#: The state that the strict read gives a merged row. It is no state of GitHub.
+STRICT_STATE_MERGED = "merged"
+#: The field with the merge time of a pull request: `null` when it is not merged.
+MERGED_AT_FIELD = "merged_at"
+#: The field with the auto-merge request of a pull request: `null` when it has none.
+AUTO_MERGE_FIELD = "auto_merge"
+#: What a strict read names in its refusal, in the words of
+#: `ProposalStateUnread`: "github cannot read <this>".
+UNREAD_BRANCH_PROPOSAL = "a proposal of a branch"
+UNREAD_BRANCH_PROPOSAL_NUMBER = "the number of a proposal of a branch"
+UNREAD_BRANCH_PROPOSAL_STATE = "the state of a proposal of a branch"
+UNREAD_BRANCH_PROPOSAL_HEAD = "the head of a proposal of a branch"
+UNREAD_BRANCH_PROPOSAL_MERGED = "the merged state of a proposal of a branch"
+UNREAD_LABELS = "the labels of a proposal"
+UNREAD_AUTO_MERGE = "the auto-merge state of a proposal"
+UNREAD_REVIEW = "a review of a proposal"
+UNREAD_REVIEW_STATE = "the state of a review of a proposal"
+UNREAD_MERGE_QUEUE = "the merge queue state of a proposal"
+#: The keys of the GraphQL answer to the merge-queue query, from the outside
+#: in, and the key that a GraphQL answer has when the forge did not run the
+#: whole request.
+GRAPHQL_DATA_KEY = "data"
+GRAPHQL_ERRORS_KEY = "errors"
+GRAPHQL_REPOSITORY_KEY = "repository"
+GRAPHQL_PULL_REQUEST_KEY = "pullRequest"
+GRAPHQL_NUMBER_KEY = "number"
+#: The field that says if a pull request is in the merge queue: `Boolean!` in
+#: GitHub's GraphQL schema, a boolean that is never `null`.
+IN_MERGE_QUEUE_FIELD = "isInMergeQueue"
 
 
 def _text(value: Any) -> str:
@@ -279,3 +336,127 @@ def label(node: dict[str, Any]) -> dict[str, Any]:
         "color": node.get("color") or "",
         "description": node.get("description") or "",
     }
+
+
+def strict_branch_proposal(node: Any, branch: str, repo: str) -> dict[str, Any]:
+    """A row of the pull request list of `branch`, as `number` and `state`.
+
+    The state is `open`, `closed` or `merged`. GitHub lists a merged pull
+    request as closed, and the merge time tells the two apart.
+
+    It raises for a row that is not in the expected form. The number is an
+    integer above 0. The state of GitHub is `open` or `closed`. The head must
+    name `branch` in `repo`: the list was asked with the owner and the branch
+    as a filter, so a row with another head is an answer to another question,
+    and it is not dropped. The merge time must be present, as `null` or as a
+    text that is not empty: an absent one says nothing. An open row with a
+    merge time raises too.
+    """
+    if not isinstance(node, dict):
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_BRANCH_PROPOSAL)
+    number = node.get("number")
+    # A boolean is an `int` to Python, and no pull request has a number below 1.
+    if not isinstance(number, int) or isinstance(number, bool) or number < 1:
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_BRANCH_PROPOSAL_NUMBER)
+    state = node.get("state")
+    if not isinstance(state, str) or state not in (STRICT_STATE_OPEN, STRICT_STATE_CLOSED):
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_BRANCH_PROPOSAL_STATE)
+    head = node.get("head")
+    head_repo = head.get("repo") if isinstance(head, dict) else None
+    head_repo_name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
+    # GitHub compares a branch name with its letter case and a repository name
+    # without it.
+    if (
+        not isinstance(head_repo_name, str)
+        or head.get("ref") != branch
+        or head_repo_name.casefold() != repo.casefold()
+    ):
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_BRANCH_PROPOSAL_HEAD)
+    if MERGED_AT_FIELD not in node:
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_BRANCH_PROPOSAL_MERGED)
+    merged_at = node[MERGED_AT_FIELD]
+    if merged_at is None:
+        return {"number": number, "state": state}
+    # An empty text is no merge time.
+    if not isinstance(merged_at, str) or not merged_at or state == STRICT_STATE_OPEN:
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_BRANCH_PROPOSAL_MERGED)
+    return {"number": number, "state": STRICT_STATE_MERGED}
+
+
+def strict_label_names(node: dict[str, Any]) -> list[str]:
+    """The names of the labels of a pull request.
+
+    It raises when the labels are absent or no list, and when an item is no
+    object with a name that is a text. An empty list says that the pull
+    request has no label.
+    """
+    labels = node.get("labels")
+    if not isinstance(labels, list):
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_LABELS)
+    names = []
+    for item in labels:
+        name = item.get("name") if isinstance(item, dict) else None
+        if not isinstance(name, str):
+            raise ProposalStateUnread(FORGE_NAME, UNREAD_LABELS)
+        names.append(name)
+    return names
+
+
+def strict_auto_merge(node: dict[str, Any]) -> bool:
+    """Whether GitHub's own auto-merge is requested for a pull request.
+
+    GitHub sends `null` for a pull request with no request, and an object for
+    one with a request. An absent key and `null` are two answers: it raises
+    for an absent key, and for a value that is neither `null` nor an object.
+    """
+    if AUTO_MERGE_FIELD not in node:
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_AUTO_MERGE)
+    request = node[AUTO_MERGE_FIELD]
+    if request is None:
+        return False
+    if not isinstance(request, dict):
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_AUTO_MERGE)
+    return True
+
+
+def strict_review_approves(node: Any) -> bool:
+    """Whether a review of a pull request is an approval.
+
+    It raises for a review that is no object and for a state that is not in
+    `STRICT_REVIEW_APPROVES`. A review with an unknown state is not dropped, as
+    `review` drops it: it can be an approval under a name that this list does
+    not know.
+    """
+    if not isinstance(node, dict):
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_REVIEW)
+    state = node.get("state")
+    if not isinstance(state, str) or state not in STRICT_REVIEW_APPROVES:
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_REVIEW_STATE)
+    return STRICT_REVIEW_APPROVES[state]
+
+
+def strict_merge_queue(answer: Any, number: int) -> bool:
+    """Whether pull request `number` is in the merge queue, from the GraphQL answer.
+
+    The answer is the whole body that GitHub returns: `data`, then `repository`,
+    then `pullRequest`, with the number that was asked and the field
+    `isInMergeQueue`. It raises for each other form: a body or a level that is
+    no object, a key `errors` (GitHub did not run the whole request), a pull
+    request that is `null`, another number, and a field that is absent or is
+    no boolean. A boolean is an `int` to Python, so the number and the field
+    are compared by their exact type.
+    """
+    if not isinstance(answer, dict) or GRAPHQL_ERRORS_KEY in answer:
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_MERGE_QUEUE)
+    node = answer.get(GRAPHQL_DATA_KEY)
+    for key in (GRAPHQL_REPOSITORY_KEY, GRAPHQL_PULL_REQUEST_KEY):
+        node = node.get(key) if isinstance(node, dict) else None
+    if not isinstance(node, dict):
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_MERGE_QUEUE)
+    found = node.get(GRAPHQL_NUMBER_KEY)
+    if type(found) is not int or found != number:
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_MERGE_QUEUE)
+    queued = node.get(IN_MERGE_QUEUE_FIELD)
+    if type(queued) is not bool:
+        raise ProposalStateUnread(FORGE_NAME, UNREAD_MERGE_QUEUE)
+    return queued

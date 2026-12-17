@@ -228,7 +228,12 @@ class EnabledTest(unittest.TestCase):
         for side in ("requests", "limits"):
             self.assertEqual(self.container["resources"][side]["ephemeral-storage"], "2304Mi")
         self.assertEqual((self.env["REPLAY_STORE_DIR"], self.env["REPLAY_LOG_DIR"]), ("/data/store", "/data/logs"))
-        self.assertEqual(self.container["volumeMounts"], [{"name": "data", "mountPath": "/data"}])
+        # /data is the one writable mount; the other is the litellm-config
+        # ConfigMap the key is read from (tests/test_litellm_replay_key.py).
+        self.assertEqual(self.container["volumeMounts"], [
+            {"name": "data", "mountPath": "/data"},
+            {"name": "litellm-config", "mountPath": "/etc/replay-proxy/litellm-config", "readOnly": True},
+        ])
 
     def test_a_pod_being_replaced_outlives_one_segment_and_one_collector_pass(self):
         segment = int(self.env["REPLAY_LOG_SEGMENT_SECONDS"])

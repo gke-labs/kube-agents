@@ -79,7 +79,7 @@ from `k8s-operator/`:
 ```bash
 make deploy IMG=<registry>/k8s-operator:$(git rev-parse HEAD)   # operator; refuses a floating tag; also applies config/profiles
 make deploy-litellm             # inference gateway
-make deploy-github              # Minty
+make deploy-github VERSION=<release tag>   # Minty; refuses a floating tag
 make deploy-inference-replay    # replay proxy
 make deploy-hindsight           # memory store
 ```

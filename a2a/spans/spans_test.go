@@ -2,12 +2,17 @@ package spans
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
 func TestExportIsOffWithoutAnEndpointOrWhenDisabled(t *testing.T) {
@@ -101,9 +106,15 @@ func TestTaskAttributesAreTheAllowedKeysAlone(t *testing.T) {
 
 func TestTaskKeysUseTheBrokersNamesAndLeaveEmptyOnesOff(t *testing.T) {
 	// One name per task key, the same in each signal.
+	// The names, and the same names as lib's log keys, which the log lines
+	// use and the broker's record is to use.
 	if AttrTask != "task" || AttrJTI != "jti" || AttrProfile != "profile" || AttrTier != "tier" ||
 		AttrTrigger != "trigger" || AttrTriggerOrigin != "triggerOrigin" {
 		t.Fatal("a task key's name is not the broker's")
+	}
+	if AttrTask != lib.LogKeyTask || AttrJTI != lib.LogKeyJTI || AttrProfile != lib.LogKeyProfile || AttrTier != lib.LogKeyTier ||
+		AttrTrigger != lib.LogKeyTrigger || AttrTriggerOrigin != lib.LogKeyTriggerOrigin {
+		t.Fatal("a task key's name is not the log lines' and the broker's")
 	}
 	keys := TaskKeys("task-1", "", "", "")
 	if len(keys) != 1 || string(keys[0].Key) != AttrTask || keys[0].Value.Emit() != "task-1" {
@@ -111,5 +122,25 @@ func TestTaskKeysUseTheBrokersNamesAndLeaveEmptyOnesOff(t *testing.T) {
 	}
 	if keys := TaskKeys("", "", "", ""); len(keys) != 0 {
 		t.Errorf("TaskKeys with nothing = %v, want none", keys)
+	}
+}
+
+// Flush bounds the last export by flushTimeout from a context of its own,
+// since the binary's context is already done at shutdown.
+func TestFlushGivesTheShutdownItsOwnBoundedContext(t *testing.T) {
+	var deadline time.Time
+	var bounded bool
+	start := time.Now()
+	Flush(func(ctx context.Context) error {
+		deadline, bounded = ctx.Deadline()
+		return ctx.Err()
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	end := time.Now()
+	if !bounded {
+		t.Fatal("the shutdown's context has no deadline")
+	}
+	// The deadline is flushTimeout from a moment inside [start, end].
+	if got := deadline.Sub(start); got < flushTimeout || got > flushTimeout+end.Sub(start) {
+		t.Errorf("the shutdown's deadline is %s after the call began, want flushTimeout (%s)", got, flushTimeout)
 	}
 }

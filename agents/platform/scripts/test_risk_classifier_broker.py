@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import contextlib
 import json
 import os
 import subprocess
@@ -107,6 +108,8 @@ class _FakeForge:
         self.statuses: dict[tuple[str, str], tuple[str, str]] = {}
         self.status_calls: list[dict[str, Any]] = []
         self.fail_status_contexts: set[str] = set()
+        self.status_reads: list[tuple[str, str]] = []
+        self.fail_status_reads = False
         self.on_label_add: Any = None
 
     def clone_url(self, repo: str) -> str:
@@ -219,6 +222,16 @@ class _FakeForge:
         self.statuses[(rev, ctx)] = (state, desc)
         self.status_calls.append({"revision": rev, "state": state, "context": ctx, "description": desc})
         return {"status": {"revision": rev, "state": state, "context": ctx, "description": desc}}
+
+    def commit_status_get(self, api: Any, repo: str, payload: dict[str, Any]) -> dict[str, Any]:
+        rev, ctx = str(payload["revision"]), str(payload["context"])
+        self.status_reads.append((rev, ctx))
+        if self.fail_status_reads:
+            raise RuntimeError(f"simulated status read failure on {ctx}")
+        found = self.statuses.get((rev, ctx))
+        if found is None:
+            return {"status": None}
+        return {"status": {"revision": rev, "state": found[0], "context": ctx, "description": found[1]}}
 
 
 _HERMETIC_GIT_ENV = {
@@ -1502,6 +1515,638 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
                     self._risk_label(broker, 111)
                 self.assertEqual(removed, self.forge.label_removes)
 
+    # -- read-first revocation of the green auto-merge status -----------------
+
+    FORGE_MODES = (
+        # name, labels, text_sets_labels
+        ("text-labels", True, True),
+        ("no-labels", False, False),
+        ("broker-labels", True, False),
+    )
+
+    def _revocation_proposal(self, number: int, branch: str) -> tuple[str, str]:
+        sha = self._push_branch(branch, {"clusters/dev-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 4")})
+        self.forge.proposals[number] = {
+            "number": number,
+            "state": "open",
+            "author": "kube-agents-bot",
+            "source": branch,
+            "sourceRepo": "acme/infra",
+            "sourceRevision": sha,
+            "target": "main",
+            "labels": [],
+        }
+        return (sha, vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT)
+
+    def _restore_forge(self) -> None:
+        self.forge.labels = True
+        _FakeForge.text_sets_labels = False
+        self.forge.fail_status_reads = False
+        self.forge.fail_status_contexts.clear()
+
+    def _set_forge_mode(self, has_labels: bool, text_sets: bool) -> None:
+        self.forge.labels = has_labels
+        # The broker reads the label answer of the class of the forge;
+        # `_restore_forge`, which every caller registers, sets it back.
+        _FakeForge.text_sets_labels = text_sets
+
+    def _automerge_posts(self) -> list[str]:
+        return [c["state"] for c in self.forge.status_calls if c["context"] == vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT]
+
+    def _refusals(self, judge: Any) -> tuple[tuple[str, Any, str], ...]:
+        """Three ways the install stops granting: `judge(dial)` runs one judgement under each."""
+        env_no_ceiling = {k: v for k, v in os.environ.items() if k != "KUBEAGENTS_AUTOMERGE_MAX_RISK"}
+        deny_dev = AUTOMATION_LOW_TEST_MEDIUM_DEV.replace("environments: [prod]", "environments: [dev, prod]")
+
+        def by_dial() -> dict[str, Any]:
+            return judge(False)
+
+        def by_unset_ceiling() -> dict[str, Any]:
+            with mock.patch.dict(os.environ, env_no_ceiling, clear=True):
+                return judge(True)
+
+        def by_rules_deny() -> dict[str, Any]:
+            self._push_branch("main", {".kube-agents/automation.yaml": deny_dev}, base="main")
+            try:
+                return judge(True)
+            finally:
+                self._push_branch("main", {".kube-agents/automation.yaml": AUTOMATION_LOW_TEST_MEDIUM_DEV}, base="main")
+
+        return (
+            ("dial", by_dial, vcs_broker.DIAL_BELOW_AUTOMERGE_REASON),
+            ("max-risk-unset", by_unset_ceiling, "KUBEAGENTS_AUTOMERGE_MAX_RISK"),
+            ("rules-deny", by_rules_deny, "does not allow this change"),
+        )
+
+    def _grant_green(self, number: int, am_key: tuple[str, str]) -> None:
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+            self.assertTrue(self._risk_label(self._make_broker(switch="on"), number)["automerge_status_posted"])
+        self.assertEqual(self.forge.statuses[am_key][0], "success")
+
+    def _strip_automerge_label(self, number: int) -> None:
+        """The label an earlier judgement (the audit's) already took off."""
+        self.forge.proposals[number]["labels"] = [
+            lbl for lbl in self.forge.proposals[number]["labels"] if lbl != automerge_eligibility.AUTOMERGE_LABEL
+        ]
+
+    def test_risk_label_refusal_takes_back_a_green_status_it_reads_on_the_head(self) -> None:
+        """Dial, rules or an unset ceiling: the green status goes pending with no label to say it is there."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(111, "platform-agent/read-first-revoke")
+
+        def judge(dial: bool) -> dict[str, Any]:
+            with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=dial):
+                return self._risk_label(self._make_broker(switch="on"), 111)
+
+        for mode_name, has_labels, text_sets in self.FORGE_MODES:
+            self._set_forge_mode(has_labels, text_sets)
+            for refusal_name, refuse, reason_part in self._refusals(judge):
+                with self.subTest(mode=mode_name, refusal=refusal_name):
+                    self._grant_green(111, am_key)
+                    self._strip_automerge_label(111)
+                    res = refuse()
+                    self.assertFalse(res["labelled"])
+                    self.assertFalse(res["automerge_status_posted"])
+                    am_state, am_desc = self.forge.statuses[am_key]
+                    self.assertEqual(am_state, "pending")
+                    self.assertTrue(am_desc.startswith("held: "), am_desc)
+                    self.assertIn(reason_part, am_desc)
+                    self.assertLessEqual(len(am_desc), vcs_broker._MAX_STATUS_DESC_LEN)
+                    self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[111]["labels"])
+                    # The next judgement reads `pending` and posts nothing more.
+                    before = len(self._automerge_posts())
+                    refuse()
+                    self.assertEqual(len(self._automerge_posts()), before)
+
+    def test_risk_label_switch_left_on_takes_back_a_green_status(self) -> None:
+        """`practice` and `off` grant no green status, so one an earlier `on` left is taken back."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(114, "platform-agent/read-first-switch")
+        for mode_name, has_labels, text_sets in self.FORGE_MODES:
+            self._set_forge_mode(has_labels, text_sets)
+            for switch in ("practice", "off"):
+                with self.subTest(mode=mode_name, switch=switch):
+                    self._grant_green(114, am_key)
+                    self._strip_automerge_label(114)
+                    with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+                        res = self._risk_label(self._make_broker(switch=switch), 114)
+                    self.assertFalse(res["automerge_status_posted"])
+                    am_state, am_desc = self.forge.statuses[am_key]
+                    self.assertEqual(am_state, "pending")
+                    self.assertIn(f"KUBEAGENTS_AUTOMERGE is {switch}", am_desc)
+
+    def test_risk_label_refusal_posts_nothing_on_a_head_that_is_not_green(self) -> None:
+        """Never green, or already pending: no `pending` is posted, on any forge under any switch."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(112, "platform-agent/read-first-never-green")
+        held = ("pending", "held: earlier")
+        for mode_name, has_labels, text_sets in self.FORGE_MODES:
+            for switch in ("on", "practice", "off"):
+                for standing in (None, held):
+                    with self.subTest(mode=mode_name, switch=switch, standing=standing):
+                        self._set_forge_mode(has_labels, text_sets)
+                        self.forge.statuses.clear()
+                        self.forge.status_calls.clear()
+                        self.forge.status_reads.clear()
+                        self.forge.proposals[112]["labels"] = []
+                        if standing is not None:
+                            self.forge.statuses[am_key] = standing
+                        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=False):
+                            res = self._risk_label(self._make_broker(switch=switch), 112)
+                        self.assertFalse(res["automerge_status_posted"])
+                        self.assertEqual(self._automerge_posts(), [])
+                        self.assertEqual(self.forge.statuses.get(am_key), standing)
+                        self.assertIn(am_key, self.forge.status_reads)
+
+    def test_risk_label_status_read_or_post_failure_does_not_raise(self) -> None:
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(113, "platform-agent/read-first-fails")
+        for mode_name, has_labels, text_sets in self.FORGE_MODES:
+            self._set_forge_mode(has_labels, text_sets)
+            for failure in ("read", "post"):
+                with self.subTest(mode=mode_name, failure=failure):
+                    self._grant_green(113, am_key)
+                    self._strip_automerge_label(113)
+                    self.forge.status_calls.clear()
+                    if failure == "read":
+                        self.forge.fail_status_reads = True
+                    else:
+                        self.forge.fail_status_contexts.add(vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT)
+                    try:
+                        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=False):
+                            res = self._risk_label(self._make_broker(switch="on"), 113)
+                    finally:
+                        self.forge.fail_status_reads = False
+                        self.forge.fail_status_contexts.clear()
+                    self.assertFalse(res["labelled"])
+                    self.assertFalse(res["automerge_status_posted"])
+                    # Unread, nothing is posted; unposted, the old status stands.
+                    self.assertEqual(self._automerge_posts(), [])
+                    self.assertEqual(self.forge.statuses[am_key][0], "success")
+
+    def test_risk_label_carried_label_is_revoked_without_a_status_read(self) -> None:
+        """The label-carried path is as it was: label off, `pending` on, even when the status cannot be read."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(115, "platform-agent/read-first-label-carried")
+        self._grant_green(115, am_key)
+        self.assertIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[115]["labels"])
+        self.forge.fail_status_reads = True
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=False):
+            res = self._risk_label(self._make_broker(switch="on"), 115)
+        self.assertFalse(res["labelled"])
+        self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[115]["labels"])
+        self.assertEqual(
+            self.forge.statuses[am_key],
+            ("pending", f"held: {vcs_broker.DIAL_BELOW_AUTOMERGE_REASON}"[: vcs_broker._MAX_STATUS_DESC_LEN]),
+        )
+
+    def _practice(self, number: int, *, switch: str = "on", dial: bool = True) -> dict[str, Any]:
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=dial):
+            return self._make_broker(switch=switch).proposal_practice_label({"repository": "acme/infra", "number": number})
+
+    def test_practice_label_refusal_takes_back_a_green_status_on_a_label_forge(self) -> None:
+        """The audit's judgement runs first: it takes the label off and the green status with it."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(116, "platform-agent/read-first-practice")
+
+        def judge(dial: bool) -> dict[str, Any]:
+            return self._practice(116, dial=dial)
+
+        def risk_judge(dial: bool) -> dict[str, Any]:
+            with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=dial):
+                return self._risk_label(self._make_broker(switch="on"), 116)
+
+        for (refusal_name, refuse, reason_part), (_, refuse_risk, _) in zip(self._refusals(judge), self._refusals(risk_judge)):
+            with self.subTest(refusal=refusal_name):
+                self._grant_green(116, am_key)
+                self.assertIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[116]["labels"])
+                # While everything still grants, the audit leaves label and status alone.
+                self.assertTrue(self._practice(116)["labelled"])
+                self.assertEqual(self.forge.statuses[am_key][0], "success")
+                res = refuse()
+                self.assertFalse(res["labelled"])
+                self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[116]["labels"])
+                am_state, am_desc = self.forge.statuses[am_key]
+                self.assertEqual(am_state, "pending")
+                self.assertTrue(am_desc.startswith(vcs_broker.DM_STATUS_HELD_PREFIX), am_desc)
+                self.assertIn(reason_part, am_desc)
+                self.assertLessEqual(len(am_desc), vcs_broker._MAX_STATUS_DESC_LEN)
+                # The later `proposal-risk-label` judgement finds it pending and adds nothing.
+                before = len(self._automerge_posts())
+                self.assertFalse(refuse_risk()["labelled"])
+                self.assertEqual(len(self._automerge_posts()), before)
+                self.assertEqual(self.forge.statuses[am_key][0], "pending")
+
+    def test_practice_label_takes_back_a_green_status_on_a_status_only_forge_for_install_wide_holds(self) -> None:
+        """No label is the broker's there and the rules are not judged: only what holds every proposal revokes."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(117, "platform-agent/read-first-practice-status-only")
+        env_no_ceiling = {k: v for k, v in os.environ.items() if k != "KUBEAGENTS_AUTOMERGE_MAX_RISK"}
+        for mode_name, has_labels, text_sets in self.FORGE_MODES[:2]:
+            self._set_forge_mode(has_labels, text_sets)
+            with self.subTest(mode=mode_name, hold="none"):
+                self._grant_green(117, am_key)
+                self.assertFalse(self._practice(117)["labelled"])
+                self.assertEqual(self.forge.statuses[am_key][0], "success")
+            for hold, switch, dial, env, reason_part in (
+                ("dial", "on", False, None, vcs_broker.DIAL_BELOW_AUTOMERGE_REASON),
+                ("max-risk-unset", "on", True, env_no_ceiling, "KUBEAGENTS_AUTOMERGE_MAX_RISK"),
+                ("draft", "on", True, {**os.environ, vcs_broker.PROPOSAL_DRAFT_ENV: "on"}, vcs_broker.DRAFT_MODE_AUTOMERGE_REASON[:60]),
+                ("switch-practice", "practice", True, None, "KUBEAGENTS_AUTOMERGE is practice"),
+                ("switch-off", "off", True, None, "KUBEAGENTS_AUTOMERGE is off"),
+            ):
+                with self.subTest(mode=mode_name, hold=hold):
+                    self._grant_green(117, am_key)
+                    with mock.patch.dict(os.environ, env if env is not None else dict(os.environ), clear=True):
+                        res = self._practice(117, switch=switch, dial=dial)
+                    self.assertFalse(res["labelled"])
+                    am_state, am_desc = self.forge.statuses[am_key]
+                    self.assertEqual(am_state, "pending")
+                    self.assertTrue(am_desc.startswith(vcs_broker.DM_STATUS_HELD_PREFIX), am_desc)
+                    self.assertIn(reason_part, am_desc)
+                    self.assertEqual(self.forge.label_adds, [])
+
+    def test_practice_label_switch_left_on_takes_back_a_green_status_on_a_label_forge(self) -> None:
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(118, "platform-agent/read-first-practice-switch")
+        for switch in ("practice", "off"):
+            with self.subTest(switch=switch):
+                self._grant_green(118, am_key)
+                self._practice(118, switch=switch)
+                self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[118]["labels"])
+                am_state, am_desc = self.forge.statuses[am_key]
+                self.assertEqual(am_state, "pending")
+                self.assertIn(f"KUBEAGENTS_AUTOMERGE is {switch}", am_desc)
+
+    def test_practice_label_refusal_posts_nothing_on_a_head_that_is_not_green(self) -> None:
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(119, "platform-agent/read-first-practice-never-green")
+        held = ("pending", "held: earlier")
+        for mode_name, has_labels, text_sets in self.FORGE_MODES:
+            for switch in ("on", "practice", "off"):
+                for standing in (None, held):
+                    with self.subTest(mode=mode_name, switch=switch, standing=standing):
+                        self._set_forge_mode(has_labels, text_sets)
+                        self.forge.statuses.clear()
+                        self.forge.status_calls.clear()
+                        self.forge.status_reads.clear()
+                        self.forge.proposals[119]["labels"] = []
+                        if standing is not None:
+                            self.forge.statuses[am_key] = standing
+                        res = self._practice(119, switch=switch, dial=False)
+                        self.assertFalse(res["label"] == automerge_eligibility.AUTOMERGE_LABEL)
+                        self.assertEqual(self._automerge_posts(), [])
+                        self.assertEqual(self.forge.statuses.get(am_key), standing)
+                        self.assertIn(am_key, self.forge.status_reads)
+
+    def test_practice_label_status_read_or_post_failure_does_not_raise(self) -> None:
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(120, "platform-agent/read-first-practice-fails")
+        for mode_name, has_labels, text_sets in self.FORGE_MODES:
+            self._set_forge_mode(has_labels, text_sets)
+            for failure in ("read", "post"):
+                with self.subTest(mode=mode_name, failure=failure):
+                    self._grant_green(120, am_key)
+                    self.forge.status_calls.clear()
+                    if failure == "read":
+                        self.forge.fail_status_reads = True
+                    else:
+                        self.forge.fail_status_contexts.add(vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT)
+                    try:
+                        res = self._practice(120, dial=False)
+                    finally:
+                        self.forge.fail_status_reads = False
+                        self.forge.fail_status_contexts.clear()
+                    self.assertFalse(res["labelled"])
+                    # A carried label is taken off, so its status goes without the read.
+                    carried_label = has_labels and not text_sets and failure == "read"
+                    self.assertEqual(self._automerge_posts(), ["pending"] if carried_label else [])
+                    self.assertEqual(self.forge.statuses[am_key][0], "pending" if carried_label else "success")
+
+    def test_practice_label_takes_back_a_carried_label_and_its_status_when_the_status_read_fails(self) -> None:
+        """The label comes off first, so the green status must not wait on a read that fails."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(124, "platform-agent/carried-label-read-fails")
+        self._grant_green(124, am_key)
+        self.assertIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[124]["labels"])
+        self.forge.status_calls.clear()
+        self.forge.status_reads.clear()
+        self.forge.fail_status_reads = True
+        try:
+            res = self._practice(124, dial=False)
+        finally:
+            self.forge.fail_status_reads = False
+        self.assertFalse(res["labelled"])
+        self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[124]["labels"])
+        self.assertEqual(self._automerge_posts(), ["pending"])
+        am_state, am_desc = self.forge.statuses[am_key]
+        self.assertEqual(am_state, "pending")
+        self.assertIn(vcs_broker.DIAL_BELOW_AUTOMERGE_REASON, am_desc)
+        # The carried label stands in for the read.
+        self.assertNotIn(am_key, self.forge.status_reads)
+
+    def test_practice_label_reads_the_status_of_a_recipe_fix_that_carries_the_label(self) -> None:
+        """A recipe's fix carries the label and no status: a failed read leaves it with no first `pending`."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(125, "platform-agent/carried-label-recipe-fix")
+        self.forge.proposals[125]["labels"] = [automerge_eligibility.AUTOMERGE_LABEL]
+        self.forge.statuses.pop(am_key, None)
+        self.forge.status_calls.clear()
+        self.forge.fail_status_reads = True
+        try:
+            with mock.patch.object(vcs_broker.VcsBroker, "_is_recognized_recipe_proposal", return_value=True):
+                res = self._practice(125, dial=False)
+        finally:
+            self.forge.fail_status_reads = False
+        self.assertFalse(res["labelled"])
+        self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[125]["labels"])
+        self.assertEqual(self._automerge_posts(), [])
+        self.assertNotIn(am_key, self.forge.statuses)
+
+    def test_practice_label_reads_the_status_where_a_comment_can_set_the_label(self) -> None:
+        """Where text sets labels a carried label is anyone's: the read still decides, and a head never green gets no `pending`."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(126, "platform-agent/carried-label-text-forge")
+        self._set_forge_mode(True, True)
+        for read_fails in (True, False):
+            with self.subTest(read_fails=read_fails):
+                self.forge.proposals[126]["labels"] = [automerge_eligibility.AUTOMERGE_LABEL]
+                self.forge.statuses.pop(am_key, None)
+                self.forge.status_calls.clear()
+                self.forge.status_reads.clear()
+                self.forge.fail_status_reads = read_fails
+                try:
+                    res = self._practice(126, dial=False)
+                finally:
+                    self.forge.fail_status_reads = False
+                self.assertFalse(res["labelled"])
+                self.assertIn(am_key, self.forge.status_reads)
+                self.assertEqual(self._automerge_posts(), [])
+                self.assertNotIn(am_key, self.forge.statuses)
+
+    def test_risk_label_provenance_refusal_takes_back_a_green_status(self) -> None:
+        """Retargeted off the base branch with the same head: refused before the rules, and the green status goes."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(121, "platform-agent/read-first-retargeted")
+        self.addCleanup(self.forge.proposals[121].update, {"target": "main", "state": "open"})
+        for mode_name, has_labels, text_sets in self.FORGE_MODES:
+            self._set_forge_mode(has_labels, text_sets)
+            with self.subTest(mode=mode_name, refusal="retargeted"):
+                self._grant_green(121, am_key)
+                self._strip_automerge_label(121)
+                self.forge.proposals[121]["target"] = "release"
+                with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+                    res = self._risk_label(self._make_broker(switch="on"), 121)
+                self.forge.proposals[121]["target"] = "main"
+                self.assertFalse(res["labelled"])
+                self.assertFalse(res["automerge_status_posted"])
+                am_state, am_desc = self.forge.statuses[am_key]
+                self.assertEqual(am_state, "pending")
+                self.assertTrue(am_desc.startswith(vcs_broker.DM_STATUS_HELD_PREFIX), am_desc)
+                self.assertIn("does not target the repository's base branch", am_desc)
+            with self.subTest(mode=mode_name, refusal="base-unread"):
+                # The base branch could not be read: that is no retarget, and nothing is taken back.
+                self._grant_green(121, am_key)
+                self._strip_automerge_label(121)
+                self.forge.status_calls.clear()
+                broker = self._make_broker(switch="on")
+                unread = vcs_broker.WorkspaceError("base lookup failed", status=502, code="FORGE_CALL_FAILED")
+                with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True), \
+                        mock.patch.object(broker, "_practice_base", side_effect=unread):
+                    res = self._risk_label(broker, 121)
+                self.assertFalse(res["automerge_status_posted"])
+                self.assertEqual(self._automerge_posts(), [])
+                self.assertEqual(self.forge.statuses[am_key][0], "success")
+            with self.subTest(mode=mode_name, refusal="not-open"):
+                # A proposal that is no longer open is refused too, and its head gets no `pending`.
+                self._grant_green(121, am_key)
+                self._strip_automerge_label(121)
+                self.forge.status_calls.clear()
+                self.forge.proposals[121]["state"] = "merged"
+                with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+                    res = self._risk_label(self._make_broker(switch="on"), 121)
+                self.forge.proposals[121]["state"] = "open"
+                self.assertFalse(res["automerge_status_posted"])
+                self.assertEqual(self._automerge_posts(), [])
+                self.assertEqual(self.forge.statuses[am_key][0], "success")
+
+    def test_risk_label_base_refusal_takes_back_a_carried_label_and_its_status_when_the_status_read_fails(self) -> None:
+        """Refused for its base branch, the carried label comes off: its status must not wait on a read that fails."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(128, "platform-agent/carried-label-retargeted")
+        self.addCleanup(self.forge.proposals[128].update, {"target": "main"})
+        unread = vcs_broker.WorkspaceError("base lookup failed", status=502, code="FORGE_CALL_FAILED")
+        for refusal in ("retargeted", "base-unread"):
+            with self.subTest(refusal=refusal):
+                self._grant_green(128, am_key)
+                self.assertIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[128]["labels"])
+                self.forge.status_calls.clear()
+                self.forge.status_reads.clear()
+                broker = self._make_broker(switch="on")
+                self.forge.fail_status_reads = True
+                try:
+                    with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+                        if refusal == "retargeted":
+                            self.forge.proposals[128]["target"] = "release"
+                            res = self._risk_label(broker, 128)
+                        else:
+                            with mock.patch.object(broker, "_practice_base", side_effect=unread):
+                                res = self._risk_label(broker, 128)
+                finally:
+                    self.forge.fail_status_reads = False
+                    self.forge.proposals[128]["target"] = "main"
+                self.assertFalse(res["labelled"])
+                self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[128]["labels"])
+                self.assertEqual(self._automerge_posts(), ["pending"])
+                am_state, am_desc = self.forge.statuses[am_key]
+                self.assertEqual(am_state, "pending")
+                self.assertIn("does not target the repository's base branch", am_desc)
+                # The carried label stands in for the read.
+                self.assertNotIn(am_key, self.forge.status_reads)
+
+    def test_practice_label_reads_the_status_of_a_proposal_that_is_not_this_credentials_own(self) -> None:
+        """Someone else's proposal was never granted a green status here: a label put on it gets no first `pending`."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(129, "platform-agent/carried-label-not-own")
+        self.addCleanup(self.forge.proposals[129].update, {"author": "kube-agents-bot", "sourceRepo": "acme/infra"})
+        others = (("author", {"author": "a-collaborator"}), ("fork", {"sourceRepo": "someone/infra"}))
+        for name, change in others:
+            for switch in ("on", "off"):
+                for read_fails in (True, False):
+                    with self.subTest(other=name, switch=switch, read_fails=read_fails):
+                        self.forge.proposals[129].update({"author": "kube-agents-bot", "sourceRepo": "acme/infra"})
+                        self.forge.proposals[129].update(change)
+                        self.forge.proposals[129]["labels"] = [automerge_eligibility.AUTOMERGE_LABEL]
+                        self.forge.statuses.pop(am_key, None)
+                        self.forge.status_calls.clear()
+                        self.forge.status_reads.clear()
+                        self.forge.fail_status_reads = read_fails
+                        try:
+                            res = self._practice(129, switch=switch)
+                        finally:
+                            self.forge.fail_status_reads = False
+                        self.assertFalse(res["labelled"])
+                        self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[129]["labels"])
+                        self.assertIn(am_key, self.forge.status_reads)
+                        self.assertEqual(self._automerge_posts(), [])
+                        self.assertNotIn(am_key, self.forge.statuses)
+
+    def test_practice_label_off_or_a_schedule_takes_back_a_carried_label_when_the_status_read_fails(self) -> None:
+        """Off, and a schedule's proposal, take the carried label off too: the status does not wait on a failed read."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(130, "platform-agent/carried-label-switch-off")
+        schedule = mock.patch.object(vcs_broker, "schedule_label_refusal", return_value="the head branch is a schedule's")
+        for name, switch, words in (
+            ("off", "off", "KUBEAGENTS_AUTOMERGE is off"),
+            ("schedule", "on", "the head branch is a schedule's"),
+        ):
+            with self.subTest(refusal=name):
+                self._grant_green(130, am_key)
+                self.assertIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[130]["labels"])
+                self.forge.status_calls.clear()
+                self.forge.status_reads.clear()
+                self.forge.fail_status_reads = True
+                try:
+                    if name == "schedule":
+                        with schedule:
+                            res = self._practice(130, switch=switch)
+                    else:
+                        res = self._practice(130, switch=switch)
+                finally:
+                    self.forge.fail_status_reads = False
+                self.assertFalse(res["labelled"])
+                self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[130]["labels"])
+                self.assertEqual(self._automerge_posts(), ["pending"])
+                am_state, am_desc = self.forge.statuses[am_key]
+                self.assertEqual(am_state, "pending")
+                self.assertIn(words, am_desc)
+                self.assertNotIn(am_key, self.forge.status_reads)
+        with self.subTest(refusal="off", recipe=True):
+            # A recipe's fix carries the label and no status: off reads its head, and a failed read posts nothing.
+            self.forge.proposals[130]["labels"] = [automerge_eligibility.AUTOMERGE_LABEL]
+            self.forge.statuses.pop(am_key, None)
+            self.forge.status_calls.clear()
+            self.forge.status_reads.clear()
+            self.forge.fail_status_reads = True
+            try:
+                with mock.patch.object(vcs_broker.VcsBroker, "_is_recognized_recipe_proposal", return_value=True):
+                    self._practice(130, switch="off")
+            finally:
+                self.forge.fail_status_reads = False
+            self.assertEqual(self._automerge_posts(), [])
+            self.assertNotIn(am_key, self.forge.statuses)
+            self.assertIn(am_key, self.forge.status_reads)
+
+    def test_practice_label_takes_back_a_carried_label_when_the_owner_or_diff_read_fails_too(self) -> None:
+        """A failed read of who owns the proposal, or of its diff, answers nothing: the status still goes `pending` unread."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(131, "platform-agent/carried-label-owner-unread")
+        down = vcs_broker.WorkspaceError("whoami failed", status=502, code="FORGE_CALL_FAILED")
+        schedule = mock.patch.object(vcs_broker, "schedule_label_refusal", return_value="the head branch is a schedule's")
+        viewer_fails = mock.patch.object(vcs_broker.VcsBroker, "_viewer", side_effect=down)
+        recipe_fails = mock.patch.object(vcs_broker.VcsBroker, "_is_recognized_recipe_proposal", side_effect=down)
+        cases = (
+            ("on", "viewer", "on", False, (viewer_fails,)),
+            ("off", "viewer", "off", True, (viewer_fails,)),
+            ("off", "recipe-check", "off", True, (recipe_fails,)),
+            ("schedule", "viewer", "on", True, (schedule, viewer_fails)),
+            ("schedule", "recipe-check", "on", True, (schedule, recipe_fails)),
+        )
+        for name, failed, switch, dial, patches in cases:
+            with self.subTest(refusal=name, failed=failed):
+                self._grant_green(131, am_key)
+                self.assertIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[131]["labels"])
+                self.forge.status_calls.clear()
+                self.forge.status_reads.clear()
+                self.forge.fail_status_reads = True
+                try:
+                    with contextlib.ExitStack() as stack:
+                        for patch in patches:
+                            stack.enter_context(patch)
+                        res = self._practice(131, switch=switch, dial=dial)
+                finally:
+                    self.forge.fail_status_reads = False
+                self.assertFalse(res["labelled"])
+                self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[131]["labels"])
+                self.assertEqual(self._automerge_posts(), ["pending"])
+                self.assertEqual(self.forge.statuses[am_key][0], "pending")
+                self.assertNotIn(am_key, self.forge.status_reads)
+
+    def test_risk_label_base_refusal_reads_the_status_of_a_recipe_fix_that_carries_the_label(self) -> None:
+        """A recipe's fix carries the label and no status: refused for its base branch, it gets no first `pending`."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(132, "platform-agent/carried-label-recipe-retargeted")
+        self.addCleanup(self.forge.proposals[132].update, {"target": "main"})
+        unread = vcs_broker.WorkspaceError("base lookup failed", status=502, code="FORGE_CALL_FAILED")
+        for refusal, reads in (("retargeted", True), ("base-unread", False)):
+            for read_fails in (True, False):
+                with self.subTest(refusal=refusal, read_fails=read_fails):
+                    self.forge.proposals[132]["labels"] = [automerge_eligibility.AUTOMERGE_LABEL]
+                    self.forge.statuses.pop(am_key, None)
+                    self.forge.status_calls.clear()
+                    self.forge.status_reads.clear()
+                    broker = self._make_broker(switch="on")
+                    self.forge.fail_status_reads = read_fails
+                    try:
+                        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True), \
+                                mock.patch.object(vcs_broker.VcsBroker, "_is_recognized_recipe_proposal", return_value=True):
+                            if refusal == "retargeted":
+                                self.forge.proposals[132]["target"] = "release"
+                                res = self._risk_label(broker, 132)
+                            else:
+                                with mock.patch.object(broker, "_practice_base", side_effect=unread):
+                                    res = self._risk_label(broker, 132)
+                    finally:
+                        self.forge.fail_status_reads = False
+                        self.forge.proposals[132]["target"] = "main"
+                    self.assertFalse(res["labelled"])
+                    self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[132]["labels"])
+                    self.assertEqual(self._automerge_posts(), [])
+                    self.assertNotIn(am_key, self.forge.statuses)
+                    self.assertEqual(am_key in self.forge.status_reads, reads)
+
+    def test_practice_label_posts_nothing_on_a_head_that_merged_while_it_was_judged(self) -> None:
+        """No label carried or added: the proposal is read again before `pending` goes on its head."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(122, "platform-agent/read-first-practice-merged")
+        self.addCleanup(self.forge.proposals[122].update, {"state": "open"})
+        read_status = self.forge.commit_status_get
+
+        def merged_after_the_read(api: Any, repo: str, payload: dict[str, Any]) -> dict[str, Any]:
+            answer = read_status(api, repo, payload)
+            self.forge.proposals[122]["state"] = "merged"
+            return answer
+
+        for mode_name, has_labels, text_sets in self.FORGE_MODES:
+            self._set_forge_mode(has_labels, text_sets)
+            with self.subTest(mode=mode_name):
+                self._grant_green(122, am_key)
+                self._strip_automerge_label(122)
+                self.forge.status_calls.clear()
+                with mock.patch.object(self.forge, "commit_status_get", merged_after_the_read):
+                    self._practice(122, switch="off")
+                self.forge.proposals[122]["state"] = "open"
+                self.assertEqual(self._automerge_posts(), [])
+                self.assertEqual(self.forge.statuses[am_key][0], "success")
+                # Still open, the same judgement takes it back.
+                self._practice(122, switch="off")
+                self.assertEqual(self.forge.statuses[am_key][0], "pending")
+
+    def test_practice_label_take_back_does_not_name_a_recipe_refusal_the_rules_did_not_judge(self) -> None:
+        """Retargeted, the risk rules are not judged again: the status says so, not that a budget file is missing."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(123, "platform-agent/read-first-practice-retargeted")
+        self.addCleanup(self.forge.proposals[123].update, {"target": "main"})
+        self._grant_green(123, am_key)
+        self.forge.proposals[123]["target"] = "release"
+        res = self._practice(123)
+        self.assertFalse(res["labelled"])
+        self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[123]["labels"])
+        self.assertEqual(
+            self.forge.statuses[am_key],
+            ("pending", f"{vcs_broker.DM_STATUS_HELD_PREFIX}{vcs_broker.AUTOMERGE_NOT_REJUDGED_REASON}"),
+        )
+
     def test_pod_restarting_and_runtime_medium_edits_withheld_from_automerge(self) -> None:
         """Pod-restarting image/resource edits and runtime-risky medium edits never receive auto-merge."""
         cm_base = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-cm\n  namespace: shop\ndata:\n  MODE: fast\n"
@@ -2338,6 +2983,306 @@ class CommitStatusForgeTests(unittest.TestCase):
         stub = StubForge("stub", ("stub.example",), "pull request", ("missing token",))
         with self.assertRaises(ForgeUnsupported):
             stub.commit_status_set(lambda *a, **k: {}, "acme/infra", {"revision": sha, "state": "success", "context": "c"})
+
+    # -- `commit_status_get`, the read beside `commit_status_set` -------------
+
+    SHA = "a" * 40
+    CONTEXT = "kube-agents/auto-merge"
+
+    @staticmethod
+    def _forges() -> dict[str, Any]:
+        from providers import AVAILABLE
+
+        testdata = Path(__file__).resolve().parent / "testdata" / "providers"
+        by_name: dict[str, Any] = {}
+        for cls in AVAILABLE:
+            cfg_file = testdata / cls.name / "config.json"
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.is_file() else {}
+            by_name[cls.name] = list(cls.for_config(cfg))[0]
+        return by_name
+
+    def _read(self, name: str, pages: Any) -> tuple[Any, list[tuple[str, str, dict[str, Any]]]]:
+        """`commit_status_get` on forge `name`; `pages(path, params, n)` answers the nth GET."""
+        calls: list[tuple[str, str, dict[str, Any]]] = []
+
+        def fake_api(method: str, path: str, *, params: Any = None, **kw: Any) -> Any:
+            calls.append((method, path, dict(params or {})))
+            return pages(path, dict(params or {}), len(calls))
+
+        answer = self._forges()[name].commit_status_get(
+            fake_api, "acme/infra", {"revision": self.SHA, "context": self.CONTEXT}
+        )
+        return answer, calls
+
+    def _assert_status(self, answer: Any, state: str, description: str) -> None:
+        self.assertEqual(
+            answer,
+            {"status": {"revision": self.SHA, "state": state, "context": self.CONTEXT, "description": description}},
+        )
+
+    def test_commit_status_get_refuses_bad_input_and_unsupported_forges(self) -> None:
+        from providers import Forge, ForgeUnsupported, StubForge
+        from workspace_paths import WorkspaceError
+
+        for name, inst in self._forges().items():
+            if not inst.commit_statuses:
+                continue
+            for bad_payload in (
+                {"revision": "short", "context": self.CONTEXT},
+                {"revision": self.SHA, "context": "bad context!"},
+            ):
+                with self.subTest(forge=name, payload=bad_payload), self.assertRaises(WorkspaceError):
+                    inst.commit_status_get(lambda *a, **k: self.fail("called the forge"), "acme/infra", bad_payload)
+        good = {"revision": self.SHA, "context": self.CONTEXT}
+        with self.assertRaises(ForgeUnsupported):
+            Forge().commit_status_get(lambda *a, **k: {}, "acme/infra", good)
+        stub = StubForge("stub", ("stub.example",), "pull request", ("missing token",))
+        with self.assertRaises(ForgeUnsupported):
+            stub.commit_status_get(lambda *a, **k: {}, "acme/infra", good)
+
+    def test_commit_status_get_github_reads_the_combined_status(self) -> None:
+        from workspace_paths import WorkspaceError
+
+        other = [{"context": f"ci/job-{i}", "state": "success", "description": ""} for i in range(100)]
+        ours = {"context": self.CONTEXT, "state": "success", "description": "eligible low"}
+
+        answer, calls = self._read("github", lambda path, params, n: {"state": "success", "statuses": [other[0], ours]})
+        self._assert_status(answer, "success", "eligible low")
+        self.assertEqual(calls, [("GET", f"repos/acme/infra/commits/{self.SHA}/status", {"per_page": 100, "page": 1})])
+
+        # GitHub's `error` is not green; it reads as the broker's `failure`.
+        for forge_state, state in (("pending", "pending"), ("failure", "failure"), ("error", "failure")):
+            with self.subTest(state=forge_state):
+                answer, _ = self._read(
+                    "github", lambda path, params, n: {"statuses": [{**ours, "state": forge_state}]}
+                )
+                self._assert_status(answer, state, "eligible low")
+
+        # Past a full page of other contexts, the next page is read.
+        answer, calls = self._read(
+            "github", lambda path, params, n: {"statuses": other if params["page"] == 1 else [ours]}
+        )
+        self._assert_status(answer, "success", "eligible low")
+        self.assertEqual([c[2]["page"] for c in calls], [1, 2])
+
+        # No status of this context: a short page ends the read.
+        for statuses in ([], None, other[:3]):
+            answer, calls = self._read("github", lambda path, params, n: {"statuses": statuses})
+            self.assertEqual(answer, {"status": None})
+            self.assertEqual(len(calls), 1)
+
+        # Every page full and none of ours: unread, which is not "none".
+        with self.assertRaises(WorkspaceError):
+            self._read("github", lambda path, params, n: {"statuses": other})
+
+    def test_commit_status_get_gitea_reads_the_combined_status(self) -> None:
+        from workspace_paths import WorkspaceError
+
+        other = [{"context": f"ci/job-{i}", "status": "success", "description": ""} for i in range(50)]
+        ours = {"context": self.CONTEXT, "status": "pending", "description": "held: dial"}
+
+        # Gitea names the state `status`; only an empty page proves the end.
+        answer, calls = self._read(
+            "gitea", lambda path, params, n: {"statuses": [other[0], ours] if params["page"] == 1 else []}
+        )
+        self._assert_status(answer, "pending", "held: dial")
+        self.assertEqual(calls, [("GET", f"repos/acme/infra/commits/{self.SHA}/status", {"page": 1, "limit": 50})])
+
+        for forge_state, state in (("success", "success"), ("failure", "failure"), ("error", "failure"), ("warning", "failure")):
+            with self.subTest(state=forge_state):
+                answer, _ = self._read(
+                    "gitea", lambda path, params, n: {"statuses": [{**ours, "status": forge_state}]}
+                )
+                self._assert_status(answer, state, "held: dial")
+
+        answer, calls = self._read(
+            "gitea", lambda path, params, n: {"statuses": {1: other[:5], 2: [ours]}.get(params["page"], [])}
+        )
+        self._assert_status(answer, "pending", "held: dial")
+        self.assertEqual([c[2]["page"] for c in calls], [1, 2])
+
+        for empty in ({"statuses": []}, {"statuses": None}, {}, None):
+            answer, calls = self._read("gitea", lambda path, params, n: empty)
+            self.assertEqual(answer, {"status": None})
+            self.assertEqual(len(calls), 1)
+
+        answer, calls = self._read(
+            "gitea", lambda path, params, n: {"statuses": other[:5] if params["page"] == 1 else []}
+        )
+        self.assertEqual(answer, {"status": None})
+        self.assertEqual(len(calls), 2)
+
+        with self.assertRaises(WorkspaceError):
+            self._read("gitea", lambda path, params, n: {"statuses": other})
+
+    def test_commit_status_get_combined_status_counts_the_page_as_the_forge_sent_it(self) -> None:
+        """A row that is no object still fills its page, and statuses that are no list were not read: neither is "none"."""
+        from workspace_paths import WorkspaceError
+
+        gh_ours = {"context": self.CONTEXT, "state": "success", "description": "eligible low"}
+        gh_other = [{"context": f"ci/job-{i}", "state": "success", "description": ""} for i in range(99)]
+        # GitHub: a full first page with one row that is no object is still full, so page 2 is read.
+        answer, calls = self._read(
+            "github", lambda path, params, n: {"statuses": gh_other + ["junk"] if params["page"] == 1 else [gh_ours]}
+        )
+        self._assert_status(answer, "success", "eligible low")
+        self.assertEqual([c[2]["page"] for c in calls], [1, 2])
+
+        ea_ours = {"context": self.CONTEXT, "status": "success", "description": "eligible low"}
+        # Gitea: a page of rows that are no objects is not the empty page that ends the read.
+        answer, calls = self._read(
+            "gitea", lambda path, params, n: {"statuses": {1: ["junk", 7], 2: [ea_ours]}.get(params["page"], [])}
+        )
+        self._assert_status(answer, "success", "eligible low")
+        self.assertEqual([c[2]["page"] for c in calls], [1, 2])
+
+        for name in ("github", "gitea"):
+            for malformed in ({"statuses": {"0": gh_ours}}, {"statuses": "success"}, {"statuses": 3}, [gh_ours], "ok"):
+                with self.subTest(forge=name, malformed=repr(malformed)[:30]):
+                    with self.assertRaises(WorkspaceError) as caught:
+                        self._read(name, lambda path, params, n: malformed)
+                    self.assertEqual(caught.exception.status, 502)
+
+    def test_commit_status_get_gitlab_reads_the_newest_status_of_the_name(self) -> None:
+        from workspace_paths import WorkspaceError
+
+        def row(row_id: int, state: str, name: str = self.CONTEXT) -> dict[str, Any]:
+            return {"id": row_id, "name": name, "status": state, "description": f"d{row_id}"}
+
+        answer, calls = self._read("gitlab", lambda path, params, n: [row(7, "success")])
+        self._assert_status(answer, "success", "d7")
+        self.assertEqual(
+            calls,
+            [(
+                "GET",
+                f"projects/acme%2Finfra/repository/commits/{self.SHA}/statuses",
+                {"name": self.CONTEXT, "order_by": "id", "sort": "desc", "per_page": 100},
+            )],
+        )
+
+        # The highest id is the newest, whatever order the rows come in, and
+        # a row of another name is not ours even if the filter let it through.
+        for rows in (
+            [row(9, "pending"), row(7, "success")],
+            [row(7, "success"), row(9, "pending")],
+            [row(12, "success", name="other"), row(7, "success"), row(9, "pending")],
+        ):
+            answer, _ = self._read("gitlab", lambda path, params, n: rows)
+            self._assert_status(answer, "pending", "d9")
+
+        for forge_state, state in (
+            ("success", "success"), ("pending", "pending"), ("running", "pending"), ("created", "pending"),
+            ("failed", "failure"), ("canceled", "failure"), ("skipped", "failure"),
+        ):
+            with self.subTest(state=forge_state):
+                answer, _ = self._read("gitlab", lambda path, params, n: [row(3, forge_state)])
+                self._assert_status(answer, state, "d3")
+
+        for empty in ([], None, [row(4, "success", name="other")]):
+            answer, calls = self._read("gitlab", lambda path, params, n: empty)
+            self.assertEqual(answer, {"status": None})
+            self.assertEqual(len(calls), 1)
+
+        # A full page may have left newer rows unread.
+        with self.assertRaises(WorkspaceError):
+            self._read("gitlab", lambda path, params, n: [row(i, "success") for i in range(1, 101)])
+
+    def test_commit_status_get_bitbucket_reads_the_build_status_of_the_key(self) -> None:
+        from workspace_paths import WorkspaceError
+
+        def row(key: str, state: str, updated: str = "2026-12-01T00:00:00+00:00") -> dict[str, Any]:
+            return {"type": "build", "key": key, "state": state, "description": f"{key} {state}", "updated_on": updated}
+
+        api_root = "https://api.bitbucket.org/2.0"
+        path = f"repositories/acme/infra/commit/{self.SHA}/statuses"
+        answer, calls = self._read(
+            "bitbucket", lambda p, params, n: {"values": [row("ci", "FAILED"), row(self.CONTEXT, "SUCCESSFUL")]}
+        )
+        self._assert_status(answer, "success", f"{self.CONTEXT} SUCCESSFUL")
+        self.assertEqual(calls, [("GET", path, {"pagelen": 100})])
+
+        for forge_state, state in (
+            ("INPROGRESS", "pending"), ("FAILED", "failure"), ("STOPPED", "failure"), ("SUCCESSFUL", "success"),
+        ):
+            with self.subTest(state=forge_state):
+                answer, _ = self._read("bitbucket", lambda p, params, n: {"values": [row(self.CONTEXT, forge_state)]})
+                self._assert_status(answer, state, f"{self.CONTEXT} {forge_state}")
+
+        # The key is on a later page: the `next` link is followed.
+        answer, calls = self._read(
+            "bitbucket",
+            lambda p, params, n: (
+                {"values": [row("ci", "FAILED")], "next": f"{api_root}/{path}?page=2"}
+                if n == 1
+                else {"values": [row(self.CONTEXT, "INPROGRESS")]}
+            ),
+        )
+        self._assert_status(answer, "pending", f"{self.CONTEXT} INPROGRESS")
+        self.assertEqual([c[1] for c in calls], [path, f"{path}?page=2"])
+
+        for empty in ({"values": []}, {}, None, {"values": [row("ci", "SUCCESSFUL")]}):
+            answer, _ = self._read("bitbucket", lambda p, params, n: empty)
+            self.assertEqual(answer, {"status": None})
+
+        # More rows than the read's ceiling and none of ours: unread.
+        with self.assertRaises(WorkspaceError):
+            self._read(
+                "bitbucket",
+                lambda p, params, n: {
+                    "values": [row(f"ci-{n}-{i}", "SUCCESSFUL") for i in range(100)],
+                    "next": f"{api_root}/{path}?page={n + 1}",
+                },
+            )
+
+    def test_commit_status_get_bitbucket_datacenter_reads_the_build_status_of_the_key(self) -> None:
+        from workspace_paths import WorkspaceError
+
+        def row(key: str, state: str, added: int = 1) -> dict[str, Any]:
+            return {"key": key, "name": key, "state": state, "description": f"{key} {state}", "dateAdded": added}
+
+        path = f"rest/build-status/1.0/commits/{self.SHA}"
+        answer, calls = self._read(
+            "bitbucket-datacenter",
+            lambda p, params, n: {"values": [row("ci", "FAILED"), row(self.CONTEXT, "SUCCESSFUL")], "isLastPage": True},
+        )
+        self._assert_status(answer, "success", f"{self.CONTEXT} SUCCESSFUL")
+        self.assertEqual([(c[0], c[1]) for c in calls], [("GET", path)])
+        self.assertEqual(calls[0][2]["start"], 0)
+
+        for forge_state, state in (
+            ("INPROGRESS", "pending"), ("FAILED", "failure"), ("CANCELLED", "failure"), ("UNKNOWN", "failure"),
+        ):
+            with self.subTest(state=forge_state):
+                answer, _ = self._read(
+                    "bitbucket-datacenter", lambda p, params, n: {"values": [row(self.CONTEXT, forge_state)]}
+                )
+                self._assert_status(answer, state, f"{self.CONTEXT} {forge_state}")
+
+        # The key is on a later page: `nextPageStart` is followed.
+        answer, calls = self._read(
+            "bitbucket-datacenter",
+            lambda p, params, n: (
+                {"values": [row("ci", "FAILED")], "isLastPage": False, "nextPageStart": 1}
+                if params["start"] == 0
+                else {"values": [row(self.CONTEXT, "INPROGRESS")], "isLastPage": True}
+            ),
+        )
+        self._assert_status(answer, "pending", f"{self.CONTEXT} INPROGRESS")
+        self.assertEqual([c[2]["start"] for c in calls], [0, 1])
+
+        for empty in ({"values": [], "isLastPage": True}, {}, None, {"values": [row("ci", "SUCCESSFUL")]}):
+            answer, _ = self._read("bitbucket-datacenter", lambda p, params, n: empty)
+            self.assertEqual(answer, {"status": None})
+
+        with self.assertRaises(WorkspaceError):
+            self._read(
+                "bitbucket-datacenter",
+                lambda p, params, n: {
+                    "values": [row(f"ci-{params['start']}-{i}", "SUCCESSFUL") for i in range(100)],
+                    "isLastPage": False,
+                    "nextPageStart": params["start"] + 100,
+                },
+            )
 
 
 if __name__ == "__main__":

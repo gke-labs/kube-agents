@@ -34,11 +34,16 @@ processes (no container engine), so a cluster of 2,000 nodes and 60,000 pods fit
 - `k8s-operator/cmd/kwok-load`: a load generator whose concurrent workers share one HTTP transport
   ([Load generator](#load-generator)). `saturation.sh` builds it and runs one per cell as the
   sweep's callers, unless told to use `kubectl`.
+- `k8s-operator/cmd/kwok-fake-upstream`: one fake cluster on a loopback port, serving nodes, pods
+  and events at a profile's counts from the generator, each page encoded once and replayed
+  ([Fake upstream](#fake-upstream)). `saturation.sh` builds and starts it when told to put it
+  behind the proxy in place of the KWOK cluster.
 - `profiles/`: the shapes, one JSON file each.
 - `.github/workflows/scale-lane.yml`: the `smoke` profile on pull requests that touch this lane; the
   `large-cluster` profile nightly; on dispatch, the profile chosen from the input's list, `smoke` by
-  default. A second job runs the saturation sweep on a `smoke` cluster of its own: the small sweep
-  on pull requests, the full one nightly and on dispatch.
+  default. A second job runs the saturation sweep, the small one on pull requests and the full one
+  nightly and on dispatch, in two legs: behind a `smoke` KWOK cluster of its own, and behind the
+  fake upstream serving the `smoke` counts, with no cluster.
 
 ## Prerequisites
 
@@ -99,8 +104,8 @@ about 27 MiB and a padded pod to about 56 KiB, against etcd's limit of 1.5 MiB f
 values are base64 text of hash output, which by reasoning gzip shrinks by about a quarter; that is
 not measured either.
 
-Only a dispatch that names `smoke-heavy` runs it, in the baseline job; the sweep still seeds
-`smoke`. It has not been run yet, so what it costs the kwok API server and etcd in memory is
+Only a dispatch that names `smoke-heavy` runs it, in the baseline job; the sweep stays on `smoke`
+on both legs. It has not been run yet, so what it costs the kwok API server and etcd in memory is
 unknown; its 3,000 pods come to an estimated 170 MiB.
 
 ## What the JSON holds
@@ -148,6 +153,49 @@ The sweep reports and does not gate.
 - `kubectl`: N loops in which every read is a new `kubectl` process. It is the only caller that
   goes through the real client's retries, and the one every sweep before the generator used: set
   it to see how the CLI fares, or to compare with such a run.
+
+`SATURATION_UPSTREAM` picks what is behind the proxy, for the whole sweep:
+
+- `kwok`, the default and one leg of the workflow's sweep on every event: the seeded KWOK
+  cluster's API server, read as the `kube-proxy` ServiceAccount. Use it for what a real API server adds: its
+  storage and its pages as a cluster returns them, its authorization, its priority and fairness,
+  TLS between the proxy and its upstream, and the `kubectl` caller. Its limit is that the API
+  server shares the runner: where it is busy before the proxy is, every cell shows the API server's
+  rate.
+- `fake`, the other leg on every event: one [`kwok-fake-upstream`](#fake-upstream) process, which
+  the script builds, starts once
+  and stops when it ends, and which every cell's proxy is given as a static upstream
+  (`--upstream-url=http://127.0.0.1:18445`). Use it to load the proxy with an upstream that
+  replays encoded pages and limits nothing. It needs no cluster: `NAME` only labels the record and the files, and the ServiceAccount,
+  its RBAC and its token are not made. It is refused with `SATURATION_CALLER=kubectl`, because no
+  sweep has run the CLI against the fake and the script's own reads behind it are `curl`
+  requests, and with a
+  profile that sets `pod_payload_bytes`, because only the seeder pads pods.
+
+What a `fake` table can say: a 2xx rate that stops rising down one cap points to the proxy,
+provided the whole-host CPU column is well under 100%, the `fake CPU cores` column is low and
+`errors and non-2xx` is 0. The three CPU columns, `proxy CPU, average cores used`,
+`fake CPU cores` and `generator CPU cores`, say which process used the machine. Where the host
+was busy, at 85% or more, the table's own rule says the machine was the limit: the supported
+reading of such a run is that this machine saturates at about that rate with the proxy its
+largest consumer, not that the rate is the proxy's limit. Two ways to go further: pin the
+generator and the fake upstream to cores the proxy does not use, so the proxy has cores to
+itself; or run the generator with `--accept-gzip=false`, by hand, and compare the proxy's CPU to
+see how much of it is bytes moved. Do not compare a `fake` row with a `kwok` row: the pages, the
+upstream's cost and the proxy's path to its upstream all differ.
+
+What the static-upstream path does not exercise: upstream TLS; credentials and their refresh,
+since the proxy sends the fake no token; RBAC, since nothing is authenticated or authorized
+upstream; and HTTP/2, since the upstream leg is HTTP/1.1 through the proxy's static transport,
+which keeps at most 32 idle connections to the upstream, so a cell with more slots in use than
+that may close a connection and dial again. The pages are the generator's objects, not what a
+cluster stores and returns. The sizes in the table's list of reads, and under `sweep.reads`, are
+of identity JSON, since the calibration's `curl` asks for no encoding; the answers in the cells
+are gzip, since the generator asks for it and reads the bytes without inflating them, and
+`MiB on the wire per 2xx` is what one of them weighed. The fake's memory has no limit of its own,
+but its page cache is capped (256 MiB by default) and the `fake peak RSS since start MiB` column
+shows what it reached; should it take the host under its memory floor all the same, the cell's
+outcome says the callers were stopped for the host's memory, not which process used it.
 
 In a `generator` sweep, read down one cap: the N at which the 2xx rate stops rising while the p99
 and the refusals grow is where this proxy process stopped serving more. Trust that only in rows
@@ -221,9 +269,12 @@ refusals and few or no failures after retries confirms it.
 
 Before the first cell the script makes each read once and times it, through a proxy it starts
 for that alone and stops afterwards, so every cell's proxy has served only its own warm-up read
-when its callers start. If a read fails, or is still running after a cell's length, the run stops
+when its callers start. Behind a KWOK cluster those reads and each warm-up read are `kubectl`
+reads; behind the fake upstream each is one `curl` request through the proxy, the warm-up for a
+single node. If a read fails, or is still running after a cell's length, the run stops
 there with the reason and writes no table: on a cluster that large no caller could finish a read inside a cell. The sweep is for a
-`smoke`-sized cluster, and the workflow's `saturation` job always seeds one of its own.
+`smoke`-sized cluster: the `kwok` leg of the workflow's `saturation` job always seeds one of its
+own, and the `fake` leg serves that profile's counts.
 
 A `kubectl` read in flight when a cell ends has 15 more seconds to finish; the generator cuts
 its requests off at the cell's end and has those 15 seconds to end by itself. Meanwhile the
@@ -235,6 +286,12 @@ tests/scale/kwok/saturation.sh scale smoke
 SATURATION_CALLER=kubectl tests/scale/kwok/saturation.sh scale smoke
 ```
 
+With no cluster at all, behind the fake upstream (the first argument is a label):
+
+```bash
+SATURATION_UPSTREAM=fake tests/scale/kwok/saturation.sh fake-run smoke
+```
+
 It prints the table, appends it to the job summary, and writes into `results/` a table
 (`saturation-<profile>-<UTC timestamp>.md`), a JSON file of the same stem (every row with its
 request counts by outcome and what its callers counted; the calibration timings), one proxy log
@@ -243,7 +300,14 @@ carries one caller's counts and never both. In a `generator` sweep that is `gene
 `exit_code`, its `log` and `result`, the [generator's JSON](#load-generator) whole, or `null`
 when it printed none; and `sweep.caller` is `generator`. In a `kubectl` sweep it is `kubectl`,
 with exit-code counts and one sample of an unclassified failure, and the JSON has no
-`sweep.caller`: that record and its table are what they were before the generator.
+`sweep.caller`: that record and its table are what they were before the generator. In the same
+way `sweep.upstream` is `fake` in a `fake` sweep and absent from a `kwok` one, whose record and
+table are what they were before there was a choice; a `fake` sweep also leaves the fake
+upstream's log, `<stem>-fake-upstream.log`, and each of its rows carries `upstream`: the fake's
+`cpu_seconds`, `cpu_window_seconds` and `cpu_cores_average` over the cell, from
+`/proc/<pid>/stat`, and `vm_hwm_since_start_bytes`, its peak resident set since it started; and
+`caller_cpu`, the same three CPU figures for the generator's own process, as its last sample
+before it exited read them (up to one sample, half a second, short).
 
 Each cell's row is appended to `<stem>-rows.jsonl` when the cell ends, and the JSON file is built
 from it. A sweep that stops after its first cell and before its last, when the script receives
@@ -261,9 +325,13 @@ when the sweep stopped has no row.
 A shell runs a signal's trap only once the command in the foreground returns, so the script
 bounds what it waits on outside a cell's callers, each by a constant at its top: a probe of the
 proxy's health path (`HEALTH_PROBE_TIMEOUT_SECONDS`), a metrics read (`SCRAPE_TIMEOUT_SECONDS`),
-the warm-up read and each calibration read (a cell's length, `SATURATION_CELL_SECONDS`), and the
-proxy's stop (`STOP_TIMEOUT_SECONDS`, and `EXIT_STOP_TIMEOUT_SECONDS` in the exit trap). A job
-killed before such a wait ends still leaves only the rows file. Setup is not bounded: the build
+the warm-up read and each calibration read (a cell's length, `SATURATION_CELL_SECONDS`, behind
+a KWOK cluster; `FAKE_READ_TIMEOUT_SECONDS`, 10 seconds, behind the fake upstream), the wait for
+the fake upstream's serving line (31 looks at its log, a second apart: `FAKE_UPSTREAM_START_PROBES`
+in a loop and one more after it), the proxy's stop
+(`STOP_TIMEOUT_SECONDS`, and `EXIT_STOP_TIMEOUT_SECONDS` in the exit trap) and the fake upstream's
+(`FAKE_UPSTREAM_STOP_TIMEOUT_SECONDS`, in the exit trap, after the proxy's). A job
+killed before such a wait ends still leaves only the rows file. Setup is not bounded: the builds
 and the `kubectl` calls to the KWOK cluster itself (`kc_admin` and the context lookup) all run
 before a record is owed. The job summary gets the table once at most:
 the append is marked as started before it is made, so a signal that lands on the append cannot
@@ -291,7 +359,11 @@ it twice.
 | peak RSS MiB, VmHWM MiB       | the highest `VmRSS` a sample saw, and `VmHWM` at the last reading (after the callers; for a proxy that died, up to half a second before)                                                                                                                                                                               |
 | RSS growth MiB per slot used  | peak RSS less the RSS before the callers started, over the peak slots in use, on the profile's pages (small ones on `smoke`); what the run showed, not what a slot costs, and not a figure to size the cap or the memory limit with                                                                                    |
 | proxy CPU, average cores used | the proxy's CPU time over the cell divided by the cell's length: `usage_usec` of its cgroup's `cpu.stat` in `cgroup` mode, else user plus system time from `/proc/<pid>/stat`; the window opens after the warm-up read and closes when the callers have ended; for a proxy that died outside a cgroup, the last sample |
-| whole-host CPU busy %         | the share of all CPUs' time over the same window that was not idle or waiting on I/O, from `/proc/stat`: the callers, the proxy and the kwok control plane together                                                                                                                                                    |
+| whole-host CPU busy %         | the share of all CPUs' time over the same window that was not idle or waiting on I/O, from `/proc/stat`: the callers, the proxy and what is behind it (the kwok control plane, or the fake upstream) together                                                                                                          |
+| fake CPU cores                | `fake` sweeps: the CPU time the fake upstream used over the same window divided by the window's length, from `/proc/<pid>/stat`; low beside a busy proxy says the proxy was the one working                                                                                                                            |
+| fake peak RSS since start MiB | `fake` sweeps: the fake upstream's `VmHWM` at the cell's end, its peak resident set since it started and not the cell's, so it only rises down the table                                                                                                                                                               |
+| generator CPU cores           | `fake` sweeps: the CPU time the generator's own process used, divided by the same window's length, as the last sample before it exited read it, so up to half a second short; `n/a` when no sample saw it                                                                                                              |
+| MiB on the wire per 2xx       | `fake` sweeps: the generator's `bytes_read` over its 2xx count: compressed bytes, since it asks for gzip and does not inflate, the bodies of refusals included; `n/a` without a 2xx                                                                                                                                    |
 | limit mode                    | `cgroup` or `none`, below                                                                                                                                                                                                                                                                                              |
 | outcome                       | `ok`; a proxy that was OOM-killed or exited, with its exit code, in which case the row's counters are the last sample before it died and its callers were stopped at once; callers stopped early and why; what the generator's exit says; or a skipped cell, whose other columns are `n/a`                             |
 
@@ -310,15 +382,20 @@ reaches the limit is OOM-killed, the row says so (`memory.events`), and the swee
 limit. `SATURATION_MEMORY_LIMIT_MODE` is `auto` by default: `cgroup` when a group can be made,
 else `none` with the reason printed. The workflow demands `cgroup` on a pull request, so a runner
 that cannot apply the limit fails the step in its first seconds, and uses `auto` on the nightly
-and on dispatch, so that night still yields rows. The script prints the mode it used, and every
-row carries it.
+and on dispatch, so that night still yields rows, on both legs: the limit is on the proxy,
+whatever is behind it. The script prints the mode it used, and every row carries it.
 
 Two sweeps. The durations are estimates, not bounds: about 40 seconds a cell with the generator (30
 of callers, about 10 to start and stop the proxy) and about 55 with `kubectl` (up to 15 more of
 grace). A proxy slow to answer its health path (61 probes of up to 5 seconds, a second apart), a
-warm-up read that does not return (up to a cell's length), a cell stopped the hard way (up to 70) or
-a proxy slow to stop (up to 30) takes longer. The job adds about three minutes to create and seed
-the cluster and build the proxy and the generator.
+warm-up read that does not return (up to a cell's length, or up to 10 seconds behind the fake
+upstream), a cell stopped the hard way (up to 70) or
+a proxy slow to stop (up to 30) takes longer. The job's `kwok` leg adds about three minutes to
+create and seed the cluster and build the proxy and the generator; its `fake` leg creates no
+cluster and adds an estimated two, to build those and the fake upstream. Each leg is a job with
+its own time limit (60 minutes for `kwok`, 45 for `fake`) and its own artifact
+(`scale-saturation-<sweep>-<run id>` and `scale-saturation-fake-<sweep>-<run id>`), and a leg
+that fails does not cancel the other. The `Runs` column holds for both legs.
 
 | Sweep   | Caps           | N                  | Cells | Estimate, `generator` | Estimate, `kubectl` | Runs              |
 | ------- | -------------- | ------------------ | ----: | --------------------- | ------------------- | ----------------- |
@@ -328,7 +405,8 @@ the cluster and build the proxy and the generator.
 Run by hand, the sweep is `small` for the `smoke` profile and `full` otherwise. `SATURATION_SWEEP`
 picks one; `SATURATION_CAPS` and `SATURATION_CALLERS` replace its lists; `SATURATION_CELL_SECONDS`
 and `SATURATION_GRACE_SECONDS` set the cell; `SATURATION_CALLER` is `generator` unless set to
-`kubectl`. The script prints its estimate before it starts, and `-h` lists the rest.
+`kubectl`; `SATURATION_UPSTREAM` is `kwok` unless set to `fake`. The script prints its estimate
+before it starts, and `-h` lists the rest.
 
 What the sweep does not say:
 
@@ -345,8 +423,14 @@ What the sweep does not say:
   the same moment.
 - The response cache is in the binary's default configuration, which
   [`k8s-api-proxy/README.md`](../../../k8s-api-proxy/README.md) describes.
-- Each cell's counters include the one warm-up read made before the callers start, a `kubectl`
-  read whatever the caller; the calibration reads are `kubectl` reads too.
+- Each cell's counters include the one warm-up read made before the callers start. Behind a KWOK
+  cluster it is a `kubectl` read whatever the caller, and the calibration reads are `kubectl`
+  reads too; behind the fake upstream each is one `curl` request.
+- The fake upstream is checked once, straight after its serving line: one that exited by then
+  ends the run by name. Nothing checks it during a cell. One that died later shows as a cell
+  whose `errors and non-2xx` column is not 0, and stops the sweep at the next cell's warm-up
+  read, whose message names the proxy. The estimate is still checked against the token's two hours, though no
+  token is made, and `kubectl` must still be on `PATH`, though nothing runs it.
 - The generator retries a `429` as often as client-go does, but it is not the CLI: a `kubectl`
   sweep is the check of the real client.
 - How a `kubectl` caller's read is classified (success, 429 after retries, other failure, cut
@@ -362,8 +446,10 @@ What the sweep does not say:
   registers; every key the script reads from a row's `generator.result`, against the JSON tags of
   the structs `load.go` and `histogram.go` print, column by column in the header's order; and the
   request a worker makes, worked out from the lines that build it as `load.go` joins it, against a
-  `kubectl` caller's. Everything else it holds is a wiring pin, a check of the script's text and
-  its order. For the generator: the lines that build its command line; its run of a cell's length
+  `kubectl` caller's. For the fake upstream it evaluates two: every flag `start_fake_upstream`
+  passes, against the flags its `main.go` registers, and how long the wait for its serving line
+  may take, from the loop read line by line. Everything else it holds is a wiring pin, a check of
+  the script's text and its order. For the generator: the lines that build its command line; its run of a cell's length
   under a `timeout` of that plus the grace; every place the code holds `$GENERATOR_BIN`, each a
   listed mention or that `timeout`'s command, and every place it holds the generator's name,
   `GENERATOR_BINARY` or the literal, each a listed mention that runs nothing; every place the code
@@ -375,6 +461,34 @@ What the sweep does not say:
   and the exit trap stop; the caller's default, in the script and per event in the workflow; that
   the record names the caller for a generator sweep only; the two notes under the table's heading
   and what each says; and the cell counts of each caller's header, rule, row and skipped row. For
+  the fake upstream: its command line, and that it passes no seed while its default is the
+  seeder's; that it is alive after the wait; the serving line's prefix and scheme and the
+  binary's name, against `main.go`; the profile's keys and the three counts handed to the
+  generator, against `kwok-seed`'s; every place the code holds `$FAKE_UPSTREAM_BIN`, each a listed
+  mention or that one command, every place it holds the name, each a listed mention that runs
+  nothing, and every place it holds what it is built from or its pid (`FAKE_UPSTREAM_PACKAGE`,
+  `FAKE_UPSTREAM_MODULE_DIR`, `FAKE_UPSTREAM_PID`), each listed; that the three default ports
+  differ; the selector's `!=` and the warm-up's one object; its build, start and bounded wait
+  at the top level before the record is owed; its one stop, in the exit trap after the proxy's;
+  every place the code branches on the upstream, whole, and every other use of the setting; that
+  the variables only a `kwok` sweep sets (`KC`, `CA`, `SERVER`, `CTX`, `PROXY_TOKEN_FILE`) and
+  every `kc_admin` call stand in a `kwok` branch; the proxy's upstream flags, one set per
+  upstream, with the static upstream's flag against `server.go`; the refusal of `fake` with the
+  `kubectl` caller; that the record names the upstream for a `fake` sweep only, and a row its
+  `upstream` object; the two readings of the fake's CPU, made as the proxy's is outside a group,
+  and its peak resident set since it started; the read of the generator's CPU, whole: its own
+  process, found under its `timeout`, behind the fake only; the four columns only a `fake` table
+  has, in its header, rule, row and skipped row, the last from keys the generator prints; the
+  note's sentence that the cells' answers are gzip and the listed reads identity; the heading, the passage of the generator's note and the naming of the reads
+  that follow the record's upstream, and what the `fake` passage says, with the static
+  transport's idle connections against `static.go`. For the workflow's two legs: that they are
+  the script's two upstreams, on every event; the one place the upstream is set, from the job's
+  matrix; each leg's artifact, that the names differ, the `kwok` leg's time limit, and each limit
+  against the full sweep's estimate; the job's keys; the steps that may run on both legs, by name,
+  with every other step, whatever it does, on the `kwok` leg alone, and those found by what marks
+  a cluster step among them; every mention of the matrix, in any spelling, counted against its
+  dotted references and the one `matrix:` key, and no reference to `strategy`; the fork guard on
+  every job; and every action pinned to a commit with its version beside it. For
   an interrupted sweep: where the record becomes owed and where it stops being; the signal traps,
   and that they are the script's only traps; the `--max-time` on every `curl`; the `timeout`, with
   its length, on every `kubectl` in the script's code that is neither a listed mention that runs
@@ -387,15 +501,66 @@ What the sweep does not say:
   readers of the rows file use that jq program, and how dropped lines are counted. Besides those:
   the RSS growth column's name; the readiness wait's loop, line by line, and the health probes'
   count, the loop's and the one after it, and their length, each against this page and the
-  script's own message. Not checked: that the record's `rows` are the readable rows; which cell
+  script's own message. Not checked: that GitHub evaluates the legs' conditions as written, which
+  only a run shows; that the record's `rows` are the readable rows; which cell
   `last_finished_cell` names; how long the `wait` after the proxy's SIGKILL and the cgroup removal
   take; a command run through a variable or through a function that shadows it; a variable these
   pins read (`KC`, `CTX`, `kill_at`, `deadline`, `now`) set by anything but an assignment; how
   long the calls to the cluster itself take, which have no bound; the generator run through a
   variable, other than `$GENERATOR_BIN`, that holds its name or its path; what `kwok-load`,
   `timeout` and the jq programs do with the lines pinned here, since no test runs the script, the
-  generator or jq; and any interrupted run. No test and no run has interrupted a sweep.
+  generator or jq; that a `kwok` sweep's record and table are byte for byte what they were, which
+  is read from the branches and not run; what the fake upstream serves and what the proxy does
+  with a static upstream, which their own Go tests cover; the fake upstream started, or its pid
+  or its build inputs read, through indirection (`${!name}`, a glob, a second variable); and any
+  interrupted run. No test and no
+  run has interrupted a sweep.
 - A runner is a shared machine. Compare rows within one run before comparing runs.
+
+## Fake upstream
+
+`k8s-operator/cmd/kwok-fake-upstream` serves one fake cluster of
+`k8s-operator/pkg/fakeapiserver` on a loopback address until it is signalled: core nodes, pods
+and events at a profile's counts, with `limit` and `continue`, beside the package's discovery and
+its 25 default namespaces; the package's other kinds are left at zero. `saturation.sh` builds
+and runs it for a `fake` sweep ([Proxy saturation sweep](#proxy-saturation-sweep)); by hand:
+
+```bash
+(cd k8s-operator && go run ./cmd/kwok-fake-upstream \
+  --listen-addr 127.0.0.1:18445 --profile ../tests/scale/kwok/profiles/smoke.json)
+```
+
+`--listen-addr` must name a loopback address, since nothing is authenticated; port 0 picks a free
+one. `--profile` is a profile file as the seeder reads it, of which the fake serves the `nodes`,
+`pods` and `events` counts under the seeder's rules for them; `--nodes`, `--pods` and `--events`
+replace single counts, or stand for the file when all three are given. `--seed` is the generator's
+seed, 0 by default as the seeder's is: the fake serves the generator's objects the seeder starts
+from, before the seeder moves them into its namespaces and drops the pods' `ownerReferences` and
+status. Once its listener is open it prints one line on stdout, `serving http://<address>`, which
+is what the sweep waits for. It exits 2 for a command line or a profile it refuses and 1 when it
+cannot listen.
+
+The cluster never changes, so a list page is a function of its request. The command generates and
+encodes a page the first time it is asked for and replays the bytes after that, per wire format,
+and sends a page over 128 KiB in gzip to a request whose `Accept-Encoding` names gzip with a
+weight above zero, as an API server does, keeping the compressed bytes too. A replayed page
+carries no `Content-Length`, as the fake's own answer carries none, so the server sends it in
+chunks: a proxy in front reads a length and takes another path for a body that announces one,
+and an API server sends its lists in chunks. `--page-cache-bytes` caps what it keeps (256 MiB by
+default; 0 keeps none and compresses nothing). A page that does not fit is generated, and
+compressed, for every request, and the command logs one line the first time that happens. A
+`metadata.name!=<value>` selector whose name no object of the resource has excludes nothing, so
+all such requests, which is every request of the sweep's callers, share the one page; the names
+are listed once at start. A selector that does name an object is answered by the fake each time,
+with that object left out, and is not compressed. The cache is this command's:
+`fakeapiserver` itself keeps no page, and its other users get every answer generated.
+
+What it is not: an API server. It takes no writes, and of the field selectors only
+`reason=<value>` on events and `metadata.name!=<value>`. Only the cluster-wide lists of nodes,
+pods and events are replayed from the cache; discovery, namespaced paths and single objects are
+answered by the fake each time. `kubectl` has not been run against it or through a proxy in
+front of it. A profile's `pod_payload_bytes` is the
+seeder's padding and the fake refuses a profile that sets it, so `smoke-heavy` cannot be served.
 
 ## Load generator
 

@@ -378,7 +378,8 @@ func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount
 //
 // This is a guard against a misconfiguration by the CR's author, who is the
 // platform operator, and not a boundary against a hostile sidecar: KSA tokens
-// are pod-scoped and the callout cannot tell which container presented one.
+// are pod-scoped and the callout cannot tell which container presented a
+// bus-audience one.
 // Reading the reservation as stronger than that was the defect in the
 // name-only version above (gke-labs#1667).
 //
@@ -388,7 +389,8 @@ func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount
 // VolumesDropped condition (InferenceKeySources).
 func a2aHasBusCredentialRoute(v corev1.Volume) bool {
 	for _, route := range agentv1alpha1.BusCredentialRoutes(v) {
-		if route.Kind == agentv1alpha1.BusCredentialRouteAudience || route.Kind == agentv1alpha1.BusCredentialRouteSecret {
+		switch route.Kind {
+		case agentv1alpha1.BusCredentialRouteAudience, agentv1alpha1.BusCredentialRouteAgentAPIAuthAudience, agentv1alpha1.BusCredentialRouteSecret:
 			return true
 		}
 	}

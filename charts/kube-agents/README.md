@@ -164,7 +164,7 @@ published chart, drop them and let `appVersion` pick the release.
 `global.imageRegistry` rewrites each image onto the prefix keeping the trailing
 name only, matching the flat layout `mirror-images` writes. Set
 `global.thirdPartyImageRegistry` to mirror third-party images (LiteLLM,
-fluent-bit, the NATS bus's four, the GitHub token minter, Hindsight); empty leaves them on their
+fluent-bit, the NATS bus's four, Hindsight); empty leaves them on their
 upstream registries.
 
 > **Breaking:** `global.thirdPartyImageRegistry` previously fell back to
@@ -307,7 +307,7 @@ operator as `A2A_NATS_HOP_IMAGES`, comma-separated `version=image` pairs, each
 image rendered like the four above but under the mirror as
 `<prefix>/<name>:<tag>`, the copy `make mirror-images` writes. An unset or empty
 list takes the chart's pins (`kube-agents.a2aBusHopImageDefaults`), which
-`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list that leaves out or adds a version, or whose tag says another, isn't used, and the operator's own hops are: an `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
+`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list that leaves out or adds a version, or whose tag says another, isn't used: a step whose image the StatefulSet already names keeps it when the list or the operator's registry path names its repository, and any other step takes the operator's own hop. An `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
 
 ### LiteLLM gateway
 
@@ -719,6 +719,13 @@ Deployment passes its readiness probe. The chart never imports it;
 `install.sh --github-pem-path` does, or you import it yourself Ahead-Of-Time —
 see the [Token minter guide](https://gke-labs.github.io/kube-agents/deploy/token-minter/).
 
+The image is `github-token-minter`, which this project builds: minty compiled
+from upstream's source with newer Go modules than upstream's own image. It
+renders like the other first-party images: `githubMinter.image.tag` empty
+takes the operator image's tag, else the agent image's tag, else the chart's
+`appVersion`, and
+`global.imageRegistry` moves it to a mirror.
+
 When the GitHub forge in `platformAgent.integration.forges` is at a GitHub
 Enterprise Server host, the minter mints there, from the forge declaration
 alone: no `githubMinter.*` value repeats the host or the CA. What the chart
@@ -756,7 +763,8 @@ composition fills them from the IAM module, and the console never reads IAM
 itself. The console runs as its own ServiceAccount, `<platformAgent.name>-web-console`,
 which also carries its bus identity. With `webConsole.environment.enabled` (the default) the chart also
 binds it to a ClusterRole that lists nodes,
-namespaces, pods and workloads, and a namespaced Role that lists ReplicaSets and
+namespaces, pods and workloads, and a namespaced Role that lists ReplicaSets,
+gets/lists `AgentProfile` resources (for `@`-mention autocomplete and the Agents drawer), and
 gets/patches the `PlatformAgent` resource (for repository topology, preferred
 model annotations, applied PR annotations, and the `status.usage` block behind
 the banner's totals and the feedback attachment). `webConsole.resources` is
@@ -1028,8 +1036,8 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   external MCP servers that are on (`name`, `site`, and `credentialsRef` with
   `name` and `key`). The operator mounts the one Secret key into the credential
   broker only. In this tree, no code outside the operator, the chart, the tests
-  and the docs names the variable `EXTERNAL_MCP_SERVERS_CONFIG`, the list key
-  `external-mcp-servers.json` or the mount folder
+  and the docs names the variable `EXTERNAL_MCP_SERVERS_CONFIG` or the list key
+  `external-mcp-servers.json`, and no code that a request reaches reads the mount folder
   `/var/run/kube-agents/external-mcp-credentials`, so an item has no effect for an agent. On a live install the render fails unless the installed
   CRD has the field.
 
@@ -1276,7 +1284,10 @@ or being opened at once when `INCIDENT_TRIAGE_OPEN_PULL_REQUEST` is `"true"` in
 `platformAgent.deployment.env`. Above `0` it becomes an `INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS`
 entry in the CR's `spec.deployment.env`; `0`, the default, is no limit and renders no entry. The same
 rules as `alertDailyLimits` apply: an entry with the same name in `platformAgent.deployment.env`
-wins, and a `valueFrom` entry for it fails the render while the key is above `0`. The
+wins, and a `valueFrom` entry for it fails the render while the key is above `0`. Above `0`, with
+`INCIDENT_TRIAGE_OPEN_PULL_REQUEST` `"true"`, it also has the credential broker keep its listing of
+the install's open pull requests, which the count reads, unless
+`CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING` in `platformAgent.deployment.env` is `off`. The
 [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#limiting-the-open-triage-pull-requests)
 says what is counted and what a held triage does.
 
@@ -1328,7 +1339,8 @@ has the fold rules.
 `KUBEAGENTS_*` entries in `spec.deployment.env`. With `enabled: false` (the default), it renders no
 entries. Setting `enabled: true` emits `KUBEAGENTS_DIAL="on"`,
 `KUBEAGENTS_POST_MERGE_CHECK="report"`, and `KUBEAGENTS_AUTOMERGE` set to `mode` (`"practice"` by
-default, or `"on"`). Optional `admins` accepts Slack member IDs (`U...` or `W...`, matching
+default, or `"on"`). Do not enable the preset on an install without Slack: with `KUBEAGENTS_DIAL="on"`
+only the Slack Home tab can raise the dial, so the install stays capped at Propose. Optional `admins` accepts Slack member IDs (`U...` or `W...`, matching
 `^[UW][A-Z0-9]{2,20}$`) and emits a comma-joined `KUBEAGENTS_DIAL_ADMINS` when non-empty; leaving
 `admins` empty omits the variable, so the operator pins it empty and the Slack Home tab dial stays
 read-only for everyone. Optional `maxRisk` accepts `""` (default, omits
@@ -1608,6 +1620,17 @@ while either is missing, loosened or exempts anyone but the operator itself, so 
 Kubernetes 1.29 every user schedule reads `Accepted=False`
 (`CreatorPolicyMissing`).
 
+Another, `kube-agents-agentschedule-provenance`, is generated from
+`k8s-operator/config/admission/agentschedule-provenance-policy.yaml`. It lets
+only the operator's ServiceAccount create an `AgentSchedule` carrying the
+`kubeagents.x-k8s.io/migrated-from` label or the
+`kubeagents.x-k8s.io/migrated-job-id` annotation, and no update, the operator's
+included, may add, remove or change either. On a schedule carrying them, anyone
+but the operator may change nothing in its spec but `spec.suspend`, and only the
+operator or an admin may add or change `run-now`. A schedule without them is
+untouched. The marks name the Hermes cron job a migrated schedule came from; the
+import that writes them hasn't shipped yet.
+
 Another, `kube-agents-operator-rbac`, is generated from
 `k8s-operator/config/admission/operator-rbac-policy.yaml`. It holds the
 operator's own RBAC writes to the objects it manages. The operator's
@@ -1699,6 +1722,16 @@ the `Tier` CRD and hold without it. With the preview
 `unattended` tiers carry read rules, so whatever applies the chart needs
 `escalate` on clusterroles to install, roll back or uninstall it, or to upgrade
 it with changed rules.
+
+Another, `kube-agents-unattended-writes`, is generated from
+`k8s-operator/config/admission/unattended-writes-policy.yaml`. It refuses a
+create or update of a `PlatformAgent` that adds or changes an entry of
+`spec.schedules.unattendedWrites` whose `setBy` is not the requester's user
+name, and any change of that list by the web console's ServiceAccount. The
+operator uses an entry of the list only when it saw the entry arrive while this
+policy and its binding were in the cluster as they ship. After a change of the
+policy or of its binding, the operator uses no entry until each one is removed
+and set again.
 
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
@@ -2228,7 +2261,12 @@ helm uninstall kube-agents -n kubeagents-system
   (`hack/check_chart_webhooks.py`); fix that one by editing the template. It
   also renders the chart across its feature-toggle value sets and fails if any
   rendered YAML document repeats a mapping key
-  (`tests/test_chart_no_duplicate_keys.py`).
+  (`tests/test_chart_no_duplicate_keys.py`). The same test holds the default
+  render still: `tests/testdata/chart_default_render_digests.txt` records one
+  digest per document of a default install, and a value that is off by default
+  must render the same unset. A change meant to alter the default render
+  regenerates the record with
+  `UPDATE_CHART_DEFAULT_RENDER=1 python3 -m unittest discover -s tests -p 'test_chart_no_duplicate_keys.py'`.
 - `files/flagged-pods.yaml` is hand-kept: the pods the operator renders only behind an
   operator flag, which no golden renders. `TestTheChartCountsEveryFlaggedPod`
   (`k8s-operator/internal/controller`) fails when it and the operator's `a2aFlaggedPods`
