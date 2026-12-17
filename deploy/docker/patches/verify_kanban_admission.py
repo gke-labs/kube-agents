@@ -856,8 +856,9 @@ def _wait_dead(pid: int) -> bool:
 def _wait_for_exec(KA, pid: int, mark: str) -> bool:
     """Wait until ``pid``'s command line carries ``mark``, read as the tick's identity check reads it.
 
-    Popen can return before the kernel has set the exec'd image's arguments,
-    while /proc/<pid>/cmdline is still empty or the parent's.
+    Popen returns once the exec has closed its close-on-exec pipe, which can be
+    before the kernel sets the new image's arguments, so the command line can
+    still read empty.
     """
     deadline = time.monotonic() + EXEC_WAIT_SECONDS
     while mark not in (KA._cmdline(KA.PROC_ROOT, pid) or ""):
@@ -1112,8 +1113,6 @@ def drive(h: Harness) -> None:
     mark = f"{admission.WORKER_CMDLINE_TASK_MARK}{heavy}"
     sleeper = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({SLEEP_SECONDS})", mark])
     try:
-        # Popen can return before the child's exec, while its command line is
-        # still empty or the parent's; the identity check would then refuse it.
         # Without /proc the identity check is bypassed above, so nothing to wait for.
         exec_seen = not Path(admission.PROC_ROOT).is_dir() or _wait_for_exec(KA, sleeper.pid, mark)
         check("D0. the worker stand-in's command line carries its task mark", exec_seen,

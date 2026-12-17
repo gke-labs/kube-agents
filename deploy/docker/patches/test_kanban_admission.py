@@ -1313,8 +1313,7 @@ class ApplierTest(unittest.TestCase):
         patched = self._read(root)
         (root / applier.DB_RELATIVE).write_text(verifier.fixture_sources()[applier.DB_RELATIVE])
         with self.assertRaises(SystemExit) as caught:
-            with contextlib.redirect_stdout(io.StringIO()):
-                applier.apply(root)
+            applier.apply(root)
         self.assertIn("half-patched", str(caught.exception))
         self.assertEqual(self._read(root)[applier.DISPATCH_RELATIVE], patched[applier.DISPATCH_RELATIVE])
         self.assertEqual(self._read(root)[applier.DB_RELATIVE], verifier.fixture_sources()[applier.DB_RELATIVE])
@@ -1340,8 +1339,7 @@ class ApplierTest(unittest.TestCase):
         body = pristine[applier.DB_RELATIVE].replace(applier.KINDS_ANCHOR, "", 1)
         root = self._tree({applier.DB_RELATIVE: body})
         with self.assertRaises(SystemExit):
-            with contextlib.redirect_stdout(io.StringIO()):
-                applier.apply(root)
+            applier.apply(root)
         self.assertEqual(self._read(root)[applier.DISPATCH_RELATIVE], pristine[applier.DISPATCH_RELATIVE])
         self.assertEqual(self._read(root)[applier.DB_RELATIVE], body)
 
@@ -1355,8 +1353,7 @@ class ApplierTest(unittest.TestCase):
         self.assertNotEqual(body, pristine[applier.DISPATCH_RELATIVE])
         root = self._tree({applier.DISPATCH_RELATIVE: body})
         with self.assertRaises(SystemExit):
-            with contextlib.redirect_stdout(io.StringIO()):
-                applier.apply(root)
+            applier.apply(root)
         self.assertEqual(self._read(root)[applier.DISPATCH_RELATIVE], body)
         self.assertEqual(self._read(root)[applier.DB_RELATIVE], pristine[applier.DB_RELATIVE])
 
@@ -1420,9 +1417,9 @@ class ApplierTest(unittest.TestCase):
 
 
 class DriveWaitsForWorkerExecTest(unittest.TestCase):
-    """Popen can return before the worker stand-in's exec, while its command
-    line is still empty or the parent's, so the drive waits for the task mark
-    before a tick reads it. A reader that is empty on the first reads stands in
+    """Popen can return before the kernel sets the worker stand-in's arguments,
+    while its command line still reads empty, so the drive waits for the task
+    mark before a tick reads it. A reader that is empty on the first reads stands in
     for /proc."""
 
     def _drive_section_d(self, empty_reads: int) -> list:
@@ -1456,7 +1453,8 @@ class DriveWaitsForWorkerExecTest(unittest.TestCase):
 
                 with (
                     mock.patch.object(verifier, "FAILURES", []) as failures,
-                    mock.patch.object(verifier, "EXEC_WAIT_SECONDS", 1),
+                    # create=True so a verifier without the wait fails on D1, not on the patch.
+                    mock.patch.object(verifier, "EXEC_WAIT_SECONDS", 1, create=True),
                     contextlib.redirect_stdout(io.StringIO()),
                 ):
                     verifier.drive(verifier.FixtureHarness("fixture", K, KD, KA, configure))
