@@ -94,6 +94,14 @@ func TestAnUnattendedRepositoryResolvesByTheNameOfItsForge(t *testing.T) {
 	refusedAtGitHubHost := &IntegrationSpec{
 		Forges: []ForgeSpec{{Name: "gh", Namespace: "not a namespace"}},
 	}
+	// Two forges of one provider with a credential at one host: the first in
+	// declaration order holds the host.
+	twoGitLabForgesAtOneHost := &IntegrationSpec{
+		Forges: []ForgeSpec{
+			credentialedForge("gl-a", GitProviderGitLab, "gitlab.example.com", "team-a"),
+			credentialedForge("gl-b", GitProviderGitLab, "gitlab.example.com", "team-b"),
+		},
+	}
 
 	cases := []struct {
 		name  string
@@ -143,6 +151,9 @@ func TestAnUnattendedRepositoryResolvesByTheNameOfItsForge(t *testing.T) {
 		{name: "a forge that serves nothing", spec: servesNothing, forge: "gl", host: "gitlab.example.com", path: "platform/infra", noRow: "not the forge that the operator uses"},
 		{name: "a GitHub forge that the operator refuses", spec: refusedGitHub, forge: "gh", host: "github.example.com", path: "acme/infra", noRow: "not the forge that the operator uses"},
 		{name: "a refused GitHub forge at the install's GitHub host", spec: refusedAtGitHubHost, forge: "gh", host: "github.com", path: "acme/infra", noRow: "not the forge that the operator uses"},
+		{name: "the first of two forges with a credential at one host", spec: twoGitLabForgesAtOneHost, forge: "gl-a", host: "gitlab.example.com", path: "team-a/infra",
+			want: UnattendedRepositoryRow{Forge: "gl-a", Provider: GitProviderGitLab, Host: "gitlab.example.com", Path: "team-a/infra"}},
+		{name: "the second of two forges with a credential at one host", spec: twoGitLabForgesAtOneHost, forge: "gl-b", host: "gitlab.example.com", path: "team-b/infra", noRow: "not the forge that the operator uses"},
 
 		// The path is a repository of the provider, as the item wrote it. A
 		// first part of the path is never lifted to a host.
