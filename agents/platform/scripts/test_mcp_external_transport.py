@@ -21,6 +21,8 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
+import yaml
+
 import mcp_external_transport as transport
 import mcp_policy
 import worker_transcript
@@ -32,8 +34,11 @@ PROXY_URL = "http://proxy.corp.example:3128"
 PROXY = ("proxy.corp.example", 3128)
 # This file is three folders below the root of the repository.
 REPOSITORY_ROOT = pathlib.Path(__file__).resolve().parents[3]
-# The list of the servers that the operator renders for the broker, in its test data.
-OPERATOR_GOLDEN_LIST = REPOSITORY_ROOT / "k8s-operator/internal/controller/testdata/external-mcp-servers.golden.json"
+# The objects that the operator renders for an install with an external MCP server on, in its test data.
+OPERATOR_RENDERED_MANIFEST = REPOSITORY_ROOT / "k8s-operator/internal/testing/testdata/platform/expected/platformagent-external-mcp.yaml"
+# Two names of the operator: the ConfigMap key of the server list, and the start of the name of a credential volume.
+OPERATOR_LIST_KEY = "external-mcp-servers.json"
+OPERATOR_CREDENTIAL_VOLUME_PREFIX = "external-mcp-credentials-"
 
 
 def external_entry(**changes):
@@ -919,14 +924,34 @@ class CopiesInStepTest(unittest.TestCase):
             with self.subTest(address=str(address)):
                 self.assertEqual(transport.refused_address(str(address)), transport.ADDRESS_METADATA)
 
-    def test_the_key_path_is_the_credential_file_of_the_operators_list(self):
-        servers = json.loads(OPERATOR_GOLDEN_LIST.read_text(encoding="utf-8"))["servers"]
+    def test_the_key_path_is_the_file_that_the_operator_mounts(self):
+        objects = [item for item in yaml.safe_load_all(OPERATOR_RENDERED_MANIFEST.read_text(encoding="utf-8")) if item]
+        lists = [item["data"][OPERATOR_LIST_KEY] for item in objects if OPERATOR_LIST_KEY in (item.get("data") or {})]
+        self.assertEqual(len(lists), 1)
+        servers = json.loads(lists[0])["servers"]
         self.assertTrue(servers)
+        pods = [item["spec"]["template"]["spec"] for item in objects if "template" in (item.get("spec") or {})]
         for server in servers:
             with self.subTest(server=server["name"]):
+                volume = OPERATOR_CREDENTIAL_VOLUME_PREFIX + server["name"]
+                # Each mount of the credential volume of the server in a rendered pod, with each item of its Secret.
+                mounted = [
+                    (mount, item)
+                    for pod in pods
+                    for declared in pod.get("volumes", [])
+                    if declared["name"] == volume
+                    for item in declared["secret"]["items"]
+                    for container in pod.get("initContainers", []) + pod["containers"]
+                    for mount in container.get("volumeMounts", [])
+                    if mount["name"] == volume
+                ]
+                self.assertEqual(len(mounted), 1, mounted)
+                mount, item = mounted[0]
+                # The file is the path of the item below the mount path. With a subPath it is not.
+                self.assertNotIn("subPath", mount)
                 with mock.patch("builtins.open", side_effect=FileNotFoundError) as opened:
                     transport.read_credential_file(server["name"])
-                opened.assert_called_once_with(server["credentialFile"], "rb")
+                opened.assert_called_once_with(mount["mountPath"] + "/" + item["path"], "rb")
 
 
 if __name__ == "__main__":
