@@ -847,7 +847,7 @@ counts of the nights in its window, except that a night that ran most of the anc
 but lacks a conversation root the anchor night's runs of the same shards have (a prompt changed between them) gives, at a key the anchor produced, only the answers the
 anchor produced too, unless none of those arrives ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#record-and-replay-the-replay-lane)).
 
-Each publish call also uploads one compressed archive of the served objects its record lists, and
+Each publish call also uploads one compressed archive of the served objects it wrote to the bucket, and
 the record names it with its checksum and members. A fetch takes what it planned from those
 archives and downloads on its own only what none holds, so its time grows with the bytes it
 fetches rather than with the tens of thousands of small objects a window holds. It takes an

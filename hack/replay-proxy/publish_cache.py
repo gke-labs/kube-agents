@@ -62,8 +62,11 @@ whether two nights may pool (fetch_cache.py), and to compare verdicts
 (lane_report.py).
 And gs://<bucket>/replay-cache/bundles/<build>/bundle-<ms>.tar.gz, one per
 record that confirms a served object, at the record's own time: a gzip-compressed
-tar of this night's copy of every answer, alternate, slot and variant the
-record confirms (stored messages stay single objects), each as
+tar of every answer, alternate, slot and variant the record confirms that
+this call wrote, by its upload's manifest (one --no-clobber found already in
+the bucket is an earlier night's write-once copy, which can differ from
+tonight's, so it is left out and the fetch downloads it on its own; stored
+messages stay single objects), each as
 `<version>/<object name>` at the size the record gives. The record names it
 under `bundle`, with its sha256, size and members; a bundle that fails to
 upload is left out of the record, and the fetch then downloads those objects
@@ -87,6 +90,7 @@ grades the case); the last call refuses what is still undecided.
 
 from __future__ import annotations
 
+import csv
 import gzip
 import hashlib
 import json
@@ -249,6 +253,14 @@ BUNDLE_SKIPPED_DEADLINE = "skipped_deadline"
 BUNDLE_MEMBER_MODE = 0o644
 BUNDLE_MTIME = 0
 HASH_CHUNK_BYTES = 1024 * 1024
+# `gcloud storage cp --manifest-path` writes one CSV row per source: its
+# Result is OK for an object this copy wrote and skip for one --no-clobber
+# found already in the bucket. A bundle holds only objects this call wrote,
+# so what it gives is the bucket's write-once copy.
+UPLOAD_MANIFEST_NAME = "upload-manifest.csv"
+MANIFEST_SOURCE = "Source"
+MANIFEST_RESULT = "Result"
+MANIFEST_WRITTEN = "OK"
 
 # Why an answer was not uploaded, beside run_attribution's decisions.
 NO_RECORDING_LINE = "no_recording_line"
@@ -294,6 +306,22 @@ def write_bundle(path: str, members: Sequence[Tuple[str, str, int]]) -> List[str
                 info.size, info.mode, info.mtime = size, BUNDLE_MEMBER_MODE, BUNDLE_MTIME
                 archive.addfile(info, handle)
             written.append(member)
+    return written
+
+
+def written_names(manifest: str, items: Dict[str, str]) -> Set[str]:
+    """The names among `items` an upload's manifest says it wrote (UPLOAD_MANIFEST_NAME); none when it can't be read."""
+    by_base = {os.path.basename(name): name for name in items}
+    written: Set[str] = set()
+    try:
+        with open(manifest, newline="", encoding=TEXT_ENCODING) as handle:
+            for row in csv.DictReader(handle):
+                # By base name, which a plain path and a file:// URL share.
+                name = by_base.get(os.path.basename(row.get(MANIFEST_SOURCE) or ""))
+                if name is not None and row.get(MANIFEST_RESULT) == MANIFEST_WRITTEN:
+                    written.add(name)
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return set()
     return written
 
 
@@ -588,8 +616,15 @@ class Publisher:
         self.local: Dict[Tuple[str, str], str] = {}
         self.totals: Dict[str, int] = {}
 
-    def _upload(self, version: str, sub: str, items: Dict[str, str]) -> List[str]:
-        """Upload `items` (object name -> local path) into one directory; returns the names that went up."""
+    def _upload(self, version: str, sub: str, items: Dict[str, str]) -> Tuple[List[str], Set[str]]:
+        """Upload `items` (object name -> local path) into one directory.
+
+        Returns the names that are in the bucket now, and those of them this
+        copy wrote (its manifest's Result is OK): one --no-clobber found
+        already there is the bucket's earlier copy, which may differ from
+        tonight's, so it goes in no bundle. A manifest that can't be read
+        names none as written.
+        """
         stage = tempfile.mkdtemp(prefix=UPLOAD_STAGING_PREFIX)
         try:
             paths = []
@@ -597,13 +632,15 @@ class Publisher:
                 staged = os.path.join(stage, os.path.basename(name))
                 shutil.copyfile(path, staged)
                 paths.append(staged)
-            cmd = ["gcloud", "storage", "cp", "--no-clobber", "-I", f"{cache_prefix(self.bucket, version)}/{sub}/"]
+            manifest = os.path.join(stage, UPLOAD_MANIFEST_NAME)
+            cmd = ["gcloud", "storage", "cp", "--no-clobber", f"--manifest-path={manifest}", "-I",
+                   f"{cache_prefix(self.bucket, version)}/{sub}/"]
             data = ("\n".join(paths) + "\n").encode()
             if self.run("publish", cmd, GCLOUD_TIMEOUT_SECONDS, input=data, env=self.env) is None:
-                return []
-            return sorted(items)
+                return [], set()
+            return sorted(items), written_names(manifest, items)
         except OSError:
-            return []
+            return [], set()
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
@@ -646,8 +683,9 @@ class Publisher:
                 stage: str) -> Optional[Dict[str, object]]:
         """Upload, write-once, this call's bundle of the served objects its record confirms (BUNDLED_KINDS).
 
-        Every confirmed object goes in, one an earlier night wrote first
-        included, as this night's copy at the size the record gives. Returns
+        Every confirmed object this call wrote goes in (_upload()), at the
+        size the record gives; one an earlier night wrote first is left out,
+        so the fetch downloads the bucket's write-once copy of it. Returns
         RECORD_BUNDLE, or None when nothing was bundled, the bundle could not
         be written whole, the upload failed, or too little time is left before
         the deadline to upload it and still leave the record its time
@@ -736,11 +774,12 @@ class Publisher:
                     items = {n: p for n, p in items.items() if (version, targets.get(n, "")) in self.state.answered}
                 if not items:
                     continue
-                done = self._upload(version, sub, items)
+                done, written = self._upload(version, sub, items)
                 targets = selection.slot_targets.get(version, {})
                 for name in done:
                     self.state.add_done(version, name)
-                    self.local[(version, name)] = items[name]
+                    if name in written:
+                        self.local[(version, name)] = items[name]
                     described: Dict[str, object] = {OBJECT_NAME: name, OBJECT_BYTES: _size(items[name])}
                     if sub == SLOTS:
                         described[OBJECT_TARGET] = targets.get(name, "")

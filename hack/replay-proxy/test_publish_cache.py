@@ -1,5 +1,6 @@
 """Publishing a nightly's recorded answers: every one a graded run gave, passing or failing, each name written once."""
 
+import csv
 import json
 import os
 import shutil
@@ -47,10 +48,21 @@ class FakeBucket:
         if "-I" in cmd:
             dest = self.path(cmd[-1])
             os.makedirs(dest, exist_ok=True)
+            rows = []
             for src in filter(None, input.decode().split("\n")):
                 target = os.path.join(dest, os.path.basename(src))
+                rows.append((src, "skip" if os.path.exists(target) else "OK"))
                 if not os.path.exists(target):
                     shutil.copyfile(src, target)
+            manifest = next((a.split("=", 1)[1] for a in cmd if a.startswith("--manifest-path=")), None)
+            if manifest is not None:
+                # As `gcloud storage cp --manifest-path` writes it, sources as given.
+                with open(manifest, "w", newline="") as handle:
+                    writer = csv.writer(handle)
+                    writer.writerow(["Source", "Destination", "Start", "End", "Md5", "Source Size",
+                                     "Bytes Transferred", "Result", "Description"])
+                    for src, result in rows:
+                        writer.writerow([src, f"gs://dest/{os.path.basename(src)}", "", "", "", "", "", result, ""])
         else:
             target = self.path(cmd[-1])
             os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -59,7 +71,7 @@ class FakeBucket:
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
     def objects(self):
-        """Every object but the bundles (bundles()), by key under the bucket, as text."""
+        """Every object but the bundles (`*.tar.gz`), by key under the bucket, as text."""
         out = {}
         for dirpath, _, names in os.walk(self.root):
             for name in names:
@@ -894,6 +906,31 @@ class PublishTest(unittest.TestCase):
         self.assertNotIn("bundle", record)
         self.assertEqual(len(record["objects"][VERSION]), 4)
         self.assertEqual(report["bundle"], P.BUNDLE_SKIPPED_DEADLINE)
+
+    def test_an_object_an_earlier_night_wrote_stays_out_of_the_bundle(self):
+        served = self.graded_alternate_slot_variant_message()
+        earlier = self.bucket.path(f"gs://{BUCKET}/replay-cache/{VERSION}/{served[0]}")
+        os.makedirs(os.path.dirname(earlier))
+        with open(earlier, "w") as handle:
+            handle.write("an earlier night's copy, which --no-clobber keeps")
+        self.publisher.publish(final=True)
+        record = self._records()[-1]
+        self.assertIn(served[0], [o["name"] for o in record["objects"][VERSION]], "still confirmed in the bucket")
+        self.assertEqual(record["bundle"]["members"], sorted(f"{VERSION}/{n}" for n in served[1:]),
+                         "the fetch downloads the bucket's copy of it on its own")
+        self.assertNotIn(f"{VERSION}/{served[0]}", self.bundle_members(record))
+
+    def test_an_upload_whose_manifest_cannot_be_read_names_nothing_written(self):
+        stage = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, stage, ignore_errors=True)
+        items = {f"alts/{fp(1)}-{'a' * 64}.json": "/x"}
+        self.assertEqual(P.written_names(os.path.join(stage, "missing.csv"), items), set())
+        manifest = os.path.join(stage, "m.csv")
+        with open(manifest, "w") as handle:
+            handle.write("Source,Result\n")
+            handle.write(f"file://{stage}/{fp(1)}-{'a' * 64}.json,OK\n")
+            handle.write(f"{stage}/other.json,OK\n")
+        self.assertEqual(P.written_names(manifest, items), set(items), "a file:// source counts by its base name")
 
     def _records(self):
         out = []
