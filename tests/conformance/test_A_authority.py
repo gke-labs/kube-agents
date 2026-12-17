@@ -14,7 +14,6 @@ mechanism is different, because these assertions run without a cluster.
 from __future__ import annotations
 
 import ast
-import asyncio
 import base64
 import contextlib
 import hashlib
@@ -8779,14 +8778,13 @@ class A3ASlackClickIsAuthorizedAsItsClicker(unittest.TestCase):
         for path in sorted((h.REPO_ROOT / "a2a" / "gateway").glob("*.go")):
             if path.name.endswith("_test.go"):
                 continue
-            source = path.read_text(encoding="utf-8")
-            for line in source.splitlines():
-                code = line.split("//", 1)[0]
-                if code.lstrip().startswith("func "):
-                    continue
-                handler = re.search(r'\b(HandleFunc|Handle|NewSecretsVerifier)\(|\.(Post|Get|Any|Method)\(\s*"/', code)
-                if (handler and re.search(r"(?i)slack|interact", code)) or "slack.InteractionCallback" in code:
-                    served.append(f"{path.name}: {line.strip()}")
+            # Comments out, then the whole file: a registration gofmt splits
+            # over lines, or a route path held in a constant, is still seen.
+            code = re.sub(r"//[^\n]*|/\*.*?\*/", "", path.read_text(encoding="utf-8"), flags=re.S)
+            registers = re.search(r'\b(HandleFunc|Handle|NewSecretsVerifier)\s*\(|\.(Post|Get|Any|Method)\s*\(\s*"/', code)
+            slack_path = re.search(r'"/[^"\n]*(?i:slack|interact)[^"\n]*"', code)
+            if (registers and slack_path) or "slack.InteractionCallback" in code:
+                served.append(f"{path.name}: {(slack_path.group(0) if slack_path else 'slack.InteractionCallback')}")
         self.assertEqual([], served, "the gateway serves Slack interactions over HTTP, outside the Socket Mode connection")
 
 

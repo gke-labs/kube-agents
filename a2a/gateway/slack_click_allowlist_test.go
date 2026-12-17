@@ -8,7 +8,8 @@ import (
 
 // choiceClickPayload is a tap on the question's first choice, in Slack's
 // block_actions shape, from user in userTeam on the click's team, with its
-// own action_ts and reply so each click is told apart.
+// own action_ts, and its reply as the button's value and label, so each
+// click is told apart, in its turn and in an answered line.
 func choiceClickPayload(t *testing.T, user, userTeam, team, messageTS, actionTS, reply string) json.RawMessage {
 	t.Helper()
 	return buttonPayload(t, slackChoiceActionPrefix+"0", user, userTeam, team, messageTS, actionTS, reply)
@@ -26,7 +27,7 @@ func buttonPayload(t *testing.T, actionID, user, userTeam, team, messageTS, acti
 		"trigger_id": "trig-" + actionTS,
 		"message":    map[string]any{"ts": messageTS, "thread_ts": "40.0", "text": "Which one?", "blocks": json.RawMessage(uxQuestionBlocks)},
 		"actions": []any{map[string]any{"type": "button", "action_id": actionID, "block_id": "a",
-			"value": reply, "text": map[string]any{"type": "plain_text", "text": "Option A"}, "action_ts": actionTS}},
+			"value": reply, "text": map[string]any{"type": "plain_text", "text": reply}, "action_ts": actionTS}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +117,9 @@ func TestSlackChoiceClickFromAnUnlistedUserChangesNothing(t *testing.T) {
 	if len(c.api.updated) != 1 {
 		t.Fatalf("the question was rewritten %d times, want once, for the listed member: %+v", len(c.api.updated), c.api.updated)
 	}
-	if u := c.api.updated[0]; u.ts != "50.0" || strings.Contains(u.text, "NEG") {
-		t.Fatalf("the rewrite = %+v, want the listed member's answer to question 50.0 alone", u)
+	// The answered line names the clicked button's label, and each click's
+	// label is its own: the one rewrite is the listed member's.
+	if u, blocks := c.api.updated[0], c.api.updatedBlocks[0]; u.ts != "50.0" || strings.Contains(blocks, "NEG") || !strings.Contains(blocks, "Option A: restart") {
+		t.Fatalf("the rewrite = %+v with blocks %q, want the listed member's answer to question 50.0 alone", u, blocks)
 	}
 }
