@@ -628,7 +628,7 @@ writes the Validated Capabilities list for the release the lane graded last into
 Each release's packaging carries the newest passed build's list into its assets
 (`publish_validated_list.py carry`). It is red, and writes nothing, until every lane job's newest build
 that names a release names that one (the error names each job behind and the release it names, or none:
-wait for the next weekend's builds, or Rerun all six, since a weekday Rerun grades the newest GA release). It is
+wait for the next weekend's builds, or Rerun all twelve, since a weekday Rerun grades the newest GA release). It is
 also red while a lane build of that release is running, when a read failed, when a job's newest build of
 that release evaluated no case (suite verdict `not_evaluated`; a newer build of it that grades clears it),
 or when a validated case id is one the carry would refuse (outside `[a-z0-9][a-z0-9-]*`), which keeps it red

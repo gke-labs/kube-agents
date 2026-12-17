@@ -555,9 +555,9 @@ daily pass over every project. Twelve more, `ci-kube-agents-validated-capabiliti
 not pool jobs but the validated-capabilities lane's weekly jobs, each grading the whole suite, watched here because
 their record is their logs bucket and nothing else reads a failed build of them. The lane's publish job,
 `ci-kube-agents-validated-capabilities-publish`, writes the lane's list; its only reader is the next
-release's packaging, which warns and ships without it. It is red, and writes nothing, until all six jobs'
+release's packaging, which warns and ships without it. It is red, and writes nothing, until all twelve jobs'
 newest builds name the release it would publish; its error names each job behind. The next weekend's builds clear it; a weekday Rerun grades
-the newest GA release, so Rerun all six rather than only the jobs behind. It is also red on the other refusals
+the newest GA release, so Rerun all twelve rather than only the jobs behind. It is also red on the other refusals
 [`ci-pool-projects.md`](ci-pool-projects.md#59-the-validated-capabilities-lane) lists, including a cut lane build, which no Rerun clears. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
 and publishes no dashboard data, so nothing else reads a failed build of it either, and so is

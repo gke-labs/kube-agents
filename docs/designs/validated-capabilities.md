@@ -182,7 +182,7 @@ item with its cost.
   repetition after about 11 minutes of setup, they take about 7.2 hours. The ceiling is about 118 cases at the lane's
   pace and about 148 at the nightly median; past it a build is cut before its last case, and the suite needs
   sections again or the per-repetition case-file write. A Saturday
-  build near the ceiling ends around 10:00 UTC on Sunday, before the backup starts. A Sunday backup
+  build near the ceiling ends around 10:00 UTC on Sunday, before the backup starts. A Sunday backup near the ceiling
   that runs holds its twelve pool projects into Monday morning, where it overlaps Monday's nightlies
   and the first presubmits. A Rerun on the same release pools into its window.
 - **Artifacts.** The lane's logs bucket, one path a job, `logs/ci-kube-agents-validated-capabilities-<N>/<build>/`
