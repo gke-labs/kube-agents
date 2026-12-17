@@ -29,7 +29,7 @@ _OPENTOFU_SCRIPT = _ROOT / "hack" / "install-opentofu.sh"
 _WORKFLOWS = _ROOT / ".github" / "workflows"
 _RECONCILE = _ROOT / "hack" / "pool_install_reconcile.py"
 # A workflow's literal pin; validate.yml's matrix reference is not one.
-_WORKFLOW_PIN_RE = re.compile(r'^\s*terraform_version:\s*"([0-9][^"]*)"\s*$', re.M)
+_WORKFLOW_PIN_RE = re.compile(r"""^\s*terraform_version:\s*["']?([0-9][^"'\s#]*)["']?\s*(?:#.*)?$""", re.M)
 # Seconds any one run of the installer may take.
 _TIMEOUT_SECONDS = 60
 _FAKE_VERSION_LINE = "Terraform v-fake"
@@ -85,6 +85,18 @@ class PinsMatchTheWorkflows(unittest.TestCase):
         for name, found in pins.items():
             with self.subTest(workflow=name):
                 self.assertEqual(found, {version})
+
+    def test_a_pin_is_read_in_any_yaml_form_and_a_matrix_reference_is_not(self):
+        text = "\n".join([
+            '  terraform_version: "1.1.0"',
+            "  terraform_version: 1.2.0",
+            "  terraform_version: '1.3.0'",
+            '  terraform_version: "1.4.0" # bump',
+            "  terraform_version: 1.5.0  # bump",
+            "  terraform_version: ${{ matrix.terraform }}",
+            "",
+        ])
+        self.assertEqual(_WORKFLOW_PIN_RE.findall(text), ["1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0"])
 
     def test_the_script_follows_the_opentofu_installer(self):
         """The same download bounds as the installer it is modelled on."""

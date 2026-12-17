@@ -619,6 +619,26 @@ class OutcomeTest(Base):
         missing = self.reconcile(Tofu(), inputs_file=str(inputs) + ".absent")
         self.assertEqual(missing[0], tool.OUTCOME_FAILED)
 
+    def test_a_json_inputs_file_names_the_cluster_the_autopilot_check_reads(self):
+        inputs = pathlib.Path(self.tmp.name) / "dev.tfvars.json"
+        inputs.write_text(json.dumps({"project_id": "dev", "cluster_name": "dev-host", "location": "europe-west4", "api_server_key": SENTINEL}))
+        tofu = Tofu()
+        outcome, detail = self.reconcile(tofu, inputs_file=str(inputs))
+        self.assertEqual(outcome, tool.OUTCOME_UNCHANGED)
+        describe = self.gcloud.calls[0]
+        self.assertIn("dev-host", describe)
+        self.assertIn("--location=europe-west4", describe)
+        self.assertNotIn(SENTINEL, detail)
+        for body in ('{"cluster_name": "%s' % SENTINEL, json.dumps([SENTINEL])):
+            with self.subTest(body=body[:12]):
+                inputs.write_text(body)
+                calls, refused = len(self.gcloud.calls), Tofu()
+                outcome, detail = self.reconcile(refused, inputs_file=str(inputs))
+                self.assertEqual(outcome, tool.OUTCOME_FAILED)
+                self.assertIn(str(inputs), detail)
+                self.assertNotIn(SENTINEL, detail)
+                self.assertEqual((len(self.gcloud.calls), refused.calls), (calls, []), "no cluster read and no terraform call")
+
     def test_the_marker_follows_the_given_bucket_and_prefix(self):
         self.assertEqual(tool.marker_object(P7), "gs://%s-tf-state/full-install/applied.json" % P7)
         self.assertEqual(tool.marker_object(P7, "b", "x/y"), "gs://b/x/y/applied.json")

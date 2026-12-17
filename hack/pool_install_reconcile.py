@@ -502,8 +502,18 @@ def reconcile_install(
             given = pathlib.Path(inputs_file).read_text(encoding="utf-8")
         except (OSError, ValueError) as exc:
             return OUTCOME_FAILED, REASON_INPUTS_FILE % (inputs_file, type(exc).__name__)
-        named = _INPUTS_CLUSTER_RE.search(given), _INPUTS_LOCATION_RE.search(given)
-        cluster, location = (named[0].group(1) if named[0] else cluster), (named[1].group(1) if named[1] else location)
+        if str(inputs_file).endswith(".json"):
+            # Terraform reads a .json var file as JSON; so does this.
+            try:
+                values = json.loads(given)
+            except ValueError as exc:
+                return OUTCOME_FAILED, REASON_INPUTS_FILE % (inputs_file, type(exc).__name__)
+            if not isinstance(values, dict):
+                return OUTCOME_FAILED, REASON_INPUTS_FILE % (inputs_file, "not a JSON object")
+            named = [values.get(key) if isinstance(values.get(key), str) and values.get(key) else None for key in ("cluster_name", "location")]
+        else:
+            named = [found.group(1) if found else None for found in (_INPUTS_CLUSTER_RE.search(given), _INPUTS_LOCATION_RE.search(given))]
+        cluster, location = named[0] or cluster, named[1] or location
     autopilot, why = host_is_autopilot(project, cluster, location)
     if autopilot is None:
         return OUTCOME_FAILED, why
