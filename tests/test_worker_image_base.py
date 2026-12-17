@@ -443,7 +443,7 @@ class ChangedCopiesTest(unittest.TestCase):
         "    && useradd --uid 1000 --gid node --shell /bin/bash --create-home node \\\n"
     )
     _UPGRADE_LINE = "    && apt-get upgrade -y --no-install-recommends \\\n"
-    _INSTALL_LINE = "    && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml jq git \\\n"
+    _INSTALL_LINE = "    && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml python3-requests jq git \\\n"
     _USER_LINE = "USER node\n"
     _HOME_LINE = "ENV HOME=/home/node \\\n"
     _ENTRYPOINT = 'ENTRYPOINT ["/usr/local/bin/worker-adapter"]\n'
