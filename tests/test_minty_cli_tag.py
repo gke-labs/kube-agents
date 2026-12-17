@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import time
 import unittest
 from pathlib import Path
 
@@ -40,8 +41,12 @@ _TAG_ARG = re.compile(r"^ARG MINTY_UPSTREAM_TAG=(\S+)$", re.MULTILINE)
 _INSTALLER_TAG = re.compile(r'^MINTY_CLI_GIT_TAG="([^"]+)"$', re.MULTILINE)
 # A line that a backslash continues, with the indent of the next line.
 _CONTINUATION = re.compile(r"\\\n[ \t]*")
-# `git clone`, with git's own options before `clone` (`-C <dir>`, `--no-pager`), or `gh repo clone`.
-_CLONE_START = re.compile(r"\b(?:git(?:\s+(?:-C\s+\S+|-c\s+\S+|--?[A-Za-z][\w-]*(?:=\S+)?))*\s+clone|gh\s+repo\s+clone)\b")
+# `git clone`, with git's own options before `clone` (`-C <dir>`, `--no-pager`), or `gh repo clone`. The value of
+# `-C` or `-c` does not start with `-`, so no word can be read both as that value and as an option: the pattern
+# has one way to read a run of options and takes linear time (CodeQL, code-scanning alert 5652).
+_CLONE_START = re.compile(
+    r"\b(?:git(?:\s+(?:-[Cc]\s+[^\s-]\S*|--?[A-Za-z][\w-]*(?:=\S+)?))*\s+clone|gh\s+repo\s+clone)\b"
+)
 # Where the command of a clone ends: the next command, a pipe, the line, or the
 # end of a Markdown code span.
 _COMMAND_END = re.compile(r"&&|\|\||[;|\n`]")
@@ -191,6 +196,14 @@ class MintyCliTagTest(unittest.TestCase):
         self.assertEqual(clone_tags("git clone --branch v1 https://github.com/example/other.git"), [])
         self.assertEqual(clone_tags("git clone --branch v1 https://github.com/abcxyz/github-token-minter-fork.git"), [])
         self.assertEqual(clone_tags("git clone --branch v1 https://evilgithub.com/abcxyz/github-token-minter.git"), [])
+
+    def test_the_clone_pattern_takes_linear_time(self) -> None:
+        """A long run of options that is not a clone: the pattern before the fix took about four times longer for each
+        two more `-C -A`, and minutes for this one."""
+        text = "git " + "-C -A " * 200 + "x"
+        started = time.process_time()
+        self.assertEqual(clones(text), [])
+        self.assertLess(time.process_time() - started, 1.0)
 
     def test_a_clone_is_read_in_any_form(self) -> None:
         url = "https://github.com/abcxyz/github-token-minter.git"
