@@ -1142,10 +1142,11 @@ STOCKOUT_INGRESS_AUTOSCALER_LOG = "cluster-autoscaler-visibility"
 # them.
 STOCKOUT_INGRESS_TFVARS_LINES = ("enable_stockout_investigator = true", "stockout_pubsub_sink_test_log_only = true")
 REPAIR_STOCKOUT_INGRESS = (
-    "the next pass of hack/pool_install_reconcile.py creates a missing piece on a registered project that it does not refuse "
-    "(docs/ci-pool-projects.md, section 6.4); else re-apply terraform/examples/full-install against {project_id} with "
+    "re-apply terraform/examples/full-install against {project_id} with "
     + " and ".join(STOCKOUT_INGRESS_TFVARS_LINES)
-    + ", carrying its current api_server_key forward (docs/ci-pool-projects.md, section 3, the stockout alert ingress)"
+    + ", carrying its current api_server_key forward (docs/ci-pool-projects.md, section 3, the stockout alert ingress); "
+    "on a registered project, a pass of hack/pool_install_reconcile.py that plans the project also creates a missing piece, "
+    "and it changes none that exists (docs/ci-pool-projects.md, section 6.4)"
 )
 FINDING_STOCKOUT_INGRESS_TOPIC_MISSING = "stockout-ingress/topic/missing"
 FINDING_STOCKOUT_INGRESS_SUBSCRIPTION_MISSING = "stockout-ingress/subscription/missing"

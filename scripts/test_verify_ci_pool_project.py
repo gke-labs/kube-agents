@@ -8533,6 +8533,14 @@ class StockoutIngressTest(unittest.TestCase):
         self.assertIn("docs/ci-pool-projects.md, section 3, the stockout alert ingress", repair)
         self.assertIn("hack/pool_install_reconcile.py", repair)
         self.assertIn("docs/ci-pool-projects.md, section 6.4", repair)
+        # The apply by hand comes first: it repairs each finding. The reconcile
+        # skips a project whose marker is at the current targets hash and
+        # changes no resource that exists, so the text must not tell the
+        # reader to wait for its next pass.
+        self.assertTrue(repair.startswith(f"re-apply terraform/examples/full-install against {self.PROJECT} with "), repair)
+        self.assertIn("a pass of hack/pool_install_reconcile.py that plans the project", repair)
+        self.assertIn("changes none that exists", repair)
+        self.assertNotIn("the next pass", repair)
         self.assertIn("\n### 6.4 The pool install reconcile\n", docs)
         for line in checker.STOCKOUT_INGRESS_TFVARS_LINES:
             self.assertIn(f"`{line}`", section)
