@@ -185,11 +185,27 @@ type AgentScheduleDelivery struct {
 // +kubebuilder:validation:XValidation:rule="has(self.prompt) != has(self.script)",message="exactly one of spec.prompt and spec.script must be set"
 // +kubebuilder:validation:XValidation:rule="!has(self.script) || (!has(self.skills) && !has(self.maxTurns))",message="spec.skills and spec.maxTurns apply to a model run; a script run takes neither"
 type AgentScheduleSpec struct {
-	// Schedule is a 5-field cron expression, read in UTC.
+	// Schedule is a 5-field cron expression, read in spec.timeZone (UTC
+	// when unset).
 	// +kubebuilder:validation:XValidation:rule="self.trim().split(' ').filter(f, f != '').size() == 5",message="schedule must be a 5-field cron expression (minute hour day-of-month month day-of-week)"
 	// +kubebuilder:validation:MaxLength=128
 	// +required
 	Schedule string `json:"schedule"`
+
+	// TimeZone is the IANA time zone spec.schedule is read in, such as
+	// Europe/Paris, as CronJob's spec.timeZone takes; unset or UTC reads it
+	// in UTC, and Local is refused. Every local time the schedule matches
+	// fires once: a time a daylight-saving change repeats fires at its first
+	// occurrence, and a time a change skips fires as far past the gap as it
+	// was into it (02:30 on a day 02:00 becomes 03:00 fires at 03:30), as
+	// Hermes' scheduler did. A name the operator's time zone database
+	// doesn't hold reads Accepted=False UnknownTimeZone and never fires. A
+	// built-in schedule takes none.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$`
+	// +optional
+	TimeZone string `json:"timeZone,omitempty"`
 
 	// Suspend skips every run while true. A slot that passes while
 	// suspended is counted, not run later.
@@ -395,6 +411,10 @@ type AgentScheduleStatus struct {
 	// spec.schedule that differs moves the next slot to the new schedule's.
 	// +optional
 	Schedule string `json:"schedule,omitempty"`
+	// TimeZone is the spec.timeZone NextScheduleTime was computed in. A
+	// spec.timeZone that differs moves the next slot to the new zone's.
+	// +optional
+	TimeZone string `json:"timeZone,omitempty"`
 	// PendingSlot is a claimed run not yet accepted by the gateway.
 	// +optional
 	PendingSlot *AgentSchedulePendingSlot `json:"pendingSlot,omitempty"`

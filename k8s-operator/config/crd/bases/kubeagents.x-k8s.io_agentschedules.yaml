@@ -166,7 +166,9 @@ spec:
                   minLength: 1
                   type: string
                 schedule:
-                  description: Schedule is a 5-field cron expression, read in UTC.
+                  description: |-
+                    Schedule is a 5-field cron expression, read in spec.timeZone (UTC
+                    when unset).
                   maxLength: 128
                   type: string
                   x-kubernetes-validations:
@@ -210,6 +212,21 @@ spec:
                     Suspend skips every run while true. A slot that passes while
                     suspended is counted, not run later.
                   type: boolean
+                timeZone:
+                  description: |-
+                    TimeZone is the IANA time zone spec.schedule is read in, such as
+                    Europe/Paris, as CronJob's spec.timeZone takes; unset or UTC reads it
+                    in UTC, and Local is refused. Every local time the schedule matches
+                    fires once: a time a daylight-saving change repeats fires at its first
+                    occurrence, and a time a change skips fires as far past the gap as it
+                    was into it (02:30 on a day 02:00 becomes 03:00 fires at 03:30), as
+                    Hermes' scheduler did. A name the operator's time zone database
+                    doesn't hold reads Accepted=False UnknownTimeZone and never fires. A
+                    built-in schedule takes none.
+                  maxLength: 64
+                  minLength: 1
+                  pattern: ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$
+                  type: string
               required:
                 - profileRef
                 - schedule
@@ -495,6 +512,11 @@ spec:
                     StoppedTaskID is the run in flight a stop was sent for, until it
                     settles: a run-now asked for meanwhile waits for it to end rather than
                     adopting it.
+                  type: string
+                timeZone:
+                  description: |-
+                    TimeZone is the spec.timeZone NextScheduleTime was computed in. A
+                    spec.timeZone that differs moves the next slot to the new zone's.
                   type: string
               type: object
           type: object

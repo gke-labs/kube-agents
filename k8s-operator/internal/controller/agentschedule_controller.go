@@ -73,6 +73,9 @@ func AgentSchedulesEnabled() bool {
 const (
 	agentScheduleReasonValid             = "ScheduleValid"
 	agentScheduleReasonInvalidSchedule   = "InvalidSchedule"
+	// agentScheduleReasonUnknownTimeZone: spec.timeZone names a zone the
+	// operator's time zone database doesn't hold.
+	agentScheduleReasonUnknownTimeZone = "UnknownTimeZone"
 	agentScheduleReasonProfileNotFound   = "ProfileNotFound"
 	agentScheduleReasonProfileDisallowed = "ProfileTierDisallowed"
 	agentScheduleReasonNoPlatformAgent   = "NoPlatformAgent"
@@ -518,7 +521,7 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		return ctrl.Result{}, r.writeStatus(ctx, &sched, pass)
 	}
-	if sched.Status.NextScheduleTime != nil && sched.Status.Schedule != sched.Spec.Schedule {
+	if sched.Status.NextScheduleTime != nil && nextSlotFromAnotherSchedule(&sched) {
 		// A new cron expression (an edit, a re-time through the
 		// PlatformAgent's overrides): the next slot follows it, from now,
 		// rather than waiting out the old one's. Keyed on the expression,
@@ -528,6 +531,7 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		sched.Status.NextScheduleTime = ptrTime(cronSched.Next(r.now()))
 	}
 	sched.Status.Schedule = sched.Spec.Schedule
+	sched.Status.TimeZone = scheduleZone(sched.Spec.TimeZone)
 	return r.fire(ctx, &sched, cronSched, agent, pass)
 }
 
@@ -561,7 +565,13 @@ func (r *AgentScheduleReconciler) forgetNamespace(namespace string) {
 func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alpha1.AgentSchedule, pass *schedulePass) (cron.Schedule, *agentv1alpha1.PlatformAgent, bool, error) {
 	cond := metav1.Condition{Type: agentv1alpha1.AgentScheduleConditionAccepted, ObservedGeneration: sched.Generation}
 	sched.Status.ObservedGeneration = sched.Generation
-	cronSched, perr := parseAgentSchedule(sched.Spec.Schedule)
+	cronSched, perr := parseAgentScheduleIn(sched.Spec.Schedule, sched.Spec.TimeZone)
+	if errors.Is(perr, errUnknownTimeZone) {
+		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonUnknownTimeZone
+		cond.Message = fmt.Sprintf("spec.timeZone %q: %v", sched.Spec.TimeZone, errUnknownTimeZone)
+		meta.SetStatusCondition(&sched.Status.Conditions, cond)
+		return nil, nil, false, nil
+	}
 	if perr == nil && cronSched.Next(r.now()).IsZero() {
 		// A schedule no date matches (the 30th of February): the parser's
 		// Next gives up and returns the zero time, which would read as a
@@ -597,6 +607,12 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	}
 	origin := agentScheduleOrigin(sched, agent, r.builtinNames(agent))
 	pass.origin = origin
+	if origin == agentv1alpha1.AgentScheduleOriginBuiltin && scheduleZone(sched.Spec.TimeZone) != "" {
+		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonInvalidSchedule
+		cond.Message = fmt.Sprintf("a built-in schedule is read in UTC and takes no spec.timeZone (%q): the operator renders its schedule", sched.Spec.TimeZone)
+		meta.SetStatusCondition(&sched.Status.Conditions, cond)
+		return nil, nil, false, nil
+	}
 	if msg := agentScheduleScriptProblem(sched, origin); msg != "" {
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, agentScheduleReasonInvalidSchedule, msg
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
@@ -1551,6 +1567,12 @@ func validCreatorSubject(s string) bool {
 // first gap under the floor. A schedule that fires once or never in the span
 // reads as the span.
 func shortestFireInterval(expr string, s cron.Schedule) time.Duration {
+	// The floor is the expression's on the wall clock, whatever its zone:
+	// a DST change only merges slots or moves one to after its gap, so it
+	// never adds a fire (agentschedule_timezone.go).
+	if z, ok := s.(zonedSchedule); ok {
+		s = z.wall
+	}
 	if v, ok := shortestIntervalCache.Load(expr); ok {
 		return v.(time.Duration)
 	}
@@ -1652,7 +1674,7 @@ func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1
 	if migratedSchedule(o) && (migratedWaitsForAdoption(o) != "" || !unattended[o.Spec.ProfileRef.Name]) {
 		return false
 	}
-	cs, err := parseAgentSchedule(o.Spec.Schedule)
+	cs, err := parseAgentScheduleIn(o.Spec.Schedule, o.Spec.TimeZone)
 	if err != nil || cs.Next(now).IsZero() {
 		return false
 	}

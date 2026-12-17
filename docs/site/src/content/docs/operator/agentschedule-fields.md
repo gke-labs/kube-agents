@@ -15,7 +15,8 @@ Every field of the `AgentSchedule` resource's `spec` and `status`, generated fro
 
 | Field | Type | Required | Default | Constraints | Description |
 | ----- | ---- | -------- | ------- | ----------- | ----------- |
-| `schedule` | `string` | yes |  | max length `128` | Schedule is a 5-field cron expression, read in UTC. |
+| `schedule` | `string` | yes |  | max length `128` | Schedule is a 5-field cron expression, read in spec.timeZone (UTC when unset). |
+| `timeZone` | `string` | no |  | min length `1`; max length `64`; pattern `^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$` | TimeZone is the IANA time zone spec.schedule is read in, such as Europe/Paris, as CronJob's spec.timeZone takes; unset or UTC reads it in UTC, and Local is refused. Every local time the schedule matches fires once: a time a daylight-saving change repeats fires at its first occurrence, and a time a change skips fires as far past the gap as it was into it (02:30 on a day 02:00 becomes 03:00 fires at 03:30), as Hermes' scheduler did. A name the operator's time zone database doesn't hold reads Accepted=False UnknownTimeZone and never fires. A built-in schedule takes none. |
 | `suspend` | `boolean` | no |  |  | Suspend skips every run while true. A slot that passes while suspended is counted, not run later. |
 | `profileRef` | `object` | yes |  |  | ProfileRef is the AgentProfile the runs go to. A built-in schedule's must allow the unattended tier. A user schedule's must exist and not set scriptsOnly: its runs go at its creator's tier and ask a prompt. |
 | `profileRef.name` | `string` | yes |  | min length `1`; max length `63` | Name is the AgentProfile's name, in the schedule's namespace. |
@@ -40,6 +41,7 @@ Every field of the `AgentSchedule` resource's `spec` and `status`, generated fro
 | `lastScheduleTime` | `metav1.Time` | no |  |  | LastScheduleTime is the last slot that was run. |
 | `nextScheduleTime` | `metav1.Time` | no |  |  | NextScheduleTime is the next slot due. |
 | `schedule` | `string` | no |  |  | Schedule is the cron expression NextScheduleTime was computed from. A spec.schedule that differs moves the next slot to the new schedule's. |
+| `timeZone` | `string` | no |  |  | TimeZone is the spec.timeZone NextScheduleTime was computed in. A spec.timeZone that differs moves the next slot to the new zone's. |
 | `pendingSlot` | `object` | no |  |  | PendingSlot is a claimed run not yet accepted by the gateway. |
 | `pendingSlot.slotTime` | `metav1.Time` | yes |  |  | SlotTime is the slot being run (now, for a run-now). |
 | `pendingSlot.idempotencyKey` | `string` | yes |  |  | IdempotencyKey identifies this run to the gateway. |
