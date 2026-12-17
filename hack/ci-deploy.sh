@@ -3892,14 +3892,25 @@ kubectl logs -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" --all-conta
 echo "✓ A2A stack gates finished in $((SECONDS - STEP_START))s"
 
 # ─── 7. Agent API Connectivity Verification ──────────────────────────────────
+# One real agent turn through the A2A gateway's inject door (#10236): the
+# agent API door it used to go through is retired with #9209. The inject gate
+# above has already required the door's Service and token Secret.
 STEP_START=$SECONDS
-echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Verifying Platform Agent API Connectivity ==="
-API_KEY="$(kubectl get secret platform-agent-secrets -n "${NAMESPACE}" -o jsonpath='{.data.API_SERVER_KEY}' | base64 --decode)"
+echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Verifying Platform Agent Connectivity (inject door) ==="
+INJECT_TOKEN="$(kubectl get secret "${A2A_INJECT_NAME}" -n "${NAMESPACE}" -o jsonpath="{.data.${A2A_INJECT_TOKEN_KEY}}" | base64 --decode)"
+if [ -z "${INJECT_TOKEN}" ]; then
+  echo "ERROR: secret/${A2A_INJECT_NAME} has no ${A2A_INJECT_TOKEN_KEY}; the connectivity check can't reach the inject door" >&2
+  exit 1
+fi
+readonly CONNECTIVITY_INJECT_PORT=8099
+readonly CONNECTIVITY_LOCAL_PORT=28099
+readonly CONNECTIVITY_PF_LOG=/tmp/pf-inject.log
+readonly CONNECTIVITY_POLL_SECONDS=5
 
 # On cold autoscaling pools the API-server tunnel behind `kubectl port-forward`
 # drops mid-request ("error: lost connection to pod" with the gateway pod
 # healthy throughout), and a dead port-forward never comes back on its own —
-# so every attempt gets a fresh tunnel, and only the response decides health.
+# so every attempt gets a fresh tunnel, and only the turn's end decides health.
 PF_PID=""
 cleanup_pf_and_dump() {
   local exit_code=$?
@@ -3933,7 +3944,12 @@ readonly CONNECTIVITY_PING_MAX_TIME_SECONDS=$((AGENT_API_CALLS_PER_TURN * (EVAL_
 CONNECTIVITY_OK="false"
 CONNECTIVITY_GATEWAY_UIDS="$(gateway_pod_uids)"
 CONNECTIVITY_REPLACEMENT_SEEN="false"
-: >/tmp/pf-8642.log
+CONNECTIVITY_RUN="ci-connectivity-$(date +%s)"
+# Every tunnel's turn gets its own conversation, the waited-out replacement's
+# included: a retry on the same key would be answered from the earlier
+# submission (the door's dedupe) and start no turn.
+CONNECTIVITY_TUNNEL=0
+: >"${CONNECTIVITY_PF_LOG}"
 for ((attempt = 1; attempt <= CONNECTIVITY_ATTEMPTS; attempt++)); do
   # Kill any previous tunnel and start a fresh one; the log is appended so a
   # failure dump shows every attempt, not just the last.
@@ -3941,28 +3957,45 @@ for ((attempt = 1; attempt <= CONNECTIVITY_ATTEMPTS; attempt++)); do
     kill "${PF_PID}" 2>/dev/null || true
     wait "${PF_PID}" 2>/dev/null || true
   fi
-  echo "--- port-forward attempt ${attempt}/${CONNECTIVITY_ATTEMPTS} ---" >>/tmp/pf-8642.log
-  kubectl port-forward svc/platform-agent -n "${NAMESPACE}" 8642:8642 >>/tmp/pf-8642.log 2>&1 &
+  CONNECTIVITY_TUNNEL=$((CONNECTIVITY_TUNNEL + 1))
+  echo "--- port-forward attempt ${attempt}/${CONNECTIVITY_ATTEMPTS} ---" >>"${CONNECTIVITY_PF_LOG}"
+  PF_LOG_FROM=$(wc -l <"${CONNECTIVITY_PF_LOG}")
+  env NAMESPACE="${NAMESPACE}" "${SCRIPT_DIR}/gateway-port-forward.sh" "${CONNECTIVITY_INJECT_PORT}" "${CONNECTIVITY_LOCAL_PORT}" >>"${CONNECTIVITY_PF_LOG}" 2>&1 &
   PF_PID=$!
 
-  echo "Waiting for platform-agent port-forward on port 8642 (attempt ${attempt}/${CONNECTIVITY_ATTEMPTS})..."
+  echo "Waiting for the inject door's port-forward on port ${CONNECTIVITY_LOCAL_PORT} (attempt ${attempt}/${CONNECTIVITY_ATTEMPTS})..."
+  PF_UP="false"
   for _ in {1..30}; do
-    if nc -z localhost 8642 2>/dev/null; then
+    # Up means this attempt's helper is alive and its port-forward is
+    # forwarding: a port that answers for another listener would get the
+    # token.
+    if kill -0 "${PF_PID}" 2>/dev/null && tail -n +"$((PF_LOG_FROM + 1))" "${CONNECTIVITY_PF_LOG}" | grep -q "Forwarding from" \
+      && nc -z localhost "${CONNECTIVITY_LOCAL_PORT}" 2>/dev/null; then
+      PF_UP="true"
       break
     fi
+    kill -0 "${PF_PID}" 2>/dev/null || break
     sleep 1
   done
 
-  HEALTH_RESP="$(curl -s --max-time "${CONNECTIVITY_PING_MAX_TIME_SECONDS}" -X POST http://localhost:8642/v1/responses \
-    -H "Authorization: Bearer ${API_KEY}" \
-    -H "Content-Type: application/json" \
-    -d '{"model": "model-default", "input": "ping"}' || true)"
+  # One turn (hack/ci-connectivity-ping.py): "ping" on a fresh conversation
+  # per attempt, read until the task's terminal. It passes on a completed
+  # terminal with a reply posted; its stderr is the attempt's failure reason.
+  # The token goes by environment, never on a command line.
+  HEALTH_RESP=""
+  if [ "${PF_UP}" = "true" ]; then
+    HEALTH_RESP="$(INJECT_TOKEN="${INJECT_TOKEN}" python3 "${SCRIPT_DIR}/ci-connectivity-ping.py" \
+      --base "http://localhost:${CONNECTIVITY_LOCAL_PORT}" --conversation "${CONNECTIVITY_RUN}-${CONNECTIVITY_TUNNEL}" \
+      --deadline "${CONNECTIVITY_PING_MAX_TIME_SECONDS}" --poll "${CONNECTIVITY_POLL_SECONDS}" 2>&1 || true)"
+  fi
 
-  if [[ "$HEALTH_RESP" == *"output"* || "$HEALTH_RESP" == *"assistant"* || "$HEALTH_RESP" == *"pong"* ]]; then
+  if [[ "$HEALTH_RESP" == output:* ]]; then
     CONNECTIVITY_OK="true"
     break
   fi
-  if [ -z "${HEALTH_RESP}" ]; then
+  if [ "${PF_UP}" != "true" ]; then
+    FAIL_REASON="the inject door's port-forward did not come up"
+  elif [ -z "${HEALTH_RESP}" ]; then
     FAIL_REASON="empty response after port-forward drop"
   else
     FAIL_REASON="unexpected response: ${HEALTH_RESP}"
@@ -3984,12 +4017,12 @@ kill "${PF_PID:-}" 2>/dev/null || true
 trap deploy_exit EXIT
 
 if [ "${CONNECTIVITY_OK}" = "true" ]; then
-  echo "✓ Agent API Server responded successfully in $((SECONDS - STEP_START))s!"
+  echo "✓ The agent answered a turn through the inject door in $((SECONDS - STEP_START))s!"
 else
-  echo "ERROR: Platform Agent API server connectivity check failed after ${CONNECTIVITY_ATTEMPTS} attempts!"
+  echo "ERROR: Platform Agent connectivity check (one turn through the inject door) failed after ${CONNECTIVITY_ATTEMPTS} attempts!"
   echo "Response received: ${HEALTH_RESP}"
   echo "=== Debug: Port Forward Log (tail) ==="
-  tail -n 40 /tmp/pf-8642.log 2>/dev/null || true
+  tail -n 40 "${CONNECTIVITY_PF_LOG}" 2>/dev/null || true
   echo "=== Debug: Kubernetes Workloads in Namespace ${NAMESPACE} ==="
   kubectl get pods,svc -n "${NAMESPACE}" || true
   exit 1
