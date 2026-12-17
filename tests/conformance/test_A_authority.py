@@ -11681,8 +11681,12 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
     def test_A3_the_report_reads_take_the_routes_token_check(self) -> None:
         body = h.go_function_body((h.REPO_ROOT / self._READ).read_text(), "consoleRead")
         verify = body.index("subject, err := identity.Verify(ctx, ask.Token)")
-        reports = body.index("return consoleReports(ctx, r, person, op, ask.Limit)")
+        reports = body.index("return consoleReports(ctx, r, person, op, ask.Limit, before)")
         self.assertLess(verify, reports, "the report reads must come after the token check")
+        # A page cursor (#10223) is read only after the token check too, and a
+        # bad one is malformed, never the first page.
+        cursor = body.index("if before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {\n\t\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed")
+        self.assertLess(verify, cursor, "the cursor must be read after the token check")
         self.assertEqual(body.count("consoleReports("), 1, "one report read, after the token check")
 
     def test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier(self) -> None:
