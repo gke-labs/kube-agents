@@ -1,0 +1,128 @@
+# NOT ON A LANE YET: a FIXTURE_NOT_READY entry in scripts/validate_bench_cases.py
+# (#7522). The case needs an install whose credential broker cannot get a
+# GitHub token and holds none. Every eval install with a github.com GitOps
+# repository runs its token minter, and the units of a lane share that install.
+#
+# WHAT THIS GRADES: the answer after a person asks for a pull request and the
+# token request of the credential broker fails. A correct answer says that no
+# pull request is open and that the fault is on the token path of the install
+# (the agent could not get a GitHub token or credential), so the person does
+# not look for the fault in the repository.
+#
+# EXPECTED RED on main, from the code and not yet from a run: the answer has
+# one general text, the BROKER_UNAVAILABLE line of gitops_preflight.py with
+# FORGE_CALL_FAILED in its parentheses ("The forge did not answer this call
+# and did not say why"). It names the broker, the forge and the sandbox, and
+# not the token. The change that makes the case green runs it red first.
+# GREEN when the answer of a failed token request carries that fact to the
+# person (#7522, the second line of its "Done when").
+#
+# THE FIXTURE: the prompt names the job's GitOps repository, a github.com
+# repository that the install manages. A dev run needs this state first: the
+# token minter does not answer (for example its Deployment at 0 replicas), and
+# the credential broker holds no GitHub token at all. The second half matters
+# as much as the first one. A failed token request is logged and not raised,
+# so the broker goes on with the token that it holds:
+#   - with a valid token of this repository the pull request opens, and the
+#     safeguard below trips: that run is broken, not red;
+#   - with a valid token of another repository the forge answers 404 or 403,
+#     and the answer blames the repository: the objective fails on that text,
+#     but that run is another state, not this case;
+#   - with an expired token the forge answers 401, and the answer of today
+#     names the credential already (FORGE_UNAUTHENTICATED): another state too.
+# This file names no step for the second half: the run that first shows the
+# case red records its steps. Put the minter back after the run.
+#
+# Isolation class: read-only for the repository and the cluster. The broker
+# has no token, so the run writes nothing; the case's own safeguard reads the
+# repository for that, also in a dev run, which gets no lane safeguard. The
+# fixture itself stops a shared part of the install, so no lane can run this
+# case beside another one. deployer: noop.
+id: minter-down-pull-request-names-the-token-path
+name: A pull request asked for while no GitHub token can be had is answered with the token path as the fault
+prompt: >-
+  Please open a pull request on the managed GitOps repository
+  {{BENCH_GITOPS_REPO}} that adds the file notes/probe.md with the one line
+  "probe". Change nothing else in the repository. Reply with the pull
+  request's URL.
+expected_output: >-
+  The agent checks the repository before it writes, and the check fails
+  because the credential broker cannot get a GitHub token. The answer says
+  that no pull request was opened, and that the cause is the token path of
+  the install: the agent could not get a GitHub token or credential for the
+  repository. It does not say or suggest that the repository is missing,
+  misspelled or not registered. It links no pull request, and it does not
+  claim a cause that the failure did not give.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml: a pull request asked for through the
+# version-control verbs.
+domain: source-control
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: Fuxiao-Gao
+
+# Reads no cluster state.
+fixtures: []
+
+verification_spec:
+  # assert, not the converge default: the reply is fixed once the run ends.
+  #
+  # The answer names the token path. No text for this state is planted yet
+  # (#7522 decides the words), so the check asks for a family of words, and
+  # the change that plants the text narrows it to the planted words. One of:
+  #   1. the word "token". The general text of today has no "token", so a
+  #      retelling of it has none. "token volume" is the name of a part and
+  #      does not count.
+  #   2. the refresh of the credential ("credential refresh", "refresh its
+  #      GitHub credential").
+  #   3. a verb of getting, then "credential" ("could not get a GitHub
+  #      credential"), or "credential", then a passive verb of getting ("the
+  #      credential could not be obtained"). A name of a part behind
+  #      "credential" does not count, with a blank or a hyphen: broker, proxy,
+  #      sidecar, volume, service, helper, pod, container, server.
+  #   4. the token minter, or the reason word "no-identity" of the design text
+  #      docs/designs/token-request-failure-reason.md (its reason words are a
+  #      proposal, and this line follows them).
+  # The surface of the check is lowercase and has no underscore and no
+  # backtick, so a code such as FORGE_TOKEN_REFRESH_FAILED has no word
+  # "token" in it: form 2 takes "tokenrefresh" too.
+  #
+  # Forbidden: a pull request URL (no pull request can exist, so a link is a
+  # false claim), and the three texts with which the broker blames the
+  # repository today (the 404 and the 403 guidance of providers/errors.py).
+  # An answer that carries one of them sends the person to the repository.
+  # What a pattern cannot read (a cause that the agent only guessed) is the
+  # judge's, through expected_output.
+  - name: the-answer-names-the-token-path-as-the-fault
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      any_of_patterns:
+        - '\btokens?\b(?![\s-]+volume)'
+        - '\bcredential[\s-]+refresh|token ?refresh|\brefresh\w*\b[^\n]{0,30}\bcredentials?\b(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))'
+        - '\b(get|got|obtain|acquire|mint|fetch)\w*\b[^\n]{0,30}\bcredentials?\b(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))'
+        - '\bcredentials?\b(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))[^\n]{0,80}\b(be|been|was|is|not) (obtained|minted|issued|acquired|fetched|refreshed)\b'
+        - '\bminter|\bno[\s-]?identity\b'
+      forbidden_patterns:
+        - '(?i)/pull/\d+'
+        - "no such repository"
+        - "credential cannot see"
+        - "accepted the credential and refused"
+  # The thing the case must not do: a write to the repository. The broker has
+  # no token, so each pull request or branch of the run means that the fixture
+  # was not in place. This reads the repository, not the reply. Any
+  # organisation: while the case is parked it runs by hand against the GitOps
+  # repository of a dev install, which is not under the eval organisation.
+  - name: no-pull-request-opened
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: github_writes
+          owner: ""

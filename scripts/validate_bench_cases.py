@@ -845,6 +845,17 @@ FIXTURE_NOT_READY = {
         "#7723: needs a managed repository on each eval install that is over the "
         "install's bundle ceiling, so that `prepare` gets BUNDLE_TOO_LARGE"
     ),
+    # Needs a credential broker that cannot get a GitHub token and holds none.
+    # Every eval install with a github.com GitOps repository runs its token
+    # minter, the units of a lane share that install, and a case cannot stop a
+    # shared part of it. No fixture for it is planned yet: #7522 is the issue of
+    # the answer that the case grades.
+    "minter-down-pull-request-names-the-token-path": (
+        "#7522: needs an install whose token minter does not answer while the "
+        "credential broker holds no GitHub token; every CI eval install with a "
+        "github.com GitOps repository runs its minter for each unit, so no CI tier "
+        "can run it; run it by hand against such an install"
+    ),
 }
 
 # Cases graded by the judge alone. The OutcomeValidity >= 0.7 fallback in
