@@ -251,6 +251,40 @@ type AgentScheduleUnattendedWrite struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
 	SetBy string `json:"setBy"`
+	// Repositories are the repositories the schedule's unattended runs
+	// reach. An entry with no list reaches no repository, and the list gives
+	// no permit in this release. The list is one value: a change of an item
+	// or of the order of the items is a change of the entry, which the
+	// admission policy holds to the account in setBy.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	Repositories []AgentScheduleUnattendedRepository `json:"repositories,omitempty"`
+}
+
+// AgentScheduleUnattendedRepository names one repository that the unattended
+// runs of an entry's schedule reach: its forge, its host and its path.
+type AgentScheduleUnattendedRepository struct {
+	// Forge is the name of a forge that the PlatformAgent declares: the name
+	// of an entry of spec.integration.forges, or github where
+	// spec.integration.github declares the forge.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`
+	Forge string `json:"forge"`
+	// Host is the hostname of that forge, written out also where the forge
+	// leaves its host to the provider's default.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$`
+	Host string `json:"host"`
+	// Path is the repository's path on that host: two or more segments with
+	// a slash between them, such as an organisation and a name. Not a URL,
+	// and no segment of dots only.
+	// +kubebuilder:validation:MinLength=3
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*(/\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$`
+	Path string `json:"path"`
 }
 
 // UnattendedWriteMark says whether the operator uses an entry of
@@ -311,8 +345,9 @@ type UnattendedWritesObjectVersion struct {
 // spec.schedules.unattendedWrites.
 type UnattendedWriteEntryStatus struct {
 	// Digest is the SHA-256 of the whole entry, in hex, with its families as
-	// a set. An entry whose name, setBy or set of families changes has
-	// another digest, and is a new entry for the record.
+	// a set. An entry whose name, setBy, set of families or list of
+	// repositories changes has another digest, and is a new entry for the
+	// record.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
 	Digest string `json:"digest"`

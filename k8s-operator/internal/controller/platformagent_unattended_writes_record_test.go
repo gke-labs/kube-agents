@@ -303,7 +303,7 @@ func TestAListAboveTheLimitGivesNoCheckedEntry(t *testing.T) {
 
 // unattendedWritesShippedSpecsDigest is the SHA-256 of the JSON of the spec of
 // the policy and of the binding in the shipped file.
-const unattendedWritesShippedSpecsDigest = "f33751bb80ea706466aa1cca726138c22aff9b847b4c451ec147d4b0e1d6c4b0"
+const unattendedWritesShippedSpecsDigest = "c7dc070ae411d42e2cc7d499c69dd03b492d47484b1f6d87f41da8ccfa79ce1e"
 
 // The spec of the shipped policy and of its binding is pinned: a change of it
 // gives the two objects another version on each install.
@@ -328,7 +328,7 @@ func TestTheShippedSpecsOfThePolicyAndOfItsBindingArePinned(t *testing.T) {
 // The digest is of the whole entry: a change of any field of the type gives
 // another digest. A field that a later change adds to the type is in the loop.
 func TestTheDigestIsOfTheWholeEntry(t *testing.T) {
-	base := unattendedEntry("first", agentv1alpha1.AgentScheduleWriteFamilyProposal)
+	base := unattendedEntryWithRepositories("first", unattendedRepository("github", "github.com", "example/fleet"))
 	digest := unattendedWriteDigest(base)
 	if len(digest) != 64 || strings.Trim(digest, "0123456789abcdef") != "" {
 		t.Errorf("the digest = %q, want the 64 hex characters of a SHA-256", digest)
@@ -344,6 +344,24 @@ func TestTheDigestIsOfTheWholeEntry(t *testing.T) {
 		case reflect.String:
 			field.SetString(field.String() + "-changed")
 		case reflect.Slice:
+			if field.Type().Elem().Kind() == reflect.Struct {
+				// A list of items: one more item, and then a change of each
+				// field of the first item, one by one.
+				field.Set(reflect.Append(field, reflect.Zero(field.Type().Elem())))
+				for j := range field.Type().Elem().NumField() {
+					oneField := *base.DeepCopy()
+					itemField := reflect.ValueOf(&oneField).Elem().Field(i).Index(0).Field(j)
+					if itemField.Kind() != reflect.String {
+						t.Fatalf("the field %s of an item of %s has the kind %s: add a change of it to this test",
+							field.Type().Elem().Field(j).Name, entryType.Field(i).Name, itemField.Kind())
+					}
+					itemField.SetString(itemField.String() + "-changed")
+					if unattendedWriteDigest(oneField) == digest {
+						t.Errorf("a change of the field %s of an item of %s gives the same digest", field.Type().Elem().Field(j).Name, entryType.Field(i).Name)
+					}
+				}
+				break
+			}
 			field.Set(reflect.Append(field, reflect.ValueOf("another").Convert(field.Type().Elem())))
 		default:
 			t.Fatalf("the field %s has the kind %s: add a change of it to this test", entryType.Field(i).Name, field.Kind())
@@ -368,10 +386,17 @@ func TestTheDigestIsOfTheWholeEntry(t *testing.T) {
 
 // Two entries that the admission policy takes as equal have one digest: the
 // policy compares the name, setBy and the families as a set, with an absent
-// families list as the empty set. A change of the name, of setBy or of the
-// set of families gives another digest.
+// families list as the empty set, and the repositories as one list, with an
+// absent list as the empty list. A change of the name, of setBy, of the set
+// of families or of the list of repositories gives another digest; the order
+// of the repositories counts, as it does for the policy.
 func TestEntriesThatThePolicyTakesAsEqualHaveOneDigest(t *testing.T) {
 	two := unattendedEntry("first", "a", "b")
+	fleet, apps := unattendedRepository("github", "github.com", "example/fleet"), unattendedRepository("github", "github.com", "example/apps")
+	withTwo := unattendedEntryWithRepositories("first", fleet, apps)
+	noRepositories := unattendedEntryWithRepositories("first")
+	emptyRepositories := unattendedEntryWithRepositories("first")
+	emptyRepositories.Repositories = []agentv1alpha1.AgentScheduleUnattendedRepository{}
 	for name, equal := range map[string][2]agentv1alpha1.AgentScheduleUnattendedWrite{
 		"another order of the families": {two, unattendedEntry("first", "b", "a")},
 		"a family two times":            {two, unattendedEntry("first", "a", "b", "a")},
@@ -379,6 +404,8 @@ func TestEntriesThatThePolicyTakesAsEqualHaveOneDigest(t *testing.T) {
 			unattendedEntry("first"),
 			{Name: "first", SetBy: unattendedTestAccount, Families: []agentv1alpha1.AgentScheduleWriteFamily{}},
 		},
+		"no repositories list and an empty one":   {noRepositories, emptyRepositories},
+		"the same repositories in the same order": {withTwo, unattendedEntryWithRepositories("first", fleet, apps)},
 	} {
 		if unattendedWriteDigest(equal[0]) != unattendedWriteDigest(equal[1]) {
 			t.Errorf("%s: two digests for %+v and %+v", name, equal[0], equal[1])
@@ -403,6 +430,54 @@ func TestEntriesThatThePolicyTakesAsEqualHaveOneDigest(t *testing.T) {
 		if unattendedWriteDigest(other) == unattendedWriteDigest(two) {
 			t.Errorf("%s: one digest for %+v and %+v", name, other, two)
 		}
+	}
+	for name, other := range map[string]agentv1alpha1.AgentScheduleUnattendedWrite{
+		"no repository at all": noRepositories,
+		"one repository less":  unattendedEntryWithRepositories("first", fleet),
+		"one repository more":  unattendedEntryWithRepositories("first", fleet, apps, unattendedRepository("github", "github.com", "example/more")),
+		"another order":        unattendedEntryWithRepositories("first", apps, fleet),
+		"another forge":        unattendedEntryWithRepositories("first", unattendedRepository("other", "github.com", "example/fleet"), apps),
+		"another host":         unattendedEntryWithRepositories("first", unattendedRepository("github", "git.example.com", "example/fleet"), apps),
+		"another path":         unattendedEntryWithRepositories("first", unattendedRepository("github", "github.com", "example/other"), apps),
+		"another path on the second repository only": unattendedEntryWithRepositories("first", fleet, unattendedRepository("github", "github.com", "example/other")),
+		"a repository two times":                     unattendedEntryWithRepositories("first", fleet, apps, fleet),
+	} {
+		if unattendedWriteDigest(other) == unattendedWriteDigest(withTwo) {
+			t.Errorf("%s: one digest for %+v and %+v", name, other, withTwo)
+		}
+	}
+	reordered := unattendedEntryWithRepositories("first", apps, fleet)
+	unattendedWriteDigest(reordered)
+	if !slices.Equal(reordered.Repositories, []agentv1alpha1.AgentScheduleUnattendedRepository{apps, fleet}) {
+		t.Errorf("the digest changed the entry's repositories: %v", reordered.Repositories)
+	}
+}
+
+// The way back of a change of the policy: an entry that was checked under one
+// version of the policy is unchecked at the first pass that reads another
+// version, and it stays unchecked when the first version is back. It is used
+// again only after it is removed and set again.
+func TestACheckedEntryStaysUncheckedWhenThePolicyChangesAndChangesBack(t *testing.T) {
+	entry := unattendedEntryWithRepositories("first", unattendedRepository("github", "github.com", "example/fleet"))
+	list := []agentv1alpha1.AgentScheduleUnattendedWrite{entry}
+	first := recordTestInForce()
+	second := first
+	second.policy.Generation++
+	record := &agentv1alpha1.UnattendedWritesStatus{Policy: &first.policy, Binding: &first.binding, Settled: true}
+	record, use, _ := nextUnattendedWritesRecord(record, list, first, true)
+	if got := recordTestNames(use); !slices.Equal(got, []string{entry.Name}) || recordTestMarks(t, record, list)[entry.Name] != recordChecked {
+		t.Fatalf("under the first version: use = %v, record = %+v, want the entry checked and used; the fixture would not show the case", got, record.Entries)
+	}
+	for i, read := range []unattendedWritesPolicyRead{second, second, first, first} {
+		var unused []unattendedWriteUnused
+		record, use, unused = nextUnattendedWritesRecord(record, list, read, true)
+		if len(use) != 0 || len(unused) != 1 || recordTestMarks(t, record, list)[entry.Name] != recordUnchecked {
+			t.Fatalf("pass %d: use = %v, unused = %+v, record = %+v, want the entry unchecked and not used", i, recordTestNames(use), unused, record.Entries)
+		}
+	}
+	record, _, _ = nextUnattendedWritesRecord(record, nil, first, true)
+	if _, use, _ = nextUnattendedWritesRecord(record, list, first, true); !slices.Equal(recordTestNames(use), []string{entry.Name}) {
+		t.Errorf("removed and set again under the first version: use = %v, want the entry", recordTestNames(use))
 	}
 }
 

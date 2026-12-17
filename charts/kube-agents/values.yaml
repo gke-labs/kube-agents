@@ -2375,13 +2375,25 @@ platformAgent:
   # later). An entry set here at a first install is in the list before the
   # operator's first pass, so the operator does not use it: remove it, wait
   # until the BuiltinSchedules condition does not name it and
-  # status.unattendedWrites.settled is true, and set it again.
+  # status.unattendedWrites.settled is true, and set it again. repositories
+  # lists the repositories the schedule's unattended runs reach, each with the
+  # name of its forge, its host and its path. The name is the one in the
+  # rendered PlatformAgent: the name of an entry of integration.forges, or
+  # github where the chart renders the one forge as the github alias (one
+  # plain GitHub forge at github.com; see integration below), whatever name
+  # the values give that forge. An entry with no list reaches no repository.
+  # The list is one value: a
+  # change of an item or of the order of the items is a change of the entry.
   #
   #   schedules:
   #     unattendedWrites:
   #       - name: <built-in AgentSchedule>
   #         families: [proposal]
   #         setBy: admin@example.com
+  #         repositories:
+  #           - forge: github
+  #             host: github.com
+  #             path: <organisation>/<repository>
   #
   # hermesCron: Disabled turns the agent image's Hermes cron off job by job: each
   # job a live built-in AgentSchedule replaces yields to it, and every other

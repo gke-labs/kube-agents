@@ -1161,6 +1161,27 @@ spec:
   {{- end }}
   {{- if hasKey . "unattendedWrites" }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.unattendedWrites" "path" (list "schedules") "field" "unattendedWrites") }}
+  {{- /*
+  repositories of an entry is newer than the list. A CRD that has the list
+  and not the key would prune it and leave the entry with no repository,
+  with nothing to say so. The shared guard reads no key of a list item, so
+  this one reads the installed CRD itself. `lookup` sees nothing under
+  `helm template`.
+  */}}
+  {{- $withRepositories := false }}
+  {{- range .unattendedWrites }}
+  {{- if and (kindIs "map" .) (hasKey . "repositories") }}
+  {{- $withRepositories = true }}
+  {{- end }}
+  {{- end }}
+  {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+  {{- if and $withRepositories $crd }}
+  {{- range $crd.spec.versions }}
+  {{- if and .storage (not (hasKey (dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "schedules" "properties" "unattendedWrites" "items" "properties" (dict) .) "repositories")) }}
+  {{- fail "platformAgent.schedules.unattendedWrites[].repositories needs a PlatformAgent CRD that has the field, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/)" }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
   {{- end }}
   {{- if hasKey . "hermesCron" }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.hermesCron" "path" (list "schedules") "field" "hermesCron") }}

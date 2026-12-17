@@ -217,14 +217,18 @@ type unattendedWriteUnused struct {
 // entry as the operator's type holds it, so each field of the type is in it.
 //
 // The rule: two entries that the admission policy takes as equal have one
-// digest. The policy takes an entry as unchanged when the name, setBy and the
-// families as a set are equal, and an absent families list is the empty set.
-// So the families are sorted, each duplicate is taken out, and a list with no
-// family is the same as no list. Otherwise a write that the policy lets each
-// account make would give an entry a new digest.
+// digest. The policy takes an entry as unchanged when the name, setBy, the
+// families as a set and the repositories as one list are equal; an absent
+// families list is the empty set, and an absent repositories list is the
+// empty list. So the families are sorted, each duplicate is taken out, and a
+// list with no family is the same as no list. Otherwise a write that the
+// policy lets each account make would give an entry a new digest. The
+// repositories stay as they are: the JSON holds them in their order, and it
+// has no key for an empty list.
 func unattendedWriteDigest(entry agentv1alpha1.AgentScheduleUnattendedWrite) string {
 	entry.Families = slices.Compact(slices.Sorted(slices.Values(entry.Families)))
-	// The JSON of a struct of strings and of lists of strings does not fail.
+	// The JSON of a struct of strings and of lists of strings and of structs
+	// of strings does not fail.
 	raw, _ := json.Marshal(entry)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])

@@ -1855,9 +1855,17 @@ spec:
       - name: <built-in AgentSchedule>
         families: [proposal]
         setBy: admin@example.com
+        repositories:
+          - forge: github
+            host: github.com
+            path: <organisation>/<repository>
 ```
 
 `name` is the schedule's rendered name. `families` lists the write families the schedule asks for: `proposal` is the one family, and an empty list opts into nothing. `setBy` is the user name of the account that applies the entry, as the API server authenticates it. With Helm, that is the account that runs Helm. The list holds at most 64 entries and is separate from `overrides` and `destinations`: an entry neither suspends nor resumes a schedule.
+
+`repositories` lists the repositories that the schedule's unattended runs reach. Each item names three things. `forge` is the name of a forge that the PlatformAgent declares: the `name` of an entry of [`spec.integration.forges`](#specintegrationforges), or `github` where the PlatformAgent declares its forge with the `spec.integration.github` alias. The Helm chart renders one plain GitHub forge at github.com as that alias, so the name there is `github`, whatever name the values give the forge.
+
+`host` is the hostname of that forge; write it out also where the forge leaves its host to the provider's default. `path` is the repository's path on that host: two or more segments, such as an organisation and a name. An entry holds at most 32 repositories, and an entry with no list reaches no repository. The list gives no permit in this release.
 
 An entry gives no permit in this release. The operator cuts each entry to the families its built-in takes, and no built-in that ships takes one. So it copies nothing to the schedule's `spec.writes`, and nothing mints a write credential from the list.
 
@@ -1867,7 +1875,7 @@ The [`BuiltinSchedules`](#status) condition reports these with the reason `Unatt
 - a canary (`<name>-canary`);
 - a family the schedule's built-in does not take.
 
-The `kube-agents-unattended-writes` [admission policy](/kube-agents/reference/security-and-iam/#the-admission-policy-on-the-unattended-writes-list) holds `setBy`. It refuses a write that adds or changes an entry whose `setBy` is not the requester's user name, and the message names the entry, its `setBy` and the requester. An entry equal to the stored one passes for every requester, so a pipeline can send an unchanged list again. The web console can change no entry.
+The `kube-agents-unattended-writes` [admission policy](/kube-agents/reference/security-and-iam/#the-admission-policy-on-the-unattended-writes-list) holds `setBy`. It refuses a write that adds or changes an entry whose `setBy` is not the requester's user name, and the message names the entry, its `setBy` and the requester. An entry equal to the stored one passes for every requester, so a pipeline can send an unchanged list again. The policy compares `repositories` as one list: one item more or less, another value in an item, or another order of the items is a change of the entry. The web console can change no entry.
 
 The operator uses an entry only when it saw the entry arrive while that policy and its binding were in the cluster. Each time it reconciles the built-in schedules, it reads the policy and the binding and compares each one with the copy that the operator ships. It keeps a record in `status.unattendedWrites`: the version of the policy and of the binding that it read, and for each entry a digest and a mark, `checked` or `unchecked`. The record is `settled` when the operator read those versions for at least one minute. It copies only a `checked` entry to `spec.writes`.
 
@@ -1882,9 +1890,13 @@ An entry is `unchecked` when:
 - the policy or its binding changed, or was removed and applied again, between two passes of the operator. An upgrade to a release that changes the policy makes each entry `unchecked`;
 - the operator's record was lost, as after a rollback to a release before this field.
 
-A mark does not go back to `checked`. To use an `unchecked` entry, remove it, wait until the `BuiltinSchedules` condition does not name it and `status.unattendedWrites.settled` is true, and set it again from the account that `setBy` names. A change of the name, of `setBy` or of the families of an entry makes it a new entry for the record. The condition names each `unchecked` entry, and says why.
+A mark does not go back to `checked`. To use an `unchecked` entry, remove it, wait until the `BuiltinSchedules` condition does not name it and `status.unattendedWrites.settled` is true, and set it again from the account that `setBy` names. A change of the name, of `setBy`, of the families or of the repositories of an entry makes it a new entry for the record. The condition names each `unchecked` entry, and says why.
 
 A rollback to a release before this field applies the older CRD, and the first write of the `PlatformAgent` under it drops the stored list and the operator's record. After the next upgrade, remove each entry that is in the list, and set it again after `status.unattendedWrites.settled` is true.
+
+A rollback to a release that has the list and not `repositories` applies that release's CRD, which does not store the key. An entry has no repositories after the first write under it. After the next upgrade, set each entry again with its repositories.
+
+If only the operator image goes back, the CRD and the policy of the newer release stay in the cluster. The policy then refuses that operator's update of a `PlatformAgent` whose entry has repositories, and a delete of that `PlatformAgent` does not end. First remove `repositories` from each entry, from the account that `setBy` names, or remove the entry.
 
 ## `spec.integration`
 
