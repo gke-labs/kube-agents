@@ -1013,5 +1013,143 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("--from-manifest and --cluster go together", err)
 
 
+    # assemble --manifest-out (#10252)
+
+    def assemble_with_manifest(self, pairs, manifest_out=None):
+        out = self.dir / "findings-m.json"
+        manifest_out = manifest_out or self.dir / "manifest-out.json"
+        argv = ["assemble", "--audit", AUDIT, "--out", str(out), "--manifest-out", str(manifest_out)]
+        for name, f in pairs:
+            argv += ["--record-file", f"{name}={f}"]
+        rc, _, err = self.run_cmd(argv)
+        return rc, out, manifest_out, err
+
+    def sealed_result(self, name, candidates, tag):
+        """A child's saved result from the one-command seal over its collection."""
+        rec = self.dir / f"rec-{tag}.json"
+        rc, out, err = self.seal_from_manifest(rec, self.child_manifest(name=name, candidates=candidates), cluster=name)
+        self.assertEqual(rc, 0, err)
+        saved = self.dir / f"saved-{tag}.txt"
+        saved.write_text(out, encoding="utf-8")
+        return saved
+
+    def two_cluster_run(self, tag, excerpt="zero NetworkPolicies", impact="unrestricted", severity="critical", drop_b=False):
+        a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        cand = {"check": "netpol-missing", "cluster": a, "namespace": "payments", "object": "Namespace/payments",
+                "severity": severity, "excerpt": excerpt, "impact": impact, "command": "kubectl get networkpolicy -A -o json"}
+        sa = self.sealed_result(a, [cand], f"{tag}-a")
+        sb = self.sealed_result(b, [], f"{tag}-b")
+        if drop_b:
+            sb.write_text("Reviewed prod-b.\n[a record line in the model's reply, dropped: only the worker returns a record]\n", encoding="utf-8")
+        mout = self.dir / f"manifest-{tag}.json"
+        rc, out, mout, err = self.assemble_with_manifest([(a, sa), (b, sb)], mout)
+        self.assertEqual(rc, 0, err)
+        return json.loads(out.read_text()), mout
+
+    def test_manifest_out_writes_the_collected_and_gate_failed_clusters(self):
+        document, mout = self.two_cluster_run("rt", drop_b=True)
+        with mock.patch.object(audit_report, "manifest_predates_run", return_value=None):
+            manifest = audit_report.load_manifest(str(mout), AUDIT)
+        by_name = {e["name"]: e for e in manifest["clusters"]}
+        a = by_name["acme-prod/us-east1/prod-a"]
+        self.assertEqual(a["outcome"], "collected")
+        self.assertEqual(sorted(c["check"] for c in a["commands"]), sorted(audit_report.audit_checks(AUDIT)))
+        self.assertTrue(all(c["rc"] == 0 for c in a["commands"]))
+        self.assertEqual([(c["check"], c["object"], c["severity"]) for c in a["candidates"]],
+                         [("netpol-missing", "Namespace/payments", "critical")])
+        self.assertNotIn("checks_unevaluated", a)
+        # A child whose result holds no worker-returned record (here, only the
+        # worker's note that it dropped the model's) is a gap, never checked.
+        b = by_name["acme-prod/us-east1/prod-b"]
+        self.assertEqual(b["outcome"], "gate-failed")
+        self.assertEqual(b["error"], audit_report.RECORD_MISSING_REASON)
+        self.assertNotIn("commands", b)
+        self.assertEqual(document["scope"]["skipped"], [{"cluster": "acme-prod/us-east1/prod-b", "reason": audit_report.RECORD_MISSING_REASON}])
+        self.assertEqual(manifest["audit"], AUDIT)
+        self.assertEqual(oct(mout.stat().st_mode & 0o777), oct(0o600))
+
+    def test_the_assembled_document_passes_the_cross_check_against_its_manifest(self):
+        document, mout = self.two_cluster_run("xc", drop_b=True)
+        manifest = json.loads(mout.read_text())
+        audit_report.cross_check_manifest(document, manifest)
+        # Leaving a collected cluster out of the document is refused, as on any collector route.
+        edited = json.loads(json.dumps(document))
+        edited["scope"]["clusters"] = []
+        edited["findings"] = []
+        with self.assertRaisesRegex(audit_report.ValidationError, "omits 'acme-prod/us-east1/prod-a'"):
+            audit_report.cross_check_manifest(edited, manifest)
+        # Every candidate joins its finding by id, so the full document leaves
+        # none unpublished; a finding dropped from it is disclosed, as on any
+        # collector route.
+        self.assertEqual(audit_report.unpublished_candidates(document["findings"], manifest), [])
+        self.assertEqual([r["object"] for r in audit_report.unpublished_candidates([], manifest)], ["Namespace/payments"])
+
+    def test_a_check_the_record_did_not_run_is_unevaluated_in_the_manifest(self):
+        name = "acme-prod/us-east1/prod-a"
+        checks = list(audit_report.audit_checks(AUDIT))
+        path = self.dir / "rec-partial.json"
+        entry = dict(scope(name, checks[:-1]), limitations="the last check's API was unreachable")
+        self.assertEqual(self.record(path, "scope", entry)[0], 0)
+        rc, out, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(path), "--seal"])
+        self.assertEqual(rc, 0, err)
+        saved = self.dir / "saved-partial.txt"
+        saved.write_text(out, encoding="utf-8")
+        rc, doc, mout, err = self.assemble_with_manifest([(name, saved)])
+        self.assertEqual(rc, 0, err)
+        (entry,) = json.loads(mout.read_text())["clusters"]
+        self.assertEqual(entry["checks_unevaluated"], [{"check": checks[-1], "reason": "the last check's API was unreachable"}])
+        audit_report.cross_check_manifest(json.loads(doc.read_text()), json.loads(mout.read_text()))
+
+    def test_the_manifest_digest_ignores_prose_and_counts_identity(self):
+        import manifest_delta
+        digest = lambda mout: manifest_delta.manifest_digest(json.loads(mout.read_text()))
+        base = digest(self.two_cluster_run("d1")[1])
+        self.assertEqual(base, digest(self.two_cluster_run("d2", excerpt="no policies found", impact="open traffic")[1]))
+        self.assertNotEqual(base, digest(self.two_cluster_run("d3", severity="major")[1]))
+        self.assertNotEqual(base, digest(self.two_cluster_run("d4", drop_b=True)[1]))
+        # A finding the fleet no longer shows.
+        a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        sa, sb = self.sealed_result(a, [], "d5-a"), self.sealed_result(b, [], "d5-b")
+        rc, _, mout, err = self.assemble_with_manifest([(a, sa), (b, sb)], self.dir / "manifest-d5.json")
+        self.assertEqual(rc, 0, err)
+        self.assertNotEqual(base, digest(mout))
+
+    def test_manifest_out_refuses_an_existing_path_or_symlink_and_writes_no_document(self):
+        name = "acme-prod/us-east1/prod-a"
+        saved = self.sealed_result(name, [], "ex")
+        planted = self.dir / "planted.json"
+        planted.write_text("x")
+        rc, out, _, err = self.assemble_with_manifest([(name, saved)], planted)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("already exists", err)
+        self.assertEqual(planted.read_text(), "x")
+        self.assertFalse(out.exists())
+        elsewhere, link = self.dir / "elsewhere.json", self.dir / "link.json"
+        link.symlink_to(elsewhere)
+        rc, out, _, err = self.assemble_with_manifest([(name, saved)], link)
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(elsewhere.exists())
+        self.assertFalse(out.exists())
+
+    def test_manifest_out_is_refused_beside_a_manifest_file(self):
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "f.json"),
+                                   "--manifest-file", str(self.child_manifest()), "--manifest-out", str(self.dir / "m.json")])
+        self.assertEqual(rc, 2)
+        self.assertIn("only with --record-file", err)
+        self.assertFalse((self.dir / "m.json").exists())
+
+
+    def test_a_project_not_listed_is_a_gate_failed_entry_the_cross_check_accepts(self):
+        name = "acme-prod/us-east1/prod-a"
+        saved = self.sealed_result(name, [], "lu")
+        out, mout = self.dir / "findings-lu.json", self.dir / "manifest-lu.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--manifest-out", str(mout),
+                                   "--record-file", f"{name}={saved}", "--listing-unavailable", "acme-dev"])
+        self.assertEqual(rc, 0, err)
+        by_name = {e["name"]: e for e in json.loads(mout.read_text())["clusters"]}
+        self.assertEqual(by_name["project/acme-dev"]["outcome"], "gate-failed")
+        self.assertTrue(by_name["project/acme-dev"]["error"].startswith(audit_report.CLUSTER_LISTING_UNAVAILABLE))
+        audit_report.cross_check_manifest(json.loads(out.read_text()), json.loads(mout.read_text()))
+
 if __name__ == "__main__":
     unittest.main()

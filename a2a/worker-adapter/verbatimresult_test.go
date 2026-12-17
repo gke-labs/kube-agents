@@ -121,16 +121,32 @@ func TestTheChildReturnsTheRecordItsCommandPrinted(t *testing.T) {
 	}
 }
 
-// When no allowlisted command ran, the result is the model's reply, byte for
-// byte, record lines included: what a child returns today.
-func TestAResultWithNoAllowlistedCommandIsTheModelsReply(t *testing.T) {
+// When no allowlisted command ran, the result is the model's reply with any
+// record line it typed dropped: a record reaches a parent only from a
+// collector command's stdout (#10252). A reply with no record line is
+// returned byte for byte.
+func TestAResultWithNoAllowlistedCommandDropsTheModelsRecord(t *testing.T) {
 	c := newVerbatimCapture(testVerbatim())
 	c.started(bashCall(t, "c1", "echo "+testRecord))
 	c.ended(bashResult(t, "c1", 0, testRecord+"\n"))
 	reply := "Here it is:\n" + testRecord
-	if got := c.compose(reply); got != reply {
-		t.Errorf("compose = %q, want the reply unchanged", got)
+	got := c.compose(reply)
+	if strings.Contains(got, testRecord) || !strings.Contains(got, verbatimDropped) || !strings.HasPrefix(got, "Here it is:\n") {
+		t.Errorf("compose = %q, want the reply with its record line dropped", got)
 	}
+	if strings.Contains(got, verbatimNote) || strings.Contains(got, verbatimNone) {
+		t.Errorf("compose = %q: no allowlisted command ran, so no head", got)
+	}
+	plain := "All done, nothing to report."
+	if got := c.compose(plain); got != plain {
+		t.Errorf("compose = %q, want a reply with no record line unchanged", got)
+	}
+}
+
+// A task with no allowlist (a profile task that isn't a child) keeps the
+// model's reply byte for byte, record lines included.
+func TestAResultWithNoAllowlistIsTheModelsReply(t *testing.T) {
+	reply := "Here it is:\n" + testRecord
 	var none *verbatimCapture
 	if got := none.compose(reply); got != reply {
 		t.Errorf("a nil capture's compose = %q, want the reply unchanged", got)

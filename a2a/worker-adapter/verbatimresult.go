@@ -310,12 +310,15 @@ func (c *verbatimCapture) ended(ev Event) {
 	}
 }
 
-// compose is the child's result: the model's text when no allowlisted command
-// ran; otherwise the record (or the note that there is none) at the head, then
-// the model's text with every record-shaped line replaced, so the parent's
-// collector finds the worker's line alone.
+// compose is the child's result: the model's text with every record-shaped
+// line replaced, and, when an allowlisted command ran, the record (or the
+// note that there is none) at its head. A record line the model wrote is
+// dropped whether or not a command ran, so every record a parent reads is
+// one a collector command printed, lifted by the worker; never the model's
+// (#10252: a parent's merged manifest counts a record's checks as the
+// collector's). A task with no allowlist (not a child) is unchanged.
 func (c *verbatimCapture) compose(modelText string) string {
-	if c == nil || !c.ran {
+	if c == nil || c.allow == nil {
 		return modelText
 	}
 	// Split and trimmed as the collectors read a result (Python's
@@ -333,6 +336,9 @@ func (c *verbatimCapture) compose(modelText string) string {
 		}
 	}
 	reply := strings.Join(lines, "\n")
+	if !c.ran {
+		return reply
+	}
 	if c.record == "" {
 		return verbatimNone + "\n\n" + reply
 	}

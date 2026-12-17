@@ -24176,6 +24176,115 @@ def assemble_document(
     return document, refused
 
 
+# `assemble --record-file ... --manifest-out` (#10252): the collector
+# manifest of the records `assemble` accepted, so a record-route run can run
+# `precheck` and `finish --manifest-file` as a collector route does. A check
+# in a record's `checks_run` is one its child's collector ran at rc 0
+# (`record_from_manifest` keeps no other), and every record a parent reads
+# was lifted by the worker from that collector command's stdout, never typed
+# by the model (a2a/worker-adapter verbatimCapture.compose), so the
+# manifest's rc 0 is the collector's own.
+ASSEMBLED_MANIFEST_GATE_FAILED = "gate-failed"
+ASSEMBLED_MANIFEST_UNEVALUATED = "its child's record shows no read for it"
+ASSEMBLED_MANIFEST_COLLECTOR = "assemble --record-file"
+
+
+def _collector_checks_revision() -> str | None:
+    """collect.CHECKS_REVISION, read without importing the collector: the
+    collector the children ran ships beside this file in the same image."""
+    try:
+        return hashlib.sha256((Path(__file__).resolve().parent / "collect.py").read_bytes()).hexdigest()[:12]
+    except OSError:
+        return None
+
+
+def assembled_manifest(document: dict, audit_id: str, started_at: str) -> dict:
+    """The collector manifest of an assembled document: one `collected`
+    entry per cluster a record covered, one `gate-failed` entry per
+    delegated cluster none did, with the reason the document gives it."""
+    roster = audit_checks(audit_id)
+    scope = document.get("scope") or {}
+    by_cluster: dict[str, list[dict]] = {}
+    for finding in document.get("findings") or []:
+        by_cluster.setdefault(str(finding.get("cluster") or ""), []).append(finding)
+    entries: list[dict] = []
+    for cluster in scope.get("clusters") or []:
+        name = str(cluster.get("name") or "")
+        if not name:
+            continue
+        if name.startswith("project/"):
+            # A project whose clusters were never listed, so never delegated:
+            # no child read it, and the digest must count the gap.
+            entries.append({"name": name, "outcome": ASSEMBLED_MANIFEST_GATE_FAILED, "error": str(cluster.get("limitations") or "")})
+            continue
+        ran = {str(e.get("check")): str(e.get("command") or "") for e in cluster.get("checks_run") or []}
+        not_applicable = [dict(e) for e in cluster.get("checks_not_applicable") or []]
+        na = {str(e.get("check")) for e in not_applicable}
+        limitations = str(cluster.get("limitations") or "").strip()
+        entry: dict = {
+            "name": name,
+            "outcome": MANIFEST_OUTCOME_COLLECTED,
+            "commands": [{"check": check, "command": command, "rc": 0} for check, command in sorted(ran.items())],
+        }
+        if not_applicable:
+            entry["checks_not_applicable"] = not_applicable
+        unevaluated = [c for c in roster if c not in ran and c not in na]
+        if unevaluated:
+            entry["checks_unevaluated"] = [
+                {"check": c, "reason": limitations or ASSEMBLED_MANIFEST_UNEVALUATED} for c in unevaluated
+            ]
+        if limitations:
+            entry["limitations"] = limitations
+        if cluster.get(CLUSTERS_LISTED_KEY) is not None:
+            entry[CLUSTERS_LISTED_KEY] = cluster[CLUSTERS_LISTED_KEY]
+        candidates = []
+        for finding in by_cluster.get(name, []):
+            evidence = finding.get("evidence") or {}
+            candidate = {
+                "check": str(finding.get("check") or ""),
+                "cluster": name,
+                "namespace": str(finding.get("namespace") or ""),
+                "object": str(finding.get("object") or ""),
+                "severity": str(finding.get("severity") or ""),
+                "command": str(evidence.get("command") or ""),
+                "excerpt": str(evidence.get("excerpt") or ""),
+                "impact": str(finding.get("impact") or ""),
+            }
+            if evidence.get(CORROBORATION_KEY) is not None:
+                candidate[CORROBORATION_KEY] = evidence[CORROBORATION_KEY]
+            candidates.append(candidate)
+        entry["candidates"] = candidates
+        entries.append(entry)
+    for skipped in scope.get("skipped") or []:
+        name = str(skipped.get("cluster") or "")
+        if name:
+            entries.append({"name": name, "outcome": ASSEMBLED_MANIFEST_GATE_FAILED, "error": str(skipped.get("reason") or "")})
+    manifest: dict = {
+        "audit": audit_id,
+        "collector": ASSEMBLED_MANIFEST_COLLECTOR,
+        "started_at": started_at,
+        "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "clusters": sorted(entries, key=lambda e: e["name"]),
+    }
+    revision = _collector_checks_revision()
+    if revision:
+        manifest["checks_revision"] = revision
+    return manifest
+
+
+def _create_manifest_out(path: str, manifest: dict) -> None:
+    """Create `--manifest-out` exclusively, as `record --file` is created:
+    an existing path, a symlink included, is refused rather than replaced."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError as exc:
+        raise ValidationError(f"--manifest-out: {path} already exists; assemble creates the run's manifest itself, once") from exc
+    except OSError as exc:
+        raise ValidationError(f"--manifest-out: {path} could not be created: {exc.strerror or exc}") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+
 def add_listing_unavailable(document: dict, projects: list[str], more: str | None = None) -> None:
     """Give each project the delegate tool's page didn't list its clusters for
     a `project/<id>` scope entry carrying CLUSTER_LISTING_UNAVAILABLE, in place.
@@ -24515,6 +24624,9 @@ def handle_assemble(args: argparse.Namespace) -> None:
         raise ValidationError(f"--listing-unavailable-more takes a positive count or `unknown`, not {more[:40]!r}")
     if not (pairs or args.manifest_file or unlisted):
         raise ValidationError("assemble: give --record-file pairs, --manifest-file, or --listing-unavailable")
+    if args.manifest_out and args.manifest_file:
+        raise ValidationError("--manifest-out: only with --record-file; a --manifest-file run already has its collector's manifest")
+    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     out = Path(args.out or findings_path_for(audit_id))
     if not args.overwrite and _assembled_has_fills(out):
         raise SystemExit(
@@ -24539,6 +24651,10 @@ def handle_assemble(args: argparse.Namespace) -> None:
     for line in refused:
         log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
     validate_findings(_with_pending_recommendations(document), audit_id)
+    if args.manifest_out:
+        # Before the document, so a refused manifest leaves no document that
+        # a `finish` could publish without it.
+        _create_manifest_out(args.manifest_out, assembled_manifest(document, audit_id, started_at))
     _write_assembled(out, document)
     pending = _pending_fills(document)
     log(
@@ -30215,6 +30331,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     assemble_parser.add_argument("--own-records", metavar="PATH", help="The parent's own working record (skipped, declared, resolved, searched), built with `record`.")
     assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
+    assemble_parser.add_argument(
+        "--manifest-out",
+        default=None,
+        metavar="PATH",
+        help="With --record-file: also create this collector manifest of the accepted records (refused if it exists), "
+        "for `precheck --manifest-file` and `finish --manifest-file`.",
+    )
     assemble_parser.add_argument("--overwrite", action="store_true", help="Replace an assembled document whose recommendations `fill` already wrote.")
 
     fill_parser = subparsers.add_parser(
