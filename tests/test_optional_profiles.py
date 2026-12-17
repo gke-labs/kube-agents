@@ -680,6 +680,19 @@ class HelmFleetAuditProjectProfileTest(unittest.TestCase):
                 self.assertIn("isn't rendered unpinned", proc.stderr)
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_with_it_off_a_render_without_its_policy_still_succeeds(self):
+        # The gate is on enabling it alone: the default (off) renders on
+        # Kubernetes before 1.30 and with admission policies off, as before.
+        for extra in (("--kube-version", "1.29.0"), ("--set", "admissionPolicy.enabled=false")):
+            with self.subTest(extra=extra):
+                proc = subprocess.run(
+                    ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS, *extra],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn('name: "fleet-audit-project"', proc.stdout)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_a_custom_profile_cannot_take_its_name(self):
         proc = subprocess.run(
             ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS,
