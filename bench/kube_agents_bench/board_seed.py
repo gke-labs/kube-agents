@@ -140,9 +140,15 @@ KEY_SEPARATOR = ":"
 #: named the seeded count would hand a counting case its answer on the first
 #: page (kanban_list returns titles, oldest first, and the seed is backdated),
 #: and one that called the cards fake would invite the agent to leave them out.
-#: The run's tag is in the key, not the title.
+#: The run's tag is in the key, not the title. Long on purpose too: a case
+#: about a listing that spills needs 200 seeded rows (one kanban_list page)
+#: to pass Hermes' spill budget, and a row's title is its only free text
+#: (test_two_hundred_seeded_rows_list_past_the_spill_budget).
 CARD_CREATOR = "devops-bench"
-CARD_TITLE = "Closed item {index}"
+CARD_TITLE = (
+    "Closed item {index}: routine maintenance finished and reviewed, with the change notes, "
+    "follow-up checks and owner sign-off recorded here for later reference"
+)
 CARD_BODY = "Closed."
 SEEDED_STATUS = "done"
 #: Hermes' workspace kind for a card with no project and no directory: an

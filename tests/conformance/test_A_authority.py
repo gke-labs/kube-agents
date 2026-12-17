@@ -2823,6 +2823,21 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual((502, "FORGE_REDIRECTED"), (refused.exception.status, refused.exception.fields.get("code")))
                 self.assertEqual([f"repos/{repo}"], asked, "the refused call read the list")
 
+        # The second list by a branch, `branch_proposals` of the proposal rule
+        # of an unattended write, makes the same read first, with the same
+        # refusal.
+        by_branch = {"branch": "platform-agent/fix"}
+        del asked[:]
+        self.assertEqual({"proposals": []}, adapter.branch_proposals(forge_api("Acme/Infra"), repo, by_branch))
+        self.assertEqual([f"repos/{repo}", f"repos/{repo}/pulls"], asked)
+        for other in ("other/infra", "acme/other", "acme/infra2"):
+            with self.subTest(read="branch_proposals", answered=other):
+                del asked[:]
+                with self.assertRaises(providers.RepositoryNameDiffers) as refused:
+                    adapter.branch_proposals(forge_api(other), repo, by_branch)
+                self.assertEqual((502, "FORGE_REDIRECTED"), (refused.exception.status, refused.exception.fields.get("code")))
+                self.assertEqual([f"repos/{repo}"], asked, "the refused call read the list")
+
         # The list before the push of a publish, with the real adapter.
         broker = types.SimpleNamespace(_auto_label_risk=False, _track_record_reader=None)
 
@@ -3342,14 +3357,19 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual(opened, replies[0][1], "a profile caller's proposal-create answer carried more than the proposal")
         self.assertEqual(0, len(tokens), "the broker minted a claim token for a profile caller")
 
-    def _batch_listing(self, named: list, declared: tuple = ("acme/infra", "acme/tools")) -> tuple[list, list]:
+    def _batch_listing(
+        self, named: list, declared: tuple = ("acme/infra", "acme/tools"), missing: tuple = (), fields: dict | None = None
+    ) -> tuple[list, list]:
         """One `batch-list` request through the handler's own dispatch and the
         real VcsBroker.batch_list, against a stand-in forge: the replies, and
         the repositories the forge was asked about.
 
         The managed list holds `declared`. The forge answers a combined
         request for every repository it is asked about and, ahead of them, for
-        `acme/secret`, which no test declares: rows numbered 666.
+        `acme/secret`, which no test declares: rows numbered 666. For a
+        repository in `missing` it answers that it has none, and beside that
+        a row numbered 666 and a line about `acme/secret`. `fields` are added
+        to the request.
         """
         cp = h.credential_proxy
         vb = cp.vcs_broker
@@ -3368,14 +3388,16 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             def batch_list(self, graphql, repos, query):
                 asked.extend(repos)
                 rows = lambda number: {"issues": [{"number": number, "title": "t", "state": "open", "labels": [], "updated": "u"}], "complete": True}
-                return {"acme/secret": rows(666), **{repo: rows(1) for repo in repos}}
+                # What a forge says beside the marker is not the caller's to read.
+                gone = {"missing": True, "detail": "acme/secret exists", **rows(666)}
+                return {"acme/secret": rows(666), **{repo: gone if repo in missing else rows(1) for repo in repos}}
 
         forge = Forge()
         with tempfile.TemporaryDirectory() as scratch:
             broker = vb.VcsBroker(Path(scratch), git_runner=lambda *a, **k: None)
             broker.registry.hosts["forge.test"] = forge
             body = json.dumps(
-                {"repositories": named, "shape": "issues-labelled", "label": "status:in-progress"}
+                {"repositories": named, "shape": "issues-labelled", "label": "status:in-progress", **(fields or {})}
             ).encode()
             handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
             handler.principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_SHELL, pod="p", pod_uid="u")
@@ -3421,6 +3443,32 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual(403, replies[0][0], replies)
                 self.assertEqual("REPOSITORY_NOT_MANAGED", replies[0][1]["code"])
                 self.assertEqual([], asked, "a mixed batch reached the forge")
+
+    def test_A3_a_batch_listing_says_missing_of_a_declared_repository_only(self) -> None:
+        # `missing` is the forge's word that a repository is gone or cannot be
+        # read. It is said of a declared repository alone: an undeclared name
+        # is refused as before, with the same answer whether or not the forge
+        # has that repository, and the forge is not asked, so the answer
+        # cannot be used to learn which repositories exist.
+        replies, asked = self._batch_listing(
+            ["forge.test/acme/infra", "forge.test/acme/tools"], missing=("acme/tools",)
+        )
+        self.assertEqual(200, replies[0][0], replies)
+        infra, tools = replies[0][1]["repositories"]
+        self.assertEqual({"repository": "forge.test/acme/tools", "forge": "standin", "repo": "acme/tools", "missing": True}, tools)
+        self.assertEqual([1], [row["number"] for row in infra["issues"]])
+        self.assertNotIn("secret", json.dumps(replies[0][1]))
+        refusals = []
+        for missing in ((), ("acme/secret",)):
+            for fields in ({}, {"combined": "only"}):
+                for named in (["forge.test/acme/secret"], ["forge.test/acme/infra", "forge.test/acme/secret"]):
+                    with self.subTest(missing=missing, fields=fields, named=named):
+                        replies, asked = self._batch_listing(named, missing=missing, fields=fields)
+                        self.assertEqual(403, replies[0][0], replies)
+                        self.assertEqual([], asked, "the forge was asked about an undeclared repository")
+                        self.assertNotIn("missing", json.dumps(replies))
+                        refusals.append(replies)
+        self.assertEqual(1, len({json.dumps(reply, sort_keys=True) for reply in refusals}), refusals)
 
     def test_A3_a_batch_answer_never_carries_a_row_from_an_undeclared_repository(self) -> None:
         # The forge here answers for a repository nobody asked about, ahead of
@@ -4697,6 +4745,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         page_size, limit = module.MAX_PAGE_SIZE, module.MAX_CONVERSATION_SIZE
         repo, branch, number = "acme/infra", "feature/x", 7
         pulls, pull = f"repos/{repo}/pulls", f"repos/{repo}/pulls/{number}"
+        repository = f"repos/{repo}"
         reviews = f"{pull}/reviews"
         graphql = "graphql"
         absent = object()
@@ -4730,7 +4779,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             return {key: value for key, value in {**node, **changes}.items() if value is not absent}
 
         def proposals(listed):
-            api = api_of({pulls: listed})
+            # The first read makes one read of the repository before its list.
+            api = api_of({repository: {"full_name": repo}, pulls: listed})
             return forge.branch_proposals(api, repo, {"branch": branch}), api
 
         # The control of the first read. A closed proposal that is not merged
@@ -4742,7 +4792,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         answer, api = proposals([row(5, "closed"), merged, row(9)])
         self.assertEqual({"proposals": [{"number": 5, "state": "closed"}, {"number": 9, "state": "open"}]}, answer)
         query = {"state": "all", "sort": "created", "direction": "asc", "head": f"acme:{branch}", "per_page": page_size, "page": 1}
-        self.assertEqual([("GET", pulls, query)], api.calls)
+        self.assertEqual([("GET", repository, {}), ("GET", pulls, query)], api.calls)
         self.assertEqual({"proposals": []}, proposals([merged])[0])
         self.assertEqual({"proposals": []}, proposals([])[0])
         # A list of more than one page, under the limit, is read whole.

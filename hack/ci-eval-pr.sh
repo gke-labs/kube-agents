@@ -188,6 +188,17 @@ readonly EVAL_LEASE_FLEET_APPLIED_SUFFIX="-tf-state/seeded-fleet/applied.json"
 readonly EVAL_LEASE_FLEET_APPLIED_COPY="fleet-applied-lease.json"
 readonly EVAL_LEASE_FLEET_STAMP="fleet-tree-lease.json"
 readonly EVAL_LEASE_FLEET_READ_TIMEOUT_SECONDS=60
+# The leased fleet's clusters' createTime, one per line (read_lease_fleet_created,
+# beside the stamp), kept as an artifact under this name, and the label filter
+# that finds the seeded clusters (bench/tf/fleet's labels, as fleet-kubeconfigs.sh
+# selects them). kube_agents_bench.fixture_age counts the fleet's age from the
+# oldest line and marks a case on a fixture its audit cannot see yet
+# (bench/fleet-fixtures.yaml, `available_from_day`); until cases say
+# which roles their audit's age gate depends on (#10041) it marks none and
+# only records the fleet's age.
+readonly EVAL_LEASE_FLEET_CREATED="fleet-created-lease.txt"
+readonly EVAL_SEEDED_FLEET_FILTER="resourceLabels.managed-by=kube-agents-seeded-fleet AND resourceLabels.environment=seeded"
+readonly EVAL_FLEET_FIXTURE_CATALOG="bench/fleet-fixtures.yaml"
 # The minter App installation's remaining hourly budget (#8457), as the
 # main-only periodic publishes it (hack/ci_minter_budget.py, run as the pull
 # sweep's identity: docs/ci-pool-projects.md 5.5), and the unit-start pause
@@ -293,6 +304,10 @@ readonly EVAL_VERDICT_MARKDOWN_FILE="eval-verdict.md"
 # before grading (a lease, a deploy) rather than being cut mid-grading. The
 # Validated Capabilities page's reader tells the two apart by it.
 readonly EVAL_GRADING_STARTED_FILE="grading-started.json"
+# The status a failed marker write stops the eval with. The validated list's fetch reads a
+# release's copy of this script for this name: only a release where the write is fatal lets it
+# read a build with no marker as one that never began grading.
+readonly EVAL_GRADING_STARTED_WRITE_FAILED_EXIT=1
 
 # Every matrix runs through the gateway's inject door
 # (docs/designs/eval-next-transport.md): the harness's transport switch, and
@@ -899,6 +914,10 @@ publish_eval_dashboard() {
     echo "eval-dashboard publish skipped: EVAL_REPLAY_LANE=true: replayed runs repeat the nightly's recordings, which is not main's live history"
     return 0
   fi
+  if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
+    echo "eval-dashboard publish skipped: EVAL_REPLAY_RERECORD=true: a re-record runs five cases for the replay cache, not main's nightly history"
+    return 0
+  fi
   if [ "${EVAL_FRONT_DOOR:-platform}" = "session" ]; then
     echo "eval-dashboard publish skipped: EVAL_FRONT_DOOR=session: a front-door A/B run's record is its comparison with a platform run (scripts/eval_front_door_ab.py), not main's nightly history"
     return 0
@@ -1098,6 +1117,9 @@ profile_and_dump_on_exit() {
   # First, so the shadow proxy collector's last pass runs alongside the
   # captures below; waited for after them (hack/ci-env.sh). No-ops without one.
   signal_replay_shadow_collector
+  # A presubmit's background cache fetch still running (the eval stopped before
+  # its wait): stopped, not left copying (hack/ci-env.sh). A no-op without one.
+  stop_replay_presubmit_fetch
   # Then, before anything slow: the deferred launcher outlives this shell's teardown, and must start
   # nothing more once it begins (start_deferred_launcher).
   [ -z "${STATE_DIR:-}" ] || [ ! -d "${STATE_DIR}" ] || : > "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"
@@ -1533,6 +1555,22 @@ stamp_lease_fleet() { # <applied copy path> <stamp path>
     echo "WARNING: the leased project's fleet tree could not be stamped (kube_agents_bench.fleet_stamp failed); the run record carries an unknown fleet tree." >&2
   fi
 }
+# The leased fleet's clusters' createTime, for kube_agents_bench.fixture_age
+# (the fixtures' day-N age gates). A failed or empty list leaves the file
+# absent or empty, and that module then grades every case as usual. Never fatal.
+read_lease_fleet_created() { # <out path>
+  local out="$1"
+  local -a bound=()
+  rm -f "${out}"
+  if command -v timeout >/dev/null 2>&1; then
+    bound=(timeout "${EVAL_LEASE_FLEET_READ_TIMEOUT_SECONDS}")
+  fi
+  if ! ${bound[@]+"${bound[@]}"} gcloud container clusters list --project "${PROJECT_ID}" \
+    --filter="${EVAL_SEEDED_FLEET_FILTER}" --format="value(createTime)" > "${out}" 2>/dev/null; then
+    rm -f "${out}"
+    echo "WARNING: the leased project's seeded clusters could not be listed, so the fleet's age is unknown; no case is excused for a fixture's age gate." >&2
+  fi
+}
 
 # The call is below, past the ledger credential section (the declared-intent
 # note's read uses the grading token the preflight mints there); the report
@@ -1542,6 +1580,7 @@ EVAL_LEASE_FIXTURE_REPORT_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FIXTUR
 EVAL_FIXTURE_STATE_PUBLISHED_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_FIXTURE_STATE_PUBLISHED_COPY}"
 EVAL_LEASE_FLEET_APPLIED_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FLEET_APPLIED_COPY}"
 EVAL_LEASE_FLEET_STAMP_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FLEET_STAMP}"
+EVAL_LEASE_FLEET_CREATED_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FLEET_CREATED}"
 
 # Section 2c resized slot a's default pool to two nodes here (#1278). The incident's
 # own manual sweep had already raised all 30 projects and main.tf declares the same
@@ -1565,13 +1604,16 @@ start_agent_pod_watch
 # arm (seed_replay_lane_cache).
 prepare_replay_lane_cache || exit 1
 # Under EVAL_REPLAY_PRESUBMIT=true, the nightly's answers for the cases the
-# pull request's base lists are fetched and seeded before any case runs; a
-# cache it cannot fetch or seed only warns, and every request goes live
-# (hack/ci-env.sh). A no-op on every other run.
+# pull request's base lists are seeded before any case runs, from the fetch the
+# deploy started in the background (waited for here, within a bound) or, with
+# none, one run here; a cache it cannot fetch or seed only warns, and every
+# request goes live (hack/ci-env.sh). A no-op on every other run.
 prepare_replay_presubmit_cache
 # Under EVAL_REPLAY_SHADOW=true, the shadow proxy's lines and stored text go
 # to the private bucket from here on, while the eval runs (hack/ci-env.sh).
 [ "${EVAL_REPLAY_LANE:-}" = "true" ] || start_replay_shadow_collector
+# A re-record that would publish nothing stops here, before any case (hack/ci-env.sh).
+require_replay_rerecord_recording || exit 1
 export AGENT_SERVICE_NAME="platform-agent"
 export AGENT_NAMESPACE="${TARGET_NAMESPACE}"
 
@@ -3551,6 +3593,7 @@ profile_begin "fleet-fixture-state: the leased project's fixtures"
 STEP_START=$SECONDS
 scan_lease_fixtures "${EVAL_LEASE_FIXTURE_REPORT_PATH}" "${EVAL_FIXTURE_STATE_PUBLISHED_PATH}"
 stamp_lease_fleet "${EVAL_LEASE_FLEET_APPLIED_PATH}" "${EVAL_LEASE_FLEET_STAMP_PATH}"
+read_lease_fleet_created "${EVAL_LEASE_FLEET_CREATED_PATH}"
 echo "✓ Seeded-fleet fixture state read in $((SECONDS - STEP_START))s"
 
 profile_begin "lease resets: ledgers, agent pulls, scope exclusion, scheduled audits"
@@ -4326,6 +4369,63 @@ case "${EVAL_REPLAY_LANE:-false}" in
     ;;
   *)
     echo "ERROR: EVAL_REPLAY_LANE must be 'true' or 'false', got '${EVAL_REPLAY_LANE}'." >&2
+    exit 1
+    ;;
+esac
+
+# ─── The re-record (hack/replay-proxy/README.md, "Re-recording after main's prompts move") ───
+# EVAL_REPLAY_RERECORD=true replaces the matrix with the cases presubmits
+# replay (REPLAY_PRESUBMIT_CASES_FILE, read from this checkout, which
+# check_replay_rerecord_checkout holds to main's history), at the presubmit
+# tier's repetitions, so a recording of main's moved prompts reaches the cache
+# before the next night. The deploy installed the proxy in record mode
+# (resolve_replay_shadow refuses anything else), and the collector publishes as
+# the nightly's does. Like the lane it appends nothing to the evidence store
+# and publishes no dashboard: five cases recorded at an hour of their own would
+# skew the nightly's rates.
+case "${EVAL_REPLAY_RERECORD:-false}" in
+  false) ;;
+  true)
+    if [ "${EVAL_TIER}" != "presubmit" ] || [ -n "${LANE_CASES_FILE}" ] || [ "${EVAL_REPLAY_LANE:-false}" = "true" ] \
+      || [ "${EVAL_REPLAY_PRESUBMIT:-false}" = "true" ] || [ "${EVAL_FLEET_AUDIT_LANE:-false}" = "true" ] \
+      || [ "${EVAL_NIGHTLY_PART:-all}" != "all" ] || [ -n "${EVAL_REASONING_EFFORT:-}" ] \
+      || [ "${EVAL_SLACK_LANE:-}" = "1" ]; then
+      echo "ERROR: EVAL_REPLAY_RERECORD=true runs its own roster on GitHub at the default effort; unset EVAL_TIER (${EVAL_TIER}), EVAL_FORGE (${EVAL_FORGE}), EVAL_REPLAY_LANE, EVAL_REPLAY_PRESUBMIT, EVAL_FLEET_AUDIT_LANE, EVAL_NIGHTLY_PART, EVAL_REASONING_EFFORT and EVAL_SLACK_LANE." >&2
+      exit 1
+    fi
+    if [ "${JOB_TYPE:-}" != "periodic" ]; then
+      echo "ERROR: EVAL_REPLAY_RERECORD=true runs only as a periodic on main, not with JOB_TYPE='${JOB_TYPE:-}'." >&2
+      exit 1
+    fi
+    check_replay_rerecord_checkout "${SCRIPT_DIR}/.." || exit 1
+    RERECORD_CASES_PATH="${SCRIPT_DIR}/../${REPLAY_PRESUBMIT_CASES_FILE}"
+    RERECORD_TASKS=()
+    while IFS= read -r ENTRY; do
+      [ -n "${ENTRY}" ] || continue
+      if ! [[ "${ENTRY}" =~ ${REPLAY_PRESUBMIT_CASE_RE} ]]; then
+        echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE}: '${ENTRY}' is not a case id." >&2
+        exit 1
+      fi
+      ENTRY="./tasks/${ENTRY}/task.yaml"
+      if ! list_has_line "${PRESUBMIT_ENTRIES}" "${ENTRY}"; then
+        echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE}: '${ENTRY}' is not in ${EVAL_PRESUBMIT_CASES_FILE}; only a case presubmits replay is re-recorded." >&2
+        exit 1
+      fi
+      if [ "${#RERECORD_TASKS[@]}" -gt 0 ] && list_has_line "$(printf '%s\n' "${RERECORD_TASKS[@]}")" "${ENTRY}"; then
+        echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE}: '${ENTRY}' is listed twice." >&2
+        exit 1
+      fi
+      RERECORD_TASKS+=("${ENTRY}")
+    done <<< "$(roster_entries "${RERECORD_CASES_PATH}")"
+    if [ "${#RERECORD_TASKS[@]}" -eq 0 ]; then
+      echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE} names no case; the re-record would record nothing." >&2
+      exit 1
+    fi
+    TASKS=("${RERECORD_TASKS[@]}")
+    echo "EVAL_REPLAY_RERECORD=true: re-recording ${#TASKS[@]} case(s) ${REPLAY_PRESUBMIT_CASES_FILE} lists, ${EVAL_REPETITIONS:-3} repetition(s) each; nothing is appended to the evidence store"
+    ;;
+  *)
+    echo "ERROR: EVAL_REPLAY_RERECORD must be 'true' or 'false', got '${EVAL_REPLAY_RERECORD}'." >&2
     exit 1
     ;;
 esac
@@ -5360,6 +5460,10 @@ fi
 if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
   echo "EVAL_REPLAY_LANE=true: rung 4 is disarmed on the replay lane, which gates nothing."
 fi
+# Nor on a re-record, whose verdict is only whether it recorded.
+if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
+  echo "EVAL_REPLAY_RERECORD=true: rung 4 is disarmed on the re-record, which gates nothing."
+fi
 # Set when the inject lane's exclusion list drops a ROSTER case: what the
 # every-roster-case-excluded guard below tests, since an empty
 # BLOCKING_ROSTER_ON_LANE has a second cause on the GitLab lane.
@@ -5371,6 +5475,9 @@ while IFS= read -r NAME; do
     exit 1
   fi
   if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
+    continue
+  fi
+  if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
     continue
   fi
   # A roster case the exclusion step dropped from the matrix
@@ -5493,6 +5600,12 @@ fi
 # passed, so its passes would inflate the very rates the gate admits on
 # (examples/inference-replay/eval-design.md, "A replay lane that gates nothing").
 if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
+  EVAL_IS_MAIN_RUN="false"
+fi
+# Nor does a re-record: five cases run again at an hour of their own would
+# weigh those cases' rates toward one commit (hack/replay-proxy/README.md,
+# "Re-recording after main's prompts move").
+if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
   EVAL_IS_MAIN_RUN="false"
 fi
 # The validated-capabilities lane never appends either: its record is the logs
@@ -5883,7 +5996,7 @@ unit_cost_hint() {
     # the phase is serial). The writers nightlies
     # since #3145 measured 142-265s a repetition.
     pdb-remediation-pr) echo 1250 ;;
-    # Nightly-only. The audit measured 1415-1488s a repetition with its ledger
+    # The audit (a suite case) measured 1415-1488s a repetition with its ledger
     # write (build 2099607409826729984); the crashloop triage takes the
     # incumbent autoops hint (same watcher and card waits) until it passes.
     ai-security-planted-model-audit | ai-security-manual-names-reconciler) echo 1450 ;;
@@ -6237,6 +6350,18 @@ if [ -n "${FIXTURE_DRIFT_MATCH}" ] && ! (cd "${BENCH_DIR}" && uv run python -m k
     ${FIXTURE_DRIFT_ARGS[@]+"${FIXTURE_DRIFT_ARGS[@]}"} "${TASKS[@]}"); then
   rm -f "${FIXTURE_DRIFT_DIR:?}"/*
   echo "WARNING: could not match the lease-time fixture scan to the matrix (kube_agents_bench.fixture_drift, above); every case is graded as usual." >&2
+fi
+
+# The cases on a fixture the leased fleet is too young to show
+# (kube_agents_bench.fixture_age): written into the same directory, under a
+# `fixture-age:<role>` reason, beside any drift mark, which it never replaces.
+# The same change list holds: a change to the gates or to a case excuses
+# nothing. The catalogue is the tree's; the module is the grader's.
+if [ -n "${FIXTURE_DRIFT_MATCH}" ] && ! (cd "${BENCH_DIR}" && uv run python -m kube_agents_bench.fixture_age \
+    --catalog "${SCRIPT_DIR}/../${EVAL_FLEET_FIXTURE_CATALOG}" --fleet-created "${EVAL_LEASE_FLEET_CREATED_PATH:-}" \
+    --project "${PROJECT_ID:-}" --out-dir "${FIXTURE_DRIFT_DIR}" \
+    ${FIXTURE_DRIFT_ARGS[@]+"${FIXTURE_DRIFT_ARGS[@]}"} "${TASKS[@]}"); then
+  echo "WARNING: could not match the leased fleet's age to the matrix (kube_agents_bench.fixture_age, above); no case is excused for a fixture's age gate." >&2
 fi
 
 # mkdir is the mutex: atomic on every filesystem this runs on. A holder that
@@ -6774,8 +6899,9 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
     return 0
   fi
   # A fixture this case needs was out of its designed state when the lease was
-  # scanned (scan_lease_fixtures): the repetition is recorded as
-  # infrastructure under the scan's `fixture-drift:<role>` reason and never
+  # scanned (scan_lease_fixtures), or the leased fleet is younger than its age
+  # gate (kube_agents_bench.fixture_age): the repetition is recorded as
+  # infrastructure under the `fixture-drift:<role>` or `fixture-age:<role>` reason and never
   # launched, so it cannot red the pull request, and the gate keeps the case
   # out of its coverage floor (bench/kube_agents_bench/scoring.py,
   # grade_suite). Unwound like the install-gone skip below: only the task lock
@@ -6785,7 +6911,7 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
     record_unit_not_run "${name}" "${rep}" "$(head -n 1 "${drift_file}")"
     drift_reps="$(finished_rep_count "${name}")"
     lock_release "${STATE_DIR}/lock-task-${name}"
-    echo "<<< [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] ${name} rep ${rep} did not run: a fixture it needs drifted on the leased project" >&2
+    echo "<<< [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] ${name} rep ${rep} did not run: a fixture it needs drifted, or is not yet past its age gate, on the leased project" >&2
     if [ "${drift_reps}" -ge "$(case_repetitions "${name}")" ]; then
       finish_case "${task}" "${name}"
     fi
@@ -7424,10 +7550,13 @@ done <<<"${SCOPE_HOLD_CASES:-}"
 SCOPE_TOTAL=$(( (${#SCOPE_EXCLUDE_LINES[@]} + ${#SCOPE_HOLD_LINES[@]}) * EVAL_REPETITIONS ))
 
 # write_grading_started: EVAL_GRADING_STARTED_FILE, just before the fan-out launches
-# its first unit: the time, the cases in the matrix and the repetitions each. The
-# marker only informs a reader of the build, so it is best effort: with no artifact
-# directory it writes nothing (only a harness that lifts this block runs without one),
-# and a failed write is a warning, never a stopped eval.
+# its first unit: the time, the cases in the matrix and the repetitions each. With no
+# artifact directory it writes nothing (only a harness that lifts this block runs
+# without one). A failed write stops the eval: the validated list's fetch skips a
+# finished lane build with no marker, no case file and no verdict as one that never
+# began grading, so a build that graded without the marker could hide a veto. Only a
+# build whose artifact directory cannot be written fails here, and its record is
+# already broken.
 # awk prints the repetitions as JSON's plain integer for every spelling the
 # EVAL_REPETITIONS check accepts (02, +3).
 write_grading_started() {
@@ -7436,7 +7565,7 @@ write_grading_started() {
     "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "${#TASK_NAMES[@]}" \
     "$(awk -v r="${EVAL_REPETITIONS}" 'BEGIN { printf "%d", r }')" \
     > "${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" \
-    || echo "WARNING: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" >&2
+    || { echo "ERROR: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}; stopping before grading, since a build that grades without it can read as one that never began" >&2; exit "${EVAL_GRADING_STARTED_WRITE_FAILED_EXIT}"; }
 }
 
 profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL + DEFERRED_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}${DEFERRED_CASES:+, deferred until the first-run stage of the install is done: ${DEFERRED_CASES}}"

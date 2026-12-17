@@ -19,6 +19,7 @@ ROOT_APACHE_LICENSE = REPO_ROOT / "LICENSE"
 VENDORED_MPL2_TEXT = LICENSES_DIR / "texts" / "priority-queue" / "MPL-2.0.txt"
 MOZILLA_70COL_MPL2_SOURCE = LICENSES_DIR / "envoy" / "third_party" / "com_github_grpc_grpc" / "LICENSE"
 BUILD_ATTEMPTS = 3
+IDENTIFY_MAX_ATTEMPTS = 5  # go_tool_notices.sh's bound of the same name
 RETRY_DELAY_SECONDS = 2
 
 APACHE_2_HEADER = """Copyright 2026 Example Developers
@@ -301,6 +302,74 @@ esac
             )
             self.assertNotEqual(res_missing.returncode, 0)
             self.assertIn("verified module zip missing", res_missing.stderr)
+
+    def _run_with_racing_identify(self, tmp: pathlib.Path, panics: int) -> tuple[subprocess.CompletedProcess[str], int]:
+        """Run the script with an identify_license that panics `panics` times, then classifies."""
+        mod_dir = tmp / "mods" / "unk"
+        mod_dir.mkdir(parents=True)
+        (mod_dir / "LICENSE").write_text("Apache body line 1\nApache body line 2\n", encoding="utf-8")
+        calls = tmp / "identify_calls"
+        ident = self._make_mock_identify(
+            tmp,
+            f"""f=$2
+echo call >> "{calls}"
+if [ "$(wc -l < "{calls}")" -le {panics} ]; then
+  # The crash can land after part of the output is written.
+  printf '%s GPL-3.0 (variant: license.txt, confidence: 0.99, start: 1, end: 2)\\n' "$f"
+  echo "panic: send on closed channel" >&2
+  echo "goroutine 21 [running]:" >&2
+  exit 2
+fi
+printf '%s Apache-2.0 (variant: header.txt, confidence: 0.93, start: 1, end: 2)\\n' "$f"
+""",
+        )
+        res, _, _ = run_go_tool_notices(
+            tmp,
+            identify_bin=ident,
+            deps_lines=[f"example.com/unk\texample.com/unk\tv0.1.0\t{mod_dir}\t{mod_dir}"],
+            report_lines=["example.com/unk,Unknown,Unknown"],
+        )
+        return res, len(calls.read_text(encoding="utf-8").splitlines())
+
+    def test_identify_license_shutdown_panic_is_run_again_within_a_bound(self):
+        # The panic on all but the last attempt: the last attempt's output decides, and it passes.
+        with tempfile.TemporaryDirectory() as td:
+            res, calls = self._run_with_racing_identify(pathlib.Path(td), IDENTIFY_MAX_ATTEMPTS - 1)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(calls, IDENTIFY_MAX_ATTEMPTS)
+            self.assertIn("running it again", res.stderr)
+
+        # The panic on every attempt: the script stops at the bound, fails closed and shows the crash.
+        with tempfile.TemporaryDirectory() as td:
+            res, calls = self._run_with_racing_identify(pathlib.Path(td), IDENTIFY_MAX_ATTEMPTS)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(calls, IDENTIFY_MAX_ATTEMPTS)
+            self.assertIn("contains disallowed license text", res.stderr)
+            self.assertIn("goroutine 21 [running]:", res.stderr)
+
+    def test_identify_license_other_crash_is_not_run_again(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            mod_dir = tmp / "mods" / "bad"
+            mod_dir.mkdir(parents=True)
+            (mod_dir / "LICENSE").write_text("License line\n", encoding="utf-8")
+            calls = tmp / "identify_calls"
+            ident = self._make_mock_identify(
+                tmp,
+                f"""echo call >> "{calls}"
+echo "panic: runtime error: index out of range" >&2
+exit 2
+""",
+            )
+            res, _, _ = run_go_tool_notices(
+                tmp,
+                identify_bin=ident,
+                deps_lines=[f"example.com/bad\texample.com/bad\tv0.1.0\t{mod_dir}\t{mod_dir}"],
+                report_lines=["example.com/bad,Unknown,Unknown"],
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(len(calls.read_text(encoding="utf-8").splitlines()), 1)
+            self.assertIn("index out of range", res.stderr)
 
 
 class GoToolNoticesTest(unittest.TestCase):
