@@ -12,9 +12,10 @@ so in its body and why, the same as any other rule.
 
 ## Add no bottleneck that grows with the fleet
 
-The supported fleet sizes are the example fleets in
-[`agent-harness-bottlenecks.md`](../../docs/designs/agent-harness-bottlenecks.md): up to about 2,500
-clusters across installs. Work that is fine for 4 clusters can stall an install at 250.
+The example fleets in [`agent-harness-bottlenecks.md`](../../docs/designs/agent-harness-bottlenecks.md)
+reach about 2,500 clusters, split across installs of a few dozen clusters each. Design so an
+install's cost grows no faster than its own share of the fleet, and so nothing shared across
+installs grows with the whole of it. Work that is fine for 4 clusters can stall an install at 40.
 
 A change must not add, on a request, turn or reconcile path:
 
@@ -44,17 +45,20 @@ across a multi-release jump in either direction and across the mixed versions a 
 through: an operator, a gateway, workers, the broker and the bus on different releases at once.
 
 - **Readers before writers.** A new field, message shape or stored record is first read (and
-  ignored or defaulted when absent) in one release, and written only in a later one. Our decoders are
-  strict (`DisallowUnknownFields`, exact-key checks), so writing first breaks every older reader.
+  ignored or defaulted when absent) in one release, and written only in a later one. Some readers
+  are strict (`DisallowUnknownFields`, exact-key checks) even where the A2A envelope's contract
+  says to ignore unknown fields; against a strict reader, writing first breaks every older one.
 - **State stays readable backwards.** Anything persisted (CRD fields, ConfigMaps, KV buckets, files on
   a volume) is readable by the release an install would roll back to. Where that can't hold, the
-  change declares a rollback floor in its release-note fragment and the older code refuses cleanly
-  rather than misreading. [`spec-nats-deployment.md`](../../docs/designs/spec-nats-deployment.md) is
-  the worked example.
+  change declares a rollback floor in the `meets` cell of its upgrade-table fragment
+  ([`docs/upgrade-pending/`](../../docs/upgrade-pending/README.md)), and the older code refuses
+  cleanly rather than misreading. The bus move in
+  [`spec-nats-deployment.md`](../../docs/designs/spec-nats-deployment.md) is the worked example,
+  floor included.
 - **No step that only runs on N to N+1.** A migration is idempotent and resumable, keyed on the state
   it finds rather than on the release it came from, so a jump from N to N+5 runs it the same way.
 - **Removing something takes two releases:** stop depending on it, then stop producing it, with the
-  rollback floor stated if a rollback past the first would break.
+  rollback floor stated in the fragment if a rollback past the first would break.
 
 The pull request body names the skew it was checked against: the oldest release the change still
 talks to, and what an install rolled back across it sees.
