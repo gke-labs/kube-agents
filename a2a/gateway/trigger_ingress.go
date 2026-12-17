@@ -417,7 +417,10 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// A schedule or a trigger is no person, so its run is routed for no
 	// author (profile-namespace-bound.md, "Decisions"); a user schedule's
 	// creator sets the run's tier above, and is no author of the run either.
-	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script, routeAuthors{})
+	// A project-shaped profile's target resolves for a built-in schedule's
+	// own run alone (#6667, row 4): a user schedule's run and an event
+	// trigger are refused it.
+	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script, routeAuthors{BuiltinScheduleRun: builtinScheduleRun(s.Trigger)})
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, err.Error())
 	}
@@ -1287,4 +1290,11 @@ func (l *triggerRateLimiter) dropFullLocked(now time.Time) {
 			delete(l.buckets, name)
 		}
 	}
+}
+
+// builtinScheduleRun reports a built-in schedule's own run: a builtin trigger
+// whose source is a schedule, the one route a project target resolves for
+// (#6667, row 4). A user schedule's run and an event trigger are not.
+func builtinScheduleRun(t lib.TriggerClaim) bool {
+	return t.Origin == lib.TriggerOriginBuiltin && strings.HasPrefix(t.Name, lib.TriggerSourceSchedule+"/")
 }

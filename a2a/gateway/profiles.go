@@ -44,7 +44,18 @@ const (
 	noticeProfilePinnedOther = "%s works only on cluster %s, not %s"
 	noticeProfileNoTarget    = "%s needs a target cluster (project, location and cluster)"
 	noticeProfileTakesNone   = "%s doesn't take a target cluster"
-	noticeProfileTier        = "%s doesn't run at tier %s"
+	// noticeProfileNoProject refuses a task for a project-shaped profile
+	// (#6667, row 4: project and no location or cluster) that names no
+	// project; noticeProfileProjectShape one that names a location or a
+	// cluster for it; noticeProjectTargetSource a project target from any
+	// source but a built-in schedule's own run (row 4, the I-97 narrowing).
+	noticeProfileNoProject    = "%s needs a target project (project)"
+	noticeProfileProjectShape = "%s reads a project: a task for it names no location or cluster"
+	noticeProjectTargetSource = "%s reads a project, which only a built-in schedule's own run may ask for"
+	// noticeProjectTargetNoScope refuses a project target on an install
+	// that declares no scope, other than the management project (row 4).
+	noticeProjectTargetNoScope = "project %s isn't this install's management project, and the install declares no scope"
+	noticeProfileTier          = "%s doesn't run at tier %s"
 	// noticeProfileScriptsOnly refuses a model turn for a profile that runs
 	// scheduled scripts alone (spec.scriptsOnly, #5622).
 	noticeProfileScriptsOnly = "%s accepts scripts only: it runs scheduled helper scripts, not requests; ask another agent"
@@ -298,22 +309,74 @@ func takesTarget(c lib.AgentCard) bool {
 	return have[paramProject] && have[paramLocation] && have[paramCluster]
 }
 
-// clusterTarget is a cluster a task is addressed to.
+// clusterTarget is a cluster a task is addressed to, or, with no location and
+// no cluster, a project (#6667: a project-shaped profile's target, resolved
+// for a built-in schedule's own run alone).
 type clusterTarget struct {
 	Project, Location, Cluster string
 }
 
 func (t clusterTarget) String() string {
+	if t.isProject() {
+		return t.Project
+	}
 	return strings.Join([]string{t.Project, t.Location, t.Cluster}, "/")
+}
+
+// isProject reports a project target: a project and no location or cluster.
+func (t clusterTarget) isProject() bool {
+	return t.Project != "" && t.Location == "" && t.Cluster == ""
 }
 
 func (t clusterTarget) matches(r *lib.ClusterRef) bool {
 	return r != nil && r.ProjectID == t.Project && r.Location == t.Location && r.Cluster == t.Cluster
 }
 
-// scope is the target as the verifier's resource: project/P/location/L/cluster/C.
+// covers reports whether a task at t reaches the cluster r pins: the same
+// cluster, or, for a project target, any cluster in its project.
+func (t clusterTarget) covers(r *lib.ClusterRef) bool {
+	if t.isProject() {
+		return r != nil && r.ProjectID == t.Project
+	}
+	return t.matches(r)
+}
+
+// scope is the target as the verifier's resource: project/P/location/L/cluster/C,
+// or project/P for a project target.
 func (t clusterTarget) scope() capability.Scope {
+	if t.isProject() {
+		return capability.Scope(scopeKindProject + "/" + t.Project)
+	}
 	return capability.Scope(strings.Join([]string{scopeKindProject, t.Project, scopeKindLocation, t.Location, scopeKindCluster, t.Cluster}, "/"))
+}
+
+// takesProjectTarget reports a project-shaped profile (#6667, row 4): its card
+// declares project as required and neither location nor cluster, and it isn't
+// pinned. The dispatcher's admission reads the same shape (takesProjectTarget
+// in a2a/dispatch).
+func takesProjectTarget(c lib.AgentCard) bool {
+	if c.ClusterRef != nil {
+		return false
+	}
+	project := false
+	for _, p := range c.Parameters {
+		switch p.Name {
+		case paramProject:
+			project = p.Required
+		case paramLocation, paramCluster:
+			return false
+		}
+	}
+	return project
+}
+
+// refusedFor is refused with notice for t, reading "project P" where a scope
+// notice reads "cluster %s" when t is a project target.
+func refusedFor(t clusterTarget, notice string, args ...any) error {
+	if t.isProject() {
+		notice = strings.Replace(notice, "cluster %s", "project %s", 1)
+	}
+	return refused(notice, args...)
 }
 
 // targetOf reads a cluster target out of task parameters. ok is false when
@@ -400,7 +463,7 @@ func (d *profileDirectory) pinnedTo(t clusterTarget) []string {
 	defer d.mu.RUnlock()
 	var out []string
 	for name, c := range d.cards {
-		if t.matches(c.ClusterRef) {
+		if t.covers(c.ClusterRef) {
 			out = append(out, name)
 		}
 	}
@@ -439,6 +502,11 @@ type routeAuthors struct {
 	// Unknown and Approximate are delegateAuthors' unknown and approximate.
 	Unknown     bool
 	Approximate bool
+	// BuiltinScheduleRun says the route is a built-in schedule's own run
+	// (its trigger submission), the one source a project target resolves
+	// for (#6667, row 4). Every other route leaves it false, and a
+	// project-shaped profile is refused there.
+	BuiltinScheduleRun bool
 }
 
 // errRefused carries a notice for the room.
@@ -472,7 +540,7 @@ func refused(format string, args ...any) error {
 //   - addressed to a profile that takes none, the task carries no target.
 //
 // Two profiles pinned to one cluster is refused rather than guessed between.
-func resolveProfile(dir *profileDirectory, addressee string, params map[string]string, _ routeAuthors) (string, *clusterTarget, error) {
+func resolveProfile(dir *profileDirectory, addressee string, params map[string]string, authors routeAuthors) (string, *clusterTarget, error) {
 	if err := lib.ValidateTaskParameters(params); err != nil {
 		return "", nil, refused(noticeTargetParamsInvalid, err)
 	}
@@ -484,6 +552,12 @@ func resolveProfile(dir *profileDirectory, addressee string, params map[string]s
 	target, hasTarget, partial := targetOf(params)
 	switch {
 	case card.ClusterRef != nil:
+		if card.ClusterRef.ProjectID == "" || card.ClusterRef.Location == "" || card.ClusterRef.Cluster == "" {
+			// A pin names a whole cluster (the CRD holds each field to at
+			// least one character); one that doesn't is refused, never read
+			// as a project target that skipped its source check.
+			return "", nil, refused(noticeProfileNoTarget, addressee)
+		}
 		if partial {
 			// Half a target names no cluster, and filling the rest from
 			// the pin would run the task somewhere the asker didn't say.
@@ -499,6 +573,21 @@ func resolveProfile(dir *profileDirectory, addressee string, params map[string]s
 			return "", nil, refused(noticeProfilePinnedOther, addressee, ref, target)
 		}
 		return addressee, &target, nil
+	case takesProjectTarget(card):
+		// A project target (#6667, row 4): the project alone, and only for a
+		// built-in schedule's own run. A child, a person's turn, a session's
+		// delegation, a user schedule's run and an event trigger are refused.
+		if params[paramLocation] != "" || params[paramCluster] != "" {
+			return "", nil, refused(noticeProfileProjectShape, addressee)
+		}
+		if params[paramProject] == "" {
+			return "", nil, refused(noticeProfileNoProject, addressee)
+		}
+		if !authors.BuiltinScheduleRun {
+			return "", nil, refused(noticeProjectTargetSource, addressee)
+		}
+		t := clusterTarget{Project: params[paramProject]}
+		return addressee, &t, nil
 	case takesTarget(card):
 		if !hasTarget {
 			return "", nil, refused(noticeProfileNoTarget, addressee)
@@ -575,7 +664,7 @@ func loadScope(path string) (*scopeDeclaration, error) {
 // target.
 func checkTargetScope(decl *scopeDeclaration, management string, t clusterTarget) error {
 	if decl == nil {
-		return refused(noticeTargetUnconfirmed, t)
+		return refusedFor(t, noticeTargetUnconfirmed, t)
 	}
 	// The management project is always in scope, and an exclude.projects
 	// entry matching it is ignored, as the reconcile does. Its own
@@ -589,21 +678,27 @@ func checkTargetScope(decl *scopeDeclaration, management string, t clusterTarget
 	if !isManagement {
 		excluded, err := projectExcluded(t.Project, decl.Exclude.Projects)
 		if err != nil {
-			return refused(noticeTargetUnconfirmed, t)
+			return refusedFor(t, noticeTargetUnconfirmed, t)
 		}
 		if excluded {
-			return refused(noticeTargetExcluded, t)
+			return refusedFor(t, noticeTargetExcluded, t)
 		}
 		numberUnresolved = !isProjectNumber(t.Project) && slices.ContainsFunc(decl.Exclude.Projects, isProjectNumber)
 	}
 	for _, c := range decl.Exclude.Clusters {
 		if c.ProjectID == t.Project && c.Location == t.Location && c.ClusterName == t.Cluster {
-			return refused(noticeTargetExcluded, t)
+			return refusedFor(t, noticeTargetExcluded, t)
 		}
 	}
 	explicit := slices.Contains(decl.Projects, t.Project)
 	if numberUnresolved && (!decl.Present || explicit || !declaresResolution(decl)) {
-		return refused(noticeTargetUnconfirmed, t)
+		return refusedFor(t, noticeTargetUnconfirmed, t)
+	}
+	if !decl.Present && t.isProject() && !isManagement {
+		// With no scope declared a cluster target of any project is
+		// admitted (only exclusions apply), but a project target is the
+		// management project's alone (#6667, row 4).
+		return refused(noticeProjectTargetNoScope, t.Project)
 	}
 	if !decl.Present || isManagement {
 		return nil
@@ -614,9 +709,9 @@ func checkTargetScope(decl *scopeDeclaration, management string, t clusterTarget
 	if declaresResolution(decl) {
 		// Only the resolved scope can confirm a project a folder,
 		// organization or selector reaches (Gateway.checkScope).
-		return errUnresolved{errRefused{notice: fmt.Sprintf(noticeTargetUnconfirmed, t)}}
+		return errUnresolved{errRefused{notice: refusedFor(t, noticeTargetUnconfirmed, t).Error()}}
 	}
-	return refused(noticeTargetOutOfScope, t)
+	return refusedFor(t, noticeTargetOutOfScope, t)
 }
 
 // projectExcluded matches a project against exclude.projects as the
@@ -794,7 +889,12 @@ func (g *Gateway) profileRouteRunning(addressee string, params map[string]string
 	if route.Params == nil {
 		route.Params = map[string]string{}
 	}
-	route.Params[paramProject], route.Params[paramLocation], route.Params[paramCluster] = target.Project, target.Location, target.Cluster
+	if target.isProject() {
+		// A project target's task names its project alone (row 3).
+		route.Params[paramProject] = target.Project
+	} else {
+		route.Params[paramProject], route.Params[paramLocation], route.Params[paramCluster] = target.Project, target.Location, target.Cluster
+	}
 	// The merge can make a valid set invalid: a pin's cluster added to a set
 	// at the cap, or a clusterRef value the CRD admits and the parameter
 	// grammar doesn't. Refused here, before the mint, with the notice.
@@ -825,7 +925,7 @@ func (g *Gateway) checkPinnedTiers(profile string, target *clusterTarget, tier c
 			continue
 		}
 		if card, ok := g.profiles.lookup(pin); ok && len(card.Tiers) > 0 && !slices.Contains(card.Tiers, string(tier)) {
-			return refused(noticePinnedTier, *target, pin, tier)
+			return refusedFor(*target, noticePinnedTier, *target, pin, tier)
 		}
 	}
 	return nil

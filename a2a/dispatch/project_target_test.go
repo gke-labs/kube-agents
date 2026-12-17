@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
@@ -34,9 +35,13 @@ func TestAProjectShapedProfileTakesNoClusterFromTheSubmission(t *testing.T) {
 		{"a full cluster for a project-shaped profile", projectOnly, full, "", "takes a project target"},
 		{"a location for a project-shaped profile", projectOnly, map[string]string{paramProject: "p1", paramLocation: "us-east1"}, "", "takes a project target"},
 		{"a cluster for a project-shaped profile", projectOnly, map[string]string{paramProject: "p1", paramCluster: "prod"}, "", "takes a project target"},
-		// Nothing mints a project target in this release: the submission
-		// that names a project alone is refused as before.
-		{"a project alone, not yet minted", projectOnly, map[string]string{paramProject: "p1"}, "", "needs all of project, location and cluster"},
+		// A project alone is the project target (#6667, P5): scope
+		// project/<id>, and taskcred.Mint writes {project} only for a
+		// built-in schedule's own run.
+		{"a project alone", projectOnly, map[string]string{paramProject: "p1"}, "project/p1", ""},
+		// A cluster-shaped profile given a project alone is refused as
+		// before: only a project-shaped profile takes a project target.
+		{"a project alone for a cluster-shaped profile", clusterShaped, map[string]string{paramProject: "p1"}, "", "needs all of project, location and cluster"},
 		{"a full cluster for a cluster-shaped profile", clusterShaped, full, "project/p1/location/us-east1/cluster/prod", ""},
 		// A pinned profile keeps its cluster target (row 4): the gateway
 		// sets the three parameters from its pin whatever its card declares.
@@ -49,6 +54,9 @@ func TestAProjectShapedProfileTakesNoClusterFromTheSubmission(t *testing.T) {
 			}
 			if tc.target == "" && cluster != nil {
 				t.Fatalf("a refused submission carried cluster %+v", cluster)
+			}
+			if tc.target == "project/p1" && (cluster == nil || *cluster != (taskcred.Target{Project: "p1"})) {
+				t.Fatalf("the project target carried %+v, want {project: p1}", cluster)
 			}
 		})
 	}
@@ -100,5 +108,89 @@ func TestAProjectTargetNeverCarriesAPermit(t *testing.T) {
 		if got := carriesPermit(tc.change, tc.target); got != tc.want {
 			t.Errorf("%s: carriesPermit = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// projectRun publishes one task for a project-shaped profile, with trigger
+// (JSON, "" for none) and the project alone, and returns the worker's
+// confirms, the key's public half and the terminal state.
+func projectRun(t *testing.T, tier, trigger string) ([]lib.DispatchMessage, string, lib.TaskState) {
+	t.Helper()
+	confirms, pub, ts := projectRunKind(t, tier, trigger, lib.SubmitKindTop)
+	return confirms, pub, ts.state
+}
+
+// projectRunKind is projectRun for a submission of kind, returning the
+// terminal whole.
+func projectRunKind(t *testing.T, tier, trigger, kind string) ([]lib.DispatchMessage, string, terminalSeen) {
+	t.Helper()
+	b := newBus(t, "gce-1")
+	tiers := []string{"read", "unattended"}
+	b.ensure("gce", 2, 0, tiers...)
+	w := b.worker("gce", tier, "gce-1", answerAccept, time.Second)
+	ti := oneProfile("gce", 2)
+	ti.update(func(c *lib.DispatchConfig) {
+		p := testProfile("gce", 2, tiers...)
+		p.Parameters = []lib.ProfileParameter{{Name: paramProject, Required: true}}
+		c.Profiles[0] = p
+	})
+	ti.pool.Set("gce", tier, "gce-1")
+	ti.pool.SetUID("gce", tier, "gce-1", "uid-gce-1")
+	kp, pub := signingKey(t)
+	b.runKeyedWith(ti, kp, 0, &fakeVerifier{}, nil)
+	params := map[string]string{paramProject: "p1"}
+	env := submissionEnv(t, "gce", "task-1", "cap-ok", params)
+	if trigger != "" {
+		env = triggeredEnv(t, "gce", "task-1", "cap-ok", trigger, params)
+	}
+	if err := b.gateway.Publish(b.ctx, lib.TaskSubmitSubject("gce", tier, kind, "task-1"), env); err != nil {
+		t.Fatal(err)
+	}
+	ts := b.waitTerminal("task-1", 10*time.Second)
+	return confirmsOf(w), pub, ts
+}
+
+// A built-in schedule's own run on a project-shaped profile (#6667, P5) gets
+// a credential-proxy token whose target is the project alone, with the
+// schedule's trigger and no permit; the bus credential stays bare.
+func TestABuiltinScheduleRunIsMintedAProjectCredential(t *testing.T) {
+	t.Parallel()
+	confirms, pub, state := projectRun(t, "unattended", scheduleTriggerJSON)
+	if state != lib.StateCompleted || len(confirms) != 1 || confirms[0].ProxyToken == "" {
+		t.Fatalf("terminal %q, %d confirms; want one completed run carrying a proxy token", state, len(confirms))
+	}
+	proxyC := verifyAs(t, confirms[0].ProxyToken, pub, taskcred.AudienceCredentialProxy)
+	if proxyC.Target == nil || *proxyC.Target != (taskcred.Target{Project: "p1"}) {
+		t.Errorf("proxy token target %+v, want {project: p1}", proxyC.Target)
+	}
+	if proxyC.Trigger == nil || proxyC.Trigger.Name != "schedule/compliance-audit" || len(proxyC.Permits) != 0 {
+		t.Errorf("proxy token trigger %+v, permits %v; want the schedule's trigger and none", proxyC.Trigger, proxyC.Permits)
+	}
+	checkBusCredentialIsBare(t, confirms[0], pub)
+}
+
+// A project task that isn't a built-in schedule's own top task is refused at
+// admission, with the dispatcher's own reason, before anything is minted: no
+// trigger (a person's turn, or a user schedule's run, which carries a
+// scheduled-run claim and no trigger: an authority's trigger is builtin or
+// malformed), an event trigger, or a child kind under a built-in schedule's
+// trigger.
+func TestAProjectTaskThatIsNotABuiltinScheduleRunIsRefusedAtAdmission(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ tier, trigger, kind string }{
+		"no trigger":                        {"read", "", lib.SubmitKindTop},
+		"an event trigger":                  {"unattended", `{"name":"event-watcher/k8s-event","origin":"builtin"}`, lib.SubmitKindTop},
+		"a child under a built-in schedule": {"read", scheduleTriggerJSON, lib.SubmitKindChild},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			confirms, _, ts := projectRunKind(t, tc.tier, tc.trigger, tc.kind)
+			if len(confirms) != 0 {
+				t.Fatalf("%d confirms; want the submission refused before any worker", len(confirms))
+			}
+			if ts.state != lib.StateRejected || !strings.Contains(ts.text, "built-in schedule's own run alone") {
+				t.Fatalf("terminal %q %q; want rejected with the project-target refusal", ts.state, ts.text)
+			}
+		})
 	}
 }

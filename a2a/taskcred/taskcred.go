@@ -503,12 +503,18 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 	if err := c.validate(); err != nil {
 		return "", err
 	}
-	// The verifiers read a project target one release before anything mints
-	// one (#6667, docs/designs/profile-reads-with-no-cluster.md row 19), so
-	// Mint refuses it here whatever its caller checked. The minting release
-	// removes this with the gateway's resolution of the shape.
+	// A project target (#6667, docs/designs/profile-reads-with-no-cluster.md
+	// rows 3, 4 and 10) is minted only for a built-in schedule's own run: the
+	// task carries that schedule's builtin trigger. validate already refuses
+	// it with a permit; Mint also refuses it under any other trigger, or none,
+	// whatever its caller checked, so a child, a person's turn, a user
+	// schedule's run or an event trigger never gets one from here. The
+	// verifiers have read the shape since the release before this one (row
+	// 19), so they are unchanged.
 	if c.Target != nil && c.Target.IsProject() {
-		return "", fmt.Errorf("a project target is not minted yet: the verifiers read it one release before the minter writes it")
+		if c.Trigger == nil || c.Trigger.Origin != TriggerOriginBuiltin || !strings.HasPrefix(c.Trigger.Name, lib.TriggerSourceSchedule+"/") {
+			return "", fmt.Errorf("a project target is minted only for a built-in schedule's own run")
+		}
 	}
 	if c.Expires.IsZero() {
 		return "", fmt.Errorf("a task credential needs an expiry")

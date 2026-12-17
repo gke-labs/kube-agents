@@ -634,6 +634,20 @@ SOURCES: dict[str, Source] = {
         ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant(", "func triggerScript(",
          "func (g *Gateway) publishTriggerRun("),
     ),
+    # A project target (#6667, P5): minted only for a built-in schedule's own
+    # run (Mint), resolved only for one (resolveProfile, builtinScheduleRun).
+    "a2a_taskcred_mint": Source(
+        "a2a/taskcred/taskcred.go",
+        ("func Mint(kp nkeys.KeyPair, c Claims) (string, error) {",),
+    ),
+    "a2a_project_target_gate": Source(
+        "a2a/gateway/profiles.go",
+        ("func resolveProfile(", "func takesProjectTarget("),
+    ),
+    "a2a_project_target_source": Source(
+        "a2a/gateway/trigger_ingress.go",
+        ("func builtinScheduleRun(",),
+    ),
     "a2a_plain_root": Source(
         "a2a/gateway/authority.go",
         ("func (g *Gateway) mintCapability(", "func (a Authority) Attribution("),

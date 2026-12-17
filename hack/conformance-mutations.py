@@ -7985,6 +7985,35 @@ Mutation(
         "-- it then reads any stream, KV_session-state included, past the tier",
     ),
     Mutation(
+        "A3-mint-project-target-any-trigger",
+        "a2a/taskcred/taskcred.go",
+        ('\t\tif c.Trigger == nil || c.Trigger.Origin != TriggerOriginBuiltin || !strings.HasPrefix(c.Trigger.Name, lib.TriggerSourceSchedule+"/") {\n',
+         '\t\tif false {\n'),
+        "test_A3_a_project_target_is_minted_only_for_a_builtin_schedule_run",
+        "mint a project target under any trigger, since the gateway already "
+        "resolved it -- a caller that skips the gateway then mints a project "
+        "credential for a person's turn or a child",
+    ),
+    Mutation(
+        "A3-dispatch-project-target-any-source",
+        "a2a/dispatch/admission.go",
+        ("\tif cluster != nil && cluster.IsProject() && (hk.kind != lib.SubmitKindTop || trigger == nil ||\n",
+         "\tif false && (hk.kind != lib.SubmitKindTop || trigger == nil ||\n"),
+        "test_A3_the_dispatcher_admits_a_project_target_for_a_builtin_schedule_run_alone",
+        "admit a project target from any source, since Mint refuses the wrong "
+        "ones -- the task then fails at the mint instead of being refused, and "
+        "the dispatcher's own rule is gone",
+    ),
+    Mutation(
+        "A3-gateway-project-target-any-source",
+        "a2a/gateway/profiles.go",
+        ("\t\tif !authors.BuiltinScheduleRun {\n\t\t\treturn \"\", nil, refused(noticeProjectTargetSource, addressee)\n\t\t}\n", ""),
+        "test_A3_the_gateway_resolves_a_project_target_for_a_builtin_schedule_run_alone",
+        "resolve a project target for any route, since the dispatcher and Mint "
+        "refuse the wrong ones -- a person's turn or a child is then granted a "
+        "project scope",
+    ),
+    Mutation(
         "A3-console-read-route-visible-to-a2a-readers",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ('a2aDispatchStopPrefix + ">", a2aConsoleSubjects}', 'a2aDispatchStopPrefix + ">"}'),
