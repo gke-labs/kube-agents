@@ -155,14 +155,9 @@ wait_for deployment platform-agent-credential-proxy "kind.local/credential-proxy
 wait_for deployment platform-agent-gateway "kind.local/platform-agent:${AGENT_TAG}"
 wait_for statefulset platform-agent-shell "kind.local/agent-sandbox:${SANDBOX_TAG}"
 
-log "probing the agent API"
-kubectl --context "${CONTEXT}" -n "${NAMESPACE}" port-forward svc/platform-agent 28641:8642 >/dev/null 2>&1 &
-PF_PID=$!
-for _ in $(seq 1 12); do
-  curl -fsS -H "Authorization: Bearer ${API_SERVER_KEY}" http://127.0.0.1:28641/v1/models >/dev/null 2>&1 && break
-  sleep 5
-done
-curl -fsS -H "Authorization: Bearer ${API_SERVER_KEY}" http://127.0.0.1:28641/v1/models >/dev/null 2>&1 || die "the agent API did not answer"
+# The rollouts above wait for each pod's readiness probe, which is the
+# liveness this script needs. It no longer probes the agent API door
+# (/v1/models on 8642), which #9209 retires (#10236).
 
 cat <<EOF
 
