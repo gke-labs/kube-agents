@@ -110,7 +110,8 @@ def inputs(project_id, cluster_name=HOST_CLUSTER_NAME, location=DEFAULT_LOCATION
     # second apply narrows it, and that apply changes a sink that exists. The
     # values turn the ingress on for a project the provisioner onboards.
     # hack/pool_install_reconcile.py plans a registered project with the same
-    # two values; the provisioner repairs no project already registered,
+    # two values and applies the resources of the ingress that its targets
+    # file lists; the provisioner repairs no project already registered,
     # because section 8 of docs/ci-pool-projects.md forbids re-running it on
     # one. scripts/verify_ci_pool_project.py's stockout_ingress check, in the
     # hourly pool-state scan, is what reports a project with a missing piece.

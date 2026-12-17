@@ -6459,13 +6459,15 @@ class ChecksSelectionTest(unittest.TestCase):
         self.addCleanup(mocks["check_pool_install_reconcile"].stop)
         pool_marker = mocks["check_pool_install_marker"].start()
         self.addCleanup(mocks["check_pool_install_marker"].stop)
+        stockout_ingress = mocks["check_stockout_ingress"].start()
+        self.addCleanup(mocks["check_stockout_ingress"].stop)
         with mock.patch.object(checker, "check_project_and_apis", return_value=("123", checker.CheckResult("p", True))) as apis, \
              mock.patch.object(checker, "check_iam_and_service_accounts", return_value=checker.CheckResult("i", True)) as iam, \
              mock.patch.object(checker, "check_artifact_registry", return_value=checker.CheckResult("a", True)) as ar, \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)) as minter, \
              mocks["check_codebase_mapping"] as mapping, mocks["check_gke_and_state"] as gke, mocks["check_seeded_fleet_fixtures"] as fleet, \
              mocks["check_github_repo_and_app"] as app, mocks["check_gitops_default_branch"] as branch, mocks["check_gitops_declaration"] as note, mocks["check_gitops_workload_manifest"] as manifest, mocks["check_gitlab_workload_manifest"] as gitlab_manifest, mocks["check_ledger_read_credential"] as ledger, mocks["check_gemini_api_key"] as gemini, mocks["check_post_merge_sync"] as post_merge, \
-             mocks["check_warm_cache_readers"] as warm, mocks["check_forge_pieces"] as forge, mocks["check_drift_audit_ingress"] as drift_ingress, mocks["check_stockout_ingress"] as stockout_ingress, \
+             mocks["check_warm_cache_readers"] as warm, mocks["check_forge_pieces"] as forge, mocks["check_drift_audit_ingress"] as drift_ingress, \
              mock.patch.object(checker, "run_cmd", side_effect=AssertionError("a check ran a real command")):
             results = checker.run_checks("kube-agents-evals-3", checks=list(checker.POOL_STATE_CHECKS))
             drift_ingress.assert_called_once_with("kube-agents-evals-3")
@@ -8503,19 +8505,25 @@ class StockoutIngressTest(unittest.TestCase):
         # left out, a registered project gets a part of the ingress, and the
         # stockout_ingress check reports the rest on each scan.
         full_install = self.ROOT / "terraform" / "examples" / "full-install"
-        resources = re.findall(
-            r'(?m)^resource "([a-z_]+)" "([a-z_]+)" \{\n(?:[ \t]*#[^\n]*\n)*[ \t]*count[ \t]*=[ \t]*var\.enable_stockout_investigator \? 1 : 0$',
-            (full_install / "main.tf").read_text(),
+        main = (full_install / "main.tf").read_text()
+        counted = re.findall(
+            r'(?m)^resource "([a-z0-9_]+)" "([a-z0-9_]+)" \{\n(?:[ \t]*#[^\n]*\n)*[ \t]*count[ \t]*=[ \t]*var\.enable_stockout_investigator \? 1 : 0$', main
         )
-        self.assertEqual(len(resources), 9, "this test no longer reads the stockout resources of terraform/examples/full-install/main.tf")
+        named = re.findall(r'(?m)^resource "([a-z0-9_]+)" "(stockout_[a-z0-9_]+)" \{$', main)
+        self.assertTrue(counted, "this test no longer reads the stockout resources of terraform/examples/full-install/main.tf")
+        self.assertEqual(
+            sorted(counted),
+            sorted(named),
+            "a stockout resource of terraform/examples/full-install/main.tf has another count form than the others, or another name form: "
+            "this test must read it, and pool-reconcile-targets.json must list it",
+        )
         addresses = [entry["address"] for entry in json.loads((full_install / "pool-reconcile-targets.json").read_text())]
-        for kind, name in resources:
-            self.assertIn(
-                f"{kind}.{name}[0]",
-                addresses,
-                f"terraform/examples/full-install/pool-reconcile-targets.json must list {kind}.{name}[0]: the pool install reconcile "
-                "applies no other part of the stockout ingress to a registered pool project",
-            )
+        self.assertEqual(
+            sorted(address for address in addresses if ".stockout_" in address),
+            sorted(f"{kind}.{name}[0]" for kind, name in counted),
+            "terraform/examples/full-install/pool-reconcile-targets.json must list each stockout resource of main.tf, and no other stockout "
+            "address: the pool install reconcile applies no other part of the stockout ingress to a registered pool project",
+        )
 
     def test_the_repair_names_a_section_the_runbook_has(self):
         docs = (self.ROOT / "docs" / "ci-pool-projects.md").read_text()
@@ -8523,6 +8531,9 @@ class StockoutIngressTest(unittest.TestCase):
         self.assertIn("- **The stockout alert ingress.**", section)
         repair = checker.REPAIR_STOCKOUT_INGRESS.format(project_id=self.PROJECT)
         self.assertIn("docs/ci-pool-projects.md, section 3, the stockout alert ingress", repair)
+        self.assertIn("hack/pool_install_reconcile.py", repair)
+        self.assertIn("docs/ci-pool-projects.md, section 6.4", repair)
+        self.assertIn("\n### 6.4 The pool install reconcile\n", docs)
         for line in checker.STOCKOUT_INGRESS_TFVARS_LINES:
             self.assertIn(f"`{line}`", section)
 

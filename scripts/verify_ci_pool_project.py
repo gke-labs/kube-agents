@@ -1097,8 +1097,8 @@ DRIFT_INGRESS_NIGHTLY_RED_FINDINGS = frozenset(
 # How much of a refusal's text a detail line carries.
 DRIFT_INGRESS_ERR_EXCERPT = 200
 
-# The stockout alert ingress the composition makes when
-# scripts/provision_ci_pool_project.sh sets enable_stockout_investigator: the
+# The stockout alert ingress the composition makes when the pool's install
+# inputs (scripts/pool_install_inputs.py) set enable_stockout_investigator: the
 # topic, the pull subscription on it that the Pub/Sub platform adapter of an
 # eval install reads, and the Log Router sink that exports to the topic, under
 # the composition's defaults (terraform/examples/full-install/variables.tf
@@ -1142,7 +1142,8 @@ STOCKOUT_INGRESS_AUTOSCALER_LOG = "cluster-autoscaler-visibility"
 # them.
 STOCKOUT_INGRESS_TFVARS_LINES = ("enable_stockout_investigator = true", "stockout_pubsub_sink_test_log_only = true")
 REPAIR_STOCKOUT_INGRESS = (
-    "re-apply terraform/examples/full-install against {project_id} with "
+    "the next pass of hack/pool_install_reconcile.py creates a missing piece on a registered project that it does not refuse "
+    "(docs/ci-pool-projects.md, section 6.4); else re-apply terraform/examples/full-install against {project_id} with "
     + " and ".join(STOCKOUT_INGRESS_TFVARS_LINES)
     + ", carrying its current api_server_key forward (docs/ci-pool-projects.md, section 3, the stockout alert ingress)"
 )

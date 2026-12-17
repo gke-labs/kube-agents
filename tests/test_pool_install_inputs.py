@@ -3,7 +3,8 @@
 `scripts/pool_install_inputs.py` feeds both `scripts/provision_ci_pool_project.sh`
 (step 2.1's terraform.tfvars) and `hack/pool_install_reconcile.py` (its targeted
 plan). These tests pin the values to the block the provisioner carried before
-the move, run the provisioner's own lines to see the file they write, and hold
+the move plus the two stockout inputs the module got after it, run the
+provisioner's own lines to see the file they write, and hold
 the module's constants equal to the provisioner's and the verifier's.
 """
 
