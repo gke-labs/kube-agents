@@ -252,8 +252,9 @@ RUN YQ_MODULE=github.com/mikefarah/yq/v4 && \
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS helm-builder
 # go-fetch-retry runs a module fetch again on a transient Go module service
 # error (hack/go_fetch_retry.sh, #9932); verification is unchanged. yq-builder
-# goes without it: that stage takes no file but its pins
-# (tests/test_sandbox_yq_from_source.py), and reads no checksum database.
+# goes without it, because that stage takes no file but its pins
+# (tests/test_sandbox_yq_from_source.py). It reads no checksum database, but its
+# two module proxy fetches stay exposed to the same transient error.
 COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 ENV GOTOOLCHAIN=local
 ARG HELM_VERSION=3.22.2
@@ -451,8 +452,9 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
 # these. The counts are of that version and move with OPENTOFU_VERSION.
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS tool-notices
 ENV GOTOOLCHAIN=local
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
-RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
+RUN go-fetch-retry go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 COPY hack/licenses/notices.sh hack/licenses/binary_notices.sh hack/licenses/allowed-licenses-tools.txt hack/licenses/go-notice-exceptions.txt /licenses/
 ENV GO_LICENSES_BIN=/usr/local/bin/go-licenses GOPROXY=file:///mnt/modules GOSUMDB=off
 ENV HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=

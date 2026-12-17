@@ -13,7 +13,11 @@
 #
 # Only the successful attempt's stdout is printed, so a caller that captures it
 # (`MODULE_SUM="$(go-fetch-retry go mod download -json ...)"`) never reads two
-# attempts' output run together. Each attempt's stderr is printed after it ends.
+# attempts' output run together. Each attempt's stderr is printed after it ends,
+# so a long fetch logs nothing until it returns. Both streams are searched for
+# the error: `go mod download -json` reports a module's error in the JSON on
+# stdout, not on stderr. A failure that also carries the error for another
+# module is retried too, and still fails with its own status after the budget.
 #
 # Image builds install it as /usr/local/bin/go-fetch-retry. k8s-operator/Dockerfile
 # builds from k8s-operator/, so it has a copy at k8s-operator/hack/go_fetch_retry.sh,
@@ -45,7 +49,7 @@ while :; do
     cat "$out"
     exit 0
   fi
-  if [ "$retries" -ge "$max_retries" ] || ! grep -Eq "$TRANSIENT_PATTERN" "$err"; then
+  if [ "$retries" -ge "$max_retries" ] || ! grep -Eq "$TRANSIENT_PATTERN" "$out" "$err"; then
     cat "$out"
     exit "$status"
   fi

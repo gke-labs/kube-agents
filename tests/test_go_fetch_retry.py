@@ -80,6 +80,15 @@ class GoFetchRetryTest(unittest.TestCase):
         result, _ = self.run_script([f"{_FAIL}|{{\"Sum\": \"stale\"|{_SUMDB}", '0|{"Sum": "h1:good"}|'])
         self.assertEqual(result.stdout, '{"Sum": "h1:good"}\n')
 
+    def test_the_error_in_go_mod_download_json_on_stdout_is_retried(self):
+        # `go mod download -json` reports a module's error in its JSON on stdout,
+        # with nothing on stderr; only the second attempt's JSON may be printed.
+        failed = '{"Path": "helm.sh/helm/v3", "Error": "' + _PROXY.replace('"', "'") + '"}'
+        result, calls = self.run_script([f"{_FAIL}|{failed}|", '0|{"Sum": "h1:good"}|'])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result.stdout, '{"Sum": "h1:good"}\n')
+
     def test_three_retries_then_the_commands_status(self):
         result, calls = self.run_script([f"7||{_SUMDB}"] * 4 + ["0|never|"])
         self.assertEqual(result.returncode, 7)
@@ -146,6 +155,11 @@ def _run_lines(source):
     return lines
 
 
+# A Go command that can fetch modules: a download, a get, an install or run of a
+# module@version, or a build of a module with -C (the go-licenses builds).
+_FETCH = re.compile(r"\bgo (?:mod download|get|install \S+@|run \S+@|-C \S+ build)")
+
+
 class ImageBuildsFetchThroughTheHelperTest(unittest.TestCase):
     """The builds #9932 named: the agent sandbox, kube-proxy and the operator."""
 
@@ -159,17 +173,27 @@ class ImageBuildsFetchThroughTheHelperTest(unittest.TestCase):
         for path in (_SANDBOX, _KUBE_PROXY, _OPERATOR):
             with self.subTest(path=path.name):
                 runs = _run_lines(path if path != _SANDBOX else _without_stage(path, "yq-builder"))
-                fetching = [r for r in runs if re.search(r"\bgo (?:mod download|get|install \S+@)", r)]
+                fetching = [r for r in runs if _FETCH.search(r)]
                 self.assertTrue(fetching, f"{path} has no module fetch to check")
                 for run in fetching:
-                    bare = [m.group(0) for m in re.finditer(r"(\S+ )?\bgo (?:mod download|get|install \S+@)", run)
+                    bare = [m.group(0) for m in re.finditer(r"(\S+ )?" + _FETCH.pattern, run)
                             if not (m.group(1) or "").strip().endswith("go-fetch-retry")]
                     self.assertEqual(bare, [], f"a module fetch in {path.name} is not behind go-fetch-retry: {run[:160]}")
+
+    def test_the_check_sees_an_unwrapped_fetch(self):
+        # So the walk above cannot pass by matching nothing.
+        for line in ("RUN go mod download", "RUN go -C /licenses build -o /x github.com/a/b",
+                     'RUN X=1 && go get "a@v1"', "RUN GOBIN=/b go install github.com/a/b@v1"):
+            with self.subTest(line=line):
+                run = _run_lines(line + "\n")[0]
+                bare = [m.group(0) for m in re.finditer(r"(\S+ )?" + _FETCH.pattern, run)
+                        if not (m.group(1) or "").strip().endswith("go-fetch-retry")]
+                self.assertTrue(bare)
 
     def test_the_sandbox_builders_each_have_the_helper(self):
         text = _SANDBOX.read_text()
         # yq-builder is left out on purpose: it may take no file but its pins.
-        for stage in ("helm-builder", "leeway-builder", "tofu-builder"):
+        for stage in ("helm-builder", "leeway-builder", "tofu-builder", "tool-notices"):
             with self.subTest(stage=stage):
                 body = text.split(f" AS {stage}\n", 1)[1].split("\nFROM ", 1)[0]
                 self.assertIn("/usr/local/bin/go-fetch-retry", body)
