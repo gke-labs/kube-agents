@@ -19,7 +19,8 @@ The contract of an answer (`ProposalListing.read`):
 
 A refresh is one listing of one repository, paged to its end, and ends in one
 of four ways (`_refresh`): the list is stored; a failure keeps the listing a
-repository has; a repository the forge refuses as missing or not readable has
+repository has (until the listing is too old for the incident count, below);
+a repository the forge refuses as missing or not readable has
 no listing; a rate-limit refusal or a broker hold changes nothing and stops
 the pass until the call may be tried again. A walk stopped that way keeps the
 pages it has read (`_Progress`) and goes on from the next one, so a hold in
@@ -30,6 +31,30 @@ more open pull requests than the walk reads to their end, because the forge's
 adapter stopped at its page cap (`LIST_CAP_FIELD`) or the walk at its own
 (`LISTING_MAX_PAGES`). The forge answered, so it is not counted as a failed
 refresh, and it is logged once when it starts and once when it ends.
+
+Two kinds of repository have no listing and are still counted (section 7),
+at what the broker last knew of them: one the forge refuses as missing or not
+readable, and one that failed `NONE_FAILED_REFRESHES` refreshes in a row and
+was never listed since the start, or was listed longer ago than
+`KEPT_LISTING_MAX_AGE_SECONDS`: its listing ends at the failed refresh, or
+the read, that first finds it that old. Such a repository answers `none` with the rows of its last
+listing and of every proposal the broker opened in it since
+(`_Entry.last_known`), until a refresh lists it again or it leaves the
+managed list; one never listed since the start has only the rows of the
+proposals the broker opened in it. So a count over the answer can be too high, by a proposal
+merged or closed meanwhile, and not too low, with five exceptions. The rows
+are in memory, so after a restart a repository that still cannot be listed
+counts as holding none. A repository that leaves the managed list loses them,
+so one added back while it still cannot be listed counts only the proposals
+the broker opens in it from then on. A proposal the forge made whose
+create answer the broker never got is in no rows. A proposal reopened in such
+a repository is in no rows until a refresh succeeds. And a proposal opened in
+a repository no refresh has reached yet, while the managed list cannot be
+read, is not recorded.
+The broker keeps the list of them, each with its reason and the time it was
+first counted so, and logs one warning when a repository enters or leaves it.
+They are counted that way only up to a bound (`none_bound`): past it they are
+unknown, because many unreadable repositories at once look like an outage.
 """
 
 from __future__ import annotations
@@ -77,7 +102,8 @@ CODE_FIELD = forge_budget.CODE_FIELD
 # What a repository's answer says of its rows.
 STATE_LISTED = "listed"
 STATE_UNKNOWN = "unknown"
-# Why a repository is unknown.
+STATE_NONE = "none"
+# Why a repository is unknown, or answers `none` (counted at its last known rows).
 REASON_NEVER_LISTED = "never_listed"
 REASON_TOO_OLD = "too_old"
 REASON_NOT_FOUND = "not_found"
@@ -100,11 +126,42 @@ TOO_MANY_OPEN_KEPT_DETAIL = (
     "this repository has more open pull requests than the listing can read to their end "
     "(its limit is %d or fewer, depending on the forge's page size), so these rows are from the last listing before that and are not refreshed"
 )
+REASON_FAILED_REFRESHES = "failed_refreshes"
+# The closed set of reasons a repository answers `none`.
+NONE_REASONS = (REASON_NOT_FOUND, REASON_FAILED_REFRESHES)
+# The closed set of reasons a repository is answered unknown.
+UNKNOWN_REASONS = (REASON_NEVER_LISTED, REASON_READ_FAILED, REASON_TOO_OLD, REASON_NOT_FOUND, REASON_TOO_MANY_OPEN)
+
+# A repository with no listing answers `none` after this many failed
+# refreshes in a row, each in its own pass.
+NONE_FAILED_REFRESHES = 3
+# A kept listing older than this is dropped at a failed refresh that is at
+# least the NONE_FAILED_REFRESHES-th in a row, and at a read that finds it
+# that old after that many (`_end_if_too_old`), so the repository answers
+# `none`, counted at its last known rows, in place of answering `too_old` to
+# the incident count for as long as the failures last. It is the age the
+# incident count accepts
+# (`TRIAGE_PR_LISTING_MAX_AGE_S` in session_kv_server.py, which this module
+# cannot import; `tests/integration/test_seam_proposal_listing_readers.py`
+# holds the two equal). A listing that is old with fewer failed refreshes in
+# a row, because the pass is held, is kept and answers `too_old`.
+KEPT_LISTING_MAX_AGE_SECONDS = 86400.0
+# The most repositories that may answer `none`: a tenth of the managed
+# ones, at least NONE_BOUND_FLOOR for a smaller install, and never as many as
+# half. First figures of the design (section 15).
+NONE_BOUND_DIVISOR = 10
+NONE_BOUND_FLOOR = 3
+NONE_BOUND_HALF = 2
 
 # The fields of an answer (`ProposalListing.read`) and of one of its rows.
 INTERVAL_FIELD = "interval"
 REPOSITORIES_FIELD = "repositories"
 REPOSITORY_FIELD = "repository"
+# The repository's own name on its forge, casefolded: what the forge's `parse`
+# makes of the key, and what a row of the repository's own carries as
+# `sourceRepo`. A key is the registration as it was written, and may be longer
+# (a clone URL's or a page URL's path).
+PATH_FIELD = "path"
 STATE_FIELD = "state"
 REASON_FIELD = "reason"
 READ_AT_FIELD = "readAt"
@@ -114,6 +171,14 @@ PROPOSALS_FIELD = "proposals"
 FAILURES_FIELD = "failures"
 DETAIL_FIELD = "detail"
 LIMIT_FIELD = "limit"
+SINCE_FIELD = "since"
+COUNTED_NONE_FIELD = "countedNone"
+NONE_BOUND_FIELD = "noneBound"
+NONE_BOUND_EXCEEDED_FIELD = "noneBoundExceeded"
+# Why a repository left the list of those counted at their last known rows, as the log says it.
+NONE_LEFT_LISTED = "it was listed"
+NONE_LEFT_TOO_MANY = "it has more open pull requests than the listing can read"
+NONE_LEFT_UNMANAGED = "it left the managed list"
 ROW_FIELDS = ("number", "source", "sourceRepo", "labels", "updated")
 NUMBER_FIELD = "number"
 AUTHOR_FIELD = "author"
@@ -158,13 +223,18 @@ class _TooManyOpen(_Unreadable):
 class _Entry:
     """What the broker keeps for one managed repository."""
 
-    # None until the repository is listed, and again when the forge refuses it.
+    # None until the repository is listed, and again when the forge refuses it
+    # or its listing is dropped as too old.
     rows: tuple[dict[str, Any], ...] | None = None
+    # While the repository has no listing: the rows of the last listing it
+    # had since the broker started, and of every proposal the broker opened in
+    # it since. What a repository that answers `none` is counted at.
+    last_known: tuple[dict[str, Any], ...] = ()
     # When the rows were read: epoch seconds for the answer, and the broker's
     # monotonic clock for their age.
     read_at: float = 0.0
     read_tick: float = 0.0
-    # Failed refreshes in a row while the repository has no listing.
+    # Failed refreshes in a row, with or without a listing.
     failures: int = 0
     # The forge's last answer refused the repository as missing or not readable.
     refused: bool = False
@@ -217,6 +287,11 @@ def _row(proposal: dict[str, Any]) -> dict[str, Any]:
     labels = row[LABELS_FIELD]
     row[LABELS_FIELD] = [label for label in labels if isinstance(label, str)] if isinstance(labels, list) else []
     return row
+
+
+def none_bound(managed: int) -> int:
+    """The most of `managed` repositories that may answer `none`."""
+    return min(max(NONE_BOUND_FLOOR, managed // NONE_BOUND_DIVISOR), max(0, managed - 1) // NONE_BOUND_HALF)
 
 
 def _valid_number(value: Any) -> bool:
@@ -275,6 +350,17 @@ class ProposalListing:
         self._monotonic = monotonic
         self._lock = threading.Lock()
         self._entries: dict[str, _Entry] = {}
+        # The repositories that answer `none`: (reason, when first
+        # counted so, in epoch seconds). Built again after a start.
+        self._none: dict[str, tuple[str, float]] = {}
+        # How many repositories the last pass found managed, and whether the
+        # list above was past `none_bound` of them when last looked at: the
+        # log says so once each time that changes.
+        self._managed_count = 0
+        self._none_exceeded = False
+        # How many times `read` answered a repository unknown, by reason,
+        # since the start.
+        self._unknown_answers = dict.fromkeys(UNKNOWN_REASONS, 0)
         # The pass in progress: the repositories still to refresh, in order.
         # The head is the saved position: a held pass goes on from it.
         self._pending: deque[str] | None = None
@@ -416,6 +502,58 @@ class ProposalListing:
         with self._lock:
             for key in [key for key in self._entries if key not in keep]:
                 del self._entries[key]
+                if self._none.pop(key, None) is not None:
+                    self._log_left_none(key, NONE_LEFT_UNMANAGED)
+            self._managed_count = len(managed)
+            self._note_bound()
+
+    def _log_left_none(self, key: str, why: str) -> None:
+        """One warning for a repository that left the none-list; under the lock, before `_note_bound`.
+
+        Past the bound it answered unknown, so the line does not say it
+        counted.
+        """
+        if self._none_exceeded:
+            LOGGER.warning("proposal listing: %s no longer answers unknown for having no listing: %s", key, why)
+        else:
+            LOGGER.warning("proposal listing: %s is no longer counted at its last known open proposals: %s", key, why)
+
+    def _none_and_bound(self, managed: list[str] | None) -> tuple[int, int]:
+        """How many repositories answer `none`, and the most that may; under the lock.
+
+        `managed` is the managed list a read answers from: the repositories
+        still on it are counted, against that list's bound, as the read's own
+        answer counts them. The refresh passes None: every repository on the
+        none-list, against the bound of the list its pass last read (`_evict`).
+        """
+        if managed is None:
+            return len(self._none), none_bound(self._managed_count)
+        return sum(1 for key in managed if key in self._none), none_bound(len(managed))
+
+    def _note_bound(self, managed: list[str] | None = None) -> None:
+        """Log once when the repositories that answer `none` go past the bound, and once when they come back; under the lock.
+
+        `managed` as in `_none_and_bound`.
+        """
+        count, bound = self._none_and_bound(managed)
+        exceeded = count > bound
+        if exceeded == self._none_exceeded:
+            return
+        self._none_exceeded = exceeded
+        if exceeded:
+            LOGGER.warning(
+                "proposal listing: %d repositories have no listing, more than the %d that may be counted at their "
+                "last known open proposals: each answers unknown",
+                count,
+                bound,
+            )
+        else:
+            LOGGER.warning(
+                "proposal listing: %d repositories have no listing, within the %d that may be counted at their "
+                "last known open proposals: each is counted that way again",
+                count,
+                bound,
+            )
 
     def _drop_progress(self) -> None:
         """Forget the held walk, and the proposals kept beside it."""
@@ -532,6 +670,7 @@ class ProposalListing:
             rows = [*rows, *(row for row in entry.opened or () if row[NUMBER_FIELD] not in listed)]
             entry.opened = None
             entry.rows = tuple(rows)
+            entry.last_known = ()
             entry.read_at, entry.read_tick = progress.started_at, progress.started_tick
             entry.failures = 0
             entry.refused = False
@@ -539,32 +678,48 @@ class ProposalListing:
             entry.login = login
             entry.scope = scope
             was_too_many, entry.too_many = entry.too_many, 0
+            self._note_none(key, entry)
         if was_too_many:
             self._log_readable_again(key)
 
     def _refused(self, key: str, entry: _Entry) -> None:
-        """The forge refused the repository as missing or not readable: not a failure, and no listing."""
+        """The forge refused the repository as missing or not readable: not a failure, and no listing.
+
+        The rows of the listing it had stay as its last known ones.
+        """
         with self._lock:
             entry.opened = None
-            entry.rows = None
+            self._end_listing(entry)
             entry.failures = 0
             entry.refused = True
             entry.attempted = True
             was_too_many, entry.too_many = entry.too_many, 0
+            self._note_none(key, entry)
         if was_too_many:
             self._log_readable_again(key)
 
     def _failed(self, key: str, entry: _Entry, exc: Exception) -> None:
-        """No usable answer: a listing is kept; a repository with none has one more failure."""
+        """No usable answer: one more failure in a row.
+
+        A listing is kept, until it is older than
+        `KEPT_LISTING_MAX_AGE_SECONDS` and this is at least the
+        `NONE_FAILED_REFRESHES`-th failure in a row: then the listing ends,
+        its rows stay as the last known ones, and the repository joins the
+        ones counted at what the broker last knew. A read that finds it that
+        old before the next failure ends it the same way (`read`).
+        """
         if isinstance(exc, _TooManyOpen):
             self._too_many(key, entry, exc.limit)
             return
         with self._lock:
             entry.attempted = True
-            if entry.rows is None:
-                entry.failures += 1
-                entry.refused = False
+            entry.failures += 1
             failures = entry.failures
+            if entry.rows is None:
+                entry.refused = False
+            else:
+                self._end_if_too_old(key, entry, self._monotonic())
+            self._note_none(key, entry)
         if isinstance(exc, _StillNameless):
             # Said once this pass, for the first repository on the credential.
             return
@@ -587,6 +742,7 @@ class ProposalListing:
             entry.refused = False
             entry.failures = 0
             was_too_many, entry.too_many = entry.too_many, limit
+            self._note_none(key, entry)
         if not was_too_many:
             LOGGER.warning(
                 "proposal listing: %s has more open pull requests than the listing can read to their end "
@@ -597,9 +753,83 @@ class ProposalListing:
                 REASON_TOO_MANY_OPEN,
             )
 
+    def _end_if_too_old(self, key: str, entry: _Entry, tick: float) -> bool:
+        """End a listing kept through `NONE_FAILED_REFRESHES` failures in a row or more once it is older than the count accepts.
+
+        Under the lock, and before the line `_note_none` writes for the list
+        the repository joins. Whether the listing ended.
+        """
+        if entry.rows is None or entry.failures < NONE_FAILED_REFRESHES or entry.too_many:
+            return False
+        age = tick - entry.read_tick
+        if not age > KEPT_LISTING_MAX_AGE_SECONDS:
+            return False
+        self._end_listing(entry)
+        LOGGER.warning(
+            "proposal listing: %s kept listing was read %.0f seconds ago, longer than the %.0f the "
+            "incident count accepts, and its last %d refreshes failed: the listing ends and its rows "
+            "stay as the last known ones",
+            key,
+            age,
+            KEPT_LISTING_MAX_AGE_SECONDS,
+            entry.failures,
+        )
+        return True
+
+    @staticmethod
+    def _end_listing(entry: _Entry) -> None:
+        """The repository has no listing from here; the rows it had are its last known ones. Under the lock."""
+        if entry.rows is not None:
+            entry.last_known = entry.rows
+        entry.rows = None
+
     @staticmethod
     def _log_readable_again(key: str) -> None:
         LOGGER.warning("proposal listing: %s no longer has more open pull requests than the listing can read", key)
+
+    def _note_none(self, key: str, entry: _Entry, managed: list[str] | None = None) -> None:
+        """Keep the list of repositories that answer `none` in step with `entry`; under the lock.
+
+        One warning when a repository enters the list and one when it leaves;
+        one more when the list goes past its bound or comes back within it.
+        A repository whose reason changes stays on it from its first time, and
+        so does one that still has no listing after a refresh that failed: it
+        leaves when it is listed, or has too many open pull requests to read.
+        A read that ends a listing passes the `managed` list it answers from,
+        so its lines agree with its answer (`_none_and_bound`).
+        """
+        if entry.refused:
+            reason = REASON_NOT_FOUND
+        elif entry.rows is None and entry.failures >= NONE_FAILED_REFRESHES and not entry.too_many:
+            # A repository with too many open pull requests to read holds
+            # some the broker cannot name: it never answers `none`.
+            reason = REASON_FAILED_REFRESHES
+        else:
+            reason = ""
+        known = self._none.get(key)
+        if not reason:
+            if known is None or (entry.rows is None and not entry.too_many):
+                return
+            del self._none[key]
+            self._log_left_none(key, NONE_LEFT_TOO_MANY if entry.too_many else NONE_LEFT_LISTED)
+            self._note_bound()
+            return
+        if known is None:
+            self._none[key] = (reason, self._clock())
+            count, bound = self._none_and_bound(managed)
+            if count > bound:
+                # Past the bound it answers unknown: the log must not say it is counted.
+                LOGGER.warning("proposal listing: %s has no listing and answers unknown reason=%s", key, reason)
+            else:
+                LOGGER.warning(
+                    "proposal listing: %s is now counted at its last known open proposals (%d) reason=%s",
+                    key,
+                    len(entry.last_known),
+                    reason,
+                )
+            self._note_bound(managed)
+        elif known[0] != reason:
+            self._none[key] = (reason, known[1])
 
     def _job(self, first: bool, forge: Any, path: str) -> str:
         """The job a refresh is counted under.
@@ -726,21 +956,51 @@ class ProposalListing:
 
         To a repository that has a listing, and to one whose refresh is in
         flight, so the list that refresh stores holds it too. A repository
-        with neither is read whole by its next refresh. The listing's read
-        time does not move.
+        with no listing keeps it among its last known rows, which it is
+        counted at while it answers `none`; its next refresh that succeeds
+        reads it whole. A managed repository no refresh has reached yet (the
+        pass after a start has not come to it, or it joined the managed list
+        since the last pass) keeps it the same way. The listing's read time
+        does not move.
         """
         if not isinstance(proposal, dict) or not _valid_number(proposal.get(NUMBER_FIELD)):
             return
         scope = self.scope(forge, path)
         row = _row(proposal)
         with self._lock:
+            found = False
             for entry in self._entries.values():
                 if entry.scope != scope:
                     continue
-                if entry.opened is not None:
-                    entry.opened.append(dict(row))
-                if entry.rows is not None and all(kept[NUMBER_FIELD] != row[NUMBER_FIELD] for kept in entry.rows):
-                    entry.rows = (*entry.rows, row)
+                found = True
+                self._add_opened(entry, row)
+        if found:
+            return
+        try:
+            managed = sorted(self._managed())
+        except Exception:  # noqa: BLE001 -- with no managed list the row is not kept; the next refresh that succeeds lists the proposal
+            return
+        with self._lock:
+            for key in managed:
+                entry = self._entries.get(key)
+                # An entry whose scope is set is this repository's when a
+                # refresh reached it between the two locked sections.
+                if self._scope_of(key, entry or _Entry()) != scope:
+                    continue
+                entry = self._entries.setdefault(key, _Entry())
+                entry.scope = scope
+                self._add_opened(entry, row)
+
+    @staticmethod
+    def _add_opened(entry: _Entry, row: dict[str, Any]) -> None:
+        """Put one opened proposal's row with what `entry` holds; under the lock."""
+        if entry.opened is not None:
+            entry.opened.append(dict(row))
+        if entry.rows is None:
+            if all(kept[NUMBER_FIELD] != row[NUMBER_FIELD] for kept in entry.last_known):
+                entry.last_known = (*entry.last_known, dict(row))
+        elif all(kept[NUMBER_FIELD] != row[NUMBER_FIELD] for kept in entry.rows):
+            entry.rows = (*entry.rows, row)
 
     # ---- the read interface --------------------------------------------
 
@@ -755,20 +1015,39 @@ class ProposalListing:
         `max_age` is the oldest listing, in seconds, the caller accepts; None
         accepts any age. `scope` (`(forge host, casefolded path)`) answers one
         repository. An unreadable managed list is refused, never answered as
-        an empty one. A repository answers:
+        an empty one. Every repository a forge serves answers with its `path`,
+        the forge's own name for it, casefolded. A repository answers:
 
         - `state: "listed"` with `readAt`, `age`, `login` and `proposals`; a
+          listing kept through failed refreshes also carries `failures`,
+          how many in a row; a
           listing kept from before the repository grew past what a refresh
           reads also carries `reason: "too_many_open"`, `limit` and `detail`,
           since no refresh replaces its rows;
+        - `state: "none"` with a `reason`, `since` and `proposals`: it has no
+          listing (`NONE_REASONS`) and is counted at these rows, the last the
+          broker knew: its last listing's and those of the proposals the
+          broker opened in it since, whatever their age; a
+          repository never listed since the start has only the latter;
         - `state: "unknown"` with a `reason` and no rows: not listed yet
           since the broker started (`never_listed`), with no listing because
           the refreshes tried so far failed (`read_failed`, with `failures`),
-          listed longer ago than `max_age`, refused by the forge as missing
-          or not readable, or holding more open pull requests than a refresh
-          reads to their end (`too_many_open`, with the `limit` the refresh
-          reads). `never_listed`, `read_failed` and `too_many_open` carry a
-          `detail` sentence.
+          listed longer ago than `max_age`, or holding more open pull
+          requests than a refresh reads to their end (`too_many_open`, with
+          the `limit` the refresh reads; it never answers `none`).
+          `never_listed`, `read_failed` and `too_many_open` carry a `detail`
+          sentence.
+
+        `countedNone` is the list of repositories answered `none`,
+        each with its reason and the time it was first counted so, and
+        `noneBound` the most that may be (`none_bound`). Past the bound
+        `noneBoundExceeded` is true and those repositories answer `unknown`.
+
+        A listing kept through `NONE_FAILED_REFRESHES` failed refreshes in a
+        row or more that this read finds older than
+        `KEPT_LISTING_MAX_AGE_SECONDS` ends here, as it would at the next
+        failed refresh, whatever `max_age` and `scope` are: the repository
+        answers `none` from this read on, and never `too_old` in between.
         """
         try:
             managed = sorted(self._managed())
@@ -780,13 +1059,33 @@ class ProposalListing:
             ) from exc
         tick = self._monotonic()
         answers = []
+        bound = none_bound(len(managed))
         with self._lock:
+            for key in managed:
+                entry = self._entries.get(key)
+                if entry is not None and self._end_if_too_old(key, entry, tick):
+                    self._note_none(key, entry, managed)
+            counted = [
+                {REPOSITORY_FIELD: key, REASON_FIELD: self._none[key][0], SINCE_FIELD: _stamp(self._none[key][1])}
+                for key in managed
+                if key in self._none
+            ]
+            exceeded = len(counted) > bound
             for key in managed:
                 entry = self._entries.get(key) or _Entry()
                 if scope is not None and self._scope_of(key, entry) != scope:
                     continue
-                answers.append(self._answer(key, entry, tick, max_age))
-        return {INTERVAL_FIELD: self._interval, REPOSITORIES_FIELD: answers}
+                answer = self._answer(key, entry, tick, max_age, None if exceeded else self._none.get(key))
+                if answer[STATE_FIELD] == STATE_UNKNOWN:
+                    self._unknown_answers[answer[REASON_FIELD]] += 1
+                answers.append(answer)
+        return {
+            INTERVAL_FIELD: self._interval,
+            REPOSITORIES_FIELD: answers,
+            COUNTED_NONE_FIELD: counted,
+            NONE_BOUND_FIELD: bound,
+            NONE_BOUND_EXCEEDED_FIELD: exceeded,
+        }
 
     def _scope_of(self, key: str, entry: _Entry) -> tuple[str, str] | None:
         if entry.scope is not None:
@@ -797,11 +1096,22 @@ class ProposalListing:
             return None
         return self.scope(forge, path)
 
-    def _answer(self, key: str, entry: _Entry, tick: float, max_age: float | None) -> dict[str, Any]:
+    def _answer(
+        self, key: str, entry: _Entry, tick: float, max_age: float | None, none: tuple[str, float] | None
+    ) -> dict[str, Any]:
         answer: dict[str, Any] = {REPOSITORY_FIELD: key}
+        scope = self._scope_of(key, entry)
+        if scope is not None:
+            answer[PATH_FIELD] = scope[1]
         if entry.rows is None and entry.too_many:
             answer[STATE_FIELD] = STATE_UNKNOWN
             self._answer_too_many(answer, entry)
+            return answer
+        if entry.rows is None and none is not None:
+            answer[STATE_FIELD] = STATE_NONE
+            answer[REASON_FIELD] = none[0]
+            answer[SINCE_FIELD] = _stamp(none[1])
+            answer[PROPOSALS_FIELD] = [dict(row) for row in entry.last_known]
             return answer
         if entry.rows is None:
             answer[STATE_FIELD] = STATE_UNKNOWN
@@ -828,6 +1138,10 @@ class ProposalListing:
         answer[STATE_FIELD] = STATE_LISTED
         answer[LOGIN_FIELD] = entry.login
         answer[PROPOSALS_FIELD] = [dict(row) for row in entry.rows]
+        if entry.failures:
+            # Kept through that many failed refreshes: its age says nothing
+            # about how current the rest of the answer is.
+            answer[FAILURES_FIELD] = entry.failures
         if entry.too_many:
             # The rows are kept from before and no refresh replaces them.
             self._answer_too_many(answer, entry, TOO_MANY_OPEN_KEPT_DETAIL)
@@ -847,6 +1161,17 @@ class ProposalListing:
         with self._lock:
             ticks = [entry.read_tick for entry in self._entries.values() if entry.rows is not None]
         return max(0.0, tick - min(ticks)) if ticks else None
+
+    def counted_none(self) -> dict[str, int]:
+        """How many repositories have no listing and are on the `none` list, by reason (`NONE_REASONS`), whatever the bound."""
+        with self._lock:
+            reasons = [reason for reason, _ in self._none.values()]
+        return {reason: reasons.count(reason) for reason in NONE_REASONS}
+
+    def unknown_answers(self) -> dict[str, int]:
+        """How many times `read` answered a repository unknown, by reason (`UNKNOWN_REASONS`), since the start."""
+        with self._lock:
+            return dict(self._unknown_answers)
 
     def lag(self) -> float:
         """How far the refresh is behind its timer, in seconds.

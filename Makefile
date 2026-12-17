@@ -557,19 +557,20 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # when a person starts it, and opens an issue that names the file's artifact on `refresh=true`.
 # PYTHON_TEST_CI_JOBS is what PYTHON_TEST_JOBS comes to in a shard job:
 # python-tests.yml does not set it, so it is `nproc` on the job's runner, which
-# has four cores. The value here is for a person's machine;
-# python-test-durations-refresh.yml overrides it with the `nproc` of its own
-# runner, and hands that number to its issue job. Two tests hold the
-# rest: tests/test_open_python_test_durations_issue.py that runner to the shard
-# job's, and tests/test_python_test_durations_refresh.py this default to that
-# runner's cores and python-tests.yml to not setting the variable. The
+# is eight on the self-hosted pool (four on the GitHub-hosted runner a fork
+# gives them). The value here is for a person's machine;
+# python-test-durations-refresh.yml, whose job runs on a GitHub-hosted runner,
+# names the same number itself and hands it to its issue job. Two tests hold
+# the rest: tests/test_open_python_test_durations_issue.py that number to this
+# default, and tests/test_python_test_durations_refresh.py this default to
+# the shard job's cores and python-tests.yml to not setting the variable. The
 # prediction is of the sweep alone, and close only in-sample: with four workers it was within 3 s under and 29 s over each
 # shard job's sweep when the job was predicted from its own log's times; from
 # the recorded medians of several runs a job can sit tens of seconds off, and
 # the job's step also joins and reports the coverage, which the prediction
 # does not count (`shard_wall_seconds` in the script has the figures).
 PYTHON_TEST_CI_SHARDS ?= 5
-PYTHON_TEST_CI_JOBS ?= 4
+PYTHON_TEST_CI_JOBS ?= 8
 PYTHON_TEST_DURATIONS_RUNS ?= 5
 PYTHON_TEST_DURATIONS_REF ?= HEAD
 PYTHON_TEST_DURATIONS_REFRESH_SCRIPT := $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_durations_refresh.py
@@ -599,7 +600,7 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 GOSEC_PIN_MODULE := k8s-operator
 GOSEC_BIN := $(CURDIR)/$(GOSEC_PIN_MODULE)/bin/gosec
 GOSEC_OPERATOR_EXCLUDE := G703,G706
-GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy hack/chart-release-size k8s-api-proxy kube-proxy
+GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy hack/chart-release-size k8s-api-proxy kube-proxy mocks/fleet
 
 gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the scan CI runs on each.
 	@echo "==> build gosec"; cd "$(GOSEC_PIN_MODULE)" && go build -o "$(GOSEC_BIN)" github.com/securego/gosec/v2/cmd/gosec
@@ -634,6 +635,8 @@ verify: ## Run everything a PR must pass offline: go build, go vet, go test, pyt
 	@echo "==> go test (ghes-proxy)"; cd hack/ghes-proxy && go test ./...
 	@echo "==> go vet (chart-release-size)";  cd hack/chart-release-size && go vet ./...
 	@echo "==> go test (chart-release-size)"; cd hack/chart-release-size && go test ./...
+	@echo "==> go vet (mock-fleet)";  cd mocks/fleet && go vet ./...
+	@echo "==> go test (mock-fleet)"; cd mocks/fleet && go test ./...
 	@echo "==> python (k8s-operator)"; $(MAKE) --no-print-directory -C k8s-operator test-python
 	@echo "==> python (everything else)"; $(MAKE) --no-print-directory test-python
 	@echo "==> conformance"; $(MAKE) --no-print-directory conformance
@@ -709,9 +712,8 @@ test-python: ## Run every Python unit-test file in PYTHON_TEST_FILES, the operat
 # which is what lets one run serve as both the verdict and the meter. CI's
 # shard jobs set it, and the required job sets it again on coverage-merge over
 # the shards' joined lists, so the verdict and the number come from one execution
-# rather than a measured run beside an unmeasured one on the same interpreter;
-# the one other run of the sweep in CI is on the agent image's Python, which is
-# a different question, not a second meter. The default stays 0 because
+# rather than a measured run beside an unmeasured one on the same interpreter.
+# The default stays 0 because
 # a local run against a tree with known-red files should still print a
 # total. The failing list travels through a file because each recipe line is its
 # own shell: the sweep leaves `$$failed` set in the shell that called it, and
@@ -1100,7 +1102,7 @@ docs-check-pr-template: ## Fail when a section of .github/PULL_REQUEST_TEMPLATE.
 chart-sync: ## Sync the chart's CRD, RBAC-rule and admission-policy copies from k8s-operator/config, write config/profiles/role.yaml (the Role document's copy for the profile namespace), and regenerate files/footprint.yaml from the operator goldens (today and next mode); the webhook template is hand-maintained and only checked.
 	@./hack/sync-chart-manifests.sh
 
-chart-check: ## Verify the chart's CRD/RBAC/admission-policy copies and config/profiles/role.yaml match k8s-operator/config, its hand-written webhook template matches config/webhook, files/footprint.yaml matches the operator goldens, and rendered manifests contain no duplicate YAML keys (CI runs this; needs helm and PyYAML).
+chart-check: ## Verify the chart's CRD/RBAC/admission-policy copies and config/profiles/role.yaml match k8s-operator/config, its hand-written webhook template matches config/webhook, files/footprint.yaml matches the operator goldens, rendered manifests contain no duplicate YAML keys, and the default render matches tests/testdata/chart_default_render_digests.txt (CI runs this; needs helm and PyYAML).
 	@./hack/sync-chart-manifests.sh --check
 	@python3 -m unittest discover -s tests -p 'test_chart_no_duplicate_keys.py' -v
 

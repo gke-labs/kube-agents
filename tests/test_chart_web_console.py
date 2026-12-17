@@ -281,10 +281,14 @@ class WebConsoleChartTest(unittest.TestCase):
         self.assertIn("{{- $gateway := .Values.webConsole.gateway }}", self.template)
         self.assertFalse((CHART_DIR / "values-poc.yaml").exists(), "values-poc.yaml bypasses install.sh")
 
-    def test_environment_role_grants_only_platformagent_and_replicaset_access(self) -> None:
+    def test_environment_role_grants_only_platformagent_agentprofile_and_replicaset_access(self) -> None:
         role = yaml.safe_load(_plain_yaml(self.docs["Role"]))
         resources = [tuple(r.get("resources", ())) for r in role["rules"]]
-        self.assertEqual(resources, [("platformagents",), ("replicasets",)])
+        self.assertEqual(resources, [("platformagents",), ("agentprofiles",), ("replicasets",)])
+        ap_rule = next(r for r in role["rules"] if r.get("resources") == ["agentprofiles"])
+        self.assertEqual(ap_rule.get("apiGroups"), ["kubeagents.x-k8s.io"])
+        self.assertEqual(ap_rule.get("verbs"), ["get", "list"])
+        self.assertNotIn("resourceNames", ap_rule)
         cluster_role = yaml.safe_load(_plain_yaml(self.docs["ClusterRole"]))
         for rule in cluster_role["rules"] + role["rules"]:
             if "pods" in rule.get("resources", ()):
@@ -476,7 +480,11 @@ class WebConsoleRenderTest(unittest.TestCase):
         self.assertNotIn("kube-agents-upgrader", sa_names)
         role = next(d for d in docs if d["kind"] == "Role" and d["metadata"]["name"] == "t-web-console-environment")
         resources = [tuple(r.get("resources", ())) for r in role["rules"]]
-        self.assertEqual(resources, [("platformagents",), ("replicasets",)])
+        self.assertEqual(resources, [("platformagents",), ("agentprofiles",), ("replicasets",)])
+        ap_rule = next(r for r in role["rules"] if r.get("resources") == ["agentprofiles"])
+        self.assertEqual(ap_rule.get("apiGroups"), ["kubeagents.x-k8s.io"])
+        self.assertEqual(ap_rule.get("verbs"), ["get", "list"])
+        self.assertNotIn("resourceNames", ap_rule)
         cluster_role = next(d for d in docs if d["kind"] == "ClusterRole" and d["metadata"]["name"] == "t-web-console-environment")
         for r in cluster_role["rules"] + role["rules"]:
             if "pods" in (r.get("resources") or []):

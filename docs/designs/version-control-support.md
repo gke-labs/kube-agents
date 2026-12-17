@@ -678,7 +678,7 @@ the role to the MCP pod's own ServiceAccount.
 And it admits the `profile` role, an AgentProfile worker's pod, for every verb
 only with a verified task credential. `ROLE_VCS_VERBS` gives it the reads
 (`clone`, `proposal-view`, `proposal-list`, `proposal-commits`, `branch-view`,
-`identity`, `issue-list`, `issue-view`) and three writes, `publish`,
+`identity`, `issue-list`, `issue-view`, `capabilities`) and three writes, `publish`,
 `proposal-create` and `proposal-update`, which also need the credential's
 `vcs:proposal-create` permit. Each write is held to the install's own work: a
 `platform-agent/` branch named bare, no branch carrying somebody else's open
@@ -687,7 +687,9 @@ repository, no label edit, and no branch at or below `platform-agent/schedule`. 
 qualifier of their own (plain words in `query`, no quote or backslash in a label name), and
 its `identity` with no repository answers the managed list's names (`{managedRepositories:
 [host/path, …]}`, the entries the managed check compares against, without their provider
-prefix), so a task that names no repository can find the one it may use.
+prefix), so a task that names no repository can find the one it may use. Its
+`capabilities` is held to the managed list, which no other caller's is: the dispatch
+resolves the repository and asks the list before the verb runs.
 Within that, each write reaches only what the same task
 made (#6400): a branch it published while the name was free on the remote, and a
 proposal it opened. A later task can't continue an earlier task's branch or proposal
@@ -982,33 +984,33 @@ persists after the one retry answers the forge's own code, and the token is
 spent either way. The `shell` role can call
 it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 
-| Verb                                 | Request                                                              | Response                                                                                 |
-| ------------------------------------ | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `capabilities`                       | `{repository}`                                                       | `{forge, repo, proposalNoun, verbs, acknowledge, labels, missing, baseBranch, fileUrl?}` |
-| `clone`                              | `{repository, branch?}`                                              | `{forge, repo, branch, revision, size, bundleBase64, baseBranch}`                        |
-| `snapshot`                           | `{repository, ref?, paths?, maxBytes?}`                              | `{forge, repo, role, ref, revision, size, archiveBase64, history: "none"}`               |
-| `publish`                            | `{repository, branch, target, baseRevision, bundleBase64, advance?}` | `{forge, repo, branch, revision, decisionMemoryMarkdown?}`                               |
-| `proposal-create`                    | `{repository, source, target, title, body?, draft?}`                 | `{proposal, forge, repo, claim?}`                                                        |
-| `proposal-claim`                     | `{claim, url}`                                                       | `{url, number, title, state, draft}`                                                     |
-| `proposal-practice-label`            | `{repository, number}`                                               | `{labelled, label, switch, reason, checks}`                                              |
-| `proposal-list`                      | `{repository, state?, limit?, page?, labels?, source?, target?}`     | `{proposals, count, truncated, listCap?}`                                                |
-| `issue-list`                         | `{repository, state?, limit?, labels?, excludeLabels?, query?}`      | `{issues, count, truncated}`                                                             |
-| `proposal-view` / `issue-view`       | `{repository, number, comments?, diff?, limit?}`                     | `{proposal\|issue, comments?, commentCount?, commentsTruncated?, diff?}`                 |
-| `proposal-comment` / `issue-comment` | `{repository, number, body}`                                         | `{comment}`                                                                              |
-| `issue-create`                       | `{repository, title, body?, labels?}`                                | `{issue}`                                                                                |
-| `proposal-update` / `issue-update`   | `{repository, number, title?, body?, labelsAdd?, labelsRemove?}`     | `{proposal\|issue}`                                                                      |
-| `proposal-close` / `issue-close`     | `{repository, number}` / `{repository, number, reason?}`             | `{proposal\|issue}`                                                                      |
-| `proposal-commits`                   | `{repository, number, limit?, page?}`                                | `{commits, count, truncated}`                                                            |
-| `proposal-reviews`                   | `{repository, number, limit?}`                                       | `{reviews, count, truncated}` (library callers only)                                     |
-| `proposal-closer`                    | `{repository, number}`                                               | `{actor, bot}` (library callers only)                                                    |
-| `proposal-listing`                   | `{repository?, maxAge?}`                                             | `{interval, repositories}` (library callers only)                                        |
-| `proposal-acknowledge`               | `{repository, number, comment: {id, kind}}`                          | `{acknowledged}`                                                                         |
-| `label-ensure`                       | `{repository, name, color?, description?}`                           | `{label}`                                                                                |
-| `identity`                           | `{repository, login?, bot?}`                                         | `{identity: {login, subject, canWrite}}`                                                 |
-| `branch-view`                        | `{repository, branch}`                                               | `{branch: {name, exists, revision}}`                                                     |
-| `branch-delete`                      | `{repository, branch, revision}`                                     | `{branch: {name, deleted, revision}}`                                                    |
-| `revision-contains`                  | `{repository, ancestor, revision}`                                   | `{contains}` (library callers only, like `snapshot`)                                     |
-| `batch-list`                         | `{repositories, shape, rows?, since?, label?}`                       | `{shape, repositories}` (library callers only; [the batch listing](#the-batch-listing))  |
+| Verb                                 | Request                                                                   | Response                                                                                 |
+| ------------------------------------ | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `capabilities`                       | `{repository}`                                                            | `{forge, repo, proposalNoun, verbs, acknowledge, labels, missing, baseBranch, fileUrl?}` |
+| `clone`                              | `{repository, branch?}`                                                   | `{forge, repo, branch, revision, size, bundleBase64, baseBranch}`                        |
+| `snapshot`                           | `{repository, ref?, paths?, maxBytes?}`                                   | `{forge, repo, role, ref, revision, size, archiveBase64, history: "none"}`               |
+| `publish`                            | `{repository, branch, target, baseRevision, bundleBase64, advance?}`      | `{forge, repo, branch, revision, decisionMemoryMarkdown?}`                               |
+| `proposal-create`                    | `{repository, source, target, title, body?, draft?}`                      | `{proposal, forge, repo, claim?}`                                                        |
+| `proposal-claim`                     | `{claim, url}`                                                            | `{url, number, title, state, draft}`                                                     |
+| `proposal-practice-label`            | `{repository, number}`                                                    | `{labelled, label, switch, reason, checks}`                                              |
+| `proposal-list`                      | `{repository, state?, limit?, page?, labels?, source?, target?}`          | `{proposals, count, truncated, listCap?}`                                                |
+| `issue-list`                         | `{repository, state?, limit?, labels?, excludeLabels?, query?, onePage?}` | `{issues, count, truncated}`                                                             |
+| `proposal-view` / `issue-view`       | `{repository, number, comments?, diff?, limit?}`                          | `{proposal\|issue, comments?, commentCount?, commentsTruncated?, diff?}`                 |
+| `proposal-comment` / `issue-comment` | `{repository, number, body}`                                              | `{comment}`                                                                              |
+| `issue-create`                       | `{repository, title, body?, labels?}`                                     | `{issue}`                                                                                |
+| `proposal-update` / `issue-update`   | `{repository, number, title?, body?, labelsAdd?, labelsRemove?}`          | `{proposal\|issue}`                                                                      |
+| `proposal-close` / `issue-close`     | `{repository, number}` / `{repository, number, reason?}`                  | `{proposal\|issue}`                                                                      |
+| `proposal-commits`                   | `{repository, number, limit?, page?}`                                     | `{commits, count, truncated}`                                                            |
+| `proposal-reviews`                   | `{repository, number, limit?}`                                            | `{reviews, count, truncated}` (library callers only)                                     |
+| `proposal-closer`                    | `{repository, number}`                                                    | `{actor, bot}` (library callers only)                                                    |
+| `proposal-listing`                   | `{repository?, maxAge?}`                                                  | `{interval, repositories, countedNone, noneBound, noneBoundExceeded}` (library callers)  |
+| `proposal-acknowledge`               | `{repository, number, comment: {id, kind}}`                               | `{acknowledged}`                                                                         |
+| `label-ensure`                       | `{repository, name, color?, description?}`                                | `{label}`                                                                                |
+| `identity`                           | `{repository, login?, bot?}`                                              | `{identity: {login, subject, canWrite}}`                                                 |
+| `branch-view`                        | `{repository, branch}`                                                    | `{branch: {name, exists, revision}}`                                                     |
+| `branch-delete`                      | `{repository, branch, revision}`                                          | `{branch: {name, deleted, revision}}`                                                    |
+| `revision-contains`                  | `{repository, ancestor, revision}`                                        | `{contains}` (library callers only, like `snapshot`)                                     |
+| `batch-list`                         | `{repositories, shape, rows?, since?, label?}`                            | `{shape, repositories}` (library callers only; [the batch listing](#the-batch-listing))  |
 
 `baseBranch` is the repository's configured base, or null when it has none.
 Where it is set, `proposal-create`'s `target`, and a first-round `publish`'s,
@@ -1042,10 +1044,12 @@ version-control skill's. `snapshot`, `branch-protection`, `proposal-claim`, `rev
 `providers/base.py`), which `capabilities` leaves out of `verbs`. `snapshot` is served to library callers
 (`vcs_client.snapshot`), which `inspect-repository` is. `proposal-claim` is served to the `pr_opened` plugin,
 which presents the token from a proposal record line. `revision-contains` is for the
-post-merge check, which asks whether a reconciler's applied commit contains a fix's merge commit. `proposal-reviews`, every submitted review with its state, is for the post-merge check too: a change request makes a merged fix not clean. `proposal-closer` returns who closed an unmerged proposal for the Decision Memory sweep's closer authority check. `proposal-listing` answers the install's open proposals from the listing the broker keeps and calls no forge ([Repository scale, section 6.4](repository-scale.md#64-jobs-that-ask-the-same-question-share-one-answer)): each repository with the time it was read, or `unknown` with no rows and a `reason` in five cases: no refresh has been tried on it since the broker started (`never_listed`), it has no listing because the refreshes tried so far failed (`read_failed`, with their count in `failures`), it was read longer ago than `maxAge` seconds (`too_old`), the forge refused it as missing or not readable (`not_found`), or it holds more open pull requests than a refresh reads to their end (`too_many_open`, with the `limit` a refresh reads). `never_listed`, `read_failed` and `too_many_open` carry a `detail` sentence. A repository that grew past that limit after it was listed keeps answering its last listing while `maxAge` allows, with `reason: too_many_open`, `limit` and a `detail` beside the rows, because no refresh replaces them. Without `repository` it answers every repository the broker keeps a listing for, which is the managed list less the project repositories; a `repository` that is managed and also a project repository is refused with 403 `REPOSITORY_NOT_MANAGED`, as one the install does not manage is. It refuses with 503 `PROPOSAL_LISTING_UNAVAILABLE` on a broker that keeps no listing, as on an install that has not turned the listing on (`CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING=on`, which the message names), with 503 `MANAGED_REPOSITORIES_UNAVAILABLE` while the managed list cannot be read, and with 400 for a `maxAge` that is not a number of seconds from 0 to 604800 (seven days). `proposal-practice-label` is served to fleet-audit's
+post-merge check, which asks whether a reconciler's applied commit contains a fix's merge commit. `proposal-reviews`, every submitted review with its state, is for the post-merge check too: a change request makes a merged fix not clean. `proposal-closer` returns who closed an unmerged proposal for the Decision Memory sweep's closer authority check. `proposal-listing` answers the install's open proposals from the listing the broker keeps and calls no forge ([Repository scale, section 6.4](repository-scale.md#64-jobs-that-ask-the-same-question-share-one-answer)): each repository with its `path` (the forge's own name for it, casefolded, which is what a row of its own carries as `sourceRepo`; the key may be a clone URL's or a page URL's path) and the time it was read, and with `failures` when that listing is kept through that many failed refreshes in a row; or `none`, with a `reason`, the time `since` it has been so and `proposals`, when the broker cannot list it and counts it at the rows it last knew (those of its last listing since the broker started and of each proposal the broker opened in it since; a repository never listed has only the proposals the broker opened in it), because the forge refuses it as missing or not readable (`not_found`) or because three refreshes in a row failed and it was never listed or was last listed more than a day ago, in which case the broker ends that listing and keeps its rows as the last known ones (`failed_refreshes`); or `unknown` with no rows and a `reason` in five cases: no refresh has been tried on it since the broker started (`never_listed`), it has no listing because the refreshes tried so far failed (`read_failed`, with their count in `failures`), it was read longer ago than `maxAge` seconds (`too_old`), the forge refused it as missing or not readable (`not_found`), or it holds more open pull requests than a refresh reads to their end (`too_many_open`, with the `limit` a refresh reads). `never_listed`, `read_failed` and `too_many_open` carry a `detail` sentence. The answer also carries `countedNone`, the repositories the broker cannot list with each one's `reason` and `since`, `noneBound`, the most that may count so, and `noneBoundExceeded`: while it is true each of them answers `unknown`, not `none`. A repository that grew past that limit after it was listed keeps answering its last listing while `maxAge` allows, with `reason: too_many_open`, `limit` and a `detail` beside the rows, because no refresh replaces them. Without `repository` it answers every repository the broker keeps a listing for, which is the managed list less the project repositories; a `repository` that is managed and also a project repository is refused with 403 `REPOSITORY_NOT_MANAGED`, as one the install does not manage is. It refuses with 503 `PROPOSAL_LISTING_UNAVAILABLE` on a broker that keeps no listing: an install that has turned the listing off (`CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING=off`, which the message names), or one that set nothing and whose incident count does not run, which is the default, with 503 `MANAGED_REPOSITORIES_UNAVAILABLE` while the managed list cannot be read, and with 400 for a `maxAge` that is not a number of seconds from 0 to 604800 (seven days). `proposal-practice-label` is served to fleet-audit's
 `audit_report.py` after it opens a disruption-budget fix: the broker judges the proposal from its own reads
 and adds or removes the reserved `kube-agents:would-auto-merge` or `kube-agents:auto-merge` label
-([automation rules](../site/src/content/docs/reference/automation-rules.md) says when), and every other
+([automation rules](../site/src/content/docs/reference/automation-rules.md) says when) and sets a green `kube-agents/auto-merge` status on the proposal's head to pending when it
+grants no `kube-agents:auto-merge` label (where no label is the broker's alone, only under a hold on
+every proposal: the switch, the dial, draft mode or the risk ceiling), and every other
 verb refuses those labels in a label field, or as `label-ensure`'s name, with 403 `RESERVED_LABEL` before it
 calls the forge. The rest are the union of
 what the shipped consumers do to a forge — edit and close what they opened, read
@@ -1054,7 +1058,10 @@ the credential is and whether a login may write — decided by the callers rathe
 than by any forge's API surface, as [the migration](#the-protocol-past-its-first-feature)
 requires. `issue-list`'s `query?` is free text each forge composes into
 its own search grammar (plain words only for the profile role, above), and its `excludeLabels?` is what a sweep that must skip
-its own claim marker asks with. `proposal-list` filters on the branches instead
+its own claim marker asks with. Its `onePage?`, with no `query` and no
+`excludeLabels`, asks GitHub for one request: `truncated` is then true when that
+page came back full, pull requests counted, and no further page or search is
+read. The other forges ignore it. `proposal-list` filters on the branches instead
 — `source?` and `target?` — because "is there already a proposal for this
 branch" is the question every write flow opens with. Gitea's answer also carries
 `listCap`, the most rows one listing reads, when its walk stopped at its page cap
@@ -1299,6 +1306,26 @@ refuses a write that adds the label with `DRAFT_MODE_AUTOMERGE_OFF`. A green
 at that next judgement, with or without a label beside it, so a pipeline that reads the status
 alone stops as well. The practice label is
 unaffected.
+
+The same take-back applies whenever a judgement grants no `on` signal: the dial below Auto-merge,
+a switch value other than `on`, `KUBEAGENTS_AUTOMERGE_MAX_RISK` unset or `off`, rules that no longer
+allow the change, or a proposal retargeted off the base branch. `proposal-risk-label` takes it back
+for each of these on every forge; `proposal-practice-label` does so for the last two only where
+labels are the broker's alone. For these, where the proposal carries no `kube-agents:auto-merge`
+label, the broker reads the head's status first through the provider's `commit_status_get`. A head
+that was never green then gets no `pending`, and a read that fails or is incomplete takes nothing
+back. Where labels are the broker's alone and the proposal carries the label, the refusal takes
+the label off, so the status is set to pending without the read: a failed read would leave the head
+green with no label. That holds for the refusals above, for a schedule's proposal, and for a base
+branch that could not be read. Both verbs read first where a comment can set the label.
+`proposal-practice-label` also reads first where a read answered that the broker never made the
+proposal green: it is not this credential's own, its head is in another repository, or it is a
+recipe's fix, which gets the label and no status. `proposal-risk-label` reads a recipe's fix first
+where it refuses the proposal for its base branch. When the read of who the credential is, or of
+the diff that tells a recipe's fix, fails, nothing was answered, and the status is set to pending
+without the read: a spare `pending` costs less than a green status left on a refused proposal. A
+call that names an `expected_head_sha` that is not the proposal's head takes a carried label off
+and leaves the status as it is.
 
 The chat announcement says "draft". The broker's `proposal-claim` answer carries the forge's
 `draft`, the `pr_opened` event carries it on, and the headline reads "I opened draft PR #N".
@@ -1927,7 +1954,14 @@ an empty answer: an empty login would drop the ownership checks.
 **Redirects.** Every git invocation a minted token rides on the instance sets
 `http.https://<host>/.followRedirects=false`, with or without a CA bundle, so a
 redirect never carries the token to another host. github.com keeps git's own
-redirect handling, so a repository renamed there still clones.
+redirect handling, so a repository renamed there still clones. Before the list
+of the proposals of a branch, the adapter of github.com reads the repository
+and compares the name that the forge answers for with the declared name,
+without letter case. When the two differ, each broker call that lists the
+proposals of a branch is refused with `FORGE_REDIRECTED`: `proposal-list` with
+a source branch, `branch-delete`, a `publish` to a branch that exists (before
+its push), and each `publish` of a profile task. Declare the repository by its
+new name.
 
 **A private CA.** A GitHub Enterprise Server behind a private CA names it in
 `caBundleRef`, as a self-managed GitLab does
@@ -3728,7 +3762,8 @@ case that will arrive first — are named in
 **Reads of repositories the install does not manage.** The broker refuses every
 verb but `capabilities` and `snapshot` at the route for a repository the install
 does not manage, reads included, so the managed list is a visibility control as
-well as a write one on every forge, whatever its credential strategy. A token an
+well as a write one on every forge, whatever its credential strategy. For a
+caller of the `profile` role it refuses `capabilities` there too. A token an
 administrator stored is one token for every repository it can see, so nothing
 downstream of the route would refuse on its behalf.
 
@@ -3797,7 +3832,8 @@ registered context repository inside the forge's `allowedPaths`. A forge without
 credential answers `NoCredential` and the clone proceeds as before.
 The write gate does not consult the context role, so a context repository stays refused
 by every `/v1/vcs` verb but `capabilities` and `snapshot`, and by the refresh
-route. A repository under `project_repos` is never managed, whatever else lists
+route; a `profile` caller's `capabilities` is refused for it too.
+A repository under `project_repos` is never managed, whatever else lists
 it, so the write gate refuses it too. Being never managed is about verbs alone: the
 gateway's project recall counts a project repository as visible when a
 project record cites it, because the planner, its only asker, reads it. Only the install's named planner profile

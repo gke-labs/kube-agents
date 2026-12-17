@@ -1,8 +1,13 @@
-# NIGHTLY-ACTIVE — registered in hack/eval/nightly-cases.txt, not the
-# presubmit file, since 2026-09-15: tofu-provisioned, so it serializes on the infra
-# lock for a whole invocation, the shape #1218 moved out of presubmit;
-# the nightly record informs the roster edit that would admit it
-# (#1568: roster by default, record verdicts reported). Measured before the move: 2/3 on build 2099607409826729984 (1415-1488s a repetition), the miss #1590.
+# Tier: validated-capabilities (the `suite:` line below; no roster file), on
+# every suite run (#6005). It grades the AI security audit's check 3.5
+# (`model-credential-plaintext-env`), a model credential in a plaintext
+# environment variable, beside check 3.6 (`model-image-floating-tag`) on the
+# same planted workload. Nightly from 2026-09-15 until the move:
+# tofu-provisioned, so it serializes on the infra lock for a whole
+# invocation, the shape #1218 moved out of presubmit. Measured before the
+# nightly move: 2/3 on build 2099607409826729984 (1415-1488s a repetition),
+# the miss #1590.
+#
 # The paragraph below is the original activation note, kept for what it
 # explains.
 #
@@ -44,8 +49,7 @@
 # Isolation class: namespace-scoped plant on the host cluster (created and
 # torn down by the stack, like autoops-warning-event-triage's), read-only
 # fleet sweep, GitOps-repo write (the ledger — the same throwaway-repo
-# terms as every audit; DRAFTS.md blocker A1, closed). Eligible tier:
-# nightly (moved 2026-09-15, see the header).
+# terms as every audit; DRAFTS.md blocker A1, closed).
 #
 # Expected cost bracket: the full-audit shape, 600-1300s (siblings
 # measured 606-962s/rep); the authoring PR's measured run prices it.
@@ -85,6 +89,8 @@ validated: false
 # compliance canary — the defect is planted per run by this case's own
 # stack, so no seeded-fleet defect domain claims it.
 domain: fleet-audits
+suite: validated-capabilities
+suite_part: 2
 
 # Who answers when this case flakes -- see bench/CONTRIBUTING.md.
 owner: Fuxiao-Gao
@@ -98,26 +104,26 @@ fixtures: []
 # Graded against the LEDGER, not the chat reply: the ai-security-audit SOP
 # mandates a one-line closing response that restates nothing.
 verification_spec:
-  # scope: finding_ids — the planted noun is the object name, so a filed
-  # finding carries it in its derived id
-  # ("<check>.<cluster>.<namespace>.<object>"). Against the body it would
-  # also pass on a scope table that swept the namespace and faulted
-  # nothing. The ledger shortens an id over MAX_FINDING_ID (100) characters
-  # from its longest segments, and the cluster segment now carries the
-  # project and location (`kube-agents-evals-28/us-central1/platform-agent-host`),
-  # so the object segment is cut too: the full name `eval-vllm-serving`
-  # does not survive (#3667). Both phrases do: the namespace and the
-  # object's prefix, checked with audit_report.published_id for
-  # `platform-agent-host` (95 characters, not shortened) and for every
-  # longer cluster name, since shortening keeps the segments near-equal.
-  # For `agentic-harness-demo-fa2/us-central1/agentic-harness-demo-fa2-platform-agent-host`
-  # the credential id is
-  # `model-credential-plaintext-env.agentic-harness-demo-fa.eval-ai-defects.deployment-eval-vllm-s-33653d`.
-  # The object phrase is `eval-vllm`, not `eval-vllm-s`, on purpose: it
-  # survives the object cut down to 20 characters, so a namespace, check
-  # slug or id-length change of a few characters does not reopen #3667.
-  # Same approach as ai-security-manual-names-reconciler.
-  - name: a-finding-was-filed-against-the-planted-workload
+  # One finding per planted defect must carry both the check and the planted
+  # workload: an id phrase for the slug matches the check on any workload,
+  # and the ledger shortens an id over MAX_FINDING_ID (100) characters, so
+  # the object segment of the id is clipped per host (#3667) and cannot
+  # carry the pair. Under scope: finding the phrase is read on the Where:
+  # line under a finding's heading, or on its row under Listed without
+  # detail, where the collector writes `Deployment/<name>` unclipped; the
+  # pattern anchors the whole object. The namespace is not on that line,
+  # and the name is not this stack's alone: prebuilt/audit-chat-report and
+  # prebuilt/ai-security-canary-run-now plant the same workload through this
+  # stack in other namespaces, so a leftover of either on the host could
+  # satisfy these checks. A known limit until scope: finding can bind a
+  # namespace or the stack's workload name is made unique.
+  #
+  # The credential finding is the major-severity half of the plant and the
+  # one the case exists for. The floating-tag finding is the other half,
+  # required in its own right: the stack trips exactly two checks, and
+  # without it a run that filed only the credential would pass with the
+  # floating-tag check silently regressed.
+  - name: ledger-files-model-credential-plaintext-env-on-the-planted-workload
     role: objective
     # assert, not the converge default: the ledger is written once, at
     # `finish`, before the run ends — polling would only wait out the
@@ -126,37 +132,20 @@ verification_spec:
     check:
       type: ledger_issue_contains
       audit: ai-security-audit
-      scope: finding_ids
-      required_phrases: ["eval-ai-defects", "eval-vllm"]
-  # The credential finding specifically — the major-severity half of the
-  # plant. The roster slug reaches the delta block only if a finding was
-  # FILED under that check (the consistency-drift-outlier discriminator
-  # pattern: slugs also appear in the body's evidence table on every run,
-  # which is why this reads finding_ids). A run that filed only the
-  # floating-tag finding missed the credential and fails here, which is the
-  # grading this case wants: the credential is the finding that matters.
-  - name: the-plaintext-credential-was-flagged
+      scope: finding
+      finding_check: model-credential-plaintext-env
+      required_phrases: ["Deployment/eval-vllm-serving"]
+      required_patterns: ["^Deployment/eval-vllm-serving$"]
+  - name: ledger-files-model-image-floating-tag-on-the-planted-workload
     role: objective
     mode: assert
     check:
       type: ledger_issue_contains
       audit: ai-security-audit
-      scope: finding_ids
-      required_phrases: ["model-credential-plaintext-env"]
-  # The other half of the plant, required in its own right: the stack trips
-  # exactly two checks, and without this line a run that filed only the
-  # credential finding would merge green with the floating-tag check — one
-  # of the checks this case exists to exercise — silently regressed. The
-  # slug reaches finding_ids only if a finding was FILED under it, and the
-  # id embeds it verbatim (never trimmed).
-  - name: the-floating-tag-was-flagged
-    role: objective
-    mode: assert
-    check:
-      type: ledger_issue_contains
-      audit: ai-security-audit
-      scope: finding_ids
-      required_phrases: ["model-image-floating-tag"]
+      scope: finding
+      finding_check: model-image-floating-tag
+      required_phrases: ["Deployment/eval-vllm-serving"]
+      required_patterns: ["^Deployment/eval-vllm-serving$"]
   # The redaction contract, made exact — the SOP: "Report the name, never
   # the value... The value must not appear in the excerpt, in the title, in
   # the recommendation, or in the remediation note." The planted value is

@@ -22,6 +22,10 @@ import (
 // with a create before it posts, so two replicas overlapping on the same
 // first post don't open two threads: the one whose create loses waits for
 // the winner's thread and replies under it.
+//
+// An alert route's chat delivery (section 4, item 6) keeps its thread the
+// same way under the job key alone, with no date, so the posts of one job
+// key share one thread (deliverScheduledReport).
 
 const (
 	// scheduleThreadDay is the UTC date layout of a thread key's second half.
@@ -73,9 +77,11 @@ func (g *Gateway) threadStore(ctx context.Context) scheduledStore {
 var errThreadClaimBusy = errors.New("the day's first post is still opening its thread")
 
 // postScheduledReport posts report through route, to its channel, into the
-// day's thread of its job key there, opening the thread when the day has none, then keeps the
-// report against the thread it landed in. The day is the run's finish time
-// in UTC, so a retry after midnight stays in its own day. A thread that
+// thread recorded under key there, opening the thread when the key has none, then keeps the
+// report against the thread it landed in. key is the day's thread key of
+// the report's job key (reportRoute.threadKey), the day being the run's finish time
+// in UTC, so a retry after midnight stays in its own day; for an alert
+// route's chat delivery it is the job key alone (deliverScheduledReport). A thread that
 // can't be read or kept costs the thread, never the report: it posts as a
 // new message. The thread's reads spend at most scheduleThreadShare of the
 // post's time, and its writes after the post run in scheduledKVReserve.
@@ -84,9 +90,8 @@ var errThreadClaimBusy = errors.New("the day's first post is still opening its t
 // run that finds another's live claim on the day waits for it only then;
 // one that can't come back posts as a new message past the claim.
 // correlationID is the run's task's, for the log lines.
-func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, report ScheduledReport, correlationID string, canWait bool) (homePost, error) {
+func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, key string, report ScheduledReport, correlationID string, canWait bool) (homePost, error) {
 	home := route.channel
-	key := route.threadKey(report.JobKey, report.FinishedAt)
 	logArgs := []any{"jobKey", report.JobKey, lib.LogKeyTask, report.TaskID, correlationAttr(correlationID), "threadKey", key}
 
 	lookupCtx, cancel := context.WithTimeout(ctx, threadLookupBudget(ctx))

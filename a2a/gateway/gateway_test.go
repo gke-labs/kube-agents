@@ -738,6 +738,54 @@ func waitForRecord(t *testing.T, r *rig, conv, what string, cond func(*SessionRe
 	return rec
 }
 
+// relayedCount is how many of taskID's events the relay has recorded as
+// rendered on conv's record (TaskRef.RelayedSeqs), for waitForRelayed.
+func relayedCount(t *testing.T, r *rig, conv, taskID string) int {
+	t.Helper()
+	rec, err := r.g.reg.Get(context.Background(), conv)
+	if err != nil || rec == nil {
+		t.Fatalf("read the record of %s: %v", conv, err)
+	}
+	ref, _ := rec.TaskRefFor(taskID)
+	return len(ref.RelayedSeqs)
+}
+
+// waitForRelayed waits until the relay's write of a batch holding one more
+// of taskID's events has landed, and returns that record. The relay logs
+// while it applies a batch and writes the record once after it (#9971), so
+// a check for something the batch must not write is made on this record,
+// not on the log line (#9988).
+func waitForRelayed(t *testing.T, r *rig, conv, taskID string, before int, what string) *SessionRecord {
+	t.Helper()
+	return waitForRecord(t, r, conv, what, func(rec *SessionRecord) bool {
+		ref, _ := rec.TaskRefFor(taskID)
+		return len(ref.RelayedSeqs) > before
+	})
+}
+
+// lastUserMessage is conv's record's LastUserMessage, for waitForTurnWritten.
+func lastUserMessage(t *testing.T, r *rig, conv string) time.Time {
+	t.Helper()
+	rec, err := r.g.reg.Get(context.Background(), conv)
+	if err != nil || rec == nil {
+		t.Fatalf("read the record of %s: %v", conv, err)
+	}
+	return rec.LastUserMessage
+}
+
+// waitForTurnWritten waits for the first write of an inbound turn after
+// since: every verified turn stamps LastUserMessage, and the turn saves it
+// with what it changed by then, at the latest in its final write. A heal
+// that writes earlier in the turn would also satisfy it, so a test using it
+// has no heal that writes. A check for something a turn must not write is
+// made on this record, not on the turn's log line (#9988).
+func waitForTurnWritten(t *testing.T, r *rig, conv string, since time.Time, what string) *SessionRecord {
+	t.Helper()
+	return waitForRecord(t, r, conv, what, func(rec *SessionRecord) bool {
+		return rec.LastUserMessage.After(since)
+	})
+}
+
 // inSubjectEnvelopes replays everything on a task's in subject.
 func inSubjectEnvelopes(t *testing.T, url, addressee string) []*lib.Envelope {
 	t.Helper()

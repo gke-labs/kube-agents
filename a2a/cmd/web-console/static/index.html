@@ -4024,6 +4024,9 @@
       // The server caches the GitHub release read for an hour, but checks
       // cluster patch state live. Polling every 30s keeps the purple PR badge current.
       const RELEASE_POLL_MS = 30000;
+      // Matches environmentCacheTTL on GET /api/environment so newly deployed
+      // AgentProfile resources appear in @-mentions and the Agents drawer.
+      const ENVIRONMENT_POLL_MS = 60000;
       // An open post in the right pane is re-read at this interval.
       const PANE_POLL_MS = 10000;
       // Which channel or thread this tab shows, per tab.
@@ -6316,6 +6319,7 @@
         $("side-sub").innerText =
           "Multi-agent presence, specialists and identity";
         renderRoster();
+        fetchEnvironment();
         renderFeed(false);
       }
 
@@ -6402,14 +6406,158 @@
             .replace(/^@/, "")
             .replace(/[^a-z0-9]+/g, "-")
             .replace(/^-|-$/g, "");
-        seenSpecialists.forEach((info, name) => {
-          const handle = name.startsWith("@")
-            ? name
-            : `@${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
-          const key = normAgent(name);
+        const envProfiles =
+          lastEnvironment && Array.isArray(lastEnvironment.agent_profiles)
+            ? lastEnvironment.agent_profiles
+            : [];
+        envProfiles.forEach((p) => {
+          const rawName = String((p && p.name) || "")
+            .trim()
+            .replace(/^@/, "");
+          if (!rawName) return;
+          const handle = `@${rawName
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, "-")
+            .replace(/^-|-$/g, "")}`;
+          if (handle === "@") return;
           const handleKey = normAgent(handle);
           if (
-            !list.some(
+            list.some(
+              (a) =>
+                a.handle.toLowerCase() === handle ||
+                normAgent(a.handle) === handleKey,
+            )
+          ) {
+            return;
+          }
+          const cluster = String((p && p.cluster) || "").trim();
+          const desc = String((p && p.description) || "").trim();
+          const ready = Boolean(p && p.ready);
+          const displayName = cluster ? `${rawName} (${cluster})` : rawName;
+          const role =
+            desc ||
+            (cluster
+              ? `AgentProfile specialist (${cluster})`
+              : "AgentProfile specialist");
+          const statusParts = ["AgentProfile"];
+          if (cluster) statusParts.push(`pinned to ${cluster}`);
+          statusParts.push(ready ? "card published" : "card pending");
+          statusParts.push("routed via Planning Agent");
+          list.push({
+            handle,
+            name: displayName,
+            cluster,
+            role,
+            defaultAgent: false,
+            fromProfile: true,
+            seenInKanban: false,
+            hasProfileDescription: Boolean(desc),
+            ready,
+            busy: false,
+            statusText: statusParts.join(" · "),
+            prompt: `${handle} Ask ${rawName} to investigate`,
+          });
+        });
+        const hostProj = String(
+          (lastInsights &&
+            lastInsights.cluster &&
+            lastInsights.cluster.project) ||
+            "",
+        )
+          .trim()
+          .toLowerCase();
+        const hostLoc = String(
+          (lastInsights &&
+            lastInsights.cluster &&
+            lastInsights.cluster.location) ||
+            "",
+        )
+          .trim()
+          .toLowerCase();
+        const isClusterProfile = (a) =>
+          Boolean(a.fromProfile && /^@cluster-/i.test(a.handle));
+        const shortenClusterProfileHandle = (h) => {
+          let rest = h.replace(/^@cluster-/, "");
+          if (!rest) return h;
+          if (
+            hostProj &&
+            rest.startsWith(`${hostProj}-`) &&
+            rest.length > hostProj.length + 1
+          ) {
+            rest = rest.slice(hostProj.length + 1);
+          }
+          if (hostLoc) {
+            const suffix = `-${hostLoc}`;
+            if (rest.endsWith(suffix) && rest.length > suffix.length) {
+              rest = rest.slice(0, -suffix.length);
+            }
+          } else {
+            const m = rest.match(/^(.+)-[a-z]{2,}-[a-z]+[0-9](?:-[a-z])?$/);
+            if (m && m[1]) rest = m[1];
+          }
+          return `@cluster-${rest}`;
+        };
+        seenSpecialists.forEach((info, name) => {
+          const clusterLabelMatch = String(name || "").match(
+            /^cluster\s+agent\s*(?:·\s*([^\s()]+)|\(([^()]+)\))\s*$/i,
+          );
+          const targetCluster = clusterLabelMatch
+            ? String(clusterLabelMatch[1] || clusterLabelMatch[2] || "")
+                .trim()
+                .toLowerCase()
+            : "";
+          const handle = targetCluster
+            ? `@cluster-${targetCluster.replace(/[^a-z0-9._-]+/g, "-")}`
+            : name.startsWith("@")
+              ? name
+              : `@${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+          const key = normAgent(name);
+          const handleKey = normAgent(handle);
+          let existing = null;
+          let ambiguous = false;
+          if (targetCluster) {
+            existing = list.find(
+              (a) =>
+                a.fromProfile &&
+                (a.handle.toLowerCase() === handle ||
+                  normAgent(a.handle) === handleKey),
+            );
+            if (!existing) {
+              const clusterProfiles = list.filter(isClusterProfile);
+              const byCluster = clusterProfiles.filter(
+                (a) => a.cluster && a.cluster.toLowerCase() === targetCluster,
+              );
+              if (byCluster.length === 1) {
+                existing = byCluster[0];
+              } else if (byCluster.length > 1) {
+                ambiguous = true;
+              } else {
+                const byShortened = clusterProfiles.filter((a) => {
+                  const h = a.handle.toLowerCase();
+                  if (shortenClusterProfileHandle(h) === handle) return true;
+                  return Boolean(
+                    !hostProj &&
+                      a.cluster &&
+                      targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
+                      h.endsWith(`-${targetCluster}`),
+                  );
+                });
+                if (byShortened.length === 1) {
+                  existing = byShortened[0];
+                } else if (byShortened.length > 1) {
+                  ambiguous = true;
+                }
+              }
+            }
+            if (!existing && !ambiguous) {
+              existing = list.find(
+                (a) =>
+                  a.handle.toLowerCase() === handle ||
+                  normAgent(a.handle) === handleKey,
+              );
+            }
+          } else {
+            existing = list.find(
               (a) =>
                 a.name === name ||
                 a.handle === name ||
@@ -6417,18 +6565,31 @@
                 normAgent(a.name) === key ||
                 normAgent(a.handle) === key ||
                 normAgent(a.handle) === handleKey,
-            )
-          ) {
-            list.push({
-              handle,
-              name,
-              role: `Kanban specialist (${info.count} ${info.count === 1 ? "report" : "reports"})`,
-              defaultAgent: false,
-              busy: info.lastStatus === "in_progress",
-              statusText: `Last task ${info.lastTask || "completed"} (${info.lastStatus || "done"})`,
-              prompt: `Ask ${name} for a follow-up check`,
-            });
+            );
           }
+          if (ambiguous) {
+            return;
+          }
+          if (existing) {
+            if (existing.fromProfile) {
+              existing.seenInKanban = true;
+              existing.busy = info.lastStatus === "in_progress";
+              existing.statusText = `Last task ${info.lastTask || "completed"} (${info.lastStatus || "done"})`;
+              if (!existing.hasProfileDescription) {
+                existing.role = `Kanban specialist (${info.count} ${info.count === 1 ? "report" : "reports"})`;
+              }
+            }
+            return;
+          }
+          list.push({
+            handle,
+            name,
+            role: `Kanban specialist (${info.count} ${info.count === 1 ? "report" : "reports"})`,
+            defaultAgent: false,
+            busy: info.lastStatus === "in_progress",
+            statusText: `Last task ${info.lastTask || "completed"} (${info.lastStatus || "done"})`,
+            prompt: `Ask ${name} for a follow-up check`,
+          });
         });
         return list;
       }
@@ -6445,8 +6606,8 @@
             ${
               a.untracked
                 ? ""
-                : `<span class="badge ${a.busy ? "badge-amber" : "badge-green"}" style="font-size:10.5px;padding:2px 8px;">
-              <span class="badge-dot"></span>${a.busy ? "Working" : "Ready"}
+                : `<span class="badge ${a.busy ? "badge-amber" : a.ready === false || (a.fromProfile && !a.seenInKanban) ? "badge-grey" : "badge-green"}" style="font-size:10.5px;padding:2px 8px;">
+              <span class="badge-dot"></span>${a.busy ? "Working" : a.ready === false ? "Card pending" : a.fromProfile && !a.seenInKanban ? "Card published" : "Ready"}
             </span>`
             }
           </div>
@@ -8852,15 +9013,29 @@
       };
       let feedbackKind = "bug";
 
-      // The environment read for feedback: versions, dates and counts from
-      // GET /api/environment, cached by the server. Null until the first read.
+      // The environment read for feedback, upgrade commands and AgentProfile
+      // discovery: GET /api/environment, cached by the server. Null until the
+      // first read.
       let lastEnvironment = null;
 
       async function fetchEnvironment() {
         try {
           const resp = await fetch("/api/environment");
           const data = await readBody(resp);
-          if (resp.ok) lastEnvironment = data;
+          if (resp.ok && data && typeof data === "object") {
+            if (
+              (!Array.isArray(data.agent_profiles) ||
+                (data.unavailable && data.unavailable.agent_profiles)) &&
+              lastEnvironment &&
+              Array.isArray(lastEnvironment.agent_profiles)
+            ) {
+              data.agent_profiles = lastEnvironment.agent_profiles;
+            }
+            lastEnvironment = data;
+            if (typeof pane === "object" && pane && pane.mode === "roster") {
+              renderRoster();
+            }
+          }
         } catch (e) {}
         return lastEnvironment;
       }
@@ -9729,9 +9904,10 @@
 
       // What the report says about the environment. The rule: numbers,
       // versions and dates describe the install; names identify the customer.
-      // So no cluster name, project, namespace, workload, user, URL or IP
-      // appears here. Region is kept (it says where, not who). Session IDs are
-      // random tokens the console minted and carry nothing.
+      // So no cluster name, project, namespace, workload, AgentProfile, user,
+      // URL or IP appears here (env.agent_profiles is intentionally omitted).
+      // Region is kept (it says where, not who). Session IDs are random tokens
+      // the console minted and carry nothing.
       function feedbackContextMarkdown() {
         const ins = lastInsights || {};
         const env = lastEnvironment || {};
@@ -10775,7 +10951,11 @@
                   ? "working"
                   : a.defaultAgent
                     ? "default"
-                    : "ready",
+                    : a.ready === false
+                      ? "pending"
+                      : a.fromProfile && !a.seenInKanban
+                        ? "published"
+                        : "ready",
               }));
             activeIdx = 0;
             replaceRange = { start, end: pos };
@@ -11011,7 +11191,13 @@
             out.push({
               group: "Agents",
               label: `${a.handle} — ${a.name}`,
-              sub: a.busy ? "Working" : "Message agent",
+              sub: a.busy
+                ? "Working"
+                : a.ready === false
+                  ? "Card pending · Message agent"
+                  : a.fromProfile && !a.seenInKanban
+                    ? "Card published · Message agent"
+                    : "Message agent",
               run: () => {
                 newChat();
                 $("prompt-input").value = `${a.handle} `;
@@ -11722,6 +11908,7 @@
       setInterval(fetchChatList, CHAT_LIST_POLL_MS);
       setInterval(fetchInsights, INSIGHTS_POLL_MS);
       setInterval(fetchScope, SCOPE_POLL_MS);
+      setInterval(fetchEnvironment, ENVIRONMENT_POLL_MS);
       setInterval(fetchRelease, RELEASE_POLL_MS);
       setInterval(fetchModels, 60000);
       setInterval(pollAll, MESSAGES_POLL_MS);

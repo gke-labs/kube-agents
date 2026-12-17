@@ -3267,7 +3267,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--validated-capabilities",
         action="store_true",
-        help=f"also read the newest GA release the validated-capabilities lane graded into {VALIDATED_FIELD}"
+        help=f"also read the newest release (GA or release candidate) the validated-capabilities lane graded into {VALIDATED_FIELD}"
         " (validated_capabilities.py; a full lane read only when a lane job's newest build changed)."
         " Omitted: none read, and --merge-with's field is carried forward",
     )

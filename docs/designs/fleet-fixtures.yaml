@@ -533,16 +533,47 @@ fixtures:
       Control plane held one minor behind the REGULAR channel default, and
       enrolled in REGULAR, which is what makes the lag visible to the upgrade
       SOP's master-behind check at all. Held between reconciles by a
-      NO_MINOR_UPGRADES maintenance exclusion. The pin is drawn from REGULAR's
-      own list on a create and is the running version inside the lag minor,
-      so once REGULAR moves past the running patch the version stays absent
-      from REGULAR until GKE's own patch auto-upgrade moves it; while another
-      roster or validMasterVersions still offers it (so on 2026-10-14; nothing
-      in the stack keeps it) upgrade check 3.1 branch (a) does not fire and
-      the cluster carries branch (b) at major. A held version newer than every
+      NO_MINOR_UPGRADES maintenance exclusion. On a create the pin is a
+      lag-minor patch validMasterVersions lists and REGULAR does not, not
+      newer than REGULAR's newest of that minor, else REGULAR's own newest; it
+      is the running version inside the lag minor, so once off REGULAR's
+      roster the version stays absent
+      from REGULAR until GKE's own patch auto-upgrade moves it; when no route
+      offers it any more, seeded_b_pin.py steps it to another off-REGULAR
+      patch (role version-offered-off-channel). While another roster or
+      validMasterVersions still offers it, upgrade check 3.1 branch (a) does
+      not fire and the cluster carries branch (b) at major. A held version newer than every
       REGULAR patch of its minor is drift (`not_ahead_of_channel` in
       fixtures.json): agents read it as current or ahead, not behind. See
       docs/designs/bench-fleet-catalog.md.
+
+  - role: version-offered-off-channel
+    slot: b
+    available_from_day: 0
+    objects:
+      - cluster/self
+    defect: >-
+      The version-laggard cluster's control plane on a patch its REGULAR
+      channel does not list that another route at the location still
+      offers: another channel's validVersions or validMasterVersions. The
+      precondition of upgrades-master-behind-offered-elsewhere, held as its
+      own role so that drift here excuses that case and no other in the
+      eval; like every role, drift here still fails pool verification. It
+      also asserts REGULAR enrollment, the NO_MINOR_UPGRADES exclusion scope,
+      the one-minor lag behind REGULAR's default and that the master is not
+      newer than every REGULAR patch of its minor, so that the role holds the
+      case's whole precondition. Offered by no route, branch
+      (a) critical is correct and the case fails a correct run: that is
+      drift. On REGULAR's roster the case passes without exercising the
+      route check and nothing is out of shape: the role is not ready, the
+      case grades as usual, and pool verification passes. seeded_b_pin.py
+      creates seeded-b, and bumps it into the lag minor, on a patch of that
+      minor that validMasterVersions lists and REGULAR does not, within
+      REGULAR's newest patch of that minor, when one exists; otherwise the
+      role stays not ready until REGULAR drops the patch, since the pin never
+      downgrades. It steps a master offered by no route to such a patch of
+      its minor, with no upper limit when REGULAR lists no patch of the
+      minor.
 
   - role: drift-outlier
     slot: c
