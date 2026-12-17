@@ -87,6 +87,10 @@ WAIT_SECONDS = 10
 POLL_INTERVAL_SECONDS = 0.1
 PS_TIMEOUT_SECONDS = 5
 PS_STATE_COMMAND = ("ps", "-o", "stat=", "-p")
+# How long to wait for the worker stand-in's exec to show its task mark in its
+# command line, and how often to look.
+EXEC_WAIT_SECONDS = 5
+EXEC_POLL_SECONDS = 0.01
 ZOMBIE_STATE = "Z"
 PROFILE = "platform"
 
@@ -849,6 +853,20 @@ def _wait_dead(pid: int) -> bool:
     return not _alive(pid)
 
 
+def _wait_for_exec(KA, pid: int, mark: str) -> bool:
+    """Wait until ``pid``'s command line carries ``mark``, read as the tick's identity check reads it.
+
+    Popen can return before the kernel has set the exec'd image's arguments,
+    while /proc/<pid>/cmdline is still empty or the parent's.
+    """
+    deadline = time.monotonic() + EXEC_WAIT_SECONDS
+    while mark not in (KA._cmdline(KA.PROC_ROOT, pid) or ""):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(EXEC_POLL_SECONDS)
+    return True
+
+
 def _sample(used_mib: int) -> dict:
     budget_kib = BUDGET_MIB * KIB_PER_MIB
     used_kib = used_mib * KIB_PER_MIB
@@ -1091,28 +1109,33 @@ def drive(h: Harness) -> None:
     light = h.new_card(conn, "Small question")
     # The worker stand-in carries the task mark in its command line, as
     # upstream's spawn does, so the identity check reads it as the run's worker.
-    sleeper = subprocess.Popen([
-        sys.executable, "-c", f"import time; time.sleep({SLEEP_SECONDS})",
-        f"{admission.WORKER_CMDLINE_TASK_MARK}{heavy}",
-    ])
+    mark = f"{admission.WORKER_CMDLINE_TASK_MARK}{heavy}"
+    sleeper = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({SLEEP_SECONDS})", mark])
     try:
-        h.claim(conn, heavy, sleeper.pid)
-        h.claim(conn, light, os.getpid())
-        h.use_rss({sleeper.pid: WORKER_OVER_CAP_MIB})
-        asked, res = h.tick(conn)
-        payload = h.last_block(conn, heavy)
-        expected = KA.capacity_reason(
-            f"the worker used {WORKER_OVER_CAP_MIB} MiB against the {WORKER_CAP_MIB} MiB cap"
-        )
-        check("D1. the oversized worker's card is blocked with kind capacity",
-              h.status(conn, heavy) == "blocked" and payload.get("kind") == "capacity",
-              f"status {h.status(conn, heavy)}, payload {payload!r}")
-        check("D2. the reason carries the figures and the options", payload.get("reason") == expected,
-              repr(payload.get("reason")))
-        check("D3. the id joins result.auto_blocked", heavy in res.auto_blocked, repr(res.auto_blocked))
-        check("D4. the worker process is gone", _wait_dead(sleeper.pid))
-        check("D5. a worker under the cap keeps running", h.status(conn, light) == "running",
-              h.status(conn, light))
+        # Popen can return before the child's exec, while its command line is
+        # still empty or the parent's; the identity check would then refuse it.
+        # Without /proc the identity check is bypassed above, so nothing to wait for.
+        exec_seen = not Path(admission.PROC_ROOT).is_dir() or _wait_for_exec(KA, sleeper.pid, mark)
+        check("D0. the worker stand-in's command line carries its task mark", exec_seen,
+              f"never showed {mark!r} within {EXEC_WAIT_SECONDS}s")
+        if exec_seen:
+            h.claim(conn, heavy, sleeper.pid)
+            h.claim(conn, light, os.getpid())
+            h.use_rss({sleeper.pid: WORKER_OVER_CAP_MIB})
+            asked, res = h.tick(conn)
+            payload = h.last_block(conn, heavy)
+            expected = KA.capacity_reason(
+                f"the worker used {WORKER_OVER_CAP_MIB} MiB against the {WORKER_CAP_MIB} MiB cap"
+            )
+            check("D1. the oversized worker's card is blocked with kind capacity",
+                  h.status(conn, heavy) == "blocked" and payload.get("kind") == "capacity",
+                  f"status {h.status(conn, heavy)}, payload {payload!r}")
+            check("D2. the reason carries the figures and the options", payload.get("reason") == expected,
+                  repr(payload.get("reason")))
+            check("D3. the id joins result.auto_blocked", heavy in res.auto_blocked, repr(res.auto_blocked))
+            check("D4. the worker process is gone", _wait_dead(sleeper.pid))
+            check("D5. a worker under the cap keeps running", h.status(conn, light) == "running",
+                  h.status(conn, light))
     finally:
         try:
             sleeper.kill()

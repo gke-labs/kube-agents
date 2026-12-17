@@ -13,14 +13,19 @@ itself drives the applied engine through ``dispatch_once``.
 """
 
 import ast
+import contextlib
+import importlib
+import io
 import json
 import signal
 import sqlite3
+import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import apply_kanban_admission as applier
 import kanban_admission as admission
@@ -1308,7 +1313,8 @@ class ApplierTest(unittest.TestCase):
         patched = self._read(root)
         (root / applier.DB_RELATIVE).write_text(verifier.fixture_sources()[applier.DB_RELATIVE])
         with self.assertRaises(SystemExit) as caught:
-            applier.apply(root)
+            with contextlib.redirect_stdout(io.StringIO()):
+                applier.apply(root)
         self.assertIn("half-patched", str(caught.exception))
         self.assertEqual(self._read(root)[applier.DISPATCH_RELATIVE], patched[applier.DISPATCH_RELATIVE])
         self.assertEqual(self._read(root)[applier.DB_RELATIVE], verifier.fixture_sources()[applier.DB_RELATIVE])
@@ -1334,7 +1340,8 @@ class ApplierTest(unittest.TestCase):
         body = pristine[applier.DB_RELATIVE].replace(applier.KINDS_ANCHOR, "", 1)
         root = self._tree({applier.DB_RELATIVE: body})
         with self.assertRaises(SystemExit):
-            applier.apply(root)
+            with contextlib.redirect_stdout(io.StringIO()):
+                applier.apply(root)
         self.assertEqual(self._read(root)[applier.DISPATCH_RELATIVE], pristine[applier.DISPATCH_RELATIVE])
         self.assertEqual(self._read(root)[applier.DB_RELATIVE], body)
 
@@ -1348,7 +1355,8 @@ class ApplierTest(unittest.TestCase):
         self.assertNotEqual(body, pristine[applier.DISPATCH_RELATIVE])
         root = self._tree({applier.DISPATCH_RELATIVE: body})
         with self.assertRaises(SystemExit):
-            applier.apply(root)
+            with contextlib.redirect_stdout(io.StringIO()):
+                applier.apply(root)
         self.assertEqual(self._read(root)[applier.DISPATCH_RELATIVE], body)
         self.assertEqual(self._read(root)[applier.DB_RELATIVE], pristine[applier.DB_RELATIVE])
 
@@ -1409,6 +1417,65 @@ class ApplierTest(unittest.TestCase):
     def test_the_edit_count_matches_what_the_prose_claims(self):
         self.assertEqual(len(applier.EDITS), 6)
         self.assertIn("Five edits (six anchors)", applier.__doc__)
+
+
+class DriveWaitsForWorkerExecTest(unittest.TestCase):
+    """Popen can return before the worker stand-in's exec, while its command
+    line is still empty or the parent's, so the drive waits for the task mark
+    before a tick reads it. A reader that is empty on the first reads stands in
+    for /proc."""
+
+    def _drive_section_d(self, empty_reads: int) -> list:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            verifier.write_fixture(root)
+            with contextlib.redirect_stdout(io.StringIO()):
+                applier.apply(root)
+            # Scoped so other tests in this directory keep their own hermes_cli modules.
+            with mock.patch.dict(sys.modules), mock.patch.object(sys, "path", [str(root), *sys.path]):
+                for name in [name for name in sys.modules if name.split(".")[0] == "hermes_cli"]:
+                    del sys.modules[name]
+                CFG = importlib.import_module("hermes_cli.config")
+                KA = importlib.import_module("hermes_cli.kanban_admission")
+                K = importlib.import_module("hermes_cli.kanban_db")
+                KD = importlib.import_module("hermes_cli.kanban_db_dispatch")
+                real_cmdline = KA._cmdline
+                remaining = [empty_reads]
+
+                def cmdline_before_exec(proc_root, pid):
+                    text = real_cmdline(proc_root, pid)
+                    if text and admission.WORKER_CMDLINE_TASK_MARK in text and remaining[0] > 0:
+                        remaining[0] -= 1
+                        return ""
+                    return text
+
+                KA._cmdline = cmdline_before_exec
+
+                def configure(config: dict) -> None:
+                    CFG.CONFIG = config
+
+                with (
+                    mock.patch.object(verifier, "FAILURES", []) as failures,
+                    mock.patch.object(verifier, "EXEC_WAIT_SECONDS", 1),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    verifier.drive(verifier.FixtureHarness("fixture", K, KD, KA, configure))
+                return [failure for failure in failures if failure.startswith("D")]
+
+    def setUp(self):
+        if not Path(admission.PROC_ROOT).is_dir():
+            self.skipTest(f"no {admission.PROC_ROOT}: the drive bypasses the identity check")
+
+    def test_waits_for_the_workers_exec_before_the_tick(self):
+        self.assertEqual(self._drive_section_d(empty_reads=1), [])
+
+    def test_passes_when_the_worker_has_already_execed(self):
+        self.assertEqual(self._drive_section_d(empty_reads=0), [])
+
+    def test_fails_with_a_clear_check_when_the_exec_never_shows(self):
+        failures = self._drive_section_d(empty_reads=sys.maxsize)
+        self.assertTrue(failures, "a worker whose command line never shows the mark must fail section D")
+        self.assertIn("never showed", failures[0])
 
 
 class CapSpawnBudgetTest(unittest.TestCase):
