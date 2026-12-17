@@ -90,6 +90,45 @@ const (
 	// turn into an existing cron-... session, so later sub-daily runs are
 	// distinguished from a console user's reply.
 	scheduledReportMarker = "[scheduled]"
+
+	// Pull / merge request reference metadata extracted from session replies.
+	prKindPullRequest         = "PR"
+	prKindMergeRequest        = "MR"
+	maxPRRefsPerPost          = 8
+	urlTrailingPunctChars     = ".,;:!?*"
+	routingAckMaxRunes        = 220
+
+	// Alert pipeline stages and Dashboard <-> Model execution trace hops.
+	stageRouting          = "routing"
+	stageDiagnosing       = "diagnosing"
+	stageOpeningPR        = "opening_pr"
+	stagePRReady          = "pr_ready"
+	stageMergedVerifying  = "merged_verifying"
+	stageVerifiedDeployed = "verified_deployed"
+	stageDeployFailed     = "deploy_failed"
+	stageSelfHealed       = "self_healed"
+	stageNoFixNeeded      = "no_fix_needed"
+	stageBlocked          = "blocked"
+	lifecycleStateMerged    = "merged"
+	lifecycleClosedUnmerged = "closed_unmerged"
+	prLifecyclePrefix       = "[pr-lifecycle]"
+
+	assigneePlatform      = "platform"
+	assigneePlatformAgent = "platform agent"
+
+	hopDashboardToModel  = "dashboard_to_model"
+	hopModelToSpecialist = "model_to_specialist"
+	hopSpecialistToTools = "specialist_to_tools"
+	hopModelToPR         = "model_to_pr"
+	hopModelToDashboard  = "model_to_dashboard"
+
+	traceStateRunning = "running"
+	traceStateDone    = "done"
+	traceStateBlocked = "blocked"
+	traceStateFailed  = "failed"
+
+	maxTraceHops       = 20
+	staleActiveTaskAge = 30 * time.Minute
 )
 
 var (
@@ -123,11 +162,45 @@ var (
 	kanbanTitlePattern    = regexp.MustCompile(`(?m)^Title:\s*(.+)$`)
 	kanbanAssigneePattern = regexp.MustCompile(`(?m)^Assignee:\s*(.+)$`)
 	kanbanResultPattern   = regexp.MustCompile(`(?ms)\n(?:Result|Reason):\s*(.+?)(?:\n\nThis is an automatic task-status notification|\z)`)
-	titleClusterPattern   = regexp.MustCompile(`\bon\s+([a-z0-9-]+)$`)
-	gkeLocationSuffix     = regexp.MustCompile(`^(.+)-[a-z]{2,}-[a-z]+[0-9](?:-[a-z])?$`)
+	titleClusterPattern     = regexp.MustCompile(`\bon\s+([a-z0-9-]+)$`)
+	gkeLocationSuffix       = regexp.MustCompile(`^(.+)-[a-z]{2,}-[a-z]+[0-9](?:-[a-z])?$`)
+	prLifecycleStatePattern   = regexp.MustCompile(`^\[pr-lifecycle\]\s+state=([a-z_]+)`)
+	selfHealedSignalPattern   = regexp.MustCompile(`(?i)\b(self-healed|already healthy|already running and ready|back to healthy|no longer failing|resolved on its own|no action needed|no fix required|no code change needed|workload (?:has )?recovered|pods? (?:have |has )?recovered)\b`)
+	negatedRecoveryPattern    = regexp.MustCompile(`(?i)\b(?:not|never|hasn't|haven't|didn't|did not|has not|have not|cannot|can't|unable|failed)\b[^.!?\n;]{0,48}\b(?:self-heal\w*|recover\w*|resolv\w*|healthy|running and ready)\b`)
+	stillFailingSignalPattern = regexp.MustCompile(`(?i)\b(still\s+\w+|crashloop\w*|oomkill\w*|imagepullbackoff|errimagepull|unschedulable|evicted|degraded|unhealthy|restarting|partially\s+recover\w*|partial\s+recovery|remaining\s+(?:pods?|failures?|errors?|issues?)|needs manual|manual intervention|requires fix|needs fix|recommend (?:raising|increasing|updating|changing|setting|adding)|should (?:raise|increase|update|change|set|add)|open a pr|manifest fix|[1-9]\d*\s+(?:pods?|replicas?|containers?)\s+(?:still|failing|crashing|pending|unhealthy|not ready))\b`)
 
 	// summaryKinds are the kinds a channel reads content for.
 	summaryKinds = map[string]bool{kindEventTriage: true, kindScheduled: true}
+
+	// PR / MR URL extraction patterns for alert cards and thread headers.
+	httpURLPattern           = regexp.MustCompile(`https?://[^\s<>()\[\]"'` + "`" + `]+`)
+	gitlabMRPathPattern      = regexp.MustCompile(`^/([^/]+(?:/[^/]+)+)/-/merge_requests/([0-9]+)(?:/.*)?$`)
+	bitbucketDCPRPathPattern = regexp.MustCompile(`^/projects/([^/]+)/repos/([^/]+)/pull-requests/([0-9]+)(?:/.*)?$`)
+	bitbucketPRPathPattern   = regexp.MustCompile(`^/([^/]+)/([^/]+)/pull-requests/([0-9]+)(?:/.*)?$`)
+	githubGiteaPRPathPattern = regexp.MustCompile(`^/([^/]+)/([^/]+)/(pull|pulls)/([0-9]+)(?:/.*)?$`)
+
+	explicitPRTitlePattern = regexp.MustCompile(`(?i)\b(?:pull request|gitops pr|open pr|fix pr)\b`)
+	platformPRTitlePattern = regexp.MustCompile(`(?i)\b(?:pr|gitops)\b`)
+
+	routingAckPrefixes = []string{
+		"checking ", "routing ", "filed card ", "delegating ", "delegated ",
+		"triaging ", "on it", "looking into ", "let me check ", "i'll check ",
+	}
+	kanbanBlockedTerms = []string{"blocked", "block_loop_detected"}
+	kanbanFailedTerms  = []string{"gave_up", "gave up", "crashed", "timed_out", "timed out", "failed", "cancelled", "canceled", "aborted"}
+
+	internalPlumbingTools = map[string]bool{
+		"tool_describe":            true,
+		"tool_search":              true,
+		"kanban_show":              true,
+		"kanban_list":              true,
+		"kanban_comment":           true,
+		"kanban_heartbeat":         true,
+		"mcp__router__list_agents": true,
+		"list_agents":              true,
+		"session_search":           true,
+		"memory":                   true,
+	}
 )
 
 // classifySession sorts a session into the list's groups. The console's own
@@ -170,7 +243,166 @@ type sessionSummary struct {
 	Skills  []string `json:"skills,omitempty"`
 	// Agents are the kanban assignees that reported into the session, in
 	// the page's short form ("Cluster agent · name", "Platform agent").
-	Agents []string `json:"agents,omitempty"`
+	Agents        []string         `json:"agents,omitempty"`
+	HasDiagnosis  bool             `json:"has_diagnosis,omitempty"`
+	PullRequests  []pullRequestRef `json:"pull_requests,omitempty"`
+	PipelineStage string           `json:"pipeline_stage,omitempty"`
+	ActiveWork    *activeWork      `json:"active_work,omitempty"`
+	Trace         []traceHop       `json:"trace,omitempty"`
+}
+
+// traceHop is one directional step in the Dashboard <-> Model <-> Specialist <-> PR timeline.
+type traceHop struct {
+	Direction string  `json:"direction"`
+	Actor     string  `json:"actor"`
+	Label     string  `json:"label"`
+	Detail    string  `json:"detail,omitempty"`
+	State     string  `json:"state"`
+	TaskID    string  `json:"task_id,omitempty"`
+	Timestamp float64 `json:"ts,omitempty"`
+}
+
+// activeWork describes the currently running delegated specialist or PR task.
+type activeWork struct {
+	TaskID   string  `json:"task_id,omitempty"`
+	Title    string  `json:"title,omitempty"`
+	Assignee string  `json:"assignee,omitempty"`
+	Stage    string  `json:"stage"`
+	Since    float64 `json:"since,omitempty"`
+}
+
+// pullRequestRef pairs a pull or merge request URL found in a session's
+// responses with the parent repository link derived from that URL.
+type pullRequestRef struct {
+	Number   string `json:"number"`
+	URL      string `json:"url"`
+	RepoName string `json:"repo_name"`
+	RepoURL  string `json:"repo_url"`
+	Kind     string `json:"kind,omitempty"`
+}
+
+// extractPullRequestRefs parses HTTP(S) pull and merge request URLs from text
+// and derives each one's parent repository name and URL.
+func extractPullRequestRefs(text string) []pullRequestRef {
+	if text == "" {
+		return nil
+	}
+	matches := httpURLPattern.FindAllString(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	var out []pullRequestRef
+	seen := map[string]bool{}
+	for _, raw := range matches {
+		cleaned := strings.TrimRight(raw, urlTrailingPunctChars)
+		u, err := url.Parse(cleaned)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			continue
+		}
+		origin := u.Scheme + "://" + u.Host
+		var ref pullRequestRef
+		switch {
+		case gitlabMRPathPattern.MatchString(u.Path):
+			m := gitlabMRPathPattern.FindStringSubmatch(u.Path)
+			ref = pullRequestRef{
+				Number:   m[2],
+				URL:      origin + "/" + m[1] + "/-/merge_requests/" + m[2],
+				RepoName: m[1],
+				RepoURL:  origin + "/" + m[1],
+				Kind:     prKindMergeRequest,
+			}
+		case bitbucketDCPRPathPattern.MatchString(u.Path):
+			m := bitbucketDCPRPathPattern.FindStringSubmatch(u.Path)
+			ref = pullRequestRef{
+				Number:   m[3],
+				URL:      origin + "/projects/" + m[1] + "/repos/" + m[2] + "/pull-requests/" + m[3],
+				RepoName: m[1] + "/" + m[2],
+				RepoURL:  origin + "/projects/" + m[1] + "/repos/" + m[2],
+				Kind:     prKindPullRequest,
+			}
+		case bitbucketPRPathPattern.MatchString(u.Path):
+			m := bitbucketPRPathPattern.FindStringSubmatch(u.Path)
+			ref = pullRequestRef{
+				Number:   m[3],
+				URL:      origin + "/" + m[1] + "/" + m[2] + "/pull-requests/" + m[3],
+				RepoName: m[1] + "/" + m[2],
+				RepoURL:  origin + "/" + m[1] + "/" + m[2],
+				Kind:     prKindPullRequest,
+			}
+		case githubGiteaPRPathPattern.MatchString(u.Path):
+			m := githubGiteaPRPathPattern.FindStringSubmatch(u.Path)
+			ref = pullRequestRef{
+				Number:   m[4],
+				URL:      origin + "/" + m[1] + "/" + m[2] + "/" + m[3] + "/" + m[4],
+				RepoName: m[1] + "/" + m[2],
+				RepoURL:  origin + "/" + m[1] + "/" + m[2],
+				Kind:     prKindPullRequest,
+			}
+		default:
+			continue
+		}
+		if seen[ref.URL] {
+			continue
+		}
+		seen[ref.URL] = true
+		out = append(out, ref)
+		if len(out) >= maxPRRefsPerPost {
+			break
+		}
+	}
+	return out
+}
+
+func mergePullRequestRefs(dst []pullRequestRef, src ...pullRequestRef) []pullRequestRef {
+	if len(src) == 0 || len(dst) >= maxPRRefsPerPost {
+		return dst
+	}
+	seen := make(map[string]bool, len(dst))
+	for _, r := range dst {
+		seen[r.URL] = true
+	}
+	for _, r := range src {
+		if r.URL == "" || seen[r.URL] {
+			continue
+		}
+		seen[r.URL] = true
+		dst = append(dst, r)
+		if len(dst) >= maxPRRefsPerPost {
+			break
+		}
+	}
+	return dst
+}
+
+func isRoutingAck(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > routingAckMaxRunes {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range routingAckPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesStatusTerms(statusLower string, terms []string) bool {
+	for _, term := range terms {
+		if statusLower == term ||
+			strings.HasPrefix(statusLower, term+";") ||
+			strings.HasPrefix(statusLower, term+":") ||
+			strings.HasPrefix(statusLower, term+".") ||
+			strings.HasPrefix(statusLower, term+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyKanbanStatus(statusLower string) (isBlocked, isFailed bool) {
+	return matchesStatusTerms(statusLower, kanbanBlockedTerms), matchesStatusTerms(statusLower, kanbanFailedTerms)
 }
 
 type summaryEntry struct {
@@ -179,10 +411,13 @@ type summaryEntry struct {
 }
 
 // summaryCache maps a session ID to the summary computed at a message count.
-// A refresh where the count has not moved costs no Hermes call.
+// A refresh where the count has not moved costs no Hermes call, and inflight
+// deduplication prevents concurrent SSE streams from issuing duplicate reads.
 type summaryCache struct {
-	mu      sync.Mutex
-	entries map[string]summaryEntry
+	mu       sync.Mutex
+	entries  map[string]summaryEntry
+	inflight map[string]chan struct{}
+	sem      chan struct{}
 }
 
 // attachSummaries fills Summary on the sessions whose kind summaryKinds
@@ -200,6 +435,9 @@ func (s *server) attachSummaries(parent context.Context, sessions []recentSessio
 	var jobs []job
 	listed := map[string]bool{}
 	s.summaries.mu.Lock()
+	if s.summaries.inflight == nil {
+		s.summaries.inflight = map[string]chan struct{}{}
+	}
 	for i := range sessions {
 		sess := &sessions[i]
 		listed[sess.ID] = true
@@ -220,22 +458,56 @@ func (s *server) attachSummaries(parent context.Context, sessions []recentSessio
 			}
 		}
 	}
+	if s.summaries.sem == nil {
+		s.summaries.sem = make(chan struct{}, summaryConcurrency)
+	}
+	sem := s.summaries.sem
 	s.summaries.mu.Unlock()
 
-	sem := make(chan struct{}, summaryConcurrency)
 	var wg sync.WaitGroup
 	for _, j := range jobs {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			sid := sessions[j.index].ID
+			s.summaries.mu.Lock()
+			if e, ok := s.summaries.entries[sid]; ok && e.messageCount == j.count {
+				sum := e.summary
+				s.summaries.mu.Unlock()
+				sessions[j.index].Summary = &sum
+				return
+			}
+			if waitCh, busy := s.summaries.inflight[sid]; busy {
+				s.summaries.mu.Unlock()
+				select {
+				case <-waitCh:
+					s.summaries.mu.Lock()
+					if e, ok := s.summaries.entries[sid]; ok {
+						sum := e.summary
+						sessions[j.index].Summary = &sum
+					}
+					s.summaries.mu.Unlock()
+				case <-ctx.Done():
+				}
+				return
+			}
+			doneCh := make(chan struct{})
+			s.summaries.inflight[sid] = doneCh
+			s.summaries.mu.Unlock()
+			defer func() {
+				s.summaries.mu.Lock()
+				delete(s.summaries.inflight, sid)
+				s.summaries.mu.Unlock()
+				close(doneCh)
+			}()
+
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
 				return
 			}
 			defer func() { <-sem }()
-			sid := sessions[j.index].ID
-			sum, ok := s.summarize(ctx, sid)
+			sum, ok := s.summarizeWithCount(ctx, sid, j.count)
 			if !ok {
 				return
 			}
@@ -252,11 +524,26 @@ func (s *server) attachSummaries(parent context.Context, sessions []recentSessio
 // message with text. ok is false when either read fails, so a failure is not
 // cached as an empty summary.
 func (s *server) summarize(ctx context.Context, sid string) (sessionSummary, bool) {
+	return s.summarizeWithCount(ctx, sid, 0)
+}
+
+func (s *server) summarizeWithCount(ctx context.Context, sid string, msgCount int) (sessionSummary, bool) {
 	var out sessionSummary
-	first, failure := s.fetchMessagesPage(ctx, fmt.Sprintf("/api/sessions/%s/messages?order=oldest&limit=%d&offset=0",
-		url.PathEscape(sid), summaryFirstPageLimit))
+	latest, failure := s.fetchMessagesPage(ctx, fmt.Sprintf("/api/sessions/%s/messages?order=latest&limit=%d&offset=0",
+		url.PathEscape(sid), messagesPageLimit))
 	if failure != nil {
 		return out, false
+	}
+	var first []hermesMessage
+	if msgCount > 0 && msgCount <= messagesPageLimit {
+		first = latest
+	} else {
+		var fErr *upstreamFailure
+		first, fErr = s.fetchMessagesPage(ctx, fmt.Sprintf("/api/sessions/%s/messages?order=oldest&limit=%d&offset=0",
+			url.PathEscape(sid), summaryFirstPageLimit))
+		if fErr != nil {
+			return out, false
+		}
 	}
 	kind := kindOther
 	switch {
@@ -276,34 +563,461 @@ func (s *server) summarize(ctx context.Context, sid string) (sessionSummary, boo
 			out.Subject = summarySubject(*m.Content)
 		}
 	}
-	latest, failure := s.fetchMessagesPage(ctx, fmt.Sprintf("/api/sessions/%s/messages?order=latest&limit=%d&offset=0",
-		url.PathEscape(sid), messagesPageLimit))
-	if failure != nil {
-		return out, false
-	}
 	var agents []string
+	var prRefs []pullRequestRef
+	var sawKanban bool
+	var crossedFollowupUser bool
+	var newestKanbanDiag string
+	var postKanbanAssistant string
+	headTruncated := len(first) > 0 && len(latest) > 0 && latest[0].ID > first[0].ID
 	for i := len(latest) - 1; i >= 0; i-- {
 		_, mSkills := extractMessageToolActivity(latest[i])
 		skills = mergeSkills(skills, mSkills...)
 		if hasText(latest[i]) {
 			skills = mergeSkills(skills, extractTextSkills(kind, sid, *latest[i].Content, nil)...)
 			if latest[i].Role == roleUser {
-				if card, ok := s.parseKanbanCard(*latest[i].Content); ok && card.Assignee != "" {
-					agents = mergeSkills(agents, card.Assignee)
+				trimmedUser := strings.TrimSpace(*latest[i].Content)
+				if card, ok := s.parseKanbanCard(*latest[i].Content); ok {
+					if !crossedFollowupUser {
+						sawKanban = true
+					}
+					if card.Assignee != "" {
+						agents = mergeSkills(agents, card.Assignee)
+					}
+					if strings.TrimSpace(card.Summary) != "" {
+						prRefs = mergePullRequestRefs(prRefs, extractPullRequestRefs(card.Summary)...)
+						cardBlocked, cardFailed := classifyKanbanStatus(strings.ToLower(card.Status))
+						if !crossedFollowupUser && newestKanbanDiag == "" && !cardBlocked && !cardFailed {
+							newestKanbanDiag = strings.TrimSpace(card.Summary)
+						}
+					}
+				} else if !strings.HasPrefix(trimmedUser, prLifecyclePrefix) && (i > 0 || headTruncated) {
+					crossedFollowupUser = true
 				}
 			}
 		}
 		if latest[i].Role != roleAssistant || !hasText(latest[i]) {
 			continue
 		}
-		if out.Replies == 0 {
+		prRefs = mergePullRequestRefs(prRefs, extractPullRequestRefs(*latest[i].Content)...)
+		trimmedReply := strings.TrimSpace(*latest[i].Content)
+		isNoiseReply := strings.EqualFold(trimmedReply, "[SILENT]") ||
+			strings.HasPrefix(trimmedReply, prLifecyclePrefix)
+		if !crossedFollowupUser && !sawKanban && postKanbanAssistant == "" && !isNoiseReply {
+			postKanbanAssistant = trimmedReply
+		}
+		if !crossedFollowupUser && out.Latest == "" && !isNoiseReply {
 			out.Latest = summaryLine(*latest[i].Content)
 		}
 		out.Replies++
 	}
+	if newestKanbanDiag != "" && (postKanbanAssistant == "" || isRoutingAck(postKanbanAssistant)) {
+		out.Latest = summaryLine(newestKanbanDiag)
+	}
+	if newestKanbanDiag != "" || (postKanbanAssistant != "" && !isRoutingAck(postKanbanAssistant)) {
+		out.HasDiagnosis = true
+	}
 	out.Skills = skills
 	out.Agents = agents
+	out.PullRequests = prRefs
+	fullDiag := postKanbanAssistant
+	if fullDiag == "" || isRoutingAck(fullDiag) {
+		fullDiag = newestKanbanDiag
+	}
+	if fullDiag == "" {
+		fullDiag = out.Latest
+	}
+	out.PipelineStage, out.ActiveWork, out.Trace = s.derivePipelineAndTrace(kind, latest, prRefs, out.HasDiagnosis, fullDiag, headTruncated)
 	return out, true
+}
+
+func isSelfHealedDiagnosis(text string) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	return selfHealedSignalPattern.MatchString(text) &&
+		!negatedRecoveryPattern.MatchString(text) &&
+		!stillFailingSignalPattern.MatchString(text)
+}
+
+func isPRTaskTitleOrAssignee(title, assignee string) bool {
+	if explicitPRTitlePattern.MatchString(title) {
+		return true
+	}
+	lowerAssignee := strings.ToLower(strings.TrimSpace(assignee))
+	return (lowerAssignee == assigneePlatform || lowerAssignee == assigneePlatformAgent) &&
+		platformPRTitlePattern.MatchString(title)
+}
+
+// derivePipelineAndTrace builds the current pipeline stage, active delegated
+// work, and chronological Dashboard <-> Model <-> Specialist <-> PR hops from
+// a session's message rows.
+func (s *server) derivePipelineAndTrace(
+	kind string,
+	rows []hermesMessage,
+	prRefs []pullRequestRef,
+	hasDiagnosis bool,
+	latestDiagnosis string,
+	headTruncated bool,
+) (string, *activeWork, []traceHop) {
+	var hops []traceHop
+	type pendingTask struct {
+		id       string
+		title    string
+		assignee string
+		isPR     bool
+		since    float64
+		terminal bool
+		status   string
+	}
+	var taskOrder []string
+	tasks := map[string]*pendingTask{}
+	var unnamedDelegations []*pendingTask
+	var lastTerminalStatus string
+	var lastTerminalTS float64
+	var lastPRLifecycleState string
+	sawUserPrompt := headTruncated
+	msgTS := func(p *float64) float64 {
+		if p != nil {
+			return *p
+		}
+		return 0
+	}
+
+	for _, m := range rows {
+		ts := msgTS(m.Timestamp)
+		if (m.Role == roleUser || m.Role == roleAssistant) && hasText(m) {
+			if lm := prLifecycleStatePattern.FindStringSubmatch(strings.TrimSpace(*m.Content)); lm != nil {
+				st := lm[1]
+				lastPRLifecycleState = st
+				detail := summaryLine(strings.TrimPrefix(strings.TrimSpace(*m.Content), prLifecyclePrefix))
+				if lines := strings.SplitN(strings.TrimSpace(*m.Content), "\n", 2); len(lines) == 2 && strings.TrimSpace(lines[1]) != "" {
+					detail = summaryLine(lines[1])
+				}
+				hopDir := hopModelToPR
+				hopState := traceStateDone
+				hopLabel := "PR lifecycle updated"
+				switch st {
+				case stageMergedVerifying:
+					hopLabel = "PR merged — verifying cluster deployment"
+					hopState = traceStateRunning
+				case stageVerifiedDeployed:
+					hopDir = hopModelToDashboard
+					hopLabel = "Verified deployed on cluster"
+					hopState = traceStateDone
+				case stageDeployFailed:
+					hopDir = hopModelToDashboard
+					hopLabel = "Post-merge deployment failed"
+					hopState = traceStateFailed
+				case lifecycleClosedUnmerged:
+					hopLabel = "PR closed without merging"
+				case lifecycleStateMerged:
+					hopLabel = "PR merged"
+				}
+				hops = append(hops, traceHop{
+					Direction: hopDir,
+					Actor:     "Deploy verifier",
+					Label:     hopLabel,
+					Detail:    detail,
+					State:     hopState,
+					Timestamp: ts,
+				})
+				continue
+			}
+		}
+		if m.Role == roleUser && hasText(m) {
+			if card, ok := s.parseKanbanCard(*m.Content); ok {
+				statusLower := strings.ToLower(strings.TrimSpace(card.Status))
+				isBlocked, isFailed := classifyKanbanStatus(statusLower)
+				isTerm := isTerminalKanbanStatus(statusLower) || isBlocked || isFailed
+				if isTerm {
+					lastTerminalStatus = statusLower
+					lastTerminalTS = ts
+				}
+				pt := tasks[card.TaskID]
+				if pt == nil {
+					pt = &pendingTask{
+						id:       card.TaskID,
+						title:    card.Title,
+						assignee: card.Assignee,
+						isPR:     isPRTaskTitleOrAssignee(card.Title, card.Assignee),
+						since:    ts,
+					}
+					tasks[card.TaskID] = pt
+					taskOrder = append(taskOrder, card.TaskID)
+				}
+				if card.Title != "" {
+					pt.title = card.Title
+				}
+				if card.Assignee != "" {
+					pt.assignee = card.Assignee
+				}
+				pt.isPR = pt.isPR || isPRTaskTitleOrAssignee(pt.title, pt.assignee)
+				if isTerm {
+					pt.terminal = true
+					pt.status = statusLower
+				}
+				cardPRs := extractPullRequestRefs(card.Summary)
+				state := traceStateDone
+				dir := hopModelToDashboard
+				label := "Specialist diagnosis ready"
+				if pt.isPR || len(cardPRs) > 0 {
+					dir = hopModelToPR
+					if len(cardPRs) > 0 {
+						label = fmt.Sprintf("Opened %s #%s (%s)", cardPRs[0].Kind, cardPRs[0].Number, cardPRs[0].RepoName)
+					} else {
+						label = "GitOps PR task finished"
+					}
+				}
+				switch {
+				case isBlocked:
+					state = traceStateBlocked
+					label = "Blocked waiting for input"
+				case isFailed:
+					state = traceStateFailed
+					label = "Task " + statusLower
+				}
+				actor := pt.assignee
+				if actor == "" {
+					actor = "Specialist agent"
+				}
+				detail := summaryLine(card.Summary)
+				if detail == "" {
+					detail = card.Title
+				}
+				hops = append(hops, traceHop{
+					Direction: dir,
+					Actor:     actor,
+					Label:     label,
+					Detail:    detail,
+					State:     state,
+					TaskID:    card.TaskID,
+					Timestamp: ts,
+				})
+				continue
+			}
+			if !sawUserPrompt {
+				sawUserPrompt = true
+				lbl := "Prompt sent to model"
+				if kind == kindEventTriage {
+					lbl = "Alert sent to planning model"
+				}
+				hops = append(hops, traceHop{
+					Direction: hopDashboardToModel,
+					Actor:     "Dashboard",
+					Label:     lbl,
+					Detail:    summarySubject(*m.Content),
+					State:     traceStateDone,
+					Timestamp: ts,
+				})
+			} else {
+				// A follow-up operator prompt (such as "Re-validate live") starts
+				// a fresh triage turn, so clear prior terminal PR/kanban outcomes.
+				lastPRLifecycleState = ""
+				lastTerminalStatus = ""
+				hops = append(hops, traceHop{
+					Direction: hopDashboardToModel,
+					Actor:     "You",
+					Label:     "Follow-up sent to model",
+					Detail:    summaryLine(*m.Content),
+					State:     traceStateDone,
+					Timestamp: ts,
+				})
+			}
+			continue
+		}
+
+		if m.Role == roleTool && m.Content != nil && (m.ToolName == nil || *m.ToolName == toolKanbanCreate) {
+			if id := kanbanCreateTaskID(*m.Content); id != "" {
+				var pt *pendingTask
+				if len(unnamedDelegations) > 0 {
+					pt = unnamedDelegations[0]
+					unnamedDelegations = unnamedDelegations[1:]
+					pt.id = id
+				} else if existing := tasks[id]; existing != nil {
+					pt = existing
+				} else {
+					pt = &pendingTask{id: id, since: ts}
+				}
+				if _, exists := tasks[id]; !exists {
+					tasks[id] = pt
+					taskOrder = append(taskOrder, id)
+				}
+				for j := len(hops) - 1; j >= 0; j-- {
+					if hops[j].TaskID == "" && (hops[j].Direction == hopModelToSpecialist || hops[j].Direction == hopModelToPR) {
+						hops[j].TaskID = id
+						break
+					}
+				}
+			}
+			continue
+		}
+
+		if m.Role == roleAssistant {
+			steps, _ := extractMessageToolActivity(m)
+			for _, st := range steps {
+				if st.Delegation {
+					isPR := isPRTaskTitleOrAssignee(st.Detail, st.Assignee)
+					pt := &pendingTask{
+						title:    st.Detail,
+						assignee: st.Assignee,
+						isPR:     isPR,
+						since:    ts,
+					}
+					unnamedDelegations = append(unnamedDelegations, pt)
+					dir := hopModelToSpecialist
+					lbl := "Dispatched to specialist"
+					if isPR {
+						dir = hopModelToPR
+						lbl = "Queued GitOps PR creation"
+					}
+					actor := st.Assignee
+					if actor == "" {
+						actor = "Planning model"
+					}
+					hops = append(hops, traceHop{
+						Direction: dir,
+						Actor:     actor,
+						Label:     lbl,
+						Detail:    st.Detail,
+						State:     traceStateDone,
+						Timestamp: ts,
+					})
+				} else if !internalPlumbingTools[st.Tool] {
+					hops = append(hops, traceHop{
+						Direction: hopSpecialistToTools,
+						Actor:     "Model tools",
+						Label:     "Ran " + st.Tool,
+						Detail:    st.Detail,
+						State:     traceStateDone,
+						Timestamp: ts,
+					})
+				}
+			}
+			if hasText(m) && !isRoutingAck(*m.Content) {
+				replyPRs := extractPullRequestRefs(*m.Content)
+				lbl := "Model replied to dashboard"
+				dir := hopModelToDashboard
+				if len(replyPRs) > 0 {
+					dir = hopModelToPR
+					lbl = fmt.Sprintf("PR #%s ready to review", replyPRs[0].Number)
+				}
+				hops = append(hops, traceHop{
+					Direction: dir,
+					Actor:     "Model",
+					Label:     lbl,
+					Detail:    summaryLine(*m.Content),
+					State:     traceStateDone,
+					Timestamp: ts,
+				})
+			}
+		}
+	}
+
+	var running *pendingTask
+	nowSec := float64(time.Now().Unix())
+	lastBlocked, lastFailed := classifyKanbanStatus(lastTerminalStatus)
+	for _, id := range taskOrder {
+		if pt := tasks[id]; pt != nil && !pt.terminal {
+			if pt.since > 0 && nowSec-pt.since > staleActiveTaskAge.Seconds() {
+				continue
+			}
+			// A queued child PR card never runs once its parent diagnosis card
+			// ended blocked or failed; do not mask the failure as opening_pr.
+			// Only skip PR cards queued at or before the terminal failure so a
+			// new PR card filed later (e.g. after user input) still shows opening_pr.
+			if pt.isPR && (lastBlocked || lastFailed) && (lastTerminalTS == 0 || pt.since <= lastTerminalTS) {
+				continue
+			}
+			running = pt
+			if !pt.isPR {
+				break
+			}
+		}
+	}
+	if running == nil && len(unnamedDelegations) > 0 {
+		cand := unnamedDelegations[len(unnamedDelegations)-1]
+		if cand.since == 0 || nowSec-cand.since <= staleActiveTaskAge.Seconds() {
+			running = cand
+		}
+	}
+
+	var active *activeWork
+	var stage string
+	switch {
+	case lastPRLifecycleState == stageVerifiedDeployed:
+		stage = stageVerifiedDeployed
+	case lastPRLifecycleState == stageDeployFailed:
+		stage = stageDeployFailed
+	case lastPRLifecycleState == stageMergedVerifying || lastPRLifecycleState == lifecycleStateMerged:
+		stage = stageMergedVerifying
+		active = &activeWork{Assignee: "Deploy verifier", Stage: stageMergedVerifying}
+	case lastPRLifecycleState == lifecycleClosedUnmerged:
+		stage = stageNoFixNeeded
+	case len(prRefs) > 0 && running == nil:
+		stage = stagePRReady
+	case running != nil:
+		if running.isPR {
+			stage = stageOpeningPR
+		} else {
+			stage = stageDiagnosing
+		}
+		active = &activeWork{
+			TaskID:   running.id,
+			Title:    running.title,
+			Assignee: running.assignee,
+			Stage:    stage,
+			Since:    running.since,
+		}
+		lbl := "Diagnosing workload on cluster"
+		dir := hopModelToSpecialist
+		if running.isPR {
+			lbl = "Opening GitOps pull request"
+			dir = hopModelToPR
+		}
+		actor := running.assignee
+		if actor == "" {
+			actor = "Agent"
+		}
+		hops = append(hops, traceHop{
+			Direction: dir,
+			Actor:     actor,
+			Label:     lbl,
+			Detail:    running.title,
+			State:     traceStateRunning,
+			TaskID:    running.id,
+			Timestamp: running.since,
+		})
+	case func() bool {
+		b, f := classifyKanbanStatus(lastTerminalStatus)
+		return b || f
+	}():
+		stage = stageBlocked
+	case hasDiagnosis:
+		if isSelfHealedDiagnosis(latestDiagnosis) {
+			stage = stageSelfHealed
+		} else {
+			stage = stageNoFixNeeded
+		}
+	default:
+		var latestTS float64
+		for _, m := range rows {
+			if ts := msgTS(m.Timestamp); ts > latestTS {
+				latestTS = ts
+			}
+		}
+		if latestTS > 0 && nowSec-latestTS > staleActiveTaskAge.Seconds() {
+			stage = stageBlocked
+		} else {
+			stage = stageRouting
+			active = &activeWork{Stage: stageRouting}
+		}
+	}
+
+	if len(hops) > maxTraceHops {
+		hops = hops[len(hops)-maxTraceHops:]
+	}
+	return stage, active, hops
 }
 
 // stripScheduledMarker removes a leading [scheduled] marker line written by a
