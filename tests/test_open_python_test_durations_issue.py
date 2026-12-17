@@ -114,9 +114,11 @@ COMPARE_STEP = "Compare the split before and after"
 SWEEP_WORKFLOW = ROOT / ".github" / "workflows" / "python-tests.yml"
 SHARD_JOB = "test-shard"
 WORKERS_VARIABLE = "PYTHON_TEST_CI_JOBS"
-#: Stand-ins for the compare step: `nproc` answers a number no runner label has, and
-#: `make` records its words and prints a comparison.
-STEP_NPROC = "#!/bin/sh\necho 7\n"
+#: The record job's variable that names a shard job's workers.
+SHARD_WORKERS_VARIABLE = "SHARD_JOB_WORKERS"
+#: Stand-ins for the compare step: the workers are a number the workflow does
+#: not name, and `make` records its words and prints a comparison.
+STEP_WORKERS = "7"
 STEP_MAKE = """#!/bin/sh
 echo "$*" >> "$MAKE_WORDS"
 printf '%s\\n' "$STUB_REPORT"
@@ -899,10 +901,13 @@ class WorkflowTest(unittest.TestCase):
         names = [s.get("name") for s in self.open["steps"]]
         self.assertLess(names.index(download["name"]), names.index(script_step["name"]))
 
-    def test_the_record_job_runs_on_the_shard_jobs_runner(self):
-        # So that `nproc` in the compare step is the number of workers a shard has.
-        shard_job = yaml.safe_load(SWEEP_WORKFLOW.read_text(encoding="utf-8"))["jobs"][SHARD_JOB]
-        self.assertEqual(self.record["runs-on"], shard_job["runs-on"])
+    def test_the_record_job_names_the_workers_the_makefile_predicts_for(self):
+        # The job runs on a hosted runner, whose `nproc` is not a shard's, so
+        # it names the number; the Makefile's default is the shard job's.
+        default = re.search(rf"^{WORKERS_VARIABLE} \?= (\d+)$", (ROOT / "Makefile").read_text(encoding="utf-8"), re.MULTILINE)
+        self.assertIsNotNone(default)
+        self.assertEqual(self.record["env"][SHARD_WORKERS_VARIABLE], default.group(1))
+        self.assertIn(SHARD_JOB, yaml.safe_load(SWEEP_WORKFLOW.read_text(encoding="utf-8"))["jobs"])
 
     def test_the_issue_job_compares_for_the_record_jobs_workers(self):
         self.assertEqual(self.record["outputs"]["workers"], "${{ steps.compare.outputs.workers }}")
@@ -918,9 +923,8 @@ class WorkflowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tools = Path(tmp, "bin")
             tools.mkdir()
-            for name, text in (("make", STEP_MAKE), ("nproc", STEP_NPROC)):
-                (tools / name).write_text(text)
-                (tools / name).chmod(0o755)
+            (tools / "make").write_text(STEP_MAKE)
+            (tools / "make").chmod(0o755)
             summary, outputs, words = Path(tmp, "summary.md"), Path(tmp, "outputs"), Path(tmp, "words")
             for file in (summary, outputs, words):
                 file.touch()
@@ -931,6 +935,7 @@ class WorkflowTest(unittest.TestCase):
                 GITHUB_OUTPUT=str(outputs),
                 MAKE_WORDS=str(words),
                 STUB_REPORT=report,
+                **{SHARD_WORKERS_VARIABLE: STEP_WORKERS},
             )
             script = Path(tmp, "step.sh")
             script.write_text(step["run"])

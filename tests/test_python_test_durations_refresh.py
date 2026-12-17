@@ -14,6 +14,7 @@ No case reaches the network: `gh` and `git` are the stand-ins of the script's
 tests, first on PATH.
 """
 
+import os
 import pathlib
 import shutil
 import subprocess
@@ -53,9 +54,20 @@ SHARDS_VARIABLE = "PYTHON_TEST_CI_SHARDS"
 CI_JOBS_VARIABLE = "PYTHON_TEST_CI_JOBS"
 #: What the sweep hands xargs as its number of workers.
 JOBS_VARIABLE = "PYTHON_TEST_JOBS"
-#: The cores of each GitHub-hosted runner label the shard job may name, which is
-#: what `nproc` prints there. A new label goes here with its cores.
-RUNNER_CORES = {"ubuntu-24.04": 4}
+#: What the shard job's `runs-on` is while the pool is down: the hosted label
+#: alone (.agents/rules/github_actions.md).
+OUTAGE_RUNNER = "ubuntu-24.04"
+#: The variable a GitHub Actions runner sets to say what kind it is, and its
+#: value on the self-hosted pool.
+RUNNER_ENVIRONMENT_VARIABLE = "RUNNER_ENVIRONMENT"
+SELF_HOSTED = "self-hosted"
+#: The cores of each runner the shard job may name, which is what `nproc`
+#: prints there. The shard job runs on the self-hosted pool, whose sandbox
+#: gives a job one more CPU than the runner container's limit of seven. A new
+#: `runs-on` goes here with its cores.
+RUNNER_CORES = {
+    "${{ github.repository == 'gke-labs/kube-agents' && 'kube-agents-ubuntu-latest' || 'ubuntu-24.04' }}": 8,
+}
 NPROC = "nproc"
 SWEEP_FILES = "PYTHON_TEST_FILES=tests/test_a.py tests/test_b.py tests/test_c.py tests/test_d.py"
 
@@ -91,8 +103,17 @@ class WorkflowAgreementTest(unittest.TestCase):
 
     def test_the_workers_are_the_cores_of_the_shard_jobs_runner(self):
         runner = self.shard_job["runs-on"]
+        if runner == OUTAGE_RUNNER:
+            self.skipTest("the shards are off the pool for an outage; the prediction keeps the pool's number")
         self.assertIn(runner, RUNNER_CORES)
         self.assertEqual(make_variable(CI_JOBS_VARIABLE), RUNNER_CORES[runner])
+
+    @unittest.skipUnless(os.environ.get(RUNNER_ENVIRONMENT_VARIABLE) == SELF_HOSTED, "not a job on the self-hosted pool")
+    @unittest.skipUnless(shutil.which(NPROC), "no nproc to ask")
+    def test_a_pool_job_has_the_cores_the_prediction_counts(self):
+        # Runs inside the shard sweep on the pool, which is the one place the number can be measured.
+        cores = int(subprocess.run([NPROC], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(make_variable(CI_JOBS_VARIABLE), cores)
 
     def test_the_workflow_leaves_the_workers_to_the_runners_cores(self):
         # Set anywhere in the workflow, the variable is no longer `nproc` in the shard job.
