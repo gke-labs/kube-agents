@@ -71,7 +71,7 @@ GITLAB_HOST = "gitlab.com"
 #: number as groups 1 to 3, where :data:`PR_URL` has owner, repo and number; a
 #: tail (``/diff``, ``#comment-1``) is left out of the match. bitbucket.org and
 #: no other host, for :data:`PR_URL`'s reason.
-BITBUCKET_PR_URL = re.compile(r"https://bitbucket\.org/([^\s/<>|]+)/([^\s/<>|]+)/pull-requests/(\d+)")
+BITBUCKET_PR_URL = re.compile(r"https://bitbucket\.org/([^\s/<>|?#]+)/([^\s/<>|?#]+)/pull-requests/(\d+)")
 
 
 _PR_URLS: dict[str, re.Pattern] = {}

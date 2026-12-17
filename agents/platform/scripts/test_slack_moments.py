@@ -347,6 +347,8 @@ class BitbucketPullRequestTest(unittest.TestCase):
             "https://bitbucket.example.com/projects/ACME/repos/infra/pull-requests/1",
             "https://bitbucket.org/acme/infra/issues/1",
             "https://bitbucket.org/acme/pull-requests/1",
+            "https://bitbucket.org/acme/infra?next=/pull-requests/12",
+            "https://bitbucket.org/acme/infra#section/pull-requests/12",
         ):
             self.assertIsNone(m.proposal_ref(url), url)
             self.assertIsNone(m.opened_pr(f"Opened {url}"), url)
