@@ -124,13 +124,14 @@ resource "google_container_cluster" "plant" {
   }
 }
 
-# The audit reads the planted cluster through gcloud, from the agent's host
-# cluster; devops-bench points the kubeconfig at these outputs, so they name
-# the host, as prebuilt/subnet-range-exhaustion does.
+# The outputs name the plant, as prebuilt/security-workload-identity-off
+# does: devops-bench points the run's kubeconfig at them, so the case's
+# resource_property witness reads the planted cluster's node. The audit
+# reads every cluster through gcloud, whatever the kubeconfig names.
 output "cluster_name" {
-  value = var.host_cluster_name
+  value = google_container_cluster.plant.name
 }
 
 output "cluster_location" {
-  value = var.host_cluster_location
+  value = google_container_cluster.plant.location
 }

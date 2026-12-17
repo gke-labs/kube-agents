@@ -39,19 +39,6 @@ variable "location" {
   }
 }
 
-# Both arrive from the environment (TF_VAR_host_cluster_name /
-# TF_VAR_host_cluster_location, exported by hack/ci-eval-pr.sh), and only
-# feed the outputs.
-variable "host_cluster_name" {
-  type        = string
-  description = "Name of the agent's host cluster"
-}
-
-variable "host_cluster_location" {
-  type        = string
-  description = "Region or zone of host_cluster_name"
-}
-
 # ---------------------------------------------------------------------------
 # The cluster name prefix is also written into the case's task.yaml: the
 # prompt does not name the cluster (the audit has to find it), but the
