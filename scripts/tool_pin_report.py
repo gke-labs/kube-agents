@@ -373,6 +373,7 @@ GO_MOD_FILES = (
     "k8s-api-proxy/go.mod",
     "k8s-operator/go.mod",
     "kube-proxy/go.mod",
+    "mocks/fleet/go.mod",
 )
 # The `toolchain` line of a go.mod, and the line that the patch writes.
 GO_TOOLCHAIN_RE = re.compile(r"^toolchain go(\S+)$", re.MULTILINE)
@@ -404,6 +405,7 @@ GO_PIN_FILES = (
     "docs/site/src/content/docs/deploy/docker-images.md",
     "hack/ghes-proxy/Dockerfile",
     "k8s-operator/Dockerfile",
+    "mocks/fleet/Dockerfile",
 )
 # The digest of an image as a registry names it.
 DIGEST_PREFIX = "sha256:"
