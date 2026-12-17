@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -380,6 +381,41 @@ func TestALiveDayClaimIsWaitedOnAndNotTakenOver(t *testing.T) {
 	}
 	if got := dayThreadOf(t, r, clock.now()); got == nil || got.ThreadID != "t1" {
 		t.Fatalf("the day's thread = %+v", got)
+	}
+}
+
+// TestAClaimWaitEndingInsideAReadIsHandedBack: the wait's time running out
+// inside a read of a claim already seen live is the wait ending, not the
+// store failing: the day is busy, as when the time runs out between two
+// reads, and the claim stands.
+func TestAClaimWaitEndingInsideAReadIsHandedBack(t *testing.T) {
+	t.Parallel()
+	r, _, clock, _ := threadRig(t)
+	key := scheduleThreadKey("compliance-audit", clock.now())
+	if _, err := putScheduleThread(r.g.threadStore(context.Background()), key,
+		ScheduleThread{Claim: "task-other", CreatedAt: clock.now()}, 0); err != nil {
+		t.Fatal(err)
+	}
+	// The first read finds the claim; the wait's context ends as the second
+	// read starts, so that read fails on it.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var reads atomic.Int32
+	r.g.scheduledKVHook = func(bucket string) {
+		if bucket == lib.ScheduleThreadsBucket && reads.Add(1) > 1 {
+			cancel()
+		}
+	}
+	thread, _, owned, err := r.g.dayThread(ctx, r.g.threadStore(ctx), key, "task-0000000000000062")
+	r.g.scheduledKVHook = nil
+	if !errors.Is(err, errThreadClaimBusy) {
+		t.Fatalf("a claim wait that ended inside a read: err = %v, want errThreadClaimBusy", err)
+	}
+	if owned || thread == nil || thread.Claim != "task-other" {
+		t.Fatalf("thread = %+v, owned = %v, want the live claim, not owned", thread, owned)
+	}
+	if got := dayThreadOf(t, r, clock.now()); got == nil || got.Claim != "task-other" {
+		t.Fatalf("the live claim was disturbed: %+v", got)
 	}
 }
 
